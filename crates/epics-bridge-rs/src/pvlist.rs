@@ -1003,6 +1003,16 @@ impl NameDecision {
             .any(|h| h.eq_ignore_ascii_case(host.as_str()))
     }
 
+    /// The match for `host`, host-less when `None`: a `DENY FROM` naming
+    /// the host refuses the name before the host-less decision applies.
+    fn answer(&self, host: Option<&PolicyHost>) -> Option<PvListMatch> {
+        if host.is_some_and(|host| self.denies(host)) {
+            None
+        } else {
+            self.admitted.clone()
+        }
+    }
+
     fn bytes(&self, name: &[u8]) -> usize {
         let admitted = self.admitted.as_ref().map_or(0, |m| {
             m.resolved_name.len() + m.asg.as_ref().map_or(0, String::len)
@@ -1050,23 +1060,27 @@ impl DecisionCache {
         &self,
         name: &[u8],
         decide: impl FnOnce() -> NameDecision,
-        read: impl FnOnce(&NameDecision) -> R,
+        read: impl Fn(&NameDecision) -> R,
     ) -> R {
-        {
-            let mut generations = self.0.lock();
-            if let Some(decision) = generations.current.get(name) {
-                return read(decision);
-            }
-            if let Some((name, decision)) = generations.previous.remove_entry(name) {
-                let result = read(&decision);
-                generations.insert(name, decision);
-                return result;
-            }
+        if let Some(result) = self.get(name, &read) {
+            return result;
         }
         let decision = decide();
         let result = read(&decision);
         self.0.lock().insert(name.into(), decision);
         result
+    }
+
+    /// [`Self::read`] of a name already decided, `None` for any other.
+    fn get<R>(&self, name: &[u8], read: impl FnOnce(&NameDecision) -> R) -> Option<R> {
+        let mut generations = self.0.lock();
+        if let Some(decision) = generations.current.get(name) {
+            return Some(read(decision));
+        }
+        let (name, decision) = generations.previous.remove_entry(name)?;
+        let result = read(&decision);
+        generations.insert(name, decision);
+        Some(result)
     }
 }
 
@@ -1268,10 +1282,22 @@ impl PvList {
     /// only global rules, because a host-targeted deny must not remove a
     /// PV that is still admissible for other hosts.
     pub fn match_name(&self, name: impl AsRef<[u8]>) -> Option<PvListMatch> {
-        self.with_decision(name.as_ref(), |decision| decision.admitted.clone())
+        self.with_decision(name.as_ref(), |decision| decision.answer(None))
     }
 
-    fn with_decision<R>(&self, name: &[u8], read: impl FnOnce(&NameDecision) -> R) -> R {
+    /// [`Self::match_name_for_host`], host-less when `host` is `None`, if
+    /// the list has decided `name` already; `None` if it has not, which
+    /// only a match decides.
+    #[cfg(any(all(feature = "ca-gateway", tokio_backend), feature = "pva-gateway"))]
+    pub(crate) fn decided(
+        &self,
+        name: &[u8],
+        host: Option<&PolicyHost>,
+    ) -> Option<Option<PvListMatch>> {
+        self.decisions.get(name, |decision| decision.answer(host))
+    }
+
+    fn with_decision<R>(&self, name: &[u8], read: impl Fn(&NameDecision) -> R) -> R {
         self.decisions.read(name, || self.decide(name), read)
     }
 
@@ -1338,15 +1364,7 @@ impl PvList {
         name: impl AsRef<[u8]>,
         host: &PolicyHost,
     ) -> Option<PvListMatch> {
-        // Host-scoped DENY FROM is a hard blacklist consulted before the
-        // normal allow/deny decision (mirrors gateAs::findEntry).
-        self.with_decision(name.as_ref(), |decision| {
-            if decision.denies(host) {
-                None
-            } else {
-                decision.admitted.clone()
-            }
-        })
+        self.with_decision(name.as_ref(), |decision| decision.answer(Some(host)))
     }
 }
 

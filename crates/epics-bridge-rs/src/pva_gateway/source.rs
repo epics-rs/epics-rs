@@ -3255,7 +3255,7 @@ ASG(LOCKED) {
 
     /// The search responder awaits each name on the thread that reads its
     /// socket, so the pvlist is matched elsewhere: the first poll of a
-    /// SEARCH the pvlist refuses is still pending.
+    /// SEARCH for a name the pvlist has not decided yet is still pending.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn a_searchs_first_poll_matches_no_pvlist() {
@@ -3268,6 +3268,44 @@ ASG(LOCKED) {
             .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
         assert!(first.is_pending(), "matched on the first poll");
         assert!(!search.await);
+    }
+
+    /// A name the pvlist has decided, its upstream channel held and
+    /// connected, is claimed in the reply to the first SEARCH for it: the
+    /// server answers on the spot only a lookup ready at its first poll.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_channel_through_a_pvlist_answers_the_first_search() {
+        use epics_pva_rs::decode::{decode_search_response, try_parse_frame};
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig};
+
+        let (upstream, _pv) = writable_upstream("US:HELD");
+        let src = Arc::new(source_pinned_at(upstream.tcp_addr()));
+        src.set_pvlist(pvlist(".* ALLOW\n"));
+        assert!(
+            src.searchable_from(b"US:HELD", "127.0.0.1:5000".parse().unwrap())
+                .await,
+            "the held channel connects"
+        );
+        let gateway = PvaServer::start(src, PvaServerConfig::isolated()).unwrap();
+
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let reply_port = sock.local_addr().unwrap().port();
+        let search = epics_pva_rs::codec::PvaCodec { big_endian: false }
+            .build_search(1, 7, "US:HELD", [0; 4], reply_port, true);
+        sock.send_to(&search, ("127.0.0.1", gateway.config().udp_port))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 1500];
+        let n =
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, sock.recv(&mut buf))
+                .await
+                .expect("the first SEARCH went unanswered")
+                .unwrap();
+        let (frame, _) = try_parse_frame(&buf[..n]).unwrap().unwrap();
+        let reply = decode_search_response(&frame).unwrap();
+        assert!(reply.found);
+        assert_eq!(reply.cids, [7]);
     }
 
     /// A name the pvlist refuses is answered for no peer and never reaches

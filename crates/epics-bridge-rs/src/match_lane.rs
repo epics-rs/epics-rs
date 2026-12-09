@@ -18,7 +18,10 @@ static PVA_GATEWAY: OffloadPool =
 
 /// A gateway's pvlist matches, one at a time on a thread of their own, so a
 /// long pvlist never holds the threads that read search datagrams, and each
-/// pattern's regex cache stays on the one thread that uses it.
+/// pattern's regex cache stays on the one thread that uses it. A name the
+/// pvlist has decided already is answered at once, without the thread: the
+/// search responder polls a lookup once and answers it on the spot only if
+/// it is ready.
 #[derive(Clone, Copy)]
 pub(crate) struct MatchLane(&'static OffloadPool);
 
@@ -41,9 +44,13 @@ impl MatchLane {
         name: impl AsRef<[u8]>,
         peer: Option<SocketAddr>,
     ) -> Option<PvListMatch> {
+        let host = peer.map(PolicyHost::from_peer);
+        if let Some(decided) = pvlist.decided(name.as_ref(), host.as_ref()) {
+            return decided;
+        }
         let name = name.as_ref().to_vec();
-        let matched = self.0.run(move || match peer {
-            Some(addr) => pvlist.match_name_for_host(&name, &PolicyHost::from_peer(addr)),
+        let matched = self.0.run(move || match host {
+            Some(host) => pvlist.match_name_for_host(&name, &host),
             None => pvlist.match_name(&name),
         });
         match matched {

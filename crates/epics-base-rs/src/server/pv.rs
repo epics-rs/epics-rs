@@ -1396,6 +1396,17 @@ impl ProcessVariable {
         }
     }
 
+    /// A PV starting from `snapshot`: its value, alarm, time and user tag.
+    pub fn from_snapshot(name: impl Into<RecordName>, snapshot: Snapshot) -> Self {
+        let pv = Self::new(name, snapshot.value);
+        *pv.posted_meta.write() = Some(PostedMeta {
+            alarm: snapshot.alarm,
+            timestamp: snapshot.timestamp,
+            user_tag: snapshot.user_tag,
+        });
+        pv
+    }
+
     /// This PV declaring `n` elements, where the value it starts with holds
     /// fewer: a ca-gateway shadow of a waveform whose `NORD` is below `NELM`.
     pub fn with_no_elements(mut self, n: u32) -> Self {
@@ -2173,9 +2184,8 @@ impl ProcessVariable {
         CaError::ChannelNotFound(self.name.to_string())
     }
 
-    /// A fresh, LIVE PV carrying this one's identity: same name, same
-    /// write / access / read hooks, same shadow metadata, seeded with
-    /// `initial`.
+    /// `fresh`, LIVE, given this PV's identity: its write / access / read
+    /// hooks and shadow metadata. `fresh` carries the same name.
     ///
     /// The replacement a proxy installs when what it fronts comes back —
     /// ca-gateway builds a new `gateVcData` on the next exist-test after
@@ -2184,8 +2194,7 @@ impl ProcessVariable {
     /// corpse, and the replacement is a different object that the retired
     /// channels never held, so no client can be handed the new PV without
     /// a fresh `CREATE_CHANNEL`.
-    pub fn respawn(&self, initial: EpicsValue) -> Self {
-        let fresh = Self::new(self.name.clone(), initial);
+    pub fn respawn(&self, fresh: Self) -> Self {
         if let Some(h) = self.write_hook() {
             fresh.set_write_hook(h);
         }
@@ -3329,7 +3338,7 @@ mod destruction_tests {
         });
         pv.destroy();
 
-        let fresh = pv.respawn(EpicsValue::Double(5.0));
+        let fresh = pv.respawn(ProcessVariable::new("D:respawn", EpicsValue::Double(5.0)));
         assert!(!fresh.is_destroyed(), "the replacement is live");
         assert!(pv.is_destroyed(), "the corpse stays a corpse");
         assert!(fresh.write_hook().is_some(), "write hook carried");

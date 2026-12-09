@@ -74,8 +74,9 @@ pub struct GwPvEntry {
     pub name: RecordName,
     /// Current state in the lifecycle FSM.
     pub state: PvState,
-    /// Most recent value + metadata received from upstream.
-    /// `None` until the first event arrives after upstream connection.
+    /// The event data, C vc `event_data`: the current life's last value
+    /// event, or the no-cache connect read before one. `None` before
+    /// either, and from the life's death.
     pub cached: Option<Snapshot>,
     /// Subscription IDs of downstream clients monitoring this PV.
     /// Used as a reference count: when empty, the PV transitions
@@ -267,19 +268,31 @@ impl GwPvEntry {
         self.log_interest.len()
     }
 
-    /// Update cached snapshot from a new upstream event.
-    /// Store an upstream value event; whether its status or severity
-    /// differ from the one stored before, as C `setEventData` returns
-    /// `stat_sevr_changed` (gateVc.cc:572-666) — true with none stored.
+    /// Store an upstream value event as the event data, counted: whether
+    /// its status or severity differ from the stored one's, as C
+    /// `setEventData` returns `stat_sevr_changed` (gateVc.cc:572-666) —
+    /// true with none stored.
     pub fn update(&mut self, snap: Snapshot) -> bool {
+        self.event_count += 1;
+        self.set_event_data(snap)
+    }
+
+    /// [`Self::update`] for a read, which is no event: C `getTimeCB`
+    /// stores its value the same way (gatePv.cc:1789-1794).
+    pub fn set_event_data(&mut self, snap: Snapshot) -> bool {
         let alarm = |s: &Snapshot| (s.alarm.status, s.alarm.severity);
         let changed = self
             .cached
             .as_ref()
             .is_none_or(|old| alarm(old) != alarm(&snap));
         self.cached = Some(snap);
-        self.event_count += 1;
         changed
+    }
+
+    /// End the event data with the life it belongs to, as C `death` deletes
+    /// the vc holding it (gatePv.cc:599-601).
+    pub fn clear_event_data(&mut self) {
+        self.cached = None;
     }
 
     /// Time elapsed in the current state.

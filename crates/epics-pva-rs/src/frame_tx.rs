@@ -13,6 +13,26 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 /// ends it when it was spawned, and the half reports that.
 pub(crate) trait CircuitWrite: AsyncWrite + Unpin + Send {
     fn writer_owns_stall(&self) -> bool;
+
+    /// Write what the transport takes now, or `WouldBlock`: never waits,
+    /// asks no one to wake a task later, and the bytes it takes need no
+    /// flush. A half that cannot promise all three is always `WouldBlock`,
+    /// and the writer task writes for it.
+    #[cfg(feature = "client")]
+    fn try_write(&mut self, buf: &[u8]) -> std::io::Result<usize>;
+}
+
+/// A pump half parks the waker it is polled with in its one room slot. The
+/// no-op one parked here is replaced before anyone waits on that slot: a
+/// `WouldBlock` hands the frame to the writer task, which polls again with
+/// its own waker, and no one writes ahead of the writer task until it is done.
+#[cfg(feature = "client")]
+fn try_pump_write<W: AsyncWrite + Unpin>(w: &mut W, buf: &[u8]) -> std::io::Result<usize> {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match std::pin::Pin::new(w).poll_write(&mut cx, buf) {
+        std::task::Poll::Ready(res) => res,
+        std::task::Poll::Pending => Err(std::io::ErrorKind::WouldBlock.into()),
+    }
 }
 
 fn pump_leaves_stall_to_writer(owner: SendStallOwner) -> bool {
@@ -26,11 +46,21 @@ impl CircuitWrite for ChannelWriter {
     fn writer_owns_stall(&self) -> bool {
         pump_leaves_stall_to_writer(self.stall_owner())
     }
+
+    #[cfg(feature = "client")]
+    fn try_write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        try_pump_write(self, buf)
+    }
 }
 
 impl CircuitWrite for GuardedWriter {
     fn writer_owns_stall(&self) -> bool {
         pump_leaves_stall_to_writer(self.stall_owner())
+    }
+
+    #[cfg(feature = "client")]
+    fn try_write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        try_pump_write(self, buf)
     }
 }
 
@@ -39,6 +69,11 @@ impl CircuitWrite for tokio::net::tcp::OwnedWriteHalf {
     fn writer_owns_stall(&self) -> bool {
         true
     }
+
+    #[cfg(feature = "client")]
+    fn try_write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        tokio::net::tcp::OwnedWriteHalf::try_write(self, buf)
+    }
 }
 
 #[cfg(unix)]
@@ -46,12 +81,23 @@ impl CircuitWrite for epics_base_rs::runtime::readiness::WriteHalf {
     fn writer_owns_stall(&self) -> bool {
         true
     }
+
+    #[cfg(feature = "client")]
+    fn try_write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        epics_base_rs::runtime::readiness::WriteHalf::try_write(self, buf)
+    }
 }
 
-/// A split stream: TLS on either end, and the tests' in-memory pipes.
+/// A split stream: TLS on either end, and the tests' in-memory pipes. TLS
+/// keeps ciphertext until a flush, so the writer task writes every frame.
 impl<T: AsyncWrite + Send> CircuitWrite for tokio::io::WriteHalf<T> {
     fn writer_owns_stall(&self) -> bool {
         true
+    }
+
+    #[cfg(feature = "client")]
+    fn try_write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::WouldBlock.into())
     }
 }
 

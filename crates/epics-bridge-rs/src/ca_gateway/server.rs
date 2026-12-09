@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::hash::Hash;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -148,8 +148,45 @@ impl<K: Hash + Eq> Drop for JoinedDone<K> {
     }
 }
 
-/// A lookup's admission key: the pvlist matches by name and requester host.
-type Admission = (RecordName, Option<IpAddr>);
+/// A lookup's admission: the name and requester host the pvlist matches by,
+/// and the pvlist itself, by identity, so a lookup made after a reload never
+/// joins one matching on the list it replaced. Holding the list keeps its
+/// address from being reused while the admission is joined.
+#[derive(Clone)]
+struct Admission {
+    name: RecordName,
+    host: Option<IpAddr>,
+    pvlist: Arc<PvList>,
+}
+
+impl Admission {
+    /// `name`'s admission for `peer` on the pvlist served now.
+    fn now(pvlist: &ArcSwap<PvList>, name: RecordName, peer: Option<SocketAddr>) -> Self {
+        Self {
+            name,
+            host: peer.map(|p| p.ip()),
+            pvlist: pvlist.load_full(),
+        }
+    }
+}
+
+impl PartialEq for Admission {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.host == other.host
+            && Arc::ptr_eq(&self.pvlist, &other.pvlist)
+    }
+}
+
+impl Eq for Admission {}
+
+impl Hash for Admission {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+        self.host.hash(state);
+        Arc::as_ptr(&self.pvlist).hash(state);
+    }
+}
 
 impl CacheMode {
     /// Whether reads are forwarded fresh to upstream rather than served
@@ -762,10 +799,11 @@ impl GatewayServer {
                     //    the alias) while connecting upstream to the resolved
                     //    real PV (`m.resolved_name`), so an alias search
                     //    yields a downstream entry under the alias.
+                    let key = Admission::now(&pvlist, name.clone(), peer);
                     let admit = {
-                        let (name, reactor) = (name.clone(), reactor.clone());
+                        let (name, reactor, pvlist) =
+                            (name.clone(), reactor.clone(), key.pvlist.clone());
                         async move {
-                            let pvlist = pvlist.load_full();
                             let Some(m) = matching.match_name(pvlist, &name, peer).await else {
                                 return false;
                             };
@@ -786,7 +824,6 @@ impl GatewayServer {
                             connecting.join(&reactor, name, connect).await
                         }
                     };
-                    let key = (name, peer.map(|p| p.ip()));
                     if !admitting.join(&reactor, key, admit).await {
                         return false;
                     }
@@ -869,14 +906,11 @@ impl GatewayServer {
                     // `.pvlist` configured the implicit `.* ALLOW` admits
                     // everything, so a pass-through gateway still serves its
                     // stats.
+                    let key = Admission::now(&pvlist, name.clone(), peer);
                     let admit = {
-                        let name = name.clone();
-                        async move {
-                            let pvlist = pvlist.load_full();
-                            matching.match_name(pvlist, &name, peer).await.is_some()
-                        }
+                        let (name, pvlist) = (name.clone(), key.pvlist.clone());
+                        async move { matching.match_name(pvlist, &name, peer).await.is_some() }
                     };
-                    let key = (name.clone(), peer.map(|p| p.ip()));
                     if !admitting.join(&reactor, key, admit).await {
                         return false;
                     }
@@ -1782,6 +1816,44 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    /// A request made after a reload matches on the new list, though a
+    /// request for the same name and host still matches on the old one.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_request_after_a_reload_never_joins_a_match_on_the_old_list() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let server = gateway_caching("PV.* ALLOW\n", &["PV:x"]).await;
+        let peer = "192.0.2.5:5064".parse().ok();
+        let asking = || {
+            let db = server.shadow_db.clone();
+            tokio::spawn(async move { db.has_name_from("PV:x", peer).await })
+        };
+
+        let lane = MatchLane::ca_gateway().hold();
+        let before = asking();
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while lane.waiting() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the first match reached the lane");
+        reload(&server, "PV.* ALLOW\nPV:x DENY FROM 192.0.2.5\n").await;
+        let after = asking();
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while !after.is_finished() && lane.waiting() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the request made after the reload waits on the old list's match");
+        drop(lane);
+        assert!(!after.await.unwrap(), "answered from the old list");
+        before.await.unwrap();
     }
 
     /// A reload that denies a cached name prunes it: its shadow PV is

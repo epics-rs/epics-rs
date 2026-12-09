@@ -2651,13 +2651,15 @@ impl PvDatabase {
     /// the caller already holds, which is what a proxy re-installing a
     /// [`ProcessVariable::respawn`]ed replacement needs — the hooks and
     /// shadow metadata travel on the object instead of being re-derived at
-    /// every call site.
-    pub async fn add_simple_pv(&self, pv: ProcessVariable) -> CaResult<()> {
+    /// every call site. It returns the registered PV, so a caller that posts
+    /// to it holds it instead of looking the name up again.
+    pub async fn add_simple_pv(&self, pv: ProcessVariable) -> CaResult<Arc<ProcessVariable>> {
         let _gate = self.lock_registration("add_simple_pv");
         self.check_name_free(pv.name.as_bytes())?;
         let name = pv.name.clone();
-        self.insert_simple_pv(name, Arc::new(pv));
-        Ok(())
+        let pv = Arc::new(pv);
+        self.insert_simple_pv(name, pv.clone());
+        Ok(pv)
     }
 
     /// Subscribe to the "something was removed" wake-up.

@@ -22,10 +22,10 @@
 //! - [`PvDatabase`] — `epics-ca-rs::server::CaServer`'s view (the actual
 //!   PVs that downstream clients see)
 //!
-//! Both are kept in sync: every upstream event updates `PvCache.cached`
-//! AND posts to the shadow `PvDatabase` via `put_pv_and_post()`, which
-//! triggers the CaServer to fan out monitor events to all attached
-//! downstream clients.
+//! Both are kept in sync: every upstream event updates the name's cache
+//! entry AND posts to its shadow PV, which fans the event out to the
+//! attached downstream monitors. The PV's task holds both, so an event
+//! looks neither name up.
 //!
 //! ## Auto-restart
 //!
@@ -53,7 +53,9 @@ use epics_base_rs::error::{CaError, CaOp, CaResult, DbStatus};
 use epics_base_rs::runtime::sync::broadcast;
 use epics_base_rs::runtime::task::TaskHandle;
 use epics_base_rs::server::database::PvDatabase;
-use epics_base_rs::server::pv::{PvWrite, WriteContext, WriteDone, WriteForward, WriteHook};
+use epics_base_rs::server::pv::{
+    ProcessVariable, PvWrite, WriteContext, WriteDone, WriteForward, WriteHook,
+};
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::AlarmAck;
 use epics_base_rs::server::snapshot::{DbrClass, Snapshot};
@@ -69,7 +71,7 @@ use tokio::sync::{RwLock, watch};
 use crate::error::{BridgeError, BridgeResult};
 
 use super::access::AccessSlot;
-use super::cache::{Attachments, Open, PvCache, UpstreamState};
+use super::cache::{Attachments, GwPvEntry, Open, PvCache, UpstreamState};
 use super::putlog::{PutLog, PutLogLine, PutLogScope, PutOutcome};
 use super::pvlist::{PolicyHost, PvList};
 use super::server::CacheMode;
@@ -644,8 +646,9 @@ enum Input {
 
 /// One registration of the shadow PV: C `gatePvData` between `life()` and
 /// `death()`. The number counts the lives, so a follower can tell a revival
-/// from the life it already served.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// from the life it already served. A live life holds the PV it registered,
+/// which its events post to: the name is looked up only to register or
+/// remove it.
 enum ShadowLife {
     /// The PV is registered [`pending`], so its name is answered, while the
     /// life's control get, and no-cache its connect read, are in flight; no
@@ -653,54 +656,65 @@ enum ShadowLife {
     /// (gatePv.cc:512-518), before `activate`'s get (:398-401).
     ///
     /// [`pending`]: epics_base_rs::server::pv::ProcessVariable::pending
-    Registered(u64),
-    Alive(u64),
+    Registered(u64, Arc<ProcessVariable>),
+    Alive(u64, Arc<ProcessVariable>),
     /// Cached mode: the PV is registered [`pending`] and the monitors are
     /// armed; their first event readies it, as C `getCB` arms both
     /// (gatePv.cc:1703-1705) and `eventCB` / `propEventCB` `vcAdd` the vc
     /// (:1432-1441, 1598-1602).
     ///
     /// [`pending`]: epics_base_rs::server::pv::ProcessVariable::pending
-    Pending(u64),
+    Pending(u64, Arc<ProcessVariable>),
     /// No PV registered and no monitor armed.
     Dead(u64),
 }
 
 impl ShadowLife {
     /// The life the monitors serve, a pending one included.
-    fn armed(self) -> Option<u64> {
+    fn armed(&self) -> Option<u64> {
         match self {
-            Self::Alive(n) | Self::Pending(n) => Some(n),
-            Self::Registered(_) | Self::Dead(_) => None,
+            Self::Alive(n, _) | Self::Pending(n, _) => Some(*n),
+            Self::Registered(..) | Self::Dead(_) => None,
+        }
+    }
+
+    /// The life's PV, unless a removal destroyed it; a post to a PV that is
+    /// no longer served is dropped.
+    fn shadow(&self) -> Option<&Arc<ProcessVariable>> {
+        match self {
+            Self::Registered(_, pv) | Self::Alive(_, pv) | Self::Pending(_, pv) => {
+                (!pv.is_destroyed()).then_some(pv)
+            }
+            Self::Dead(_) => None,
         }
     }
 
     /// Upstream is gone and the shadow PV removed.
     fn die(&mut self) {
-        if let Self::Registered(n) | Self::Alive(n) | Self::Pending(n) = *self {
+        if let Self::Registered(n, _) | Self::Alive(n, _) | Self::Pending(n, _) = *self {
             *self = Self::Dead(n);
         }
     }
 
     /// The next life's PV registered.
-    fn register(&mut self) {
+    fn register(&mut self, pv: Arc<ProcessVariable>) {
         if let Self::Dead(n) = *self {
-            *self = Self::Registered(n + 1);
+            *self = Self::Registered(n + 1, pv);
         }
     }
 
     /// Cached mode, the registered life's monitors armed.
     fn arm(&mut self) {
-        if let Self::Registered(n) = *self {
-            *self = Self::Pending(n);
+        if let Self::Registered(n, pv) = self {
+            *self = Self::Pending(*n, pv.clone());
         }
     }
 
     /// No-cache, the registered life readied by its connect read; or cached,
     /// the pending life readied by its first event.
     fn revive(&mut self) {
-        if let Self::Registered(n) | Self::Pending(n) = *self {
-            *self = Self::Alive(n);
+        if let Self::Registered(n, pv) | Self::Pending(n, pv) = self {
+            *self = Self::Alive(*n, pv.clone());
         }
     }
 }
@@ -910,11 +924,14 @@ struct PvTask {
     channel: std::sync::Weak<CaChannel>,
     name: RecordName,
     cache: Arc<RwLock<PvCache>>,
+    /// The name's cache entry, which `ensure_subscribed` created with the
+    /// task.
+    entry: Arc<RwLock<GwPvEntry>>,
     db: Arc<PvDatabase>,
     life: ShadowLife,
     /// The shadow PV the last death removed, kept for its hooks; `Some`
     /// while dead.
-    retired: Option<Arc<epics_base_rs::server::pv::ProcessVariable>>,
+    retired: Option<Arc<ProcessVariable>>,
     notifier: Arc<ArcSwapOption<AccessRightsNotifier>>,
     beacon_anomaly: Arc<super::beacon::BeaconAnomaly>,
     /// Bound on each life's control get (`metadata_seed_timeout`); zero
@@ -1145,8 +1162,8 @@ impl PvTask {
         if let ShadowLife::Dead(_) = self.life {
             return;
         }
-        if let Some(entry) = self.cache.read().await.get(&self.name) {
-            let mut entry = entry.write().await;
+        {
+            let mut entry = self.entry.write().await;
             entry.set_upstream(UpstreamState::Disconnect);
             entry.clear_event_data();
         }
@@ -1174,8 +1191,8 @@ impl PvTask {
         };
         // `life()`'s state change (gatePv.cc:536), ahead of the get and the
         // monitors.
-        if let Some(entry) = self.cache.read().await.get(&self.name) {
-            let mut entry = entry.write().await;
+        {
+            let mut entry = self.entry.write().await;
             if entry.upstream() == UpstreamState::Disconnect {
                 entry.set_upstream(UpstreamState::Connected);
             }
@@ -1183,10 +1200,10 @@ impl PvTask {
         let shadow = dead
             .respawn(shadow_pv(self.name.clone(), None, channel))
             .pending();
-        if !self.register(shadow).await {
+        let Some(pv) = self.register(shadow).await else {
             return;
-        }
-        self.life.register();
+        };
+        self.life.register(pv);
         self.activate(channel).await;
     }
 
@@ -1200,11 +1217,11 @@ impl PvTask {
     /// (`:1789-1794`). A failed control get leaves the metadata to the
     /// property monitor.
     async fn activate(&mut self, channel: &CaChannel) {
-        let ShadowLife::Registered(life) = self.life else {
+        let ShadowLife::Registered(life, _) = self.life else {
             return;
         };
         let ctrl = Self::ctrl_get(self.ctrl_timeout, channel).await;
-        let Some(pv) = self.db.find_pv(&self.name) else {
+        let Some(pv) = self.life.shadow().cloned() else {
             return;
         };
         if let Some(snap) = &ctrl {
@@ -1218,10 +1235,8 @@ impl PvTask {
         } else {
             let read = connect_read(channel, &self.name).await;
             pv.make_ready(read.clone().unwrap_or_else(|| pv.snapshot()), &self.reactor);
-            if let Some(snap) = read
-                && let Some(entry) = self.cache.read().await.get(&self.name)
-            {
-                entry.write().await.set_event_data(snap);
+            if let Some(snap) = read {
+                self.entry.write().await.set_event_data(snap);
             }
             self.life.revive();
         }
@@ -1362,10 +1377,7 @@ impl PvTask {
     /// task's future holds the event once while this waits on the cache.
     async fn cache_value(&self, snapshot: &Snapshot) -> bool {
         self.stats.record_event();
-        match self.cache.read().await.get(&self.name) {
-            Some(entry) => entry.write().await.update(snapshot.clone()),
-            None => true,
-        }
+        self.entry.write().await.update(snapshot.clone())
     }
 
     /// The shadow PV's half of C `eventCB`: the value event goes to it —
@@ -1383,7 +1395,7 @@ impl PvTask {
         // stays consistent with `clientEventCount`, which counts successes —
         // a failed post (e.g. shadow PV missing) forwarded nothing.
         let post = self.value_post(alarm_changed);
-        match self.db.find_pv(&self.name) {
+        match self.life.shadow() {
             Some(pv) => {
                 pv.set_snapshot_as(snapshot, post);
                 self.stats.record_post_event();
@@ -1432,7 +1444,7 @@ impl PvTask {
         if std::mem::take(&mut self.log_initial) && self.cached {
             return;
         }
-        match self.db.find_pv(&self.name) {
+        match self.life.shadow() {
             Some(pv) => {
                 pv.post_snapshot(snapshot, EventMask::LOG);
                 self.stats.record_post_event();
@@ -1484,8 +1496,8 @@ impl PvTask {
     /// `setPvData` and `propertyEventMask()` posting for the control get a
     /// property event triggered. The decoded CTRL snapshot carries the
     /// upstream status/severity and an undefined (control-DBR) timestamp;
-    /// `post_pv_property` refreshes the shadow metadata and posts it to
-    /// downstream property subscribers without inventing a wall-clock time.
+    /// the shadow takes its metadata and posts it to downstream property
+    /// subscribers without inventing a wall-clock time.
     async fn property_refreshed(&mut self, (result, initial): (CaResult<Snapshot>, bool)) {
         match result {
             Ok(meta) => {
@@ -1497,14 +1509,17 @@ impl PvTask {
                 } else {
                     self.offer(meta, true)
                 };
-                if let Some(meta) = meta
-                    && let Err(e) = self.db.post_pv_property(&self.name, meta).await
-                {
-                    tracing::debug!(
-                        pv = %self.name,
-                        error = %e,
-                        "ca-gateway-rs: shadow post_pv_property failed"
-                    );
+                if let Some(meta) = meta {
+                    match self.life.shadow() {
+                        Some(pv) => {
+                            pv.set_metadata(ctrl_metadata(&meta));
+                            pv.post_property(meta).await;
+                        }
+                        None => tracing::debug!(
+                            pv = %self.name,
+                            "ca-gateway-rs: no shadow PV to post a property event to"
+                        ),
+                    }
                 }
             }
             Err(e) => tracing::debug!(
@@ -1524,10 +1539,10 @@ impl PvTask {
     /// gatePv.cc:1580). On a ready life the event comes back to post.
     fn offer(&mut self, snapshot: Snapshot, property: bool) -> Option<Snapshot> {
         match self.life {
-            ShadowLife::Alive(_) => Some(snapshot),
-            ShadowLife::Registered(_) | ShadowLife::Dead(_) => None,
-            ShadowLife::Pending(_) => {
-                if let Some(pv) = self.db.find_pv(&self.name) {
+            ShadowLife::Alive(..) => Some(snapshot),
+            ShadowLife::Registered(..) | ShadowLife::Dead(_) => None,
+            ShadowLife::Pending(..) => {
+                if let Some(pv) = self.life.shadow() {
                     if property {
                         pv.set_metadata(ctrl_metadata(&snapshot));
                     }
@@ -1539,20 +1554,22 @@ impl PvTask {
         }
     }
 
-    /// Register the revived shadow PV; `false` if it could not be.
-    async fn register(&mut self, replacement: epics_base_rs::server::pv::ProcessVariable) -> bool {
-        if let Err(e) = self.db.add_simple_pv(replacement).await {
-            tracing::debug!(
-                pv = %self.name,
-                error = %e,
-                "ca-gateway-rs: shadow PV re-registration after upstream reconnect failed"
-            );
-            return false;
-        }
+    async fn register(&mut self, replacement: ProcessVariable) -> Option<Arc<ProcessVariable>> {
+        let pv = match self.db.add_simple_pv(replacement).await {
+            Ok(pv) => pv,
+            Err(e) => {
+                tracing::debug!(
+                    pv = %self.name,
+                    error = %e,
+                    "ca-gateway-rs: shadow PV re-registration after upstream reconnect failed"
+                );
+                return None;
+            }
+        };
         self.retired = None;
         // `life()` for a disconnected PV (gatePv.cc:543-545).
         self.beacon_anomaly.request();
-        true
+        Some(pv)
     }
 
     /// C accessCB (gatePv.cc:1851-1852) updates BOTH read and write from
@@ -1915,13 +1932,16 @@ impl UpstreamManager {
         };
 
         // Add entry to cache (or get existing) and reset to Connecting
-        let attachments = {
+        let (entry, attachments) = {
             let mut cache = self.cache.write().await;
             let entry = cache.get_or_create(served_name);
-            let mut entry = entry.write().await;
-            entry.set_upstream(UpstreamState::Connecting);
-            entry.clear_event_data();
-            entry.attachments.clone()
+            let attachments = {
+                let mut state = entry.write().await;
+                state.set_upstream(UpstreamState::Connecting);
+                state.clear_event_data();
+                state.attachments.clone()
+            };
+            (entry, attachments)
         };
 
         // Create one CA channel and reuse it for both monitor and
@@ -2071,16 +2091,17 @@ impl UpstreamManager {
         // re-registering. A genuine collision with a non-gateway
         // record/alias surfaces as `Err` and we propagate.
         self.shadow_db.remove_simple_pv(served_name).await;
-        if let Err(e) = self.shadow_db.add_simple_pv(pv).await {
-            return Err(BridgeError::PutRejected(format!(
-                "shadow PV register failed: {e}"
-            )));
-        }
+        let pv = match self.shadow_db.add_simple_pv(pv).await {
+            Ok(pv) => pv,
+            Err(e) => {
+                return Err(BridgeError::PutRejected(format!(
+                    "shadow PV register failed: {e}"
+                )));
+            }
+        };
         // `life()`'s state change (gatePv.cc:536): the name exists from the
         // connect, in both modes; the connect-timeout reaper then leaves it.
-        if let Some(entry) = self.cache.read().await.get(served_name) {
-            entry.write().await.set_upstream(UpstreamState::Connected);
-        }
+        entry.write().await.set_upstream(UpstreamState::Connected);
 
         // When the IOC's access changes (e.g. ASG protection lockout), the
         // C gateway's accessCB (gatePv.cc:1851-1852) calls setWriteAccess +
@@ -2111,8 +2132,9 @@ impl UpstreamManager {
             channel: Arc::downgrade(&channel),
             name: RecordName::from(served_name),
             cache: self.cache.clone(),
+            entry,
             db: self.shadow_db.clone(),
-            life: ShadowLife::Registered(0),
+            life: ShadowLife::Registered(0, pv),
             retired: None,
             notifier: self.access_notifier.clone(),
             beacon_anomaly: self.write_env.beacon_anomaly.clone(),
@@ -4905,9 +4927,10 @@ ASG(NewGroup) {
             let _ = release_prop.send(());
         }
 
-        // The revival re-registers through the cache, so holding it keeps
-        // the gateway dead while the upstream comes back with new metadata.
-        let hold = cache.write().await;
+        // The revival marks the cache entry first, so holding it keeps the
+        // gateway dead while the upstream comes back with new metadata.
+        let entry = cache.read().await.get(name).expect("the PV's entry");
+        let hold = entry.write().await;
         upstream_db
             .add_pv(name, EpicsValue::Double(7.0))
             .await
@@ -4970,7 +4993,7 @@ ASG(NewGroup) {
     /// A PV's task in `life`, cached, with no channel events of its own: the
     /// test plays them.
     #[cfg(tokio_backend)]
-    fn played_task(
+    async fn played_task(
         channel: std::sync::Weak<CaChannel>,
         name: &str,
         cache: Arc<RwLock<PvCache>>,
@@ -4979,10 +5002,12 @@ ASG(NewGroup) {
         value: Follower,
         property: Follower,
     ) -> PvTask {
+        let entry = cache.write().await.get_or_create(name);
         PvTask {
             channel,
             name: RecordName::from(name),
             cache,
+            entry,
             db,
             life,
             retired: None,
@@ -5094,6 +5119,7 @@ ASG(NewGroup) {
         db.add_pv(name, EpicsValue::Double(1.0))
             .await
             .expect("the first life's PV");
+        let shadow = db.find_pv(name).expect("the first life's PV");
         let first = channel
             .subscribe_with_mask_autosize(0.0, mgr.event_mask)
             .await
@@ -5108,10 +5134,11 @@ ASG(NewGroup) {
             name,
             cache.clone(),
             db.clone(),
-            ShadowLife::Alive(0),
+            ShadowLife::Alive(0, shadow),
             Follower::new(true, Some(first), Some(value_hold)),
             Follower::new(false, None, None),
-        );
+        )
+        .await;
         let task = tokio::spawn(async move { pv_task.run(events_rx).await });
         monitors(1, "the first life's monitor").await;
 
@@ -5181,21 +5208,23 @@ ASG(NewGroup) {
     async fn the_owner_readies_a_pending_life_once() {
         let name = "OWN:first";
         let db = Arc::new(PvDatabase::new());
-        db.add_simple_pv(
-            epics_base_rs::server::pv::ProcessVariable::new(name, EpicsValue::Double(0.0))
-                .pending(),
-        )
-        .await
-        .expect("registered");
+        let pv = db
+            .add_simple_pv(
+                epics_base_rs::server::pv::ProcessVariable::new(name, EpicsValue::Double(0.0))
+                    .pending(),
+            )
+            .await
+            .expect("registered");
         let mut task = played_task(
             std::sync::Weak::new(),
             name,
             Arc::new(RwLock::new(PvCache::new())),
             db.clone(),
-            ShadowLife::Pending(3),
+            ShadowLife::Pending(3, pv.clone()),
             Follower::new(true, None, None),
             Follower::new(true, None, None),
-        );
+        )
+        .await;
         let event = |value: f64| {
             Snapshot::new(
                 EpicsValue::Double(value),
@@ -5205,13 +5234,12 @@ ASG(NewGroup) {
             )
         };
 
-        let pv = db.find_pv(name).expect("registered");
         assert!(pv.is_pending());
         assert!(
             task.offer(event(2.0), false).is_none(),
             "the first event is taken"
         );
-        assert_eq!(task.life, ShadowLife::Alive(3));
+        assert!(matches!(task.life, ShadowLife::Alive(3, _)));
         assert!(!pv.is_pending());
         assert_eq!(pv.snapshot().value, EpicsValue::Double(2.0));
         assert_eq!(
@@ -5225,6 +5253,56 @@ ASG(NewGroup) {
             task.offer(event(5.0), false).is_none(),
             "an ended life's event is dropped"
         );
+    }
+
+    /// A life's events post to the PV it registered, which the task holds:
+    /// once a removal destroys it they are dropped uncounted, and a PV
+    /// registered under the name since takes none of them.
+    #[cfg(tokio_backend)]
+    #[epics_base_rs::epics_test]
+    async fn a_life_posts_to_its_own_pv_alone() {
+        let name = "OWN:held";
+        let db = Arc::new(PvDatabase::new());
+        let fresh = || ProcessVariable::new(name, EpicsValue::Double(0.0));
+        let pv = db.add_simple_pv(fresh()).await.expect("registered");
+        let mut task = played_task(
+            std::sync::Weak::new(),
+            name,
+            Arc::new(RwLock::new(PvCache::new())),
+            db.clone(),
+            ShadowLife::Alive(0, pv.clone()),
+            Follower::new(true, None, None),
+            Follower::new(true, None, None),
+        )
+        .await;
+        let event = |value: f64| {
+            Snapshot::new(
+                EpicsValue::Double(value),
+                0,
+                0,
+                std::time::SystemTime::UNIX_EPOCH,
+            )
+        };
+        let posted = |task: &PvTask| {
+            task.stats
+                .post_event_count
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+
+        task.post_value(event(1.0), false);
+        assert_eq!(pv.snapshot().value, EpicsValue::Double(1.0));
+        assert_eq!(posted(&task), 1);
+
+        db.remove_simple_pv(name).await.expect("removed");
+        let successor = db.add_simple_pv(fresh()).await.expect("re-registered");
+        task.post_value(event(2.0), false);
+        task.log_event(Some(Ok(event(3.0)))).await;
+        assert_eq!(
+            successor.snapshot().value,
+            EpicsValue::Double(0.0),
+            "the successor took the old life's post"
+        );
+        assert_eq!(posted(&task), 1, "a post to a removed PV was counted");
     }
 
     /// A pending revival's property event readies it as well, as C
@@ -5285,6 +5363,7 @@ ASG(NewGroup) {
         db.add_pv(name, EpicsValue::Double(1.0))
             .await
             .expect("the first life's PV");
+        let shadow = db.find_pv(name).expect("the first life's PV");
         let first = channel
             .subscribe_with_mask_autosize(0.0, DBE_PROPERTY)
             .await
@@ -5296,10 +5375,11 @@ ASG(NewGroup) {
             name,
             cache.clone(),
             db.clone(),
-            ShadowLife::Alive(0),
+            ShadowLife::Alive(0, shadow),
             Follower::new(false, None, None),
             Follower::new(true, Some(first), None),
-        );
+        )
+        .await;
         let task = tokio::spawn(async move { pv_task.run(events_rx).await });
 
         events.send(ConnectionEvent::Disconnected).unwrap();
@@ -5375,6 +5455,7 @@ ASG(NewGroup) {
         db.add_pv(name, EpicsValue::Double(1.0))
             .await
             .expect("the shadow PV");
+        let shadow = db.find_pv(name).expect("the shadow PV");
         let property = channel
             .subscribe_with_mask_autosize(0.0, DBE_PROPERTY)
             .await
@@ -5392,10 +5473,11 @@ ASG(NewGroup) {
             name,
             cache.clone(),
             db.clone(),
-            ShadowLife::Alive(0),
+            ShadowLife::Alive(0, shadow),
             value,
             Follower::new(true, Some(property), None),
-        );
+        )
+        .await;
         // Its first event refreshes, as a revival's does.
         task.initial_property = false;
         let (_events, events_rx) = broadcast::channel(8);

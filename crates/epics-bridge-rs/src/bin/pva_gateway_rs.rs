@@ -28,6 +28,8 @@
 //! `autoaddrlist` / `serverport` / `bcastport` / `control_prefix`).
 //! A server also takes p4p's `access` (ACF) and `pvlist` files and a
 //! `putlog` file, each relative to the config file; `-C` reads them too.
+//! Clients and servers take p4p's `EPICS_PVA*` keys as pvxs settings and a
+//! server p4p's `ignoreaddr`; every key that configures nothing warns.
 //!
 //! Validation mirrors `gwmain.cpp:99-130` (at least one client and one
 //! server; version 1, or p4p's version 2) plus `:291-322` (duplicate names rejected,
@@ -65,6 +67,7 @@
 // lints this file in full.
 #![cfg_attr(exec_backend, allow(dead_code, unused_imports))]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::IpAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -85,7 +88,7 @@ use epics_bridge_rs::pva_gateway::{
     GatewayPolicy, MultiTenantPvaGateway, MultiTenantPvaGatewayBuilder, PolicyFiles, PvaGateway,
     PvaGatewayConfig,
 };
-use epics_pva_rs::client::PvaClient;
+use epics_pva_rs::client::{PvaClient, PvaClientBuilder};
 use epics_pva_rs::server_native::PvaServerConfig;
 
 #[derive(Parser, Debug)]
@@ -171,21 +174,23 @@ struct GatewayConfigFile {
     clients: Vec<ClientSpec>,
     #[serde(default)]
     servers: Vec<ServerSpec>,
+    #[serde(flatten)]
+    other: BTreeMap<String, serde_json::Value>,
 }
 
+/// The keys p4p maps onto pvxs settings stay `None` when absent: their
+/// defaults are applied in [`client_defs`] / [`server_defs`].
 #[derive(Debug, Deserialize)]
 struct ClientSpec {
     name: String,
     #[serde(default = "default_provider")]
     provider: String,
-    #[serde(default)]
-    addrlist: String,
-    #[serde(default)]
-    autoaddrlist: bool,
-    #[serde(default = "default_server_port")]
-    serverport: u16,
-    #[serde(default = "default_bcast_port")]
-    bcastport: u16,
+    addrlist: Option<String>,
+    autoaddrlist: Option<bool>,
+    serverport: Option<u16>,
+    bcastport: Option<u16>,
+    #[serde(flatten)]
+    other: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -193,16 +198,13 @@ struct ServerSpec {
     name: String,
     #[serde(default)]
     clients: Vec<String>,
-    #[serde(default = "default_interface")]
-    interface: Interface,
-    #[serde(default)]
-    addrlist: String,
-    #[serde(default)]
-    autoaddrlist: bool,
-    #[serde(default = "default_server_port")]
-    serverport: u16,
-    #[serde(default = "default_bcast_port")]
-    bcastport: u16,
+    interface: Option<Interface>,
+    addrlist: Option<String>,
+    autoaddrlist: Option<bool>,
+    /// p4p: the peers whose searches and connections are dropped.
+    ignoreaddr: Option<String>,
+    serverport: Option<u16>,
+    bcastport: Option<u16>,
     #[serde(default)]
     control_prefix: Option<String>,
     /// B6 (gateway-rs extension): ACF file gating the writable control
@@ -231,19 +233,253 @@ struct ServerSpec {
     /// the first of `clients`.
     #[serde(default)]
     acf_client: Option<String>,
+    #[serde(flatten)]
+    other: BTreeMap<String, serde_json::Value>,
 }
 
 fn default_provider() -> String {
     "pva".to_string()
 }
-fn default_server_port() -> u16 {
-    5075
+
+/// The keys p4p reads but this gateway does not implement: the stats
+/// database and, per server, the status PVs and the GET holdoff.
+const P4P_TOP_KEYS_UNIMPLEMENTED: &[&str] = &["statsdb"];
+const P4P_SERVER_KEYS_UNIMPLEMENTED: &[&str] = &["statusprefix", "getholdoff"];
+
+/// The keys p4p hands to pvxs unchanged (`gw.py:547-549`, `:620-622`).
+const CLIENT_PASS_THROUGH: &str = "EPICS_PVA_";
+const SERVER_PASS_THROUGH: &str = "EPICS_PVA";
+
+/// pvxs server `_fromDefs` settings, each as the names its `PickOne`
+/// tries (`config.cpp:402-436`).
+const SERVER_PORT: &[&str] = &["EPICS_PVAS_SERVER_PORT", "EPICS_PVA_SERVER_PORT"];
+const SERVER_BCAST_PORT: &[&str] = &["EPICS_PVAS_BROADCAST_PORT", "EPICS_PVA_BROADCAST_PORT"];
+const SERVER_INTF: &[&str] = &["EPICS_PVAS_INTF_ADDR_LIST"];
+const SERVER_IGNORE: &[&str] = &["EPICS_PVAS_IGNORE_ADDR_LIST"];
+const SERVER_BEACON: &[&str] = &["EPICS_PVAS_BEACON_ADDR_LIST", "EPICS_PVA_ADDR_LIST"];
+const SERVER_AUTO_BEACON: &[&str] = &[
+    "EPICS_PVAS_AUTO_BEACON_ADDR_LIST",
+    "EPICS_PVA_AUTO_ADDR_LIST",
+];
+const CONN_TMO: &[&str] = &["EPICS_PVA_CONN_TMO"];
+const SERVER_SETTINGS: &[&[&str]] = &[
+    SERVER_PORT,
+    SERVER_BCAST_PORT,
+    SERVER_INTF,
+    SERVER_IGNORE,
+    SERVER_BEACON,
+    SERVER_AUTO_BEACON,
+    CONN_TMO,
+];
+
+/// pvxs client `_fromDefs` settings (`config.cpp:556-599`) but
+/// `EPICS_PVA_INTF_ADDR_LIST`, which `PvaClientBuilder` cannot take.
+const CLIENT_BCAST_PORT: &[&str] = &["EPICS_PVA_BROADCAST_PORT"];
+const CLIENT_SERVER_PORT: &[&str] = &["EPICS_PVA_SERVER_PORT", "EPICS_PVAS_SERVER_PORT"];
+const CLIENT_ADDR_LIST: &[&str] = &["EPICS_PVA_ADDR_LIST"];
+const CLIENT_NAME_SERVERS: &[&str] = &["EPICS_PVA_NAME_SERVERS"];
+const CLIENT_AUTO_ADDR_LIST: &[&str] = &["EPICS_PVA_AUTO_ADDR_LIST"];
+const CLIENT_SETTINGS: &[&[&str]] = &[
+    CLIENT_BCAST_PORT,
+    CLIENT_SERVER_PORT,
+    CLIENT_ADDR_LIST,
+    CLIENT_NAME_SERVERS,
+    CLIENT_AUTO_ADDR_LIST,
+    CONN_TMO,
+];
+
+/// One entry's pvxs `Config::applyDefs` map as p4p builds it
+/// (`gw.py:539-550`, `:610-622`): the entry's keys under their pvxs names,
+/// then its pass-through keys over them.
+#[derive(Debug, Default)]
+struct Defs {
+    vars: BTreeMap<String, String>,
+    /// The entry key that set each var the entry gave itself.
+    keys: BTreeMap<&'static str, &'static str>,
+    passed: Vec<String>,
 }
-fn default_bcast_port() -> u16 {
-    5076
+
+impl Defs {
+    fn set(
+        &mut self,
+        var: &'static str,
+        key: &'static str,
+        given: Option<String>,
+        default: Option<&str>,
+    ) {
+        if given.is_some() {
+            self.keys.insert(var, key);
+        }
+        if let Some(value) = given.or(default.map(str::to_string)) {
+            self.vars.insert(var.to_string(), value);
+        }
+    }
+
+    fn pass_through(&mut self, other: &BTreeMap<String, serde_json::Value>, prefix: &str) {
+        for (var, value) in other {
+            if let (true, Some(value)) = (var.starts_with(prefix), value.as_str()) {
+                self.vars.insert(var.clone(), value.to_string());
+                self.passed.push(var.clone());
+            }
+        }
+    }
+
+    /// pvxs `PickOne` (`config.cpp:229-255`): the first of `names` set.
+    fn pick(&self, names: &[&'static str]) -> Option<(&'static str, &str)> {
+        names
+            .iter()
+            .find_map(|&name| self.vars.get(name).map(|v| (name, v.as_str())))
+    }
+
+    fn port(&self, names: &[&'static str]) -> Result<Option<u16>, String> {
+        self.pick(names)
+            .map(|(name, v)| {
+                epics_pva_rs::config::env::parse_port_env(v)
+                    .map_err(|what| format!("{name} invalid integer : {what}"))
+            })
+            .transpose()
+    }
+
+    /// pvxs `parse_bool`'s grammar (`config.cpp:199-209`).
+    fn yes_no(&self, names: &[&'static str]) -> Result<Option<bool>, String> {
+        self.pick(names)
+            .map(|(name, v)| {
+                if v.eq_ignore_ascii_case("YES") || v == "1" {
+                    Ok(true)
+                } else if v.eq_ignore_ascii_case("NO") || v == "0" {
+                    Ok(false)
+                } else {
+                    Err(format!("{name} invalid bool value (YES/NO) : '{v}'"))
+                }
+            })
+            .transpose()
+    }
+
+    /// The effective TCP timeout pvxs derives from `EPICS_PVA_CONN_TMO`.
+    fn timeout(&self, names: &[&'static str]) -> Result<Option<Duration>, String> {
+        use epics_pva_rs::config::env::{effective_tcp_timeout_secs, parse_timeout_env};
+        self.pick(names)
+            .map(|(name, v)| {
+                parse_timeout_env(name, v)
+                    .map(|t| {
+                        epics_base_rs::runtime::time::duration_from_secs(
+                            effective_tcp_timeout_secs(t),
+                        )
+                    })
+                    .ok_or_else(|| format!("{name} invalid double value : '{v}'"))
+            })
+            .transpose()
+    }
+
+    /// A warning for each pass-through key that sets nothing, and for each
+    /// entry key a pass-through key replaces.
+    fn warnings(&self, entry: &str, settings: &[&[&'static str]]) -> Vec<String> {
+        self.passed
+            .iter()
+            .filter_map(|var| {
+                if let Some(key) = self.keys.get(var.as_str()) {
+                    return Some(format!(
+                        "Warning: {entry}key '{key}' is overridden by '{var}'"
+                    ));
+                }
+                match settings.iter().find(|s| s.contains(&var.as_str())) {
+                    None => Some(format!(
+                        "Warning: {entry}key '{var}' is not implemented, ignored"
+                    )),
+                    Some(setting) => match self.pick(setting) {
+                        Some((picked, _)) if picked != var => Some(format!(
+                            "Warning: {entry}key '{var}' is overridden by '{picked}'"
+                        )),
+                        _ => None,
+                    },
+                }
+            })
+            .collect()
+    }
 }
-fn default_interface() -> Interface {
-    Interface::One("0.0.0.0".to_string())
+
+fn yes_no_text(on: bool) -> String {
+    if on { "YES" } else { "NO" }.to_string()
+}
+
+/// p4p's client settings (`gw.py:539-550`), with pva2pva's defaults.
+fn client_defs(c: &ClientSpec) -> Defs {
+    let port = |p: Option<u16>| p.map(|p| p.to_string());
+    let mut d = Defs::default();
+    d.set(
+        "EPICS_PVA_ADDR_LIST",
+        "addrlist",
+        c.addrlist.clone(),
+        Some(""),
+    );
+    let auto = c.autoaddrlist.map(yes_no_text);
+    d.set("EPICS_PVA_AUTO_ADDR_LIST", "autoaddrlist", auto, Some("NO"));
+    let bcast = port(c.bcastport);
+    d.set("EPICS_PVA_BROADCAST_PORT", "bcastport", bcast, Some("5076"));
+    let server = port(c.serverport);
+    d.set("EPICS_PVA_SERVER_PORT", "serverport", server, Some("5075"));
+    d.pass_through(&c.other, CLIENT_PASS_THROUGH);
+    d
+}
+
+/// p4p's server settings (`gw.py:610-622`), with pva2pva's defaults.
+fn server_defs(s: &ServerSpec) -> Defs {
+    let port = |p: Option<u16>| p.map(|p| p.to_string());
+    let mut d = Defs::default();
+    let intf = s.interface.as_ref().map(Interface::addr_list);
+    d.set(
+        "EPICS_PVAS_INTF_ADDR_LIST",
+        "interface",
+        intf,
+        Some("0.0.0.0"),
+    );
+    let beacon = s.addrlist.clone();
+    d.set("EPICS_PVAS_BEACON_ADDR_LIST", "addrlist", beacon, Some(""));
+    let auto = s.autoaddrlist.map(yes_no_text);
+    d.set(
+        "EPICS_PVAS_AUTO_BEACON_ADDR_LIST",
+        "autoaddrlist",
+        auto,
+        Some("NO"),
+    );
+    let ignore = s.ignoreaddr.clone();
+    d.set(
+        "EPICS_PVAS_IGNORE_ADDR_LIST",
+        "ignoreaddr",
+        ignore,
+        Some(""),
+    );
+    d.set(
+        "EPICS_PVAS_BROADCAST_PORT",
+        "bcastport",
+        port(s.bcastport),
+        None,
+    );
+    d.set(
+        "EPICS_PVAS_SERVER_PORT",
+        "serverport",
+        port(s.serverport),
+        None,
+    );
+    d.pass_through(&s.other, SERVER_PASS_THROUGH);
+    d
+}
+
+/// A warning for each key of `other` that is not passed through to pvxs.
+fn other_key_warnings(
+    entry: &str,
+    other: &BTreeMap<String, serde_json::Value>,
+    pass_through: Option<&str>,
+    unimplemented: &[&str],
+) -> Vec<String> {
+    other
+        .keys()
+        .filter(|key| !pass_through.is_some_and(|p| key.starts_with(p)))
+        .map(|key| match unimplemented.contains(&key.as_str()) {
+            true => format!("Warning: {entry}key '{key}' is not implemented, ignored"),
+            false => format!("Warning: {entry}unknown key '{key}', ignored"),
+        })
+        .collect()
 }
 
 /// A server's `interface`: one `EPICS_PVAS_INTF_ADDR_LIST` string, or
@@ -274,15 +510,36 @@ fn config_warnings(cfg: &GatewayConfigFile) -> Vec<String> {
     if cfg.version == 0 {
         warnings.push("Warning: config file missing \"version\" key. Assuming 1".to_string());
     }
-    if cfg.version <= 1 {
-        for s in &cfg.servers {
-            if let Interface::List(_) = s.interface {
-                warnings.push(format!(
-                    "Warning: server '{}': interface list should specify JSON scheme version 2",
-                    s.name
-                ));
-            }
+    warnings.extend(other_key_warnings(
+        "",
+        &cfg.other,
+        None,
+        P4P_TOP_KEYS_UNIMPLEMENTED,
+    ));
+    for c in &cfg.clients {
+        let entry = format!("client '{}': ", c.name);
+        warnings.extend(client_defs(c).warnings(&entry, CLIENT_SETTINGS));
+        warnings.extend(other_key_warnings(
+            &entry,
+            &c.other,
+            Some(CLIENT_PASS_THROUGH),
+            &[],
+        ));
+    }
+    for s in &cfg.servers {
+        let entry = format!("server '{}': ", s.name);
+        if cfg.version <= 1 && matches!(s.interface, Some(Interface::List(_))) {
+            warnings.push(format!(
+                "Warning: {entry}interface list should specify JSON scheme version 2"
+            ));
         }
+        warnings.extend(server_defs(s).warnings(&entry, SERVER_SETTINGS));
+        warnings.extend(other_key_warnings(
+            &entry,
+            &s.other,
+            Some(SERVER_PASS_THROUGH),
+            P4P_SERVER_KEYS_UNIMPLEMENTED,
+        ));
     }
     warnings
 }
@@ -398,6 +655,8 @@ fn validate(cfg: &GatewayConfigFile) -> Result<(), String> {
                 return Err(format!("duplicate client name '{}'", a.name));
             }
         }
+        let entry = format!("client '{}'", a.name);
+        pass_through_is_text(&entry, &a.other, CLIENT_PASS_THROUGH)?;
     }
     for (i, a) in cfg.servers.iter().enumerate() {
         // C gwmain.cpp:314-315 rejects an empty server name before the
@@ -410,6 +669,8 @@ fn validate(cfg: &GatewayConfigFile) -> Result<(), String> {
                 return Err(format!("duplicate server name '{}'", a.name));
             }
         }
+        let entry = format!("server '{}'", a.name);
+        pass_through_is_text(&entry, &a.other, SERVER_PASS_THROUGH)?;
         if a.clients.is_empty() {
             return Err(format!(
                 "server '{}' must reference at least one client",
@@ -428,30 +689,107 @@ fn validate(cfg: &GatewayConfigFile) -> Result<(), String> {
     Ok(())
 }
 
-/// The downstream server config for one `servers` entry. `interface` is
-/// `EPICS_PVAS_INTF_ADDR_LIST` (`gwmain.cpp:164`): a single IPv4 address in
-/// pva2pva's pvAccessCPP (`serverContext.cpp:122-128`), a list here as an rs
-/// extension, resolved, sorted and refused exactly as the env list is.
+/// pvxs takes every definition as text, and p4p fails on any other.
+fn pass_through_is_text(
+    entry: &str,
+    other: &BTreeMap<String, serde_json::Value>,
+    prefix: &str,
+) -> Result<(), String> {
+    match other
+        .iter()
+        .find(|(key, value)| key.starts_with(prefix) && !value.is_string())
+    {
+        Some((key, _)) => Err(format!("{entry}: key '{key}' must be a string")),
+        None => Ok(()),
+    }
+}
+
+/// The downstream server config for one `servers` entry: its
+/// [`server_defs`] read as pvxs server `_fromDefs` reads them
+/// (`config.cpp:398-436`), without the environment, as p4p's gateway
+/// server (`useenv=False`). `EPICS_PVAS_INTF_ADDR_LIST` is a single IPv4
+/// address in pva2pva's pvAccessCPP (`serverContext.cpp:122-128`), a list
+/// here as in pvxs, resolved, sorted and refused exactly as the env list
+/// is. An invalid port, bool or timeout is refused where pvxs logs it and
+/// keeps its default.
 fn downstream_config(s: &ServerSpec) -> Result<PvaServerConfig, String> {
-    let interfaces =
-        epics_pva_rs::config::resolve_server_intf_addr_list(&s.interface.addr_list(), s.serverport)
-            .map_err(|e| format!("server '{}': {e}", s.name))?
-            .unwrap_or_default();
-    // server addrlist × bcastport → beacon destinations
-    // (EPICS_PVAS_BEACON_ADDR_LIST; gwmain.cpp:160-166 configure_server).
-    // Use the endpoint-preserving parser so a multicast beacon target's
-    // `,ttl@iface` modifiers (pvxs SockEndpoint grammar) reach the UDP
-    // send path. Malformed tokens are dropped with a debug log — pvxs
-    // parity: a bad beacon address never aborts server startup.
-    let beacon = epics_pva_rs::config::parse_endpoints_with_port(&s.addrlist, s.bcastport);
-    Ok(PvaServerConfig {
-        tcp_port: s.serverport,
-        udp_port: s.bcastport,
-        interfaces,
-        beacon_destinations: beacon,
-        auto_beacon: s.autoaddrlist,
-        ..PvaServerConfig::default()
-    })
+    let err = |e: String| format!("server '{}': {e}", s.name);
+    let defs = server_defs(s);
+    let resolve = |names: &[&'static str], port: u16| match defs.pick(names) {
+        Some((_, list)) => epics_pva_rs::config::resolve_server_intf_addr_list(list, port)
+            .map(Option::unwrap_or_default)
+            .map_err(err),
+        None => Ok(Vec::new()),
+    };
+    let mut config = PvaServerConfig::default();
+    if let Some(port) = defs.port(SERVER_PORT).map_err(err)? {
+        config.tcp_port = port;
+    }
+    if let Some(port) = defs.port(SERVER_BCAST_PORT).map_err(err)? {
+        config.udp_port = port;
+    }
+    config.interfaces = resolve(SERVER_INTF, config.tcp_port)?;
+    config.ignore_addrs = resolve(SERVER_IGNORE, 0)?
+        .into_iter()
+        .map(|e| (e.addr.ip(), e.addr.port()))
+        .collect();
+    // Endpoint-preserving, so a multicast beacon target keeps its
+    // `,ttl@iface`; a malformed token is dropped, as pvxs drops it.
+    if let Some((_, list)) = defs.pick(SERVER_BEACON) {
+        config.beacon_destinations =
+            epics_pva_rs::config::parse_endpoints_with_port(list, config.udp_port);
+    }
+    if let Some(on) = defs.yes_no(SERVER_AUTO_BEACON).map_err(err)? {
+        config.auto_beacon = on;
+    }
+    if let Some(timeout) = defs.timeout(CONN_TMO).map_err(err)? {
+        config.idle_timeout = timeout;
+        config.send_timeout = timeout;
+    }
+    Ok(config)
+}
+
+/// The upstream client for one `clients` entry: its [`client_defs`] read
+/// as pvxs client `_fromDefs` reads them (`config.cpp:552-599`) over the
+/// environment the builder starts from, as p4p's client (`useenv=True`).
+/// `addrlist` is the UDP SEARCH destination list on the broadcast port,
+/// not TCP name servers (`gwmain.cpp:141-144`, `search_engine.rs`
+/// `ClientSearchConfig`).
+fn upstream_client(c: &ClientSpec) -> Result<PvaClientBuilder, String> {
+    let err = |e: String| format!("client '{}': {e}", c.name);
+    let defs = client_defs(c);
+    let mut builder = PvaClient::builder();
+    let udp_port = match defs.port(CLIENT_BCAST_PORT).map_err(err)? {
+        Some(port) => {
+            builder = builder.broadcast_port(port);
+            port
+        }
+        None => epics_pva_rs::config::broadcast_port(),
+    };
+    let tcp_port = match defs.port(CLIENT_SERVER_PORT).map_err(err)? {
+        Some(port) => {
+            builder = builder.server_port(port);
+            port
+        }
+        None => epics_pva_rs::config::server_port(),
+    };
+    if let Some((_, list)) = defs.pick(CLIENT_ADDR_LIST) {
+        builder = builder.addr_list(epics_pva_rs::config::parse_endpoints_with_port(
+            list, udp_port,
+        ));
+    }
+    if let Some((_, list)) = defs.pick(CLIENT_NAME_SERVERS) {
+        builder = builder.name_servers(epics_pva_rs::config::parse_addr_list_with_port(
+            list, tcp_port,
+        ));
+    }
+    if let Some(on) = defs.yes_no(CLIENT_AUTO_ADDR_LIST).map_err(err)? {
+        builder = builder.auto_addr_list(on);
+    }
+    if let Some(timeout) = defs.timeout(CONN_TMO).map_err(err)? {
+        builder = builder.tcp_timeout(timeout);
+    }
+    Ok(builder)
 }
 
 /// A file key's path: absent or empty is no file, and a relative path is
@@ -525,20 +863,8 @@ fn build_gateway(
         .max_subscribers(max_subscribers);
 
     for c in &cfg.clients {
-        // gwmain.cpp:141-144 configure_client maps the client section onto
-        // the pvAccess client's UDP-SEARCH env: addrlist → EPICS_PVA_ADDR_LIST
-        // (SEARCH destinations sent on the broadcast port, NOT TCP name
-        // servers — search_engine.rs ClientSearchConfig), autoaddrlist →
-        // EPICS_PVA_AUTO_ADDR_LIST, serverport → EPICS_PVA_SERVER_PORT,
-        // bcastport → EPICS_PVA_BROADCAST_PORT. An addrlist entry without an
-        // explicit port takes the broadcast port (ClientSearchConfig::from_env).
-        let addr_list = epics_pva_rs::config::parse_endpoints_with_port(&c.addrlist, c.bcastport);
-        let cb = PvaClient::builder()
-            .addr_list(addr_list)
-            .auto_addr_list(c.autoaddrlist)
-            .broadcast_port(c.bcastport)
-            .server_port(c.serverport);
-        builder = builder.add_upstream(c.name.clone(), Arc::new(cb.build()));
+        let client = upstream_client(c)?.build();
+        builder = builder.add_upstream(c.name.clone(), Arc::new(client));
     }
 
     for (s, (policy, putlog)) in cfg.servers.iter().zip(policies) {
@@ -864,7 +1190,7 @@ mod tests {
         assert!(!cfg.read_only);
         assert_eq!(cfg.clients.len(), 1);
         assert_eq!(cfg.servers.len(), 1);
-        assert_eq!(cfg.clients[0].serverport, 5085);
+        assert_eq!(cfg.clients[0].serverport, Some(5085));
         assert_eq!(cfg.servers[0].clients, vec!["theclient".to_string()]);
         validate(&cfg).expect("loopback.conf must validate");
     }
@@ -1103,6 +1429,128 @@ mod tests {
         assert!(e.contains("a string or a list of strings"), "{e}");
     }
 
+    fn with_server(keys: &str) -> GatewayConfigFile {
+        parse_config(&format!(
+            r#"{{"version":2,"clients":[{{"name":"c","provider":"pva"}}],
+                "servers":[{{"name":"s","clients":["c"],{keys}}}]}}"#
+        ))
+        .expect("parse")
+    }
+
+    /// `ignoreaddr` and an `EPICS_PVA*` key reach the server, and a pass-through
+    /// port applies where the entry names none, as in p4p's `server_conf`.
+    #[test]
+    fn ignoreaddr_and_pass_through_keys_configure_the_server() {
+        let cfg = with_server(
+            r#""ignoreaddr":"127.0.0.9 127.0.0.8:5000",
+               "EPICS_PVA_BROADCAST_PORT":"5196","EPICS_PVA_CONN_TMO":"30""#,
+        );
+        validate(&cfg).expect("validate");
+        assert!(config_warnings(&cfg).is_empty());
+        let config = downstream_config(&cfg.servers[0]).unwrap();
+        let mut ignore = config.ignore_addrs.clone();
+        ignore.sort();
+        assert_eq!(
+            ignore,
+            [
+                ("127.0.0.8".parse().unwrap(), 5000),
+                ("127.0.0.9".parse().unwrap(), 0)
+            ]
+        );
+        assert_eq!((config.tcp_port, config.udp_port), (5075, 5196));
+        assert_eq!(config.idle_timeout, Duration::from_secs(40));
+        assert_eq!(config.send_timeout, Duration::from_secs(40));
+
+        let bad = with_server(r#""EPICS_PVA_CONN_TMO":"soon""#);
+        assert_eq!(
+            downstream_config(&bad.servers[0]).err().as_deref(),
+            Some("server 's': EPICS_PVA_CONN_TMO invalid double value : 'soon'")
+        );
+    }
+
+    /// pvxs `PickOne` takes `EPICS_PVAS_*` over `EPICS_PVA_*`, and p4p's
+    /// pass-through replaces the entry's own key; either loser warns.
+    #[test]
+    fn a_pass_through_key_that_loses_or_replaces_a_key_warns() {
+        let cfg = with_server(
+            r#""addrlist":"127.0.0.1","EPICS_PVA_ADDR_LIST":"127.0.0.9",
+               "serverport":5100,"EPICS_PVAS_SERVER_PORT":"5200""#,
+        );
+        assert_eq!(
+            config_warnings(&cfg),
+            [
+                "Warning: server 's': key 'serverport' is overridden by \
+                 'EPICS_PVAS_SERVER_PORT'",
+                "Warning: server 's': key 'EPICS_PVA_ADDR_LIST' is overridden by \
+                 'EPICS_PVAS_BEACON_ADDR_LIST'",
+            ]
+        );
+        let config = downstream_config(&cfg.servers[0]).unwrap();
+        assert_eq!(config.tcp_port, 5200);
+        assert_eq!(
+            config
+                .beacon_destinations
+                .iter()
+                .map(|e| e.addr)
+                .collect::<Vec<_>>(),
+            ["127.0.0.1:5076".parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn pass_through_keys_configure_the_client() {
+        let cfg = parse_config(
+            r#"{"version":2,"clients":[{"name":"c","provider":"pva","autoaddrlist":false,
+                "EPICS_PVA_NAME_SERVERS":"127.0.0.1:5999","EPICS_PVA_CONN_TMO":"3"}],
+                "servers":[{"name":"s","clients":["c"]}]}"#,
+        )
+        .expect("parse");
+        assert!(config_warnings(&cfg).is_empty());
+        let config = upstream_client(&cfg.clients[0]).unwrap().build().config();
+        assert_eq!(
+            config.name_servers,
+            ["127.0.0.1:5999".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(config.tcp_timeout, 4.0);
+    }
+
+    /// Every key that configures nothing earns one warning.
+    #[test]
+    fn each_key_that_configures_nothing_warns() {
+        let cfg = parse_config(
+            r#"{"version":2,"statsdb":"gw.sqlite","typo":1,
+                "clients":[{"name":"c","provider":"pva",
+                  "EPICS_PVA_INTF_ADDR_LIST":"127.0.0.1","EPICS_PVAS_SERVER_PORT":"5"}],
+                "servers":[{"name":"s","clients":["c"],"statusprefix":"sts:",
+                  "getholdoff":1.0,"EPICS_PVAS_TLS_PORT":"5986","colour":"red"}]}"#,
+        )
+        .expect("parse");
+        validate(&cfg).expect("validate");
+        assert_eq!(
+            config_warnings(&cfg),
+            [
+                "Warning: key 'statsdb' is not implemented, ignored",
+                "Warning: unknown key 'typo', ignored",
+                "Warning: client 'c': key 'EPICS_PVA_INTF_ADDR_LIST' is not implemented, ignored",
+                "Warning: client 'c': unknown key 'EPICS_PVAS_SERVER_PORT', ignored",
+                "Warning: server 's': key 'EPICS_PVAS_TLS_PORT' is not implemented, ignored",
+                "Warning: server 's': unknown key 'colour', ignored",
+                "Warning: server 's': key 'getholdoff' is not implemented, ignored",
+                "Warning: server 's': key 'statusprefix' is not implemented, ignored",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pass_through_key_must_be_text() {
+        let cfg = with_server(r#""EPICS_PVA_CONN_TMO":30"#);
+        assert_eq!(
+            validate(&cfg).unwrap_err(),
+            "server 's': key 'EPICS_PVA_CONN_TMO' must be a string"
+        );
+    }
+
     #[test]
     #[cfg(tokio_backend)]
     fn flag_config_applies_env_with_cli_precedence() {
@@ -1161,24 +1609,17 @@ mod tests {
         assert_eq!(args.cleanup_interval_secs.map(u64::from), Some(1));
     }
 
-    #[test]
-    fn client_addrlist_maps_to_udp_search_on_bcastport() {
-        // gwmain.cpp:141-144 configure_client: a client `addrlist` is
-        // EPICS_PVA_ADDR_LIST — UDP SEARCH destinations sent on the broadcast
-        // port — NOT TCP name servers. A bare-IP entry takes the broadcast
-        // port (bcastport), not the server port (serverport).
+    /// gwmain.cpp:141-144 configure_client: a client `addrlist` is
+    /// EPICS_PVA_ADDR_LIST, UDP SEARCH destinations on the broadcast port,
+    /// not TCP name servers; a bare entry takes `bcastport`.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn client_addrlist_maps_to_udp_search_on_bcastport() {
         let cfg = parse_config(LOOPBACK).expect("parse");
-        let c = &cfg.clients[0];
-        assert_eq!(c.addrlist, "127.0.0.1");
-        assert_eq!(c.bcastport, 5086);
-        assert_eq!(c.serverport, 5085);
-        let eps = epics_pva_rs::config::parse_endpoints_with_port(&c.addrlist, c.bcastport);
-        assert_eq!(eps.len(), 1);
-        assert_eq!(
-            eps[0].addr.to_string(),
-            "127.0.0.1:5086",
-            "bare addrlist entry takes the broadcast port, not the server port"
-        );
+        let config = upstream_client(&cfg.clients[0]).unwrap().build().config();
+        assert_eq!((config.udp_port, config.tcp_port), (5086, 5085));
+        assert_eq!(config.address_list, vec![interface_ep("127.0.0.1:5086")]);
+        assert!(config.name_servers.is_empty());
     }
 
     /// The gateway's interface list goes through the env list's resolver:
@@ -1266,7 +1707,7 @@ mod tests {
         )
         .expect("parse");
         assert_eq!(cfg.clients[0].name, "a//b");
-        assert_eq!(cfg.clients[0].addrlist, "1.2.3.4");
+        assert_eq!(cfg.clients[0].addrlist.as_deref(), Some("1.2.3.4"));
         assert_eq!(cfg.servers[0].name, "s/*x*/");
         validate(&cfg).expect("validate");
     }

@@ -197,6 +197,15 @@ struct PvAcl {
 /// is observed by both hooks without rebuilding them.
 type PvAclCell = Arc<ArcSwap<PvAcl>>;
 
+/// The upstream channel of a name whose connect missed `connect_timeout`,
+/// still searching while the name's cache entry lives, as C's dead PV keeps
+/// its channel until `inactiveDeadCleanup` deletes it (`gatePvData::death`,
+/// gatePv.cc:573-660). The name's next search answers from it.
+struct Parked {
+    channel: Arc<CaChannel>,
+    events: broadcast::Receiver<ConnectionEvent>,
+}
+
 /// One upstream subscription: the long-lived [`CaChannel`] is shared
 /// between the PV's `PvTask` and any direct
 /// `UpstreamManager::put` / `UpstreamManager::get` calls so we
@@ -1207,6 +1216,9 @@ pub struct UpstreamManager {
     /// hot path doesn't serialise N concurrent first-creates behind
     /// a single tokio RwLock write held across ~500 ms of network IO.
     subs: parking_lot::Mutex<HashMap<RecordName, UpstreamSubscription>>,
+    /// Names whose connect missed, with their channels still searching;
+    /// dropped with the name's cache entry by [`Self::sweep_orphaned`].
+    parked: parking_lot::Mutex<HashMap<RecordName, Parked>>,
     /// In-flight first-create dedupe. A second concurrent caller for
     /// the same PV awaits the first's end instead of duplicating the
     /// upstream channel + subscribe + spawn work.
@@ -1336,6 +1348,7 @@ impl UpstreamManager {
                 beacon_anomaly: cfg.beacon_anomaly,
             },
             subs: parking_lot::Mutex::new(HashMap::new()),
+            parked: parking_lot::Mutex::new(HashMap::new()),
             pending: PendingCreates::default(),
             connect_timeout: cfg.connect_timeout,
             metadata_seed_timeout: Duration::from_millis(500),
@@ -1449,6 +1462,23 @@ impl UpstreamManager {
             Claim::Owner(end) => end,
         };
 
+        // A name whose connect missed answers from the channel it kept: a
+        // dead PV is does-not-exist until that channel connects, then lives
+        // again (C `pvExistTest` on `gatePvDead`, gateServer.cc:1618-1637;
+        // `life()` from dead, gatePv.cc:552-560). A fresh connect here would
+        // answer its search one upstream search later.
+        let parked = {
+            let mut parked = self.parked.lock();
+            match parked.get(served_name) {
+                Some(kept) if kept.channel.native_field_type().is_err() => {
+                    return Err(BridgeError::PutRejected(format!(
+                        "upstream PV not connected yet: {upstream_name}"
+                    )));
+                }
+                _ => parked.remove(served_name),
+            }
+        };
+
         // Add entry to cache (or get existing) and reset to Connecting
         {
             let mut cache = self.cache.write().await;
@@ -1461,8 +1491,13 @@ impl UpstreamManager {
         // exactly once when the subscription is dropped.
         // The receiver is taken with the channel, before its search starts:
         // a connect that wins the race publishes its rights only once.
-        let (channel, mut conn_rx) = self.client.create_channel_with_events(upstream_name, 0);
-        let channel = Arc::new(channel);
+        let (channel, mut conn_rx) = match parked {
+            Some(Parked { channel, events }) => (channel, events),
+            None => {
+                let (channel, events) = self.client.create_channel_with_events(upstream_name, 0);
+                (Arc::new(channel), events)
+            }
+        };
 
         // only register a shadow PV once the upstream channel
         // actually connects. Without this gate the get() below times out,
@@ -1491,17 +1526,24 @@ impl UpstreamManager {
         let initial_rights = match connected {
             Ok(rights) => rights,
             Err(e) => {
-                // Drop the Connecting cache entry created above; no shadow PV
-                // is registered, so the resolver answers does-not-exist. The
-                // dedup CreateEnd ends the joined creates, who then see no live
-                // subscription and propagate the same miss.
-                self.cache.write().await.remove(served_name);
+                // C `connectCleanup` → `death()` (gateServer.cc:1294-1370):
+                // the entry stays for the cache reaper to demote to Dead and
+                // evict, and the channel goes on searching until then. The
+                // dedup CreateEnd ends the joined creates, who then see no
+                // live subscription and propagate the same miss.
                 tracing::info!(
                     pv = upstream_name,
                     served = served_name,
                     error = %e,
                     "ca-gateway-rs: upstream did not connect within connect_timeout; \
                      treating search as a miss"
+                );
+                self.parked.lock().insert(
+                    served_name.into(),
+                    Parked {
+                        channel,
+                        events: conn_rx,
+                    },
                 );
                 return Err(BridgeError::PutRejected(format!(
                     "upstream PV did not connect: {upstream_name}"
@@ -1891,6 +1933,7 @@ impl UpstreamManager {
     /// or real), so callers (`.pvlist` reload prune, `sweep_orphaned`)
     /// pass the served name they read from the cache / subs map.
     pub async fn unsubscribe(&self, served_name: &[u8]) {
+        drop(self.parked.lock().remove(served_name));
         let removed = self.subs.lock().remove(served_name);
         if let Some(mut sub) = removed {
             // A revival in flight must not re-add the PV removed below.
@@ -2000,13 +2043,15 @@ impl UpstreamManager {
     /// no longer exist in the cache (e.g., evicted by cleanup).
     pub async fn sweep_orphaned(&self) {
         let cache = self.cache.read().await;
-        let orphans: Vec<RecordName> = self
-            .subs
-            .lock()
-            .keys()
-            .filter(|name| cache.get(name).is_none())
-            .cloned()
-            .collect();
+        let orphans: Vec<RecordName> = {
+            let subs = self.subs.lock();
+            let parked = self.parked.lock();
+            subs.keys()
+                .chain(parked.keys())
+                .filter(|name| cache.get(name).is_none())
+                .cloned()
+                .collect()
+        };
         drop(cache);
 
         for name in orphans {
@@ -2020,6 +2065,7 @@ impl UpstreamManager {
         let drained: Vec<UpstreamSubscription> =
             self.subs.lock().drain().map(|(_, sub)| sub).collect();
         drop(drained);
+        drop(std::mem::take(&mut *self.parked.lock()));
         self.client.shutdown().await;
     }
 }
@@ -5372,6 +5418,75 @@ ASG(NewGroup) {
         assert!(
             !mgr.is_subscribed(name),
             "no subscription may be tracked for a never-connected upstream"
+        );
+
+        mgr.shutdown().await;
+    }
+
+    /// A name whose connect missed answers its next search from the channel
+    /// it kept: does-not-exist on the spot while upstream lacks it, as C
+    /// answers a dead PV (gateServer.cc:1618-1637), and exists once that
+    /// channel connects (`life()` from dead, gatePv.cc:552-560). A connect of
+    /// its own would answer the search an upstream search later, a delay
+    /// libca takes for the gateway's round trip.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_missed_name_answers_from_the_channel_it_kept() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let name = "Late:pv";
+        let upstream_db = Arc::new(PvDatabase::new());
+        let upstream = CaServer::from_parts(upstream_db.clone(), 0, None, None, None)
+            .await
+            .expect("upstream CA server");
+        pin_env(upstream.udp_port());
+        tokio::spawn(async move { upstream.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mgr = pinned_manager_full(
+            db.clone(),
+            cache.clone(),
+            CacheMode::Cached,
+            Duration::from_millis(300),
+        )
+        .await;
+        let search = || mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0);
+
+        assert!(search().await.is_err(), "upstream lacks the name");
+        {
+            let mut again = std::pin::pin!(search());
+            let answer =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(again.as_mut().poll(cx))).await;
+            assert!(
+                matches!(answer, std::task::Poll::Ready(Err(_))),
+                "the next search is answered on the spot"
+            );
+        }
+
+        upstream_db
+            .add_pv(name, EpicsValue::Double(1.0))
+            .await
+            .expect("upstream gains the name");
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while search().await.is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the kept channel connects"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(db.find_pv(name).is_some(), "the name exists again");
+        assert_eq!(
+            cache
+                .read()
+                .await
+                .get(name)
+                .expect("its entry")
+                .read()
+                .await
+                .state,
+            PvState::Inactive
         );
 
         mgr.shutdown().await;

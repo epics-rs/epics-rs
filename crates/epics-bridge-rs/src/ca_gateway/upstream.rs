@@ -69,11 +69,13 @@ use epics_ca_rs::server::AccessRightsNotifier;
 use tokio::sync::{RwLock, watch};
 
 use crate::error::{BridgeError, BridgeResult};
+#[cfg(tokio_backend)]
+use crate::match_lane::MatchLane;
 
 use super::access::AccessSlot;
 use super::cache::{Attachments, GwPvEntry, Open, PvCache, UpstreamState};
 use super::putlog::{PutLog, PutLogLine, PutLogScope, PutOutcome};
-use super::pvlist::{PolicyHost, PvList};
+use super::pvlist::{PolicyHost, PvList, PvListMatch};
 use super::server::CacheMode;
 use super::stats::Stats;
 
@@ -726,6 +728,26 @@ impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+/// What [`UpstreamManager::reload`] did to the cached names.
+#[cfg(tokio_backend)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Reloaded {
+    /// The names the new list no longer admits.
+    pub(crate) pruned: usize,
+    /// Whether any name's ASG/ASL moved.
+    pub(crate) acl_changed: bool,
+}
+
+/// What [`UpstreamManager::conform`] did to a served name.
+#[cfg(tokio_backend)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Conformed {
+    /// The pvlist no longer admits it: it is no longer served.
+    Pruned,
+    /// The pvlist admits it, its ASG/ASL moved when `acl_changed`.
+    Kept { acl_changed: bool },
 }
 
 /// `ensure_subscribed` hands its channel to `reached` and waits on `release`
@@ -1676,6 +1698,11 @@ pub struct UpstreamManager {
     /// the same PV awaits the first's end instead of duplicating the
     /// upstream channel + subscribe + spawn work.
     pending: PendingCreates,
+    /// Held by [`Self::reload`] while it stores a pvlist and conforms every
+    /// cached name to it, and by `subscribe_admitted` while it
+    /// conforms its name to the served list, so neither applies a list the
+    /// other has replaced.
+    conforming: tokio::sync::Mutex<()>,
     /// Budget for the lazy-resolution `wait_connected` gate in
     /// `ensure_subscribed`. Sourced from `CacheTimeouts::connect_timeout`
     /// so the connect-timeout policy has ONE owner shared with the cache
@@ -1805,6 +1832,7 @@ impl UpstreamManager {
             subs: parking_lot::Mutex::new(HashMap::new()),
             parked: parking_lot::Mutex::new(HashMap::new()),
             pending: PendingCreates::default(),
+            conforming: tokio::sync::Mutex::new(()),
             connect_timeout: cfg.connect_timeout,
             metadata_seed_timeout: Duration::from_millis(500),
             cache_mode: cfg.cache_mode,
@@ -1846,6 +1874,11 @@ impl UpstreamManager {
         if let Some(notifier) = self.access_notifier.load_full() {
             notifier.notify();
         }
+    }
+
+    /// The pvlist served, as the last [`Self::reload`] stored it.
+    pub(crate) fn pvlist(&self) -> Arc<PvList> {
+        self.write_env.pvlist.load_full()
     }
 
     /// Number of active upstream subscriptions.
@@ -2169,6 +2202,25 @@ impl UpstreamManager {
         Ok(())
     }
 
+    /// Hold the next subscribe once its shadow PV is registered and before
+    /// its subscription is: it hands its channel to the first receiver and
+    /// waits for the second sender.
+    #[cfg(test)]
+    pub(crate) fn hold_watcher(
+        &self,
+    ) -> (
+        epics_base_rs::runtime::sync::oneshot::Receiver<Arc<CaChannel>>,
+        epics_base_rs::runtime::sync::oneshot::Sender<()>,
+    ) {
+        let (reached, held) = epics_base_rs::runtime::sync::oneshot::channel();
+        let (release, release_rx) = epics_base_rs::runtime::sync::oneshot::channel();
+        *self.watch_gate.lock() = Some(WatchGate {
+            reached,
+            release: release_rx,
+        });
+        (held, release)
+    }
+
     /// The test holds on the next PV's value and property monitors.
     #[cfg(test)]
     fn holds(&self) -> (Hold, Hold) {
@@ -2295,6 +2347,83 @@ impl UpstreamManager {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Bring the served name in line with `admitted`, a pvlist's host-less
+    /// match of it: a name the list no longer admits loses its subscription,
+    /// shadow PV and cache entry, as C `gateServer::newAs` kills a PV the new
+    /// list denies; one it admits takes the list's ASG/ASL
+    /// ([`Self::update_acl`]).
+    async fn conform(&self, served_name: &[u8], admitted: Option<PvListMatch>) -> Conformed {
+        match admitted {
+            None => {
+                self.unsubscribe(served_name).await;
+                self.cache.write().await.remove(served_name);
+                Conformed::Pruned
+            }
+            Some(m) => Conformed::Kept {
+                acl_changed: self.update_acl(served_name, m.asg, m.asl),
+            },
+        }
+    }
+
+    /// Serve `pvlist` and conform every cached name to it, C
+    /// `gateServer::newAs`'s two-part pv_list walk (gateServer.cc): a name
+    /// it no longer admits is pruned, as `pv->death()` + `list->remove()`,
+    /// so it leaks no shadow PV or upstream channel; one it admits takes its
+    /// ASG/ASL at once, as `newAs` reinstalls the freshly-resolved
+    /// `gateAsEntry` (gateServer.cc:603-630). The match is host-less, so a
+    /// `DENY FROM` rule removes nothing other hosts may still use.
+    pub(crate) async fn reload(&self, pvlist: Arc<PvList>) -> Reloaded {
+        let _order = self.conforming.lock().await;
+        self.write_env.pvlist.store(pvlist.clone());
+        let mut reloaded = Reloaded::default();
+        let cached = self.cache.read().await.names();
+        for name in cached {
+            match self.conform(&name, pvlist.match_name(&name)).await {
+                Conformed::Pruned => reloaded.pruned += 1,
+                Conformed::Kept { acl_changed } => reloaded.acl_changed |= acl_changed,
+            }
+        }
+        reloaded
+    }
+
+    /// Subscribe `name` upstream as `admitted`, its match on `admitted_on`,
+    /// resolves it, then conform it to the pvlist served if a reload has
+    /// replaced `admitted_on`: that reload's walk may have run before this
+    /// subscription was there to see. The list the name is served under, on
+    /// which a requester's own host decides whether it is answered; `None`
+    /// if the name is not served.
+    pub(crate) async fn subscribe_admitted(
+        &self,
+        admitted_on: &Arc<PvList>,
+        name: &[u8],
+        admitted: PvListMatch,
+    ) -> BridgeResult<Option<Arc<PvList>>> {
+        self.ensure_subscribed(name, &admitted.resolved_name, admitted.asg, admitted.asl)
+            .await?;
+        loop {
+            let served = self.write_env.pvlist.load_full();
+            if Arc::ptr_eq(&served, admitted_on) {
+                return Ok(Some(served));
+            }
+            let now = MatchLane::ca_gateway()
+                .match_name(served.clone(), name, None)
+                .await;
+            let _order = self.conforming.lock().await;
+            if !Arc::ptr_eq(&self.write_env.pvlist.load(), &served) {
+                continue;
+            }
+            return Ok(match self.conform(name, now).await {
+                Conformed::Pruned => None,
+                Conformed::Kept { acl_changed } => {
+                    if acl_changed {
+                        self.notify_downstream_access_change();
+                    }
+                    Some(served)
+                }
+            });
         }
     }
 

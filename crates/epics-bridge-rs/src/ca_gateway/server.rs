@@ -89,11 +89,11 @@ pub enum CacheMode {
 /// Each key's work while it runs, on a task of its own so a lookup that
 /// stops waiting for it does not end it, and joined by every lookup of the
 /// key meanwhile.
-struct Joined<K> {
-    running: parking_lot::Mutex<HashMap<K, watch::Receiver<Option<bool>>>>,
+struct Joined<K, T> {
+    running: parking_lot::Mutex<HashMap<K, watch::Receiver<Option<T>>>>,
 }
 
-impl<K> Default for Joined<K> {
+impl<K, T> Default for Joined<K, T> {
     fn default() -> Self {
         Self {
             running: parking_lot::Mutex::new(HashMap::new()),
@@ -101,15 +101,19 @@ impl<K> Default for Joined<K> {
     }
 }
 
-impl<K: Hash + Eq + Clone + Send + 'static> Joined<K> {
+impl<K, T> Joined<K, T>
+where
+    K: Hash + Eq + Clone + Send + 'static,
+    T: Clone + Send + Sync + 'static,
+{
     /// The outcome of the work already running for `key`, else of `work`,
-    /// spawned on `reactor`.
+    /// spawned on `reactor`; `None` if its task ended without one.
     async fn join(
         self: &Arc<Self>,
         reactor: &Reactor,
         key: K,
-        work: impl Future<Output = bool> + Send + 'static,
-    ) -> bool {
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> Option<T> {
         let (mut outcome, start) = match self.running.lock().entry(key.clone()) {
             Entry::Occupied(running) => (running.get().clone(), None),
             Entry::Vacant(free) => {
@@ -127,22 +131,23 @@ impl<K: Hash + Eq + Clone + Send + 'static> Joined<K> {
                 done.tx.send_replace(Some(work.await));
             });
         }
-        matches!(
-            outcome.wait_for(Option::is_some).await.as_deref(),
-            Ok(Some(true))
-        )
+        outcome
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|outcome| outcome.clone())
     }
 }
 
 /// Running work's place in [`Joined`], freed when the work ends or its task
 /// is dropped.
-struct JoinedDone<K: Hash + Eq> {
-    joined: Arc<Joined<K>>,
+struct JoinedDone<K: Hash + Eq, T> {
+    joined: Arc<Joined<K, T>>,
     key: K,
-    tx: watch::Sender<Option<bool>>,
+    tx: watch::Sender<Option<T>>,
 }
 
-impl<K: Hash + Eq> Drop for JoinedDone<K> {
+impl<K: Hash + Eq, T> Drop for JoinedDone<K, T> {
     fn drop(&mut self) {
         self.joined.running.lock().remove(&self.key);
     }
@@ -762,8 +767,8 @@ impl GatewayServer {
         let stats = self.stats.clone();
         let beacon_anomaly = self.beacon_anomaly.clone();
         let reactor = Reactor::current().expect("the CA gateway is built on its reactor");
-        let admitting = Arc::new(Joined::<Admission>::default());
-        let connecting = Arc::new(Joined::<RecordName>::default());
+        let admitting = Arc::new(Joined::<Admission, bool>::default());
+        let connecting = Arc::new(Joined::<RecordName, Option<Arc<PvList>>>::default());
 
         let resolver: epics_base_rs::server::database::SearchResolver = std::sync::Arc::new(
             move |name: epics_base_rs::types::RecordName,
@@ -801,30 +806,33 @@ impl GatewayServer {
                     //    yields a downstream entry under the alias.
                     let key = Admission::now(&pvlist, name.clone(), peer);
                     let admit = {
-                        let (name, reactor, pvlist) =
+                        let (name, reactor, admitted_on) =
                             (name.clone(), reactor.clone(), key.pvlist.clone());
                         async move {
-                            let Some(m) = matching.match_name(pvlist, &name, peer).await else {
+                            let Some(m) =
+                                matching.match_name(admitted_on.clone(), &name, peer).await
+                            else {
                                 return false;
                             };
                             let connect = {
                                 let name = name.clone();
                                 async move {
-                                    upstream
-                                        .ensure_subscribed(
-                                            &name,
-                                            &m.resolved_name,
-                                            m.asg.clone(),
-                                            m.asl,
-                                        )
-                                        .await
-                                        .is_ok()
+                                    let subscribed =
+                                        upstream.subscribe_admitted(&admitted_on, &name, m);
+                                    subscribed.await.ok().flatten()
                                 }
                             };
-                            connecting.join(&reactor, name, connect).await
+                            // Joined by every requester of the name, so each
+                            // matches its own host on the list it is served
+                            // under, which may deny that host.
+                            let served = connecting.join(&reactor, name.clone(), connect).await;
+                            let Some(served) = served.flatten() else {
+                                return false;
+                            };
+                            matching.match_name(served, &name, peer).await.is_some()
                         }
                     };
-                    if !admitting.join(&reactor, key, admit).await {
+                    if admitting.join(&reactor, key, admit).await != Some(true) {
                         return false;
                     }
 
@@ -882,7 +890,7 @@ impl GatewayServer {
         let matching = self.matching;
         let cache = self.cache.clone();
         let reactor = Reactor::current().expect("the CA gateway is built on its reactor");
-        let admitting = Arc::new(Joined::<Admission>::default());
+        let admitting = Arc::new(Joined::<Admission, bool>::default());
 
         let gate: epics_base_rs::server::database::ExistenceGate = std::sync::Arc::new(
             move |name: epics_base_rs::types::RecordName,
@@ -911,7 +919,7 @@ impl GatewayServer {
                         let (name, pvlist) = (name.clone(), key.pvlist.clone());
                         async move { matching.match_name(pvlist, &name, peer).await.is_some() }
                     };
-                    if !admitting.join(&reactor, key, admit).await {
+                    if admitting.join(&reactor, key, admit).await != Some(true) {
                         return false;
                     }
                     // Stat / heartbeat / control PVs are published straight
@@ -958,21 +966,17 @@ impl GatewayServer {
             }
 
             // Resolve through pvlist (alias or allow check)
-            let m = {
-                let pvlist = self.pvlist.load_full();
-                pvlist.match_name(name)
-            };
-            let m = match m {
-                Some(m) => m,
-                None => continue, // Denied or not in list
+            let admitted_on = self.pvlist.load_full();
+            let Some(m) = admitted_on.match_name(name) else {
+                continue; // Denied or not in list
             };
 
             // serve under the preload-file name (which may be
             // an alias) while connecting to the resolved real PV.
-            self.upstream
-                .ensure_subscribed(name, &m.resolved_name, m.asg.clone(), m.asl)
-                .await?;
-            count += 1;
+            let subscribed = self.upstream.subscribe_admitted(&admitted_on, name, m);
+            if subscribed.await?.is_some() {
+                count += 1;
+            }
         }
 
         Ok(count)
@@ -2003,6 +2007,206 @@ mod tests {
         })
         .await
         .expect("gateway")
+    }
+
+    /// Whether `gw` holds anything for `name`: a subscription upstream, a
+    /// cache entry or a shadow PV.
+    #[cfg(tokio_backend)]
+    async fn holds(gw: &GatewayServer, name: &str) -> (bool, bool, bool) {
+        (
+            gw.upstream.asg_for(name.as_bytes()).is_some(),
+            gw.cache.read().await.get(name).is_some(),
+            gw.shadow_db.find_pv(name).is_some(),
+        )
+    }
+
+    /// A search whose pvlist match is still waiting when a reload denies
+    /// its name subscribes nothing for it and is not answered.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_matching_across_a_reload_subscribes_nothing_it_denies() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let gw = gateway_over_upstream_hosting_present().await;
+        let lane = MatchLane::ca_gateway().hold();
+        let search = tokio::spawn({
+            let db = gw.shadow_db.clone();
+            async move { db.has_name_from("GW:present", None).await }
+        });
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while lane.waiting() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the search's match reached the lane");
+        let out = reload(&gw, "GW:.* ALLOW\nGW:present DENY\n").await;
+        assert!(out.contains("(0 PVs pruned)"), "{out}");
+        drop(lane);
+
+        assert!(!search.await.unwrap(), "answered a name the reload denies");
+        assert_eq!(holds(&gw, "GW:present").await, (false, false, false));
+    }
+
+    /// A search whose upstream subscribe is still running when a reload
+    /// prunes its name leaves no subscription or shadow PV behind.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_subscribing_across_a_reload_keeps_nothing_it_pruned() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let gw = gateway_over_upstream_hosting_present().await;
+        let (reached, release) = gw.upstream.hold_watcher();
+        let search = tokio::spawn({
+            let db = gw.shadow_db.clone();
+            async move { db.has_name_from("GW:present", None).await }
+        });
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, reached)
+            .await
+            .expect("the subscribe reached its commit")
+            .expect("the hold is kept");
+        let out = reload(&gw, "GW:.* ALLOW\nGW:present DENY\n").await;
+        assert!(out.contains("(1 PVs pruned)"), "{out}");
+        release.send(()).unwrap();
+
+        assert!(!search.await.unwrap(), "answered a name the reload pruned");
+        assert_eq!(holds(&gw, "GW:present").await, (false, false, false));
+    }
+
+    /// A search whose upstream subscribe is still running when a reload
+    /// moves its name to another access group serves it under that group.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_subscribing_across_a_reload_takes_the_new_access_group() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let gw = gateway_over_upstream_hosting_present().await;
+        let (reached, release) = gw.upstream.hold_watcher();
+        let search = tokio::spawn({
+            let db = gw.shadow_db.clone();
+            async move { db.has_name_from("GW:present", None).await }
+        });
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, reached)
+            .await
+            .expect("the subscribe reached its commit")
+            .expect("the hold is kept");
+        let out = reload(&gw, "GW:.* ALLOW\nGW:present ALLOW Moved 1\n").await;
+        assert!(out.contains("(0 PVs pruned)"), "{out}");
+        release.send(()).unwrap();
+
+        assert!(search.await.unwrap(), "a name the reload still allows");
+        assert_eq!(
+            gw.upstream.asg_for(b"GW:present"),
+            Some((Some("Moved".to_string()), 1))
+        );
+    }
+
+    /// A search that subscribed across one reload and conforms after a
+    /// second keeps the second's access group.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_conforming_across_two_reloads_keeps_the_later_access_group() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let gw = gateway_over_upstream_hosting_present().await;
+        let until_waiting = async |lane: &crate::match_lane::Held, what: &str| {
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+                while lane.waiting() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{what} reached the lane"));
+        };
+        let admitting = MatchLane::ca_gateway().hold();
+        let search = tokio::spawn({
+            let db = gw.shadow_db.clone();
+            async move { db.has_name_from("GW:present", None).await }
+        });
+        until_waiting(&admitting, "the search's admission").await;
+        reload(&gw, "GW:.* ALLOW\nGW:present ALLOW First 1\n").await;
+        drop(admitting);
+        let conforming = MatchLane::ca_gateway().hold();
+        until_waiting(&conforming, "the subscribed search's re-match").await;
+        reload(&gw, "GW:.* ALLOW\nGW:present ALLOW Second 1\n").await;
+        drop(conforming);
+
+        assert!(search.await.unwrap());
+        assert_eq!(
+            gw.upstream.asg_for(b"GW:present"),
+            Some((Some("Second".to_string()), 1))
+        );
+    }
+
+    /// The access and PV reports read the pvlist a reload stored, not the
+    /// one the handler was built with.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_reports_read_the_pvlist_a_reload_stored() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let gw = gateway_over_upstream_hosting_present().await;
+        until_served(&gw, "GW:present", 1.0).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gw.pvlist");
+        std::fs::write(&path, "GW:.* ALLOW\nGW:present ALLOW Moved 1\n").unwrap();
+        let handler = CommandHandler::new(
+            gw.cache.clone(),
+            Arc::new(ArcSwap::from_pointee(PvList::new())),
+            gw.access.clone(),
+            Some(path),
+            None,
+        )
+        .with_upstream(gw.upstream.clone());
+
+        handler
+            .dispatch(crate::ca_gateway::command::GatewayCommand::ReloadPvList)
+            .await
+            .unwrap();
+        let access = handler
+            .dispatch(crate::ca_gateway::command::GatewayCommand::ReportAccess)
+            .await
+            .unwrap();
+        assert!(access.contains("Moved"), "{access}");
+        let pvs = handler
+            .dispatch(crate::ca_gateway::command::GatewayCommand::ReportSummary)
+            .await
+            .unwrap();
+        assert!(pvs.contains("GW:present asg=Moved level=1"), "{pvs}");
+    }
+
+    /// A search from a host a reload denies while the search is in flight
+    /// is not answered, though the name stays served for other hosts.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_from_a_host_denied_in_flight_is_not_answered() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let gw = gateway_over_upstream_hosting_present().await;
+        let peer = "192.0.2.5:5064".parse().ok();
+        let lane = MatchLane::ca_gateway().hold();
+        let search = tokio::spawn({
+            let db = gw.shadow_db.clone();
+            async move { db.has_name_from("GW:present", peer).await }
+        });
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while lane.waiting() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the search's match reached the lane");
+        reload(&gw, "GW:.* ALLOW\nGW:present DENY FROM 192.0.2.5\n").await;
+        drop(lane);
+
+        assert!(!search.await.unwrap(), "answered a host the reload denies");
+        assert!(gw.shadow_db.has_name_from("GW:present", None).await);
     }
 
     /// A CA server over `gw`'s database, as its downstream: its UDP and TCP

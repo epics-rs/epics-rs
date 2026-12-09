@@ -10,6 +10,7 @@ mod qsrv_named_ports;
 
 mod a_bare_ca_link_opens_no_pva_channel;
 mod a_compress_pva_inp_of_an_empty_array_keeps_its_ring;
+mod a_gateway_peer_sees_one_order_at_any_worker_count;
 mod a_group_put_refuses_a_link_member;
 mod a_group_put_to_an_active_record_prints_the_pvxs_line;
 mod a_qsrv_put_reply_follows_its_update;

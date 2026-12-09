@@ -18,8 +18,9 @@
 //!
 //! Each case drives a scripted source from one thread with no wait between
 //! its two actions, and reads the wire with a raw client, so the sequence
-//! recorded is exactly what the server wrote. Every run at 1 and at 4
-//! workers must record the same sequence.
+//! recorded is exactly what the server wrote up to an ECHO the client sends
+//! once the case's last frame arrived. Every run at 1 and at 4 workers must
+//! record the same sequence.
 
 #![cfg(tokio_backend)]
 
@@ -27,6 +28,8 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use epics_base_rs::runtime::time::deadline_from_now;
 
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::codec::PvaCodec;
@@ -151,6 +154,7 @@ struct Wire {
 impl Wire {
     fn connect(addr: SocketAddr) -> Self {
         let sock = TcpStream::connect(addr).expect("connect");
+        // not-a-wait: the poll interval of `next`, which its deadline bounds.
         sock.set_read_timeout(Some(Duration::from_millis(20)))
             .expect("read timeout");
         let mut wire = Self {
@@ -221,7 +225,7 @@ impl Wire {
     }
 
     fn expect(&mut self, cmd: u8) -> Vec<u8> {
-        let deadline = Instant::now() + FACT_BUDGET;
+        let deadline = deadline_from_now(FACT_BUDGET);
         loop {
             let (got, payload) = self.next(deadline).expect("frame before the deadline");
             if got == cmd {
@@ -267,6 +271,10 @@ impl Wire {
         self.send(&frame);
     }
 
+    fn send_echo(&mut self) {
+        self.send_then_echo(Vec::new());
+    }
+
     fn cancel(&self, ioid: u32) -> Vec<u8> {
         let mut p = Vec::new();
         p.put_u32(self.sid, ByteOrder::Little);
@@ -283,40 +291,47 @@ impl Wire {
         out
     }
 
-    /// The events on the channel through its DESTROY_CHANNEL or the ECHO
-    /// reply, and for a moment after it.
-    fn record(&mut self) -> Vec<Seen> {
-        let mut seen = Vec::new();
-        let mut deadline = Instant::now() + FACT_BUDGET;
-        while let Some((cmd, p)) = self.next(deadline) {
-            let ev = if cmd == Command::Monitor.code() {
-                if p[4] & 0x10 != 0 {
-                    Seen::Finish
-                } else {
-                    Seen::Update
-                }
-            } else if cmd == Command::Put.code() {
-                Seen::PutDone
-            } else if cmd == Command::Get.code() {
-                Seen::GetDone
-            } else if cmd == Command::DestroyChannel.code() {
-                deadline = Instant::now() + Duration::from_millis(25);
-                Seen::Destroyed
-            } else if cmd == Command::Echo.code() {
-                deadline = Instant::now() + Duration::from_millis(25);
-                Seen::Echo
-            } else {
-                continue;
-            };
-            seen.push(ev);
+    /// The next event on the channel.
+    fn seen(&mut self, deadline: Instant) -> Option<Seen> {
+        loop {
+            let (cmd, p) = self.next(deadline)?;
+            return Some(match Command::from_code(cmd) {
+                Some(Command::Monitor) if p[4] & 0x10 != 0 => Seen::Finish,
+                Some(Command::Monitor) => Seen::Update,
+                Some(Command::Put) => Seen::PutDone,
+                Some(Command::Get) => Seen::GetDone,
+                Some(Command::DestroyChannel) => Seen::Destroyed,
+                Some(Command::Echo) => Seen::Echo,
+                _ => continue,
+            });
         }
-        seen
+    }
+
+    /// The events on the channel through the first that `last` matches, and
+    /// whatever the server wrote after it before it read an ECHO sent then.
+    fn record(&mut self, last: impl Fn(Seen) -> bool) -> Vec<Seen> {
+        let deadline = deadline_from_now(FACT_BUDGET);
+        let mut seen = Vec::new();
+        loop {
+            let ev = self.seen(deadline).expect("the case's last frame");
+            seen.push(ev);
+            if last(ev) {
+                break;
+            }
+        }
+        self.send_echo();
+        loop {
+            match self.seen(deadline).expect("the ECHO reply") {
+                Seen::Echo => return seen,
+                ev => seen.push(ev),
+            }
+        }
     }
 }
 
 /// Wait for the source to hold what `ready` looks for.
 fn wait_for(script: &Script, ready: impl Fn(&Held) -> bool) {
-    let deadline = Instant::now() + FACT_BUDGET;
+    let deadline = deadline_from_now(FACT_BUDGET);
     while !ready(&script.held()) {
         assert!(Instant::now() < deadline, "the source never got there");
         std::thread::sleep(Duration::from_millis(1));
@@ -426,6 +441,8 @@ impl Case {
                 let source = rt.spawn(async move {
                     case.act(&script_on_rt);
                     let _ = acted.send(());
+                    // not-a-wait: the source's task keeps its worker busy
+                    // while the client ends the op.
                     std::thread::sleep(HOLD);
                 });
                 has_acted.recv().expect("the source acted");
@@ -433,7 +450,8 @@ impl Case {
                 rt.block_on(source).expect("the source's task");
             }
         }
-        wire.record()
+        let last = *self.expected().last().expect("a last frame");
+        wire.record(|ev| ev == last)
     }
 
     /// The source's actions, back to back on a runtime worker as a source's

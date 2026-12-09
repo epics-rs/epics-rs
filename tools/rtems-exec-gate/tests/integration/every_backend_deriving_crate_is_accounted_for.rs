@@ -182,6 +182,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-bridge-rs",
+        "tests/integration/a_gateway_peer_sees_one_order_at_any_worker_count.rs",
+    ),
+    (
+        "epics-bridge-rs",
         "tests/integration/gw_upstream_unresponsive_window.rs",
     ),
     (

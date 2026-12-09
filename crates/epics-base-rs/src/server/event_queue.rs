@@ -180,23 +180,71 @@ pub fn event_que_size() -> usize {
 #[derive(Debug)]
 struct FlowCtrl {
     on: AtomicBool,
+    /// Unlisted: C's `ppendsem` is an `epicsEvent` (`dbEvent.c:314`), whose
+    /// mutex is `osdPosixMutexInit`'s (`posix/osdEvent.c:54`) and is not on
+    /// `epicsMutexShowAll`'s list.
+    ppendsem: UnlistedPriorityInheritanceMutex<Pend>,
+}
+
+/// What `ppendsem` guards: the consumer's parked waker, and which queues it
+/// has something to take from.
+#[derive(Debug, Default)]
+struct Pend {
     /// The parked waker of this `event_user`'s one consumer — the circuit's
     /// [`EventUser::poll_next`], or the sole reader of an in-process
     /// subscription's private user. One slot for the whole chain, so a burst
     /// touching several queues wakes the consumer once, and a wake moves the
     /// waker out rather than freeing a list.
-    ///
-    /// Unlisted: C's `ppendsem` is an `epicsEvent` (`dbEvent.c:314`), whose
-    /// mutex is `osdPosixMutexInit`'s (`posix/osdEvent.c:54`) and is not on
-    /// `epicsMutexShowAll`'s list.
-    ppendsem: UnlistedPriorityInheritanceMutex<Option<std::task::Waker>>,
+    waker: Option<std::task::Waker>,
+    /// Bit `at` is set while the queue at chain place `at` is
+    /// [`QueInner::listed`], and changes only with it, under that queue's
+    /// lock. Sized as the chain grows, so a post never allocates.
+    listed: Vec<u64>,
+}
+
+impl Pend {
+    /// Park `cx`, returning the waker it displaces: the last waker of a task
+    /// drops its future, so the caller drops it after its locks.
+    fn park(&mut self, cx: &std::task::Context<'_>) -> Option<std::task::Waker> {
+        if self.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+            return None;
+        }
+        self.waker.replace(cx.waker().clone())
+    }
+
+    fn hold(&mut self, ques: usize) {
+        let words = ques.div_ceil(64);
+        if self.listed.len() < words {
+            self.listed.resize(words, 0);
+        }
+    }
+
+    fn set(&mut self, at: usize, on: bool) {
+        let bit = 1 << (at % 64);
+        if on {
+            self.listed[at / 64] |= bit;
+        } else {
+            self.listed[at / 64] &= !bit;
+        }
+    }
+
+    /// The first listed place at or after `from`.
+    fn first_from(&self, from: usize) -> Option<usize> {
+        let mut word = from / 64;
+        let mut bits = self.listed.get(word)? & (u64::MAX << (from % 64));
+        while bits == 0 {
+            word += 1;
+            bits = *self.listed.get(word)?;
+        }
+        Some(word * 64 + bits.trailing_zeros() as usize)
+    }
 }
 
 impl FlowCtrl {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             on: AtomicBool::new(false),
-            ppendsem: UnlistedPriorityInheritanceMutex::new(None),
+            ppendsem: UnlistedPriorityInheritanceMutex::new(Pend::default()),
         })
     }
 
@@ -204,7 +252,7 @@ impl FlowCtrl {
         self.on.load(Ordering::Acquire)
     }
 
-    fn ppendsem(&self) -> PriorityInheritanceMutexGuard<'_, Option<std::task::Waker>> {
+    fn ppendsem(&self) -> PriorityInheritanceMutexGuard<'_, Pend> {
         self.ppendsem.lock()
     }
 }
@@ -499,6 +547,10 @@ struct QueInner {
     draining: bool,
     /// This queue is on a [`PostBurst`]'s chain, owed one wake.
     in_burst: bool,
+    /// The circuit consumer may have something to take here: an entry, or an
+    /// end to report. Set by whatever gives it one, cleared only by that
+    /// consumer once it finds none it may take, so a pass skips the rest.
+    listed: bool,
     /// The next queue on that chain.
     burst_next: Option<Pin<Arc<EvQue>>>,
     /// C's `evSubscrip`s attached here, each in the slot its handles name.
@@ -752,6 +804,8 @@ impl QueInner {
 /// views of C's counters for diagnostics and tests.
 pub struct EvQue {
     flow: Arc<FlowCtrl>,
+    /// This queue's place in its user's chain, which it never leaves.
+    at: usize,
     inner: PinnedPriorityInheritanceMutex<QueInner>,
     /// The address of `inner`'s `subs`, for a prefetch hint taken without
     /// the lock.
@@ -836,11 +890,9 @@ mod retiring {
         /// drops its future. Consuming the guard makes this the one
         /// displacement it carries, so none is overwritten under the lock.
         pub(super) fn park(mut self, cx: &std::task::Context<'_>) {
-            let mut parked = self.flow.ppendsem();
-            if !parked.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
-                if let Some(old) = parked.replace(cx.waker().clone()) {
-                    self.retired.displaced().waker = Some(old);
-                }
+            let mut pend = self.flow.ppendsem();
+            if let Some(old) = pend.park(cx) {
+                self.retired.displaced().waker = Some(old);
             }
         }
     }
@@ -874,15 +926,17 @@ mod retiring {
 use retiring::Retired;
 
 impl EvQue {
-    fn new(flow: Arc<FlowCtrl>) -> Pin<Arc<Self>> {
+    fn new(flow: Arc<FlowCtrl>, at: usize) -> Pin<Arc<Self>> {
         let replace_threshold = events_per_que();
         let size = EVENT_ENTRIES * replace_threshold;
         // The quota admits at most `size / EVENT_ENTRIES - 1` monitors.
         let slots = u16::try_from(size / EVENT_ENTRIES)
             .expect("events_per_que() is capped at MAX_EVENTS_PER_QUE");
         let subs: Box<[Option<SubQ>]> = (0..slots).map(|_| None).collect();
+        flow.ppendsem().hold(at + 1);
         let que = Arc::pin(Self {
             flow,
+            at,
             slab: subs.as_ptr().addr(),
             inner: PinnedPriorityInheritanceMutex::new(QueInner {
                 ring: (0..size).map(|_| None).collect(),
@@ -891,6 +945,7 @@ impl EvQue {
                 n_duplicates: 0,
                 draining: false,
                 in_burst: false,
+                listed: false,
                 burst_next: None,
                 subs,
                 free: (0..slots).rev().collect(),
@@ -910,6 +965,15 @@ impl EvQue {
         self.inner.lock()
     }
 
+    /// Mark `q`, this queue's state under its lock, as holding something for
+    /// the circuit consumer.
+    fn list(&self, q: &mut QueInner) {
+        if !q.listed {
+            q.listed = true;
+            self.flow.ppendsem().set(self.at, true);
+        }
+    }
+
     /// C `epicsEventSignal(ppendsem)`: wake the consumer parked on this
     /// queue's `event_user`.
     ///
@@ -920,7 +984,7 @@ impl EvQue {
     fn wake_readers(&self) {
         // Woken after the guard drops: a parker contending for `ppendsem`
         // would otherwise be woken into the still-held lock.
-        let waker = self.flow.ppendsem().take();
+        let waker = self.flow.ppendsem().waker.take();
         if let Some(waker) = waker {
             waker.wake();
         }
@@ -1002,6 +1066,9 @@ impl EvQue {
                 PostOutcome::Appended { first_event }
             }
         };
+        if matches!(outcome, PostOutcome::Appended { .. }) {
+            self.list(&mut guard);
+        }
         drop(guard);
         if chain {
             burst.push(self);
@@ -1058,29 +1125,29 @@ impl EvQue {
     }
 
     /// The circuit consumer's read of this queue: the ring's oldest entry
-    /// whichever monitor it belongs to, else a monitor's end of stream, else
-    /// park `cx` in the circuit's `ppendsem` slot.
-    fn poll_oldest(
+    /// whichever monitor it belongs to, else a monitor's end of stream, into
+    /// `out`. `false` when there is neither the consumer may take, which
+    /// unlists the queue.
+    fn circuit_take(
         &self,
-        cx: &mut std::task::Context<'_>,
         out: &mut Option<CircuitEvent>,
         freed: &mut Vec<DeliveryContext>,
-    ) -> std::task::Poll<()> {
-        use std::task::Poll;
+    ) -> bool {
         let mut guard = self.lock_retiring();
         let flow_on = self.flow.is_on();
         let (q, retired) = guard.parts();
         let taken = q.take_oldest(flow_on, retired, out);
         guard.hand_over(freed);
         if taken {
-            return Poll::Ready(());
+            return true;
         }
         if let Some(ended) = guard.take_ended() {
             *out = Some(ended);
-            return Poll::Ready(());
+            return true;
         }
-        guard.park(cx);
-        Poll::Pending
+        guard.listed = false;
+        self.flow.ppendsem().set(self.at, false);
+        false
     }
 
     /// Non-blocking [`Self::next`]: same gate, no suspension.
@@ -1118,7 +1185,15 @@ impl EvQue {
     /// The producer row for `id` is gone: no more posts, but what is already
     /// queued is still delivered.
     fn close_producer(&self, id: AttachId) {
-        if self.lock().close_producer(id) {
+        let closed = {
+            let mut q = self.lock();
+            let closed = q.close_producer(id);
+            if closed {
+                self.list(&mut q);
+            }
+            closed
+        };
+        if closed {
             self.wake_readers();
         }
     }
@@ -1265,8 +1340,12 @@ pub struct EventUser {
 struct QueChain {
     ques: Vec<Pin<Arc<EvQue>>>,
     /// The queue `event_task`'s loop is on: `event_read` empties it before
-    /// the loop moves to `nextque`, and a new pass starts at `firstque`.
+    /// the loop moves to the next listed queue, and past the last listed
+    /// queue the loop wraps to the first, without waiting for a wake.
     reading: usize,
+    /// The consumer has taken from the queue at `reading` and not yet found
+    /// it empty.
+    draining: bool,
     /// C `putNotifyQue`, the extra labor `event_task` runs: frames owed to
     /// the circuit in the order they were posted.
     replies: std::collections::VecDeque<OwedReply>,
@@ -1326,8 +1405,9 @@ impl EventUser {
         Self {
             ques: Mutex::new(
                 QueChain {
-                    ques: vec![EvQue::new(flow.clone())],
+                    ques: vec![EvQue::new(flow.clone(), 0)],
                     reading: 0,
+                    draining: false,
                     replies: std::collections::VecDeque::new(),
                     closed: false,
                 },
@@ -1365,7 +1445,7 @@ impl EventUser {
                 return (que.clone(), id);
             }
         }
-        let que = EvQue::new(self.flow.clone());
+        let que = EvQue::new(self.flow.clone(), ques.len());
         let id = que
             .lock()
             .try_attach(generation, sid, kind, context)
@@ -1377,11 +1457,13 @@ impl EventUser {
         (que, id)
     }
 
-    /// C `event_task` (`dbEvent.c:1056-1061`): the next entry in ring order,
-    /// one pass over the chain per wake. `event_read` empties a queue, posts
-    /// landing on it meanwhile included (`dbEvent.c:952`), before the loop
-    /// reaches `nextque`; a post to an earlier queue waits for the next pass,
-    /// so a busy `firstque` cannot starve the queues behind it. The single consumer of a circuit whose monitors are
+    /// C `event_task` (`dbEvent.c:1056-1061`): the next entry in ring order.
+    /// `event_read` empties a queue, posts landing on it meanwhile included
+    /// (`dbEvent.c:952`), before the loop reaches `nextque`; a post to an
+    /// earlier queue is taken once the loop wraps past the last listed queue,
+    /// so a busy `firstque` cannot starve the queues behind it. The pass
+    /// visits only the queues listed as holding something for
+    /// it, so its cost follows the posts, not the circuit's monitor count. The single consumer of a circuit whose monitors are
     /// delivered in the order they were posted; per-monitor
     /// [`EventReader::recv`] calls on the same queues would take entries out
     /// of that order.
@@ -1424,23 +1506,36 @@ impl EventUser {
             *out = chain.replies.pop_front().map(OwedReply::into_event);
             return std::task::Poll::Ready(());
         }
-        let n = chain.ques.len();
-        for step in 0..n {
-            // `reading < n`: no divide per poll.
-            let at = wrap(chain.reading + step, n);
-            if chain.ques[at].poll_oldest(cx, out, freed).is_ready() {
+        loop {
+            if !chain.draining {
+                let mut pend = self.flow.ppendsem();
+                // A queue listed behind the pass is taken once it wraps.
+                let next = pend
+                    .first_from(chain.reading)
+                    .or_else(|| pend.first_from(0));
+                let Some(at) = next else {
+                    // The next wake is a new pass.
+                    chain.reading = 0;
+                    let displaced = pend.park(cx);
+                    drop(pend);
+                    drop(displaced);
+                    break;
+                };
                 chain.reading = at;
+            }
+            let at = chain.reading;
+            chain.draining = chain.ques[at].circuit_take(out, freed);
+            if chain.draining {
                 return std::task::Poll::Ready(());
             }
+            chain.reading = at + 1;
         }
-        // Every queue is parked on `cx`. An entry a reply still waits for is
+        // Nothing listed is left. An entry a reply still waits for is
         // withheld by EVENTS_OFF, which C's extra labor does not wait on.
         if let Some(reply) = chain.replies.pop_front() {
             *out = Some(reply.into_event());
             return std::task::Poll::Ready(());
         }
-        // The next wake is a new pass.
-        chain.reading = 0;
         std::task::Poll::Pending
     }
 
@@ -1474,7 +1569,7 @@ impl EventUser {
             chain.replies.push_back(OwedReply { frame, hold, ahead });
         }
         // After the chain lock: a consumer polling meanwhile parked under it.
-        let waker = self.flow.ppendsem().take();
+        let waker = self.flow.ppendsem().waker.take();
         if let Some(waker) = waker {
             waker.wake();
         }
@@ -1520,6 +1615,12 @@ impl EventUser {
         self.flow.on.store(false, Ordering::Release);
         let chain = self.ques.lock();
         for que in chain.ques.iter() {
+            {
+                let mut q = que.lock();
+                if q.used > 0 {
+                    que.list(&mut q);
+                }
+            }
             que.wake_readers();
         }
     }
@@ -4004,6 +4105,30 @@ mod tests {
         assert!(circuit_now(&user).is_pending());
     }
 
+    /// A pass reads only the queues something was posted to: an idle queue's
+    /// lock, held elsewhere, does not stall the consumer.
+    #[test]
+    fn a_pass_leaves_a_queue_with_nothing_queued_alone() {
+        let user = Arc::new(EventUser::new());
+        let (cap, held) = two_queues(&user);
+        let idle = held[cap as usize].1.queue();
+        let idle_lock = idle.lock();
+        held[0].0.post(ev(1));
+        let (done, finished) = std::sync::mpsc::channel();
+        let consumer = std::thread::spawn({
+            let user = user.clone();
+            move || {
+                let taken = circuit_event(&user);
+                let parked = circuit_now(&user).is_pending();
+                done.send((taken, parked)).expect("the test waits");
+            }
+        });
+        let read = finished.recv_timeout(fact_budget::FACT_BUDGET);
+        drop(idle_lock);
+        consumer.join().expect("consumer");
+        assert_eq!(read, Ok(((0, 1), true)));
+    }
+
     /// A post to the queue being read joins the same `event_read`
     /// (`dbEvent.c:952`): the pass stays on `firstque` until it is empty.
     #[epics_macros_rs::epics_test]
@@ -4130,7 +4255,7 @@ mod tests {
     /// from is never written.
     #[test]
     fn two_live_ids_never_collide_across_a_32_bit_wrap() {
-        let que = || EvQue::new(FlowCtrl::new());
+        let que = || EvQue::new(FlowCtrl::new(), 0);
         let attach_at = |q: &EvQue, generation: u64| {
             q.lock()
                 .try_attach(generation, 1, LogKind::Val, no_context())

@@ -3237,12 +3237,9 @@ where
         // loop's marked-set-carrying signature; these whole-PV / raw / handle
         // monitor APIs deliver the merged value and do not surface the
         // changed set.
-        let adapter =
-            move |intro: &Arc<FieldDesc>,
-                  value: &PvField,
-                  _marked: Option<std::collections::HashSet<String>>| {
-                callback(intro, value)
-            };
+        let adapter = move |intro: &Arc<FieldDesc>, value: &PvField, _: UpdateMarks<'_>| {
+            callback(intro, value)
+        };
         let conn = &mut self.conn;
         run_monitor_loop(
             server,
@@ -3300,13 +3297,11 @@ where
         state: Option<Arc<SubscriptionState>>,
     ) -> impl std::future::Future<Output = Result<Finish, MonitorEnd>> + Send + 'a {
         let callback = &mut self.callback;
-        let data = move |intro: &Arc<FieldDesc>,
-                         value: &PvField,
-                         marked: Option<std::collections::HashSet<String>>| {
+        let data = move |intro: &Arc<FieldDesc>, value: &PvField, marks: UpdateMarks<'_>| {
             callback(MonitorEvent::Data {
                 intro: Arc::clone(intro),
                 value: value.clone(),
-                marked,
+                marked: marks.paths(),
             });
         };
         run_monitor_loop(
@@ -3724,7 +3719,7 @@ struct TypedFrameSink<F, I> {
 
 impl<F, I> FrameSink for TypedFrameSink<F, I>
 where
-    F: FnMut(&Arc<FieldDesc>, &PvField, Option<std::collections::HashSet<String>>) + Send,
+    F: FnMut(&Arc<FieldDesc>, &PvField, UpdateMarks<'_>) + Send,
     I: FnOnce() + Send,
 {
     fn initialized(&mut self) {
@@ -3761,18 +3756,18 @@ where
                 // pvxs renders a monitor delta from the update's own changed
                 // set (`Value::imarked()`, datafmt.cpp:112-120). The first
                 // post of a connect cycle is a complete snapshot with no
-                // prior to delta against, so surface marked=None (every leaf
+                // prior to delta against, so it marks nothing (every leaf
                 // shown); later posts carry only the server-marked changed
                 // leaves. A non-structure top has no addressable leaves —
-                // the value itself is the datum, always shown — so leave it
-                // None too (the delta formatter hides a struct-less top when
-                // a marked subset is supplied).
-                let marked = if !first && matches!(intro, FieldDesc::Structure { .. }) {
-                    Some(changed_bitset_to_marked_paths(intro, &changed))
-                } else {
-                    None
+                // the value itself is the datum, always shown — so it marks
+                // nothing either (the delta formatter hides a struct-less top
+                // when a marked subset is supplied).
+                let delta = !first && matches!(intro, FieldDesc::Structure { .. });
+                let marks = UpdateMarks {
+                    intro,
+                    changed: delta.then_some(&changed),
                 };
-                (self.callback)(shared, value, marked);
+                (self.callback)(shared, value, marks);
                 // A non-empty overrun bitset means the server coalesced
                 // updates because we fell behind. An update riding on a
                 // FINISH is queued ahead of the `Finished()` marker
@@ -4309,6 +4304,21 @@ impl MonitorTeardown<'_> {
     }
 }
 
+/// The leaves one update marked, resolved to paths only for a consumer
+/// that asks.
+struct UpdateMarks<'a> {
+    intro: &'a FieldDesc,
+    /// `None` for an update delivered as a complete snapshot.
+    changed: Option<&'a BitSet>,
+}
+
+impl UpdateMarks<'_> {
+    fn paths(&self) -> Option<std::collections::HashSet<String>> {
+        self.changed
+            .map(|changed| changed_bitset_to_marked_paths(self.intro, changed))
+    }
+}
+
 /// Resolve a decoded monitor changed `BitSet` to the set of dotted leaf
 /// paths it marks — the shape `format::format_value`'s `marked` argument
 /// expects (a `Structure` is a container; every other field is a leaf, so
@@ -4377,7 +4387,7 @@ fn run_monitor_loop<F, I>(
     state: Option<Arc<SubscriptionState>>,
 ) -> impl std::future::Future<Output = Result<Finish, MonitorEnd>>
 where
-    F: FnMut(&Arc<FieldDesc>, &PvField, Option<std::collections::HashSet<String>>) + Send,
+    F: FnMut(&Arc<FieldDesc>, &PvField, UpdateMarks<'_>) + Send,
     I: FnOnce() + Send,
 {
     let Deliver {

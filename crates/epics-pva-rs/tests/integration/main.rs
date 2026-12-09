@@ -18,6 +18,7 @@ mod a_flooded_monitor_keeps_delivering_beside_a_get;
 mod a_held_medium_callback_leaves_a_pva_client_answering;
 mod a_monitor_open_answers_its_init;
 mod a_monitor_stopped_while_connecting_ends;
+mod a_monitor_update_marks_what_it_changed;
 mod a_monitor_waiting_to_reconnect_ends_at_close;
 mod a_polling_loop_backs_off_like_a_monitor;
 mod a_put_resolves_after_its_monitor_callback;

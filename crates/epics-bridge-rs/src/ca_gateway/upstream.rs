@@ -78,8 +78,8 @@ use super::stats::Stats;
 /// Build a zero-initialised [`EpicsValue`] of the upstream channel's
 /// native field type and element count.
 ///
-/// Used as the shadow PV's initial value when the best-effort DBR
-/// negotiation GET fails or times out. The shadow PV must still
+/// The shadow PV's value from its registration until its first event, or
+/// no-cache its connect read, lands. The shadow PV must still
 /// advertise the upstream's *native* DBF type and element count at
 /// `CREATE_CHANNEL`: C ca-gateway reads `ca_field_type(chid)` /
 /// `ca_element_count(chid)` straight from the connected channel's CA
@@ -167,8 +167,8 @@ async fn connect_read(channel: &CaChannel, pv: impl std::fmt::Display) -> Option
         Err(CaError::Timeout) => {
             tracing::info!(
                 pv = %pv,
-                "ca-gateway-rs: DBR negotiation get timed out; \
-                 using upstream native type/count placeholder"
+                "ca-gateway-rs: no-cache connect read timed out; \
+                 readying with the native type/count placeholder"
             );
             None
         }
@@ -176,8 +176,8 @@ async fn connect_read(channel: &CaChannel, pv: impl std::fmt::Display) -> Option
             tracing::info!(
                 pv = %pv,
                 error = %e,
-                "ca-gateway-rs: DBR negotiation get failed; \
-                 using upstream native type/count placeholder"
+                "ca-gateway-rs: no-cache connect read failed; \
+                 readying with the native type/count placeholder"
             );
             None
         }
@@ -647,6 +647,13 @@ enum Input {
 /// from the life it already served.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ShadowLife {
+    /// The PV is registered [`pending`], so its name is answered, while the
+    /// life's control get, and no-cache its connect read, are in flight; no
+    /// monitor is armed. C `life()` answers the exist tests at connect
+    /// (gatePv.cc:512-518), before `activate`'s get (:398-401).
+    ///
+    /// [`pending`]: epics_base_rs::server::pv::ProcessVariable::pending
+    Registered(u64),
     Alive(u64),
     /// Cached mode: the PV is registered [`pending`] and the monitors are
     /// armed; their first event readies it, as C `getCB` arms both
@@ -664,31 +671,36 @@ impl ShadowLife {
     fn armed(self) -> Option<u64> {
         match self {
             Self::Alive(n) | Self::Pending(n) => Some(n),
-            Self::Dead(_) => None,
+            Self::Registered(_) | Self::Dead(_) => None,
         }
     }
 
     /// Upstream is gone and the shadow PV removed.
     fn die(&mut self) {
-        if let Self::Alive(n) | Self::Pending(n) = *self {
+        if let Self::Registered(n) | Self::Alive(n) | Self::Pending(n) = *self {
             *self = Self::Dead(n);
         }
     }
 
-    /// Cached mode, the next life's PV registered: its monitors are armed.
-    fn arm(&mut self) {
+    /// The next life's PV registered.
+    fn register(&mut self) {
         if let Self::Dead(n) = *self {
-            *self = Self::Pending(n + 1);
+            *self = Self::Registered(n + 1);
         }
     }
 
-    /// No-cache, the next life's PV registered; or cached, the pending life
-    /// readied.
+    /// Cached mode, the registered life's monitors armed.
+    fn arm(&mut self) {
+        if let Self::Registered(n) = *self {
+            *self = Self::Pending(n);
+        }
+    }
+
+    /// No-cache, the registered life readied by its connect read; or cached,
+    /// the pending life readied by its first event.
     fn revive(&mut self) {
-        match *self {
-            Self::Dead(n) => *self = Self::Alive(n + 1),
-            Self::Pending(n) => *self = Self::Alive(n),
-            Self::Alive(_) => {}
+        if let Self::Registered(n) | Self::Pending(n) = *self {
+            *self = Self::Alive(n);
         }
     }
 }
@@ -905,7 +917,7 @@ struct PvTask {
     retired: Option<Arc<epics_base_rs::server::pv::ProcessVariable>>,
     notifier: Arc<ArcSwapOption<AccessRightsNotifier>>,
     beacon_anomaly: Arc<super::beacon::BeaconAnomaly>,
-    /// Bound on the revival's control get (`metadata_seed_timeout`); zero
+    /// Bound on each life's control get (`metadata_seed_timeout`); zero
     /// skips it.
     ctrl_timeout: Duration,
     shown: AccessRights,
@@ -954,6 +966,9 @@ impl PvTask {
     /// `async fn` taking `self` would hold it twice, as its argument and as
     /// the local it moves that into.
     async fn run(&mut self, events: broadcast::Receiver<ConnectionEvent>) {
+        if let Some(channel) = self.channel.upgrade() {
+            self.activate(&channel).await;
+        }
         let mut waits = Waits {
             due: Due::new(),
             connection: Armed::new(next_connection(events)),
@@ -1143,16 +1158,11 @@ impl PvTask {
         self.refresh = None;
     }
 
-    /// `gatePvData::life` then `activate` → `get(ctrlType)` → `getCB` →
-    /// `setPvData` (gatePv.cc:505-556, 398-401, 1693-1695): a fresh shadow PV
-    /// with the dead one's hooks and the control get's metadata. A failed
-    /// control get keeps the dead PV's metadata, which the property monitor
-    /// then refreshes. Cached, the PV is registered [`pending`] at once, as
-    /// `life()` answers the exist tests at connect (`:512-518`), and the get
-    /// is followed by `monitor()` + `propMonitor()` (`:1703-1705`), whose
-    /// first event readies it ([`Self::offer`]). No-cache, C reads nothing
-    /// at reconnect (`:532-546`), so the life starts as a first connect's
-    /// does, from [`connect_read`]: the control get carries only metadata.
+    /// `gatePvData::life` (gatePv.cc:505-556): a fresh shadow PV with the
+    /// dead one's hooks and metadata, registered [`pending`] at once so the
+    /// name is answered from the connect (`:512-518`, 543-545), then
+    /// [`Self::activate`]d. Its placeholder takes the type the channel
+    /// connected with, which the IOC may have changed.
     ///
     /// [`pending`]: epics_base_rs::server::pv::ProcessVariable::pending
     async fn revive(&mut self, channel: &CaChannel) {
@@ -1170,30 +1180,44 @@ impl PvTask {
                 entry.set_upstream(UpstreamState::Connected);
             }
         }
+        let shadow = dead
+            .respawn(shadow_pv(self.name.clone(), None, channel))
+            .pending();
+        if !self.register(shadow).await {
+            return;
+        }
+        self.life.register();
+        self.activate(channel).await;
+    }
+
+    /// `activate` → `get(ctrlType)` → `getCB` → `setPvData`
+    /// (gatePv.cc:398-401, 1688-1706) for the registered life: the control
+    /// get's metadata, then, cached, `monitor()` + `propMonitor()`
+    /// (`:1703-1705`), whose first event readies the PV ([`Self::offer`]).
+    /// No-cache `activate` adds the vc at once (`:397-398`): the PV is
+    /// readied with [`connect_read`]'s value, which `getTimeCB` stores as the
+    /// event data the first monitor event is compared against
+    /// (`:1789-1794`). A failed control get leaves the metadata to the
+    /// property monitor.
+    async fn activate(&mut self, channel: &CaChannel) {
+        let ShadowLife::Registered(life) = self.life else {
+            return;
+        };
+        let ctrl = Self::ctrl_get(self.ctrl_timeout, channel).await;
+        let Some(pv) = self.db.find_pv(&self.name) else {
+            return;
+        };
+        if let Some(snap) = &ctrl {
+            pv.set_metadata(ctrl_metadata(snap));
+        }
+        if life == 0 {
+            self.seed_succeeded = ctrl.is_some();
+        }
         if self.cached {
-            let shadow = dead
-                .respawn(shadow_pv(self.name.clone(), None, channel))
-                .pending();
-            if !self.register(shadow).await {
-                return;
-            }
-            if let Some(snap) = Self::ctrl_get(self.ctrl_timeout, channel).await
-                && let Some(pv) = self.db.find_pv(&self.name)
-            {
-                pv.set_metadata(ctrl_metadata(&snap));
-            }
             self.life.arm();
         } else {
-            if let Some(snap) = Self::ctrl_get(self.ctrl_timeout, channel).await {
-                dead.set_metadata(ctrl_metadata(&snap));
-            }
-            // The dead value's type is the previous life's: CREATE_CHAN
-            // advertises it, and the IOC may have come back with another.
             let read = connect_read(channel, &self.name).await;
-            let shadow = dead.respawn(shadow_pv(self.name.clone(), read.clone(), channel));
-            if !self.register(shadow).await {
-                return;
-            }
+            pv.make_ready(read.clone().unwrap_or_else(|| pv.snapshot()), &self.reactor);
             if let Some(snap) = read
                 && let Some(entry) = self.cache.read().await.get(&self.name)
             {
@@ -1501,7 +1525,7 @@ impl PvTask {
     fn offer(&mut self, snapshot: Snapshot, property: bool) -> Option<Snapshot> {
         match self.life {
             ShadowLife::Alive(_) => Some(snapshot),
-            ShadowLife::Dead(_) => None,
+            ShadowLife::Registered(_) | ShadowLife::Dead(_) => None,
             ShadowLife::Pending(_) => {
                 if let Some(pv) = self.db.find_pv(&self.name) {
                     if property {
@@ -1643,9 +1667,9 @@ pub struct UpstreamManager {
     /// (gateServer.cc:1294-1356, set once via setConnectTimeout,
     /// gateway.cc:1147) rather than a second hard-coded clock.
     connect_timeout: Duration,
-    /// Bound on the best-effort connect-time DBR_CTRL metadata seed in
-    /// `ensure_subscribed` (default 500 ms). A slow/denied metadata read
-    /// must not stall the subscription; when it exceeds this budget the seed
+    /// Bound on the best-effort DBR_CTRL metadata seed each life's task
+    /// starts with (default 500 ms). A slow/denied metadata read must not
+    /// hold the life back; when it exceeds this budget the seed
     /// is abandoned and the property monitor's first event seeds instead
     /// (see `seed_succeeded`). Not a public knob — tests set it to
     /// `Duration::ZERO` to deterministically exercise the seed-miss recovery.
@@ -1819,16 +1843,12 @@ impl UpstreamManager {
 
     /// Ensure an upstream subscription exists for `upstream_name`.
     ///
-    /// If already subscribed, this is a no-op. Otherwise:
-    /// 1. Create CA channel to upstream
-    /// 2. Try a one-shot `get()` so the shadow PV is registered with
-    ///    the upstream's *native* DBR type rather than `Double(0.0)`
-    ///    placeholder — improves first-read fidelity. Falls back to
-    ///    `Double(0.0)` if the get fails or times out.
-    /// 3. Subscribe (monitor)
-    /// 4. Insert/update cache entry to `Connecting`
-    /// 5. Spawn forwarding task with auto-restart
-    /// 6. Install per-PV WriteHook on the shadow PV
+    /// If already subscribed, this is a no-op. Otherwise it creates the
+    /// upstream channel and, once it connects, registers the shadow PV
+    /// pending with its hooks and spawns the PV's task, which reads its
+    /// metadata, readies it and arms its monitors: it returns, and the
+    /// name's search is answered, at the connect, as C `life()` answers the
+    /// exist tests (gatePv.cc:512-518).
     ///
     /// `served_name` is the downstream-facing identity the
     /// client searched for (a `.pvlist` `ALIAS` name, or — for a plain
@@ -1836,8 +1856,8 @@ impl UpstreamManager {
     /// PV, subscription dedup key, cache entry, and monitor fan-out all
     /// key on `served_name` so a client using the alias can complete
     /// `CREATE_CHANNEL`/read. `upstream_name` is the resolved real PV the
-    /// gateway connects to upstream; the CA channel, write hook (put
-    /// forwarding + putlog), and DBR negotiation get all target it.
+    /// gateway connects to upstream; the CA channel, its write hook (put
+    /// forwarding + putlog) and its reads all target it.
     /// Mirrors C ca-gateway attaching the requested alias to the real
     /// `gateVcData` (`gateServer.cc:1747`).
     pub async fn ensure_subscribed(
@@ -1917,11 +1937,9 @@ impl UpstreamManager {
             }
         };
 
-        // only register a shadow PV once the upstream channel
-        // actually connects. Without this gate the get() below times out,
-        // falls back to Double(0.0), and we register a placeholder the
-        // search resolver then advertises as existing — black-holing a
-        // name that matches the pvlist pattern but is absent upstream.
+        // Only a connected upstream channel registers a shadow PV: one
+        // registered for a name absent upstream would be advertised as
+        // existing, black-holing a name that matches the pvlist pattern.
         // C ca-gateway answers does-not-exist for an unconnected PV
         // (gatePvData::death → pverDoesNotExistHere, gatePv.cc:622) and
         // exists-here only after connect (life → pverExistsHere,
@@ -1969,29 +1987,18 @@ impl UpstreamManager {
             }
         };
 
-        // Cached mode follows C `activate` → `get(ctrlType)` → `getCB` →
-        // `monitor()` + `propMonitor()` (gatePv.cc:398-401, 1693-1706): the
-        // shadow PV is registered pending with its hooks and the control
-        // get's metadata and both monitors armed, and their first event
-        // readies it (`eventCB` `vcAdd`, :1432-1441). The name so answers
-        // exists from the connect, as `life()` does (:512-518), and a read
-        // before that event waits for it (gateVc.cc:1323-1326). No-cache
-        // `activate` adds the vc at once (:397-398), so its PV is ready with
-        // [`connect_read`]'s value, which `getTimeCB` stores as the event
-        // data the first monitor event is compared against (:1789-1794).
+        // C `life()` answers the exist tests at connect (gatePv.cc:512-518,
+        // `flushAsyncETQueue`): the shadow PV is registered pending with its
+        // hooks now, and its task reads the control metadata — no-cache, the
+        // connect read too — and readies it ([`PvTask::activate`]). A read
+        // before then waits for it (gateVc.cc:1323-1326).
         //
-        // The placeholder — a pending PV's value, or a no-cache PV's when that
-        // read fails or times out — takes the *connected* channel's CA native
-        // type AND element count (`ca_field_type`/`ca_element_count`), not a
+        // The placeholder takes the *connected* channel's CA native type AND
+        // element count (`ca_field_type`/`ca_element_count`), not a
         // hardcoded `Double(0.0)`, so CREATE_CHAN advertises the upstream
         // type (see `native_placeholder`). The channel connected above
         // (`wait_connected`), so this metadata is a cached snapshot read with
         // no round-trip.
-        let read = if self.cache_mode.is_no_cache() {
-            connect_read(&channel, upstream_name).await
-        } else {
-            None
-        };
 
         // One live ACL cell shared by both hooks AND the subscription
         // record, so an `AS`/`PVL` reload that re-resolves this PV to a
@@ -2031,12 +2038,7 @@ impl UpstreamManager {
         // registered under `served_name` (the alias) so a
         // downstream lookup of the alias resolves; the hook above still
         // forwards puts to `upstream_name` (the real PV).
-        let pv = shadow_pv(served_name, read.clone(), &channel);
-        let pv = if self.cache_mode.is_no_cache() {
-            pv
-        } else {
-            pv.pending()
-        };
+        let pv = shadow_pv(served_name, None, &channel).pending();
         pv.set_write_hook(hook);
         pv.set_access_hook(access_hook);
         pv.set_attach_hook(attachments.hook());
@@ -2063,92 +2065,6 @@ impl UpstreamManager {
             }));
         }
 
-        // Seed the shadow PV's DBR_CTRL_* metadata from an initial control
-        // get so a downstream DBR_CTRL_*/DBR_GR_* read returns the real
-        // units / precision / limits / enum-labels instead of zeroed ones —
-        // even before any property *change* occurs. Best-effort and bounded
-        // (500 ms): a slow or denied metadata read must not fail the
-        // subscription. When it does NOT seed (timeout or error),
-        // `seed_succeeded` stays false and the property monitor's FIRST
-        // event is consumed to seed instead of being skipped as a redundant
-        // confirmation — so a slow initial get never leaves metadata zeroed.
-        // Mirrors C `gatePvData::getCB` decoding the initial control get
-        // through `runDataCB` → `vc->setPvData(dd)` before it enables
-        // `propMonitor()` (gatePv.cc:1688-1705).
-        let seed_succeeded = if self.metadata_seed_timeout.is_zero() {
-            // A zero seed budget means "spend no time on the connect-time
-            // seed" — skip it entirely and let the property monitor's first
-            // event seed. Deterministic (no timeout race), and the recovery
-            // path tests exercise the seed-miss branch this way, since an
-            // in-process upstream's CTRL get resolves from cached channel
-            // metadata too fast to time out.
-            false
-        } else {
-            match channel
-                .get_with_metadata(DbrClass::Ctrl, self.metadata_seed_timeout)
-                .await
-            {
-                Ok(meta_snap) => {
-                    pv.set_metadata(ctrl_metadata(&meta_snap));
-                    true
-                }
-                Err(CaError::Timeout) => {
-                    tracing::info!(
-                        pv = upstream_name,
-                        "ca-gateway-rs: initial CTRL metadata get timed out; \
-                         property monitor's first event will seed it"
-                    );
-                    false
-                }
-                Err(e) => {
-                    tracing::info!(
-                        pv = upstream_name,
-                        error = %e,
-                        "ca-gateway-rs: initial CTRL metadata get failed; \
-                         property monitor's first event will seed it"
-                    );
-                    false
-                }
-            }
-        };
-
-        // Arm the persistent upstream monitors — CACHED mode only.
-        //
-        // Cached: the value monitor, then the property monitor, as `getCB`
-        // calls `monitor()` then `propMonitor()` (gatePv.cc:1703-1705).
-        // Autosize (wire count=0) + the configured `-mask` event mask
-        // mirrors ca-gateway's `ca_create_subscription(eventType(), 0, chID,
-        // GR->eventMask(), ...)` (gatePv.cc:765-774) — count 0 so the IOC
-        // reports each event at the record's CURRENT element count, and the
-        // configured mask (default DBE_VALUE|DBE_ALARM) rather than the
-        // CaChannel default that also requests DBE_LOG. `deadband` is 0.0 —
-        // ca-gateway applies no client-side deadband.
-        //
-        // No-cache: hold NO persistent monitor. The upstream monitors are
-        // created lazily as the first downstream monitor of each kind opens
-        // on the shadow PV's attach hook (C `getCB` no-cache
-        // `needPosting()` gate, gatePv.cc:1737-1753); GETs meanwhile
-        // forward fresh via the read hook installed above.
-        let monitors: Option<(MonitorHandle, MonitorHandle)> = if self.cache_mode.is_no_cache() {
-            None
-        } else {
-            let armed = async {
-                let value = channel
-                    .subscribe_with_mask_autosize(0.0, self.event_mask)
-                    .await?;
-                let property = channel
-                    .subscribe_with_mask_autosize(0.0, DBE_PROPERTY)
-                    .await?;
-                Ok::<_, CaError>((value, property))
-            };
-            match armed.await {
-                Ok(m) => Some(m),
-                Err(e) => {
-                    return Err(BridgeError::PutRejected(format!("subscribe failed: {e}")));
-                }
-            }
-        };
-
         // If a prior subscribe attempt left a stale shadow entry (it
         // would have been cleaned up by the failure path, but a hot
         // restart or a crashed task could orphan it), drop it before
@@ -2163,11 +2079,7 @@ impl UpstreamManager {
         // `life()`'s state change (gatePv.cc:536): the name exists from the
         // connect, in both modes; the connect-timeout reaper then leaves it.
         if let Some(entry) = self.cache.read().await.get(served_name) {
-            let mut entry = entry.write().await;
-            entry.set_upstream(UpstreamState::Connected);
-            if let Some(snap) = read {
-                entry.set_event_data(snap);
-            }
+            entry.write().await.set_upstream(UpstreamState::Connected);
         }
 
         // When the IOC's access changes (e.g. ASG protection lockout), the
@@ -2189,15 +2101,10 @@ impl UpstreamManager {
             let _ = gate.reached.send(channel.clone());
             let _ = gate.release.await;
         }
-        // No-cache registered ready; cached waits for the first event.
-        // CACHED: the monitors armed above follow life 0. NO-CACHE: none is
-        // armed until a downstream monitor holds it open, and it is dropped
-        // when the last one closes.
+        // CACHED: the task arms the value and property monitors for every
+        // life. NO-CACHE: none is armed until a downstream monitor holds it
+        // open, and it is dropped when the last one closes.
         let cached = !self.cache_mode.is_no_cache();
-        let (life, value, property) = match monitors {
-            Some((value, property)) => (ShadowLife::Pending(0), Some(value), Some(property)),
-            None => (ShadowLife::Alive(0), None, None),
-        };
         let wants = (!cached || self.archive).then_some(attachments);
         let (value_hold, property_hold) = self.holds();
         let mut pv_task = PvTask {
@@ -2205,7 +2112,7 @@ impl UpstreamManager {
             name: RecordName::from(served_name),
             cache: self.cache.clone(),
             db: self.shadow_db.clone(),
-            life,
+            life: ShadowLife::Registered(0),
             retired: None,
             notifier: self.access_notifier.clone(),
             beacon_anomaly: self.write_env.beacon_anomaly.clone(),
@@ -2215,13 +2122,13 @@ impl UpstreamManager {
             stats: self.write_env.stats.clone(),
             event_mask: self.event_mask,
             archive: self.archive,
-            value: Follower::new(cached, value, value_hold),
-            property: Follower::new(cached, property, property_hold),
+            value: Follower::new(cached, None, value_hold),
+            property: Follower::new(cached, None, property_hold),
             log: Follower::unwanted(),
             log_initial: false,
             refresh: None,
             initial_property: true,
-            seed_succeeded,
+            seed_succeeded: false,
             wants,
             reactor: self.reactor.clone(),
         };
@@ -4448,8 +4355,8 @@ ASG(NewGroup) {
 
         // Grab the upstream db before `server` moves into the run task, so
         // we can give the UPSTREAM PV real display metadata (units="mm").
-        // A seeded shadow is then distinguishable from an unseeded one — the
-        // negotiation GET seeds only value, never display (upstream.rs:577).
+        // A seeded shadow is then distinguishable from an unseeded one: the
+        // value monitor carries no display.
         let up_db = server.database().clone();
         let _server = tokio::spawn(async move { server.run().await });
 
@@ -4777,40 +4684,31 @@ ASG(NewGroup) {
             assert!(std::time::Instant::now() < deadline, "value monitor");
             epics_base_rs::runtime::task::sleep(Duration::from_millis(20)).await;
         }
-        let wait_for = |live: bool, what: &'static str| {
-            let db = db.clone();
-            async move {
-                let deadline =
-                    epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-                while db.find_pv(name).is_some() != live {
-                    assert!(std::time::Instant::now() < deadline, "{what}");
-                    epics_base_rs::runtime::task::sleep(Duration::from_millis(20)).await;
-                }
-            }
-        };
+        let dead = || db.find_pv(name).is_none();
+        let served = || db.find_pv(name).is_some_and(|pv| !pv.is_pending());
         upstream_db
             .remove_simple_pv(name)
             .await
             .expect("upstream PV");
-        wait_for(false, "death with a monitor").await;
+        until("death with a monitor", dead).await;
         drop(monitor);
         upstream_db
             .add_pv(name, EpicsValue::Double(7.0))
             .await
             .expect("upstream back");
-        wait_for(true, "revival after the monitor left").await;
+        until("revival after the monitor left", served).await;
 
         // With no monitor at all.
         upstream_db
             .remove_simple_pv(name)
             .await
             .expect("upstream PV");
-        wait_for(false, "death with no monitor").await;
+        until("death with no monitor", dead).await;
         upstream_db
             .add_pv(name, EpicsValue::Double(7.0))
             .await
             .expect("upstream back");
-        wait_for(true, "revival with no monitor").await;
+        until("revival with no monitor", served).await;
         let revived = db.find_pv(name).expect("revived");
         assert_eq!(
             revived.snapshot().value,
@@ -4972,7 +4870,14 @@ ASG(NewGroup) {
         mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
             .await
             .expect("upstream connects");
-        assert_eq!(shadow_units(db.clone()).await.as_deref(), Some("mm"));
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while shadow_units(db.clone()).await.as_deref() != Some("mm") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the first life's control get seeds the units"
+            );
+            epics_base_rs::runtime::task::sleep(Duration::from_millis(20)).await;
+        }
         let _property = open_monitor(&db, name, DBE_PROPERTY);
         if !start_late {
             let first = upstream_db.find_pv(name).expect("upstream PV");
@@ -5918,6 +5823,10 @@ ASG(NewGroup) {
             .expect("ensure_subscribed connects to the hosted upstream");
 
         let pv = db.find_pv(name).expect("shadow PV registered");
+        until("the connect read readies the shadow PV", || {
+            !pv.is_pending()
+        })
+        .await;
         // Make the stored shadow value a sentinel the fresh fetch must
         // override — proving the GET goes upstream, not to the cache.
         pv.set(EpicsValue::Double(SENTINEL));
@@ -6003,6 +5912,81 @@ ASG(NewGroup) {
         );
 
         mgr.shutdown().await;
+    }
+
+    /// The name is answered at the upstream connect, while the life's control
+    /// get — and no-cache its connect read — have no answer yet: the shadow
+    /// PV is registered pending, and readied once they end. C `life()`
+    /// answers the exist tests at connect (gatePv.cc:512-518) and
+    /// `activate`'s `get(ctrlType)` follows (:398-401).
+    #[cfg(tokio_backend)]
+    async fn a_name_is_answered_before_its_reads(mode: CacheMode) {
+        let name = "Slow:reads";
+        let server = CaServer::builder()
+            .port(0)
+            .pv(name, EpicsValue::Double(4.0))
+            .build()
+            .await
+            .expect("CA server");
+        let port = server.udp_port();
+        let (release, released) = tokio::sync::watch::channel(false);
+        let upstream = server.database().find_pv(name).expect("upstream PV");
+        let held = Arc::downgrade(&upstream);
+        upstream.set_read_hook(Arc::new(move || {
+            let mut released = released.clone();
+            let held = held.clone();
+            Box::pin(async move {
+                let _ = released.wait_for(|&released| released).await;
+                held.upgrade()
+                    .map(|pv| pv.snapshot())
+                    .ok_or(CaError::Shutdown)
+            })
+        }));
+        let _server = tokio::spawn(async move { server.run().await });
+
+        pin_env(port);
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mut mgr =
+            pinned_manager_full(db.clone(), cache.clone(), mode, NO_CONNECT_DEADLINE).await;
+        mgr.metadata_seed_timeout = Duration::MAX;
+        tokio::time::timeout(
+            fact_budget::FACT_BUDGET,
+            mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0),
+        )
+        .await
+        .expect("the search waited for the reads")
+        .expect("upstream connects");
+        let pv = db.find_pv(name).expect("the name exists");
+        assert!(pv.is_pending(), "unread");
+        let entry = cache.read().await.get(name).expect("its entry");
+        assert_eq!(
+            entry.read().await.state(),
+            crate::ca_gateway::PvState::Inactive
+        );
+
+        release.send_replace(true);
+        until("the reads ready the shadow PV", || !pv.is_pending()).await;
+        assert_eq!(pv.snapshot().value, EpicsValue::Double(4.0));
+        mgr.shutdown().await;
+    }
+
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cached_name_is_answered_before_its_reads() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        a_name_is_answered_before_its_reads(CacheMode::Cached).await;
+    }
+
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_no_cache_name_is_answered_before_its_reads() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        a_name_is_answered_before_its_reads(CacheMode::NoCache).await;
     }
 
     /// No-cache mode: the upstream monitor is lazy. After `ensure_subscribed`
@@ -6485,7 +6469,10 @@ ASG(NewGroup) {
             .await
             .expect("upstream back");
         let upstream = upstream_db.find_pv(name).expect("upstream PV");
-        until("the PV revives", || db.find_pv(name).is_some()).await;
+        until("the PV revives", || {
+            db.find_pv(name).is_some_and(|pv| !pv.is_pending())
+        })
+        .await;
         let revived = db.find_pv(name).expect("revived PV").snapshot();
         let back = upstream.snapshot();
         assert_eq!(

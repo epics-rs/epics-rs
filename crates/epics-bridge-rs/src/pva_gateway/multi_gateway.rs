@@ -83,7 +83,7 @@ use epics_pva_rs::server_native::{CompositeSource, PvaServer, PvaServerConfig};
 use super::channel_cache::{ChannelCache, DEFAULT_CLEANUP_INTERVAL};
 use super::control::ControlSource;
 use super::error::{GwError, GwResult};
-use super::middleware::{AclConfig, AuditSink, NoopAudit, layer_access_control};
+use super::middleware::{AclConfig, AuditSink, GetHoldoffLayer, NoopAudit, layer_access_control};
 use super::policy::GatewayPolicy;
 use super::source::GatewayChannelSource;
 use crate::acf_inp::{InpClient, PvaInpClient};
@@ -125,6 +125,8 @@ struct DownstreamSpec {
     /// The upstream whose client reads the ACF's `INP*` inputs (p4p's
     /// `acf_client`); `None` is the first of `upstream_labels`.
     acf_client: Option<String>,
+    /// p4p's `getholdoff`; zero sends every GET upstream.
+    get_holdoff: Duration,
 }
 
 /// Builder for [`MultiTenantPvaGateway`]. Add upstreams first, then
@@ -192,6 +194,7 @@ impl MultiTenantPvaGatewayBuilder {
             policy: GatewayPolicy::default(),
             putlog: None,
             acf_client: None,
+            get_holdoff: Duration::ZERO,
         });
         self
     }
@@ -268,6 +271,19 @@ impl MultiTenantPvaGatewayBuilder {
             .last_mut()
             .expect("downstream_acf_client called before add_downstream");
         spec.acf_client = Some(label.into());
+        self
+    }
+
+    /// Rate-limit GETs on the most-recently-added downstream as p4p's
+    /// `getholdoff` does, per PV of each upstream it proxies (see
+    /// [`GetHoldoffLayer`]); zero, the default, sends every GET upstream.
+    /// Panics if called before any [`Self::add_downstream`].
+    pub fn downstream_get_holdoff(mut self, holdoff: Duration) -> Self {
+        let spec = self
+            .downstreams
+            .last_mut()
+            .expect("downstream_get_holdoff called before add_downstream");
+        spec.get_holdoff = holdoff;
         self
     }
 
@@ -427,8 +443,14 @@ impl MultiTenantPvaGatewayBuilder {
                 gw_sources.push(src.clone());
                 let order = i as i32; // earlier labels win
                 let name = format!("gateway:{label}");
-                let layered =
-                    layer_access_control(src, acl_cfg.clone(), ds.read_only, audit_sink.clone());
+                let holdoff = GetHoldoffLayer::for_source(ds.get_holdoff, reactor.clone(), &src);
+                let layered = layer_access_control(
+                    src,
+                    acl_cfg.clone(),
+                    ds.read_only,
+                    holdoff,
+                    audit_sink.clone(),
+                );
                 composite.add_source(&name, layered, order).map_err(|e| {
                     GwError::Other(format!(
                         "downstream '{}' source '{name}' registration: {e}",

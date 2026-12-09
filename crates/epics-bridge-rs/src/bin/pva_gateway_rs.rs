@@ -233,6 +233,9 @@ struct ServerSpec {
     /// the first of `clients`.
     #[serde(default)]
     acf_client: Option<String>,
+    /// p4p: seconds an upstream GET of one PV holds off the next; zero or
+    /// less sends every GET upstream.
+    getholdoff: Option<f64>,
     #[serde(flatten)]
     other: BTreeMap<String, serde_json::Value>,
 }
@@ -242,9 +245,9 @@ fn default_provider() -> String {
 }
 
 /// The keys p4p reads but this gateway does not implement: the stats
-/// database and, per server, the status PVs and the GET holdoff.
+/// database and, per server, the status PVs.
 const P4P_TOP_KEYS_UNIMPLEMENTED: &[&str] = &["statsdb"];
-const P4P_SERVER_KEYS_UNIMPLEMENTED: &[&str] = &["statusprefix", "getholdoff"];
+const P4P_SERVER_KEYS_UNIMPLEMENTED: &[&str] = &["statusprefix"];
 
 /// The keys p4p hands to pvxs unchanged (`gw.py:547-549`, `:620-622`).
 const CLIENT_PASS_THROUGH: &str = "EPICS_PVA_";
@@ -905,7 +908,10 @@ fn build_gateway(
             // control ACF (closed when absent); wire the `:reload`
             // default path. Parse errors surface at `builder.start()`.
             .downstream_control_acf(control_acf, control_reload_acf)
-            .downstream_policy(policy, putlog);
+            .downstream_policy(policy, putlog)
+            .downstream_get_holdoff(epics_base_rs::runtime::time::duration_from_secs(
+                s.getholdoff.unwrap_or(0.0).max(0.0),
+            ));
         if let Some(label) = &s.acf_client {
             builder = builder.downstream_acf_client(label.clone());
         }
@@ -1594,7 +1600,7 @@ mod tests {
                 "clients":[{"name":"c","provider":"pva",
                   "EPICS_PVA_INTF_ADDR_LIST":"127.0.0.1","EPICS_PVAS_SERVER_PORT":"5"}],
                 "servers":[{"name":"s","clients":["c"],"statusprefix":"sts:",
-                  "getholdoff":1.0,"EPICS_PVAS_TLS_PORT":"5986","colour":"red"}]}"#,
+                  "EPICS_PVAS_TLS_PORT":"5986","colour":"red"}]}"#,
         )
         .expect("parse");
         validate(&cfg).expect("validate");
@@ -1607,7 +1613,6 @@ mod tests {
                 "Warning: client 'c': unknown key 'EPICS_PVAS_SERVER_PORT', ignored",
                 "Warning: server 's': key 'EPICS_PVAS_TLS_PORT' is not implemented, ignored",
                 "Warning: server 's': unknown key 'colour', ignored",
-                "Warning: server 's': key 'getholdoff' is not implemented, ignored",
                 "Warning: server 's': key 'statusprefix' is not implemented, ignored",
             ]
         );

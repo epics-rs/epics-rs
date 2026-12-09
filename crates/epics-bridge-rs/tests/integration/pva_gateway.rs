@@ -541,6 +541,151 @@ async fn multi_tenant_gateway_routes_to_correct_upstream() {
     assert_eq!(v, 2.0);
 }
 
+/// One NTScalar PV whose GETs each take `latency` and answer with how many
+/// GETs have reached it.
+struct GetCounter {
+    name: &'static str,
+    gets: Arc<std::sync::atomic::AtomicU32>,
+    latency: Duration,
+}
+
+impl ChannelSource for GetCounter {
+    fn list_pvs(&self) -> Vec<RecordName> {
+        vec![self.name.into()]
+    }
+    async fn has_pv(&self, name: &[u8]) -> bool {
+        name == self.name.as_bytes()
+    }
+    async fn get_introspection(&self, name: &[u8]) -> Option<FieldDesc> {
+        (name == self.name.as_bytes()).then(nt_double_desc)
+    }
+    async fn get_value(&self, _name: &[u8]) -> Option<PvField> {
+        let gets = self.gets.load(std::sync::atomic::Ordering::SeqCst);
+        Some(nt_double_value(gets.into()))
+    }
+    async fn put_value(&self, _name: &[u8], _value: PvField) -> Result<(), OpError> {
+        Err(OpError::denied("read-only"))
+    }
+    async fn is_writable(&self, _name: &[u8]) -> bool {
+        false
+    }
+    async fn subscribe(
+        &self,
+        _name: &[u8],
+    ) -> Option<epics_pva_rs::server_native::MonitorStream<PvField>> {
+        None
+    }
+    async fn read_checked(
+        &self,
+        _checked: AccessChecked,
+        _ctx: ChannelContext,
+    ) -> Option<SourceRead> {
+        let gets = self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        // not-a-wait: how long this upstream takes to answer, the window the
+        // GETs under test are made in.
+        epics_base_rs::runtime::task::sleep(self.latency).await;
+        Some(SourceRead::from(nt_double_value(gets.into())))
+    }
+}
+
+/// p4p's `getholdoff`, per downstream: zero sends each of three GETs made
+/// while an upstream GET is in flight upstream; a hold-off answers all
+/// three with the one upstream GET.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_tenant_get_holdoff_combines_gets_upstream() {
+    const PV: &str = "GW:HOLDOFF:PV";
+    for (holdoff, upstream_gets) in [(Duration::ZERO, 3), (Duration::from_millis(500), 1)] {
+        let gets = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let source = GetCounter {
+            name: PV,
+            gets: gets.clone(),
+            latency: Duration::from_secs(1),
+        };
+        let us = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).expect("upstream");
+        let client = Arc::new(
+            PvaClient::builder()
+                .server_addr(us.tcp_addr())
+                .timeout(FACT_BUDGET)
+                .build(),
+        );
+        let gw = MultiTenantPvaGatewayBuilder::new()
+            .add_upstream("U", client)
+            .add_downstream("D", PvaServerConfig::isolated(), &["U"], None)
+            .downstream_get_holdoff(holdoff)
+            .connect_timeout(FACT_BUDGET)
+            .start(&test_reactor())
+            .expect("multi-tenant start");
+        let ds = gw.downstream("D").expect("downstream").client_config();
+
+        let (a, b, c) = tokio::join!(ds.pvget_full(PV), ds.pvget_full(PV), ds.pvget_full(PV));
+        let mut values: Vec<f64> = [a, b, c]
+            .into_iter()
+            .map(|r| scalar_double(&r.expect("GET through the gateway").value).expect("a double"))
+            .collect();
+        values.sort_by(f64::total_cmp);
+        let expected: Vec<f64> = match upstream_gets {
+            1 => vec![1.0; 3],
+            _ => vec![1.0, 2.0, 3.0],
+        };
+        assert_eq!(values, expected, "holdoff {holdoff:?}");
+        assert_eq!(
+            gets.load(std::sync::atomic::Ordering::SeqCst),
+            upstream_gets,
+            "holdoff {holdoff:?}"
+        );
+    }
+}
+
+/// Two pvlist aliases of one upstream PV share its hold-off, as p4p keys
+/// it by upstream channel: their overlapping GETs make one upstream GET.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_tenant_get_holdoff_is_shared_by_aliases_of_one_upstream_pv() {
+    const PV: &str = "GW:HOLDOFF:UP";
+    let gets = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let source = GetCounter {
+        name: PV,
+        gets: gets.clone(),
+        latency: Duration::from_secs(1),
+    };
+    let us = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).expect("upstream");
+    let client = Arc::new(
+        PvaClient::builder()
+            .server_addr(us.tcp_addr())
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let pvlist = dir.path().join("gw.pvlist");
+    std::fs::write(
+        &pvlist,
+        format!(".* ALLOW\nGW:ONE ALIAS {PV}\nGW:TWO ALIAS {PV}\n"),
+    )
+    .unwrap();
+    let policy = epics_bridge_rs::pva_gateway::GatewayPolicy::load(
+        epics_bridge_rs::pva_gateway::PolicyFiles {
+            access: None,
+            pvlist: Some(pvlist),
+        },
+    )
+    .await
+    .expect("pvlist loads");
+    let gw = MultiTenantPvaGatewayBuilder::new()
+        .add_upstream("U", client)
+        .add_downstream("D", PvaServerConfig::isolated(), &["U"], None)
+        .downstream_policy(policy, None)
+        .downstream_get_holdoff(Duration::from_millis(500))
+        .connect_timeout(FACT_BUDGET)
+        .start(&test_reactor())
+        .expect("multi-tenant start");
+    let ds = gw.downstream("D").expect("downstream").client_config();
+
+    let (one, two) = tokio::join!(ds.pvget_full("GW:ONE"), ds.pvget_full("GW:TWO"));
+    let one = scalar_double(&one.expect("GET GW:ONE").value);
+    let two = scalar_double(&two.expect("GET GW:TWO").value);
+    assert_eq!((one, two), (Some(1.0), Some(1.0)));
+    assert_eq!(gets.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 /// Regression: a per-downstream ACL deny list installed via
 /// `downstream_access` must short-circuit a denied PV name before it
 /// reaches *any* of that downstream's upstreams — and an allowed name

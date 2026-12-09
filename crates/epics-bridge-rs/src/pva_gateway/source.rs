@@ -2047,6 +2047,19 @@ impl ChannelSource for GatewayChannelSource {
     }
 }
 
+use epics_base_rs::types::RecordName;
+
+impl GatewayChannelSource {
+    pub(crate) fn upstream_name(
+        &self,
+        name: &[u8],
+        peer: Option<SocketAddr>,
+    ) -> Option<RecordName> {
+        self.upstream_of(name, peer)
+            .map(|n| RecordName::from(n.as_ref()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -198,11 +198,11 @@ struct ServerSpec {
     name: String,
     #[serde(default)]
     clients: Vec<String>,
-    interface: Option<Interface>,
+    interface: Option<AddrList>,
     addrlist: Option<String>,
     autoaddrlist: Option<bool>,
     /// p4p: the peers whose searches and connections are dropped.
-    ignoreaddr: Option<String>,
+    ignoreaddr: Option<AddrList>,
     serverport: Option<u16>,
     bcastport: Option<u16>,
     #[serde(default)]
@@ -443,7 +443,9 @@ fn client_defs(c: &ClientSpec, version: u32) -> Defs {
 fn server_defs(s: &ServerSpec, version: u32) -> Defs {
     let port = |p: Option<u16>| p.map(|p| p.to_string());
     let mut d = Defs::default();
-    let intf = s.interface.as_ref().map(Interface::addr_list);
+    // One server for every entry, where p4p starts one per entry and drops
+    // `addrlist`: one GUID keeps beacons to `addrlist` from flapping.
+    let intf = s.interface.as_ref().map(AddrList::addr_list);
     d.set(
         "EPICS_PVAS_INTF_ADDR_LIST",
         "interface",
@@ -459,7 +461,7 @@ fn server_defs(s: &ServerSpec, version: u32) -> Defs {
         auto,
         Some(omitted_autoaddrlist(version)),
     );
-    let ignore = s.ignoreaddr.clone();
+    let ignore = s.ignoreaddr.as_ref().map(AddrList::addr_list);
     d.set(
         "EPICS_PVAS_IGNORE_ADDR_LIST",
         "ignoreaddr",
@@ -499,18 +501,16 @@ fn other_key_warnings(
         .collect()
 }
 
-/// A server's `interface`: one `EPICS_PVAS_INTF_ADDR_LIST` string, or
-/// p4p's version 2 list of them.
+/// A server's `interface` or `ignoreaddr`: one address list string, or a
+/// list of entries, as p4p's documented example gives both.
 #[derive(Debug, Deserialize)]
 #[serde(untagged, expecting = "a string or a list of strings")]
-enum Interface {
+enum AddrList {
     One(String),
     List(Vec<String>),
 }
 
-impl Interface {
-    /// One server for every entry, where p4p starts one per entry and drops
-    /// `addrlist`: one GUID keeps beacons to `addrlist` from flapping.
+impl AddrList {
     fn addr_list(&self) -> String {
         match self {
             Self::One(list) => list.clone(),
@@ -550,7 +550,7 @@ fn config_warnings(cfg: &GatewayConfigFile) -> Vec<String> {
                 "Warning: {entry}no clients, so it serves no upstream PVs"
             ));
         }
-        if cfg.version <= 1 && matches!(s.interface, Some(Interface::List(_))) {
+        if cfg.version <= 1 && matches!(s.interface, Some(AddrList::List(_))) {
             warnings.push(format!(
                 "Warning: {entry}interface list should specify JSON scheme version 2"
             ));
@@ -1540,6 +1540,38 @@ mod tests {
                 .as_deref(),
             Some("server 's': EPICS_PVA_CONN_TMO invalid double value : 'soon'")
         );
+    }
+
+    /// p4p's documented example gives `ignoreaddr` as a list, joined as an
+    /// `interface` list is, under either version.
+    #[test]
+    fn ignoreaddr_may_be_a_list() {
+        for version in [1, 2] {
+            let cfg = parse_config(&format!(
+                r#"{{"version":{version},"clients":[{{"name":"c","provider":"pva"}}],
+                    "servers":[{{"name":"s","clients":["c"],
+                                 "ignoreaddr":["127.0.0.9","127.0.0.8:5000"]}}]}}"#
+            ))
+            .expect("parse");
+            validate(&cfg).expect("validate");
+            assert!(config_warnings(&cfg).is_empty(), "version {version}");
+            let mut ignore = downstream_config(&cfg.servers[0], cfg.version)
+                .unwrap()
+                .ignore_addrs;
+            ignore.sort();
+            assert_eq!(
+                ignore,
+                [
+                    ("127.0.0.8".parse().unwrap(), 5000),
+                    ("127.0.0.9".parse().unwrap(), 0)
+                ],
+                "version {version}"
+            );
+        }
+        let err =
+            parse_config(r#"{"version":2,"clients":[],"servers":[{"name":"s","ignoreaddr":[5]}]}"#)
+                .unwrap_err();
+        assert!(err.contains("a string or a list of strings"), "{err}");
     }
 
     /// pvxs `PickOne` takes `EPICS_PVAS_*` over `EPICS_PVA_*`, and p4p's

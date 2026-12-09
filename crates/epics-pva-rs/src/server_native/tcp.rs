@@ -799,8 +799,8 @@ struct ParkedOp {
     /// "no descriptor, ever" still owes this op an error, and the reply
     /// echoes the subcommand it arrived with.
     subcmd: u8,
-    /// Aborts the wait when this entry is dropped.
-    _wait: Option<AbortOnDrop>,
+    /// Ends the wait when this entry is dropped.
+    wait: Option<OpEnd>,
 }
 
 /// What a parked op waits for, and what it resumes from.
@@ -890,6 +890,124 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Ends an operation's producer — a hosted MONITOR subscriber, a data-phase
+/// body, a parked op's wait — when dropped: the producer gets one more poll
+/// and is then dropped ([`UntilEnd`]).
+///
+/// That last poll sends what its source finished before the end: a post, a
+/// closed stream's FINISH, a completed put. pvxs queues each of those on the
+/// connection's loop when the source makes it, ahead of a close the source
+/// makes next (`servermon.cpp:84`, `serverget.cpp:290`, `serverchan.cpp:137`);
+/// an abort dropped whichever its task had not been polled for yet.
+#[derive(Debug)]
+struct OpEnd(Arc<OpEndState>);
+
+#[derive(Debug, Default)]
+struct OpEndState {
+    asked: std::sync::atomic::AtomicBool,
+    producer: futures_util::task::AtomicWaker,
+    ended: std::sync::atomic::AtomicBool,
+    waiter: futures_util::task::AtomicWaker,
+}
+
+impl OpEnd {
+    /// The handle, and the state its producer's [`UntilEnd`] polls under.
+    fn new() -> (Self, Arc<OpEndState>) {
+        let state = Arc::new(OpEndState::default());
+        (Self(state.clone()), state)
+    }
+
+    /// Ask for the end now, as dropping the last handle would; the returned
+    /// future resolves once the producer has had its last poll and is gone.
+    fn end(&self) -> OpEnded {
+        self.ask();
+        OpEnded(self.0.clone())
+    }
+
+    fn ask(&self) {
+        self.0.asked.store(true, Ordering::Release);
+        self.0.producer.wake();
+    }
+}
+
+impl Drop for OpEnd {
+    fn drop(&mut self) {
+        self.ask();
+    }
+}
+
+/// [`OpEnd::end`].
+struct OpEnded(Arc<OpEndState>);
+
+impl std::future::Future for OpEnded {
+    type Output = ();
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        self.0.waiter.register(cx.waker());
+        if self.0.ended.load(Ordering::Acquire) {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    }
+}
+
+/// `body` until it finishes or has had one poll after its [`OpEnd`] dropped.
+struct UntilEnd<F> {
+    body: Option<F>,
+    end: Arc<OpEndState>,
+}
+
+impl<F> UntilEnd<F> {
+    fn new(body: F, end: Arc<OpEndState>) -> Self {
+        Self {
+            body: Some(body),
+            end,
+        }
+    }
+
+    fn finish(&mut self) {
+        self.body = None;
+        self.end.ended.store(true, Ordering::Release);
+        self.end.waiter.wake();
+    }
+}
+
+impl<F: std::future::Future<Output = ()> + Unpin> std::future::Future for UntilEnd<F> {
+    type Output = ();
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        let this = self.get_mut();
+        let Some(body) = this.body.as_mut() else {
+            return std::task::Poll::Ready(());
+        };
+        this.end.producer.register(cx.waker());
+        let last = this.end.asked.load(Ordering::Acquire);
+        let polled = if last {
+            poll_unbudgeted(cx, |cx| std::pin::Pin::new(&mut *body).poll(cx))
+        } else {
+            std::pin::Pin::new(body).poll(cx)
+        };
+        if last || polled.is_ready() {
+            this.finish();
+            return std::task::Poll::Ready(());
+        }
+        std::task::Poll::Pending
+    }
+}
+
+impl<F> Drop for UntilEnd<F> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 /// Run a data-phase EXEC body inline on the read-loop thread when it can
 /// complete without waiting; promote it to a spawned task only when it
 /// cannot.
@@ -905,16 +1023,13 @@ impl Drop for AbortOnDrop {
 /// backpressure) is handed to `spawn`, which schedules an immediate first
 /// poll that re-registers every waker the noop poll discarded.
 ///
-/// Returns the abort handle when promoted, `None` when the body already
-/// ran to completion (nothing left to abort). Either way the body's
+/// Returns the end handle when promoted, `None` when the body already
+/// ran to completion (nothing left to end). Either way the body's
 /// [`ExecFinishGuard`] has queued (or will queue) its `ExecFinished`, and
 /// the read loop drains that queue only after the caller's
 /// [`finish_exec_data_task`] bookkeeping ran, so the `last_request`
 /// disposition in [`apply_exec_finish`] is unchanged.
-fn poll_inline_or_spawn<F>(
-    reactor: &epics_base_rs::runtime::task::Reactor,
-    fut: F,
-) -> Option<epics_base_rs::runtime::task::TaskAbortHandle>
+fn poll_inline_or_spawn<F>(reactor: &epics_base_rs::runtime::task::Reactor, fut: F) -> Option<OpEnd>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
@@ -938,26 +1053,27 @@ where
             put_inline_box(body);
             None
         }
-        Ok(std::task::Poll::Pending) => Some(
-            reactor
-                .spawn(std::future::poll_fn(move |cx| poll_body(&mut body, cx)))
-                .abort_handle(),
-        ),
+        Ok(std::task::Poll::Pending) => {
+            let (end, state) = OpEnd::new();
+            let body = std::future::poll_fn(move |cx| poll_body(&mut body, cx));
+            reactor.spawn(UntilEnd::new(body, state));
+            Some(end)
+        }
         Err(_) => None,
     }
 }
 
 /// Poll `fut` once on this thread; one that is not ready is finished on a
-/// task that hands its output to `deliver`, and `Err` is that task's abort
+/// task that hands its output to `deliver`, and `Err` is that task's end
 /// handle. The task calls `deliver` on every exit, with `None` when it ends
-/// without an output: a panic or an abort; a panic on this first poll is
-/// `Ok(None)`. The noop-waker poll is [`poll_inline_or_spawn`]'s, for its
-/// reason.
+/// without an output: a panic or an end before the output; a panic on this
+/// first poll is `Ok(None)`. The noop-waker poll is [`poll_inline_or_spawn`]'s,
+/// for its reason.
 fn poll_once_or_spawn<F, D>(
     reactor: &epics_base_rs::runtime::task::Reactor,
     fut: F,
     deliver: D,
-) -> Result<Option<F::Output>, epics_base_rs::runtime::task::TaskAbortHandle>
+) -> Result<Option<F::Output>, OpEnd>
 where
     F: std::future::Future + Send + 'static,
     F::Output: Send + 'static,
@@ -971,9 +1087,10 @@ where
         Ok(std::task::Poll::Ready(out)) => Ok(Some(out)),
         Ok(std::task::Poll::Pending) => {
             let deliver = DeliverOnce(Some(deliver), std::marker::PhantomData);
-            Err(reactor
-                .spawn(async move { deliver.output(fut.await) })
-                .abort_handle())
+            let (end, state) = OpEnd::new();
+            let body = Box::pin(async move { deliver.output(fut.await) });
+            reactor.spawn(UntilEnd::new(body, state));
+            Err(end)
         }
     }
 }
@@ -1105,7 +1222,7 @@ fn park_op_for_intro(
             parked_for: ParkedFor::Intro(frame.clone()),
             kind,
             subcmd,
-            _wait: wait.map(AbortOnDrop),
+            wait,
         },
     );
 }
@@ -1126,7 +1243,7 @@ fn park_op_for_intro(
 /// cannot reach `ch.ops`, so the read-loop owner defers cleanup to
 /// [`apply_exec_finish`], which fires when the body's [`ExecFinishGuard`]
 /// signals completion (right after the reply is handed to the writer). Both
-/// branches therefore keep the op reserved and install the abort guard; only
+/// branches therefore keep the op reserved and install the end guard; only
 /// the bookkeeping differs:
 ///
 /// - last request (`subcmd & 0x10`): mark `last_request` so the completion
@@ -1138,17 +1255,12 @@ fn park_op_for_intro(
 /// `abort` is `None` when the body completed inline — there is no task to
 /// abort, and the op's guard slot is already `None` (an `Idle` op holds no
 /// guard, and `begin_exec` only admits `Idle` ops).
-fn finish_exec_data_task(
-    ch: &mut ChannelState,
-    ioid: u32,
-    subcmd: u8,
-    abort: Option<epics_base_rs::runtime::task::TaskAbortHandle>,
-) {
+fn finish_exec_data_task(ch: &mut ChannelState, ioid: u32, subcmd: u8, end: Option<OpEnd>) {
     if let Some(op_mut) = ch.op_mut(&ioid) {
         if subcmd & QosFlags::DESTROY != 0 {
             op_mut.last_request = true;
         }
-        op_mut.data_task_abort = abort.map(|a| Arc::new(AbortOnDrop(a)));
+        op_mut.data_task_end = end.map(Arc::new);
     }
 }
 
@@ -1181,7 +1293,7 @@ struct MonitorFinished {
 /// future. Its `Drop` reports completion to the read-loop owner on EVERY
 /// task exit — the normal source-close FINISH, an early `return` for an
 /// ACL-deny / descriptor-change / filter-mismatch / raw re-encode terminal,
-/// a panic, or an `AbortOnDrop`-driven cancellation (DESTROY / channel
+/// a panic, or an [`OpEnd`]-driven end (DESTROY / channel
 /// teardown / disconnect), even one that lands before the first poll. Because it is
 /// one local that no path can step around, the op-removal invariant holds
 /// by construction rather than by remembering to signal on each exit
@@ -1211,7 +1323,7 @@ impl MonitorFinishGuard {
     /// queues but cannot order a signal that has not been queued yet.
     ///
     /// And [`apply_monitor_finish`] removes the op, dropping the
-    /// `OpState::monitor_abort` that cancels this very task — so an await
+    /// `OpState::monitor_end` that ends this very task — so an await
     /// between the signal and the push would let the removal destroy the
     /// FINISH frame it was sent to announce.
     async fn reply(&mut self, tx: &ChannelTx, buf: Vec<u8>) {
@@ -1239,7 +1351,7 @@ impl Drop for MonitorFinishGuard {
 /// read-loop owner side of a MONITOR subscriber's terminal
 /// signal. Mirrors [`handle_destroy_request`]'s removal — dropping the
 /// `OpState` drops `monitor_start_ctl` (terminal
-/// `notify_monitor_start(false)`) and `monitor_abort` (subscriber abort,
+/// `notify_monitor_start(false)`) and `monitor_end` (subscriber end,
 /// already a no-op for a task that ended on its own) — but gated on the
 /// op-instance id so a stale signal cannot evict a re-INIT'd op that
 /// reused the ioid (the ABA guard described on [`MonitorFinished`]).
@@ -1331,7 +1443,7 @@ struct ExecFinished {
 ///
 /// [`Self::reply`] queues the completion signal ahead of the terminal frame;
 /// `Drop` covers every exit that emits none — a panic, or an
-/// `AbortOnDrop`-driven cancellation (DESTROY / channel teardown /
+/// [`OpEnd`]-driven end (DESTROY / channel teardown /
 /// disconnect). Because it is one local that no path can step around, both
 /// "an executing op returns to idle when its task ends" and "no reply reaches
 /// the client while its op is still marked `Executing`" hold by construction
@@ -1376,7 +1488,7 @@ impl ExecFinishGuard {
     /// [`poll_inline_or_spawn`] promotes this body to a task the moment any
     /// await inside it returns `Pending` — which tokio's cooperative budget
     /// makes happen on a wide-open writer queue, not only under real
-    /// backpressure — and parks its `AbortHandle` in `OpState::data_task_abort`.
+    /// backpressure — and parks its [`OpEnd`] in `OpState::data_task_end`.
     /// The owner drops that handle as soon as it applies the signal
     /// ([`apply_exec_finish`]), so an await *after* the signal is a
     /// cancellation point the owner is already racing to fire: the task dies
@@ -1450,7 +1562,7 @@ impl Drop for ExecFinishGuard {
 /// In every case the reply has already been sent, so this is where the IOID —
 /// kept reserved until exactly this point so a re-INIT racing a slow source
 /// could not reuse it mid-reply — is finally freed (on removal) and the
-/// (now-inert) abort guard is cleared (on return-to-Idle).
+/// (now-inert) end guard is cleared (on return-to-Idle).
 fn apply_exec_finish(channels: &mut ChannelTable, fin: ExecFinished) {
     let Some(mut ch) = channels.get_mut(&fin.sid) else {
         return;
@@ -1482,7 +1594,7 @@ fn apply_exec_finish(channels: &mut ChannelTable, fin: ExecFinished) {
         ch.remove_op(fin.ioid);
     } else if let Some(op) = ch.op_mut(&fin.ioid) {
         op.exec_state = ExecState::Idle;
-        op.data_task_abort = None;
+        op.data_task_end = None;
     }
 }
 
@@ -1511,11 +1623,11 @@ mod chan_table {
     use std::ops::{Deref, DerefMut};
 
     use super::{
-        Arc, ByteOrder, ChannelControl, ClientCredentials, DynSource, FieldDesc, OpState, ParkedOp,
-        PvField, RecordName,
+        Arc, ByteOrder, ChannelControl, ClientCredentials, DynSource, FieldDesc, OpEnd, OpEnded,
+        OpState, ParkedOp, PvField, RecordName,
     };
 
-    // Not `Clone`: `parked` owns the abort handles for the descriptor waits
+    // Not `Clone`: `parked` owns the end handles for the descriptor waits
     // suspended on this channel, and a second copy of those guards would let a
     // dropped clone cancel a wait the live channel still needs. Nothing clones
     // a channel — the read loop owns the one instance and hands out `&`/`&mut`.
@@ -1664,8 +1776,21 @@ mod chan_table {
             self.ops.0.get_mut(ioid)
         }
 
+        /// End every task the channel's ops and parked waits own, while
+        /// the ops still stand: each gets its last poll as a live op's task
+        /// would be polled ([`super::OpEnd`]).
+        pub(super) fn end_tasks(&self) -> Vec<OpEnded> {
+            self.ops
+                .values()
+                .flat_map(|op| [op.monitor_end.as_deref(), op.data_task_end.as_deref()])
+                .chain(self.parked.values().map(|p| p.wait.as_ref()))
+                .flatten()
+                .map(OpEnd::end)
+                .collect()
+        }
+
         /// Take the channel apart for its close callback. The parked waits
-        /// and the ops go first, aborting every task they own the way
+        /// and the ops go first, ending every task they own the way
         /// pvxs's `conn->onClose` erases them from `pending` / `mpending`
         /// (`sharedpv.cpp:231-237`, `:263-270`); the callback then runs
         /// with what it needs.
@@ -1915,11 +2040,11 @@ struct OpState {
     /// For MONITOR ops: true once the subscriber task has been spawned.
     /// Subsequent START/pipeline-ack messages are no-ops.
     monitor_started: bool,
-    /// Abort guard for the MONITOR subscriber hosted on the writer task.
+    /// End guard for the MONITOR subscriber hosted on the writer task.
     /// Dropping it ends the subscriber when the op is removed from the
     /// channel map (DestroyRequest), when the channel itself is removed
     /// (DestroyChannel), or when the connection ends.
-    monitor_abort: Option<Arc<HostedAbort>>,
+    monitor_end: Option<Arc<OpEnd>>,
     /// Field mask derived from the client's pvRequest at INIT time.
     /// Drives the changed-bitset and partial-value encoding so the
     /// server only emits what was requested.
@@ -1995,14 +2120,12 @@ struct OpState {
     /// fanout source (PVA gateway) can reject options it cannot honor
     /// transparently across a shared upstream monitor.
     monitor_options: crate::server_native::source::MonitorOptions,
-    /// abort guard for the spawned data-phase task (GET /
+    /// End guard for the spawned data-phase task (GET /
     /// PUT / RPC exec). When a DESTROY_REQUEST
     /// arrives, dropping the Op removes this Arc; once the last clone
-    /// is dropped, `AbortOnDrop::drop()` fires and the task is
-    /// cancelled, preventing a stale response from reaching the
-    /// client after DESTROY. Idle (INIT-only) and MONITOR ops leave
-    /// this as `None`.
-    data_task_abort: Option<Arc<AbortOnDrop>>,
+    /// is dropped, the task has its last poll ([`OpEnd`]) and ends.
+    /// Idle (INIT-only) and MONITOR ops leave this as `None`.
+    data_task_end: Option<Arc<OpEnd>>,
     /// single owner of this MONITOR op's Executing<->Idle edge
     /// (see [`MonitorStartControl`]). `Some` once the subscriber task is
     /// spawned; `None` for GET/PUT/RPC ops and for a MONITOR op that has
@@ -2281,7 +2404,7 @@ fn next_op_id() -> u64 {
 
 /// finalizer that withdraws this monitor op's
 /// upstream pause vote when its subscriber task ends — for ANY reason
-/// (normal completion, early `return`, or `AbortOnDrop` cancelling the
+/// (normal completion, early `return`, or [`OpEnd`] ending the
 /// task on DESTROY_REQUEST / channel teardown / disconnect).
 ///
 /// Invariant (MUST): a torn-down op casts no pause vote on the shared
@@ -2894,7 +3017,7 @@ struct MonitorSubscriberArgs {
 /// Executing state is read from the op's `monitor_exec` watch (set by
 /// [`MonitorStartControl`] on every START/STOP edge). Teardown: the returned
 /// subscriber runs on the connection's writer task
-/// ([`SrvTx::send_hosting`]), and the op's `monitor_abort` [`HostedAbort`]
+/// ([`SrvTx::send_hosting`]), and the op's `monitor_end` [`OpEnd`]
 /// ends it; dropping the `OpState` (DESTROY / channel destroy / disconnect —
 /// including DESTROY-before-START and never-START) drops the future, `rx` and
 /// the source subscription handle, releasing the upstream. The `MonitorFinishGuard` the future
@@ -3280,8 +3403,8 @@ fn monitor_subscriber(
                 // the finish until the client is Executing
                 // (servermon.cpp:82,142-154), so an Idle or never-STARTed monitor
                 // whose PV closes keeps both until a later START. Teardown
-                // (DESTROY / disconnect) still aborts the task via
-                // `monitor_abort` while it waits for that START.
+                // (DESTROY / disconnect) still ends the task via
+                // `monitor_end` while it waits for that START.
                 let finished = !source_open || rx.producer_done();
                 // pvxs `maybeReply`/`doReply`: an exhausted pipeline window
                 // suppresses the REPLY (`servermon.cpp:79-83,143`) and the queue
@@ -4121,7 +4244,7 @@ impl SrvTx {
     /// it takes the reply, so nothing the subscriber emits (a subscribe-time
     /// CMD_MESSAGE, an access-denied FINISH) can reach the wire ahead of it.
     /// With the writer gone the subscriber is dropped unstarted, which runs
-    /// its finish guard as an abort would.
+    /// its finish guard as an end would.
     ///
     /// `make` gets the writer handle the subscriber must emit through. Its
     /// frames bypass `rx`: a push there would wake the writer task from
@@ -4130,7 +4253,7 @@ impl SrvTx {
         &self,
         frame: Vec<u8>,
         make: impl FnOnce(SrvTx) -> (F, R),
-    ) -> (HostedAbort, R)
+    ) -> (OpEnd, R)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
@@ -4138,14 +4261,15 @@ impl SrvTx {
             sink: TxSink::Hosted,
             ..self.clone()
         });
-        let (task, abort) = futures_util::future::abortable(task);
-        let task: HostedSubscriber = Box::pin(Contained(Some(Box::pin(async move {
-            let _ = task.await;
-        }))));
+        let (end, state) = OpEnd::new();
+        let task: HostedSubscriber = Box::pin(Contained(Some(Box::pin(UntilEnd::new(
+            Box::pin(task),
+            state,
+        )))));
         if let Ok(slot) = self.reserve_rx(frame.len()).await {
             slot.send(frame.into(), |queued| Outbound::Hosting(queued, task));
         }
-        (HostedAbort(abort), ret)
+        (end, ret)
     }
 
     /// Take both bounds for a frame of `len` bytes up front and hand back
@@ -4157,7 +4281,7 @@ impl SrvTx {
     /// frame with no suspension point in between (see
     /// [`ExecFinishGuard::reply`]). Awaiting `send` instead puts an await —
     /// therefore a cancellation point — after the signal, where the owner
-    /// has already dropped the task's `AbortOnDrop`.
+    /// has already dropped the task's [`OpEnd`].
     ///
     /// A hosted producer takes no queue slot: its frames are written
     /// before the writer polls anything else, and one writer pass holds at
@@ -4238,16 +4362,6 @@ impl Drop for Contained {
         if contain(std::panic::AssertUnwindSafe(move || drop(task))).is_err() {
             error!("hosted subscriber panicked in its drop");
         }
-    }
-}
-
-/// Ends a subscriber hosted by [`SrvTx::send_hosting`] when dropped.
-#[derive(Debug)]
-struct HostedAbort(futures_util::future::AbortHandle);
-
-impl Drop for HostedAbort {
-    fn drop(&mut self) {
-        self.0.abort();
     }
 }
 
@@ -4728,7 +4842,7 @@ impl ChannelTx {
         &self,
         frame: Vec<u8>,
         make: impl FnOnce(ChannelTx) -> (F, R),
-    ) -> (HostedAbort, R)
+    ) -> (OpEnd, R)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
@@ -5677,7 +5791,7 @@ pub(super) async fn handle_connection_io(
                     // a MONITOR subscriber task ended. Remove its op
                     // through the owner — dropping the `OpState` fires
                     // `monitor_start_ctl` (terminal `notify_monitor_start(false)`)
-                    // and `monitor_abort` (already-ended task), identical to
+                    // and `monitor_end` (already-ended task), identical to
                     // DESTROY_REQUEST — gated on the op-instance id so a stale
                     // signal cannot evict a re-INIT'd op that reused the ioid.
                     //
@@ -6386,7 +6500,7 @@ fn non_monitor_op_state(intro: Arc<FieldDesc>, kind: OpKind, mask: BitSet) -> Op
         intro,
         kind,
         monitor_started: false,
-        monitor_abort: None,
+        monitor_end: None,
         mask,
         monitor_window: None,
         monitor_window_notify: None,
@@ -6396,7 +6510,7 @@ fn non_monitor_op_state(intro: Arc<FieldDesc>, kind: OpKind, mask: BitSet) -> Op
         monitor_filters: Arc::new(epics_base_rs::server::database::filters::FilterChain::new()),
         pv_request: None,
         monitor_options: crate::server_native::source::MonitorOptions::default(),
-        data_task_abort: None,
+        data_task_end: None,
         monitor_start_ctl: None,
         exec_state: ExecState::Idle,
         last_request: false,
@@ -6684,16 +6798,18 @@ enum DestroyCause {
 /// read loop's invalidation arm) — funnels through here, so the ordering
 /// and the report bookkeeping cannot drift between callers. In one place it:
 ///
-/// 1. removes `sid` from the connection table (dropping every `OpState`,
-///    which aborts monitor subscriber tasks and releases source-side
-///    subscriptions),
-/// 2. runs [`close_channel`] (op teardown → bound source `onClose`, pvxs
+/// 1. removes `sid` from the connection table,
+/// 2. ends the channel's op tasks and waits for each one's last poll
+///    ([`OpEnd`]), so a frame its source finished before the teardown goes
+///    out ahead of DESTROY_CHANNEL,
+/// 3. runs [`close_channel`] (dropping every `OpState`, which releases
+///    source-side subscriptions, then the bound source's `onClose`, pvxs
 ///    `ServerChan::cleanup` serverchan.cpp:43-60),
-/// 3. emits the DESTROY_CHANNEL frame (`sid + cid`), and
-/// 4. drops the `PeerEntry` report entry (`channel_closed`, pvxs removes
+/// 4. emits the DESTROY_CHANNEL frame (`sid + cid`), and
+/// 5. drops the `PeerEntry` report entry (`channel_closed`, pvxs removes
 ///    from `conn->chanBySID`).
 ///
-/// Steps 3 and 4 differ by `cause` to match pvxs report accounting (see
+/// Steps 4 and 5 differ by `cause` to match pvxs report accounting (see
 /// [`DestroyCause`]): the server-initiated path charges the reply to the
 /// channel's `statTx` then drops the report entry (pvxs `close()`); the
 /// client-initiated path drops the report entry FIRST and charges no
@@ -6711,11 +6827,10 @@ async fn finalize_channel_destroy(
     channels: &mut ChannelTable,
     ctx: &ChannelTeardownCtx<'_>,
 ) -> bool {
-    // Removing the channel drops every OpState in `ops`, which drops each
-    // `monitor_abort: Option<Arc<AbortOnDrop>>` and cancels the associated
-    // subscriber task — preventing orphaned spawns from holding the
-    // source's broadcast subscription. `close_channel` does that op
-    // teardown first, then notifies the bound source's `onClose`.
+    // Removing the channel drops every OpState in `ops`, which ends the
+    // associated subscriber and data-phase tasks — preventing orphaned spawns
+    // from holding the source's broadcast subscription. `close_channel` does
+    // that op teardown first, then notifies the bound source's `onClose`.
     let Some(ch) = channels.remove(&sid) else {
         return false;
     };
@@ -6725,6 +6840,9 @@ async fn finalize_channel_destroy(
     // `close_channel` delivers `onClose` with the channel's stored
     // open-time credential, not `ctx.cred` (the connection's current
     // identity) — pinned.
+    for ended in ch.end_tasks() {
+        ended.await;
+    }
     close_channel(ch, ctx.peer);
 
     // Client-initiated DESTROY: pvxs `handle_DESTROY_CHANNEL()` erases the
@@ -6856,7 +6974,7 @@ async fn handle_destroy_channel(
 /// subscriber's emit gate follows, and the next START (subcmd 0x44) turns
 /// it back to Executing without a re-subscribe. DESTROY
 /// (`CMD_DESTROY_REQUEST`) still removes the op outright, dropping
-/// `monitor_abort` and aborting the task — the only path that releases
+/// `monitor_end` and ending the task — the only path that releases
 /// source-side state.
 fn handle_cancel_request(frame: &Frame, channels: &mut ChannelTable) -> PvaResult<()> {
     // Decode with the frame's own header order (pvxs conn.cpp:195-198).
@@ -6925,7 +7043,7 @@ fn handle_cancel_request(frame: &Frame, channels: &mut ChannelTable) -> PvaResul
             //      completion, so the sticky marker only takes effect on a
             //      genuine re-EXEC's reply — clearing it here would leak an op
             //      pvxs would have released;
-            //   4. drop the abort guard — aborting the spawned task both
+            //   4. drop the end guard — ending the spawned task both
             //      prevents its late reply AND drops the in-flight source
             //      future, which is the Rust structured-concurrency
             //      equivalent of pvxs `ExecOp::onCancel`
@@ -6933,7 +7051,7 @@ fn handle_cancel_request(frame: &Frame, channels: &mut ChannelTable) -> PvaResul
             //      the source call, with no separate source-facing hook.
             op.exec_state = ExecState::Idle;
             op.monitor_op_id = next_op_id();
-            op.data_task_abort = None;
+            op.data_task_end = None;
         }
     }
     Ok(())
@@ -7017,8 +7135,7 @@ fn handle_destroy_request(frame: &Frame, channels: &mut ChannelTable) -> PvaResu
     if let Some(osid) = channels.ioid_owner(ioid)
         && let Some(mut ch) = channels.get_mut(&osid)
     {
-        // Removing the op drops `monitor_abort: Option<Arc<AbortOnDrop>>`.
-        // Once the last clone is dropped, the subscriber task aborts.
+        // Removing the op drops `monitor_end`, which ends the subscriber.
         ch.remove_op(ioid);
         // A DESTROY on an op still parked for its descriptor cancels the
         // wait — pvxs's `conn->onClose` erasing it from `pending` /
@@ -7788,7 +7905,7 @@ async fn handle_op(
             intro: intro.clone(),
             kind,
             monitor_started: false,
-            monitor_abort: None,
+            monitor_end: None,
             mask,
             monitor_window,
             monitor_window_notify,
@@ -7798,7 +7915,7 @@ async fn handle_op(
             monitor_filters,
             pv_request: stashed_pv_request,
             monitor_options,
-            data_task_abort: None,
+            data_task_end: None,
             monitor_start_ctl: None,
             exec_state: ExecState::Idle,
             last_request: false,
@@ -7857,7 +7974,7 @@ async fn handle_op(
                             parked_for: ParkedFor::PutOpen(Box::new(op)),
                             kind,
                             subcmd,
-                            _wait: Some(AbortOnDrop(wait)),
+                            wait: Some(wait),
                         },
                     );
                     Ok(())
@@ -7928,19 +8045,19 @@ async fn handle_op(
         // Attribute the op INIT reply to the channel (pvxs
         // `chan->statTx += enqueueTxBody(cmd)`, serverget.cpp:124).
         match hosted {
-            // The subscriber rides `rx` behind its INIT reply. Install the abort
+            // The subscriber rides `rx` behind its INIT reply. Install the end
             // guard + start-control in the same synchronous step as the
-            // hand-off (teardown invariant: task-hosted <=> abort-installed),
+            // hand-off (teardown invariant: task-hosted <=> end-installed),
             // so a DESTROY-before-START always tears the upstream down.
             Some(args) => {
-                let (abort, start_ctl) = chan_tx
+                let (end, start_ctl) = chan_tx
                     .send_hosting(buf, |tx| {
                         monitor_subscriber(MonitorSubscriberArgs { tx, ..args })
                     })
                     .await;
                 if let Some(s) = ch.op_mut(&ioid) {
                     s.monitor_started = true;
-                    s.monitor_abort = Some(Arc::new(abort));
+                    s.monitor_end = Some(Arc::new(end));
                     s.monitor_start_ctl = Some(start_ctl);
                 }
             }
@@ -8022,7 +8139,7 @@ async fn handle_op(
                 scratch: None,
             };
             let exec_fin_tx_task = exec_fin_tx.clone();
-            let abort = poll_inline_or_spawn(reactor, async move {
+            let end = poll_inline_or_spawn(reactor, async move {
                 // returns this op to `Idle` (via the read-loop owner)
                 // when the task ends, so a later explicit re-EXEC is accepted.
                 let exec_fin_guard = ExecFinishGuard::new(exec_fin_tx_task, exec_fin);
@@ -8116,7 +8233,7 @@ async fn handle_op(
                 // error path above returned before reaching here.
                 exec_fin_guard.reply(&tx_clone, buf, true).await;
             });
-            finish_exec_data_task(&mut ch, ioid, subcmd, abort);
+            finish_exec_data_task(&mut ch, ioid, subcmd, end);
         }
         OpKind::Put => {
             // pvxs `serverget.cpp:364` derives `isput = cmd!=CMD_GET
@@ -8160,7 +8277,7 @@ async fn handle_op(
                     scratch: None,
                 };
                 let exec_fin_tx_task = exec_fin_tx.clone();
-                let abort = poll_inline_or_spawn(reactor, async move {
+                let end = poll_inline_or_spawn(reactor, async move {
                     let exec_fin_guard = ExecFinishGuard::new(exec_fin_tx_task, exec_fin);
                     let ctx = crate::server_native::source::ChannelContext {
                         peer,
@@ -8230,7 +8347,7 @@ async fn handle_op(
                     // every error path above returned before reaching here.
                     exec_fin_guard.reply(&tx_clone, buf, true).await;
                 });
-                finish_exec_data_task(&mut ch, ioid, subcmd, abort);
+                finish_exec_data_task(&mut ch, ioid, subcmd, end);
                 return Ok(());
             }
             // PUT EXEC (subcmd & 0x40 == 0): read bitset (which
@@ -8297,7 +8414,7 @@ async fn handle_op(
                 scratch: None,
             };
             let exec_fin_tx_task = exec_fin_tx.clone();
-            let abort = poll_inline_or_spawn(reactor, async move {
+            let end = poll_inline_or_spawn(reactor, async move {
                 let mut exec_fin_guard = ExecFinishGuard::new(exec_fin_tx_task, exec_fin);
                 let ctx = crate::server_native::source::ChannelContext {
                     peer,
@@ -8378,7 +8495,7 @@ async fn handle_op(
                 buf.extend_from_slice(&payload);
                 exec_fin_guard.reply(&tx_clone, buf, replied_ok).await;
             });
-            finish_exec_data_task(&mut ch, ioid, subcmd, abort);
+            finish_exec_data_task(&mut ch, ioid, subcmd, end);
         }
         OpKind::Monitor => {
             // pvxs `servermon.cpp:643-708` splits the data-phase MONITOR
@@ -8548,7 +8665,7 @@ async fn handle_op(
             // non-INIT MONITOR frame frees the op exactly like the dedicated
             // DESTROY_REQUEST command — pvAccessCPP "will accept destroy in
             // any !INIT message". Removing the op from `ch.ops` drops its
-            // `monitor_abort` (aborting the subscriber task once the last
+            // `monitor_end` (ending the subscriber task once the last
             // clone falls) and `monitor_start_ctl` (firing the gateway's
             // pause vote withdraw); no reply is emitted. Checked after
             // ack/start so a combined frame starts-then-destroys, and the
@@ -8600,7 +8717,7 @@ async fn handle_op(
                 scratch: None,
             };
             let exec_fin_tx_task = exec_fin_tx.clone();
-            let abort = poll_inline_or_spawn(reactor, async move {
+            let end = poll_inline_or_spawn(reactor, async move {
                 let exec_fin_guard = ExecFinishGuard::new(exec_fin_tx_task, exec_fin);
                 let rpc_checked = src
                     .access_gate()
@@ -8666,7 +8783,7 @@ async fn handle_op(
                 let buf = payload.seal(true, order, Command::Rpc.code());
                 exec_fin_guard.reply(&tx_clone, buf, replied_ok).await;
             });
-            finish_exec_data_task(&mut ch, ioid, subcmd, abort);
+            finish_exec_data_task(&mut ch, ioid, subcmd, end);
         }
         // GET_FIELD has its own handler (`handle_get_field`) and is never
         // dispatched into `handle_op`.
@@ -8792,8 +8909,8 @@ async fn handle_get_field(
     // (serverintrospect.cpp:164-178). The op carries no descriptor yet
     // (that is what the introspection fetches); `last_request = true` so the
     // `ExecFinished` owner removes it once the single reply is out
-    // (apply_exec_finish), and `data_task_abort` (installed below) lets
-    // DESTROY_REQUEST / channel teardown abort the in-flight task by
+    // (apply_exec_finish), and `data_task_end` (installed below) lets
+    // DESTROY_REQUEST / channel teardown end the in-flight task by
     // dropping the op — the same lifecycle GET/PUT/RPC use.
     let mut reserve = non_monitor_op_state(
         Arc::new(FieldDesc::Variant),
@@ -8814,15 +8931,15 @@ async fn handle_get_field(
         scratch: None,
     };
     let exec_fin_tx_task = exec_fin_tx.clone();
-    let abort = poll_inline_or_spawn(reactor, async move {
+    let end = poll_inline_or_spawn(reactor, async move {
         // terminal finalizer — releases the reserved IOID on EVERY exit
         // (reply sent, panic, or abort), like the GET/PUT/RPC exec tasks.
         let exec_fin_guard = ExecFinishGuard::new(exec_fin_tx_task, exec_fin);
         // GET_FIELD parks like every other op: pvxs routes it through the
         // channel's own `onOp` (`serverintrospect.cpp:174-176`), so a
         // closed `SharedPV` puts this introspect in `pending` too and
-        // answers when `open()` runs. The reserved IOID's abort guard
-        // cancels the wait if the channel or connection goes away first.
+        // answers when `open()` runs. The reserved IOID's end guard
+        // ends the wait if the channel or connection goes away first.
         let intro = src.await_introspection(&pv_name, conn_ctx).await;
         let mut payload = Vec::new();
         payload.put_u32(ioid, order);
@@ -8855,10 +8972,10 @@ async fn handle_get_field(
         // GET_FIELD is one-shot: the flag is unread.
         exec_fin_guard.reply(&tx_clone, buf, false).await;
     });
-    // Install the abort guard on the reserved op so DESTROY_REQUEST /
-    // teardown (which drop the op) cancel this task. `subcmd` is irrelevant
+    // Install the end guard on the reserved op so DESTROY_REQUEST /
+    // teardown (which drop the op) end this task. `subcmd` is irrelevant
     // here — `last_request` is already set on the reserved op above.
-    finish_exec_data_task(&mut chan_mut, ioid, 0, abort);
+    finish_exec_data_task(&mut chan_mut, ioid, 0, end);
     Ok(())
 }
 
@@ -13086,9 +13203,9 @@ mod tests {
     }
 
     /// DESTROY before START tears the upstream down. The subscriber
-    /// task is spawned at INIT with its abort guard installed in the same
+    /// task is spawned at INIT with its end guard installed in the same
     /// synchronous step, so a DESTROY arriving before any START removes
-    /// the op, drops the abort, and fires the terminal `MonitorFinished`.
+    /// the op, drops the end guard, and fires the terminal `MonitorFinished`.
     #[epics_macros_rs::epics_test]
     async fn pvx61_destroy_before_start_tears_down() {
         let order = ByteOrder::Little;
@@ -13149,7 +13266,7 @@ mod tests {
 
     /// Never-START tears down on connection drop. INIT spawns the
     /// subscriber; dropping the channels map (connection teardown) before
-    /// any START drops the op's abort guard, aborting the task and firing
+    /// any START drops the op's end guard, ending the task and firing
     /// the terminal `MonitorFinished`.
     #[epics_macros_rs::epics_test]
     async fn pvx61_never_start_tears_down_on_drop() {
@@ -15342,7 +15459,7 @@ mod tests {
                 intro: std::sync::Arc::new(FieldDesc::Variant),
                 kind: OpKind::Monitor,
                 monitor_started: true,
-                monitor_abort: None,
+                monitor_end: None,
                 mask: BitSet::new(),
                 monitor_window: Some(window),
                 monitor_window_notify: Some(Arc::new(tokio::sync::Notify::new())),
@@ -15354,7 +15471,7 @@ mod tests {
                 ),
                 pv_request: None,
                 monitor_options: crate::server_native::source::MonitorOptions::default(),
-                data_task_abort: None,
+                data_task_end: None,
                 monitor_start_ctl: None,
                 exec_state: ExecState::Idle,
                 last_request: false,
@@ -16353,7 +16470,7 @@ mod tests {
         let sid: u32 = 7;
         let ioid: u32 = 99;
 
-        // Stand up a fake OpState whose `monitor_abort` guards a hosted
+        // Stand up a fake OpState whose `monitor_end` guards a hosted
         // subscriber we can observe NOT being ended: it holds `alive` until
         // it is dropped.
         let (alive, mut ended) = tokio::sync::oneshot::channel::<()>();
@@ -16388,7 +16505,7 @@ mod tests {
                 intro: std::sync::Arc::new(FieldDesc::Variant),
                 kind: OpKind::Monitor,
                 monitor_started: true,
-                monitor_abort: Some(abort.clone()),
+                monitor_end: Some(abort.clone()),
                 mask: BitSet::new(),
                 monitor_window: None,
                 monitor_window_notify: None,
@@ -16400,7 +16517,7 @@ mod tests {
                 ),
                 pv_request: None,
                 monitor_options: crate::server_native::source::MonitorOptions::default(),
-                data_task_abort: None,
+                data_task_end: None,
                 monitor_start_ctl: Some(ctl),
                 exec_state: ExecState::Idle,
                 last_request: false,
@@ -16440,8 +16557,8 @@ mod tests {
             "monitor_started must stay set — cancel doesn't tear down"
         );
         assert!(
-            op.monitor_abort.is_some(),
-            "abort guard must stay — cancel preserves subscriber task"
+            op.monitor_end.is_some(),
+            "end guard must stay — cancel preserves subscriber task"
         );
         assert!(
             !monitor_executing(&channels, sid, ioid),
@@ -16453,8 +16570,8 @@ mod tests {
         // still alive in `channels`, the task should still be running
         // immediately after cancel.
         drop(abort);
-        // The task must NOT have been aborted yet — the OpState in
-        // `channels` still holds an Arc to the abort guard.
+        // The task must NOT have ended yet — the OpState in
+        // `channels` still holds an Arc to the end guard.
         let join_attempt = epics_base_rs::runtime::task::timeout(
             Duration::from_millis(50),
             &mut Box::pin(async {
@@ -16490,10 +16607,8 @@ mod tests {
     /// accepted (`serverget.cpp:511-514`). Regression for the pre-fix
     /// handler that only paused monitors and left GET/PUT/RPC/PROCESS
     /// `Executing`, still able to emit a stale reply and blocking re-EXEC.
-    // Same reason as `cancel_request_pauses_monitor_without_aborting` above:
-    // a bare `tokio::spawn` handle into `AbortOnDrop` plus a tokio
-    // `JoinError::is_cancelled` readout, neither of which exists on the
-    // executor backend.
+    // A bare `tokio::spawn` of the task and a tokio `JoinHandle` readout,
+    // neither of which exists on the executor backend.
     #[cfg(tokio_backend)]
     #[epics_macros_rs::epics_test]
     async fn cancel_request_returns_non_monitor_exec_to_idle_and_aborts_task() {
@@ -16502,12 +16617,14 @@ mod tests {
         let ioid: u32 = 77;
 
         // A long-running task standing in for an in-flight GET data phase.
-        let task = tokio::spawn(async move {
+        let (end, state) = OpEnd::new();
+        let in_flight = Box::pin(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
         });
-        let abort = Arc::new(AbortOnDrop(task.abort_handle()));
+        let task = tokio::spawn(UntilEnd::new(in_flight, state));
+        let abort = Arc::new(end);
 
         let source: DynSource = Arc::new(crate::server_native::SharedSource::new());
         let mut op = non_monitor_op_state(
@@ -16516,7 +16633,7 @@ mod tests {
             BitSet::new(),
         );
         op.exec_state = ExecState::Executing;
-        op.data_task_abort = Some(abort);
+        op.data_task_end = Some(abort);
         op.last_request = true; // a last-request EXEC that is now cancelled
         let old_op_id = op.monitor_op_id;
         // The sticky destroy
@@ -16555,8 +16672,8 @@ mod tests {
             "cancel must return the executing op to Idle"
         );
         assert!(
-            op.data_task_abort.is_none(),
-            "cancel must drop the abort guard so the in-flight task is aborted"
+            op.data_task_end.is_none(),
+            "cancel must drop the end guard so the in-flight task ends"
         );
         assert_ne!(
             op.monitor_op_id, old_op_id,
@@ -16575,12 +16692,12 @@ mod tests {
             "a second EXEC must be accepted after cancel (pvxs serverget.cpp:511-514)"
         );
 
-        // Dropping the abort guard aborted the original in-flight task.
+        // Dropping the end guard ended the original in-flight task.
         let join = tokio::time::timeout(Duration::from_millis(500), task).await;
-        let outcome = join.expect("aborted task should finish quickly");
+        let outcome = join.expect("an ended task should finish quickly");
         assert!(
-            outcome.unwrap_err().is_cancelled(),
-            "cancel must abort the in-flight non-monitor task"
+            outcome.is_ok(),
+            "cancel must end the in-flight non-monitor task"
         );
     }
 
@@ -20007,7 +20124,7 @@ mod tests {
                 intro: std::sync::Arc::new(FieldDesc::Variant),
                 kind: OpKind::Get,
                 monitor_started: false,
-                monitor_abort: None,
+                monitor_end: None,
                 mask: BitSet::new(),
                 monitor_window: None,
                 monitor_window_notify: None,
@@ -20019,7 +20136,7 @@ mod tests {
                 ),
                 pv_request: None,
                 monitor_options: crate::server_native::source::MonitorOptions::default(),
-                data_task_abort: None,
+                data_task_end: None,
                 monitor_start_ctl: None,
                 exec_state: ExecState::Idle,
                 last_request: false,
@@ -20356,9 +20473,9 @@ mod tests {
 
         let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
         let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
-        // The reserved GET_FIELD op (holding the task's abort guard) lives
+        // The reserved GET_FIELD op (holding the task's end guard) lives
         // in `channels`, which stays in scope until after the reply below,
-        // so the slow-path task is not aborted before it replies.
+        // so the slow-path task is not ended before it replies.
         handle_get_field(
             &crate::test_reactor(),
             &frame,
@@ -20440,9 +20557,9 @@ mod tests {
 
         let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
         let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
-        // The reserved GET_FIELD op (holding the task's abort guard) lives
+        // The reserved GET_FIELD op (holding the task's end guard) lives
         // in `channels`, which stays in scope until after the reply below,
-        // so the slow-path task is not aborted before it replies.
+        // so the slow-path task is not ended before it replies.
         handle_get_field(
             &crate::test_reactor(),
             &frame,
@@ -20863,7 +20980,7 @@ mod tests {
     // task ends for ANY reason (source close, descriptor change, ACL
     // deny, filter mismatch, raw re-encode terminal, panic, abort) the
     // read-loop OWNER removes the op — dropping `monitor_start_ctl`
-    // (terminal `notify_monitor_start(false)`) and `monitor_abort`. The
+    // (terminal `notify_monitor_start(false)`) and `monitor_end`. The
     // task reports its identity via `MonitorFinishGuard`; the owner
     // applies it via `apply_monitor_finish`, gated on the op-instance id
     // so a stale signal cannot evict a re-INIT'd op that reused the ioid.
@@ -21576,7 +21693,7 @@ mod tests {
     /// The removal signal must be QUEUED before the monitor's terminal frame,
     /// for the reason [`MonitorFinishGuard::reply`] carries — but NOT before
     /// the frame's writer slot is reserved. Applying that signal removes the
-    /// op, which drops `monitor_abort` and cancels this very task, so any
+    /// op, which drops `monitor_end` and ends this very task, so any
     /// suspension point between the signal and the push is a window where the
     /// FINISH frame is destroyed by the removal it announced.
     ///
@@ -22191,7 +22308,7 @@ mod tests {
             )),
             kind: OpKind::Get,
             subcmd: 0x08,
-            _wait: None,
+            wait: None,
         }
     }
 
@@ -23656,14 +23773,14 @@ mod bfr15_tests {
             .exec_state
     }
 
-    fn op_abort_armed(channels: &ChannelTable, sid: u32, ioid: u32) -> bool {
+    fn op_end_armed(channels: &ChannelTable, sid: u32, ioid: u32) -> bool {
         channels
             .get(&sid)
             .expect("channel present")
             .ops()
             .get(&ioid)
             .expect("op present")
-            .data_task_abort
+            .data_task_end
             .is_some()
     }
 
@@ -23719,7 +23836,7 @@ mod bfr15_tests {
         .expect("first GET EXEC ok");
         wait_for(&get_calls, 1).await;
         assert_eq!(op_exec_state(&channels, sid, ioid), ExecState::Executing);
-        assert!(op_abort_armed(&channels, sid, ioid));
+        assert!(op_end_armed(&channels, sid, ioid));
 
         // Second EXEC while Executing: ignored.
         handle_op(
@@ -23758,7 +23875,7 @@ mod bfr15_tests {
             "second GET EXEC must not abort the in-flight first read"
         );
         assert_eq!(op_exec_state(&channels, sid, ioid), ExecState::Executing);
-        assert!(op_abort_armed(&channels, sid, ioid));
+        assert!(op_end_armed(&channels, sid, ioid));
     }
 
     /// (b) `Executing` boundary on PUT: a second PUT EXEC arriving while the
@@ -23815,7 +23932,7 @@ mod bfr15_tests {
         .expect("first PUT EXEC ok");
         wait_for(&put_calls, 1).await;
         assert_eq!(op_exec_state(&channels, sid, ioid), ExecState::Executing);
-        assert!(op_abort_armed(&channels, sid, ioid));
+        assert!(op_end_armed(&channels, sid, ioid));
 
         handle_op(
             &crate::test_reactor(),
@@ -23855,8 +23972,8 @@ mod bfr15_tests {
         assert_eq!(op_exec_state(&channels, sid, ioid), ExecState::Executing);
     }
 
-    /// (c) An explicit DESTROY_REQUEST still aborts an in-flight EXEC task:
-    /// removing the op drops its `AbortOnDrop` guard, cancelling the spawned
+    /// (c) An explicit DESTROY_REQUEST still ends an in-flight EXEC task:
+    /// removing the op drops its [`OpEnd`] guard, ending the spawned
     /// read. (The `Executing` gate suppresses only an implicit re-EXEC, never
     /// an explicit teardown.)
     #[epics_macros_rs::epics_test]
@@ -23907,9 +24024,9 @@ mod bfr15_tests {
         .expect("GET EXEC ok");
         wait_for(&get_calls, 1).await;
         assert_eq!(get_cancelled.load(Ordering::SeqCst), 0);
-        assert!(op_abort_armed(&channels, sid, ioid));
+        assert!(op_end_armed(&channels, sid, ioid));
 
-        // DESTROY_REQUEST removes the op → drops AbortOnDrop → aborts the task.
+        // DESTROY_REQUEST removes the op → drops its OpEnd → ends the task.
         handle_destroy_request(&destroy_frame(sid, ioid, order), &mut channels)
             .expect("DESTROY_REQUEST ok");
         wait_for(&get_cancelled, 1).await;
@@ -23971,11 +24088,11 @@ mod bfr15_tests {
         .expect("first GET EXEC ok");
         let _resp = rx.recv().await.expect("first GET response emitted");
 
-        // Owner applies the completion → op back to Idle, abort guard cleared.
+        // Owner applies the completion → op back to Idle, end guard cleared.
         let fin = exec_rx.recv().await.expect("ExecFinished signalled");
         apply_exec_finish(&mut channels, fin);
         assert_eq!(op_exec_state(&channels, sid, ioid), ExecState::Idle);
-        assert!(!op_abort_armed(&channels, sid, ioid));
+        assert!(!op_end_armed(&channels, sid, ioid));
         assert_eq!(get_calls.load(Ordering::SeqCst), 1);
 
         // Re-EXEC against the now-Idle op is accepted and runs a fresh read.
@@ -24063,7 +24180,7 @@ mod bfr15_tests {
     /// `begin_exec` answers such a frame by dropping it with no reply at all.
     ///
     /// It must NOT be queued before the frame's writer slot is reserved,
-    /// though: applying it drops `OpState::data_task_abort`, so a suspension
+    /// though: applying it drops `OpState::data_task_end`, so a suspension
     /// point after the signal is a window in which the reply is destroyed
     /// (see `exec_reply_frame_survives_an_abort_racing_its_signal`).
     ///
@@ -24131,7 +24248,7 @@ mod bfr15_tests {
 
     /// The defect this reservation exists to close, end to end: the owner
     /// applies the completion signal the instant it arrives, and applying it
-    /// drops `OpState::data_task_abort` — aborting the very task that sent it.
+    /// drops `OpState::data_task_end` — ending the very task that sent it.
     /// While the reply frame still had to `await` its way into the writer
     /// after the signal, that abort landed mid-`send` and the frame was
     /// destroyed; the client then waited out its whole timeout for a reply the
@@ -24146,7 +24263,7 @@ mod bfr15_tests {
     ///
     /// Revert-verify: move the signal ahead of `tx.reserve` (the pre-fix body)
     /// and the frame assertion fails.
-    // A bare `tokio::spawn` handle into `AbortOnDrop`, as in
+    // A bare `tokio::spawn` of the task, as in
     // `cancel_request_returns_non_monitor_exec_to_idle_and_aborts_task`.
     #[cfg(tokio_backend)]
     #[epics_macros_rs::epics_test]
@@ -24183,10 +24300,12 @@ mod bfr15_tests {
             },
         );
         let reply_tx = chan_tx.clone();
-        let task = tokio::spawn(async move {
+        let (end, state) = OpEnd::new();
+        let reply = Box::pin(async move {
             guard.reply(&reply_tx, vec![1u8], true).await;
         });
-        op.data_task_abort = Some(Arc::new(AbortOnDrop(task.abort_handle())));
+        tokio::spawn(UntilEnd::new(reply, state));
+        op.data_task_end = Some(Arc::new(end));
 
         let mut channels = ChannelTable::new();
         let mut ops = HashMap::new();
@@ -24209,7 +24328,7 @@ mod bfr15_tests {
         // completion signal that is available, ahead of anything else. The
         // reply is still parked on the writer, so a signal here is a signal
         // sent with the frame not yet queued — and applying it drops the
-        // task's abort guard, cancelling the sender at that parked await.
+        // task's end guard, ending the sender at that parked await.
         let early = tokio::time::timeout(Duration::from_millis(500), fin_rx.recv()).await;
         let signalled_before_reserving = matches!(early, Ok(Some(_)));
         if let Ok(Some(fin)) = early {
@@ -24218,8 +24337,8 @@ mod bfr15_tests {
                 channels[&sid]
                     .ops()
                     .get(&ioid)
-                    .is_none_or(|op| op.data_task_abort.is_none()),
-                "applying the signal must drop the task's abort guard"
+                    .is_none_or(|op| op.data_task_end.is_none()),
+                "applying the signal must drop the task's end guard"
             );
         }
 
@@ -25134,7 +25253,7 @@ mod hosted_subscriber_tests {
     /// Two subscribers on one writer, the first `doomed`: once
     /// [`WriterQueues::fill`] adopted both, `end` ends the first, and the
     /// second must still be live and emitting.
-    async fn one_subscriber_panics<F>(doomed: F, end: impl FnOnce(super::HostedAbort))
+    async fn one_subscriber_panics<F>(doomed: F, end: impl FnOnce(super::OpEnd))
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
@@ -25182,7 +25301,7 @@ mod hosted_subscriber_tests {
         }
     }
 
-    /// A subscriber whose drop panics when its [`super::HostedAbort`] ends
+    /// A subscriber whose drop panics when its [`super::OpEnd`] ends
     /// it ends alone. Revert-verify: polling it
     /// outside `catch_unwind` in [`super::Contained`], where the abort
     /// drops it, unwinds out of `poll_drive`.

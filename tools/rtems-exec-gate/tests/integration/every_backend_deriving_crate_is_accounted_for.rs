@@ -513,6 +513,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ("epics-pva-rs", "src/server/pva_server.rs"),
     (
         "epics-pva-rs",
+        "tests/integration/a_channel_close_follows_what_its_source_did_first.rs",
+    ),
+    (
+        "epics-pva-rs",
         "tests/integration/a_closed_client_finishes_its_callbacks.rs",
     ),
     (

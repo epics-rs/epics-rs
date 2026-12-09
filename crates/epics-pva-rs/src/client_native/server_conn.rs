@@ -236,20 +236,32 @@ impl GprOp {
         Ok(true)
     }
 
-    fn deliver(&mut self, reply: Reply) {
+    /// Where the reply it just answered goes.
+    fn recipient(&mut self) -> Option<Recipient> {
         match &mut self.to {
-            ReplyTo::Each(q) => {
-                if let Some(tx) = q.pop_front() {
-                    let _ = tx.send(reply);
-                }
-            }
-            ReplyTo::Stream(tx) => {
+            ReplyTo::Each(q) => q.pop_front().map(Recipient::Once),
+            ReplyTo::Stream(tx) => Some(Recipient::Stream(tx.clone())),
+            ReplyTo::Armed(slot) => slot.take().map(Recipient::Once),
+        }
+    }
+}
+
+/// Where one reply goes: taken from its slot under the op table's guard and
+/// handed the reply once the guard is gone, so the waiter it wakes does not
+/// find the table still locked.
+enum Recipient {
+    Once(oneshot::Sender<Reply>),
+    Stream(mpsc::UnboundedSender<Reply>),
+}
+
+impl Recipient {
+    fn send(self, reply: Reply) {
+        match self {
+            Self::Once(tx) => {
                 let _ = tx.send(reply);
             }
-            ReplyTo::Armed(slot) => {
-                if let Some(tx) = slot.take() {
-                    let _ = tx.send(reply);
-                }
+            Self::Stream(tx) => {
+                let _ = tx.send(reply);
             }
         }
     }
@@ -2615,23 +2627,21 @@ fn route_frame(frame: Frame, peer: SocketAddr, circuit: &Circuit) -> Result<(), 
         frame,
         after: fence.point(),
     };
-    match entry.value_mut() {
-        IoidSlot::Gpr(op) => {
-            if let Some((subcmd, ok)) = gpr
-                && op.answer(ioid, subcmd, ok)?
-            {
-                op.deliver(reply(frame));
-            }
-        }
-        IoidSlot::Info(slot) => {
-            if let Some(tx) = slot.take() {
-                let _ = tx.send(reply(frame));
-            }
-        }
+    let recipient = match entry.value_mut() {
+        IoidSlot::Gpr(op) => match gpr {
+            Some((subcmd, ok)) if op.answer(ioid, subcmd, ok)? => op.recipient(),
+            _ => None,
+        },
+        IoidSlot::Info(slot) => slot.take().map(Recipient::Once),
         IoidSlot::Monitor(sink) => {
             sink.push(frame);
+            return Ok(());
         }
-        IoidSlot::Ended => {}
+        IoidSlot::Ended => None,
+    };
+    drop(entry);
+    if let Some(to) = recipient {
+        to.send(reply(frame));
     }
     Ok(())
 }
@@ -6308,6 +6318,115 @@ pub(crate) mod tests {
             rx_warm.try_recv().is_ok(),
             "the warm GET reply must route to the re-armed slot"
         );
+    }
+
+    /// A reply wakes its waiter once the op table is unlocked, whatever kind
+    /// of slot it waits in: a waiter on another thread that is woken under
+    /// the table's guard spins on it at its next lookup. Revert-verify:
+    /// handing the reply over under the guard fails it.
+    #[test]
+    fn a_reply_wakes_its_waiter_with_the_op_table_unlocked() {
+        use std::task::{Context, Wake, Waker};
+        const IOID: u32 = 5;
+        struct Probe {
+            by_ioid: Arc<DashMap<u32, IoidSlot>>,
+            locked: Mutex<Vec<bool>>,
+        }
+        impl Wake for Probe {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                let locked = self.by_ioid.try_get_mut(&IOID).is_locked();
+                self.locked.lock().push(locked);
+            }
+        }
+        enum Waiter {
+            Once(oneshot::Receiver<Reply>),
+            Stream(mpsc::UnboundedReceiver<Reply>),
+        }
+        let order = ByteOrder::Little;
+        let answer = |cmd: Command| {
+            let mut payload = Vec::new();
+            payload.put_u32(IOID, order);
+            if cmd != Command::GetField {
+                payload.put_u8(0x00);
+            }
+            Status::ok().write_into(order, &mut payload);
+            let header = PvaHeader::application(true, order, cmd.code(), payload.len() as u32);
+            Frame {
+                header,
+                payload: payload.into(),
+            }
+        };
+        let gpr = |to: ReplyTo| {
+            let mut op = GprOp::new(false, to);
+            op.requested(Command::Get.code(), 0x00);
+            IoidSlot::Gpr(op)
+        };
+        let kinds: [(&str, Box<dyn Fn() -> (IoidSlot, Waiter, Command)>); 4] = [
+            (
+                "each",
+                Box::new(|| {
+                    let (tx, rx) = oneshot::channel();
+                    let slot = gpr(ReplyTo::Each(VecDeque::from([tx])));
+                    (slot, Waiter::Once(rx), Command::Get)
+                }),
+            ),
+            (
+                "armed",
+                Box::new(|| {
+                    let (tx, rx) = oneshot::channel();
+                    let slot = gpr(ReplyTo::Armed(Some(tx)));
+                    (slot, Waiter::Once(rx), Command::Get)
+                }),
+            ),
+            (
+                "stream",
+                Box::new(|| {
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    let slot = gpr(ReplyTo::Stream(tx));
+                    (slot, Waiter::Stream(rx), Command::Get)
+                }),
+            ),
+            (
+                "info",
+                Box::new(|| {
+                    let (tx, rx) = oneshot::channel();
+                    (
+                        IoidSlot::Info(Some(tx)),
+                        Waiter::Once(rx),
+                        Command::GetField,
+                    )
+                }),
+            ),
+        ];
+        for (kind, make) in kinds {
+            let (circuit, _) = fresh_router();
+            let (slot, mut waiter, cmd) = make();
+            circuit.by_ioid.insert(IOID, slot);
+            circuit.ioid_to_cmd.insert(IOID, cmd.code());
+            let probe = Arc::new(Probe {
+                by_ioid: circuit.by_ioid.clone(),
+                locked: Mutex::default(),
+            });
+            let waker = Waker::from(probe.clone());
+            let mut cx = Context::from_waker(&waker);
+            let parked = match &mut waiter {
+                Waiter::Once(rx) => std::pin::Pin::new(rx).poll(&mut cx).is_pending(),
+                Waiter::Stream(rx) => rx.poll_recv(&mut cx).is_pending(),
+            };
+            assert!(
+                parked,
+                "{kind}: the waiter had a reply before one was routed"
+            );
+            route_frame(answer(cmd), ROUTER_PEER, &circuit).expect("a well-formed frame routes");
+            assert_eq!(
+                *probe.locked.lock(),
+                [false],
+                "{kind}: woken once, with the op table unlocked"
+            );
+        }
     }
 
     /// A reply settles once the monitor frame its connection routed before

@@ -21,6 +21,7 @@ use super::blocking::{
 use super::config::PvaServerConfig;
 use super::driver::{self, BeaconSender, DriverKind, PvaServerDriver};
 use super::report::{Liveness, LivenessGuard, Running, ServerReportHandle, pvxs_config_text};
+use super::search::Claims;
 use super::search_engine::{SearchReplier, ServerInterfaces};
 use super::serv_iface::{ServListeners, ServeGate};
 use super::shared_pv::SharedSource;
@@ -399,7 +400,7 @@ impl BoundPva {
         )?;
         starting.threads.push(beacon);
         starting.open(SearchReplier {
-            source: self.server.source().clone(),
+            claims: Arc::new(Claims::on(self.server.source().clone(), reactor.clone())),
             tcp_port: self.server.tcp_port(),
             guid: self.server.guid(),
             protocol: "tcp",

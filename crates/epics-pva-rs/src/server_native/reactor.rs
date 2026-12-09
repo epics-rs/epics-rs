@@ -98,6 +98,7 @@ use super::blocking::{
 };
 use super::config::PvaServerConfig;
 use super::peers::{PeerEntry, PeerRegistry};
+use super::search::Claims;
 use super::search_engine::{SearchReplier, random_guid};
 use super::serv_iface::ServListeners;
 use super::shared_pv::SharedSource;
@@ -435,7 +436,7 @@ impl ReactorPvaServer {
             .local_addr()
             .map_or(self.config.udp_port, |a| a.port());
         let replier = SearchReplier {
-            source: self.source.clone(),
+            claims: Arc::new(Claims::on_callbacks(self.source.clone())),
             tcp_port: self.config.tcp_port,
             guid: self.config.guid,
             protocol: "tcp",

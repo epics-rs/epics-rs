@@ -132,9 +132,8 @@
 //!
 //! [`BlockingPvaServer::serve_udp_search`] is the second loop, on its own
 //! thread at `PVA_UDP_PRIORITY`: one `std::net::UdpSocket`, a 200 ms read
-//! timeout as the stop seam, and [`super::search_engine`]'s decode driven
-//! through a `ParkToken` taken when it starts. It sends what the decode
-//! returns and decides nothing about the protocol itself, so its replies are
+//! timeout as the stop seam, and [`super::search_engine`]'s decode, which
+//! never waits on a source. It sends what the decode returns and decides nothing about the protocol itself, so its replies are
 //! byte-identical to the hosted responder's.
 //!
 //! # Not here
@@ -172,13 +171,14 @@ use epics_base_rs::runtime::blocking_io::{
     DEFAULT_READ_CHUNK, SendStallOwner, is_socket_timeout, spawn_reader_pump, spawn_writer_pump,
 };
 use epics_base_rs::runtime::task::{
-    ParkToken, StackSizeClass, ThreadPriority, block_on_sync, enter_ioc_thread,
+    StackSizeClass, ThreadPriority, block_on_sync, enter_ioc_thread,
 };
 use epics_base_rs::runtime::worker_pool::{AcquireError, Worker, WorkerPool, WorkerRole};
 use tracing::{debug, warn};
 
 use super::config::PvaServerConfig;
 use super::peers::{ConnSlot, PeerEntry, PeerRegistry};
+use super::search::Claims;
 use super::search_engine::{
     Origin, SearchOutput, SearchReplier, filter_inbound, process_search_datagram, random_guid,
 };
@@ -857,7 +857,7 @@ impl BlockingPvaServer {
             .local_addr()
             .map_or(self.config.udp_port, |a| a.port());
         let replier = SearchReplier {
-            source: self.source.clone(),
+            claims: Arc::new(Claims::on_callbacks(self.source.clone())),
             tcp_port: self.config.tcp_port,
             guid: self.config.guid,
             protocol: "tcp",
@@ -1472,11 +1472,6 @@ pub(super) fn handle_udp_search_blocking<'r>(
     replier: impl Fn() -> Option<&'r SearchReplier>,
     shutdown: &AtomicBool,
 ) -> PvaResult<()> {
-    // Every datagram parks this thread on the decode, and nothing here enters
-    // a runtime, so whether it may park is asked once, here.
-    let park = ParkToken::here().ok_or_else(|| {
-        PvaError::Protocol("blocking UDP responder: thread is inside an async runtime".into())
-    })?;
     let want_pktinfo = socket.pktinfo();
     #[cfg(not(epics_embedded_target))]
     let SearchSocket { socket, role } = socket;
@@ -1531,8 +1526,7 @@ pub(super) fn handle_udp_search_blocking<'r>(
             continue;
         };
 
-        // The decode's only suspension point is the source name lookup.
-        let outputs = park.block_on(process_search_datagram(
+        let outputs = process_search_datagram(
             replier(),
             forward,
             udp_port,
@@ -1540,7 +1534,7 @@ pub(super) fn handle_udp_search_blocking<'r>(
             src,
             reply_iface_ip,
             origin,
-        ));
+        );
 
         for out in outputs {
             match out {
@@ -4170,24 +4164,6 @@ pub(super) mod tests {
         assert_eq!(from.ip(), IpAddr::from(Ipv4Addr::LOCALHOST));
     }
 
-    /// No `ParkToken` is taken under a runtime, so a responder started inside
-    /// one returns before it reads a datagram.
-    #[cfg(tokio_backend)]
-    #[test]
-    fn a_responder_inside_a_runtime_returns_before_its_first_datagram() {
-        let config = isolated_config();
-        let socket = bind_udp_search(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), &config)
-            .expect("bind the blocking search socket");
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .unwrap();
-        let _entered = rt.enter();
-        let stop = AtomicBool::new(false);
-        let res = handle_udp_search_blocking(socket, &[], 0, || None, &stop);
-        assert!(matches!(res, Err(PvaError::Protocol(_))), "{res:?}");
-    }
-
     /// A socket bound to one address cannot receive the group, so it does not
     /// forward: a unicast-flagged SEARCH is answered directly, not lost to a
     /// forward nobody receives.
@@ -4204,6 +4180,72 @@ pub(super) mod tests {
         let header = PvaHeader::decode(&mut Cursor::new(&reply)).expect("reply header");
         assert_eq!(header.command, Command::SearchResponse.code());
         stop_all(&server, accept, udp);
+    }
+
+    /// The blocking responder answers as the hosted one does: a name found
+    /// later sends nothing when found, and is answered by its next SEARCH.
+    #[test]
+    fn a_name_found_later_is_answered_by_its_next_search() {
+        use crate::server_native::search::held::HeldSource;
+        let socket = bind_udp_search(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            &isolated_config(),
+        )
+        .expect("bind the blocking search socket");
+        let search_addr = socket.local_addr().expect("search addr");
+        let source = Arc::new(HeldSource::default());
+        let replier = SearchReplier {
+            claims: Arc::new(Claims::on_callbacks(source.clone())),
+            tcp_port: 5075,
+            guid: [0; 12],
+            protocol: "tcp",
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let responder = thread::spawn({
+            let stop = stop.clone();
+            move || {
+                handle_udp_search_blocking(
+                    socket,
+                    &[],
+                    search_addr.port(),
+                    || Some(&replier),
+                    &stop,
+                )
+            }
+        });
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("requester bind");
+        let reply_port = client.local_addr().expect("requester addr").port();
+        let search = |entries: &[(u32, &str)]| {
+            let frame = PvaCodec { big_endian: false }.build_search_batch(
+                1,
+                entries,
+                [127, 0, 0, 1],
+                reply_port,
+                true,
+            );
+            client.send_to(&frame, search_addr).expect("requester send");
+        };
+        let reply_within = |within: Duration| {
+            client.set_read_timeout(Some(within)).expect("read timeout");
+            let mut buf = [0u8; 1500];
+            let (n, _) = client.recv_from(&mut buf).ok()?;
+            let (frame, _) = crate::decode::try_parse_frame(&buf[..n]).unwrap().unwrap();
+            Some(crate::decode::decode_search_response(&frame).unwrap().cids)
+        };
+
+        search(&[(1, "A"), (2, "HOLD:X")]);
+        assert_eq!(reply_within(RETIRE_BOUND), Some(vec![1]));
+        source.release.send_replace(true);
+        assert_eq!(reply_within(Duration::from_millis(300)), None);
+        search(&[(2, "HOLD:X")]);
+        assert_eq!(reply_within(RETIRE_BOUND), Some(vec![2]));
+        assert_eq!(source.lookups(b"HOLD:X"), 1);
+
+        stop.store(true, Ordering::Release);
+        responder
+            .join()
+            .unwrap()
+            .expect("responder ends at the stop");
     }
 
     /// pvxs throws out of the `Server` constructor when the collector cannot

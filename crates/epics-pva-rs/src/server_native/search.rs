@@ -8,8 +8,7 @@
 //!
 //! It lives beside the sources rather than inside `super::udp` because
 //! the TCP-circuit SEARCH handler needs exactly these three entry points
-//! (`parse_search_request`, `matched_cids_for_requester`,
-//! `build_search_response_proto`) while `udp` itself is host-only —
+//! (`parse_search_request`, `Claims`, `build_search_response_proto`) while `udp` itself is host-only —
 //! `tokio::net::UdpSocket`, `socket2`. Keeping the protocol
 //! here is what lets `tcp` compile for `armv7-rtems-eabihf`; `udp`
 //! re-exports every item so its own call sites are unchanged.
@@ -18,11 +17,19 @@
 //! SEARCH must be filtered by the requested protocol list, an established
 //! circuit must not be (pvxs `serverchan.cpp:184-244`). That policy
 //! differs per transport, so `udp::search_matched_cids` wraps
-//! `matched_cids_for_requester` with it and `tcp` calls the core
-//! directly.
+//! `Claims::of` with it and `tcp` calls it directly.
 
+use std::collections::HashMap;
+use std::future::Future;
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
+
+use epics_base_rs::runtime::task::{CallbackPriority, Reactor, spawn_background};
+use parking_lot::Mutex;
 
 use crate::proto::{
     ByteOrder, Command, PvaHeader, ReadExt, WriteExt, decode_size, decode_string_bytes,
@@ -35,7 +42,7 @@ use epics_base_rs::types::RecordName;
 // exposed pub(crate) so the TCP-circuit SEARCH handler in
 // tcp.rs can reuse this struct + the parser below. The fields are
 // read-only after parse. The TCP-circuit handler consults `queries` (through
-// `matched_cids_for_requester`), `must_reply`, `seq` and `byte_order`.
+// [`Claims::of`]), `must_reply`, `seq` and `byte_order`.
 //
 // It does NOT consult `protocols`, and that is upstream parity rather than an
 // omission: pvxs `serverchan.cpp:185-192` decodes the TCP circuit's protocol
@@ -183,37 +190,209 @@ pub(crate) fn parse_search_request(frame: &[u8]) -> Option<SearchRequest> {
     })
 }
 
-/// Name-match core: the CIDs in `req` whose names this server will answer
-/// for `requester`, WITHOUT the transport-protocol gate. This is the rule
-/// pvxs applies on an established TCP circuit — `handle_SEARCH` parses the
-/// protocol strings into `foundtcp` but never consults it before calling
-/// every source's `onSearch` (serverchan.cpp:184-244). The transport was
-/// already negotiated when the circuit opened, so a SEARCH payload's
-/// protocol list does not re-gate matches on that circuit.
+/// How long an answer found in the background is kept for its requester's
+/// next SEARCH of the name: the longest a pvxs client waits between two
+/// searches of a channel, 30 buckets of 1 s (`client.cpp:40,45`).
+const ANSWER_KEPT: Duration = Duration::from_secs(30);
+
+/// The most lookups one [`Claims`] keeps going in the background.
+pub(crate) const LOOKUPS_IN_BACKGROUND: usize = 4096;
+
+/// What a server claims in answer to a SEARCH, decided while handling the
+/// SEARCH, as pvxs decides it (`server.cpp:654-748`, `serverchan.cpp:184-244`).
+/// A name the source answers on the spot is claimed or not at once. For any
+/// other the lookup goes on in the background, one per requester and name,
+/// nothing is claimed for it, and its answer is kept for that requester's
+/// next SEARCH of the name, which takes it.
 ///
-/// The UDP responders need the protocol gate (a broadcast SEARCH must not
-/// pull a `found=1` from a server that does not speak the requested
-/// transport), so `udp::search_matched_cids` wraps this with that gate. The
-/// TCP-circuit handler calls this directly. Splitting the gate out keeps
-/// the per-query `searchable_from` rule (endpoint-scoped advertisement,
-/// pvxs `Search::source()`) shared across all three responders while the
-/// protocol policy differs by transport.
-pub(crate) async fn matched_cids_for_requester(
-    source: &DynSource,
-    req: &SearchRequest,
-    requester: SocketAddr,
-) -> Vec<u32> {
-    let mut matched = Vec::with_capacity(req.queries.len());
-    for (cid, name) in &req.queries {
-        // Endpoint-scoped advertisement: a source may claim a name only
-        // for some requesters (pvxs `Search::source()`). The `requester`
-        // is the SEARCH's resolved reply destination for UDP and the
-        // established peer for TCP-circuit search.
-        if source.searchable_from(name, requester).await {
-            matched.push(*cid);
+/// The requester is the SEARCH's resolved reply destination for UDP and the
+/// established peer for a TCP circuit; pvxs fills `Search::source` with it
+/// (`server.cpp:674-704`, `serverchan.cpp:197-222`), and a source may scope
+/// its answer by it through `searchable_from`.
+pub(crate) struct Claims {
+    source: DynSource,
+    book: Arc<Mutex<Book>>,
+    spawn: Spawn,
+}
+
+/// Runs a [`Claims`]'s background lookups.
+type Spawn = Box<dyn Fn(Pin<Box<dyn Future<Output = ()> + Send>>) + Send + Sync>;
+
+impl Claims {
+    /// Background lookups on `reactor`.
+    pub(crate) fn on(source: DynSource, reactor: Reactor) -> Self {
+        Self::with(
+            source,
+            Box::new(move |lookup| {
+                reactor.spawn(lookup);
+            }),
+        )
+    }
+
+    /// Background lookups on the callback pool's middle band, where an
+    /// exec-backend [`Reactor`] puts them: for a blocking driver, which
+    /// enters no runtime.
+    pub(crate) fn on_callbacks(source: DynSource) -> Self {
+        Self::with(
+            source,
+            Box::new(|lookup| {
+                spawn_background(CallbackPriority::Medium, lookup);
+            }),
+        )
+    }
+
+    fn with(source: DynSource, spawn: Spawn) -> Self {
+        Self {
+            source,
+            book: Arc::new(Mutex::new(Book::default())),
+            spawn,
         }
     }
-    matched
+
+    #[cfg(tokio_backend)]
+    pub(crate) fn source(&self) -> &DynSource {
+        &self.source
+    }
+
+    /// The CIDs of `req` claimed for `requester` now, in request order. A
+    /// name listed under several CIDs is decided once, for all of them.
+    pub(crate) fn of(&self, req: &SearchRequest, requester: SocketAddr) -> Vec<u32> {
+        let mut decided: HashMap<&RecordName, bool> = HashMap::new();
+        req.queries
+            .iter()
+            .filter(|(_, name)| {
+                *decided
+                    .entry(name)
+                    .or_insert_with(|| self.claims(name, requester))
+            })
+            .map(|(cid, _)| *cid)
+            .collect()
+    }
+
+    fn claims(&self, name: &RecordName, requester: SocketAddr) -> bool {
+        let key = (requester, name.clone());
+        if let Some(claimed) = self.book.lock().answer(&key) {
+            return claimed;
+        }
+        let mut lookup = {
+            let (source, name) = (self.source.clone(), name.clone());
+            Box::pin(async move { source.searchable_from(&name, requester).await })
+        };
+        match poll_now(lookup.as_mut()) {
+            Poll::Ready(claimed) => claimed,
+            Poll::Pending => {
+                if let Some(running) = Running::start(&self.book, key) {
+                    (self.spawn)(Box::pin(async move { running.done(lookup.await) }));
+                }
+                false
+            }
+        }
+    }
+}
+
+/// Poll `lookup` once, outside tokio's coop budget: a spent budget would make
+/// an answer that is ready read as one still to come.
+#[cfg(tokio_backend)]
+fn poll_now<F: Future<Output = bool> + ?Sized>(lookup: Pin<&mut F>) -> Poll<bool> {
+    std::pin::pin!(tokio::task::unconstrained(lookup)).poll(&mut Context::from_waker(Waker::noop()))
+}
+
+#[cfg(exec_backend)]
+fn poll_now<F: Future<Output = bool> + ?Sized>(lookup: Pin<&mut F>) -> Poll<bool> {
+    lookup.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// A requester's lookup of a name.
+type LookupKey = (SocketAddr, RecordName);
+
+#[derive(Default)]
+struct Book {
+    lookups: HashMap<LookupKey, Lookup>,
+    running: usize,
+    swept: Option<Instant>,
+}
+
+enum Lookup {
+    Running,
+    Answered { claimed: bool, at: Instant },
+}
+
+impl Book {
+    /// What a SEARCH of `key` is told from the background: the answer kept
+    /// for it, taken; not claimed while its lookup runs; `None` when there
+    /// is neither.
+    fn answer(&mut self, key: &LookupKey) -> Option<bool> {
+        match self.lookups.get(key)? {
+            Lookup::Running => Some(false),
+            &Lookup::Answered { claimed, at } => {
+                self.lookups.remove(key);
+                (at.elapsed() < ANSWER_KEPT).then_some(claimed)
+            }
+        }
+    }
+
+    /// Forget the answers kept past [`ANSWER_KEPT`], at most once a second.
+    fn sweep(&mut self) {
+        let now = Instant::now();
+        if self
+            .swept
+            .is_some_and(|swept| now - swept < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.swept = Some(now);
+        self.lookups.retain(|_, lookup| match lookup {
+            Lookup::Running => true,
+            Lookup::Answered { at, .. } => now - *at < ANSWER_KEPT,
+        });
+    }
+}
+
+/// A background lookup's place in its [`Book`], which its end writes: the
+/// answer when it finished, nothing when it was dropped first.
+struct Running {
+    book: Arc<Mutex<Book>>,
+    key: LookupKey,
+    claimed: Option<bool>,
+}
+
+impl Running {
+    /// `key`'s place, unless [`LOOKUPS_IN_BACKGROUND`] lookups run.
+    fn start(book: &Arc<Mutex<Book>>, key: LookupKey) -> Option<Self> {
+        let mut entries = book.lock();
+        entries.sweep();
+        if entries.running >= LOOKUPS_IN_BACKGROUND {
+            return None;
+        }
+        entries.running += 1;
+        entries.lookups.insert(key.clone(), Lookup::Running);
+        Some(Self {
+            book: book.clone(),
+            key,
+            claimed: None,
+        })
+    }
+
+    fn done(mut self, claimed: bool) {
+        self.claimed = Some(claimed);
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut book = self.book.lock();
+        book.running -= 1;
+        match self.claimed {
+            Some(claimed) => {
+                let at = Instant::now();
+                book.lookups
+                    .insert(self.key.clone(), Lookup::Answered { claimed, at });
+            }
+            None => {
+                book.lookups.remove(&self.key);
+            }
+        }
+    }
 }
 
 /// Build a SEARCH_RESPONSE frame with explicit protocol name.
@@ -256,4 +435,111 @@ pub(crate) fn build_search_response_proto(
     header.write_into(&mut out);
     out.extend_from_slice(&payload);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::held::HeldSource;
+    use super::*;
+
+    /// A name listed under two CIDs gets one answer for both: the one kept
+    /// from the background, which the first would otherwise take from the
+    /// second.
+    #[test]
+    fn a_name_under_two_cids_is_decided_once() {
+        type Lookup = Pin<Box<dyn Future<Output = ()> + Send>>;
+        let source = Arc::new(HeldSource::default());
+        let started: Arc<Mutex<Vec<Lookup>>> = Arc::default();
+        let claims = Claims::with(source.clone(), {
+            let started = started.clone();
+            Box::new(move |lookup| started.lock().push(lookup))
+        });
+        let req = SearchRequest {
+            seq: 1,
+            byte_order: ByteOrder::Little,
+            queries: vec![(1, "HOLD:a".into()), (2, "HOLD:a".into())],
+            reply_addr: None,
+            reply_port: 0,
+            must_reply: false,
+            protocols: vec![b"tcp".to_vec()],
+            consumed: 0,
+        };
+        let requester = SocketAddr::from((Ipv4Addr::LOCALHOST, 5075));
+
+        assert_eq!(claims.of(&req, requester), Vec::<u32>::new());
+        source.release.send_replace(true);
+        for mut lookup in started.lock().drain(..) {
+            assert!(
+                lookup
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_ready()
+            );
+        }
+        source.release.send_replace(false);
+
+        assert_eq!(claims.of(&req, requester), [1, 2]);
+        assert_eq!(source.lookups(b"HOLD:a"), 1);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod held {
+    use super::*;
+    use crate::server_native::source::{ChannelSource, MonitorStream, OpError};
+
+    /// Claims every name: one starting "HOLD:" once `release` holds true, any
+    /// other on the first poll. Counts each name's lookups.
+    #[derive(Default)]
+    pub(crate) struct HeldSource {
+        pub(crate) release: tokio::sync::watch::Sender<bool>,
+        lookups: Mutex<HashMap<Vec<u8>, usize>>,
+    }
+
+    impl HeldSource {
+        pub(crate) fn lookups(&self, prefix: &[u8]) -> usize {
+            let lookups = self.lookups.lock();
+            lookups
+                .iter()
+                .filter(|(name, _)| name.starts_with(prefix))
+                .map(|(_, n)| n)
+                .sum()
+        }
+    }
+
+    impl ChannelSource for HeldSource {
+        fn list_pvs(&self) -> Vec<RecordName> {
+            Vec::new()
+        }
+        async fn has_pv(&self, _name: &[u8]) -> bool {
+            false
+        }
+        async fn searchable_from(&self, name: &[u8], _requester: SocketAddr) -> bool {
+            *self.lookups.lock().entry(name.to_vec()).or_default() += 1;
+            if name.starts_with(b"HOLD:") {
+                let mut release = self.release.subscribe();
+                let _ = release.wait_for(|released| *released).await;
+            }
+            true
+        }
+        async fn get_introspection(&self, _name: &[u8]) -> Option<crate::pvdata::FieldDesc> {
+            None
+        }
+        async fn get_value(&self, _name: &[u8]) -> Option<crate::pvdata::PvField> {
+            None
+        }
+        async fn put_value(
+            &self,
+            _name: &[u8],
+            _value: crate::pvdata::PvField,
+        ) -> Result<(), OpError> {
+            Err("read-only".into())
+        }
+        async fn is_writable(&self, _name: &[u8]) -> bool {
+            false
+        }
+        async fn subscribe(&self, _name: &[u8]) -> Option<MonitorStream<crate::pvdata::PvField>> {
+            None
+        }
+    }
 }

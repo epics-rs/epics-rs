@@ -23,6 +23,7 @@
 
 use std::io::{self, Cursor};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
+use std::sync::Arc;
 
 use epics_base_rs::net::ORIGIN_TAG_MCAST_GROUP;
 use tracing::debug;
@@ -30,10 +31,7 @@ use tracing::debug;
 use crate::codec::PvaCodec;
 use crate::proto::{ByteOrder, PvaHeader, ip_to_bytes};
 
-use super::search::{
-    SearchRequest, build_search_response_proto, matched_cids_for_requester, parse_search_request,
-};
-use super::source::DynSource;
+use super::search::{Claims, SearchRequest, build_search_response_proto, parse_search_request};
 /// Generate a 12-byte server GUID from the platform's entropy source.
 ///
 /// pvxs `Server::Pvt::randomGUID` parity (commit ca594f40 "server: randomize
@@ -346,7 +344,7 @@ pub(crate) fn send_from_v4<S: std::os::fd::AsFd>(
 /// (`server.cpp:555-599`). A bound collector reads without one.
 #[derive(Clone)]
 pub(crate) struct SearchReplier {
-    pub(crate) source: DynSource,
+    pub(crate) claims: Arc<Claims>,
     /// The port advertised for `protocol`.
     pub(crate) tcp_port: u16,
     pub(crate) guid: [u8; 12],
@@ -385,7 +383,7 @@ pub(crate) struct SearchReplier {
 ///
 /// `replier` is `None` until the server starts: the forward is still
 /// decided, and nothing is answered.
-pub(crate) async fn process_search_datagram(
+pub(crate) fn process_search_datagram(
     replier: Option<&SearchReplier>,
     forward: bool,
     udp_port: u16,
@@ -408,7 +406,7 @@ pub(crate) async fn process_search_datagram(
         }
     }
     let Some(SearchReplier {
-        source,
+        claims,
         tcp_port,
         guid,
         protocol,
@@ -463,7 +461,7 @@ pub(crate) async fn process_search_datagram(
                 // The requester endpoint is the resolved reply
                 // destination (pvxs fills Search::source from
                 // msg.replyDest, src/server.cpp:674-704).
-                let matched_cids = search_matched_cids(source, &req, protocol, reply_dest).await;
+                let matched_cids = search_matched_cids(claims, &req, protocol, reply_dest);
                 // pvxs `src/server.cpp:715-717`: when `nreply==0` AND the
                 // SEARCH header did not set `MustReply`, drop the
                 // SEARCH silently. Honouring `MustReply` even with
@@ -520,7 +518,7 @@ pub(crate) async fn process_search_datagram(
 /// The CIDs in `req` whose names this server will answer, gated by the
 /// advertised transport protocol — the match rule shared by the v4 UDP
 /// and v6 UDP SEARCH responders (the TCP-circuit responder calls the
-/// ungated [`matched_cids_for_requester`] directly, mirroring pvxs
+/// ungated [`Claims::of`] directly, mirroring pvxs
 /// `serverchan.cpp` which does not re-gate on an established circuit).
 ///
 /// pvxs `udp_collector.cpp:411-441` starts `protoTCP=false`, sets it true
@@ -542,8 +540,8 @@ pub(crate) async fn process_search_datagram(
 /// established peer (TCP circuit); it is forwarded to
 /// [`ChannelSource::searchable_from`](crate::server_native::ChannelSource::searchable_from) so a source can scope
 /// advertisement by client endpoint (pvxs `Search::source()`).
-pub(crate) async fn search_matched_cids(
-    source: &DynSource,
+pub(crate) fn search_matched_cids(
+    claims: &Claims,
     req: &SearchRequest,
     protocol: &str,
     requester: SocketAddr,
@@ -562,7 +560,7 @@ pub(crate) async fn search_matched_cids(
     if !protocol_ok {
         return Vec::new();
     }
-    matched_cids_for_requester(source, req, requester).await
+    claims.of(req, requester)
 }
 
 /// How a SEARCH packet reached us. Mirrors pvxs `udp_collector.cpp`'s
@@ -1226,8 +1224,8 @@ mod tests {
 
     /// A message claiming more than the datagram holds ends the datagram,
     /// however close to `u32::MAX` its length is.
-    #[epics_macros_rs::epics_test]
-    async fn a_message_longer_than_its_datagram_ends_it() {
+    #[test]
+    fn a_message_longer_than_its_datagram_ends_it() {
         for len in [0xFFFF_FFF8u32, 0xFFFF_FFFF] {
             let mut wire = vec![0xCA, 0x02, 0x00, 0x00];
             wire.extend_from_slice(&len.to_le_bytes());
@@ -1240,8 +1238,7 @@ mod tests {
                 "127.0.0.1:5076".parse().unwrap(),
                 Ipv4Addr::LOCALHOST,
                 Origin::Direct,
-            )
-            .await;
+            );
             assert!(out.is_empty(), "length {len:#x}");
         }
     }

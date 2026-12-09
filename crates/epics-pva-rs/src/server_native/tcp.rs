@@ -49,6 +49,7 @@ use crate::pvdata::encode::{
 use crate::pvdata::{FieldDesc, NoConvert, PvField, RpcReply};
 
 use super::config::PvaServerConfig;
+use super::search::Claims;
 use super::source::{ChannelControl, ChannelInvalidator, DynSource, MonitorStream, OpError};
 use crate::liveness_clock::LivenessClock;
 
@@ -5342,6 +5343,7 @@ pub(super) async fn handle_connection_io(
     // the waiting tasks back to this loop — the only owner of the channel
     // table, so the only place a parked INIT can be replayed or refused.
     let (park_ready_tx, mut park_ready_rx) = mpsc::unbounded_channel::<ParkReady>();
+    let mut claims: Option<Claims> = None;
     // Drive the read loop inside a block so EVERY exit path funnels
     // through the channel-close fan-out below: the writer-died
     // `return Ok(())`, any `?`-propagated decode/IO error, and the
@@ -6150,7 +6152,9 @@ pub(super) async fn handle_connection_io(
                     // had no arm here and the frame fell through to
                     // the silent default — the redirector hung waiting
                     // for SEARCH_RESPONSE.
-                    handle_tcp_search(&source, &frame, &tx, &config, peer, local_port).await?;
+                    let claims =
+                        claims.get_or_insert_with(|| Claims::on(source.clone(), reactor.clone()));
+                    handle_tcp_search(claims, &frame, &tx, &config, peer, local_port).await?;
                 }
                 Some(Command::DestroyRequest) => {
                     handle_destroy_request(&frame, &mut channels)?;
@@ -7032,7 +7036,7 @@ fn handle_destroy_request(frame: &Frame, channels: &mut ChannelTable) -> PvaResu
 /// SEARCH_RESPONSE goes back on the same TCP connection (server-
 /// direction bit set).
 async fn handle_tcp_search(
-    source: &DynSource,
+    claims: &Claims,
     frame: &Frame,
     tx: &SrvTx,
     config: &PvaServerConfig,
@@ -7088,7 +7092,7 @@ async fn handle_tcp_search(
     // requested transport). pvxs fills `Search::source` from the TCP peer
     // (serverchan.cpp:197-222), so a source can still scope advertisement
     // by the established peer endpoint via `searchable_from`.
-    let matched = super::search::matched_cids_for_requester(source, &req, peer).await;
+    let matched = claims.of(&req, peer);
     // pvxs `serverchan.cpp:230-231`: emit the response only when
     // there's a match OR MustReply was set. Skip otherwise to
     // avoid leaking server presence on every probe.
@@ -15972,6 +15976,7 @@ mod tests {
         let shared = SharedSource::new();
         shared.add("MY:PV", SharedPV::new());
         let source: DynSource = Arc::new(shared);
+        let claims = Claims::on_callbacks(source);
         // Plaintext TCP server: tls = None, so `protocol` == "tcp", while
         // the SEARCH below advertises only "tls".
         let config = PvaServerConfig::default();
@@ -15985,7 +15990,7 @@ mod tests {
         let body = build_search_body(order, 7, 0x00, &["tls"], &[(42, "MY:PV")]);
         let frame = synth_frame(Command::Search, order, body);
         let (tx, mut rx) = test_srv_tx(8);
-        handle_tcp_search(&source, &frame, &tx, &config, peer, 5075)
+        handle_tcp_search(&claims, &frame, &tx, &config, peer, 5075)
             .await
             .expect("handle_tcp_search must succeed");
         let raw = rx
@@ -16006,7 +16011,7 @@ mod tests {
         let body = build_search_body(order, 9, 0x01, &["tls"], &[(43, "MY:PV")]);
         let frame = synth_frame(Command::Search, order, body);
         let (tx, mut rx) = test_srv_tx(8);
-        handle_tcp_search(&source, &frame, &tx, &config, peer, 5075)
+        handle_tcp_search(&claims, &frame, &tx, &config, peer, 5075)
             .await
             .expect("handle_tcp_search must succeed");
         let raw = rx
@@ -16039,19 +16044,63 @@ mod tests {
         let shared = SharedSource::new();
         shared.add("MY:PV", SharedPV::new());
         let source: DynSource = Arc::new(shared);
+        let claims = Claims::on_callbacks(source);
         let config = PvaServerConfig::default();
         let peer: SocketAddr = "127.0.0.1:34567".parse().unwrap();
 
         let body = build_search_body(order, 11, 0x00, &["tls"], &[(50, "OTHER:PV")]);
         let frame = synth_frame(Command::Search, order, body);
         let (tx, mut rx) = test_srv_tx(8);
-        handle_tcp_search(&source, &frame, &tx, &config, peer, 5075)
+        handle_tcp_search(&claims, &frame, &tx, &config, peer, 5075)
             .await
             .expect("handle_tcp_search must succeed");
         assert!(
             rx.try_recv().is_err(),
             "an unmatched name with no MustReply must not emit a SEARCH_RESPONSE"
         );
+    }
+
+    /// A TCP SEARCH is answered as a UDP one is: a name found later sends
+    /// nothing when found, and is answered by the circuit's next SEARCH of it.
+    #[epics_macros_rs::epics_test]
+    async fn tcp_search_answers_a_name_found_later_on_its_next_search() {
+        use crate::decode::{decode_search_response, try_parse_frame};
+        use crate::server_native::search::held::HeldSource;
+
+        let order = ByteOrder::Little;
+        let source = Arc::new(HeldSource::default());
+        let claims = Claims::on_callbacks(source.clone());
+        let config = PvaServerConfig::default();
+        let peer: SocketAddr = "127.0.0.1:34567".parse().unwrap();
+        let (tx, mut rx) = test_srv_tx(8);
+        let search = |cids: &[(u32, &str)]| {
+            synth_frame(
+                Command::Search,
+                order,
+                build_search_body(order, 11, 0x00, &["tcp"], cids),
+            )
+        };
+        let mut claimed = || {
+            let raw = rx.try_recv().ok()?;
+            let (frame, _) = try_parse_frame(&raw).unwrap().unwrap();
+            Some(decode_search_response(&frame).unwrap().cids)
+        };
+
+        let frame = search(&[(50, "HOLD:X"), (51, "A")]);
+        handle_tcp_search(&claims, &frame, &tx, &config, peer, 5075)
+            .await
+            .unwrap();
+        assert_eq!(claimed(), Some(vec![51]));
+        source.release.send_replace(true);
+        // absence-window: a reply the released lookup sent of itself lands here.
+        epics_base_rs::runtime::task::sleep(Duration::from_millis(300)).await;
+        assert_eq!(claimed(), None);
+        let frame = search(&[(50, "HOLD:X")]);
+        handle_tcp_search(&claims, &frame, &tx, &config, peer, 5075)
+            .await
+            .unwrap();
+        assert_eq!(claimed(), Some(vec![50]));
+        assert_eq!(source.lookups(b"HOLD:X"), 1);
     }
 
     #[test]

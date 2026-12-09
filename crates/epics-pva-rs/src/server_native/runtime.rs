@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::error::{PvaError, PvaResult};
 
+use super::search::Claims;
 use super::search_engine::ServerInterfaces;
 use super::serv_iface::tcp_bind_addresses;
 use super::source::{ChannelInvalidator, ChannelSource, ChannelSourceObj, DynSource};
@@ -717,7 +718,11 @@ impl BoundPvaServer {
         // A send fails only when the responders have ended, which
         // `udp_handle` reports.
         let _ = udp_start.send(Some(SearchReplier {
-            source: dyn_source.clone(),
+            claims: Arc::new(Claims::on(
+                dyn_source.clone(),
+                epics_base_rs::runtime::task::Reactor::current()
+                    .expect("PvaServer::start spawns on the runtime it is entered on"),
+            )),
             tcp_port: advertised_tcp_port,
             guid,
             protocol,

@@ -28,7 +28,8 @@ use super::types::{CircuitIo, Installation, TransportCommand};
 ///
 /// - `items` — values and errors in arrival order. Each is boxed on its
 ///   own, so a subscription holds memory for what it has queued, not for
-///   its capacity.
+///   its capacity, and for one box more: the last one taken, which the
+///   next arrival is written into.
 /// - `merge` — off, or coalescing with the merge slot open or closed: on
 ///   from the arrival that finds `capacity` queued until the take that
 ///   empties `items`.
@@ -105,6 +106,9 @@ struct QueueInner {
     items: VecDeque<Queued>,
     capacity: usize,
     merge: Merge,
+    /// The box of the entry taken last, for the next arrival. Its value is
+    /// never read.
+    spare: Option<Box<CaResult<Snapshot>>>,
     /// INVARIANT: `Some` ⟹ `paused` and not `tx_gone`.
     gated: Option<(u64, Box<Snapshot>)>,
     paused: bool,
@@ -139,6 +143,7 @@ impl QueueInner {
             items: VecDeque::new(),
             capacity,
             merge: Merge::Off,
+            spare: None,
             gated: None,
             paused: false,
             tx_gone: false,
@@ -194,20 +199,31 @@ impl QueueInner {
         if matches!(entry, Err(CaError::Disconnected)) {
             return self.push_disconnect(generation);
         }
-        let entry = Queued {
-            generation,
-            msg: Box::new(entry),
-        };
         if self.has_room() {
-            self.items.push_back(entry);
+            self.append(generation, entry);
             return MonitorDeliveryOutcome::Delivered;
         }
         match self.items.back_mut() {
-            Some(newest) if self.merge == Merge::Open => *newest = entry,
-            _ => self.items.push_back(entry),
+            Some(newest) if self.merge == Merge::Open => {
+                newest.generation = generation;
+                *newest.msg = entry;
+            }
+            _ => self.append(generation, entry),
         }
         self.merge = Merge::Open;
         MonitorDeliveryOutcome::Slotted
+    }
+
+    /// Queue `msg` last, in the spare box if there is one.
+    fn append(&mut self, generation: u64, msg: CaResult<Snapshot>) {
+        let msg = match self.spare.take() {
+            Some(mut spare) => {
+                *spare = msg;
+                spare
+            }
+            None => Box::new(msg),
+        };
+        self.items.push_back(Queued { generation, msg });
     }
 
     /// The disconnect error (I2), never replaced; one not yet taken stands
@@ -227,10 +243,7 @@ impl QueueInner {
             self.merge = Merge::Closed;
             MonitorDeliveryOutcome::Slotted
         };
-        self.items.push_back(Queued {
-            generation,
-            msg: Box::new(Err(CaError::Disconnected)),
-        });
+        self.append(generation, Err(CaError::Disconnected));
         outcome
     }
 
@@ -250,11 +263,13 @@ impl QueueInner {
         if self.items.front()?.generation > sent {
             return None;
         }
-        let item = self.items.pop_front()?;
+        let Queued { mut msg, .. } = self.items.pop_front()?;
         if self.items.is_empty() {
             self.merge = Merge::Off;
         }
-        Some(*item.msg)
+        let taken = std::mem::replace(&mut *msg, Err(CaError::Disconnected));
+        self.spare = Some(msg);
+        Some(taken)
     }
 }
 
@@ -362,7 +377,13 @@ impl QueueTx {
             return MonitorDeliveryOutcome::ConsumerGone;
         }
         if g.paused {
-            g.gated = Some((generation, Box::new(snapshot)));
+            match &mut g.gated {
+                Some((held, value)) => {
+                    *held = generation;
+                    **value = snapshot;
+                }
+                None => g.gated = Some((generation, Box::new(snapshot))),
+            }
             return MonitorDeliveryOutcome::Slotted;
         }
         let outcome = g.push(generation, Ok(snapshot));
@@ -462,6 +483,7 @@ impl Drop for QueueRx {
         let mut g = self.0.lock();
         g.rx_gone = true;
         g.items.clear();
+        g.spare = None;
         g.merge = Merge::Off;
         g.gated = None;
         g.reader = Reader::Running(None);

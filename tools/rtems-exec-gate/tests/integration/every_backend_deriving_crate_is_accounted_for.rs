@@ -273,6 +273,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-ca-rs",
+        "tests/alloc/a_monitor_update_allocates_nothing_on_the_client.rs",
+    ),
+    (
+        "epics-ca-rs",
         "tests/alloc/a_network_ca_inp_count_allocates_nothing.rs",
     ),
     (

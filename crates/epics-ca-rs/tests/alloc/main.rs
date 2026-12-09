@@ -6,5 +6,6 @@
 #[global_allocator]
 static GLOBAL: alloc_count::Counting = alloc_count::Counting;
 
+mod a_monitor_update_allocates_nothing_on_the_client;
 mod a_network_ca_inp_count_allocates_nothing;
 mod scan_thread_monitor_post_allocates_nothing;

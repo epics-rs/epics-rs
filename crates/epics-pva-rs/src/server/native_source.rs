@@ -1734,6 +1734,7 @@ impl ChannelSource for PvDatabaseSource {
             initial,
             updates,
             on_start,
+            rights: crate::server_native::source::RightsChanges::Polled,
         })
     }
 
@@ -2229,6 +2230,7 @@ fn marked_update(
         value: ring.post(&LogLeaves::of_event(&ev, value, nsec_mask)),
         marked: Some(marked),
         type_changed: false,
+        rights_changed: false,
         overrun: Vec::new(),
     })
 }

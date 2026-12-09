@@ -2779,6 +2779,10 @@ impl crate::server_native::shared_pv::SquashTail for QueuedUpdate {
     fn is_terminal(&self) -> bool {
         self.update.type_changed
     }
+
+    fn is_rights_change(&self) -> bool {
+        self.update.rights_changed
+    }
 }
 
 /// The op's queue (pvxs `MonitorOp::queue`) as the server holds it. For a
@@ -2997,6 +3001,13 @@ impl MonitorQueue {
     /// MONITOR FINISH) always queue; anything else must pass `testmask`
     /// (`pvrequest.cpp:73-92`) — at least one marked bit inside `pvMask`.
     fn push(&mut self, ev: crate::server_native::MonitorUpdate) -> bool {
+        if ev.rights_changed {
+            self.queue.push(QueuedUpdate {
+                update: ev,
+                changed: Arc::new(BitSet::new()),
+            });
+            return true;
+        }
         let changed = self.request.wire_changed(&ev);
         if !(self.first || ev.type_changed || !changed.is_empty()) {
             return false;
@@ -3049,7 +3060,11 @@ impl RawMonitorQueue {
     }
 
     fn push(&mut self, ev: crate::server_native::RawMonitorEvent) {
-        if std::mem::take(&mut self.first) || ev.type_changed || raw_marks_something(&ev) {
+        if ev.rights_changed
+            || std::mem::take(&mut self.first)
+            || ev.type_changed
+            || raw_marks_something(&ev)
+        {
             self.queue.push(ev);
         }
     }
@@ -3060,6 +3075,76 @@ impl RawMonitorQueue {
 
     fn pop(&mut self) -> Option<crate::server_native::RawMonitorEvent> {
         self.queue.pop()
+    }
+}
+
+/// A MONITOR subscriber's read right: the gate version it was last checked
+/// at, and how its source tells it of a later change.
+struct ReadRight {
+    checked_at: u64,
+    changes: crate::server_native::source::RightsChanges,
+}
+
+impl ReadRight {
+    /// Whether read access holds with the gate at `at`, checked again only
+    /// when the gate moved since the last check.
+    async fn holds_at(
+        &mut self,
+        src: &DynSource,
+        pv_name: &RecordName,
+        ctx: &crate::server_native::source::ChannelContext,
+        at: u64,
+    ) -> bool {
+        if at == self.checked_at {
+            return true;
+        }
+        if src.revalidate_read(pv_name, ctx.clone()).await.is_none() {
+            return false;
+        }
+        self.checked_at = at;
+        true
+    }
+
+    /// Before the seed, for a change no marker carries: one made before the
+    /// subscription registered.
+    async fn holds_at_start(
+        &mut self,
+        src: &DynSource,
+        pv_name: &RecordName,
+        ctx: &crate::server_native::source::ChannelContext,
+    ) -> bool {
+        use crate::server_native::source::RightsChanges;
+        match self.changes {
+            RightsChanges::InStream { stale_check } => {
+                !stale_check || src.revalidate_read(pv_name, ctx.clone()).await.is_some()
+            }
+            RightsChanges::Polled => {
+                let at = src.access_gate().acl_version();
+                self.holds_at(src, pv_name, ctx, at).await
+            }
+        }
+    }
+
+    /// As the subscriber takes the next element: at a rights-change marker,
+    /// and at any update of a polled source once the gate moved.
+    async fn holds_for(
+        &mut self,
+        rights_changed: bool,
+        src: &DynSource,
+        pv_name: &RecordName,
+        ctx: &crate::server_native::source::ChannelContext,
+    ) -> bool {
+        use crate::server_native::source::RightsChanges;
+        if rights_changed {
+            return src.revalidate_read(pv_name, ctx.clone()).await.is_some();
+        }
+        match self.changes {
+            RightsChanges::InStream { .. } => true,
+            RightsChanges::Polled => {
+                let at = src.access_gate().acl_version();
+                self.holds_at(src, pv_name, ctx, at).await
+            }
+        }
     }
 }
 
@@ -3203,10 +3288,8 @@ fn monitor_subscriber(
             let mut exec = ExecWatch::new(loop_exec_rx);
 
             // Version capture must precede the check (an older-or-equal captured
-            // version => loop re-checks on the next event after a reload).
-            let mon_acl_version_at_subscribe_cell = Arc::new(std::sync::atomic::AtomicU64::new(
-                src.access_gate().acl_version(),
-            ));
+            // version => the subscriber re-checks after a reload).
+            let checked_at = src.access_gate().acl_version();
             let mon_checked = src
                 .access_gate()
                 .check_with_roles(
@@ -3249,7 +3332,12 @@ fn monitor_subscriber(
                     // raw fast path is the fanout gateway, gated per (name, ctx) via
                     // `notify_monitor_start`, not per op — no per-op gate.
                     on_start: _,
+                    rights,
                 } = seed_raw;
+                let mut right = ReadRight {
+                    checked_at,
+                    changes: rights,
+                };
                 // Revalidate ACL before seeding (a reload between subscribe and here
                 // could flip to NoAccess). Unlike the source-close FINISH in the loop
                 // below, this ACL-deny FINISH is deliberately NOT Executing-gated: an
@@ -3258,21 +3346,10 @@ fn monitor_subscriber(
                 // prompt-close-on-revocation), whereas a lifecycle source-close holds
                 // backlog+finish until START. Do NOT "align" this to hold — that would
                 // keep an ACL-revoked subscription alive.
-                let live_v0 = src.access_gate().acl_version();
-                if live_v0
-                    != mon_acl_version_at_subscribe_cell.load(std::sync::atomic::Ordering::Acquire)
-                {
-                    if src
-                        .revalidate_read(&pv_name, mon_ctx.clone())
-                        .await
-                        .is_none()
-                    {
-                        let finish = build_monitor_finish(ioid, order_now());
-                        fin.reply(&tx_clone, finish).await;
-                        return;
-                    }
-                    mon_acl_version_at_subscribe_cell
-                        .store(live_v0, std::sync::atomic::Ordering::Release);
+                if !right.holds_at_start(&src, &pv_name, &mon_ctx).await {
+                    let finish = build_monitor_finish(ioid, order_now());
+                    fin.reply(&tx_clone, finish).await;
+                    return;
                 }
                 let drains = rx_raw.drain_bound().is_some();
                 let mut pending = RawMonitorQueue {
@@ -3315,27 +3392,17 @@ fn monitor_subscriber(
                     }
                     if executing && has_work {
                         let ev = pending.pop().expect("has_work => pending is set");
-                        if ev.type_changed {
+                        if ev.type_changed
+                            || !right
+                                .holds_for(ev.rights_changed, &src, &pv_name, &mon_ctx)
+                                .await
+                        {
                             let finish = build_monitor_finish(ioid, order_now());
                             fin.reply(&tx_clone, finish).await;
                             return;
                         }
-                        let live_v = src.access_gate().acl_version();
-                        if live_v
-                            != mon_acl_version_at_subscribe_cell
-                                .load(std::sync::atomic::Ordering::Acquire)
-                        {
-                            if src
-                                .revalidate_read(&pv_name, mon_ctx.clone())
-                                .await
-                                .is_none()
-                            {
-                                let finish = build_monitor_finish(ioid, order_now());
-                                fin.reply(&tx_clone, finish).await;
-                                return;
-                            }
-                            mon_acl_version_at_subscribe_cell
-                                .store(live_v, std::sync::atomic::Ordering::Release);
+                        if ev.rights_changed {
+                            continue;
                         }
                         let payload = match raw_monitor_frame(ioid, &intro_clone, &ev, order_now())
                         {
@@ -3400,7 +3467,12 @@ fn monitor_subscriber(
                 initial: seed_initial,
                 updates: mut rx,
                 on_start: seed_on_start,
+                rights,
             } = seed;
+            let mut right = ReadRight {
+                checked_at,
+                changes: rights,
+            };
             rx.report_into(&mon_stat);
             // Owned by this loop rather than a task of its own; the
             // unconditional first application happens here, where the spawn
@@ -3436,21 +3508,10 @@ fn monitor_subscriber(
                 // pre-loop revalidate: a security revocation closes the monitor even
                 // while Idle, unlike the lifecycle source-close FINISH which holds
                 // backlog+finish until START.
-                let live_v0 = src.access_gate().acl_version();
-                if live_v0
-                    != mon_acl_version_at_subscribe_cell.load(std::sync::atomic::Ordering::Acquire)
-                {
-                    if src
-                        .revalidate_read(&pv_name, mon_ctx.clone())
-                        .await
-                        .is_none()
-                    {
-                        let finish = build_monitor_finish(ioid, order_now());
-                        fin.reply(&tx_clone, finish).await;
-                        return;
-                    }
-                    mon_acl_version_at_subscribe_cell
-                        .store(live_v0, std::sync::atomic::Ordering::Release);
+                if !right.holds_at_start(&src, &pv_name, &mon_ctx).await {
+                    let finish = build_monitor_finish(ioid, order_now());
+                    fin.reply(&tx_clone, finish).await;
+                    return;
                 }
             }
             // The connect-time seed is the first frame the op's queue holds
@@ -3534,30 +3595,19 @@ fn monitor_subscriber(
                             } = pending.pop().expect("guarded non-empty");
                             // Subscription boundary (upstream descriptor change): emit
                             // MONITOR FINISH and end — the decoded counterpart of the raw
-                            // path's `type_changed` branch.
-                            if value.type_changed {
+                            // path's `type_changed` branch. A read right the source
+                            // withdrew ends it the same way.
+                            if value.type_changed
+                                || !right
+                                    .holds_for(value.rights_changed, &src, &pv_name, &mon_ctx)
+                                    .await
+                            {
                                 let finish = build_monitor_finish(ioid, order_now());
                                 fin.reply(&tx_clone, finish).await;
                                 return;
                             }
-                            // Per-event ACL recheck on policy reload, routed through
-                            // `revalidate_read` for composite-source correctness.
-                            let live_v = src.access_gate().acl_version();
-                            if live_v
-                                != mon_acl_version_at_subscribe_cell
-                                    .load(std::sync::atomic::Ordering::Acquire)
-                            {
-                                if src
-                                    .revalidate_read(&pv_name, mon_ctx.clone())
-                                    .await
-                                    .is_none()
-                                {
-                                    let finish = build_monitor_finish(ioid, order_now());
-                                    fin.reply(&tx_clone, finish).await;
-                                    return;
-                                }
-                                mon_acl_version_at_subscribe_cell
-                                    .store(live_v, std::sync::atomic::Ordering::Release);
+                            if value.rights_changed {
+                                continue;
                             }
                             let value = value.value;
                             // Server-side channel filters: skip when the chain drops this
@@ -9281,6 +9331,7 @@ fn raw_seed_event(
         body_bytes: body.into(),
         byte_order: order,
         type_changed: false,
+        rights_changed: false,
         intro: Some(Arc::clone(intro)),
     }
 }
@@ -10177,6 +10228,7 @@ mod tests {
             value: PvField::Scalar(ScalarValue::Int(tag)).into(),
             marked: Some(marked.iter().map(|s| s.to_string()).collect()),
             type_changed: false,
+            rights_changed: false,
             overrun: Vec::new(),
         };
         let tags = |q: &mut MonitorQueue| q.pop().map(|u| (*u.update.value).clone());
@@ -10232,6 +10284,7 @@ mod tests {
                 value: tag(1).into(),
                 marked: None,
                 type_changed: false,
+                rights_changed: false,
                 overrun: Vec::new(),
             }),
             "an unmarked post is fully marked to pvxs; the mask selects a leaf"
@@ -10323,6 +10376,7 @@ mod tests {
             value: PvField::Scalar(ScalarValue::Int(1)).into(),
             marked: Some(vec!["timeStamp".to_string()].into()),
             type_changed: false,
+            rights_changed: false,
             overrun: Vec::new(),
         };
         let seed = PvField::Scalar(ScalarValue::Int(0));
@@ -10393,6 +10447,7 @@ mod tests {
             value: PvField::Scalar(ScalarValue::Int(1)).into(),
             marked: None,
             type_changed: false,
+            rights_changed: false,
             overrun: Vec::new(),
         };
         let mut q = MonitorQueue::new(
@@ -10488,6 +10543,7 @@ mod tests {
             value: PvField::Scalar(ScalarValue::Int(0)).into(),
             marked: Some(marked),
             type_changed: false,
+            rights_changed: false,
             overrun: Vec::new(),
         };
         let value: Arc<[String]> = vec!["value".to_string()].into();
@@ -13513,6 +13569,7 @@ mod tests {
             body_bytes: bytes::Bytes::from(body),
             byte_order: order,
             type_changed: false,
+            rights_changed: false,
             intro: None,
         }
     }
@@ -20869,6 +20926,7 @@ mod tests {
             body_bytes: bfr9_raw_body(ByteOrder::Little, false),
             byte_order: ByteOrder::Little,
             type_changed: false,
+            rights_changed: false,
             intro: None,
         };
         // Downstream negotiated the opposite order → re-encode path.
@@ -20891,6 +20949,7 @@ mod tests {
             body_bytes: bfr9_raw_body(ByteOrder::Little, true),
             byte_order: ByteOrder::Little,
             type_changed: false,
+            rights_changed: false,
             intro: None,
         };
         let down = ByteOrder::Big;
@@ -20936,6 +20995,7 @@ mod tests {
             body_bytes: body.clone(),
             byte_order: order,
             type_changed: false,
+            rights_changed: false,
             intro: None,
         };
         let frame_bytes = build_monitor_payload_raw(7, &ev, order).into_vec();
@@ -20992,6 +21052,7 @@ mod tests {
             body_bytes: bytes::Bytes::from_static(&[0x05]),
             byte_order: ByteOrder::Little,
             type_changed: false,
+            rights_changed: false,
             intro: None,
         };
         match raw_monitor_frame(7, &intro, &ev, ByteOrder::Big) {
@@ -21023,6 +21084,7 @@ mod tests {
             body_bytes: bytes::Bytes::from(body),
             byte_order: ByteOrder::Little,
             type_changed: false,
+            rights_changed: false,
             intro: None,
         };
         match raw_monitor_frame(7, &intro, &ev, ByteOrder::Big) {
@@ -21051,6 +21113,7 @@ mod tests {
             body_bytes: body.clone(),
             byte_order: ByteOrder::Little,
             type_changed: false,
+            rights_changed: false,
             intro: None,
         };
         // Same-endian → forward the malformed body verbatim.
@@ -21408,6 +21471,7 @@ mod tests {
                         }
                     },
                 )),
+                rights: crate::server_native::source::RightsChanges::Polled,
             })
         }
     }
@@ -21531,6 +21595,7 @@ mod tests {
                 initial: None,
                 updates: self.raw.lock().take()?.into(),
                 on_start: None,
+                rights: crate::server_native::source::RightsChanges::Polled,
             })
         }
     }
@@ -24811,6 +24876,7 @@ mod tx_byte_budget_tests {
             body_bytes: bytes::Bytes::from(body.clone()),
             byte_order: order,
             type_changed: false,
+            rights_changed: false,
             intro: None,
         };
         let RawMonitorFrame::Forward(frame) = raw_monitor_frame(

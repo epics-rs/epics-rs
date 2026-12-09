@@ -148,6 +148,9 @@ struct EntryState {
     /// Boundaries sent so far, so a subscriber that dropped events can tell
     /// whether one was among them (`FanoutRx::resync`).
     boundaries: u64,
+    /// The cache's rights epoch as of the last rights-change marker this
+    /// fan-out sent ([`mark_rights_change`]).
+    rights: u64,
     /// The id of the upstream subscription whose callbacks act on this
     /// fan-out ([`Fanout::open_subscription`]). Its end ([`Fanout::end`]) or
     /// a frame that fails to decode moves it past every id handed out, so no
@@ -226,16 +229,23 @@ struct Fanout {
     /// Raw MONITOR DATA bodies (`changed | value | overrun`), refcounted so
     /// every raw subscriber shares one allocation.
     tx_raw: broadcast::Sender<crate::pva_gateway::source::RawEvent>,
+    /// The cache's rights epoch ([`ChannelCache::rights_changed`]).
+    rights: Arc<AtomicU64>,
 }
 
 impl Fanout {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, rights: Arc<AtomicU64>) -> Self {
+        let state = EntryState {
+            rights: rights.load(Ordering::Acquire),
+            ..EntryState::default()
+        };
         Self {
             publish: parking_lot::Mutex::new(()),
-            state: RwLock::new(EntryState::default()),
+            state: RwLock::new(state),
             snapshot_ready: Notify::new(),
             tx: broadcast::channel(capacity).0,
             tx_raw: broadcast::channel(capacity).0,
+            rights,
         }
     }
 
@@ -268,6 +278,7 @@ impl Fanout {
         if self.state.read().subscription != sub.0 {
             return Published::Stale;
         }
+        mark_rights_change(self, order);
         let outcome = match apply_monitor_event(&self.state, desc, &body, order) {
             Ok(outcome) => outcome,
             Err(Torn { revoked }) => {
@@ -312,6 +323,7 @@ impl Fanout {
             body,
             byte_order: order,
             type_changed: false,
+            rights_changed: false,
             intro: Some(desc.clone()),
         });
         Published::Folded
@@ -334,36 +346,62 @@ impl Fanout {
             value: value.into(),
             marked,
             type_changed: false,
+            rights_changed: false,
             overrun: Vec::new(),
         })
     }
 
-    /// A decoded subscriber, its seed, and the boundary count it starts at.
-    fn subscribe(&self) -> (Option<SourceRead>, broadcast::Receiver<MonitorUpdate>, u64) {
+    /// A decoded subscriber, its seed, the boundary count it starts at, and
+    /// what `rights_at` reads as it registers.
+    fn subscribe(
+        &self,
+        rights_at: impl FnOnce() -> u64,
+    ) -> (
+        Option<SourceRead>,
+        broadcast::Receiver<MonitorUpdate>,
+        Start,
+    ) {
         let _held = self.publish.lock();
         let state = self.state.read();
-        (monitor_seed(&state), self.tx.subscribe(), state.boundaries)
+        let start = Start {
+            boundaries: state.boundaries,
+            rights_at: rights_at(),
+        };
+        (monitor_seed(&state), self.tx.subscribe(), start)
     }
 
     /// A raw subscriber, its seed, the byte order of the cached frame, and
-    /// the boundary count it starts at.
+    /// its [`Start`].
     fn subscribe_raw(
         &self,
+        rights_at: impl FnOnce() -> u64,
     ) -> (
         Option<SourceRead>,
         Option<epics_pva_rs::proto::ByteOrder>,
         broadcast::Receiver<crate::pva_gateway::source::RawEvent>,
-        u64,
+        Start,
     ) {
         let _held = self.publish.lock();
         let state = self.state.read();
+        let start = Start {
+            boundaries: state.boundaries,
+            rights_at: rights_at(),
+        };
         (
             monitor_seed(&state),
             state.latest.as_ref().map(|snapshot| snapshot.order),
             self.tx_raw.subscribe(),
-            state.boundaries,
+            start,
         )
     }
+}
+
+/// Where a subscriber registered on a [`Fanout`]: the boundaries sent before
+/// it, and the access version its source read under `publish`, so a rights
+/// change marked later is in its stream and an earlier one is not.
+struct Start {
+    boundaries: u64,
+    rights_at: u64,
 }
 
 /// What a downstream monitor's [`FanoutRx`] yields next.
@@ -394,6 +432,14 @@ pub struct FanoutRx<T> {
     entry: Arc<UpstreamEntry>,
     rx: broadcast::Receiver<T>,
     boundaries: u64,
+    rights_at: u64,
+}
+
+impl<T> FanoutRx<T> {
+    /// What the source's `rights_at` read as this subscriber registered.
+    pub fn rights_at(&self) -> u64 {
+        self.rights_at
+    }
 }
 
 impl<T: Clone> FanoutRx<T> {
@@ -515,12 +561,38 @@ fn apply_monitor_event(
 /// [`Fanout::publish`] and [`Fanout::end`] — routes through here so none
 /// can notify one stream and silently drop the other. Called under
 /// `publish`.
+/// Put a rights-change marker on both streams ahead of the frame published
+/// next, once the cache's rights epoch moved past the last marker sent: the
+/// frames published before it were posted under the rights they had, and the
+/// downstream monitor re-checks read access at the marker, after them
+/// ([`epics_pva_rs::server_native::source::RightsChanges::InStream`]). Called
+/// under `publish`.
+fn mark_rights_change(fanout: &Fanout, byte_order: epics_pva_rs::proto::ByteOrder) {
+    let now = fanout.rights.load(Ordering::Acquire);
+    {
+        let mut state = fanout.state.write();
+        if state.rights == now {
+            return;
+        }
+        state.rights = now;
+    }
+    let _ = fanout.tx_raw.send(crate::pva_gateway::source::RawEvent {
+        body: bytes::Bytes::new(),
+        byte_order,
+        type_changed: false,
+        rights_changed: true,
+        intro: None,
+    });
+    let _ = fanout.tx.send(MonitorUpdate::rights_change());
+}
+
 fn broadcast_boundary(fanout: &Fanout, byte_order: epics_pva_rs::proto::ByteOrder) {
     fanout.state.write().boundaries += 1;
     let _ = fanout.tx_raw.send(crate::pva_gateway::source::RawEvent {
         body: bytes::Bytes::new(),
         byte_order,
         type_changed: true,
+        rights_changed: false,
         intro: None,
     });
     let _ = fanout.tx.send(MonitorUpdate::type_change());
@@ -587,13 +659,20 @@ impl UpstreamEntry {
     /// the two (`Fanout`). The stream carries `MonitorUpdate` so an
     /// upstream descriptor change reaches decoded subscribers as a
     /// `type_changed` boundary.
-    pub fn subscribe(self: &Arc<Self>) -> (Option<SourceRead>, FanoutRx<MonitorUpdate>) {
+    ///
+    /// `rights_at` is read as the subscriber registers, ordered with the
+    /// rights-change markers the stream carries ([`FanoutRx::rights_at`]).
+    pub fn subscribe(
+        self: &Arc<Self>,
+        rights_at: impl FnOnce() -> u64,
+    ) -> (Option<SourceRead>, FanoutRx<MonitorUpdate>) {
         self.poke();
-        let (seed, rx, boundaries) = self.fanout.subscribe();
+        let (seed, rx, start) = self.fanout.subscribe(rights_at);
         let rx = FanoutRx {
             entry: self.clone(),
             rx,
-            boundaries,
+            boundaries: start.boundaries,
+            rights_at: start.rights_at,
         };
         (seed, rx)
     }
@@ -603,17 +682,19 @@ impl UpstreamEntry {
     /// the byte order of the cached frame.
     pub fn subscribe_raw(
         self: &Arc<Self>,
+        rights_at: impl FnOnce() -> u64,
     ) -> (
         Option<SourceRead>,
         Option<epics_pva_rs::proto::ByteOrder>,
         FanoutRx<crate::pva_gateway::source::RawEvent>,
     ) {
         self.poke();
-        let (seed, order, rx, boundaries) = self.fanout.subscribe_raw();
+        let (seed, order, rx, start) = self.fanout.subscribe_raw(rights_at);
         let rx = FanoutRx {
             entry: self.clone(),
             rx,
-            boundaries,
+            boundaries: start.boundaries,
+            rights_at: start.rights_at,
         };
         (seed, order, rx)
     }
@@ -1124,6 +1205,9 @@ pub struct ChannelCache {
     /// entry through [`Self::drop_entry`] / [`Self::flush`], the single
     /// removal owner.
     downstream: Arc<Downstream>,
+    /// Moved by [`Self::rights_changed`]; each fan-out marks it in its
+    /// streams ahead of the frame it publishes next.
+    rights: Arc<AtomicU64>,
 }
 
 /// One cached channel's status row for the control report.
@@ -1185,6 +1269,7 @@ impl ChannelCache {
             cleaner_runs: AtomicU64::new(0),
             cleaner_removed: AtomicU64::new(0),
             downstream: Arc::default(),
+            rights: Arc::default(),
         });
         let weak = Arc::downgrade(&cache);
         let task = cache.reactor.spawn(async move {
@@ -1513,7 +1598,7 @@ impl ChannelCache {
         pv_name: &str,
         pv_request: Option<PvField>,
     ) -> Arc<UpstreamEntry> {
-        let fanout = Arc::new(Fanout::new(BROADCAST_CAPACITY));
+        let fanout = Arc::new(Fanout::new(BROADCAST_CAPACITY, self.rights.clone()));
 
         let pv_name_owned = pv_name.to_string();
         let client = self.client.clone();
@@ -1872,6 +1957,12 @@ impl ChannelCache {
         }
     }
 
+    /// The access rights of a source this cache serves changed: each fan-out
+    /// marks the change in its streams ahead of the frame it publishes next.
+    pub(crate) fn rights_changed(&self) {
+        self.rights.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Downstream `channel` opened on `upstream`'s channel: until it
     /// closes, the upstream's hold is kept and the upstream's loss or
     /// removal closes it, as p4p's `GWChan` joins its upstream's `dschans`
@@ -1950,7 +2041,7 @@ impl ChannelCache {
         let task = self.reactor.spawn(std::future::pending::<()>());
         let entry = Arc::new(UpstreamEntry {
             pv_name: pv_name.to_string(),
-            fanout: Arc::new(Fanout::new(4)),
+            fanout: Arc::new(Fanout::new(4, self.rights.clone())),
             _monitor_task: AbortOnDrop(task.abort_handle()),
             drop_poke: parking_lot::Mutex::new(false),
         });
@@ -2186,7 +2277,7 @@ mod tests {
         const N: usize = 5000;
         let desc = FieldDesc::Scalar(ScalarType::Double);
         let desc = Arc::new(desc);
-        let fanout = Arc::new(Fanout::new(N + 1));
+        let fanout = Arc::new(Fanout::new(N + 1, Arc::default()));
         let sub = fanout.open_subscription();
         let publisher = {
             let fanout = fanout.clone();
@@ -2201,7 +2292,7 @@ mod tests {
         };
         let mut subs = Vec::new();
         while !publisher.is_finished() && subs.len() < 2000 {
-            subs.push((fanout.subscribe(), fanout.subscribe_raw()));
+            subs.push((fanout.subscribe(|| 0), fanout.subscribe_raw(|| 0)));
         }
         publisher.join().unwrap();
         let seq = |seed: &Option<SourceRead>| match seed.as_ref().map(|r| &r.value) {
@@ -2315,14 +2406,14 @@ mod tests {
                 .publish(sub, "X", &desc, body.into(), ByteOrder::Little)
         };
         let seeds = || {
-            let (seed, _, _) = entry.fanout.subscribe();
-            let (raw_seed, _, _, _) = entry.fanout.subscribe_raw();
+            let (seed, _, _) = entry.fanout.subscribe(|| 0);
+            let (raw_seed, _, _, _) = entry.fanout.subscribe_raw(|| 0);
             (seed.map(|s| s.value), raw_seed.map(|s| s.value))
         };
         let sub = entry.fanout.open_subscription();
         let whole = encode_body(&desc, &value(1, "x", 3), &[0]);
         assert_eq!(publish(sub, whole), Published::Folded);
-        let (_, mut before) = entry.subscribe();
+        let (_, mut before) = entry.subscribe(|| 0);
 
         // `a` decodes, then the body ends inside `b`'s characters.
         let mut torn = encode_body(&desc, &value(9, "a long message", 8), &[1, 2, 3]);
@@ -2334,7 +2425,7 @@ mod tests {
             "a subscriber that had the snapshot gets the boundary"
         );
 
-        let (_, mut after) = entry.subscribe();
+        let (_, mut after) = entry.subscribe(|| 0);
         let mut waiter = std::pin::pin!(cache.await_snapshot(entry.clone(), FACT_BUDGET));
         assert!(still_pending(&mut waiter).await, "no snapshot to wake on");
 
@@ -2435,9 +2526,9 @@ mod tests {
                 .push(("b".to_string(), PvField::Scalar(ScalarValue::Int(b))));
             PvField::Structure(s)
         };
-        let fanout = Fanout::new(8);
+        let fanout = Fanout::new(8, Arc::default());
         let sub = fanout.open_subscription();
-        let (_, mut rx, _) = fanout.subscribe();
+        let (_, mut rx, _) = fanout.subscribe(|| 0);
         let mut publish = |value: PvField, bits: &[usize]| {
             let body = encode_body(&desc, &value, bits);
             fanout.publish(sub, "X", &desc, body.into(), ByteOrder::Little);
@@ -2544,15 +2635,15 @@ mod tests {
             )
         };
 
-        let fanout = Fanout::new(8);
+        let fanout = Fanout::new(8, Arc::default());
         let sub = fanout.open_subscription();
         let publish = |desc: &Arc<FieldDesc>, value: PvField, bits: &[usize]| {
             let body = encode_body(desc, &value, bits);
             fanout.publish(sub, "X", desc, body.into(), ByteOrder::Little);
         };
         let assert_seeds = |want: PvField, why: &str| {
-            let (seed, _, _) = fanout.subscribe();
-            let (raw_seed, _, _, _) = fanout.subscribe_raw();
+            let (seed, _, _) = fanout.subscribe(|| 0);
+            let (raw_seed, _, _, _) = fanout.subscribe_raw(|| 0);
             assert_eq!(seed.map(|s| s.value).as_ref(), Some(&want), "{why}");
             assert_eq!(
                 raw_seed.map(|s| s.value).as_ref(),
@@ -2569,7 +2660,7 @@ mod tests {
         publish(&cycle, a(0.0, 9, "minor", "zz"), &[4]);
         assert_seeds(a(2.0, 0, "minor", "t1"), "a nested-leaf frame");
 
-        let (_, mut rx, _) = fanout.subscribe();
+        let (_, mut rx, _) = fanout.subscribe(|| 0);
         publish(&cycle, a(0.0, 2, "major", "zz"), &[2]);
         assert_eq!(
             rx.try_recv().map(|u| u.value.into_owned()).ok(),
@@ -2770,7 +2861,7 @@ mod tests {
         let task = crate::test_reactor().spawn(std::future::pending::<()>());
         Arc::new(UpstreamEntry {
             pv_name: "X".into(),
-            fanout: Arc::new(Fanout::new(capacity)),
+            fanout: Arc::new(Fanout::new(capacity, Arc::default())),
             _monitor_task: AbortOnDrop(task.abort_handle()),
             drop_poke: parking_lot::Mutex::new(false),
         })
@@ -2800,7 +2891,7 @@ mod tests {
         let entry = parked_entry(4);
         let cycle = Arc::new(FieldDesc::Scalar(ScalarType::Double));
         publish_double(&entry, &cycle, 0.0);
-        let (_, mut rx) = entry.subscribe();
+        let (_, mut rx) = entry.subscribe(|| 0);
         for i in 1..=10 {
             publish_double(&entry, &cycle, f64::from(i));
         }
@@ -2822,7 +2913,7 @@ mod tests {
         let entry = parked_entry(4);
         let cycle = Arc::new(FieldDesc::Scalar(ScalarType::Double));
         publish_double(&entry, &cycle, 0.0);
-        let (_, mut rx) = entry.subscribe();
+        let (_, mut rx) = entry.subscribe(|| 0);
         entry.fanout.end(entry.fanout.live_subscription());
         for i in 1..=10 {
             publish_double(&entry, &cycle, f64::from(i));
@@ -2839,13 +2930,13 @@ mod tests {
         });
         let entry = Arc::new(UpstreamEntry {
             pv_name: "X".into(),
-            fanout: Arc::new(Fanout::new(4)),
+            fanout: Arc::new(Fanout::new(4, Arc::default())),
             _monitor_task: AbortOnDrop(task.abort_handle()),
             drop_poke: parking_lot::Mutex::new(false),
         });
         assert_eq!(entry.subscriber_count(), 0);
-        let _r1 = entry.subscribe();
-        let _r2 = entry.subscribe();
+        let _r1 = entry.subscribe(|| 0);
+        let _r2 = entry.subscribe(|| 0);
         assert_eq!(entry.subscriber_count(), 2);
         assert!(*entry.drop_poke.lock(), "subscribe must poke");
     }
@@ -2859,7 +2950,7 @@ mod tests {
             let task = crate::test_reactor().spawn(std::future::pending::<()>());
             UpstreamEntry {
                 pv_name: "X".into(),
-                fanout: Arc::new(Fanout::new(4)),
+                fanout: Arc::new(Fanout::new(4, Arc::default())),
                 _monitor_task: AbortOnDrop(task.abort_handle()),
                 drop_poke: parking_lot::Mutex::new(drop_poke),
             }
@@ -2879,7 +2970,7 @@ mod tests {
         // Subscribed, poke cleared to isolate: retained because a downstream
         // is listening.
         let subbed = Arc::new(make(false));
-        let _rx = subbed.subscribe(); // subscribe() also pokes…
+        let _rx = subbed.subscribe(|| 0); // subscribe() also pokes…
         *subbed.drop_poke.lock() = false; // …clear it to prove subscriber-only retention.
         assert_eq!(subbed.subscriber_count(), 1);
         assert!(
@@ -2894,7 +2985,7 @@ mod tests {
     /// subscribers.
     #[test]
     fn a_lost_connection_revokes_the_snapshot_and_ends_no_subscriber() {
-        let fanout = Fanout::new(8);
+        let fanout = Fanout::new(8, Arc::default());
         let sub = fanout.open_subscription();
         let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
         let frame = |v: f64| {
@@ -2905,14 +2996,14 @@ mod tests {
             ))
         };
         fanout.publish(sub, "X", &desc, frame(1.0), ByteOrder::Little);
-        let (_, mut rx, _) = fanout.subscribe();
-        let (_, _, mut rx_raw, _) = fanout.subscribe_raw();
+        let (_, mut rx, _) = fanout.subscribe(|| 0);
+        let (_, _, mut rx_raw, _) = fanout.subscribe_raw(|| 0);
 
         fanout.disconnected(sub);
         assert!(rx.try_recv().is_err(), "no decoded boundary on a loss");
         assert!(rx_raw.try_recv().is_err(), "no raw boundary on a loss");
         assert!(
-            fanout.subscribe().0.is_none(),
+            fanout.subscribe(|| 0).0.is_none(),
             "nothing is served as live after the loss"
         );
 
@@ -2937,7 +3028,7 @@ mod tests {
     /// / pipelined downstream monitor rides the decoded one.
     #[test]
     fn an_end_after_a_retype_revokes_the_retyped_snapshot() {
-        let fanout = Fanout::new(8);
+        let fanout = Fanout::new(8, Arc::default());
         let sub = fanout.open_subscription();
         let double = Arc::new(FieldDesc::Scalar(ScalarType::Double));
         let byte = Arc::new(FieldDesc::Scalar(ScalarType::Byte));
@@ -2955,8 +3046,8 @@ mod tests {
             fanout.publish(sub, "X", &byte, retyped, ByteOrder::Big),
             Published::Folded
         );
-        let (seed, mut rx, _) = fanout.subscribe();
-        let (_, order, mut rx_raw, _) = fanout.subscribe_raw();
+        let (seed, mut rx, _) = fanout.subscribe(|| 0);
+        let (_, order, mut rx_raw, _) = fanout.subscribe_raw(|| 0);
         assert_eq!(
             seed.map(|s| s.value),
             Some(PvField::Scalar(ScalarValue::Byte(2))),
@@ -2970,7 +3061,7 @@ mod tests {
         assert!(raw.type_changed && raw.body.is_empty());
         assert_eq!(raw.byte_order, ByteOrder::Big);
         assert!(
-            fanout.subscribe().0.is_none(),
+            fanout.subscribe(|| 0).0.is_none(),
             "nothing is served as live after the end"
         );
     }
@@ -2980,7 +3071,7 @@ mod tests {
     /// later callbacks of it are inert.
     #[test]
     fn a_subscription_ends_once() {
-        let fanout = Fanout::new(8);
+        let fanout = Fanout::new(8, Arc::default());
         let sub = fanout.open_subscription();
         let mut rx = fanout.tx.subscribe();
         let mut rx_raw = fanout.tx_raw.subscribe();

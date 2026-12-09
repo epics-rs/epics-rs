@@ -1637,6 +1637,7 @@ pub trait ChannelSource: Send + Sync + 'static {
                 initial,
                 updates,
                 on_start: None,
+                rights: RightsChanges::Polled,
             })
         }
     }
@@ -1662,6 +1663,7 @@ pub trait ChannelSource: Send + Sync + 'static {
                 initial,
                 updates,
                 on_start: None,
+                rights: RightsChanges::Polled,
             })
         }
     }
@@ -1897,6 +1899,13 @@ pub struct MonitorUpdate {
     /// gateway's fanout sets this; sources that own their descriptor
     /// leave it `false`.
     pub type_changed: bool,
+    /// When `true`, this event is the place in the stream at which the
+    /// source's access rights changed, not a value: the server re-checks
+    /// read access here, after what was posted before it and before what
+    /// is posted after it, and ends the monitor with `MONITOR FINISH` when
+    /// the check denies. `value`/`marked` are meaningless. Only a stream
+    /// whose seed declares [`RightsChanges::InStream`] carries one.
+    pub rights_changed: bool,
     /// Dot-separated field paths whose intermediate transitions were
     /// LOST before this event — the port's own loss accounting, NOT a
     /// wire field.
@@ -2046,6 +2055,18 @@ impl MonitorUpdate {
             value: PvField::Null.into(),
             marked: None,
             type_changed: true,
+            rights_changed: false,
+            overrun: Vec::new(),
+        }
+    }
+
+    /// A rights-change marker ([`Self::rights_changed`]).
+    pub fn rights_change() -> Self {
+        Self {
+            value: PvField::Null.into(),
+            marked: None,
+            type_changed: false,
+            rights_changed: true,
             overrun: Vec::new(),
         }
     }
@@ -2060,6 +2081,7 @@ impl From<PvField> for MonitorUpdate {
             value: value.into(),
             marked: None,
             type_changed: false,
+            rights_changed: false,
             overrun: Vec::new(),
         }
     }
@@ -2110,6 +2132,10 @@ impl crate::server_native::shared_pv::SquashTail for MonitorUpdate {
 
     fn is_terminal(&self) -> bool {
         self.type_changed
+    }
+
+    fn is_rights_change(&self) -> bool {
+        self.rights_changed
     }
 }
 
@@ -2197,6 +2223,7 @@ impl From<SourceRead> for MonitorUpdate {
             value: read.value.into(),
             marked: read.marked.map(|m| Marks::from(m.into_paths())),
             type_changed: false,
+            rights_changed: false,
             overrun: Vec::new(),
         }
     }
@@ -2677,11 +2704,27 @@ pub struct RawMonitorEvent {
     /// type-change as a subscription boundary (pvxs/ioc/pvalink_channel.cpp:
     /// 342-351 `onTypeChange()`); the gateway mirrors that here.
     pub type_changed: bool,
+    /// [`MonitorUpdate::rights_changed`]: a rights-change marker, whose
+    /// `body_bytes` are meaningless.
+    pub rights_changed: bool,
     /// The introspection `body_bytes` is encoded against; `None` on a
     /// boundary. A full monitor queue merges the next body into this one by
     /// it, as pvxs assigns the newer value into its queue's tail
     /// (`servermon.cpp:283-286`).
     pub intro: Option<Arc<FieldDesc>>,
+}
+
+impl RawMonitorEvent {
+    /// A rights-change marker ([`Self::rights_changed`]).
+    pub fn rights_change() -> Self {
+        Self {
+            body_bytes: bytes::Bytes::new(),
+            byte_order: crate::proto::ByteOrder::Little,
+            type_changed: false,
+            rights_changed: true,
+            intro: None,
+        }
+    }
 }
 
 impl crate::server_native::shared_pv::SquashTail for RawMonitorEvent {
@@ -2725,6 +2768,10 @@ impl crate::server_native::shared_pv::SquashTail for RawMonitorEvent {
 
     fn is_terminal(&self) -> bool {
         self.type_changed
+    }
+
+    fn is_rights_change(&self) -> bool {
+        self.rights_changed
     }
 }
 
@@ -2771,6 +2818,25 @@ pub struct SubscriptionSeed<T> {
     /// default for sources that own no suspendable upstream — direct
     /// records, the fanout gateway) leaves the stream ungated.
     pub on_start: Option<MonitorGate>,
+    /// How the subscription learns of a change to the source's access
+    /// rights.
+    pub rights: RightsChanges,
+}
+
+/// How a subscription learns that its source's access rights changed
+/// ([`AccessGate::bump_acl_version`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RightsChanges {
+    /// The server re-checks read access as it takes an update, once the
+    /// gate's version has moved, whenever the update was posted.
+    Polled,
+    /// The stream carries a marker ([`MonitorUpdate::rights_change`],
+    /// [`RawMonitorEvent::rights_change`]) in its place among the posts for
+    /// every change made after the subscription registered.
+    /// `stale_check`: the source's gate moved between the [`AccessChecked`]
+    /// the source was handed ([`AccessChecked::acl_version`]) and the
+    /// registration, so read access is checked again before the seed.
+    InStream { stale_check: bool },
 }
 
 /// Per-op MONITOR START/STOP gate carried on a [`SubscriptionSeed`]. Wraps
@@ -3542,6 +3608,7 @@ mod tests {
             value: PvField::Scalar(ScalarValue::Int(v)).into(),
             marked: Some(paths.iter().map(|p| p.to_string()).collect()),
             type_changed: false,
+            rights_changed: false,
             overrun: Vec::new(),
         }
     }
@@ -3665,6 +3732,7 @@ mod tests {
                 body_bytes: body.into(),
                 byte_order: ByteOrder::Little,
                 type_changed: false,
+                rights_changed: false,
                 intro: intro.then(|| desc.clone()),
             }
         };

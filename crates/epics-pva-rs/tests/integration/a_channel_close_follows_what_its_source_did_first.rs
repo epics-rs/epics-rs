@@ -16,6 +16,10 @@
 //! `doReply` dispatched while Executing still sends after a STOP,
 //! `servermon.cpp:79-86,147-183`).
 //!
+//! A read right the source withdraws ends a monitor after what the source
+//! posted before withdrawing it: the source marks the change in its stream
+//! (`RightsChanges::InStream`), where the server re-checks.
+//!
 //! Each case drives a scripted source from one thread with no wait between
 //! its two actions, and reads the wire with a raw client, so the sequence
 //! recorded is exactly what the server wrote up to an ECHO the client sends
@@ -31,13 +35,17 @@ use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::time::deadline_from_now;
 
+use epics_base_rs::server::access_security::{
+    AccessChecked, AccessGate, AcfCell, AsgAslResolver, new_acf_cell, parse_acf,
+};
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::codec::PvaCodec;
 use epics_pva_rs::proto::{ByteOrder, Command, PvaHeader, WriteExt, encode_string_into};
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+use epics_pva_rs::server_native::source::{RightsChanges, SubscriptionSeed};
 use epics_pva_rs::server_native::{
-    ChannelContext, ChannelControl, ChannelInvalidator, ChannelSource, MonitorStream, OpError,
-    PvaServer,
+    ChannelContext, ChannelControl, ChannelInvalidator, ChannelSource, MonitorOptions,
+    MonitorStream, MonitorUpdate, OpError, PvaServer,
 };
 use fact_budget::FACT_BUDGET;
 use tokio::sync::{mpsc, oneshot};
@@ -64,22 +72,59 @@ fn value(v: f64) -> PvField {
 struct Held {
     control: Option<ChannelControl>,
     invalidator: Option<ChannelInvalidator>,
-    monitor: Option<mpsc::Sender<PvField>>,
+    monitor: Option<mpsc::Sender<MonitorUpdate>>,
     put: Option<oneshot::Sender<()>>,
     get: Option<oneshot::Sender<()>>,
     hold_get: bool,
 }
 
-#[derive(Clone, Default)]
-struct Script(Arc<Mutex<Held>>);
+#[derive(Clone)]
+struct Script {
+    held: Arc<Mutex<Held>>,
+    acf: AcfCell,
+    gate: AccessGate,
+}
+
+const READ_ALLOWED: &str = "ASG(DEFAULT) {\n    RULE(1, WRITE)\n}\n";
+const READ_REVOKED: &str =
+    "UAG(ops) { alice }\nASG(DEFAULT) {\n    RULE(0, READ) { UAG(ops) }\n}\n";
 
 impl Script {
+    fn new() -> Self {
+        let acf = new_acf_cell(None);
+        let resolver: AsgAslResolver =
+            Arc::new(|_| Box::pin(async { ("DEFAULT".to_string(), 0u8) }));
+        let script = Self {
+            held: Arc::default(),
+            gate: AccessGate::required(acf.clone(), resolver),
+            acf,
+        };
+        script.policy(&script.held(), READ_ALLOWED);
+        script
+    }
+
     fn held(&self) -> std::sync::MutexGuard<'_, Held> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Install `acf` as a reload would, and mark the change in the monitor's
+    /// stream after what was posted to it.
+    fn policy(&self, held: &Held, acf: &str) {
+        self.acf.store(Some(Arc::new(parse_acf(acf).expect("acf"))));
+        self.gate.bump_acl_version();
+        if let Some(monitor) = &held.monitor {
+            monitor
+                .try_send(MonitorUpdate::rights_change())
+                .expect("rights change");
+        }
     }
 }
 
 impl ChannelSource for Script {
+    fn access(&self) -> &AccessGate {
+        &self.gate
+    }
+
     fn list_pvs(&self) -> Vec<RecordName> {
         vec![PV.into()]
     }
@@ -118,9 +163,26 @@ impl ChannelSource for Script {
     }
 
     async fn subscribe(&self, _: &[u8]) -> Option<MonitorStream<PvField>> {
+        None
+    }
+
+    async fn subscribe_seeded(
+        &self,
+        checked: AccessChecked,
+        _: ChannelContext,
+        _: MonitorOptions,
+    ) -> Option<SubscriptionSeed<MonitorUpdate>> {
         let (tx, rx) = mpsc::channel(16);
-        self.held().monitor = Some(tx);
-        Some(rx.into())
+        let mut held = self.held();
+        held.monitor = Some(tx);
+        Some(SubscriptionSeed {
+            initial: Some(value(1.0).into()),
+            updates: rx.into(),
+            on_start: None,
+            rights: RightsChanges::InStream {
+                stale_check: self.gate.acl_version() != checked.acl_version(),
+            },
+        })
     }
 
     fn notify_channel_open(&self, _: &[u8], _: &ChannelContext, channel: &ChannelControl) {
@@ -352,6 +414,7 @@ enum Case {
     GetThenDestroy,
     UpdateThenStop,
     UpdateThenCancel,
+    UpdateThenRevoke,
 }
 
 /// How long a source's task keeps its worker after acting, while the client
@@ -359,7 +422,7 @@ enum Case {
 const HOLD: Duration = Duration::from_millis(50);
 
 impl Case {
-    const ALL: [Case; 12] = [
+    const ALL: [Case; 13] = [
         Case::UpdateThenClose,
         Case::FinishThenClose,
         Case::UpdateThenInvalidate,
@@ -372,6 +435,7 @@ impl Case {
         Case::GetThenDestroy,
         Case::UpdateThenStop,
         Case::UpdateThenCancel,
+        Case::UpdateThenRevoke,
     ];
 
     fn expected(self) -> &'static [Seen] {
@@ -384,6 +448,7 @@ impl Case {
             | Case::UpdateThenDestroyBit
             | Case::UpdateThenStop
             | Case::UpdateThenCancel => &[Seen::Update, Seen::Echo],
+            Case::UpdateThenRevoke => &[Seen::Update, Seen::Finish],
             Case::PutThenCancel => &[Seen::PutDone, Seen::Echo],
             Case::GetThenDestroy => &[Seen::GetDone, Seen::Echo],
         }
@@ -412,6 +477,7 @@ impl Case {
                 invalidator,
                 ..Held::default()
             };
+            script.policy(&held, READ_ALLOWED);
         }
         let mut wire = Wire::connect(addr);
         wait_for(script, |h| h.control.is_some());
@@ -466,7 +532,14 @@ impl Case {
             | Case::UpdateThenStop
             | Case::UpdateThenCancel => {
                 let monitor = held.monitor.as_ref().expect("monitor");
-                monitor.try_send(value(2.0)).expect("post");
+                monitor.try_send(value(2.0).into()).expect("post");
+            }
+            Case::UpdateThenRevoke => {
+                let monitor = held.monitor.as_ref().expect("monitor");
+                monitor.try_send(value(2.0).into()).expect("post");
+                script.policy(&held, READ_REVOKED);
+                let monitor = held.monitor.as_ref().expect("monitor");
+                monitor.try_send(value(3.0).into()).expect("post");
             }
             Case::FinishThenClose | Case::FinishThenInvalidate => drop(held.monitor.take()),
             Case::PutThenClose | Case::PutThenCancel => {
@@ -491,7 +564,8 @@ impl Case {
             | Case::PutThenCancel
             | Case::GetThenDestroy
             | Case::UpdateThenStop
-            | Case::UpdateThenCancel => {}
+            | Case::UpdateThenCancel
+            | Case::UpdateThenRevoke => {}
         }
     }
 }
@@ -505,7 +579,7 @@ fn a_channel_close_follows_what_its_source_did_first() {
             .enable_all()
             .build()
             .expect("runtime");
-        let script = Script::default();
+        let script = Script::new();
         let server = rt.block_on(async { PvaServer::isolated(Arc::new(script.clone())) });
         let server = server.expect("server");
         let addr = server.tcp_addr();

@@ -7,7 +7,7 @@
 //! records the raw frames the gateway writes to the peer up to an ECHO the
 //! peer sends once the case's last frame arrived. A peer's DESTROY_REQUEST
 //! is answered (its ECHO back) before the upstream acts. Every run of a case, at
-//! either worker count, must record one sequence.
+//! either worker count, must record the case's one sequence.
 
 #![cfg(all(feature = "pva-gateway", tokio_backend))]
 
@@ -334,15 +334,27 @@ enum Case {
     RightsChangeDuringMonitor,
     UpstreamFinishDuringReconnect,
     DestroyDuringGet,
+    UpdateThenRevoke,
 }
 
 impl Case {
-    const ALL: [Case; 4] = [
+    const ALL: [Case; 5] = [
         Case::DisconnectDuringPut,
         Case::RightsChangeDuringMonitor,
         Case::UpstreamFinishDuringReconnect,
         Case::DestroyDuringGet,
+        Case::UpdateThenRevoke,
     ];
+
+    fn expected(self) -> &'static [Seen] {
+        match self {
+            Case::DisconnectDuringPut => &[Seen::PutFailed, Seen::Destroyed],
+            Case::RightsChangeDuringMonitor => &[Seen::Finish],
+            Case::UpstreamFinishDuringReconnect => &[Seen::Finish, Seen::Destroyed],
+            Case::DestroyDuringGet => &[Seen::Echo],
+            Case::UpdateThenRevoke => &[Seen::Update, Seen::Finish],
+        }
+    }
 
     /// The frame the upstream's act ends the case with, if any.
     fn last(self) -> Option<Seen> {
@@ -350,7 +362,7 @@ impl Case {
             Case::DisconnectDuringPut | Case::UpstreamFinishDuringReconnect => {
                 Some(Seen::Destroyed)
             }
-            Case::RightsChangeDuringMonitor => Some(Seen::Finish),
+            Case::RightsChangeDuringMonitor | Case::UpdateThenRevoke => Some(Seen::Finish),
             Case::DestroyDuringGet => None,
         }
     }
@@ -363,6 +375,9 @@ impl Case {
         source: &GatewayChannelSource,
         pv: &str,
     ) -> Vec<Seen> {
+        if self == Case::UpdateThenRevoke {
+            return run_revoke(rt, gw, upstream, source, pv);
+        }
         let mut seen = Vec::new();
         if self == Case::DestroyDuringGet {
             upstream.with(pv, |h| h.hold_get = true);
@@ -380,7 +395,9 @@ impl Case {
                 wire.send_then_echo(destroy);
                 wire.read_through(Seen::Echo, &mut seen);
             }
-            Case::RightsChangeDuringMonitor | Case::UpstreamFinishDuringReconnect => {
+            Case::RightsChangeDuringMonitor
+            | Case::UpstreamFinishDuringReconnect
+            | Case::UpdateThenRevoke => {
                 wire.open_monitor();
                 wait_for(upstream, pv, |h| h.monitor.is_some());
             }
@@ -409,6 +426,7 @@ impl Case {
                     let get = up.with(&name, |h| h.get.take());
                     let _ = get.expect("get").send(());
                 }
+                Case::UpdateThenRevoke => {}
             }
         }))
         .expect("the upstream's act");
@@ -421,6 +439,45 @@ impl Case {
         }
         seen
     }
+}
+
+/// [`Case::UpdateThenRevoke`]: the upstream posts while the peer has its
+/// monitor stopped, the gateway's policy then withdraws the peer's read right,
+/// the upstream posts again, and the peer starts the monitor. A second peer on
+/// the PV shows the first post reached the gateway before the policy changed,
+/// so the first peer is owed it, and then the end of its monitor.
+fn run_revoke(
+    rt: &tokio::runtime::Runtime,
+    gw: SocketAddr,
+    upstream: &Upstream,
+    source: &GatewayChannelSource,
+    pv: &str,
+) -> Vec<Seen> {
+    let mut seen = Vec::new();
+    let mut wire = Wire::connect(gw, pv);
+    wire.open_monitor();
+    wait_for(upstream, pv, |h| h.monitor.is_some());
+    let stop = wire.codec.build_monitor_pause(wire.sid, 1);
+    wire.send_then_echo(stop);
+    wire.read_through(Seen::Echo, &mut Vec::new());
+    let mut probe = Wire::connect(gw, pv);
+    probe.open_monitor();
+    let post = |v: f64| {
+        let monitor = upstream.with(pv, |h| h.monitor.clone());
+        let monitor = monitor.expect("monitor");
+        rt.block_on(async move { monitor.send(value(v)).await })
+            .expect("post");
+    };
+    post(POSTED);
+    probe.read_through(Seen::Update, &mut Vec::new());
+    rt.block_on(source.set_acf(Some(parse_acf(READ_REVOKED).expect("acf"))));
+    post(POSTED + 1.0);
+    let start = wire.codec.build_monitor_start(wire.sid, 1);
+    wire.send(&start);
+    wire.read_through(Seen::Finish, &mut seen);
+    wire.barrier(&mut seen);
+    rt.block_on(source.set_acf(None));
+    seen
 }
 
 #[test]
@@ -463,13 +520,13 @@ fn a_gateway_peer_sees_one_order_at_any_worker_count() {
         drop(gw);
         drop(us);
     }
-    let split: Vec<_> = sequences
+    let wrong: Vec<_> = sequences
         .iter()
-        .filter(|(_, seqs)| seqs.len() > 1)
+        .filter(|(case, seqs)| seqs.len() > 1 || !seqs.contains_key(case.expected()))
         .collect();
     assert!(
-        split.is_empty(),
-        "cases whose peer saw more than one sequence (sequence -> worker \
-         count of each run): {split:#?}\nall: {sequences:#?}"
+        wrong.is_empty(),
+        "cases whose peer saw another sequence than the case's (sequence -> \
+         worker count of each run): {wrong:#?}\nall: {sequences:#?}"
     );
 }

@@ -312,6 +312,7 @@ fn spawn_db_monitor_updates(
                         value: PvField::Structure(poll.value).into(),
                         marked: poll.marked.map(Into::into),
                         type_changed: false,
+                        rights_changed: false,
                         // direct DB poll loop — no lag/loss accounting here, so no overrun
                         overrun: Vec::new(),
                     };
@@ -700,6 +701,7 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
                 initial,
                 updates: epics_pva_rs::server_native::source::MonitorStream::Ring(updates),
                 on_start: Some(gate),
+                rights: epics_pva_rs::server_native::source::RightsChanges::Polled,
             })
         }
     }

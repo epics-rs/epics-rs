@@ -78,6 +78,10 @@ pub struct RawEvent {
     /// because they were encoded for the new (incompatible)
     /// upstream descriptor.
     pub type_changed: bool,
+    /// When set, this event is a rights-change marker
+    /// ([`epics_pva_rs::server_native::RawMonitorEvent::rights_changed`]);
+    /// the body is meaningless.
+    pub rights_changed: bool,
     /// The introspection `body` is encoded against; `None` on a boundary.
     pub intro: Option<Arc<FieldDesc>>,
 }
@@ -537,6 +541,42 @@ struct SourcePolicy {
     gate: epics_base_rs::server::access_security::AccessGate,
     /// Every ACF reaches the `INP*` watcher here before `acf` takes it.
     publisher: PolicyPublisher,
+    /// Where every change to what `gate` decides is announced.
+    rights: Arc<PolicyRights>,
+}
+
+/// The one owner of a change to a policy's access decisions: the gate's
+/// version moves first, so a check made after the change misses the gate's
+/// cache, then every cache the policy serves marks the change in its
+/// fan-outs' streams, where a downstream monitor re-checks read access in
+/// order with the frames published around it.
+struct PolicyRights {
+    gate: epics_base_rs::server::access_security::AccessGate,
+    caches: parking_lot::Mutex<Vec<std::sync::Weak<ChannelCache>>>,
+}
+
+impl PolicyRights {
+    fn changed(&self) {
+        self.gate.bump_acl_version();
+        self.caches.lock().retain(|cache| match cache.upgrade() {
+            Some(cache) => {
+                cache.rights_changed();
+                true
+            }
+            None => false,
+        });
+    }
+
+    /// Announce the policy's changes on `cache` from now on.
+    fn serve(&self, cache: &Arc<ChannelCache>) {
+        let mut caches = self.caches.lock();
+        if !caches
+            .iter()
+            .any(|served| std::ptr::eq(served.as_ptr(), Arc::as_ptr(cache)))
+        {
+            caches.push(Arc::downgrade(cache));
+        }
+    }
 }
 
 impl SourcePolicy {
@@ -554,10 +594,14 @@ impl SourcePolicy {
         let pvlist = Arc::new(ArcSwapOption::new(pvlist));
         let gate = Self::build_gate(cell.clone(), Arc::clone(&pvlist));
         let publisher = PolicyPublisher::new(acf);
+        let rights = Arc::new(PolicyRights {
+            gate: gate.clone(),
+            caches: parking_lot::Mutex::default(),
+        });
         if let Some(client) = inputs {
-            let gate = gate.clone();
+            let rights = rights.clone();
             crate::acf_inp::spawn_inp_watcher(reactor, publisher.subscribe(), client, move || {
-                gate.bump_acl_version()
+                rights.changed()
             });
         }
         Self {
@@ -566,6 +610,7 @@ impl SourcePolicy {
             matching: MatchLane::pva_gateway(),
             gate,
             publisher,
+            rights,
         }
     }
 
@@ -597,15 +642,13 @@ impl SourcePolicy {
             })
             .await;
         if committed {
-            // Monitors compare this generation on every event and re-check
-            // when it moves; without the bump they keep the old policy.
-            self.gate.bump_acl_version();
+            self.rights.changed();
         }
     }
 
     fn set_pvlist(&self, pvlist: Option<Arc<PvList>>) {
         self.pvlist.store(pvlist);
-        self.gate.bump_acl_version();
+        self.rights.changed();
     }
 
     /// The upstream name `name` forwards to, or `None` when the pvlist
@@ -660,6 +703,7 @@ impl GatewayChannelSource {
         inputs: Option<Arc<dyn InpClient>>,
     ) -> Self {
         let policy = Arc::new(SourcePolicy::new(cache.reactor(), acf, pvlist, inputs));
+        policy.rights.serve(&cache);
         let identities = UpstreamIdentities::new(cache.client().clone());
         Self {
             cache,
@@ -677,6 +721,7 @@ impl GatewayChannelSource {
     /// `INP*` watcher, for a source serving the same downstream.
     pub fn share_policy(mut self, other: &GatewayChannelSource) -> Self {
         self.policy = Arc::clone(&other.policy);
+        self.policy.rights.serve(&self.cache);
         self
     }
 
@@ -746,7 +791,7 @@ impl GatewayChannelSource {
     }
 
     // No accessor hands out the `AcfCell`: a direct cell write would skip
-    // `gate.bump_acl_version()` and the INP publisher, leaving monitors on
+    // `PolicyRights::changed` and the INP publisher, leaving monitors on
     // the old policy and the watcher serving inputs the gate no longer
     // reads. Every policy mutation flows through `SourcePolicy::store` or
     // `SourcePolicy::set_pvlist`.
@@ -831,6 +876,7 @@ impl GatewayChannelSource {
     ) -> Option<(
         Option<SourceRead>,
         MonitorRing<epics_pva_rs::server_native::RawMonitorEvent>,
+        u64,
     )> {
         // default ON — opt out via EPICS_PVA_GW_RAW_FRAMES=NO.
         if let Some(v) = epics_base_rs::runtime::env::get_lossy("EPICS_PVA_GW_RAW_FRAMES") {
@@ -867,7 +913,10 @@ impl GatewayChannelSource {
         // raw stream. pva2pva moncache.cpp:285-311 delivers `lastelem`
         // once on start(); `subscribe_raw` takes the seed and the receiver
         // together, so no event is in both.
-        let (initial_decoded, initial_order, mut bcast) = entry.subscribe_raw();
+        let gate = self.policy.gate.clone();
+        let (initial_decoded, initial_order, mut bcast) =
+            entry.subscribe_raw(|| gate.acl_version());
+        let rights_at = bcast.rights_at();
         // The monitor's own queue, as pvxs sizes one by its queueSize
         // (`servermon.cpp:533-543`): the forwarder never waits on the
         // downstream, so an overload squashes here and nowhere behind it.
@@ -888,6 +937,7 @@ impl GatewayChannelSource {
                             body_bytes: ev.body,
                             byte_order: ev.byte_order,
                             type_changed: ev.type_changed,
+                            rights_changed: ev.rights_changed,
                             intro: ev.intro,
                         }
                     }
@@ -903,6 +953,14 @@ impl GatewayChannelSource {
                         order: resync_order,
                     } => {
                         order = resync_order;
+                        // The dropped events may have held a rights change:
+                        // the re-frame is judged under the rights now.
+                        if !outbox.post(
+                            epics_pva_rs::server_native::RawMonitorEvent::rights_change(),
+                            false,
+                        ) {
+                            return;
+                        }
                         let Some(body) = reframe_raw_body_after_lag(&seed.value, &desc, order)
                         else {
                             continue;
@@ -911,6 +969,7 @@ impl GatewayChannelSource {
                             body_bytes: body,
                             byte_order: order,
                             type_changed: false,
+                            rights_changed: false,
                             intro: Some(desc),
                         }
                     }
@@ -918,6 +977,7 @@ impl GatewayChannelSource {
                         body_bytes: bytes::Bytes::new(),
                         byte_order: order,
                         type_changed: true,
+                        rights_changed: false,
                         intro: None,
                     },
                     Delivery::Closed => return,
@@ -932,7 +992,7 @@ impl GatewayChannelSource {
         // The ring owns its forwarder, which otherwise learns the monitor
         // closed only at its next post, never for a PV that stops posting.
         let ring = ring.holding(AbortOnDrop(forwarder.abort_handle()));
-        Some((initial_decoded, ring))
+        Some((initial_decoded, ring, rights_at))
     }
 
     /// Internal typed-subscribe helper. Routes `subscribe`,
@@ -949,7 +1009,7 @@ impl GatewayChannelSource {
         pv_request: Option<&PvField>,
         queue_size: u32,
         item: fn(epics_pva_rs::server_native::MonitorUpdate) -> Option<T>,
-    ) -> Option<(Option<SourceRead>, MonitorRing<T>)> {
+    ) -> Option<(Option<SourceRead>, MonitorRing<T>, u64)> {
         // Gateway-wide subscriber cap.
         let prev = self.subscriber_count.fetch_add(1, Ordering::Relaxed);
         if prev >= self.max_subscribers {
@@ -972,7 +1032,9 @@ impl GatewayChannelSource {
                 return None;
             }
         };
-        let (initial, mut bcast_rx) = entry.subscribe();
+        let gate = self.policy.gate.clone();
+        let (initial, mut bcast_rx) = entry.subscribe(|| gate.acl_version());
+        let rights_at = bcast_rx.rights_at();
         // The monitor's own queue: see `subscribe_raw_inner`.
         let (outbox, ring) = MonitorRing::bounded(queue_size as usize);
         let slot = SubscriberSlot(self.subscriber_count.clone());
@@ -997,7 +1059,17 @@ impl GatewayChannelSource {
                     // set, which stays SERVER-SIDE: the cooked DATA frame ends in
                     // pvxs's hard-empty overrun bitset (`servermon.cpp:174-176`),
                     // so only a downstream on the raw path sees overrun bits.
-                    Delivery::Resync { seed, .. } => resynced_update(seed),
+                    Delivery::Resync { seed, .. } => {
+                        // As on the raw path: the dropped events may have
+                        // held a rights change.
+                        if let Some(marker) =
+                            item(epics_pva_rs::server_native::MonitorUpdate::rights_change())
+                            && !outbox.post(marker, false)
+                        {
+                            return;
+                        }
+                        resynced_update(seed)
+                    }
                     Delivery::Boundary => epics_pva_rs::server_native::MonitorUpdate::type_change(),
                     Delivery::Closed => return,
                 };
@@ -1016,7 +1088,7 @@ impl GatewayChannelSource {
             }
         });
         let ring = ring.holding(AbortOnDrop(forwarder.abort_handle()));
-        Some((initial, ring))
+        Some((initial, ring, rights_at))
     }
 }
 
@@ -1039,17 +1111,18 @@ fn resynced_update(seed: SourceRead) -> epics_pva_rs::server_native::MonitorUpda
         value: seed.value.into(),
         marked: None,
         type_changed: false,
+        rights_changed: false,
     }
 }
 
 /// A decoded update as the legacy ctx-less `subscribe` / `subscribe_checked`
 /// trait methods carry it (direct/test callers, NOT the server's
-/// wire-dispatch path): a bare `PvField`. A `type_changed` boundary has no
-/// representation there, so it is left out; only the server's
-/// `subscribe_seeded` path keeps the `MonitorUpdate` stream and turns the
-/// boundary into MONITOR FINISH.
+/// wire-dispatch path): a bare `PvField`. A `type_changed` boundary or a
+/// rights-change marker has no representation there, so it is left out; only
+/// the server's `subscribe_seeded` path keeps the `MonitorUpdate` stream and
+/// acts on them.
 fn plain_value(update: epics_pva_rs::server_native::MonitorUpdate) -> Option<PvField> {
-    (!update.type_changed).then(|| update.value.into_owned())
+    (!update.type_changed && !update.rights_changed).then(|| update.value.into_owned())
 }
 
 /// Upstream `PvaClient` names are text: a downstream name that is not UTF-8
@@ -1685,7 +1758,7 @@ impl ChannelSource for GatewayChannelSource {
             epics_pva_rs::server_native::source::DEFAULT_MONITOR_QUEUE_LIMIT,
         )
         .await
-        .map(|(_initial, updates)| MonitorStream::Ring(updates))
+        .map(|(_initial, updates, _)| MonitorStream::Ring(updates))
     }
 
     async fn subscribe(&self, name: &[u8]) -> Option<MonitorStream<PvField>> {
@@ -1702,7 +1775,7 @@ impl ChannelSource for GatewayChannelSource {
             plain_value,
         )
         .await
-        .map(|(_initial, updates)| MonitorStream::Ring(updates))
+        .map(|(_initial, updates, _)| MonitorStream::Ring(updates))
     }
 
     /// Forward GET through the shared upstream client. Pre-fix this
@@ -1820,7 +1893,7 @@ impl ChannelSource for GatewayChannelSource {
             plain_value,
         )
         .await
-        .map(|(_initial, updates)| MonitorStream::Ring(updates))
+        .map(|(_initial, updates, _)| MonitorStream::Ring(updates))
     }
 
     /// Raw-path counterpart of [`Self::subscribe_checked_opts`]. Same
@@ -1842,7 +1915,7 @@ impl ChannelSource for GatewayChannelSource {
             opts.queue_size,
         )
         .await
-        .map(|(_initial, updates)| MonitorStream::Ring(updates))
+        .map(|(_initial, updates, _)| MonitorStream::Ring(updates))
     }
 
     /// Single-seed MONITOR (the server's monitor START dispatch path).
@@ -1870,7 +1943,8 @@ impl ChannelSource for GatewayChannelSource {
         if !checked.allows_read() {
             return None;
         }
-        let (initial, updates) = self
+        let checked_at = checked.acl_version();
+        let (initial, updates, rights_at) = self
             .subscribe_inner(
                 self.cache.clone(),
                 &name,
@@ -1898,6 +1972,9 @@ impl ChannelSource for GatewayChannelSource {
             initial,
             updates: MonitorStream::Ring(updates),
             on_start: None,
+            rights: epics_pva_rs::server_native::source::RightsChanges::InStream {
+                stale_check: rights_at != checked_at,
+            },
         })
     }
 
@@ -1919,7 +1996,8 @@ impl ChannelSource for GatewayChannelSource {
         if !checked.allows_read() {
             return None;
         }
-        let (initial, updates) = self
+        let checked_at = checked.acl_version();
+        let (initial, updates, rights_at) = self
             .subscribe_raw_inner(
                 self.cache.clone(),
                 &name,
@@ -1935,6 +2013,9 @@ impl ChannelSource for GatewayChannelSource {
             initial,
             updates: MonitorStream::Ring(updates),
             on_start: None,
+            rights: epics_pva_rs::server_native::source::RightsChanges::InStream {
+                stale_check: rights_at != checked_at,
+            },
         })
     }
 
@@ -3754,6 +3835,28 @@ ASG(DEFAULT) {
         assert!(value_overrun_paths(&PvField::Scalar(ScalarValue::Double(1.0))).is_empty());
     }
 
+    async fn next_value(
+        rx: &mut MonitorRing<epics_pva_rs::server_native::MonitorUpdate>,
+    ) -> Option<epics_pva_rs::server_native::MonitorUpdate> {
+        loop {
+            let u = rx.recv().await?;
+            if !u.rights_changed {
+                return Some(u);
+            }
+        }
+    }
+
+    async fn next_raw_value(
+        rx: &mut MonitorRing<epics_pva_rs::server_native::RawMonitorEvent>,
+    ) -> Option<epics_pva_rs::server_native::RawMonitorEvent> {
+        loop {
+            let ev = rx.recv().await?;
+            if !ev.rights_changed {
+                return Some(ev);
+            }
+        }
+    }
+
     /// A downstream monitor never delivers an update older than, or equal
     /// to, one it already delivered. A slow consumer leaves both monitors'
     /// one-deep queues squashing, and their forwarders lagging when they fall
@@ -3797,11 +3900,11 @@ ASG(DEFAULT) {
         src.cache
             .test_publish_frame("ORD:PV", &desc, frame(0.0), ByteOrder::Little)
             .await;
-        let (_, mut cooked) = src
+        let (_, mut cooked, _) = src
             .subscribe_inner(src.cache.clone(), "ORD:PV", None, 1, Some)
             .await
             .expect("cooked subscribe");
-        let (_, mut raw) = src
+        let (_, mut raw, _) = src
             .subscribe_raw_inner(src.cache.clone(), "ORD:PV", None, 1)
             .await
             .expect("raw subscribe");
@@ -3824,7 +3927,7 @@ ASG(DEFAULT) {
             |_| false,
             |v: &f64| *v == newest,
             async |remaining| {
-                let u = tokio::time::timeout(remaining, cooked.recv())
+                let u = tokio::time::timeout(remaining, next_value(&mut cooked))
                     .await
                     .ok()??;
                 Some(value_of(&u.value))
@@ -3836,7 +3939,9 @@ ASG(DEFAULT) {
             |_| false,
             |v: &f64| *v == newest,
             async |remaining| {
-                let ev = tokio::time::timeout(remaining, raw.recv()).await.ok()??;
+                let ev = tokio::time::timeout(remaining, next_raw_value(&mut raw))
+                    .await
+                    .ok()??;
                 Some(raw_value(&ev))
             },
         )
@@ -3852,7 +3957,7 @@ ASG(DEFAULT) {
             |v: &f64| *v != last,
             |v: &f64| *v == last,
             async |remaining| {
-                let u = tokio::time::timeout(remaining, cooked.recv())
+                let u = tokio::time::timeout(remaining, next_value(&mut cooked))
                     .await
                     .ok()??;
                 Some(value_of(&u.value))
@@ -3864,7 +3969,9 @@ ASG(DEFAULT) {
             |v: &f64| *v != last,
             |v: &f64| *v == last,
             async |remaining| {
-                let ev = tokio::time::timeout(remaining, raw.recv()).await.ok()??;
+                let ev = tokio::time::timeout(remaining, next_raw_value(&mut raw))
+                    .await
+                    .ok()??;
                 Some(raw_value(&ev))
             },
         )
@@ -3898,7 +4005,7 @@ ASG(DEFAULT) {
             .lookup_with_request("OV:PV", None, Duration::from_secs(2))
             .await
             .expect("the parked test entry");
-        let (_seed, mut rx) = entry.subscribe();
+        let (_seed, mut rx) = entry.subscribe(|| 0);
 
         // Burst far past the broadcast buffer capacity with nothing reading,
         // so the receiver lags. Each value is FOLDED into the entry, so

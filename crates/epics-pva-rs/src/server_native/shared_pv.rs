@@ -170,7 +170,12 @@ impl<T: SquashTail> MonitorQueueInner<T> {
         let limit = self.limit;
         match &mut self.seat {
             Seat::Free => post_to_queue(&mut self.items, limit, value, maybe),
-            Seat::Held { .. } if limit > 1 || value.is_terminal() => {
+            Seat::Held { .. }
+                if limit > 1
+                    || value.is_terminal()
+                    || value.is_rights_change()
+                    || !self.items.is_empty() =>
+            {
                 post_to_queue(&mut self.items, limit - 1, value, maybe)
             }
             Seat::Held { .. } if maybe => Posted::Dropped,
@@ -196,7 +201,10 @@ struct Admission<T> {
 
 impl<T: SquashTail> Admission<T> {
     fn admits(&mut self, value: &T) -> bool {
-        std::mem::take(&mut self.first) || value.is_terminal() || (self.selects)(value)
+        value.is_rights_change()
+            || std::mem::take(&mut self.first)
+            || value.is_terminal()
+            || (self.selects)(value)
     }
 }
 
@@ -268,6 +276,13 @@ pub trait SquashTail {
     /// ring (`servermon.cpp:273`, `|| !val`), so it never replaces the
     /// newest real update.
     fn is_terminal(&self) -> bool {
+        false
+    }
+
+    /// The place in the stream at which the source's access rights changed
+    /// ([`super::source::MonitorUpdate::rights_changed`]): a value posted
+    /// before it never folds with one posted after it.
+    fn is_rights_change(&self) -> bool {
         false
     }
 }
@@ -421,13 +436,29 @@ impl Posted {
 /// that has none. A terminal is always appended; anything else is appended
 /// below `limit` and, at it, folded into the tail ([`SquashTail`],
 /// `queue.back().assign(val)`) or, for a `maybe` post, dropped.
+///
+/// A rights change is appended unless one is still queued: the server
+/// re-checks under the policy in force when it takes the first, so a second
+/// adds nothing. Nothing folds into a rights change, which would move a value
+/// across it; a value at `limit` behind one is appended, so a rights change
+/// holds at most itself and one value past `limit`.
 pub(crate) fn post_to_queue<T: SquashTail>(
     items: &mut VecDeque<T>,
     limit: usize,
     value: T,
     maybe: bool,
 ) -> Posted {
-    if items.len() < limit.max(1) || value.is_terminal() {
+    if value.is_rights_change() {
+        if items.iter().any(T::is_rights_change) {
+            return Posted::Dropped;
+        }
+        items.push_back(value);
+        return Posted::Queued(items.len());
+    }
+    if items.len() < limit.max(1)
+        || value.is_terminal()
+        || items.back().is_some_and(T::is_rights_change)
+    {
         items.push_back(value);
         return Posted::Queued(items.len());
     }
@@ -664,6 +695,7 @@ impl Subscriber {
                     value: value.clone().into(),
                     marked: marked.cloned(),
                     type_changed: false,
+                    rights_changed: false,
                     overrun: Vec::new(),
                 },
                 false,
@@ -1999,6 +2031,7 @@ impl super::source::ChannelSource for SharedSource {
                 initial: Some(initial),
                 updates: MonitorStream::Ring(inbox),
                 on_start: None,
+                rights: super::source::RightsChanges::Polled,
             })
         }
     }

@@ -1018,12 +1018,34 @@ impl BridgeProvider {
 
     /// Load group definitions from a record's info(Q:group, ...) tag.
     pub fn load_info_group(&self, record_name: &[u8], json: &str) -> BridgeResult<()> {
-        let defs = super::group_config::parse_info_group(record_name, json)?;
-        // `info(Q:group)` tags are base sources (pvxs `loadConfigFromDb`);
-        // record the fragments and rebuild from all sources.
-        self.base_group_defs.write().extend(defs);
-        self.rebuild_groups();
-        Ok(())
+        match self.load_info_groups([(record_name, json)]).pop() {
+            Some((_, e)) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::load_info_group`] for many records' tags, merged in one
+    /// rebuild, or none when no tag parsed. Returns each record whose tag
+    /// does not parse, with why.
+    pub fn load_info_groups<'a>(
+        &self,
+        tags: impl IntoIterator<Item = (&'a [u8], &'a str)>,
+    ) -> Vec<(&'a [u8], BridgeError)> {
+        let mut defs = Vec::new();
+        let mut failed = Vec::new();
+        for (record_name, json) in tags {
+            match super::group_config::parse_info_group(record_name, json) {
+                Ok(parsed) => defs.extend(parsed),
+                Err(e) => failed.push((record_name, e)),
+            }
+        }
+        if !defs.is_empty() {
+            // `info(Q:group)` tags are base sources (pvxs `loadConfigFromDb`);
+            // record the fragments and rebuild from all sources.
+            self.base_group_defs.write().extend(defs);
+            self.rebuild_groups();
+        }
+        failed
     }
 
     /// Finalize loaded group definitions: validate trigger references
@@ -2010,6 +2032,47 @@ mod tests {
             .unwrap();
         let def = provider.groups().get("GRP").cloned().expect("GRP exists");
         assert_eq!(def.members.len(), 1, "re-load must not duplicate b");
+    }
+
+    /// The info(Q:group) tags of a whole database merge in one rebuild, so
+    /// loading them costs the tags once rather than once per record. A tag
+    /// that does not parse is reported and the others still load; a load
+    /// in which none parses rebuilds nothing.
+    #[test]
+    fn info_group_tags_load_in_one_rebuild() {
+        use epics_base_rs::server::database::PvDatabase;
+
+        let provider = BridgeProvider::new(Arc::new(PvDatabase::new()));
+        let before = provider.group_generation();
+        let failed = provider.load_info_groups([
+            (
+                &b"A"[..],
+                r#"{ "GRP": { "a": { "+channel": "VAL", "+type": "plain" } } }"#,
+            ),
+            (&b"BAD"[..], r#"{ "GRP": "#),
+            (
+                &b"B"[..],
+                r#"{ "GRP": { "b": { "+channel": "VAL", "+type": "plain" } } }"#,
+            ),
+        ]);
+        assert_eq!(provider.group_generation(), before + 1);
+        assert_eq!(
+            failed.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            [&b"BAD"[..]]
+        );
+        let def = provider.groups().get("GRP").cloned().expect("GRP loads");
+        let names: Vec<&str> = def.members.iter().map(|m| m.field_name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+
+        let loaded = provider.group_generation();
+        assert_eq!(
+            provider
+                .load_info_groups([(&b"BAD"[..], r#"{ "GRP": "#)])
+                .len(),
+            1
+        );
+        assert!(provider.load_info_groups([]).is_empty());
+        assert_eq!(provider.group_generation(), loaded);
     }
 
     /// `dbLoadGroup("-*")` clears file fragments but must preserve an

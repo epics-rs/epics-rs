@@ -1211,16 +1211,24 @@ async fn load_qsrv_groups(
     use epics_base_rs::server::ioc_app::take_group_load_requests;
 
     // 1. DB info(Q:group) records (pvxs loadConfigFromDb).
-    for name in db.all_record_names() {
-        let json = match db.get_record(&name) {
-            Some(rec) => rec.read().get_info("Q:group").map(str::to_string),
-            None => None,
-        };
-        if let Some(json) = json {
-            if let Err(e) = provider.load_info_group(&name, &json) {
-                tracing::warn!(record = %name, "qsrv: info(Q:group) load failed: {e}");
-            }
-        }
+    let tags: Vec<(RecordName, String)> = db
+        .all_record_names()
+        .into_iter()
+        .filter_map(|name| {
+            let json = db
+                .get_record(&name)?
+                .read()
+                .get_info("Q:group")?
+                .to_string();
+            Some((name, json))
+        })
+        .collect();
+    let tags = tags
+        .iter()
+        .map(|(name, json)| (name.as_bytes(), json.as_str()));
+    for (name, e) in provider.load_info_groups(tags) {
+        let record = String::from_utf8_lossy(name);
+        tracing::warn!(%record, "qsrv: info(Q:group) load failed: {e}");
     }
 
     // 2. Queued dbLoadGroup files (pvxs loadConfigFiles), in st.cmd order,

@@ -296,6 +296,11 @@ name = "realtime-pva-ioc"
 path = "src/bin/realtime-pva-ioc.rs"
 required-features = ["qsrv-core", "pvalink", "calink-core"]
 
+[[bench]]
+name = "pvlist_match"
+harness = false
+required-features = ["ca-gateway"]
+
 # `build.rs` calls `epics_rtems_boot::contract::emit_link_args()` for
 # `realtime-pva-ioc`. Unconditional: a `[target.'cfg(...)'.build-dependencies]`
 # table is evaluated against the HOST, so a `cfg(target_os = "rtems")` one

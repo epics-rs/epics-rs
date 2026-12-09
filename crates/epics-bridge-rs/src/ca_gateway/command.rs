@@ -200,7 +200,7 @@ impl CommandHandler {
                 let pvlist = self.pvlist.load_full();
                 let section =
                     report::render_r3(mode, acf_path.as_deref(), &pvlist, as_dump.as_deref());
-                let rules = pvlist.entries.len();
+                let rules = pvlist.entries().len();
                 self.emit_report("R3", section, format!("{rules} pvlist rules"))
             }
             GatewayCommand::ReloadPvList => match self.reload_pvlist_and_prune().await? {
@@ -336,7 +336,7 @@ impl CommandHandler {
         };
         let mut new = parse_pvlist_file(path, super::PVLIST_SYNTAX)?;
         new.resolve_hosts().await;
-        let count = new.entries.len();
+        let count = new.entries().len();
         let new_arc = Arc::new(new);
         self.pvlist.store(new_arc.clone());
 
@@ -657,7 +657,7 @@ mod tests {
             Some(pvl_path.clone()),
             Some(acf_path.clone()),
         );
-        assert_eq!(pvlist.load().entries.len(), 0, "starts empty");
+        assert_eq!(pvlist.load().entries().len(), 0, "starts empty");
 
         let out = handler
             .dispatch(GatewayCommand::ReloadAccess)
@@ -673,7 +673,7 @@ mod tests {
             "AS must ALSO reload the pvlist (C reInitialize): {out:?}"
         );
         assert_eq!(
-            pvlist.load().entries.len(),
+            pvlist.load().entries().len(),
             2,
             "AS must apply the new pvlist rules"
         );

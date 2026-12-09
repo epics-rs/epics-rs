@@ -53,12 +53,14 @@
 //!   [`PvListSyntax`] gives: ca-gateway's `lev=1` for the CA gateway, p4p's
 //!   `0` for the PVA gateway, whose pvlist files are p4p's.
 
-// RTEMS-EXEC-MODEL-ALLOW(7): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(8): checked - these run and pass in the exec-backend
 // suite.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use epics_base_rs::types::RecordName;
+use parking_lot::Mutex;
 use regex::bytes::Regex;
 
 use crate::error::{BridgeError, BridgeResult};
@@ -377,10 +379,108 @@ pub struct PvListMatch {
 }
 
 /// A parsed `.pvlist` file.
+///
+/// Its rules never change once built: a reload builds a new list, and with
+/// it a new cache of the decisions it has made.
 #[derive(Debug)]
 pub struct PvList {
-    pub order: EvaluationOrder,
-    pub entries: Vec<PvListEntry>,
+    order: EvaluationOrder,
+    entries: Vec<PvListEntry>,
+    decisions: DecisionCache,
+}
+
+/// What a pvlist decides for a name whatever the client's host: the
+/// host-less decision, and the hosts a `DENY FROM` rule refuses the name to.
+#[derive(Debug)]
+struct NameDecision {
+    admitted: Option<PvListMatch>,
+    denied_from: Vec<String>,
+}
+
+impl NameDecision {
+    fn denies(&self, host: &PolicyHost) -> bool {
+        self.denied_from
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(host.as_str()))
+    }
+
+    fn bytes(&self, name: &[u8]) -> usize {
+        let admitted = self.admitted.as_ref().map_or(0, |m| {
+            m.resolved_name.len() + m.asg.as_ref().map_or(0, String::len)
+        });
+        let denied_from: usize = self.denied_from.iter().map(String::len).sum();
+        std::mem::size_of::<(Box<[u8]>, Self)>() + name.len() + admitted + denied_from
+    }
+}
+
+/// Each name's [`NameDecision`], kept for the life of its [`PvList`] in two
+/// generations of at most [`DecisionCache::GENERATION_BYTES`] each: a full
+/// generation becomes the previous one, dropping the one before, and a name
+/// found in the previous generation moves to the current one. A flood of
+/// names therefore holds at most twice that, while names still being
+/// looked up stay.
+#[derive(Default)]
+struct DecisionCache(Mutex<Generations>);
+
+#[derive(Default)]
+struct Generations {
+    current: HashMap<Box<[u8]>, NameDecision>,
+    current_bytes: usize,
+    previous: HashMap<Box<[u8]>, NameDecision>,
+}
+
+impl Generations {
+    fn insert(&mut self, name: Box<[u8]>, decision: NameDecision) {
+        if self.current.contains_key(&name) {
+            return;
+        }
+        let bytes = decision.bytes(&name);
+        if self.current_bytes + bytes > DecisionCache::GENERATION_BYTES {
+            self.previous = std::mem::take(&mut self.current);
+            self.current_bytes = 0;
+        }
+        self.current_bytes += bytes;
+        self.current.insert(name, decision);
+    }
+}
+
+impl DecisionCache {
+    const GENERATION_BYTES: usize = 4 << 20;
+
+    fn read<R>(
+        &self,
+        name: &[u8],
+        decide: impl FnOnce() -> NameDecision,
+        read: impl FnOnce(&NameDecision) -> R,
+    ) -> R {
+        {
+            let mut generations = self.0.lock();
+            if let Some(decision) = generations.current.get(name) {
+                return read(decision);
+            }
+            if let Some((name, decision)) = generations.previous.remove_entry(name) {
+                let result = read(&decision);
+                generations.insert(name, decision);
+                return result;
+            }
+        }
+        let decision = decide();
+        let result = read(&decision);
+        self.0.lock().insert(name.into(), decision);
+        result
+    }
+}
+
+impl std::fmt::Debug for DecisionCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let generations = self.0.lock();
+        f.debug_struct("DecisionCache")
+            .field(
+                "names",
+                &(generations.current.len() + generations.previous.len()),
+            )
+            .finish()
+    }
 }
 
 /// The identity `.pvlist` `DENY FROM` rules are matched against.
@@ -441,10 +541,23 @@ impl PolicyHost {
 
 impl PvList {
     pub fn new() -> Self {
+        Self::from_rules(EvaluationOrder::default(), Vec::new())
+    }
+
+    fn from_rules(order: EvaluationOrder, entries: Vec<PvListEntry>) -> Self {
         Self {
-            order: EvaluationOrder::default(),
-            entries: Vec::new(),
+            order,
+            entries,
+            decisions: DecisionCache::default(),
         }
+    }
+
+    pub fn order(&self) -> EvaluationOrder {
+        self.order
+    }
+
+    pub fn entries(&self) -> &[PvListEntry] {
+        &self.entries
     }
 
     /// Resolve all `DENY FROM <hostname>` entries to IP address strings.
@@ -472,7 +585,8 @@ impl PvList {
     /// IP-address strings, so [`Self::is_host_denied`] can compare them
     /// directly against the TCP peer IP that callers pass.
     pub async fn resolve_hosts(&mut self) {
-        for entry in &mut self.entries {
+        let mut entries = self.entries.clone();
+        for entry in &mut entries {
             if let PvListEntry::Deny { from_hosts, .. } = entry {
                 if from_hosts.is_empty() {
                     continue; // global deny — no hosts to resolve
@@ -504,6 +618,7 @@ impl PvList {
                 }
             }
         }
+        *self = Self::from_rules(self.order, entries);
     }
 
     /// Whether the put from `host` for PV `name` is denied by a host-
@@ -527,29 +642,7 @@ impl PvList {
     /// IPv4 dotted string before `findEntry`. Callers pass the TCP peer IP
     /// in bracket-less form (`192.0.2.1`).
     pub fn is_host_denied(&self, name: impl AsRef<[u8]>, host: &PolicyHost) -> bool {
-        let name = name.as_ref();
-        let host = host.as_str();
-        for entry in &self.entries {
-            if let PvListEntry::Deny {
-                pattern,
-                from_hosts,
-            } = entry
-            {
-                // Untargeted DENY rules are handled by `match_name` +
-                // EvaluationOrder; skip them here so we only enforce
-                // the strictly-additional host blacklist.
-                if from_hosts.is_empty() {
-                    continue;
-                }
-                if !pattern.is_match(name) {
-                    continue;
-                }
-                if from_hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
-                    return true;
-                }
-            }
-        }
-        false
+        self.with_decision(name.as_ref(), |decision| decision.denies(host))
     }
 
     /// Match a PV name against the rule list, WITHOUT a requester host.
@@ -567,7 +660,38 @@ impl PvList {
     /// only global rules, because a host-targeted deny must not remove a
     /// PV that is still admissible for other hosts.
     pub fn match_name(&self, name: impl AsRef<[u8]>) -> Option<PvListMatch> {
-        let name = name.as_ref();
+        self.with_decision(name.as_ref(), |decision| decision.admitted.clone())
+    }
+
+    fn with_decision<R>(&self, name: &[u8], read: impl FnOnce(&NameDecision) -> R) -> R {
+        self.decisions.read(name, || self.decide(name), read)
+    }
+
+    fn decide(&self, name: &[u8]) -> NameDecision {
+        NameDecision {
+            admitted: self.admit(name),
+            denied_from: self.hosts_denying(name),
+        }
+    }
+
+    /// The hosts of every `DENY FROM` rule matching `name`. Untargeted DENY
+    /// rules are [`Self::admit`]'s, under the `EVALUATION ORDER`.
+    fn hosts_denying(&self, name: &[u8]) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                PvListEntry::Deny {
+                    pattern,
+                    from_hosts,
+                } if !from_hosts.is_empty() && pattern.is_match(name) => Some(from_hosts),
+                _ => None,
+            })
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    fn admit(&self, name: &[u8]) -> Option<PvListMatch> {
         // Select the LAST-in-file matching ALLOW (or ALIAS) and the
         // LAST-in-file matching global DENY, each from its own list.
         // C ca-gateway keeps separate allow/deny `tsSLList`s and inserts
@@ -649,13 +773,15 @@ impl PvList {
         name: impl AsRef<[u8]>,
         host: &PolicyHost,
     ) -> Option<PvListMatch> {
-        let name = name.as_ref();
         // Host-scoped DENY FROM is a hard blacklist consulted before the
         // normal allow/deny decision (mirrors gateAs::findEntry).
-        if self.is_host_denied(name, host) {
-            return None;
-        }
-        self.match_name(name)
+        self.with_decision(name.as_ref(), |decision| {
+            if decision.denies(host) {
+                None
+            } else {
+                decision.admitted.clone()
+            }
+        })
     }
 }
 
@@ -679,7 +805,8 @@ impl Default for PvList {
 /// invalid branch). That is [`MalformedLine::Skip`]; under
 /// [`MalformedLine::RefuseFile`] the first malformed line is the error.
 pub fn parse_pvlist(content: impl AsRef<[u8]>, syntax: PvListSyntax) -> BridgeResult<PvList> {
-    let mut list = PvList::new();
+    let mut order = EvaluationOrder::default();
+    let mut entries = Vec::new();
 
     // C reads the file with `fgets` and matches the pattern as `char`, so a
     // line is bytes.
@@ -709,10 +836,10 @@ pub fn parse_pvlist(content: impl AsRef<[u8]>, syntax: PvListSyntax) -> BridgeRe
         {
             // `head` now yields the operand tokens (after the pattern token and
             // the ORDER command). A malformed ORDER line is skipped and leaves
-            // `list.order` unchanged (C falls through without reassigning
+            // `order` unchanged (C falls through without reassigning
             // `eval_order`, gateAs.cc:593-597).
             match parse_order_directive(head, lineno + 1) {
-                Ok(order) => list.order = order,
+                Ok(parsed) => order = parsed,
                 Err(e) => syntax.malformed_line.reject(
                     e,
                     "skipping malformed EVALUATION ORDER line, keeping prior order \
@@ -726,7 +853,7 @@ pub fn parse_pvlist(content: impl AsRef<[u8]>, syntax: PvListSyntax) -> BridgeRe
         // keyword, bad regex, missing ALIAS target, unknown command) is
         // skipped, not fatal — C drops just that rule and keeps the rest.
         match parse_rule_line(line, lineno + 1, syntax) {
-            Ok(entry) => list.entries.push(entry),
+            Ok(entry) => entries.push(entry),
             Err(e) => syntax.malformed_line.reject(
                 e,
                 "skipping malformed rule line (C gateAs.cc:532-628 logs and continues)",
@@ -734,7 +861,7 @@ pub fn parse_pvlist(content: impl AsRef<[u8]>, syntax: PvListSyntax) -> BridgeRe
         }
     }
 
-    Ok(list)
+    Ok(PvList::from_rules(order, entries))
 }
 
 /// Parse a `.pvlist` file from disk.
@@ -2389,6 +2516,65 @@ mod tests {
              take a peer address; a constructor accepting an arbitrary string \
              reopens the claimed-host finding this type exists to close."
         );
+    }
+
+    /// A decision made before `resolve_hosts` collapsed a `DENY FROM` rule
+    /// into a global deny is not served after it, and one host's refusal is
+    /// not another's.
+    #[tokio::test]
+    async fn a_remembered_decision_follows_the_rules_it_was_made_under() {
+        let mut list = parse_ca(
+            ".* ALLOW\nPV.* DENY FROM this.hostname.definitely.does.not.exist.invalid\n\
+             HOST.* DENY FROM 10.0.0.1\n",
+        )
+        .unwrap();
+        assert!(list.match_name("PV:x").is_some());
+        list.resolve_hosts().await;
+        assert!(list.match_name("PV:x").is_none());
+
+        let denied = PolicyHost::for_test("10.0.0.1");
+        let other = PolicyHost::for_test("10.0.0.2");
+        for _ in 0..2 {
+            assert!(list.match_name_for_host("HOST:x", &denied).is_none());
+            assert!(list.match_name_for_host("HOST:x", &other).is_some());
+            assert!(list.is_host_denied("HOST:x", &denied));
+            assert!(!list.is_host_denied("HOST:x", &other));
+            assert!(list.match_name("HOST:x").is_some());
+        }
+    }
+
+    /// A flood of names holds at most two generations' bytes, and a name
+    /// still being looked up survives it.
+    #[test]
+    fn remembered_decisions_are_bounded_and_keep_names_in_use() {
+        let list = parse_ca(".* ALLOW\nQ:.* ALIAS R:\\0\n").unwrap();
+        let mut rotations = 0;
+        let mut last_current = 0;
+        for i in 0..200_000 {
+            let name = format!("FLOOD:{i}");
+            assert_eq!(list.match_name(&name).unwrap().resolved_name, name);
+            assert_eq!(list.match_name("Q:x").unwrap().resolved_name, b"R:Q:x"[..]);
+            let generations = list.decisions.0.lock();
+            assert!(generations.current_bytes <= DecisionCache::GENERATION_BYTES);
+            if generations.current_bytes < last_current {
+                rotations += 1;
+                let previous: usize = generations
+                    .previous
+                    .iter()
+                    .map(|(name, decision)| decision.bytes(name))
+                    .sum();
+                assert!(previous <= DecisionCache::GENERATION_BYTES);
+            }
+            last_current = generations.current_bytes;
+        }
+        assert!(rotations >= 2, "{rotations} rotations");
+        let generations = list.decisions.0.lock();
+        assert!(
+            generations.current.contains_key(&b"Q:x"[..])
+                || generations.previous.contains_key(&b"Q:x"[..])
+        );
+        assert!(!generations.current.contains_key(&b"FLOOD:0"[..]));
+        assert!(!generations.previous.contains_key(&b"FLOOD:0"[..]));
     }
 
     fn parse_p4p(content: &str) -> BridgeResult<PvList> {

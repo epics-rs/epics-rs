@@ -203,7 +203,7 @@ pub fn render_r3(
         "  {:<30} {:<16} {:>3} {}\n",
         "pattern", "asg", "asl", "alias"
     ));
-    for entry in &pvlist.entries {
+    for entry in pvlist.entries() {
         match entry {
             PvListEntry::Allow { pattern, asg, asl } => {
                 out.push_str(&format!(
@@ -236,7 +236,7 @@ pub fn render_r3(
     // per-host denies grouped by host.
     out.push_str("--- denied PV report ---\n");
     let global: Vec<&str> = pvlist
-        .entries
+        .entries()
         .iter()
         .filter_map(|e| match e {
             PvListEntry::Deny {
@@ -255,7 +255,7 @@ pub fn render_r3(
     // Per-host denies, grouped by host in a stable (sorted) order.
     let mut by_host: std::collections::BTreeMap<&str, Vec<&str>> =
         std::collections::BTreeMap::new();
-    for entry in &pvlist.entries {
+    for entry in pvlist.entries() {
         if let PvListEntry::Deny {
             pattern,
             from_hosts,
@@ -277,7 +277,7 @@ pub fn render_r3(
     }
 
     // ---- Evaluation order + rules-installed flags (gateAs.cc:811-817) ----
-    out.push_str(match pvlist.order {
+    out.push_str(match pvlist.order() {
         EvaluationOrder::DenyAllow => "evaluation order: deny, allow\n",
         EvaluationOrder::AllowDeny => "evaluation order: allow, deny\n",
     });

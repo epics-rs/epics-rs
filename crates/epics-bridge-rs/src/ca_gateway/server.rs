@@ -20,6 +20,8 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::Future;
+use std::hash::Hash;
+use std::net::IpAddr;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,6 +34,8 @@ use epics_base_rs::types::RecordName;
 use tokio::sync::{RwLock, watch};
 
 use crate::error::BridgeResult;
+#[cfg(tokio_backend)]
+use crate::match_lane::MatchLane;
 
 use super::access::{AccessConfig, AccessSlot};
 use super::beacon::BeaconAnomaly;
@@ -46,7 +50,7 @@ use super::command::GatewayCommand;
 #[cfg(tokio_backend)]
 use super::downstream::DownstreamServer;
 use super::putlog::{PutLog, PutLogScope};
-use super::pvlist::{PolicyHost, PvList};
+use super::pvlist::PvList;
 use super::stats::Stats;
 #[cfg(tokio_backend)]
 use super::upstream::UpstreamManager;
@@ -82,24 +86,31 @@ pub enum CacheMode {
     NoCache,
 }
 
-/// Each name's upstream connect while it runs, on a task of its own so a
-/// lookup that stops waiting for it does not end it, and joined by every
-/// lookup of the name meanwhile.
-#[derive(Default)]
-struct Connecting {
-    running: parking_lot::Mutex<HashMap<RecordName, watch::Receiver<Option<bool>>>>,
+/// Each key's work while it runs, on a task of its own so a lookup that
+/// stops waiting for it does not end it, and joined by every lookup of the
+/// key meanwhile.
+struct Joined<K> {
+    running: parking_lot::Mutex<HashMap<K, watch::Receiver<Option<bool>>>>,
 }
 
-impl Connecting {
-    /// Whether `name` connected upstream: by the connect already running for
-    /// it, else by `connect`, spawned on `reactor`.
+impl<K> Default for Joined<K> {
+    fn default() -> Self {
+        Self {
+            running: parking_lot::Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<K: Hash + Eq + Clone + Send + 'static> Joined<K> {
+    /// The outcome of the work already running for `key`, else of `work`,
+    /// spawned on `reactor`.
     async fn join(
         self: &Arc<Self>,
         reactor: &Reactor,
-        name: RecordName,
-        connect: impl Future<Output = bool> + Send + 'static,
+        key: K,
+        work: impl Future<Output = bool> + Send + 'static,
     ) -> bool {
-        let (mut outcome, start) = match self.running.lock().entry(name.clone()) {
+        let (mut outcome, start) = match self.running.lock().entry(key.clone()) {
             Entry::Occupied(running) => (running.get().clone(), None),
             Entry::Vacant(free) => {
                 let (tx, rx) = watch::channel(None);
@@ -107,13 +118,13 @@ impl Connecting {
             }
         };
         if let Some(tx) = start {
-            let done = ConnectDone {
-                connecting: self.clone(),
-                name,
+            let done = JoinedDone {
+                joined: self.clone(),
+                key,
                 tx,
             };
             reactor.spawn(async move {
-                done.tx.send_replace(Some(connect.await));
+                done.tx.send_replace(Some(work.await));
             });
         }
         matches!(
@@ -123,19 +134,22 @@ impl Connecting {
     }
 }
 
-/// A running connect's place in [`Connecting`], freed when the connect ends
-/// or its task is dropped.
-struct ConnectDone {
-    connecting: Arc<Connecting>,
-    name: RecordName,
+/// Running work's place in [`Joined`], freed when the work ends or its task
+/// is dropped.
+struct JoinedDone<K: Hash + Eq> {
+    joined: Arc<Joined<K>>,
+    key: K,
     tx: watch::Sender<Option<bool>>,
 }
 
-impl Drop for ConnectDone {
+impl<K: Hash + Eq> Drop for JoinedDone<K> {
     fn drop(&mut self) {
-        self.connecting.running.lock().remove(&self.name);
+        self.joined.running.lock().remove(&self.key);
     }
 }
+
+/// A lookup's admission key: the pvlist matches by name and requester host.
+type Admission = (RecordName, Option<IpAddr>);
 
 impl CacheMode {
     /// Whether reads are forwarded fresh to upstream rather than served
@@ -417,6 +431,8 @@ pub struct GatewayServer {
     /// atomically without taking a write lock against the put-hot-path.
     /// Every WriteHook reads via `load_full()` (wait-free).
     pvlist: Arc<ArcSwap<PvList>>,
+    /// Where search and channel-create admission match `pvlist`.
+    matching: MatchLane,
     /// Same hot-reload pattern as `pvlist` — SIGUSR1 `AS` command
     /// stores a fresh policy here; in-flight puts that already loaded the
     /// previous one continue with the old rules (acceptable; matches the
@@ -649,6 +665,7 @@ impl GatewayServer {
         let server = Self {
             config,
             pvlist,
+            matching: MatchLane::ca_gateway(),
             access,
             cache,
             shadow_db,
@@ -691,11 +708,13 @@ impl GatewayServer {
     /// Called once during build().
     async fn install_search_resolver(&self) {
         let pvlist = self.pvlist.clone();
+        let matching = self.matching;
         let upstream = self.upstream.clone();
         let stats = self.stats.clone();
         let beacon_anomaly = self.beacon_anomaly.clone();
         let reactor = Reactor::current().expect("the CA gateway is built on its reactor");
-        let connecting = Arc::new(Connecting::default());
+        let admitting = Arc::new(Joined::<Admission>::default());
+        let connecting = Arc::new(Joined::<RecordName>::default());
 
         let resolver: epics_base_rs::server::database::SearchResolver = std::sync::Arc::new(
             move |name: epics_base_rs::types::RecordName,
@@ -706,6 +725,7 @@ impl GatewayServer {
                 let stats = stats.clone();
                 let beacon_anomaly = beacon_anomaly.clone();
                 let reactor = reactor.clone();
+                let admitting = admitting.clone();
                 let connecting = connecting.clone();
                 Box::pin(async move {
                     // 1. Check pvlist. when the downstream
@@ -717,20 +737,7 @@ impl GatewayServer {
                     //    (`127.0.0.1`, `::1`) that `is_host_denied`
                     //    expects. A `None` peer (host-less internal
                     //    lookup) falls back to the global rule decision.
-                    let m = {
-                        let pvlist = pvlist.load_full();
-                        match peer {
-                            Some(addr) => {
-                                pvlist.match_name_for_host(&name, &PolicyHost::from_peer(addr))
-                            }
-                            None => pvlist.match_name(&name),
-                        }
-                    };
-                    let m = match m {
-                        Some(m) => m,
-                        None => return false,
-                    };
-
+                    //
                     // 2. Subscribe upstream — this also adds the PV to the
                     //    shadow database via UpstreamManager::ensure_subscribed.
                     //    ensure_subscribed must only succeed when the
@@ -743,21 +750,32 @@ impl GatewayServer {
                     //    the alias) while connecting upstream to the resolved
                     //    real PV (`m.resolved_name`), so an alias search
                     //    yields a downstream entry under the alias.
-                    let connect = {
-                        let name = name.clone();
+                    let admit = {
+                        let (name, reactor) = (name.clone(), reactor.clone());
                         async move {
-                            upstream
-                                .ensure_subscribed(
-                                    &name,
-                                    &m.resolved_name,
-                                    m.asg.clone(),
-                                    m.effective_asl(),
-                                )
-                                .await
-                                .is_ok()
+                            let pvlist = pvlist.load_full();
+                            let Some(m) = matching.match_name(pvlist, &name, peer).await else {
+                                return false;
+                            };
+                            let connect = {
+                                let name = name.clone();
+                                async move {
+                                    upstream
+                                        .ensure_subscribed(
+                                            &name,
+                                            &m.resolved_name,
+                                            m.asg.clone(),
+                                            m.effective_asl(),
+                                        )
+                                        .await
+                                        .is_ok()
+                                }
+                            };
+                            connecting.join(&reactor, name, connect).await
                         }
                     };
-                    if !connecting.join(&reactor, name, connect).await {
+                    let key = (name, peer.map(|p| p.ip()));
+                    if !admitting.join(&reactor, key, admit).await {
                         return false;
                     }
 
@@ -812,7 +830,10 @@ impl GatewayServer {
     /// Called once during build().
     async fn install_existence_gate(&self) {
         let pvlist = self.pvlist.clone();
+        let matching = self.matching;
         let cache = self.cache.clone();
+        let reactor = Reactor::current().expect("the CA gateway is built on its reactor");
+        let admitting = Arc::new(Joined::<Admission>::default());
 
         let gate: epics_base_rs::server::database::ExistenceGate = std::sync::Arc::new(
             move |name: epics_base_rs::types::RecordName,
@@ -820,6 +841,8 @@ impl GatewayServer {
                   -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
                 let pvlist = pvlist.clone();
                 let cache = cache.clone();
+                let reactor = reactor.clone();
+                let admitting = admitting.clone();
                 Box::pin(async move {
                     // Host-scoped `.pvlist` admission runs FIRST on every
                     // name — gateway-managed shadow PVs AND the gateway's
@@ -834,16 +857,15 @@ impl GatewayServer {
                     // `.pvlist` configured the implicit `.* ALLOW` admits
                     // everything, so a pass-through gateway still serves its
                     // stats.
-                    let admitted = {
-                        let pvlist = pvlist.load_full();
-                        match peer {
-                            Some(addr) => pvlist
-                                .match_name_for_host(&name, &PolicyHost::from_peer(addr))
-                                .is_some(),
-                            None => pvlist.match_name(&name).is_some(),
+                    let admit = {
+                        let name = name.clone();
+                        async move {
+                            let pvlist = pvlist.load_full();
+                            matching.match_name(pvlist, &name, peer).await.is_some()
                         }
                     };
-                    if !admitted {
+                    let key = (name.clone(), peer.map(|p| p.ip()));
+                    if !admitting.join(&reactor, key, admit).await {
                         return false;
                     }
                     // Stat / heartbeat / control PVs are published straight
@@ -2054,6 +2076,42 @@ mod tests {
             !gw.upstream.is_subscribed("GW:missing"),
             "answered while the missing name still connects"
         );
+    }
+
+    /// The UDP responder polls each lookup once on the thread that reads
+    /// datagrams and answers later what that poll leaves pending, so the
+    /// pvlist is matched after that poll: for a refused name and for a
+    /// cached PV alike.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_lookups_first_poll_matches_no_pvlist() {
+        let server = GatewayServer::build(GatewayConfig {
+            pvlist_content: Some("PV.* ALLOW\n".to_string()),
+            server_port: Some(0),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        server
+            .shadow_db
+            .add_pv("PV:x", epics_base_rs::types::EpicsValue::Double(0.0))
+            .await
+            .unwrap();
+        let entry = server.cache.write().await.get_or_create("PV:x");
+        entry
+            .write()
+            .await
+            .set_state(crate::ca_gateway::PvState::Active);
+        let peer: std::net::SocketAddr = "192.0.2.5:5064".parse().unwrap();
+
+        for (name, exists) in [("Other:y", false), ("PV:x", true)] {
+            let mut lookup = std::pin::pin!(server.shadow_db.has_name_from(name, Some(peer)));
+            let first = lookup
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+            assert!(first.is_pending(), "{name} was matched on the first poll");
+            assert_eq!(lookup.await, exists, "{name}");
+        }
     }
 
     /// A lookup that stops waiting, as the UDP responder stops waiting on one

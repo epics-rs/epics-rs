@@ -43,6 +43,7 @@ use epics_pva_rs::server_native::source::{
 
 use super::channel_cache::{AbortOnDrop, ChannelCache, Delivery};
 use crate::acf_inp::{InpClient, PolicyPublisher};
+use crate::match_lane::MatchLane;
 use crate::putlog::PutLog;
 use crate::pvlist::{PolicyHost, PvList, PvListMatch};
 use epics_pva_rs::server_native::{MonitorRing, SquashTail};
@@ -529,6 +530,8 @@ struct SourcePolicy {
     /// answered for, the upstream name each forwards to, and the ASG/ASL
     /// of its ACF check. `None` serves every name unchanged.
     pvlist: Arc<ArcSwapOption<PvList>>,
+    /// Where SEARCH and CREATE_CHANNEL admission match `pvlist`.
+    matching: MatchLane,
     /// Type-state-enforced access gate over `acf`, resolving ASG/ASL
     /// through `pvlist` on every check.
     gate: epics_base_rs::server::access_security::AccessGate,
@@ -560,6 +563,7 @@ impl SourcePolicy {
         Self {
             acf: cell,
             pvlist,
+            matching: MatchLane::pva_gateway(),
             gate,
             publisher,
         }
@@ -616,7 +620,15 @@ impl SourcePolicy {
             Some(host) => list.match_name_for_host(name, &host),
             None => list.match_name(name),
         }?;
-        upstream_name(&m.resolved_name).map(|n| Cow::Owned(n.to_owned()))
+        forwarded(&m)
+    }
+
+    /// [`Self::upstream_of`], matched on [`MatchLane`].
+    async fn admit<'a>(&self, name: &'a [u8], peer: Option<SocketAddr>) -> Option<Cow<'a, str>> {
+        let Some(list) = self.pvlist.load_full() else {
+            return upstream_name(name).map(Cow::Borrowed);
+        };
+        forwarded(&self.matching.match_name(list, name, peer).await?)
     }
 
     fn upstream_of_op<'a>(
@@ -680,13 +692,13 @@ impl GatewayChannelSource {
         self.policy.upstream_of(name, peer)
     }
 
-    /// [`Self::upstream_of`] once the ACF's `INP*` inputs hold their first
+    /// [`SourcePolicy::admit`] once the ACF's `INP*` inputs hold their first
     /// readings (or 4 s pass). C serves no client before `gateAsCa` ends; a
     /// channel admitted earlier would meet CALC rules reading inputs not
     /// yet read, and be refused what the first readings grant.
     async fn admitted<'a>(&self, name: &'a [u8], peer: Option<SocketAddr>) -> Option<Cow<'a, str>> {
         self.policy.publisher.served().await;
-        self.upstream_of(name, peer)
+        self.policy.admit(name, peer).await
     }
 
     fn upstream_of_op<'a>(
@@ -1226,6 +1238,11 @@ fn refuse_unwritable(checked: &AccessChecked, ctx: &ChannelContext) -> Result<()
 
 fn upstream_name(name: &[u8]) -> Option<&str> {
     std::str::from_utf8(name).ok()
+}
+
+/// The upstream name a pvlist match forwards to.
+fn forwarded(m: &PvListMatch) -> Option<Cow<'static, str>> {
+    upstream_name(&m.resolved_name).map(|n| Cow::Owned(n.to_owned()))
 }
 
 fn upstream_name_op(name: &[u8]) -> Result<&str, OpError> {
@@ -3057,6 +3074,23 @@ ASG(LOCKED) {
             AccessLevel::ReadWrite
         );
         assert_eq!(check(&src, "B:X", &ctx).await.level(), AccessLevel::Read);
+    }
+
+    /// The search responder awaits each name on the thread that reads its
+    /// socket, so the pvlist is matched elsewhere: the first poll of a
+    /// SEARCH the pvlist refuses is still pending.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_searchs_first_poll_matches_no_pvlist() {
+        let src = make_source();
+        src.set_pvlist(pvlist(".* DENY\n"));
+        let mut search =
+            std::pin::pin!(src.searchable_from(b"GW:PV", "10.1.2.3:5076".parse().unwrap()));
+        let first = search
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        assert!(first.is_pending(), "matched on the first poll");
+        assert!(!search.await);
     }
 
     /// A name the pvlist refuses is answered for no peer and never reaches

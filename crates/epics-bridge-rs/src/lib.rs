@@ -135,6 +135,8 @@ pub mod acf_inp;
 #[cfg(feature = "ca-gateway")]
 pub mod ca_gateway;
 
+#[cfg(any(all(feature = "ca-gateway", tokio_backend), feature = "pva-gateway"))]
+pub(crate) mod match_lane;
 #[cfg(any(feature = "ca-gateway", feature = "pva-gateway"))]
 pub mod putlog;
 #[cfg(any(feature = "ca-gateway", feature = "pva-gateway"))]

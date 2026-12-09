@@ -141,6 +141,8 @@ pub struct MultiTenantPvaGatewayBuilder {
     connect_timeout: Duration,
     max_cache_entries: usize,
     max_subscribers: usize,
+    #[cfg(feature = "pva-gateway-statsdb")]
+    statsdb: Option<std::path::PathBuf>,
 }
 
 impl Default for MultiTenantPvaGatewayBuilder {
@@ -158,6 +160,8 @@ impl MultiTenantPvaGatewayBuilder {
             connect_timeout: Duration::from_secs(5),
             max_cache_entries: super::channel_cache::DEFAULT_MAX_ENTRIES,
             max_subscribers: 100_000,
+            #[cfg(feature = "pva-gateway-statsdb")]
+            statsdb: None,
         }
     }
 
@@ -305,6 +309,14 @@ impl MultiTenantPvaGatewayBuilder {
         self
     }
 
+    /// Write the status tables to the sqlite file `path` every update
+    /// (p4p's `statsdb`), whether or not a downstream serves the status PVs.
+    #[cfg(feature = "pva-gateway-statsdb")]
+    pub fn statsdb(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.statsdb = Some(path.into());
+        self
+    }
+
     pub fn cleanup_interval(mut self, d: Period) -> Self {
         self.cleanup_interval = d;
         self
@@ -391,6 +403,14 @@ impl MultiTenantPvaGatewayBuilder {
             .iter()
             .any(|ds| ds.status_prefix.is_some())
             .then(GatewayStatus::new);
+        #[cfg(feature = "pva-gateway-statsdb")]
+        let status = match self.statsdb {
+            Some(path) => {
+                let db = super::statsdb::StatsDb::create(path, reactor.clone())?;
+                Some(status.unwrap_or_else(GatewayStatus::new).writing_to(db))
+            }
+            None => status,
+        };
         let mut all_gw_sources: Vec<GatewayChannelSource> = Vec::new();
         let mut servers: Vec<DownstreamHandle> = Vec::with_capacity(self.downstreams.len());
         for ds in self.downstreams {

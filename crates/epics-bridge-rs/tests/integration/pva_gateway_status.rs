@@ -468,3 +468,53 @@ async fn threads_describes_the_process_threads() {
     assert!(dump.lines().count() > 1, "{dump}");
     assert!(dump.lines().all(|l| l.starts_with("Thread ")), "{dump}");
 }
+
+/// With `statsdb`, each update also lands in the sqlite file, under the
+/// tables p4p's readers query.
+#[cfg(feature = "pva-gateway-statsdb")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn statsdb_holds_each_update() {
+    let us = upstream();
+    let (policy, dir) = policy(OPEN_ACF, "ST:.* ALLOW\nAL:\\(.*\\) ALIAS ST:\\1\n").await;
+    let path = dir.path().join("stats.db");
+    let upstream_client = PvaClient::builder()
+        .server_addr(us.tcp_addr())
+        .timeout(FACT_BUDGET)
+        .build();
+    let gw = MultiTenantPvaGatewayBuilder::new()
+        .add_upstream("up", Arc::new(upstream_client))
+        .add_downstream("down", PvaServerConfig::isolated(), &["up"], None)
+        .downstream_policy(policy, None)
+        .downstream_status_prefix("GW:")
+        .statsdb(&path)
+        .start(&reactor())
+        .expect("gateway starts");
+    let alice = client(&gw, "down", "alice");
+    alice.pvget("AL:A").await.expect("aliased GET");
+    poke(&alice, "GW:").await;
+
+    let db = rusqlite::Connection::open(&path).expect("statsdb");
+    let names = |sql: &str| -> Vec<(String, String)> {
+        let mut st = db.prepare(sql).unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert!(
+        names("SELECT usname, dsname FROM ds").contains(&("ST:A".into(), "AL:A".into())),
+        "{:?}",
+        names("SELECT usname, dsname FROM ds")
+    );
+    assert_eq!(
+        names("SELECT usname, peer FROM us"),
+        [("ST:A".to_owned(), us.tcp_addr().to_string())]
+    );
+    assert_eq!(
+        names("SELECT account, peer FROM dsbypeer")
+            .into_iter()
+            .map(|(a, _)| a)
+            .collect::<Vec<_>>(),
+        ["alice"]
+    );
+}

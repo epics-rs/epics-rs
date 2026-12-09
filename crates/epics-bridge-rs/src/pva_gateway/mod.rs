@@ -76,6 +76,8 @@ pub mod middleware;
 pub mod multi_gateway;
 pub mod policy;
 pub mod source;
+#[cfg(all(tokio_backend, feature = "pva-gateway-statsdb"))]
+mod statsdb;
 #[cfg(tokio_backend)]
 mod status;
 

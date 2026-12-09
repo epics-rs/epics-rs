@@ -30,7 +30,8 @@
 //! `putlog` file, each relative to the config file; `-C` reads them too.
 //! Clients and servers take p4p's `EPICS_PVA*` keys as pvxs settings and a
 //! server p4p's `ignoreaddr`; every key that configures nothing warns.
-//! Its p4p `statusprefix` serves the gateway's status PVs under that prefix.
+//! Its p4p `statusprefix` serves the gateway's status PVs under that prefix,
+//! and the top-level `statsdb` names the sqlite file their tables go to.
 //!
 //! Validation mirrors `gwmain.cpp:99-130` (at least one client and one
 //! server; version 1, or p4p's version 2) plus `:291-322` (duplicate names rejected,
@@ -175,6 +176,11 @@ struct GatewayConfigFile {
     clients: Vec<ClientSpec>,
     #[serde(default)]
     servers: Vec<ServerSpec>,
+    /// p4p: the sqlite file the status tables are written to, relative to
+    /// the working directory as p4p opens it. Absent or empty, they stay in
+    /// memory.
+    #[serde(default)]
+    statsdb: Option<String>,
     #[serde(flatten)]
     other: BTreeMap<String, serde_json::Value>,
 }
@@ -248,10 +254,6 @@ struct ServerSpec {
 fn default_provider() -> String {
     "pva".to_string()
 }
-
-/// The keys p4p reads but this gateway does not implement: the stats
-/// database.
-const P4P_TOP_KEYS_UNIMPLEMENTED: &[&str] = &["statsdb"];
 
 /// The keys p4p hands to pvxs unchanged (`gw.py:547-549`, `:620-622`).
 const CLIENT_PASS_THROUGH: &str = "EPICS_PVA_";
@@ -493,15 +495,11 @@ fn other_key_warnings(
     entry: &str,
     other: &BTreeMap<String, serde_json::Value>,
     pass_through: Option<&str>,
-    unimplemented: &[&str],
 ) -> Vec<String> {
     other
         .keys()
         .filter(|key| !pass_through.is_some_and(|p| key.starts_with(p)))
-        .map(|key| match unimplemented.contains(&key.as_str()) {
-            true => format!("Warning: {entry}key '{key}' is not implemented, ignored"),
-            false => format!("Warning: {entry}unknown key '{key}', ignored"),
-        })
+        .map(|key| format!("Warning: {entry}unknown key '{key}', ignored"))
         .collect()
 }
 
@@ -531,12 +529,7 @@ fn config_warnings(cfg: &GatewayConfigFile) -> Vec<String> {
     if cfg.version == 0 {
         warnings.push("Warning: config file missing \"version\" key. Assuming 1".to_string());
     }
-    warnings.extend(other_key_warnings(
-        "",
-        &cfg.other,
-        None,
-        P4P_TOP_KEYS_UNIMPLEMENTED,
-    ));
+    warnings.extend(other_key_warnings("", &cfg.other, None));
     for c in &cfg.clients {
         let entry = format!("client '{}': ", c.name);
         warnings.extend(client_defs(c, cfg.version).warnings(&entry, CLIENT_SETTINGS));
@@ -544,7 +537,6 @@ fn config_warnings(cfg: &GatewayConfigFile) -> Vec<String> {
             &entry,
             &c.other,
             Some(CLIENT_PASS_THROUGH),
-            &[],
         ));
     }
     for s in &cfg.servers {
@@ -564,7 +556,6 @@ fn config_warnings(cfg: &GatewayConfigFile) -> Vec<String> {
             &entry,
             &s.other,
             Some(SERVER_PASS_THROUGH),
-            &[],
         ));
     }
     warnings
@@ -881,6 +872,9 @@ fn build_gateway(
         .connect_timeout(connect)
         .max_cache_entries(max_cache_entries)
         .max_subscribers(max_subscribers);
+    if let Some(path) = cfg.statsdb.as_deref().filter(|p| !p.is_empty()) {
+        builder = builder.statsdb(path);
+    }
 
     for c in &cfg.clients {
         let client = upstream_client(c, cfg.version)?.build();
@@ -1643,7 +1637,6 @@ mod tests {
         assert_eq!(
             config_warnings(&cfg),
             [
-                "Warning: key 'statsdb' is not implemented, ignored",
                 "Warning: unknown key 'typo', ignored",
                 "Warning: client 'c': key 'EPICS_PVA_INTF_ADDR_LIST' is not implemented, ignored",
                 "Warning: client 'c': unknown key 'EPICS_PVAS_SERVER_PORT', ignored",

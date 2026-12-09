@@ -673,6 +673,8 @@ pub(crate) struct GatewayStatus {
     pvs: StatusPvs,
     poke_tx: mpsc::Sender<Poke>,
     poke_rx: mpsc::Receiver<Poke>,
+    #[cfg(feature = "pva-gateway-statsdb")]
+    statsdb: Option<super::statsdb::StatsDb>,
 }
 
 impl GatewayStatus {
@@ -682,6 +684,17 @@ impl GatewayStatus {
             pvs: StatusPvs::new(),
             poke_tx,
             poke_rx,
+            #[cfg(feature = "pva-gateway-statsdb")]
+            statsdb: None,
+        }
+    }
+
+    /// Also write each update's tables to `db` (p4p's `statsdb`).
+    #[cfg(feature = "pva-gateway-statsdb")]
+    pub(crate) fn writing_to(self, db: super::statsdb::StatsDb) -> Self {
+        Self {
+            statsdb: Some(db),
+            ..self
         }
     }
 
@@ -711,7 +724,11 @@ impl GatewayStatus {
 
     async fn run(self, inputs: StatusInputs) {
         let Self {
-            pvs, mut poke_rx, ..
+            pvs,
+            mut poke_rx,
+            #[cfg(feature = "pva-gateway-statsdb")]
+            statsdb,
+            ..
         } = self;
         let mut tick = interval(STATS_PERIOD);
         let mut last = Instant::now();
@@ -726,6 +743,10 @@ impl GatewayStatus {
             last = t0;
             let snap = inputs.collect(secs).await;
             pvs.post_snapshot(&snap, &mut refs);
+            #[cfg(feature = "pva-gateway-statsdb")]
+            if let Some(db) = &statsdb {
+                db.write(snap.bandwidth).await;
+            }
             post(
                 &pvs.stats_time,
                 &nt_value(

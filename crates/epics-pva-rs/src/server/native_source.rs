@@ -2171,7 +2171,7 @@ struct PostRing {
     meta: Snapshot,
     /// The leaf set of each event class, for `meta`'s properties and the
     /// last event's value kind.
-    marks: crate::nt::EventMarks,
+    marks: Arc<crate::nt::EventMarks>,
     /// Bumped by every [`Self::set_meta`]; a slot carries the generation it
     /// was last given.
     meta_gen: u64,
@@ -2184,7 +2184,7 @@ struct PostRing {
 impl PostRing {
     fn new(queue_limit: u32, meta: Snapshot) -> Self {
         Self {
-            marks: crate::nt::EventMarks::new(
+            marks: crate::nt::EventMarks::shared(
                 meta.properties,
                 matches!(meta.value, EpicsValue::Enum(_)),
             ),
@@ -2210,7 +2210,7 @@ impl PostRing {
     ) -> Option<crate::server_native::Marks> {
         let is_enum = matches!(value, EpicsValue::Enum(_));
         if !self.marks.is_for(self.meta.properties, is_enum) {
-            self.marks = crate::nt::EventMarks::new(self.meta.properties, is_enum);
+            self.marks = crate::nt::EventMarks::shared(self.meta.properties, is_enum);
         }
         self.marks.get(mask).map(|set| Arc::clone(set).into())
     }

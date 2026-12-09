@@ -133,6 +133,23 @@ impl EventMarks {
         }
     }
 
+    /// The one table for `props` and `value_is_enum` in this process: the
+    /// table is a function of the two, so every subscription of that kind
+    /// holds the same one.
+    pub fn shared(props: PropertySupport, value_is_enum: bool) -> std::sync::Arc<Self> {
+        static TABLES: std::sync::Mutex<Vec<std::sync::Arc<EventMarks>>> =
+            std::sync::Mutex::new(Vec::new());
+        let mut tables = TABLES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(table) = tables.iter().find(|t| t.is_for(props, value_is_enum)) {
+            return std::sync::Arc::clone(table);
+        }
+        let table = std::sync::Arc::new(Self::new(props, value_is_enum));
+        tables.push(std::sync::Arc::clone(&table));
+        table
+    }
+
     /// Whether this table was built for `props` and `value_is_enum`.
     pub fn is_for(&self, props: PropertySupport, value_is_enum: bool) -> bool {
         self.props == props && self.value_is_enum == value_is_enum
@@ -236,6 +253,18 @@ mod tests {
                 assert_eq!(got, want, "mask {bits:#x}, enum {value_is_enum}");
             }
         }
+    }
+
+    /// Every subscription of one kind holds one table, and another kind its
+    /// own.
+    #[test]
+    fn one_table_serves_every_subscription_of_its_kind() {
+        let a = EventMarks::shared(PropertySupport::NUMERIC, false);
+        let b = EventMarks::shared(PropertySupport::NUMERIC, false);
+        let e = EventMarks::shared(PropertySupport::NUMERIC, true);
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+        assert!(e.is_for(PropertySupport::NUMERIC, true));
+        assert!(!std::sync::Arc::ptr_eq(&a, &e));
     }
 
     /// The seven leaves `getProperties` never assigns, for ANY record type.

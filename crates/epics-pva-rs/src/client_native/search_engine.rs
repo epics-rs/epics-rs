@@ -749,6 +749,33 @@ impl SearchTransport {
         }
     }
 
+    /// pvxs `onSearchS` (`src/client.cpp:1019-1036`): the datagram the v4
+    /// receive arm woke for, `n` bytes from `peer` in `replies.buf`, then the
+    /// ones queued behind it on that socket, [`SEARCH_RX_BATCH`] in all at
+    /// most, before the loop waits again. Returns how many it applied.
+    fn read_batch_v4(&self, replies: &mut Replies<'_>, n: usize, peer: SocketAddr) -> usize {
+        replies.apply(n, peer);
+        1 + match self {
+            Self::Udp(u) => {
+                let socket = u.search_socket.current();
+                replies.drain(SEARCH_RX_BATCH - 1, |buf| socket.try_recv(buf))
+            }
+            Self::NameServersOnly => 0,
+        }
+    }
+
+    /// [`Self::read_batch_v4`] for the v6 receive arm.
+    fn read_batch_v6(&self, replies: &mut Replies<'_>, n: usize, peer: SocketAddr) -> usize {
+        replies.apply(n, peer);
+        1 + match self {
+            Self::Udp(u) => u.search_socket_v6.as_ref().map_or(0, |s| {
+                let socket = s.current();
+                replies.drain(SEARCH_RX_BATCH - 1, |buf| socket.try_recv(buf))
+            }),
+            Self::NameServersOnly => 0,
+        }
+    }
+
     /// `select!` arm: the next BEACON datagram, of either family.
     async fn recv_beacon(&self, buf: &mut [u8]) -> (usize, SocketAddr) {
         let Self::Udp(u) = self else {
@@ -2011,24 +2038,16 @@ async fn run_engine(
 
             res = transport.recv_search(&mut search_buf) => {
                 if let Ok((n, peer)) = res {
-                    // Multi-message drain: pvxs packs many
-                    // SEARCH messages per UDP datagram. Without the
-                    // loop we'd parse only the first and silently
-                    // drop the rest.
-                    let mut poke = false;
-                    let mut pos = 0usize;
-                    while pos < n {
-                        let consumed = handle_search_response(
-                            &search_buf[pos..n],
-                            &mut pending, &beacons, &ignore_guids.read(),
-                            &mut subscribers, &mut poke, peer,
-                        );
-                        if consumed == 0 {
-                            break;
-                        }
-                        pos = pos.saturating_add(consumed);
-                    }
-                    if poke {
+                    let mut replies = Replies {
+                        buf: &mut search_buf,
+                        pending: &mut pending,
+                        beacons: &beacons,
+                        ignore_guids: &ignore_guids,
+                        subscribers: &mut subscribers,
+                        poke: false,
+                    };
+                    transport.read_batch_v4(&mut replies, n, peer);
+                    if replies.poke {
                         // pvxs `poke()` (src/client.cpp:736-759): rate-limited.
                         // Never extends a revolution already in flight.
                         maybe_poke(&mut next_tick, &mut fast_ticks_remaining, &mut last_poke);
@@ -2041,20 +2060,16 @@ async fn run_engine(
                 // unicast back to this v6 socket. Decode reuses the
                 // same family-agnostic handler.
                 if let Ok((n, peer)) = res {
-                    let mut poke = false;
-                    let mut pos = 0usize;
-                    while pos < n {
-                        let consumed = handle_search_response(
-                            &search_buf_v6[pos..n],
-                            &mut pending, &beacons, &ignore_guids.read(),
-                            &mut subscribers, &mut poke, peer,
-                        );
-                        if consumed == 0 {
-                            break;
-                        }
-                        pos = pos.saturating_add(consumed);
-                    }
-                    if poke {
+                    let mut replies = Replies {
+                        buf: &mut search_buf_v6,
+                        pending: &mut pending,
+                        beacons: &beacons,
+                        ignore_guids: &ignore_guids,
+                        subscribers: &mut subscribers,
+                        poke: false,
+                    };
+                    transport.read_batch_v6(&mut replies, n, peer);
+                    if replies.poke {
                         // pvxs `poke()` (src/client.cpp:736-759): rate-limited.
                         // Never extends a revolution already in flight.
                         maybe_poke(&mut next_tick, &mut fast_ticks_remaining, &mut last_poke);
@@ -8249,6 +8264,74 @@ mod tests {
             .count();
         assert_eq!(answered, queued, "replies left unread by the burst");
         assert!(state.pending.is_empty());
+    }
+
+    /// The receive arm reads the datagrams queued behind the one it woke
+    /// for, up to pvxs's 40 a wakeup, and leaves the rest for its next.
+    #[epics_macros_rs::epics_test]
+    async fn the_receive_arm_reads_a_batch_per_wakeup() {
+        let server = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("server");
+        let transport = SearchTransport::Udp(Box::new(UdpTransport {
+            search_socket: Rebinding::new(
+                "test search socket",
+                bind_ephemeral_udp().await.expect("search socket"),
+                || async { None },
+            ),
+            search_socket_v6: None,
+            beacons: Beacons::none(),
+            destinations: SearchDestinations::new(
+                SearchAddrList {
+                    extra_targets: Vec::new(),
+                    client_interfaces: Vec::new(),
+                    broadcast_port: 0,
+                    auto_addr_list: false,
+                },
+                HostIfaces {
+                    v4: Vec::new(),
+                    names: Default::default(),
+                },
+            ),
+        }));
+        let reply_to = match &transport {
+            SearchTransport::Udp(u) => SocketAddr::from((Ipv4Addr::LOCALHOST, u.response_port())),
+            SearchTransport::NameServersOnly => unreachable!(),
+        };
+        let queued = SEARCH_RX_BATCH + SEARCH_RX_BATCH / 4;
+        let mut state = ReplyState::new();
+        for sid in 0..queued as u32 {
+            let (tx, _) = oneshot::channel::<SearchHit>();
+            state.pending.insert(
+                sid,
+                Pending {
+                    pv_name: format!("PV{sid}"),
+                    responder: Responder::Single(tx.into()),
+                    n_search: 1,
+                    bucket: Some(0),
+                },
+            );
+            let reply = crate::server_native::search::build_search_response_proto(
+                [0xAB; 12],
+                SEARCH_SEQ,
+                5075,
+                &[sid],
+                ByteOrder::Little,
+                "tcp",
+            );
+            server.send_to(&reply, reply_to).expect("queue a reply");
+        }
+        let mut wakeups = Vec::new();
+        let mut left = queued;
+        while left > 0 {
+            let (n, peer) = transport
+                .recv_search(&mut state.buf)
+                .await
+                .expect("a queued reply");
+            let applied = transport.read_batch_v4(&mut state.replies(), n, peer);
+            wakeups.push(applied);
+            left -= applied;
+            assert_eq!(state.pending.len(), left);
+        }
+        assert_eq!(wakeups, [SEARCH_RX_BATCH, queued - SEARCH_RX_BATCH]);
     }
 
     /// How a SEARCH reached the local server's socket.

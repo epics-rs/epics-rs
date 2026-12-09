@@ -40,10 +40,12 @@
 //! Reserving in one buffer removes the payload copy, but a `FrameBuf` per
 //! delivery still *allocates* per delivery, where C's send buffer is allocated
 //! once per client and reused for every reply and every monitor update it ever
-//! sends. [`FramePool`] closes that: it is the connection's one send buffer,
-//! [`FrameBuf::acquire`] borrows it, and [`PooledFrame`]'s `Drop` — running in
-//! the single drain owner once the bytes are on the socket — returns it. A
-//! producer therefore allocates only when the buffer is already out on loan.
+//! sends. [`FramePool`] closes that for a frame built before it is pushed:
+//! [`FrameBuf::acquire`] borrows the connection's frame buffer, and
+//! [`PooledFrame`]'s `Drop`, once the push has copied the frame into the
+//! circuit's send buffer, returns it. A producer therefore allocates only
+//! when the buffer is already out on loan. A frame built with
+//! `FrameSink::frame_with` needs neither: it is built in the send buffer.
 //!
 //! One buffer and one lock per connection is C's shape, not an addition to it:
 //! `rsrv` guards its per-client send buffer with that client's `SEND_LOCK`.
@@ -161,12 +163,10 @@ impl Drop for PooledFrame {
 ///
 /// Either a pooled buffer of its own ([`acquire`](Self::acquire) →
 /// [`seal`](Self::seal)), or the tail of a send buffer the frame is built
-/// straight into ([`over`](Self::over) → [`seal_in_place`](Self::seal_in_place)).
+/// straight into ([`build_at_end`](Self::build_at_end)).
 pub(crate) struct FrameBuf {
     buf: Vec<u8>,
-    /// Where the frame's reservation starts in `buf`.
-    base: usize,
-    /// Where its payload starts: `base` plus the header room reserved.
+    /// Where its payload starts, past the header room reserved.
     payload_at: usize,
     home: Option<Arc<FramePool>>,
 }
@@ -183,24 +183,25 @@ impl FrameBuf {
         buf.resize(HDR_RESERVE, 0);
         Self {
             buf,
-            base: 0,
             payload_at: HDR_RESERVE,
             home: Some(pool.clone()),
         }
     }
 
-    /// Build a frame at the end of `buf`, C `cas_copy_in_header` reserving
+    /// Build one frame at the end of `buf`, C `cas_copy_in_header` reserving
     /// `hdr_len` bytes in the client's send buffer: [`header_len`] for the
     /// reply, which decides it from the payload size before the payload is
-    /// written, as C does.
-    pub(crate) fn over(mut buf: Vec<u8>, hdr_len: usize) -> Self {
-        let base = buf.len();
-        buf.resize(base + hdr_len, 0);
-        Self {
-            buf,
-            base,
-            payload_at: base + hdr_len,
-            home: None,
+    /// written, as C does. `build` writes the payload and returns the header;
+    /// when it returns `None` or unwinds, `buf` is left as it was, so the
+    /// frames already staged in it still go out.
+    pub(crate) fn build_at_end(
+        buf: &mut Vec<u8>,
+        hdr_len: usize,
+        build: impl FnOnce(&mut FrameBuf) -> Option<CaHeader>,
+    ) {
+        let mut at_end = AtEnd::new(buf, hdr_len);
+        if let Some(hdr) = build(&mut at_end.frame) {
+            at_end.seal(&hdr);
         }
     }
 
@@ -264,32 +265,61 @@ impl FrameBuf {
             home: self.home,
         }
     }
+}
 
-    /// Write `hdr` at the frame's start and hand back the buffer it was built
-    /// at the end of. A header other than the one reserved moves the payload
-    /// to meet it: correct, but only a reply whose size [`header_len`] did not
-    /// predict pays that.
-    pub(crate) fn seal_in_place(mut self, hdr: &CaHeader) -> Vec<u8> {
-        let hdr_bytes = hdr.to_bytes_extended();
-        let at = self.base + hdr_bytes.len();
-        if at < self.payload_at {
-            self.buf.drain(at..self.payload_at);
-        } else if at > self.payload_at {
-            let grow = at - self.payload_at;
-            self.buf.splice(
-                self.payload_at..self.payload_at,
-                std::iter::repeat_n(0, grow),
-            );
+/// A frame being built at the end of a send buffer, which it holds until it
+/// drops: the buffer then gets back what it had, and the frame once sealed.
+struct AtEnd<'a> {
+    frame: FrameBuf,
+    /// Where the frame starts.
+    base: usize,
+    sealed: bool,
+    buf: &'a mut Vec<u8>,
+}
+
+impl<'a> AtEnd<'a> {
+    fn new(buf: &'a mut Vec<u8>, hdr_len: usize) -> Self {
+        let mut frame = std::mem::take(buf);
+        let base = frame.len();
+        frame.resize(base + hdr_len, 0);
+        Self {
+            frame: FrameBuf {
+                buf: frame,
+                payload_at: base + hdr_len,
+                home: None,
+            },
+            base,
+            sealed: false,
+            buf,
         }
-        self.buf[self.base..at].copy_from_slice(&hdr_bytes);
-        self.buf
     }
 
-    /// Drop the frame, leaving the buffer it was built at the end of as it
-    /// was.
-    pub(crate) fn abandon(mut self) -> Vec<u8> {
-        self.buf.truncate(self.base);
-        self.buf
+    /// Write `hdr` at the frame's start. A header other than the one
+    /// reserved moves the payload to meet it: correct, but only a reply whose
+    /// size [`header_len`] did not predict pays that.
+    fn seal(&mut self, hdr: &CaHeader) {
+        let hdr_bytes = hdr.to_bytes_extended();
+        let (buf, payload_at) = (&mut self.frame.buf, self.frame.payload_at);
+        let at = self.base + hdr_bytes.len();
+        if at < payload_at {
+            buf.drain(at..payload_at);
+        } else if at > payload_at {
+            buf.splice(
+                payload_at..payload_at,
+                std::iter::repeat_n(0, at - payload_at),
+            );
+        }
+        buf[self.base..at].copy_from_slice(&hdr_bytes);
+        self.sealed = true;
+    }
+}
+
+impl Drop for AtEnd<'_> {
+    fn drop(&mut self) {
+        if !self.sealed {
+            self.frame.buf.truncate(self.base);
+        }
+        *self.buf = std::mem::take(&mut self.frame.buf);
     }
 }
 
@@ -478,10 +508,12 @@ mod tests {
 
             let mut buf = Vec::with_capacity(4 + 24 + n);
             buf.extend_from_slice(b"prev");
-            let mut f = FrameBuf::over(buf, reserved);
-            f.dst().extend((0..n).map(|i| i as u8));
-            let payload = f.payload().as_ptr() as usize;
-            let buf = f.seal_in_place(&hdr);
+            let mut payload = 0;
+            FrameBuf::build_at_end(&mut buf, reserved, |f| {
+                f.dst().extend((0..n).map(|i| i as u8));
+                payload = f.payload().as_ptr() as usize;
+                Some(hdr)
+            });
             assert_eq!(&buf[..4], b"prev");
             assert_eq!(&buf[4..], &want[..], "{n} bytes, {reserved} reserved");
             if reserved == want.len() - n {
@@ -492,9 +524,25 @@ mod tests {
 
     #[test]
     fn an_abandoned_frame_leaves_the_buffer_as_it_was() {
-        let mut f = FrameBuf::over(b"prev".to_vec(), 16);
-        f.dst().extend([1u8; 40]);
-        assert_eq!(f.abandon(), b"prev");
+        let mut buf = b"prev".to_vec();
+        FrameBuf::build_at_end(&mut buf, 16, |f| {
+            f.dst().extend([1u8; 40]);
+            None
+        });
+        assert_eq!(buf, b"prev");
+    }
+
+    #[test]
+    fn a_frame_whose_build_unwinds_leaves_the_buffer_as_it_was() {
+        let mut buf = b"prev".to_vec();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            FrameBuf::build_at_end(&mut buf, 16, |f| {
+                f.dst().extend([1u8; 40]);
+                panic!("the payload encoder failed");
+            })
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(buf, b"prev");
     }
 
     /// `header_len` is the header `set_payload_size` picks for the size

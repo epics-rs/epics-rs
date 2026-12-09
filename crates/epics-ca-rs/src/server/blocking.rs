@@ -1359,10 +1359,11 @@ where
     fn stage_with(
         &mut self,
         len_hint: usize,
-        build: impl FnOnce(Vec<u8>) -> Vec<u8>,
+        build: impl FnOnce(&mut Vec<u8>),
     ) -> std::io::Result<()> {
         if len_hint > crate::protocol::MAX_TCP {
-            let frame = build(Vec::with_capacity(len_hint));
+            let mut frame = Vec::with_capacity(len_hint);
+            build(&mut frame);
             return if frame.is_empty() {
                 Ok(())
             } else {
@@ -1372,7 +1373,7 @@ where
         if self.buf.len() + len_hint > crate::protocol::MAX_TCP {
             self.send()?;
         }
-        self.buf = build(std::mem::take(&mut self.buf));
+        build(&mut self.buf);
         Ok(())
     }
 
@@ -1405,7 +1406,7 @@ where
     fn stage_with(
         &mut self,
         len_hint: usize,
-        build: impl FnOnce(Vec<u8>) -> Vec<u8>,
+        build: impl FnOnce(&mut Vec<u8>),
     ) -> std::io::Result<()> {
         self.0
             .lock()
@@ -1425,17 +1426,18 @@ fn write_frame_locked(send_lock: &Mutex<SendBuf>, frame: &[u8]) -> std::io::Resu
     sb.send()
 }
 
-/// Stage every queued frame in arrival order, then send once. Single owner of
+/// Stage every appended frame in append order, then send once. Single owner of
 /// "server bytes reach the socket" for the command path — the blocking
 /// analogue of `run_circuit_writer`'s flush, held under the
 /// `client->lock` send-lock (`server.h:83`). The send also carries whatever
 /// the event thread staged before it.
 fn drain_outbox_locked(send_lock: &Mutex<SendBuf>, drain: &mut OutboxDrain) -> std::io::Result<()> {
     let mut sb = send_lock.lock().expect("CA send-lock poisoned");
-    while let Some(frame) = drain.try_next() {
-        sb.stage(&frame)?;
-    }
-    sb.send()
+    let batch = drain.take();
+    sb.stage(&batch)?;
+    sb.send()?;
+    batch.written();
+    Ok(())
 }
 
 /// One client's channel table and what changes with it, under the lock pcas

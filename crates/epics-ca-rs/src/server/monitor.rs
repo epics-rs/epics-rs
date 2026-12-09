@@ -457,24 +457,20 @@ mod tests {
             (task, readers)
         }
 
-        /// The sizes of the sends the next `n` frames leave `drain` in: the
-        /// frames between one flush request and the next.
+        /// The sizes, in frames, of the sends the next `n` frames leave
+        /// `drain` in.
         #[cfg(tokio_backend)]
         async fn sends(drain: &mut OutboxDrain, n: usize) -> Vec<usize> {
-            use crate::server::outbox::Drained;
-            let (mut sends, mut frames, mut unsent) = (Vec::new(), 0, 0);
-            while frames < n || unsent > 0 {
-                let next =
-                    epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, drain.recv())
+            let mut sends = Vec::new();
+            while sends.iter().sum::<usize>() < n {
+                let batch =
+                    epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, drain.next())
                         .await
-                        .expect("the circuit sends its frames")
-                        .expect("the outbox is open");
-                match next {
-                    Drained::Frame(_) => (frames, unsent) = (frames + 1, unsent + 1),
-                    Drained::Flush | Drained::FlushAck(_) if unsent > 0 => {
-                        sends.push(std::mem::take(&mut unsent))
-                    }
-                    Drained::Flush | Drained::FlushAck(_) => {}
+                        .expect("the circuit sends its frames");
+                let frames = crate::server::outbox::frames(&batch).len();
+                batch.written();
+                if frames > 0 {
+                    sends.push(frames);
                 }
             }
             sends

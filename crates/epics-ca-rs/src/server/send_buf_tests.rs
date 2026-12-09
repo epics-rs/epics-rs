@@ -117,22 +117,15 @@ fn a_stage_whose_flush_fails_reports_it_and_stages_nothing() {
 fn a_frame_built_in_place_keeps_the_staging_boundaries() {
     let (wire, mut sb) = send_buf();
     sb.stage(&frame(1, MAX_TCP - 10)).unwrap();
-    sb.stage_with(11, |mut b| {
-        b.extend(frame(2, 11));
-        b
-    })
-    .unwrap();
+    sb.stage_with(11, |b| b.extend(frame(2, 11))).unwrap();
     assert_eq!(wire.writes(), [frame(1, MAX_TCP - 10)]);
-    sb.stage_with(MAX_TCP + 1, |mut b| {
-        b.extend(frame(3, MAX_TCP + 1));
-        b
-    })
-    .unwrap();
+    sb.stage_with(MAX_TCP + 1, |b| b.extend(frame(3, MAX_TCP + 1)))
+        .unwrap();
     assert_eq!(
         wire.writes(),
         [frame(1, MAX_TCP - 10), frame(2, 11), frame(3, MAX_TCP + 1)]
     );
-    sb.stage_with(16, |b| b).unwrap();
+    sb.stage_with(16, |_| {}).unwrap();
     sb.send().unwrap();
     assert_eq!(wire.writes().len(), 3, "a dropped frame stages nothing");
 }

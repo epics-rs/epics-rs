@@ -18,7 +18,7 @@ use std::time::Duration;
 // a `tokio::io::AsyncReadExt` bound by full path. Gated to `tokio_backend`,
 // with the rest of the async front-end.
 #[cfg(tokio_backend)]
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 // `tokio::net::TcpListener` (and the `socket2` keepalive setup) back only the
 // async accept path; a reactor-free build serves TCP through
 // `server::blocking` (`std::net`), so the accept front-end is gated out there.
@@ -352,7 +352,7 @@ use crate::server::recv::{Admit, Gate, RecvAccumulator};
 // `OutboxDrain` is consumed only by the async `run_circuit_writer`; same gate.
 use crate::server::frame::{FrameBuf, size_dbr_reply};
 #[cfg(tokio_backend)]
-use crate::server::outbox::{Drained, OutboxDrain};
+use crate::server::outbox::OutboxDrain;
 use epics_base_rs::error::CaResult;
 #[cfg(tokio_backend)]
 use epics_base_rs::server::database::channel_io::get_read_snapshot;
@@ -2362,10 +2362,11 @@ pub(crate) fn is_peer_disconnect(kind: std::io::ErrorKind) -> bool {
 }
 
 /// The circuit's socket writer: the single drain owner that replaces every
-/// former out-of-band `writer.lock().await` write. It writes each frame into
-/// `sock` as it is queued and flushes where a flush is asked for, so a frame
-/// an out-of-loop producer flushed does not wait for the connection loop's
-/// read batch (see `super::outbox`).
+/// former out-of-band `writer.lock().await` write. Once a send is due — a
+/// flush was asked for, or a send's worth is staged — it takes everything the
+/// circuit's producers appended to the send buffer and writes it in one go,
+/// so a frame an out-of-loop producer flushed does not wait for the
+/// connection loop's read batch (see `super::outbox`).
 ///
 /// It is *not* the only place server bytes reach the socket: `handle_client`
 /// writes the unsolicited `CA_PROTO_VERSION` greeting directly before starting
@@ -2373,43 +2374,28 @@ pub(crate) fn is_peer_disconnect(kind: std::io::ErrorKind) -> bool {
 /// innermost writer is a [`crate::server::send::RetryTransientAsync`], so both
 /// inherit C's transient-failure handling without a branch.
 ///
-/// Batching is preserved: frames queued between two flushes are written
-/// back-to-back into the `BufWriter`, so N framed replies still collapse to
-/// one TCP write.
-///
-/// `stop` is looked at only between frames, and what was written is flushed
-/// before returning, so a stopped writer leaves the wire on a frame boundary.
+/// `stop` is looked at only between batches, and what is staged then still
+/// goes out, so a stopped writer leaves the wire on a frame boundary.
 #[cfg(tokio_backend)]
 async fn run_circuit_writer<W: AsyncWrite + Unpin>(
-    mut sock: BufWriter<W>,
+    mut sock: W,
     mut drain: OutboxDrain,
     mut stop: tokio::sync::oneshot::Receiver<()>,
 ) -> std::io::Result<()> {
-    // Frames written since the last flush. Their credit is released only once
-    // they are flushed, so the buffer's capacity is not backlog.
-    let mut held = Vec::new();
     loop {
-        let next = tokio::select! {
+        let batch = tokio::select! {
             biased;
             _ = &mut stop => break,
-            next = drain.recv() => next,
+            batch = drain.next() => batch,
         };
-        let Some(next) = next else { break };
-        match next {
-            Drained::Frame(frame) => {
-                sock.write_all(&frame).await?;
-                held.push(frame);
-            }
-            flush @ (Drained::Flush | Drained::FlushAck(_)) => {
-                sock.flush().await?;
-                held.clear();
-                if let Drained::FlushAck(ack) = flush {
-                    let _ = ack.send(());
-                }
-            }
-        }
+        sock.write_all(&batch).await?;
+        sock.flush().await?;
+        batch.written();
     }
+    let batch = drain.take();
+    sock.write_all(&batch).await?;
     sock.flush().await?;
+    batch.written();
     Ok(())
 }
 
@@ -2492,8 +2478,8 @@ impl CircuitWriter {
             CircuitWriter::Failed(error) => return copy_error(error),
             CircuitWriter::Running { task, .. } => match (&mut task.0).await {
                 Ok(Err(e)) => e,
-                // Every `Outbox` handle is gone, which the loop's own handle
-                // rules out.
+                // The writer ends cleanly only on `stop`, which this handle
+                // still holds unsent.
                 Ok(Ok(())) => std::io::Error::other("the circuit writer ended on an open circuit"),
                 Err(join) => std::io::Error::other(join),
             },
@@ -2607,27 +2593,19 @@ where
     );
     let (reader, write_half) = tokio::io::split(stream);
     // The circuit writer is the SOLE owner of the socket writer — no
-    // `Arc<Mutex<..>>`, so no other task can write the socket. Bigger
-    // BufWriter so a 100-PV batched response burst (~3 KB) fits without
-    // auto-flushing mid-batch. The dispatch hot-path no longer writes the
-    // socket at all: handlers push framed bytes into `outbox`, the writer
-    // copies them into `sock`, and this loop has it flush once per outer
-    // read iteration — turning N small TCP writes into one. Default 8 KB was hit
-    // at ~330 responses; 64 KB covers the common bulk_caget(100) case with
-    // headroom for follow-on monitor events queued in the same tick.
-    // The write half is wrapped before it is buffered, so `BufWriter`'s spill,
-    // `write_all`, and `flush` all sit above C's transient-failure policy: an
-    // `ENOBUFS` burst parks this circuit for 15 s and retries, where the bare
-    // `write_all` used to return `Err` and `?` used to disconnect the client.
-    // See `crate::server::send`.
+    // `Arc<Mutex<..>>`, so no other task can write the socket. The dispatch
+    // hot-path does not write the socket at all: handlers append framed bytes
+    // to `outbox`, and this loop has the writer send them once per outer read
+    // iteration — turning N small TCP writes into one.
+    // The write half is wrapped so `write_all` and `flush` sit above C's
+    // transient-failure policy: an `ENOBUFS` burst parks this circuit for
+    // 15 s and retries, and does not disconnect the client. See
+    // `crate::server::send`.
     let activity = Arc::new(CircuitActivity::new(stats.clone()));
-    let mut sock = BufWriter::with_capacity(
-        64 * 1024,
-        crate::server::send::RetryTransientAsync::new(CountedWrites {
-            inner: write_half,
-            activity: activity.clone(),
-        }),
-    );
+    let mut sock = crate::server::send::RetryTransientAsync::new(CountedWrites {
+        inner: write_half,
+        activity: activity.clone(),
+    });
     // The single per-connection outbox. `outbox` is the cloneable producer
     // handle every emit site holds (dispatch handlers in this task, plus
     // the spawned monitor / put-notify tasks); `outbox_drain` goes to the
@@ -2980,8 +2958,8 @@ where
             if parsed_any {
                 // Batched flush: dispatch_message pushed all responses for
                 // this read iteration into the outbox without touching the
-                // socket. Drain them into the BufWriter and flush once now so
-                // the kernel sees a single TCP write per inbound burst. Cuts
+                // socket. Have the writer send them now so the kernel sees a
+                // single TCP write per inbound burst. Cuts
                 // e2e_bulk_get_many(100) from ~225µs → batched single write
                 // (server-side throughput floor was ~2.2µs/PV due to
                 // per-message flush; this collapses it to one syscall).
@@ -2996,7 +2974,7 @@ where
                 // PR #592 dbServerStats: bytes_out mirrors RSRV's
                 // `caServerBytes_out`; `CountedWrites` counts it per write.
                 // CA-over-TLS counts post-decrypt plaintext since the rustls
-                // layer wraps the BufWriter externally — matches what the
+                // layer wraps the writer externally — matches what the
                 // comment on ServerStats::bytes_out already documents.
                 match writer.flushed(&outbox).await {
                     Ok(()) => {}
@@ -6794,14 +6772,15 @@ pub(crate) trait EventSink {
     fn stage(&mut self, frame: &[u8]) -> std::io::Result<()>;
     /// C `cas_copy_in_header` … `cas_commit_msg` with the payload converted in
     /// between: `build` appends one frame of about `len_hint` bytes to the
-    /// buffer it is given and returns it, unchanged to drop the frame. This
-    /// default builds it apart and stages the copy.
+    /// buffer it is lent, or nothing to drop the frame. This default builds
+    /// it apart and stages the copy.
     fn stage_with(
         &mut self,
         len_hint: usize,
-        build: impl FnOnce(Vec<u8>) -> Vec<u8>,
+        build: impl FnOnce(&mut Vec<u8>),
     ) -> std::io::Result<()> {
-        let frame = build(Vec::with_capacity(len_hint));
+        let mut frame = Vec::with_capacity(len_hint);
+        build(&mut frame);
         if frame.is_empty() {
             return Ok(());
         }
@@ -6842,11 +6821,7 @@ impl<S: EventSink> FrameSink for StageNow<'_, S> {
             return;
         }
         let staged = self.sink.borrow_mut().stage_with(len_hint, |buf| {
-            let mut frame = crate::server::frame::FrameBuf::over(buf, hdr_len);
-            match build(&mut frame) {
-                Some(hdr) => frame.seal_in_place(&hdr),
-                None => frame.abandon(),
-            }
+            crate::server::frame::FrameBuf::build_at_end(buf, hdr_len, build)
         });
         if staged.is_err() {
             self.gone.set(true);

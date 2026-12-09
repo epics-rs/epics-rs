@@ -1921,37 +1921,51 @@ impl<S: ChannelSource> Layer<S> for GetHoldoffLayer {
 
 impl<S> GetHoldoff<S> {
     /// Adds `waiter` to the GET of upstream PV `name` pending, or makes one
-    /// pending and returns how long to hold it off.
-    fn join(&self, name: RecordName, waiter: GetWaiter) -> Option<Duration> {
+    /// pending and returns it with how long to hold it off.
+    fn join(&self, name: RecordName, waiter: GetWaiter) -> Option<(PendingGet, Duration)> {
         let mut gets = self.gets.lock();
-        let delay = match gets.get_mut(&name) {
+        let last_issued = match gets.get_mut(&name) {
             Some(UpstreamGet::Pending(waiters)) => {
                 waiters.push(waiter);
                 return None;
             }
-            Some(UpstreamGet::Idle(issued)) if issued.elapsed() < self.holdoff => self.holdoff,
+            Some(UpstreamGet::Idle(issued)) => Some(*issued),
+            None => None,
+        };
+        let delay = match last_issued {
+            Some(issued) if issued.elapsed() < self.holdoff => self.holdoff,
             _ => Duration::ZERO,
         };
-        gets.insert(name, UpstreamGet::Pending(vec![waiter]));
-        Some(delay)
+        gets.insert(name.clone(), UpstreamGet::Pending(vec![waiter]));
+        let get = PendingGet {
+            gets: self.gets.clone(),
+            name,
+            last_issued,
+            read: None,
+        };
+        Some((get, delay))
     }
 }
 
-/// The upstream GET of a pending [`UpstreamGet`]. Dropped on any path, it
-/// leaves the entry idle and answers every waiter with `read`.
-struct IssuedGet {
+/// The upstream GET of a pending [`UpstreamGet`], made with it. Dropped on
+/// any path, held off or in flight, it answers every waiter with `read` and
+/// leaves the entry idle since `last_issued`, or gone if none was.
+struct PendingGet {
     gets: UpstreamGets,
     name: RecordName,
-    issued: Instant,
+    last_issued: Option<Instant>,
     read: Option<SourceRead>,
 }
 
-impl Drop for IssuedGet {
+impl Drop for PendingGet {
     fn drop(&mut self) {
-        let pending = self
-            .gets
-            .lock()
-            .insert(self.name.clone(), UpstreamGet::Idle(self.issued));
+        let pending = {
+            let mut gets = self.gets.lock();
+            match self.last_issued {
+                Some(issued) => gets.insert(self.name.clone(), UpstreamGet::Idle(issued)),
+                None => gets.remove(&self.name),
+            }
+        };
         if let Some(UpstreamGet::Pending(waiters)) = pending {
             for waiter in waiters {
                 let _ = waiter.send(self.read.clone());
@@ -2005,8 +2019,7 @@ impl<S: ChannelSource> PutSink for ReadBack<S> {
 /// pending, then forgets the entry once its hold-off has passed.
 async fn issue_get<S: ChannelSource>(
     inner: Arc<S>,
-    gets: UpstreamGets,
-    name: RecordName,
+    mut get: PendingGet,
     holdoff: Duration,
     delay: Duration,
     checked: epics_pva_rs::server_native::source::AccessChecked,
@@ -2015,14 +2028,11 @@ async fn issue_get<S: ChannelSource>(
     if !delay.is_zero() {
         epics_base_rs::runtime::task::sleep(delay).await;
     }
-    let mut get = IssuedGet {
-        gets: gets.clone(),
-        name: name.clone(),
-        issued: Instant::now(),
-        read: None,
-    };
+    let issued = Instant::now();
+    get.last_issued = Some(issued);
     get.read = inner.read_checked(checked, ctx).await;
-    let expiry = epics_base_rs::runtime::task::deadline_after(get.issued, holdoff);
+    let (gets, name) = (get.gets.clone(), get.name.clone());
+    let expiry = epics_base_rs::runtime::task::deadline_after(issued, holdoff);
     drop(get);
     epics_base_rs::runtime::task::sleep_until(expiry).await;
     let mut gets = gets.lock();
@@ -2083,11 +2093,10 @@ impl<S: ChannelSource> ChannelSource for GetHoldoff<S> {
             .revalidate_read(name.as_bytes(), ctx.clone())
             .await?;
         let (waiter, read) = oneshot::channel();
-        if let Some(delay) = self.join(upstream.clone(), waiter) {
+        if let Some((get, delay)) = self.join(upstream, waiter) {
             self.reactor.spawn(issue_get(
                 self.inner.clone(),
-                self.gets.clone(),
-                upstream,
+                get,
                 self.holdoff,
                 delay,
                 checked,
@@ -3361,7 +3370,7 @@ mod tests {
 
     // ── GetHoldoff ───────────────────────────────────────────────────
 
-    // RTEMS-EXEC-MODEL-ALLOW(9): checked to pass on the exec backend under
+    // RTEMS-EXEC-MODEL-ALLOW(10): checked to pass on the exec backend under
     // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
     // --features pva-gateway`.
 
@@ -3583,6 +3592,60 @@ mod tests {
             // absence-window: the 60 s hold-off has no event before it ends.
             epics_base_rs::runtime::task::timeout(Duration::from_millis(200), get(&layer, "X"));
         assert!(same.await.is_err(), "a second GET of X within the hold-off");
+    }
+
+    /// The task holding off an upstream GET can be dropped in its sleep
+    /// (aborted, or its runtime shut down): the GETs waiting on it are
+    /// answered and the next one issues its own.
+    #[tokio::test]
+    async fn a_get_dropped_in_its_holdoff_answers_its_waiters() {
+        let hold = Duration::from_millis(300);
+        let layer = holdoff(hold, CountingUpstream::new());
+        let name = RecordName::from("PV");
+        layer
+            .gets
+            .lock()
+            .insert(name.clone(), UpstreamGet::Idle(Instant::now()));
+        let (waiter, answer) = oneshot::channel();
+        let (pending, delay) = layer.join(name, waiter).expect("a new upstream GET");
+        let mut issue = Box::pin(issue_get(
+            layer.inner.clone(),
+            pending,
+            hold,
+            delay,
+            checked_for("PV").await,
+            test_ctx(),
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(issue.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+
+        let deadline = epics_base_rs::runtime::task::deadline_from_now(fact_budget::FACT_BUDGET);
+        let layer = &layer;
+        let drop_in_holdoff = async move {
+            while waiting(layer, "PV") < 2 {
+                assert!(Instant::now() < deadline, "the second GET never joined");
+                epics_base_rs::runtime::task::yield_now().await;
+            }
+            drop(issue);
+        };
+        let budget = fact_budget::FACT_BUDGET;
+        let (joined, (), answered) = tokio::join!(
+            epics_base_rs::runtime::task::timeout(budget, get(layer, "PV")),
+            drop_in_holdoff,
+            epics_base_rs::runtime::task::timeout(budget, answer)
+        );
+        assert_eq!(joined.ok(), Some(None), "the joined GET");
+        assert!(
+            matches!(answered, Ok(Ok(None))),
+            "the first waiter was never answered"
+        );
+
+        let next = epics_base_rs::runtime::task::timeout(budget, get(layer, "PV")).await;
+        assert_eq!(next.ok(), Some(Some(1.0)), "the next GET");
+        assert_eq!(reads(layer, "PV"), 1);
     }
 
     /// A PUT op is read back at once, never held off as a GET, also when the

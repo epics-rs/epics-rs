@@ -3415,6 +3415,112 @@ ASG(LOCKED) {
         assert!(!src.has_pv_checked(b"US:A", ctx).await);
     }
 
+    /// One must-reply SEARCH of `name` from `sock` to the server listening
+    /// on UDP `port`: whether the reply claims the name.
+    #[cfg(tokio_backend)]
+    async fn search_claims(sock: &tokio::net::UdpSocket, port: u16, seq: u32, name: &str) -> bool {
+        use epics_pva_rs::decode::{decode_search_response, try_parse_frame};
+        let reply_port = sock.local_addr().unwrap().port();
+        let mut search = epics_pva_rs::codec::PvaCodec { big_endian: false }
+            .build_search(seq, 7, name, [0; 4], reply_port, true);
+        search[12] |= 0x01;
+        sock.send_to(&search, ("127.0.0.1", port)).await.unwrap();
+        let mut buf = [0u8; 1500];
+        let n =
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, sock.recv(&mut buf))
+                .await
+                .expect("the SEARCH went unanswered")
+                .unwrap();
+        let (frame, _) = try_parse_frame(&buf[..n]).unwrap().unwrap();
+        decode_search_response(&frame).unwrap().cids == [7]
+    }
+
+    /// A gateway serving `pvlist` over an upstream of `name`, a requester's
+    /// socket, and a held lane on which the requester's SEARCH of `name`
+    /// waits to be matched against `pvlist`.
+    #[cfg(tokio_backend)]
+    async fn search_waiting_on_the_lane(
+        name: &str,
+        pvlist_text: &str,
+    ) -> (
+        Arc<GatewayChannelSource>,
+        epics_pva_rs::server_native::PvaServer,
+        epics_pva_rs::server_native::PvaServer,
+        tokio::net::UdpSocket,
+        crate::match_lane::Held,
+    ) {
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig};
+        let (upstream, _pv) = writable_upstream(name);
+        let src = Arc::new(source_pinned_at(upstream.tcp_addr()));
+        src.store_policy(None, pvlist(pvlist_text)).await;
+        let gateway = PvaServer::start(src.clone(), PvaServerConfig::isolated()).unwrap();
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let lane = MatchLane::pva_gateway().hold();
+        assert!(!search_claims(&sock, gateway.config().udp_port, 1, name).await);
+        assert_eq!(lane.waiting(), 1, "the SEARCH's lookup waits on the lane");
+        (src, upstream, gateway, sock, lane)
+    }
+
+    /// A lookup in flight when a reload denies its name does not answer a
+    /// SEARCH made after the reload: every one is the new list's to answer.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_after_a_reload_denying_its_name_is_never_claimed() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (src, _upstream, gateway, sock, lane) =
+            search_waiting_on_the_lane("US:A", ".* ALLOW\n").await;
+        let denying = pvlist(".* ALLOW\nUS:A DENY\n");
+        src.store_policy(None, denying.clone()).await;
+        drop(lane);
+
+        let (denying, port) = (denying.unwrap(), gateway.config().udp_port);
+        let mut seq = 2;
+        while denying.decided(b"US:A", None).is_none() {
+            assert!(
+                !search_claims(&sock, port, seq, "US:A").await,
+                "SEARCH {seq} claimed the name the reload denies"
+            );
+            seq += 1;
+        }
+        assert!(!search_claims(&sock, port, seq, "US:A").await);
+    }
+
+    /// The first SEARCH after a reload allowing a name looks it up on the
+    /// new list, though a lookup on the old one was in flight, and a later
+    /// one claims it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_after_a_reload_allowing_its_name_looks_it_up_afresh() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (src, _upstream, gateway, sock, lane) =
+            search_waiting_on_the_lane("US:B", ".* ALLOW\nUS:B DENY\n").await;
+        let allowing = pvlist(".* ALLOW\n");
+        src.store_policy(None, allowing.clone()).await;
+        drop(lane);
+
+        let (allowing, port) = (allowing.unwrap(), gateway.config().udp_port);
+        assert!(!search_claims(&sock, port, 2, "US:B").await);
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while allowing.decided(b"US:B", None).is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the SEARCH after the reload looked the name up on the new list");
+        let mut seq = 3;
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while !search_claims(&sock, port, seq, "US:B").await {
+                seq += 1;
+            }
+        })
+        .await
+        .expect("a SEARCH claims the newly allowed name");
+    }
+
     /// A reload that allows a name the old list had decided to refuse
     /// answers it, and its channel stays open.
     #[cfg(tokio_backend)]

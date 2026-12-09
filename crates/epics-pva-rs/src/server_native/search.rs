@@ -203,7 +203,9 @@ pub(crate) const LOOKUPS_IN_BACKGROUND: usize = 4096;
 /// A name the source answers on the spot is claimed or not at once. For any
 /// other the lookup goes on in the background, one per requester and name,
 /// nothing is claimed for it, and its answer is kept for that requester's
-/// next SEARCH of the name, which takes it.
+/// next SEARCH of the name, which takes it. A lookup serves only while the
+/// source's access gate stands at the version it began at: a policy change
+/// since, such as a gateway's pvlist reload, may answer the name otherwise.
 ///
 /// The requester is the SEARCH's resolved reply destination for UDP and the
 /// established peer for a TCP circuit; pvxs fills `Search::source` with it
@@ -271,7 +273,8 @@ impl Claims {
 
     fn claims(&self, name: &RecordName, requester: SocketAddr) -> bool {
         let key = (requester, name.clone());
-        if let Some(claimed) = self.book.lock().answer(&key) {
+        let policy = self.source.access_gate().acl_version();
+        if let Some(claimed) = self.book.lock().answer(&key, policy) {
             return claimed;
         }
         let mut lookup = {
@@ -281,7 +284,7 @@ impl Claims {
         match poll_now(lookup.as_mut()) {
             Poll::Ready(claimed) => claimed,
             Poll::Pending => {
-                if let Some(running) = Running::start(&self.book, key) {
+                if let Some(running) = Running::start(&self.book, key, policy) {
                     (self.spawn)(Box::pin(async move { running.done(lookup.await) }));
                 }
                 false
@@ -312,19 +315,31 @@ struct Book {
     swept: Option<Instant>,
 }
 
-enum Lookup {
+/// A background lookup and the access-gate version it began at.
+struct Lookup {
+    policy: u64,
+    stage: Stage,
+}
+
+enum Stage {
     Running,
     Answered { claimed: bool, at: Instant },
 }
 
 impl Book {
-    /// What a SEARCH of `key` is told from the background: the answer kept
-    /// for it, taken; not claimed while its lookup runs; `None` when there
-    /// is neither.
-    fn answer(&mut self, key: &LookupKey) -> Option<bool> {
-        match self.lookups.get(key)? {
-            Lookup::Running => Some(false),
-            &Lookup::Answered { claimed, at } => {
+    /// What a SEARCH of `key` under access-gate version `policy` is told from
+    /// the background: the answer kept for it, taken; not claimed while its
+    /// lookup runs; `None` when there is neither, or only one begun under
+    /// another version, which is forgotten.
+    fn answer(&mut self, key: &LookupKey, policy: u64) -> Option<bool> {
+        let lookup = self.lookups.get(key)?;
+        if lookup.policy != policy {
+            self.lookups.remove(key);
+            return None;
+        }
+        match lookup.stage {
+            Stage::Running => Some(false),
+            Stage::Answered { claimed, at } => {
                 self.lookups.remove(key);
                 (at.elapsed() < ANSWER_KEPT).then_some(claimed)
             }
@@ -341,34 +356,44 @@ impl Book {
             return;
         }
         self.swept = Some(now);
-        self.lookups.retain(|_, lookup| match lookup {
-            Lookup::Running => true,
-            Lookup::Answered { at, .. } => now - *at < ANSWER_KEPT,
+        self.lookups.retain(|_, lookup| match lookup.stage {
+            Stage::Running => true,
+            Stage::Answered { at, .. } => now - at < ANSWER_KEPT,
         });
     }
 }
 
 /// A background lookup's place in its [`Book`], which its end writes: the
-/// answer when it finished, nothing when it was dropped first.
+/// answer when it finished, nothing when it was dropped first or its place
+/// was forgotten for a later policy.
 struct Running {
     book: Arc<Mutex<Book>>,
     key: LookupKey,
+    policy: u64,
     claimed: Option<bool>,
 }
 
 impl Running {
-    /// `key`'s place, unless [`LOOKUPS_IN_BACKGROUND`] lookups run.
-    fn start(book: &Arc<Mutex<Book>>, key: LookupKey) -> Option<Self> {
+    /// `key`'s place under access-gate version `policy`, unless
+    /// [`LOOKUPS_IN_BACKGROUND`] lookups run.
+    fn start(book: &Arc<Mutex<Book>>, key: LookupKey, policy: u64) -> Option<Self> {
         let mut entries = book.lock();
         entries.sweep();
         if entries.running >= LOOKUPS_IN_BACKGROUND {
             return None;
         }
         entries.running += 1;
-        entries.lookups.insert(key.clone(), Lookup::Running);
+        entries.lookups.insert(
+            key.clone(),
+            Lookup {
+                policy,
+                stage: Stage::Running,
+            },
+        );
         Some(Self {
             book: book.clone(),
             key,
+            policy,
             claimed: None,
         })
     }
@@ -382,11 +407,17 @@ impl Drop for Running {
     fn drop(&mut self) {
         let mut book = self.book.lock();
         book.running -= 1;
+        let Some(place) = book.lookups.get_mut(&self.key).filter(|lookup| {
+            lookup.policy == self.policy && matches!(lookup.stage, Stage::Running)
+        }) else {
+            return;
+        };
         match self.claimed {
             Some(claimed) => {
-                let at = Instant::now();
-                book.lookups
-                    .insert(self.key.clone(), Lookup::Answered { claimed, at });
+                place.stage = Stage::Answered {
+                    claimed,
+                    at: Instant::now(),
+                };
             }
             None => {
                 book.lookups.remove(&self.key);

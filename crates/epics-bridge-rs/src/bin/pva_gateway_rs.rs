@@ -402,8 +402,16 @@ fn yes_no_text(on: bool) -> String {
     if on { "YES" } else { "NO" }.to_string()
 }
 
-/// p4p's client settings (`gw.py:539-550`), with pva2pva's defaults.
-fn client_defs(c: &ClientSpec) -> Defs {
+/// An omitted `autoaddrlist`: on under version 2, p4p's schema
+/// (`gw.py:541`, `:613`), and off under version 1, as it always was here.
+fn omitted_autoaddrlist(version: u32) -> &'static str {
+    if version == 2 { "YES" } else { "NO" }
+}
+
+/// p4p's client settings (`gw.py:539-550`). Under version 2 an omitted
+/// port is left to the environment, as p4p's client reads it.
+fn client_defs(c: &ClientSpec, version: u32) -> Defs {
+    let v1 = |port| (version != 2).then_some(port);
     let port = |p: Option<u16>| p.map(|p| p.to_string());
     let mut d = Defs::default();
     d.set(
@@ -413,17 +421,23 @@ fn client_defs(c: &ClientSpec) -> Defs {
         Some(""),
     );
     let auto = c.autoaddrlist.map(yes_no_text);
-    d.set("EPICS_PVA_AUTO_ADDR_LIST", "autoaddrlist", auto, Some("NO"));
+    let auto_default = Some(omitted_autoaddrlist(version));
+    d.set(
+        "EPICS_PVA_AUTO_ADDR_LIST",
+        "autoaddrlist",
+        auto,
+        auto_default,
+    );
     let bcast = port(c.bcastport);
-    d.set("EPICS_PVA_BROADCAST_PORT", "bcastport", bcast, Some("5076"));
+    d.set("EPICS_PVA_BROADCAST_PORT", "bcastport", bcast, v1("5076"));
     let server = port(c.serverport);
-    d.set("EPICS_PVA_SERVER_PORT", "serverport", server, Some("5075"));
+    d.set("EPICS_PVA_SERVER_PORT", "serverport", server, v1("5075"));
     d.pass_through(&c.other, CLIENT_PASS_THROUGH);
     d
 }
 
-/// p4p's server settings (`gw.py:610-622`), with pva2pva's defaults.
-fn server_defs(s: &ServerSpec) -> Defs {
+/// p4p's server settings (`gw.py:610-622`).
+fn server_defs(s: &ServerSpec, version: u32) -> Defs {
     let port = |p: Option<u16>| p.map(|p| p.to_string());
     let mut d = Defs::default();
     let intf = s.interface.as_ref().map(Interface::addr_list);
@@ -440,7 +454,7 @@ fn server_defs(s: &ServerSpec) -> Defs {
         "EPICS_PVAS_AUTO_BEACON_ADDR_LIST",
         "autoaddrlist",
         auto,
-        Some("NO"),
+        Some(omitted_autoaddrlist(version)),
     );
     let ignore = s.ignoreaddr.clone();
     d.set(
@@ -518,7 +532,7 @@ fn config_warnings(cfg: &GatewayConfigFile) -> Vec<String> {
     ));
     for c in &cfg.clients {
         let entry = format!("client '{}': ", c.name);
-        warnings.extend(client_defs(c).warnings(&entry, CLIENT_SETTINGS));
+        warnings.extend(client_defs(c, cfg.version).warnings(&entry, CLIENT_SETTINGS));
         warnings.extend(other_key_warnings(
             &entry,
             &c.other,
@@ -533,7 +547,7 @@ fn config_warnings(cfg: &GatewayConfigFile) -> Vec<String> {
                 "Warning: {entry}interface list should specify JSON scheme version 2"
             ));
         }
-        warnings.extend(server_defs(s).warnings(&entry, SERVER_SETTINGS));
+        warnings.extend(server_defs(s, cfg.version).warnings(&entry, SERVER_SETTINGS));
         warnings.extend(other_key_warnings(
             &entry,
             &s.other,
@@ -712,9 +726,9 @@ fn pass_through_is_text(
 /// here as in pvxs, resolved, sorted and refused exactly as the env list
 /// is. An invalid port, bool or timeout is refused where pvxs logs it and
 /// keeps its default.
-fn downstream_config(s: &ServerSpec) -> Result<PvaServerConfig, String> {
+fn downstream_config(s: &ServerSpec, version: u32) -> Result<PvaServerConfig, String> {
     let err = |e: String| format!("server '{}': {e}", s.name);
-    let defs = server_defs(s);
+    let defs = server_defs(s, version);
     let resolve = |names: &[&'static str], port: u16| match defs.pick(names) {
         Some((_, list)) => epics_pva_rs::config::resolve_server_intf_addr_list(list, port)
             .map(Option::unwrap_or_default)
@@ -755,9 +769,9 @@ fn downstream_config(s: &ServerSpec) -> Result<PvaServerConfig, String> {
 /// `addrlist` is the UDP SEARCH destination list on the broadcast port,
 /// not TCP name servers (`gwmain.cpp:141-144`, `search_engine.rs`
 /// `ClientSearchConfig`).
-fn upstream_client(c: &ClientSpec) -> Result<PvaClientBuilder, String> {
+fn upstream_client(c: &ClientSpec, version: u32) -> Result<PvaClientBuilder, String> {
     let err = |e: String| format!("client '{}': {e}", c.name);
-    let defs = client_defs(c);
+    let defs = client_defs(c, version);
     let mut builder = PvaClient::builder();
     let udp_port = match defs.port(CLIENT_BCAST_PORT).map_err(err)? {
         Some(port) => {
@@ -863,12 +877,12 @@ fn build_gateway(
         .max_subscribers(max_subscribers);
 
     for c in &cfg.clients {
-        let client = upstream_client(c)?.build();
+        let client = upstream_client(c, cfg.version)?.build();
         builder = builder.add_upstream(c.name.clone(), Arc::new(client));
     }
 
     for (s, (policy, putlog)) in cfg.servers.iter().zip(policies) {
-        let server_config = downstream_config(s)?;
+        let server_config = downstream_config(s, cfg.version)?;
         let upstream_refs: Vec<&str> = s.clients.iter().map(String::as_str).collect();
         let control_prefix = s.control_prefix.as_ref().filter(|p| !p.is_empty()).cloned();
         let control_acf = s.control_acf.as_ref().filter(|p| !p.is_empty()).cloned();
@@ -1370,7 +1384,9 @@ mod tests {
             validate(&cfg).expect("validate");
             assert!(config_warnings(&cfg).is_empty());
             assert_eq!(
-                downstream_config(&cfg.servers[0]).unwrap().interfaces,
+                downstream_config(&cfg.servers[0], cfg.version)
+                    .unwrap()
+                    .interfaces,
                 vec![interface_ep("127.0.0.1"), interface_ep("127.0.0.2")]
             );
         }
@@ -1383,7 +1399,7 @@ mod tests {
         let cfg = with_interface(2, r#"["127.0.0.2","127.0.0.1"]"#);
         validate(&cfg).expect("validate");
         assert!(config_warnings(&cfg).is_empty());
-        let config = downstream_config(&cfg.servers[0]).unwrap();
+        let config = downstream_config(&cfg.servers[0], cfg.version).unwrap();
         assert_eq!(
             config.interfaces,
             vec![interface_ep("127.0.0.1"), interface_ep("127.0.0.2")]
@@ -1398,7 +1414,7 @@ mod tests {
         );
         let empty = with_interface(2, "[]");
         assert!(
-            downstream_config(&empty.servers[0])
+            downstream_config(&empty.servers[0], empty.version)
                 .unwrap()
                 .interfaces
                 .is_empty()
@@ -1414,7 +1430,9 @@ mod tests {
             ["Warning: server 's': interface list should specify JSON scheme version 2"]
         );
         assert_eq!(
-            downstream_config(&cfg.servers[0]).unwrap().interfaces,
+            downstream_config(&cfg.servers[0], cfg.version)
+                .unwrap()
+                .interfaces,
             vec![interface_ep("127.0.0.1"), interface_ep("127.0.0.2")]
         );
     }
@@ -1427,6 +1445,51 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("a string or a list of strings"), "{e}");
+    }
+
+    /// An omitted `autoaddrlist` is on under version 2 and off under
+    /// version 1, for clients and servers; a given one wins under either.
+    #[test]
+    fn omitted_autoaddrlist_follows_the_version() {
+        let cases = [
+            (1, "", false),
+            (2, "", true),
+            (2, r#","autoaddrlist":false"#, false),
+            (1, r#","autoaddrlist":true"#, true),
+        ];
+        for (version, key, on) in cases {
+            let cfg = parse_config(&format!(
+                r#"{{"version":{version},"clients":[{{"name":"c","provider":"pva"{key}}}],
+                    "servers":[{{"name":"s","clients":["c"]{key}}}]}}"#
+            ))
+            .expect("parse");
+            let server = downstream_config(&cfg.servers[0], version).unwrap();
+            assert_eq!(server.auto_beacon, on, "version {version} {key}");
+            let client = client_defs(&cfg.clients[0], version);
+            assert_eq!(client.yes_no(CLIENT_AUTO_ADDR_LIST), Ok(Some(on)));
+        }
+    }
+
+    /// Under version 2 an omitted client port is the environment's, as p4p's
+    /// client reads it; under version 1 it stays 5076 / 5075.
+    #[test]
+    fn omitted_client_ports_follow_the_version() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_BROADCAST_PORT", Some("5196")),
+            ("EPICS_PVA_SERVER_PORT", Some("5195")),
+        ]) {
+            return;
+        }
+        for (version, ports) in [(1, (5076, 5075)), (2, (5196, 5195))] {
+            let cfg = with_version(version);
+            let client = upstream_client(&cfg.clients[0], version).unwrap();
+            let config = client.build().config();
+            assert_eq!(
+                (config.udp_port, config.tcp_port),
+                ports,
+                "version {version}"
+            );
+        }
     }
 
     fn with_server(keys: &str) -> GatewayConfigFile {
@@ -1447,7 +1510,7 @@ mod tests {
         );
         validate(&cfg).expect("validate");
         assert!(config_warnings(&cfg).is_empty());
-        let config = downstream_config(&cfg.servers[0]).unwrap();
+        let config = downstream_config(&cfg.servers[0], cfg.version).unwrap();
         let mut ignore = config.ignore_addrs.clone();
         ignore.sort();
         assert_eq!(
@@ -1463,7 +1526,9 @@ mod tests {
 
         let bad = with_server(r#""EPICS_PVA_CONN_TMO":"soon""#);
         assert_eq!(
-            downstream_config(&bad.servers[0]).err().as_deref(),
+            downstream_config(&bad.servers[0], bad.version)
+                .err()
+                .as_deref(),
             Some("server 's': EPICS_PVA_CONN_TMO invalid double value : 'soon'")
         );
     }
@@ -1485,7 +1550,7 @@ mod tests {
                  'EPICS_PVAS_BEACON_ADDR_LIST'",
             ]
         );
-        let config = downstream_config(&cfg.servers[0]).unwrap();
+        let config = downstream_config(&cfg.servers[0], cfg.version).unwrap();
         assert_eq!(config.tcp_port, 5200);
         assert_eq!(
             config
@@ -1507,7 +1572,10 @@ mod tests {
         )
         .expect("parse");
         assert!(config_warnings(&cfg).is_empty());
-        let config = upstream_client(&cfg.clients[0]).unwrap().build().config();
+        let config = upstream_client(&cfg.clients[0], cfg.version)
+            .unwrap()
+            .build()
+            .config();
         assert_eq!(
             config.name_servers,
             ["127.0.0.1:5999".parse::<SocketAddr>().unwrap()]
@@ -1616,7 +1684,10 @@ mod tests {
     #[tokio::test]
     async fn client_addrlist_maps_to_udp_search_on_bcastport() {
         let cfg = parse_config(LOOPBACK).expect("parse");
-        let config = upstream_client(&cfg.clients[0]).unwrap().build().config();
+        let config = upstream_client(&cfg.clients[0], cfg.version)
+            .unwrap()
+            .build()
+            .config();
         assert_eq!((config.udp_port, config.tcp_port), (5086, 5085));
         assert_eq!(config.address_list, vec![interface_ep("127.0.0.1:5086")]);
         assert!(config.name_servers.is_empty());
@@ -1635,7 +1706,7 @@ mod tests {
                     {{"name":"s","interface":"{interface}","serverport":5393}}]}}"#
             ))
             .expect("parse");
-            downstream_config(&cfg.servers[0])
+            downstream_config(&cfg.servers[0], cfg.version)
         };
         let ep = |s: &str| epics_pva_rs::config::Endpoint::parse(s, 0).unwrap();
         assert_eq!(
@@ -1663,7 +1734,7 @@ mod tests {
                 {"name":"s","interface":"127.0.0.1 0.0.0.0:7000","serverport":5385}]}"#,
         )
         .expect("parse");
-        let config = downstream_config(&cfg.servers[0]).expect("config");
+        let config = downstream_config(&cfg.servers[0], cfg.version).expect("config");
         assert_eq!(
             config.interfaces,
             vec![

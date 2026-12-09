@@ -314,6 +314,9 @@ alloc-count = { path = "../alloc-count" }
 # Dev-only, path-only: the re-run that gives a test reading process-wide
 # state a process of its own, under `cargo test` as under nextest.
 own-process = { path = "../own-process" }
+# Dev-only, path-only: a raw CA circuit that names its EVENT_ADD mask, to
+# drive the gateway's downstream server as a client would.
+raw-ca = { path = "../raw-ca" }
 tempfile = "3"
 # test-util for `time::pause`: a hold's backoff is measured on tokio's
 # virtual clock, which a loaded runner cannot stretch.

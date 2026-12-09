@@ -64,7 +64,8 @@ use epics_base_rs::server::database::PvDatabase;
 use epics_ca_rs::protocol::{
     CA_MINOR_VERSION, CA_PROTO_ACCESS_RIGHTS, CA_PROTO_CLEAR_CHANNEL, CA_PROTO_CLIENT_NAME,
     CA_PROTO_CREATE_CHAN, CA_PROTO_ECHO, CA_PROTO_ERROR, CA_PROTO_EVENT_ADD, CA_PROTO_EVENT_CANCEL,
-    CA_PROTO_HOST_NAME, CA_PROTO_READ_NOTIFY, CA_PROTO_VERSION, CaHeader, pad_string,
+    CA_PROTO_HOST_NAME, CA_PROTO_READ_NOTIFY, CA_PROTO_VERSION, CaHeader, DBE_LOG, DBE_VALUE,
+    pad_string,
 };
 use epics_ca_rs::server::blocking::BlockingCaServer;
 
@@ -376,6 +377,11 @@ pub fn write_frame(cmmd: u16, sid: u32, ioid: u32, value: f64) -> Vec<u8> {
 }
 
 pub fn event_add_frame(sid: u32, sub_id: u32) -> Vec<u8> {
+    event_add_frame_with_mask(sid, sub_id, DBE_VALUE | DBE_LOG)
+}
+
+/// [`event_add_frame`] selecting the `DBE_*` classes in `mask`.
+pub fn event_add_frame_with_mask(sid: u32, sub_id: u32, mask: u16) -> Vec<u8> {
     let mut h = CaHeader::new(CA_PROTO_EVENT_ADD);
     h.data_type = DBR_DOUBLE;
     h.count = 1;
@@ -387,7 +393,7 @@ pub fn event_add_frame(sid: u32, sub_id: u32) -> Vec<u8> {
     f.extend_from_slice(&0f32.to_be_bytes()); // low
     f.extend_from_slice(&0f32.to_be_bytes()); // high
     f.extend_from_slice(&0f32.to_be_bytes()); // to
-    f.extend_from_slice(&3u16.to_be_bytes()); // mask: DBE_VALUE|DBE_ALARM
+    f.extend_from_slice(&mask.to_be_bytes());
     f.extend_from_slice(&0u16.to_be_bytes()); // pad
     f
 }

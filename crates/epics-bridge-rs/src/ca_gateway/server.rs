@@ -1015,6 +1015,18 @@ impl GatewayServer {
         &self.beacon_anomaly
     }
 
+    /// The UDP port downstream clients search on: the bound one when
+    /// [`GatewayConfig::server_port`] was 0.
+    pub fn udp_port(&self) -> u16 {
+        self.downstream.udp_port()
+    }
+
+    /// The TCP port downstream circuits connect to: the bound one when
+    /// [`GatewayConfig::server_port`] was 0.
+    pub fn tcp_port(&self) -> u16 {
+        self.downstream.tcp_port()
+    }
+
     /// A handle that asks [`Self::run`] for the teardown SIGINT gets, for an
     /// embedder that owns the process's signals.
     pub fn shutdown_handle(&self) -> ShutdownHandle {
@@ -1974,6 +1986,139 @@ mod tests {
         let ports = (downstream.udp_port(), downstream.tcp_port());
         tokio::spawn(async move { downstream.run().await });
         ports
+    }
+
+    /// Polls `done` until it holds, failing the test with `what` if it never
+    /// does.
+    #[cfg(tokio_backend)]
+    async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !done().await {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Archive mode through the gateway's own downstream server and its
+    /// connection-event owner: the first downstream monitor selecting
+    /// DBE_LOG opens the upstream DBE_LOG monitor, one that leaves while
+    /// others remain leaves it open, and the last one — gone by
+    /// EVENT_CANCEL — closes it, while a DBE_VALUE monitor open throughout
+    /// never holds it. C opens `logMonitor()` for a `client_mask ==
+    /// DBE_LOG` client (gatePv.cc:1707-1712).
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_upstream_log_monitor_lives_from_the_first_log_client_to_the_last() {
+        use epics_ca_rs::protocol::CA_PROTO_EVENT_ADD;
+        use raw_ca::{
+            Circuit, connect_and_handshake, create_channel, event_add_frame_with_mask,
+            event_cancel_frame, payload_double,
+        };
+        use tokio::task::block_in_place;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let name = "GW:archived";
+        let upstream = epics_ca_rs::server::CaServer::builder()
+            .port(0)
+            .pv(name, epics_base_rs::types::EpicsValue::Double(0.0))
+            .build()
+            .await
+            .expect("CA server");
+        let port = upstream.udp_port();
+        let upstream_pv = upstream.database().find_pv(name).expect("upstream PV");
+        tokio::spawn(async move { upstream.run().await });
+        // SAFETY: the one test of its process, before the client it pins.
+        unsafe {
+            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+            own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
+        }
+        let gw = GatewayServer::build(GatewayConfig {
+            pvlist_content: Some("GW:.* ALLOW\n".to_string()),
+            server_port: Some(0),
+            archive: true,
+            ..Default::default()
+        })
+        .await
+        .expect("gateway");
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], gw.tcp_port()));
+        let cache = gw.cache.clone();
+        let stop = gw.shutdown_handle();
+        let served = tokio::spawn(gw.run());
+
+        let upstream_monitors = || upstream_pv.subscriber_count();
+        let log_holders = async || match cache.read().await.get(name) {
+            Some(entry) => entry.read().await.log_interest_count(),
+            None => 0,
+        };
+        let monitor = |mask: u16| {
+            block_in_place(|| {
+                let mut circuit = connect_and_handshake(addr);
+                let sid = create_channel(&mut circuit, 1, name);
+                circuit.send(&event_add_frame_with_mask(sid, 1, mask));
+                circuit.expect(CA_PROTO_EVENT_ADD, "the monitor's first value");
+                (circuit, sid)
+            })
+        };
+        let next_value = |circuit: &mut Circuit, what: &str| {
+            block_in_place(|| payload_double(&circuit.expect(CA_PROTO_EVENT_ADD, what)))
+        };
+
+        let (mut value, _) = monitor(DBE_VALUE);
+        let (first_log, _) = monitor(DBE_LOG);
+        until(
+            "the first DBE_LOG monitor opens the upstream log monitor",
+            async || upstream_monitors() == 3,
+        )
+        .await;
+        let (mut kept_log, kept_sid) = monitor(DBE_LOG);
+        until("both DBE_LOG monitors hold the log monitor", async || {
+            log_holders().await == 2
+        })
+        .await;
+
+        drop(first_log);
+        until("the dropped circuit's monitor lets go", async || {
+            log_holders().await == 1
+        })
+        .await;
+        // The owner takes connection events in order: once it has counted
+        // this one, it has made every upstream call the leaving drew.
+        let (mut late_log, late_sid) = monitor(DBE_LOG);
+        until("the owner counts the next DBE_LOG monitor", async || {
+            log_holders().await == 2
+        })
+        .await;
+        // The PV's task reads at most one log event a round and takes a
+        // wants change before the next round, so a release made by now lets
+        // at most one of these two through.
+        for v in [6.0, 12.0] {
+            upstream_pv.set_snapshot(epics_base_rs::server::snapshot::Snapshot::new(
+                epics_base_rs::types::EpicsValue::Double(v),
+                0,
+                0,
+                std::time::SystemTime::now(),
+            ));
+            assert_eq!(next_value(&mut value, "the value event"), v);
+        }
+        assert_eq!(next_value(&mut kept_log, "the first log event"), 6.0);
+        assert_eq!(next_value(&mut kept_log, "the second log event"), 12.0);
+
+        for (circuit, sid) in [(&mut late_log, late_sid), (&mut kept_log, kept_sid)] {
+            block_in_place(|| {
+                circuit.send(&event_cancel_frame(sid, 1));
+                circuit.expect_cancel_ack(1);
+            });
+        }
+        until(
+            "the last DBE_LOG monitor closes the upstream log monitor",
+            async || upstream_monitors() == 2,
+        )
+        .await;
+
+        stop.request();
+        served.await.expect("gateway task").expect("gateway run");
     }
 
     /// A SEARCH asking for an answer either way.

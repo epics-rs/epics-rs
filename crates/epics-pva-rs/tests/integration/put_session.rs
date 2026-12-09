@@ -572,7 +572,8 @@ async fn a_put_dropped_while_its_reply_settles_does_not_stall_the_next() {
             PV,
             move |_, _| {
                 if e.fetch_add(1, Ordering::SeqCst) == 1 {
-                    let _ = released.recv();
+                    // A tokio monitor callback runs on a runtime worker, where a plain wait can leave the I/O driver unturned.
+                    let _ = tokio::task::block_in_place(|| released.recv());
                 }
             },
             |_| {},

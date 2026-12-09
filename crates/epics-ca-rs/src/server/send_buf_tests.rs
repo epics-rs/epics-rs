@@ -182,6 +182,7 @@ fn updates_built_in_place_are_the_frames_built_apart() {
         let mut task = pin!(run_event_task(
             user,
             ctl_rx,
+            write_end_queue().1,
             DestroyedCids::default(),
             sink,
             crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
@@ -195,6 +196,7 @@ fn updates_built_in_place_are_the_frames_built_apart() {
         let mut task = pin!(run_event_task(
             user,
             ctl_rx,
+            write_end_queue().1,
             DestroyedCids::default(),
             copies.clone(),
             crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
@@ -274,6 +276,7 @@ fn retirements_swept_together_reach_the_wire_in_one_write() {
         let mut task = pin!(run_event_task(
             user,
             ctl_rx,
+            write_end_queue().1,
             destroyed,
             sink,
             crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
@@ -307,6 +310,7 @@ fn streams_ended_together_leave_their_channels_to_the_sweep() {
         let mut task = pin!(run_event_task(
             user,
             ctl_rx,
+            write_end_queue().1,
             destroyed.clone(),
             sink,
             crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
@@ -425,6 +429,7 @@ fn updates_ready_together_reach_the_wire_in_one_write() {
     let mut task = pin!(run_event_task(
         user,
         ctl_rx,
+        write_end_queue().1,
         DestroyedCids::default(),
         sink,
         crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
@@ -468,6 +473,7 @@ fn the_last_event_of_a_drained_queue_sends_what_is_staged() {
     let mut task = pin!(run_event_task(
         user,
         ctl_rx,
+        write_end_queue().1,
         DestroyedCids::default(),
         calls.clone(),
         crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
@@ -495,6 +501,7 @@ fn a_cancelled_last_event_sends_nothing() {
     let mut task = pin!(run_event_task(
         user,
         ctl_rx,
+        write_end_queue().1,
         DestroyedCids::default(),
         calls.clone(),
         crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
@@ -545,6 +552,7 @@ fn a_failed_send_at_a_drained_queue_ends_the_task() {
     let mut task = pin!(run_event_task(
         user,
         ctl_rx,
+        write_end_queue().1,
         destroyed.clone(),
         sink.clone(),
         crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
@@ -594,6 +602,7 @@ fn a_failed_update_stage_ends_the_task() {
     let mut task = pin!(run_event_task(
         user,
         ctl_rx,
+        write_end_queue().1,
         DestroyedCids::default(),
         sink.clone(),
         crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
@@ -632,6 +641,7 @@ fn a_failed_send_before_waiting_ends_the_task() {
     let mut task = pin!(run_event_task(
         user,
         ctl_rx,
+        write_end_queue().1,
         destroyed,
         sink,
         crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
@@ -659,6 +669,7 @@ fn delivering_events_through_the_real_sink_allocates_nothing() {
     let mut task = pin!(run_event_task(
         user,
         ctl_rx,
+        write_end_queue().1,
         DestroyedCids::default(),
         sink,
         crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)

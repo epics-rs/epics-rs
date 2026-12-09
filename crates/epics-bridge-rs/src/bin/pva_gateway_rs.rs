@@ -29,8 +29,8 @@
 //! A server also takes p4p's `access` (ACF) and `pvlist` files and a
 //! `putlog` file, each relative to the config file; `-C` reads them too.
 //!
-//! Validation mirrors `gwmain.cpp:99-130` (version must be 1; at least
-//! one client and one server) plus `:291-322` (duplicate names rejected,
+//! Validation mirrors `gwmain.cpp:99-130` (at least one client and one
+//! server; version 1, or p4p's version 2) plus `:291-322` (duplicate names rejected,
 //! each server must resolve every referenced client). `-C` /
 //! `--check-config` parses and validates without binding any socket,
 //! mirroring `gwmain.cpp`'s `-C` preflight. Named clients/servers are
@@ -318,13 +318,14 @@ fn parse_config(text: &str) -> Result<GatewayConfigFile, String> {
 }
 
 /// Validate a parsed config without touching the network. Mirrors the
-/// gwmain.cpp checks: version (`:111-117`), non-empty clients/servers
+/// gwmain.cpp checks: version (`:111-117`, widened to p4p's 1 and 2,
+/// `gw.py:519-521`), non-empty clients/servers
 /// (`:118-125`), unique names + server→client resolution (`:291-322`),
 /// plus the PVA-only-provider constraint specific to this binary.
 fn validate(cfg: &GatewayConfigFile) -> Result<(), String> {
-    if cfg.version != 0 && cfg.version != 1 {
+    if cfg.version > 2 {
         return Err(format!(
-            "config file version mis-match: expect 1, found {}",
+            "config file version mis-match: expect 1 or 2, found {}",
             cfg.version
         ));
     }
@@ -872,17 +873,26 @@ mod tests {
         );
     }
 
+    fn with_version(version: u32) -> GatewayConfigFile {
+        parse_config(&format!(
+            r#"{{"version":{version},"clients":[{{"name":"c","provider":"pva"}}],
+                "servers":[{{"name":"s","clients":["c"]}}]}}"#
+        ))
+        .expect("parse")
+    }
+
     #[test]
     fn version_mismatch_is_rejected() {
-        let cfg = parse_config(
-            r#"{"version":2,"clients":[{"name":"c","provider":"pva"}],
-                "servers":[{"name":"s","clients":["c"]}]}"#,
-        )
-        .expect("parse");
         assert_eq!(
-            validate(&cfg).unwrap_err(),
-            "config file version mis-match: expect 1, found 2"
+            validate(&with_version(3)).unwrap_err(),
+            "config file version mis-match: expect 1 or 2, found 3"
         );
+    }
+
+    /// p4p writes version 2 (its `example.conf`) and accepts 1 and 2.
+    #[test]
+    fn version_2_validates() {
+        validate(&with_version(2)).expect("p4p's version 2 is accepted");
     }
 
     #[test]

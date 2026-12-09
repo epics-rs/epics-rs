@@ -55,7 +55,9 @@
 //! (`gwmain.cpp:164`). pva2pva's pvAccessCPP reads that as one IPv4 address
 //! (`configuration.cpp:84-99`, `serverContext.cpp:122-128`, `TODO multiple
 //! addresses`); taking a pvxs-style list that binds every entry is an rs
-//! extension.
+//! extension. p4p's version 2 also takes a JSON list of such strings
+//! (`gw.py:563-587`); the entries join into one list for one server,
+//! where p4p starts one server per entry.
 
 // On `exec_backend` this program's `main` refuses instead of running, so
 // everything below it is unreachable in that configuration by construction.
@@ -192,7 +194,7 @@ struct ServerSpec {
     #[serde(default)]
     clients: Vec<String>,
     #[serde(default = "default_interface")]
-    interface: String,
+    interface: Interface,
     #[serde(default)]
     addrlist: String,
     #[serde(default)]
@@ -240,8 +242,49 @@ fn default_server_port() -> u16 {
 fn default_bcast_port() -> u16 {
     5076
 }
-fn default_interface() -> String {
-    "0.0.0.0".to_string()
+fn default_interface() -> Interface {
+    Interface::One("0.0.0.0".to_string())
+}
+
+/// A server's `interface`: one `EPICS_PVAS_INTF_ADDR_LIST` string, or
+/// p4p's version 2 list of them.
+#[derive(Debug, Deserialize)]
+#[serde(untagged, expecting = "a string or a list of strings")]
+enum Interface {
+    One(String),
+    List(Vec<String>),
+}
+
+impl Interface {
+    /// One server for every entry, where p4p starts one per entry and drops
+    /// `addrlist`: one GUID keeps beacons to `addrlist` from flapping.
+    fn addr_list(&self) -> String {
+        match self {
+            Self::One(list) => list.clone(),
+            Self::List(entries) => entries.join(" "),
+        }
+    }
+}
+
+/// The warnings a loadable config earns: a missing `version`
+/// (`gwmain.cpp:112-113`), and an `interface` list under version 1
+/// (`gw.py:567-573`).
+fn config_warnings(cfg: &GatewayConfigFile) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if cfg.version == 0 {
+        warnings.push("Warning: config file missing \"version\" key. Assuming 1".to_string());
+    }
+    if cfg.version <= 1 {
+        for s in &cfg.servers {
+            if let Interface::List(_) = s.interface {
+                warnings.push(format!(
+                    "Warning: server '{}': interface list should specify JSON scheme version 2",
+                    s.name
+                ));
+            }
+        }
+    }
+    warnings
 }
 
 /// Strip `//` line and `/* */` block comments from JSON text, leaving the
@@ -391,7 +434,7 @@ fn validate(cfg: &GatewayConfigFile) -> Result<(), String> {
 /// extension, resolved, sorted and refused exactly as the env list is.
 fn downstream_config(s: &ServerSpec) -> Result<PvaServerConfig, String> {
     let interfaces =
-        epics_pva_rs::config::resolve_server_intf_addr_list(&s.interface, s.serverport)
+        epics_pva_rs::config::resolve_server_intf_addr_list(&s.interface.addr_list(), s.serverport)
             .map_err(|e| format!("server '{}': {e}", s.name))?
             .unwrap_or_default();
     // server addrlist × bcastport → beacon destinations
@@ -558,8 +601,8 @@ async fn run_from_config(
             return ExitCode::FAILURE;
         }
     };
-    if cfg.version == 0 {
-        epics_base_rs::stderr_println!("Warning: config file missing \"version\" key. Assuming 1");
+    for warning in config_warnings(&cfg) {
+        epics_base_rs::stderr_println!("{warning}");
     }
     if let Err(e) = validate(&cfg) {
         epics_base_rs::stderr_println!("pva-gateway-rs: {e}");
@@ -973,6 +1016,91 @@ mod tests {
         .expect("parse");
         assert_eq!(cfg.version, 0);
         validate(&cfg).expect("version 0 (missing) is accepted as 1");
+        assert_eq!(
+            config_warnings(&cfg),
+            ["Warning: config file missing \"version\" key. Assuming 1"]
+        );
+    }
+
+    fn with_interface(version: u32, interface: &str) -> GatewayConfigFile {
+        parse_config(&format!(
+            r#"{{"version":{version},"clients":[{{"name":"c","provider":"pva"}}],
+                "servers":[{{"name":"s","clients":["c"],"interface":{interface},
+                             "addrlist":"127.255.255.255","serverport":5395,"bcastport":5396}}]}}"#
+        ))
+        .expect("parse")
+    }
+
+    fn interface_ep(s: &str) -> epics_pva_rs::config::Endpoint {
+        epics_pva_rs::config::Endpoint::parse(s, 0).unwrap()
+    }
+
+    /// A string is one interface list under either version; p4p's version 2
+    /// would start a server per character of it.
+    #[test]
+    fn interface_string_is_one_interface_list() {
+        for version in [1, 2] {
+            let cfg = with_interface(version, r#""127.0.0.2 127.0.0.1""#);
+            validate(&cfg).expect("validate");
+            assert!(config_warnings(&cfg).is_empty());
+            assert_eq!(
+                downstream_config(&cfg.servers[0]).unwrap().interfaces,
+                vec![interface_ep("127.0.0.1"), interface_ep("127.0.0.2")]
+            );
+        }
+    }
+
+    /// p4p's list binds every entry, here through one server that keeps
+    /// `addrlist`; an empty list is the wildcard, as p4p's `['0.0.0.0']`.
+    #[test]
+    fn interface_list_binds_every_entry() {
+        let cfg = with_interface(2, r#"["127.0.0.2","127.0.0.1"]"#);
+        validate(&cfg).expect("validate");
+        assert!(config_warnings(&cfg).is_empty());
+        let config = downstream_config(&cfg.servers[0]).unwrap();
+        assert_eq!(
+            config.interfaces,
+            vec![interface_ep("127.0.0.1"), interface_ep("127.0.0.2")]
+        );
+        assert_eq!(
+            config
+                .beacon_destinations
+                .iter()
+                .map(|e| e.addr)
+                .collect::<Vec<_>>(),
+            ["127.255.255.255:5396".parse::<SocketAddr>().unwrap()]
+        );
+        let empty = with_interface(2, "[]");
+        assert!(
+            downstream_config(&empty.servers[0])
+                .unwrap()
+                .interfaces
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn interface_list_under_version_1_warns() {
+        let cfg = with_interface(1, r#"["127.0.0.2","127.0.0.1"]"#);
+        validate(&cfg).expect("validate");
+        assert_eq!(
+            config_warnings(&cfg),
+            ["Warning: server 's': interface list should specify JSON scheme version 2"]
+        );
+        assert_eq!(
+            downstream_config(&cfg.servers[0]).unwrap().interfaces,
+            vec![interface_ep("127.0.0.1"), interface_ep("127.0.0.2")]
+        );
+    }
+
+    #[test]
+    fn interface_of_another_type_is_refused() {
+        let e = parse_config(
+            r#"{"version":2,"clients":[{"name":"c","provider":"pva"}],
+                "servers":[{"name":"s","clients":["c"],"interface":5}]}"#,
+        )
+        .unwrap_err();
+        assert!(e.contains("a string or a list of strings"), "{e}");
     }
 
     #[test]

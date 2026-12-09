@@ -42,6 +42,7 @@ use epics_pva_rs::server_native::source::{
 };
 
 use super::channel_cache::{AbortOnDrop, ChannelCache, Delivery};
+use super::error::GwError;
 use crate::acf_inp::{InpClient, PolicyPublisher};
 use crate::match_lane::MatchLane;
 use crate::putlog::PutLog;
@@ -454,7 +455,7 @@ impl UpstreamIdentities {
 pub struct GatewayChannelSource {
     cache: Arc<ChannelCache>,
     /// How long a downstream channel creation or monitor waits for its
-    /// upstream channel to connect or deliver a first event, and how long a
+    /// upstream channel to connect or answer the monitor's INIT, and how long a
     /// SEARCH's background lookup waits for it to connect.
     pub connect_timeout: Duration,
     /// Per-call timeout for forwarded RPC requests. Configurable so
@@ -513,9 +514,20 @@ pub struct GatewayChannelSource {
 ///
 /// Anything else (a timeout, a dropped circuit, a decode error) is OUR
 /// failure, not a forwarded one, and is authored here as a local error.
-fn upstream_op_error(e: epics_pva_rs::error::PvaError) -> OpError {
+pub(super) fn upstream_op_error(e: epics_pva_rs::error::PvaError) -> OpError {
     match e {
         epics_pva_rs::error::PvaError::RemoteError(status) => OpError::remote(status),
+        other => OpError::failed(other.to_string()),
+    }
+}
+
+/// What a downstream monitor whose upstream lookup failed is refused with:
+/// the upstream's own error when its upstream monitor failed to start, as
+/// p4p answers the monitors waiting on a failed upstream setup with it
+/// (`pvxs_gw.cpp:697-719`), else the gateway's.
+fn monitor_refusal(error: GwError) -> OpError {
+    match error {
+        GwError::UpstreamSetup(error) => error,
         other => OpError::failed(other.to_string()),
     }
 }
@@ -889,15 +901,18 @@ impl GatewayChannelSource {
         name: &str,
         pv_request: Option<&PvField>,
         queue_size: u32,
-    ) -> Option<(
-        Option<SourceRead>,
-        MonitorRing<epics_pva_rs::server_native::RawMonitorEvent>,
-        u64,
-    )> {
+    ) -> Result<
+        Option<(
+            Option<SourceRead>,
+            MonitorRing<epics_pva_rs::server_native::RawMonitorEvent>,
+            u64,
+        )>,
+        OpError,
+    > {
         // default ON — opt out via EPICS_PVA_GW_RAW_FRAMES=NO.
         if let Some(v) = epics_base_rs::runtime::env::get_lossy("EPICS_PVA_GW_RAW_FRAMES") {
             if v.eq_ignore_ascii_case("NO") || v.eq_ignore_ascii_case("FALSE") || v == "0" {
-                return None;
+                return Ok(None);
             }
         }
         // bump counter before spawning forwarder.
@@ -910,18 +925,8 @@ impl GatewayChannelSource {
                 cap = self.max_subscribers,
                 "pva-gateway: raw subscriber cap reached, refusing"
             );
-            return None;
+            return Ok(None);
         }
-        let entry = match cache
-            .lookup_with_request(name, pv_request, self.connect_timeout)
-            .await
-        {
-            Ok(e) => e,
-            Err(_) => {
-                self.subscriber_count.fetch_sub(1, Ordering::Relaxed);
-                return None;
-            }
-        };
         // Single-seed: the connect-time value is returned as the
         // SubscriptionSeed seed (a decoded `PvField`, since the server
         // encodes the START frame through the regular path even on the
@@ -930,8 +935,18 @@ impl GatewayChannelSource {
         // once on start(); `subscribe_raw` takes the seed and the receiver
         // together, so no event is in both.
         let gate = self.policy.gate.clone();
-        let (initial_decoded, initial_order, mut bcast) =
-            entry.subscribe_raw(|| gate.acl_version());
+        let (initial_decoded, initial_order, mut bcast) = match cache
+            .subscribe_raw(name, pv_request, self.connect_timeout, || {
+                gate.acl_version()
+            })
+            .await
+        {
+            Ok(subscribed) => subscribed,
+            Err(error) => {
+                self.subscriber_count.fetch_sub(1, Ordering::Relaxed);
+                return Err(monitor_refusal(error));
+            }
+        };
         let rights_at = bcast.rights_at();
         // The monitor's own queue, as pvxs sizes one by its queueSize
         // (`servermon.cpp:533-543`): the forwarder never waits on the
@@ -1008,7 +1023,7 @@ impl GatewayChannelSource {
         // The ring owns its forwarder, which otherwise learns the monitor
         // closed only at its next post, never for a PV that stops posting.
         let ring = ring.holding(AbortOnDrop(forwarder.abort_handle()));
-        Some((initial_decoded, ring, rights_at))
+        Ok(Some((initial_decoded, ring, rights_at)))
     }
 
     /// Internal typed-subscribe helper. Routes `subscribe`,
@@ -1025,7 +1040,7 @@ impl GatewayChannelSource {
         pv_request: Option<&PvField>,
         queue_size: u32,
         item: fn(epics_pva_rs::server_native::MonitorUpdate) -> Option<T>,
-    ) -> Option<(Option<SourceRead>, MonitorRing<T>, u64)> {
+    ) -> Result<Option<(Option<SourceRead>, MonitorRing<T>, u64)>, OpError> {
         // Gateway-wide subscriber cap.
         let prev = self.subscriber_count.fetch_add(1, Ordering::Relaxed);
         if prev >= self.max_subscribers {
@@ -1036,20 +1051,21 @@ impl GatewayChannelSource {
                 cap = self.max_subscribers,
                 "pva-gateway: subscriber cap reached, refusing"
             );
-            return None;
+            return Ok(None);
         }
-        let entry = match cache
-            .lookup_with_request(name, pv_request, self.connect_timeout)
+        let gate = self.policy.gate.clone();
+        let (initial, mut bcast_rx) = match cache
+            .subscribe(name, pv_request, self.connect_timeout, || {
+                gate.acl_version()
+            })
             .await
         {
-            Ok(e) => e,
-            Err(_) => {
+            Ok(subscribed) => subscribed,
+            Err(error) => {
                 self.subscriber_count.fetch_sub(1, Ordering::Relaxed);
-                return None;
+                return Err(monitor_refusal(error));
             }
         };
-        let gate = self.policy.gate.clone();
-        let (initial, mut bcast_rx) = entry.subscribe(|| gate.acl_version());
         let rights_at = bcast_rx.rights_at();
         // The monitor's own queue: see `subscribe_raw_inner`.
         let (outbox, ring) = MonitorRing::bounded(queue_size as usize);
@@ -1104,7 +1120,7 @@ impl GatewayChannelSource {
             }
         });
         let ring = ring.holding(AbortOnDrop(forwarder.abort_handle()));
-        Some((initial, ring, rights_at))
+        Ok(Some((initial, ring, rights_at)))
     }
 }
 
@@ -1774,6 +1790,8 @@ impl ChannelSource for GatewayChannelSource {
             epics_pva_rs::server_native::source::DEFAULT_MONITOR_QUEUE_LIMIT,
         )
         .await
+        .ok()
+        .flatten()
         .map(|(_initial, updates, _)| MonitorStream::Ring(updates))
     }
 
@@ -1791,6 +1809,8 @@ impl ChannelSource for GatewayChannelSource {
             plain_value,
         )
         .await
+        .ok()
+        .flatten()
         .map(|(_initial, updates, _)| MonitorStream::Ring(updates))
     }
 
@@ -1909,6 +1929,8 @@ impl ChannelSource for GatewayChannelSource {
             plain_value,
         )
         .await
+        .ok()
+        .flatten()
         .map(|(_initial, updates, _)| MonitorStream::Ring(updates))
     }
 
@@ -1931,6 +1953,8 @@ impl ChannelSource for GatewayChannelSource {
             opts.queue_size,
         )
         .await
+        .ok()
+        .flatten()
         .map(|(_initial, updates, _)| MonitorStream::Ring(updates))
     }
 
@@ -1968,7 +1992,7 @@ impl ChannelSource for GatewayChannelSource {
                 opts.queue_size,
                 Some,
             )
-            .await
+            .await?
         else {
             return Ok(None);
         };
@@ -2025,7 +2049,7 @@ impl ChannelSource for GatewayChannelSource {
                 ctx.pv_request.as_ref(),
                 opts.queue_size,
             )
-            .await
+            .await?
         else {
             return Ok(None);
         };
@@ -4059,10 +4083,12 @@ ASG(DEFAULT) {
         let (_, mut cooked, _) = src
             .subscribe_inner(src.cache.clone(), "ORD:PV", None, 1, Some)
             .await
+            .expect("cooked open")
             .expect("cooked subscribe");
         let (_, mut raw, _) = src
             .subscribe_raw_inner(src.cache.clone(), "ORD:PV", None, 1)
             .await
+            .expect("raw open")
             .expect("raw subscribe");
         for i in 1..=N {
             src.cache
@@ -4156,12 +4182,11 @@ ASG(DEFAULT) {
     async fn cooked_fanout_reframes_the_snapshot_on_subscriber_lag() {
         let src = make_source();
         src.cache.insert_test_entry("OV:PV").await;
-        let entry = src
+        let (_seed, mut rx) = src
             .cache
-            .lookup_with_request("OV:PV", None, Duration::from_secs(2))
+            .subscribe("OV:PV", None, Duration::from_secs(2), || 0)
             .await
             .expect("the parked test entry");
-        let (_seed, mut rx) = entry.subscribe(|| 0);
 
         // Burst far past the broadcast buffer capacity with nothing reading,
         // so the receiver lags. Each value is FOLDED into the entry, so

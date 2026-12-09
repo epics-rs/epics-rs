@@ -900,6 +900,14 @@ async fn a_default_request_monitor_shares_the_prefetched_upstream_monitor() {
             .collect()
     };
     gw.prefetch(&[PV]).await;
+    let entry = gw.cache().peek(PV).await.expect("the prefetched entry");
+    tokio::time::timeout(FACT_BUDGET, async {
+        while entry.snapshot().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the prefetched upstream monitor delivers its first value");
     let prefetched = monitor_frames();
 
     let mut pvxs_default = PvStructure::new("");
@@ -2538,6 +2546,17 @@ async fn r18_28_gateway_monitor_seed_declares_whole_structure() {
         upstream_client,
         Period::new(Duration::from_secs(60)).unwrap(),
     );
+    let entry = cache
+        .lookup(pv, Duration::from_secs(5))
+        .await
+        .expect("the upstream monitor opens");
+    tokio::time::timeout(FACT_BUDGET, async {
+        while entry.snapshot().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the upstream monitor's seed reaches the cache");
     let mut src = GatewayChannelSource::new(cache);
     src.connect_timeout = Duration::from_secs(5);
 
@@ -3388,4 +3407,164 @@ async fn the_acf_inputs_are_read_through_the_upstream_client() {
     })
     .await
     .expect("A=0 refuses the read");
+}
+
+/// How [`MonitorSetupSource`] answers a monitor.
+#[derive(Clone, Copy)]
+enum MonitorSetup {
+    /// Refuses it at INIT.
+    Refused,
+    /// Opens it and ends it before posting anything.
+    FinishedAtOnce,
+}
+
+struct MonitorSetupSource {
+    setup: MonitorSetup,
+    opens: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ChannelSource for MonitorSetupSource {
+    fn list_pvs(&self) -> Vec<RecordName> {
+        vec!["US:SETUP".into()]
+    }
+    async fn has_pv(&self, n: &[u8]) -> bool {
+        n == b"US:SETUP"
+    }
+    async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
+        Some(nt_double_desc())
+    }
+    async fn get_value(&self, _: &[u8]) -> Option<PvField> {
+        Some(nt_double_value(1.0))
+    }
+    async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
+        Err(OpError::denied("read-only fixture"))
+    }
+    async fn is_writable(&self, _: &[u8]) -> bool {
+        false
+    }
+    async fn subscribe(
+        &self,
+        _: &[u8],
+    ) -> Option<epics_pva_rs::server_native::MonitorStream<PvField>> {
+        None
+    }
+    async fn subscribe_seeded(
+        &self,
+        _: AccessChecked,
+        _: ChannelContext,
+        _: epics_pva_rs::server_native::MonitorOptions,
+    ) -> epics_pva_rs::server_native::source::MonitorOpen<epics_pva_rs::server_native::MonitorUpdate>
+    {
+        self.opens
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match self.setup {
+            MonitorSetup::Refused => Err(OpError::remote(epics_pva_rs::proto::Status::error(
+                "monitor refused upstream",
+            ))),
+            MonitorSetup::FinishedAtOnce => {
+                let (_ended, updates) = tokio::sync::mpsc::channel(1);
+                Ok(Some(
+                    epics_pva_rs::server_native::source::SubscriptionSeed {
+                        initial: None,
+                        updates: updates.into(),
+                        on_start: None,
+                        rights: epics_pva_rs::server_native::source::RightsChanges::Polled,
+                    },
+                ))
+            }
+        }
+    }
+}
+
+/// Two downstream monitors, one after the other, on an upstream answering
+/// each monitor with `setup`: each is refused at its INIT with the error the
+/// downstream client sees, and each opens an upstream monitor of its own.
+async fn downstream_monitors_refused(setup: MonitorSetup) -> Vec<epics_pva_rs::error::PvaError> {
+    let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (_us_server, us_addr) = spawn_upstream_source(MonitorSetupSource {
+        setup,
+        opens: opens.clone(),
+    });
+    let upstream = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let gw = PvaGateway::start(&test_reactor(), gateway_cfg(upstream)).expect("gateway start");
+    let mut refusals = Vec::new();
+    for n in 1..=2 {
+        let client = gw.client_config();
+        let ended = tokio::time::timeout(
+            FACT_BUDGET,
+            client.pvmonitor_events("US:SETUP", None, MonitorEventMask::default(), |_| {}),
+        )
+        .await
+        .expect("the downstream monitor is answered");
+        refusals.push(ended.expect_err("the downstream monitor is refused"));
+        assert_eq!(
+            opens.load(std::sync::atomic::Ordering::Relaxed),
+            n,
+            "each downstream monitor opens its own upstream monitor"
+        );
+    }
+    refusals
+}
+
+fn remote_message(error: &epics_pva_rs::error::PvaError) -> Option<&str> {
+    match error {
+        epics_pva_rs::error::PvaError::RemoteError(status) => status.message(),
+        _ => None,
+    }
+}
+
+/// A monitor the upstream refuses is refused at the downstream INIT with the
+/// upstream's own error, as p4p answers the monitors waiting on a failed
+/// upstream setup with it (`pvxs_gw.cpp:697-719`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_monitor_the_upstream_refuses_is_refused_downstream_with_its_error() {
+    for refusal in downstream_monitors_refused(MonitorSetup::Refused).await {
+        assert_eq!(
+            remote_message(&refusal),
+            Some("monitor refused upstream"),
+            "{refusal:?}"
+        );
+    }
+}
+
+/// A monitor whose upstream monitor finishes right after its INIT is
+/// accepted gets INIT OK and then FINISH, as p4p connects its setups on the
+/// upstream INIT (`pvxs_gw.cpp:737-756`) and finishes them on the upstream's
+/// `Finished` (`:626-641`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_monitor_whose_upstream_finishes_at_once_is_finished() {
+    let (_us_server, us_addr) = spawn_upstream_source(MonitorSetupSource {
+        setup: MonitorSetup::FinishedAtOnce,
+        opens: Arc::default(),
+    });
+    let upstream = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let gw = PvaGateway::start(&test_reactor(), gateway_cfg(upstream)).expect("gateway start");
+    for _ in 0..2 {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = events.clone();
+        let ended = tokio::time::timeout(
+            FACT_BUDGET,
+            gw.client_config().pvmonitor_events(
+                "US:SETUP",
+                None,
+                MonitorEventMask::default(),
+                move |event| log.lock().unwrap().push(event),
+            ),
+        )
+        .await
+        .expect("the downstream monitor is answered");
+        assert!(ended.is_ok(), "the downstream INIT is accepted: {ended:?}");
+        let events = events.lock().unwrap();
+        assert!(matches!(events[..], [MonitorEvent::Finished]), "{events:?}");
+    }
 }

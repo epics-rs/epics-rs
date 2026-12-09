@@ -5,6 +5,9 @@
 //! template.
 
 use std::ops::Range;
+use std::sync::LazyLock;
+
+use regex_syntax::hir::{Class, HirKind};
 
 use super::{TemplatePart, TemplateParts};
 
@@ -91,6 +94,54 @@ impl CaGatewayEscapes {
             )
         })
     }
+}
+
+/// Python's `int(word)`: an optional sign, then decimal digits of any
+/// script, single underscores between them, saturated to an `i32`.
+pub(super) fn int(word: &str) -> Option<i32> {
+    let word = word.trim();
+    let (negative, digits) = match word.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, word.strip_prefix('+').unwrap_or(word)),
+    };
+    let mut magnitude: i64 = 0;
+    let mut after_digit = false;
+    for c in digits.chars() {
+        if c == '_' && after_digit {
+            after_digit = false;
+            continue;
+        }
+        let digit = decimal_digit(c)?;
+        magnitude = (magnitude * 10 + i64::from(digit)).min(1 << 32);
+        after_digit = true;
+    }
+    if !after_digit {
+        return None;
+    }
+    let value = if negative { -magnitude } else { magnitude };
+    Some(i32::try_from(value).unwrap_or(if negative { i32::MIN } else { i32::MAX }))
+}
+
+/// The value of a Unicode decimal digit (`Nd`): each script encodes its
+/// digits as a run of ten from zero.
+fn decimal_digit(c: char) -> Option<u32> {
+    static DIGITS: LazyLock<Vec<(char, char)>> = LazyLock::new(|| {
+        match regex_syntax::parse(r"\p{Nd}").map(regex_syntax::hir::Hir::into_kind) {
+            Ok(HirKind::Class(Class::Unicode(class))) => class
+                .ranges()
+                .iter()
+                .map(|r| (r.start(), r.end()))
+                .collect(),
+            _ => Vec::new(),
+        }
+    });
+    if let Some(digit) = c.to_digit(10) {
+        return Some(digit);
+    }
+    DIGITS
+        .iter()
+        .find(|(zero, nine)| (*zero..=*nine).contains(&c))
+        .map(|(zero, _)| (u32::from(c) - u32::from(*zero)) % 10)
 }
 
 /// Matches no character: a lone surrogate, which no UTF-8 name holds.

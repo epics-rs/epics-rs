@@ -49,9 +49,10 @@
 //!   pvlist-reload prune) use [`PvList::match_name`], which by design
 //!   sees only global (`FROM`-less) DENY rules — a host-targeted deny
 //!   must not remove a PV that is still admissible for other hosts.
-//! - A rule that names no usable ASL gets the level the caller's
-//!   [`PvListSyntax`] gives: ca-gateway's `lev=1` for the CA gateway, p4p's
-//!   `0` for the PVA gateway, whose pvlist files are p4p's.
+//! - A rule that names no ASL gets the level the caller's [`PvListSyntax`]
+//!   gives: ca-gateway's `lev=1` for the CA gateway, p4p's `0` for the PVA
+//!   gateway, whose pvlist files are p4p's. ca-gateway also gives it to an
+//!   ASL without an integer prefix, where p4p refuses the file.
 
 // RTEMS-EXEC-MODEL-ALLOW(8): checked - these run and pass in the exec-backend
 // suite.
@@ -89,12 +90,13 @@ pub enum EvaluationOrder {
 /// [`parse_pvlist`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PvListSyntax {
-    /// The level of a rule that names no ASL, or one without an integer
-    /// prefix.
+    /// The level of a rule that names no ASL, or, under
+    /// [`AslWord::IntegerPrefix`], one without an integer prefix.
     pub default_asl: i32,
     pub patterns: PatternSyntax,
     pub malformed_line: MalformedLine,
     pub comments: Comments,
+    pub asl_word: AslWord,
 }
 
 impl PvListSyntax {
@@ -104,6 +106,7 @@ impl PvListSyntax {
         patterns: PatternSyntax::GnuBre,
         malformed_line: MalformedLine::Skip,
         comments: Comments::Anywhere,
+        asl_word: AslWord::IntegerPrefix,
     };
     /// p4p's: `asl = int(parts[n] if len(parts)>n else '0')`
     /// (`asLib/pvlist.py`).
@@ -112,7 +115,45 @@ impl PvListSyntax {
         patterns: PatternSyntax::PythonRe,
         malformed_line: MalformedLine::RefuseFile,
         comments: Comments::Leading,
+        asl_word: AslWord::PythonInt,
     };
+}
+
+/// How a rule's ASL word reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AslWord {
+    /// ca-gateway's `sscanf(asl,"%d",&lev)` (`gateAs.cc:611`): a leading
+    /// integer, the rest ignored; a word without one keeps the default
+    /// level.
+    IntegerPrefix,
+    /// p4p's `int(parts[n])`: the word is an integer as Python's `int`
+    /// reads one, or the file is refused.
+    PythonInt,
+}
+
+impl AslWord {
+    fn read(self, word: &[u8], lineno: usize, default_asl: i32) -> BridgeResult<i32> {
+        match self {
+            Self::IntegerPrefix => Ok(sscanf_int_prefix(word).unwrap_or_else(|| {
+                tracing::warn!(
+                    line = lineno,
+                    token = %String::from_utf8_lossy(word),
+                    "pvlist: ASL token has no integer prefix — keeping the default level \
+                     {default_asl} (C gateAs.cc:611 sscanf!=1 leaves lev)"
+                );
+                default_asl
+            })),
+            Self::PythonInt => std::str::from_utf8(word)
+                .ok()
+                .and_then(python_re::int)
+                .ok_or_else(|| {
+                    BridgeError::GroupConfigError(format!(
+                        "line {lineno}: invalid literal for int() with base 10: '{}'",
+                        String::from_utf8_lossy(word)
+                    ))
+                }),
+        }
+    }
 }
 
 /// Where a `#` starts a comment.
@@ -1130,7 +1171,7 @@ fn parse_rule(
         // load/reload of C-compatible pvlist files that use the older syntax.
         b"ALLOW" | b"PATTERN" | b"PV" => {
             let pattern = syntax.patterns.allow(pattern, pattern_str, lineno)?;
-            let (asg, asl) = parse_asg_asl(&mut tokens, lineno, syntax.default_asl)?;
+            let (asg, asl) = parse_asg_asl(&mut tokens, lineno, syntax)?;
             Ok(PvListEntry::Allow { pattern, asg, asl })
         }
         b"DENY" => {
@@ -1185,7 +1226,7 @@ fn parse_rule(
             let target = syntax
                 .patterns
                 .alias_target(target, &pattern, lineno, escapes)?;
-            let (asg, asl) = parse_asg_asl(&mut tokens, lineno, syntax.default_asl)?;
+            let (asg, asl) = parse_asg_asl(&mut tokens, lineno, syntax)?;
             Ok(PvListEntry::Alias {
                 pattern: pattern.regex,
                 target,
@@ -1262,8 +1303,8 @@ fn sscanf_int_prefix(token: &[u8]) -> Option<i32> {
 /// - The ASL token is read **only** when an ASG token precedes it (C reads
 ///   `asl` inside the `if(asg)` block); a bare `pattern ALLOW` carries no ASG
 ///   and the default level.
-/// - The ASL token is read with C `sscanf("%d")` prefix semantics (see
-///   [`sscanf_int_prefix`]): a leading signed decimal prefix is consumed and
+/// - Under [`AslWord::IntegerPrefix`] the ASL token is read with C
+///   `sscanf("%d")` prefix semantics (see [`sscanf_int_prefix`]): a leading signed decimal prefix is consumed and
 ///   trailing bytes are ignored, so `0junk` installs level 0, `1foo` level 1,
 ///   and `-1tail` level -1. Only a token with **no** integer prefix keeps the
 ///   default level (`sscanf(...)!=1` leaves `lev` as initialised) instead of
@@ -1276,24 +1317,17 @@ fn sscanf_int_prefix(token: &[u8]) -> Option<i32> {
 fn parse_asg_asl<'a>(
     tokens: &mut impl Iterator<Item = &'a [u8]>,
     lineno: usize,
-    default_asl: i32,
+    syntax: PvListSyntax,
 ) -> BridgeResult<(Option<String>, i32)> {
     let asg = tokens
         .next()
         .map(|t| text_token(t, "access security group", lineno))
         .transpose()?;
-    let asl = asg.is_some().then(|| tokens.next()).flatten().map(|s| {
-        sscanf_int_prefix(s).unwrap_or_else(|| {
-            tracing::warn!(
-                line = lineno,
-                token = %String::from_utf8_lossy(s),
-                "pvlist: ASL token has no integer prefix — keeping the default level \
-                 {default_asl} (C gateAs.cc:611 sscanf!=1 leaves lev)"
-            );
-            default_asl
-        })
-    });
-    Ok((asg, asl.unwrap_or(default_asl)))
+    let asl = match asg.is_some().then(|| tokens.next()).flatten() {
+        Some(word) => syntax.asl_word.read(word, lineno, syntax.default_asl)?,
+        None => syntax.default_asl,
+    };
+    Ok((asg, asl))
 }
 
 fn build_pattern(pat: &[u8], lineno: usize) -> BridgeResult<Regex> {
@@ -1512,6 +1546,44 @@ mod tests {
 
     fn parse_ca(content: impl AsRef<[u8]>) -> BridgeResult<PvList> {
         parse_pvlist(content, PvListSyntax::CA_GATEWAY)
+    }
+
+    /// p4p reads an ASL with Python's `int`, refusing the file over any other
+    /// word, where ca-gateway reads a leading integer or keeps the default.
+    /// A level past an `i32` takes its bound, which every ACF level compares
+    /// with as with Python's unbounded int.
+    #[test]
+    fn p4p_reads_an_asl_as_python_int() {
+        for (word, want) in [
+            ("3", 3),
+            ("+3", 3),
+            ("-2", -2),
+            ("007", 7),
+            ("1_0", 10),
+            ("\u{663}", 3),
+            ("\u{663}_\u{664}5", 345),
+            ("\u{ff11}\u{ff12}", 12),
+            ("2147483648", i32::MAX),
+            ("-99999999999", i32::MIN),
+        ] {
+            let list = parse_p4p(&format!("A ALLOW G {word}\nB ALIAS C G {word}")).unwrap();
+            assert_eq!(list.match_name("A").expect(word).asl, want, "{word}");
+            assert_eq!(list.match_name("B").expect(word).asl, want, "{word}");
+        }
+        for word in [
+            "junk", "3junk", "#", "_1", "1_", "1__0", "1e3", "0x1", "--1",
+        ] {
+            for line in [format!("A ALLOW G {word}"), format!("B ALIAS C G {word}")] {
+                let err = refusal(&line);
+                assert!(
+                    err.contains(&format!("invalid literal for int() with base 10: '{word}'")),
+                    "{line}: {err}"
+                );
+            }
+        }
+        let ca = parse_ca("A ALLOW G 3junk\nB ALLOW G junk").unwrap();
+        assert_eq!(ca.match_name("A").unwrap().asl, 3);
+        assert_eq!(ca.match_name("B").unwrap().asl, 1);
     }
 
     /// A rule naming no ASL takes its syntax's default: ca-gateway's

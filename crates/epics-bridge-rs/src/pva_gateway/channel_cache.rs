@@ -1528,18 +1528,8 @@ impl ChannelCache {
         Ok(hold.link.clone())
     }
 
-    /// Answer a SEARCH for `pv_name` from the cache alone: `true` only when
-    /// the channel is already connected upstream. A channel not yet held is
-    /// opened and answered `false`; the client's next search finds it
-    /// connected. pva2pva `ChannelCache::lookup` (`chancache.cpp:166-206`).
-    pub async fn answer_search(&self, pv_name: &str) -> bool {
-        let mut map = self.entries.lock().await;
-        self.hold(&mut map, pv_name).await.is_ok()
-            && map.get(pv_name).is_some_and(ChannelEntry::connected)
-    }
-
-    /// Admit a channel by upstream CONNECTION only (no monitor): hold it as
-    /// [`Self::answer_search`] does and wait for it to connect, until
+    /// Admit a channel by upstream CONNECTION only (no monitor): hold it,
+    /// opening it on first ask, and wait for it to connect, until
     /// `connect_timeout` after the upstream was last seen down. Every
     /// admission during one outage shares that one window, so a source asked
     /// again for a name its upstream lacks answers at once instead of waiting
@@ -3233,7 +3223,12 @@ mod tests {
             hold.link.clone()
         }
         async fn replaced(cache: &ChannelCache, pv_name: &str, ended: &Arc<HoldLink>) {
-            assert!(!cache.answer_search(pv_name).await);
+            assert!(
+                cache
+                    .admit_connection(pv_name, Duration::ZERO)
+                    .await
+                    .is_err()
+            );
             let map = cache.entries.lock().await;
             let hold = map[pv_name].upstream.as_ref().expect("held");
             assert!(!Arc::ptr_eq(&hold.link, ended), "the ended hold was kept");
@@ -3264,13 +3259,10 @@ mod tests {
             Arc::new(client),
             Period::new(Duration::from_secs(60)).unwrap(),
         );
-        tokio::time::timeout(FACT_BUDGET, async {
-            while !cache.answer_search("US:HELD").await {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the hold connects");
+        cache
+            .admit_connection("US:HELD", FACT_BUDGET)
+            .await
+            .expect("the hold connects");
         cache.client().close();
         let link = ends(&cache, "US:HELD").await;
         let down = tokio::time::timeout(FACT_BUDGET, link.wait_for(|l| !matches!(l, Link::Up)))
@@ -3379,17 +3371,20 @@ mod tests {
             4,
         );
         for i in 0..4 {
-            assert!(!cache.answer_search(&format!("US:ABSENT{i}")).await);
+            let absent = format!("US:ABSENT{i}");
+            assert!(
+                cache
+                    .admit_connection(&absent, Duration::ZERO)
+                    .await
+                    .is_err()
+            );
         }
         assert_eq!(cache.entry_count().await, 4);
 
-        tokio::time::timeout(FACT_BUDGET, async {
-            while !cache.answer_search("US:LIVE").await {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the served name connects");
+        cache
+            .admit_connection("US:LIVE", FACT_BUDGET)
+            .await
+            .expect("the served name connects");
         let names = cache.names().await;
         assert_eq!(names.len(), 4);
         assert!(names.iter().any(|n| n == "US:LIVE"));
@@ -3407,7 +3402,12 @@ mod tests {
         );
         cache.insert_test_connection("US:A").await;
         cache.insert_test_connection("US:B").await;
-        assert!(!cache.answer_search("US:C").await);
+        assert!(
+            cache
+                .admit_connection("US:C", Duration::ZERO)
+                .await
+                .is_err()
+        );
         assert_eq!(cache.names().await, ["US:A", "US:B"]);
     }
 
@@ -3482,7 +3482,12 @@ mod tests {
                 );
             }
             cache.attach_downstream("US:A", &channel(1));
-            assert!(!cache.answer_search("US:C").await);
+            assert!(
+                cache
+                    .admit_connection("US:C", Duration::ZERO)
+                    .await
+                    .is_err()
+            );
             assert_eq!(cache.names().await, ["US:A", "US:C"], "poke {poke}");
         }
     }

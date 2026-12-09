@@ -30,7 +30,7 @@ use epics_pva_rs::server_native::{PvaServer, SharedPV, SharedSource};
 use tokio::sync::{mpsc, oneshot};
 
 use super::channel_cache::ChannelCache;
-use super::source::GatewayChannelSource;
+use super::source::{GatewayChannelSource, ServerPolicy};
 
 /// p4p `App.run`'s period between two updates of the status PVs.
 pub(crate) const STATS_PERIOD: Period = Period::from_secs(NonZeroU64::new(30).unwrap());
@@ -700,11 +700,13 @@ impl GatewayStatus {
 
     /// The status PVs under `prefix`: a [`SharedSource`] for the snapshot
     /// PVs, and the [`StatusRpcSource`] for those that read the caller,
-    /// `policy`'s pvlist and ACF, or the updater.
+    /// `policy`'s pvlist and ACF, or the updater. `asTest` resolves host
+    /// names on `reactor`.
     pub(crate) fn sources(
         &self,
         prefix: &str,
-        policy: &GatewayChannelSource,
+        policy: &ServerPolicy,
+        reactor: &Reactor,
     ) -> (SharedSource, StatusRpcSource) {
         let shared = SharedSource::new();
         for (suffix, pv) in self.pvs.entries() {
@@ -712,7 +714,7 @@ impl GatewayStatus {
         }
         (
             shared,
-            StatusRpcSource::new(prefix, policy.clone(), self.poke_tx.clone()),
+            StatusRpcSource::new(prefix, policy.clone(), reactor, self.poke_tx.clone()),
         )
     }
 
@@ -774,12 +776,18 @@ enum RpcPv {
 pub(crate) struct StatusRpcSource {
     prefix: String,
     pvs: SharedSource,
-    policy: GatewayChannelSource,
+    policy: ServerPolicy,
+    reactor: Reactor,
     poke: mpsc::Sender<Poke>,
 }
 
 impl StatusRpcSource {
-    fn new(prefix: &str, policy: GatewayChannelSource, poke: mpsc::Sender<Poke>) -> Self {
+    fn new(
+        prefix: &str,
+        policy: ServerPolicy,
+        reactor: &Reactor,
+        poke: mpsc::Sender<Poke>,
+    ) -> Self {
         let pvs = SharedSource::new();
         for (suffix, initial) in [
             ("asTest", nt_string("Only RPC supported.")),
@@ -798,6 +806,7 @@ impl StatusRpcSource {
             prefix: prefix.to_owned(),
             pvs,
             policy,
+            reactor: reactor.clone(),
             poke,
         }
     }
@@ -863,7 +872,7 @@ impl StatusRpcSource {
         if let Ok(addr) = peer.parse::<SocketAddr>() {
             return Ok(addr.ip());
         }
-        let lookup = self.policy.reactor().spawn_blocking(move || {
+        let lookup = self.reactor.spawn_blocking(move || {
             let addrs: Vec<SocketAddr> = (peer.as_str(), 0)
                 .to_socket_addrs()
                 .map_err(|e| format!("cannot resolve '{peer}': {e}"))?

@@ -545,6 +545,15 @@ struct SourcePolicy {
     rights: Arc<PolicyRights>,
 }
 
+/// The ACF and pvlist one downstream server enforces (p4p's per-server
+/// `access` and `pvlist`), with the `INP*` watcher that feeds the ACF: one
+/// per server, whether or not it proxies an upstream, shared by every
+/// source proxying for it and by its status PVs.
+#[derive(Clone)]
+pub(crate) struct ServerPolicy {
+    policy: Arc<SourcePolicy>,
+}
+
 /// The one owner of a change to a policy's access decisions: the gate's
 /// version moves first, so a check made after the change misses the gate's
 /// cache, then every cache the policy serves marks the change in its
@@ -702,7 +711,14 @@ impl GatewayChannelSource {
         pvlist: Option<Arc<PvList>>,
         inputs: Option<Arc<dyn InpClient>>,
     ) -> Self {
-        let policy = Arc::new(SourcePolicy::new(cache.reactor(), acf, pvlist, inputs));
+        let policy = ServerPolicy::new(cache.reactor(), acf, pvlist, inputs);
+        Self::under(cache, &policy)
+    }
+
+    /// A source over `cache` enforcing `policy`, which the server's other
+    /// sources and status PVs share.
+    pub(crate) fn under(cache: Arc<ChannelCache>, policy: &ServerPolicy) -> Self {
+        let policy = Arc::clone(&policy.policy);
         policy.rights.serve(&cache);
         let identities = UpstreamIdentities::new(cache.client().clone());
         Self {
@@ -2054,7 +2070,52 @@ impl ChannelSource for GatewayChannelSource {
     }
 }
 
-/// What [`GatewayChannelSource::access_test`] resolves: p4p's `asTest`.
+impl ServerPolicy {
+    /// A server's policy enforcing `acf` and `pvlist` from its first check,
+    /// its `INP*` inputs read through `inputs` on `reactor`.
+    pub(crate) fn new(
+        reactor: &Reactor,
+        acf: Option<Arc<AccessSecurityConfig>>,
+        pvlist: Option<Arc<PvList>>,
+        inputs: Option<Arc<dyn InpClient>>,
+    ) -> Self {
+        Self {
+            policy: Arc::new(SourcePolicy::new(reactor, acf, pvlist, inputs)),
+        }
+    }
+
+    /// The rights the server grants `user` with `roles` from `host` on
+    /// `name`, through its pvlist and gate; `None` when the pvlist does not
+    /// serve `name` to `host`.
+    #[cfg(tokio_backend)]
+    pub(crate) async fn access_test(
+        &self,
+        name: &[u8],
+        host: std::net::IpAddr,
+        user: &[u8],
+        roles: &[epics_base_rs::types::PvString],
+        method: &str,
+        authority: &str,
+    ) -> Option<AccessTest> {
+        self.policy
+            .upstream_of(name, Some(SocketAddr::new(host, 0)))?;
+        let (asg, asl) = asg_asl(self.policy.pvlist.load().as_deref(), name);
+        let checked = self
+            .policy
+            .gate
+            .check_with_roles(name, &host.to_string(), user, roles, method, authority)
+            .await;
+        Some(AccessTest { asg, asl, checked })
+    }
+
+    /// The ACF the server enforces, read-only.
+    #[cfg(tokio_backend)]
+    pub(crate) fn acf(&self) -> Option<Arc<AccessSecurityConfig>> {
+        self.policy.acf.load_full()
+    }
+}
+
+/// What [`ServerPolicy::access_test`] resolves: p4p's `asTest`.
 #[cfg(tokio_backend)]
 pub(crate) struct AccessTest {
     pub(crate) asg: String,
@@ -2072,35 +2133,6 @@ impl GatewayChannelSource {
     ) -> Option<epics_base_rs::types::RecordName> {
         self.upstream_of(name, peer)
             .map(|n| epics_base_rs::types::RecordName::from(n.as_ref()))
-    }
-
-    /// The rights this source grants `user` with `roles` from `host` on
-    /// `name`, through its own pvlist and gate; `None` when the pvlist does
-    /// not serve `name` to `host`.
-    #[cfg(tokio_backend)]
-    pub(crate) async fn access_test(
-        &self,
-        name: &[u8],
-        host: std::net::IpAddr,
-        user: &[u8],
-        roles: &[epics_base_rs::types::PvString],
-        method: &str,
-        authority: &str,
-    ) -> Option<AccessTest> {
-        self.upstream_name(name, Some(SocketAddr::new(host, 0)))?;
-        let (asg, asl) = asg_asl(self.policy.pvlist.load().as_deref(), name);
-        let checked = self
-            .policy
-            .gate
-            .check_with_roles(name, &host.to_string(), user, roles, method, authority)
-            .await;
-        Some(AccessTest { asg, asl, checked })
-    }
-
-    /// The ACF this source enforces, read-only.
-    #[cfg(tokio_backend)]
-    pub(crate) fn acf(&self) -> Option<Arc<AccessSecurityConfig>> {
-        self.policy.acf.load_full()
     }
 
     /// The gateway's upstream client and every per-identity client derived

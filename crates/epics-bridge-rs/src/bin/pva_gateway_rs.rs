@@ -1819,6 +1819,91 @@ mod tests {
         validate(&cfg).expect("validate");
     }
 
+    /// p4p's `example.conf`, byte for byte (p4p 666ad49, `src/p4p/example.conf`).
+    #[cfg(tokio_backend)]
+    const P4P_EXAMPLE: &str = include_str!("../../tests/fixtures/p4p_example.conf");
+
+    /// The status-only server of p4p's `example.conf` (`"clients": []`)
+    /// serves the status PVs under its own prefix, `asTest` answering from
+    /// its own policy. Only the sockets move to loopback: the file binds
+    /// 1.2.3.4 and 5.6.7.8.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_p4p_example_status_only_server_serves_its_status_pvs() {
+        use epics_pva_rs::nt::NTURI;
+        use epics_pva_rs::pvdata::{PvField, ScalarType, ScalarValue};
+
+        let mut cfg = parse_config(P4P_EXAMPLE).expect("parse");
+        validate(&cfg).expect("validate");
+        assert_eq!(cfg.servers[1].name, "stserver");
+        assert!(cfg.servers[1].clients.is_empty());
+        for s in &mut cfg.servers {
+            s.interface = Some(AddrList::One("127.0.0.1".to_owned()));
+            s.addrlist = None;
+            (s.serverport, s.bcastport) = (Some(0), Some(0));
+        }
+        let policies = load_server_policies(&cfg, Path::new("/nonexistent"))
+            .await
+            .expect("no policy file is named");
+        let base = PvaGatewayConfig::default();
+        let gw = build_gateway(
+            &epics_base_rs::runtime::task::Reactor::current().expect("test runtime"),
+            &cfg,
+            base.cleanup_interval,
+            base.connect_timeout,
+            base.max_cache_entries,
+            base.max_subscribers,
+            policies,
+        )
+        .expect("gateway starts");
+        let client = PvaClient::builder()
+            .server_addr(gw.downstream("stserver").expect("stserver").tcp_addr())
+            .user("alice")
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+
+        for name in ["stsc:clients", "stsc:cache"] {
+            match client.pvget(name).await.expect(name) {
+                PvField::Structure(s) => assert_eq!(s.struct_id, "epics:nt/NTScalarArray:1.0"),
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+
+        let uri = NTURI::new()
+            .arg_scalar("pv", ScalarType::String)
+            .arg_scalar("peer", ScalarType::String);
+        let desc = uri.build();
+        let mut args = uri.create();
+        if let PvField::Structure(root) = &mut args
+            && let Some(PvField::Structure(query)) = root.get_field_mut("query")
+        {
+            query.set("pv", PvField::Scalar(ScalarValue::String("ANY:PV".into())));
+            query.set(
+                "peer",
+                PvField::Scalar(ScalarValue::String("127.0.0.1".into())),
+            );
+        }
+        let reply = client
+            .pvrpc("stsc:asTest", &desc, &args)
+            .await
+            .expect("asTest");
+        let Some((_, PvField::Structure(permission))) = reply.into_value() else {
+            panic!("asTest answers a structure");
+        };
+        assert_eq!(permission.struct_id, "epics:p2p/Permission:1.0");
+        for (field, want) in [
+            ("pv", ScalarValue::String("ANY:PV".into())),
+            ("account", ScalarValue::String("alice".into())),
+            ("asg", ScalarValue::String("DEFAULT".into())),
+            ("asl", ScalarValue::Int(0)),
+        ] {
+            match permission.get_field(field) {
+                Some(PvField::Scalar(v)) => assert_eq!(v, &want, "{field}"),
+                other => panic!("{field}: {other:?}"),
+            }
+        }
+    }
+
     /// A config without the p4p policy keys loads the empty policy and no
     /// put log: the gateway serves every name unchanged, as before the keys.
     #[cfg(tokio_backend)]

@@ -475,12 +475,15 @@ impl MultiTenantPvaGatewayBuilder {
             // just the first. The control
             // source operates on the unlayered proxies — its diagnostic
             // PVs are not access-gated.
+            // The server's policy stands with or without an upstream: its
+            // proxies share it, and so do its status PVs.
+            let policy = ds.policy.server_policy(reactor, inputs);
+            if !sources.is_empty() {
+                ds.policy.warn_if_ungated();
+            }
             let mut gw_sources: Vec<GatewayChannelSource> = Vec::new();
             for (i, (label, cache)) in sources.iter().enumerate() {
-                let mut src = match gw_sources.first() {
-                    Some(first) => GatewayChannelSource::new(cache.clone()).share_policy(first),
-                    None => ds.policy.source(cache.clone(), inputs.clone()),
-                };
+                let mut src = GatewayChannelSource::under(cache.clone(), &policy);
                 src.connect_timeout = self.connect_timeout;
                 src.max_subscribers = self.max_subscribers;
                 src.putlog = ds.putlog.clone();
@@ -534,10 +537,8 @@ impl MultiTenantPvaGatewayBuilder {
                     }
                 }
             }
-            if let (Some(status), Some(prefix), Some(policy)) =
-                (&status, &ds.status_prefix, gw_sources.first())
-            {
-                let (pvs, rpcs) = status.sources(prefix, policy);
+            if let (Some(status), Some(prefix)) = (&status, &ds.status_prefix) {
+                let (pvs, rpcs) = status.sources(prefix, &policy, reactor);
                 for (name, source) in [
                     (
                         "__gw_status",

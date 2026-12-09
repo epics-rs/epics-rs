@@ -68,6 +68,24 @@ impl GatewayPolicy {
         cache: Arc<ChannelCache>,
         inputs: Option<Arc<dyn InpClient>>,
     ) -> GatewayChannelSource {
+        self.warn_if_ungated();
+        GatewayChannelSource::enforcing(cache, self.acf.clone(), self.pvlist.clone(), inputs)
+    }
+
+    /// The policy one server enforces, whether or not it proxies an
+    /// upstream, the ACF's `INP*` inputs read through `inputs`.
+    #[cfg(tokio_backend)]
+    pub(crate) fn server_policy(
+        &self,
+        reactor: &epics_base_rs::runtime::task::Reactor,
+        inputs: Option<Arc<dyn InpClient>>,
+    ) -> super::source::ServerPolicy {
+        super::source::ServerPolicy::new(reactor, self.acf.clone(), self.pvlist.clone(), inputs)
+    }
+
+    /// Warn, for a server proxying an upstream, that with no ACF the upstream
+    /// cannot refuse one peer a read.
+    pub(crate) fn warn_if_ungated(&self) {
         if self.acf.is_none() {
             tracing::warn!(
                 "pva-gateway: no gateway ACF; every peer's reads reach the upstream \
@@ -75,7 +93,6 @@ impl GatewayPolicy {
                  one peer a read"
             );
         }
-        GatewayChannelSource::enforcing(cache, self.acf.clone(), self.pvlist.clone(), inputs)
     }
 
     /// Replace the present parts on `source`. A new ACF reaches its gate,

@@ -517,6 +517,10 @@ pub(crate) struct SubscriptionRecord {
 
 pub(crate) struct SubscriptionRegistry {
     subscriptions: HashMap<u32, SubscriptionRecord>,
+    /// Each channel's subids in creation order. Written only by
+    /// [`Self::add`] and [`Self::remove`], so it lists exactly the records
+    /// in `subscriptions` whose `cid` is the key.
+    by_cid: HashMap<u32, Vec<u32>>,
     /// monotonic `subid` source owned by the registry that
     /// holds the live subscriptions. [`Self::alloc_subid`] probes
     /// `subscriptions` so a counter wrapping through 2^32 cannot
@@ -645,6 +649,7 @@ impl SubscriptionRegistry {
     pub fn new() -> Self {
         Self {
             subscriptions: HashMap::new(),
+            by_cid: HashMap::new(),
             next_subid: AtomicU32::new(1),
         }
     }
@@ -669,11 +674,26 @@ impl SubscriptionRegistry {
     }
 
     pub fn add(&mut self, rec: SubscriptionRecord) {
-        self.subscriptions.insert(rec.subid, rec);
+        let (subid, cid) = (rec.subid, rec.cid);
+        if let Some(old) = self.subscriptions.insert(subid, rec) {
+            self.unindex(old.cid, subid);
+        }
+        self.by_cid.entry(cid).or_default().push(subid);
     }
 
     pub fn remove(&mut self, subid: u32) -> Option<SubscriptionRecord> {
-        self.subscriptions.remove(&subid)
+        let rec = self.subscriptions.remove(&subid)?;
+        self.unindex(rec.cid, subid);
+        Some(rec)
+    }
+
+    fn unindex(&mut self, cid: u32, subid: u32) {
+        if let Some(subids) = self.by_cid.get_mut(&cid) {
+            subids.retain(|&s| s != subid);
+            if subids.is_empty() {
+                self.by_cid.remove(&cid);
+            }
+        }
     }
 
     /// Deliver a non-NORMAL monitor status (libca `pmiu->exception`
@@ -763,11 +783,13 @@ impl SubscriptionRegistry {
     /// for reconnect, so a libca-style `MonitorHandle::recv()` saw
     /// nothing when the circuit died.
     pub fn mark_disconnected(&mut self, cids: &[u32]) {
-        for rec in self.subscriptions.values_mut() {
-            if cids.contains(&rec.cid) {
-                rec.needs_restore = true;
-                rec.last_value = None;
-                rec.consumer.error(CaError::Disconnected);
+        for cid in cids {
+            for subid in self.by_cid.get(cid).into_iter().flatten() {
+                if let Some(rec) = self.subscriptions.get_mut(subid) {
+                    rec.needs_restore = true;
+                    rec.last_value = None;
+                    rec.consumer.error(CaError::Disconnected);
+                }
             }
         }
     }
@@ -803,17 +825,23 @@ impl SubscriptionRegistry {
         let mut failed = 0u32;
         // Collect stale subids first (callback receiver dropped)
         let stale: Vec<u32> = self
-            .subscriptions
-            .values()
-            .filter(|rec| rec.cid == cid && rec.needs_restore && rec.consumer.is_gone())
-            .map(|rec| rec.subid)
+            .for_cid(cid)
+            .into_iter()
+            .filter(|subid| {
+                self.subscriptions
+                    .get(subid)
+                    .is_some_and(|rec| rec.needs_restore && rec.consumer.is_gone())
+            })
             .collect();
-        for subid in &stale {
-            self.subscriptions.remove(subid);
+        for subid in stale {
+            self.remove(subid);
             failed += 1;
         }
-        for rec in self.subscriptions.values_mut() {
-            if rec.cid == cid && rec.needs_restore {
+        for subid in self.by_cid.get(&cid).into_iter().flatten() {
+            let Some(rec) = self.subscriptions.get_mut(subid) else {
+                continue;
+            };
+            if rec.needs_restore {
                 rec.needs_restore = false;
                 rec.server_addr = server_addr;
                 // A redefined record re-derives a derived pair, the `-#`
@@ -883,8 +911,8 @@ impl SubscriptionRegistry {
             .filter(|(_, rec)| rec.consumer.is_gone())
             .map(|(&subid, _)| subid)
             .collect();
-        for subid in &closed {
-            self.subscriptions.remove(subid);
+        for &subid in &closed {
+            self.remove(subid);
         }
         closed
     }
@@ -896,11 +924,7 @@ impl SubscriptionRegistry {
 
     /// Get all subscriptions for a given cid
     pub fn for_cid(&self, cid: u32) -> Vec<u32> {
-        self.subscriptions
-            .iter()
-            .filter(|(_, rec)| rec.cid == cid)
-            .map(|(&subid, _)| subid)
-            .collect()
+        self.by_cid.get(&cid).cloned().unwrap_or_default()
     }
 }
 
@@ -982,6 +1006,95 @@ mod tests {
             "must not reissue a subid held by a live subscription"
         );
         assert!(reg.get(next).is_none(), "allocated subid must be free");
+    }
+
+    fn subscribed_subids(rx: &mut mpsc::UnboundedReceiver<TransportCommand>) -> Vec<u32> {
+        std::iter::from_fn(|| match rx.try_recv() {
+            Ok(TransportCommand::Subscribe { subid, .. }) => Some(subid),
+            Ok(_) => panic!("expected only Subscribe commands"),
+            Err(_) => None,
+        })
+        .collect()
+    }
+
+    fn restore(
+        reg: &mut SubscriptionRegistry,
+        cid: u32,
+        tx: &mpsc::UnboundedSender<TransportCommand>,
+    ) -> (u32, u32) {
+        reg.restore_for_channel(
+            cid,
+            7,
+            DbFieldType::Double,
+            1,
+            false,
+            addr(),
+            &circuit(13),
+            tx,
+        )
+    }
+
+    #[test]
+    fn a_connect_restores_only_its_own_channels_subscriptions() {
+        let mut reg = SubscriptionRegistry::new();
+        let (a, _a) = record(1, 100, derived(None));
+        let (b, _b) = record(2, 200, derived(None));
+        let (c, _c) = record(3, 100, derived(None));
+        reg.add(a);
+        reg.add(b);
+        reg.add(c);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        assert_eq!(restore(&mut reg, 100, &tx), (2, 0));
+        assert_eq!(subscribed_subids(&mut rx), [1, 3]);
+        assert!(reg.get(2).unwrap().needs_restore);
+        assert_eq!(restore(&mut reg, 100, &tx), (0, 0));
+        assert_eq!(restore(&mut reg, 200, &tx), (1, 0));
+        assert_eq!(subscribed_subids(&mut rx), [2]);
+    }
+
+    #[test]
+    fn a_subscription_leaves_its_channel_when_removed_replaced_or_stale() {
+        let mut reg = SubscriptionRegistry::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let (a, _a) = record(1, 100, derived(None));
+        reg.add(a);
+        reg.remove(1);
+        assert!(reg.for_cid(100).is_empty());
+
+        let (b, _b) = record(2, 100, derived(None));
+        reg.add(b);
+        let (moved, _moved) = record(2, 300, derived(None));
+        reg.add(moved);
+        assert!(reg.for_cid(100).is_empty());
+        assert_eq!(reg.for_cid(300), [2]);
+
+        let (gone, gone_rx) = record(4, 100, derived(None));
+        reg.add(gone);
+        drop(gone_rx);
+        assert_eq!(restore(&mut reg, 100, &tx), (0, 1));
+        assert!(reg.get(4).is_none());
+        assert!(reg.for_cid(100).is_empty());
+        assert!(subscribed_subids(&mut rx).is_empty());
+    }
+
+    #[test]
+    fn a_disconnect_reaches_only_the_listed_channels() {
+        let mut reg = SubscriptionRegistry::new();
+        let (a, a_rx) = record(1, 100, derived(None));
+        let (b, b_rx) = record(2, 200, derived(None));
+        reg.add(a);
+        reg.add(b);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        restore(&mut reg, 100, &tx);
+        restore(&mut reg, 200, &tx);
+
+        reg.mark_disconnected(&[200]);
+        assert!(!reg.get(1).unwrap().needs_restore);
+        assert!(reg.get(2).unwrap().needs_restore);
+        assert!(drain(&a_rx).is_empty());
+        assert_eq!(drain(&b_rx), [Err(ECA_DISCONN)]);
     }
 
     /// Fresh registry hands out distinct, non-zero subids.

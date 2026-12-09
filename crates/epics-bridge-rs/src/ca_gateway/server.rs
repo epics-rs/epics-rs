@@ -245,11 +245,11 @@ pub struct GatewayConfig {
     /// Archive mode (C `-archive`, `gateResources.h` `archiveMode`): a
     /// downstream monitor selecting `DBE_LOG` is served from an upstream
     /// `DBE_LOG` monitor of its own, opened while one is open, so it sees
-    /// the IOC's archive deadband (`ADEL`) rather than every change; and an
-    /// upstream value event posts `DBE_VALUE`, with `DBE_ALARM` only when
-    /// its status or severity changed (gatePv.cc:1446-1459, 1467-1530).
-    /// Off by default, where every upstream value event posts
-    /// `DBE_VALUE | DBE_LOG | DBE_ALARM`.
+    /// the IOC's archive deadband (`ADEL`) rather than every change, and an
+    /// upstream value event posts no `DBE_LOG` (gatePv.cc:1446-1459,
+    /// 1467-1530). Off by default, where a value event posts
+    /// `DBE_VALUE | DBE_LOG`. Either way it adds `DBE_ALARM` only when its
+    /// status or severity changed.
     pub archive: bool,
     /// Optional TLS server config for downstream connections.
     /// Available with the `ca-gateway-tls` feature.

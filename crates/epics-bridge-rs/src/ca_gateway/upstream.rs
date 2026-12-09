@@ -1045,16 +1045,10 @@ impl PvTask {
     /// gateway cache and the shadow PV — readying a pending one.
     async fn value_event(&mut self, snapshot: Snapshot) {
         self.stats.record_event();
-        let alarm = (snapshot.alarm.status, snapshot.alarm.severity);
-        let mut alarm_changed = true;
-        if let Some(entry) = self.cache.read().await.get(&self.name) {
-            let mut entry = entry.write().await;
-            alarm_changed = entry
-                .cached
-                .as_ref()
-                .is_none_or(|old| (old.alarm.status, old.alarm.severity) != alarm);
-            entry.update(snapshot.clone());
-        }
+        let alarm_changed = match self.cache.read().await.get(&self.name) {
+            Some(entry) => entry.write().await.update(snapshot.clone()),
+            None => true,
+        };
         // A pending life's first event readies the PV; the next ones post to
         // it.
         let Some(snapshot) = self.offer(snapshot, false) else {
@@ -1080,15 +1074,18 @@ impl PvTask {
         self.value.backoff = MIN_BACKOFF;
     }
 
-    /// The classes a value event posts. Archive mode leaves `DBE_LOG` to
-    /// the log monitor and adds `DBE_ALARM` on a status or severity change
-    /// alone (gatePv.cc:1446-1452); otherwise every class.
+    /// The classes a value event posts (gatePv.cc:1446-1459): `DBE_VALUE`,
+    /// `DBE_LOG` unless archive mode leaves it to the log monitor, and
+    /// `DBE_ALARM` only on a status or severity change.
     fn value_post(&self, alarm_changed: bool) -> EventMask {
-        match (self.archive, alarm_changed) {
-            (false, _) => EventMask::VALUE | EventMask::LOG | EventMask::ALARM,
-            (true, true) => EventMask::VALUE | EventMask::ALARM,
-            (true, false) => EventMask::VALUE,
+        let mut post = EventMask::VALUE;
+        if !self.archive {
+            post |= EventMask::LOG;
         }
+        if alarm_changed {
+            post |= EventMask::ALARM;
+        }
+        post
     }
 
     /// C `logEventCB` (gatePv.cc:1467-1530): a `DBE_LOG` event goes to the
@@ -5993,6 +5990,95 @@ ASG(NewGroup) {
         let (value, log) = archived_counter(false).await;
         assert_eq!(value, every);
         assert_eq!(log, every);
+    }
+
+    /// Upstream value events after the initial `0.0` (no alarm), each with
+    /// the status and severity it carries.
+    #[cfg(tokio_backend)]
+    fn alarm_steps() -> [(f64, u16, u16); 10] {
+        use epics_base_rs::server::recgbl::alarm_status::{HIGH_ALARM, HIHI_ALARM, NO_ALARM};
+        use epics_base_rs::server::record::AlarmSeverity::{Major, Minor, NoAlarm};
+        [
+            (1.0, NO_ALARM, NoAlarm as u16),
+            (2.0, NO_ALARM, NoAlarm as u16),
+            (3.0, HIHI_ALARM, Major as u16),
+            (4.0, HIHI_ALARM, Major as u16),
+            (5.0, NO_ALARM, NoAlarm as u16),
+            (6.0, NO_ALARM, NoAlarm as u16),
+            (7.0, HIGH_ALARM, Minor as u16),
+            (8.0, HIHI_ALARM, Minor as u16),
+            (9.0, HIHI_ALARM, Major as u16),
+            (10.0, NO_ALARM, NoAlarm as u16),
+        ]
+    }
+
+    /// What a DBE_VALUE and a DBE_ALARM monitor on the shadow PV take as
+    /// the upstream posts [`alarm_steps`], archiving or not. Each step waits
+    /// for the value monitor to take it, so no upstream queue coalesces.
+    #[cfg(tokio_backend)]
+    async fn alarm_monitor_takes(archive: bool) -> (Vec<f64>, Vec<f64>) {
+        use epics_ca_rs::protocol::{DBE_ALARM, DBE_VALUE};
+        let name = "AL:pv";
+        let server = CaServer::builder()
+            .port(0)
+            .pv(name, EpicsValue::Double(0.0))
+            .build()
+            .await
+            .expect("CA server");
+        let port = server.udp_port();
+        let upstream = server.database().find_pv(name).expect("upstream PV");
+        let _server = tokio::spawn(async move { server.run().await });
+
+        pin_env(port);
+        let db = Arc::new(PvDatabase::new());
+        let mut mgr = pinned_manager(db.clone()).await;
+        mgr.archive = archive;
+        mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+            .await
+            .expect("upstream connects");
+        let pv = db.find_pv(name).expect("shadow PV");
+        until("the first value readies the shadow PV", || !pv.is_pending()).await;
+
+        let mut value = shadow_monitor(&db, name, 1, DBE_VALUE);
+        let mut alarm = shadow_monitor(&db, name, 2, DBE_ALARM);
+        let mut values = values_through(&mut value, 0.0).await;
+        for (v, status, severity) in alarm_steps() {
+            upstream.set_snapshot(Snapshot::new(
+                EpicsValue::Double(v),
+                status,
+                severity,
+                std::time::SystemTime::now(),
+            ));
+            values.extend(values_through(&mut value, v).await);
+        }
+        let alarms = values_through(&mut alarm, 10.0).await;
+        // 10.0 reached both monitors in one post, so nothing is still on its
+        // way to either.
+        assert!(value.try_recv().is_err(), "nothing after 10");
+        assert!(alarm.try_recv().is_err(), "nothing after 10");
+        mgr.shutdown().await;
+        (values, alarms)
+    }
+
+    /// C `eventCB` posts `DBE_ALARM` only when the event's status or
+    /// severity changed (gatePv.cc:1446-1459), in both modes: an alarm
+    /// monitor takes the first value and each alarm change alone — a status
+    /// change at one severity and a severity change at one status included
+    /// — while a value monitor takes every event.
+    // Same in-process `CaServer` gate as the tests above.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_alarm_monitor_takes_alarm_changes_alone() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let every: Vec<f64> = (0..=10).map(f64::from).collect();
+        let changes = [0.0, 3.0, 5.0, 7.0, 8.0, 9.0, 10.0];
+        for archive in [false, true] {
+            let (value, alarm) = alarm_monitor_takes(archive).await;
+            assert_eq!(value, every, "archive {archive}");
+            assert_eq!(alarm, changes, "archive {archive}");
+        }
     }
 
     /// Cached mode regression: the monitors are eager (armed at

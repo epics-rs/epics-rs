@@ -268,9 +268,18 @@ impl GwPvEntry {
     }
 
     /// Update cached snapshot from a new upstream event.
-    pub fn update(&mut self, snap: Snapshot) {
+    /// Store an upstream value event; whether its status or severity
+    /// differ from the one stored before, as C `setEventData` returns
+    /// `stat_sevr_changed` (gateVc.cc:572-666) — true with none stored.
+    pub fn update(&mut self, snap: Snapshot) -> bool {
+        let alarm = |s: &Snapshot| (s.alarm.status, s.alarm.severity);
+        let changed = self
+            .cached
+            .as_ref()
+            .is_none_or(|old| alarm(old) != alarm(&snap));
         self.cached = Some(snap);
         self.event_count += 1;
+        changed
     }
 
     /// Time elapsed in the current state.

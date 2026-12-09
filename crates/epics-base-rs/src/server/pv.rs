@@ -1816,16 +1816,10 @@ impl ProcessVariable {
         self.notify_subscribers(new_value, origin);
     }
 
-    /// Set value from a full snapshot (value + alarm + timestamp) and notify
-    /// all subscribers. Used by the CA gateway forwarding task to propagate
-    /// the upstream alarm status/severity and IOC timestamp to downstream
-    /// monitors. Mirrors `gateVcData::setEventData` + `vcPostEvent` in the
-    /// C ca-gateway: the incoming `dbr_time_xxx` GDD carries all three fields.
+    /// Set value from a full snapshot (value + alarm + timestamp) and post
+    /// it to every value, log and alarm monitor.
     pub fn set_snapshot(&self, snapshot: Snapshot) {
         use crate::server::recgbl::EventMask;
-        // C gateway fires postEvent(VALUE|ALARM|LOG) for every
-        // upstream event (gateVc.cc:374-376); match it so DBE_LOG
-        // archivers and DBE_ALARM-only monitors receive gateway snapshot posts.
         self.set_snapshot_as(
             snapshot,
             EventMask::VALUE | EventMask::LOG | EventMask::ALARM,
@@ -1833,7 +1827,8 @@ impl ProcessVariable {
     }
 
     /// [`Self::set_snapshot`] posting to the monitors that select `post`
-    /// alone, as C ca-gateway's `vcPostEvent(mask)` does.
+    /// alone, as C ca-gateway's `vcPostEvent(mask)` does: the gateway posts
+    /// `DBE_ALARM` only on a status or severity change.
     pub fn set_snapshot_as(&self, snapshot: Snapshot, post: crate::server::recgbl::EventMask) {
         {
             let mut val = self.value.write();

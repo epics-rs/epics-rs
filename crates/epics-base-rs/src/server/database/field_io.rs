@@ -3482,12 +3482,10 @@ impl PvDatabase {
         ))
     }
 
-    /// Propagate a full upstream snapshot (value + alarm status/severity +
-    /// IOC timestamp) to a simple shadow PV and fan out to downstream
-    /// monitor subscribers. Used by the CA gateway forwarding task to avoid
-    /// discarding the upstream alarm and timestamp decoded from the incoming
-    /// `DBR_TIME_*` frame. Returns `ChannelNotFound` for record-backed PVs
-    /// (those carry their own alarm engine and are not shadow PVs).
+    /// Store a full snapshot (value + alarm status/severity + timestamp) on
+    /// a simple PV and post it to every value, log and alarm monitor
+    /// ([`crate::server::pv::ProcessVariable::set_snapshot`]). Returns `ChannelNotFound` for
+    /// record-backed PVs (those carry their own alarm engine).
     pub async fn put_pv_and_post_snapshot(
         &self,
         name: impl AsRef<[u8]>,

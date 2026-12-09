@@ -1132,7 +1132,16 @@ pub fn list_broadcast_addresses(port: u16) -> Vec<SocketAddr> {
 /// makes the unconfigured default `0.0.0.0` before it gets here
 /// (`config.cpp:491-493`).
 pub fn expand_addr_list(interfaces: &[Ipv4Addr], port: u16) -> Vec<SocketAddr> {
-    let ifaces = epics_base_rs::net::iface_v4::enumerate().unwrap_or_default();
+    let host = epics_base_rs::net::iface_v4::enumerate().unwrap_or_default();
+    expand_addr_list_over(&host, interfaces, port)
+}
+
+/// [`expand_addr_list`] over `host`, interfaces already enumerated.
+pub(crate) fn expand_addr_list_over(
+    host: &[epics_base_rs::net::iface_v4::IfaceV4],
+    interfaces: &[Ipv4Addr],
+    port: u16,
+) -> Vec<SocketAddr> {
     let mut out = Vec::new();
     for &want in interfaces {
         if want == Ipv4Addr::LOCALHOST {
@@ -1140,8 +1149,7 @@ pub fn expand_addr_list(interfaces: &[Ipv4Addr], port: u16) -> Vec<SocketAddr> {
             continue;
         }
         out.extend(
-            ifaces
-                .iter()
+            host.iter()
                 .filter(|i| want.is_unspecified() || i.ip == want)
                 .filter_map(|i| i.search_destination()),
         );

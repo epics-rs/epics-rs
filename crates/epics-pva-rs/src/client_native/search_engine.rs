@@ -116,6 +116,13 @@ const NS_TX_MAX_QUEUED_BYTES: usize = 64 * 1024;
 /// (`src/client.cpp:761-771`).
 const INITIAL_SEARCH_DELAY: Duration = Duration::from_millis(10);
 
+/// How old the interface sample behind the SEARCH destinations may grow
+/// before a burst samples the host again: pvxs's `IfMapDaemon` period
+/// (`evhelper.cpp:766`), whose latest snapshot resolves a multicast
+/// destination's `@iface` (`evhelper.cpp:581`). pvxs works out the rest of
+/// `searchDest` once, at context setup.
+const IFACE_RECHECK: Duration = Duration::from_secs(15);
+
 /// Command sent into the engine.
 /// Why a search is being initiated — controls bucket placement and
 /// whether the first SEARCH packet fires immediately.
@@ -373,8 +380,14 @@ struct UdpTransport {
     /// usable IPv6 stack. [`SearchUdpSocketV6`] binds on the embedded targets
     /// through the same receive pump the v4 socket uses.
     search_socket_v6: Option<Rebinding<SearchUdpSocketV6>>,
-    /// Where beacons on [`Self::broadcast_port`] arrive from.
+    /// Where beacons on the broadcast port arrive from.
     beacons: Beacons,
+    destinations: SearchDestinations,
+}
+
+/// The address-list knobs the SEARCH destinations are worked out from,
+/// fixed at bind time.
+struct SearchAddrList {
     /// Explicit `addr_list` UDP SEARCH targets (already merged with any
     /// programmatic extras) — every datagram is sent to each of these, a
     /// multicast one with its own `,ttl`/`@iface`.
@@ -389,6 +402,65 @@ struct UdpTransport {
     /// `EPICS_PVA_AUTO_ADDR_LIST` — when true, per-NIC directed broadcasts
     /// are added to the SEARCH targets (pvxs `autoAddrList`).
     auto_addr_list: bool,
+}
+
+/// The host's interfaces as the SEARCH destinations read them.
+#[derive(PartialEq)]
+struct HostIfaces {
+    v4: Vec<epics_base_rs::net::iface_v4::IfaceV4>,
+    /// Interface names to addresses and indices, for a multicast entry's
+    /// `@iface`; empty when no entry names one.
+    names: crate::config::IfaceMap,
+}
+
+impl HostIfaces {
+    fn sample(list: &SearchAddrList) -> Self {
+        Self {
+            v4: epics_base_rs::net::iface_v4::enumerate().unwrap_or_default(),
+            names: crate::config::IfaceMap::for_endpoints(list.extra_targets.iter()),
+        }
+    }
+}
+
+/// pvxs `searchDest` (`client.cpp:601-619`): every UDP SEARCH destination,
+/// worked out from the address list and the host's interfaces at bind time
+/// as pvxs does at context setup. Before a burst the interfaces are sampled
+/// again once the last sample is [`IFACE_RECHECK`] old, and the destinations
+/// are worked out again only when they differ.
+struct SearchDestinations {
+    list: SearchAddrList,
+    host: HostIfaces,
+    sampled: Instant,
+    targets: Vec<SearchTarget>,
+}
+
+impl SearchDestinations {
+    fn new(list: SearchAddrList, host: HostIfaces) -> Self {
+        let targets = search_targets(&list, &host.v4);
+        Self {
+            list,
+            host,
+            sampled: Instant::now(),
+            targets,
+        }
+    }
+
+    fn refresh(&mut self) {
+        if self.sampled.elapsed() >= IFACE_RECHECK {
+            self.refresh_from(HostIfaces::sample(&self.list));
+        }
+    }
+
+    /// Takes `host` as sampled now; returns whether the destinations changed.
+    fn refresh_from(&mut self, host: HostIfaces) -> bool {
+        self.sampled = Instant::now();
+        if host == self.host {
+            return false;
+        }
+        self.targets = search_targets(&self.list, &host.v4);
+        self.host = host;
+        true
+    }
 }
 
 impl UdpTransport {
@@ -427,7 +499,7 @@ struct Beacons {
     _listeners: Vec<crate::udp_collector::Listener>,
 }
 
-#[cfg(all(test, exec_backend, unix))]
+#[cfg(test)]
 impl Beacons {
     fn none() -> Self {
         let (_, rx) = mpsc::channel(1);
@@ -567,14 +639,18 @@ impl SearchTransport {
             );
         }
 
-        Ok(Self::Udp(Box::new(UdpTransport {
-            search_socket,
-            search_socket_v6,
-            beacons,
+        let list = SearchAddrList {
             extra_targets,
             client_interfaces,
             broadcast_port: config.broadcast_port,
             auto_addr_list: config.auto_addr_list,
+        };
+        let host = HostIfaces::sample(&list);
+        Ok(Self::Udp(Box::new(UdpTransport {
+            search_socket,
+            search_socket_v6,
+            beacons,
+            destinations: SearchDestinations::new(list, host),
         })))
     }
 
@@ -584,7 +660,10 @@ impl SearchTransport {
     fn has_no_udp_destinations(&self) -> bool {
         match self {
             Self::NameServersOnly => true,
-            Self::Udp(u) => u.extra_targets.is_empty() && !u.auto_addr_list,
+            Self::Udp(u) => {
+                let list = &u.destinations.list;
+                list.extra_targets.is_empty() && !list.auto_addr_list
+            }
         }
     }
 
@@ -677,13 +756,14 @@ impl SearchTransport {
     /// nothing is packed at all — the response ports these frames would
     /// advertise exist only inside `UdpTransport`.
     async fn broadcast_search(
-        &self,
+        &mut self,
         codec: &PvaCodec,
         entries: &[(u32, String)],
         send_errs: &mut HashSet<SocketAddr>,
     ) {
         match self {
             Self::Udp(u) => {
+                u.destinations.refresh();
                 // Pack the same entries with each family's response port. The
                 // port field is fixed-width, so the two sets batch identically
                 // and pair 1:1 (see `UdpTransport::broadcast`).
@@ -706,9 +786,10 @@ impl SearchTransport {
     /// an empty SEARCH with the `MustReply` flag, zero protocols and zero
     /// channels, which every reachable PVA server answers. UDP-only by
     /// nature — discovery has no name-server equivalent.
-    async fn broadcast_discover(&self, codec: &PvaCodec, send_errs: &mut HashSet<SocketAddr>) {
+    async fn broadcast_discover(&mut self, codec: &PvaCodec, send_errs: &mut HashSet<SocketAddr>) {
         match self {
             Self::Udp(u) => {
+                u.destinations.refresh();
                 // Stamp the fixed pvxs `search_seq` ("find") rather than a fresh
                 // randomized id: the discovery-pong receive path gates on this
                 // exact value (src/client.cpp:889) so an unrelated found=false reply
@@ -1643,7 +1724,7 @@ async fn run_engine(
     // Either a bound UDP socket bundle plus its destination policy, or
     // `NameServersOnly` — in which case every UDP arm below parks forever
     // and SEARCH leaves only over the TCP name-server connections.
-    transport: SearchTransport,
+    mut transport: SearchTransport,
     beacons: Arc<BeaconTracker>,
     name_servers: NameServerConfig,
     closed: tokio_util::sync::CancellationToken,
@@ -2273,8 +2354,8 @@ struct SearchTarget {
     unicast: bool,
 }
 
-/// Build the deduplicated UDP SEARCH destination list for one broadcast
-/// tick.
+/// Build the deduplicated UDP SEARCH destination list over `host`'s
+/// interfaces.
 ///
 /// pvxs sends SEARCH only to the effective address list: the configured
 /// `addressList` (here `extra_targets`, parsed and DNS-resolved once at
@@ -2287,25 +2368,23 @@ struct SearchTarget {
 /// emitted, instead of leaking limited-broadcast traffic onto a LAN the
 /// operator intentionally restricted.
 fn search_targets(
-    bport: u16,
-    auto_addr_list: bool,
-    extra_targets: &[Endpoint],
-    client_interfaces: &[Ipv4Addr],
+    list: &SearchAddrList,
+    host: &[epics_base_rs::net::iface_v4::IfaceV4],
 ) -> Vec<SearchTarget> {
     let wildcard = [Ipv4Addr::UNSPECIFIED];
-    let mut eps: Vec<Endpoint> = extra_targets.to_vec();
+    let mut eps: Vec<Endpoint> = list.extra_targets.to_vec();
     // pvxs `expandAddrList` over the client's interfaces, the wildcard when
     // none are listed, appended after the configured list
     // (`config.cpp:637-643`): each NIC's directed broadcast, `127.0.0.1`
     // itself for a listed loopback, and no limited broadcast.
-    if auto_addr_list {
-        let ifaces = if client_interfaces.is_empty() {
+    if list.auto_addr_list {
+        let ifaces = if list.client_interfaces.is_empty() {
             &wildcard[..]
         } else {
-            client_interfaces
+            &list.client_interfaces[..]
         };
         eps.extend(
-            crate::config::env::expand_addr_list(ifaces, bport)
+            crate::config::env::expand_addr_list_over(host, ifaces, list.broadcast_port)
                 .into_iter()
                 .map(Endpoint::from),
         );
@@ -2316,7 +2395,7 @@ fn search_targets(
     // or one of those (`client.cpp:612-615`) — a loopback or `255.255.255.255`
     // entry included.
     let bcasts: std::collections::HashSet<IpAddr> =
-        crate::config::env::expand_addr_list(&wildcard, 0)
+        crate::config::env::expand_addr_list_over(host, &wildcard, 0)
             .into_iter()
             .map(|sa| sa.ip())
             .collect();
@@ -2350,13 +2429,6 @@ impl UdpTransport {
     ) {
         let socket = self.search_socket.serving();
         let socket_v6 = self.search_socket_v6.as_ref().map(|s| s.serving());
-        let client_interfaces = &self.client_interfaces[..];
-        let targets = search_targets(
-            self.broadcast_port,
-            self.auto_addr_list,
-            &self.extra_targets,
-            client_interfaces,
-        );
 
         // pvxs sends the same SEARCH to every destination but toggles the Unicast
         // flag per dest (src/client.cpp:1180-1187): the bit-set frame to a unicast
@@ -2364,9 +2436,9 @@ impl UdpTransport {
         // bit-clear (built `unicast=false`); derive the unicast variant once.
         let ucast_v4 = PvaCodec::search_frame_unicast_copy(packet_v4);
         let ucast_v6 = PvaCodec::search_frame_unicast_copy(packet_v6);
-        let ifmap = crate::config::IfaceMap::for_endpoints(targets.iter().map(|t| &t.ep));
+        let ifmap = &self.destinations.host.names;
 
-        for st in targets {
+        for st in &self.destinations.targets {
             let ep = &st.ep;
             let t = ep.addr;
             let pkt_v4: &[u8] = if st.unicast { &ucast_v4 } else { packet_v4 };
@@ -2378,12 +2450,12 @@ impl UdpTransport {
             let result = match (t, socket.as_deref(), &socket_v6) {
                 (SocketAddr::V4(_), None, _) | (SocketAddr::V6(_), _, Some(None)) => continue,
                 (SocketAddr::V4(v4), Some(s4), _) if v4.ip().is_multicast() => s4
-                    .send_multicast_v4(pkt_v4, v4, ep.mcast_ttl(), ep.mcast_iface_v4(&ifmap))
+                    .send_multicast_v4(pkt_v4, v4, ep.mcast_ttl(), ep.mcast_iface_v4(ifmap))
                     .await
                     .map(|_| ()),
                 (SocketAddr::V4(_), Some(s4), _) => s4.send_to(pkt_v4, t).await.map(|_| ()),
                 (SocketAddr::V6(v6), _, Some(Some(s6))) if v6.ip().is_multicast() => s6
-                    .send_multicast_v6(pkt_v6, v6, ep.mcast_ttl(), ep.mcast_iface_v6(&ifmap))
+                    .send_multicast_v6(pkt_v6, v6, ep.mcast_ttl(), ep.mcast_iface_v6(ifmap))
                     .await
                     .map(|_| ()),
                 (SocketAddr::V6(_), _, Some(Some(s6))) => s6.send_to(pkt_v6, t).await.map(|_| ()),
@@ -3405,7 +3477,116 @@ mod tests {
     use crate::decode::Frame;
     use crate::proto::HeaderFlags;
     use crate::proto::{ByteOrder, WriteExt, encode_string_into};
+    use epics_base_rs::net::iface_v4::{IfaceV4, flags};
     use tokio::io::AsyncReadExt;
+
+    /// Destinations of just `addr`, worked out over a host with no
+    /// interfaces, so it is unicast.
+    #[cfg(all(exec_backend, unix))]
+    fn unicast_to(addr: SocketAddr) -> SearchDestinations {
+        SearchDestinations::new(
+            SearchAddrList {
+                extra_targets: vec![Endpoint::from(addr)],
+                client_interfaces: Vec::new(),
+                broadcast_port: 0,
+                auto_addr_list: false,
+            },
+            HostIfaces {
+                v4: Vec::new(),
+                names: Default::default(),
+            },
+        )
+    }
+
+    fn broadcast_nic(ip: Ipv4Addr, bcast: Ipv4Addr) -> IfaceV4 {
+        IfaceV4 {
+            name: format!("fake-{ip}"),
+            ip,
+            netmask: Some(Ipv4Addr::new(255, 255, 255, 0)),
+            dest: Some(bcast),
+            flags: flags::IFF_UP | flags::IFF_BROADCAST,
+        }
+    }
+
+    /// The SEARCH destinations follow the interfaces: a sample like the last
+    /// leaves them as they are, one with another broadcast address replaces
+    /// them.
+    #[test]
+    fn the_search_destinations_change_only_with_the_interfaces() {
+        let host = |bcast| HostIfaces {
+            v4: vec![broadcast_nic(Ipv4Addr::new(192, 0, 2, 1), bcast)],
+            names: Default::default(),
+        };
+        let mut dests = SearchDestinations::new(
+            SearchAddrList {
+                extra_targets: Vec::new(),
+                client_interfaces: Vec::new(),
+                broadcast_port: 5076,
+                auto_addr_list: true,
+            },
+            host(Ipv4Addr::new(192, 0, 2, 255)),
+        );
+        let addrs =
+            |d: &SearchDestinations| d.targets.iter().map(|t| t.ep.addr).collect::<Vec<_>>();
+        assert_eq!(addrs(&dests), [SocketAddr::from(([192, 0, 2, 255], 5076))]);
+        assert!(!dests.refresh_from(host(Ipv4Addr::new(192, 0, 2, 255))));
+        assert_eq!(addrs(&dests), [SocketAddr::from(([192, 0, 2, 255], 5076))]);
+        assert!(dests.refresh_from(host(Ipv4Addr::new(198, 51, 100, 255))));
+        assert_eq!(
+            addrs(&dests),
+            [SocketAddr::from(([198, 51, 100, 255], 5076))]
+        );
+    }
+
+    /// A burst goes to the destinations worked out before it, datagram after
+    /// datagram: an address the sampled interfaces made a broadcast gets
+    /// every datagram with the Unicast bit clear, where this host's own
+    /// interfaces would make it unicast.
+    #[epics_macros_rs::epics_test]
+    async fn a_burst_sends_to_the_destinations_worked_out_before_it() {
+        let target = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("target");
+        target
+            .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("read timeout");
+        let list = SearchAddrList {
+            extra_targets: vec![Endpoint::from(target.local_addr().expect("target addr"))],
+            client_interfaces: Vec::new(),
+            broadcast_port: 0,
+            auto_addr_list: false,
+        };
+        let host = HostIfaces {
+            v4: vec![broadcast_nic(
+                Ipv4Addr::new(192, 0, 2, 1),
+                Ipv4Addr::LOCALHOST,
+            )],
+            names: Default::default(),
+        };
+        let mut transport = SearchTransport::Udp(Box::new(UdpTransport {
+            search_socket: Rebinding::new(
+                "test search socket",
+                bind_ephemeral_udp().await.expect("search socket"),
+                || async { None },
+            ),
+            search_socket_v6: None,
+            beacons: Beacons::none(),
+            destinations: SearchDestinations::new(list, host),
+        }));
+        let entries: Vec<(u32, String)> = (0..120)
+            .map(|i| (i, format!("BURST:DESTINATIONS:{i:04}")))
+            .collect();
+        transport
+            .broadcast_search(&PvaCodec::new(), &entries, &mut HashSet::new())
+            .await;
+        let (mut datagrams, mut names) = (0usize, 0usize);
+        let mut buf = [0u8; 2048];
+        while names < entries.len() {
+            target.recv(&mut buf).expect("a SEARCH datagram");
+            assert_eq!(buf[12] & 0x80, 0, "datagram {datagrams} went out unicast");
+            names += usize::from(u16::from_le_bytes([buf[39], buf[40]]));
+            datagrams += 1;
+        }
+        assert!(datagrams > 1, "the burst fit one datagram");
+    }
 
     /// An engine whose UDP poller stopped binds its search socket again: a
     /// search it is handed afterwards advertises the new socket, and the
@@ -3438,10 +3619,7 @@ mod tests {
             search_socket: Rebinding::new("test search socket", search_socket, rebind),
             search_socket_v6: None,
             beacons: Beacons::none(),
-            extra_targets: vec![Endpoint::from(target.local_addr().expect("target addr"))],
-            client_interfaces: Vec::new(),
-            broadcast_port: 0,
-            auto_addr_list: false,
+            destinations: unicast_to(target.local_addr().expect("target addr")),
         }));
         // A thread of its own, never joined: an engine that does not yield
         // would hold the test's.
@@ -3544,10 +3722,7 @@ mod tests {
             ),
             search_socket_v6: None,
             beacons: Beacons::none(),
-            extra_targets: vec![Endpoint::from(target.local_addr().expect("target addr"))],
-            client_interfaces: Vec::new(),
-            broadcast_port: 0,
-            auto_addr_list: false,
+            destinations: unicast_to(target.local_addr().expect("target addr")),
         };
         stopping.shutdown();
         let stopped = u.search_socket.current();
@@ -7332,6 +7507,23 @@ mod tests {
 
     // ---- search_targets: AUTO_ADDR_LIST gating (pvxs expandAddrList) ----
 
+    /// [`search_targets`] over this host's interfaces as they are now.
+    #[cfg(tokio_backend)]
+    fn targets_on_this_host(
+        broadcast_port: u16,
+        auto_addr_list: bool,
+        extra_targets: &[Endpoint],
+        client_interfaces: &[Ipv4Addr],
+    ) -> Vec<SearchTarget> {
+        let list = SearchAddrList {
+            extra_targets: extra_targets.to_vec(),
+            client_interfaces: client_interfaces.to_vec(),
+            broadcast_port,
+            auto_addr_list,
+        };
+        search_targets(&list, &HostIfaces::sample(&list).v4)
+    }
+
     /// Test helper: the address set of a target list (drops the per-target
     /// unicast classification).
     #[cfg(tokio_backend)]
@@ -7346,7 +7538,7 @@ mod tests {
     #[cfg(tokio_backend)]
     #[test]
     fn search_targets_empty_when_auto_off_and_no_extras() {
-        let targets = search_targets(5076, false, &[], &[]);
+        let targets = targets_on_this_host(5076, false, &[], &[]);
         assert!(
             targets.is_empty(),
             "AUTO_ADDR_LIST=NO + empty list must emit no broadcast; got {targets:?}"
@@ -7392,7 +7584,7 @@ mod tests {
     #[cfg(tokio_backend)]
     #[test]
     fn search_targets_loopback_only_interface_list_no_broadcast() {
-        let targets = search_targets(5076, true, &[], &[Ipv4Addr::LOCALHOST]);
+        let targets = targets_on_this_host(5076, true, &[], &[Ipv4Addr::LOCALHOST]);
         assert!(
             !targets.iter().any(|t| match t.ep.addr {
                 SocketAddr::V4(v4) => !v4.ip().is_loopback(),
@@ -7419,7 +7611,7 @@ mod tests {
     #[test]
     fn search_targets_auto_off_sends_only_configured_extras() {
         let extra: SocketAddr = "10.0.0.5:5076".parse().unwrap();
-        let targets = search_targets(5076, false, &[extra.into()], &[]);
+        let targets = targets_on_this_host(5076, false, &[extra.into()], &[]);
         assert_eq!(target_addrs(&targets), vec![extra]);
         // A plain addr-list host is a unicast destination (pvxs sets the
         // Unicast flag bit for it; PVX-81).
@@ -7444,7 +7636,7 @@ mod tests {
     fn search_targets_multicast_extra_is_not_unicast() {
         let mcast: SocketAddr = "224.0.2.3:5076".parse().unwrap();
         let host: SocketAddr = "10.0.0.7:5076".parse().unwrap();
-        let targets = search_targets(5076, false, &[mcast.into(), host.into()], &[]);
+        let targets = targets_on_this_host(5076, false, &[mcast.into(), host.into()], &[]);
         assert!(
             targets.iter().any(|t| t.ep.addr == mcast && !t.unicast),
             "a multicast addr-list entry must be classified non-unicast"
@@ -7462,7 +7654,7 @@ mod tests {
     #[test]
     fn search_targets_auto_on_is_expand_addr_list_and_extras() {
         let extra: SocketAddr = "10.0.0.5:5076".parse().unwrap();
-        let targets = search_targets(5076, true, &[extra.into()], &[]);
+        let targets = targets_on_this_host(5076, true, &[extra.into()], &[]);
         let mut want = vec![extra];
         want.extend(crate::config::env::expand_addr_list(
             &[Ipv4Addr::UNSPECIFIED],
@@ -7489,14 +7681,14 @@ mod tests {
     #[test]
     fn search_targets_default_auto_path_has_no_implicit_loopback() {
         let lo = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5076);
-        let targets = search_targets(5076, true, &[], &[]);
+        let targets = targets_on_this_host(5076, true, &[], &[]);
         assert!(
             !target_addrs(&targets).contains(&lo),
             "default auto-address path must not inject an implicit loopback target: {targets:?}"
         );
         // An explicit EPICS_PVA_ADDR_LIST=127.0.0.1 entry (carried in
         // extra_targets) still reaches loopback — the parity-correct path.
-        let with_explicit = search_targets(5076, true, &[lo.into()], &[]);
+        let with_explicit = targets_on_this_host(5076, true, &[lo.into()], &[]);
         assert!(
             target_addrs(&with_explicit).contains(&lo),
             "explicit addr-list loopback entry must still target loopback: {with_explicit:?}"

@@ -91,11 +91,12 @@ async fn a_monitor_runs_again_after_its_channel_is_disconnected_from_the_cache()
         .await
         .expect("monitor must start");
 
-    // Connected and the initial value, in either order.
-    let (mut connected, mut first) = (false, false);
-    while !(connected && first) {
+    // Connected, the INIT reply and the initial value.
+    let (mut connected, mut initialized, mut first) = (false, false, false);
+    while !(connected && initialized && first) {
         match next(&mut rx, "the initial Connected and value").await {
             Ev::Conn(MonitorConnEvent::Connected { .. }) => connected = true,
+            Ev::Conn(MonitorConnEvent::Initialized) => initialized = true,
             Ev::Value(1.0) => first = true,
             other => panic!("before the cache clear: {other:?}"),
         }

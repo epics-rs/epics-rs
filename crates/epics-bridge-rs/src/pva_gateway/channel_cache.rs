@@ -1646,7 +1646,7 @@ impl ChannelCache {
                 let conn_cb = move |ev: epics_pva_rs::client_native::ops_v2::MonitorConnEvent| {
                     use epics_pva_rs::client_native::ops_v2::MonitorConnEvent;
                     match ev {
-                        MonitorConnEvent::Connected { .. } => {}
+                        MonitorConnEvent::Connected { .. } | MonitorConnEvent::Initialized => {}
                         MonitorConnEvent::Disconnected => {
                             tracing::debug!(
                                 pv = %pv_name_conn,

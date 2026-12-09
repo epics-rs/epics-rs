@@ -2308,6 +2308,11 @@ pub enum MonitorConnEvent {
     /// connect cycle, carrying the server endpoint (pvxs
     /// `tools/monitor.cpp:152`).
     Connected { peer: std::net::SocketAddr },
+    /// The server answered this cycle's INIT with success: its updates, or
+    /// its end, follow. pvxs calls `onInit` here, before it starts the
+    /// subscription (`clientmon.cpp:634-650`). A refused INIT ends the
+    /// subscription without it.
+    Initialized,
     /// The subscription left Active without a clean end-of-stream: the
     /// circuit died (an invalid MONITOR frame resets it), the channel
     /// closed, or the loop hit a remote error. The loop re-subscribes
@@ -2357,6 +2362,8 @@ impl MonitorTermination {
 ///
 /// * `Connected` is emitted only from the disconnected state, so a
 ///   reconnect cycle cannot double-announce;
+/// * `Initialized` is emitted only while connected, so it falls between a
+///   `Connected` and its departure;
 /// * exactly one of `Disconnected` / `Finished` is emitted per `Connected`,
 ///   so a consumer that treats either as "the upstream is gone" can neither
 ///   miss an outage nor see a phantom one.
@@ -2373,6 +2380,13 @@ impl<C: FnMut(MonitorConnEvent)> ConnEventOwner<C> {
         Self {
             callback,
             connected: false,
+        }
+    }
+
+    /// The server accepted the INIT of the active subscription.
+    fn initialized(&mut self) {
+        if self.connected {
+            (self.callback)(MonitorConnEvent::Initialized);
         }
     }
 
@@ -3162,6 +3176,7 @@ where
         on: &'a DeliveryTask,
         state: Option<Arc<SubscriptionState>>,
     ) -> impl std::future::Future<Output = Result<Finish, MonitorEnd>> + Send + 'a {
+        let conn = &mut self.conn;
         run_raw_monitor_loop(
             server,
             sid,
@@ -3170,6 +3185,7 @@ where
             self.flow,
             Deliver {
                 callback: &mut self.callback,
+                initialized: move || conn.initialized(),
                 on,
             },
             state,
@@ -3227,6 +3243,7 @@ where
                   _marked: Option<std::collections::HashSet<String>>| {
                 callback(intro, &value)
             };
+        let conn = &mut self.conn;
         run_monitor_loop(
             server,
             sid,
@@ -3235,6 +3252,7 @@ where
             self.flow,
             Deliver {
                 callback: adapter,
+                initialized: move || conn.initialized(),
                 on,
             },
             state,
@@ -3297,7 +3315,11 @@ where
             &[],
             self.request.as_deref(),
             self.flow,
-            Deliver { callback: data, on },
+            Deliver {
+                callback: data,
+                initialized: || {},
+                on,
+            },
             state,
         )
     }
@@ -3510,24 +3532,31 @@ where
 
 /// A drain loop's callback, with the proof that it runs on a client-owned
 /// task, where a frame may hold its delivery turn through the callback.
-struct Deliver<'a, F> {
+struct Deliver<'a, F, I> {
     callback: F,
+    /// Called once the server accepts the cycle's INIT, before its START.
+    initialized: I,
     on: &'a DeliveryTask,
 }
 
-fn run_raw_monitor_loop<F>(
+fn run_raw_monitor_loop<F, I>(
     server: Arc<super::server_conn::ServerConn>,
     sid: u32,
     fields: &[String],
     pv_request: Option<&PvField>,
     flow: MonitorFlow,
-    deliver: Deliver<'_, F>,
+    deliver: Deliver<'_, F, I>,
     state: Option<Arc<SubscriptionState>>,
 ) -> impl std::future::Future<Output = Result<Finish, MonitorEnd>>
 where
     F: FnMut(&Arc<FieldDesc>, bytes::Bytes, ByteOrder) + Send,
+    I: FnOnce() + Send,
 {
-    let Deliver { callback, on } = deliver;
+    let Deliver {
+        callback,
+        initialized,
+        on,
+    } = deliver;
     let order = server.byte_order();
     let big_endian = matches!(order, ByteOrder::Big);
     // Flow control and the wire request share one origin. A caller-
@@ -3575,7 +3604,10 @@ where
         flow,
         on,
         state,
-        RawFrameSink { callback },
+        RawFrameSink {
+            callback,
+            initialized: Some(initialized),
+        },
     )
 }
 
@@ -3600,17 +3632,28 @@ trait FrameSink {
         order: ByteOrder,
         td: &MonitorTeardown<'_>,
     ) -> Result<FrameStep, PvaError>;
+
+    /// The server accepted the cycle's INIT.
+    fn initialized(&mut self);
 }
 
 /// Relays each update's `changed | value | overrun` body undecoded.
-struct RawFrameSink<F> {
+struct RawFrameSink<F, I> {
     callback: F,
+    initialized: Option<I>,
 }
 
-impl<F> FrameSink for RawFrameSink<F>
+impl<F, I> FrameSink for RawFrameSink<F, I>
 where
     F: FnMut(&Arc<FieldDesc>, bytes::Bytes, ByteOrder) + Send,
+    I: FnOnce() + Send,
 {
+    fn initialized(&mut self) {
+        if let Some(initialized) = self.initialized.take() {
+            initialized();
+        }
+    }
+
     #[inline]
     fn on_frame(
         &mut self,
@@ -3669,8 +3712,9 @@ where
 }
 
 /// Decodes each update and merges it over the previous one.
-struct TypedFrameSink<F> {
+struct TypedFrameSink<F, I> {
     callback: F,
+    initialized: Option<I>,
     // pvxs cc5d382: track the most-recently-delivered "complete"
     // value so partial updates (bitset with only some fields marked)
     // can be merged with prior state before the user callback runs.
@@ -3680,10 +3724,17 @@ struct TypedFrameSink<F> {
     prior: Option<PvField>,
 }
 
-impl<F> FrameSink for TypedFrameSink<F>
+impl<F, I> FrameSink for TypedFrameSink<F, I>
 where
     F: FnMut(&Arc<FieldDesc>, PvField, Option<std::collections::HashSet<String>>) + Send,
+    I: FnOnce() + Send,
 {
+    fn initialized(&mut self) {
+        if let Some(initialized) = self.initialized.take() {
+            initialized();
+        }
+    }
+
     #[inline]
     fn on_frame(
         &mut self,
@@ -3874,6 +3925,7 @@ where
         return Err(if last { td.remote(e) } else { td.refused(e) });
     }
     if last {
+        sink.initialized();
         return td.finished(Finish::AtInit);
     }
     let intro = match reply_type(init.introspection, "MONITOR") {
@@ -3889,6 +3941,7 @@ where
         .as_ref()
         .map_or_else(Arc::default, |s| s.counters.clone());
     stream.arm(intro.clone(), counters);
+    sink.initialized();
     // START with pipeline ack window — unless the handle was paused
     // before this cycle, which leaves the op Idle for resume() to start.
     // The op is published to pause()/resume() and teardown() in one step.
@@ -4320,19 +4373,24 @@ fn changed_bitset_to_marked_paths(
     out
 }
 
-fn run_monitor_loop<F>(
+fn run_monitor_loop<F, I>(
     server: Arc<super::server_conn::ServerConn>,
     sid: u32,
     fields: &[String],
     request: Option<&dyn EncodePvRequest>,
     flow: MonitorFlow,
-    deliver: Deliver<'_, F>,
+    deliver: Deliver<'_, F, I>,
     state: Option<Arc<SubscriptionState>>,
 ) -> impl std::future::Future<Output = Result<Finish, MonitorEnd>>
 where
     F: FnMut(&Arc<FieldDesc>, PvField, Option<std::collections::HashSet<String>>) + Send,
+    I: FnOnce() + Send,
 {
-    let Deliver { callback, on } = deliver;
+    let Deliver {
+        callback,
+        initialized,
+        on,
+    } = deliver;
     let order = server.byte_order();
     let big_endian = matches!(order, ByteOrder::Big);
 
@@ -4363,6 +4421,7 @@ where
     };
     let sink = TypedFrameSink {
         callback,
+        initialized: Some(initialized),
         prior: None,
     };
     run_monitor_engine(server, sid, pv_req, flow, on, state, sink)

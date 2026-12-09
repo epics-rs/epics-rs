@@ -210,13 +210,20 @@ async fn a_monitor_whose_data_frame_does_not_decode_reports_the_disconnect() {
         .iter()
         .map(|ev| match ev {
             MonitorConnEvent::Connected { .. } => "connected",
+            MonitorConnEvent::Initialized => "initialized",
             MonitorConnEvent::Disconnected => "disconnected",
             _ => "other",
         })
         .collect();
     assert_eq!(
         kinds,
-        ["connected", "disconnected", "connected"],
+        [
+            "connected",
+            "initialized",
+            "disconnected",
+            "connected",
+            "initialized"
+        ],
         "the fault should reach the subscriber as a Disconnect before the update \
          (pvxs clientmon.cpp:379-416)"
     );

@@ -186,7 +186,9 @@ As in p4p, only a `#` first on a line starts a comment, and an ASL
 Python's `int` cannot read refuses the file (one past 32 bits takes the
 bound). `EVALUATION ORDER DENY, ALLOW` logs p4p's warning and changes
 nothing, so a matching `DENY` always refuses; `EVALUATION ORDER` takes
-p4p's spelling only, capitals with `, ` between the two. Where p4p's
+p4p's spelling only, capitals with `, ` between the two. p4p reads the
+file bottom up and skips a line whose pattern text an `ALLOW` or `ALIAS`
+line below it has, so a `DENY` above such a line denies nothing. Where p4p's
 parser differs otherwise, C ca-gateway's rules remain: `PATTERN`/`PV`
 are synonyms of `ALLOW`. A `$` inside a pattern does not match before a name's final
 newline as Python's does. Search and channel

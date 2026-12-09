@@ -57,7 +57,7 @@
 // RTEMS-EXEC-MODEL-ALLOW(8): checked - these run and pass in the exec-backend
 // suite.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use epics_base_rs::types::RecordName;
@@ -98,6 +98,7 @@ pub struct PvListSyntax {
     pub comments: Comments,
     pub asl_word: AslWord,
     pub order_line: OrderLine,
+    pub repeated_pattern: RepeatedPattern,
 }
 
 impl PvListSyntax {
@@ -109,6 +110,7 @@ impl PvListSyntax {
         comments: Comments::Anywhere,
         asl_word: AslWord::IntegerPrefix,
         order_line: OrderLine::Either,
+        repeated_pattern: RepeatedPattern::Rule,
     };
     /// p4p's: `asl = int(parts[n] if len(parts)>n else '0')`
     /// (`asLib/pvlist.py`).
@@ -119,7 +121,21 @@ impl PvListSyntax {
         comments: Comments::Leading,
         asl_word: AslWord::PythonInt,
         order_line: OrderLine::AllowDenyOnly,
+        repeated_pattern: RepeatedPattern::Skipped,
     };
+}
+
+/// What a line does whose pattern text is that of an ALLOW or ALIAS rule
+/// below it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatedPattern {
+    /// ca-gateway's: it is a rule like any other.
+    Rule,
+    /// p4p's: nothing, whatever its command and words. p4p reads the file
+    /// bottom up and skips a pattern it has granted
+    /// (`if pattern in allow: continue`), so a DENY above an ALLOW of the
+    /// same pattern denies nothing.
+    Skipped,
 }
 
 /// Which lines set the [`EvaluationOrder`], and to what.
@@ -1135,7 +1151,17 @@ pub fn parse_pvlist(content: impl AsRef<[u8]>, syntax: PvListSyntax) -> BridgeRe
 
     // C reads the file with `fgets` and matches the pattern as `char`, so a
     // line is bytes.
-    for (lineno, raw) in content.as_ref().split(|b| *b == b'\n').enumerate() {
+    let mut lines: Vec<(usize, &[u8])> = content
+        .as_ref()
+        .split(|b| *b == b'\n')
+        .enumerate()
+        .collect();
+    let bottom_up = syntax.repeated_pattern == RepeatedPattern::Skipped;
+    if bottom_up {
+        lines.reverse();
+    }
+    let mut granted: HashSet<&[u8]> = HashSet::new();
+    for (lineno, raw) in lines {
         let line = syntax.comments.strip(raw);
         if line.is_empty() {
             continue;
@@ -1159,13 +1185,26 @@ pub fn parse_pvlist(content: impl AsRef<[u8]>, syntax: PvListSyntax) -> BridgeRe
         // Pattern rule: pattern KEYWORD [args...]. A malformed rule (missing
         // keyword, bad regex, missing ALIAS target, unknown command) is
         // skipped, not fatal — C drops just that rule and keeps the rest.
+        let mut head = words(line);
+        let pattern = head.next().unwrap_or_default();
+        if bottom_up && head.next().is_some() && granted.contains(pattern) {
+            continue;
+        }
         match parse_rule_line(line, lineno + 1, syntax) {
-            Ok(entry) => entries.push(entry),
+            Ok(entry) => {
+                if bottom_up && entry.is_grant() {
+                    granted.insert(pattern);
+                }
+                entries.push(entry);
+            }
             Err(e) => syntax.malformed_line.reject(
                 e,
                 "skipping malformed rule line (C gateAs.cc:532-628 logs and continues)",
             )?,
         }
+    }
+    if bottom_up {
+        entries.reverse();
     }
 
     Ok(PvList::from_rules(order, entries))
@@ -1740,6 +1779,37 @@ mod tests {
             let err = refusal(line);
             assert!(err.contains(why) && err.contains("line 1"), "{line}: {err}");
         }
+    }
+
+    /// p4p reads the file bottom up and skips a line whose pattern text an
+    /// ALLOW or ALIAS rule below it has, unread, so a DENY above denies
+    /// nothing and the lowest of repeated grants decides; ca-gateway keeps
+    /// every line.
+    #[test]
+    fn p4p_skips_a_pattern_granted_below() {
+        let text = "A DENY\nA ALLOW\nB ALLOW\nB DENY\nC DENY FROM 1.2.3.4\nC ALIAS D\n\
+                    E FOO\nE ALLOW G junk\nE ALLOW G 2\nF ALLOW G 1\nF ALLOW G 3\n";
+        let list = parse_p4p(text).unwrap();
+        let host = PolicyHost::from_peer("1.2.3.4:0".parse().unwrap());
+        let served_to = |name: &str| {
+            list.match_name_for_host(name.as_bytes(), &host)
+                .map(|m| (m.resolved_name.to_vec(), m.asl))
+        };
+        assert_eq!(served_to("A"), Some((b"A".to_vec(), 0)));
+        assert_eq!(served_to("B"), None);
+        assert_eq!(served_to("C"), Some((b"D".to_vec(), 0)));
+        assert_eq!(served_to("E"), Some((b"E".to_vec(), 2)));
+        assert_eq!(served_to("F"), Some((b"F".to_vec(), 3)));
+        assert_eq!(list.entries.len(), 6);
+
+        let ca = parse_ca("A DENY\nA ALLOW\n").unwrap();
+        assert_eq!(served(&ca, "A"), None);
+
+        let err = refusal("X\nX ALLOW");
+        assert!(
+            err.contains("line 1") && err.contains("missing keyword"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -3217,22 +3287,27 @@ mod tests {
         let list = list.unwrap().unwrap();
         let warnings = ca_gateway_warnings(&log);
         assert_eq!(warnings.len(), 3, "{log}");
-        assert!(
-            warnings[0].contains(r"the pattern reads \( \| \) as the literal character")
-                && warnings[0].contains("line=2"),
-            "{log}"
-        );
-        assert!(
-            warnings[1].contains(r"the pattern reads \{ \} \+ \? as the literal character")
-                && warnings[1].contains("line=3"),
-            "{log}"
-        );
-        assert!(
-            warnings[2].contains(
-                r"the pattern reads \( \) as the literal character and the ALIAS target keeps the backslash of \("
-            ) && warnings[2].contains("line=4"),
-            "{log}"
-        );
+        for (line, reads) in [
+            (
+                "line=2",
+                r"the pattern reads \( \| \) as the literal character",
+            ),
+            (
+                "line=3",
+                r"the pattern reads \{ \} \+ \? as the literal character",
+            ),
+            (
+                "line=4",
+                r"the pattern reads \( \) as the literal character and the ALIAS target keeps the backslash of \(",
+            ),
+        ] {
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains(line) && w.contains(reads)),
+                "{line}: {log}"
+            );
+        }
         assert_eq!(served(&list, "PV:A"), Some(b"PV:A".to_vec()));
         assert_eq!(served(&list, "PV:(A|B)"), None);
         assert_eq!(served(&list, "NNOP"), Some(b"NNOP".to_vec()));

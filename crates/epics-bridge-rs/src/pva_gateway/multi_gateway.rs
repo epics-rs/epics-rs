@@ -86,7 +86,7 @@ use super::error::{GwError, GwResult};
 use super::middleware::{AclConfig, AuditSink, GetHoldoffLayer, NoopAudit, layer_access_control};
 use super::policy::GatewayPolicy;
 use super::source::GatewayChannelSource;
-use super::status::{GatewayStatus, StatusInputs};
+use super::status::{GatewayStatus, STATS_PERIOD, StatusInputs};
 use crate::acf_inp::{InpClient, PvaInpClient};
 use crate::putlog::PutLog;
 
@@ -141,6 +141,7 @@ pub struct MultiTenantPvaGatewayBuilder {
     connect_timeout: Duration,
     max_cache_entries: usize,
     max_subscribers: usize,
+    status_period: Period,
     #[cfg(feature = "pva-gateway-statsdb")]
     statsdb: Option<std::path::PathBuf>,
 }
@@ -160,6 +161,7 @@ impl MultiTenantPvaGatewayBuilder {
             connect_timeout: Duration::from_secs(5),
             max_cache_entries: super::channel_cache::DEFAULT_MAX_ENTRIES,
             max_subscribers: 100_000,
+            status_period: STATS_PERIOD,
             #[cfg(feature = "pva-gateway-statsdb")]
             statsdb: None,
         }
@@ -309,11 +311,20 @@ impl MultiTenantPvaGatewayBuilder {
         self
     }
 
-    /// Write the status tables to the sqlite file `path` every update
-    /// (p4p's `statsdb`), whether or not a downstream serves the status PVs.
+    /// Write the status tables to the sqlite file `path` every
+    /// [`Self::status_period`] (p4p's `statsdb`), whether or not a
+    /// downstream serves the status PVs.
     #[cfg(feature = "pva-gateway-statsdb")]
     pub fn statsdb(mut self, path: impl Into<std::path::PathBuf>) -> Self {
         self.statsdb = Some(path.into());
+        self
+    }
+
+    /// The period the status bandwidth rates are averaged over and posted
+    /// at; p4p's fixed 30 s by default. A `poke` refreshes every other
+    /// status PV and leaves the rates as the last period posted them.
+    pub fn status_period(mut self, period: Period) -> Self {
+        self.status_period = period;
         self
     }
 
@@ -568,7 +579,11 @@ impl MultiTenantPvaGatewayBuilder {
                 gateways: all_gw_sources,
                 servers: servers.iter().map(|h| Arc::downgrade(&h.server)).collect(),
             };
-            AbortOnDrop(status.start(reactor, inputs).abort_handle())
+            AbortOnDrop(
+                status
+                    .start(reactor, inputs, self.status_period)
+                    .abort_handle(),
+            )
         });
 
         Ok(MultiTenantPvaGateway {

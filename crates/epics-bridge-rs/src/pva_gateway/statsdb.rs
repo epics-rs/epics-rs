@@ -16,7 +16,8 @@ use super::status::Bandwidth;
 /// down to `us.usname REAL`.
 const SCHEMA: &str = include_str!("statsdb.sql");
 
-/// The file p4p's `GWStats` keeps its tables in, rewritten every update.
+/// The file p4p's `GWStats` keeps its tables in, rewritten every status
+/// period.
 pub(crate) struct StatsDb {
     path: PathBuf,
     reactor: Reactor,

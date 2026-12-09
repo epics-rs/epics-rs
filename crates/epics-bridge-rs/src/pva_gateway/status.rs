@@ -3,17 +3,19 @@
 //! One [`GatewayStatus`] per gateway, as p4p keeps one `GWStats` per process:
 //! every server with a `statusprefix` serves the same PVs under its own
 //! prefix, aggregated over every client and server of the gateway. Its
-//! updater task is the only taker of a zeroing byte report from the
-//! gateway's clients and servers; a second taker would split each
-//! interval's bytes between them.
+//! updater's periodic tick is the only taker of a zeroing byte report from
+//! the gateway's clients and servers; a second taker would split each
+//! period's bytes between them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::num::NonZeroU64;
 use std::sync::{Arc, Weak};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use epics_base_rs::runtime::task::{Period, Reactor, TaskHandle, interval};
+use epics_base_rs::runtime::task::{
+    Instant, Period, Reactor, TaskHandle, deadline_after, sleep_until,
+};
 use epics_base_rs::server::access_security::AccessSecurityConfig;
 use epics_base_rs::types::{PvString, RecordName};
 use epics_pva_rs::client::PvaClient;
@@ -34,6 +36,17 @@ use super::source::{GatewayChannelSource, ServerPolicy};
 
 /// p4p `App.run`'s period between two updates of the status PVs.
 pub(crate) const STATS_PERIOD: Period = Period::from_secs(NonZeroU64::new(30).unwrap());
+
+/// The span a tick closes the rate window over, from the tick before it or
+/// the updater's start.
+#[derive(Clone, Copy)]
+struct RateSpan(Duration);
+
+impl RateSpan {
+    fn per_second(self, bytes: u64) -> f64 {
+        bytes as f64 / self.0.as_secs_f64()
+    }
+}
 
 /// Rows each bandwidth table keeps, highest rate first (`LIMIT 10`).
 const TABLE_ROWS: usize = 10;
@@ -328,12 +341,6 @@ impl Bandwidth {
     pub(crate) fn ds_by_peer(&self) -> Vec<Group> {
         by_peer(self.ds.iter().map(|d| (&d.row, d.account.as_str())))
     }
-
-    /// `SELECT DISTINCT peer FROM us`: what p4p posts to `clients`.
-    fn us_peers(&self) -> Vec<String> {
-        let peers: BTreeSet<&str> = self.us.iter().map(|r| r.peer.as_str()).collect();
-        peers.into_iter().map(str::to_owned).collect()
-    }
 }
 
 fn by_name<'a>(rows: impl Iterator<Item = &'a Row>) -> Vec<Group> {
@@ -374,7 +381,10 @@ type RefCounts = BTreeMap<&'static str, u32>;
 
 /// What one update reads.
 struct Snapshot {
-    bandwidth: Bandwidth,
+    /// `None` for an update that is not a tick.
+    bandwidth: Option<Bandwidth>,
+    /// `SELECT DISTINCT peer FROM us`: what p4p posts to `clients`.
+    us_peers: Vec<String>,
     cache: Vec<String>,
     ccache: u64,
     mcache: u64,
@@ -406,31 +416,38 @@ impl StatusInputs {
         out
     }
 
-    /// Take and zero every byte counter, and average it over `secs`.
-    async fn collect(&self, secs: f64) -> Snapshot {
-        let rate = |bytes: u64| bytes as f64 / secs;
+    /// Every count, and for a tick's `span` every byte counter, averaged over
+    /// it and zeroed; without one the counters run on to the next tick.
+    async fn collect(&self, span: Option<RateSpan>) -> Snapshot {
         let mut refs = RefCounts::new();
         let mut count = |name: &'static str, n: usize| {
             *refs.entry(name).or_default() += u32::try_from(n).unwrap_or(u32::MAX);
         };
-        let mut bandwidth = Bandwidth::default();
+        let mut bandwidth = span.map(|span| (span, Bandwidth::default()));
+        let mut us_peers = BTreeSet::new();
 
         let clients = self.clients();
         count("ClientContextImpl", clients.len());
         for client in &clients {
-            let report = client.report_zeroed(true);
+            let report = client.report_zeroed(span.is_some());
             count("Connection", report.connections.len());
             for conn in report.connections {
                 count("Channel", conn.channels.len());
                 let peer = conn.peer.to_string();
+                if !conn.channels.is_empty() {
+                    us_peers.insert(peer.clone());
+                }
+                let Some((span, bandwidth)) = &mut bandwidth else {
+                    continue;
+                };
                 for chan in conn.channels {
                     bandwidth.us.push(Row {
                         usname: chan.name,
                         peer: peer.clone(),
-                        optx: rate(chan.bytes_tx),
-                        oprx: rate(chan.bytes_rx),
-                        trtx: rate(conn.bytes_tx),
-                        trrx: rate(conn.bytes_rx),
+                        optx: span.per_second(chan.bytes_tx),
+                        oprx: span.per_second(chan.bytes_rx),
+                        trtx: span.per_second(conn.bytes_tx),
+                        trrx: span.per_second(conn.bytes_rx),
                     });
                 }
             }
@@ -439,7 +456,7 @@ impl StatusInputs {
         let servers: Vec<Arc<PvaServer>> = self.servers.iter().filter_map(Weak::upgrade).collect();
         count("ServerPvt", servers.len());
         for server in &servers {
-            let report = server.report_zeroed(true);
+            let report = server.report_zeroed(span.is_some());
             count("ServerConn", report.peers.len());
             for (addr, conn) in report.peers {
                 count("ServerChan", conn.channels_detail.len());
@@ -450,14 +467,17 @@ impl StatusInputs {
                 let peer = addr.to_string();
                 for chan in conn.channels_detail {
                     count("MonitorOp", chan.monitors.len());
+                    let Some((span, bandwidth)) = &mut bandwidth else {
+                        continue;
+                    };
                     bandwidth.ds.push(DsRow {
                         row: Row {
                             usname: chan.report_info.unwrap_or_default(),
                             peer: peer.clone(),
-                            optx: rate(chan.tx),
-                            oprx: rate(chan.rx),
-                            trtx: rate(conn.bytes_out),
-                            trrx: rate(conn.bytes_in),
+                            optx: span.per_second(chan.tx),
+                            oprx: span.per_second(chan.rx),
+                            trtx: span.per_second(conn.bytes_out),
+                            trrx: span.per_second(conn.bytes_in),
                         },
                         dsname: chan.name,
                         account: account.clone(),
@@ -478,7 +498,8 @@ impl StatusInputs {
         }
 
         Snapshot {
-            bandwidth,
+            bandwidth: bandwidth.map(|(_, bandwidth)| bandwidth),
+            us_peers: us_peers.into_iter().collect(),
             cache: cache.into_iter().collect(),
             ccache,
             mcache,
@@ -579,10 +600,12 @@ impl StatusPvs {
     fn post_snapshot(&self, snap: &Snapshot, refs: &mut RefCounts) {
         let now = SystemTime::now();
         post(&self.refs, &refs_delta(refs, &snap.refs, now));
-        for (table, pv) in &self.tables {
-            post(pv, &table.value(&table.rows(&snap.bandwidth), now));
+        if let Some(bandwidth) = &snap.bandwidth {
+            for (table, pv) in &self.tables {
+                post(pv, &table.value(&table.rows(bandwidth), now));
+            }
         }
-        post(&self.clients, &nt_strings(snap.bandwidth.us_peers()));
+        post(&self.clients, &nt_strings(snap.us_peers.iter().cloned()));
 
         let mut stats = Value::create_from(stats_desc());
         for (field, n) in STATS_FIELDS.iter().zip([snap.ccache, snap.mcache]) {
@@ -718,13 +741,18 @@ impl GatewayStatus {
         )
     }
 
-    /// Update now and every [`STATS_PERIOD`], and on every `poke`, until
-    /// the returned task is aborted.
-    pub(crate) fn start(self, reactor: &Reactor, inputs: StatusInputs) -> TaskHandle<()> {
-        reactor.spawn(self.run(inputs))
+    /// Update every status PV now and on every `poke`, and with the rates
+    /// every `period`, until the returned task is aborted.
+    pub(crate) fn start(
+        self,
+        reactor: &Reactor,
+        inputs: StatusInputs,
+        period: Period,
+    ) -> TaskHandle<()> {
+        reactor.spawn(self.run(inputs, period))
     }
 
-    async fn run(self, inputs: StatusInputs) {
+    async fn run(self, inputs: StatusInputs, period: Period) {
         let Self {
             pvs,
             mut poke_rx,
@@ -732,34 +760,73 @@ impl GatewayStatus {
             statsdb,
             ..
         } = self;
-        let mut tick = interval(STATS_PERIOD);
-        let mut last = Instant::now();
-        let mut refs = RefCounts::new();
-        loop {
-            let poked = tokio::select! {
-                _ = tick.tick() => None,
-                Some(reply) = poke_rx.recv() => Some(reply),
-            };
-            let t0 = Instant::now();
-            let secs = t0.duration_since(last).as_secs_f64();
-            last = t0;
-            let snap = inputs.collect(secs).await;
-            pvs.post_snapshot(&snap, &mut refs);
+        let mut updater = Updater {
+            pvs,
+            inputs,
+            refs: RefCounts::new(),
+            window: Instant::now(),
             #[cfg(feature = "pva-gateway-statsdb")]
-            if let Some(db) = &statsdb {
-                db.write(snap.bandwidth).await;
-            }
-            post(
-                &pvs.stats_time,
-                &nt_value(
-                    NTScalar::new(ScalarType::Double),
-                    PvField::Scalar(ScalarValue::Double(t0.elapsed().as_secs_f64())),
-                ),
-            );
-            if let Some(reply) = poked {
-                let _ = reply.send(());
+            statsdb,
+        };
+        updater.refresh().await;
+        loop {
+            tokio::select! {
+                () = sleep_until(deadline_after(updater.window, period.get())) => {
+                    updater.tick(Instant::now()).await;
+                }
+                Some(reply) = poke_rx.recv() => {
+                    updater.refresh().await;
+                    let _ = reply.send(());
+                }
             }
         }
+    }
+}
+
+/// The updater task's state. Its rate window opens at its start and at
+/// each tick, and only [`Self::tick`] closes it, so every rate averages a
+/// whole period, as p4p's come only from `App.run`'s `update_stats(period)`.
+struct Updater {
+    pvs: StatusPvs,
+    inputs: StatusInputs,
+    refs: RefCounts,
+    window: Instant,
+    #[cfg(feature = "pva-gateway-statsdb")]
+    statsdb: Option<super::statsdb::StatsDb>,
+}
+
+impl Updater {
+    /// Every status PV, and the rates of the bytes since the window opened
+    /// over its span to `now`, where the next window opens.
+    async fn tick(&mut self, now: Instant) {
+        let span = RateSpan(now.duration_since(self.window));
+        self.window = now;
+        self.update(Some(span)).await;
+    }
+
+    /// Every status PV but the rates, which stay as the last tick posted
+    /// them, over byte counters left to the next tick.
+    async fn refresh(&mut self) {
+        self.update(None).await;
+    }
+
+    async fn update(&mut self, span: Option<RateSpan>) {
+        let t0 = Instant::now();
+        let snap = self.inputs.collect(span).await;
+        self.pvs.post_snapshot(&snap, &mut self.refs);
+        #[cfg(feature = "pva-gateway-statsdb")]
+        if let Some(db) = &self.statsdb
+            && let Some(bandwidth) = snap.bandwidth
+        {
+            db.write(bandwidth).await;
+        }
+        post(
+            &self.pvs.stats_time,
+            &nt_value(
+                NTScalar::new(ScalarType::Double),
+                PvField::Scalar(ScalarValue::Double(t0.elapsed().as_secs_f64())),
+            ),
+        );
     }
 }
 
@@ -1057,8 +1124,9 @@ impl ChannelSource for StatusRpcSource {
         self.which(name) == Some(RpcPv::Poke)
     }
 
-    /// p4p 4.2.2's `poke` put handler: update the status PVs now, and
-    /// complete once they hold the update. The put value is not kept.
+    /// p4p 4.2.2's `poke` put handler: update every status PV but the
+    /// rates now, and complete once they hold the update. The put value is
+    /// not kept.
     async fn put_value(&self, name: &[u8], value: PvField) -> Result<(), OpError> {
         match self.which(name) {
             Some(RpcPv::Poke) => self.poke().await,
@@ -1124,6 +1192,91 @@ mod tests {
             trtx: tr,
             trrx: tr / 2.0,
         }
+    }
+
+    /// The bytes the server has sent since its counters were last zeroed.
+    fn bytes_out(server: &PvaServer) -> u64 {
+        server
+            .report_zeroed(false)
+            .peers
+            .into_iter()
+            .map(|(_, conn)| conn.bytes_out)
+            .sum()
+    }
+
+    /// Every bandwidth table as posted.
+    fn tables(pvs: &StatusPvs) -> Vec<Option<PvField>> {
+        pvs.tables.iter().map(|(_, pv)| pv.current()).collect()
+    }
+
+    /// `ds:byhost:tx`'s rates.
+    fn ds_host_tx(pvs: &StatusPvs) -> Vec<ScalarValue> {
+        let (_, pv) = &pvs.tables[6];
+        let value = Value::from_parts(
+            pv.introspection().expect("an open table"),
+            pv.current().expect("an open table"),
+            BitSet::new(),
+        );
+        match value.lookup("value.rate") {
+            Some(PvField::ScalarArray(rates)) => rates.clone(),
+            other => panic!("value.rate: {other:?}"),
+        }
+    }
+
+    /// Only a tick closes the rate window. A poke is given no instant, so
+    /// right after a tick and 200 ms later are the same call: it zeroes no
+    /// byte counter and leaves the rates as posted, and the next tick
+    /// averages every byte since the last over the whole span between them.
+    #[epics_base_rs::epics_test]
+    async fn a_poke_leaves_the_rates_and_their_bytes_to_the_next_tick() {
+        let source = SharedSource::new();
+        source.add("ST:A", opened(nt_string("a")));
+        let server = Arc::new(
+            PvaServer::start(
+                Arc::new(source),
+                epics_pva_rs::server_native::PvaServerConfig::isolated(),
+            )
+            .expect("a server"),
+        );
+        let client = PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        let start = Instant::now();
+        let mut updater = Updater {
+            pvs: StatusPvs::new(),
+            inputs: StatusInputs {
+                caches: Vec::new(),
+                gateways: Vec::new(),
+                servers: vec![Arc::downgrade(&server)],
+            },
+            refs: RefCounts::new(),
+            window: start,
+            #[cfg(feature = "pva-gateway-statsdb")]
+            statsdb: None,
+        };
+        let period = STATS_PERIOD.get();
+        let rate = |bytes: u64| ScalarValue::Double(bytes as f64 / period.as_secs_f64());
+
+        client.pvget("ST:A").await.expect("a GET");
+        let first = bytes_out(&server);
+        updater.tick(deadline_after(start, period)).await;
+        assert_eq!(ds_host_tx(&updater.pvs), [rate(first)]);
+        assert_eq!(bytes_out(&server), 0);
+        let posted = tables(&updater.pvs);
+
+        client.pvget("ST:A").await.expect("a GET");
+        let held = bytes_out(&server);
+        assert!(held > 0);
+        for _ in 0..2 {
+            updater.refresh().await;
+            assert_eq!(tables(&updater.pvs), posted);
+            assert_eq!(bytes_out(&server), held);
+        }
+
+        updater.tick(deadline_after(start, 2 * period)).await;
+        assert_eq!(ds_host_tx(&updater.pvs), [rate(held)]);
+        assert_eq!(bytes_out(&server), 0);
     }
 
     /// By-PV tables sum each name's channels, by-host tables take each

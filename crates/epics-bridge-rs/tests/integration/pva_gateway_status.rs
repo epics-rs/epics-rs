@@ -3,8 +3,10 @@
 
 #![cfg(all(feature = "pva-gateway", tokio_backend))]
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
+use epics_base_rs::runtime::task::{Instant, Period, deadline_from_now};
 use epics_bridge_rs::pva_gateway::{
     GatewayPolicy, MultiTenantPvaGateway, MultiTenantPvaGatewayBuilder, PolicyFiles,
 };
@@ -61,6 +63,32 @@ fn gateway(
     downstreams: &[(&str, &str)],
     policy: GatewayPolicy,
 ) -> MultiTenantPvaGateway {
+    builder(us, downstreams, policy)
+        .start(&reactor())
+        .expect("gateway starts")
+}
+
+/// The status period of a test that reads rates, which only a period's end
+/// posts.
+const TICK: Period = Period::from_millis(NonZeroU64::new(100).unwrap());
+
+/// [`gateway`], with its rates posted every [`TICK`].
+fn ticking_gateway(
+    us: &PvaServer,
+    downstreams: &[(&str, &str)],
+    policy: GatewayPolicy,
+) -> MultiTenantPvaGateway {
+    builder(us, downstreams, policy)
+        .status_period(TICK)
+        .start(&reactor())
+        .expect("gateway starts")
+}
+
+fn builder(
+    us: &PvaServer,
+    downstreams: &[(&str, &str)],
+    policy: GatewayPolicy,
+) -> MultiTenantPvaGatewayBuilder {
     let client = PvaClient::builder()
         .server_addr(us.tcp_addr())
         .timeout(FACT_BUDGET)
@@ -72,7 +100,7 @@ fn gateway(
             .downstream_policy(policy.clone(), None)
             .downstream_status_prefix(*prefix);
     }
-    b.start(&reactor()).expect("gateway starts")
+    b
 }
 
 fn client(gw: &MultiTenantPvaGateway, label: &str, user: &str) -> PvaClient {
@@ -157,6 +185,30 @@ fn table(s: &PvStructure, labels: &[&str]) -> Vec<(String, f64)> {
     names.into_iter().zip(rates).collect()
 }
 
+/// `name` once a period's rates in it satisfy `want`. `via` GETs `traffic`
+/// before every read, so every period it waits through carries some.
+async fn rates_until(
+    (via, traffic): (&PvaClient, &str),
+    reader: &PvaClient,
+    name: &str,
+    labels: &[&str],
+    want: impl Fn(&[(String, f64)]) -> bool,
+) -> PvStructure {
+    let deadline = deadline_from_now(FACT_BUDGET);
+    loop {
+        via.pvget(traffic).await.expect(traffic);
+        let s = get(reader, name).await;
+        if want(&table(&s, labels)) {
+            return s;
+        }
+        assert!(Instant::now() < deadline, "{name}: {s:?}");
+    }
+}
+
+fn rated(pv: &str) -> impl Fn(&[(String, f64)]) -> bool {
+    move |rows| rows.iter().any(|(n, r)| n == pv && *r > 0.0)
+}
+
 const OPEN_ACF: &str = "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE)\n}\n";
 
 /// Downstream traffic groups by the upstream name the pvlist forwards to,
@@ -166,51 +218,73 @@ const OPEN_ACF: &str = "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE)\n}\n";
 async fn bandwidth_tables_group_the_interval_by_upstream_pv_and_host() {
     let us = upstream();
     let (policy, _dir) = policy(OPEN_ACF, "ST:.* ALLOW\nAL:(.*) ALIAS ST:\\1\n").await;
-    let gw = gateway(&us, &[("down", "GW:")], policy);
+    let gw = ticking_gateway(&us, &[("down", "GW:")], policy);
     let alice = client(&gw, "down", "alice");
-    for _ in 0..3 {
-        alice.pvget("AL:A").await.expect("aliased GET");
-    }
-    poke(&alice, "GW:").await;
+    let traffic = (&alice, "AL:A");
 
-    let rows = table(&get(&alice, "GW:ds:bypv:tx").await, &["PV", "TX (B/s)"]);
-    let st = rows
-        .iter()
-        .find(|(n, _)| n == "ST:A")
-        .expect("ds row for ST:A");
-    assert!(st.1 > 0.0, "{rows:?}");
+    let rows = table(
+        &rates_until(
+            traffic,
+            &alice,
+            "GW:ds:bypv:tx",
+            &["PV", "TX (B/s)"],
+            rated("ST:A"),
+        )
+        .await,
+        &["PV", "TX (B/s)"],
+    );
     assert!(!rows.iter().any(|(n, _)| n == "AL:A"), "{rows:?}");
-    let rows = table(&get(&alice, "GW:ds:bypv:rx").await, &["PV", "RX (B/s)"]);
-    assert!(
-        rows.iter().any(|(n, r)| n == "ST:A" && *r > 0.0),
-        "{rows:?}"
-    );
-
-    let rows = table(&get(&alice, "GW:us:bypv:rx").await, &["PV", "RX (B/s)"]);
-    assert!(
-        rows.iter().any(|(n, r)| n == "ST:A" && *r > 0.0),
-        "{rows:?}"
-    );
-    let rows = table(&get(&alice, "GW:us:bypv:tx").await, &["PV", "TX (B/s)"]);
-    assert!(
-        rows.iter().any(|(n, r)| n == "ST:A" && *r > 0.0),
-        "{rows:?}"
-    );
+    rates_until(
+        traffic,
+        &alice,
+        "GW:ds:bypv:rx",
+        &["PV", "RX (B/s)"],
+        rated("ST:A"),
+    )
+    .await;
+    rates_until(
+        traffic,
+        &alice,
+        "GW:us:bypv:rx",
+        &["PV", "RX (B/s)"],
+        rated("ST:A"),
+    )
+    .await;
+    rates_until(
+        traffic,
+        &alice,
+        "GW:us:bypv:tx",
+        &["PV", "TX (B/s)"],
+        rated("ST:A"),
+    )
+    .await;
 
     let upstream_peer = us.tcp_addr().to_string();
     let rows = table(
-        &get(&alice, "GW:us:byhost:rx").await,
+        &rates_until(
+            traffic,
+            &alice,
+            "GW:us:byhost:rx",
+            &["Server", "RX (B/s)"],
+            rated(&upstream_peer),
+        )
+        .await,
         &["Server", "RX (B/s)"],
     );
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].0, upstream_peer);
-    assert!(rows[0].1 > 0.0, "{rows:?}");
     table(
         &get(&alice, "GW:us:byhost:tx").await,
         &["Server", "TX (B/s)"],
     );
 
-    let ds_host = get(&alice, "GW:ds:byhost:tx").await;
+    let ds_host = rates_until(
+        traffic,
+        &alice,
+        "GW:ds:byhost:tx",
+        &["Account", "Client", "TX (B/s)"],
+        |rows| !rows.is_empty(),
+    )
+    .await;
     let rows = table(&ds_host, &["Account", "Client", "TX (B/s)"]);
     assert_eq!(rows.len(), 1, "one client connection: {rows:?}");
     assert!(rows[0].0.starts_with("127.0.0.1:"), "{rows:?}");
@@ -227,16 +301,17 @@ async fn bandwidth_tables_group_the_interval_by_upstream_pv_and_host() {
 async fn every_statusprefix_reports_the_whole_gateway() {
     let us = upstream();
     let (policy, _dir) = policy(OPEN_ACF, ".* ALLOW\n").await;
-    let gw = gateway(&us, &[("a", "GA:"), ("b", "GB:")], policy);
+    let gw = ticking_gateway(&us, &[("a", "GA:"), ("b", "GB:")], policy);
     let a = client(&gw, "a", "alice");
     let b = client(&gw, "b", "bob");
-    a.pvget("ST:A").await.expect("GET through a");
-    poke(&b, "GB:").await;
-    let rows = table(&get(&b, "GB:ds:bypv:tx").await, &["PV", "TX (B/s)"]);
-    assert!(
-        rows.iter().any(|(n, r)| n == "ST:A" && *r > 0.0),
-        "{rows:?}"
-    );
+    rates_until(
+        (&a, "ST:A"),
+        &b,
+        "GB:ds:bypv:tx",
+        &["PV", "TX (B/s)"],
+        rated("ST:A"),
+    )
+    .await;
     let cache = get(&a, "GA:cache").await;
     assert_eq!(strings(path(&cache, "value")), ["ST:A"]);
 }
@@ -509,8 +584,8 @@ async fn threads_describes_the_process_threads() {
     assert!(dump.lines().all(|l| l.starts_with("Thread ")), "{dump}");
 }
 
-/// With `statsdb`, each update also lands in the sqlite file, under the
-/// tables p4p's readers query.
+/// With `statsdb`, each period's rates also land in the sqlite file, under
+/// the tables p4p's readers query.
 #[cfg(feature = "pva-gateway-statsdb")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn statsdb_holds_each_update() {
@@ -526,12 +601,12 @@ async fn statsdb_holds_each_update() {
         .add_downstream("down", PvaServerConfig::isolated(), &["up"], None)
         .downstream_policy(policy, None)
         .downstream_status_prefix("GW:")
+        .status_period(TICK)
         .statsdb(&path)
         .start(&reactor())
         .expect("gateway starts");
     let alice = client(&gw, "down", "alice");
     alice.pvget("AL:A").await.expect("aliased GET");
-    poke(&alice, "GW:").await;
 
     let db = rusqlite::Connection::open(&path).expect("statsdb");
     let names = |sql: &str| -> Vec<(String, String)> {
@@ -541,11 +616,15 @@ async fn statsdb_holds_each_update() {
             .collect::<Result<_, _>>()
             .unwrap()
     };
-    assert!(
-        names("SELECT usname, dsname FROM ds").contains(&("ST:A".into(), "AL:A".into())),
-        "{:?}",
-        names("SELECT usname, dsname FROM ds")
-    );
+    let deadline = deadline_from_now(FACT_BUDGET);
+    while !names("SELECT usname, dsname FROM ds").contains(&("ST:A".into(), "AL:A".into())) {
+        assert!(
+            Instant::now() < deadline,
+            "{:?}",
+            names("SELECT usname, dsname FROM ds")
+        );
+        tokio::task::yield_now().await;
+    }
     assert_eq!(
         names("SELECT usname, peer FROM us"),
         [("ST:A".to_owned(), us.tcp_addr().to_string())]

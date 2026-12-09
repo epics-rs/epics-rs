@@ -898,7 +898,8 @@ impl Drop for AbortOnDrop {
 
 /// Ends an operation's producer — a hosted MONITOR subscriber, a data-phase
 /// body, a parked op's wait — when dropped: the producer gets one more poll
-/// and is then dropped ([`UntilEnd`]).
+/// and is then dropped ([`UntilEnd`]), and a frame that poll left waiting
+/// for the writer is sent ([`Owed`]).
 ///
 /// That last poll sends what its source finished before the end: a post, a
 /// closed stream's FINISH, a completed put. pvxs queues each of those on the
@@ -1008,9 +1009,11 @@ impl std::future::Future for OpSettled {
     }
 }
 
-/// `body` until it finishes or has had one poll after its [`OpEnd`] dropped.
+/// `body` until it finishes or has had one poll after its [`OpEnd`] dropped,
+/// then the frames it was dropped holding ([`Owed`]).
 struct UntilEnd<F> {
     body: Option<F>,
+    owed: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
     end: Arc<OpEndState>,
     settled: u64,
 }
@@ -1019,15 +1022,86 @@ impl<F> UntilEnd<F> {
     fn new(body: F, end: Arc<OpEndState>) -> Self {
         Self {
             body: Some(body),
+            owed: None,
             end,
             settled: 0,
         }
     }
 
-    fn finish(&mut self) {
+    fn end_body(&mut self) {
+        let ending = Ending::begin();
         self.body = None;
+        let owed = ending.owed();
+        if !owed.is_empty() {
+            self.owed = Some(Box::pin(async move {
+                for (tx, frame) in owed {
+                    let _ = tx.send(frame).await;
+                }
+            }));
+        }
+    }
+
+    fn finish(&mut self) {
         self.end.ended.store(true, Ordering::Release);
         self.end.waiter.wake();
+    }
+}
+
+thread_local! {
+    static ENDING: std::cell::RefCell<Option<Vec<(SrvTx, TxFrame)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While it lives, an [`Owed`] dropped on this thread hands its frame here
+/// instead of dropping it.
+struct Ending;
+
+impl Ending {
+    fn begin() -> Self {
+        ENDING.with(|ending| *ending.borrow_mut() = Some(Vec::new()));
+        Self
+    }
+
+    fn owed(self) -> Vec<(SrvTx, TxFrame)> {
+        ENDING
+            .with(|ending| ending.borrow_mut().take())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        let _ = ENDING.try_with(|ending| ending.borrow_mut().take());
+    }
+}
+
+/// A frame its producer holds while it waits for the writer's bounds
+/// ([`SrvTx::reserve`]). Dropped there by the producer's [`UntilEnd`], it is
+/// handed to that end, which sends it, waiting for space, before it marks
+/// the op ended.
+struct Owed<'a> {
+    tx: &'a SrvTx,
+    frame: Option<TxFrame>,
+}
+
+impl Owed<'_> {
+    fn release(mut self) -> TxFrame {
+        self.frame
+            .take()
+            .expect("an Owed frame is released once, by value")
+    }
+}
+
+impl Drop for Owed<'_> {
+    fn drop(&mut self) {
+        if let Some(frame) = self.frame.take() {
+            let tx = self.tx;
+            let _ = ENDING.try_with(|ending| {
+                if let Some(owed) = ending.borrow_mut().as_mut() {
+                    owed.push((tx.clone(), frame));
+                }
+            });
+        }
     }
 }
 
@@ -1039,32 +1113,40 @@ impl<F: std::future::Future<Output = ()> + Unpin> std::future::Future for UntilE
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<()> {
         let this = self.get_mut();
-        let Some(body) = this.body.as_mut() else {
-            return std::task::Poll::Ready(());
-        };
-        this.end.producer.register(cx.waker());
-        let last = this.end.asked.load(Ordering::Acquire);
-        let settle = this.end.settle_asked.load(Ordering::Acquire);
-        let polled = if last || settle != this.settled {
-            poll_unbudgeted(cx, |cx| std::pin::Pin::new(&mut *body).poll(cx))
-        } else {
-            std::pin::Pin::new(body).poll(cx)
-        };
-        if last || polled.is_ready() {
-            this.finish();
-            return std::task::Poll::Ready(());
+        if let Some(body) = this.body.as_mut() {
+            this.end.producer.register(cx.waker());
+            let last = this.end.asked.load(Ordering::Acquire);
+            let settle = this.end.settle_asked.load(Ordering::Acquire);
+            let polled = if last || settle != this.settled {
+                poll_unbudgeted(cx, |cx| std::pin::Pin::new(&mut *body).poll(cx))
+            } else {
+                std::pin::Pin::new(body).poll(cx)
+            };
+            if !last && polled.is_pending() {
+                if settle != this.settled {
+                    this.settled = settle;
+                    this.end.settled.store(settle, Ordering::Release);
+                    this.end.waiter.wake();
+                }
+                return std::task::Poll::Pending;
+            }
+            this.end_body();
         }
-        if settle != this.settled {
-            this.settled = settle;
-            this.end.settled.store(settle, Ordering::Release);
-            this.end.waiter.wake();
+        if let Some(owed) = this.owed.as_mut() {
+            if owed.as_mut().poll(cx).is_pending() {
+                return std::task::Poll::Pending;
+            }
+            this.owed = None;
         }
-        std::task::Poll::Pending
+        this.finish();
+        std::task::Poll::Ready(())
     }
 }
 
 impl<F> Drop for UntilEnd<F> {
     fn drop(&mut self) {
+        self.body = None;
+        self.owed = None;
         self.finish();
     }
 }
@@ -1388,12 +1470,12 @@ impl MonitorFinishGuard {
     /// between the signal and the push would let the removal destroy the
     /// FINISH frame it was sent to announce.
     async fn reply(&mut self, tx: &ChannelTx, buf: Vec<u8>) {
-        let permit = tx.reserve(buf.len()).await;
+        let permit = tx.reserve(buf).await;
         if let Some(fin) = self.fin.take() {
             let _ = self.tx.send(fin);
         }
         if let Ok(permit) = permit {
-            permit.send(buf);
+            permit.send();
         }
     }
 }
@@ -1563,13 +1645,13 @@ impl ExecFinishGuard {
     /// reaches the writer through this method or not at all, so no site can
     /// enqueue a body while its own op is still marked `Executing`.
     async fn reply(mut self, tx: &ChannelTx, buf: Vec<u8>, success: bool) {
-        let permit = tx.reserve(buf.len()).await;
+        let permit = tx.reserve(buf).await;
         if let Some(mut fin) = self.fin.take() {
             fin.success = success;
             let _ = self.tx.send(fin);
         }
         if let Ok(permit) = permit {
-            permit.send(buf);
+            permit.send();
         }
     }
 
@@ -2239,8 +2321,8 @@ impl OpState {
         }
     }
 
-    /// Ask this op's producers to end; each [`OpEnded`] resolves after that
-    /// producer's last poll.
+    /// Ask this op's producers to end; each [`OpEnded`] resolves once that
+    /// producer has had its last poll and the frames it owed are queued.
     fn end_tasks(&self) -> impl Iterator<Item = OpEnded> + '_ {
         [self.monitor_end.as_deref(), self.data_task_end.as_deref()]
             .into_iter()
@@ -4429,14 +4511,30 @@ impl SrvTx {
     /// A hosted producer takes no queue slot: its frames are written
     /// before the writer polls anything else, and one writer pass holds at
     /// most one write of them ([`HostQueue::room`]).
-    async fn reserve(&self, len: usize) -> Result<TxPermit<'_>, ()> {
-        Ok(match self.sink {
+    ///
+    /// The reservation holds `frame` while it waits ([`Owed`]); `Err` hands it
+    /// back once the writer is gone.
+    async fn reserve(&self, frame: TxFrame) -> Result<TxPermit<'_>, TxFrame> {
+        let len = frame.len();
+        let owed = Owed {
+            tx: self,
+            frame: Some(frame),
+        };
+        let slot = match self.sink {
             TxSink::Hosted => {
                 self.host.room().await;
-                TxPermit::Hosted(&self.host, self.budget.acquire(len).await?)
+                self.budget
+                    .acquire(len)
+                    .await
+                    .map(|bytes| TxSlot::Hosted(&self.host, bytes))
             }
-            TxSink::Writer => TxPermit::Writer(self.reserve_rx(len).await?),
-        })
+            TxSink::Writer => self.reserve_rx(len).await.map(TxSlot::Writer),
+        };
+        let frame = owed.release();
+        match slot {
+            Ok(slot) => Ok(TxPermit { slot, frame }),
+            Err(()) => Err(frame),
+        }
     }
 
     /// Both bounds for a `len`-byte entry in `rx`: the bytes, then a slot.
@@ -4450,14 +4548,12 @@ impl SrvTx {
         &self,
         buf: impl Into<TxFrame>,
     ) -> Result<(), tokio::sync::mpsc::error::SendError<TxFrame>> {
-        let buf = buf.into();
-        match self.reserve(buf.len()).await {
-            Ok(permit) => {
-                permit.send(buf);
-                Ok(())
-            }
-            Err(()) => Err(tokio::sync::mpsc::error::SendError(buf)),
-        }
+        let permit = self
+            .reserve(buf.into())
+            .await
+            .map_err(tokio::sync::mpsc::error::SendError)?;
+        permit.send();
+        Ok(())
     }
 
     fn is_closed(&self) -> bool {
@@ -4913,20 +5009,24 @@ impl RxSlot<'_> {
     }
 }
 
-/// Both writer bounds held for a frame that has not been pushed yet
+/// Both writer bounds held for `frame`, which has not been pushed yet
 /// ([`SrvTx::reserve`]). Consuming it with [`Self::send`] is infallible and
 /// synchronous; dropping it unused returns them.
-enum TxPermit<'a> {
+struct TxPermit<'a> {
+    slot: TxSlot<'a>,
+    frame: TxFrame,
+}
+
+enum TxSlot<'a> {
     Writer(RxSlot<'a>),
     Hosted(&'a HostQueue, TxBytes),
 }
 
 impl TxPermit<'_> {
-    fn send(self, buf: impl Into<TxFrame>) {
-        let buf = buf.into();
-        match self {
-            Self::Writer(slot) => slot.send(buf, Outbound::Frame),
-            Self::Hosted(host, bytes) => host.push(Queued(buf, bytes)),
+    fn send(self) {
+        match self.slot {
+            TxSlot::Writer(slot) => slot.send(self.frame, Outbound::Frame),
+            TxSlot::Hosted(host, bytes) => host.push(Queued(self.frame, bytes)),
         }
     }
 }
@@ -4969,14 +5069,12 @@ impl ChannelTx {
         self.tx.send(buf).await
     }
 
-    /// [`SrvTx::reserve`] for a per-channel frame. The reservation carries
-    /// the channel's stat handle so the `statTx` count is still taken at the
-    /// single owner, at the moment the frame is pushed.
-    async fn reserve(&self, len: usize) -> Result<ChannelTxPermit<'_>, ()> {
-        Ok(ChannelTxPermit {
-            permit: self.tx.reserve(len).await?,
-            stat: self.stat.clone(),
-        })
+    /// [`SrvTx::reserve`] for a per-channel frame, charged to the channel's
+    /// `statTx` as [`Self::send`] charges it.
+    async fn reserve(&self, buf: impl Into<TxFrame>) -> Result<TxPermit<'_>, TxFrame> {
+        let buf = buf.into();
+        self.stat.add_tx(buf.len());
+        self.tx.reserve(buf).await
     }
 
     /// [`SrvTx::send_hosting`] for a subscriber emitting on this channel;
@@ -4998,20 +5096,6 @@ impl ChannelTx {
     /// Register MONITOR `ioid` in this channel's report.
     fn monitor_stat(&self, ioid: u32) -> crate::server_native::peers::MonitorStatSlot {
         self.stat.monitor(ioid)
-    }
-}
-
-/// [`TxPermit`] plus the channel whose `statTx` the frame counts against.
-struct ChannelTxPermit<'a> {
-    permit: TxPermit<'a>,
-    stat: Arc<crate::server_native::peers::ChannelStat>,
-}
-
-impl ChannelTxPermit<'_> {
-    fn send(self, buf: impl Into<TxFrame>) {
-        let buf = buf.into();
-        self.stat.add_tx(buf.len());
-        self.permit.send(buf);
     }
 }
 
@@ -25055,6 +25139,138 @@ mod tx_byte_budget_tests {
             Some(Ok(())) => panic!("a closed budget must not admit new frames"),
             None => panic!("closing the budget must wake and fail the parked sender"),
         }
+    }
+
+    /// A data-phase reply parked on a full writer queue, under an [`OpEnd`]
+    /// already asked to end, and the handle that asks.
+    fn reply_parked_on(
+        tx: &ChannelTx,
+        reply: Vec<u8>,
+    ) -> (
+        UntilEnd<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+        OpEnd,
+    ) {
+        let (fin_tx, _fin_rx) = mpsc::unbounded_channel();
+        let guard = ExecFinishGuard::new(
+            fin_tx,
+            ExecFinished {
+                sid: 5,
+                ioid: 77,
+                op_id: 1,
+                success: false,
+                scratch: None,
+            },
+        );
+        let tx = tx.clone();
+        let (end, state) = OpEnd::new();
+        let body: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+            Box::pin(async move { guard.reply(&tx, reply, true).await });
+        (UntilEnd::new(body, state), end)
+    }
+
+    /// An op ended while its reply waits for room in a full writer queue is
+    /// still owed that reply: the end waits for room as the reply did, and
+    /// the op counts as ended only once the reply is queued.
+    #[epics_macros_rs::epics_test]
+    async fn an_ended_reply_waits_for_room_in_a_full_writer_queue() {
+        use futures_util::future::poll_immediate;
+        let (srv_tx, mut wire_rx, _budget, _subscribers) = SrvTx::channel(1, 1 << 20);
+        let tx = ChannelTx::new(
+            srv_tx,
+            crate::server_native::peers::ChannelStat::new(String::new()),
+        );
+        tx.send(vec![0u8])
+            .await
+            .expect("the filler takes the only slot");
+        let (producer, end) = reply_parked_on(&tx, vec![1u8]);
+        let mut producer = std::pin::pin!(producer);
+        assert!(poll_immediate(producer.as_mut()).await.is_none());
+        let mut ended = std::pin::pin!(end.end());
+        assert!(
+            poll_immediate(producer.as_mut()).await.is_none(),
+            "the last poll leaves the reply owed, waiting for room"
+        );
+        assert!(
+            poll_immediate(ended.as_mut()).await.is_none(),
+            "an op whose reply is not queued has not ended"
+        );
+        let filler = wire_rx.recv().await.map(Outbound::into_frame);
+        assert_eq!(filler, Some(vec![0u8]));
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, producer)
+            .await
+            .expect("the owed reply takes the freed slot");
+        ended.await;
+        assert_eq!(
+            wire_rx.try_recv().ok().map(Outbound::into_frame),
+            Some(vec![1u8]),
+            "the reply is queued before the op counts as ended"
+        );
+    }
+
+    /// The wait for room ends with the writer: an ended op whose reply never
+    /// got room is gone once the writer is.
+    #[epics_macros_rs::epics_test]
+    async fn an_owed_reply_waits_no_longer_than_the_writer() {
+        use futures_util::future::poll_immediate;
+        let (srv_tx, wire_rx, budget, _subscribers) = SrvTx::channel(1, 1 << 20);
+        let tx = ChannelTx::new(
+            srv_tx,
+            crate::server_native::peers::ChannelStat::new(String::new()),
+        );
+        tx.send(vec![0u8])
+            .await
+            .expect("the filler takes the only slot");
+        let (producer, end) = reply_parked_on(&tx, vec![1u8]);
+        let mut producer = std::pin::pin!(producer);
+        assert!(poll_immediate(producer.as_mut()).await.is_none());
+        let ended = end.end();
+        assert!(
+            poll_immediate(producer.as_mut()).await.is_none(),
+            "the last poll leaves the reply owed, waiting for room"
+        );
+        drop(wire_rx);
+        drop(TxBudgetCloseGuard(budget));
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, producer)
+            .await
+            .expect("the owed reply gives up with the writer");
+        ended.await;
+    }
+
+    /// [`an_ended_reply_waits_for_room_in_a_full_writer_queue`] for a
+    /// subscriber the writer hosts, whose frames wait on the byte budget.
+    #[epics_macros_rs::epics_test]
+    async fn an_ended_subscriber_waits_for_budget_to_send_what_it_owes() {
+        use futures_util::future::poll_immediate;
+        let (tx, rx, _budget, subscribers) = SrvTx::channel(8, 64);
+        let mut queues = WriterQueues::new(rx, subscribers);
+        tx.send(vec![0u8; 50]).await.expect("most of the budget");
+        let (end, ()) = tx
+            .send_hosting(b"i".to_vec(), |tx| {
+                let task = async move {
+                    let _ = tx.send(vec![2u8; 30]).await;
+                    std::future::pending::<()>().await
+                };
+                (task, ())
+            })
+            .await;
+        let mut batch = WriteBatch::default();
+        let first = queues.rx.try_recv().ok();
+        queues.fill(first, &mut batch).await;
+        assert_eq!(batch.frames(), vec![vec![0u8; 50], b"i".to_vec()]);
+        let mut ended = std::pin::pin!(end.end());
+        queues.poll_subscribers().await;
+        assert!(
+            poll_immediate(ended.as_mut()).await.is_none(),
+            "a subscriber whose frame waits for the budget has not ended"
+        );
+        drop(batch);
+        queues.poll_subscribers().await;
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, ended)
+            .await
+            .expect("the owed frame takes the returned budget");
+        let mut batch = WriteBatch::default();
+        queues.fill(None, &mut batch).await;
+        assert_eq!(batch.frames(), vec![vec![2u8; 30]]);
     }
 }
 

@@ -1517,11 +1517,6 @@ const SEARCH_SEQ: u32 = 0x6669_6e64;
 /// caller's intent. Pure function so the production handlers and
 /// the unit tests share the formula and can't drift apart.
 ///
-/// - `Initial`: `current_bucket`, applied when the initial-search window
-///   flushes, not at Find time. pvxs `tickSearch(SearchKind::initial)`
-///   (src/client.cpp:1053-1063, 1146-1148) leaves `currentBucket` and
-///   `nSearch` alone and splices the channel into the bucket the next
-///   tick takes.
 /// - `Reconnect`: `current_bucket`. Mirrors pvxs `Channel::disconnect`
 ///   (src/client.cpp:213) which pushes the channel into
 ///   `searchBuckets[currentBucket + holdoff]` with `holdoff = 0` for
@@ -1559,15 +1554,15 @@ fn placement_bucket(current_bucket: usize, reason: SearchReason) -> usize {
 /// matters only at runtime when the bucket sizes are observable;
 /// the placement formula stays a pure function of bucket counts.
 ///
-/// `attempt` is 1-based (1 means "this is the first retransmit
-/// after the initial bucket-fire").
+/// `ninc` is pvxs's: 0 for a search that keeps its bucket, else the
+/// search's `nSearch` after the bump.
 fn cascade_smoothed_next(
     current_bucket: usize,
-    attempt: u32,
+    ninc: u32,
     bucket_sizes: impl Fn(usize) -> usize,
 ) -> usize {
-    let n_search = (attempt as usize).min(N_SEARCH_BUCKETS);
-    let next = (current_bucket + n_search) % N_SEARCH_BUCKETS;
+    let ninc = (ninc as usize).min(N_SEARCH_BUCKETS);
+    let next = (current_bucket + ninc) % N_SEARCH_BUCKETS;
     let nextnext = (next + 1) % N_SEARCH_BUCKETS;
     let next_n = bucket_sizes(next);
     let nextnext_n = bucket_sizes(nextnext);
@@ -1582,31 +1577,32 @@ fn cascade_smoothed_next(
     }
 }
 
-/// Single owner of a search's post-send retry decision: returns the
-/// `(next_bucket, next_n_search)` to requeue it with.
+/// Single owner of where every sent search waits for its next send, the
+/// initial burst's included: returns the `(next_bucket, next_n_search)` to
+/// requeue it with.
 ///
-/// pvxs `tickSearch(..., poked)` (src/client.cpp:1141-1160): on a poked tick (during
-/// the fast poke revolution) `ninc = 0`, so the channel keeps its accumulated
-/// `nSearch` backoff and is requeued into the SAME bucket — because
-/// `current_bucket` has already advanced, it waits for the fast revolution to
-/// wrap rather than becoming a fresh 1-bucket retry. On a normal tick `nSearch`
-/// is incremented first and the channel escalates forward by that count with
-/// cascade smoothing (src/client.cpp:1147-1154).
+/// pvxs `tickSearch` (src/client.cpp:1141-1160): an unpoked bucket tick
+/// (`backoff`) bumps `nSearch` and pushes the search that many buckets on;
+/// the initial burst and a poked tick keep `nSearch` and requeue it in the
+/// bucket it was sent from (`ninc = 0`) — after a poked tick that bucket
+/// comes round again only when the fast revolution wraps. Every requeue is
+/// cascade-smoothed, so a burst past 100 spills into the bucket after.
 fn rearm_after_send(
-    poked: bool,
+    backoff: bool,
     current_bucket: usize,
     n_search: u32,
     bucket_sizes: impl Fn(usize) -> usize,
 ) -> (usize, u32) {
-    if poked {
-        (current_bucket, n_search)
+    let next_n_search = if backoff {
+        n_search.saturating_add(1)
     } else {
-        let next_n_search = n_search.saturating_add(1);
-        (
-            cascade_smoothed_next(current_bucket, next_n_search, bucket_sizes),
-            next_n_search,
-        )
-    }
+        n_search
+    };
+    let ninc = if backoff { next_n_search } else { 0 };
+    (
+        cascade_smoothed_next(current_bucket, ninc, bucket_sizes),
+        next_n_search,
+    )
 }
 
 /// Deduplicate name-server targets, preserving first-seen order.
@@ -2178,7 +2174,7 @@ async fn run_engine(
                         let n_search = p.n_search;
                         let (next, next_n_search) = {
                             let bucket_sizes = |idx: usize| search_buckets[idx].len();
-                            rearm_after_send(poked, current_bucket, n_search, bucket_sizes)
+                            rearm_after_send(!poked, current_bucket, n_search, bucket_sizes)
                         };
                         // Update the pending's bucket/n_search BEFORE the
                         // push so the in-place state and the buckets agree.
@@ -2417,8 +2413,8 @@ impl UdpTransport {
 ///
 /// pvxs `tickSearch(SearchKind::initial)` (`src/client.cpp:1053-1170`): the
 /// channels that accrued during the [`INITIAL_SEARCH_DELAY`] window are
-/// broadcast once and spliced into `searchBuckets[currentBucket]` with
-/// `nSearch` still 0, so the next tick retransmits them. A sid that was
+/// broadcast once and requeued through [`rearm_after_send`] with `nSearch`
+/// still 0, so the next tick or the one after retransmits them. A sid that was
 /// deduped/cancelled, or whose caller dropped the responder during the
 /// window, is neither returned nor placed (its `pending` entry is gone, or
 /// its closed responder is left for `flush_expired_pending`), so no SEARCH
@@ -2431,7 +2427,6 @@ fn flush_initial_searches(
     current_bucket: usize,
 ) -> Vec<(u32, String)> {
     let now = Instant::now();
-    let bucket = placement_bucket(current_bucket, SearchReason::Initial);
     let mut entries: Vec<(u32, String)> = Vec::with_capacity(initial_pending.len());
     for sid in initial_pending.drain(..) {
         let Some(p) = pending.get_mut(&sid) else {
@@ -2441,6 +2436,10 @@ fn flush_initial_searches(
             continue;
         }
         reply_windows.open(sid, &mut p.responder, now);
+        let (bucket, n_search) = rearm_after_send(false, current_bucket, p.n_search, |i| {
+            search_buckets[i].len()
+        });
+        p.n_search = n_search;
         p.bucket = Some(bucket);
         search_buckets[bucket].push(sid);
         entries.push((sid, p.pv_name.clone()));
@@ -4923,13 +4922,41 @@ mod tests {
         }
     }
 
-    /// pvxs `tickSearch` re-buckets an initial search at `idx + nSearch`
-    /// with nSearch still 0 (src/client.cpp:1146-1149), so the next
-    /// tick retries a search the initial burst sent.
+    /// pvxs `tickSearch(SearchKind::initial)` requeues the burst at `idx`
+    /// with `nSearch` still 0 and smooths it (src/client.cpp:1141-1160): the
+    /// bucket the next tick takes holds at most 100 more than the one after.
     #[test]
-    fn placement_initial_uses_current_bucket() {
-        for current in 0..N_SEARCH_BUCKETS {
-            assert_eq!(placement_bucket(current, SearchReason::Initial), current);
+    fn the_initial_burst_spills_past_100_into_the_next_bucket() {
+        let current = N_SEARCH_BUCKETS - 1;
+        let mut awaiting = Vec::new();
+        let mut pending: HashMap<u32, Pending> = (0..300)
+            .map(|sid| {
+                let (tx, rx) = oneshot::channel::<SearchHit>();
+                awaiting.push(rx);
+                let p = Pending {
+                    pv_name: format!("PV{sid}"),
+                    responder: Responder::Single(tx.into()),
+                    n_search: 0,
+                    bucket: None,
+                };
+                (sid, p)
+            })
+            .collect();
+        let mut initial: Vec<u32> = (0..300).collect();
+        let mut buckets = vec![Vec::new(); N_SEARCH_BUCKETS];
+        let sent = flush_initial_searches(
+            &mut initial,
+            &mut pending,
+            &mut buckets,
+            &mut ReplyWindows::default(),
+            current,
+        );
+        assert_eq!(sent.len(), 300);
+        assert_eq!((buckets[current].len(), buckets[0].len()), (200, 100));
+        for (b, sids) in buckets.iter().enumerate() {
+            for sid in sids {
+                assert_eq!((pending[sid].bucket, pending[sid].n_search), (Some(b), 0));
+            }
         }
     }
 
@@ -5079,25 +5106,31 @@ mod tests {
         // Poked tick: attempt preserved, requeued into the same bucket
         // regardless of how large the accumulated backoff is.
         assert_eq!(
-            rearm_after_send(true, current, 7, no_imbalance),
+            rearm_after_send(false, current, 7, no_imbalance),
             (current, 7),
             "a poked tick keeps nSearch and requeues into the same bucket"
         );
         assert_eq!(
-            rearm_after_send(true, current, 1, no_imbalance),
+            rearm_after_send(false, current, 1, no_imbalance),
             (current, 1),
             "poked requeue is independent of attempt value"
+        );
+        let overloaded = |idx: usize| if idx == current { 101 } else { 0 };
+        assert_eq!(
+            rearm_after_send(false, current, 7, overloaded),
+            (current + 1, 7),
+            "a poked requeue is smoothed like any other"
         );
 
         // Normal tick: nSearch increments first, then escalates forward by the
         // incremented count.
         assert_eq!(
-            rearm_after_send(false, current, 7, no_imbalance),
+            rearm_after_send(true, current, 7, no_imbalance),
             ((current + 8) % N_SEARCH_BUCKETS, 8),
             "a normal tick increments nSearch and escalates the bucket"
         );
         assert_eq!(
-            rearm_after_send(false, current, 0, no_imbalance),
+            rearm_after_send(true, current, 0, no_imbalance),
             ((current + 1) % N_SEARCH_BUCKETS, 1),
             "first normal retry escalates one bucket forward"
         );

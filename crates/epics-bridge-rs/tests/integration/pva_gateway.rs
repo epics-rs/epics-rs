@@ -3293,23 +3293,21 @@ fn reload_pvlist(gw: &PvaGateway, text: &str) {
     )));
 }
 
-/// A reload that denies a name refuses the next GET of it, and ends the
-/// monitor open on it, as a revoked READ would, by the upstream's next
-/// update.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_reload_denying_a_name_refuses_its_get_and_ends_its_monitor() {
-    let (_us, us_addr, us_pv) = spawn_upstream("US:LIVE", 3.5);
-    let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\n").await;
-    let ds = gw.client_config();
-    assert_eq!(
-        get_double(ds.pvget_full("US:LIVE").await.expect("allowed get")),
-        3.5
-    );
+/// A client of `gw` whose monitor of `name` has delivered its first value,
+/// and the events the monitor delivers from then on.
+async fn monitoring(
+    gw: &PvaGateway,
+    name: &'static str,
+) -> (
+    PvaClient,
+    tokio::sync::mpsc::UnboundedReceiver<MonitorEvent>,
+) {
     let (seen, mut events) = tokio::sync::mpsc::unbounded_channel();
-    let monitor = ds.clone();
+    let client = gw.client_config();
+    let monitor = client.clone();
     tokio::spawn(async move {
         monitor
-            .pvmonitor_events("US:LIVE", None, MonitorEventMask::default(), move |ev| {
+            .pvmonitor_events(name, None, MonitorEventMask::default(), move |ev| {
                 let _ = seen.send(ev);
             })
             .await
@@ -3322,13 +3320,14 @@ async fn a_reload_denying_a_name_refuses_its_get_and_ends_its_monitor() {
     })
     .await
     .expect("the monitor's first value");
+    (client, events)
+}
 
-    reload_pvlist(&gw, ".* ALLOW\nUS:LIVE DENY\n");
-    ds.pvget_full("US:LIVE")
-        .await
-        .expect_err("a GET of the denied name");
-    us_pv.try_post(nt_double_value(4.5));
-    let after = tokio::time::timeout(FACT_BUDGET, async {
+/// The events up to and including the monitor's end.
+async fn until_ended(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<MonitorEvent>,
+) -> Vec<MonitorEvent> {
+    tokio::time::timeout(FACT_BUDGET, async {
         let mut after = Vec::new();
         while let Some(event) = events.recv().await {
             let ended = matches!(event, MonitorEvent::Finished | MonitorEvent::Disconnected);
@@ -3340,7 +3339,44 @@ async fn a_reload_denying_a_name_refuses_its_get_and_ends_its_monitor() {
         after
     })
     .await
-    .expect("the monitor outlived the reload");
+    .expect("the monitor outlived the change")
+}
+
+/// A reload that denies a name ends the monitor open on it at once, as a
+/// revoked READ would, though its upstream never posts again, and refuses
+/// the next GET of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_denying_a_name_ends_its_quiet_monitor_and_refuses_its_get() {
+    let (_us, us_addr, _pv) = spawn_upstream("US:LIVE", 3.5);
+    let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\n").await;
+    let (client, mut events) = monitoring(&gw, "US:LIVE").await;
+
+    reload_pvlist(&gw, ".* ALLOW\nUS:LIVE DENY\n");
+    let after = until_ended(&mut events).await;
+    assert!(matches!(after[..], [MonitorEvent::Finished]), "{after:?}");
+    client
+        .pvget_full("US:LIVE")
+        .await
+        .expect_err("a GET of the denied name");
+}
+
+/// An ACF that revokes READ ends the monitor open on a PV whose upstream
+/// never posts again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acf_revoking_read_ends_a_quiet_monitor() {
+    let (_us, us_addr, _pv) = spawn_upstream("US:QUIET", 1.5);
+    let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\n").await;
+    let (_client, mut events) = monitoring(&gw, "US:QUIET").await;
+
+    gw.source()
+        .set_acf(Some(
+            epics_base_rs::server::access_security::parse_acf(
+                "UAG(none) { nobody }\nASG(DEFAULT) {\n RULE(1, READ) { UAG(none) }\n}\n",
+            )
+            .unwrap(),
+        ))
+        .await;
+    let after = until_ended(&mut events).await;
     assert!(matches!(after[..], [MonitorEvent::Finished]), "{after:?}");
 }
 

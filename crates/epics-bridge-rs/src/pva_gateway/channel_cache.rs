@@ -260,14 +260,67 @@ struct Fanout {
     /// Raw MONITOR DATA bodies (`changed | value | overrun`), refcounted so
     /// every raw subscriber shares one allocation.
     tx_raw: broadcast::Sender<crate::pva_gateway::source::RawEvent>,
-    /// The cache's rights epoch ([`ChannelCache::rights_changed`]).
-    rights: Arc<AtomicU64>,
+    /// The cache's rights, whose changes this fan-out marks in its streams.
+    rights: Arc<Rights>,
+}
+
+/// A cache's access-rights epoch and the fan-outs that mark its moves: a
+/// move is marked in every live fan-out's streams at once
+/// ([`Rights::changed`]), so a monitor on an upstream that never posts again
+/// is re-checked too.
+#[derive(Default)]
+struct Rights {
+    epoch: AtomicU64,
+    /// Every live fan-out, by address: each leaves as it drops.
+    fanouts: parking_lot::Mutex<HashMap<usize, std::sync::Weak<Fanout>>>,
+}
+
+impl Rights {
+    fn now(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// A fan-out with room for `capacity` events in each stream, marking
+    /// this epoch's moves from now on.
+    fn fanout(self: &Arc<Self>, capacity: usize) -> Arc<Fanout> {
+        let fanout = Arc::new(Fanout::unmarked(capacity, self.clone()));
+        self.fanouts
+            .lock()
+            .insert(Fanout::key(&fanout), Arc::downgrade(&fanout));
+        fanout
+    }
+
+    /// The rights moved: every live fan-out marks it in its streams now.
+    fn changed(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        let live: Vec<Arc<Fanout>> = self
+            .fanouts
+            .lock()
+            .values()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect();
+        for fanout in live {
+            fanout.mark_rights();
+        }
+    }
+}
+
+impl Drop for Fanout {
+    fn drop(&mut self) {
+        self.rights.fanouts.lock().remove(&Fanout::key(self));
+    }
 }
 
 impl Fanout {
-    fn new(capacity: usize, rights: Arc<AtomicU64>) -> Self {
+    /// A fan-out no rights change reaches but through its own publishes.
+    #[cfg(test)]
+    fn new(capacity: usize, rights: Arc<Rights>) -> Self {
+        Self::unmarked(capacity, rights)
+    }
+
+    fn unmarked(capacity: usize, rights: Arc<Rights>) -> Self {
         let state = EntryState {
-            rights: rights.load(Ordering::Acquire),
+            rights: rights.now(),
             ..EntryState::default()
         };
         Self {
@@ -278,6 +331,23 @@ impl Fanout {
             tx_raw: broadcast::channel(capacity).0,
             rights,
         }
+    }
+
+    fn key(fanout: &Fanout) -> usize {
+        std::ptr::from_ref(fanout) as usize
+    }
+
+    /// Mark the latest rights change in both streams now, ordered with the
+    /// frames published around it.
+    fn mark_rights(&self) {
+        let _held = self.publish.lock();
+        let order = self
+            .state
+            .read()
+            .latest
+            .as_ref()
+            .map_or(epics_pva_rs::proto::ByteOrder::Little, |s| s.order);
+        mark_rights_change(self, order);
     }
 
     /// Make a new upstream subscription the live one, ending the previous.
@@ -680,14 +750,15 @@ fn apply_monitor_event(
 /// [`Fanout::publish`] and [`Fanout::end`] — routes through here so none
 /// can notify one stream and silently drop the other. Called under
 /// `publish`.
-/// Put a rights-change marker on both streams ahead of the frame published
-/// next, once the cache's rights epoch moved past the last marker sent: the
-/// frames published before it were posted under the rights they had, and the
+/// Put a rights-change marker on both streams once the cache's rights epoch
+/// moved past the last marker sent, by [`Rights::changed`] or, should it
+/// meet the move first, by the next publish ahead of its frame: the frames
+/// published before it were posted under the rights they had, and the
 /// downstream monitor re-checks read access at the marker, after them
 /// ([`epics_pva_rs::server_native::source::RightsChanges::InStream`]). Called
 /// under `publish`.
 fn mark_rights_change(fanout: &Fanout, byte_order: epics_pva_rs::proto::ByteOrder) {
-    let now = fanout.rights.load(Ordering::Acquire);
+    let now = fanout.rights.now();
     {
         let mut state = fanout.state.write();
         if state.rights == now {
@@ -1576,9 +1647,9 @@ pub struct ChannelCache {
     /// entry through [`Self::drop_entry`] / [`Self::flush`], the single
     /// removal owner.
     downstream: Arc<Downstream>,
-    /// Moved by [`Self::rights_changed`]; each fan-out marks it in its
-    /// streams ahead of the frame it publishes next.
-    rights: Arc<AtomicU64>,
+    /// Moved by [`Self::rights_changed`], which every live fan-out marks in
+    /// its streams.
+    rights: Arc<Rights>,
 }
 
 /// One cached channel's status row for the control report.
@@ -2036,7 +2107,7 @@ impl ChannelCache {
         pv_name: &str,
         pv_request: Option<PvField>,
     ) -> Arc<UpstreamEntry> {
-        let fanout = Arc::new(Fanout::new(BROADCAST_CAPACITY, self.rights.clone()));
+        let fanout = self.rights.fanout(BROADCAST_CAPACITY);
         let client = self.client.clone();
         // The downstream-forwarded pvRequest (if any) is re-cloned per
         // reconnect because each `pvmonitor_raw_frames_handle_with_request`
@@ -2184,10 +2255,11 @@ impl ChannelCache {
         }
     }
 
-    /// The access rights of a source this cache serves changed: each fan-out
-    /// marks the change in its streams ahead of the frame it publishes next.
+    /// The access rights of a source this cache serves changed: every
+    /// fan-out marks the change in its streams now, so each downstream
+    /// monitor re-checks read access whether or not its upstream posts again.
     pub(crate) fn rights_changed(&self) {
-        self.rights.fetch_add(1, Ordering::AcqRel);
+        self.rights.changed();
     }
 
     /// Downstream `channel` opened on `upstream`'s channel: until it
@@ -2292,7 +2364,7 @@ impl ChannelCache {
         let task = self.reactor.spawn(std::future::pending::<()>());
         let entry = Arc::new(UpstreamEntry {
             pv_name: pv_name.to_string(),
-            fanout: Arc::new(Fanout::new(4, self.rights.clone())),
+            fanout: self.rights.fanout(4),
             _monitor_task: AbortOnDrop(task.abort_handle()),
             drop_poke: parking_lot::Mutex::new(false),
             waiting: AtomicUsize::new(0),

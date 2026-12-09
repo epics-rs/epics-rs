@@ -16,6 +16,7 @@ mod a_connect_watcher_alone_follows_its_server_restart;
 mod a_failed_monitor_ack_keeps_the_queued_updates;
 mod a_flooded_monitor_keeps_delivering_beside_a_get;
 mod a_held_medium_callback_leaves_a_pva_client_answering;
+mod a_monitor_open_answers_its_init;
 mod a_monitor_stopped_while_connecting_ends;
 mod a_monitor_waiting_to_reconnect_ends_at_close;
 mod a_polling_loop_backs_off_like_a_monitor;

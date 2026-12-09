@@ -689,6 +689,7 @@ async fn br_r10_33_group_monitor_stamps_the_servers_negotiated_queue_size() {
         let seed = store
             .subscribe_seeded(checked, ctx, opts)
             .await
+            .expect("group monitor opens")
             .expect("group monitor subscribes");
         let initial = match first_update(seed).await.value.into_owned() {
             PvField::Structure(s) => s,
@@ -2308,6 +2309,7 @@ async fn group_monitor_seed_marks_the_negotiated_queue_size() {
     let seed = store
         .subscribe_seeded(checked, ctx, MonitorOptions::default())
         .await
+        .expect("group monitor opens")
         .expect("group monitor subscribes");
     let marked = first_update(seed)
         .await

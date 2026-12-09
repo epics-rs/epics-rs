@@ -25,8 +25,8 @@ use epics_pva_rs::pvdata::{
     FieldDesc, IntoScalarValue, PvField, RpcReply, ScalarType, ScalarValue, Value,
 };
 use epics_pva_rs::server_native::source::{
-    AccessChecked, ChannelContext, ChannelSource, MonitorOptions, MonitorStream, MonitorUpdate,
-    OpError, SourceRead, SubscriptionSeed,
+    AccessChecked, ChannelContext, ChannelSource, MonitorOpen, MonitorOptions, MonitorStream,
+    MonitorUpdate, OpError, SourceRead,
 };
 use epics_pva_rs::server_native::{PvaServer, SharedPV, SharedSource};
 use tokio::sync::{mpsc, oneshot};
@@ -1143,7 +1143,7 @@ impl ChannelSource for StatusRpcSource {
         checked: AccessChecked,
         ctx: ChannelContext,
         opts: MonitorOptions,
-    ) -> Option<SubscriptionSeed<MonitorUpdate>> {
+    ) -> MonitorOpen<MonitorUpdate> {
         self.pvs.subscribe_seeded(checked, ctx, opts).await
     }
 

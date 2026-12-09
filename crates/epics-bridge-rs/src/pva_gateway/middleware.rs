@@ -226,10 +226,8 @@ impl<S: ChannelSource> ChannelSource for ReadOnly<S> {
         checked: epics_pva_rs::server_native::source::AccessChecked,
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
-    ) -> Option<
-        epics_pva_rs::server_native::source::SubscriptionSeed<
-            epics_pva_rs::server_native::source::MonitorUpdate,
-        >,
+    ) -> epics_pva_rs::server_native::source::MonitorOpen<
+        epics_pva_rs::server_native::source::MonitorUpdate,
     > {
         self.inner.subscribe_seeded(checked, ctx, opts).await
     }
@@ -238,7 +236,7 @@ impl<S: ChannelSource> ChannelSource for ReadOnly<S> {
         checked: epics_pva_rs::server_native::source::AccessChecked,
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
-    ) -> Option<epics_pva_rs::server_native::source::SubscriptionSeed<RawMonitorEvent>> {
+    ) -> epics_pva_rs::server_native::source::MonitorOpen<RawMonitorEvent> {
         self.inner.subscribe_raw_seeded(checked, ctx, opts).await
     }
     // RPC is commonly state-mutating and pva2pva blocks
@@ -815,13 +813,11 @@ impl<S: ChannelSource> ChannelSource for Acl<S> {
         checked: epics_pva_rs::server_native::source::AccessChecked,
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
-    ) -> Option<
-        epics_pva_rs::server_native::source::SubscriptionSeed<
-            epics_pva_rs::server_native::source::MonitorUpdate,
-        >,
+    ) -> epics_pva_rs::server_native::source::MonitorOpen<
+        epics_pva_rs::server_native::source::MonitorUpdate,
     > {
         if !self.config.allowed(checked.pv_name().as_bytes()) {
-            return None;
+            return Ok(None);
         }
         self.inner.subscribe_seeded(checked, ctx, opts).await
     }
@@ -830,9 +826,9 @@ impl<S: ChannelSource> ChannelSource for Acl<S> {
         checked: epics_pva_rs::server_native::source::AccessChecked,
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
-    ) -> Option<epics_pva_rs::server_native::source::SubscriptionSeed<RawMonitorEvent>> {
+    ) -> epics_pva_rs::server_native::source::MonitorOpen<RawMonitorEvent> {
         if !self.config.allowed(checked.pv_name().as_bytes()) {
-            return None;
+            return Ok(None);
         }
         self.inner.subscribe_raw_seeded(checked, ctx, opts).await
     }
@@ -1642,20 +1638,18 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         checked: epics_pva_rs::server_native::source::AccessChecked,
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
-    ) -> Option<
-        epics_pva_rs::server_native::source::SubscriptionSeed<
-            epics_pva_rs::server_native::source::MonitorUpdate,
-        >,
+    ) -> epics_pva_rs::server_native::source::MonitorOpen<
+        epics_pva_rs::server_native::source::MonitorUpdate,
     > {
         let pv = checked.pv_name().to_string();
         let user = ctx.creds.account.clone();
         let host = ctx.creds.host.clone();
         let result = self.inner.subscribe_seeded(checked, ctx, opts).await;
         if self.audit_subscribe {
-            let outcome: Result<(), OpError> = if result.is_some() {
-                Ok(())
-            } else {
-                Err(OpError::failed(format!("PV '{pv}' not subscribable")))
+            let outcome: Result<(), OpError> = match &result {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => Err(OpError::failed(format!("PV '{pv}' not subscribable"))),
+                Err(e) => Err(e.clone()),
             };
             let mut ev = make_audit_event(&pv, &user, &host, &outcome);
             ev.event = AuditEventKind::Subscribe;
@@ -1668,16 +1662,16 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         checked: epics_pva_rs::server_native::source::AccessChecked,
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
-    ) -> Option<epics_pva_rs::server_native::source::SubscriptionSeed<RawMonitorEvent>> {
+    ) -> epics_pva_rs::server_native::source::MonitorOpen<RawMonitorEvent> {
         let pv = checked.pv_name().to_string();
         let user = ctx.creds.account.clone();
         let host = ctx.creds.host.clone();
         let result = self.inner.subscribe_raw_seeded(checked, ctx, opts).await;
         if self.audit_subscribe {
-            let outcome: Result<(), OpError> = if result.is_some() {
-                Ok(())
-            } else {
-                Err(OpError::failed(format!("PV '{pv}' not subscribable (raw)")))
+            let outcome: Result<(), OpError> = match &result {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => Err(OpError::failed(format!("PV '{pv}' not subscribable (raw)"))),
+                Err(e) => Err(e.clone()),
             };
             let mut ev = make_audit_event(&pv, &user, &host, &outcome);
             ev.event = AuditEventKind::Subscribe;
@@ -2191,10 +2185,8 @@ impl<S: ChannelSource> ChannelSource for GetHoldoff<S> {
         checked: epics_pva_rs::server_native::source::AccessChecked,
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
-    ) -> Option<
-        epics_pva_rs::server_native::source::SubscriptionSeed<
-            epics_pva_rs::server_native::source::MonitorUpdate,
-        >,
+    ) -> epics_pva_rs::server_native::source::MonitorOpen<
+        epics_pva_rs::server_native::source::MonitorUpdate,
     > {
         self.inner.subscribe_seeded(checked, ctx, opts).await
     }
@@ -2203,7 +2195,7 @@ impl<S: ChannelSource> ChannelSource for GetHoldoff<S> {
         checked: epics_pva_rs::server_native::source::AccessChecked,
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
-    ) -> Option<epics_pva_rs::server_native::source::SubscriptionSeed<RawMonitorEvent>> {
+    ) -> epics_pva_rs::server_native::source::MonitorOpen<RawMonitorEvent> {
         self.inner.subscribe_raw_seeded(checked, ctx, opts).await
     }
     async fn rpc(

@@ -533,6 +533,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-pva-rs",
+        "tests/integration/a_monitor_open_answers_its_init.rs",
+    ),
+    (
+        "epics-pva-rs",
         "tests/integration/a_put_resolves_after_its_monitor_callback.rs",
     ),
     (
@@ -595,6 +599,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     (
         "epics-pva-rs",
         "tests/integration/interop_pvxs_mods/field_projection.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/interop_pvxs_mods/monitor_refused_at_init.rs",
     ),
     (
         "epics-pva-rs",

@@ -2565,6 +2565,7 @@ async fn r18_28_gateway_monitor_seed_declares_whole_structure() {
             epics_pva_rs::server_native::MonitorOptions::default(),
         )
         .await
+        .expect("the gateway opens the monitor")
         .expect("the gateway must seed a monitor for a connectable upstream PV");
     let initial = seed
         .initial

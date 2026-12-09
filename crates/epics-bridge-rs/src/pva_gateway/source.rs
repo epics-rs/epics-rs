@@ -1950,17 +1950,17 @@ impl ChannelSource for GatewayChannelSource {
         checked: AccessChecked,
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
-    ) -> Option<
-        epics_pva_rs::server_native::source::SubscriptionSeed<
-            epics_pva_rs::server_native::source::MonitorUpdate,
-        >,
+    ) -> epics_pva_rs::server_native::source::MonitorOpen<
+        epics_pva_rs::server_native::source::MonitorUpdate,
     > {
-        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
+        let Some(name) = self.upstream_of(checked.pv_name(), Some(ctx.peer)) else {
+            return Ok(None);
+        };
         if !checked.allows_read() {
-            return None;
+            return Ok(None);
         }
         let checked_at = checked.acl_version();
-        let (initial, updates, rights_at) = self
+        let Some((initial, updates, rights_at)) = self
             .subscribe_inner(
                 self.cache.clone(),
                 &name,
@@ -1968,7 +1968,10 @@ impl ChannelSource for GatewayChannelSource {
                 opts.queue_size,
                 Some,
             )
-            .await?;
+            .await
+        else {
+            return Ok(None);
+        };
         // `subscribe_inner` already yields a `MonitorUpdate` stream that
         // carries the `type_changed` boundary; forward it as the
         // seed's update stream so the server's decoded loop emits MONITOR
@@ -1976,22 +1979,24 @@ impl ChannelSource for GatewayChannelSource {
         // The gateway suspends its single upstream subscription per
         // `(name, ctx)` cache layer via `notify_monitor_start`, not per
         // downstream op, so no per-op `MonitorGate` here.
-        Some(epics_pva_rs::server_native::source::SubscriptionSeed {
-            // The seed is the cache's merged upstream snapshot, declared
-            // whole-structure — pva2pva's `changedBitSet->set(0)` on the
-            // element it hands a starting MonitorUser (`moncache.cpp:304-312`),
-            // rendered as the canonical full leaf bitset because our encoder
-            // cannot emit the root bit. `channel_cache::monitor_seed` owns that
-            // rule; nothing here may re-declare it. Post-seed updates are the
-            // other rule — they carry the upstream event's own changed bitset
-            // through `MonitorUpdate::marked` (`moncache.cpp:142`).
-            initial,
-            updates: MonitorStream::Ring(updates),
-            on_start: None,
-            rights: epics_pva_rs::server_native::source::RightsChanges::InStream {
-                stale_check: rights_at != checked_at,
+        Ok(Some(
+            epics_pva_rs::server_native::source::SubscriptionSeed {
+                // The seed is the cache's merged upstream snapshot, declared
+                // whole-structure — pva2pva's `changedBitSet->set(0)` on the
+                // element it hands a starting MonitorUser (`moncache.cpp:304-312`),
+                // rendered as the canonical full leaf bitset because our encoder
+                // cannot emit the root bit. `channel_cache::monitor_seed` owns that
+                // rule; nothing here may re-declare it. Post-seed updates are the
+                // other rule — they carry the upstream event's own changed bitset
+                // through `MonitorUpdate::marked` (`moncache.cpp:142`).
+                initial,
+                updates: MonitorStream::Ring(updates),
+                on_start: None,
+                rights: epics_pva_rs::server_native::source::RightsChanges::InStream {
+                    stale_check: rights_at != checked_at,
+                },
             },
-        })
+        ))
     }
 
     /// Raw-path counterpart of [`Self::subscribe_seeded`]. Same cached
@@ -2003,36 +2008,41 @@ impl ChannelSource for GatewayChannelSource {
         checked: AccessChecked,
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
-    ) -> Option<
-        epics_pva_rs::server_native::source::SubscriptionSeed<
-            epics_pva_rs::server_native::RawMonitorEvent,
-        >,
+    ) -> epics_pva_rs::server_native::source::MonitorOpen<
+        epics_pva_rs::server_native::RawMonitorEvent,
     > {
-        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
+        let Some(name) = self.upstream_of(checked.pv_name(), Some(ctx.peer)) else {
+            return Ok(None);
+        };
         if !checked.allows_read() {
-            return None;
+            return Ok(None);
         }
         let checked_at = checked.acl_version();
-        let (initial, updates, rights_at) = self
+        let Some((initial, updates, rights_at)) = self
             .subscribe_raw_inner(
                 self.cache.clone(),
                 &name,
                 ctx.pv_request.as_ref(),
                 opts.queue_size,
             )
-            .await?;
-        Some(epics_pva_rs::server_native::source::SubscriptionSeed {
-            // Same contract as `subscribe_seeded`: the seed is whole-structure
-            // (`channel_cache::monitor_seed`). The raw path's seed is encoded
-            // through the decoded path, so it goes on the wire with exactly
-            // that bitset.
-            initial,
-            updates: MonitorStream::Ring(updates),
-            on_start: None,
-            rights: epics_pva_rs::server_native::source::RightsChanges::InStream {
-                stale_check: rights_at != checked_at,
+            .await
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            epics_pva_rs::server_native::source::SubscriptionSeed {
+                // Same contract as `subscribe_seeded`: the seed is whole-structure
+                // (`channel_cache::monitor_seed`). The raw path's seed is encoded
+                // through the decoded path, so it goes on the wire with exactly
+                // that bitset.
+                initial,
+                updates: MonitorStream::Ring(updates),
+                on_start: None,
+                rights: epics_pva_rs::server_native::source::RightsChanges::InStream {
+                    stale_check: rights_at != checked_at,
+                },
             },
-        })
+        ))
     }
 
     /// The gateway declares NO pipeline-window watermarks, and therefore

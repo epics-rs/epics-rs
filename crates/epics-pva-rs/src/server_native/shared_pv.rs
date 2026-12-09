@@ -2009,9 +2009,8 @@ impl super::source::ChannelSource for SharedSource {
         checked: super::source::AccessChecked,
         ctx: super::source::ChannelContext,
         opts: super::source::MonitorOptions,
-    ) -> impl std::future::Future<
-        Output = Option<super::source::SubscriptionSeed<super::source::MonitorUpdate>>,
-    > + Send {
+    ) -> impl std::future::Future<Output = super::source::MonitorOpen<super::source::MonitorUpdate>> + Send
+    {
         let _ = ctx;
         // pvxs `op->limit` (servermon.cpp:66,533-543): the negotiated per-op
         // limit — the server's default unless the client's
@@ -2026,13 +2025,14 @@ impl super::source::ChannelSource for SharedSource {
             None
         };
         async move {
-            let (initial, inbox) = pv.and_then(|p| p.subscribe_seeded(queue_limit))?;
-            Some(super::source::SubscriptionSeed {
-                initial: Some(initial),
-                updates: MonitorStream::Ring(inbox),
-                on_start: None,
-                rights: super::source::RightsChanges::Polled,
-            })
+            Ok(pv
+                .and_then(|p| p.subscribe_seeded(queue_limit))
+                .map(|(initial, inbox)| super::source::SubscriptionSeed {
+                    initial: Some(initial),
+                    updates: MonitorStream::Ring(inbox),
+                    on_start: None,
+                    rights: super::source::RightsChanges::Polled,
+                }))
         }
     }
 

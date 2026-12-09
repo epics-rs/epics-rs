@@ -1718,24 +1718,26 @@ impl ChannelSource for PvDatabaseSource {
         checked: epics_base_rs::server::access_security::AccessChecked,
         ctx: crate::server_native::ChannelContext,
         opts: crate::server_native::source::MonitorOptions,
-    ) -> Option<
-        crate::server_native::source::SubscriptionSeed<crate::server_native::source::MonitorUpdate>,
-    > {
-        let (updates, on_start) = self
+    ) -> crate::server_native::source::MonitorOpen<crate::server_native::source::MonitorUpdate>
+    {
+        let Some((updates, on_start)) = self
             .open_monitor(checked.clone(), ctx.clone(), opts, true)
-            .await?;
+            .await
+        else {
+            return Ok(None);
+        };
         // A record monitor's gate seeds it (see `open_monitor`); a mailbox
         // has no gate and is seeded by a read.
         let initial = match on_start {
             Some(_) => None,
             None => self.read_checked(checked, ctx).await,
         };
-        Some(crate::server_native::source::SubscriptionSeed {
+        Ok(Some(crate::server_native::source::SubscriptionSeed {
             initial,
             updates,
             on_start,
             rights: crate::server_native::source::RightsChanges::Polled,
-        })
+        }))
     }
 
     fn subscribe(
@@ -5542,6 +5544,8 @@ ASG(DEFAULT) {
         let seed = source
             .subscribe_seeded(checked, ctx, Default::default())
             .await
+            .ok()
+            .flatten()
             .expect("record subscribe");
         let gate = seed.on_start.expect("a record monitor carries a STOP gate");
         let mut rx = seed.updates;

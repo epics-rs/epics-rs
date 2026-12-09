@@ -42,7 +42,7 @@ use epics_base_rs::types::RecordName;
 use epics_pva_rs::codec::PvaCodec;
 use epics_pva_rs::proto::{ByteOrder, Command, PvaHeader, WriteExt, encode_string_into};
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
-use epics_pva_rs::server_native::source::{RightsChanges, SubscriptionSeed};
+use epics_pva_rs::server_native::source::{MonitorOpen, RightsChanges, SubscriptionSeed};
 use epics_pva_rs::server_native::{
     ChannelContext, ChannelControl, ChannelInvalidator, ChannelSource, MonitorOptions,
     MonitorStream, MonitorUpdate, OpError, PvaServer,
@@ -171,18 +171,18 @@ impl ChannelSource for Script {
         checked: AccessChecked,
         _: ChannelContext,
         _: MonitorOptions,
-    ) -> Option<SubscriptionSeed<MonitorUpdate>> {
+    ) -> MonitorOpen<MonitorUpdate> {
         let (tx, rx) = mpsc::channel(16);
         let mut held = self.held();
         held.monitor = Some(tx);
-        Some(SubscriptionSeed {
+        Ok(Some(SubscriptionSeed {
             initial: Some(value(1.0).into()),
             updates: rx.into(),
             on_start: None,
             rights: RightsChanges::InStream {
                 stale_check: self.gate.acl_version() != checked.acl_version(),
             },
-        })
+        }))
     }
 
     fn notify_channel_open(&self, _: &[u8], _: &ChannelContext, channel: &ChannelControl) {

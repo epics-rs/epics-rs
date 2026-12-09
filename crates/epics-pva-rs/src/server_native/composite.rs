@@ -806,7 +806,7 @@ impl ChannelSource for CompositeSource {
         }
     }
 
-    /// Single-seed MONITOR (the server's monitor START dispatch path):
+    /// Single-seed MONITOR (the server's monitor INIT path):
     /// resolve the owning inner source and forward to ITS
     /// `subscribe_seeded`, so a self-seeding inner (the PVA gateway's
     /// cached snapshot, a `SharedPV`'s atomic seed) supplies the
@@ -819,16 +819,16 @@ impl ChannelSource for CompositeSource {
         ctx: crate::server_native::source::ChannelContext,
         opts: crate::server_native::source::MonitorOptions,
     ) -> impl std::future::Future<
-        Output = Option<
-            crate::server_native::source::SubscriptionSeed<
-                crate::server_native::source::MonitorUpdate,
-            >,
+        Output = crate::server_native::source::MonitorOpen<
+            crate::server_native::source::MonitorUpdate,
         >,
     > + Send {
         let name = checked.pv_name().clone();
         let this = self.snapshot();
         async move {
-            let (src, inner_checked) = Self::resolve_checked(this, &name, &ctx).await?;
+            let Some((src, inner_checked)) = Self::resolve_checked(this, &name, &ctx).await else {
+                return Ok(None);
+            };
             src.subscribe_seeded(inner_checked, ctx, opts).await
         }
     }
@@ -840,16 +840,16 @@ impl ChannelSource for CompositeSource {
         ctx: crate::server_native::source::ChannelContext,
         opts: crate::server_native::source::MonitorOptions,
     ) -> impl std::future::Future<
-        Output = Option<
-            crate::server_native::source::SubscriptionSeed<
-                crate::server_native::source::RawMonitorEvent,
-            >,
+        Output = crate::server_native::source::MonitorOpen<
+            crate::server_native::source::RawMonitorEvent,
         >,
     > + Send {
         let name = checked.pv_name().clone();
         let this = self.snapshot();
         async move {
-            let (src, inner_checked) = Self::resolve_checked(this, &name, &ctx).await?;
+            let Some((src, inner_checked)) = Self::resolve_checked(this, &name, &ctx).await else {
+                return Ok(None);
+            };
             src.subscribe_raw_seeded(inner_checked, ctx, opts).await
         }
     }

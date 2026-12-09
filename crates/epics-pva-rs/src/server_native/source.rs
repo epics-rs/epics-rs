@@ -1449,8 +1449,8 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// before `connect()` sends the INIT reply, using the throwing
     /// `Value::as<T>()`. An option whose storage no `copyOut` arm converts
     /// raises `NoConvert`. The port splits the two halves of `onSubscribe`:
-    /// this check runs at INIT, while the subscription itself is opened at
-    /// START.
+    /// this check runs first, and the subscription itself is opened by
+    /// [`Self::subscribe_seeded`] once it passes.
     ///
     /// DEVIATION from C++, deliberate — CBUG-C2. In pvxs's QSRV sources
     /// (`ioc/singlesource.cpp:147`, `ioc/groupsource.cpp:399`) that `NoConvert`
@@ -1603,8 +1603,8 @@ pub trait ChannelSource: Send + Sync + 'static {
         self.subscribe_raw_checked(checked, ctx)
     }
 
-    /// **Single MONITOR seed owner.** The server's monitor START
-    /// dispatch calls this (not [`Self::subscribe_checked_opts_marked`]
+    /// **Single MONITOR seed owner.** The server's monitor INIT
+    /// calls this (not [`Self::subscribe_checked_opts_marked`]
     /// directly) so the connect-time seed and the post-seed update
     /// stream come back together as one [`SubscriptionSeed`]; the server
     /// emits `initial` then drains `updates` and never issues its own
@@ -1622,23 +1622,32 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// atomically with subscriber registration (the PVA gateway's shared
     /// upstream-monitor `snapshot`) overrides this to return both from
     /// one critical section.
+    ///
+    /// The server opens the subscription at the op's INIT and answers the
+    /// INIT with how it went, as a pvxs `onSubscribe` does through
+    /// `connect()` or `error()`: `Err` refuses the op with that error, and
+    /// `Ok(None)`, a subscription the source did not open, refuses it with
+    /// pvxs's `Monitor Create implied error` (`servermon.cpp:393-395`).
     fn subscribe_seeded(
         &self,
         checked: AccessChecked,
         ctx: ChannelContext,
         opts: MonitorOptions,
-    ) -> impl std::future::Future<Output = Option<SubscriptionSeed<MonitorUpdate>>> + Send {
+    ) -> impl std::future::Future<Output = MonitorOpen<MonitorUpdate>> + Send {
         async move {
-            let updates = self
+            let Some(updates) = self
                 .subscribe_checked_opts_marked(checked.clone(), ctx.clone(), opts)
-                .await?;
+                .await
+            else {
+                return Ok(None);
+            };
             let initial = self.read_checked(checked, ctx).await;
-            Some(SubscriptionSeed {
+            Ok(Some(SubscriptionSeed {
                 initial,
                 updates,
                 on_start: None,
                 rights: RightsChanges::Polled,
-            })
+            }))
         }
     }
 
@@ -1646,25 +1655,29 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// a decoded [`SourceRead`] seed (the server encodes the START frame
     /// through the regular path even on the raw path) plus the raw
     /// update stream. Default seeds via [`Self::read_checked`] and
-    /// delegates the stream to [`Self::subscribe_raw_checked_opts`];
-    /// returns `None` when the source exposes no raw path.
+    /// delegates the stream to [`Self::subscribe_raw_checked_opts`].
+    /// `Ok(None)` is a source with no raw path, for which the server opens
+    /// [`Self::subscribe_seeded`] instead; `Err` refuses the op's INIT.
     fn subscribe_raw_seeded(
         &self,
         checked: AccessChecked,
         ctx: ChannelContext,
         opts: MonitorOptions,
-    ) -> impl std::future::Future<Output = Option<SubscriptionSeed<RawMonitorEvent>>> + Send {
+    ) -> impl std::future::Future<Output = MonitorOpen<RawMonitorEvent>> + Send {
         async move {
-            let updates = self
+            let Some(updates) = self
                 .subscribe_raw_checked_opts(checked.clone(), ctx.clone(), opts)
-                .await?;
+                .await
+            else {
+                return Ok(None);
+            };
             let initial = self.read_checked(checked, ctx).await;
-            Some(SubscriptionSeed {
+            Ok(Some(SubscriptionSeed {
                 initial,
                 updates,
                 on_start: None,
                 rights: RightsChanges::Polled,
-            })
+            }))
         }
     }
 
@@ -2823,6 +2836,10 @@ pub struct SubscriptionSeed<T> {
     pub rights: RightsChanges,
 }
 
+/// A source's answer to a MONITOR's subscription open
+/// ([`ChannelSource::subscribe_seeded`]), which the op's INIT reply carries.
+pub type MonitorOpen<T> = Result<Option<SubscriptionSeed<T>>, OpError>;
+
 /// How a subscription learns that its source's access rights changed
 /// ([`AccessGate::bump_acl_version`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3118,15 +3135,13 @@ pub trait ChannelSourceObj: Send + Sync {
         Box<dyn std::future::Future<Output = Option<MonitorStream<RawMonitorEvent>>> + Send + 'a>,
     >;
     /// dyn forwarder for the single-seed cooked MONITOR. The server's
-    /// monitor START dispatch uses this.
+    /// monitor INIT uses this.
     fn subscribe_seeded<'a>(
         &'a self,
         checked: AccessChecked,
         ctx: ChannelContext,
         opts: MonitorOptions,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Option<SubscriptionSeed<MonitorUpdate>>> + Send + 'a>,
-    >;
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = MonitorOpen<MonitorUpdate>> + Send + 'a>>;
     /// dyn forwarder for the single-seed raw MONITOR fast path.
     fn subscribe_raw_seeded<'a>(
         &'a self,
@@ -3134,9 +3149,7 @@ pub trait ChannelSourceObj: Send + Sync {
         ctx: ChannelContext,
         opts: MonitorOptions,
     ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Option<SubscriptionSeed<RawMonitorEvent>>> + Send + 'a,
-        >,
+        Box<dyn std::future::Future<Output = MonitorOpen<RawMonitorEvent>> + Send + 'a>,
     >;
     fn rpc<'a>(
         &'a self,
@@ -3412,9 +3425,8 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
         checked: AccessChecked,
         ctx: ChannelContext,
         opts: MonitorOptions,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Option<SubscriptionSeed<MonitorUpdate>>> + Send + 'a>,
-    > {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = MonitorOpen<MonitorUpdate>> + Send + 'a>>
+    {
         Box::pin(<Self as ChannelSource>::subscribe_seeded(
             self, checked, ctx, opts,
         ))
@@ -3425,9 +3437,7 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
         ctx: ChannelContext,
         opts: MonitorOptions,
     ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Option<SubscriptionSeed<RawMonitorEvent>>> + Send + 'a,
-        >,
+        Box<dyn std::future::Future<Output = MonitorOpen<RawMonitorEvent>> + Send + 'a>,
     > {
         Box::pin(<Self as ChannelSource>::subscribe_raw_seeded(
             self, checked, ctx, opts,

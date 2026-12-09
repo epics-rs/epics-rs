@@ -871,7 +871,7 @@ impl Channel for BridgeChannel {
         // is stale: `SingleInfo` already sets the mask
         // (`singlesrcsubscriptionctx.h:29`).
         let full = snapshot_to_pv_structure(&snapshot, self.nt_type, rec.qtime_nsec_mask());
-        Ok(pvif::filter_by_request(&full, request))
+        Ok(pvif::filter_owned_by_request(full, request))
     }
 
     async fn put(&self, value: &PvStructure) -> BridgeResult<()> {

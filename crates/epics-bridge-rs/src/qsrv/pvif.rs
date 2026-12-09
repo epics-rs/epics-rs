@@ -1152,13 +1152,27 @@ pub fn pv_structure_to_epics(pv: &PvStructure) -> Option<EpicsValue> {
 ///
 /// Corresponds to C++ QSRV's pvRequest mask handling.
 pub fn filter_by_request(pv: &PvStructure, request: &PvStructure) -> PvStructure {
-    // Look for "field" sub-structure in request
-    let field_spec = match request.get_field("field") {
-        Some(PvField::Structure(s)) => s,
-        _ => return pv.clone(), // No field filter, return everything
-    };
+    match request_field_spec(request) {
+        Some(spec) => filter_by_spec(pv, spec),
+        None => pv.clone(),
+    }
+}
 
-    filter_by_spec(pv, field_spec)
+/// [`filter_by_request`] for a value the caller gives up: a request that
+/// selects everything hands `pv` back as it is.
+pub fn filter_owned_by_request(pv: PvStructure, request: &PvStructure) -> PvStructure {
+    match request_field_spec(request) {
+        Some(spec) => filter_by_spec(&pv, spec),
+        None => pv,
+    }
+}
+
+/// The request's `field` spec, `None` when it selects everything.
+fn request_field_spec(request: &PvStructure) -> Option<&PvStructure> {
+    match request.get_field("field") {
+        Some(PvField::Structure(spec)) if !spec.fields.is_empty() => Some(spec),
+        _ => None,
+    }
 }
 
 /// Recursively filter `pv` by the given field spec.
@@ -1167,7 +1181,6 @@ pub fn filter_by_request(pv: &PvStructure, request: &PvStructure) -> PvStructure
 /// to keep. An empty child structure means "include this field entirely".
 /// A non-empty child structure recursively filters that sub-field.
 fn filter_by_spec(pv: &PvStructure, spec: &PvStructure) -> PvStructure {
-    // Empty spec → return everything (passthrough)
     if spec.fields.is_empty() {
         return pv.clone();
     }
@@ -2230,6 +2243,43 @@ mod tests {
         let req = PvStructure::new("");
         let filtered = filter_by_request(&pv, &req);
         assert_eq!(filtered.fields.len(), pv.fields.len());
+    }
+
+    /// The owned filter answers every request as the borrowing one does,
+    /// and a request that selects everything gets the value itself back.
+    #[test]
+    fn filter_owned_by_request_matches_filter_by_request() {
+        let pv = snapshot_to_nt_scalar(&test_snapshot(EpicsValue::Double(1.0)), 0);
+        let request = |spec: Option<PvStructure>| {
+            let mut req = PvStructure::new("");
+            if let Some(spec) = spec {
+                req.fields.push(("field".into(), PvField::Structure(spec)));
+            }
+            req
+        };
+        let mut value_only = PvStructure::new("");
+        value_only
+            .fields
+            .push(("value".into(), PvField::Structure(PvStructure::new(""))));
+        for req in [
+            request(None),
+            request(Some(PvStructure::new(""))),
+            request(Some(value_only)),
+        ] {
+            assert_eq!(
+                filter_owned_by_request(pv.clone(), &req),
+                filter_by_request(&pv, &req)
+            );
+        }
+
+        let whole = pv.clone();
+        let members = whole.fields.as_ptr();
+        assert_eq!(
+            filter_owned_by_request(whole, &request(None))
+                .fields
+                .as_ptr(),
+            members
+        );
     }
 
     #[test]

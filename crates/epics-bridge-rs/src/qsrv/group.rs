@@ -2197,7 +2197,7 @@ impl super::provider::Channel for GroupChannel {
         // pvRequest can override the group default atomicity.
         let atomic = super::channel::atomic_from_pv_request(request).unwrap_or(self.def.atomic);
         let full = self.read_group_atomic(atomic).await?;
-        Ok(pvif::filter_by_request(&full, request))
+        Ok(pvif::filter_owned_by_request(full, request))
     }
 
     async fn put(&self, value: &PvStructure) -> BridgeResult<()> {

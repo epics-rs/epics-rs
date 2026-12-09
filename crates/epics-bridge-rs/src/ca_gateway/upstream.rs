@@ -985,7 +985,10 @@ struct PvTask {
 
 #[cfg(tokio_backend)]
 impl PvTask {
-    async fn run(mut self, events: broadcast::Receiver<ConnectionEvent>) {
+    /// The task, borrowing the PV's state from the future that owns it: an
+    /// `async fn` taking `self` would hold it twice, as its argument and as
+    /// the local it moves that into.
+    async fn run(&mut self, events: broadcast::Receiver<ConnectionEvent>) {
         let mut waits = Waits {
             due: Due::new(),
             connection: Armed::new(next_connection(events)),
@@ -1008,38 +1011,39 @@ impl PvTask {
             let input =
                 std::future::poll_fn(|cx| self.poll_input(&mut waits, &mut round, cx)).await;
             match input {
-                // The connection and refresh paths are boxed: their futures,
-                // a revival's control get above all, would otherwise size
-                // every PV's task.
+                // The connection, refresh, retry and wants paths are boxed:
+                // their futures, a revival's control get above all, would
+                // otherwise size every PV's task.
                 Input::Connection(event) => {
                     if !Box::pin(self.connection(event)).await {
                         break;
                     }
                 }
-                Input::Value(result) => match result {
-                    Some(Ok(snapshot)) => self.value_event(snapshot).await,
-                    // A CA subscription survives a disconnect: it parks
-                    // one `Disconnected` here and resumes with the circuit.
-                    // That death drops the subscription, so an event the
-                    // server held across an unresponsive window lands on
-                    // a cancelled subid. Any other error is a lost update.
-                    Some(Err(_)) => {}
-                    // The subscription itself ended within this life —
-                    // cancelled, or the CA coordinator shut down:
-                    // re-subscribe after the backoff.
-                    None => {
-                        self.value.monitor = None;
-                        self.value.back_off();
-                    }
-                },
+                Input::Value(Some(Ok(snapshot))) => {
+                    let alarm_changed = self.cache_value(&snapshot).await;
+                    self.post_value(snapshot, alarm_changed);
+                }
+                // A CA subscription survives a disconnect: it parks one
+                // `Disconnected` here and resumes with the circuit. That
+                // death drops the subscription, so an event the server held
+                // across an unresponsive window lands on a cancelled subid.
+                // Any other error is a lost update.
+                Input::Value(Some(Err(_))) => {}
+                // The subscription itself ended within this life — cancelled,
+                // or the CA coordinator shut down: re-subscribe after the
+                // backoff.
+                Input::Value(None) => {
+                    self.value.monitor = None;
+                    self.value.back_off();
+                }
                 Input::Property(result) => self.property_event(result),
                 Input::Log(result) => self.log_event(result).await,
                 Input::Refreshed(result, initial) => {
                     self.refresh = None;
                     Box::pin(self.property_refreshed((result, initial))).await;
                 }
-                Input::Retry => self.retry().await,
-                Input::WantsChanged => self.follow_wants().await,
+                Input::Retry => Box::pin(self.retry()).await,
+                Input::WantsChanged => Box::pin(self.follow_wants()).await,
                 Input::ValueReleased => self.value.hold = Hold::default(),
                 Input::PropertyReleased => self.property.hold = Hold::default(),
             }
@@ -1368,14 +1372,20 @@ impl PvTask {
         }
     }
 
-    /// C `eventCB` (gatePv.cc:1432-1459): the value event goes to the
-    /// gateway cache and the shadow PV — readying a pending one.
-    async fn value_event(&mut self, snapshot: Snapshot) {
+    /// The gateway cache's half of C `eventCB` (gatePv.cc:1432-1459):
+    /// whether the event changed the alarm. It borrows the snapshot, so the
+    /// task's future holds the event once while this waits on the cache.
+    async fn cache_value(&self, snapshot: &Snapshot) -> bool {
         self.stats.record_event();
-        let alarm_changed = match self.cache.read().await.get(&self.name) {
+        match self.cache.read().await.get(&self.name) {
             Some(entry) => entry.write().await.update(snapshot.clone()),
             None => true,
-        };
+        }
+    }
+
+    /// The shadow PV's half of C `eventCB`: the value event goes to it —
+    /// readying a pending one.
+    fn post_value(&mut self, snapshot: Snapshot, alarm_changed: bool) {
         // A pending life's first event readies the PV; the next ones post to
         // it.
         let Some(snapshot) = self.offer(snapshot, false) else {
@@ -2232,35 +2242,34 @@ impl UpstreamManager {
         };
         let wants = (!cached || self.archive).then(Arc::<Wants>::default);
         let (value_hold, property_hold) = self.holds();
+        let mut pv_task = PvTask {
+            channel: Arc::downgrade(&channel),
+            name: RecordName::from(served_name),
+            cache: self.cache.clone(),
+            db: self.shadow_db.clone(),
+            life,
+            retired: None,
+            notifier: self.access_notifier.clone(),
+            beacon_anomaly: self.write_env.beacon_anomaly.clone(),
+            ctrl_timeout: self.metadata_seed_timeout,
+            shown: initial_rights,
+            cached,
+            stats: self.write_env.stats.clone(),
+            event_mask: self.event_mask,
+            archive: self.archive,
+            value: Follower::new(cached, value, value_hold),
+            property: Follower::new(cached, property, property_hold),
+            log: Follower::unwanted(),
+            log_initial: false,
+            refresh: None,
+            initial_property: true,
+            seed_succeeded,
+            wants: wants.clone(),
+            reactor: self.reactor.clone(),
+        };
         let task = AbortOnDrop(
-            self.reactor.spawn(
-                PvTask {
-                    channel: Arc::downgrade(&channel),
-                    name: RecordName::from(served_name),
-                    cache: self.cache.clone(),
-                    db: self.shadow_db.clone(),
-                    life,
-                    retired: None,
-                    notifier: self.access_notifier.clone(),
-                    beacon_anomaly: self.write_env.beacon_anomaly.clone(),
-                    ctrl_timeout: self.metadata_seed_timeout,
-                    shown: initial_rights,
-                    cached,
-                    stats: self.write_env.stats.clone(),
-                    event_mask: self.event_mask,
-                    archive: self.archive,
-                    value: Follower::new(cached, value, value_hold),
-                    property: Follower::new(cached, property, property_hold),
-                    log: Follower::unwanted(),
-                    log_initial: false,
-                    refresh: None,
-                    initial_property: true,
-                    seed_succeeded,
-                    wants: wants.clone(),
-                    reactor: self.reactor.clone(),
-                }
-                .run(conn_rx),
-            ),
+            self.reactor
+                .spawn(async move { pv_task.run(conn_rx).await }),
         );
 
         // subscription dedup keys on `served_name` so a
@@ -5314,18 +5323,16 @@ ASG(NewGroup) {
         // so a pending life's first event waits unread.
         let (events, events_rx) = broadcast::channel(8);
         let (release_value, value_hold) = epics_base_rs::runtime::sync::oneshot::channel();
-        let task = tokio::spawn(
-            played_task(
-                Arc::downgrade(&channel),
-                name,
-                cache.clone(),
-                db.clone(),
-                ShadowLife::Alive(0),
-                Follower::new(true, Some(first), Some(value_hold)),
-                Follower::new(false, None, None),
-            )
-            .run(events_rx),
+        let mut pv_task = played_task(
+            Arc::downgrade(&channel),
+            name,
+            cache.clone(),
+            db.clone(),
+            ShadowLife::Alive(0),
+            Follower::new(true, Some(first), Some(value_hold)),
+            Follower::new(false, None, None),
         );
+        let task = tokio::spawn(async move { pv_task.run(events_rx).await });
         monitors(1, "the first life's monitor").await;
 
         let parked_get = |pv: Arc<epics_base_rs::server::pv::ProcessVariable>| {
@@ -5501,18 +5508,16 @@ ASG(NewGroup) {
             .expect("the first life's property monitor");
 
         let (events, events_rx) = broadcast::channel(8);
-        let task = tokio::spawn(
-            played_task(
-                Arc::downgrade(&channel),
-                name,
-                cache.clone(),
-                db.clone(),
-                ShadowLife::Alive(0),
-                Follower::new(false, None, None),
-                Follower::new(true, Some(first), None),
-            )
-            .run(events_rx),
+        let mut pv_task = played_task(
+            Arc::downgrade(&channel),
+            name,
+            cache.clone(),
+            db.clone(),
+            ShadowLife::Alive(0),
+            Follower::new(false, None, None),
+            Follower::new(true, Some(first), None),
         );
+        let task = tokio::spawn(async move { pv_task.run(events_rx).await });
 
         events.send(ConnectionEvent::Disconnected).unwrap();
         until("the death removes the PV", || db.find_pv(name).is_none()).await;
@@ -5611,7 +5616,7 @@ ASG(NewGroup) {
         // Its first event refreshes, as a revival's does.
         task.initial_property = false;
         let (_events, events_rx) = broadcast::channel(8);
-        let task = tokio::spawn(task.run(events_rx));
+        let task = tokio::spawn(async move { task.run(events_rx).await });
 
         until(
             "the property event is applied under the value flood",

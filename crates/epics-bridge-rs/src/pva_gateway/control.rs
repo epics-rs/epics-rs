@@ -1182,9 +1182,7 @@ mod tests {
     }
 
     /// Both files load before either is swapped in: a pvlist that cannot be
-    /// read leaves the running ACF in place even when the ACF parses. A
-    /// pvlist never fails to parse, since a malformed line is skipped as C
-    /// ca-gateway skips it.
+    /// read leaves the running ACF in place even when the ACF parses.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn reload_rpc_with_an_unreadable_pvlist_keeps_the_running_acf() {

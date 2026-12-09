@@ -54,10 +54,11 @@
 //!   gateway, whose pvlist files are p4p's. ca-gateway also gives it to an
 //!   ASL without an integer prefix, where p4p refuses the file.
 
-// RTEMS-EXEC-MODEL-ALLOW(8): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(10): checked - these run and pass in the exec-backend
 // suite.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
 
 use epics_base_rs::types::RecordName;
@@ -100,6 +101,9 @@ pub struct PvListSyntax {
     pub order_line: OrderLine,
     pub repeated_pattern: RepeatedPattern,
     pub allow_commands: AllowCommands,
+    pub text: Text,
+    pub empty_file: EmptyFile,
+    pub host_lookup: HostLookup,
 }
 
 impl PvListSyntax {
@@ -113,6 +117,9 @@ impl PvListSyntax {
         order_line: OrderLine::Either,
         repeated_pattern: RepeatedPattern::Rule,
         allow_commands: AllowCommands::AllowPatternPv,
+        text: Text::Ascii,
+        empty_file: EmptyFile::NoRules,
+        host_lookup: HostLookup::AToIpAddr,
     };
     /// p4p's: `asl = int(parts[n] if len(parts)>n else '0')`
     /// (`asLib/pvlist.py`).
@@ -125,7 +132,184 @@ impl PvListSyntax {
         order_line: OrderLine::AllowDenyOnly,
         repeated_pattern: RepeatedPattern::Skipped,
         allow_commands: AllowCommands::Allow,
+        text: Text::Python,
+        empty_file: EmptyFile::AllowAll,
+        host_lookup: HostLookup::GetHostByName,
     };
+}
+
+/// What a file with no bytes in it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyFile {
+    /// ca-gateway's: no rules, so it serves no name.
+    NoRules,
+    /// p4p's: `.* ALLOW`, the rules it reads for no file
+    /// (`pvl or '.* ALLOW'`). A file of whitespace or comments is not empty.
+    AllowAll,
+}
+
+impl EmptyFile {
+    fn text(self, content: &[u8]) -> &[u8] {
+        match self {
+            Self::AllowAll if content.is_empty() => b".* ALLOW",
+            _ => content,
+        }
+    }
+}
+
+/// How a `DENY FROM` host resolves, and what one that does not does to the
+/// file. [`PvList::resolve_hosts`] reads it from the syntax the list was
+/// parsed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostLookup {
+    /// ca-gateway's libcom `aToIPAddr` with port 0 (`gateAs.cc:489-496`):
+    /// `010.0.0.1` is `10.0.0.1` and `1.2.3.4:5` is `1.2.3.4`. A host it
+    /// refuses is dropped from its rule with a warning, and a rule left
+    /// with no host denies every host (`gateAs.cc:504-507`, `:540-556`).
+    AToIpAddr,
+    /// p4p's `socket.gethostbyname`, `getaddrinfo` for an IPv4 address:
+    /// `010.0.0.1` is `inet_aton`'s `8.0.0.1` and `1.2.3.4:5` does not
+    /// resolve. A host that does not refuses the file, as p4p's
+    /// `readnproc` does (`gw.py`).
+    GetHostByName,
+}
+
+impl HostLookup {
+    fn address(self, host: &str) -> Option<std::net::Ipv4Addr> {
+        use epics_base_rs::runtime::socket;
+        match self {
+            Self::AToIpAddr => socket::a_to_ip_addr(host, 0).map(|(addr, _)| *addr.ip()),
+            Self::GetHostByName => socket::host_to_ip_addr(host).ok(),
+        }
+    }
+
+    fn unresolved(self, host: &str) -> BridgeResult<()> {
+        match self {
+            Self::AToIpAddr => {
+                tracing::warn!(
+                    hostname = %host,
+                    "pvlist DENY FROM: cannot resolve host name \
+                     — host dropped; if it is the rule's only host the \
+                     rule collapses to a global deny (matches C gateAs.cc:504-507, :540-556)"
+                );
+                Ok(())
+            }
+            Self::GetHostByName => Err(BridgeError::GroupConfigError(format!(
+                "DENY FROM host '{host}': cannot resolve"
+            ))),
+        }
+    }
+}
+
+/// Where a file breaks into lines and a line into words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Text {
+    /// ca-gateway's `fgets`, `strtok` and `strcasecmp`: a line ends at
+    /// `\n`, words lie between ASCII whitespace, a DENY's hosts between
+    /// commas too, and a command is read ignoring the case of ASCII letters.
+    Ascii,
+    /// p4p's `str.splitlines`, `strip`, `split` and `upper`: a line ends at
+    /// any Unicode line break, `\r\n` being one, words lie between Unicode
+    /// whitespace, `\x1c`-`\x1f` included, a comma is part of a word, and a
+    /// command is read in Unicode capitals, `alıas` and `aliaſ` being
+    /// `ALIAS`.
+    Python,
+}
+
+impl Text {
+    fn lines(self, content: &[u8]) -> Vec<&[u8]> {
+        let mut lines = Vec::new();
+        let mut start = 0;
+        for (at, c) in chars(content) {
+            if !self.ends_line(c) {
+                continue;
+            }
+            if self == Self::Python && c == '\n' && at == start && content[..at].ends_with(b"\r") {
+                start = at + 1;
+                continue;
+            }
+            lines.push(&content[start..at]);
+            start = at + c.len_utf8();
+        }
+        lines.push(&content[start..]);
+        lines
+    }
+
+    fn ends_line(self, c: char) -> bool {
+        match self {
+            Self::Ascii => c == '\n',
+            Self::Python => matches!(
+                c,
+                '\n'..='\r' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+            ),
+        }
+    }
+
+    fn is_space(self, c: char) -> bool {
+        match self {
+            Self::Ascii => c.is_ascii_whitespace(),
+            Self::Python => c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c),
+        }
+    }
+
+    fn word_spans(self, line: &[u8]) -> Vec<Range<usize>> {
+        let mut words = Vec::new();
+        let mut start = 0;
+        for (at, c) in chars(line) {
+            if self.is_space(c) {
+                if start < at {
+                    words.push(start..at);
+                }
+                start = at + c.len_utf8();
+            }
+        }
+        if start < line.len() {
+            words.push(start..line.len());
+        }
+        words
+    }
+
+    fn words(self, line: &[u8]) -> std::vec::IntoIter<&[u8]> {
+        let words: Vec<&[u8]> = self
+            .word_spans(line)
+            .into_iter()
+            .map(|w| &line[w])
+            .collect();
+        words.into_iter()
+    }
+
+    fn trim(self, line: &[u8]) -> &[u8] {
+        let words = self.word_spans(line);
+        match (words.first(), words.last()) {
+            (Some(first), Some(last)) => &line[first.start..last.end],
+            _ => &[],
+        }
+    }
+
+    fn hosts(self, word: &[u8]) -> impl Iterator<Item = &[u8]> {
+        word.split(move |b| self == Self::Ascii && *b == b',')
+            .filter(|host| !host.is_empty())
+    }
+
+    fn upper(self, word: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Ascii => word.to_ascii_uppercase(),
+            Self::Python => String::from_utf8_lossy(word).to_uppercase().into_bytes(),
+        }
+    }
+}
+
+/// The characters of `text` that are UTF-8, at their byte offsets.
+fn chars(text: &[u8]) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut at = 0;
+    text.utf8_chunks().flat_map(move |chunk| {
+        let start = at;
+        at += chunk.valid().len() + chunk.invalid().len();
+        chunk
+            .valid()
+            .char_indices()
+            .map(move |(i, c)| (start + i, c))
+    })
 }
 
 /// The commands that allow a pattern.
@@ -183,7 +367,7 @@ pub enum OrderLine {
 
 impl OrderLine {
     /// The order `line` sets, or `None` when it is not an ORDER line.
-    fn read(self, line: &[u8], lineno: usize) -> Option<BridgeResult<EvaluationOrder>> {
+    fn read(self, line: &[u8], lineno: usize, text: Text) -> Option<BridgeResult<EvaluationOrder>> {
         match self {
             // C ca-gateway does not special-case an "EVALUATION ORDER"
             // prefix: it tokenizes every line uniformly into a pattern token
@@ -199,14 +383,14 @@ impl OrderLine {
             // `ORDER ALLOW DENY` is still a normal rule line (pattern
             // "ORDER", keyword "ALLOW") exactly as in C.
             Self::Either => {
-                let mut head = words(line);
+                let mut head = text.words(line);
                 head.next();
                 head.next()
                     .is_some_and(|cmd| cmd.eq_ignore_ascii_case(b"ORDER"))
                     .then(|| parse_order_directive(head, lineno))
             }
             Self::AllowDenyOnly => {
-                let (first, second) = p4p_order_words(line)?;
+                let (first, second) = p4p_order_words(line, text)?;
                 Some(match (first, second) {
                     (b"ALLOW", b"DENY") => Ok(EvaluationOrder::AllowDeny),
                     (b"DENY", b"ALLOW") => {
@@ -229,18 +413,21 @@ impl OrderLine {
 }
 
 /// The two words of p4p's
-/// `^\s*EVALUATION\s+ORDER\s+([A-Z]+),\s+([A-Z]+)\s*$` on a stripped line.
-fn p4p_order_words(line: &[u8]) -> Option<(&[u8], &[u8])> {
-    fn after_space(text: &[u8]) -> Option<&[u8]> {
-        let rest = text.trim_ascii_start();
-        (rest.len() < text.len()).then_some(rest)
-    }
-    let capitals = |text: &[u8]| !text.is_empty() && text.iter().all(u8::is_ascii_uppercase);
-    let rest = after_space(line.strip_prefix(b"EVALUATION")?)?;
-    let rest = after_space(rest.strip_prefix(b"ORDER")?)?;
-    let comma = rest.iter().position(|b| *b == b',')?;
-    let first = &rest[..comma];
-    let second = after_space(&rest[comma + 1..])?;
+/// `^\s*EVALUATION\s+ORDER\s+([A-Z]+),\s+([A-Z]+)\s*$` on a line, `\s`
+/// being the file's whitespace: four words, the third ending in the comma.
+fn p4p_order_words(line: &[u8], text: Text) -> Option<(&[u8], &[u8])> {
+    let capitals = |word: &[u8]| !word.is_empty() && word.iter().all(u8::is_ascii_uppercase);
+    let mut words = text.words(line);
+    let (Some(b"EVALUATION"), Some(b"ORDER"), Some(first), Some(second), None) = (
+        words.next(),
+        words.next(),
+        words.next(),
+        words.next(),
+        words.next(),
+    ) else {
+        return None;
+    };
+    let first = first.strip_suffix(b",")?;
     (capitals(first) && capitals(second)).then_some((first, second))
 }
 
@@ -293,14 +480,14 @@ pub enum Comments {
 
 impl Comments {
     /// The line less its comment and surrounding whitespace.
-    fn strip(self, raw: &[u8]) -> &[u8] {
+    fn strip(self, raw: &[u8], text: Text) -> &[u8] {
         match self {
             Self::Anywhere => {
                 let end = raw.iter().position(|b| *b == b'#').unwrap_or(raw.len());
-                raw[..end].trim_ascii()
+                text.trim(&raw[..end])
             }
             Self::Leading => {
-                let line = raw.trim_ascii();
+                let line = text.trim(raw);
                 if line.starts_with(b"#") { &[] } else { line }
             }
         }
@@ -793,6 +980,7 @@ pub struct PvListMatch {
 #[derive(Debug)]
 pub struct PvList {
     order: EvaluationOrder,
+    host_lookup: HostLookup,
     entries: Vec<PvListEntry>,
     grants: RuleIndex,
     denies: RuleIndex,
@@ -952,12 +1140,21 @@ impl PolicyHost {
 
 impl PvList {
     pub fn new() -> Self {
-        Self::from_rules(EvaluationOrder::default(), Vec::new())
+        Self::from_rules(
+            EvaluationOrder::default(),
+            Vec::new(),
+            HostLookup::AToIpAddr,
+        )
     }
 
-    fn from_rules(order: EvaluationOrder, entries: Vec<PvListEntry>) -> Self {
+    fn from_rules(
+        order: EvaluationOrder,
+        entries: Vec<PvListEntry>,
+        host_lookup: HostLookup,
+    ) -> Self {
         Self {
             order,
+            host_lookup,
             grants: RuleIndex::new(&entries, PvListEntry::is_grant),
             denies: RuleIndex::new(&entries, PvListEntry::is_global_deny),
             host_denies: RuleIndex::new(&entries, PvListEntry::is_host_deny),
@@ -974,11 +1171,12 @@ impl PvList {
         &self.entries
     }
 
-    /// Resolve all `DENY FROM <hostname>` entries to IP address strings.
+    /// Resolve all `DENY FROM <hostname>` entries to IP address strings, as
+    /// the list's [`PvListSyntax::host_lookup`] says.
     ///
     /// Called **once after parsing** (before the `PvList` is put into
-    /// service). Mirrors C ca-gateway's `aToIPAddr` pass at pvlist load
-    /// time (`gateAs.cc:488–509`):
+    /// service). Under [`HostLookup::AToIpAddr`] it mirrors C ca-gateway's
+    /// `aToIPAddr` pass at pvlist load time (`gateAs.cc:488–509`):
     ///
     /// - Each token goes through libcom `aToIPAddr` with port 0 and is stored as
     ///   the dotted IPv4 address `ipAddrToDottedIP` prints, its `:port` cut off
@@ -995,10 +1193,14 @@ impl PvList {
     ///   ca-gateway (`USE_DENYFROM`), whose two-pass parser re-parses the
     ///   host-stripped line into the global `deny_list` (`gateAs.cc:540-556`).
     ///
+    /// Under [`HostLookup::GetHostByName`] a host is stored as the address
+    /// p4p's `socket.gethostbyname` returns, and the first that does not
+    /// resolve is the error, naming it, with the list left as it was.
+    ///
     /// After this call, every non-empty `from_hosts` vec contains only
     /// IP-address strings, so [`Self::is_host_denied`] can compare them
     /// directly against the TCP peer IP that callers pass.
-    pub async fn resolve_hosts(&mut self) {
+    pub async fn resolve_hosts(&mut self) -> BridgeResult<()> {
         let mut entries = self.entries.clone();
         for entry in &mut entries {
             if let PvListEntry::Deny { from_hosts, .. } = entry {
@@ -1008,12 +1210,8 @@ impl PvList {
                 let tokens = std::mem::take(from_hosts);
                 for token in tokens {
                     // Off the runtime: `hostToIPAddr` blocks in `getaddrinfo`.
-                    let lookup = token.clone();
-                    let ip = match tokio::task::spawn_blocking(move || {
-                        epics_base_rs::runtime::socket::a_to_ip_addr(&lookup, 0)
-                            .map(|(addr, _)| *addr.ip())
-                    })
-                    .await
+                    let (lookup, host) = (self.host_lookup, token.clone());
+                    let ip = match tokio::task::spawn_blocking(move || lookup.address(&host)).await
                     {
                         Ok(ip) => ip,
                         Err(e) => {
@@ -1022,17 +1220,13 @@ impl PvList {
                     };
                     match ip {
                         Some(ip) => from_hosts.push(ip.to_string()),
-                        None => tracing::warn!(
-                            hostname = %token,
-                            "pvlist DENY FROM: cannot resolve host name \
-                             — host dropped; if it is the rule's only host the \
-                             rule collapses to a global deny (matches C gateAs.cc:504-507, :540-556)"
-                        ),
+                        None => self.host_lookup.unresolved(&token)?,
                     }
                 }
             }
         }
-        *self = Self::from_rules(self.order, entries);
+        *self = Self::from_rules(self.order, entries, self.host_lookup);
+        Ok(())
     }
 
     /// Whether the put from `host` for PV `name` is denied by a host-
@@ -1181,9 +1375,10 @@ pub fn parse_pvlist(content: impl AsRef<[u8]>, syntax: PvListSyntax) -> BridgeRe
 
     // C reads the file with `fgets` and matches the pattern as `char`, so a
     // line is bytes.
-    let mut lines: Vec<(usize, &[u8])> = content
-        .as_ref()
-        .split(|b| *b == b'\n')
+    let mut lines: Vec<(usize, &[u8])> = syntax
+        .text
+        .lines(syntax.empty_file.text(content.as_ref()))
+        .into_iter()
         .enumerate()
         .collect();
     let bottom_up = syntax.repeated_pattern == RepeatedPattern::Skipped;
@@ -1192,12 +1387,12 @@ pub fn parse_pvlist(content: impl AsRef<[u8]>, syntax: PvListSyntax) -> BridgeRe
     }
     let mut granted: HashSet<&[u8]> = HashSet::new();
     for (lineno, raw) in lines {
-        let line = syntax.comments.strip(raw);
+        let line = syntax.comments.strip(raw, syntax.text);
         if line.is_empty() {
             continue;
         }
 
-        if let Some(read) = syntax.order_line.read(line, lineno + 1) {
+        if let Some(read) = syntax.order_line.read(line, lineno + 1, syntax.text) {
             // A malformed ORDER line is skipped and leaves `order` unchanged
             // (C falls through without reassigning `eval_order`,
             // gateAs.cc:593-597).
@@ -1215,7 +1410,7 @@ pub fn parse_pvlist(content: impl AsRef<[u8]>, syntax: PvListSyntax) -> BridgeRe
         // Pattern rule: pattern KEYWORD [args...]. A malformed rule (missing
         // keyword, bad regex, missing ALIAS target, unknown command) is
         // skipped, not fatal — C drops just that rule and keeps the rest.
-        let mut head = words(line);
+        let mut head = syntax.text.words(line);
         let pattern = head.next().unwrap_or_default();
         if bottom_up && head.next().is_some() && granted.contains(pattern) {
             continue;
@@ -1237,18 +1432,13 @@ pub fn parse_pvlist(content: impl AsRef<[u8]>, syntax: PvListSyntax) -> BridgeRe
         entries.reverse();
     }
 
-    Ok(PvList::from_rules(order, entries))
+    Ok(PvList::from_rules(order, entries, syntax.host_lookup))
 }
 
 /// Parse a `.pvlist` file from disk.
 pub fn parse_pvlist_file(path: &Path, syntax: PvListSyntax) -> BridgeResult<PvList> {
     let content = std::fs::read(path)?;
     parse_pvlist(&content, syntax)
-}
-
-fn words(line: &[u8]) -> impl Iterator<Item = &[u8]> {
-    line.split(u8::is_ascii_whitespace)
-        .filter(|t| !t.is_empty())
 }
 
 /// A token the gateway keeps as text (a host or an access-security group
@@ -1281,7 +1471,7 @@ fn parse_rule(
     syntax: PvListSyntax,
     escapes: &mut CaGatewayEscapes,
 ) -> BridgeResult<PvListEntry> {
-    let mut tokens = words(line);
+    let mut tokens = syntax.text.words(line);
 
     let pattern_str = tokens
         .next()
@@ -1292,7 +1482,7 @@ fn parse_rule(
 
     let pattern = syntax.patterns.compile(pattern_str, lineno, escapes)?;
 
-    match keyword.to_ascii_uppercase().as_slice() {
+    match syntax.text.upper(keyword).as_slice() {
         // C ca-gateway (gateAs.cc:617-621) treats ALLOW, ALIAS, PATTERN and
         // PV identically: all four insert a `gateAsEntry` into the same
         // `allow_list` with the same ASG/ASL parsing. PATTERN and PV are
@@ -1329,13 +1519,10 @@ fn parse_rule(
             // A bare `DENY` (no hosts) stays a global deny. Hosts are stored
             // verbatim here; PvList::resolve_hosts() converts hostnames to IP
             // strings at load time, mirroring C aToIPAddr (gateAs.cc:488-506).
-            let mut hosts = tokens
-                .flat_map(|t| t.split(|b| *b == b','))
-                .filter(|s| !s.is_empty())
-                .peekable();
+            let mut hosts = tokens.flat_map(|t| syntax.text.hosts(t)).peekable();
             if hosts
                 .peek()
-                .is_some_and(|h| h.eq_ignore_ascii_case(b"FROM"))
+                .is_some_and(|h| syntax.text.upper(h) == b"FROM")
             {
                 hosts.next();
             }
@@ -1740,6 +1927,30 @@ mod tests {
         assert!(list.entries.is_empty());
     }
 
+    /// p4p reads a file with no bytes as `.* ALLOW` (`pvl or '.* ALLOW'`),
+    /// where ca-gateway serves no name from it; a file of a line break, a
+    /// space or a comment has no rules under either.
+    #[test]
+    fn only_p4p_reads_an_empty_file_as_allowing_every_name() {
+        let allow_all = parse_p4p(".* ALLOW").unwrap();
+        let empty = parse_p4p("").unwrap();
+        for name in ["X", "any:name"] {
+            assert!(empty.match_name(name).is_some(), "{name:?}");
+            assert_eq!(
+                empty.match_name(name),
+                allow_all.match_name(name),
+                "{name:?}"
+            );
+        }
+        assert!(parse_ca("").unwrap().match_name("X").is_none());
+        for text in ["\n", " ", "# rules\n"] {
+            assert!(
+                parse_p4p(text).unwrap().match_name("X").is_none(),
+                "{text:?}"
+            );
+        }
+    }
+
     #[test]
     fn parse_comments_and_blanks() {
         let content = r#"
@@ -1862,6 +2073,77 @@ mod tests {
         }
         let list = parse_p4p("A PATTERN\nA ALLOW\n").unwrap();
         assert_eq!(served(&list, "A"), Some(b"A".to_vec()));
+    }
+
+    /// p4p reads a command in `str.upper`'s capitals, where ca-gateway folds
+    /// ASCII letters only: `alıas` and `aliaſ` are `ALIAS` to p4p and unknown
+    /// to ca-gateway, and a fullwidth letter is no capital to either.
+    #[test]
+    fn p4p_reads_a_command_in_unicode_capitals() {
+        for command in ["al\u{131}as", "alia\u{17f}"] {
+            let text = format!("X(.) {command} Y\\1");
+            assert_eq!(
+                served(&parse_p4p(&text).unwrap(), "XZ"),
+                Some(b"YZ".to_vec()),
+                "{command}"
+            );
+            assert!(parse_ca(&text).unwrap().entries.is_empty(), "{command}");
+        }
+        let err = refusal("X(.) \u{ff21}LIAS Y\\1");
+        assert!(err.contains("unknown keyword '\u{ff21}LIAS'"), "{err}");
+    }
+
+    /// p4p breaks a file as Python's `str` does: a line ends at any Unicode
+    /// line break, `\r\n` being one, words lie between Unicode whitespace,
+    /// `\x1c`-`\x1f` included, and a comma is part of a word, so `h1,h2` is
+    /// one host. ca-gateway breaks lines at `\n`, words at ASCII whitespace
+    /// and hosts at commas too.
+    #[test]
+    fn p4p_breaks_lines_and_words_as_python_str() {
+        let text = "\u{3000}# a comment\u{2028}A\u{3000}ALLOW\u{a0}G\u{2003} 2\u{a0}\n\
+                    C ALLOW\u{2029}D ALLOW\u{b}E ALLOW\u{c}F ALLOW\u{1c}G ALLOW\u{1d}\
+                    H ALLOW\u{1e}I ALLOW\u{85}J ALLOW\rK ALLOW\r\nL ALLOW\n";
+        let list = parse_p4p(text).unwrap();
+        let a = list.match_name("A").unwrap();
+        assert_eq!((a.asg.as_deref(), a.asl), (Some("G"), 2));
+        for name in ["C", "D", "E", "F", "G", "H", "I", "J", "K", "L"] {
+            assert_eq!(
+                served(&list, name),
+                Some(name.as_bytes().to_vec()),
+                "{name}"
+            );
+        }
+        let ca = parse_ca(text).unwrap();
+        assert_eq!(served(&ca, "A"), None);
+        assert_eq!(served(&ca, "C"), None);
+        assert_eq!(served(&ca, "L"), Some(b"L".to_vec()));
+
+        let text = ".* ALLOW\nB\u{1f}DENY\n";
+        assert_eq!(served(&parse_p4p(text).unwrap(), "B"), None);
+        assert_eq!(served(&parse_ca(text).unwrap(), "B"), Some(b"B".to_vec()));
+
+        let text = "X ALLOW\nX DENY FROM 1.2.3.4,5.6.7.8\n";
+        let hosts = |list: PvList| match &list.entries[1] {
+            PvListEntry::Deny { from_hosts, .. } => from_hosts.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(hosts(parse_p4p(text).unwrap()), ["1.2.3.4,5.6.7.8"]);
+        assert_eq!(hosts(parse_ca(text).unwrap()), ["1.2.3.4", "5.6.7.8"]);
+
+        for (text, line) in [
+            ("A ALLOW\u{2028}B BOGUS", "line 2"),
+            ("A ALLOW\rB BOGUS", "line 2"),
+            ("A ALLOW\r\n\r\nB BOGUS", "line 3"),
+        ] {
+            let err = refusal(text);
+            assert!(
+                err.contains(line) && err.contains("'BOGUS'"),
+                "{text:?}: {err}"
+            );
+        }
+        let spaced =
+            parse_p4p("EVALUATION\u{3000}ORDER\u{a0}ALLOW,\u{2003}DENY\n.* ALLOW").unwrap();
+        assert_eq!(served(&spaced, "A"), Some(b"A".to_vec()));
     }
 
     #[test]
@@ -2727,7 +3009,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        list.resolve_hosts().await;
+        list.resolve_hosts().await.unwrap();
         if let PvListEntry::Deny { from_hosts, .. } = &list.entries[1] {
             assert_eq!(from_hosts, &["192.0.2.1"]);
         } else {
@@ -2744,7 +3026,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_hosts_stores_c_a_to_ip_addr_dotted_ip() {
         let mut list = parse_ca("PV.* DENY FROM 1.2.3.4:5 010.0.0.1 16909060").unwrap();
-        list.resolve_hosts().await;
+        list.resolve_hosts().await.unwrap();
         let PvListEntry::Deny { from_hosts, .. } = &list.entries[0] else {
             panic!("expected Deny");
         };
@@ -2762,7 +3044,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        list.resolve_hosts().await;
+        list.resolve_hosts().await.unwrap();
         if let PvListEntry::Deny { from_hosts, .. } = &list.entries[1] {
             // After resolution, from_hosts must contain IPs, not "localhost".
             assert!(
@@ -2794,7 +3076,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_hosts_hostname_keeps_single_ipv4() {
         let mut list = parse_ca("PV.* DENY FROM localhost").unwrap();
-        list.resolve_hosts().await;
+        list.resolve_hosts().await.unwrap();
         let PvListEntry::Deny { from_hosts, .. } = &list.entries[0] else {
             panic!("expected Deny");
         };
@@ -2826,7 +3108,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        list.resolve_hosts().await;
+        list.resolve_hosts().await.unwrap();
         if let PvListEntry::Deny { from_hosts, .. } = &list.entries[1] {
             assert!(
                 from_hosts.is_empty(),
@@ -2849,6 +3131,44 @@ mod tests {
         );
     }
 
+    /// p4p refuses a file whose `DENY FROM` host does not resolve, where
+    /// ca-gateway drops the host; the refusal names the host and leaves the
+    /// list unresolved. A host that resolves is kept as under ca-gateway.
+    #[tokio::test]
+    async fn p4p_refuses_a_deny_from_host_that_does_not_resolve() {
+        let host = "this.hostname.definitely.does.not.exist.invalid";
+        let mut list =
+            parse_p4p(&format!("PV.* ALLOW\nPV:A DENY FROM 192.0.2.1 {host}\n")).unwrap();
+        let err = list.resolve_hosts().await.unwrap_err().to_string();
+        assert!(err.contains(&format!("'{host}'")), "{err}");
+        let PvListEntry::Deny { from_hosts, .. } = &list.entries[1] else {
+            panic!("expected Deny");
+        };
+        assert_eq!(from_hosts, &["192.0.2.1", host]);
+
+        let mut resolved = parse_p4p("PV.* ALLOW\nPV:A DENY FROM 192.0.2.1\n").unwrap();
+        resolved.resolve_hosts().await.unwrap();
+        assert!(resolved.is_host_denied("PV:A", &PolicyHost::for_test("192.0.2.1")));
+    }
+
+    /// p4p resolves a `DENY FROM` host with `socket.gethostbyname`, where
+    /// ca-gateway's `aToIPAddr` reads `010.0.0.1` as `10.0.0.1` and cuts a
+    /// port off: `inet_aton` reads `010` as octal, and a host with a port
+    /// does not resolve, refusing the file.
+    #[tokio::test]
+    async fn p4p_resolves_a_deny_from_host_as_gethostbyname() {
+        let mut octal = parse_p4p("PV.* DENY FROM 010.0.0.1\n").unwrap();
+        octal.resolve_hosts().await.unwrap();
+        let PvListEntry::Deny { from_hosts, .. } = &octal.entries[0] else {
+            panic!("expected Deny");
+        };
+        assert_eq!(from_hosts, &["8.0.0.1"]);
+
+        let mut ported = parse_p4p("PV.* DENY FROM 1.2.3.4:5\n").unwrap();
+        let err = ported.resolve_hosts().await.unwrap_err().to_string();
+        assert!(err.contains("'1.2.3.4:5'"), "{err}");
+    }
+
     /// An IPv6 literal in `DENY FROM` is dropped — C `aToIPAddr` is
     /// IPv4-only and never creates a host-scoped deny for an IPv6 address,
     /// so the token is treated like an unresolvable host and the rule (with
@@ -2864,7 +3184,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        list.resolve_hosts().await;
+        list.resolve_hosts().await.unwrap();
         let PvListEntry::Deny { from_hosts, .. } = &list.entries[1] else {
             panic!("expected Deny");
         };
@@ -2895,7 +3215,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        list.resolve_hosts().await;
+        list.resolve_hosts().await.unwrap();
         let PvListEntry::Deny { from_hosts, .. } = &list.entries[1] else {
             panic!("expected Deny");
         };
@@ -3064,7 +3384,7 @@ mod tests {
         )
         .unwrap();
         assert!(list.match_name("PV:x").is_some());
-        list.resolve_hosts().await;
+        list.resolve_hosts().await.unwrap();
         assert!(list.match_name("PV:x").is_none());
 
         let denied = PolicyHost::for_test("10.0.0.1");

@@ -478,7 +478,7 @@ impl GatewayServer {
         // Load .pvlist
         let pvlist = if let Some(path) = &config.pvlist_path {
             let mut p = super::pvlist::parse_pvlist_file(path, super::PVLIST_SYNTAX)?;
-            p.resolve_hosts().await;
+            p.resolve_hosts().await?;
             p
         } else if let Some(content) = &config.pvlist_content {
             // Inline content. An explicitly-supplied string (even empty)
@@ -487,7 +487,7 @@ impl GatewayServer {
             // hatch — distinct from *no* pvlist config at all (the `else`
             // arm below), which C ca-gateway treats as serve-everything.
             let mut p = super::pvlist::parse_pvlist(content, super::PVLIST_SYNTAX)?;
-            p.resolve_hosts().await;
+            p.resolve_hosts().await?;
             p
         } else {
             // No pvlist configured. C ca-gateway does NOT deny everything
@@ -510,7 +510,7 @@ impl GatewayServer {
                      (parity with gateResources.cc:318-321)"
                 );
                 let mut p = super::pvlist::parse_pvlist_file(default_path, super::PVLIST_SYNTAX)?;
-                p.resolve_hosts().await;
+                p.resolve_hosts().await?;
                 p
             } else {
                 tracing::info!(

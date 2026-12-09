@@ -3308,7 +3308,7 @@ ASG(LOCKED) {
             crate::pva_gateway::policy::PVLIST_SYNTAX,
         )
         .unwrap();
-        list.resolve_hosts().await;
+        list.resolve_hosts().await.unwrap();
         src.set_pvlist(Some(Arc::new(list)));
         let denied: SocketAddr = "10.1.2.3:40000".parse().unwrap();
         let mut ctx = make_ctx("h", "alice", "ca");

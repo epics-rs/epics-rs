@@ -9,6 +9,7 @@ use super::channel_cache::ChannelCache;
 use super::error::{GwError, GwResult};
 use super::source::GatewayChannelSource;
 use crate::acf_inp::InpClient;
+use crate::error::BridgeError;
 use crate::pvlist::{PvList, PvListSyntax, parse_pvlist};
 
 /// The PVA gateway reads p4p's pvlist files.
@@ -47,9 +48,11 @@ impl GatewayPolicy {
         };
         let pvlist = match &files.pvlist {
             Some(path) => {
-                let mut list = parse_pvlist(read(path, "pvlist").await?, PVLIST_SYNTAX)
-                    .map_err(|e| GwError::Other(format!("pvlist '{}': {e}", path.display())))?;
-                list.resolve_hosts().await;
+                let fail =
+                    |e: BridgeError| GwError::Other(format!("pvlist '{}': {e}", path.display()));
+                let mut list =
+                    parse_pvlist(read(path, "pvlist").await?, PVLIST_SYNTAX).map_err(fail)?;
+                list.resolve_hosts().await.map_err(fail)?;
                 Some(Arc::new(list))
             }
             None => None,
@@ -120,7 +123,7 @@ async fn read(path: &Path, what: &str) -> GwResult<Vec<u8>> {
         .map_err(|e| GwError::Other(format!("{what} '{}': {e}", path.display())))
 }
 
-// RTEMS-EXEC-MODEL-ALLOW(1): checked to pass on the exec backend under
+// RTEMS-EXEC-MODEL-ALLOW(2): checked to pass on the exec backend under
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
 // --features pva-gateway`.
 #[cfg(test)]
@@ -157,5 +160,26 @@ mod tests {
             gated.source(cache(), None);
         });
         assert!(!quiet.contains("no gateway ACF"), "{quiet}");
+    }
+
+    /// p4p's `readnproc` exits over a pvlist whose `DENY FROM` host does not
+    /// resolve: the load fails, naming the file and the host.
+    #[tokio::test]
+    async fn a_pvlist_deny_from_host_that_does_not_resolve_fails_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let pvlist = dir.path().join("gw.pvlist");
+        let host = "this.hostname.definitely.does.not.exist.invalid";
+        std::fs::write(&pvlist, format!(".* ALLOW\nX DENY FROM {host}\n")).unwrap();
+        let err = GatewayPolicy::load(PolicyFiles {
+            access: None,
+            pvlist: Some(pvlist.clone()),
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(&pvlist.display().to_string()) && err.contains(host),
+            "{err}"
+        );
     }
 }

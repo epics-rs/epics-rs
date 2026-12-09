@@ -335,7 +335,7 @@ impl CommandHandler {
             None => return Ok(None),
         };
         let mut new = parse_pvlist_file(path, super::PVLIST_SYNTAX)?;
-        new.resolve_hosts().await;
+        new.resolve_hosts().await?;
         let count = new.entries().len();
         let new_arc = Arc::new(new);
         self.pvlist.store(new_arc.clone());

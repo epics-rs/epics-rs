@@ -190,7 +190,15 @@ p4p's spelling only, capitals with `, ` between the two. p4p reads the
 file bottom up and skips a line whose pattern text an `ALLOW` or `ALIAS`
 line below it has, so a `DENY` above such a line denies nothing.
 `PATTERN` and `PV`, ca-gateway's synonyms of `ALLOW`, are unknown
-commands, as in p4p. A `$` inside a pattern does not match before a name's final
+commands, as in p4p. Lines and words break as Python's `str` breaks
+them: any Unicode line break ends a line, Unicode whitespace separates
+words, and a comma stays in its word, so `DENY FROM h1,h2` names one
+host; a command is read in `str.upper`'s capitals, so `alıas` is
+`ALIAS`. A file with no bytes in it serves every name, as p4p reads it
+as `.* ALLOW`. A `DENY FROM` host resolves as p4p's
+`socket.gethostbyname` resolves it, so `010.0.0.1` is `8.0.0.1`, and one
+that does not resolve, `1.2.3.4:5` among them, refuses the file, as in
+p4p. A `$` inside a pattern does not match before a name's final
 newline as Python's does. Search and channel
 creation match against the client's address, so `DENY FROM host`
 withholds a name from that host only; host names resolve when the file

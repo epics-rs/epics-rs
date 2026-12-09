@@ -126,29 +126,7 @@ async fn read(path: &Path, what: &str) -> GwResult<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The log lines `run` writes on this thread.
-    fn logged(run: impl FnOnce()) -> String {
-        #[derive(Clone, Default)]
-        struct Lines(Arc<parking_lot::Mutex<Vec<u8>>>);
-        impl std::io::Write for Lines {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let lines = Lines::default();
-        let sink = lines.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || sink.clone())
-            .with_ansi(false)
-            .finish();
-        tracing::subscriber::with_default(subscriber, run);
-        String::from_utf8(lines.0.lock().clone()).unwrap()
-    }
+    use crate::logged;
 
     fn cache() -> Arc<ChannelCache> {
         ChannelCache::new(

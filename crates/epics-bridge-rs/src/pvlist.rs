@@ -68,6 +68,8 @@ use crate::error::{BridgeError, BridgeResult};
 
 mod python_re;
 
+use python_re::CaGatewayEscapes;
+
 /// How to combine ALLOW and DENY rules.
 ///
 /// `AllowDeny` (default): match ALLOW rules first; if any matches, DENY rules
@@ -225,7 +227,12 @@ struct RulePattern {
 }
 
 impl PatternSyntax {
-    fn compile(self, pat: &[u8], lineno: usize) -> BridgeResult<RulePattern> {
+    fn compile(
+        self,
+        pat: &[u8],
+        lineno: usize,
+        escapes: &mut CaGatewayEscapes,
+    ) -> BridgeResult<RulePattern> {
         let fail = |e: &str| {
             BridgeError::GroupConfigError(format!(
                 "line {lineno}: pattern '{}': {e}",
@@ -244,7 +251,7 @@ impl PatternSyntax {
             }
             Self::PythonRe => {
                 let text = std::str::from_utf8(pat).map_err(|_| fail("not UTF-8"))?;
-                let python = python_re::translate(text).map_err(|e| fail(&e))?;
+                let python = python_re::translate(text, escapes).map_err(|e| fail(&e))?;
                 let regex = compile_rule(&python.source)
                     .map_err(|e| fail(&format!("the regex crate refuses its translation: {e}")))?;
                 Ok(RulePattern {
@@ -273,6 +280,7 @@ impl PatternSyntax {
         template: &[u8],
         rule: &RulePattern,
         lineno: usize,
+        escapes: &mut CaGatewayEscapes,
     ) -> BridgeResult<AliasTarget> {
         let fail = |e: &str| {
             BridgeError::GroupConfigError(format!(
@@ -284,7 +292,7 @@ impl PatternSyntax {
             Self::GnuBre => gnu_bre_template(template),
             Self::PythonRe => {
                 let text = std::str::from_utf8(template).map_err(|_| fail("not UTF-8"))?;
-                python_re::alias(text, rule.groups, &rule.names, &rule.unnamable)
+                python_re::alias(text, rule.groups, &rule.names, &rule.unnamable, escapes)
                     .map_err(|e| fail(&e))?
             }
         };
@@ -1062,6 +1070,24 @@ fn text_token(token: &[u8], what: &str, lineno: usize) -> BridgeResult<String> {
 }
 
 fn parse_rule_line(line: &[u8], lineno: usize, syntax: PvListSyntax) -> BridgeResult<PvListEntry> {
+    let mut escapes = CaGatewayEscapes::default();
+    let rule = parse_rule(line, lineno, syntax, &mut escapes);
+    if let Some(warning) = escapes.warning() {
+        tracing::warn!(
+            line = lineno,
+            text = %String::from_utf8_lossy(line),
+            "pvlist: {warning}"
+        );
+    }
+    rule
+}
+
+fn parse_rule(
+    line: &[u8],
+    lineno: usize,
+    syntax: PvListSyntax,
+    escapes: &mut CaGatewayEscapes,
+) -> BridgeResult<PvListEntry> {
     let mut tokens = words(line);
 
     let pattern_str = tokens
@@ -1071,7 +1097,7 @@ fn parse_rule_line(line: &[u8], lineno: usize, syntax: PvListSyntax) -> BridgeRe
         .next()
         .ok_or_else(|| BridgeError::GroupConfigError(format!("line {lineno}: missing keyword")))?;
 
-    let pattern = syntax.patterns.compile(pattern_str, lineno)?;
+    let pattern = syntax.patterns.compile(pattern_str, lineno, escapes)?;
 
     match keyword.to_ascii_uppercase().as_slice() {
         // C ca-gateway (gateAs.cc:617-621) treats ALLOW, ALIAS, PATTERN and
@@ -1134,7 +1160,9 @@ fn parse_rule_line(line: &[u8], lineno: usize, syntax: PvListSyntax) -> BridgeRe
                     "line {lineno}: ALIAS requires a target name"
                 ))
             })?;
-            let target = syntax.patterns.alias_target(target, &pattern, lineno)?;
+            let target = syntax
+                .patterns
+                .alias_target(target, &pattern, lineno, escapes)?;
             let (asg, asl) = parse_asg_asl(&mut tokens, lineno, syntax.default_asl)?;
             Ok(PvListEntry::Alias {
                 pattern: pattern.regex,
@@ -2914,6 +2942,120 @@ mod tests {
             })
             .collect();
         assert_decides_as_scanned(&list, &text, &names);
+    }
+
+    /// A file written for ca-gateway, where `\(` `\)` group and `\|`
+    /// alternates, and `\{` `\}` `\+` `\?`, which count and repeat in a POSIX
+    /// BRE, are literals as in Python (GNU regex syntax 0, `gateAs.cc:236`).
+    const CA_GATEWAY_FILE: &str = ".* ALLOW\n\
+                                   PV:\\(A\\|B\\) DENY\n\
+                                   N\\{2\\}O\\+P\\? DENY\n\
+                                   M\\(X\\) ALIAS Y\\(\n";
+
+    /// The lines of `log` warning that a line looks like ca-gateway syntax.
+    fn ca_gateway_warnings(log: &str) -> Vec<&str> {
+        log.lines()
+            .filter(|l| l.contains("looks like ca-gateway syntax"))
+            .collect()
+    }
+
+    /// Each of the seven escapes, which Python reads as the character itself,
+    /// warns once at load: in a pattern, which then matches the character,
+    /// and in an ALIAS target, which keeps the backslash.
+    #[test]
+    fn p4p_warns_of_each_ca_gateway_escape() {
+        for c in ['(', ')', '|', '{', '}', '+', '?'] {
+            let mut list = None;
+            let log = crate::logged(|| list = Some(parse_p4p(&format!(".* ALLOW\nA\\{c}B DENY"))));
+            let list = list.unwrap().unwrap();
+            let warnings = ca_gateway_warnings(&log);
+            assert_eq!(warnings.len(), 1, "\\{c}: {log}");
+            assert!(
+                warnings[0].contains(&format!("the pattern reads \\{c} as the literal character"))
+                    && warnings[0].contains("line=2"),
+                "{log}"
+            );
+            assert_eq!(served(&list, format!("A{c}B")), None, "\\{c}");
+            assert_eq!(served(&list, "AB"), Some(b"AB".to_vec()), "\\{c}");
+
+            let mut list = None;
+            let log = crate::logged(|| list = Some(parse_p4p(&format!("A ALIAS B\\{c}"))));
+            let list = list.unwrap().unwrap();
+            let warnings = ca_gateway_warnings(&log);
+            assert_eq!(warnings.len(), 1, "\\{c}: {log}");
+            assert!(
+                warnings[0].contains(&format!("the ALIAS target keeps the backslash of \\{c}"))
+                    && warnings[0].contains("line=1"),
+                "{log}"
+            );
+            assert_eq!(served(&list, "A"), Some(format!("B\\{c}").into_bytes()));
+        }
+    }
+
+    /// A DENY written in ca-gateway syntax loads in p4p syntax and stops
+    /// denying the names it meant, so its line warns, once however many
+    /// escapes it spells, as does each other such line.
+    #[test]
+    fn p4p_warns_once_per_line_of_a_ca_gateway_file() {
+        let mut list = None;
+        let log = crate::logged(|| list = Some(parse_p4p(CA_GATEWAY_FILE)));
+        let list = list.unwrap().unwrap();
+        let warnings = ca_gateway_warnings(&log);
+        assert_eq!(warnings.len(), 3, "{log}");
+        assert!(
+            warnings[0].contains(r"the pattern reads \( \| \) as the literal character")
+                && warnings[0].contains("line=2"),
+            "{log}"
+        );
+        assert!(
+            warnings[1].contains(r"the pattern reads \{ \} \+ \? as the literal character")
+                && warnings[1].contains("line=3"),
+            "{log}"
+        );
+        assert!(
+            warnings[2].contains(
+                r"the pattern reads \( \) as the literal character and the ALIAS target keeps the backslash of \("
+            ) && warnings[2].contains("line=4"),
+            "{log}"
+        );
+        assert_eq!(served(&list, "PV:A"), Some(b"PV:A".to_vec()));
+        assert_eq!(served(&list, "PV:(A|B)"), None);
+        assert_eq!(served(&list, "NNOP"), Some(b"NNOP".to_vec()));
+        assert_eq!(served(&list, "N{2}O+P?"), None);
+        assert_eq!(served(&list, "M(X)"), Some(br"Y\(".to_vec()));
+    }
+
+    /// The same file in ca-gateway syntax loads without a word and denies
+    /// what it says.
+    #[test]
+    fn the_ca_gateway_dialect_does_not_warn_of_its_own_escapes() {
+        let mut list = None;
+        let log =
+            crate::logged(|| list = Some(parse_pvlist(CA_GATEWAY_FILE, PvListSyntax::CA_GATEWAY)));
+        let list = list.unwrap().unwrap();
+        assert_eq!(log, "");
+        assert_eq!(served(&list, "PV:A"), None);
+        assert_eq!(served(&list, "N{2}O+P?"), None);
+    }
+
+    /// A ca-gateway ALIAS line names a group its p4p reading lacks and is
+    /// refused, with the warning saying why; `\(` inside a class, and `(`
+    /// after an escaped backslash, are Python's own and do not warn.
+    #[test]
+    fn p4p_warns_of_a_refused_ca_gateway_alias_but_not_of_python_escapes() {
+        let log = crate::logged(|| {
+            refusal(r"PV:\(.*\) ALIAS X:\1");
+        });
+        assert!(
+            ca_gateway_warnings(&log)
+                .first()
+                .is_some_and(|w| w.contains(r"the pattern reads \( \) as the literal character")),
+            "{log}"
+        );
+        let log = crate::logged(|| {
+            parse_p4p(".* ALLOW\nA[\\(\\|]B DENY\nC\\\\+ DENY\nD\\\\(E) ALIAS F\\1").unwrap();
+        });
+        assert_eq!(log, "");
     }
 
     fn parse_p4p(content: &str) -> BridgeResult<PvList> {

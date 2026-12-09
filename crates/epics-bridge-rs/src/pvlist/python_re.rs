@@ -46,6 +46,53 @@ impl Divergence {
     }
 }
 
+/// The escapes a line spells that ca-gateway (`\(` `\)` a group, `\|` an
+/// alternation) or a POSIX BRE (`\{` `\}` a count, `\+` `\?` a repeat) reads
+/// as operators and Python as the character itself: in the pattern, outside
+/// a class, and in the ALIAS target, each once in the order written.
+#[derive(Default)]
+pub(super) struct CaGatewayEscapes {
+    pattern: Vec<char>,
+    target: Vec<char>,
+}
+
+impl CaGatewayEscapes {
+    fn note(escapes: &mut Vec<char>, c: char) {
+        if "()|{}+?".contains(c) && !escapes.contains(&c) {
+            escapes.push(c);
+        }
+    }
+
+    pub(super) fn warning(&self) -> Option<String> {
+        let spell = |escapes: &[char]| {
+            escapes
+                .iter()
+                .map(|c| format!("\\{c}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let pattern = (!self.pattern.is_empty()).then(|| {
+            format!(
+                "the pattern reads {} as the literal character",
+                spell(&self.pattern)
+            )
+        });
+        let target = (!self.target.is_empty()).then(|| {
+            format!(
+                "the ALIAS target keeps the backslash of {}",
+                spell(&self.target)
+            )
+        });
+        let reads: Vec<String> = pattern.into_iter().chain(target).collect();
+        (!reads.is_empty()).then(|| {
+            format!(
+                "looks like ca-gateway syntax: in p4p syntax {}",
+                reads.join(" and ")
+            )
+        })
+    }
+}
+
 /// Matches no character: a lone surrogate, which no UTF-8 name holds.
 const NOTHING: &str = r"[^\x{0}-\x{10FFFF}]";
 
@@ -68,7 +115,7 @@ fn unsupported(what: &str) -> String {
     format!("{what} has no equivalent in the regex crate this gateway matches with")
 }
 
-pub(super) fn translate(pattern: &str) -> Result<Pattern, String> {
+pub(super) fn translate(pattern: &str, escapes: &mut CaGatewayEscapes) -> Result<Pattern, String> {
     let mut parser = Parser {
         src: Source {
             chars: pattern.chars().collect(),
@@ -77,6 +124,7 @@ pub(super) fn translate(pattern: &str) -> Result<Pattern, String> {
         groups: Vec::new(),
         names: Vec::new(),
         empty_repeat: false,
+        escapes,
     };
     let body = parser.alternation(Flags::default())?.rust;
     if parser.src.peek()?.is_some() {
@@ -111,6 +159,7 @@ pub(super) fn alias(
     groups: usize,
     names: &[(String, usize)],
     unnamable: &[(usize, Divergence)],
+    escapes: &mut CaGatewayEscapes,
 ) -> Result<Vec<TemplatePart>, String> {
     let mut first_unnamable = None;
     let mut group_part = |reference: String, group: usize| {
@@ -210,6 +259,7 @@ pub(super) fn alias(
             '\\' => parts.char('\\'),
             c if c.is_ascii_alphabetic() => return Err(format!("bad escape \\{c}")),
             c => {
+                CaGatewayEscapes::note(&mut escapes.target, c);
                 parts.char('\\');
                 parts.char(c);
             }
@@ -419,7 +469,7 @@ struct Branches {
     nullable: bool,
 }
 
-struct Parser {
+struct Parser<'a> {
     src: Source,
     /// The capture groups, numbered from 1.
     groups: Vec<CaptureGroup>,
@@ -427,9 +477,10 @@ struct Parser {
     /// Whether a repeat that can run more than once repeats something that
     /// can match nothing.
     empty_repeat: bool,
+    escapes: &'a mut CaGatewayEscapes,
 }
 
-impl Parser {
+impl Parser<'_> {
     fn alternation(&mut self, flags: Flags) -> Result<Branches, String> {
         let mut out = self.sequence(flags)?;
         while self.src.eat('|')? {
@@ -576,7 +627,10 @@ impl Parser {
                 Item::literal(octal(c, &digits), flags)
             }
             '1'..='9' => self.numbered(c, flags)?,
-            c => Item::literal(self.char_escape(c)?, flags),
+            c => {
+                CaGatewayEscapes::note(&mut self.escapes.pattern, c);
+                Item::literal(self.char_escape(c)?, flags)
+            }
         })
     }
 

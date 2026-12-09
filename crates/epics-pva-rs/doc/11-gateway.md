@@ -177,6 +177,11 @@ group of p4p's joined pattern (`\g<N>`, or `\N` after a backslash), or
 one naming a group inside a repeat that can run more than once, or any
 group of a pattern that repeats more than once something that can match
 nothing: there Python and the `regex` crate can capture different text.
+A pattern or `ALIAS` target spelling `\(` `\)` `\|` `\{` `\}` `\+` or `\?`
+loads, as in p4p, with a warning naming the line: ca-gateway groups and
+alternates with the first three, and in p4p syntax each matches the
+character itself (a target keeps the backslash), so a `DENY` copied from
+a ca-gateway pvlist stops denying what it meant to.
 Where p4p's parser differs otherwise, C ca-gateway's rules remain: both
 `EVALUATION ORDER`s work, `#` starts a comment anywhere on a line, an
 ASL with no integer prefix gets 0, and `PATTERN`/`PV` are synonyms of

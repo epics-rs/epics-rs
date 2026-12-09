@@ -59,9 +59,10 @@ use crate::channel::AccessRights;
 use crate::protocol::*;
 use epics_libcom_rs::cfmt::CFloat;
 
+use super::subscription::MonitorDeliveryOutcome;
 use super::types::{
-    Answer, CircuitIo, CircuitKey, DirectServerWriter, ReadClaim, ReadDone, ReadReply,
-    ReadReplyMode, ReplySetUp, TransportCommand, TransportEvent,
+    Answer, CircuitIo, CircuitKey, DirectServerWriter, ReadClaim, ReadReply, ReadReplyMode,
+    ReplySetUp, TransportCommand, TransportEvent,
 };
 
 fn make_read_reply(
@@ -96,6 +97,7 @@ fn make_read_reply(
 fn fail_read(
     claim: Option<ReadClaim>,
     eca_status: u32,
+    io: &CircuitIo,
     event_tx: &mpsc::UnboundedSender<TransportEvent>,
     fence: &std::sync::Arc<super::types::DeliveryFence>,
 ) {
@@ -110,24 +112,80 @@ fn fail_read(
             ));
         }
         Some(ReadClaim::Subscription(subid)) => {
-            let _ = event_tx.send(TransportEvent::MonitorStatusError {
-                subid,
-                eca_status,
-                delivery: fence.forward(),
-            });
+            deliver_update(io, fence, event_tx, subid, |sink| sink.status(eca_status));
         }
         Some(ReadClaim::Ordered(done)) => {
-            let _ = event_tx.send(TransportEvent::ReadDone(Box::new(ReadDone {
+            answer_ordered(
+                io,
+                fence,
                 done,
-                result: Err(super::types::server_failure(
+                Err(super::types::server_failure(
                     eca_status,
                     epics_base_rs::error::CaError::ServerError,
                 )),
-                delivery: fence.forward(),
-            })));
+            );
         }
         None => {}
     }
+}
+
+/// Hand an update read off `io` to its subscription, if one is installed
+/// there, and release it behind the callbacks queued before it. The read
+/// loop calls this in the order the circuit carries its updates, which is
+/// the order the subscription takes them.
+fn deliver_update(
+    io: &CircuitIo,
+    fence: &std::sync::Arc<super::types::DeliveryFence>,
+    event_tx: &mpsc::UnboundedSender<TransportEvent>,
+    subid: u32,
+    deliver: impl FnOnce(&super::subscription::SubscriptionSink) -> MonitorDeliveryOutcome,
+) {
+    let delivery = fence.forward();
+    if let Some(sink) = io.subscription(subid) {
+        match deliver(&sink) {
+            MonitorDeliveryOutcome::Slotted => {
+                metrics::counter!("ca_client_coalesced_monitors_total").increment(1);
+            }
+            MonitorDeliveryOutcome::ConsumerGone => {
+                let _ = event_tx.send(TransportEvent::SubscriptionGone { subid });
+            }
+            MonitorDeliveryOutcome::Delivered
+            | MonitorDeliveryOutcome::Filtered
+            | MonitorDeliveryOutcome::NotFound => {}
+        }
+    }
+    io.release(delivery);
+}
+
+/// Complete an ordered get read off `io` among its channel's deliveries.
+fn answer_ordered(
+    io: &CircuitIo,
+    fence: &std::sync::Arc<super::types::DeliveryFence>,
+    done: super::types::OrderedRead,
+    result: epics_base_rs::error::CaResult<ReadReply>,
+) {
+    let delivery = fence.forward();
+    done.answer(result);
+    io.release(delivery);
+}
+
+/// Send the event `make` builds and read on only once the coordinator has
+/// applied it, so nothing read after it is delivered before it.
+async fn send_applied(
+    event_tx: &mpsc::UnboundedSender<TransportEvent>,
+    make: impl FnOnce(super::types::Applied) -> TransportEvent,
+) {
+    send_owing(event_tx, make).wait().await;
+}
+
+/// Send the event `make` builds, owing the wait for its application.
+fn send_owing(
+    event_tx: &mpsc::UnboundedSender<TransportEvent>,
+    make: impl FnOnce(super::types::Applied) -> TransportEvent,
+) -> super::types::Applying {
+    let (applied, applying) = super::types::applying();
+    let _ = event_tx.send(make(applied));
+    applying
 }
 
 /// Optional client-side TLS handshaker. `None` means plaintext.
@@ -2216,6 +2274,9 @@ pub(crate) async fn run_transport_manager(
     reactor: epics_base_rs::runtime::task::Reactor,
     mut command_rx: mpsc::UnboundedReceiver<TransportCommand>,
     event_tx: mpsc::UnboundedSender<TransportEvent>,
+    // The client's callback lane, where what each circuit reads is
+    // delivered.
+    lane: super::callbacks::CallbackLane,
     // Shared client identity (user / host). Cloned per connect so each
     // new circuit handshakes with the value current at connect time.
     client_identity: super::types::ClientIdentitySlot,
@@ -2344,7 +2405,7 @@ pub(crate) async fn run_transport_manager(
                         let sni = pick_sni(server_addr);
                         // Made before the dial so a dial that fails still
                         // reports the circuit it was for.
-                        let io = CircuitIo::with_minor(set_up.minor);
+                        let io = CircuitIo::on_lane(&lane, set_up.minor);
                         let report = close::Report::new(event_tx.clone(), circuit, io.clone());
                         note_create_queued(&event_tx, &cmd, &io);
                         let queued_io = io.clone();
@@ -3131,20 +3192,17 @@ async fn connect_server(
 /// a live circuit. Guarding the (test + emit) pair with one mutex makes
 /// each transition indivisible, so the two events can never be delivered
 /// out of order.
+///
+/// The send watchdog marks only while `read_loop` is idle, and `read_loop`
+/// starts on what it read under the same mutex, waiting first for the mark
+/// to be applied: nothing read after the mark is delivered while the
+/// coordinator fails the circuit's channels. C's send watchdog takes the
+/// `cbMutex` the receive thread holds across a batch
+/// (`tcpSendWatchdog.cpp:44-60`, `tcpiiu.cpp:494-526`).
 struct UnresponsiveGate {
     state: std::sync::Mutex<Liveness>,
     /// The circuit both events name.
     circuit: std::sync::Arc<CircuitIo>,
-    /// C `tcpiiu::_receiveThreadIsBusy` (`tcpiiu.cpp:494/526`): true while
-    /// `read_loop` is processing a just-arrived message batch. C's
-    /// `tcpSendWatchdog::expire` reads it under the mutex and RESTARTS the
-    /// send watchdog instead of calling `sendTimeoutNotify` when the recv
-    /// thread is busy (`tcpSendWatchdog.cpp:48-50`) — a circuit that is
-    /// actively receiving is demonstrably alive, so a send stall must not
-    /// mark it unresponsive (which would fail in-flight IO with
-    /// ECA_UNRESPTMO). Lives on the gate because the gate is already the
-    /// shared owner of the circuit's liveness state seen by both loops.
-    recv_busy: std::sync::atomic::AtomicBool,
 }
 
 impl UnresponsiveGate {
@@ -3152,22 +3210,20 @@ impl UnresponsiveGate {
         Self {
             state: std::sync::Mutex::new(Liveness::default()),
             circuit,
-            recv_busy: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    /// `read_loop` marks itself busy across message processing and idle
-    /// while blocked in the socket read. Best-effort liveness hint (a plain
-    /// relaxed flag, exactly like C's mutex-guarded bool), so `Relaxed`.
-    fn set_recv_busy(&self, busy: bool) {
-        self.recv_busy
-            .store(busy, std::sync::atomic::Ordering::Relaxed);
+    /// `read_loop` is parked on the socket.
+    fn idle(&self) {
+        self.state.lock().unwrap().recv_busy = false;
     }
 
-    /// `write_loop`'s send-stall arm consults this to skip the unresponsive
-    /// transition when the recv thread is actively receiving.
-    fn recv_busy(&self) -> bool {
-        self.recv_busy.load(std::sync::atomic::Ordering::Relaxed)
+    /// `read_loop` starts on what it read, once the returned wait, the send
+    /// watchdog's mark while it was idle, resolves.
+    fn busy(&self) -> Option<super::types::Applying> {
+        let mut state = self.state.lock().unwrap();
+        state.recv_busy = true;
+        state.unapplied.take()
     }
 
     /// Mark the circuit unresponsive and emit `CircuitUnresponsive` exactly
@@ -3179,39 +3235,68 @@ impl UnresponsiveGate {
         event_tx: &mpsc::UnboundedSender<TransportEvent>,
         server_addr: SocketAddr,
         priority: u8,
-    ) -> UnresponsiveMark {
-        let mut state = self.state.lock().unwrap();
+    ) -> (UnresponsiveMark, Option<super::types::Applying>) {
+        self.mark(
+            &mut self.state.lock().unwrap(),
+            event_tx,
+            server_addr,
+            priority,
+        )
+    }
+
+    fn mark(
+        &self,
+        state: &mut Liveness,
+        event_tx: &mpsc::UnboundedSender<TransportEvent>,
+        server_addr: SocketAddr,
+        priority: u8,
+    ) -> (UnresponsiveMark, Option<super::types::Applying>) {
         let newly = !state.unresponsive;
+        let mut applying = None;
         if newly {
             state.unresponsive = true;
             state.episodes += 1;
             self.circuit.set_unresponsive(true);
+            let (applied, wait) = super::types::applying();
             let _ = event_tx.send(TransportEvent::CircuitUnresponsive {
                 server_addr,
                 priority,
                 circuit: self.circuit.clone(),
+                applied,
             });
+            applying = Some(wait);
         }
-        UnresponsiveMark {
+        let mark = UnresponsiveMark {
             episode: state.episodes,
             newly,
-        }
+        };
+        (mark, applying)
     }
 
     /// `write_loop`'s half of C `tcpiiu::sendTimeoutNotify`
     /// (`tcpiiu.cpp:879-887`): the marking. The receive watchdog belongs to
     /// `read_loop`, so the rest of C's step — cancel it on the transition,
     /// then `recvDog.sendTimeoutNotify` — travels to it as a notice.
+    ///
+    /// `false`, marking nothing, while `read_loop` is busy: a circuit that
+    /// is receiving is alive, and C's send watchdog restarts instead
+    /// (`tcpSendWatchdog.cpp:48-50`).
     fn send_timeout(
         &self,
         event_tx: &mpsc::UnboundedSender<TransportEvent>,
         server_addr: SocketAddr,
         priority: u8,
         watchdog_tx: &mpsc::UnboundedSender<WatchdogNotice>,
-    ) {
-        let mark = self.mark_unresponsive(event_tx, server_addr, priority);
+    ) -> bool {
         {
             let mut state = self.state.lock().unwrap();
+            if state.recv_busy {
+                return false;
+            }
+            let (mark, applying) = self.mark(&mut state, event_tx, server_addr, priority);
+            if applying.is_some() {
+                state.unapplied = applying;
+            }
             state.send_timeout = Some(match state.send_timeout {
                 Some(p) if p.episode == mark.episode => UnresponsiveMark {
                     episode: mark.episode,
@@ -3221,6 +3306,7 @@ impl UnresponsiveGate {
             });
         }
         let _ = watchdog_tx.send(WatchdogNotice::SendTimeout);
+        true
     }
 
     /// `read_loop`'s half of C `tcpiiu::sendTimeoutNotify` (`tcpiiu.cpp:
@@ -3262,17 +3348,21 @@ impl UnresponsiveGate {
         event_tx: &mpsc::UnboundedSender<TransportEvent>,
         server_addr: SocketAddr,
         priority: u8,
-    ) {
+    ) -> Option<super::types::Applying> {
         let mut state = self.state.lock().unwrap();
-        if state.unresponsive {
-            state.unresponsive = false;
-            self.circuit.set_unresponsive(false);
-            let _ = event_tx.send(TransportEvent::CircuitResponsive {
-                server_addr,
-                priority,
-                circuit: self.circuit.clone(),
-            });
+        if !state.unresponsive {
+            return None;
         }
+        state.unresponsive = false;
+        self.circuit.set_unresponsive(false);
+        let (applied, applying) = super::types::applying();
+        let _ = event_tx.send(TransportEvent::CircuitResponsive {
+            server_addr,
+            priority,
+            circuit: self.circuit.clone(),
+            applied,
+        });
+        Some(applying)
     }
 
     /// Test-only read of the current unresponsive state. Not gated on the
@@ -3293,6 +3383,12 @@ struct Liveness {
     episodes: u64,
     /// The send timeout `write_loop` marked and `read_loop` has yet to answer.
     send_timeout: Option<UnresponsiveMark>,
+    /// C `tcpiiu::_receiveThreadIsBusy` (`tcpiiu.cpp:494/526`): `read_loop`
+    /// is on a batch it read.
+    recv_busy: bool,
+    /// The application of the send watchdog's mark, which `read_loop` waits
+    /// for before it starts on its next batch.
+    unapplied: Option<super::types::Applying>,
 }
 
 /// What [`UnresponsiveGate::mark_unresponsive`] did: the episode the circuit
@@ -3329,18 +3425,15 @@ struct CircuitSendWatch {
 
 impl SendWatch for CircuitSendWatch {
     fn stalled(&mut self) -> OnStall {
-        // C `tcpSendWatchdog::expire` first asks whether the recv thread
-        // is mid-message: if it is, the circuit is demonstrably alive, so
-        // the watchdog restarts rather than marking
-        // (`tcpSendWatchdog.cpp:48-50`). The read echo watchdog remains
-        // the sole owner of declaring a circuit dead, so nothing is lost
-        // by deferring here.
-        if self.unresponsive.recv_busy() {
+        // The read echo watchdog remains the sole owner of declaring a
+        // circuit dead, so nothing is lost by restarting on a busy one.
+        let (server_addr, priority) = self.circuit;
+        if !self
+            .unresponsive
+            .send_timeout(&self.event_tx, server_addr, priority, &self.watchdog_tx)
+        {
             return OnStall::Resume;
         }
-        let (server_addr, priority) = self.circuit;
-        self.unresponsive
-            .send_timeout(&self.event_tx, server_addr, priority, &self.watchdog_tx);
         // Never give up on the socket. Recovery (`CircuitResponsive`) and
         // the dead-circuit close both belong to `read_loop`, and on
         // teardown `ServerConnection::drop` aborts this task, so a
@@ -3454,6 +3547,7 @@ impl Drop for RaiseFolded<'_> {
                 channel: None,
                 delivery: self.fence.forward(),
                 ticket,
+                applied: super::types::applying().0,
             });
         }
     }
@@ -3564,6 +3658,11 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     // enough — the metric `ca_client_pending_access_evictions_total`
     // carries the running count for observability.
     let mut cap_warned = false;
+    // The application of the last event a frame owed. A frame that only
+    // hands the coordinator an event does not wait for it, as the coordinator
+    // applies its events in order: an ACF reload's run of ACCESS_RIGHTS waits
+    // once, at the next frame that delivers anything itself.
+    let mut owed: Option<super::types::Applying> = None;
 
     // The watchdog deadline is the state and the watchdog owns the one timer
     // that waits for it ([`CircuitWatchdog::due`]). This is what makes the
@@ -3586,7 +3685,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
         // is false here; the send watchdog may mark the circuit unresponsive
         // if a send also stalls. Set true only across message processing
         // below (after data arrives).
-        unresponsive.set_recv_busy(false);
+        unresponsive.idle();
         // libca flow control, once per received frame, after the frame's
         // messages have been processed (C `tcpiiu.cpp:543-572`). C receives
         // into `comBufSize` buffers, one frame each, and its trigger is scaled
@@ -3714,9 +3813,13 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // `CircuitResponsive`. A server that goes quiet
                     // for minutes and comes back keeps its circuit, its
                     // channels and its subscriptions, with no re-search.
-                    let mark = unresponsive.mark_unresponsive(&event_tx, server_addr, priority);
+                    let (mark, applying) =
+                        unresponsive.mark_unresponsive(&event_tx, server_addr, priority);
                     if mark.newly && send_echo(&writer, frame).is_err() {
                         return;
+                    }
+                    if let Some(applying) = applying {
+                        applying.wait().await;
                     }
                     continue;
                 }
@@ -3765,12 +3868,14 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             }
         };
 
-        // Mark the recv thread busy across the message processing that
-        // follows (C `_receiveThreadIsBusy = true`, `tcpiiu.cpp:494`);
-        // the next loop-top store clears it (C sets false at :526). While
-        // set, a concurrent send stall in `write_loop` restarts its
-        // watchdog rather than marking this live circuit unresponsive.
-        unresponsive.set_recv_busy(true);
+        // Busy across the message processing that follows (C
+        // `_receiveThreadIsBusy = true`, `tcpiiu.cpp:494`); the next
+        // loop-top store clears it (C sets false at :526). While set, a
+        // concurrent send stall in `write_loop` restarts its watchdog rather
+        // than marking this live circuit unresponsive.
+        if let Some(applying) = unresponsive.busy() {
+            applying.wait().await;
+        }
         watchdog.message_arrived();
         owed_sample = Some(read);
 
@@ -3841,27 +3946,14 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 break;
             }
 
-            // A body of at least `READ_ROOM` leaves the buffer as its own
-            // view before dispatch, and a subscription update hands that view
-            // on. A shorter one is copied out: cheaper than the fresh receive
-            // buffer the next read would need while a view of this one is held.
-            let frame = (actual_post >= READ_ROOM).then(|| {
-                accumulated.advance(offset);
-                offset = 0;
-                accumulated.split_to(msg_len).freeze()
-            });
-            let (msg, consumed) = match &frame {
-                Some(frame) => (&frame[..], 0),
-                None => (&accumulated[offset..offset + msg_len], msg_len),
-            };
+            let msg = &accumulated[offset..offset + msg_len];
             let body = &msg[hdr_size..];
-            let body_bytes = || {
-                frame.as_ref().map_or_else(
-                    || Bytes::copy_from_slice(body),
-                    |frame| frame.slice(hdr_size..),
-                )
-            };
 
+            if !matches!(hdr.cmmd, CA_PROTO_ACCESS_RIGHTS | CA_PROTO_SERVER_DISCONN)
+                && let Some(owed) = owed.take()
+            {
+                owed.wait().await;
+            }
             match hdr.cmmd {
                 CA_PROTO_VERSION => {
                     // `versionRespNotify` keeps `m_count`, an annex's included.
@@ -3892,13 +3984,16 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     if known_cids.contains(&hdr.cid)
                         || !Claim::for_minor(io.server_minor()).awaits_reply()
                     {
-                        let _ = event_tx.send(TransportEvent::AccessRightsChanged(Box::new(
-                            super::types::AccessRightsUpdate {
-                                cid: hdr.cid,
-                                access,
-                                circuit: io.clone(),
-                            },
-                        )));
+                        owed = Some(send_owing(&event_tx, |applied| {
+                            TransportEvent::AccessRightsChanged(Box::new(
+                                super::types::AccessRightsUpdate {
+                                    cid: hdr.cid,
+                                    access,
+                                    circuit: io.clone(),
+                                    applied,
+                                },
+                            ))
+                        }));
                     } else {
                         // bound the stash size. C
                         // `libca/cac.cpp:1119-1134`
@@ -3983,12 +4078,8 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         // as C does by issuing the request under the
                         // subscription's own id.
                         Some(ReadClaim::Subscription(subid)) if hdr.cid == ECA_NORMAL => {
-                            let _ = event_tx.send(TransportEvent::MonitorData {
-                                subid,
-                                data_type: hdr.data_type,
-                                count: hdr.actual_count(),
-                                data: body_bytes(),
-                                delivery: fence.forward(),
+                            deliver_update(io, &fence, &event_tx, subid, |sink| {
+                                sink.data(hdr.data_type, hdr.actual_count(), body)
                             });
                         }
                         Some(ReadClaim::Get(mode, tx)) if hdr.cid == ECA_NORMAL => {
@@ -4004,11 +4095,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                                 hdr.actual_count(),
                                 body,
                             );
-                            let _ = event_tx.send(TransportEvent::ReadDone(Box::new(ReadDone {
-                                done,
-                                result,
-                                delivery: fence.forward(),
-                            })));
+                            answer_ordered(io, &fence, done, result);
                         }
                         // libca `cac::readNotifyRespAction` passes the
                         // server's exact ECA code to `pmiu->exception`
@@ -4017,7 +4104,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         // would re-derive every code from the direction
                         // alone, so `ECA_NORDACCESS` would come back out
                         // as the generic `ECA_GETFAIL`.
-                        claim => fail_read(claim, hdr.cid, &event_tx, &fence),
+                        claim => fail_read(claim, hdr.cid, io, &event_tx, &fence),
                     }
                 }
                 CA_PROTO_WRITE_NOTIFY => {
@@ -4132,18 +4219,12 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             "MONITOR status error (libca: routes through subscription exception callback)"
                         );
                         metrics::counter!("ca_client_monitor_status_drops_total").increment(1);
-                        let _ = event_tx.send(TransportEvent::MonitorStatusError {
-                            subid: hdr.available,
-                            eca_status: hdr.cid,
-                            delivery: fence.forward(),
+                        deliver_update(io, &fence, &event_tx, hdr.available, |sink| {
+                            sink.status(hdr.cid)
                         });
                     } else {
-                        let _ = event_tx.send(TransportEvent::MonitorData {
-                            subid: hdr.available,
-                            data_type: hdr.data_type,
-                            count: hdr.actual_count(),
-                            data: body_bytes(),
-                            delivery: fence.forward(),
+                        deliver_update(io, &fence, &event_tx, hdr.available, |sink| {
+                            sink.data(hdr.data_type, hdr.actual_count(), body)
                         });
                     }
                 }
@@ -4160,7 +4241,11 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     match watchdog.probe_answered(frame) {
                         ProbeAnswer::Unsolicited => {}
                         ProbeAnswer::OnTime => {
-                            unresponsive.mark_responsive(&event_tx, server_addr, priority)
+                            if let Some(applying) =
+                                unresponsive.mark_responsive(&event_tx, server_addr, priority)
+                            {
+                                applying.wait().await;
+                            }
                         }
                         ProbeAnswer::Late => {
                             if send_echo(&writer, frame).is_err() {
@@ -4244,7 +4329,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     let ioid = echo.available;
                     match echo.cmmd {
                         CA_PROTO_READ_NOTIFY => {
-                            fail_read(io.claim_read(ioid), eca_status, &event_tx, &fence);
+                            fail_read(io.claim_read(ioid), eca_status, io, &event_tx, &fence);
                         }
                         CA_PROTO_WRITE_NOTIFY => {
                             if let Some(reply_tx) = io.claim_write(ioid) {
@@ -4273,14 +4358,12 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             // subscription must survive to receive the next
                             // attempt.
                             //
-                            // `on_monitor_error` (via MonitorStatusError)
-                            // is exactly that: delivers
-                            // `Err(ServerError(status))` to the subscriber
-                            // without removing the registry record.
-                            let _ = event_tx.send(TransportEvent::MonitorStatusError {
-                                subid: ioid,
-                                eca_status,
-                                delivery: fence.forward(),
+                            // `SubscriptionSink::status` is exactly that:
+                            // delivers `Err(ServerError(status))` to the
+                            // subscriber without removing the registry
+                            // record.
+                            deliver_update(io, &fence, &event_tx, ioid, |sink| {
+                                sink.status(eca_status)
                             });
                         }
                         // EVENT_CANCEL confirmations have no per-op waiter;
@@ -4325,19 +4408,26 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             (exception.op == super::types::CaOp::Put).then_some(echo.available);
                         if let Some((ticket, folded)) = exceptions.admit() {
                             if folded > 0 {
-                                let _ = event_tx.send(TransportEvent::ServerException {
-                                    exception: Box::new(exceptions.folded_exception(folded)),
-                                    channel: None,
-                                    delivery: fence.forward(),
-                                    ticket: ticket.clone(),
-                                });
+                                let ticket = ticket.clone();
+                                send_applied(&event_tx, |applied| {
+                                    TransportEvent::ServerException {
+                                        exception: Box::new(exceptions.folded_exception(folded)),
+                                        channel: None,
+                                        delivery: fence.forward(),
+                                        ticket,
+                                        applied,
+                                    }
+                                })
+                                .await;
                             }
-                            let _ = event_tx.send(TransportEvent::ServerException {
+                            send_applied(&event_tx, |applied| TransportEvent::ServerException {
                                 exception: Box::new(exception),
                                 channel,
                                 delivery: fence.forward(),
                                 ticket,
-                            });
+                                applied,
+                            })
+                            .await;
                         }
                     }
                 }
@@ -4347,11 +4437,14 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // reuse later in the circuit starts fresh.
                     known_cids.remove(&hdr.cid);
                     pending_access.remove(&hdr.cid);
-                    let _ = event_tx.send(TransportEvent::ServerDisconnect {
-                        cid: hdr.cid,
-                        server_addr,
-                        circuit: io.clone(),
-                    });
+                    owed = Some(send_owing(&event_tx, |applied| {
+                        TransportEvent::ServerDisconnect {
+                            cid: hdr.cid,
+                            server_addr,
+                            circuit: io.clone(),
+                            applied,
+                        }
+                    }));
                 }
                 // opcodes that C `libca/cac.cpp:60-89`
                 // dispatches through its TCP jump table but Rust
@@ -4406,7 +4499,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 }
             }
 
-            offset += consumed;
+            offset += msg_len;
         }
 
         accumulated.advance(offset);
@@ -4446,6 +4539,27 @@ mod read_barrier {
     }
 }
 
+/// Test-only: a read loop's event channel whose events the coordinator's
+/// stand-in applies as they arrive, so a loop waiting for that reads on
+/// whether or not the test reads its events.
+#[cfg(test)]
+pub(super) fn applied_events() -> (
+    mpsc::UnboundedSender<TransportEvent>,
+    mpsc::UnboundedReceiver<TransportEvent>,
+) {
+    let (event_tx, mut raw) = mpsc::unbounded_channel::<TransportEvent>();
+    let (applied_tx, applied_rx) = mpsc::unbounded_channel();
+    epics_base_rs::runtime::task::Reactor::current()
+        .expect("the test enters a reactor")
+        .spawn(async move {
+            while let Some(mut event) = raw.recv().await {
+                event.apply();
+                let _ = applied_tx.send(event);
+            }
+        });
+    (event_tx, applied_rx)
+}
+
 #[cfg(all(test, tokio_backend))]
 mod read_loop_tests {
     //! Virtual-time tests for the libca-style lazy-echo watchdog.
@@ -4480,7 +4594,7 @@ mod read_loop_tests {
         tokio::task::JoinHandle<()>,             // the loop task
     ) {
         let (server_end, client_end) = tokio::io::duplex(8192);
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = super::applied_events();
         let (write_tx, write_rx) = mpsc::unbounded_channel();
         let (beacon_tx, beacon_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let task = tokio::spawn(read_loop(
@@ -5534,12 +5648,13 @@ mod close_order_tests {
 
     /// C's send thread joins the receive thread (`tcpiiu.cpp:205`) before
     /// `cac::destroyIIU` disconnects the circuit's channels
-    /// (`tcpiiu.cpp:229`), so an update the reader forwards in the poll its
-    /// circuit's retirement lands in reaches the coordinator ahead of the
-    /// close, not after it.
+    /// (`tcpiiu.cpp:229`), so an update the reader reads in the poll its
+    /// circuit's retirement lands in is delivered ahead of the close, not
+    /// after it.
     #[epics_macros_rs::epics_test]
-    async fn a_circuits_close_follows_what_its_reader_forwarded() {
+    async fn a_circuits_close_follows_what_its_reader_delivered() {
         let io = CircuitIo::new();
+        let sub = super::super::subscription::install_for_test(&io, 4);
         let (event_tx, mut events) = mpsc::unbounded_channel();
         spawn_retiring_circuit(io.clone(), event_tx, monitor_frame(4, ECA_NORMAL, 1.0));
         let mut seen = Vec::new();
@@ -5549,17 +5664,16 @@ mod close_order_tests {
                 .await
                 .expect("the circuit's events end")
         {
-            seen.push(match ev {
-                TransportEvent::MonitorData { subid: 4, .. } => "update",
-                TransportEvent::TcpClosed { circuit, .. }
-                    if std::sync::Arc::ptr_eq(circuit.io(), &io) =>
-                {
-                    "close"
+            if let TransportEvent::TcpClosed { circuit, .. } = ev
+                && std::sync::Arc::ptr_eq(circuit.io(), &io)
+            {
+                if let Some(Ok(update)) = sub.rx.take_deliverable() {
+                    seen.push(format!("update {:?}", update.value));
                 }
-                _ => "other",
-            });
+                seen.push("close".to_string());
+            }
         }
-        assert_eq!(seen, ["update", "close"]);
+        assert_eq!(seen, ["update Double(1.0)", "close"]);
     }
 }
 
@@ -5953,12 +6067,17 @@ mod split_read_tests {
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let (client_io, server_io) = tokio::io::duplex(997);
+        let io = crate::client::types::CircuitIo::new();
+        let subs: Vec<_> = [7, 8, 9, 10]
+            .into_iter()
+            .map(|subid| super::super::subscription::install_for_test(&io, subid))
+            .collect();
         let loop_handle = tokio::spawn(read_loop(
             server_io,
             server_addr,
             0,
             event_tx,
-            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
+            DirectServerWriter::new(write_tx, io),
             ba_rx,
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
@@ -5989,18 +6108,10 @@ mod split_read_tests {
             let _ = done_rx.await;
         });
 
-        let got = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
-            let mut got = Vec::new();
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
             loop {
                 match event_rx.recv().await {
-                    Some(TransportEvent::MonitorData {
-                        subid,
-                        data_type,
-                        count,
-                        data,
-                        ..
-                    }) => got.push((subid, data_type, count, data.to_vec())),
-                    Some(ev) if read_barrier::is_answer(&ev) => return got,
+                    Some(ev) if read_barrier::is_answer(&ev) => return,
                     Some(TransportEvent::TcpClosed { .. }) | None => {
                         panic!("the circuit closed before the barrier")
                     }
@@ -6010,7 +6121,15 @@ mod split_read_tests {
         })
         .await
         .expect("every frame is read");
-        assert!(got == expected, "frames arrive whole and in order");
+        let got: Vec<Vec<u8>> = subs
+            .iter()
+            .map(|sub| match sub.rx.take_deliverable() {
+                Some(Ok(update)) => update.value.to_bytes(),
+                other => panic!("one update per subscription, got {other:?}"),
+            })
+            .collect();
+        let want: Vec<Vec<u8>> = expected.iter().map(|(.., body)| body.clone()).collect();
+        assert!(got == want, "frames arrive whole and in order");
 
         let _ = done_tx.send(());
         loop_handle.abort();
@@ -6148,7 +6267,6 @@ mod error_echo_dispatch_tests {
     //! not fit the send buffer (`camessage.c:515-524`) with the circuit
     //! staying up, so a swallowed error is a silently stalled monitor.
     use super::*;
-    use std::time::Duration;
     use tokio::io::AsyncWriteExt;
 
     /// Builds a `CA_PROTO_ERROR` frame whose 16-byte payload echoes a
@@ -6326,48 +6444,56 @@ mod error_echo_dispatch_tests {
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let (client_io, server_io) = tokio::io::duplex(256);
 
+        // ECA_TOLARGE echoing subscription id 0xCAFE_BABE — the exact
+        // frame rsrv sends when a monitor update overruns the send buffer.
+        const SUBID: u32 = 0xCAFE_BABE;
+        const ECA_TOLARGE: u32 = 0xC8;
+        let io = crate::client::types::CircuitIo::new();
+        let sub = super::super::subscription::install_for_test(&io, SUBID);
+
         let loop_handle = tokio::spawn(read_loop(
             server_io,
             server_addr,
             0,
             event_tx,
-            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
+            DirectServerWriter::new(write_tx, io),
             ba_rx,
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(TEST_CONN_TMO),
         ));
 
-        // ECA_TOLARGE echoing subscription id 0xCAFE_BABE — the exact
-        // frame rsrv sends when a monitor update overruns the send buffer.
-        const SUBID: u32 = 0xCAFE_BABE;
-        const ECA_TOLARGE: u32 = 0xC8;
         let frame = error_frame(CA_PROTO_EVENT_ADD, SUBID, ECA_TOLARGE, 0x2A);
-
         let mut client = client_io;
         client.write_all(&frame).await.expect("write ERROR frame");
+        client
+            .write_all(&super::read_barrier::frame())
+            .await
+            .expect("write the barrier frame");
         client.flush().await.expect("flush");
+        loop {
+            let ev = tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv())
+                .await
+                .expect("the barrier frame must be answered")
+                .expect("channel open");
+            assert!(
+                !matches!(ev, TransportEvent::ServerException { .. }),
+                "an EVENT_ADD exception is the subscription's, not the global \
+                 hook's (C: cac.cpp:93-124 → eventAddExcep)"
+            );
+            if super::read_barrier::is_answer(&ev) {
+                break;
+            }
+        }
 
         // The subscription-scoped delivery must appear. Pre-fix the
         // dispatcher's `_ => {}` arm swallowed it and only the global
         // `ServerError` hook fired.
-        let mut saw_status_error = false;
-        let deadline = epics_libcom_rs::runtime::task::deadline_from_now(Duration::from_secs(2));
-        while epics_libcom_rs::runtime::task::Instant::now() < deadline && !saw_status_error {
-            match epics_libcom_rs::runtime::task::timeout_at(deadline, event_rx.recv()).await {
-                Ok(Some(TransportEvent::MonitorStatusError {
-                    subid, eca_status, ..
-                })) => {
-                    assert_eq!(subid, SUBID, "must carry the echoed subscription id");
-                    assert_eq!(eca_status, ECA_TOLARGE, "must carry the ECA status");
-                    saw_status_error = true;
-                }
-                Ok(Some(_)) => {}
-                Ok(None) | Err(_) => break,
-            }
-        }
         assert!(
-            saw_status_error,
+            matches!(
+                sub.rx.take_deliverable(),
+                Some(Err(epics_base_rs::error::CaError::ServerError(ECA_TOLARGE)))
+            ),
             "CA_PROTO_ERROR echoing EVENT_ADD must be routed to the \
              subscription (C: eventAddExcep → ioExceptionNotify)"
         );
@@ -6401,6 +6527,7 @@ mod error_echo_dispatch_tests {
         const IOID: u32 = 7;
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let io = crate::client::types::CircuitIo::new();
+        let sub = super::super::subscription::install_for_test(&io, IOID);
         io.insert_read(
             IOID,
             super::super::types::ReadWaiter::OneShot {
@@ -6446,39 +6573,29 @@ mod error_echo_dispatch_tests {
             "read exceptions uninstall the IO (C: ioExceptionNotifyAndUninstall)"
         );
 
-        // No subscription-scoped delivery for a read echo. The barrier is
-        // written behind the ERROR frame: the loop answers frames in stream
-        // order, so anything the ERROR was going to fan out is already on the
-        // channel when the barrier's event lands. Draining for a window
-        // instead would have called a slow fan-out an absent one.
+        // No subscription-scoped delivery for a read echo, not even to a
+        // subscription whose id is the read's. The barrier is written behind
+        // the ERROR frame: the loop answers frames in stream order, so
+        // anything the ERROR was going to deliver is delivered when the
+        // barrier's event lands.
         client
             .write_all(&super::read_barrier::frame())
             .await
             .expect("write the barrier frame");
         client.flush().await.expect("flush");
-
-        #[derive(Debug)]
-        enum Seen {
-            MonitorStatusError,
-            Barrier,
-            Other,
+        loop {
+            let ev = tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv())
+                .await
+                .expect("the barrier frame must be answered")
+                .expect("channel open");
+            if super::read_barrier::is_answer(&ev) {
+                break;
+            }
         }
-        fact_budget::barrier::until_async(
-            "a READ_NOTIFY echo must not be routed to a subscription",
-            |s: &Seen| matches!(s, Seen::MonitorStatusError),
-            |s: &Seen| matches!(s, Seen::Barrier),
-            async |remaining| {
-                let ev = tokio::time::timeout(remaining, event_rx.recv())
-                    .await
-                    .ok()??;
-                Some(match ev {
-                    TransportEvent::MonitorStatusError { .. } => Seen::MonitorStatusError,
-                    ev if super::read_barrier::is_answer(&ev) => Seen::Barrier,
-                    _ => Seen::Other,
-                })
-            },
-        )
-        .await;
+        assert!(
+            sub.rx.take_deliverable().is_none(),
+            "a READ_NOTIFY echo must not be routed to a subscription"
+        );
 
         drop(client);
         let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, loop_handle).await;
@@ -6497,6 +6614,7 @@ mod error_echo_dispatch_tests {
         let in_flight = super::super::types::InFlightOps::new();
         let (mut client, server_io) = tokio::io::duplex(256);
         let io = crate::client::types::CircuitIo::new();
+        let sub = super::super::subscription::install_for_test(&io, 7);
         let ioid = io.register_sub_update(&in_flight, 0x2A, 7).unwrap();
 
         let loop_handle = tokio::spawn(read_loop(
@@ -6520,7 +6638,6 @@ mod error_echo_dispatch_tests {
             .await
             .expect("write");
         client.flush().await.expect("flush");
-        let mut seen = None;
         loop {
             let ev = tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv())
                 .await
@@ -6529,16 +6646,12 @@ mod error_echo_dispatch_tests {
             if super::read_barrier::is_answer(&ev) {
                 break;
             }
-            if let TransportEvent::MonitorStatusError {
-                subid, eca_status, ..
-            } = ev
-            {
-                seen = Some((subid, eca_status));
-            }
         }
-        assert_eq!(
-            seen,
-            Some((7, 0xC4)),
+        assert!(
+            matches!(
+                sub.rx.take_deliverable(),
+                Some(Err(epics_base_rs::error::CaError::ServerError(0xC4)))
+            ),
             "the subscriber gets the echoed status"
         );
         assert!(io.pending_sub_updates().is_empty());
@@ -7160,6 +7273,18 @@ mod recv_watchdog_tests {
         (ioid, client_io, event_rx, loop_handle)
     }
 
+    async fn await_barrier(event_rx: &mut mpsc::UnboundedReceiver<TransportEvent>) {
+        loop {
+            let ev = tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv())
+                .await
+                .expect("the barrier frame must be answered")
+                .expect("channel open");
+            if super::read_barrier::is_answer(&ev) {
+                return;
+            }
+        }
+    }
+
     /// DBR_DOUBLE `3.5` as the `READ_NOTIFY` reply to `ioid`.
     fn recovery_reply(ioid: u32) -> Vec<u8> {
         let mut hdr = CaHeader::new(CA_PROTO_READ_NOTIFY);
@@ -7178,37 +7303,29 @@ mod recv_watchdog_tests {
     /// (`tcpiiu.cpp:1636-1641`), which puts the *subscription's* id in the
     /// request so the reply reaches the monitor callback. The port's `ioid`
     /// space is separate, so `CircuitIo::register_sub_update` records the
-    /// owner; the reply must come out as `MonitorData`, not be dropped for
+    /// owner; the reply must reach the subscription, not be dropped for
     /// want of a get waiter (pre-fix: nothing was ever emitted, so a
     /// `camonitor` never re-posted the value after the IOC un-hung).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn recovery_read_notify_reply_posts_to_the_subscription() {
         let io = CircuitIo::new();
+        let sub = super::super::subscription::install_for_test(&io, 7);
         let (ioid, mut client, mut event_rx, loop_handle) = recovery_read_loop(&io, io.clone());
 
         client
             .write_all(&recovery_reply(ioid))
             .await
             .expect("write");
-        client.flush().await.expect("flush");
-
-        let evt = tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv())
+        client
+            .write_all(&super::read_barrier::frame())
             .await
-            .expect("a recovery re-read must produce an event")
-            .expect("channel open");
-        match evt {
-            TransportEvent::MonitorData {
-                subid,
-                data_type,
-                count,
-                data,
-                ..
-            } => {
-                assert_eq!(subid, 7, "the reply belongs to the subscription");
-                assert_eq!((data_type, count), (6, 1));
-                assert_eq!(f64::from_be_bytes(data[..8].try_into().unwrap()), 3.5);
-            }
-            _ => panic!("the recovery re-read reply must be posted as MonitorData"),
+            .expect("write");
+        client.flush().await.expect("flush");
+        await_barrier(&mut event_rx).await;
+
+        match sub.rx.take_deliverable() {
+            Some(Ok(update)) => assert_eq!(update.value, EpicsValue::Double(3.5)),
+            other => panic!("the recovery re-read reply must reach subscription 7: {other:?}"),
         }
         assert!(
             io.pending_sub_updates().is_empty(),
@@ -7224,8 +7341,10 @@ mod recv_watchdog_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_recovery_reply_on_another_circuit_is_not_posted() {
         let owner = CircuitIo::new();
+        let reading = CircuitIo::new();
+        let sub = super::super::subscription::install_for_test(&reading, 7);
         let (ioid, mut client, mut event_rx, loop_handle) =
-            recovery_read_loop(&owner, CircuitIo::new());
+            recovery_read_loop(&owner, reading.clone());
 
         client
             .write_all(&recovery_reply(ioid))
@@ -7237,19 +7356,11 @@ mod recv_watchdog_tests {
             .expect("write");
         client.flush().await.expect("flush");
 
-        loop {
-            match tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv())
-                .await
-                .expect("the barrier frame must be answered")
-                .expect("channel open")
-            {
-                ev if super::read_barrier::is_answer(&ev) => break,
-                TransportEvent::MonitorData { .. } => {
-                    panic!("another circuit's reply was posted to the subscription")
-                }
-                _ => {}
-            }
-        }
+        await_barrier(&mut event_rx).await;
+        assert!(
+            sub.rx.take_deliverable().is_none(),
+            "another circuit's reply was posted to the subscription"
+        );
         assert_eq!(owner.pending_sub_updates(), vec![ioid]);
 
         drop(client);
@@ -7808,7 +7919,7 @@ mod write_loop_timeout_tests {
         let write_tx = DirectServerWriter::new(write_tx, io.clone());
         let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
         // Recv thread mid-processing when the send stalls.
-        unresponsive.set_recv_busy(true);
+        let _ = unresponsive.busy();
         let writer = PartialThenStallWriter {
             first_write: Arc::new(AtomicUsize::new(0)),
         };
@@ -7844,7 +7955,7 @@ mod write_loop_timeout_tests {
         );
 
         // Recv thread goes idle — the next stall now marks unresponsive.
-        unresponsive.set_recv_busy(false);
+        unresponsive.idle();
         let evt = tokio::time::timeout(Duration::from_secs(70), event_rx.recv())
             .await
             .expect("once recv is idle the send stall must emit within one cycle")
@@ -8758,6 +8869,7 @@ mod priority_circuit_tests {
                 .expect("the test driver enters an executor"),
             cmd_rx,
             event_tx,
+            crate::client::callbacks::CallbackLane::inline(),
             identity,
             TEST_CONN_TMO,
         ));
@@ -8767,6 +8879,7 @@ mod priority_circuit_tests {
                 .expect("the test driver enters an executor"),
             cmd_rx,
             event_tx,
+            crate::client::callbacks::CallbackLane::inline(),
             identity,
             None,
             None,
@@ -9117,6 +9230,7 @@ mod circuit_retirement_tests {
             reactor.clone(),
             cmd_rx,
             event_tx,
+            crate::client::callbacks::CallbackLane::inline(),
             identity,
             TEST_CONN_TMO,
         ));
@@ -9125,6 +9239,7 @@ mod circuit_retirement_tests {
             reactor.clone(),
             cmd_rx,
             event_tx,
+            crate::client::callbacks::CallbackLane::inline(),
             identity,
             None,
             None,
@@ -10047,42 +10162,123 @@ mod write_failed_status_passthrough_tests {
 
 #[cfg(all(test, tokio_backend))]
 mod reply_fence_tests {
-    //! A read or write reply resolves only after the subscription updates the
-    //! circuit read before it are in their subscriptions, as libca runs both
-    //! callbacks on the receive thread in wire order (`tcpiiu.cpp:1263`).
+    //! A read or write reply resolves only after the callbacks of the
+    //! subscription updates the circuit read before it have returned, as
+    //! libca runs both callbacks on the receive thread in wire order
+    //! (`tcpiiu.cpp:1263`). A job held on the circuit's lane queue stands
+    //! for a callback that has not returned.
     use super::*;
     use std::future::Future;
     use std::pin::{Pin, pin};
     use std::sync::Arc;
     use tokio::io::{AsyncWriteExt, DuplexStream};
 
+    use super::super::callbacks::CallbackThread;
+    use super::super::subscription::{InstalledForTest, install_for_test};
+    use super::super::types::{CaException, CircuitIo};
+
     const SUBID: u32 = 7;
     const IOID: u32 = 9;
 
-    fn circuit() -> (
-        DuplexStream,
-        mpsc::UnboundedReceiver<TransportEvent>,
-        super::super::types::InFlightOps,
-        Arc<super::super::types::CircuitIo>,
-    ) {
+    struct Circuit {
+        client: DuplexStream,
+        io: Arc<CircuitIo>,
+        sub: InstalledForTest,
+        thread: CallbackThread,
+        gate: Arc<UnresponsiveGate>,
+        event_tx: mpsc::UnboundedSender<TransportEvent>,
+    }
+
+    /// A read loop on a circuit of a client with its own callback thread,
+    /// subscription `SUBID` installed on it, and what it hands on.
+    fn circuit() -> (Circuit, mpsc::UnboundedReceiver<TransportEvent>) {
+        let reactor =
+            epics_base_rs::runtime::task::Reactor::current().expect("the test enters a reactor");
+        let thread = CallbackThread::start(&reactor).expect("lane");
         let (event_tx, event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
-        let in_flight = super::super::types::InFlightOps::new();
-        let io = super::super::types::CircuitIo::new();
+        let io = CircuitIo::on_lane(thread.lane(), crate::protocol::CA_UKN_MINOR_VERSION);
+        let sub = install_for_test(&io, SUBID);
         let (client_io, server_io) = tokio::io::duplex(1024);
+        let gate = Arc::new(UnresponsiveGate::new(io.clone()));
         tokio::spawn(read_loop(
             server_io,
             "127.0.0.1:5064".parse().unwrap(),
             0,
-            event_tx,
+            event_tx.clone(),
             DirectServerWriter::new(write_tx, io.clone()),
             ba_rx,
-            Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
+            gate.clone(),
             drained_socket_probe(),
             CircuitWatchdog::new(TEST_CONN_TMO),
         ));
-        (client_io, event_rx, in_flight, io)
+        let circuit = Circuit {
+            client: client_io,
+            io,
+            sub,
+            thread,
+            gate,
+            event_tx,
+        };
+        (circuit, event_rx)
+    }
+
+    impl Circuit {
+        /// Hold the circuit's lane queue until the returned sender is used
+        /// or dropped.
+        fn hold(&self) -> std::sync::mpsc::Sender<()> {
+            let (open, held) = std::sync::mpsc::channel::<()>();
+            self.thread.lane().run_on(self.io.queue(), move || {
+                let _ = held.recv();
+            });
+            open
+        }
+    }
+
+    /// A server exception the coordinator's stand-in raised: its handler
+    /// returns once `open` is used or dropped.
+    struct Raised {
+        exception: Box<CaException>,
+        open: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Circuit {
+        /// Apply what the circuit hands on as the coordinator does: each
+        /// server exception raised on the circuit's lane queue, by a handler
+        /// that holds its ticket until the test lets it return, with its
+        /// delivery released behind it.
+        fn apply(
+            &self,
+            mut event_rx: mpsc::UnboundedReceiver<TransportEvent>,
+        ) -> mpsc::UnboundedReceiver<Raised> {
+            let (raised_tx, raised_rx) = mpsc::unbounded_channel();
+            let lane = self.thread.lane().clone();
+            let io = self.io.clone();
+            tokio::spawn(async move {
+                while let Some(event) = event_rx.recv().await {
+                    let TransportEvent::ServerException {
+                        exception,
+                        delivery,
+                        ticket,
+                        applied,
+                        ..
+                    } = event
+                    else {
+                        continue;
+                    };
+                    let (open, held) = std::sync::mpsc::channel::<()>();
+                    lane.raise_on(io.queue(), move || {
+                        let _ticket = ticket;
+                        let _ = held.recv();
+                    });
+                    io.release(delivery);
+                    applied.done();
+                    let _ = raised_tx.send(Raised { exception, open });
+                }
+            });
+            raised_rx
+        }
     }
 
     /// A one-element DBR_DOUBLE frame.
@@ -10114,22 +10310,27 @@ mod reply_fence_tests {
         }
     }
 
-    fn expect_update(event: TransportEvent) -> TransportEvent {
-        assert!(
-            matches!(event, TransportEvent::MonitorData { subid: SUBID, .. }),
-            "the update is forwarded as its subscription's MonitorData"
+    fn one_read(io: &CircuitIo) -> tokio::sync::oneshot::Receiver<Answer<ReadReply>> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        io.insert_read(
+            IOID,
+            super::super::types::ReadWaiter::OneShot {
+                cid: 0x2A,
+                mode: super::super::types::ReadReplyMode::Plain,
+                reply_tx,
+            },
         );
-        event
+        reply_rx
     }
 
     #[tokio::test]
     async fn a_reply_waits_for_the_update_read_before_it() {
-        let (mut client, mut event_rx, _in_flight, io) = circuit();
+        let (mut c, _event_rx) = circuit();
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        io.insert_write(IOID, 0x2A, reply_tx);
-
+        c.io.insert_write(IOID, 0x2A, reply_tx);
+        let open = c.hold();
         send(
-            &mut client,
+            &mut c.client,
             &[
                 frame(CA_PROTO_EVENT_ADD, SUBID, Some(1.5)),
                 frame(CA_PROTO_WRITE_NOTIFY, IOID, None),
@@ -10140,19 +10341,133 @@ mod reply_fence_tests {
             .await
             .expect("the write is answered")
             .expect("answered, not dropped");
-        // The loop forwards the update before it answers the write.
-        let update = expect_update(event_rx.try_recv().expect("forwarded first"));
+        assert!(
+            matches!(c.sub.rx.take_deliverable(), Some(Ok(_))),
+            "the loop delivers the update before it answers the write"
+        );
 
         let mut settle = pin!(answer.settle());
         assert!(
             now(settle.as_mut()).await.is_none(),
-            "the reply must not resolve while the update read before it is undelivered"
+            "the reply must not resolve while a callback queued before the update runs"
         );
-        drop(update);
+        drop(open);
         let result = tokio::time::timeout(fact_budget::FACT_BUDGET, settle)
             .await
-            .expect("delivering the update releases the reply");
+            .expect("the callback returning releases the reply");
         assert!(result.is_ok(), "the write succeeded: {result:?}");
+    }
+
+    /// An update read after the send watchdog marked the circuit is
+    /// delivered only once the coordinator has applied the mark, which fails
+    /// the subscriptions and announces the disconnect first: libca's send
+    /// watchdog marks under the `cbMutex` its receive thread holds across a
+    /// batch (`tcpSendWatchdog.cpp:44-60`).
+    #[tokio::test(start_paused = true)]
+    async fn an_update_read_after_a_send_stall_waits_for_its_application() {
+        let (mut c, mut event_rx) = circuit();
+        let (notice_tx, _notices) = mpsc::unbounded_channel();
+        let addr = "127.0.0.1:5064".parse().unwrap();
+        assert!(c.gate.send_timeout(&c.event_tx, addr, 0, &notice_tx));
+        let Some(TransportEvent::CircuitUnresponsive { applied, .. }) = event_rx.recv().await
+        else {
+            panic!("the stall marks the circuit");
+        };
+        send(
+            &mut c.client,
+            &[frame(CA_PROTO_EVENT_ADD, SUBID, Some(1.5))],
+        )
+        .await;
+        // absence-window: paused clock; it ends only once read_loop is parked, so an update it delivers before the mark is applied is in.
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        assert!(
+            c.sub.rx.take_deliverable().is_none(),
+            "an update read after the mark waits for it to be applied"
+        );
+
+        applied.done();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        c.io.insert_write(IOID, 0x2A, reply_tx);
+        send(&mut c.client, &[frame(CA_PROTO_WRITE_NOTIFY, IOID, None)]).await;
+        tokio::time::timeout(fact_budget::FACT_BUDGET, reply_rx)
+            .await
+            .expect("the write read after the update is answered")
+            .expect("answered, not dropped");
+        assert!(
+            matches!(c.sub.rx.take_deliverable(), Some(Ok(_))),
+            "the update is delivered once the mark is applied"
+        );
+    }
+
+    /// A run of ACCESS_RIGHTS, as an ACF reload sends one per channel, goes
+    /// to the coordinator without waiting for each to be applied, and an
+    /// update read after the run waits for all of it.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_of_access_rights_waits_once_for_its_application() {
+        let (mut c, mut event_rx) = circuit();
+        let rights = |cid: u32| {
+            let mut hdr = CaHeader::new(CA_PROTO_ACCESS_RIGHTS);
+            hdr.cid = cid;
+            hdr.available = 1;
+            hdr.to_bytes().to_vec()
+        };
+        send(
+            &mut c.client,
+            &[
+                rights(1),
+                rights(2),
+                rights(3),
+                frame(CA_PROTO_EVENT_ADD, SUBID, Some(1.5)),
+            ],
+        )
+        .await;
+        let mut run = Vec::new();
+        for _ in 0..3 {
+            match tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv()).await {
+                Ok(Some(TransportEvent::AccessRightsChanged(update))) => run.push(update),
+                Ok(_) => panic!("only the run is handed on"),
+                Err(_) => panic!("the run is handed on before any of it is applied"),
+            }
+        }
+        // absence-window: paused clock; it ends only once read_loop is parked, so an update it delivers before the run is applied is in.
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        assert!(
+            c.sub.rx.take_deliverable().is_none(),
+            "the update waits for the run to be applied"
+        );
+
+        for update in run {
+            update.applied.done();
+        }
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        c.io.insert_write(IOID, 0x2A, reply_tx);
+        send(&mut c.client, &[frame(CA_PROTO_WRITE_NOTIFY, IOID, None)]).await;
+        tokio::time::timeout(fact_budget::FACT_BUDGET, reply_rx)
+            .await
+            .expect("the write read after the update is answered")
+            .expect("answered, not dropped");
+        assert!(matches!(c.sub.rx.take_deliverable(), Some(Ok(_))));
+    }
+
+    /// A reply with no update read before it waits for no callback.
+    #[tokio::test]
+    async fn a_reply_with_no_update_before_it_waits_for_no_callback() {
+        let (mut c, _event_rx) = circuit();
+        let reply_rx = one_read(&c.io);
+        let _open = c.hold();
+        send(
+            &mut c.client,
+            &[frame(CA_PROTO_READ_NOTIFY, IOID, Some(2.5))],
+        )
+        .await;
+        let answer = tokio::time::timeout(fact_budget::FACT_BUDGET, reply_rx)
+            .await
+            .expect("the read is answered")
+            .expect("answered, not dropped");
+        assert!(
+            matches!(now(pin!(answer.settle())).await, Some(Ok(_))),
+            "no update is outstanding, so the reply is ready on its first poll"
+        );
     }
 
     /// A `CA_PROTO_ERROR` refusing a plain `CA_PROTO_WRITE`, which raises
@@ -10178,28 +10493,21 @@ mod reply_fence_tests {
     /// whole, as libca raises every one (`cac.cpp:1082-1119`).
     #[tokio::test]
     async fn a_burst_of_server_exceptions_is_handed_on_whole() {
-        let (mut client, mut event_rx, _in_flight, io) = circuit();
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        io.insert_read(
-            IOID,
-            super::super::types::ReadWaiter::OneShot {
-                cid: 0x2A,
-                mode: super::super::types::ReadReplyMode::Plain,
-                reply_tx,
-            },
-        );
+        let (mut c, event_rx) = circuit();
+        let mut raised = c.apply(event_rx);
+        let reply_rx = one_read(&c.io);
         let mut frames = vec![write_refused(); 100];
         frames.push(frame(CA_PROTO_READ_NOTIFY, IOID, Some(2.5)));
-        send(&mut client, &frames).await;
+        send(&mut c.client, &frames).await;
         tokio::time::timeout(fact_budget::FACT_BUDGET, reply_rx)
             .await
             .expect("the read loop waited for an exception handler")
             .expect("answered, not dropped");
-        let mut raised = 0;
-        while let Ok(event) = event_rx.try_recv() {
-            raised += usize::from(matches!(event, TransportEvent::ServerException { .. }));
+        let mut count = 0;
+        while raised.try_recv().is_ok() {
+            count += 1;
         }
-        assert_eq!(raised, 100);
+        assert_eq!(count, 100);
     }
 
     /// A circuit with its bound of exceptions queued and none raised folds
@@ -10207,63 +10515,47 @@ mod reply_fence_tests {
     #[tokio::test]
     async fn exceptions_past_the_bound_are_folded_and_the_circuit_reads_on() {
         use super::super::types::PENDING_EXCEPTIONS_PER_CIRCUIT;
-        let (mut client, mut event_rx, _in_flight, io) = circuit();
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        io.insert_read(
-            IOID,
-            super::super::types::ReadWaiter::OneShot {
-                cid: 0x2A,
-                mode: super::super::types::ReadReplyMode::Plain,
-                reply_tx,
-            },
-        );
+        let (mut c, event_rx) = circuit();
+        let mut raised = c.apply(event_rx);
+        let reply_rx = one_read(&c.io);
         let mut frames = vec![write_refused(); PENDING_EXCEPTIONS_PER_CIRCUIT + 8];
         frames.push(frame(CA_PROTO_READ_NOTIFY, IOID, Some(2.5)));
-        send(&mut client, &frames).await;
+        send(&mut c.client, &frames).await;
         let _answer = tokio::time::timeout(fact_budget::FACT_BUDGET, reply_rx)
             .await
             .expect("the read loop waited for an exception handler")
             .expect("answered, not dropped");
-        let mut raised = Vec::new();
-        while let Ok(event) = event_rx.try_recv() {
-            raised.push(event);
+        let mut held = Vec::new();
+        while let Ok(exception) = raised.try_recv() {
+            held.push(exception);
         }
         assert_eq!(
-            raised.len(),
+            held.len(),
             PENDING_EXCEPTIONS_PER_CIRCUIT,
             "the circuit's bound is handed on"
         );
-        drop(client);
-        let folded = tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv())
+        drop(c.client);
+        let folded = tokio::time::timeout(fact_budget::FACT_BUDGET, raised.recv())
             .await
             .expect("the fold is raised as the circuit ends")
-            .expect("an event");
-        let TransportEvent::ServerException { exception, .. } = folded else {
-            panic!("not an exception");
-        };
+            .expect("an exception");
         assert_eq!(
-            exception.message,
+            folded.exception.message,
             b"8 server exceptions not raised: the exception handler lagged"
         );
     }
 
-    /// The circuit reads on past a server exception whose handler has not
-    /// run, and a reply read after the exception settles only once it has,
-    /// as libca raises it before the next response (`cac.cpp:1082-1119`).
+    /// A reply read after a server exception settles only once the
+    /// exception is raised, as libca raises it before the next response
+    /// (`cac.cpp:1082-1119`), and the circuit reads on only once the
+    /// exception is applied.
     #[tokio::test]
     async fn a_reply_after_a_server_exception_waits_for_its_handler() {
-        let (mut client, mut event_rx, _in_flight, io) = circuit();
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        io.insert_read(
-            IOID,
-            super::super::types::ReadWaiter::OneShot {
-                cid: 0x2A,
-                mode: super::super::types::ReadReplyMode::Plain,
-                reply_tx,
-            },
-        );
+        let (mut c, event_rx) = circuit();
+        let mut raised = c.apply(event_rx);
+        let reply_rx = one_read(&c.io);
         send(
-            &mut client,
+            &mut c.client,
             &[
                 write_refused(),
                 frame(CA_PROTO_READ_NOTIFY, IOID, Some(2.5)),
@@ -10271,101 +10563,24 @@ mod reply_fence_tests {
             ],
         )
         .await;
-        async fn next(rx: &mut mpsc::UnboundedReceiver<TransportEvent>) -> TransportEvent {
-            tokio::time::timeout(fact_budget::FACT_BUDGET, rx.recv())
-                .await
-                .expect("an event")
-                .expect("channel open")
-        }
-        let exception = next(&mut event_rx).await;
-        assert!(
-            matches!(exception, TransportEvent::ServerException { .. }),
-            "the refusal is handed on to be raised"
-        );
+        let exception = tokio::time::timeout(fact_budget::FACT_BUDGET, raised.recv())
+            .await
+            .expect("the refusal is handed on to be raised")
+            .expect("channel open");
         let answer = tokio::time::timeout(fact_budget::FACT_BUDGET, reply_rx)
             .await
             .expect("the read is answered")
             .expect("answered, not dropped");
-        let update = expect_update(next(&mut event_rx).await);
 
         let mut settle = pin!(answer.settle());
         assert!(
             now(settle.as_mut()).await.is_none(),
             "the reply must not resolve before the exception read ahead of it is raised"
         );
-        drop(exception);
+        drop(exception.open);
         let result = tokio::time::timeout(fact_budget::FACT_BUDGET, settle)
             .await
             .expect("raising the exception releases the reply");
-        assert!(result.is_ok(), "the read succeeded");
-        drop(update);
-    }
-
-    #[tokio::test]
-    async fn a_reply_after_delivered_updates_resolves_at_once() {
-        let (mut client, mut event_rx, _in_flight, io) = circuit();
-        send(&mut client, &[frame(CA_PROTO_EVENT_ADD, SUBID, Some(1.5))]).await;
-        let update = tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv())
-            .await
-            .expect("the update is forwarded")
-            .expect("channel open");
-        drop(expect_update(update));
-
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        io.insert_read(
-            IOID,
-            super::super::types::ReadWaiter::OneShot {
-                cid: 0x2A,
-                mode: super::super::types::ReadReplyMode::Plain,
-                reply_tx,
-            },
-        );
-        send(&mut client, &[frame(CA_PROTO_READ_NOTIFY, IOID, Some(2.5))]).await;
-        let answer = tokio::time::timeout(fact_budget::FACT_BUDGET, reply_rx)
-            .await
-            .expect("the read is answered")
-            .expect("answered, not dropped");
-
-        let settled = now(pin!(answer.settle())).await;
-        assert!(
-            matches!(settled, Some(Ok(_))),
-            "no update is outstanding, so the reply is ready on its first poll"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_reply_is_released_when_its_updates_are_dropped_undelivered() {
-        let (mut client, event_rx, _in_flight, io) = circuit();
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        io.insert_read(
-            IOID,
-            super::super::types::ReadWaiter::OneShot {
-                cid: 0x2A,
-                mode: super::super::types::ReadReplyMode::Plain,
-                reply_tx,
-            },
-        );
-
-        send(
-            &mut client,
-            &[
-                frame(CA_PROTO_EVENT_ADD, SUBID, Some(1.5)),
-                frame(CA_PROTO_READ_NOTIFY, IOID, Some(2.5)),
-            ],
-        )
-        .await;
-        let answer = tokio::time::timeout(fact_budget::FACT_BUDGET, reply_rx)
-            .await
-            .expect("the read is answered")
-            .expect("answered, not dropped");
-
-        let mut settle = pin!(answer.settle());
-        assert!(now(settle.as_mut()).await.is_none(), "the update is queued");
-        // The coordinator exiting drops its queue, update and all.
-        drop(event_rx);
-        let result = tokio::time::timeout(fact_budget::FACT_BUDGET, settle)
-            .await
-            .expect("a dropped update releases the reply, so it cannot hang");
         assert!(result.is_ok(), "the read succeeded");
     }
 }
@@ -10637,7 +10852,7 @@ mod send_timeout_watchdog_tests {
         fn start_on(watchdog: CircuitWatchdog) -> (Self, tokio::io::DuplexStream) {
             let io = CircuitIo::with_minor(CA_MINOR_VERSION);
             let (server_end, client_end) = tokio::io::duplex(8192);
-            let (event_tx, events) = mpsc::unbounded_channel();
+            let (event_tx, events) = super::applied_events();
             let (write_tx, writes) = mpsc::unbounded_channel();
             let (notice_tx, notices) = mpsc::unbounded_channel::<WatchdogNotice>();
             let gate = Arc::new(UnresponsiveGate::new(io.clone()));
@@ -10669,8 +10884,11 @@ mod send_timeout_watchdog_tests {
 
         /// What `write_loop`'s stall arm does, verbatim.
         fn send_timeout(&self) {
-            self.gate
-                .send_timeout(&self.event_tx, addr(), 0, &self.notice_tx);
+            assert!(
+                self.gate
+                    .send_timeout(&self.event_tx, addr(), 0, &self.notice_tx),
+                "read_loop is parked"
+            );
         }
 
         fn probes(&mut self) -> usize {
@@ -10892,7 +11110,7 @@ mod send_timeout_watchdog_tests {
         c.probed("the idle expiry probes").await;
         // `write_loop`'s stall arm, its notice held back.
         let (held_tx, mut held) = mpsc::unbounded_channel();
-        c.gate.send_timeout(&c.event_tx, addr(), 0, &held_tx);
+        assert!(c.gate.send_timeout(&c.event_tx, addr(), 0, &held_tx));
         server_end
             .write_all(&CaHeader::new(CA_PROTO_ECHO).to_bytes())
             .await
@@ -10930,7 +11148,7 @@ mod send_timeout_watchdog_tests {
         use tokio::io::AsyncWriteExt;
         let (mut c, mut server_end) = Circuit::start(idle());
         let (held_tx, _held) = mpsc::unbounded_channel();
-        c.gate.send_timeout(&c.event_tx, addr(), 0, &held_tx);
+        assert!(c.gate.send_timeout(&c.event_tx, addr(), 0, &held_tx));
         server_end
             .write_all(&CaHeader::new(CA_PROTO_ECHO).to_bytes())
             .await
@@ -10952,7 +11170,7 @@ mod send_timeout_watchdog_tests {
         let echo = Duration::from_secs(ECHO_TIMEOUT_SECS);
         let (mut c, _server_end) = Circuit::start(idle);
         let (held_tx, mut held) = mpsc::unbounded_channel();
-        c.gate.send_timeout(&c.event_tx, addr(), 0, &held_tx);
+        assert!(c.gate.send_timeout(&c.event_tx, addr(), 0, &held_tx));
         until_fact(
             "the idle deadline expires onto the echo window",
             || c.io.watchdog_delay(),

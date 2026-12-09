@@ -311,21 +311,23 @@ Source: `client/transport.rs::read_loop`. Implements:
 - On EOF, an I/O error or a malformed frame it returns; it never emits
   `TcpClosed` itself (see the write loop)
 
-Per-opcode handling. Gets and put-callbacks complete here, claimed from
-the circuit's `CircuitIo`; the rest go to the coordinator as a
-`TransportEvent`:
+Per-opcode handling. Gets, put-callbacks and monitor updates complete
+here, claimed from the circuit's `CircuitIo` (a subscription's
+`SubscriptionSink` is installed there); the rest go to the coordinator
+as a `TransportEvent`, and a connection-state one is applied before the
+loop reads on:
 
 | In | Out |
 |----|-----|
 | VERSION | (sets the circuit's minor, `CircuitIo::set_server_minor`, read by every request framed for it and by ECHO vs READ_SYNC) |
 | ACCESS_RIGHTS | `AccessRightsChanged` |
 | CREATE_CHAN | `ChannelCreated` |
-| READ_NOTIFY | Completes the get `io.claim_read(ioid)` returns, with the value or `CaError::ServerError(cid)` (`Disconnected` for ECA_DISCONN); a subscription's recovery re-read becomes `MonitorData` or `MonitorStatusError` |
+| READ_NOTIFY | Completes the get `io.claim_read(ioid)` returns, with the value or `CaError::ServerError(cid)` (`Disconnected` for ECA_DISCONN); a subscription's recovery re-read goes to its `SubscriptionSink` |
 | WRITE_NOTIFY | Completes the put-callback `io.claim_write(ioid)` returns |
-| EVENT_ADD | `MonitorData` |
+| EVENT_ADD | The subscription's `SubscriptionSink` (`SubscriptionGone` if its consumer is gone) |
 | ECHO / READ_SYNC | (just resets liveness, no event) |
 | CREATE_CH_FAIL | `CreateChFail` |
-| ERROR | Fails the echoed request's get or put-callback, or sends `MonitorStatusError` for an EVENT_ADD; then `raise_server_exception` |
+| ERROR | Fails the echoed request's get or put-callback, or fails the subscription's `SubscriptionSink` for an EVENT_ADD; then `raise_server_exception` |
 | SERVER_DISCONN | `ServerDisconnect` |
 
 ### Write loop (`write_loop`)

@@ -10,6 +10,7 @@ use epics_base_rs::types::{DbFieldType, EpicsValue, PvString};
 use crate::channel::AccessRights;
 use crate::client::callbacks::{CallbackLane, LaneQueue};
 use crate::client::state::ChannelState;
+use crate::client::subscription::SubscriptionSink;
 use crate::protocol::{ECA_ALLOCMEM, ECA_NORDACCESS, ECA_NOWTACCESS};
 
 // --- Virtual-circuit identity ---
@@ -848,9 +849,8 @@ pub(crate) type WriteReplyTx = oneshot::Sender<Answer<()>>;
 /// before it. libca runs each response's callback on the receive thread in
 /// wire order (`tcpiiu.cpp:1263`), so a put-callback completes after the
 /// monitor callbacks for the updates the put caused. Here a reply wakes its
-/// caller directly while an update reaches its subscription through the
-/// coordinator and the client's callback thread, so the reply waits for
-/// those updates ([`Self::settle`]).
+/// caller directly while an update's callback runs on the client's callback
+/// thread, so the reply waits for those updates ([`Self::settle`]).
 pub(crate) struct Answer<T> {
     result: CaResult<T>,
     after: FencePoint,
@@ -883,12 +883,12 @@ impl<T> Answer<T> {
 }
 
 /// A circuit's subscription updates, counted as the read loop forwards them
-/// and as the coordinator delivers them. [`Self::forward`] is the only
+/// and as their callbacks are behind them. [`Self::forward`] is the only
 /// counter of the first and a [`Delivery`] dropping the only counter of the
 /// second, so each forwarded update is counted delivered exactly once,
-/// whether the coordinator handles its event or drops it unhandled. The
-/// coordinator takes events in order and releases them on the circuit's
-/// lane queue in order, so the delivered count is a position.
+/// whether it is released or dropped unreleased. The read loop delivers
+/// updates in order and releases them on the circuit's lane queue in order,
+/// so the delivered count is a position.
 pub(crate) struct DeliveryFence {
     queue: Arc<LaneQueue>,
     forwarded: AtomicU64,
@@ -1013,8 +1013,8 @@ pub(crate) enum ReadWaiter {
         mode: ReadReplyMode,
         reply_tx: Option<ReadReplyTx>,
     },
-    /// A raw get answered on the coordinator, in its circuit's order among
-    /// the subscription updates.
+    /// A raw get answered by its circuit's read loop, in the circuit's
+    /// order among the subscription updates.
     Ordered { cid: u32, done: OrderedRead },
 }
 
@@ -1143,8 +1143,9 @@ impl InFlightOps {
 /// table, on threads of their own under the blocking transport, so it sits
 /// behind one lock rather than inside an actor.
 pub(crate) struct CircuitIo {
-    /// Its queue on its client's lane, where the callbacks of what it reads
-    /// and the exceptions it raises run.
+    /// Its client's lane, and its queue there, where the callbacks of what
+    /// it reads and the exceptions it raises run.
+    lane: CallbackLane,
     queue: Arc<LaneQueue>,
     table: parking_lot::Mutex<IoTable>,
     /// When the circuit's receive watchdog next acts, `None` while it is
@@ -1186,6 +1187,29 @@ enum IoTable {
 struct OpenIo {
     reads: std::collections::HashMap<u32, ReadIo>,
     writes: std::collections::HashMap<u32, (u32, WriteReplyTx)>,
+    /// The subscriptions whose updates this circuit carries, by `subid`.
+    subs: std::collections::HashMap<u32, Arc<SubscriptionSink>>,
+}
+
+/// A subscription's place in the table of the circuit its EVENT_ADD went
+/// out on, given up when dropped.
+pub(crate) struct Installation {
+    circuit: Arc<CircuitIo>,
+    subid: u32,
+    sink: Arc<SubscriptionSink>,
+}
+
+impl Drop for Installation {
+    fn drop(&mut self) {
+        if let IoTable::Open(open) = &mut *self.circuit.table.lock()
+            && open
+                .subs
+                .get(&self.subid)
+                .is_some_and(|sink| Arc::ptr_eq(sink, &self.sink))
+        {
+            open.subs.remove(&self.subid);
+        }
+    }
 }
 
 /// What a `READ_NOTIFY` reply completes. C issues the circuit-recovery
@@ -1221,7 +1245,7 @@ impl ReadIo {
 /// The owner [`CircuitIo::claim_read`] found for a `READ_NOTIFY` reply.
 pub(crate) enum ReadClaim {
     Get(ReadReplyMode, ReadReplyTx),
-    /// A raw get the coordinator answers.
+    /// A raw get answered among the circuit's updates.
     Ordered(OrderedRead),
     /// The reply is subscription `subid`'s post-recovery value.
     Subscription(u32),
@@ -1270,9 +1294,11 @@ impl OpenIo {
 }
 
 impl CircuitIo {
-    /// A circuit to the server a search reply carrying `minor` found.
-    pub(crate) fn with_minor(minor: u16) -> Arc<Self> {
+    /// A circuit of the client of `lane` to the server a search reply
+    /// carrying `minor` found.
+    pub(crate) fn on_lane(lane: &CallbackLane, minor: u16) -> Arc<Self> {
         Arc::new(Self {
+            lane: lane.clone(),
             queue: LaneQueue::new(),
             table: parking_lot::Mutex::new(IoTable::Open(OpenIo::default())),
             watchdog_expiry: parking_lot::Mutex::new(None),
@@ -1294,6 +1320,37 @@ impl CircuitIo {
 
     pub(crate) fn queue(&self) -> &Arc<LaneQueue> {
         &self.queue
+    }
+
+    /// [`CallbackLane::release`] on its client's lane.
+    pub(crate) fn release(&self, delivery: Delivery) {
+        self.lane.release(delivery);
+    }
+
+    /// Carry `sink`'s updates as subscription `subid`'s, while the circuit
+    /// is open and the returned place is held.
+    pub(crate) fn install_subscription(
+        self: &Arc<Self>,
+        subid: u32,
+        sink: &Arc<SubscriptionSink>,
+    ) -> Option<Installation> {
+        let IoTable::Open(open) = &mut *self.table.lock() else {
+            return None;
+        };
+        open.subs.insert(subid, sink.clone());
+        Some(Installation {
+            circuit: self.clone(),
+            subid,
+            sink: sink.clone(),
+        })
+    }
+
+    /// Where an update for subscription `subid` read off this circuit goes.
+    pub(crate) fn subscription(&self, subid: u32) -> Option<Arc<SubscriptionSink>> {
+        match &*self.table.lock() {
+            IoTable::Open(open) => open.subs.get(&subid).cloned(),
+            IoTable::Closed => None,
+        }
     }
 
     #[cfg(test)]
@@ -1441,6 +1498,12 @@ impl CircuitIo {
     #[cfg(test)]
     pub(crate) fn new() -> Arc<Self> {
         Self::with_minor(crate::protocol::CA_UKN_MINOR_VERSION)
+    }
+
+    /// [`Self::on_lane`] an inline lane.
+    #[cfg(test)]
+    pub(crate) fn with_minor(minor: u16) -> Arc<Self> {
+        Self::on_lane(&CallbackLane::inline(), minor)
     }
 
     /// libca `versionRespNotify` (`tcpiiu.cpp:2196-2199`).
@@ -2587,13 +2650,49 @@ pub(crate) enum TransportCommand {
     },
 }
 
-/// The answer to an ordered get, in its place among the updates. Boxed in
-/// its event, as [`ChannelCreated`] is: its `CaError` would double the size
-/// every update moves at.
-pub(crate) struct ReadDone {
-    pub(crate) done: OrderedRead,
-    pub(crate) result: CaResult<ReadReply>,
-    pub(crate) delivery: Delivery,
+#[cfg(test)]
+impl TransportEvent {
+    /// Test-only: what the coordinator does once it has applied the event.
+    pub(crate) fn apply(&mut self) {
+        let applied = match self {
+            Self::ServerException { applied, .. }
+            | Self::ServerDisconnect { applied, .. }
+            | Self::CircuitUnresponsive { applied, .. }
+            | Self::CircuitResponsive { applied, .. } => applied,
+            Self::AccessRightsChanged(update) => &mut update.applied,
+            _ => return,
+        };
+        std::mem::replace(applied, applying().0).done();
+    }
+}
+
+/// Held by an event its circuit's read loop reads on only once the
+/// coordinator has applied it ([`Applying::wait`]): what the loop reads
+/// after it is delivered after it.
+pub(crate) struct Applied(oneshot::Sender<()>);
+
+impl Applied {
+    /// The coordinator has applied its event.
+    pub(crate) fn done(self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// The read loop's end of an [`Applied`].
+pub(crate) struct Applying(oneshot::Receiver<()>);
+
+/// An event's [`Applied`] and the read loop's wait for it.
+pub(crate) fn applying() -> (Applied, Applying) {
+    let (tx, rx) = oneshot::channel();
+    (Applied(tx), Applying(rx))
+}
+
+impl Applying {
+    /// Resolved once the [`Applied`] is dropped, by the coordinator having
+    /// applied its event or by the coordinator being gone.
+    pub(crate) async fn wait(self) {
+        let _ = self.0.await;
+    }
 }
 
 /// Boxed in its event: a channel is created once, but every event
@@ -2622,6 +2721,7 @@ pub(crate) struct AccessRightsUpdate {
     pub(crate) access: AccessRights,
     /// The circuit that read it, as for [`TransportEvent::ServerDisconnect`].
     pub(crate) circuit: Arc<CircuitIo>,
+    pub(crate) applied: Applied,
 }
 
 pub(crate) enum TransportEvent {
@@ -2644,28 +2744,10 @@ pub(crate) enum TransportEvent {
         /// The circuit whose server allocated `sid`.
         circuit: Arc<CircuitIo>,
     },
-    MonitorData {
+    /// Subscription `subid`'s consumer is gone: nobody reads it again.
+    SubscriptionGone {
         subid: u32,
-        data_type: u16,
-        count: u32,
-        data: bytes::Bytes,
-        delivery: Delivery,
     },
-    /// Server emitted a monitor frame with a non-NORMAL `m_cid` (ECA
-    /// status), e.g. `no_read_access_event` after an ACF reload
-    /// revoked read access on an active subscription. libca
-    /// `cac::eventAddRespAction` (`cac.cpp:971-975`) routes this to
-    /// the per-subscription `pmiu->exception` callback with the
-    /// reported status — the user's monitor callback receives an
-    /// Err result. Pre-fix Rust warn+dropped the frame, so an
-    /// `ECA_NORDACCESS` from a C IOC was silently invisible to the
-    /// subscriber.
-    MonitorStatusError {
-        subid: u32,
-        eca_status: u32,
-        delivery: Delivery,
-    },
-    ReadDone(Box<ReadDone>),
     /// A `CA_PROTO_ERROR` that raises the exception handler. The coordinator
     /// queues it on the lane among the circuit's other events, and its
     /// `delivery` holds the replies read after it until the handler has
@@ -2678,6 +2760,7 @@ pub(crate) enum TransportEvent {
         channel: Option<u32>,
         delivery: Delivery,
         ticket: ExceptionTicket,
+        applied: Applied,
     },
     AccessRightsChanged(Box<AccessRightsUpdate>),
     /// A dial to `server_addr` failed, reported once whatever it carried.
@@ -2708,6 +2791,7 @@ pub(crate) enum TransportEvent {
         /// emit after its `TcpClosed`, so only channels on this circuit
         /// hear it, never a same-key successor's.
         circuit: Arc<CircuitIo>,
+        applied: Applied,
     },
     /// Echo timed out once — circuit may be unresponsive but TCP is still up.
     CircuitUnresponsive {
@@ -2715,6 +2799,7 @@ pub(crate) enum TransportEvent {
         priority: u8,
         /// The circuit that stalled, as for [`Self::ServerDisconnect`].
         circuit: Arc<CircuitIo>,
+        applied: Applied,
     },
     /// Data received after unresponsive state — circuit recovered.
     CircuitResponsive {
@@ -2722,6 +2807,7 @@ pub(crate) enum TransportEvent {
         priority: u8,
         /// The circuit that recovered, as for [`Self::ServerDisconnect`].
         circuit: Arc<CircuitIo>,
+        applied: Applied,
     },
     /// A fresh TCP circuit was just inserted into the connections map.
     /// Used by the coordinator to issue a `BeaconControl::ResetServer`

@@ -996,6 +996,7 @@ impl CaClient {
                     reactor.clone(),
                     transport_rx,
                     transport_evt_tx,
+                    lane.clone(),
                     client_identity.clone(),
                     tls_arc,
                     config.tls_server_name.clone(),
@@ -1010,6 +1011,7 @@ impl CaClient {
                     reactor.clone(),
                     transport_rx,
                     transport_evt_tx,
+                    lane.clone(),
                     client_identity.clone(),
                     conn_tmo,
                 ))
@@ -3850,19 +3852,21 @@ async fn run_coordinator(
                             // the `add` mutable borrow below.
                             let subid = subscriptions.alloc_subid();
 
-                            subscriptions.add(subscription::SubscriptionRecord {
+                            let mut rec = subscription::SubscriptionRecord {
                                 subid,
                                 cid,
                                 kind,
                                 mask,
                                 server_addr,
                                 priority,
-                                deadband,
-                                consumer,
+                                sink: subscription::OwnedSink::new(consumer, deadband),
+                                installed: None,
                                 needs_restore: request.is_none(),
-                                last_value: None,
-                                nreplace: 0,
-                            });
+                            };
+                            if let Some((_, circuit)) = &request {
+                                rec.install_on(circuit);
+                            }
+                            subscriptions.add(rec);
 
                             if let Some(((data_type, count), circuit)) = request {
                                 // C `tcpiiu::subscriptionRequest`
@@ -4324,90 +4328,22 @@ async fn run_coordinator(
                             });
                         }
                     }
-                    TransportEvent::MonitorData { subid, data_type, count, data, delivery } => {
-                        use subscription::MonitorDeliveryOutcome;
-                        match subscriptions.on_monitor_data(subid, data_type, count, &data) {
-                            MonitorDeliveryOutcome::Delivered => {}
-                            MonitorDeliveryOutcome::Slotted => {
-                                // Coalesced into the slot (overflow or
-                                // pause-held). Diagnostic only — flow
-                                // control keys on socket occupancy in
-                                // `read_loop`, never on consumer backlog.
-                                metrics::counter!(
-                                    "ca_client_coalesced_monitors_total"
-                                )
-                                .increment(1);
-                            }
-                            MonitorDeliveryOutcome::ConsumerGone => {
-                                // An event racing the handle's own
-                                // `Unsubscribe`, as a libca event for a
-                                // cleared subscription is (`cac.cpp:961`), or
-                                // the first event of a subscribe cancelled
-                                // before it built a handle, which sends none.
-                                cancel_subscription(
-                                    subid,
-                                    &mut subscriptions,
-                                    &channels,
-                                    &transport_tx,
-                                );
-                            }
-                            MonitorDeliveryOutcome::Filtered
-                            | MonitorDeliveryOutcome::NotFound => {}
-                        }
-                        // A reply read after the update resolves once it is
-                        // in its subscription and its callback has returned.
-                        lane.release(delivery);
-                    }
-                    TransportEvent::ReadDone(read) => {
-                        let types::ReadDone { done, result, delivery } = *read;
-                        done.answer(result);
-                        lane.release(delivery);
-                    }
-                    TransportEvent::MonitorStatusError { subid, eca_status, delivery } => {
-                        // libca `cac::eventAddRespAction`
-                        // (`cac.cpp:971-975`) routes a monitor frame
-                        // whose `m_cid` is non-NORMAL through the
-                        // per-subscription exception callback. The
-                        // SubscriptionRegistry helper performs the
-                        // equivalent — pushes
-                        // `Err(CaError::ServerError(eca_status))`
-                        // into the callback channel. Best-effort
-                        // (silently dropped if the consumer queue
-                        // is full or closed); matches libca's
-                        // exception-callback semantics.
-                        use subscription::MonitorDeliveryOutcome;
-                        match subscriptions.on_monitor_error(subid, eca_status) {
-                            MonitorDeliveryOutcome::Delivered => {}
-                            MonitorDeliveryOutcome::Slotted => {
-                                metrics::counter!(
-                                    "ca_client_coalesced_monitors_total"
-                                )
-                                .increment(1);
-                            }
-                            MonitorDeliveryOutcome::ConsumerGone => {
-                                cancel_subscription(
-                                    subid,
-                                    &mut subscriptions,
-                                    &channels,
-                                    &transport_tx,
-                                );
-                            }
-                            MonitorDeliveryOutcome::Filtered
-                            | MonitorDeliveryOutcome::NotFound => {}
-                        }
-                        lane.release(delivery);
+                    TransportEvent::SubscriptionGone { subid } => {
+                        cancel_subscription(subid, &mut subscriptions, &channels, &transport_tx);
                     }
                     TransportEvent::ServerException {
                         exception,
                         channel,
                         delivery,
                         ticket,
+                        applied,
                     } => {
                         raise_server_exception(&channels, &exception_slot, *exception, channel, ticket, delivery.queue());
                         lane.release(delivery);
+                        applied.done();
                     }
                     TransportEvent::AccessRightsChanged(update) => {
-                        let types::AccessRightsUpdate { cid, access, circuit } = *update;
+                        let types::AccessRightsUpdate { cid, access, circuit, applied } = *update;
                         if let Some(ch) = channels
                             .get_mut(&cid)
                             .filter(|ch| ch.link.installed_on(&circuit))
@@ -4415,6 +4351,7 @@ async fn run_coordinator(
                             ch.access_rights = access;
                             ch.announce(&snapshots, state::Announce::Rights(access));
                         }
+                        applied.done();
                     }
                     // The dial's close already sent the channel back to
                     // search; the server goes in the penalty box.
@@ -4429,7 +4366,7 @@ async fn run_coordinator(
                         metrics::counter!("ca_client_tcp_closed_total", "server" => server_addr.to_string()).increment(1);
                         handle_disconnect(&mut channels, &mut subscriptions, &search_tx, circuit, closed.io(), &diag, &snapshots, &exception_slot);
                     }
-                    TransportEvent::ServerDisconnect { cid, server_addr, circuit } => {
+                    TransportEvent::ServerDisconnect { cid, server_addr, circuit, applied } => {
                         handle_server_disconnect(
                             &mut channels,
                             &mut subscriptions,
@@ -4440,8 +4377,9 @@ async fn run_coordinator(
                             &snapshots,
                             &exception_slot,
                         );
+                        applied.done();
                     }
-                    TransportEvent::CircuitUnresponsive { server_addr, priority, circuit } => {
+                    TransportEvent::CircuitUnresponsive { server_addr, priority, circuit, applied } => {
                         diag.unresponsive_events.fetch_add(1, Ordering::Relaxed);
                         diag.record(DiagEvent::Unresponsive { server: server_addr });
                         tracing::warn!(server = %server_addr, priority, "circuit unresponsive (echo timeout)");
@@ -4476,8 +4414,9 @@ async fn run_coordinator(
                             connected_on,
                             |_| {},
                         );
+                        applied.done();
                     }
-                    TransportEvent::CircuitResponsive { server_addr, priority, circuit: io } => {
+                    TransportEvent::CircuitResponsive { server_addr, priority, circuit: io, applied } => {
                         diag.record(DiagEvent::Responsive { server: server_addr });
                         tracing::info!(server = %server_addr, priority, "circuit responsive again");
                         // C `tcpiiu::responsiveCircuitNotify`
@@ -4575,6 +4514,7 @@ async fn run_coordinator(
                                 }
                             }
                         }
+                        applied.done();
                     }
                     #[cfg(feature = "client")]
                     TransportEvent::ServerConnected { server_addr } => {
@@ -4690,6 +4630,9 @@ fn disconnect_channels(
     // connection event never observes an IO of the dead channel still
     // pending.
     subscriptions.mark_disconnected(&affected);
+    if kind == DisconnectKind::CircuitGone {
+        subscriptions.leave_circuit(&affected);
+    }
     let affected_set: HashSet<u32> = affected.iter().copied().collect();
     // A channel's IO sits in the table of the circuit it is installed on.
     let mut circuits: Vec<&Arc<CircuitIo>> = Vec::new();
@@ -9201,6 +9144,7 @@ mod review_race_tests {
             server_addr: addr(),
             priority: 0,
             circuit: io.clone(),
+            applied: types::applying().0,
         }
     }
 
@@ -9209,6 +9153,7 @@ mod review_race_tests {
             server_addr: addr(),
             priority: 0,
             circuit: io.clone(),
+            applied: types::applying().0,
         }
     }
 
@@ -9217,6 +9162,7 @@ mod review_race_tests {
             cid: 1,
             server_addr: addr(),
             circuit: io.clone(),
+            applied: types::applying().0,
         }
     }
 
@@ -9225,6 +9171,7 @@ mod review_race_tests {
             cid: 1,
             access: AccessRights::from_u32(bits),
             circuit: io.clone(),
+            applied: types::applying().0,
         }))
     }
 

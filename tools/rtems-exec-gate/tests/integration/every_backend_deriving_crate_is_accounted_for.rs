@@ -509,7 +509,6 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ("epics-ca-rs", "tests/integration/b90_pre_v45_reply_port.rs"),
     ("epics-ca-rs", "tests/integration/b91_pre_v44_claim.rs"),
     ("epics-ca-rs", "tests/integration/b92_pre_v42_connect.rs"),
-    ("epics-libcom-rs", "src/net/loopback_mcast.rs"),
     (
         "epics-libcom-rs",
         "tests/integration/a_panic_tokio_catches_is_contained.rs",

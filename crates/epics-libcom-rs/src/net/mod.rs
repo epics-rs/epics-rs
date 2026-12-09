@@ -20,8 +20,7 @@
 //!   workers have no reactor to await on. `iface_map` and `loopback_mcast`
 //!   own no socket they await: `socket2` is a *target* fact,
 //!   so they stay `not(epics_embedded_target)` and a host `exec_backend`
-//!   build keeps them (`loopback_mcast` there as its socket-option setup
-//!   only; the tokio-wrapped bind is `tokio_backend`). Named in code spans rather than linked for exactly that
+//!   build keeps them. Named in code spans rather than linked for exactly that
 //!   reason: this module doc is compiled on every target, the three modules
 //!   are not, and a link from the one to the other cannot resolve on an
 //!   embedded doc build. The rendered host page still reaches them through
@@ -89,7 +88,10 @@ pub const ORIGIN_TAG_MCAST_GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 128);
 pub use fanout::{PortOrigin, PortUse, bind_falls_back, bind_fanout, port_held};
 pub use iface_v4::{IfaceV4, broadcast_addrs, local_addr};
 pub use mcast_prep::{McastSocket, mcast_prep_v4, mcast_prep_v6};
-pub use search_udp::{BeaconUdpSocket, SearchDatagram, SearchUdpSocket, SearchUdpSocketV6};
+pub use search_udp::{
+    COLLECTOR_WAKE, CollectedDatagram, CollectorUdpSocket, SearchDatagram, SearchUdpSocket,
+    SearchUdpSocketV6,
+};
 
 #[cfg(tokio_backend)]
 pub use async_udp_v4::{
@@ -97,7 +99,5 @@ pub use async_udp_v4::{
 };
 #[cfg(not(epics_embedded_target))]
 pub use iface_map::{ExternalIface, IfaceInfo, IfaceMap, all_external};
-#[cfg(tokio_backend)]
-pub use loopback_mcast::bind_loopback_mcast;
 #[cfg(not(epics_embedded_target))]
 pub use loopback_mcast::{deny_unjoined_multicast, enable_loopback_mcast};

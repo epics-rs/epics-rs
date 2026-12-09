@@ -94,7 +94,7 @@ use epics_base_rs::runtime::task::{Reactor, TaskAbortHandle, enter_ioc_thread};
 use tracing::{debug, warn};
 
 use super::blocking::{
-    PVA_SERVER_PRIORITY, SearchSocket, handle_udp_search_blocking, tx_limit_bytes,
+    PVA_SERVER_PRIORITY, SearchSocket, handle_udp_search_blocking, search_stops, tx_limit_bytes,
 };
 use super::config::PvaServerConfig;
 use super::peers::{PeerEntry, PeerRegistry};
@@ -294,6 +294,9 @@ pub struct ReactorPvaServer {
     /// The executor the connections' writer tasks run on.
     writer_exec: Option<Arc<epics_base_rs::runtime::background::DedicatedExecutor>>,
     shutdown: AtomicBool,
+    /// What [`serve_udp_search`](Self::serve_udp_search) reads, ended by
+    /// [`shutdown`](Self::shutdown).
+    search_stops: Mutex<Vec<crate::udp_collector::SearchStop>>,
 }
 
 impl ReactorPvaServer {
@@ -358,6 +361,7 @@ impl ReactorPvaServer {
             task_exec,
             writer_exec,
             shutdown: AtomicBool::new(false),
+            search_stops: Mutex::default(),
         })
     }
 
@@ -424,30 +428,28 @@ impl ReactorPvaServer {
     /// reads its sockets through [`super::serving::PvaSockets`].
     ///
     /// The same blocking responder the thread-per-connection driver runs, on a
-    /// thread of its own: one socket with a 200 ms stop tick is not what the
-    /// poller exists for, and sharing the proven loop keeps the two drivers'
-    /// SEARCH answers byte-identical.
+    /// thread of its own: a queue the collector fills is not what the poller
+    /// exists for, and sharing the loop keeps the two drivers' SEARCH answers
+    /// byte-identical.
     ///
     /// Blocks the calling thread and takes it to the UDP band, which is below
     /// the accept loop's — give it a *different* thread from
     /// [`serve`](Self::serve).
     pub fn serve_udp_search(&self, socket: SearchSocket) -> PvaResult<()> {
-        let udp_port = socket
-            .local_addr()
-            .map_or(self.config.udp_port, |a| a.port());
+        let SearchSocket { listener, .. } = socket;
+        search_stops(&self.search_stops).push(listener.stop());
+        if self.shutdown.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let replier = SearchReplier {
             claims: Arc::new(Claims::on_callbacks(self.source.clone())),
             tcp_port: self.config.tcp_port,
             guid: self.config.guid,
             protocol: "tcp",
         };
-        handle_udp_search_blocking(
-            socket,
-            &self.config.ignore_addrs,
-            udp_port,
-            || Some(&replier),
-            &self.shutdown,
-        )
+        handle_udp_search_blocking(listener, &self.config.ignore_addrs, || {
+            (!self.shutdown.load(Ordering::Acquire)).then_some(&replier)
+        })
     }
 
     /// This server's beacons; see
@@ -619,6 +621,7 @@ impl ReactorPvaServer {
     /// watches [`active_connections`](Self::active_connections).
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
+        search_stops(&self.search_stops).clear();
         self.listeners.stop();
         self.connections.stop();
         self.poller.close();
@@ -666,6 +669,20 @@ mod tests {
 
     fn start_server(config: PvaServerConfig) -> (Arc<ReactorPvaServer>, thread::JoinHandle<()>) {
         start_server_on(Ipv4Addr::LOCALHOST, config)
+    }
+
+    #[test]
+    fn a_search_queued_at_shutdown_is_not_answered() {
+        super::super::blocking::tests::assert_a_search_queued_at_shutdown_is_not_answered(
+            |source| {
+                Arc::new(
+                    ReactorPvaServer::bind((Ipv4Addr::LOCALHOST, 0), source, isolated_config())
+                        .expect("bind the reactor PVA server"),
+                )
+            },
+            ReactorPvaServer::shutdown,
+            ReactorPvaServer::serve_udp_search,
+        );
     }
 
     fn start_server_on(

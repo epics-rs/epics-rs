@@ -103,6 +103,7 @@ pub mod server;
 pub mod server_native;
 pub mod service;
 pub mod sock_attach;
+pub mod udp_collector;
 pub mod util;
 
 pub use error::{PvaError, PvaResult};

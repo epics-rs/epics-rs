@@ -26,7 +26,7 @@
 // suite.
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -41,7 +41,7 @@ use std::time::Duration;
 // same receive pump.
 use crate::config::Endpoint;
 use crate::server_native::search_engine::McastJoins;
-use epics_base_rs::net::search_udp::{BeaconUdpSocket, SearchUdpSocket, SearchUdpSocketV6};
+use epics_base_rs::net::search_udp::{SearchUdpSocket, SearchUdpSocketV6};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 // The periodic/one-shot timers come from the `runtime::task` seam, NOT from
@@ -79,8 +79,6 @@ use super::server_conn::{
 };
 use crate::frame_rx::FrameRx;
 use crate::liveness_clock::LivenessClock;
-
-mod shared_beacons;
 
 /// Search retry intervals in seconds.
 ///
@@ -376,7 +374,7 @@ struct UdpTransport {
     /// through the same receive pump the v4 socket uses.
     search_socket_v6: Option<Rebinding<SearchUdpSocketV6>>,
     /// Where beacons on [`Self::broadcast_port`] arrive from.
-    beacons: BeaconRx,
+    beacons: Beacons,
     /// Explicit `addr_list` UDP SEARCH targets (already merged with any
     /// programmatic extras) — every datagram is sent to each of these, a
     /// multicast one with its own `,ttl`/`@iface`.
@@ -419,50 +417,61 @@ impl UdpTransport {
     }
 }
 
-/// Beacon receive: this engine's own sockets, or the process's shared
-/// collectors under `share_udp`.
-enum BeaconRx {
-    Own {
-        /// `None` when the bind failed — beacon-driven fast reconnect is
-        /// best-effort.
-        v4: Option<Rebinding<BeaconListener>>,
-        /// Optional v6 multicast beacon listener.
-        v6: Option<Rebinding<SearchUdpSocketV6>>,
-    },
-    Shared {
-        /// One receiver, read only by the engine loop; the lock is never
-        /// contended.
-        rx: tokio::sync::Mutex<mpsc::Receiver<shared_beacons::BeaconDatagram>>,
-        _subscriptions: Vec<shared_beacons::Subscription>,
-    },
+/// The beacons on the broadcast port, of both families, from the process's
+/// collectors, or from collectors of this client's own without `share_udp`.
+struct Beacons {
+    /// Read only by the engine loop; the lock is never contended.
+    rx: tokio::sync::Mutex<mpsc::Receiver<crate::udp_collector::Beacon>>,
+    /// Empty where no family could bind: beacon-driven fast reconnect is
+    /// best-effort.
+    _listeners: Vec<crate::udp_collector::Listener>,
 }
 
-impl BeaconRx {
-    async fn bind(config: &ClientSearchConfig, joins: &McastJoins) -> Self {
-        if config.share_udp {
-            let (rx, subscriptions) = shared_beacons::subscribe(config.broadcast_port, joins).await;
-            return Self::Shared {
-                rx: tokio::sync::Mutex::new(rx),
-                _subscriptions: subscriptions,
-            };
+#[cfg(all(test, exec_backend, unix))]
+impl Beacons {
+    fn none() -> Self {
+        let (_, rx) = mpsc::channel(1);
+        Self {
+            rx: tokio::sync::Mutex::new(rx),
+            _listeners: Vec::new(),
         }
+    }
+}
+
+/// Beacons the engine's queue holds; the collector drops the rest for it,
+/// as a full socket buffer would.
+const BEACON_BACKLOG: usize = 256;
+
+impl Beacons {
+    fn bind(config: &ClientSearchConfig, joins: &McastJoins) -> Self {
+        use crate::udp_collector::{Dests, Family, Group, UdpManager};
+        let manager = UdpManager::instance(config.share_udp);
+        let (tx, rx) = mpsc::channel(BEACON_BACKLOG);
+        let groups: Vec<Group> = joins
+            .v4
+            .iter()
+            .map(|&(group, iface)| Group::V4 { group, iface })
+            .chain(
+                joins
+                    .v6
+                    .iter()
+                    .map(|&(group, index)| Group::V6 { group, index }),
+            )
+            .collect();
         let port = config.broadcast_port;
-        let (v4_joins, v6_joins) = (joins.v4.clone(), joins.v6.clone());
-        Self::Own {
-            v4: bind_beacon_udp(port, &v4_joins).await.map(|listener| {
-                Rebinding::new("v4 beacon socket", listener, move || {
-                    let joins = v4_joins.clone();
-                    async move { bind_beacon_udp(port, &joins).await }
-                })
-            }),
-            // pvxs `client.cpp:640-651` pairs the wildcard beacon listener
-            // with one on `[::]`. None when the host has no v6.
-            v6: bind_beacon_udp_v6(port, &v6_joins).await.map(|socket| {
-                Rebinding::new("v6 beacon socket", socket, move || {
-                    let joins = v6_joins.clone();
-                    async move { bind_beacon_udp_v6(port, &joins).await }
-                })
-            }),
+        // pvxs `client.cpp:640-651`: the wildcard of each family.
+        let listeners = [Family::V4, Family::V6]
+            .into_iter()
+            .filter_map(|family| {
+                manager
+                    .on_beacon(family, port, Dests::Any, &groups, tx.clone())
+                    .inspect_err(|e| debug!("{family:?} beacon receive on {port}: {e}"))
+                    .ok()
+            })
+            .collect();
+        Self {
+            rx: tokio::sync::Mutex::new(rx),
+            _listeners: listeners,
         }
     }
 }
@@ -531,7 +540,7 @@ impl SearchTransport {
         // groups join only under `autoAddrList`, on every external interface.
         let joins =
             McastJoins::resolve(&config.interfaces, &config.addr_list, config.auto_addr_list);
-        let beacons = BeaconRx::bind(config, &joins).await;
+        let beacons = Beacons::bind(config, &joins);
 
         // The programmatic extras, then the per-client address list. The
         // list was parsed once (DNS-resolved, `$(VAR)`-expanded) at
@@ -597,29 +606,20 @@ impl SearchTransport {
                 let mut addrs = u.search_socket.current().local_addrs();
                 if let Some(s) = &u.search_socket_v6 {
                     addrs.extend(local_port_v6(&s.current()).map(|p| {
-                        SocketAddr::V6(std::net::SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, p, 0, 0))
+                        SocketAddr::V6(std::net::SocketAddrV6::new(
+                            std::net::Ipv6Addr::UNSPECIFIED,
+                            p,
+                            0,
+                            0,
+                        ))
                     }));
                 }
-                match &u.beacons {
-                    BeaconRx::Own { v4, v6 } => {
-                        if let Some(s) = v4 {
-                            addrs.extend(s.current().socket.local_addrs());
-                        }
-                        if let Some(s) = v6 {
-                            addrs.extend(local_port_v6(&s.current()).map(|p| {
-                                SocketAddr::V6(std::net::SocketAddrV6::new(
-                                    Ipv6Addr::UNSPECIFIED,
-                                    p,
-                                    0,
-                                    0,
-                                ))
-                            }));
-                        }
-                    }
-                    BeaconRx::Shared { _subscriptions, .. } => {
-                        addrs.extend(_subscriptions.iter().flat_map(|s| s.local_addrs()));
-                    }
-                }
+                addrs.extend(
+                    u.beacons
+                        ._listeners
+                        .iter()
+                        .map(|l| SocketAddr::from((Ipv4Addr::UNSPECIFIED, l.port()))),
+                );
                 addrs
             }
         }
@@ -656,78 +656,19 @@ impl SearchTransport {
         }
     }
 
-    /// `select!` arm: the next v4 BEACON datagram, with the address it was
-    /// sent to and the interface it arrived on where the receive path
-    /// reports them.
-    async fn recv_beacon(
-        &self,
-        buf: &mut [u8],
-    ) -> std::io::Result<(usize, SocketAddr, Option<(Ipv4Addr, u32)>)> {
-        match self {
-            Self::Udp(u) => match &u.beacons {
-                BeaconRx::Own { v4: Some(s), .. } => loop {
-                    let listener = s.current();
-                    let received = listener
-                        .socket
-                        .recv(buf)
-                        .await
-                        .map(|d| (d.n, d.src, d.pktinfo));
-                    if let Some(received) = s.received(&listener, received).await {
-                        return received;
-                    }
-                },
-                BeaconRx::Own { v4: None, .. } => std::future::pending().await,
-                // Both families, already forwarded by the collector.
-                BeaconRx::Shared { rx, .. } => match rx.lock().await.recv().await {
-                    Some(d) => {
-                        let n = d.bytes.len().min(buf.len());
-                        buf[..n].copy_from_slice(&d.bytes[..n]);
-                        Ok((n, d.from, None))
-                    }
-                    // No collector could bind.
-                    None => std::future::pending().await,
-                },
-            },
-            Self::NameServersOnly => {
-                let _ = buf;
-                std::future::pending().await
+    /// `select!` arm: the next BEACON datagram, of either family.
+    async fn recv_beacon(&self, buf: &mut [u8]) -> (usize, SocketAddr) {
+        let Self::Udp(u) = self else {
+            let _ = buf;
+            return std::future::pending().await;
+        };
+        match u.beacons.rx.lock().await.recv().await {
+            Some(d) => {
+                let n = d.bytes.len().min(buf.len());
+                buf[..n].copy_from_slice(&d.bytes[..n]);
+                (n, d.from)
             }
-        }
-    }
-
-    /// Hand a SEARCH sent to this host that the v4 beacon listener took on
-    /// to the ORIGIN_TAG group; see [`BeaconListener`].
-    fn forward_unicast_search(
-        &self,
-        datagram: &[u8],
-        from: SocketAddr,
-        pktinfo: Option<(Ipv4Addr, u32)>,
-    ) {
-        #[cfg(not(epics_embedded_target))]
-        if let Self::Udp(u) = self
-            && let BeaconRx::Own {
-                v4: Some(listener), ..
-            } = &u.beacons
-        {
-            listener
-                .current()
-                .forward_unicast_search(datagram, from, pktinfo);
-        }
-        #[cfg(epics_embedded_target)]
-        let _ = (datagram, from, pktinfo);
-    }
-
-    /// `select!` arm: the next v6 multicast BEACON datagram.
-    async fn recv_beacon_v6(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        match self {
-            Self::Udp(u) => match &u.beacons {
-                BeaconRx::Own { v6, .. } => recv_from_v6(v6.as_ref(), buf).await,
-                BeaconRx::Shared { .. } => std::future::pending().await,
-            },
-            Self::NameServersOnly => {
-                let _ = buf;
-                std::future::pending().await
-            }
+            None => std::future::pending().await,
         }
     }
 
@@ -1173,34 +1114,6 @@ async fn bind_search_udp_v6() -> Option<SearchUdpSocketV6> {
     }
 }
 
-/// Bind the v6 beacon listener on `[::]:port`.
-///
-/// Best-effort, as the v4 beacon listener is: a failed bind leaves
-/// fast-reconnect to the v4 socket.
-async fn bind_beacon_udp_v6(port: u16, joins: &[(Ipv6Addr, u32)]) -> Option<SearchUdpSocketV6> {
-    #[cfg(all(exec_backend, unix))]
-    let bound = super::server_conn::client_poller()
-        .await
-        .and_then(|p| SearchUdpSocketV6::bind_beacon_on(port, &p));
-    #[cfg(not(all(exec_backend, unix)))]
-    let bound = SearchUdpSocketV6::bind_beacon(port, "PVAC-BEACON6", PVA_BEACON_UDP_PRIORITY);
-    match bound {
-        Ok(s) => {
-            for &(group, index) in joins {
-                match s.join_multicast_v6(group, index) {
-                    Ok(()) => debug!("joined multicast group {group} on interface {index}"),
-                    Err(e) => debug!("join {group}%{index} failed: {e}"),
-                }
-            }
-            Some(s)
-        }
-        Err(e) => {
-            debug!("v6 beacon socket: {e}; v6 beacon recv disabled");
-            None
-        }
-    }
-}
-
 /// The ephemeral port a bound v6 socket holds, for the SEARCH frame's
 /// advertised `response_port`.
 fn local_port_v6(sock: &SearchUdpSocketV6) -> Option<u16> {
@@ -1217,14 +1130,6 @@ fn local_port_v6(sock: &SearchUdpSocketV6) -> Option<u16> {
 #[cfg(not(all(exec_backend, unix)))]
 const PVA_SEARCH_UDP_PRIORITY: epics_base_rs::runtime::task::ThreadPriority =
     super::server_conn::PVA_CLIENT_PRIORITY;
-
-/// The band beacons are received at, on the shared collectors' thread and on
-/// a pump where the build still has one: pvxs receives them on its UDP
-/// manager's worker, `PVXUDP` at `CAServerLow-4` (`udp_collector.cpp:93`).
-const PVA_BEACON_UDP_PRIORITY: epics_base_rs::runtime::task::ThreadPriority =
-    epics_base_rs::runtime::task::ThreadPriority::Custom(
-        epics_base_rs::runtime::task::ThreadPriority::CaServerLow.value() - 4,
-    );
 
 async fn bind_ephemeral_udp() -> PvaResult<SearchUdpSocket> {
     // SEARCH packets embed a `response_port` that IOCs reply unicast
@@ -1264,8 +1169,6 @@ struct Rebinding<S> {
     what: &'static str,
     state: parking_lot::Mutex<Bound<S>>,
     bind: Box<dyn Fn() -> BindFuture<S> + Send + Sync>,
-    /// Given each socket bound again, before anything receives on it.
-    adopt: Box<dyn Fn(&Arc<S>) + Send + Sync>,
 }
 
 type BindFuture<S> = std::pin::Pin<Box<dyn std::future::Future<Output = Option<S>> + Send>>;
@@ -1300,13 +1203,7 @@ impl<S: Send + Sync + 'static> Rebinding<S> {
                 serving: Serving::Yes,
             }),
             bind: Box::new(move || Box::pin(bind())),
-            adopt: Box::new(|_| {}),
         }
-    }
-
-    fn adopting(mut self, adopt: impl Fn(&Arc<S>) + Send + Sync + 'static) -> Self {
-        self.adopt = Box::new(adopt);
-        self
     }
 
     fn current(&self) -> Arc<S> {
@@ -1382,11 +1279,9 @@ impl<S: Send + Sync + 'static> Rebinding<S> {
                 );
                 continue;
             };
-            let socket = Arc::new(socket);
-            bound.socket = Arc::clone(&socket);
+            bound.socket = Arc::new(socket);
             bound.serving = Serving::Yes;
             drop(bound);
-            (self.adopt)(&socket);
             warn!(
                 "PVA search engine: the {} is bound again; the next no sooner than {pause:?} \
                  after it",
@@ -1414,131 +1309,6 @@ async fn recv_from_v6(
         },
         None => std::future::pending().await,
     }
-}
-
-/// The v4 beacon socket and the loopback forward it owes the port it shares.
-///
-/// # Invariant
-///
-/// **A client socket bound into the SEARCH port's reuse group MUST forward
-/// every SEARCH sent to an address of the interface it arrived on to the
-/// ORIGIN_TAG group, and no other.** It co-binds
-/// `broadcast_port` with `SO_REUSEPORT` (pvxs `udp_collector.cpp:136`), so
-/// the kernel balances unicasts to that port between it and any local
-/// server's SEARCH socket on the same address; one it drops is a search the
-/// server never sees. pvxs forwards from every collector (`forwardM`); a
-/// listener constructed without its forward socket is the defect, so the two
-/// are one value. The destination decides, not the SEARCH's unicast flag, as
-/// in pvxs (`:286-306`, `:385-396`): a flagless unicast still needs the
-/// server, and a flagged subnet broadcast reaches the server's own sockets
-/// already, so forwarding it would answer it twice.
-///
-/// The forward is tagged with the datagram's original destination, as pvxs's
-/// is: a server whose listeners are its named interfaces takes a forward only
-/// when the tag names one of them (`udp_collector.cpp:451`), so a wildcard tag
-/// reaches a wildcard server alone.
-///
-/// `forward` is `None` only where its setup failed (logged), and absent on an
-/// embedded target, whose servers do not join the group and so could not
-/// take it, and whose receive path reports no destination to tag.
-struct BeaconListener {
-    socket: BeaconUdpSocket,
-    #[cfg(not(epics_embedded_target))]
-    forward: Option<LoForward>,
-}
-
-/// The ORIGIN_TAG send socket and the interface map that says which
-/// destinations are this host's.
-#[cfg(not(epics_embedded_target))]
-struct LoForward {
-    socket: std::net::UdpSocket,
-    routes: crate::server_native::search_engine::IfaceRoutes,
-}
-
-#[cfg(not(epics_embedded_target))]
-impl BeaconListener {
-    fn forward_unicast_search(
-        &self,
-        datagram: &[u8],
-        from: SocketAddr,
-        pktinfo: Option<(Ipv4Addr, u32)>,
-    ) {
-        use crate::server_native::search_engine::DestClass;
-        // A multicast source is forged; forwarding it would amplify
-        // (`udp_collector.cpp:261-265`).
-        if from.ip().is_multicast() {
-            return;
-        }
-        let (Some(forward), Some((dest, ifindex)), Some(port)) = (
-            &self.forward,
-            pktinfo,
-            self.socket.local_addrs().first().map(|a| a.port()),
-        ) else {
-            return;
-        };
-        if forward.routes.classify(dest, ifindex) != DestClass::Unicast(dest) {
-            return;
-        }
-        let Some(bytes) =
-            crate::server_native::search_engine::origin_tag_forward(datagram, from, dest)
-        else {
-            return;
-        };
-        let group = SocketAddr::from((epics_base_rs::net::ORIGIN_TAG_MCAST_GROUP, port));
-        if let Err(e) = forward.socket.send_to(&bytes, group) {
-            debug!("ORIGIN_TAG forward of a unicast SEARCH from {from} failed: {e}");
-        }
-    }
-}
-
-/// The send half of the ORIGIN_TAG channel: loopback egress, TTL 1. Bound
-/// ephemeral, so the group's datagrams to the SEARCH port never reach it.
-#[cfg(not(epics_embedded_target))]
-fn bind_lo_forward() -> Option<LoForward> {
-    let bound = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|socket| {
-        let map = epics_base_rs::net::IfaceMap::new()?;
-        Ok(LoForward {
-            socket,
-            routes: crate::server_native::search_engine::IfaceRoutes::new(&map.all()),
-        })
-    });
-    match bound {
-        Ok(forward) => {
-            epics_base_rs::net::enable_loopback_mcast(socket2::SockRef::from(&forward.socket));
-            Some(forward)
-        }
-        Err(e) => {
-            warn!("ORIGIN_TAG forward setup failed: {e}; a local server may miss unicast SEARCHes");
-            None
-        }
-    }
-}
-
-async fn bind_beacon_udp(port: u16, joins: &[(Ipv4Addr, Ipv4Addr)]) -> Option<BeaconListener> {
-    #[cfg(all(exec_backend, unix))]
-    let bound = super::server_conn::client_poller()
-        .await
-        .and_then(|p| BeaconUdpSocket::bind_on(port, &p));
-    #[cfg(not(all(exec_backend, unix)))]
-    let bound = BeaconUdpSocket::bind(port, "PVAC-beacon", PVA_BEACON_UDP_PRIORITY);
-    let sock = match bound {
-        Ok(s) => s,
-        Err(e) => {
-            debug!("beacon socket bind to {port} failed: {e}; fast-reconnect disabled");
-            return None;
-        }
-    };
-    for &(group, iface) in joins {
-        match sock.join_multicast_v4(group, iface) {
-            Ok(()) => debug!("joined multicast group {group} on interface {iface}"),
-            Err(e) => debug!("join {group}@{iface} failed: {e}"),
-        }
-    }
-    Some(BeaconListener {
-        socket: sock,
-        #[cfg(not(epics_embedded_target))]
-        forward: bind_lo_forward(),
-    })
 }
 
 // ── Engine main loop ────────────────────────────────────────────────────
@@ -1966,7 +1736,6 @@ async fn run_engine(
     let mut search_buf = vec![0u8; 64 * 1024];
     let mut search_buf_v6 = vec![0u8; 64 * 1024];
     let mut beacon_buf = vec![0u8; 64 * 1024];
-    let mut beacon_buf_v6 = vec![0u8; 64 * 1024];
     let mut search_send_errs: HashSet<SocketAddr> = HashSet::new();
 
     loop {
@@ -2194,9 +1963,8 @@ async fn run_engine(
                 }
             }
 
-            res = transport.recv_beacon(&mut beacon_buf) => {
-                if let Ok((n, from, pktinfo)) = res {
-                    transport.forward_unicast_search(&beacon_buf[..n], from, pktinfo);
+            (n, from) = transport.recv_beacon(&mut beacon_buf) => {
+                {
                     let mut poke = false;
                     // Multi-message drain: same rationale as
                     // search responses — beacons can be chained.
@@ -2204,33 +1972,6 @@ async fn run_engine(
                     while pos < n {
                         let consumed = handle_beacon(
                             &beacon_buf[pos..n], &beacons,
-                            &mut subscribers, &mut poke,
-                            from,
-                        );
-                        if consumed == 0 {
-                            break;
-                        }
-                        pos = pos.saturating_add(consumed);
-                    }
-                    if poke {
-                        // pvxs `poke()` (src/client.cpp:736-759): rate-limited.
-                        // Never extends a revolution already in flight.
-                        maybe_poke(&mut next_tick, &mut fast_ticks_remaining, &mut last_poke);
-                    }
-                }
-            }
-
-            res = transport.recv_beacon_v6(&mut beacon_buf_v6) => {
-                // The v6 multicast beacon recv arm.
-                // Same decode path as the v4 beacon socket — beacon
-                // payloads are family-agnostic (server GUID + TCP port
-                // + 16-byte IPv4-mapped server address).
-                if let Ok((n, from)) = res {
-                    let mut poke = false;
-                    let mut pos = 0usize;
-                    while pos < n {
-                        let consumed = handle_beacon(
-                            &beacon_buf_v6[pos..n], &beacons,
                             &mut subscribers, &mut poke,
                             from,
                         );
@@ -3671,7 +3412,7 @@ mod tests {
         let transport = SearchTransport::Udp(Box::new(UdpTransport {
             search_socket: Rebinding::new("test search socket", search_socket, rebind),
             search_socket_v6: None,
-            beacons: BeaconRx::Own { v4: None, v6: None },
+            beacons: Beacons::none(),
             extra_targets: vec![Endpoint::from(target.local_addr().expect("target addr"))],
             client_interfaces: Vec::new(),
             broadcast_port: 0,
@@ -3777,7 +3518,7 @@ mod tests {
                 rebind,
             ),
             search_socket_v6: None,
-            beacons: BeaconRx::Own { v4: None, v6: None },
+            beacons: Beacons::none(),
             extra_targets: vec![Endpoint::from(target.local_addr().expect("target addr"))],
             client_interfaces: Vec::new(),
             broadcast_port: 0,
@@ -6193,28 +5934,6 @@ mod tests {
         (s, port)
     }
 
-    /// `bind_beacon_udp_v6` binds `[::]` on `EPICS_PVA_BROADCAST_PORT`;
-    /// without it the recv arm in `run_engine` never fires for v6 beacons.
-    #[cfg(tokio_backend)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v6_beacon_socket_binds_the_broadcast_port() {
-        // Use a unique broadcast port for this test so we don't fight
-        // a parallel test or a local pva-rs IOC for the well-known
-        // 5076 socket.
-        let (_holder, port) = hold_v6_beacon_port();
-
-        let sock = bind_beacon_udp_v6(port, &[])
-            .await
-            .expect("v6 beacon socket must bind on a host with IPv6 enabled");
-        assert_eq!(
-            local_port_v6(&sock),
-            Some(port),
-            "beacon socket must bind the EPICS_PVA_BROADCAST_PORT we set"
-        );
-
-        drop(sock);
-    }
-
     /// End to end: spawn a SearchEngine and emit
     /// a synthetic v6 beacon to its v6 beacon socket. The engine's
     /// recv arm decodes the beacon, the BeaconTracker observes the
@@ -6228,6 +5947,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn v6_beacon_arriving_at_engine_is_observed_by_tracker() {
         use crate::proto::{ByteOrder, Command, PvaHeader, WriteExt};
+        use std::net::Ipv6Addr;
 
         // Suppress v4 search destinations so the engine's broadcast
         // loop has nothing useful to fire.

@@ -7,26 +7,24 @@
 
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use epics_base_rs::runtime::task::{Reactor, StackSizeClass};
 use epics_base_rs::runtime::worker_pool::ThreadCharge;
 
-use super::blocking::{
-    SearchSocket, bind_udp_search, bind_udp_search_v6, handle_udp_search_blocking,
-};
+use super::blocking::handle_udp_search_blocking;
 use super::config::PvaServerConfig;
 use super::driver::{self, BeaconSender, DriverKind, PvaServerDriver};
 use super::report::{Liveness, LivenessGuard, Running, ServerReportHandle, pvxs_config_text};
 use super::search::Claims;
-use super::search_engine::{SearchReplier, ServerInterfaces};
+use super::search_engine::{SearchListeners, SearchReplier, ServerInterfaces};
 use super::serv_iface::{ServListeners, ServeGate};
 use super::shared_pv::SharedSource;
 use super::source::DynSource;
 use crate::error::{PvaError, PvaResult};
+use crate::udp_collector::{SearchListener, SearchStop, UdpManager};
 use tokio::sync::mpsc;
 
 /// Why [`BoundPva::bind`] or [`BoundPva::serve`] did not come up. A search
@@ -69,30 +67,21 @@ impl fmt::Display for ServeError {
 
 impl std::error::Error for ServeError {}
 
-/// pvxs's v4 and v6 search collectors, each opened only when
-/// `EPICS_PVAS_INTF_ADDR_LIST` has an entry of its family, both on one port
-/// (`server.cpp:411-426`), and each read on its own thread from the bind. At
-/// least one is bound. Dropping it ends the readers.
+/// pvxs's search listeners on its v4 and v6 collectors, each opened only
+/// when `EPICS_PVAS_INTF_ADDR_LIST` has an entry of its family, both on one
+/// port (`server.cpp:411-426`), and each read on its own thread from the
+/// bind. At least one is bound. Dropping it ends the readers.
 pub struct SearchSockets {
-    local_port: io::Result<u16>,
+    port: u16,
     v4: Option<Liveness>,
     v6: Option<Liveness>,
-    stop: Arc<AtomicBool>,
+    _stops: Vec<SearchStop>,
 }
 
 impl SearchSockets {
-    /// The search port, the first bound collector's.
+    /// The search port.
     pub fn local_port(&self) -> io::Result<u16> {
-        match &self.local_port {
-            Ok(port) => Ok(*port),
-            Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
-        }
-    }
-}
-
-impl Drop for SearchSockets {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        Ok(self.port)
     }
 }
 
@@ -198,7 +187,7 @@ impl PvaSockets {
             config.auto_beacon,
         )
         .map_err(ServeError::Interfaces)?;
-        let search = bind_search(config_udp_port, &config, &interfaces);
+        let search = interfaces.listen(&UdpManager::instance(true), config_udp_port);
         let listeners = ServListeners::bind(SocketAddr::new(config.bind_ip, tcp_port), &config)
             .map_err(|cause| ServeError::Tcp {
                 port: tcp_port,
@@ -210,9 +199,8 @@ impl PvaSockets {
             replier: OnceLock::new(),
         });
         let search = match search {
-            Ok(sockets) => Ok(read_search(
-                sockets,
-                config_udp_port,
+            Ok(listeners) => Ok(read_search(
+                listeners,
                 &config.ignore_addrs,
                 &run,
                 &ended_tx,
@@ -220,7 +208,7 @@ impl PvaSockets {
             Err(e) => Err((config_udp_port, e)),
         };
         let udp_port = match &search {
-            Ok(s) => s.local_port().unwrap_or(config_udp_port),
+            Ok(s) => s.port,
             Err(_) => config_udp_port,
         };
         let mut reported = config.clone();
@@ -497,87 +485,46 @@ pub async fn run_native_server_reporting(
     serving.wait().await
 }
 
-/// One serving thread: its stack class stated, charged to the process
-/// account, reported down by `alive` the moment its body ends, and its
-/// result — a panic included — sent on `ended`.
-/// The collectors `config`'s interfaces ask for, or none: as the tokio
-/// backend's `bind_udp`, a start that cannot hold the v6 socket on the v4
-/// number fails, and on a kernel-chosen number tries another.
-fn bind_search(
-    port: u16,
-    config: &PvaServerConfig,
-    interfaces: &ServerInterfaces,
-) -> io::Result<(Option<SearchSocket>, Option<SearchSocket>)> {
-    const EPHEMERAL_TRIES: usize = 32;
-    let v6 = interfaces.v6();
-    if !interfaces.has_v4() {
-        let listen = v6.ok_or_else(|| io::Error::other("no search interface"))?;
-        let v6 = bind_udp_search_v6(port, interfaces, listen)?;
-        return Ok((None, Some(v6)));
-    }
-    let mut tries = 1;
-    loop {
-        let v4 = bind_udp_search(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port), config)?;
-        let Some(listen) = v6.clone() else {
-            return Ok((Some(v4), None));
-        };
-        match bind_udp_search_v6(v4.local_addr()?.port(), interfaces, listen) {
-            Ok(v6) => return Ok((Some(v4), Some(v6))),
-            Err(e) if port == 0 && epics_base_rs::net::port_held(&e) && tries < EPHEMERAL_TRIES => {
-                tries += 1;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-/// `sockets` each read on its own thread, forwarding to the first one's
-/// port, or `config_port` where that cannot be read back.
+/// `listeners` each read on its own thread.
 fn read_search(
-    (v4, v6): (Option<SearchSocket>, Option<SearchSocket>),
-    config_port: u16,
+    SearchListeners { v4, v6, port }: SearchListeners,
     ignore_addrs: &[(IpAddr, u16)],
     run: &Arc<RunGate>,
     ended: &mpsc::UnboundedSender<PvaResult<()>>,
 ) -> Result<SearchSockets, ServeError> {
-    let local_port = match v4.as_ref().or(v6.as_ref()) {
-        Some(s) => s.local_addr().map(|a| a.port()),
-        None => Err(io::Error::other("no search socket bound")),
-    };
-    let udp_port = *local_port.as_ref().unwrap_or(&config_port);
     // Built before the threads, so a failed second spawn stops the first.
     let mut search = SearchSockets {
-        local_port,
+        port,
         v4: None,
         v6: None,
-        stop: Arc::default(),
+        _stops: v4.iter().chain(&v6).map(SearchListener::stop).collect(),
     };
-    let stop = search.stop.clone();
-    let thread =
-        |name, socket| search_thread(name, socket, udp_port, ignore_addrs, (run, &stop), ended);
-    search.v4 = v4.map(|s| thread("PVAS-UDP", s)).transpose()?;
-    search.v6 = v6.map(|s| thread("PVAS-UDP6", s)).transpose()?;
+    let thread = |name, listener| search_thread(name, listener, ignore_addrs, run, ended);
+    search.v4 = v4.map(|l| thread("PVAS-UDP", l)).transpose()?;
+    search.v6 = v6.map(|l| thread("PVAS-UDP6", l)).transpose()?;
     Ok(search)
 }
 
-/// A `name` thread reading SEARCHes on `socket`, answering only once `run`
-/// opens, until `stop`; its liveness.
+/// A `name` thread reading the SEARCHes `listener` is sent, answering only
+/// once `run` opens, until its deliveries end; its liveness.
 fn search_thread(
     name: &'static str,
-    socket: SearchSocket,
-    udp_port: u16,
+    listener: SearchListener,
     ignore_addrs: &[(IpAddr, u16)],
-    (run, stop): (&Arc<RunGate>, &Arc<AtomicBool>),
+    run: &Arc<RunGate>,
     ended: &mpsc::UnboundedSender<PvaResult<()>>,
 ) -> Result<Liveness, ServeError> {
     let (alive, guard) = Liveness::guarded();
-    let (ignore_addrs, run, stop) = (ignore_addrs.to_vec(), run.clone(), stop.clone());
+    let (ignore_addrs, run) = (ignore_addrs.to_vec(), run.clone());
     serving_thread(&mut |_| Ok(()), name, guard, ended.clone(), move || {
-        handle_udp_search_blocking(socket, &ignore_addrs, udp_port, || run.replier(), &stop)
+        handle_udp_search_blocking(listener, &ignore_addrs, || run.replier())
     })?;
     Ok(alive)
 }
 
+/// One serving thread: its stack class stated, charged to the process
+/// account, reported down by `alive` the moment its body ends, and its
+/// result — a panic included — sent on `ended`.
 fn serving_thread(
     admit: &mut dyn FnMut(&'static str) -> io::Result<()>,
     name: &'static str,
@@ -611,6 +558,8 @@ mod tests {
     use super::*;
     use crate::server_native::blocking::tests::{harness_reactor, isolated_config, test_source};
     use source_guard::{Comments, production};
+    use std::net::Ipv4Addr;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     /// The native drivers beacon too: the first at once, advertising the
@@ -1243,7 +1192,8 @@ mod tests {
                 search(1);
                 saw(b"dut");
                 // Queued behind it on the collector, so its forward is proof
-                // the collector read the SEARCH and sent any answer to it.
+                // the SEARCH reached the reader, which answers nothing until
+                // this hook returns and the start opens the gate.
                 let sink_port = sink.local_addr().unwrap().port();
                 let unicast =
                     codec.build_search(2, 8, "during.start", [127, 0, 0, 1], sink_port, true);
@@ -1316,15 +1266,16 @@ mod tests {
                     UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
                     UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
                 );
+                client.set_read_timeout(Some(FACT_BUDGET)).unwrap();
                 socket2::SockRef::from(&client)
                     .set_multicast_if_v4(&Ipv4Addr::LOCALHOST)
                     .unwrap();
                 let group =
                     SocketAddr::from((epics_base_rs::net::ORIGIN_TAG_MCAST_GROUP, udp_port));
-                // Whether a SEARCH for `dut` on the group is answered: a
-                // unicast one queued behind it on the collector is forwarded
-                // to the group only once the collector has sent any answer.
-                let answered = |seq: u32| {
+                // A SEARCH for `dut` on the group, in the reader's queue on
+                // return: a unicast one queued behind it on the collector is
+                // forwarded to the group only once the first is delivered.
+                let search = |seq: u32| {
                     let reply = client.local_addr().unwrap().port();
                     let mut frame =
                         crate::codec::PvaCodec::build_origin_tag_prefix(Ipv4Addr::LOCALHOST)
@@ -1344,7 +1295,11 @@ mod tests {
                             break;
                         }
                     }
-                    client.set_nonblocking(true).unwrap();
+                };
+                // Whether a SEARCH_RESPONSE came, or is coming when `wait`.
+                let answered = |wait: bool| {
+                    let mut buf = [0u8; 1500];
+                    client.set_nonblocking(!wait).unwrap();
                     let reply = client.recv(&mut buf);
                     client.set_nonblocking(false).unwrap();
                     reply.is_ok_and(|n| buf[..n][3] == Command::SearchResponse.code())
@@ -1366,14 +1321,18 @@ mod tests {
                 if stop == Stop::After {
                     beacons.set_read_timeout(Some(FACT_BUDGET)).unwrap();
                     beacons.recv(&mut [0u8; 256]).expect("a beacon once served");
-                    assert!(answered(1), "{kind:?}: not served before the stop");
+                    search(1);
+                    assert!(answered(true), "{kind:?}: not served before the stop");
                     server.shutdown();
                 }
-                assert!(!answered(3), "{kind:?} {stop:?}: a SEARCH answered");
+                search(3);
+                // Ending the reader's deliveries ends it once it has read
+                // what was queued, the SEARCH above included.
+                serving._search = Err((udp_port, io::Error::other("the readers end")));
                 // The accept and beacon threads both end at the stop, so
                 // no beacon follows.
                 let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
-                for _ in 0..2 {
+                for _ in 0..3 {
                     loop {
                         if let Ok(ended) = serving.ended.try_recv() {
                             ended.expect("a serving thread's end");
@@ -1381,11 +1340,12 @@ mod tests {
                         }
                         assert!(
                             Instant::now() < deadline,
-                            "{kind:?} {stop:?}: still beaconing or accepting after the stop"
+                            "{kind:?} {stop:?}: still beaconing, accepting or reading after the stop"
                         );
                         thread::sleep(Duration::from_millis(10));
                     }
                 }
+                assert!(!answered(false), "{kind:?} {stop:?}: a SEARCH answered");
                 if stop != Stop::After {
                     beacons.set_nonblocking(true).unwrap();
                     let beacon = beacons.recv(&mut [0u8; 256]);

@@ -183,10 +183,7 @@ tokio = { version = "1", default-features = false, features = [
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# WSARecvMsg + IP_PKTINFO for UDP original-destination recovery on
-# Windows (client_native::udp), mirroring pvxs os/WIN32/osdSockExt.cpp.
-# socket2 does not expose WSARecvMsg (a Winsock extension fn), so this
-# raw FFI is required.
+# The WinSock `EAI_*` codes `config::sockaddr::gai_strerror` names.
 #
 # `Win32_Security_Cryptography` is for `ProcessPrng`, the server-GUID entropy
 # source (`server_native::search_engine::random_guid`). Windows has no

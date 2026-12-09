@@ -182,12 +182,12 @@ async fn every_client_thread_takes_its_pvxs_band() {
     let udp_manager = worker - 4;
     let threads: Vec<_> = thread_report()
         .into_iter()
-        .filter(|t| t.name().starts_with("PVAC"))
+        .filter(|t| t.name().starts_with("PVAC") || t.name() == "PVXUDP")
         .collect();
     let wrong: Vec<_> = threads
         .iter()
         .filter(|t| {
-            let band = if t.name().to_ascii_lowercase().contains("beacon") {
+            let band = if t.name() == "PVXUDP" {
                 udp_manager
             } else {
                 worker
@@ -203,9 +203,9 @@ async fn every_client_thread_takes_its_pvxs_band() {
 
     // The thread backend's executors and poller; tokio runs those as tasks.
     let expected: &[&str] = if cfg!(exec_backend) {
-        &["PVAC-cb", "PVACTASK", "PVACPOLL", "PVAC-beacon"]
+        &["PVAC-cb", "PVACTASK", "PVACPOLL", "PVXUDP"]
     } else {
-        &["PVAC-cb", "PVAC-beacon"]
+        &["PVAC-cb", "PVXUDP"]
     };
     for name in expected {
         assert!(

@@ -24,23 +24,13 @@ pub mod context;
 pub(crate) mod monitor_queue;
 pub mod operation;
 pub mod ops_v2;
-// The UDP SEARCH modules are compiled out on every embedded target: RTEMS
-// newlib lacks the `recvmsg`/`IP_PKTINFO` receive path and `local_addr()`
-// readback a UDP search needs (`epics-libcom-rs::net`'s `AsyncUdpV4`/`socket2`
-// stack does not build for it), so an embedded build resolves PVs over TCP name
-// servers alone through `search_engine`'s `SearchTransport::NameServersOnly`
-// seam. `search` is the legacy standalone search path and `udp` is the client
-// UDP manager.
-//
-// The gate is the backend, not the target triple: both modules wait on a
-// reactor, and `exec_backend` has none, also on a host build with
+// `search` is the legacy standalone search path. It waits on a reactor, and
+// `exec_backend` has none, also on a host build with
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread`.
 #[cfg(tokio_backend)]
 pub mod search;
 pub mod search_engine;
 pub mod server_conn;
-#[cfg(tokio_backend)]
-pub mod udp;
 
 pub use context::{AssertedIdentity, CacheAction, PvGetResult, PvaClient, PvaClientBuilder};
 pub use operation::PvaOperation;
@@ -77,9 +67,7 @@ mod seam_guard {
         ("ops_v2.rs", "impl SubscriptionHandle"),
         ("search.rs", "pub async fn search"),
         ("search_engine.rs", "async fn run_engine"),
-        ("search_engine/shared_beacons.rs", "async fn receive"),
         ("server_conn.rs", "impl ServerConn"),
-        ("udp.rs", "async fn recv_loop"),
     ];
 
     /// Every file of `client_native`, with its production slice and its

@@ -1,0 +1,470 @@
+//! p4p's gateway status PVs (`servers[].statusprefix`), served by a
+//! multi-tenant gateway in front of one upstream server.
+
+#![cfg(all(feature = "pva-gateway", tokio_backend))]
+
+use std::sync::Arc;
+
+use epics_bridge_rs::pva_gateway::{
+    GatewayPolicy, MultiTenantPvaGateway, MultiTenantPvaGatewayBuilder, PolicyFiles,
+};
+use epics_pva_rs::client::PvaClient;
+use epics_pva_rs::nt::NTURI;
+use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+use fact_budget::FACT_BUDGET;
+
+fn reactor() -> epics_base_rs::runtime::task::Reactor {
+    epics_base_rs::runtime::task::Reactor::current().expect("inside a test runtime")
+}
+
+fn nt_double(v: f64) -> (FieldDesc, PvField) {
+    let desc = FieldDesc::Structure {
+        struct_id: "epics:nt/NTScalar:1.0".into(),
+        fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+    };
+    let mut s = PvStructure::new("epics:nt/NTScalar:1.0");
+    s.fields
+        .push(("value".into(), PvField::Scalar(ScalarValue::Double(v))));
+    (desc, PvField::Structure(s))
+}
+
+/// An upstream serving `ST:A` = 2.5.
+fn upstream() -> PvaServer {
+    let pv = SharedPV::new();
+    let (desc, value) = nt_double(2.5);
+    pv.open(desc, value).unwrap();
+    let source = SharedSource::new();
+    source.add("ST:A", pv);
+    PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).expect("upstream")
+}
+
+/// `(acf, pvlist)` written to a fresh directory, as a server's policy.
+async fn policy(acf: &str, pvlist: &str) -> (GatewayPolicy, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let access = dir.path().join("gw.acf");
+    let list = dir.path().join("gw.pvlist");
+    std::fs::write(&access, acf).unwrap();
+    std::fs::write(&list, pvlist).unwrap();
+    let policy = GatewayPolicy::load(PolicyFiles {
+        access: Some(access),
+        pvlist: Some(list),
+    })
+    .await
+    .expect("policy loads");
+    (policy, dir)
+}
+
+/// A gateway whose downstreams `(label, statusprefix)` all proxy `us`.
+fn gateway(
+    us: &PvaServer,
+    downstreams: &[(&str, &str)],
+    policy: GatewayPolicy,
+) -> MultiTenantPvaGateway {
+    let client = PvaClient::builder()
+        .server_addr(us.tcp_addr())
+        .timeout(FACT_BUDGET)
+        .build();
+    let mut b = MultiTenantPvaGatewayBuilder::new().add_upstream("up", Arc::new(client));
+    for (label, prefix) in downstreams {
+        b = b
+            .add_downstream(*label, PvaServerConfig::isolated(), &["up"], None)
+            .downstream_policy(policy.clone(), None)
+            .downstream_status_prefix(*prefix);
+    }
+    b.start(&reactor()).expect("gateway starts")
+}
+
+fn client(gw: &MultiTenantPvaGateway, label: &str, user: &str) -> PvaClient {
+    let addr = gw.downstream(label).expect("downstream").tcp_addr();
+    PvaClient::builder()
+        .server_addr(addr)
+        .user(user)
+        .timeout(FACT_BUDGET)
+        .build()
+}
+
+/// Run an update now, as a site's `pvput <prefix>poke 1` does.
+async fn poke(c: &PvaClient, prefix: &str) {
+    c.pvput(&format!("{prefix}poke"), "1").await.expect("poke");
+}
+
+async fn get(c: &PvaClient, name: &str) -> PvStructure {
+    match c.pvget(name).await.expect(name) {
+        PvField::Structure(s) => s,
+        other => panic!("{name}: {other:?}"),
+    }
+}
+
+fn path<'a>(s: &'a PvStructure, path: &str) -> &'a PvField {
+    let mut cur = s;
+    let mut parts = path.split('.').peekable();
+    while let Some(p) = parts.next() {
+        let f = cur
+            .get_field(p)
+            .unwrap_or_else(|| panic!("no {path} in {s:?}"));
+        if parts.peek().is_none() {
+            return f;
+        }
+        cur = match f {
+            PvField::Structure(s) => s,
+            other => panic!("{path}: {other:?}"),
+        };
+    }
+    unreachable!("empty path")
+}
+
+fn strings(f: &PvField) -> Vec<String> {
+    scalars(f)
+        .into_iter()
+        .map(|v| match v {
+            ScalarValue::String(s) => s.to_string(),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+fn scalars(f: &PvField) -> Vec<ScalarValue> {
+    match f {
+        PvField::ScalarArray(items) => items.clone(),
+        PvField::ScalarArrayTyped(t) => t.to_scalar_values(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn doubles(f: &PvField) -> Vec<f64> {
+    scalars(f)
+        .into_iter()
+        .map(|v| match v {
+            ScalarValue::Double(d) => d,
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+fn scalar(f: &PvField) -> &ScalarValue {
+    match f {
+        PvField::Scalar(v) => v,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// One table as `(name, rate)` rows, after checking its labels.
+fn table(s: &PvStructure, labels: &[&str]) -> Vec<(String, f64)> {
+    assert_eq!(strings(path(s, "labels")), labels);
+    let names = strings(path(s, "value.name"));
+    let rates = doubles(path(s, "value.rate"));
+    names.into_iter().zip(rates).collect()
+}
+
+const OPEN_ACF: &str = "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE)\n}\n";
+
+/// Downstream traffic groups by the upstream name the pvlist forwards to,
+/// upstream traffic by the channel the gateway opened, and each host table
+/// by the connection's peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bandwidth_tables_group_the_interval_by_upstream_pv_and_host() {
+    let us = upstream();
+    let (policy, _dir) = policy(OPEN_ACF, "ST:.* ALLOW\nAL:\\(.*\\) ALIAS ST:\\1\n").await;
+    let gw = gateway(&us, &[("down", "GW:")], policy);
+    let alice = client(&gw, "down", "alice");
+    for _ in 0..3 {
+        alice.pvget("AL:A").await.expect("aliased GET");
+    }
+    poke(&alice, "GW:").await;
+
+    let rows = table(&get(&alice, "GW:ds:bypv:tx").await, &["PV", "TX (B/s)"]);
+    let st = rows
+        .iter()
+        .find(|(n, _)| n == "ST:A")
+        .expect("ds row for ST:A");
+    assert!(st.1 > 0.0, "{rows:?}");
+    assert!(!rows.iter().any(|(n, _)| n == "AL:A"), "{rows:?}");
+    let rows = table(&get(&alice, "GW:ds:bypv:rx").await, &["PV", "RX (B/s)"]);
+    assert!(
+        rows.iter().any(|(n, r)| n == "ST:A" && *r > 0.0),
+        "{rows:?}"
+    );
+
+    let rows = table(&get(&alice, "GW:us:bypv:rx").await, &["PV", "RX (B/s)"]);
+    assert!(
+        rows.iter().any(|(n, r)| n == "ST:A" && *r > 0.0),
+        "{rows:?}"
+    );
+    let rows = table(&get(&alice, "GW:us:bypv:tx").await, &["PV", "TX (B/s)"]);
+    assert!(
+        rows.iter().any(|(n, r)| n == "ST:A" && *r > 0.0),
+        "{rows:?}"
+    );
+
+    let upstream_peer = us.tcp_addr().to_string();
+    let rows = table(
+        &get(&alice, "GW:us:byhost:rx").await,
+        &["Server", "RX (B/s)"],
+    );
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, upstream_peer);
+    assert!(rows[0].1 > 0.0, "{rows:?}");
+    table(
+        &get(&alice, "GW:us:byhost:tx").await,
+        &["Server", "TX (B/s)"],
+    );
+
+    let ds_host = get(&alice, "GW:ds:byhost:tx").await;
+    let rows = table(&ds_host, &["Account", "Client", "TX (B/s)"]);
+    assert_eq!(rows.len(), 1, "one client connection: {rows:?}");
+    assert!(rows[0].0.starts_with("127.0.0.1:"), "{rows:?}");
+    assert_eq!(strings(path(&ds_host, "value.account")), ["alice"]);
+    table(
+        &get(&alice, "GW:ds:byhost:rx").await,
+        &["Account", "Client", "RX (B/s)"],
+    );
+}
+
+/// Every `statusprefix` serves the one gateway status: traffic through one
+/// downstream is reported under the other's prefix too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_statusprefix_reports_the_whole_gateway() {
+    let us = upstream();
+    let (policy, _dir) = policy(OPEN_ACF, ".* ALLOW\n").await;
+    let gw = gateway(&us, &[("a", "GA:"), ("b", "GB:")], policy);
+    let a = client(&gw, "a", "alice");
+    let b = client(&gw, "b", "bob");
+    a.pvget("ST:A").await.expect("GET through a");
+    poke(&b, "GB:").await;
+    let rows = table(&get(&b, "GB:ds:bypv:tx").await, &["PV", "TX (B/s)"]);
+    assert!(
+        rows.iter().any(|(n, r)| n == "ST:A" && *r > 0.0),
+        "{rows:?}"
+    );
+    let cache = get(&a, "GA:cache").await;
+    assert_eq!(strings(path(&cache, "value")), ["ST:A"]);
+}
+
+/// `clients` names the upstream servers the gateway talks to, `cache` the
+/// channels it holds, `stats` their count, `StatsTime` the update's cost;
+/// `poke` completes once they hold the update it asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clients_cache_and_stats_name_what_the_gateway_holds() {
+    let us = upstream();
+    let (policy, _dir) = policy(OPEN_ACF, ".* ALLOW\n").await;
+    let gw = gateway(&us, &[("down", "GW:")], policy);
+    let alice = client(&gw, "down", "alice");
+    alice.pvget("ST:A").await.expect("GET");
+    poke(&alice, "GW:").await;
+
+    let clients = get(&alice, "GW:clients").await;
+    assert_eq!(clients.struct_id, "epics:nt/NTScalarArray:1.0");
+    assert_eq!(
+        strings(path(&clients, "value")),
+        [us.tcp_addr().to_string()]
+    );
+    let cache = get(&alice, "GW:cache").await;
+    assert_eq!(strings(path(&cache, "value")), ["ST:A"]);
+
+    let stats = get(&alice, "GW:stats").await;
+    assert_eq!(stats.struct_id, "epics:p2p/Stats:1.0");
+    assert_eq!(
+        scalar(path(&stats, "ccacheSize.value")),
+        &ScalarValue::ULong(1)
+    );
+    for zero in ["gcacheSize", "banHostSize", "banPVSize", "banHostPVSize"] {
+        assert_eq!(
+            scalar(path(&stats, &format!("{zero}.value"))),
+            &ScalarValue::ULong(0)
+        );
+    }
+
+    let took = get(&alice, "GW:StatsTime").await;
+    assert!(matches!(scalar(path(&took, "value")), ScalarValue::Double(t) if *t >= 0.0));
+    let poke_pv = get(&alice, "GW:poke").await;
+    assert_eq!(scalar(path(&poke_pv, "value")), &ScalarValue::Int(0));
+}
+
+/// `refs` posts only the types whose count changed since the last update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refs_posts_the_counts_that_changed() {
+    let us = upstream();
+    let (policy, _dir) = policy(OPEN_ACF, ".* ALLOW\n").await;
+    let gw = gateway(&us, &[("down", "GW:")], policy);
+    let alice = client(&gw, "down", "alice");
+    let refs = get(&alice, "GW:refs").await;
+    assert_eq!(strings(path(&refs, "labels")), ["Type", "Count", "Delta"]);
+    poke(&alice, "GW:").await;
+    poke(&alice, "GW:").await;
+    let quiet = get(&alice, "GW:refs").await;
+    assert_eq!(strings(path(&quiet, "value.type")), Vec::<String>::new());
+
+    alice.pvget("ST:A").await.expect("GET opens two channels");
+    poke(&alice, "GW:").await;
+    let refs = get(&alice, "GW:refs").await;
+    let types = strings(path(&refs, "value.type"));
+    let deltas: Vec<i32> = scalars(path(&refs, "value.delta"))
+        .into_iter()
+        .map(|v| match v {
+            ScalarValue::Int(i) => i,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let delta = |t: &str| {
+        deltas[types
+            .iter()
+            .position(|x| x == t)
+            .unwrap_or_else(|| panic!("{t} in {types:?}"))]
+    };
+    assert_eq!(delta("ServerChan"), 1, "{types:?} {deltas:?}");
+    assert_eq!(delta("Channel"), 1, "{types:?} {deltas:?}");
+}
+
+fn as_test_args(args: &[(&str, &str)]) -> (FieldDesc, PvField) {
+    let mut uri = NTURI::new();
+    for (name, _) in args {
+        uri = uri.arg_scalar(*name, ScalarType::String);
+    }
+    let desc = uri.build();
+    let mut value = uri.create();
+    if let PvField::Structure(root) = &mut value
+        && let Some(PvField::Structure(query)) = root.get_field_mut("query")
+    {
+        for (name, v) in args {
+            query.set(name, PvField::Scalar(ScalarValue::String((*v).into())));
+        }
+    }
+    (desc, value)
+}
+
+async fn as_test(c: &PvaClient, args: &[(&str, &str)]) -> Result<PvStructure, String> {
+    let (desc, value) = as_test_args(args);
+    match c.pvrpc("GW:asTest", &desc, &value).await {
+        Ok(reply) => match reply.into_value() {
+            Some((_, PvField::Structure(s))) => Ok(s),
+            other => panic!("{other:?}"),
+        },
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// `asTest` answers with the pvlist's group and level and the ACF's rights,
+/// for the caller by default or for the user and host it names; a name the
+/// pvlist refuses is `Denied`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn as_test_reports_the_pvlist_and_acf_rights() {
+    let us = upstream();
+    let acf = "UAG(ops) {alice}\nASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE, TRAPWRITE) { UAG(ops) }\n}\n";
+    let (policy, _dir) = policy(acf, ".* ALLOW DEFAULT 1\nNO:.* DENY\n").await;
+    let gw = gateway(&us, &[("down", "GW:")], policy);
+    let alice = client(&gw, "down", "alice");
+
+    let mine = as_test(&alice, &[("pv", "ST:A")]).await.expect("asTest");
+    assert_eq!(mine.struct_id, "epics:p2p/Permission:1.0");
+    assert_eq!(
+        scalar(path(&mine, "account")),
+        &ScalarValue::String("alice".into())
+    );
+    assert_eq!(
+        scalar(path(&mine, "peer")),
+        &ScalarValue::String("127.0.0.1".into())
+    );
+    assert_eq!(
+        scalar(path(&mine, "asg")),
+        &ScalarValue::String("DEFAULT".into())
+    );
+    assert_eq!(scalar(path(&mine, "asl")), &ScalarValue::Int(1));
+    for (right, granted) in [
+        ("put", true),
+        ("rpc", true),
+        ("uncached", false),
+        ("audit", true),
+    ] {
+        assert_eq!(
+            scalar(path(&mine, &format!("permission.{right}"))),
+            &ScalarValue::Boolean(granted),
+            "{right}"
+        );
+    }
+
+    let bob = as_test(
+        &alice,
+        &[("pv", "ST:A"), ("user", "bob"), ("peer", "10.0.0.7")],
+    )
+    .await
+    .expect("asTest for bob");
+    assert_eq!(
+        scalar(path(&bob, "account")),
+        &ScalarValue::String("bob".into())
+    );
+    assert_eq!(
+        scalar(path(&bob, "peer")),
+        &ScalarValue::String("10.0.0.7".into())
+    );
+    assert_eq!(
+        scalar(path(&bob, "permission.put")),
+        &ScalarValue::Boolean(false)
+    );
+
+    let denied = as_test(&alice, &[("pv", "NO:X")]).await.unwrap_err();
+    assert!(denied.contains("Denied"), "{denied}");
+
+    let shown = get(&alice, "GW:asTest").await;
+    assert_eq!(
+        scalar(path(&shown, "value")),
+        &ScalarValue::String("Only RPC supported.".into())
+    );
+}
+
+/// `asDebug` lists every ACF input with its value and whether it holds one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn as_debug_lists_each_acf_input() {
+    let us = upstream();
+    let acf = "ASG(DEFAULT) {\n RULE(1, READ)\n}\nASG(G) {\n INPA(\"ST:A\")\n RULE(1, WRITE) { CALC(\"A>0\") }\n}\n";
+    let (policy, _dir) = policy(acf, ".* ALLOW\n").await;
+    let gw = gateway(&us, &[("down", "GW:")], policy);
+    let alice = client(&gw, "down", "alice");
+    // Admission waits for the inputs' first readings.
+    alice.pvget("ST:A").await.expect("GET");
+
+    let (desc, value) = as_test_args(&[]);
+    let reply = alice
+        .pvrpc("GW:asDebug", &desc, &value)
+        .await
+        .expect("asDebug");
+    let Some((_, PvField::Structure(t))) = reply.into_value() else {
+        panic!("asDebug reply");
+    };
+    assert_eq!(t.struct_id, "epics:nt/NTTable:1.0");
+    assert_eq!(strings(path(&t, "value.asg")), ["G"]);
+    assert_eq!(strings(path(&t, "value.var")), ["A"]);
+    assert_eq!(doubles(path(&t, "value.value")), [2.5]);
+    assert_eq!(
+        scalars(path(&t, "value.connected")),
+        [ScalarValue::Boolean(true)]
+    );
+}
+
+/// `threads` answers an RPC with one line per thread of the process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn threads_describes_the_process_threads() {
+    let us = upstream();
+    let (policy, _dir) = policy(OPEN_ACF, ".* ALLOW\n").await;
+    let gw = gateway(&us, &[("down", "GW:")], policy);
+    let alice = client(&gw, "down", "alice");
+    let shown = get(&alice, "GW:threads").await;
+    assert_eq!(
+        scalar(path(&shown, "value")),
+        &ScalarValue::String("RPC only".into())
+    );
+    let (desc, value) = as_test_args(&[]);
+    let reply = alice
+        .pvrpc("GW:threads", &desc, &value)
+        .await
+        .expect("threads");
+    let Some((_, PvField::Structure(s))) = reply.into_value() else {
+        panic!("threads reply");
+    };
+    let ScalarValue::String(dump) = scalar(path(&s, "value")) else {
+        panic!("threads value");
+    };
+    let dump = dump.to_string();
+    assert!(dump.lines().count() > 1, "{dump}");
+    assert!(dump.lines().all(|l| l.starts_with("Thread ")), "{dump}");
+}

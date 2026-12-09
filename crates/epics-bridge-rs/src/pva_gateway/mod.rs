@@ -76,6 +76,8 @@ pub mod middleware;
 pub mod multi_gateway;
 pub mod policy;
 pub mod source;
+#[cfg(tokio_backend)]
+mod status;
 
 pub use channel_cache::{ChannelCache, DEFAULT_CLEANUP_INTERVAL, UpstreamEntry};
 pub use control::ControlSource;

@@ -80,12 +80,13 @@ use epics_base_rs::runtime::task::Period;
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::server_native::{CompositeSource, PvaServer, PvaServerConfig};
 
-use super::channel_cache::{ChannelCache, DEFAULT_CLEANUP_INTERVAL};
+use super::channel_cache::{AbortOnDrop, ChannelCache, DEFAULT_CLEANUP_INTERVAL};
 use super::control::ControlSource;
 use super::error::{GwError, GwResult};
 use super::middleware::{AclConfig, AuditSink, GetHoldoffLayer, NoopAudit, layer_access_control};
 use super::policy::GatewayPolicy;
 use super::source::GatewayChannelSource;
+use super::status::{GatewayStatus, StatusInputs};
 use crate::acf_inp::{InpClient, PvaInpClient};
 use crate::putlog::PutLog;
 
@@ -127,6 +128,8 @@ struct DownstreamSpec {
     acf_client: Option<String>,
     /// p4p's `getholdoff`; zero sends every GET upstream.
     get_holdoff: Duration,
+    /// p4p's `statusprefix`: serve the gateway's status PVs under it.
+    status_prefix: Option<String>,
 }
 
 /// Builder for [`MultiTenantPvaGateway`]. Add upstreams first, then
@@ -195,6 +198,7 @@ impl MultiTenantPvaGatewayBuilder {
             putlog: None,
             acf_client: None,
             get_holdoff: Duration::ZERO,
+            status_prefix: None,
         });
         self
     }
@@ -287,6 +291,20 @@ impl MultiTenantPvaGatewayBuilder {
         self
     }
 
+    /// Serve the gateway's status PVs on the most-recently-added
+    /// downstream, each named `prefix` and its suffix (p4p's
+    /// `statusprefix`). Every such downstream serves the same PVs,
+    /// aggregated over the whole gateway. Panics if called before any
+    /// [`Self::add_downstream`].
+    pub fn downstream_status_prefix(mut self, prefix: impl Into<String>) -> Self {
+        let spec = self
+            .downstreams
+            .last_mut()
+            .expect("downstream_status_prefix called before add_downstream");
+        spec.status_prefix = Some(prefix.into());
+        self
+    }
+
     pub fn cleanup_interval(mut self, d: Period) -> Self {
         self.cleanup_interval = d;
         self
@@ -368,6 +386,12 @@ impl MultiTenantPvaGatewayBuilder {
             caches.push((u.label.clone(), c));
         }
 
+        let status = self
+            .downstreams
+            .iter()
+            .any(|ds| ds.status_prefix.is_some())
+            .then(GatewayStatus::new);
+        let mut all_gw_sources: Vec<GatewayChannelSource> = Vec::new();
         let mut servers: Vec<DownstreamHandle> = Vec::with_capacity(self.downstreams.len());
         for ds in self.downstreams {
             // Resolve each label to a cache; refuse unknown labels at
@@ -490,20 +514,53 @@ impl MultiTenantPvaGatewayBuilder {
                     }
                 }
             }
+            if let (Some(status), Some(prefix), Some(policy)) =
+                (&status, &ds.status_prefix, gw_sources.first())
+            {
+                let (pvs, rpcs) = status.sources(prefix, policy);
+                for (name, source) in [
+                    (
+                        "__gw_status",
+                        Arc::new(pvs) as epics_pva_rs::server_native::source::DynSource,
+                    ),
+                    ("__gw_status_rpc", Arc::new(rpcs)),
+                ] {
+                    composite.add_source(name, source, -100).map_err(|e| {
+                        GwError::Other(format!(
+                            "downstream '{}' status source registration: {e}",
+                            ds.label
+                        ))
+                    })?;
+                }
+            }
+            all_gw_sources.extend(gw_sources);
             let server = PvaServer::start(composite, ds.config).map_err(GwError::Downstream)?;
             servers.push(DownstreamHandle {
                 label: ds.label,
-                server,
+                server: Arc::new(server),
             });
         }
 
-        Ok(MultiTenantPvaGateway { caches, servers })
+        let status = status.map(|status| {
+            let inputs = StatusInputs {
+                caches: caches.iter().map(|(_, c)| c.clone()).collect(),
+                gateways: all_gw_sources,
+                servers: servers.iter().map(|h| Arc::downgrade(&h.server)).collect(),
+            };
+            AbortOnDrop(status.start(reactor, inputs).abort_handle())
+        });
+
+        Ok(MultiTenantPvaGateway {
+            caches,
+            servers,
+            _status: status,
+        })
     }
 }
 
 struct DownstreamHandle {
     label: String,
-    server: PvaServer,
+    server: Arc<PvaServer>,
 }
 
 /// Running multi-tenant gateway. Drop to tear down all servers;
@@ -512,6 +569,8 @@ struct DownstreamHandle {
 pub struct MultiTenantPvaGateway {
     caches: Vec<(String, Arc<ChannelCache>)>,
     servers: Vec<DownstreamHandle>,
+    /// The status updater, when a downstream serves the status PVs.
+    _status: Option<AbortOnDrop>,
 }
 
 impl MultiTenantPvaGateway {
@@ -530,7 +589,7 @@ impl MultiTenantPvaGateway {
         self.servers
             .iter()
             .find(|h| h.label == label)
-            .map(|h| &h.server)
+            .map(|h| &*h.server)
     }
 
     /// Look up an upstream cache by its label.

@@ -30,6 +30,7 @@
 //! `putlog` file, each relative to the config file; `-C` reads them too.
 //! Clients and servers take p4p's `EPICS_PVA*` keys as pvxs settings and a
 //! server p4p's `ignoreaddr`; every key that configures nothing warns.
+//! Its p4p `statusprefix` serves the gateway's status PVs under that prefix.
 //!
 //! Validation mirrors `gwmain.cpp:99-130` (at least one client and one
 //! server; version 1, or p4p's version 2) plus `:291-322` (duplicate names rejected,
@@ -233,6 +234,10 @@ struct ServerSpec {
     /// the first of `clients`.
     #[serde(default)]
     acf_client: Option<String>,
+    /// p4p: prefix of the gateway status PVs this server serves. Present,
+    /// even empty, serves them, as p4p tests for the key.
+    #[serde(default)]
+    statusprefix: Option<String>,
     /// p4p: seconds an upstream GET of one PV holds off the next; zero or
     /// less sends every GET upstream.
     getholdoff: Option<f64>,
@@ -245,9 +250,8 @@ fn default_provider() -> String {
 }
 
 /// The keys p4p reads but this gateway does not implement: the stats
-/// database and, per server, the status PVs.
+/// database.
 const P4P_TOP_KEYS_UNIMPLEMENTED: &[&str] = &["statsdb"];
-const P4P_SERVER_KEYS_UNIMPLEMENTED: &[&str] = &["statusprefix"];
 
 /// The keys p4p hands to pvxs unchanged (`gw.py:547-549`, `:620-622`).
 const CLIENT_PASS_THROUGH: &str = "EPICS_PVA_";
@@ -560,7 +564,7 @@ fn config_warnings(cfg: &GatewayConfigFile) -> Vec<String> {
             &entry,
             &s.other,
             Some(SERVER_PASS_THROUGH),
-            P4P_SERVER_KEYS_UNIMPLEMENTED,
+            &[],
         ));
     }
     warnings
@@ -914,6 +918,9 @@ fn build_gateway(
             ));
         if let Some(label) = &s.acf_client {
             builder = builder.downstream_acf_client(label.clone());
+        }
+        if let Some(prefix) = &s.statusprefix {
+            builder = builder.downstream_status_prefix(prefix.clone());
         }
     }
 
@@ -1348,10 +1355,7 @@ mod tests {
         validate(&cfg).expect("p4p's status-only server loads");
         assert_eq!(
             config_warnings(&cfg),
-            [
-                "Warning: server 's': no clients, so it serves no upstream PVs",
-                "Warning: server 's': key 'statusprefix' is not implemented, ignored",
-            ]
+            ["Warning: server 's': no clients, so it serves no upstream PVs"]
         );
     }
 
@@ -1645,7 +1649,6 @@ mod tests {
                 "Warning: client 'c': unknown key 'EPICS_PVAS_SERVER_PORT', ignored",
                 "Warning: server 's': key 'EPICS_PVAS_TLS_PORT' is not implemented, ignored",
                 "Warning: server 's': unknown key 'colour', ignored",
-                "Warning: server 's': key 'statusprefix' is not implemented, ignored",
             ]
         );
     }
@@ -1871,6 +1874,27 @@ mod tests {
         let (a, b) = (policies[0].1.as_ref(), policies[1].1.as_ref());
         assert!(Arc::ptr_eq(a.unwrap(), b.unwrap()));
         assert_eq!(a.unwrap().path(), &dir.path().join("put.log"));
+    }
+
+    /// p4p serves the status PVs whenever a server has `statusprefix`, so
+    /// an empty one serves them unprefixed and only a missing key does not.
+    #[test]
+    fn statusprefix_is_served_when_present_even_empty() {
+        let cfg = parse_config(
+            r#"{"version":1,
+                "clients":[{"name":"c","provider":"pva"}],
+                "servers":[
+                  {"name":"a","clients":["c"],"statusprefix":"GW:"},
+                  {"name":"b","clients":["c"],"statusprefix":""},
+                  {"name":"c","clients":["c"]}]}"#,
+        )
+        .expect("parse");
+        let prefixes: Vec<Option<&str>> = cfg
+            .servers
+            .iter()
+            .map(|s| s.statusprefix.as_deref())
+            .collect();
+        assert_eq!(prefixes, [Some("GW:"), Some(""), None]);
     }
 
     #[test]

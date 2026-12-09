@@ -2045,18 +2045,72 @@ impl ChannelSource for GatewayChannelSource {
         let _ = name;
         None
     }
+
+    /// The upstream name, p4p's `GWChanInfo::usname`: the gateway status
+    /// tables group downstream traffic by it.
+    async fn channel_report_info(&self, name: &[u8], ctx: ChannelContext) -> Option<String> {
+        self.upstream_name(name, Some(ctx.peer))
+            .map(|n| String::from_utf8_lossy(&n).into_owned())
+    }
 }
 
-use epics_base_rs::types::RecordName;
+/// What [`GatewayChannelSource::access_test`] resolves: p4p's `asTest`.
+#[cfg(tokio_backend)]
+pub(crate) struct AccessTest {
+    pub(crate) asg: String,
+    pub(crate) asl: u8,
+    pub(crate) checked: AccessChecked,
+}
 
 impl GatewayChannelSource {
+    /// The upstream name `peer`'s `name` resolves to through the live
+    /// pvlist; `None` when the pvlist does not serve it to `peer`.
     pub(crate) fn upstream_name(
         &self,
         name: &[u8],
         peer: Option<SocketAddr>,
-    ) -> Option<RecordName> {
+    ) -> Option<epics_base_rs::types::RecordName> {
         self.upstream_of(name, peer)
-            .map(|n| RecordName::from(n.as_ref()))
+            .map(|n| epics_base_rs::types::RecordName::from(n.as_ref()))
+    }
+
+    /// The rights this source grants `user` with `roles` from `host` on
+    /// `name`, through its own pvlist and gate; `None` when the pvlist does
+    /// not serve `name` to `host`.
+    #[cfg(tokio_backend)]
+    pub(crate) async fn access_test(
+        &self,
+        name: &[u8],
+        host: std::net::IpAddr,
+        user: &[u8],
+        roles: &[epics_base_rs::types::PvString],
+        method: &str,
+        authority: &str,
+    ) -> Option<AccessTest> {
+        self.upstream_name(name, Some(SocketAddr::new(host, 0)))?;
+        let (asg, asl) = asg_asl(self.policy.pvlist.load().as_deref(), name);
+        let checked = self
+            .policy
+            .gate
+            .check_with_roles(name, &host.to_string(), user, roles, method, authority)
+            .await;
+        Some(AccessTest { asg, asl, checked })
+    }
+
+    /// The ACF this source enforces, read-only.
+    #[cfg(tokio_backend)]
+    pub(crate) fn acf(&self) -> Option<Arc<AccessSecurityConfig>> {
+        self.policy.acf.load_full()
+    }
+
+    /// The gateway's upstream client and every per-identity client derived
+    /// from it.
+    #[cfg(tokio_backend)]
+    pub(crate) fn upstream_clients(&self) -> Vec<Arc<PvaClient>> {
+        let pool = self.identities.pool.lock();
+        std::iter::once(Arc::clone(&self.identities.base))
+            .chain(pool.slots.values().map(|slot| Arc::clone(&slot.client)))
+            .collect()
     }
 }
 

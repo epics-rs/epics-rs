@@ -1333,6 +1333,42 @@ impl Responder {
     }
 }
 
+/// The open FindAll reply windows, in the order they opened: every window
+/// lasts [`MULTI_SERVER_WINDOW`], so that is also the order they end, and
+/// the earliest end is at the front without a pass over `pending`.
+#[derive(Default)]
+struct ReplyWindows(std::collections::VecDeque<(Instant, u32)>);
+
+impl ReplyWindows {
+    /// Opens the window of search `sid` at its first broadcast; a later
+    /// broadcast leaves it as it is.
+    fn open(&mut self, sid: u32, responder: &mut Responder, now: Instant) {
+        if let Responder::Multi {
+            deadline: end @ None,
+            ..
+        } = responder
+        {
+            let at = deadline_after(now, MULTI_SERVER_WINDOW);
+            *end = Some(at);
+            self.0.push_back((at, sid));
+        }
+    }
+
+    /// The end of the earliest window whose search is still pending.
+    fn next_end(&mut self, pending: &HashMap<u32, Pending>) -> Option<Instant> {
+        while let Some(&(at, sid)) = self.0.front() {
+            let open = pending.get(&sid).is_some_and(|p| {
+                matches!(p.responder, Responder::Multi { deadline: Some(end), .. } if end == at)
+            });
+            if open {
+                return Some(at);
+            }
+            self.0.pop_front();
+        }
+        None
+    }
+}
+
 /// Where a search's first hit goes: a `find()` caller or a [`Watch`]er.
 enum Once {
     Find(oneshot::Sender<SearchHit>),
@@ -1629,6 +1665,7 @@ async fn run_engine(
     // do (`UdpTransport::response_port`, `::response_port_v6`).
 
     let mut pending: HashMap<u32, Pending> = HashMap::new(); // by search_id
+    let mut reply_windows = ReplyWindows::default();
     let mut subscribers: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
     // Search bucket ring (pvxs client.cpp searchBuckets[30]). Each
     // bucket holds the search_ids whose retry slot is "this bucket"
@@ -1747,14 +1784,7 @@ async fn run_engine(
         // earliest deadline so the common single-server case
         // resolves in `MULTI_SERVER_WINDOW` (200 ms) — not in
         // whatever fraction of the 1 s tick remains.
-        let next_multi_deadline: Option<Instant> = pending
-            .values()
-            .filter_map(|p| match &p.responder {
-                Responder::Multi { deadline, .. } => *deadline,
-                _ => None,
-            })
-            .min();
-        hold_until(&mut multi_sleep, next_multi_deadline);
+        hold_until(&mut multi_sleep, reply_windows.next_end(&pending));
         // Fire when the coalescing window for buffered initial searches
         // elapses (pvxs `initialSearcher` timer). `None` ⟹ no window
         // armed, so this arm parks forever.
@@ -2027,6 +2057,7 @@ async fn run_engine(
                     &mut initial_pending,
                     &mut pending,
                     &mut search_buckets,
+                    &mut reply_windows,
                     current_bucket,
                 );
                 if !entries.is_empty() {
@@ -2116,9 +2147,7 @@ async fn run_engine(
                     }
 
                     if let Some(p) = pending.get_mut(&sid) {
-                        if let Responder::Multi { ref mut deadline, .. } = p.responder {
-                            deadline.get_or_insert(deadline_after(now, MULTI_SERVER_WINDOW));
-                        }
+                        reply_windows.open(sid, &mut p.responder, now);
                         to_send.push((sid, p.pv_name.clone()));
                         rearm_ids.push(sid);
                     }
@@ -2398,6 +2427,7 @@ fn flush_initial_searches(
     initial_pending: &mut Vec<u32>,
     pending: &mut HashMap<u32, Pending>,
     search_buckets: &mut [Vec<u32>],
+    reply_windows: &mut ReplyWindows,
     current_bucket: usize,
 ) -> Vec<(u32, String)> {
     let now = Instant::now();
@@ -2407,14 +2437,10 @@ fn flush_initial_searches(
         let Some(p) = pending.get_mut(&sid) else {
             continue;
         };
-        match &mut p.responder {
-            Responder::Single(tx) if tx.is_closed() => continue,
-            Responder::Multi { responder, .. } if responder.is_closed() => continue,
-            Responder::Single(_) => {}
-            Responder::Multi { deadline, .. } => {
-                deadline.get_or_insert(deadline_after(now, MULTI_SERVER_WINDOW));
-            }
+        if p.responder.is_closed() {
+            continue;
         }
+        reply_windows.open(sid, &mut p.responder, now);
         p.bucket = Some(bucket);
         search_buckets[bucket].push(sid);
         entries.push((sid, p.pv_name.clone()));
@@ -5185,6 +5211,42 @@ mod tests {
         );
     }
 
+    /// The earliest reply window still open is the next to end; a window
+    /// whose search has ended no longer counts.
+    #[test]
+    fn the_next_window_end_skips_ended_searches() {
+        fn multi() -> Pending {
+            Pending {
+                pv_name: "PV".into(),
+                responder: Responder::Multi {
+                    responder: oneshot::channel().0,
+                    accumulated: Vec::new(),
+                    deadline: None,
+                },
+                n_search: 0,
+                bucket: None,
+            }
+        }
+        let mut pending: HashMap<u32, Pending> = [(1, multi()), (2, multi())].into();
+        let mut windows = ReplyWindows::default();
+        let t0 = Instant::now();
+        let t1 = deadline_after(t0, Duration::from_millis(50));
+        windows.open(1, &mut pending.get_mut(&1).unwrap().responder, t0);
+        windows.open(2, &mut pending.get_mut(&2).unwrap().responder, t1);
+        windows.open(1, &mut pending.get_mut(&1).unwrap().responder, t1);
+        assert_eq!(
+            windows.next_end(&pending),
+            Some(deadline_after(t0, MULTI_SERVER_WINDOW))
+        );
+        pending.remove(&1);
+        assert_eq!(
+            windows.next_end(&pending),
+            Some(deadline_after(t1, MULTI_SERVER_WINDOW))
+        );
+        pending.remove(&2);
+        assert_eq!(windows.next_end(&pending), None);
+    }
+
     /// End-to-end Reconnect bucket-fire test. Boots a real
     /// `SearchEngine`, binds a sniffer socket on localhost as the
     /// only broadcast destination, submits a `Find(Reconnect)`, and
@@ -6687,6 +6749,71 @@ mod tests {
             payload.windows(b"myhost".len()).any(|w| w == b"myhost"),
             "CA reply must carry the configured host"
         );
+    }
+
+    /// `find_all` returns every server that answered within its reply
+    /// window.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite.
+    #[tokio::test(flavor = "current_thread")]
+    async fn find_all_returns_every_server_answering_within_its_window() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
+            ("EPICS_PVA_ADDR_LIST", ""),
+        ]) {
+            return;
+        }
+        let servers: Vec<(std::net::UdpSocket, u16)> = [5101u16, 5102]
+            .into_iter()
+            .map(|tcp_port| {
+                let s = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("server");
+                s.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+                    .expect("read timeout");
+                (s, tcp_port)
+            })
+            .collect();
+        let targets = servers
+            .iter()
+            .map(|(s, _)| s.local_addr().expect("server addr"))
+            .collect();
+        let engine = SearchEngine::spawn(&crate::test_reactor(), targets, Vec::new())
+            .await
+            .expect("spawn engine");
+        let answering: Vec<_> = servers
+            .into_iter()
+            .map(|(s, tcp_port)| {
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 2048];
+                    let (n, from) = s.recv_from(&mut buf).expect("the search arrives");
+                    let request = crate::server_native::search::parse_search_request(&buf[..n])
+                        .expect("a SEARCH");
+                    let cids: Vec<u32> = request.queries.iter().map(|(cid, _)| *cid).collect();
+                    let reply = crate::server_native::search::build_search_response_proto(
+                        [tcp_port as u8; 12],
+                        request.seq,
+                        tcp_port,
+                        &cids,
+                        request.byte_order,
+                        "tcp",
+                    );
+                    s.send_to(&reply, SocketAddr::new(from.ip(), request.reply_port))
+                        .expect("reply");
+                })
+            })
+            .collect();
+        let hits = tokio::time::timeout(
+            fact_budget::FACT_BUDGET,
+            engine.find_all("TWO:SERVERS", SearchReason::Initial),
+        )
+        .await
+        .expect("find_all returns")
+        .expect("find_all succeeds");
+        for a in answering {
+            a.join().expect("server thread");
+        }
+        let mut ports: Vec<u16> = hits.iter().map(|h| h.server.port()).collect();
+        ports.sort_unstable();
+        assert_eq!(ports, [5101, 5102]);
     }
 
     /// A name-server circuit is an ordinary pvxs Connection: a mid-stream

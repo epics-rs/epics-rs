@@ -911,8 +911,10 @@ struct OpEnd(Arc<OpEndState>);
 #[derive(Debug, Default)]
 struct OpEndState {
     asked: std::sync::atomic::AtomicBool,
+    settle_asked: std::sync::atomic::AtomicU64,
     producer: futures_util::task::AtomicWaker,
     ended: std::sync::atomic::AtomicBool,
+    settled: std::sync::atomic::AtomicU64,
     waiter: futures_util::task::AtomicWaker,
 }
 
@@ -933,6 +935,18 @@ impl OpEnd {
     fn ask(&self) {
         self.0.asked.store(true, Ordering::Release);
         self.0.producer.wake();
+    }
+
+    /// Give the producer a poll now and keep it running; the returned future
+    /// resolves once that poll is over, so whatever its source had given it
+    /// before this call has been sent.
+    fn settle(&self) -> OpSettled {
+        let target = self.0.settle_asked.fetch_add(1, Ordering::AcqRel) + 1;
+        self.0.producer.wake();
+        OpSettled {
+            state: self.0.clone(),
+            target,
+        }
     }
 }
 
@@ -970,10 +984,35 @@ impl std::future::Future for OpEnded {
     }
 }
 
+/// [`OpEnd::settle`].
+struct OpSettled {
+    state: Arc<OpEndState>,
+    target: u64,
+}
+
+impl std::future::Future for OpSettled {
+    type Output = ();
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        self.state.waiter.register(cx.waker());
+        if self.state.settled.load(Ordering::Acquire) >= self.target
+            || self.state.ended.load(Ordering::Acquire)
+        {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    }
+}
+
 /// `body` until it finishes or has had one poll after its [`OpEnd`] dropped.
 struct UntilEnd<F> {
     body: Option<F>,
     end: Arc<OpEndState>,
+    settled: u64,
 }
 
 impl<F> UntilEnd<F> {
@@ -981,6 +1020,7 @@ impl<F> UntilEnd<F> {
         Self {
             body: Some(body),
             end,
+            settled: 0,
         }
     }
 
@@ -1004,7 +1044,8 @@ impl<F: std::future::Future<Output = ()> + Unpin> std::future::Future for UntilE
         };
         this.end.producer.register(cx.waker());
         let last = this.end.asked.load(Ordering::Acquire);
-        let polled = if last {
+        let settle = this.end.settle_asked.load(Ordering::Acquire);
+        let polled = if last || settle != this.settled {
             poll_unbudgeted(cx, |cx| std::pin::Pin::new(&mut *body).poll(cx))
         } else {
             std::pin::Pin::new(body).poll(cx)
@@ -1012,6 +1053,11 @@ impl<F: std::future::Future<Output = ()> + Unpin> std::future::Future for UntilE
         if last || polled.is_ready() {
             this.finish();
             return std::task::Poll::Ready(());
+        }
+        if settle != this.settled {
+            this.settled = settle;
+            this.end.settled.store(settle, Ordering::Release);
+            this.end.waiter.wake();
         }
         std::task::Poll::Pending
     }
@@ -2180,6 +2226,19 @@ struct OpState {
 }
 
 impl OpState {
+    /// Take the monitor Executing → Idle once its subscriber has had a poll,
+    /// so an update its source posted before the pause goes out, as the
+    /// `doReply` pvxs dispatched while Executing does (`servermon.cpp:79-86`,
+    /// `:147-183`).
+    async fn pause_monitor(&self) {
+        if let Some(end) = &self.monitor_end {
+            end.settle().await;
+        }
+        if let Some(ctl) = &self.monitor_start_ctl {
+            ctl.set(false);
+        }
+    }
+
     /// Ask this op's producers to end; each [`OpEnded`] resolves after that
     /// producer's last poll.
     fn end_tasks(&self) -> impl Iterator<Item = OpEnded> + '_ {
@@ -7037,29 +7096,28 @@ async fn handle_cancel_request(frame: &Frame, channels: &mut ChannelTable) -> Pv
             return Ok(());
         }
     };
-    if let Some(op) = channels.get(&osid).and_then(|ch| ch.ops().get(&ioid))
-        && op.kind != OpKind::Monitor
-        && op.exec_state == ExecState::Executing
-    {
-        all_ended(op.end_tasks().collect()).await;
-    }
-    if let Some(mut ch) = channels.get_mut(&osid)
-        && let Some(op) = ch.op_mut(&ioid)
-    {
-        // pvxs `serverconn.cpp:262-295` applies CANCEL_REQUEST to EVERY
-        // executing op kind by flipping `ServerOp::state` to `Idle`. The
-        // transition differs by kind, so split here:
+    // pvxs `serverconn.cpp:262-295` applies CANCEL_REQUEST to EVERY
+    // executing op kind by flipping `ServerOp::state` to `Idle`. The
+    // transition differs by kind, so split here.
+    if let Some(op) = channels.get(&osid).and_then(|ch| ch.ops().get(&ioid)) {
         if op.kind == OpKind::Monitor {
             // MONITOR has a long-lived subscriber: suspend it WITHOUT
-            // aborting the task, so the next START flips it back to
+            // ending the task, so the next START flips it back to
             // Executing. Route the Executing→Idle edge through the op's
             // single start-control owner so `notify_monitor_start(false)`
             // fires once (no-op if already paused / never started);
             // DESTROY's terminal stop comes from `Drop`.
-            if let Some(ctl) = &op.monitor_start_ctl {
-                ctl.set(false);
-            }
-        } else if op.exec_state == ExecState::Executing {
+            op.pause_monitor().await;
+            return Ok(());
+        }
+        if op.exec_state == ExecState::Executing {
+            all_ended(op.end_tasks().collect()).await;
+        }
+    }
+    if let Some(mut ch) = channels.get_mut(&osid)
+        && let Some(op) = ch.op_mut(&ioid)
+    {
+        if op.exec_state == ExecState::Executing {
             // Non-monitor (GET/PUT/RPC) in flight. pvxs
             // sets the op `Idle`, after which a late reply is dropped
             // because the op is no longer Executing (`serverget.cpp:37-49`
@@ -8687,9 +8745,7 @@ async fn handle_op(
                     // the FIFO (up to queueSize) for the next START. The op's
                     // single start-control owner fires notify_monitor_start(false)
                     // on the edge so a gateway can suspend its upstream.
-                    if let Some(ctl) = &op.monitor_start_ctl {
-                        ctl.set(false);
-                    }
+                    op.pause_monitor().await;
                 } else if is_start {
                     // Idle->Executing on EVERY start. `MonitorStartControl::set`
                     // is edge-triggered (only fires the source edge + watch

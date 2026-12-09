@@ -9,10 +9,12 @@
 //! (`sharedpv.cpp:394-415`: subscribers dropped, then each channel closed)
 //! writes MONITOR FINISH and then DESTROY_CHANNEL.
 //!
-//! The same holds for an op the client ends: pvxs runs the `reply` or `post`
-//! the source made before the client's DESTROY_REQUEST, CANCEL_REQUEST or
-//! MONITOR destroy reached the loop, and the frames the loop writes after
-//! it come later (`serverconn.cpp:262-319`).
+//! The same holds for an op the client ends or pauses: pvxs runs the `reply`
+//! or `post` the source made before the client's DESTROY_REQUEST,
+//! CANCEL_REQUEST, MONITOR destroy or STOP reached the loop, and the frames
+//! the loop writes after it come later (`serverconn.cpp:262-319`; a
+//! `doReply` dispatched while Executing still sends after a STOP,
+//! `servermon.cpp:79-86,147-183`).
 //!
 //! Each case drives a scripted source from one thread with no wait between
 //! its two actions, and reads the wire with a raw client, so the sequence
@@ -333,6 +335,8 @@ enum Case {
     UpdateThenDestroyBit,
     PutThenCancel,
     GetThenDestroy,
+    UpdateThenStop,
+    UpdateThenCancel,
 }
 
 /// How long a source's task keeps its worker after acting, while the client
@@ -340,7 +344,7 @@ enum Case {
 const HOLD: Duration = Duration::from_millis(50);
 
 impl Case {
-    const ALL: [Case; 10] = [
+    const ALL: [Case; 12] = [
         Case::UpdateThenClose,
         Case::FinishThenClose,
         Case::UpdateThenInvalidate,
@@ -351,6 +355,8 @@ impl Case {
         Case::UpdateThenDestroyBit,
         Case::PutThenCancel,
         Case::GetThenDestroy,
+        Case::UpdateThenStop,
+        Case::UpdateThenCancel,
     ];
 
     fn expected(self) -> &'static [Seen] {
@@ -359,7 +365,10 @@ impl Case {
             Case::FinishThenClose | Case::FinishThenInvalidate => &[Seen::Finish, Seen::Destroyed],
             Case::PutThenClose => &[Seen::PutDone, Seen::Destroyed],
             Case::GetThenClose => &[Seen::GetDone, Seen::Destroyed],
-            Case::UpdateThenDestroy | Case::UpdateThenDestroyBit => &[Seen::Update, Seen::Echo],
+            Case::UpdateThenDestroy
+            | Case::UpdateThenDestroyBit
+            | Case::UpdateThenStop
+            | Case::UpdateThenCancel => &[Seen::Update, Seen::Echo],
             Case::PutThenCancel => &[Seen::PutDone, Seen::Echo],
             Case::GetThenDestroy => &[Seen::GetDone, Seen::Echo],
         }
@@ -372,6 +381,8 @@ impl Case {
             Case::UpdateThenDestroyBit => Some(wire.codec.build_monitor_destroy(wire.sid, 1)),
             Case::PutThenCancel => Some(wire.cancel(2)),
             Case::GetThenDestroy => Some(wire.codec.build_destroy_request(wire.sid, 3)),
+            Case::UpdateThenStop => Some(wire.codec.build_monitor_pause(wire.sid, 1)),
+            Case::UpdateThenCancel => Some(wire.cancel(1)),
             _ => None,
         }
     }
@@ -433,7 +444,9 @@ impl Case {
             Case::UpdateThenClose
             | Case::UpdateThenInvalidate
             | Case::UpdateThenDestroy
-            | Case::UpdateThenDestroyBit => {
+            | Case::UpdateThenDestroyBit
+            | Case::UpdateThenStop
+            | Case::UpdateThenCancel => {
                 let monitor = held.monitor.as_ref().expect("monitor");
                 monitor.try_send(value(2.0)).expect("post");
             }
@@ -458,7 +471,9 @@ impl Case {
             Case::UpdateThenDestroy
             | Case::UpdateThenDestroyBit
             | Case::PutThenCancel
-            | Case::GetThenDestroy => {}
+            | Case::GetThenDestroy
+            | Case::UpdateThenStop
+            | Case::UpdateThenCancel => {}
         }
     }
 }

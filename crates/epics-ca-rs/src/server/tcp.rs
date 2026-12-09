@@ -7374,6 +7374,24 @@ pub(crate) fn send_denied_event(m: &CircuitMonitor, outbox: &impl FrameSink, min
     );
 }
 
+/// A delivery for a subscription already without read access: its
+/// [`send_denied_event`], neither waiting for room nor reading the channel.
+/// `false` when access came back before the send lock was taken, and the
+/// update is the caller's to deliver.
+pub(crate) fn deliver_denied(m: &CircuitMonitor, outbox: &Outbox, minor: u16) -> bool {
+    m.gate
+        .deliver(|| {
+            outbox.with_send_lock(|sink| {
+                let denied = m.read_denied();
+                if denied {
+                    send_denied_event(m, sink, minor);
+                }
+                denied
+            })
+        })
+        .unwrap_or(true)
+}
+
 /// Send a `no_read_access_event`-shaped reply: same wire frame as the
 /// original READ_NOTIFY / EVENT_ADD command, with `m_cid` carrying the
 /// ECA status and a `dbr_buffer_size`-sized zero payload. C
@@ -7921,8 +7939,7 @@ async fn deliver_record_field_event(
     if let Some(ref s) = m.stats {
         s.subscription_events_posted.fetch_add(1, Ordering::Relaxed);
     }
-    if m.read_denied() {
-        m.gate.deliver(|| send_denied_event(m, outbox, minor));
+    if m.read_denied() && deliver_denied(m, outbox, minor) {
         return;
     }
     if refuse_unframeable_update(
@@ -7937,89 +7954,66 @@ async fn deliver_record_field_event(
         return;
     }
     let mut read = None;
-    let Some(update) = super::monitor::with_live_options(
+    let prepared = match super::monitor::with_live_options(
         m.data_type,
         std::borrow::Cow::Owned(event),
         &mut read,
         || m.live_options(),
-    ) else {
-        send_get_fail_event(
-            outbox,
-            m.refusal_channel(),
-            m.data_type,
-            m.data_count,
-            m.sub_id,
-            m.reply(minor),
-        );
-        return;
+    ) {
+        Some(update) => match RecordFieldFrame::encode(m, update, outbox, minor) {
+            Some(prepared) => prepared,
+            None => return,
+        },
+        None => Err(RecordFieldUnsent::GetFail),
     };
-    // The post chain and the long-string conversion, a per-subscription
-    // rewrite of a snapshot every other subscriber shares, so it takes the
-    // copy-on-write path — and only when it has something to write, so an
-    // identity stage (the common case) never copies.
-    let mut log = None;
-    let Some(delivery) = update.prepare(&m.stage, m.data_count, &mut log) else {
-        return;
-    };
-    // Header space reserved up front, payload encoded straight into
-    // it — see `server::frame` for the C `cas_copy_in_header` shape
-    // this ports.
-    let mut frame = FrameBuf::acquire(outbox.pool(), 0);
-    if delivery.encode_dbr_into(frame.dst(), m.data_type).is_err() {
-        send_get_fail_event(
-            outbox,
-            m.refusal_channel(),
-            m.data_type,
-            m.data_count,
-            m.sub_id,
-            m.reply(minor),
-        );
-        return;
-    }
-    // CA-268: an EVENT_ADD with explicit `count=1` on a waveform
-    // gets one element, not the live N; `size_dbr_reply` owns the
-    // request-count rule.
-    let element_count = size_dbr_reply(&mut frame, m.data_type, delivery.count(), m.data_count);
-    frame.align_payload();
-
-    let mut ev = CaHeader::new(CA_PROTO_EVENT_ADD);
-    // C client TCP parser requires 8-byte aligned postsize.
-    // C `read_reply` (`camessage.c:515-524`): a pre-V49 client that
-    // cannot parse the extended header gets ECA_16KARRAYCLIENT
-    // instead of a de-syncing frame.
-    if ev
-        .set_payload_size(frame.payload_len(), element_count, minor)
-        .is_err()
-    {
-        let _ = send_16k_array_client_err(
-            outbox,
-            &m.req_hdr,
-            m.refusal_channel(),
-            UnloadedReply::ReadReply,
-            element_count,
-            minor,
-        );
-        return;
-    }
-    ev.data_type = m.data_type;
-    ev.cid = 1; // ECA_NORMAL
-    ev.available = m.sub_id;
 
     // Back-pressure, taken once this event is known to become a
     // frame (`super::outbox` invariant). With the outbox full this
     // parks the circuit's event task and later posts coalesce in the
     // ring instead of queueing.
     let credit = outbox.reserve().await;
-    // `seal` yields the whole EVENT_ADD frame as ONE contiguous
-    // buffer, handed to the outbox with a single synchronous
-    // `push_with`, so the disconnect abort can only land at a frame
-    // boundary. The enqueue happens inside the gate, so a cancel
-    // confirmation queued after `revoke` cannot be overtaken by this
-    // frame (C `db_cancel_event` before SEND_LOCK).
-    if m.gate
-        .deliver(|| outbox.push_with(frame.seal(&ev), credit))
-        .is_some()
-    {
+    // The append happens inside the gate, so a cancel confirmation queued
+    // after `revoke` cannot be overtaken by this frame (C `db_cancel_event`
+    // before SEND_LOCK); and the read check shares the send lock with it, as
+    // `read_reply`'s `asCheckGet` does (`camessage.c:493-530`), so no value
+    // follows a no-read `CA_PROTO_ACCESS_RIGHTS`.
+    let delivered = m.gate.deliver(|| {
+        outbox.with_send_lock(|sink| {
+            if m.read_denied() {
+                send_denied_event(m, sink, minor);
+                return false;
+            }
+            match prepared {
+                Ok(RecordFieldFrame { frame, hdr }) => {
+                    sink.push_with(frame.seal(&hdr), credit);
+                    true
+                }
+                Err(RecordFieldUnsent::GetFail) => {
+                    send_get_fail_event(
+                        sink,
+                        m.refusal_channel(),
+                        m.data_type,
+                        m.data_count,
+                        m.sub_id,
+                        m.reply(minor),
+                    );
+                    false
+                }
+                Err(RecordFieldUnsent::TooLarge(element_count)) => {
+                    let _ = send_16k_array_client_err(
+                        sink,
+                        &m.req_hdr,
+                        m.refusal_channel(),
+                        UnloadedReply::ReadReply,
+                        element_count,
+                        minor,
+                    );
+                    false
+                }
+            }
+        })
+    });
+    if delivered == Some(true) {
         // Frame handed to the outbox — PCAS
         // `subscriptionEventsProcessed` parity (gateway
         // `serverEventRate`).
@@ -8027,6 +8021,63 @@ async fn deliver_record_field_event(
             s.subscription_events_processed
                 .fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+/// A record-field update encoded ahead of its delivery decision.
+struct RecordFieldFrame {
+    frame: FrameBuf,
+    hdr: CaHeader,
+}
+
+/// Why a record-field update goes out as an error event instead.
+enum RecordFieldUnsent {
+    /// C `read_reply`'s `dbChannel_get` failed (`camessage.c:540-557`).
+    GetFail,
+    /// A pre-V49 client cannot take the update's size
+    /// (`camessage.c:515-524`); the element count it would have carried.
+    TooLarge(u32),
+}
+
+impl RecordFieldFrame {
+    /// Encode `update` for `m`; `None` when the channel's post chain drops it.
+    fn encode(
+        m: &CircuitMonitor,
+        update: super::monitor::Update<'_>,
+        outbox: &Outbox,
+        minor: u16,
+    ) -> Option<Result<Self, RecordFieldUnsent>> {
+        // The post chain and the long-string conversion, a per-subscription
+        // rewrite of a snapshot every other subscriber shares, so it takes the
+        // copy-on-write path — and only when it has something to write, so an
+        // identity stage (the common case) never copies.
+        let mut log = None;
+        let delivery = update.prepare(&m.stage, m.data_count, &mut log)?;
+        // Header space reserved up front, payload encoded straight into
+        // it — see `server::frame` for the C `cas_copy_in_header` shape
+        // this ports.
+        let mut frame = FrameBuf::acquire(outbox.pool(), 0);
+        if delivery.encode_dbr_into(frame.dst(), m.data_type).is_err() {
+            return Some(Err(RecordFieldUnsent::GetFail));
+        }
+        // CA-268: an EVENT_ADD with explicit `count=1` on a waveform
+        // gets one element, not the live N; `size_dbr_reply` owns the
+        // request-count rule.
+        let element_count = size_dbr_reply(&mut frame, m.data_type, delivery.count(), m.data_count);
+        frame.align_payload();
+
+        let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
+        // C client TCP parser requires 8-byte aligned postsize.
+        if hdr
+            .set_payload_size(frame.payload_len(), element_count, minor)
+            .is_err()
+        {
+            return Some(Err(RecordFieldUnsent::TooLarge(element_count)));
+        }
+        hdr.data_type = m.data_type;
+        hdr.cid = 1; // ECA_NORMAL
+        hdr.available = m.sub_id;
+        Some(Ok(Self { frame, hdr }))
     }
 }
 
@@ -8181,6 +8232,118 @@ mod delivery_reads_options {
         assert_eq!(u16::from_be_bytes([frame[0], frame[1]]), CA_PROTO_EVENT_ADD);
         let count = u16::from_be_bytes([frame[6], frame[7]]) as usize;
         decode_dbr(m.data_type, &frame[16..], count).unwrap()
+    }
+
+    /// An update for a subscription already without read access sends its
+    /// no-read notice at once, though the send buffer has no room for a
+    /// value.
+    #[epics_macros_rs::epics_test]
+    async fn a_denied_update_does_not_wait_for_room() {
+        use crate::protocol::CA_PROTO_ECHO;
+        use crate::server::outbox::MONITOR_CREDIT;
+        let db = ai_db().await;
+        db.acf().store(Some(Arc::new(
+            epics_base_rs::server::access_security::parse_acf(
+                "UAG(ops) { ops }\nASG(DEFAULT) {\n    RULE(1, READ) { UAG(ops) }\n}\n",
+            )
+            .unwrap(),
+        )));
+        let pv = Arc::new(epics_base_rs::server::pv::ProcessVariable::new(
+            "S",
+            EpicsValue::Double(0.0),
+        ));
+        for target in [field(&db), ChannelTarget::SimplePv(pv.clone())] {
+            let m = monitor(&db, target, DBR_DOUBLE);
+            assert!(m.read_denied());
+            let (outbox, mut drain) = crate::server::outbox::channel();
+            for _ in 0..MONITOR_CREDIT {
+                let credit = outbox.reserve().await;
+                outbox.push_with(CaHeader::new(CA_PROTO_ECHO).to_bytes().to_vec(), credit);
+            }
+            let minor = crate::protocol::CA_MINOR_VERSION;
+            let mut delivery: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> =
+                match &m.target {
+                    ChannelTarget::SimplePv(pv) => {
+                        let event = MonitorEvent::read_log(&mut pv.snapshot(), EventMask::VALUE);
+                        Box::pin(crate::server::monitor::deliver_monitor_event(
+                            &m, event, &outbox, minor,
+                        ))
+                    }
+                    ChannelTarget::RecordField { .. } => Box::pin(deliver_record_field_event(
+                        &m,
+                        posted(&db, 2.5, 0, 0),
+                        &outbox,
+                        minor,
+                    )),
+                };
+            assert!(
+                futures_util::poll!(delivery.as_mut()).is_ready(),
+                "the notice does not wait for room"
+            );
+            let last = std::iter::from_fn(|| drain.try_next())
+                .last()
+                .expect("frames");
+            assert_eq!(u16::from_be_bytes([last[0], last[1]]), CA_PROTO_EVENT_ADD);
+            assert_eq!(
+                u32::from_be_bytes(last[8..12].try_into().unwrap()),
+                ECA_NORDACCESS
+            );
+        }
+    }
+
+    /// The record-field delivery decides read access under the send lock
+    /// too: an update waiting for room while access is revoked goes out as
+    /// `no_read_access_event`, not as a value behind the no-read notice.
+    #[epics_macros_rs::epics_test]
+    async fn a_record_update_waiting_for_room_is_denied_once_access_is_revoked() {
+        use crate::protocol::{CA_PROTO_ACCESS_RIGHTS, CA_PROTO_ECHO};
+        use crate::server::outbox::MONITOR_CREDIT;
+        let db = ai_db().await;
+        db.acf().store(Some(Arc::new(
+            epics_base_rs::server::access_security::parse_acf(
+                "UAG(ops) { ops }\nASG(DEFAULT) {\n    RULE(1, READ) { UAG(ops) }\n}\n",
+            )
+            .unwrap(),
+        )));
+        let m = monitor(&db, field(&db), DBR_DOUBLE);
+        let identity = |user: &str| {
+            let mut id = ClientIdentity::clone(&m.rights.circuit.identity.load());
+            id.username = user.into();
+            m.rights.circuit.identity.store(Arc::new(id));
+        };
+        identity("ops");
+        let (outbox, mut drain) = crate::server::outbox::channel();
+        for _ in 0..MONITOR_CREDIT {
+            let credit = outbox.reserve().await;
+            outbox.push_with(CaHeader::new(CA_PROTO_ECHO).to_bytes().to_vec(), credit);
+        }
+        let mut delivery = Box::pin(deliver_record_field_event(
+            &m,
+            posted(&db, 2.5, 0, 0),
+            &outbox,
+            crate::protocol::CA_MINOR_VERSION,
+        ));
+        assert!(
+            futures_util::poll!(delivery.as_mut()).is_pending(),
+            "the update waits for room"
+        );
+
+        identity("nobody");
+        let mut notice = CaHeader::new(CA_PROTO_ACCESS_RIGHTS);
+        notice.cid = m.cid;
+        outbox.push(notice.to_bytes().to_vec());
+        let mut wire: Vec<Vec<u8>> = std::iter::from_fn(|| drain.try_next()).collect();
+        assert!(futures_util::poll!(delivery.as_mut()).is_ready());
+        wire.extend(std::iter::from_fn(|| drain.try_next()));
+
+        let cmmd = |f: &[u8]| u16::from_be_bytes([f[0], f[1]]);
+        let statuses: Vec<u32> = wire
+            .iter()
+            .skip_while(|f| cmmd(f) != CA_PROTO_ACCESS_RIGHTS)
+            .filter(|f| cmmd(f) == CA_PROTO_EVENT_ADD)
+            .map(|f| u32::from_be_bytes(f[8..12].try_into().unwrap()))
+            .collect();
+        assert_eq!(statuses, [ECA_NORDACCESS]);
     }
 
     #[epics_macros_rs::epics_test]
@@ -18733,6 +18896,107 @@ mod access_change_walk_tests {
         assert_eq!(next_event(&state), Some((false, 1.5)), "the restore frame");
         assert_eq!(next_event(&state), None);
     }
+    /// C `read_reply` checks `asCheckGet` under `SEND_LOCK`
+    /// (`camessage.c:493-530`), the lock `access_rights_reply` sends under:
+    /// an update waiting for room in the send buffer while read access is
+    /// revoked goes out as `no_read_access_event`, not as a value behind the
+    /// no-read notice.
+    #[epics_macros_rs::epics_test]
+    async fn a_revocation_during_a_delivery_puts_no_value_after_the_no_read_notice() {
+        use crate::protocol::{CA_PROTO_ECHO, CA_PROTO_EVENT_ADD};
+        use crate::server::outbox::MONITOR_CREDIT;
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("AR:VAL", EpicsValue::Double(1.5)).await.unwrap();
+        db.acf().store(Some(Arc::new(
+            epics_base_rs::server::access_security::parse_acf(ACF).unwrap(),
+        )));
+        let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
+        state.update_identity(|id| id.username = "ops".into());
+        let (outbox, mut drain) = crate::server::outbox::channel();
+        let mut version = CaHeader::new(CA_PROTO_VERSION);
+        version.count = CA_MINOR_VERSION;
+        let name = pad_string("AR:VAL");
+        let mut create = CaHeader::new(CA_PROTO_CREATE_CHAN);
+        create.cid = 0x1234;
+        create.available = CA_MINOR_VERSION as u32;
+        create.postsize = name.len() as u16;
+        for (hdr, payload) in [(version, Vec::new()), (create, name)] {
+            dispatch_message(
+                &hdr,
+                &payload,
+                &mut state,
+                &db,
+                &outbox,
+                "127.0.0.1:55992".parse().unwrap(),
+                None,
+                SubscriptionDelivery::HandOff(&ended_event_thread()),
+            )
+            .await
+            .unwrap();
+        }
+        let mut add = CaHeader::new(CA_PROTO_EVENT_ADD);
+        add.data_type = epics_base_rs::types::DBR_DOUBLE;
+        add.count = 1;
+        add.cid = *state.channels.keys().next().unwrap();
+        add.available = 0xAB;
+        let mut mon_info = vec![0u8; 16];
+        mon_info[12..14].copy_from_slice(&5u16.to_be_bytes());
+        let Ok(SubscriptionOutcome::Installed { .. }) =
+            register_subscription(&add, &mon_info, &mut state, &outbox)
+        else {
+            panic!("EVENT_ADD refused");
+        };
+        assert_eq!(next_event(&state), Some((false, 1.5)), "initial value");
+        let mut wire = frames(&mut drain);
+
+        // The client has stopped reading: the send buffer is full.
+        for _ in 0..MONITOR_CREDIT {
+            let credit = outbox.reserve().await;
+            outbox.push_with(CaHeader::new(CA_PROTO_ECHO).to_bytes().to_vec(), credit);
+        }
+        db.find_pv("AR:VAL")
+            .expect("added")
+            .set(EpicsValue::Double(2.5));
+        let events = state.event_user();
+        let Some(CircuitEvent::Event { context, event, .. }) =
+            std::future::poll_fn(|cx| events.poll_next(cx)).now_or_never()
+        else {
+            panic!("the update is queued");
+        };
+        let m = context
+            .downcast_ref::<CircuitMonitor>()
+            .expect("a CA monitor");
+        let mut delivery = Box::pin(crate::server::monitor::deliver_monitor_event(
+            m,
+            event,
+            &outbox,
+            CA_MINOR_VERSION,
+        ));
+        assert!(
+            futures_util::poll!(delivery.as_mut()).is_pending(),
+            "the update waits for room"
+        );
+
+        state.update_identity(|id| id.username = "nobody".into());
+        reeval_access_rights(&mut state, &outbox).unwrap();
+        wire.extend(frames(&mut drain));
+        assert!(futures_util::poll!(delivery.as_mut()).is_ready());
+        wire.extend(frames(&mut drain));
+
+        let cmmd = |f: &[u8]| u16::from_be_bytes([f[0], f[1]]);
+        let after: Vec<_> = wire
+            .iter()
+            .skip_while(|f| cmmd(f) != CA_PROTO_ACCESS_RIGHTS || access_rights(f) != (0x1234, 0))
+            .collect();
+        assert!(!after.is_empty(), "the no-read notice is sent");
+        let statuses: Vec<u32> = after
+            .iter()
+            .filter(|f| cmmd(f) == CA_PROTO_EVENT_ADD)
+            .map(|f| u32::from_be_bytes(f[8..12].try_into().unwrap()))
+            .collect();
+        assert_eq!(statuses, [ECA_NORDACCESS]);
+    }
+
     /// `host_name_action` stores the HOST_NAME bytes as sent, and asCompute
     /// compares a HAG host with them byte for byte.
     #[tokio::test]

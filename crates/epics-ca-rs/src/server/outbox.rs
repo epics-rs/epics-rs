@@ -352,40 +352,36 @@ impl Outbox {
         &self.shared.pool
     }
 
-    /// Append to the send buffer under its lock, spending `credit` if
-    /// `append` added a frame. Synchronous, so a producer aborted at an await
-    /// is cut at a frame boundary.
+    /// Run `f` holding the send buffer: what `f` decides and the frames it
+    /// appends through the [`SendLocked`] sink are one step for every other
+    /// producer, as C's `read_reply` checks access and builds its frame under
+    /// `SEND_LOCK` (`camessage.c:493-530`). `f` MUST NOT reach this outbox
+    /// any other way.
+    pub(crate) fn with_send_lock<R>(&self, f: impl FnOnce(&SendLocked<'_>) -> R) -> R {
+        let locked = SendLocked(std::cell::RefCell::new(self.shared.staged.lock()));
+        let result = f(&locked);
+        let writer = locked.0.borrow_mut().wake_if_due();
+        drop(locked);
+        if let Some(writer) = writer {
+            writer.wake();
+        }
+        result
+    }
+
+    /// Append one complete frame. Synchronous, so a producer aborted at an
+    /// await is cut at a frame boundary.
     ///
     /// Best-effort by design: once the drain owner is gone the frame is
     /// discarded, as a write to the torn-down socket was. Producers never
     /// observe send failures because there is nothing actionable to do with a
     /// dead circuit.
-    fn append(&self, credit: Credit, append: impl FnOnce(&mut Vec<u8>)) {
-        let mut staged = self.shared.staged.lock();
-        if staged.closed {
-            return;
-        }
-        let before = staged.buf.len();
-        append(&mut staged.buf);
-        if staged.buf.len() > before && credit.spend() {
-            staged.credited += 1;
-        }
-        let writer = staged.wake_if_due();
-        drop(staged);
-        if let Some(writer) = writer {
-            writer.wake();
-        }
-    }
-
-    /// Append one complete frame. See [`append`](Self::append).
     pub(crate) fn push(&self, frame: impl Into<PooledFrame>) {
         self.push_with(frame, Credit::none());
     }
 
     /// Append one complete frame, spending `credit`.
     pub(crate) fn push_with(&self, frame: impl Into<PooledFrame>, credit: Credit) {
-        let frame = frame.into();
-        self.append(credit, |buf| buf.extend_from_slice(&frame));
+        self.with_send_lock(|locked| locked.push_with(frame, credit));
     }
 
     /// Ask the drain owner to put every frame appended so far on the wire,
@@ -499,6 +495,41 @@ pub(crate) trait FrameSink {
 }
 
 impl FrameSink for Outbox {
+    fn frame_with(
+        &self,
+        hdr_len: usize,
+        len_hint: usize,
+        credit: Credit,
+        build: impl FnOnce(&mut FrameBuf) -> Option<CaHeader>,
+    ) {
+        self.with_send_lock(|locked| locked.frame_with(hdr_len, len_hint, credit, build));
+    }
+
+    fn push_with(&self, frame: impl Into<PooledFrame>, credit: Credit) {
+        Outbox::push_with(self, frame, credit);
+    }
+}
+
+/// The send buffer held by [`Outbox::with_send_lock`], as a [`FrameSink`].
+pub(crate) struct SendLocked<'a>(std::cell::RefCell<parking_lot::MutexGuard<'a, Staged>>);
+
+impl SendLocked<'_> {
+    /// Append to the held buffer, spending `credit` if `append` added a
+    /// frame. A frame for a circuit whose drain owner is gone is discarded.
+    fn append(&self, credit: Credit, append: impl FnOnce(&mut Vec<u8>)) {
+        let mut staged = self.0.borrow_mut();
+        if staged.closed {
+            return;
+        }
+        let before = staged.buf.len();
+        append(&mut staged.buf);
+        if staged.buf.len() > before && credit.spend() {
+            staged.credited += 1;
+        }
+    }
+}
+
+impl FrameSink for SendLocked<'_> {
     /// Built straight into the send buffer, C `cas_copy_in_header` reserving
     /// the header and payload in `client->send` under `SEND_LOCK`.
     fn frame_with(
@@ -512,7 +543,8 @@ impl FrameSink for Outbox {
     }
 
     fn push_with(&self, frame: impl Into<PooledFrame>, credit: Credit) {
-        Outbox::push_with(self, frame, credit);
+        let frame = frame.into();
+        self.append(credit, |buf| buf.extend_from_slice(&frame));
     }
 }
 

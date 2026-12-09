@@ -1261,7 +1261,8 @@ mod tests {
     /// channels.
     #[tokio::test]
     async fn refresh_vctotal_counts_only_subscribed_entries() {
-        use super::super::cache::{GwPvEntry, PvState};
+        use super::super::cache::{GwPvEntry, UpstreamState};
+        use epics_base_rs::server::pv::Attach;
 
         let stats = Stats::new("g:".into());
         let db = PvDatabase::new();
@@ -1271,21 +1272,23 @@ mod tests {
 
         // Active entry with downstream subscribers → a virtual channel.
         let mut a = GwPvEntry::new_connecting("pvA");
-        a.set_state(PvState::Active);
-        a.add_subscriber(1);
-        a.add_subscriber(2);
+        a.set_upstream(UpstreamState::Connected);
+        let _channels = [
+            a.attachments.attach(Attach::Channel),
+            a.attachments.attach(Attach::Channel),
+        ];
         cache.insert(a);
 
         // Connecting entry that already has a downstream client attached
         // → still a VC even though the upstream is not yet active.
-        let mut b = GwPvEntry::new_connecting("pvB");
-        b.add_subscriber(3);
+        let b = GwPvEntry::new_connecting("pvB");
+        let _channel = b.attachments.attach(Attach::Channel);
         cache.insert(b);
 
         // Inactive entry with no downstream client → NOT a VC, but still
         // a cached PV counted by pvtotal.
         let mut c = GwPvEntry::new_connecting("pvC");
-        c.set_state(PvState::Inactive);
+        c.set_upstream(UpstreamState::Connected);
         cache.insert(c);
 
         let cache_size = cache.len();
@@ -1306,24 +1309,26 @@ mod tests {
     /// dropped the Disconnect state entirely.
     #[tokio::test]
     async fn refresh_disconnected_and_unconnected_map_disconnect_state() {
-        use super::super::cache::{GwPvEntry, PvState};
+        use super::super::cache::{GwPvEntry, UpstreamState};
+        use epics_base_rs::server::pv::Attach;
 
         let stats = Stats::new("g:".into());
         let db = PvDatabase::new();
         stats.publish_initial(&db).await;
 
         let mut cache = PvCache::new();
-        let mut add = |name: &str, state: PvState| {
+        let mut add = |name: &str, state: UpstreamState| {
             let mut e = GwPvEntry::new_connecting(name);
-            e.set_state(state);
-            cache.insert(e);
+            e.set_upstream(state);
+            cache.insert(e)
         };
-        add("a", PvState::Active);
-        add("b", PvState::Inactive);
-        add("c", PvState::Connecting);
-        add("d", PvState::Dead);
-        add("e", PvState::Disconnect);
-        add("f", PvState::Disconnect);
+        let active = add("a", UpstreamState::Connected);
+        let _channel = active.read().await.attachments.attach(Attach::Channel);
+        add("b", UpstreamState::Connected);
+        add("c", UpstreamState::Connecting);
+        add("d", UpstreamState::Dead);
+        add("e", UpstreamState::Disconnect);
+        add("f", UpstreamState::Disconnect);
 
         let cache_size = cache.len();
         let cache = RwLock::new(cache);

@@ -977,6 +977,9 @@ struct ChannelEntry {
     /// order C's teardown frees them in (`destroyAllChannels`,
     /// `caservertask.c:1163-1180`).
     writes: Vec<ChannelWrite>,
+    /// The channel as its PV's attach hook counts it, closed after its
+    /// monitors. See [`AttachHook`](epics_base_rs::server::pv::AttachHook).
+    _attached: Option<epics_base_rs::server::pv::Attached>,
 }
 
 /// One subscription as its channel owns it, C's `event_ext`. Taking it off
@@ -990,6 +993,19 @@ pub(crate) struct ChannelMonitor {
     reader: epics_base_rs::server::event_queue::EventReader,
     _producer: ProducerRow,
     _counted: TableCount,
+    /// The monitor as its PV's attach hook counts it.
+    _attached: Option<epics_base_rs::server::pv::Attached>,
+}
+
+/// What a channel or monitor on `target` holds open on its PV's attach hook.
+fn attach(
+    target: &ChannelTarget,
+    what: epics_base_rs::server::pv::Attach,
+) -> Option<epics_base_rs::server::pv::Attached> {
+    match target {
+        ChannelTarget::SimplePv(pv) => pv.attachment(what),
+        ChannelTarget::RecordField { .. } => None,
+    }
 }
 
 impl ChannelMonitor {
@@ -3874,6 +3890,7 @@ pub(crate) async fn dispatch_message(
             let access = ChannelRights::wire_bits(access_level);
 
             let shared_name: Arc<[u8]> = pv_name.into();
+            let attached = attach(&target, epics_base_rs::server::pv::Attach::Channel);
             state.channels.insert(
                 sid,
                 ChannelEntry {
@@ -3892,6 +3909,7 @@ pub(crate) async fn dispatch_message(
                     field_element_count,
                     subscriptions: Vec::new(),
                     writes: Vec::new(),
+                    _attached: attached,
                 },
             );
             state.advertised_access.insert(sid, access_level);
@@ -6349,6 +6367,8 @@ pub(crate) fn register_subscription(
         db: state.db.clone(),
     });
     let context: epics_base_rs::server::event_queue::DeliveryContext = monitor.clone();
+    // Counted before its initial value can reach the client.
+    let attached = attach(&target, epics_base_rs::server::pv::Attach::Monitor { mask });
     // C `event_add_action` queues the initial value with
     // `db_post_single_event` (`camessage.c:1853`), through the monitor's own
     // pre-chain and into the circuit's ring, so EVENTS_OFF holds it like any
@@ -6382,6 +6402,7 @@ pub(crate) fn register_subscription(
     let sub = ChannelMonitor {
         monitor,
         reader: rx,
+        _attached: attached,
         _producer: ProducerRow { target, id },
         _counted: TableCount::subscription(&state.stats),
     };
@@ -18765,6 +18786,152 @@ mod circuit_event_order_tests {
 
         drop(client);
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod attach_hook_tests {
+    //! A PV's attach hook sees each channel and monitor from its creation
+    //! until whatever ends it, as C counts a vc's channels as cas creates
+    //! and destroys them (ca-gateway gateVc.cc `addChan` / `removeChan`).
+    use super::*;
+    use crate::protocol::{
+        CA_MINOR_VERSION, CA_PROTO_CLEAR_CHANNEL, CA_PROTO_EVENT_ADD, CA_PROTO_EVENT_CANCEL,
+        CA_PROTO_VERSION, pad_string,
+    };
+    use epics_base_rs::server::database::PvDatabase;
+    use epics_base_rs::server::pv::{Attach, Attached};
+    use epics_base_rs::types::EpicsValue;
+    use std::sync::atomic::AtomicIsize;
+
+    #[derive(Default)]
+    struct Open {
+        channels: AtomicIsize,
+        monitors: AtomicIsize,
+    }
+
+    struct Close(Arc<Open>, Attach);
+
+    impl Drop for Close {
+        fn drop(&mut self) {
+            match self.1 {
+                Attach::Channel => self.0.channels.fetch_sub(1, Ordering::Relaxed),
+                Attach::Monitor { .. } => self.0.monitors.fetch_sub(1, Ordering::Relaxed),
+            };
+        }
+    }
+
+    fn counted(open: &Arc<Open>) -> epics_base_rs::server::pv::AttachHook {
+        let open = open.clone();
+        Arc::new(move |what| -> Attached {
+            match what {
+                Attach::Channel => open.channels.fetch_add(1, Ordering::Relaxed),
+                Attach::Monitor { mask } => {
+                    assert_eq!(mask, 5, "the monitor's requested mask");
+                    open.monitors.fetch_add(1, Ordering::Relaxed)
+                }
+            };
+            Box::new(Close(open.clone(), what))
+        })
+    }
+
+    async fn send(state: &mut ClientState, db: &Arc<PvDatabase>, hdr: CaHeader, payload: Vec<u8>) {
+        let (outbox, _drain) = crate::server::outbox::channel();
+        dispatch_message(
+            &hdr,
+            &payload,
+            state,
+            db,
+            &outbox,
+            "127.0.0.1:55993".parse().unwrap(),
+            None,
+            SubscriptionDelivery::HandOff(&ended_event_thread()),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn create(state: &mut ClientState, db: &Arc<PvDatabase>, cid: u32, pv: &str) -> u32 {
+        let name = pad_string(pv);
+        let mut create = CaHeader::new(CA_PROTO_CREATE_CHAN);
+        create.cid = cid;
+        create.available = CA_MINOR_VERSION as u32;
+        create.postsize = name.len() as u16;
+        send(state, db, create, name).await;
+        state
+            .channels
+            .iter()
+            .find(|(_, entry)| entry.cid == cid)
+            .map(|(&sid, _)| sid)
+            .expect("created")
+    }
+
+    fn monitor(state: &mut ClientState, sid: u32, sub_id: u32) {
+        let (outbox, _drain) = crate::server::outbox::channel();
+        let mut add = CaHeader::new(CA_PROTO_EVENT_ADD);
+        add.data_type = epics_base_rs::types::DBR_DOUBLE;
+        add.count = 1;
+        add.cid = sid;
+        add.available = sub_id;
+        let mut mon_info = vec![0u8; 16];
+        mon_info[12..14].copy_from_slice(&5u16.to_be_bytes());
+        let Ok(SubscriptionOutcome::Installed { .. }) =
+            register_subscription(&add, &mon_info, state, &outbox)
+        else {
+            panic!("EVENT_ADD refused");
+        };
+    }
+
+    /// A cancel ends a monitor; a clear ends a channel with its monitors;
+    /// the PV's destruction ends its channels; the circuit's end ends the
+    /// rest.
+    #[epics_macros_rs::epics_test]
+    async fn the_attach_hook_sees_every_channel_and_monitor_until_it_ends() {
+        let open = Arc::new(Open::default());
+        let db = Arc::new(PvDatabase::new());
+        for name in ["AT:A", "AT:B"] {
+            db.add_pv(name, EpicsValue::Double(1.0)).await.unwrap();
+            db.find_pv(name).unwrap().set_attach_hook(counted(&open));
+        }
+        let counts = || {
+            (
+                open.channels.load(Ordering::Relaxed),
+                open.monitors.load(Ordering::Relaxed),
+            )
+        };
+        let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
+        let mut version = CaHeader::new(CA_PROTO_VERSION);
+        version.count = CA_MINOR_VERSION;
+        send(&mut state, &db, version, Vec::new()).await;
+        let a1 = create(&mut state, &db, 1, "AT:A").await;
+        let a2 = create(&mut state, &db, 2, "AT:A").await;
+        let b = create(&mut state, &db, 3, "AT:B").await;
+        monitor(&mut state, a1, 0xA);
+        monitor(&mut state, a1, 0xB);
+        monitor(&mut state, a2, 0xC);
+        monitor(&mut state, b, 0xD);
+        assert_eq!(counts(), (3, 4));
+
+        let mut cancel = CaHeader::new(CA_PROTO_EVENT_CANCEL);
+        cancel.data_type = epics_base_rs::types::DBR_DOUBLE;
+        cancel.count = 1;
+        cancel.cid = a1;
+        cancel.available = 0xA;
+        send(&mut state, &db, cancel, Vec::new()).await;
+        assert_eq!(counts(), (3, 3), "the canceled monitor");
+
+        let mut clear = CaHeader::new(CA_PROTO_CLEAR_CHANNEL);
+        clear.cid = a1;
+        clear.available = 1;
+        send(&mut state, &db, clear, Vec::new()).await;
+        assert_eq!(counts(), (2, 2), "the cleared channel and its monitor");
+
+        db.remove_simple_pv("AT:B").await;
+        retire_destroyed_channels(&mut state, "127.0.0.1:55993".parse().unwrap(), None);
+        assert_eq!(counts(), (1, 1), "the destroyed PV's channel and monitor");
+
+        drop(state);
+        assert_eq!(counts(), (0, 0), "the circuit's");
     }
 }
 

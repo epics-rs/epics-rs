@@ -67,7 +67,7 @@ pub use crate::{putlog, pvlist};
 pub use access::{AccessConfig, AccessSlot};
 pub use acf_inp::CaInpClient;
 pub use beacon::BeaconAnomaly;
-pub use cache::{CacheTimeouts, GwPvEntry, PvCache, PvState};
+pub use cache::{Attachments, CacheTimeouts, GwPvEntry, Open, PvCache, PvState, UpstreamState};
 #[cfg(tokio_backend)]
 pub use command::{CommandHandler, GatewayCommand};
 #[cfg(tokio_backend)]

@@ -418,39 +418,6 @@ pub fn resolve_event_mask(spec: Option<&str>) -> u16 {
     }
 }
 
-/// A downstream monitor closed: drop each upstream monitor it was the last
-/// to hold open. A close carries no mask, so every interest is withdrawn by
-/// `msid`; one it never held is no edge.
-#[cfg(tokio_backend)]
-async fn withdraw_monitor(
-    cache: &RwLock<PvCache>,
-    upstream: &UpstreamManager,
-    pv_name: &[u8],
-    msid: u32,
-) {
-    let (became_empty, prop_became_empty, log_became_empty) = match cache.read().await.get(pv_name)
-    {
-        Some(entry) => {
-            let mut e = entry.write().await;
-            (
-                e.remove_monitor_interest(msid),
-                e.remove_property_interest(msid),
-                e.remove_log_interest(msid),
-            )
-        }
-        None => (false, false, false),
-    };
-    if became_empty {
-        upstream.release_monitor(pv_name);
-    }
-    if prop_became_empty {
-        upstream.release_prop_monitor(pv_name);
-    }
-    if log_became_empty {
-        upstream.release_log_monitor(pv_name);
-    }
-}
-
 /// See [`GatewayServer::shutdown_handle`].
 #[cfg(tokio_backend)]
 #[derive(Clone)]
@@ -933,7 +900,7 @@ impl GatewayServer {
                     // database (its cached value remains for diagnostics),
                     // but the gate hides it until the upstream monitor
                     // reconnects and flips the state back to existent.
-                    entry.read().await.state.is_existent()
+                    entry.read().await.state().is_existent()
                 })
             },
         );
@@ -1156,98 +1123,31 @@ impl GatewayServer {
             })
         };
 
-        // Connection event subscriber.
+        // Connection event subscriber: per-host stats (the C ca-gateway
+        // "connected client count" diagnostic PV). What clients have open on
+        // each PV is counted by the shadow PVs' attach hooks as the server
+        // opens and closes it, not from these events.
         //
-        // - `Connected`/`Disconnected`: per-host stats tracking (matches
-        //   the C ca-gateway "connected client count" diagnostic PV).
-        // - `ChannelCreated`/`ChannelCleared`: per-PV subscriber tracking
-        //   for the cache FSM. A channel-create flips the corresponding
-        //   `GwPvEntry` from `Inactive` → `Active`; a channel-clear
-        //   reverses the transition once subscribers drop to zero.
-        //   Without this wiring the `Active` state is unreachable and
-        //   the C-gateway parity is incomplete (see review §3).
-        //
-        // Subscriber-id passed into `add_subscriber`/`remove_subscriber`
-        // is a synthetic hash of `(peer, pv_name, cid)`. Including the
-        // CA cid is critical: a single client can open multiple
-        // channels to the same PV (camonitor + caget loop, etc.), and
-        // hashing only `(peer, pv_name)` would collapse N channels
-        // into one refcount slot — `Active` would flip back to
-        // `Inactive` on the first CLEAR even with channels still open.
-        //
-        // `Lagged` is handled by replay (B11): `connection_events`
-        // returns a `ReplayingReceiver` that, on a broadcast lag,
-        // recovers the exact missed events from a bounded ring buffer
-        // before resuming the live stream. The consumer below never
-        // sees a silent gap, so the per-PV refcounts stay correct.
-        // Any genuinely unrecoverable hole — a lag that overflows the
-        // replay log, or the forwarder skipping a span on its own raw
-        // lag — surfaces as `ConnEventRecv::GapTruncated` and is logged.
+        // `Lagged` is handled by replay (B11): `connection_events` returns a
+        // `ReplayingReceiver` that, on a broadcast lag, recovers the exact
+        // missed events from a bounded ring buffer before resuming the live
+        // stream. Any genuinely unrecoverable hole surfaces as
+        // `ConnEventRecv::GapTruncated` and is logged.
         let conn_rx = downstream.connection_events(&reactor).await;
         let conn_handle = if let Some(mut rx) = conn_rx {
             let stats_for_conn = stats.clone();
-            let cache_for_conn = self.cache.clone();
-            // The connection-event owner is also the owner of the lazy
-            // upstream-monitor lifetimes — it calls `ensure_*`/`release_*`
-            // on the first/last downstream monitor holding one open: the
-            // value and property monitors in no-cache mode, the log monitor
-            // in archive mode.
-            let upstream_for_conn = self.upstream.clone();
-            let cache_mode = self.config.cache_mode;
-            let archive = self.config.archive;
             Some(reactor.spawn(async move {
                 use super::downstream::ConnEventRecv;
-                use epics_ca_rs::protocol::{DBE_LOG, DBE_PROPERTY};
                 use epics_ca_rs::server::ServerConnectionEvent;
-                use std::collections::HashMap;
-                use std::collections::hash_map::DefaultHasher;
-                use std::hash::{Hash, Hasher};
-                fn synthetic_sid(peer: std::net::SocketAddr, pv: &[u8], cid: u32) -> u32 {
-                    let mut h = DefaultHasher::new();
-                    peer.hash(&mut h);
-                    pv.hash(&mut h);
-                    cid.hash(&mut h);
-                    h.finish() as u32
-                }
-                // Per-peer subscription registry. On a hard close
-                // (TCP RST, process kill) the underlying CaServer may
-                // emit only `Disconnected(addr)` without the matching
-                // ChannelCleared events — leaving cache subscriber
-                // refcounts inflated and entries stuck in the Active
-                // state. We mirror every Created here and drain the
-                // peer's entries on Disconnected as a safety net.
-                let mut peer_channels: HashMap<
-                    std::net::SocketAddr,
-                    Vec<(std::sync::Arc<[u8]>, u32)>,
-                > = HashMap::new();
-                // Per-peer OPEN-MONITOR registry, parallel to
-                // `peer_channels` but keyed on `EVENT_ADD`/`EVENT_CANCEL`
-                // (sub_id) rather than CREATE/CLEAR (cid) — a plain caget
-                // opens a channel but no monitor. Drives the lazy upstream
-                // monitors and is drained on a hard `Disconnected` so a
-                // peer that vanishes without `EVENT_CANCEL` still releases
-                // its monitor interest. Holds only the monitors that hold
-                // an upstream monitor open.
-                let mut peer_monitors: HashMap<
-                    std::net::SocketAddr,
-                    Vec<(std::sync::Arc<[u8]>, u32)>,
-                > = HashMap::new();
                 loop {
                     let event = match rx.recv().await {
                         ConnEventRecv::Event(ev) => ev,
                         ConnEventRecv::GapTruncated { missed } => {
-                            // The event sequence jumped — either a lag
-                            // overflowed the replay ring buffer or the
-                            // forwarder skipped a span on its own raw
-                            // lag. Either way those events are
-                            // unrecoverable. Far rarer than the
-                            // channel-depth lag that replay covers;
-                            // warn so the operator notices.
                             tracing::warn!(
                                 missed,
                                 "ca-gateway-rs: connection-event lag exceeded the \
-                                 replay log — per-PV refcount may be transiently \
-                                 off until the next CREATE/CLEAR cycle"
+                                 replay log — the per-host client counts may be \
+                                 transiently off"
                             );
                             continue;
                         }
@@ -1259,110 +1159,6 @@ impl GatewayServer {
                         }
                         ServerConnectionEvent::Disconnected(addr) => {
                             stats_for_conn.forget_host(&addr.ip().to_string()).await;
-                            if let Some(channels) = peer_channels.remove(&addr) {
-                                let cache = cache_for_conn.read().await;
-                                for (pv_name, sid) in channels {
-                                    if let Some(entry) = cache.get(&pv_name) {
-                                        entry.write().await.remove_subscriber(sid);
-                                    }
-                                }
-                            }
-                            // Safety net: a hard close may skip
-                            // EVENT_CANCEL, so drain this peer's open
-                            // monitors and drop the upstream monitors no
-                            // monitor holds open any more.
-                            if let Some(monitors) = peer_monitors.remove(&addr) {
-                                for (pv_name, msid) in monitors {
-                                    withdraw_monitor(
-                                        &cache_for_conn,
-                                        &upstream_for_conn,
-                                        &pv_name,
-                                        msid,
-                                    )
-                                    .await;
-                                }
-                            }
-                        }
-                        ServerConnectionEvent::ChannelCreated { peer, pv_name, cid } => {
-                            let sid = synthetic_sid(peer, &pv_name, cid);
-                            if let Some(entry) = cache_for_conn.read().await.get(&pv_name) {
-                                entry.write().await.add_subscriber(sid);
-                            }
-                            peer_channels.entry(peer).or_default().push((pv_name, sid));
-                        }
-                        ServerConnectionEvent::ChannelCleared { peer, pv_name, cid } => {
-                            let sid = synthetic_sid(peer, &pv_name, cid);
-                            if let Some(entry) = cache_for_conn.read().await.get(&pv_name) {
-                                entry.write().await.remove_subscriber(sid);
-                            }
-                            if let Some(channels) = peer_channels.get_mut(&peer) {
-                                channels.retain(|(p, s)| !(*p == pv_name && *s == sid));
-                                if channels.is_empty() {
-                                    peer_channels.remove(&peer);
-                                }
-                            }
-                        }
-                        // Lazy upstream monitors: the FIRST downstream
-                        // monitor (`EVENT_ADD`) holding one open on a PV
-                        // creates it; the LAST (`EVENT_CANCEL` / teardown)
-                        // drops it. No-cache, every monitor holds the value
-                        // monitor and one selecting DBE_PROPERTY the
-                        // property monitor too — C no-cache `needPosting()`
-                        // and `client_mask == DBE_PROPERTY`
-                        // (gatePv.cc:1737-1753, gateVc.cc:1222-1223).
-                        // Archive mode, one selecting DBE_LOG holds the log
-                        // monitor — C `client_mask == DBE_LOG`
-                        // (gatePv.cc:1707-1712, 1742-1747, 1812-1818).
-                        ServerConnectionEvent::SubscriptionOpened {
-                            peer,
-                            pv_name,
-                            sub_id,
-                            mask,
-                        } => {
-                            let no_cache = cache_mode.is_no_cache();
-                            let log = archive && mask & DBE_LOG != 0;
-                            if no_cache || log {
-                                let msid = synthetic_sid(peer, &pv_name, sub_id);
-                                let (became_first, prop_became_first, log_became_first) =
-                                    match cache_for_conn.read().await.get(&pv_name) {
-                                        Some(entry) => {
-                                            let mut e = entry.write().await;
-                                            (
-                                                no_cache && e.add_monitor_interest(msid),
-                                                no_cache
-                                                    && mask & DBE_PROPERTY != 0
-                                                    && e.add_property_interest(msid),
-                                                log && e.add_log_interest(msid),
-                                            )
-                                        }
-                                        None => (false, false, false),
-                                    };
-                                if became_first {
-                                    upstream_for_conn.ensure_monitor(&pv_name);
-                                }
-                                if prop_became_first {
-                                    upstream_for_conn.ensure_prop_monitor(&pv_name);
-                                }
-                                if log_became_first {
-                                    upstream_for_conn.ensure_log_monitor(&pv_name);
-                                }
-                                peer_monitors.entry(peer).or_default().push((pv_name, msid));
-                            }
-                        }
-                        ServerConnectionEvent::SubscriptionClosed {
-                            peer,
-                            pv_name,
-                            sub_id,
-                        } if cache_mode.is_no_cache() || archive => {
-                            let msid = synthetic_sid(peer, &pv_name, sub_id);
-                            withdraw_monitor(&cache_for_conn, &upstream_for_conn, &pv_name, msid)
-                                .await;
-                            if let Some(monitors) = peer_monitors.get_mut(&peer) {
-                                monitors.retain(|(p, s)| !(*p == pv_name && *s == msid));
-                                if monitors.is_empty() {
-                                    peer_monitors.remove(&peer);
-                                }
-                            }
                         }
                         _ => {}
                     }
@@ -1772,7 +1568,7 @@ mod tests {
             entry
                 .write()
                 .await
-                .set_state(crate::ca_gateway::PvState::Active);
+                .set_upstream(crate::ca_gateway::UpstreamState::Connected);
         }
 
         let denied: SocketAddr = "127.0.0.1:5064".parse().unwrap();
@@ -1832,7 +1628,7 @@ mod tests {
                 .get_or_create("PV:y")
                 .write()
                 .await
-                .set_state(crate::ca_gateway::PvState::Active);
+                .set_upstream(crate::ca_gateway::UpstreamState::Connected);
         }
         assert!(server.shadow_db.has_name_from("PV:y", Some(peer)).await);
 
@@ -1845,7 +1641,7 @@ mod tests {
                 .unwrap()
                 .write()
                 .await
-                .set_state(crate::ca_gateway::PvState::Disconnect);
+                .set_upstream(crate::ca_gateway::UpstreamState::Disconnect);
         }
         assert!(!server.shadow_db.has_name_from("PV:y", Some(peer)).await);
         assert!(
@@ -1864,7 +1660,7 @@ mod tests {
                 .unwrap()
                 .write()
                 .await
-                .set_state(crate::ca_gateway::PvState::Inactive);
+                .set_upstream(crate::ca_gateway::UpstreamState::Connected);
         }
         assert!(server.shadow_db.has_name_from("PV:y", Some(peer)).await);
     }
@@ -2049,7 +1845,7 @@ mod tests {
 
         let upstream_monitors = || upstream_pv.subscriber_count();
         let log_holders = async || match cache.read().await.get(name) {
-            Some(entry) => entry.read().await.log_interest_count(),
+            Some(entry) => entry.read().await.attachments.open().log,
             None => 0,
         };
         let monitor = |mask: u16| {
@@ -2119,6 +1915,196 @@ mod tests {
 
         stop.request();
         served.await.expect("gateway task").expect("gateway run");
+    }
+
+    /// Send `requests` and an ECHO behind them, and wait for the ECHO's
+    /// reply: the circuit has handled every one of them by then.
+    #[cfg(tokio_backend)]
+    fn handled(circuit: &mut raw_ca::Circuit, requests: &[u8], what: &str) {
+        use epics_ca_rs::protocol::{CA_PROTO_ECHO, CaHeader};
+        circuit.send(&[requests, &CaHeader::new(CA_PROTO_ECHO).to_bytes()].concat());
+        circuit.expect_absent_before(|_| false, |f| raw_ca::cmmd_of(f) == CA_PROTO_ECHO, what);
+    }
+
+    /// One raw circuit's half of a storm: `channels` channels over `names`,
+    /// each with a DBE_VALUE monitor, every request sent before any reply
+    /// is read. The sids, by cid.
+    #[cfg(tokio_backend)]
+    fn open_storm_channels(
+        addr: std::net::SocketAddr,
+        names: &[String],
+        channels: u32,
+    ) -> (raw_ca::Circuit, Vec<u32>) {
+        use epics_ca_rs::protocol::CA_PROTO_CREATE_CHAN;
+        use raw_ca::{connect_and_handshake, create_chan_frame, event_add_frame_with_mask};
+        let id = |frame: &[u8], at: usize| {
+            u32::from_be_bytes(frame[at..at + 4].try_into().expect("four bytes"))
+        };
+        let mut circuit = connect_and_handshake(addr);
+        let creates: Vec<u8> = (0..channels)
+            .flat_map(|cid| create_chan_frame(cid, &names[cid as usize % names.len()]))
+            .collect();
+        circuit.send(&creates);
+        let mut sids = vec![0; channels as usize];
+        for _ in 0..channels {
+            let reply = circuit.expect(CA_PROTO_CREATE_CHAN, "a storm channel");
+            sids[id(&reply, 8) as usize] = id(&reply, 12);
+        }
+        let monitors: Vec<u8> = (0..channels)
+            .flat_map(|cid| event_add_frame_with_mask(sids[cid as usize], cid, DBE_VALUE))
+            .collect();
+        handled(&mut circuit, &monitors, "the storm's monitors");
+        (circuit, sids)
+    }
+
+    /// Ten thousand channels, each with a monitor, opened by ten circuits at
+    /// once and closed half by CLEAR_CHANNEL and half by the circuits' end:
+    /// each PV counts exactly the channels and monitors open on it, so it is
+    /// `Active` while one is, and no-cache holds its upstream monitor open
+    /// exactly as long. C counts a vc's channels as cas creates and destroys
+    /// them (gateVc.cc `addChan` / `removeChan`); the connection-event
+    /// broadcast these counts came from lost thousands of events a storm.
+    #[cfg(tokio_backend)]
+    async fn a_channel_storm_is_counted_exactly() {
+        use super::super::cache::PvState;
+        use raw_ca::clear_channel_frame;
+        const PVS: usize = 100;
+        const CIRCUITS: u32 = 10;
+        const PER_CIRCUIT: u32 = 1_000;
+        let per_pv = |circuits: u32| circuits as usize * PER_CIRCUIT as usize / PVS;
+
+        let names: Vec<String> = (0..PVS).map(|i| format!("GW:storm{i}")).collect();
+        let mut builder = epics_ca_rs::server::CaServer::builder().port(0);
+        for name in &names {
+            builder = builder.pv(name, epics_base_rs::types::EpicsValue::Double(0.0));
+        }
+        let upstream = builder.build().await.expect("CA server");
+        let port = upstream.udp_port();
+        let upstream_pvs: Vec<_> = names
+            .iter()
+            .map(|name| upstream.database().find_pv(name).expect("upstream PV"))
+            .collect();
+        tokio::spawn(async move { upstream.run().await });
+        // SAFETY: the one test of its process, before the client it pins.
+        unsafe {
+            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+            own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
+        }
+        let gw = GatewayServer::build(GatewayConfig {
+            pvlist_content: Some("GW:.* ALLOW\n".to_string()),
+            server_port: Some(0),
+            cache_mode: CacheMode::NoCache,
+            // A loaded host may connect a hundred names in more than the
+            // default second, which would refuse their channels.
+            timeouts: CacheTimeouts {
+                connect_timeout: Duration::MAX,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .expect("gateway");
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], gw.tcp_port()));
+        let cache = gw.cache.clone();
+        let stop = gw.shutdown_handle();
+        let served = tokio::spawn(gw.run());
+
+        let counts = async || {
+            let cache = cache.read().await;
+            let mut counts = Vec::with_capacity(PVS);
+            for name in &names {
+                let entry = cache.get(name).expect("cache entry");
+                let entry = entry.read().await;
+                let open = entry.attachments.open();
+                counts.push((entry.state(), open.channels, open.monitors));
+            }
+            counts
+        };
+        let upstream_monitors = || -> Vec<usize> {
+            upstream_pvs
+                .iter()
+                .map(|pv| pv.subscriber_count())
+                .collect()
+        };
+
+        let storm: Vec<_> = (0..CIRCUITS)
+            .map(|_| {
+                let names = names.clone();
+                tokio::task::spawn_blocking(move || open_storm_channels(addr, &names, PER_CIRCUIT))
+            })
+            .collect();
+        let mut circuits = Vec::new();
+        for circuit in storm {
+            circuits.push(circuit.await.expect("storm circuit"));
+        }
+        let all = (PvState::Active, per_pv(CIRCUITS), per_pv(CIRCUITS));
+        assert_eq!(
+            counts().await,
+            vec![all; PVS],
+            "every channel and monitor open"
+        );
+        until("each PV's monitors hold its upstream monitor", async || {
+            upstream_monitors() == vec![1; PVS]
+        })
+        .await;
+
+        let hard_closed = circuits.split_off(CIRCUITS as usize / 2);
+        let cleared: Vec<_> = circuits
+            .into_iter()
+            .map(|(mut circuit, sids)| {
+                tokio::task::spawn_blocking(move || {
+                    let clears: Vec<u8> = sids
+                        .iter()
+                        .zip(0..)
+                        .flat_map(|(&sid, cid)| clear_channel_frame(sid, cid))
+                        .collect();
+                    handled(&mut circuit, &clears, "the storm's clears");
+                    circuit
+                })
+            })
+            .collect();
+        let mut kept = Vec::new();
+        for circuit in cleared {
+            kept.push(circuit.await.expect("clearing circuit"));
+        }
+        let half = (PvState::Active, per_pv(CIRCUITS / 2), per_pv(CIRCUITS / 2));
+        until("the cleared half is uncounted", async || {
+            counts().await == vec![half; PVS]
+        })
+        .await;
+
+        drop(hard_closed);
+        until("the closed circuits' channels are uncounted", async || {
+            counts().await == vec![(PvState::Inactive, 0, 0); PVS]
+        })
+        .await;
+        until("no monitor holds an upstream monitor open", async || {
+            upstream_monitors() == vec![0; PVS]
+        })
+        .await;
+
+        drop(kept);
+        stop.request();
+        served.await.expect("gateway task").expect("gateway run");
+    }
+
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_channel_storm_is_counted_exactly_on_one_worker() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        a_channel_storm_is_counted_exactly().await;
+    }
+
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_channel_storm_is_counted_exactly_on_four_workers() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        a_channel_storm_is_counted_exactly().await;
     }
 
     /// A SEARCH asking for an answer either way.
@@ -2260,7 +2246,7 @@ mod tests {
         entry
             .write()
             .await
-            .set_state(crate::ca_gateway::PvState::Active);
+            .set_upstream(crate::ca_gateway::UpstreamState::Connected);
         let peer: std::net::SocketAddr = "192.0.2.5:5064".parse().unwrap();
 
         for (name, exists) in [("Other:y", false), ("PV:x", true)] {

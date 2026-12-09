@@ -473,6 +473,29 @@ pub type ReadHook = Arc<
         + Sync,
 >;
 
+/// What a server opened on a PV, for [`AttachHook`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attach {
+    /// A client's channel.
+    Channel,
+    /// A client's monitor, selecting the `DBE_*` events in `mask`.
+    Monitor { mask: u16 },
+}
+
+/// What a server holds while what it opened on a PV stays open: dropping it
+/// is the close, so every way a channel or monitor ends — a clear, a cancel,
+/// the PV's destruction, the circuit going — closes it exactly once.
+pub type Attached = Box<dyn std::any::Any + Send + Sync>;
+
+/// Per-PV hook a server calls as it opens a channel or a monitor on the PV,
+/// as C pcas asks a PV for each channel (`casPV::createChannel`) and tells
+/// it of its first and last monitor (`interestRegister` / `interestDelete`).
+/// The CA gateway counts its downstream attachments with it: a shadow PV is
+/// `Active` while it has a channel (gatePv.cc:384-405, 433-447), and in
+/// no-cache mode holds its upstream monitors while it has monitors
+/// (gateVc.cc:1192-1204).
+pub type AttachHook = Arc<dyn Fn(Attach) -> Attached + Send + Sync>;
+
 /// C `union native_value` (`db_field_log.h:42-53`): one scalar no wider than
 /// 8 bytes, with its type. `DB_EVENT_LOG_STRINGS` is undefined, so a string
 /// is never one.
@@ -1300,6 +1323,9 @@ pub struct ProcessVariable {
     /// the optional `Arc` without an `.await`, then awaits the hook
     /// outside any lock. See [`ReadHook`].
     read_hook: parking_lot::RwLock<Option<ReadHook>>,
+    /// Optional hook told of every channel and monitor a server opens on
+    /// this PV. See [`AttachHook`].
+    attach_hook: parking_lot::RwLock<Option<AttachHook>>,
     /// Whether the PV still waits for the value it will serve
     /// ([`Self::pending`]). Cleared only by [`Self::make_ready`], under the
     /// `value` write hold an attach reads it under.
@@ -1386,6 +1412,7 @@ impl ProcessVariable {
             write_hook: parking_lot::RwLock::new(None),
             access_hook: parking_lot::RwLock::new(None),
             read_hook: parking_lot::RwLock::new(None),
+            attach_hook: parking_lot::RwLock::new(None),
             pending: std::sync::atomic::AtomicBool::new(false),
             ready_wake: tokio::sync::Notify::new(),
             writes: Arc::new(WriteIo {
@@ -1639,6 +1666,19 @@ impl ProcessVariable {
     /// non-async, like [`Self::write_hook`].
     pub fn access_hook(&self) -> Option<AccessHook> {
         self.access_hook.read().clone()
+    }
+
+    /// Install an attach hook. Replaces any previously installed hook; what
+    /// the old one handed out still closes through it.
+    pub fn set_attach_hook(&self, hook: AttachHook) {
+        *self.attach_hook.write() = Some(hook);
+    }
+
+    /// Tell the attach hook a server opened `what` on this PV; the server
+    /// holds the result until it closes it. `None` without a hook.
+    pub fn attachment(&self, what: Attach) -> Option<Attached> {
+        let hook = self.attach_hook.read().clone()?;
+        Some(hook(what))
     }
 
     /// Install a read hook. Replaces any previously-installed hook.
@@ -2184,8 +2224,8 @@ impl ProcessVariable {
         CaError::ChannelNotFound(self.name.to_string())
     }
 
-    /// `fresh`, LIVE, given this PV's identity: its write / access / read
-    /// hooks and shadow metadata. `fresh` carries the same name.
+    /// `fresh`, LIVE, given this PV's identity: its write / access / read /
+    /// attach hooks and shadow metadata. `fresh` carries the same name.
     ///
     /// The replacement a proxy installs when what it fronts comes back —
     /// ca-gateway builds a new `gateVcData` on the next exist-test after
@@ -2203,6 +2243,9 @@ impl ProcessVariable {
         }
         if let Some(h) = self.read_hook() {
             fresh.set_read_hook(h);
+        }
+        if let Some(h) = self.attach_hook.read().clone() {
+            fresh.set_attach_hook(h);
         }
         fresh.set_metadata(self.metadata());
         fresh

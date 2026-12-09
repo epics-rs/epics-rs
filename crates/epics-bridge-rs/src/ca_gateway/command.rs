@@ -314,7 +314,7 @@ impl CommandHandler {
             };
             out.push(PvReportEntry {
                 name: entry.name.to_string(),
-                state: entry.state,
+                state: entry.state(),
                 subscribers: entry.subscriber_count(),
                 events: entry.event_count,
                 asg,
@@ -475,8 +475,9 @@ impl CommandHandler {
 
 #[cfg(test)]
 mod tests {
-    use super::super::cache::PvState;
+    use super::super::cache::UpstreamState;
     use super::*;
+    use epics_base_rs::server::pv::Attach;
 
     #[test]
     fn parse_known_commands() {
@@ -562,17 +563,17 @@ mod tests {
         // Two PVs in distinct states so the R1 virtual-connection list and
         // the R2 state-grouped inventory both have representative content.
         let cache = Arc::new(RwLock::new(PvCache::new()));
-        {
+        let _channel = {
             let mut c = cache.write().await;
-            c.get_or_create("BEAM:CURRENT")
-                .write()
-                .await
-                .set_state(PvState::Active);
             c.get_or_create("VAC:PRESSURE")
                 .write()
                 .await
-                .set_state(PvState::Dead);
-        }
+                .set_upstream(UpstreamState::Dead);
+            let active = c.get_or_create("BEAM:CURRENT");
+            let mut active = active.write().await;
+            active.set_upstream(UpstreamState::Connected);
+            active.attachments.attach(Attach::Channel)
+        };
         let pvlist = Arc::new(ArcSwap::from_pointee(PvList::new()));
         // R3 renders the *parsed* access-security structures (the
         // UAG/HAG/ASG/RULE dump), not the raw ACF file text — so load the

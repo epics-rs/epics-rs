@@ -94,6 +94,7 @@ pub struct PvListSyntax {
     pub default_asl: i32,
     pub patterns: PatternSyntax,
     pub malformed_line: MalformedLine,
+    pub comments: Comments,
 }
 
 impl PvListSyntax {
@@ -102,6 +103,7 @@ impl PvListSyntax {
         default_asl: 1,
         patterns: PatternSyntax::GnuBre,
         malformed_line: MalformedLine::Skip,
+        comments: Comments::Anywhere,
     };
     /// p4p's: `asl = int(parts[n] if len(parts)>n else '0')`
     /// (`asLib/pvlist.py`).
@@ -109,7 +111,34 @@ impl PvListSyntax {
         default_asl: 0,
         patterns: PatternSyntax::PythonRe,
         malformed_line: MalformedLine::RefuseFile,
+        comments: Comments::Leading,
     };
+}
+
+/// Where a `#` starts a comment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Comments {
+    /// ca-gateway's: anywhere, to the end of the line (`gateAs.cc:527`).
+    Anywhere,
+    /// p4p's: first on the line, after its leading whitespace
+    /// (`line[:1]=='#'`); anywhere else `#` is part of a word.
+    Leading,
+}
+
+impl Comments {
+    /// The line less its comment and surrounding whitespace.
+    fn strip(self, raw: &[u8]) -> &[u8] {
+        match self {
+            Self::Anywhere => {
+                let end = raw.iter().position(|b| *b == b'#').unwrap_or(raw.len());
+                raw[..end].trim_ascii()
+            }
+            Self::Leading => {
+                let line = raw.trim_ascii();
+                if line.starts_with(b"#") { &[] } else { line }
+            }
+        }
+    }
 }
 
 /// The language of a rule's pattern and of an ALIAS target.
@@ -987,7 +1016,7 @@ pub fn parse_pvlist(content: impl AsRef<[u8]>, syntax: PvListSyntax) -> BridgeRe
     // C reads the file with `fgets` and matches the pattern as `char`, so a
     // line is bytes.
     for (lineno, raw) in content.as_ref().split(|b| *b == b'\n').enumerate() {
-        let line = strip_comment(raw).trim_ascii();
+        let line = syntax.comments.strip(raw);
         if line.is_empty() {
             continue;
         }
@@ -1044,13 +1073,6 @@ pub fn parse_pvlist(content: impl AsRef<[u8]>, syntax: PvListSyntax) -> BridgeRe
 pub fn parse_pvlist_file(path: &Path, syntax: PvListSyntax) -> BridgeResult<PvList> {
     let content = std::fs::read(path)?;
     parse_pvlist(&content, syntax)
-}
-
-fn strip_comment(line: &[u8]) -> &[u8] {
-    match line.iter().position(|b| *b == b'#') {
-        Some(i) => &line[..i],
-        None => line,
-    }
 }
 
 fn words(line: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -1525,6 +1547,27 @@ mod tests {
         "#;
         let list = parse_ca(content).unwrap();
         assert!(list.entries.is_empty());
+        assert!(parse_p4p(content).unwrap().entries.is_empty());
+    }
+
+    /// p4p takes a `#` for a comment only first on a line; after a word it
+    /// is part of the next, where ca-gateway cuts the line there.
+    #[test]
+    fn p4p_starts_a_comment_only_at_the_start_of_a_line() {
+        let text = "  # a comment\nA# ALLOW #G\nB DENY\n# B ALLOW\n";
+        let ca = parse_ca(text).unwrap();
+        assert_eq!(ca.entries.len(), 1);
+        assert_eq!(served(&ca, "A#"), None);
+
+        let list = parse_p4p(text).unwrap();
+        assert_eq!(list.entries.len(), 2);
+        assert!(matches!(
+            &list.entries[0],
+            PvListEntry::Allow { asg: Some(asg), .. } if asg == "#G"
+        ));
+        assert_eq!(served(&list, "A#"), Some(b"A#".to_vec()));
+        assert_eq!(served(&list, "A"), None);
+        assert_eq!(served(&list, "B"), None);
     }
 
     #[test]

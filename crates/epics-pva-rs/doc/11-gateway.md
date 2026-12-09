@@ -182,10 +182,10 @@ loads, as in p4p, with a warning naming the line: ca-gateway groups and
 alternates with the first three, and in p4p syntax each matches the
 character itself (a target keeps the backslash), so a `DENY` copied from
 a ca-gateway pvlist stops denying what it meant to.
+As in p4p, only a `#` first on a line starts a comment.
 Where p4p's parser differs otherwise, C ca-gateway's rules remain: both
-`EVALUATION ORDER`s work, `#` starts a comment anywhere on a line, an
-ASL with no integer prefix gets 0, and `PATTERN`/`PV` are synonyms of
-`ALLOW`. A `$` inside a pattern does not match before a name's final
+`EVALUATION ORDER`s work, an ASL with no integer prefix gets 0, and
+`PATTERN`/`PV` are synonyms of `ALLOW`. A `$` inside a pattern does not match before a name's final
 newline as Python's does. Search and channel
 creation match against the client's address, so `DENY FROM host`
 withholds a name from that host only; host names resolve when the file

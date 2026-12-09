@@ -64,7 +64,7 @@ impl MatchLane {
 
     /// Keep the lane's thread until the returned [`Held`] drops, so a match
     /// asked for meanwhile waits behind it.
-    #[cfg(all(test, tokio_backend, feature = "pva-gateway"))]
+    #[cfg(all(test, tokio_backend))]
     pub(crate) fn hold(&self) -> Held {
         let (release, held) = std::sync::mpsc::channel::<()>();
         let (started, holding) = std::sync::mpsc::channel::<()>();
@@ -83,13 +83,13 @@ impl MatchLane {
 }
 
 /// A test's hold on a [`MatchLane`]'s thread, released when dropped.
-#[cfg(all(test, tokio_backend, feature = "pva-gateway"))]
+#[cfg(all(test, tokio_backend))]
 pub(crate) struct Held {
     _release: std::sync::mpsc::Sender<()>,
     lane: &'static OffloadPool,
 }
 
-#[cfg(all(test, tokio_backend, feature = "pva-gateway"))]
+#[cfg(all(test, tokio_backend))]
 impl Held {
     /// The matches waiting behind the hold.
     pub(crate) fn waiting(&self) -> usize {

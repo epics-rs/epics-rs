@@ -1665,6 +1665,168 @@ mod tests {
         assert!(server.shadow_db.has_name_from("PV:y", Some(peer)).await);
     }
 
+    /// A gateway serving `pvlist`, with `cached` already instantiated as
+    /// connected shadow PVs.
+    #[cfg(tokio_backend)]
+    async fn gateway_caching(pvlist: &str, cached: &[&str]) -> GatewayServer {
+        let server = GatewayServer::build(GatewayConfig {
+            pvlist_content: Some(pvlist.to_string()),
+            server_port: Some(0),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        for name in cached {
+            server
+                .shadow_db
+                .add_pv(*name, epics_base_rs::types::EpicsValue::Double(0.0))
+                .await
+                .unwrap();
+            server
+                .cache
+                .write()
+                .await
+                .get_or_create(name)
+                .write()
+                .await
+                .set_upstream(crate::ca_gateway::UpstreamState::Connected);
+        }
+        server
+    }
+
+    /// Reload `pvlist` into `server` as its `PVL` command does, pruning the
+    /// cached PVs the new list no longer admits.
+    #[cfg(tokio_backend)]
+    async fn reload(server: &GatewayServer, pvlist: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gw.pvlist");
+        std::fs::write(&path, pvlist).unwrap();
+        CommandHandler::new(
+            server.cache.clone(),
+            server.pvlist.clone(),
+            server.access.clone(),
+            Some(path),
+            None,
+        )
+        .with_upstream(server.upstream.clone())
+        .dispatch(crate::ca_gateway::command::GatewayCommand::ReloadPvList)
+        .await
+        .unwrap()
+    }
+
+    /// A reloaded list decides every name afresh: names the old list had
+    /// decided to admit are refused once a reload denies them, a cached PV
+    /// the reload keeps for other hosts as well as a name not yet cached.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_reload_denying_a_decided_name_refuses_it() {
+        let server = gateway_caching("PV.* ALLOW\n", &["PV:x"]).await;
+        let (denied, other) = ("127.0.0.1:5064".parse().ok(), "192.0.2.5:5064".parse().ok());
+        assert!(server.shadow_db.has_name_from("PV:x", denied).await);
+        assert!(server.pvlist.load().match_name("PV:y").is_some());
+        for name in [&b"PV:x"[..], b"PV:y"] {
+            assert!(server.pvlist.load().decided(name, None).is_some());
+        }
+
+        let out = reload(&server, "PV.* ALLOW\nPV:x DENY FROM 127.0.0.1\nPV:y DENY\n").await;
+        assert!(out.contains("(0 PVs pruned)"), "{out}");
+        assert!(!server.shadow_db.has_name_from("PV:x", denied).await);
+        assert!(
+            server
+                .shadow_db
+                .find_entry_from("PV:x", denied)
+                .await
+                .is_none()
+        );
+        assert!(server.shadow_db.has_name_from("PV:x", other).await);
+        assert!(!server.shadow_db.has_name_from("PV:y", other).await);
+    }
+
+    /// A gate match on the lane when a reload lands answers from the list
+    /// it began on, but the PV it hands out is the one the reload pruned,
+    /// destroyed, so the server retires a channel opened on it; the next
+    /// request is refused.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_match_in_flight_across_a_reload_hands_out_only_a_destroyed_pv() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let server = gateway_caching("PV.* ALLOW\n", &["PV:x"]).await;
+        let peer = "192.0.2.5:5064".parse().ok();
+
+        let lane = MatchLane::ca_gateway().hold();
+        let create = tokio::spawn({
+            let db = server.shadow_db.clone();
+            async move { db.find_entry_from("PV:x", peer).await }
+        });
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while lane.waiting() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the match reached the lane");
+        let out = reload(&server, "PV.* ALLOW\nPV:x DENY\n").await;
+        assert!(out.contains("(1 PVs pruned)"), "{out}");
+        drop(lane);
+        let Some(epics_base_rs::server::database::PvEntry::Simple(pv)) = create.await.unwrap()
+        else {
+            panic!("the match answered from the list it began on");
+        };
+        assert!(pv.is_destroyed(), "handed out a live PV the reload denies");
+        assert!(
+            server
+                .shadow_db
+                .find_entry_from("PV:x", peer)
+                .await
+                .is_none()
+        );
+    }
+
+    /// A reload that denies a cached name prunes it: its shadow PV is
+    /// destroyed, which retires the downstream channels open on it, and its
+    /// cache entry goes.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_reload_denying_a_cached_name_destroys_its_pv() {
+        let server = gateway_caching("PV.* ALLOW\n", &["PV:x", "PV:kept"]).await;
+        let peer = "192.0.2.5:5064".parse().ok();
+        let Some(epics_base_rs::server::database::PvEntry::Simple(pv)) =
+            server.shadow_db.find_entry_from("PV:x", peer).await
+        else {
+            panic!("PV:x is served before the reload");
+        };
+
+        let out = reload(&server, "PV.* ALLOW\nPV:x DENY\n").await;
+        assert!(out.contains("(1 PVs pruned)"), "{out}");
+        assert!(pv.is_destroyed());
+        assert!(server.cache.read().await.get("PV:x").is_none());
+        assert!(!server.shadow_db.has_name_from("PV:x", peer).await);
+        assert!(server.shadow_db.has_name_from("PV:kept", peer).await);
+    }
+
+    /// A reload that allows a name the old list had decided to refuse
+    /// answers it.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_reload_allowing_a_refused_name_answers_it() {
+        let server = gateway_caching("PV.* ALLOW\nPV:x DENY FROM 127.0.0.1\n", &["PV:x"]).await;
+        let peer = "127.0.0.1:5064".parse().ok();
+        assert!(!server.shadow_db.has_name_from("PV:x", peer).await);
+        assert!(server.pvlist.load().decided(b"PV:x", None).is_some());
+
+        reload(&server, "PV.* ALLOW\n").await;
+        assert!(server.shadow_db.has_name_from("PV:x", peer).await);
+        assert!(
+            server
+                .shadow_db
+                .find_entry_from("PV:x", peer)
+                .await
+                .is_some()
+        );
+    }
+
     /// A restrictive `.pvlist` that omits the stat prefix must hide the
     /// gateway's own stat / heartbeat / control PVs too. C runs
     /// `gateAs::findEntry` (gateAs.h:270-276) on every name before its

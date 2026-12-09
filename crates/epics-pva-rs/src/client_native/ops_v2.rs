@@ -3239,9 +3239,9 @@ where
         // changed set.
         let adapter =
             move |intro: &Arc<FieldDesc>,
-                  value: PvField,
+                  value: &PvField,
                   _marked: Option<std::collections::HashSet<String>>| {
-                callback(intro, &value)
+                callback(intro, value)
             };
         let conn = &mut self.conn;
         run_monitor_loop(
@@ -3301,11 +3301,11 @@ where
     ) -> impl std::future::Future<Output = Result<Finish, MonitorEnd>> + Send + 'a {
         let callback = &mut self.callback;
         let data = move |intro: &Arc<FieldDesc>,
-                         value: PvField,
+                         value: &PvField,
                          marked: Option<std::collections::HashSet<String>>| {
             callback(MonitorEvent::Data {
                 intro: Arc::clone(intro),
-                value,
+                value: value.clone(),
                 marked,
             });
         };
@@ -3711,22 +3711,20 @@ where
     }
 }
 
-/// Decodes each update and merges it over the previous one.
+/// Decodes each update into the subscription's complete value.
 struct TypedFrameSink<F, I> {
     callback: F,
     initialized: Option<I>,
-    // pvxs cc5d382: track the most-recently-delivered "complete"
-    // value so partial updates (bitset with only some fields marked)
-    // can be merged with prior state before the user callback runs.
-    // Without this, unmarked leaves would land at the consumer as
-    // zero-filled defaults — sparse delta semantics — which loses
-    // the cumulative state pvxs guarantees.
-    prior: Option<PvField>,
+    /// The value every update of this cycle decodes into, so unmarked leaves
+    /// keep what earlier updates set (pvxs cc5d382 "complete" updates, kept
+    /// by `cache_sync` into the subscription's prototype). `None` until the
+    /// cycle's first update.
+    value: Option<PvField>,
 }
 
 impl<F, I> FrameSink for TypedFrameSink<F, I>
 where
-    F: FnMut(&Arc<FieldDesc>, PvField, Option<std::collections::HashSet<String>>) + Send,
+    F: FnMut(&Arc<FieldDesc>, &PvField, Option<std::collections::HashSet<String>>) + Send,
     I: FnOnce() + Send,
 {
     fn initialized(&mut self) {
@@ -3744,24 +3742,22 @@ where
         td: &MonitorTeardown<'_>,
     ) -> Result<FrameStep, PvaError> {
         let intro: &FieldDesc = shared;
-        // Decode DATA with no shared cache. The reader side
+        let first = self.value.is_none();
+        let value = self
+            .value
+            .get_or_insert_with(|| crate::pvdata::encode::default_value_for(intro));
+        // Decode with no shared cache. The reader side
         // (`flatten_type_cache_markers`) has already flattened every
         // `0xFD`/`0xFE` type-cache marker — both the INIT descriptor and
         // any `any`/`variant` value markers — into a single self-contained
         // frame in wire order, so this DATA frame embeds its own inline types
         // and needs no connection-level registry to resolve.
-        match decode_op_response(frame, Some(intro)) {
-            Ok(OpResponse::Data(d)) => {
-                // a non-empty overrun bitset means the server
-                // coalesced updates because we fell behind. Capture it
-                // before `d.value` is moved below.
-                let srv_squash = !d.overrun.is_empty();
-                // A FINISH frame that carried a trailing update decodes as
-                // DATA with the final bit still set. pvxs queues that update
-                // and then appends the `Finished()` marker
-                // (`clientmon.cpp:557-566,715-724`): the subscriber sees the
-                // last value, then end-of-stream.
-                let last = d.subcmd & 0x10 != 0;
+        match crate::decode::decode_monitor_frame_into(frame, intro, value) {
+            Ok(crate::decode::MonitorFrame::Update {
+                changed,
+                overrun,
+                last,
+            }) => {
                 // pvxs renders a monitor delta from the update's own changed
                 // set (`Value::imarked()`, datafmt.cpp:112-120). The first
                 // post of a connect cycle is a complete snapshot with no
@@ -3770,37 +3766,35 @@ where
                 // leaves. A non-structure top has no addressable leaves —
                 // the value itself is the datum, always shown — so leave it
                 // None too (the delta formatter hides a struct-less top when
-                // a marked subset is supplied). Resolve before `d.value`
-                // moves; `d.changed` is still borrowable afterwards.
-                let marked = if self.prior.is_some() && matches!(intro, FieldDesc::Structure { .. })
-                {
-                    Some(changed_bitset_to_marked_paths(intro, &d.changed))
+                // a marked subset is supplied).
+                let marked = if !first && matches!(intro, FieldDesc::Structure { .. }) {
+                    Some(changed_bitset_to_marked_paths(intro, &changed))
                 } else {
                     None
                 };
-                let value = if let Some(prev) = self.prior.as_ref() {
-                    crate::pvdata::encode::fill_unmarked_from_prior(
-                        intro, &d.changed, 0, d.value, prev,
-                    )
-                } else {
-                    d.value
-                };
-                self.prior = Some(value.clone());
                 (self.callback)(shared, value, marked);
-                Ok(FrameStep::Delivered { srv_squash, last })
+                // A non-empty overrun bitset means the server coalesced
+                // updates because we fell behind. An update riding on a
+                // FINISH is queued ahead of the `Finished()` marker
+                // (`clientmon.cpp:557-566,715-724`): the subscriber sees the
+                // last value, then end-of-stream.
+                Ok(FrameStep::Delivered {
+                    srv_squash: !overrun.is_empty(),
+                    last,
+                })
             }
-            Ok(OpResponse::Status(s)) => {
-                if s.status.is_success() {
+            Ok(crate::decode::MonitorFrame::Finish(status)) => {
+                if status.is_success() {
                     return Ok(FrameStep::End(td.finished(Finish::InStream)));
                 }
                 // A non-success Status on a well-formed frame is data, not a
                 // wire fault: pvxs delivers it as a per-subscription
                 // `RemoteError` and keeps the circuit (clientmon.cpp:612-614).
-                Ok(FrameStep::End(Err(
-                    td.remote(PvaError::RemoteError(s.status))
-                )))
+                Ok(FrameStep::End(
+                    Err(td.remote(PvaError::RemoteError(status))),
+                ))
             }
-            Ok(OpResponse::Init(_)) => {
+            Ok(crate::decode::MonitorFrame::Init) => {
                 // A second INIT while the monitor is already Running is a
                 // state-machine violation. pvxs accepts only Creating+INIT,
                 // Idle+non-INIT, or Running+non-INIT, and resets the
@@ -4383,7 +4377,7 @@ fn run_monitor_loop<F, I>(
     state: Option<Arc<SubscriptionState>>,
 ) -> impl std::future::Future<Output = Result<Finish, MonitorEnd>>
 where
-    F: FnMut(&Arc<FieldDesc>, PvField, Option<std::collections::HashSet<String>>) + Send,
+    F: FnMut(&Arc<FieldDesc>, &PvField, Option<std::collections::HashSet<String>>) + Send,
     I: FnOnce() + Send,
 {
     let Deliver {
@@ -4422,7 +4416,7 @@ where
     let sink = TypedFrameSink {
         callback,
         initialized: Some(initialized),
-        prior: None,
+        value: None,
     };
     run_monitor_engine(server, sid, pv_req, flow, on, state, sink)
 }

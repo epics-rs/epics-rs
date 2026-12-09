@@ -760,6 +760,76 @@ pub fn decode_op_response_cached(
     }))
 }
 
+/// A post-INIT MONITOR frame, its update (if it carries one) already decoded
+/// into the subscriber's value by [`decode_monitor_frame_into`].
+#[cfg(feature = "client")]
+pub(crate) enum MonitorFrame {
+    /// An update landed in the value. `last`: it rode on a FINISH.
+    Update {
+        changed: BitSet,
+        overrun: BitSet,
+        last: bool,
+    },
+    /// A FINISH with no update after its status.
+    Finish(Status),
+    /// An INIT reply, which a running subscription does not accept.
+    Init,
+}
+
+/// Decode a MONITOR frame's update into `value`, the subscription's complete
+/// value shaped by `intro`: marked fields are overwritten and unmarked ones
+/// keep what earlier updates left, as pvxs `cache_sync` co-iterates the
+/// delta with the cached prototype (`data.cpp:1206-1250`). The frame layout
+/// rules are [`decode_op_response_cached`]'s MONITOR arms. A failed decode
+/// can leave `value` partly written; the caller resets the circuit and
+/// drops it.
+#[cfg(feature = "client")]
+pub(crate) fn decode_monitor_frame_into(
+    frame: &Frame,
+    intro: &FieldDesc,
+    value: &mut PvField,
+) -> PvaResult<MonitorFrame> {
+    if Command::from_code(frame.header.command) != Some(Command::Monitor) {
+        return Err(PvaError::Protocol(format!(
+            "not a MONITOR response: command {}",
+            frame.header.command
+        )));
+    }
+    let de = |e: crate::proto::DecodeError| PvaError::Decode(e.to_string());
+    let order = frame.order();
+    let mut cur = frame.cursor();
+    cur.get_u32(order).map_err(de)?;
+    let subcmd = cur.get_u8().map_err(de)?;
+    if subcmd & 0x08 != 0 {
+        return Ok(MonitorFrame::Init);
+    }
+    let last = subcmd & 0x10 != 0;
+    if last {
+        match monitor_finish_body(&frame.payload, order).map_err(PvaError::Decode)? {
+            (status, None) => return Ok(MonitorFrame::Finish(status)),
+            (_, Some(start)) => cur.set_position(start as u64),
+        }
+    }
+    let changed = BitSet::decode(&mut cur, order).map_err(de)?;
+    let mut no_markers = crate::pvdata::encode::TypeCache::new();
+    crate::pvdata::encode::decode_pv_field_with_bitset_into(
+        value,
+        intro,
+        &changed,
+        0,
+        &mut cur,
+        order,
+        &mut no_markers,
+    )
+    .map_err(de)?;
+    let overrun = BitSet::decode(&mut cur, order).map_err(de)?;
+    Ok(MonitorFrame::Update {
+        changed,
+        overrun,
+        last,
+    })
+}
+
 // ─── Type-cache marker flattening (reader-task owned) ───────────────────
 
 /// Resolve 0xFD/0xFE type-cache markers in an inbound op-response frame —
@@ -1899,6 +1969,204 @@ mod tests {
             decode_op_response(&frame, Some(&intro)).is_err(),
             "MONITOR DATA missing the trailing overrun bitset must be a decode error"
         );
+    }
+
+    #[cfg(feature = "client")]
+    fn nt_with_alarm() -> FieldDesc {
+        use crate::pvdata::ScalarType;
+        FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![
+                ("value".into(), FieldDesc::Scalar(ScalarType::Double)),
+                (
+                    "alarm".into(),
+                    FieldDesc::Structure {
+                        struct_id: "alarm_t".into(),
+                        fields: vec![
+                            ("severity".into(), FieldDesc::Scalar(ScalarType::Int)),
+                            ("message".into(), FieldDesc::Scalar(ScalarType::String)),
+                        ]
+                        .into(),
+                    },
+                ),
+                (
+                    "timeStamp".into(),
+                    FieldDesc::Structure {
+                        struct_id: "time_t".into(),
+                        fields: vec![
+                            (
+                                "secondsPastEpoch".into(),
+                                FieldDesc::Scalar(ScalarType::Long),
+                            ),
+                            ("nanoseconds".into(), FieldDesc::Scalar(ScalarType::Int)),
+                        ]
+                        .into(),
+                    },
+                ),
+            ]
+            .into(),
+        }
+    }
+
+    #[cfg(feature = "client")]
+    fn nt_value(v: f64, severity: i32, message: &str, secs: i64, ns: i32) -> PvField {
+        use crate::pvdata::{PvStructure, ScalarValue};
+        let mut alarm = PvStructure::new("alarm_t");
+        alarm.set("severity", PvField::Scalar(ScalarValue::Int(severity)));
+        alarm.set(
+            "message",
+            PvField::Scalar(ScalarValue::String(message.into())),
+        );
+        let mut ts = PvStructure::new("time_t");
+        ts.set("secondsPastEpoch", PvField::Scalar(ScalarValue::Long(secs)));
+        ts.set("nanoseconds", PvField::Scalar(ScalarValue::Int(ns)));
+        let mut s = PvStructure::new("epics:nt/NTScalar:1.0");
+        s.set("value", PvField::Scalar(ScalarValue::Double(v)));
+        s.set("alarm", PvField::Structure(alarm));
+        s.set("timeStamp", PvField::Structure(ts));
+        PvField::Structure(s)
+    }
+
+    /// A MONITOR frame with `subcmd`, carrying the `marked` bits of `value`
+    /// after the FINISH `status` when one is given.
+    #[cfg(feature = "client")]
+    fn monitor_update(
+        order: ByteOrder,
+        subcmd: u8,
+        status: Option<Status>,
+        value: &PvField,
+        marked: &[usize],
+    ) -> Frame {
+        use crate::proto::WriteExt;
+        let mut payload = Vec::new();
+        payload.put_u32(7, order);
+        payload.put_u8(subcmd);
+        if let Some(s) = status {
+            s.write_into(order, &mut payload);
+        }
+        let mut changed = BitSet::new();
+        for &b in marked {
+            changed.set(b);
+        }
+        payload.extend_from_slice(&changed.encode(order));
+        crate::pvdata::encode::encode_pv_field_with_bitset(
+            value,
+            &nt_with_alarm(),
+            &changed,
+            0,
+            order,
+            &mut payload,
+        );
+        payload.extend_from_slice(&BitSet::new().encode(order));
+        Frame {
+            header: PvaHeader::application(
+                true,
+                order,
+                Command::Monitor.code(),
+                payload.len() as u32,
+            ),
+            payload: payload.into(),
+        }
+    }
+
+    /// Each update decodes into the subscription's value: what it marks is
+    /// overwritten and every other leaf keeps what an earlier update set,
+    /// the complete value `decode_op_response` plus `fill_unmarked_from_prior`
+    /// gives, through to an update riding on a FINISH.
+    #[cfg(feature = "client")]
+    #[test]
+    fn monitor_updates_decode_into_the_complete_value() {
+        let intro = nt_with_alarm();
+        for order in [ByteOrder::Little, ByteOrder::Big] {
+            let frames = [
+                monitor_update(order, 0x00, None, &nt_value(1.5, 2, "HIHI", 100, 7), &[0]),
+                monitor_update(order, 0x00, None, &nt_value(2.5, 0, "", 0, 9), &[1, 7]),
+                monitor_update(
+                    order,
+                    0x10,
+                    Some(Status::ok()),
+                    &nt_value(3.5, 1, "LOW", 0, 0),
+                    &[1, 2],
+                ),
+            ];
+            let mut value = crate::pvdata::encode::default_value_for(&intro);
+            let mut prior: Option<PvField> = None;
+            for (i, frame) in frames.iter().enumerate() {
+                let MonitorFrame::Update {
+                    changed,
+                    overrun,
+                    last,
+                } = decode_monitor_frame_into(frame, &intro, &mut value).unwrap()
+                else {
+                    panic!("frame {i} carries an update");
+                };
+                assert_eq!(last, i == 2, "only the FINISH update is the last");
+                let OpResponse::Data(d) = decode_op_response(frame, Some(&intro)).unwrap() else {
+                    panic!("frame {i} decodes as data");
+                };
+                assert_eq!((&changed, &overrun), (&d.changed, &d.overrun));
+                let complete = match prior.take() {
+                    Some(p) => crate::pvdata::encode::fill_unmarked_from_prior(
+                        &intro, &d.changed, 0, d.value, &p,
+                    ),
+                    None => d.value,
+                };
+                assert_eq!(value, complete, "frame {i}, {order:?}");
+                prior = Some(complete);
+            }
+            assert_eq!(value, nt_value(3.5, 1, "LOW", 100, 9));
+        }
+    }
+
+    /// A FINISH with no update, and an INIT, leave the value as it was; an
+    /// update cut short of its overrun bitset is an error.
+    #[cfg(feature = "client")]
+    #[test]
+    fn monitor_frames_without_an_update_leave_the_value() {
+        use crate::proto::WriteExt;
+        let order = ByteOrder::Little;
+        let intro = nt_with_alarm();
+        let kept = nt_value(1.0, 0, "kept", 5, 6);
+        let header_only = |subcmd: u8, status: Option<Status>| {
+            let mut payload = Vec::new();
+            payload.put_u32(7, order);
+            payload.put_u8(subcmd);
+            if let Some(s) = status {
+                s.write_into(order, &mut payload);
+            }
+            Frame {
+                header: PvaHeader::application(
+                    true,
+                    order,
+                    Command::Monitor.code(),
+                    payload.len() as u32,
+                ),
+                payload: payload.into(),
+            }
+        };
+
+        let mut value = kept.clone();
+        let refused = Status::error("gone");
+        match decode_monitor_frame_into(
+            &header_only(0x10, Some(refused.clone())),
+            &intro,
+            &mut value,
+        ) {
+            Ok(MonitorFrame::Finish(s)) => assert_eq!(s, refused),
+            _ => panic!("a status-only FINISH is a Finish"),
+        }
+        assert!(matches!(
+            decode_monitor_frame_into(&header_only(0x08, Some(Status::ok())), &intro, &mut value),
+            Ok(MonitorFrame::Init)
+        ));
+        assert_eq!(value, kept);
+
+        let full = monitor_update(order, 0x00, None, &kept, &[0]);
+        let cut = Frame {
+            header: full.header,
+            payload: full.payload.slice(..full.payload.len() - 1),
+        };
+        assert!(decode_monitor_frame_into(&cut, &intro, &mut value).is_err());
     }
 
     /// Input contract: a MONITOR FINISH frame

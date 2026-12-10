@@ -618,6 +618,40 @@ async fn threads_describes_the_process_threads() {
     assert!(dump.lines().all(|l| l.starts_with("Thread ")), "{dump}");
 }
 
+/// A gateway whose server cannot bind leaves alone the statsdb another,
+/// running gateway writes: the file is reset only once every server listens.
+#[cfg(feature = "pva-gateway-statsdb")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_failing_to_bind_leaves_the_statsdb_alone() {
+    let us = upstream();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stats.db");
+    let db = rusqlite::Connection::open(&path).expect("statsdb");
+    db.execute_batch(
+        "CREATE TABLE us(usname, optx, oprx, peer, trtx, trrx);\n\
+         INSERT INTO us VALUES ('RUNNING', 1, 1, 'ioc:5075', 1, 1);",
+    )
+    .unwrap();
+    let mut unbindable = PvaServerConfig::isolated();
+    unbindable.bind_ip = "192.0.2.1".parse().unwrap();
+    let client = PvaClient::builder().server_addr(us.tcp_addr()).build();
+    let started = MultiTenantPvaGatewayBuilder::new()
+        .add_upstream("up", Arc::new(client))
+        .add_downstream("down", unbindable, &["up"], None)
+        .downstream_status_prefix("GW:")
+        .statsdb(&path)
+        .start(&reactor());
+    assert!(started.is_err(), "a server bound 192.0.2.1");
+    let running: i64 = db
+        .query_row(
+            "SELECT count(*) FROM us WHERE usname = 'RUNNING'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("the running gateway's table");
+    assert_eq!(running, 1);
+}
+
 /// With `statsdb`, each period's rates also land in the sqlite file, under
 /// the tables p4p's readers query.
 #[cfg(feature = "pva-gateway-statsdb")]

@@ -414,14 +414,6 @@ impl MultiTenantPvaGatewayBuilder {
             .iter()
             .any(|ds| ds.status_prefix.is_some())
             .then(GatewayStatus::new);
-        #[cfg(feature = "pva-gateway-statsdb")]
-        let status = match self.statsdb {
-            Some(path) => {
-                let db = super::statsdb::StatsDb::create(path, reactor.clone())?;
-                Some(status.unwrap_or_else(GatewayStatus::new).writing_to(db))
-            }
-            None => status,
-        };
         let mut all_gw_sources: Vec<GatewayChannelSource> = Vec::new();
         let mut servers: Vec<DownstreamHandle> = Vec::with_capacity(self.downstreams.len());
         for ds in self.downstreams {
@@ -566,6 +558,16 @@ impl MultiTenantPvaGatewayBuilder {
             });
         }
 
+        // Only once every server listens: a start that fails leaves the
+        // tables a running gateway writes to it alone.
+        #[cfg(feature = "pva-gateway-statsdb")]
+        let status = match self.statsdb {
+            Some(path) => {
+                let db = super::statsdb::StatsDb::create(path, reactor.clone())?;
+                Some(status.unwrap_or_else(GatewayStatus::new).writing_to(db))
+            }
+            None => status,
+        };
         let status = status.map(|status| {
             let inputs = StatusInputs {
                 caches: caches.iter().map(|(_, c)| c.clone()).collect(),

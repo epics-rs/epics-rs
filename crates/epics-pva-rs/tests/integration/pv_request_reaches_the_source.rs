@@ -82,7 +82,9 @@ impl ChannelSource for Recording {
         Some(value(1.0, 3))
     }
     async fn read_checked(&self, _: AccessChecked, ctx: ChannelContext) -> Option<SourceRead> {
-        let _ = self.seen.send(Seen::Read(ctx.pv_request));
+        let _ = self
+            .seen
+            .send(Seen::Read(ctx.pv_request.as_deref().cloned()));
         Some(SourceRead::from(value(1.0, 3)))
     }
     async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
@@ -96,7 +98,9 @@ impl ChannelSource for Recording {
         _: &PvField,
         ctx: ChannelContext,
     ) -> Result<(), OpError> {
-        let _ = self.seen.send(Seen::Put(ctx.pv_request));
+        let _ = self
+            .seen
+            .send(Seen::Put(ctx.pv_request.as_deref().cloned()));
         Ok(())
     }
     async fn is_writable(&self, _: &[u8]) -> bool {
@@ -111,7 +115,10 @@ impl ChannelSource for Recording {
         ctx: ChannelContext,
         opts: MonitorOptions,
     ) -> Option<MonitorStream<PvField>> {
-        let _ = self.seen.send(Seen::Subscribe(ctx.pv_request, opts.dbe));
+        let _ = self.seen.send(Seen::Subscribe(
+            ctx.pv_request.as_deref().cloned(),
+            opts.dbe,
+        ));
         self.updates.lock().take().map(MonitorStream::Channel)
     }
 }

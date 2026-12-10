@@ -370,7 +370,7 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
             // whole group template and reads `atomic` alone from the request
             // (ioc/groupsource.cpp:479-485).
             let mut request = PvStructure::new("");
-            if let Some(PvField::Structure(s)) = &ctx.pv_request
+            if let Some(PvField::Structure(s)) = ctx.pv_request.as_deref()
                 && let Some(record) = s.get_field("record")
             {
                 request.set("record", record.clone());
@@ -432,7 +432,7 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
             }
             let name = checked.pv_name().clone();
             let channel = cached_channel(&provider, &cache, &name, &ctx).await.ok()?;
-            let atomic = match &ctx.pv_request {
+            let atomic = match ctx.pv_request.as_deref() {
                 Some(PvField::Structure(req)) => crate::qsrv::channel::atomic_from_pv_request(req),
                 _ => None,
             };
@@ -487,8 +487,8 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
             // Route the group through `put_with_options` with the same
             // INIT-pvRequest-derived options, matching pvxs
             // `groupsource.cpp:202-204`.
-            let init_req = match ctx.pv_request {
-                Some(PvField::Structure(ref req)) => Some(req),
+            let init_req = match ctx.pv_request.as_deref() {
+                Some(PvField::Structure(req)) => Some(req),
                 _ => None,
             };
             let opts = match init_req {
@@ -546,8 +546,8 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
                 return Err(put_not_permitted(&checked, &ctx));
             }
             let name = checked.pv_name().clone();
-            let init_req = match ctx.pv_request {
-                Some(PvField::Structure(ref req)) => Some(req),
+            let init_req = match ctx.pv_request.as_deref() {
+                Some(PvField::Structure(req)) => Some(req),
                 _ => None,
             };
             let channel = cached_channel(&provider, &cache, &name, &ctx)
@@ -1664,7 +1664,7 @@ mod tests {
                 authority: String::new(),
                 roles: Vec::new(),
             }),
-            pv_request: Some(PvField::Structure(req)),
+            pv_request: Some(Arc::new(PvField::Structure(req))),
             log: Default::default(),
         };
 
@@ -2014,7 +2014,7 @@ mod tests {
                 authority: String::new(),
                 roles: Vec::new(),
             }),
-            pv_request: Some(PvField::Structure(req)),
+            pv_request: Some(Arc::new(PvField::Structure(req))),
             log: Default::default(),
         };
 
@@ -2139,7 +2139,7 @@ mod tests {
                 authority: String::new(),
                 roles: Vec::new(),
             }),
-            pv_request: Some(PvField::Structure(req)),
+            pv_request: Some(Arc::new(PvField::Structure(req))),
             log: Default::default(),
         };
         let checked = AccessGate::open()
@@ -2245,7 +2245,7 @@ mod tests {
                 authority: String::new(),
                 roles: Vec::new(),
             }),
-            pv_request: Some(PvField::Structure(req)),
+            pv_request: Some(Arc::new(PvField::Structure(req))),
             log: Default::default(),
         };
 
@@ -2353,7 +2353,7 @@ mod tests {
                         roles: Vec::new(),
                     },
                 ),
-                pv_request: Some(PvField::Structure(req)),
+                pv_request: Some(Arc::new(PvField::Structure(req))),
                 log: Default::default(),
             };
             let checked = AccessGate::open()

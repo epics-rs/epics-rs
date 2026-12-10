@@ -1057,7 +1057,7 @@ struct GatewayPutSink {
     /// pool's bound covers the identities its ops use.
     identities: UpstreamIdentities,
     policy: Arc<SourcePolicy>,
-    pv_request: Option<PvField>,
+    pv_request: Option<Arc<PvField>>,
     /// The op's type: the upstream PUT op's, as the session opened at the
     /// downstream INIT gave it.
     desc: Arc<FieldDesc>,
@@ -1096,7 +1096,7 @@ impl GatewayPutSink {
         match &mut self.session {
             Some((_, session)) => Ok(session),
             slot @ None => {
-                let session = Self::open(client, &name, self.pv_request.as_ref()).await?;
+                let session = Self::open(client, &name, self.pv_request.as_deref()).await?;
                 if **session.introspection() != *self.desc {
                     return Err(OpError::failed(format!(
                         "upstream PUT type of '{name}' changed since the op opened"
@@ -1473,7 +1473,7 @@ impl ChannelSource for GatewayChannelSource {
         // the gateway default request, dropping process/block. The data leg
         // still targets the `value` bit (typed pass-through, see put_value).
         // Falls back to the default request when the downstream sent none.
-        let result = match ctx.pv_request.as_ref() {
+        let result = match ctx.pv_request.as_deref() {
             Some(req) => {
                 client
                     .pvput_pv_field_with_request_value(&name, req, &value)
@@ -1588,7 +1588,7 @@ impl ChannelSource for GatewayChannelSource {
             return Ok(None);
         }
         let client = self.identities.client_for(&ctx)?;
-        let session = GatewayPutSink::open(&client, &name, ctx.pv_request.as_ref()).await?;
+        let session = GatewayPutSink::open(&client, &name, ctx.pv_request.as_deref()).await?;
         Ok(Some(Box::new(GatewayPutSink {
             identities: self.identities.clone(),
             policy: Arc::clone(&self.policy),
@@ -1643,7 +1643,7 @@ impl ChannelSource for GatewayChannelSource {
         // interprets create-time fields saw the wrong request shape. Fall
         // back to the default empty pvRequest when the downstream sent none.
         let call = async {
-            match ctx.pv_request.as_ref() {
+            match ctx.pv_request.as_deref() {
                 Some(req) => {
                     let req_desc = req.descriptor();
                     client
@@ -1808,7 +1808,7 @@ impl ChannelSource for GatewayChannelSource {
         self.subscribe_inner(
             self.cache.clone(),
             &name,
-            ctx.pv_request.as_ref(),
+            ctx.pv_request.as_deref(),
             opts.queue_size,
             plain_value,
         )
@@ -1833,7 +1833,7 @@ impl ChannelSource for GatewayChannelSource {
         self.subscribe_raw_inner(
             self.cache.clone(),
             &name,
-            ctx.pv_request.as_ref(),
+            ctx.pv_request.as_deref(),
             opts.queue_size,
         )
         .await
@@ -1872,7 +1872,7 @@ impl ChannelSource for GatewayChannelSource {
             .subscribe_inner(
                 self.cache.clone(),
                 &name,
-                ctx.pv_request.as_ref(),
+                ctx.pv_request.as_deref(),
                 opts.queue_size,
                 Some,
             )
@@ -1930,7 +1930,7 @@ impl ChannelSource for GatewayChannelSource {
             .subscribe_raw_inner(
                 self.cache.clone(),
                 &name,
-                ctx.pv_request.as_ref(),
+                ctx.pv_request.as_deref(),
                 opts.queue_size,
             )
             .await?

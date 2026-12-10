@@ -8003,7 +8003,7 @@ impl MonitorHost<'_> {
             mon_ctx: crate::server_native::source::ChannelContext {
                 peer: self.peer,
                 creds: self.cred.clone(),
-                pv_request: op.pv_request.as_deref().cloned(),
+                pv_request: op.pv_request.clone(),
                 log: Default::default(),
             },
             window: op.monitor_window.clone(),
@@ -8239,6 +8239,7 @@ async fn handle_op(
                     return Err(PvaError::Decode(format!("INIT pvRequest: {e}")));
                 }
             };
+        let req_value = req_value.map(Arc::new);
         // An RPC is never masked. pvxs `serverget.cpp:402` connects it with a
         // default-constructed (falsy) prototype — `ctrl->connect(Value())` —
         // so `ServerGPRConnect::connect`'s `if(prototype)` arm
@@ -8334,7 +8335,7 @@ async fn handle_op(
         // monitor. A fatal `PvaError` out of this read loop IS that reset. The
         // port used to log a Crit CMD_MESSAGE and serve the monitor on with
         // `ackAt = 1` (R9-33).
-        let pipeline_req = match req_value.as_ref().filter(|_| kind == OpKind::Monitor) {
+        let pipeline_req = match req_value.as_deref().filter(|_| kind == OpKind::Monitor) {
             Some(v) => Some(
                 monitor_pipeline_options(v, config.monitor_queue_limit()).map_err(|e| {
                     PvaError::Decode(format!(
@@ -8450,7 +8451,7 @@ async fn handle_op(
         // chain spec, parse it via the shared filter framework.
         // MONITOR only — GET/PUT/RPC don't have a stream to filter.
         let monitor_filters = if kind == OpKind::Monitor {
-            let chain_json = req_value.as_ref().and_then(monitor_filter_chain_json);
+            let chain_json = req_value.as_deref().and_then(monitor_filter_chain_json);
             match chain_json {
                 Some(j) => {
                     // A `record._options._filter` that is syntactically
@@ -8508,7 +8509,9 @@ async fn handle_op(
                 pipeline: pipeline_opt.is_some(),
                 queue_size: negotiated_limit,
                 server_filter: !monitor_filters.is_empty(),
-                dbe: crate::server_native::source::MonitorOptions::resolve_dbe(req_value.as_ref()),
+                dbe: crate::server_native::source::MonitorOptions::resolve_dbe(
+                    req_value.as_deref(),
+                ),
             }
         } else {
             crate::server_native::source::MonitorOptions::default()
@@ -8596,7 +8599,7 @@ async fn handle_op(
             monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             monitor_op_id: next_op_id(),
             monitor_filters,
-            pv_request: req_value.map(Arc::new),
+            pv_request: req_value,
             monitor_options,
             data_task_end: None,
             monitor_start_ctl: None,
@@ -8614,7 +8617,7 @@ async fn handle_op(
             let ctx = crate::server_native::source::ChannelContext {
                 peer,
                 creds: cred.clone(),
-                pv_request: op.pv_request.as_deref().cloned(),
+                pv_request: op.pv_request.clone(),
                 log: Default::default(),
             };
             let open = put_open(
@@ -8789,7 +8792,7 @@ async fn handle_op(
             // forward the decoded INIT pvRequest into the GET
             // context so QSRV group GET honors `record._options`
             // (e.g. `atomic`). Previously dropped here as `None`.
-            let init_pv_request_t = init_pv_request.as_deref().cloned();
+            let init_pv_request_t = init_pv_request.clone();
             // pvxs `serverget.cpp:467-476` runs a data-phase EXEC
             // only when the op is `Idle`, flips it to `Executing`, and
             // IGNORES a second EXEC that arrives while the first task is in
@@ -8936,7 +8939,7 @@ async fn handle_op(
                 // forward the INIT pvRequest into the PUT
                 // readback GET context so the readback honors the
                 // same `record._options` the GET path would.
-                let init_pv_request_t = init_pv_request.as_deref().cloned();
+                let init_pv_request_t = init_pv_request.clone();
                 // ignore a second EXEC while the readback task is in
                 // flight rather than aborting it (pvxs `serverget.cpp:511-514`).
                 let op_id = match begin_exec(&mut ch, ioid) {
@@ -9073,7 +9076,7 @@ async fn handle_op(
             let tx_clone = chan_tx.clone();
             let intro_t = intro.clone();
             let cred_t = cred.clone();
-            let init_pv_request_t = init_pv_request.as_deref().cloned();
+            let init_pv_request_t = init_pv_request.clone();
             // ignore a second PUT EXEC while the first write is in
             // flight rather than aborting it (pvxs `serverget.cpp:511-514`).
             let op_id = match begin_exec(&mut ch, ioid) {
@@ -9369,7 +9372,7 @@ async fn handle_op(
                 // from the `(req_desc, req_value)` EXEC argument decoded
                 // above. A source (or gateway) can now inspect the
                 // create-time request (pvxs serverget.cpp:388-391).
-                pv_request: init_pv_request.as_deref().cloned(),
+                pv_request: init_pv_request.clone(),
                 log: Default::default(),
             };
             // ignore a second RPC EXEC while the first call is in

@@ -669,7 +669,7 @@ async fn br_r10_33_group_monitor_stamps_the_servers_negotiated_queue_size() {
                 authority: String::new(),
                 roles: Vec::new(),
             }),
-            pv_request: Some(PvField::Structure(req)),
+            pv_request: Some(Arc::new(PvField::Structure(req))),
             log: Default::default(),
         }
     }

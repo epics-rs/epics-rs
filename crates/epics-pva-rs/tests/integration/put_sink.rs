@@ -190,7 +190,9 @@ impl ChannelSource for SinkSource {
         ctx: ChannelContext,
     ) -> Result<Option<Box<dyn PutSink>>, OpError> {
         assert_eq!(*desc_in, desc());
-        let _ = self.events.send(Event::Opened(ctx.pv_request));
+        let _ = self
+            .events
+            .send(Event::Opened(ctx.pv_request.as_deref().cloned()));
         if self.refuse {
             return Err(OpError::failed("no PUT here"));
         }

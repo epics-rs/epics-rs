@@ -5400,10 +5400,9 @@ mod tests {
         );
     }
 
-    /// How far the name-server tests that preload 32 MiB of searches let the
-    /// pump run ahead of their peer's reads, so the pump blocks when the peer
-    /// stops reading whatever the kernel buffers; see
-    /// `transport::PeerWindow`.
+    /// How far the name-server tests whose peer stops reading let the pump
+    /// run ahead of its reads, so the pump blocks when the peer stops whatever
+    /// the kernel buffers; see `transport::PeerWindow`.
     const PEER_WINDOW: usize = 64 << 10;
 
     /// A send stall on the name-service circuit puts its receive watchdog on
@@ -5604,10 +5603,13 @@ mod tests {
         let ns_listener =
             std::net::TcpListener::bind("127.0.0.1:0").expect("mock name-server listener bind");
         let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
-        let window = crate::client::transport::PeerWindow::new(PEER_WINDOW);
+        const BACKLOG: usize = 32 << 20;
+        const PACE: Duration = Duration::from_secs(10);
+        // Ahead of the peer by far more than one read, so the peer behind
+        // its pace finds bytes at once instead of waiting on the pump.
+        let window = crate::client::transport::PeerWindow::new(1 << 20);
         let peer_window = window.clone();
 
-        const BACKLOG: usize = 32 << 20;
         let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<Vec<u8>>(64);
         for _ in 0..BACKLOG >> 20 {
             outgoing_tx
@@ -5634,12 +5636,15 @@ mod tests {
             .await;
             (end, Instant::now())
         });
-        // At most 3.2 MiB/s, so the backlog takes ten seconds or more. The
-        // retired circuit closes the socket, which ends the peer; closed
-        // before the whole backlog is in, it drops `drained_tx` unsent.
+        // The backlog over `PACE` or more: the peer sleeps only while ahead
+        // of that schedule, so a late wake or a short read is made up rather
+        // than added to it. The retired circuit closes the socket, which
+        // ends the peer; closed before the whole backlog is in, it drops
+        // `drained_tx` unsent.
         let (drained_tx, drained_rx) = tokio::sync::oneshot::channel();
         let peer = std::thread::spawn(move || {
             let (mut stream, _peer) = ns_listener.accept().expect("accept");
+            let started = Instant::now();
             let mut buf = vec![0u8; 64 << 10];
             let mut taken = 0;
             let mut drained_tx = Some(drained_tx);
@@ -5657,7 +5662,8 @@ mod tests {
                     let _ = tx.send(Instant::now());
                 }
                 if drained_tx.is_some() {
-                    std::thread::sleep(Duration::from_millis(20));
+                    let due = deadline_after(started, PACE.mul_f64(taken as f64 / BACKLOG as f64));
+                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
                 }
             }
         });

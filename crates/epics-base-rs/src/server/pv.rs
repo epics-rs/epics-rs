@@ -2007,7 +2007,7 @@ impl ProcessVariable {
     /// `DBE_PROPERTY` subscribers receive them.
     pub async fn post_property(&self, snapshot: Snapshot) {
         use crate::server::recgbl::EventMask;
-        self.deliver(EventMask::PROPERTY, snapshot, 0, Posted::Stored);
+        self.deliver(EventMask::PROPERTY, snapshot, 0, Posted::Alone);
     }
 
     /// Notify all subscribers of a new value, tagged with the writer's
@@ -3039,6 +3039,28 @@ mod metadata_tests {
             val_rx.try_recv().is_err(),
             "DBE_VALUE-only subscriber must not receive a property post"
         );
+    }
+
+    /// A waveform's property post carries the control value it posts, which
+    /// the PV does not store, as a scalar's does.
+    #[epics_macros_rs::epics_test]
+    async fn a_waveform_property_post_delivers_the_value_it_posts() {
+        const DBE_PROPERTY: u16 = 8;
+        let wave = |v: f64| EpicsValue::DoubleArray(vec![v; 4].into());
+        let pv = Arc::new(ProcessVariable::new("test:wave", wave(0.0)));
+        let mut prop_rx = pv
+            .add_subscriber(1, DbFieldType::Double, DBE_PROPERTY)
+            .expect("subscriber added");
+        pv.set(wave(2.0));
+        pv.post_property(Snapshot::new(
+            wave(1.0),
+            0,
+            0,
+            std::time::SystemTime::UNIX_EPOCH,
+        ))
+        .await;
+        let ev = prop_rx.try_recv().expect("the property post");
+        assert_eq!(ev.value().as_value(), Some(&wave(1.0)));
     }
 
     /// A property post

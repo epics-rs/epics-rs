@@ -245,7 +245,6 @@ impl Staged {
         self.flush = !self.is_empty();
     }
 
-    /// The drain owner's waker, when a send is due.
     fn wake_if_due(&mut self) -> Option<Waker> {
         if self.due() { self.writer.take() } else { None }
     }
@@ -297,7 +296,6 @@ impl Batch<'_> {
         self.pieces().collect::<Vec<_>>().concat()
     }
 
-    /// The batch is on the wire.
     pub(crate) fn written(self) {
         #[cfg(tokio_backend)]
         self.answer_flushes();
@@ -415,7 +413,6 @@ impl Outbox {
         self.push_with(frame, Credit::none());
     }
 
-    /// Append one complete frame, spending `credit`.
     pub(crate) fn push_with(&self, frame: impl Into<PooledFrame>, credit: Credit) {
         self.with_send_lock(|locked| locked.push_with(frame, credit));
     }
@@ -705,14 +702,12 @@ impl Drop for OutboxDrain {
     }
 }
 
-/// The length of the complete frame `bytes` starts with.
 #[cfg(test)]
 pub(crate) fn frame_len(bytes: &[u8]) -> Option<usize> {
     let (hdr, hdr_len) = CaHeader::from_bytes_extended(bytes).ok()?;
     Some(hdr_len + hdr.actual_postsize())
 }
 
-/// `bytes` cut into the frames it holds.
 #[cfg(test)]
 pub(crate) fn frames(mut bytes: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();

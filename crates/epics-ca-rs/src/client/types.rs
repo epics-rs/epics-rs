@@ -1187,7 +1187,6 @@ enum IoTable {
 struct OpenIo {
     reads: std::collections::HashMap<u32, ReadIo>,
     writes: std::collections::HashMap<u32, (u32, WriteReplyTx)>,
-    /// The subscriptions whose updates this circuit carries, by `subid`.
     subs: std::collections::HashMap<u32, Arc<SubscriptionSink>>,
 }
 
@@ -1322,7 +1321,6 @@ impl CircuitIo {
         &self.queue
     }
 
-    /// [`CallbackLane::release`] on its client's lane.
     pub(crate) fn release(&self, delivery: Delivery) {
         self.lane.release(delivery);
     }
@@ -1345,7 +1343,6 @@ impl CircuitIo {
         })
     }
 
-    /// Where an update for subscription `subid` read off this circuit goes.
     pub(crate) fn subscription(&self, subid: u32) -> Option<Arc<SubscriptionSink>> {
         match &*self.table.lock() {
             IoTable::Open(open) => open.subs.get(&subid).cloned(),
@@ -2672,7 +2669,6 @@ impl TransportEvent {
 pub(crate) struct Applied(oneshot::Sender<()>);
 
 impl Applied {
-    /// The coordinator has applied its event.
     pub(crate) fn done(self) {
         let _ = self.0.send(());
     }
@@ -2681,7 +2677,6 @@ impl Applied {
 /// The read loop's end of an [`Applied`].
 pub(crate) struct Applying(oneshot::Receiver<()>);
 
-/// An event's [`Applied`] and the read loop's wait for it.
 pub(crate) fn applying() -> (Applied, Applying) {
     let (tx, rx) = oneshot::channel();
     (Applied(tx), Applying(rx))
@@ -2744,7 +2739,6 @@ pub(crate) enum TransportEvent {
         /// The circuit whose server allocated `sid`.
         circuit: Arc<CircuitIo>,
     },
-    /// Subscription `subid`'s consumer is gone: nobody reads it again.
     SubscriptionGone {
         subid: u32,
     },

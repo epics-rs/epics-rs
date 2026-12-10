@@ -1455,7 +1455,6 @@ impl ChannelLane {
         true
     }
 
-    /// The reader is gone: its waker goes with it.
     pub(crate) fn forget_reader(&self, reader: usize) {
         self.lock().readers.retain(|(id, ..)| *id != reader);
     }

@@ -271,7 +271,6 @@ impl FrameBuf {
 /// drops: the buffer then gets back what it had, and the frame once sealed.
 struct AtEnd<'a> {
     frame: FrameBuf,
-    /// Where the frame starts.
     base: usize,
     sealed: bool,
     buf: &'a mut Vec<u8>,

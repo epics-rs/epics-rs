@@ -638,7 +638,6 @@ impl SubscriptionSink {
         }))))
     }
 
-    /// `deliver` to a consumer still reading.
     fn deliver(
         &self,
         deliver: impl FnOnce(&mut Delivering) -> MonitorDeliveryOutcome,
@@ -655,7 +654,6 @@ impl SubscriptionSink {
         deliver(delivering)
     }
 
-    /// An update the server sent.
     pub(crate) fn data(&self, data_type: u16, count: u32, data: &[u8]) -> MonitorDeliveryOutcome {
         let update = decode_update(data_type, count, data);
         self.deliver(|delivering| match update {
@@ -664,8 +662,6 @@ impl SubscriptionSink {
         })
     }
 
-    /// A non-NORMAL monitor status (libca `pmiu->exception` path,
-    /// `cac.cpp:971-975`), as [`super::types::server_failure`] reads it.
     pub(crate) fn status(&self, eca_status: u32) -> MonitorDeliveryOutcome {
         self.deliver(|delivering| {
             delivering.consumer.error(super::types::server_failure(
@@ -732,7 +728,6 @@ pub(crate) struct InstalledForTest {
     _sink: OwnedSink,
 }
 
-/// Test-only: subscription `subid` installed on `circuit`.
 #[cfg(test)]
 pub(crate) fn install_for_test(circuit: &Arc<CircuitIo>, subid: u32) -> InstalledForTest {
     let (tx, rx) = MonitorQueue::pair(64);
@@ -954,7 +949,6 @@ impl SubscriptionRegistry {
         }
     }
 
-    /// Subscription `subid`'s [`SubscriptionSink::status`].
     #[cfg(test)]
     pub fn on_monitor_error(&mut self, subid: u32, eca_status: u32) -> MonitorDeliveryOutcome {
         self.subscriptions
@@ -964,7 +958,6 @@ impl SubscriptionRegistry {
             })
     }
 
-    /// Subscription `subid`'s [`SubscriptionSink::data`].
     #[cfg(test)]
     pub fn on_monitor_data(
         &mut self,

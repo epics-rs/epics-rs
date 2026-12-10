@@ -2815,17 +2815,49 @@ impl PvDatabase {
     where
         S: AsRef<[u8]>,
     {
+        let records = records.iter().map(AsRef::as_ref).collect();
+        self.put_many_under(
+            records,
+            capacity,
+            |records| self.lock_records(records),
+            body,
+        )
+    }
+
+    /// [`Self::put_many_locked`] over `lock`'s records, held through
+    /// [`Self::lock_many`]: `records(index)` indexes [`super::ManyLock::records`].
+    pub fn put_many_locked_with<'a, R>(
+        &'a self,
+        lock: &'a super::ManyLock,
+        capacity: usize,
+        body: impl for<'h> FnOnce(&mut HeldPuts<'a, 'h>) -> R,
+    ) -> R {
+        let records = lock
+            .records()
+            .iter()
+            .map(|record| record.as_bytes())
+            .collect();
+        self.put_many_under(records, capacity, |_| self.lock_many(lock), body)
+    }
+
+    fn put_many_under<'a, R>(
+        &'a self,
+        records: Vec<&'a [u8]>,
+        capacity: usize,
+        gate: impl FnOnce(&[&'a [u8]]) -> super::ManyRecordWriteGuard,
+        body: impl for<'h> FnOnce(&mut HeldPuts<'a, 'h>) -> R,
+    ) -> R {
         crate::runtime::task::run_blocking(|| {
             let mut held = SettleOnDrop {
                 gate: None,
                 puts: HeldPuts {
                     db: self,
-                    records: records.iter().map(AsRef::as_ref).collect(),
+                    records,
                     owed: Vec::with_capacity(capacity),
                     _brand: std::marker::PhantomData,
                 },
             };
-            held.gate = Some(self.lock_records(&held.puts.records));
+            held.gate = Some(gate(&held.puts.records));
             body(&mut held.puts)
         })
     }

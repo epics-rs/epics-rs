@@ -112,8 +112,8 @@ pub(crate) use record_lock::{
     owe_callback, owe_cvt, owe_read,
 };
 pub use record_lock::{
-    LockSetInfo, LockSetReport, ManyRecordWriteGuard, RecordWriteGuard, in_sync_driver_wait,
-    scan_lock_held, sync_driver_wait,
+    LockSetInfo, LockSetReport, ManyLock, ManyRecordWriteGuard, RecordWriteGuard,
+    in_sync_driver_wait, scan_lock_held, sync_driver_wait,
 };
 pub(crate) use record_table::RecordIdx;
 pub(crate) use subroutine_context::RecordDb;

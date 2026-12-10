@@ -94,9 +94,64 @@ pub struct GroupPvDef {
     ///
     /// [`MemberChannel`]: super::channel::MemberChannel
     pub channels: std::sync::Arc<Vec<super::channel::MemberChannel>>,
+    /// The member records the group's atomic GET and PUT hold, bound with
+    /// [`Self::channels`] by [`Self::finalize`].
+    pub record_locks: std::sync::Arc<GroupRecordLocks>,
     /// The group's flat GET layout, which every channel of the group shares,
     /// begun empty by [`Self::finalize`] for the members it binds.
     pub(crate) read_layout: std::sync::Arc<super::group::LayoutCache>,
+}
+
+/// pvxs's `DBManyLock` over a group's member records, built once per group
+/// (`groupconfigprocessor.cpp:1165` `initialiseDbLocker`), and the hold on
+/// each record alone the non-atomic PUT takes (`groupsource.cpp:640-649`).
+#[derive(Debug)]
+pub struct GroupRecordLocks {
+    all: epics_base_rs::server::database::ManyLock,
+    one: Vec<epics_base_rs::server::database::ManyLock>,
+    /// Per entry of [`GroupPvDef::channels`], its record's index in `all`.
+    slots: Vec<Option<usize>>,
+}
+
+impl GroupRecordLocks {
+    fn of(channels: &[super::channel::MemberChannel]) -> Self {
+        let mut records: Vec<&epics_base_rs::types::RecordName> = channels
+            .iter()
+            .filter(|m| m.has_channel())
+            .map(|m| &m.record)
+            .collect();
+        records.sort();
+        records.dedup();
+        let slots = channels
+            .iter()
+            .map(|m| {
+                m.has_channel()
+                    .then(|| records.binary_search(&&m.record).expect("listed above"))
+            })
+            .collect();
+        Self {
+            all: epics_base_rs::server::database::ManyLock::new(
+                records.iter().map(|r| r.as_bytes()),
+            ),
+            one: records
+                .iter()
+                .map(|r| epics_base_rs::server::database::ManyLock::new([r.as_bytes()]))
+                .collect(),
+            slots,
+        }
+    }
+
+    pub fn all(&self) -> &epics_base_rs::server::database::ManyLock {
+        &self.all
+    }
+
+    pub fn one(&self, slot: usize) -> &epics_base_rs::server::database::ManyLock {
+        &self.one[slot]
+    }
+
+    pub fn slots(&self) -> &[Option<usize>] {
+        &self.slots
+    }
 }
 
 /// A single member within a group PV.
@@ -193,6 +248,7 @@ impl GroupPvDef {
                 .map(super::channel::MemberChannel::new)
                 .collect(),
         );
+        self.record_locks = std::sync::Arc::new(GroupRecordLocks::of(&self.channels));
         self.read_layout = Default::default();
     }
 
@@ -727,6 +783,7 @@ fn raw_to_group_def(
         ),
         // Bound by the `finalize()` below, once `members` is settled.
         channels: std::sync::Arc::new(Vec::new()),
+        record_locks: std::sync::Arc::new(GroupRecordLocks::of(&[])),
         read_layout: Default::default(),
     };
     // resolve the per-member self-trigger default now that every

@@ -2173,6 +2173,13 @@ impl RecordLockRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// The partition's [`Registry::revision`], once `iocInit` has built it;
+    /// before that a name's set is still minted on demand and not counted.
+    fn built_revision(&self) -> Option<u64> {
+        let registry = self.lock();
+        registry.built.then_some(registry.revision)
+    }
+
     /// Which set `record` is behind right now, without creating one.
     fn set_id_of(&self, record: &[u8]) -> Option<u64> {
         self.lock().real_set_of(record).map(|set| set.id)
@@ -3106,6 +3113,155 @@ impl PvDatabase {
     }
 }
 
+/// C `DBManyLock` (`dbLockerAlloc`, `dbLock.c:353-382`): a fixed list of
+/// records whose lock sets [`PvDatabase::lock_many`] takes. The sets are
+/// worked out on the first lock and kept, as C keeps the locker's refs
+/// across `dbScanLockMany` calls, until a lock finds a record behind a set
+/// it did not plan.
+pub struct ManyLock {
+    records: Vec<RecordName>,
+    plan: std::sync::Mutex<Option<Arc<ManyLockPlan>>>,
+}
+
+struct ManyLockPlan {
+    /// The [`RecordLockRegistry`] planned in, by address.
+    registry: usize,
+    revision: u64,
+    /// Each record's alias target, if any, and the set it was behind.
+    records: Vec<(Option<RecordName>, Set)>,
+    /// `records`' sets in id order, each once.
+    sets: Vec<Set>,
+}
+
+impl ManyLock {
+    pub fn new<I, S>(records: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<[u8]>,
+    {
+        Self {
+            records: records
+                .into_iter()
+                .map(|record| RecordName::from(record.as_ref()))
+                .collect(),
+            plan: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn records(&self) -> &[RecordName] {
+        &self.records
+    }
+}
+
+impl std::fmt::Debug for ManyLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManyLock")
+            .field("records", &self.records)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PvDatabase {
+    /// [`Self::lock_records`] over `lock`'s records, through the sets its
+    /// plan names. The plan is reused while this database's partition is at
+    /// the `Registry::revision` it was made under, but a hold is kept only
+    /// once each record is found behind the set planned for it, as
+    /// `dbScanLockMany` re-checks each ref (`dbLock.c:432-436`); otherwise it
+    /// is given back and the plan made again. Before `iocInit` it is
+    /// `lock_records`.
+    pub fn lock_many(&self, lock: &ManyLock) -> ManyRecordWriteGuard {
+        loop {
+            let Some(plan) = self.many_lock_plan(lock) else {
+                return self.lock_records(&lock.records);
+            };
+            let guards: Vec<SetGuard> = plan.sets.iter().map(|set| set.acquire()).collect();
+            if self.holds_as_planned(lock, &plan) {
+                return ManyRecordWriteGuard::new(guards);
+            }
+            drop(guards);
+            let mut kept = lock
+                .plan
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if kept.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, &plan)) {
+                *kept = None;
+            }
+        }
+    }
+
+    fn many_lock_plan(&self, lock: &ManyLock) -> Option<Arc<ManyLockPlan>> {
+        let registry = std::ptr::from_ref(&self.inner.record_locks).addr();
+        let revision = self.inner.record_locks.built_revision()?;
+        if let Some(plan) = lock
+            .plan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .filter(|plan| plan.registry == registry && plan.revision == revision)
+        {
+            return Some(plan.clone());
+        }
+        let cells: Vec<(Option<RecordName>, Arc<LockRecord>)> = lock
+            .records
+            .iter()
+            .map(|record| {
+                let target = self.resolve_alias(record);
+                let cell = self.ensure_set(target.as_ref().unwrap_or(record));
+                (target, cell)
+            })
+            .collect();
+        #[cfg(test)]
+        if let Some(step) = tests::AFTER_RESOLVE.take() {
+            step(self);
+        }
+        let records: Vec<(Option<RecordName>, Set)> = cells
+            .into_iter()
+            .map(|(target, cell)| (target, cell.set()))
+            .collect();
+        let mut sets: Vec<Set> = records.iter().map(|(_, set)| *set).collect();
+        sets.sort_unstable_by_key(|set| set.id);
+        sets.dedup_by_key(|set| set.id);
+        let plan = Arc::new(ManyLockPlan {
+            registry,
+            revision,
+            records,
+            sets,
+        });
+        *lock
+            .plan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(plan.clone());
+        Some(plan)
+    }
+
+    /// Whether each of `lock`'s records still resolves as `plan` resolved it
+    /// and is behind the set `plan` holds for it. Sets are never freed, so
+    /// one of another database's can never pass for one of this one's.
+    fn holds_as_planned(&self, lock: &ManyLock, plan: &ManyLockPlan) -> bool {
+        let resolved = {
+            let aliases = self.inner.aliases.read();
+            lock.records
+                .iter()
+                .zip(&plan.records)
+                .all(|(record, (target, _))| {
+                    aliases.get(record.as_ref()).map(|node| &node.target) == target.as_ref()
+                })
+        };
+        resolved && {
+            let registry = self.inner.record_locks.lock();
+            lock.records
+                .iter()
+                .zip(&plan.records)
+                .all(|(record, (target, set))| {
+                    let name = target.as_ref().unwrap_or(record);
+                    registry
+                        .real_set_of(name)
+                        .is_some_and(|now| std::ptr::eq(now, *set))
+                })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3123,6 +3279,13 @@ mod tests {
     /// Long enough that a non-blocking (broken) gate would have let the
     /// contender through, short enough not to dominate the suite.
     const SETTLE: Duration = Duration::from_millis(50);
+
+    thread_local! {
+        /// Runs once in [`PvDatabase::many_lock_plan`], after the names are
+        /// resolved and before the plan is kept.
+        pub(super) static AFTER_RESOLVE: std::cell::Cell<Option<fn(&PvDatabase)>> =
+            const { std::cell::Cell::new(None) };
+    }
 
     /// A single-record gate excludes a concurrent same-record locker.
     #[test]
@@ -3279,6 +3442,137 @@ mod tests {
             !std::ptr::eq(db.ensure_set(b"REC:A").set(), db.ensure_set(b"REC:B").set()),
             "records no link joins must not share a lock set"
         );
+    }
+
+    /// Boundary: a [`ManyLock`] planned before a merge moved one of its
+    /// records into another set holds that set after it.
+    #[test]
+    fn a_many_lock_planned_before_a_merge_holds_the_merged_set() {
+        let db = PvDatabase::new();
+        db.build_lock_sets();
+        db.ensure_set(b"ML:C");
+        let lock = ManyLock::new(["ML:A", "ML:B"]);
+        drop(db.lock_many(&lock));
+        db.merge_sets(b"ML:C", b"ML:A");
+        let merged = db.ensure_set(b"ML:C").set();
+
+        let held = db.lock_many(&lock);
+        assert!(
+            merged.is_locked() && merged.owner.load(Ordering::Relaxed) == thread_key(),
+            "ML:A is behind ML:C's set since the merge"
+        );
+        drop(held);
+        assert!(!merged.is_locked());
+    }
+
+    /// Boundary: a name re-pointed after the planner resolved it, and the
+    /// partition revision moved before the plan was kept, is planned again
+    /// rather than locked through the set it used to reach.
+    #[test]
+    fn a_name_re_pointed_while_a_many_lock_is_planned_is_planned_again() {
+        let db = PvDatabase::new();
+        db.build_lock_sets();
+        let old = db.ensure_set(b"RP:OLD").set();
+        let new = db.ensure_set(b"RP:NEW").set();
+        db.inner.aliases.write().insert(
+            RecordName::from("RP:AL"),
+            super::super::AliasNode {
+                target: RecordName::from("RP:OLD"),
+                order: 0,
+            },
+        );
+        AFTER_RESOLVE.set(Some(|db| {
+            db.inner
+                .aliases
+                .write()
+                .get_mut(b"RP:AL".as_slice())
+                .unwrap()
+                .target = RecordName::from("RP:NEW");
+            db.inner.record_locks.lock().revision += 1;
+        }));
+
+        let held = db.lock_many(&ManyLock::new(["RP:AL"]));
+        assert!(
+            new.is_locked() && new.owner.load(Ordering::Relaxed) == thread_key(),
+            "RP:AL reaches RP:NEW's set since the re-point"
+        );
+        assert!(!old.is_locked());
+        drop(held);
+        assert!(!new.is_locked());
+    }
+
+    /// Boundary: `add_alias` publishes the alias before its relink bumps the
+    /// partition revision. A [`ManyLock`] planned before it and locked in
+    /// that window holds the alias target's set, which the put will follow.
+    #[test]
+    fn a_many_lock_in_add_alias_s_window_holds_the_alias_target_s_set() {
+        use crate::server::records::ai::AiRecord;
+
+        let db = PvDatabase::new();
+        for name in ["AW:STALL", "AW:Y"] {
+            ready(db.add_record(name, Box::new(AiRecord::new(0.0)))).expect("add_record");
+        }
+        db.build_lock_sets();
+        let stall = db.ensure_set(b"AW:STALL").set();
+        let target = db.ensure_set(b"AW:Y").set();
+        let lock = ManyLock::new(["AW:AL"]);
+        drop(db.lock_many(&lock));
+        let stray = db.ensure_set(b"AW:AL").set();
+        assert!(stall.id < target.id && stall.id < stray.id);
+        let revision = db.inner.record_locks.built_revision();
+
+        let stalled = db.lock_record("AW:STALL");
+        std::thread::scope(|s| {
+            let adding = s.spawn(|| ready(db.add_alias("AW:AL", "AW:Y")));
+            while db.resolve_alias("AW:AL").is_none() {
+                assert!(
+                    !adding.is_finished(),
+                    "add_alias returned before its relink"
+                );
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                db.inner.record_locks.built_revision(),
+                revision,
+                "the relink is waiting on AW:STALL's set"
+            );
+
+            let held = db.lock_many(&lock);
+            assert_eq!(target.owner.load(Ordering::Relaxed), thread_key());
+            assert!(!stray.is_locked());
+            drop(held);
+            drop(stalled);
+            adding.join().unwrap().expect("add_alias");
+        });
+    }
+
+    /// One [`ManyLock`] shared by two databases at the same revision holds
+    /// each database's own set for its record.
+    #[test]
+    fn a_many_lock_shared_by_two_databases_holds_each_one_s_set() {
+        let first = PvDatabase::new();
+        let second = PvDatabase::new();
+        let lock = ManyLock::new(["TD:A"]);
+        let mut ours = Vec::new();
+        for db in [&first, &second] {
+            db.build_lock_sets();
+            ours.push(db.ensure_set(b"TD:A").set());
+        }
+        assert_eq!(
+            first.inner.record_locks.built_revision(),
+            second.inner.record_locks.built_revision()
+        );
+
+        for (db, own, other) in [
+            (&first, ours[0], ours[1]),
+            (&second, ours[1], ours[0]),
+            (&first, ours[0], ours[1]),
+        ] {
+            let held = db.lock_many(&lock);
+            assert_eq!(own.owner.load(Ordering::Relaxed), thread_key());
+            assert!(!other.is_locked());
+            drop(held);
+        }
     }
 
     /// A second epoch overlapping the first on one thread recurses rather

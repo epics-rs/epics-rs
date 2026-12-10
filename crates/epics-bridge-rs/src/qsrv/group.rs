@@ -815,32 +815,6 @@ async fn lock_group_records_read(
     records
 }
 
-/// collect the **canonical** record names backing a group's
-/// writable members, for the `DBManyLock`-equivalent write gate.
-///
-/// pvxs builds `group.value.lock` (a `DBManyLock`) over every member
-/// record (`groupconfigprocessor.cpp:1165`) and takes a `DBManyLocker`
-/// across the whole atomic PUT loop (`groupsource.cpp:619-630`). The Rust
-/// equivalent is [`PvDatabase::lock_records`] over the same record
-/// set. Names are resolved through the alias map so the gate key
-/// matches the one a direct CA/PVA write would take in
-/// `put_record_field_from_ca` / `put_pv` / `process_record`.
-fn group_member_record_names(db: &PvDatabase, members: &[MemberChannel]) -> Vec<RecordName> {
-    let mut names: Vec<RecordName> = Vec::new();
-    for m in members {
-        if !m.has_channel() {
-            continue; // Structure / Const — no backing record
-        }
-        let canonical = db
-            .resolve_alias(&m.record)
-            .unwrap_or_else(|| m.record.clone());
-        names.push(canonical);
-    }
-    names.sort();
-    names.dedup();
-    names
-}
-
 // ---------------------------------------------------------------------------
 // Group PUT member classification
 // ---------------------------------------------------------------------------
@@ -1318,8 +1292,7 @@ impl GroupChannel {
             // a later-sorted member between this GET's read of an earlier one,
             // yielding a torn snapshot (B updated, A stale) that defeats the
             // `atomic` flag — the GET-side twin of the PUT-side BR-R15 gap.
-            let member_records = group_member_record_names(&self.db, &self.def.channels);
-            let _many_guard = self.db.lock_records(&member_records);
+            let _many_guard = self.db.lock_many(self.def.record_locks.all());
 
             // Every member's link-backed metadata, resolved while the gate is
             // held (so it is as consistent with the values as the atomic read
@@ -2117,21 +2090,22 @@ impl GroupChannel {
         // position (first), matching the absent-putOrder ordering. Before
         // this fix the `filter_map` dropped them, so a proc-only save/apply
         // hook without `+putorder` silently never ran.
-        let mut ordered: Vec<(&MemberChannel, MemberPutAction, i64)> = self
+        let mut ordered: Vec<(&MemberChannel, MemberPutAction, Option<usize>, i64)> = self
             .def
             .channels
             .iter()
             .zip(&actions)
-            .filter_map(|(m, &action)| match m.def.put_order {
-                Some(po) => Some((m, action, po)),
-                None if m.def.mapping == FieldMapping::Proc => Some((m, action, i64::MIN)),
+            .zip(self.def.record_locks.slots())
+            .filter_map(|((m, &action), &slot)| match m.def.put_order {
+                Some(po) => Some((m, action, slot, po)),
+                None if m.def.mapping == FieldMapping::Proc => Some((m, action, slot, i64::MIN)),
                 None => None,
             })
             .collect();
-        ordered.sort_by_key(|&(_, _, po)| po);
-        let ordered: Vec<(&MemberChannel, MemberPutAction)> = ordered
+        ordered.sort_by_key(|&(_, _, _, po)| po);
+        let ordered: Vec<(&MemberChannel, MemberPutAction, Option<usize>)> = ordered
             .into_iter()
-            .map(|(m, action, _)| (m, action))
+            .map(|(m, action, slot, _)| (m, action, slot))
             .collect();
 
         // pvxs's group PUT preparation pass (groupsource.cpp:597-609)
@@ -2217,7 +2191,7 @@ impl GroupChannel {
         // proc member's DISP prep gate (`doPreProcessing`) still ran in the
         // precondition pass above.
         let mut member_grants: HashMap<String, super::provider::WriteGrant> = HashMap::new();
-        for &(m, action) in &ordered {
+        for &(m, action, _) in &ordered {
             let acf_checked = match action {
                 MemberPutAction::Write => true,
                 MemberPutAction::ProcessOnly { acf_checked } => acf_checked,
@@ -2279,16 +2253,15 @@ impl GroupChannel {
             // callees (`member_is_char_array`, `member_dbf_type`) do not
             // await anything, so this whole phase runs, and can fail,
             // before any member-record gate is even requested.
-            // A written member carries its record's index in `member_records`,
-            // resolved here because the alias lookup may not run under the hold.
-            let member_records = group_member_record_names(&self.db, &self.def.channels);
+            // A written member carries its record's index in the group's
+            // `record_locks`.
             let mut writes: Vec<(
                 &MemberChannel,
                 MemberPutAction,
                 Option<(usize, epics_base_rs::types::EpicsValue)>,
             )> = Vec::new();
 
-            for &(member, action) in &ordered {
+            for &(member, action, slot) in &ordered {
                 let epics_val = match action {
                     MemberPutAction::Skip => continue,
                     MemberPutAction::ProcessOnly { .. } => None,
@@ -2309,13 +2282,7 @@ impl GroupChannel {
                         // the all-or-nothing guarantee holds.
                         let pv_field = nested_field_at(value, member.path())
                             .expect("classifier returned Write only for a supplied field");
-                        let canonical = self
-                            .db
-                            .resolve_alias(&member.record)
-                            .unwrap_or_else(|| member.record.clone());
-                        let slot = member_records
-                            .binary_search(&canonical)
-                            .expect("group_member_record_names lists every channel's record");
+                        let slot = slot.expect("a written member has a channel");
                         match self.convert_member_value(member, &pv_field) {
                             Some(v) => Some((slot, v)),
                             None => {
@@ -2361,8 +2328,8 @@ impl GroupChannel {
             // gates are held.
             // The database holds every member gate across the closure and
             // settles each member put once they drop.
-            let applied = self.db.put_many_locked(
-                &member_records,
+            let applied = self.db.put_many_locked_with(
+                self.def.record_locks.all(),
                 writes.len(),
                 |puts| -> BridgeResult<()> {
                     for (member, action, val) in writes {
@@ -2381,9 +2348,9 @@ impl GroupChannel {
                                 // gates `asTrapWrite` emission for this write.
                                 let (slot, epics_val) = val
                                     .expect("classifier returned Write, so a value was converted");
-                                let record = puts
-                                    .record(slot)
-                                    .expect("slot indexes member_records, the locked set");
+                                let record = puts.record(slot).expect(
+                                    "slot indexes the group's record_locks, the locked set",
+                                );
                                 self.apply_member_value_already_locked(
                                     record,
                                     member,
@@ -2415,7 +2382,7 @@ impl GroupChannel {
             // lookup because they have no value to read — process_record()
             // must run regardless of whether the request contains that field
             // (matches C++ pdbgroup.cpp:300+ allowProc semantics).
-            for (member, action) in ordered {
+            for (member, action, slot) in ordered {
                 // Same classifier as the atomic loop, same three outcomes.
                 match action {
                     MemberPutAction::Skip => continue,
@@ -2458,16 +2425,14 @@ impl GroupChannel {
                         // groupsource.cpp:640-649) around the same
                         // `putGroupField` the atomic loop runs, so the write
                         // and its post-processing share one hold here too.
-                        let record = self
-                            .db
-                            .resolve_alias(&member.record)
-                            .unwrap_or_else(|| member.record.clone());
                         let grant = member_grants
                             .get(member.def.field_name.as_str())
                             .copied()
                             .unwrap_or_default();
-                        self.db.put_many_locked(
-                            std::slice::from_ref(&record),
+                        self.db.put_many_locked_with(
+                            self.def
+                                .record_locks
+                                .one(slot.expect("a written member has a channel")),
                             1,
                             |puts| -> BridgeResult<()> {
                                 let locked =

@@ -162,28 +162,38 @@ struct EntryState {
     /// was unanswered tells whether one was accepted since
     /// ([`Fanout::answer`]).
     initializations: u64,
-    /// Upstream connections the live subscription made: past the first, it
-    /// lost one and connected again, so its end before an INIT was accepted
-    /// follows an upstream disconnect ([`Fanout::end`]). Its `Disconnected`
-    /// event cannot tell: the client sends one for a refused INIT too.
-    connections: u32,
+}
+
+impl EntryState {
+    /// End the live subscription with `why`, as [`Setup::ended`] decides: no
+    /// later callback of it acts on the fan-out. Whether it refused the
+    /// fan-out.
+    fn end_subscription(&mut self, why: OpError) -> bool {
+        self.subscription += 1;
+        self.setup = std::mem::take(&mut self.setup).ended(why);
+        matches!(self.setup, Setup::Refused(_))
+    }
 }
 
 /// The live upstream subscription's INIT, as a downstream monitor meets it.
 /// A snapshot (`EntryState::latest`) is cached only while `Initialized`.
 #[derive(Default)]
 enum Setup {
-    /// Unanswered: a downstream monitor registers and waits for the answer,
-    /// as one of p4p's setups (`pvxs_gw.cpp:777-781`).
+    /// Unanswered, nothing accepted on the live subscription: a downstream
+    /// monitor registers and waits for the answer, as one of p4p's setups
+    /// (`pvxs_gw.cpp:777-781`).
     #[default]
     Pending,
     /// Accepted: a downstream monitor attaches at once, seeded from the
     /// snapshot once there is one (`pvxs_gw.cpp:783-791`).
     Initialized,
-    /// Unanswered, the last subscription having ended before its INIT was
-    /// accepted with `error`, which another subscription can outlive: it had
-    /// lost its upstream connection and connected again, or the upstream
-    /// answered with a pvxs server's status for a setup no source answered
+    /// Accepted, then the live subscription lost its upstream connection: a
+    /// downstream monitor waits for the reconnect's INIT
+    /// ([`Fanout::disconnected`]).
+    Interrupted,
+    /// Unanswered, the last subscription having ended with `error` while
+    /// [`Setup::Interrupted`], or before its INIT was accepted with a pvxs
+    /// server's status for a setup no source answered
     /// ([`unanswered_setup`]), which `raced` marks. The monitor task
     /// subscribes again and a downstream monitor keeps waiting; one whose
     /// wait ends first is refused with `error`.
@@ -197,19 +207,19 @@ enum Setup {
 
 impl Setup {
     /// The setup once the live subscription ended with `why`. An accepted one
-    /// leaves the next unanswered. An unanswered one is retried after a lost
-    /// connection (`reconnected`), and once until an INIT is accepted on a
-    /// pvxs server's unanswered setup, which a full TX buffer can make of an
-    /// accepted INIT (`servermon.cpp:121-131`): a source declining for good
-    /// sends that status too (an uncreated QSRV group), so its repeat refuses.
-    fn ended(self, why: OpError, reconnected: bool) -> Self {
+    /// leaves the next unanswered; an interrupted one, whose end follows an
+    /// upstream disconnect, is retried. An unanswered one is retried once
+    /// until an INIT is accepted on a pvxs server's unanswered setup, which a
+    /// full TX buffer can make of an accepted INIT (`servermon.cpp:121-131`):
+    /// a source declining for good sends that status too (an uncreated QSRV
+    /// group), so its repeat refuses.
+    fn ended(self, why: OpError) -> Self {
         match self {
             Self::Initialized => Self::Pending,
-            Self::Pending if reconnected => Self::Retrying {
+            Self::Interrupted => Self::Retrying {
                 error: why,
                 raced: false,
             },
-            Self::Retrying { raced, .. } if reconnected => Self::Retrying { error: why, raced },
             Self::Pending | Self::Retrying { raced: false, .. } if unanswered_setup(&why) => {
                 Self::Retrying {
                     error: why,
@@ -233,7 +243,9 @@ impl Setup {
         match self {
             Self::Refused(_) => None,
             Self::Retrying { .. } if waiting => Some(backoff.min(retry_cap)),
-            Self::Pending | Self::Initialized | Self::Retrying { .. } => Some(backoff),
+            Self::Pending | Self::Initialized | Self::Interrupted | Self::Retrying { .. } => {
+                Some(backoff)
+            }
         }
     }
 }
@@ -402,16 +414,7 @@ impl Fanout {
         let _held = self.publish.lock();
         let mut state = self.state.write();
         state.subscription += 1;
-        state.connections = 0;
         SubscriptionId(state.subscription)
-    }
-
-    /// Subscription `sub` made an upstream connection.
-    fn connected(&self, sub: SubscriptionId) {
-        let mut state = self.state.write();
-        if state.subscription == sub.0 {
-            state.connections = state.connections.saturating_add(1);
-        }
     }
 
     /// Subscription `sub`'s INIT was accepted: the downstream monitors
@@ -446,7 +449,7 @@ impl Fanout {
         let answered = match &state.setup {
             Setup::Refused(error) => return Err(error.clone()),
             Setup::Initialized => true,
-            Setup::Pending | Setup::Retrying { .. } => false,
+            Setup::Pending | Setup::Interrupted | Setup::Retrying { .. } => false,
         };
         if answered {
             return Ok(Registered {
@@ -472,7 +475,9 @@ impl Fanout {
         }
         match &state.setup {
             Setup::Refused(error) => Some(Err(error.clone())),
-            Setup::Pending | Setup::Initialized | Setup::Retrying { .. } => None,
+            Setup::Pending | Setup::Initialized | Setup::Interrupted | Setup::Retrying { .. } => {
+                None
+            }
         }
     }
 
@@ -486,7 +491,7 @@ impl Fanout {
     fn refusal(&self) -> Option<OpError> {
         match &self.state.read().setup {
             Setup::Retrying { error, .. } => Some(error.clone()),
-            Setup::Pending | Setup::Initialized | Setup::Refused(_) => None,
+            Setup::Pending | Setup::Initialized | Setup::Interrupted | Setup::Refused(_) => None,
         }
     }
 
@@ -520,12 +525,14 @@ impl Fanout {
                 // complete first update. Folding this subscription's next
                 // delta frame onto no snapshot would rebuild it from type
                 // defaults.
-                {
-                    let mut state = self.state.write();
-                    state.subscription += 1;
-                    state.setup = Setup::Pending;
-                }
+                let refused = self
+                    .state
+                    .write()
+                    .end_subscription(finished_before_starting());
                 subscribers.end(order);
+                if refused {
+                    self.answered.notify_waiters();
+                }
                 return Published::Undecodable;
             }
         };
@@ -905,7 +912,7 @@ impl Fanout {
         if state.subscription == sub.0 {
             state.latest = None;
             if let Setup::Initialized = state.setup {
-                state.setup = Setup::Pending;
+                state.setup = Setup::Interrupted;
             }
         }
     }
@@ -924,14 +931,12 @@ impl Fanout {
             if state.subscription != sub.0 {
                 return;
             }
-            state.subscription += 1;
-            let reconnected = state.connections > 1;
-            state.setup = std::mem::take(&mut state.setup).ended(why, reconnected);
+            let refused = state.end_subscription(why);
             let order = state
                 .latest
                 .take()
                 .map_or(epics_pva_rs::proto::ByteOrder::Little, |s| s.order);
-            (order, matches!(state.setup, Setup::Refused(_)))
+            (order, refused)
         };
         monitors.answered.end(order);
         if refused {
@@ -1533,7 +1538,7 @@ impl UpstreamSubscription {
     /// circuit and does not return.
     fn connection(&self, event: MonitorConnEvent) {
         match event {
-            MonitorConnEvent::Connected { .. } => self.fanout.connected(self.sub),
+            MonitorConnEvent::Connected { .. } => {}
             MonitorConnEvent::Initialized => self.fanout.initialized(self.sub),
             MonitorConnEvent::Disconnected => {
                 tracing::debug!(
@@ -3861,10 +3866,10 @@ mod tests {
         assert_eq!(opens.load(Ordering::Relaxed), 2);
     }
 
-    /// A subscription refused on a connection it made after losing its
-    /// first is subscribed again, its waiting monitor answered by the next
-    /// subscription's INIT: the refusal follows an upstream disconnect, such
-    /// as an upstream restarting.
+    /// An accepted subscription refused on a connection it made after losing
+    /// its first is subscribed again, its waiting monitor answered by the
+    /// next subscription's INIT: the refusal follows an upstream disconnect,
+    /// such as an upstream restarting.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn a_refusal_after_a_reconnect_is_retried() {
@@ -3899,11 +3904,7 @@ mod tests {
             retry_cap: Duration::from_millis(1),
         };
         let entry = scripted_entry_delayed(&cache, "US:RESTARTED", delays, start).await;
-        let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
-        while entry.fanout.state.read().connections < 2 {
-            assert!(Instant::now() < deadline, "the subscription reconnects");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        interrupted(&entry).await;
         let waiting = entry
             .fanout
             .attach(|subscribers, state| {
@@ -3926,6 +3927,116 @@ mod tests {
         .expect("the waiting monitor is answered");
         assert!(answer.is_ok(), "by the next subscription's INIT");
         assert_eq!(opens.load(Ordering::Relaxed), 2);
+    }
+
+    /// Waits until `entry`'s accepted subscription has lost its connection.
+    #[cfg(tokio_backend)]
+    async fn interrupted(entry: &UpstreamEntry) {
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !matches!(entry.fanout.state.read().setup, Setup::Interrupted) {
+            assert!(
+                Instant::now() < deadline,
+                "the subscription loses its connection"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// An accepted subscription ending while its connection is lost is
+    /// subscribed again, its waiting monitor answered by the next
+    /// subscription's INIT, not refused as finished before starting.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_accepted_subscription_ending_during_an_outage_is_retried() {
+        use epics_pva_rs::proto::Status;
+        let cache = scripted_cache();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let end = Arc::new(Notify::new());
+        let start = {
+            let (opens, end) = (opens.clone(), end.clone());
+            move |subscription: UpstreamSubscription| -> Opened {
+                let first = opens.fetch_add(1, Ordering::Relaxed) == 0;
+                let end = end.clone();
+                Box::pin(async move {
+                    subscription.connection(scripted_peer());
+                    subscription.connection(MonitorConnEvent::Initialized);
+                    if !first {
+                        return std::future::pending().await;
+                    }
+                    subscription.connection(MonitorConnEvent::Disconnected);
+                    end.notified().await;
+                    subscription.connection(MonitorConnEvent::Finished);
+                    Err(epics_pva_rs::PvaError::RemoteError(Status::error(
+                        "finished",
+                    )))
+                })
+            }
+        };
+        let delays = Backoff {
+            floor: Duration::from_millis(1),
+            max: Duration::from_millis(1),
+            retry_cap: Duration::from_millis(1),
+        };
+        let entry = scripted_entry_delayed(&cache, "US:OUTAGE", delays, start).await;
+        interrupted(&entry).await;
+        let waiting = entry
+            .fanout
+            .attach(|subscribers, state| {
+                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
+            })
+            .expect("the entry takes monitors");
+        end.notify_one();
+        assert!(
+            answer_of(&entry, waiting.waiting.unwrap()).await.is_ok(),
+            "by the next subscription's INIT"
+        );
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+    }
+
+    /// A subscription refused on a connection it made after losing its first,
+    /// before any INIT of it was accepted, refuses the monitor waiting on it
+    /// at once: the reconnect's refusal is the upstream's answer to the
+    /// setup, as p4p takes its early error (`pvxs_gw.cpp:697-719`).
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_refusal_after_a_reconnect_before_any_init_is_answered_at_once() {
+        use epics_pva_rs::proto::Status;
+        let cache = scripted_cache();
+        let denied = Status::error("denied");
+        let opens = Arc::new(AtomicUsize::new(0));
+        let refuse = Arc::new(Notify::new());
+        let start = {
+            let (opens, denied, refuse) = (opens.clone(), denied.clone(), refuse.clone());
+            move |subscription: UpstreamSubscription| -> Opened {
+                opens.fetch_add(1, Ordering::Relaxed);
+                let (denied, refuse) = (denied.clone(), refuse.clone());
+                Box::pin(async move {
+                    subscription.connection(scripted_peer());
+                    subscription.connection(MonitorConnEvent::Disconnected);
+                    subscription.connection(scripted_peer());
+                    refuse.notified().await;
+                    subscription.connection(MonitorConnEvent::Disconnected);
+                    Err(epics_pva_rs::PvaError::RemoteError(denied))
+                })
+            }
+        };
+        let entry = scripted_entry(&cache, "US:UNSERVED", start).await;
+        let waiting = entry
+            .fanout
+            .attach(|subscribers, state| {
+                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
+            })
+            .expect("the entry takes monitors");
+        refuse.notify_one();
+        assert_eq!(
+            answer_of(&entry, waiting.waiting.unwrap())
+                .await
+                .map_err(|error| error.wire_status()),
+            Err(denied),
+            "with the upstream's own error"
+        );
+        assert!(entry.fanout.refused());
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
     }
 
     /// The retry cap is half the connect timeout, so a monitor waiting on a

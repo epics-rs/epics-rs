@@ -741,6 +741,12 @@ impl OpError {
         }
     }
 
+    /// The refusal of a read a source does not make: the GET reply for a
+    /// [`ChannelSource::read_flat_checked`] that returns `None`.
+    pub fn not_found() -> Self {
+        Self::failed("PV not found")
+    }
+
     /// An upstream `Status`, to be forwarded downstream **verbatim** — the
     /// error a proxying source (the PVA gateway) returns when its upstream
     /// refused the operation.
@@ -1273,6 +1279,25 @@ pub trait ChannelSource: Send + Sync + 'static {
         ctx: ChannelContext,
     ) -> impl std::future::Future<Output = Option<FlatRead>> + Send {
         async move { self.read_checked(checked, ctx).await.map(FlatRead::Tree) }
+    }
+
+    /// [`Self::read_flat_checked`] with why a read failed, for the GET reply
+    /// to send as the error's [`OpError::wire_status`], as pvxs answers a GET
+    /// with the error its source gave.
+    ///
+    /// The default refuses a read `read_flat_checked` does not make with
+    /// [`OpError::not_found`]. A source overrides this only to say why a
+    /// read failed, and must then gate it as `read_flat_checked` does.
+    fn try_read_flat_checked(
+        &self,
+        checked: AccessChecked,
+        ctx: ChannelContext,
+    ) -> impl std::future::Future<Output = Result<FlatRead, OpError>> + Send {
+        async move {
+            self.read_flat_checked(checked, ctx)
+                .await
+                .ok_or_else(OpError::not_found)
+        }
     }
 
     /// Re-check READ access for
@@ -3087,6 +3112,12 @@ pub trait ChannelSourceObj: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<FlatRead>> + Send + 'a>> {
         Box::pin(async move { self.read_checked(checked, ctx).await.map(FlatRead::Tree) })
     }
+    /// The GET reply's read with its error. Dyn forwarder.
+    fn try_read_flat_checked<'a>(
+        &'a self,
+        checked: AccessChecked,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<FlatRead, OpError>> + Send + 'a>>;
     /// Per-source access gate. Dyn forwarder.
     fn access_gate(&self) -> &AccessGate;
     /// Source-registry beacon-change counter. Dyn forwarder.
@@ -3344,6 +3375,16 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<FlatRead>> + Send + 'a>> {
         Box::pin(<Self as ChannelSource>::read_flat_checked(
+            self, checked, ctx,
+        ))
+    }
+    fn try_read_flat_checked<'a>(
+        &'a self,
+        checked: AccessChecked,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<FlatRead, OpError>> + Send + 'a>>
+    {
+        Box::pin(<Self as ChannelSource>::try_read_flat_checked(
             self, checked, ctx,
         ))
     }

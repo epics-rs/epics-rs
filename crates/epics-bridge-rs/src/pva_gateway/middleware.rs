@@ -42,8 +42,8 @@ use epics_pva_rs::server_native::ChannelContext;
 
 use super::source::GatewayChannelSource;
 use epics_pva_rs::server_native::source::{
-    ChannelSource, MonitorStream, OpError, OpErrorKind, PutSink, RawMonitorEvent, SourceRead,
-    WatermarkEvent,
+    ChannelSource, FlatRead, MonitorStream, OpError, OpErrorKind, PutSink, RawMonitorEvent,
+    SourceRead, WatermarkEvent,
 };
 // Follows `layer_access_control`, its only user.
 #[cfg(any(tokio_backend, test))]
@@ -172,6 +172,13 @@ impl<S: ChannelSource> ChannelSource for ReadOnly<S> {
         ctx: ChannelContext,
     ) -> Option<SourceRead> {
         self.inner.read_checked(checked, ctx).await
+    }
+    async fn try_read_flat_checked(
+        &self,
+        checked: epics_pva_rs::server_native::source::AccessChecked,
+        ctx: ChannelContext,
+    ) -> Result<FlatRead, OpError> {
+        self.inner.try_read_flat_checked(checked, ctx).await
     }
     async fn subscribe_checked(
         &self,
@@ -684,6 +691,16 @@ impl<S: ChannelSource> ChannelSource for Acl<S> {
             return None;
         }
         self.inner.read_checked(checked, ctx).await
+    }
+    async fn try_read_flat_checked(
+        &self,
+        checked: epics_pva_rs::server_native::source::AccessChecked,
+        ctx: ChannelContext,
+    ) -> Result<FlatRead, OpError> {
+        if !self.config.allowed(checked.pv_name().as_bytes()) {
+            return Err(OpError::not_found());
+        }
+        self.inner.try_read_flat_checked(checked, ctx).await
     }
     async fn put_value_checked(
         &self,
@@ -1488,6 +1505,24 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         }
         result
     }
+    /// The GET reply's read, audited with the error it fails with.
+    async fn try_read_flat_checked(
+        &self,
+        checked: epics_pva_rs::server_native::source::AccessChecked,
+        ctx: ChannelContext,
+    ) -> Result<FlatRead, OpError> {
+        let pv = checked.pv_name().to_string();
+        let user = ctx.creds.account.clone();
+        let host = ctx.creds.host.clone();
+        let result = self.inner.try_read_flat_checked(checked, ctx).await;
+        if self.audit_get {
+            let outcome = result.as_ref().map(|_| ()).map_err(OpError::clone);
+            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
+            ev.event = AuditEventKind::Get;
+            self.sink.record(ev);
+        }
+        result
+    }
     async fn subscribe_checked(
         &self,
         checked: epics_pva_rs::server_native::source::AccessChecked,
@@ -1867,7 +1902,7 @@ pub trait HeldUpstream: Send + Sync {
 }
 
 pub type UpstreamRead =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Option<SourceRead>> + Send>>;
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<SourceRead, OpError>> + Send>>;
 
 impl GetHoldoffLayer {
     pub fn new(holdoff: Duration, reactor: Reactor, upstream: Arc<dyn HeldUpstream>) -> Self {
@@ -1894,7 +1929,7 @@ pub struct GetHoldoff<S> {
 }
 
 type UpstreamGets = Arc<parking_lot::Mutex<HashMap<RecordName, UpstreamGet>>>;
-type GetWaiter = oneshot::Sender<Option<SourceRead>>;
+type GetWaiter = oneshot::Sender<Result<SourceRead, OpError>>;
 
 enum UpstreamGet {
     /// Held off or in flight; its read goes to each of these.
@@ -1926,6 +1961,38 @@ impl<S: ChannelSource> GetHoldoff<S> {
             .await?;
         Some(upstream)
     }
+
+    /// The upstream GET a GET joins or issues, answered only while the inner
+    /// source admits it, as it is made for no peer.
+    async fn read(
+        &self,
+        checked: epics_pva_rs::server_native::source::AccessChecked,
+        ctx: ChannelContext,
+    ) -> Result<SourceRead, OpError> {
+        if !checked.allows_read() {
+            return Err(OpError::not_found());
+        }
+        let name = checked.pv_name().clone();
+        let upstream = self
+            .admit(&name, &ctx)
+            .await
+            .ok_or_else(OpError::not_found)?;
+        let (waiter, read) = oneshot::channel();
+        if let Some((get, delay)) = self.join(upstream.clone(), waiter) {
+            self.reactor
+                .spawn(issue_get(self.upstream.clone(), get, self.holdoff, delay));
+        }
+        let read = read.await.unwrap_or_else(|_| Err(not_made(&upstream)));
+        match self.admit(&name, &ctx).await {
+            Some(admitted) if admitted == upstream => read,
+            _ => Err(OpError::not_found()),
+        }
+    }
+}
+
+/// The answer to a GET whose upstream GET was given up before it was made.
+fn not_made(upstream: &RecordName) -> OpError {
+    OpError::failed(format!("the upstream GET of '{upstream}' was not made"))
 }
 
 impl<S> GetHoldoff<S> {
@@ -1948,9 +2015,9 @@ impl<S> GetHoldoff<S> {
         gets.insert(name.clone(), UpstreamGet::Pending(vec![waiter]));
         let get = PendingGet {
             gets: self.gets.clone(),
-            name,
             last_issued,
-            read: None,
+            read: Err(not_made(&name)),
+            name,
         };
         Some((get, delay))
     }
@@ -1963,7 +2030,7 @@ struct PendingGet {
     gets: UpstreamGets,
     name: RecordName,
     last_issued: Option<Instant>,
-    read: Option<SourceRead>,
+    read: Result<SourceRead, OpError>,
 }
 
 impl Drop for PendingGet {
@@ -2084,25 +2151,19 @@ impl<S: ChannelSource> ChannelSource for GetHoldoff<S> {
     ) -> Option<PvField> {
         self.inner.get_value_checked(checked, ctx).await
     }
-    // The upstream read is made for no peer, so each reader is admitted
-    // both when it joins and when the read lands.
     async fn read_checked(
         &self,
         checked: epics_pva_rs::server_native::source::AccessChecked,
         ctx: ChannelContext,
     ) -> Option<SourceRead> {
-        if !checked.allows_read() {
-            return None;
-        }
-        let name = checked.pv_name().clone();
-        let upstream = self.admit(&name, &ctx).await?;
-        let (waiter, read) = oneshot::channel();
-        if let Some((get, delay)) = self.join(upstream.clone(), waiter) {
-            self.reactor
-                .spawn(issue_get(self.upstream.clone(), get, self.holdoff, delay));
-        }
-        let read = read.await.ok().flatten()?;
-        (self.admit(&name, &ctx).await? == upstream).then_some(read)
+        self.read(checked, ctx).await.ok()
+    }
+    async fn try_read_flat_checked(
+        &self,
+        checked: epics_pva_rs::server_native::source::AccessChecked,
+        ctx: ChannelContext,
+    ) -> Result<FlatRead, OpError> {
+        self.read(checked, ctx).await.map(FlatRead::Tree)
     }
     async fn put_value_checked(
         &self,
@@ -3361,9 +3422,12 @@ mod tests {
 
     // ── GetHoldoff ───────────────────────────────────────────────────
 
-    // RTEMS-EXEC-MODEL-ALLOW(11): checked to pass on the exec backend under
+    // RTEMS-EXEC-MODEL-ALLOW(12): checked to pass on the exec backend under
     // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
     // --features pva-gateway`.
+
+    /// What a failing [`CountingUpstream`] fails every read with.
+    const REFUSED: &str = "the upstream refused the GET";
 
     /// Counts the upstream reads of each PV and answers each with its count,
     /// once `open` holds true; refuses the `refused` peer, as a pvlist
@@ -3400,7 +3464,7 @@ mod tests {
             }
         }
 
-        async fn read_upstream(&self, name: RecordName) -> Option<SourceRead> {
+        async fn read_upstream(&self, name: RecordName) -> Result<SourceRead, OpError> {
             let count = {
                 let mut reads = self.reads.lock();
                 let count = reads.entry(name).or_insert(0);
@@ -3408,8 +3472,12 @@ mod tests {
                 *count
             };
             let _ = self.open.clone().wait_for(|open| *open).await;
-            (!self.fails)
-                .then(|| SourceRead::from(PvField::Scalar(ScalarValue::Double(count.into()))))
+            match self.fails {
+                true => Err(OpError::failed(REFUSED)),
+                false => Ok(SourceRead::from(PvField::Scalar(ScalarValue::Double(
+                    count.into(),
+                )))),
+            }
         }
 
         fn refuses(&self, peer: SocketAddr) -> bool {
@@ -3462,7 +3530,18 @@ mod tests {
             ctx: ChannelContext,
         ) -> Option<SourceRead> {
             let read = self.read_upstream(checked.pv_name().clone()).await;
-            read.filter(|_| !self.refuses(ctx.peer))
+            read.ok().filter(|_| !self.refuses(ctx.peer))
+        }
+        async fn try_read_flat_checked(
+            &self,
+            checked: AccessChecked,
+            ctx: ChannelContext,
+        ) -> Result<FlatRead, OpError> {
+            let read = self.read_upstream(checked.pv_name().clone()).await;
+            if self.refuses(ctx.peer) {
+                return Err(OpError::not_found());
+            }
+            read.map(FlatRead::Tree)
         }
         async fn revalidate_read(
             &self,
@@ -3508,6 +3587,14 @@ mod tests {
             PvField::Scalar(ScalarValue::Double(v)) => Some(v),
             other => panic!("unexpected read {other:?}"),
         }
+    }
+
+    /// The error a GET of `name` fails with through `layer`, if it fails.
+    async fn try_get<S: ChannelSource>(layer: &GetHoldoff<S>, name: &str) -> Option<OpError> {
+        layer
+            .try_read_flat_checked(checked_for(name).await, test_ctx())
+            .await
+            .err()
     }
 
     async fn get(layer: &GetHoldoff<CountingUpstream>, name: &str) -> Option<f64> {
@@ -3662,7 +3749,7 @@ mod tests {
         );
         assert_eq!(joined.ok(), Some(None), "the joined GET");
         assert!(
-            matches!(answered, Ok(Ok(None))),
+            matches!(answered, Ok(Ok(Err(_)))),
             "the first waiter was never answered"
         );
 
@@ -3813,13 +3900,84 @@ mod tests {
         upstream.fails = true;
         let layer = holdoff(Duration::from_millis(300), upstream);
         let (a, b, c, ()) = tokio::join!(
-            get(&layer, "PV"),
-            get(&layer, "PV"),
-            get(&layer, "PV"),
+            try_get(&layer, "PV"),
+            try_get(&layer, "PV"),
+            try_get(&layer, "PV"),
             release_when_joined(&layer, "PV", 3, &gate)
         );
-        assert_eq!((a, b, c), (None, None, None));
+        let refused = Some(OpError::failed(REFUSED));
+        assert_eq!((a, b, c), (refused.clone(), refused.clone(), refused));
         assert_eq!(reads(&layer, "PV"), 1);
+    }
+
+    /// The access layers answer a GET with the error the source under them
+    /// fails it with, and audit that error; one they refuse is not found.
+    #[tokio::test]
+    async fn the_access_layers_carry_the_reads_error() {
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let audit = {
+            let events = events.clone();
+            AuditLayer::new(ClosureAudit(move |ev: AuditEvent| {
+                events.lock().push((ev.event, ev.result, ev.error))
+            }))
+            .with_get()
+        };
+        let mut upstream = CountingUpstream::new();
+        upstream.fails = true;
+        let acl = AclConfig {
+            deny: vec!["DENIED".into()],
+            ..Default::default()
+        };
+        let chain = audit.layer(ReadOnlyLayer.layer(AclLayer::new(acl).layer(upstream)));
+        let get = |name: &'static str| {
+            let chain = &chain;
+            async move {
+                let read = chain.try_read_flat_checked(checked_for(name).await, test_ctx());
+                read.await.err()
+            }
+        };
+
+        assert_eq!(get("PV").await, Some(OpError::failed(REFUSED)));
+        assert_eq!(get("DENIED").await, Some(OpError::not_found()));
+        let failed = |error: &str| (AuditEventKind::Get, AuditResult::Failed, error.to_string());
+        assert_eq!(*events.lock(), [failed(REFUSED), failed("PV not found")]);
+    }
+
+    /// The gateway answers every combined GET with the upstream's own error
+    /// Status, not one of its own.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_failed_upstream_get_reaches_every_combined_get_with_its_status() {
+        use crate::pva_gateway::{ChannelCache, GatewayChannelSource};
+        use epics_base_rs::runtime::task::Period;
+        use epics_pva_rs::client::PvaClient;
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig};
+
+        let (mut upstream, gate) = CountingUpstream::held();
+        upstream.fails = true;
+        let us = PvaServer::start(Arc::new(upstream), PvaServerConfig::isolated()).unwrap();
+        let client = PvaClient::builder()
+            .server_addr(us.tcp_addr())
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(client),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        let gw = GatewayChannelSource::new(cache);
+        let layer =
+            GetHoldoffLayer::for_source(Duration::from_secs(60), crate::test_reactor(), &gw)
+                .layer(gw.clone());
+        let release = async {
+            joined(&layer, "PV", 2).await;
+            gate.send_replace(true);
+        };
+        let (a, b, ()) = tokio::join!(try_get(&layer, "PV"), try_get(&layer, "PV"), release);
+        for e in [a, b] {
+            let e = e.expect("the upstream GET fails");
+            assert!(e.status.is_some(), "the upstream's Status: {e:?}");
+        }
     }
 
     /// A reload revoking a peer's READ while its GET waits on another's

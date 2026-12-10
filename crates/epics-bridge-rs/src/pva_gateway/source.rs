@@ -37,8 +37,8 @@ use epics_pva_rs::error::PvaError;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, RpcReply};
 use epics_pva_rs::server::native_source::AcfCell;
 use epics_pva_rs::server_native::source::{
-    AccessChecked, ChannelContext, ChannelControl, ChannelSource, MonitorStream, OpError, PutSink,
-    SourceRead,
+    AccessChecked, ChannelContext, ChannelControl, ChannelSource, FlatRead, MonitorStream, OpError,
+    PutSink, SourceRead,
 };
 
 use super::channel_cache::{ChannelCache, Subscribed};
@@ -63,6 +63,15 @@ fn upstream_read(read: MarkedRead) -> SourceRead {
         Some(marked) => SourceRead::marked_bits(read.value, read.desc, marked),
         None => SourceRead::from(read.value),
     }
+}
+
+/// One upstream GET of `name` on `client`, failing with the upstream's error.
+async fn get_upstream(client: &PvaClient, name: &str) -> Result<SourceRead, OpError> {
+    client
+        .pvget_marked(name)
+        .await
+        .map(upstream_read)
+        .map_err(upstream_op_error)
 }
 
 /// The ASG and ASL the gateway's ACF check uses for `name`. With no pvlist,
@@ -670,6 +679,22 @@ impl GatewayChannelSource {
         peer: Option<SocketAddr>,
     ) -> Result<Cow<'a, str>, OpError> {
         self.policy.upstream_of_op(name, peer)
+    }
+
+    /// The upstream GET a downstream GET forwards to, failing with the
+    /// upstream's error.
+    async fn forward_get(
+        &self,
+        checked: AccessChecked,
+        ctx: ChannelContext,
+    ) -> Result<SourceRead, OpError> {
+        let name = self
+            .upstream_of(checked.pv_name(), Some(ctx.peer))
+            .ok_or_else(OpError::not_found)?;
+        if !checked.allows_read() {
+            return Err(OpError::not_found());
+        }
+        get_upstream(self.cache.client(), &name).await
     }
 
     /// Whether `name`, admitted for `peer`, connects upstream within
@@ -1597,16 +1622,15 @@ impl ChannelSource for GatewayChannelSource {
         checked: AccessChecked,
         ctx: ChannelContext,
     ) -> Option<SourceRead> {
-        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
-        if !checked.allows_read() {
-            return None;
-        }
-        self.cache
-            .client()
-            .pvget_marked(&name)
-            .await
-            .ok()
-            .map(upstream_read)
+        self.forward_get(checked, ctx).await.ok()
+    }
+
+    async fn try_read_flat_checked(
+        &self,
+        checked: AccessChecked,
+        ctx: ChannelContext,
+    ) -> Result<FlatRead, OpError> {
+        self.forward_get(checked, ctx).await.map(FlatRead::Tree)
     }
 
     async fn get_value_checked(
@@ -1943,13 +1967,7 @@ impl super::middleware::HeldUpstream for GatewayChannelSource {
     /// Through the gateway's own upstream client, under no peer's identity.
     fn read(&self, name: epics_base_rs::types::RecordName) -> super::middleware::UpstreamRead {
         let client = Arc::clone(self.cache.client());
-        Box::pin(async move {
-            client
-                .pvget_marked(upstream_name(name.as_bytes())?)
-                .await
-                .ok()
-                .map(upstream_read)
-        })
+        Box::pin(async move { get_upstream(&client, upstream_name_op(name.as_bytes())?).await })
     }
 }
 

@@ -2965,9 +2965,9 @@ async fn a_put_op_takes_the_type_its_upstream_projects() {
     assert_eq!(*puts.lock().unwrap(), [4.0]);
 }
 
-/// An upstream IOC that refuses the write with a `Status` of its own —
-/// `Fatal`, with a message AND a stack. Everything the downstream client is
-/// owed is in that Status; the gateway's only job is not to touch it.
+/// An upstream IOC that refuses every read and write with a `Status` of its
+/// own — `Fatal`, with a message AND a stack. Everything the downstream client
+/// is owed is in that Status; the gateway's only job is not to touch it.
 struct RefusingUpstream;
 
 impl RefusingUpstream {
@@ -3002,6 +3002,16 @@ impl ChannelSource for RefusingUpstream {
         true
     }
     async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
+        Err(OpError::remote(Self::refusal()))
+    }
+    async fn read_checked(&self, _: AccessChecked, _: ChannelContext) -> Option<SourceRead> {
+        None
+    }
+    async fn try_read_flat_checked(
+        &self,
+        _: AccessChecked,
+        _: ChannelContext,
+    ) -> Result<epics_pva_rs::server_native::source::FlatRead, OpError> {
         Err(OpError::remote(Self::refusal()))
     }
     async fn subscribe(
@@ -3054,6 +3064,36 @@ async fn r18_27_gateway_forwards_the_upstream_status_verbatim() {
         "the gateway must put the upstream's own Status on the downstream wire \
          (kind/message/stack intact), not a rendering of it"
     );
+}
+
+/// A GET the upstream refuses is answered downstream, through the gateway's
+/// layers, with the upstream's own Status, as p4p answers each GET with the
+/// upstream's error (`pvxs_gw.cpp:413-415`), not "PV not found" for a PV the
+/// client has just connected to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_gateway_forwards_the_upstream_get_refusal() {
+    let (_us, us_addr) = spawn_upstream_source(RefusingUpstream);
+    let upstream_client = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let gw =
+        PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
+
+    let err = gw
+        .client_config()
+        .pvget_full(RefusingUpstream::PV)
+        .await
+        .expect_err("the upstream refuses this read, so the gateway GET must fail");
+
+    match err {
+        epics_pva_rs::error::PvaError::RemoteError(status) => {
+            assert_eq!(status, RefusingUpstream::refusal())
+        }
+        other => panic!("the GET must fail with the upstream's Status, got: {other:?}"),
+    }
 }
 
 fn ctx_from(peer: &str, account: &str, method: &str) -> ChannelContext {

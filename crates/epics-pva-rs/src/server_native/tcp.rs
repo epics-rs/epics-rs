@@ -8826,33 +8826,17 @@ async fn handle_op(
                 // a panic in the user GET handler becomes a
                 // data-phase error reply instead of skipping the reply below.
                 let op_log = ctx.log.clone();
-                let got = catch_handler_panic(src.read_flat_checked(checked, ctx)).await;
+                let got = match catch_handler_panic(src.try_read_flat_checked(checked, ctx)).await {
+                    Ok(Ok(v)) => Ok(v),
+                    Ok(Err(e)) => Err(e.wire_status()),
+                    Err(msg) => Err(Status::error(msg.to_string())),
+                };
                 flush_remote_log(&op_log, ioid, order, &tx_clone).await;
                 let read = match got {
-                    Ok(Some(v)) => v,
-                    Ok(None) => {
+                    Ok(v) => v,
+                    Err(status) => {
                         exec_fin_guard
-                            .reply_error(
-                                &tx_clone,
-                                OpKind::Get,
-                                ioid,
-                                subcmd,
-                                Status::error("PV not found"),
-                                order,
-                            )
-                            .await;
-                        return;
-                    }
-                    Err(msg) => {
-                        exec_fin_guard
-                            .reply_error(
-                                &tx_clone,
-                                OpKind::Get,
-                                ioid,
-                                subcmd,
-                                Status::error(msg.to_string()),
-                                order,
-                            )
+                            .reply_error(&tx_clone, OpKind::Get, ioid, subcmd, status, order)
                             .await;
                         return;
                     }

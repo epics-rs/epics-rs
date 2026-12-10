@@ -39,6 +39,17 @@ impl MatchLane {
         Self(&PVA_GATEWAY)
     }
 
+    /// [`Self::match_name`]'s answer when `pvlist` has decided `name`
+    /// already, which needs no thread; `None` when only a match decides.
+    #[cfg(all(feature = "ca-gateway", tokio_backend))]
+    pub(crate) fn decided(
+        pvlist: &PvList,
+        name: &[u8],
+        peer: Option<SocketAddr>,
+    ) -> Option<Option<PvListMatch>> {
+        pvlist.decided(name, peer.map(PolicyHost::from_peer).as_ref())
+    }
+
     /// `pvlist`'s match of `name` for `peer`, host-less when `peer` is
     /// `None`.
     pub(crate) async fn match_name(

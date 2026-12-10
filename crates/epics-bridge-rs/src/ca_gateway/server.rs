@@ -50,7 +50,7 @@ use super::command::GatewayCommand;
 #[cfg(tokio_backend)]
 use super::downstream::DownstreamServer;
 use super::putlog::{PutLog, PutLogScope};
-use super::pvlist::PvList;
+use super::pvlist::{PvList, PvListMatch};
 use super::stats::Stats;
 #[cfg(tokio_backend)]
 use super::upstream::UpstreamManager;
@@ -190,6 +190,56 @@ impl Hash for Admission {
         self.name.hash(state);
         self.host.hash(state);
         Arc::as_ptr(&self.pvlist).hash(state);
+    }
+}
+
+/// A lookup's pvlist admission and the work its match leads to. A name the
+/// list has decided runs at once, so the search responder answers it on its
+/// first poll; any other is matched on the lane, and the whole runs on a task
+/// of its own, joined by every lookup of the admission meanwhile.
+#[cfg(tokio_backend)]
+struct Admitting {
+    matching: MatchLane,
+    reactor: Reactor,
+    running: Arc<Joined<Admission, bool>>,
+}
+
+#[cfg(tokio_backend)]
+impl Admitting {
+    fn new(matching: MatchLane, reactor: Reactor) -> Self {
+        Self {
+            matching,
+            reactor,
+            running: Arc::default(),
+        }
+    }
+
+    /// Whether `key` admits `peer`, whose host it holds, and `then` of the
+    /// match it admits by holds.
+    async fn admit<F>(
+        &self,
+        key: Admission,
+        peer: Option<SocketAddr>,
+        then: impl FnOnce(PvListMatch) -> F + Send + 'static,
+    ) -> bool
+    where
+        F: Future<Output = bool> + Send + 'static,
+    {
+        match MatchLane::decided(&key.pvlist, &key.name, peer) {
+            Some(Some(m)) => then(m).await,
+            Some(None) => false,
+            None => {
+                let (matching, pvlist, name) =
+                    (self.matching, key.pvlist.clone(), key.name.clone());
+                let admitted = async move {
+                    match matching.match_name(pvlist, &name, peer).await {
+                        Some(m) => then(m).await,
+                        None => false,
+                    }
+                };
+                self.running.join(&self.reactor, key, admitted).await == Some(true)
+            }
+        }
     }
 }
 
@@ -767,7 +817,7 @@ impl GatewayServer {
         let stats = self.stats.clone();
         let beacon_anomaly = self.beacon_anomaly.clone();
         let reactor = Reactor::current().expect("the CA gateway is built on its reactor");
-        let admitting = Arc::new(Joined::<Admission, bool>::default());
+        let admitting = Arc::new(Admitting::new(matching, reactor.clone()));
         let connecting = Arc::new(Joined::<RecordName, Option<Arc<PvList>>>::default());
 
         let resolver: epics_base_rs::server::database::SearchResolver = std::sync::Arc::new(
@@ -805,15 +855,10 @@ impl GatewayServer {
                     //    real PV (`m.resolved_name`), so an alias search
                     //    yields a downstream entry under the alias.
                     let key = Admission::now(&pvlist, name.clone(), peer);
-                    let admit = {
-                        let (name, reactor, admitted_on) =
-                            (name.clone(), reactor.clone(), key.pvlist.clone());
-                        async move {
-                            let Some(m) =
-                                matching.match_name(admitted_on.clone(), &name, peer).await
-                            else {
-                                return false;
-                            };
+                    let admitted_on = key.pvlist.clone();
+                    let connected = {
+                        let name = name.clone();
+                        move |m| async move {
                             let connect = {
                                 let name = name.clone();
                                 async move {
@@ -832,7 +877,7 @@ impl GatewayServer {
                             matching.match_name(served, &name, peer).await.is_some()
                         }
                     };
-                    if admitting.join(&reactor, key, admit).await != Some(true) {
+                    if !admitting.admit(key, peer, connected).await {
                         return false;
                     }
 
@@ -890,7 +935,7 @@ impl GatewayServer {
         let matching = self.matching;
         let cache = self.cache.clone();
         let reactor = Reactor::current().expect("the CA gateway is built on its reactor");
-        let admitting = Arc::new(Joined::<Admission, bool>::default());
+        let admitting = Arc::new(Admitting::new(matching, reactor));
 
         let gate: epics_base_rs::server::database::ExistenceGate = std::sync::Arc::new(
             move |name: epics_base_rs::types::RecordName,
@@ -898,7 +943,6 @@ impl GatewayServer {
                   -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
                 let pvlist = pvlist.clone();
                 let cache = cache.clone();
-                let reactor = reactor.clone();
                 let admitting = admitting.clone();
                 Box::pin(async move {
                     // Host-scoped `.pvlist` admission runs FIRST on every
@@ -915,11 +959,10 @@ impl GatewayServer {
                     // everything, so a pass-through gateway still serves its
                     // stats.
                     let key = Admission::now(&pvlist, name.clone(), peer);
-                    let admit = {
-                        let (name, pvlist) = (name.clone(), key.pvlist.clone());
-                        async move { matching.match_name(pvlist, &name, peer).await.is_some() }
-                    };
-                    if admitting.join(&reactor, key, admit).await != Some(true) {
+                    if !admitting
+                        .admit(key, peer, |_| std::future::ready(true))
+                        .await
+                    {
                         return false;
                     }
                     // Stat / heartbeat / control PVs are published straight
@@ -2847,6 +2890,113 @@ mod tests {
             assert!(first.is_pending(), "{name} was matched on the first poll");
             assert_eq!(lookup.await, exists, "{name}");
         }
+    }
+
+    /// A name the pvlist has decided is answered on the lookup's first poll,
+    /// as the UDP responder polls it: refused, and served from the cache.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_decided_names_lookup_is_answered_on_its_first_poll() {
+        let server = GatewayServer::build(GatewayConfig {
+            pvlist_content: Some("PV.* ALLOW\n".to_string()),
+            server_port: Some(0),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        server
+            .shadow_db
+            .add_pv("PV:x", epics_base_rs::types::EpicsValue::Double(0.0))
+            .await
+            .unwrap();
+        let entry = server.cache.write().await.get_or_create("PV:x");
+        entry
+            .write()
+            .await
+            .set_upstream(crate::ca_gateway::UpstreamState::Connected);
+        let peer: std::net::SocketAddr = "192.0.2.5:5064".parse().unwrap();
+
+        for (name, exists) in [("Other:y", false), ("PV:x", true)] {
+            assert_eq!(
+                server.shadow_db.has_name_from(name, Some(peer)).await,
+                exists
+            );
+            let lookup = server.shadow_db.has_name_from(name, Some(peer));
+            let mut lookup = std::pin::pin!(tokio::task::unconstrained(lookup));
+            let first = lookup
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+            assert_eq!(first, std::task::Poll::Ready(exists), "{name}");
+        }
+    }
+
+    /// One datagram searching a refused name and two served ones, each
+    /// decided: both served names are answered in the datagram's one reply.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn decided_names_are_answered_in_one_reply() {
+        use epics_ca_rs::protocol::{
+            CA_MINOR_VERSION, CA_PROTO_SEARCH, CA_PROTO_VERSION, CaHeader,
+        };
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (gw, _upstream) = gateway_over(
+            &[("GW:a", 1.0), ("GW:b", 2.0)],
+            "GW:.* ALLOW\nGW:refused DENY\n",
+            Duration::MAX,
+        )
+        .await;
+        for (name, served) in [("GW:refused", false), ("GW:a", true), ("GW:b", true)] {
+            assert_eq!(
+                gw.shadow_db.has_name_from(name, None).await,
+                served,
+                "{name}"
+            );
+        }
+        // A served name's first value event is stored under its entry's
+        // write lock, which would leave the gate's first poll Pending.
+        for name in ["GW:a", "GW:b"] {
+            let entry = gw.cache.read().await.get(name).expect("a served entry");
+            until(
+                "each served name's first value event is stored",
+                async || entry.read().await.event_count > 0,
+            )
+            .await;
+        }
+        let (search_port, _) = serve_downstream(&gw).await;
+
+        let mut version = CaHeader::new(CA_PROTO_VERSION);
+        version.count = CA_MINOR_VERSION;
+        let datagram = [
+            version.to_bytes().to_vec(),
+            search_frame(1, b"GW:refused\0\0\0\0\0\0"),
+            search_frame(2, b"GW:a\0\0\0\0\0\0\0\0\0\0\0\0"),
+            search_frame(3, b"GW:b\0\0\0\0\0\0\0\0\0\0\0\0"),
+        ]
+        .concat();
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client
+            .send_to(&datagram, ("127.0.0.1", search_port))
+            .await
+            .unwrap();
+
+        let mut reply = [0u8; 1024];
+        let len = client.recv(&mut reply).await.unwrap();
+        let (mut messages, mut at) = (Vec::new(), 0);
+        while at < len {
+            let h = CaHeader::from_bytes(&reply[at..len]).expect("a reply header");
+            messages.push((h.cmmd, (h.cmmd == CA_PROTO_SEARCH).then_some(h.available)));
+            at += CaHeader::SIZE + usize::from(h.postsize);
+        }
+        assert_eq!(
+            messages,
+            [
+                (CA_PROTO_VERSION, None),
+                (CA_PROTO_SEARCH, Some(2)),
+                (CA_PROTO_SEARCH, Some(3)),
+            ],
+        );
     }
 
     /// A lookup that stops waiting, as the UDP responder stops waiting on one

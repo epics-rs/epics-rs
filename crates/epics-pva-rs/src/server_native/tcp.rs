@@ -1005,8 +1005,7 @@ impl Drop for AbortOnDrop {
 /// That last poll sends what its source finished before the end: a post, a
 /// closed stream's FINISH, a completed put. pvxs queues each of those on the
 /// connection's loop when the source makes it, ahead of a close the source
-/// makes next (`servermon.cpp:84`, `serverget.cpp:290`, `serverchan.cpp:137`);
-/// an abort dropped whichever its task had not been polled for yet.
+/// makes next (`servermon.cpp:84`, `serverget.cpp:290`, `serverchan.cpp:137`).
 #[derive(Debug)]
 struct OpEnd(Arc<OpEndState>);
 

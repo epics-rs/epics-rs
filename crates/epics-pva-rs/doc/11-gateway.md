@@ -183,7 +183,9 @@ A pattern or `ALIAS` target spelling `\(` `\)` `\|` `\{` `\}` `\+` or `\?`
 loads, as in p4p, with a warning naming the line: ca-gateway groups and
 alternates with the first three, and in p4p syntax each matches the
 character itself (a target keeps the backslash), so a `DENY` copied from
-a ca-gateway pvlist stops denying what it meant to.
+a ca-gateway pvlist stops denying what it meant to. A name an `ALIAS`
+target expands to nothing for is refused, as p4p refuses an empty
+upstream name.
 As in p4p, only a `#` first on a line starts a comment, and an ASL
 Python's `int` cannot read refuses the file (one past 32 bits takes the
 bound). `EVALUATION ORDER DENY, ALLOW` logs p4p's warning and changes

@@ -104,6 +104,7 @@ pub struct PvListSyntax {
     pub text: Text,
     pub empty_file: EmptyFile,
     pub host_lookup: HostLookup,
+    pub empty_upstream: EmptyUpstream,
 }
 
 impl PvListSyntax {
@@ -120,6 +121,7 @@ impl PvListSyntax {
         text: Text::Ascii,
         empty_file: EmptyFile::NoRules,
         host_lookup: HostLookup::AToIpAddr,
+        empty_upstream: EmptyUpstream::Served,
     };
     /// p4p's: `asl = int(parts[n] if len(parts)>n else '0')`
     /// (`asLib/pvlist.py`).
@@ -135,6 +137,7 @@ impl PvListSyntax {
         text: Text::Python,
         empty_file: EmptyFile::AllowAll,
         host_lookup: HostLookup::GetHostByName,
+        empty_upstream: EmptyUpstream::Refused,
     };
 }
 
@@ -198,6 +201,23 @@ impl HostLookup {
                 "DENY FROM host '{host}': cannot resolve"
             ))),
         }
+    }
+}
+
+/// What a name gets whose upstream name, the name or what an ALIAS target
+/// expands to for it, is empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyUpstream {
+    /// ca-gateway's: the match stands (`gateServer.cc:1576`).
+    Served,
+    /// p4p's: nothing, as `testChannel` and `makeChannel` refuse an empty
+    /// `usname` (`gw.py`).
+    Refused,
+}
+
+impl EmptyUpstream {
+    fn serves(self, upstream: &[u8]) -> bool {
+        self == Self::Served || !upstream.is_empty()
     }
 }
 
@@ -980,7 +1000,7 @@ pub struct PvListMatch {
 #[derive(Debug)]
 pub struct PvList {
     order: EvaluationOrder,
-    host_lookup: HostLookup,
+    syntax: PvListSyntax,
     deny_patterns: Vec<DenyPattern>,
     entries: Vec<PvListEntry>,
     grants: RuleIndex,
@@ -1158,7 +1178,7 @@ impl PvList {
         Self::from_rules(
             EvaluationOrder::default(),
             Vec::new(),
-            HostLookup::AToIpAddr,
+            PvListSyntax::CA_GATEWAY,
             Vec::new(),
         )
     }
@@ -1166,12 +1186,12 @@ impl PvList {
     fn from_rules(
         order: EvaluationOrder,
         entries: Vec<PvListEntry>,
-        host_lookup: HostLookup,
+        syntax: PvListSyntax,
         deny_patterns: Vec<DenyPattern>,
     ) -> Self {
         Self {
             order,
-            host_lookup,
+            syntax,
             deny_patterns,
             grants: RuleIndex::new(&entries, PvListEntry::is_grant),
             denies: RuleIndex::new(&entries, PvListEntry::is_global_deny),
@@ -1231,7 +1251,7 @@ impl PvList {
                 let tokens = std::mem::take(from_hosts);
                 for token in tokens {
                     // Off the runtime: `hostToIPAddr` blocks in `getaddrinfo`.
-                    let (lookup, host) = (self.host_lookup, token.clone());
+                    let (lookup, host) = (self.syntax.host_lookup, token.clone());
                     let ip = match tokio::task::spawn_blocking(move || lookup.address(&host)).await
                     {
                         Ok(ip) => ip,
@@ -1244,7 +1264,7 @@ impl PvList {
                             from_hosts.push(ip.to_string());
                             addresses.insert(token, ip.to_string());
                         }
-                        None => self.host_lookup.unresolved(&token)?,
+                        None => self.syntax.host_lookup.unresolved(&token)?,
                     }
                 }
             }
@@ -1252,7 +1272,7 @@ impl PvList {
         python_re::join_denies(&self.deny_patterns, &addresses)
             .map_err(BridgeError::GroupConfigError)?;
         let deny_patterns = std::mem::take(&mut self.deny_patterns);
-        *self = Self::from_rules(self.order, entries, self.host_lookup, deny_patterns);
+        *self = Self::from_rules(self.order, entries, self.syntax, deny_patterns);
         Ok(())
     }
 
@@ -1350,9 +1370,14 @@ impl PvList {
         {
             return None;
         }
-        self.grants
+        let granted = self
+            .grants
             .matching(&self.entries, name)
-            .find_map(|rule| self.entries[rule].grant(name))
+            .find_map(|rule| self.entries[rule].grant(name))?;
+        self.syntax
+            .empty_upstream
+            .serves(&granted.resolved_name)
+            .then_some(granted)
     }
 
     /// Host-aware name admission for downstream CA search/create
@@ -1467,12 +1492,7 @@ pub fn parse_pvlist(content: impl AsRef<[u8]>, syntax: PvListSyntax) -> BridgeRe
         .and_then(|()| joins.grants.refusal())
         .map_err(BridgeError::GroupConfigError)?;
 
-    Ok(PvList::from_rules(
-        order,
-        entries,
-        syntax.host_lookup,
-        joins.denies,
-    ))
+    Ok(PvList::from_rules(order, entries, syntax, joins.denies))
 }
 
 /// The rules' patterns as p4p joins them: the grants' into one, and the
@@ -3578,10 +3598,15 @@ mod tests {
 
     /// What the plain scan over every rule decides, as `PvList` decided
     /// before `RuleIndex`: the last matching ALLOW or ALIAS rule, refused
-    /// under ALLOW, DENY by any matching global DENY, and the hosts of every
-    /// matching DENY FROM rule.
+    /// under ALLOW, DENY by any matching global DENY and by the syntax's
+    /// [`EmptyUpstream`], and the hosts of every matching DENY FROM rule.
     fn scanned(list: &PvList, name: &[u8]) -> (Option<PvListMatch>, Vec<String>) {
-        let grant = list.entries.iter().rev().find_map(|e| e.grant(name));
+        let grant = list
+            .entries
+            .iter()
+            .rev()
+            .find_map(|e| e.grant(name))
+            .filter(|m| list.syntax.empty_upstream.serves(&m.resolved_name));
         let denied = list
             .entries
             .iter()
@@ -3927,6 +3952,19 @@ mod tests {
             let err = refusal(line);
             assert!(err.contains(why), "{line}: {err}");
         }
+    }
+
+    /// p4p serves no name whose upstream name is empty, as an ALIAS target
+    /// expanding to nothing makes it, and the rule still decides the name;
+    /// ca-gateway's match stands.
+    #[test]
+    fn only_p4p_refuses_a_name_its_alias_expands_to_nothing() {
+        let list = parse_p4p(".* ALLOW\nX(.*) ALIAS \\1").unwrap();
+        assert_eq!(served(&list, "X"), None);
+        assert_eq!(served(&list, "Xa"), Some(b"a".to_vec()));
+        assert_eq!(served(&list, "Y"), Some(b"Y".to_vec()));
+        let ca = parse_ca(".* ALLOW\nX\\(.*\\) ALIAS \\1").unwrap();
+        assert_eq!(served(&ca, "X"), Some(Vec::new()));
     }
 
     /// An ALIAS target naming a group inside a repeat that can run more than

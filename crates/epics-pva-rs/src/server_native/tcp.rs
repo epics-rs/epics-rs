@@ -1555,12 +1555,22 @@ impl Drop for MonitorFinishGuard {
 /// already a no-op for a task that ended on its own) — but gated on the
 /// op-instance id so a stale signal cannot evict a re-INIT'd op that
 /// reused the ioid (the ABA guard described on [`MonitorFinished`]).
-fn apply_monitor_finish(channels: &mut ChannelTable, fin: MonitorFinished) {
-    if let Some(mut ch) = channels.get_mut(&fin.sid)
-        && ch.ops().get(&fin.ioid).map(|op| op.monitor_op_id) == Some(fin.op_id)
-    {
-        ch.remove_op(fin.ioid);
-    }
+/// The subscriber is waited out first, as in [`apply_exec_finish`].
+async fn apply_monitor_finish(channels: &mut ChannelTable, fin: MonitorFinished) {
+    let Some(mut ch) = channels.get_mut(&fin.sid) else {
+        return;
+    };
+    let Some(op) = ch
+        .ops()
+        .get(&fin.ioid)
+        .filter(|op| op.monitor_op_id == fin.op_id)
+    else {
+        return;
+    };
+    // Its producer signalled after reserving its frame, or on ending with
+    // nothing owed, so this wait cannot depend on the writer.
+    all_ended(op.end_tasks().collect()).await;
+    ch.remove_op(fin.ioid);
 }
 
 /// in-flight state of a non-monitor (GET/PUT/RPC)
@@ -1759,11 +1769,13 @@ impl Drop for ExecFinishGuard {
 ///   reserves it as `last_request`). It keeps the unconditional
 ///   `last_request` rule and ignores `success`.
 ///
-/// In every case the reply has already been sent, so this is where the IOID —
-/// kept reserved until exactly this point so a re-INIT racing a slow source
-/// could not reuse it mid-reply — is finally freed (on removal) and the
-/// (now-inert) end guard is cleared (on return-to-Idle).
-fn apply_exec_finish(channels: &mut ChannelTable, fin: ExecFinished) {
+/// The task is waited out before either: it queues the signal just ahead of
+/// its frame, from its own thread, so the frame may not be queued yet, and a
+/// frame this loop sends next — the DESTROY_CHANNEL of a server-side close —
+/// would overtake it. Only then is the IOID, kept reserved until this point
+/// so a re-INIT racing a slow source could not reuse it mid-reply, freed (on
+/// removal) or the end guard cleared (on return-to-Idle).
+async fn apply_exec_finish(channels: &mut ChannelTable, fin: ExecFinished) {
     let Some(mut ch) = channels.get_mut(&fin.sid) else {
         return;
     };
@@ -1774,22 +1786,25 @@ fn apply_exec_finish(channels: &mut ChannelTable, fin: ExecFinished) {
     if let Some(s) = fin.scratch {
         ch.put_scratch = Some(s);
     }
-    let (matches, last_request, kind) = match ch.ops().get(&fin.ioid) {
-        Some(op) => (op.monitor_op_id == fin.op_id, op.last_request, op.kind),
-        None => return,
-    };
-    if !matches {
+    let Some(op) = ch
+        .ops()
+        .get(&fin.ioid)
+        .filter(|op| op.monitor_op_id == fin.op_id)
+    else {
         return;
-    }
-    let remove = match kind {
+    };
+    let remove = match op.kind {
         // GPR cleanup is gated on a
         // successful reply; an error reply keeps the op Idle with the sticky
         // last_request marker for a later EXEC.
-        OpKind::Get | OpKind::Put | OpKind::Rpc => last_request && fin.success,
+        OpKind::Get | OpKind::Put | OpKind::Rpc => op.last_request && fin.success,
         // GET_FIELD one-shot: removed once
         // the single reserved reply is out, regardless of status.
-        _ => last_request,
+        _ => op.last_request,
     };
+    // Its producer signalled after reserving its frame, or on ending with
+    // nothing owed, so this wait cannot depend on the writer.
+    all_ended(op.end_tasks().collect()).await;
     if remove {
         ch.remove_op(fin.ioid);
     } else if let Some(op) = ch.op_mut(&fin.ioid) {
@@ -6162,15 +6177,13 @@ pub(super) async fn handle_connection_io(
                     // DESTROY_REQUEST — gated on the op-instance id so a stale
                     // signal cannot evict a re-INIT'd op that reused the ioid.
                     //
-                    // Ordering: the guard enqueues this signal the instant the
-                    // task body's scope ends — right after the FINISH frame is
-                    // handed to the writer mpsc, strictly before the client can
-                    // receive that FINISH and send a fresh INIT. So the op is
-                    // already removed by the time any legitimate re-INIT of the
-                    // same ioid is read, and that re-INIT is accepted as fresh
-                    // rather than rejected on the duplicate-INIT fatal path.
+                    // Ordering: the guard enqueues this signal just before the
+                    // FINISH frame, so the op is already removed by the time any
+                    // legitimate re-INIT of the same ioid is read, and that
+                    // re-INIT is accepted as fresh rather than rejected on the
+                    // duplicate-INIT fatal path.
                     if let Some(fin) = fin_opt {
-                        apply_monitor_finish(&mut channels, fin);
+                        apply_monitor_finish(&mut channels, fin).await;
                     }
                     continue;
                 }
@@ -6181,7 +6194,7 @@ pub(super) async fn handle_connection_io(
                     // op-instance id so a stale signal cannot flip a re-INIT'd op
                     // (a `lastRequest` op was already removed and is a no-op here).
                     if let Some(fin) = exec_opt {
-                        apply_exec_finish(&mut channels, fin);
+                        apply_exec_finish(&mut channels, fin).await;
                     }
                     continue;
                 }
@@ -17293,7 +17306,8 @@ mod tests {
                 success: false,
                 scratch: None,
             },
-        );
+        )
+        .await;
         assert!(
             channels[&sid].ops().contains_key(&ioid),
             "stale completion (old op id) must not destroy the re-EXEC-able op"
@@ -17316,7 +17330,8 @@ mod tests {
                 success: true,
                 scratch: None,
             },
-        );
+        )
+        .await;
         assert!(
             !channels[&sid].ops().contains_key(&ioid),
             "the re-EXEC's reply must destroy the op (sticky last_request), \
@@ -19380,7 +19395,7 @@ mod tests {
             .recv()
             .await
             .expect("data task signals completion");
-        apply_exec_finish(&mut channels, fin);
+        apply_exec_finish(&mut channels, fin).await;
         assert!(
             !channels.get(&sid).unwrap().ops().contains_key(&ioid),
             "last-request GET op is removed once its response has been sent"
@@ -19420,7 +19435,7 @@ mod tests {
             .recv()
             .await
             .expect("data task signals completion");
-        apply_exec_finish(&mut channels, fin);
+        apply_exec_finish(&mut channels, fin).await;
         assert!(
             channels.get(&sid).unwrap().ops().contains_key(&ioid),
             "non-last-request GET EXEC keeps the op registered after completion"
@@ -22297,8 +22312,8 @@ mod tests {
     /// matching signal removes it and fires the terminal start edge once.
     /// Revert-verify: make `apply_monitor_finish` remove unconditionally
     /// (drop the op_id guard) and the first assertion fails.
-    #[test]
-    fn bfr12_apply_finish_ignores_stale_op_id() {
+    #[epics_macros_rs::epics_test]
+    async fn bfr12_apply_finish_ignores_stale_op_id() {
         let intro = three_field_intro();
         let starts = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let src: DynSource = Arc::new(Bfr12Source {
@@ -22317,7 +22332,8 @@ mod tests {
                 ioid,
                 op_id: op_id + 999,
             },
-        );
+        )
+        .await;
         assert!(
             channels[&sid].ops().contains_key(&ioid),
             "a stale op_id must NOT evict the live op (ABA guard)"
@@ -22329,7 +22345,7 @@ mod tests {
         );
 
         // Matching signal removes the op and fires the terminal edge once.
-        apply_monitor_finish(&mut channels, MonitorFinished { sid, ioid, op_id });
+        apply_monitor_finish(&mut channels, MonitorFinished { sid, ioid, op_id }).await;
         assert!(
             !channels[&sid].ops().contains_key(&ioid),
             "a matching op_id removes the op from ch.ops"
@@ -22346,8 +22362,8 @@ mod tests {
     /// `handle_op`) no longer trips and a re-INIT of the same ioid is
     /// accepted as a fresh operation. Revert-verify: skip the removal and
     /// `contains_key` stays true (pre-fix: re-INIT rejected as duplicate).
-    #[test]
-    fn bfr12_reinit_after_finish_accepted_as_fresh() {
+    #[epics_macros_rs::epics_test]
+    async fn bfr12_reinit_after_finish_accepted_as_fresh() {
         let intro = three_field_intro();
         let starts = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let src: DynSource = Arc::new(Bfr12Source {
@@ -22362,7 +22378,7 @@ mod tests {
             channels[&sid].ops().contains_key(&ioid),
             "precondition: a started monitor op trips the duplicate-INIT gate"
         );
-        apply_monitor_finish(&mut channels, MonitorFinished { sid, ioid, op_id });
+        apply_monitor_finish(&mut channels, MonitorFinished { sid, ioid, op_id }).await;
         assert!(
             !channels[&sid].ops().contains_key(&ioid),
             "after FINISH the ioid is free → a re-INIT is accepted as fresh, not duplicate"
@@ -22596,7 +22612,7 @@ mod tests {
         assert!(saw_finish, "source close emits a MONITOR FINISH frame");
 
         // Owner applies the signal: op removed, terminal Executing→Idle.
-        apply_monitor_finish(&mut channels, fin);
+        apply_monitor_finish(&mut channels, fin).await;
         assert!(
             !channels[&sid].ops().contains_key(&ioid),
             "owner removes the op from ch.ops on monitor finish"
@@ -24823,7 +24839,7 @@ mod bfr15_tests {
 
         // Owner applies the completion → op back to Idle, end guard cleared.
         let fin = exec_rx.recv().await.expect("ExecFinished signalled");
-        apply_exec_finish(&mut channels, fin);
+        apply_exec_finish(&mut channels, fin).await;
         assert_eq!(op_exec_state(&channels, sid, ioid), ExecState::Idle);
         assert!(!op_end_armed(&channels, sid, ioid));
         assert_eq!(get_calls.load(Ordering::SeqCst), 1);
@@ -24883,7 +24899,8 @@ mod bfr15_tests {
                 success: true,
                 scratch: None,
             },
-        );
+        )
+        .await;
         assert_eq!(
             op_exec_state(&channels, sid, ioid),
             ExecState::Executing,
@@ -24901,7 +24918,8 @@ mod bfr15_tests {
                 success: true,
                 scratch: None,
             },
-        );
+        )
+        .await;
         assert_eq!(op_exec_state(&channels, sid, ioid), ExecState::Idle);
     }
 
@@ -25065,7 +25083,7 @@ mod bfr15_tests {
         let early = tokio::time::timeout(Duration::from_millis(500), fin_rx.recv()).await;
         let signalled_before_reserving = matches!(early, Ok(Some(_)));
         if let Ok(Some(fin)) = early {
-            apply_exec_finish(&mut channels, fin);
+            apply_exec_finish(&mut channels, fin).await;
             assert!(
                 channels[&sid]
                     .ops()
@@ -25094,6 +25112,128 @@ mod bfr15_tests {
         }
     }
 
+    /// A task's finish signal is queued just ahead of its frame, from the
+    /// task's own thread, so the owner can apply the signal while the frame is
+    /// not queued yet. This producer is held off its frame on a latch: the
+    /// owner's handling of the signal must stay pending while it is held, and
+    /// once released, the owner sends a frame of its own, as a server-side
+    /// close sends DESTROY_CHANNEL. Returns what reached the wire.
+    async fn wire_after_a_held_off_finish(
+        kind: OpKind,
+        last_request: bool,
+        success: bool,
+    ) -> Vec<Vec<u8>> {
+        let (sid, ioid) = (5u32, 77u32);
+        let (srv_tx, mut wire_rx, _budget, _subscribers) = SrvTx::channel(8, 1 << 20);
+        let chan_tx = ChannelTx::new(
+            srv_tx,
+            crate::server_native::peers::ChannelStat::new(String::new()),
+        );
+
+        let mut op =
+            non_monitor_op_state(std::sync::Arc::new(FieldDesc::Variant), kind, BitSet::new());
+        op.exec_state = ExecState::Executing;
+        op.last_request = last_request;
+        let op_id = op.monitor_op_id;
+        let (end, state) = OpEnd::new();
+        if kind == OpKind::Monitor {
+            op.monitor_end = Some(Arc::new(end));
+        } else {
+            op.data_task_end = Some(Arc::new(end));
+        }
+
+        let (exec_tx, mut exec_rx) = mpsc::unbounded_channel();
+        let (monitor_tx, mut monitor_rx) = mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let producer_tx = chan_tx.clone();
+        let producer = std::thread::spawn(move || {
+            let body = Box::pin(async move {
+                if kind == OpKind::Monitor {
+                    let _ = monitor_tx.send(MonitorFinished { sid, ioid, op_id });
+                } else {
+                    let _ = exec_tx.send(ExecFinished {
+                        sid,
+                        ioid,
+                        op_id,
+                        success,
+                        scratch: None,
+                    });
+                }
+                let _ = release_rx.recv();
+                producer_tx.send(vec![1u8]).await.expect("the reply fits");
+            });
+            futures_util::FutureExt::now_or_never(UntilEnd::new(body, state))
+                .expect("the producer ends in its one poll");
+        });
+
+        let mut channels = ChannelTable::new();
+        channels.insert(
+            sid,
+            ChannelState::detached(ChannelOpen {
+                name: "dut".into(),
+                cid: 0,
+                sid,
+                introspection: Some(std::sync::Arc::new(FieldDesc::Variant)),
+                source: Arc::new(crate::server_native::SharedSource::new()),
+                stat: crate::server_native::peers::ChannelStat::new(String::new()),
+                open_cred: Arc::new(ClientCredentials::anonymous(TEST_PEER)),
+            })
+            .with_ops(HashMap::from([(ioid, op)])),
+        );
+
+        let mut apply: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> =
+            if kind == OpKind::Monitor {
+                let fin = monitor_rx.recv().await.expect("the finish signal");
+                Box::pin(apply_monitor_finish(&mut channels, fin))
+            } else {
+                let fin = exec_rx.recv().await.expect("the finish signal");
+                Box::pin(apply_exec_finish(&mut channels, fin))
+            };
+        assert!(
+            futures_util::FutureExt::now_or_never(apply.as_mut()).is_none(),
+            "the finish is applied while its producer still holds the frame"
+        );
+        release_tx
+            .send(())
+            .expect("the producer waits on the latch");
+        apply.await;
+        chan_tx
+            .send(vec![2u8])
+            .await
+            .expect("the owner's frame fits");
+        producer.join().expect("the producer thread");
+
+        let mut wire = Vec::new();
+        for _ in 0..2 {
+            wire.push(wire_rx.recv().await.expect("a frame").into_frame());
+        }
+        wire
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn an_error_reply_signalled_ahead_of_its_frame_precedes_the_owners_next_frame() {
+        assert_eq!(
+            wire_after_a_held_off_finish(OpKind::Put, false, false).await,
+            [vec![1u8], vec![2u8]]
+        );
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_last_reply_signalled_ahead_of_its_frame_precedes_the_owners_next_frame() {
+        assert_eq!(
+            wire_after_a_held_off_finish(OpKind::Get, true, true).await,
+            [vec![1u8], vec![2u8]]
+        );
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_finish_signalled_ahead_of_its_frame_precedes_the_owners_next_frame() {
+        assert_eq!(
+            wire_after_a_held_off_finish(OpKind::Monitor, false, false).await,
+            [vec![1u8], vec![2u8]]
+        );
+    }
+
     /// pvxs `ServerGPR::doReply`
     /// (serverget.cpp:86-116) returns an executing GPR op to `Idle` on an ERROR
     /// reply WITHOUT cleanup — `lastRequest` stays sticky for a later EXEC — and
@@ -25103,8 +25243,8 @@ mod bfr15_tests {
     /// rejected PUT that pvxs would have kept alive. The completion signal now
     /// carries reply success; an error completion must preserve the Idle op and
     /// a later success completion must remove it.
-    #[test]
-    fn last_request_gpr_error_completion_keeps_op_idle_then_success_removes() {
+    #[epics_macros_rs::epics_test]
+    async fn last_request_gpr_error_completion_keeps_op_idle_then_success_removes() {
         let (sid, ioid) = (3u32, 88u32);
         let source: DynSource = Arc::new(crate::server_native::SharedSource::new());
         let mut op = non_monitor_op_state(
@@ -25144,7 +25284,8 @@ mod bfr15_tests {
                 success: false,
                 scratch: None,
             },
-        );
+        )
+        .await;
         {
             let op = &channels[&sid].ops()[&ioid];
             assert_eq!(
@@ -25172,7 +25313,8 @@ mod bfr15_tests {
                 success: true,
                 scratch: None,
             },
-        );
+        )
+        .await;
         assert!(
             !channels[&sid].ops().contains_key(&ioid),
             "a SUCCESSFUL last-request reply removes the op (serverget.cpp:111-114)"
@@ -25185,8 +25327,8 @@ mod bfr15_tests {
     /// ONLY to GPR kinds; a naive `last_request && success` for all kinds would
     /// leak a failed introspection's reserved IOID. Lock the kind distinction:
     /// an error completion of a GET_FIELD op still frees it.
-    #[test]
-    fn get_field_one_shot_removed_on_error_completion() {
+    #[epics_macros_rs::epics_test]
+    async fn get_field_one_shot_removed_on_error_completion() {
         let (sid, ioid) = (4u32, 90u32);
         let source: DynSource = Arc::new(crate::server_native::SharedSource::new());
         let mut op = non_monitor_op_state(
@@ -25227,7 +25369,8 @@ mod bfr15_tests {
                 success: false,
                 scratch: None,
             },
-        );
+        )
+        .await;
         assert!(
             !channels[&sid].ops().contains_key(&ioid),
             "GET_FIELD one-shot is removed on every terminal reply, even an error"
@@ -25710,6 +25853,164 @@ mod tx_byte_budget_tests {
             .await
             .expect("the owed reply gives up with the writer");
         ended.await;
+    }
+
+    /// A finish is applied while the client reads nothing: the reply takes
+    /// its room in the writer before its finish is queued, so waiting out the
+    /// producer needs no room the client would have to make.
+    #[epics_macros_rs::epics_test]
+    async fn a_finish_is_applied_while_the_client_reads_nothing() {
+        use futures_util::future::poll_immediate;
+        let (sid, ioid) = (5u32, 77u32);
+        let (srv_tx, mut wire_rx, _budget, _subscribers) = SrvTx::channel(1, 1 << 20);
+        let tx = ChannelTx::new(
+            srv_tx,
+            crate::server_native::peers::ChannelStat::new(String::new()),
+        );
+        tx.send(vec![0u8])
+            .await
+            .expect("the filler takes the only slot");
+        let mut op = non_monitor_op_state(
+            std::sync::Arc::new(FieldDesc::Variant),
+            OpKind::Put,
+            BitSet::new(),
+        );
+        op.exec_state = ExecState::Executing;
+        let op_id = op.monitor_op_id;
+        let (fin_tx, mut fin_rx) = mpsc::unbounded_channel();
+        let guard = ExecFinishGuard::new(
+            fin_tx,
+            ExecFinished {
+                sid,
+                ioid,
+                op_id,
+                success: false,
+                scratch: None,
+            },
+        );
+        let reply_tx = tx.clone();
+        let (end, state) = OpEnd::new();
+        let body: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+            Box::pin(async move { guard.reply(&reply_tx, vec![1u8], true).await });
+        let mut producer = std::pin::pin!(UntilEnd::new(body, state));
+        op.data_task_end = Some(Arc::new(end));
+        let mut channels = ChannelTable::new();
+        channels.insert(
+            sid,
+            ChannelState::detached(ChannelOpen {
+                name: "dut".into(),
+                cid: 0,
+                sid,
+                introspection: Some(std::sync::Arc::new(FieldDesc::Variant)),
+                source: Arc::new(crate::server_native::SharedSource::new()),
+                stat: crate::server_native::peers::ChannelStat::new(String::new()),
+                open_cred: Arc::new(ClientCredentials::anonymous(TEST_PEER)),
+            })
+            .with_ops(std::collections::HashMap::from([(ioid, op)])),
+        );
+
+        assert!(poll_immediate(producer.as_mut()).await.is_none());
+        let fin = match fin_rx.try_recv() {
+            Ok(fin) => fin,
+            Err(_) => {
+                assert_eq!(
+                    wire_rx.recv().await.map(Outbound::into_frame),
+                    Some(vec![0u8]),
+                    "the writer gets the filler out"
+                );
+                assert!(poll_immediate(producer.as_mut()).await.is_some());
+                fin_rx.try_recv().expect("the finish rides with the reply")
+            }
+        };
+        {
+            let mut apply = std::pin::pin!(apply_exec_finish(&mut channels, fin));
+            let applied = poll_immediate(apply.as_mut()).await.is_some() || {
+                let _ = poll_immediate(producer.as_mut()).await;
+                poll_immediate(apply.as_mut()).await.is_some()
+            };
+            assert!(
+                applied,
+                "applying a finish waits for room in a writer the client does not drain"
+            );
+        }
+        assert_eq!(
+            channels[&sid].ops().get(&ioid).map(|op| op.exec_state),
+            Some(ExecState::Idle)
+        );
+        assert_eq!(
+            wire_rx.try_recv().ok().map(Outbound::into_frame),
+            Some(vec![1u8]),
+            "the reply is queued"
+        );
+    }
+
+    /// [`a_finish_is_applied_while_the_client_reads_nothing`] for a MONITOR
+    /// subscriber the writer hosts: once its FINISH is out of the subscriber,
+    /// the writer is stuck writing it and polls no subscriber again.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_finish_is_applied_while_the_client_reads_nothing() {
+        use futures_util::future::poll_immediate;
+        let (sid, ioid) = (5u32, 77u32);
+        let (srv_tx, rx, _budget, subscribers) = SrvTx::channel(8, 64);
+        let mut queues = WriterQueues::new(rx, subscribers);
+        let tx = ChannelTx::new(
+            srv_tx,
+            crate::server_native::peers::ChannelStat::new(String::new()),
+        );
+        tx.send(vec![0u8; 60]).await.expect("most of the budget");
+        let mut op = non_monitor_op_state(
+            std::sync::Arc::new(FieldDesc::Variant),
+            OpKind::Monitor,
+            BitSet::new(),
+        );
+        let op_id = op.monitor_op_id;
+        let (fin_tx, mut fin_rx) = mpsc::unbounded_channel();
+        let (end, ()) = tx
+            .send_hosting(b"i".to_vec(), |tx| {
+                let mut guard =
+                    MonitorFinishGuard::new(fin_tx, MonitorFinished { sid, ioid, op_id });
+                let task = async move { guard.reply(&tx, vec![2u8; 30]).await };
+                (task, ())
+            })
+            .await;
+        op.monitor_end = Some(Arc::new(end));
+        let mut channels = ChannelTable::new();
+        channels.insert(
+            sid,
+            ChannelState::detached(ChannelOpen {
+                name: "dut".into(),
+                cid: 0,
+                sid,
+                introspection: Some(std::sync::Arc::new(FieldDesc::Variant)),
+                source: Arc::new(crate::server_native::SharedSource::new()),
+                stat: crate::server_native::peers::ChannelStat::new(String::new()),
+                open_cred: Arc::new(ClientCredentials::anonymous(TEST_PEER)),
+            })
+            .with_ops(std::collections::HashMap::from([(ioid, op)])),
+        );
+
+        let mut batch = WriteBatch::default();
+        let first = queues.rx.try_recv().ok();
+        queues.fill(first, &mut batch).await;
+        assert_eq!(batch.frames(), vec![vec![0u8; 60], b"i".to_vec()]);
+        let fin = match fin_rx.try_recv() {
+            Ok(fin) => fin,
+            Err(_) => {
+                drop(std::mem::take(&mut batch));
+                queues.poll_subscribers().await;
+                queues.fill(None, &mut batch).await;
+                assert_eq!(batch.frames(), vec![vec![2u8; 30]]);
+                fin_rx.try_recv().expect("the finish rides with the FINISH")
+            }
+        };
+        {
+            let mut apply = std::pin::pin!(apply_monitor_finish(&mut channels, fin));
+            assert!(
+                poll_immediate(apply.as_mut()).await.is_some(),
+                "applying a finish waits for the writer to poll its subscriber"
+            );
+        }
+        assert!(channels[&sid].ops().get(&ioid).is_none());
     }
 
     /// [`an_ended_reply_waits_for_room_in_a_full_writer_queue`] for a

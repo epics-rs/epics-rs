@@ -8,7 +8,7 @@
 //! through a per-entry tokio broadcast channel so multiple downstream
 //! clients share one upstream subscription.
 
-// RTEMS-EXEC-MODEL-ALLOW(25): checked to pass on the exec backend under
+// RTEMS-EXEC-MODEL-ALLOW(24): checked to pass on the exec backend under
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
 // --features pva-gateway` (the gateway's spawns/timers ride the runtime::task
 // seam; 678 run, 678 passed on this tree). The default exec-backend gate omits
@@ -41,7 +41,7 @@ use epics_pva_rs::server_native::source::{
     SourceRead,
 };
 
-use super::channel_cache::{AbortOnDrop, ChannelCache, Delivery};
+use super::channel_cache::{ChannelCache, Subscribed};
 use super::error::GwError;
 use crate::acf_inp::{InpClient, PolicyPublisher};
 use crate::match_lane::MatchLane;
@@ -62,116 +62,6 @@ fn upstream_read(read: MarkedRead) -> SourceRead {
     match read.marked {
         Some(marked) => SourceRead::marked_bits(read.value, read.desc, marked),
         None => SourceRead::from(read.value),
-    }
-}
-
-/// Raw upstream MONITOR DATA body bytes flowing through the
-/// per-entry broadcast channel. `body` is the wire-format
-/// `changed | value | overrun` triplet refcount-shared via `Bytes`.
-#[derive(Debug, Clone)]
-pub struct RawEvent {
-    pub body: bytes::Bytes,
-    pub byte_order: epics_pva_rs::proto::ByteOrder,
-    /// when set, this event signals an upstream descriptor
-    /// change. The body is meaningless under the downstream's
-    /// original INIT descriptor — the downstream wire layer must
-    /// emit `MONITOR FINISH` rather than forwarding the body bytes,
-    /// because they were encoded for the new (incompatible)
-    /// upstream descriptor.
-    pub type_changed: bool,
-    /// When set, this event is a rights-change marker
-    /// ([`epics_pva_rs::server_native::RawMonitorEvent::rights_changed`]);
-    /// the body is meaningless.
-    pub rights_changed: bool,
-    /// The introspection `body` is encoded against; `None` on a boundary.
-    pub intro: Option<Arc<FieldDesc>>,
-}
-
-/// The frame a subscriber gets after the gateway fanout dropped events under
-/// its OWN backpressure (a tokio `broadcast::Lagged`) — a **re-frame** of the
-/// channel's merged snapshot, never the next delta.
-///
-/// pva2pva does not forward a delta across a downstream overflow. The
-/// `MonitorUser` enters overflow and folds every dropped event into one
-/// coalesced element (`moncache.cpp:156-174`):
-///
-/// ```text
-/// overrun |= lastelem->overrun            // upstream overflows
-/// overrun |= changed & lastelem->changed  // downstream overflows
-/// changed |= lastelem->changed            // ACCUMULATE the changed bits
-/// value.copyUnchecked(lastelem->value, lastelem->changed)
-/// ```
-///
-/// The changed BITS accumulate and the VALUES come from the merged element,
-/// so a transition that happened only in a dropped event — an alarm going
-/// MAJOR — still reaches the client. Forwarding the next event's delta
-/// unchanged loses exactly that: the next event marks only ITS OWN leaves, and
-/// on the raw path carries only its own bytes, so the alarm transition is gone
-/// from the wire for good.
-///
-/// The broadcast ring has overwritten the dropped events, so their individual
-/// changed bitsets are unrecoverable — but their EFFECT is not: the channel
-/// cache's `latest` is the merge of every upstream event
-/// ([`crate::pva_gateway::channel_cache::UpstreamEntry::snapshot`], the same whole-structure element a monitor seed
-/// is built from). Re-framing from it delivers every accumulated value with
-/// every leaf marked changed — a superset of pva2pva's accumulated bitset, and
-/// the same values. No transition can be lost, and the subscriber needs no
-/// "next delta is special" state to carry the loss forward.
-///
-/// The overrun bitset flags every leaf: after a drop, any leaf may have taken
-/// an intermediate value the subscriber never saw. That is pva2pva's
-/// `overrun |= changed & lastelem->changed` under a full changed set, and the
-/// conservative direction — it can over-report "you may have missed a value",
-/// never hide a real loss.
-fn reframe_raw_body_after_lag(
-    value: &PvField,
-    desc: &FieldDesc,
-    order: epics_pva_rs::proto::ByteOrder,
-) -> Option<bytes::Bytes> {
-    use epics_pva_rs::proto::BitSet;
-    // pva2pva's "all changed" is the root bit (`elem->changedBitSet->set(0)`,
-    // moncache.cpp:304-312). Our encoder cannot emit bit 0 (it trims to leaves,
-    // as pvxs's `Value::mark` does), so the decodable equivalent is the
-    // canonical FULL leaf set — the identical rule `SourceRead { marked: None }`
-    // frames a seed with. Select every bit, canonicalise to the leaves.
-    let mut all = BitSet::new();
-    for b in 0..desc.total_bits() {
-        all.set(b);
-    }
-    let changed = epics_pva_rs::pvdata::encode::canonical_changed_bitset(desc, &all);
-    if changed.is_empty() {
-        return None;
-    }
-    let mut body = Vec::new();
-    changed.write_into(order, &mut body);
-    epics_pva_rs::pvdata::encode::encode_pv_field_with_bitset(
-        value, desc, &changed, 0, order, &mut body,
-    );
-    // overrun == changed: every leaf of the re-framed structure may have had an
-    // unobserved intermediate value across the dropped range.
-    changed.write_into(order, &mut body);
-    Some(bytes::Bytes::from(body))
-}
-
-/// Lost-leaf paths to record in a cooked [`epics_pva_rs::server_native::source::MonitorUpdate::overrun`] after a
-/// fanout broadcast lag — the port's own loss accounting, mirroring pva2pva
-/// unioning the surviving element's changed leaves into the overrun bitset on
-/// downstream overflow (`overrun |= changed & lastelem->changed`,
-/// epics-base/modules/pva2pva/p2pApp/moncache.cpp:160-168). The cooked gateway
-/// fanout re-encodes the whole value (changed = full selection mask) on every
-/// event, so a dropped intermediate may have moved any leaf; the surviving
-/// snapshot's changed leaves are therefore the value's own leaves, named here
-/// as top-level fields. A non-structure value (no gateway PV produces one)
-/// reports no overrun.
-///
-/// Unlike `reframe_raw_body_after_lag`, which writes into the raw body the
-/// forwarder puts on the wire, this set stays SERVER-SIDE: every cooked MONITOR
-/// DATA frame ends in a hard-empty overrun bitset, as pvxs's does
-/// (`servermon.cpp:174-176`). See `MonitorUpdate::overrun`.
-fn value_overrun_paths(value: &PvField) -> Vec<String> {
-    match value {
-        PvField::Structure(s) => s.fields.iter().map(|(k, _)| k.clone()).collect(),
-        _ => Vec::new(),
     }
 }
 
@@ -888,7 +778,7 @@ impl GatewayChannelSource {
         self.cache.entry_count().await
     }
 
-    /// Diagnostic: live subscribe-bridge tasks.
+    /// Diagnostic: open downstream monitors.
     pub fn live_subscribers(&self) -> usize {
         self.subscriber_count.load(Ordering::Relaxed)
     }
@@ -943,91 +833,24 @@ impl GatewayChannelSource {
         // encodes the START frame through the regular path even on the
         // raw path) and emitted by the server — NOT replayed into this
         // raw stream. pva2pva moncache.cpp:285-311 delivers `lastelem`
-        // once on start(); `subscribe_raw` takes the seed and the receiver
-        // together, so no event is in both.
+        // once on start(); `subscribe_raw` takes the seed and registers the
+        // queue together, so no event is in both.
         let gate = self.policy.gate.clone();
-        let (initial_decoded, initial_order, mut bcast) = cache
-            .subscribe_raw(name, pv_request, self.connect_timeout, || {
-                gate.acl_version()
-            })
+        let Subscribed {
+            seed,
+            updates,
+            rights_at,
+        } = cache
+            .subscribe_raw(
+                name,
+                pv_request,
+                self.connect_timeout,
+                || gate.acl_version(),
+                queue_size as usize,
+            )
             .await
             .map_err(monitor_refusal)?;
-        let rights_at = bcast.rights_at();
-        // The monitor's own queue, as pvxs sizes one by its queueSize
-        // (`servermon.cpp:533-543`): the forwarder never waits on the
-        // downstream, so an overload squashes here and nowhere behind it.
-        let (outbox, ring) = MonitorRing::bounded(queue_size as usize);
-        let forwarder = cache.reactor().spawn(async move {
-            let _slot = slot;
-            // updates-only: the cached snapshot is delivered once via the
-            // SubscriptionSeed seed, not replayed here.
-            // The byte order of a boundary marker: the one the upstream is
-            // speaking, refreshed on every event.
-            let mut order = initial_order.unwrap_or(epics_pva_rs::proto::ByteOrder::Little);
-            loop {
-                let out = match bcast.next().await {
-                    Delivery::Event(ev) => {
-                        order = ev.byte_order;
-                        epics_pva_rs::server_native::RawMonitorEvent {
-                            body_bytes: ev.body,
-                            byte_order: ev.byte_order,
-                            type_changed: ev.type_changed,
-                            rights_changed: ev.rights_changed,
-                            intro: ev.intro,
-                        }
-                    }
-                    // Events dropped under this receiver's own backpressure.
-                    // Close the loss HERE, from the channel's merged snapshot —
-                    // the delta that arrives next carries neither the dropped
-                    // events' changed bits nor (on this raw path) their bytes,
-                    // so forwarding it loses an alarm transition that happened
-                    // only in a dropped event. See [`reframe_raw_body_after_lag`].
-                    Delivery::Resync {
-                        seed,
-                        desc,
-                        order: resync_order,
-                    } => {
-                        order = resync_order;
-                        // The dropped events may have held a rights change:
-                        // the re-frame is judged under the rights now.
-                        if !outbox.post(
-                            epics_pva_rs::server_native::RawMonitorEvent::rights_change(),
-                            false,
-                        ) {
-                            return;
-                        }
-                        let Some(body) = reframe_raw_body_after_lag(&seed.value, &desc, order)
-                        else {
-                            continue;
-                        };
-                        epics_pva_rs::server_native::RawMonitorEvent {
-                            body_bytes: body,
-                            byte_order: order,
-                            type_changed: false,
-                            rights_changed: false,
-                            intro: Some(desc),
-                        }
-                    }
-                    Delivery::Boundary => epics_pva_rs::server_native::RawMonitorEvent {
-                        body_bytes: bytes::Bytes::new(),
-                        byte_order: order,
-                        type_changed: true,
-                        rights_changed: false,
-                        intro: None,
-                    },
-                    Delivery::Closed => return,
-                };
-                // type-change marker is end-of-stream.
-                let end = out.type_changed;
-                if !outbox.post(out, false) || end {
-                    return;
-                }
-            }
-        });
-        // The ring owns its forwarder, which otherwise learns the monitor
-        // closed only at its next post, never for a PV that stops posting.
-        let ring = ring.holding(AbortOnDrop(forwarder.abort_handle()));
-        Ok(Some((initial_decoded, ring, rights_at)))
+        Ok(Some((seed, updates.holding(slot), rights_at)))
     }
 
     /// Internal typed-subscribe helper. Routes `subscribe`,
@@ -1049,90 +872,33 @@ impl GatewayChannelSource {
             return Ok(None);
         };
         let gate = self.policy.gate.clone();
-        let (initial, mut bcast_rx) = cache
-            .subscribe(name, pv_request, self.connect_timeout, || {
-                gate.acl_version()
-            })
+        let Subscribed {
+            seed,
+            updates,
+            rights_at,
+        } = cache
+            .subscribe(
+                name,
+                pv_request,
+                self.connect_timeout,
+                || gate.acl_version(),
+                queue_size as usize,
+                item,
+            )
             .await
             .map_err(monitor_refusal)?;
-        let rights_at = bcast_rx.rights_at();
-        // The monitor's own queue: see `subscribe_raw_inner`.
-        let (outbox, ring) = MonitorRing::bounded(queue_size as usize);
-        let forwarder = cache.reactor().spawn(async move {
-            let _slot = slot;
-            // updates-only: the connect-time `initial` snapshot is
-            // returned as the SubscriptionSeed seed and emitted by the
-            // server, NOT replayed into this stream (double-seed fix).
-            loop {
-                let update = match bcast_rx.next().await {
-                    Delivery::Event(update) => update,
-                    // Drops under this receiver's backpressure. Close the loss
-                    // HERE, by re-framing the channel's merged snapshot — the
-                    // same rule as the raw path ([`reframe_raw_body_after_lag`]),
-                    // and the same rule a monitor seed follows: a frame built
-                    // from `latest` declares the WHOLE structure. The next
-                    // event's delta marks only its own leaves, so forwarding it
-                    // would drop the changed bits of everything the dropped
-                    // events moved — an alarm transition among them.
-                    //
-                    // The lost leaves are also recorded in the cooked `overrun`
-                    // set, which stays SERVER-SIDE: the cooked DATA frame ends in
-                    // pvxs's hard-empty overrun bitset (`servermon.cpp:174-176`),
-                    // so only a downstream on the raw path sees overrun bits.
-                    Delivery::Resync { seed, .. } => {
-                        // As on the raw path: the dropped events may have
-                        // held a rights change.
-                        if let Some(marker) =
-                            item(epics_pva_rs::server_native::MonitorUpdate::rights_change())
-                            && !outbox.post(marker, false)
-                        {
-                            return;
-                        }
-                        resynced_update(seed)
-                    }
-                    Delivery::Boundary => epics_pva_rs::server_native::MonitorUpdate::type_change(),
-                    Delivery::Closed => return,
-                };
-                // A `type_changed` boundary is the last event the decoded
-                // stream carries: forward it so the server emits MONITOR
-                // FINISH, then end the forwarder.
-                let end = update.type_changed;
-                if let Some(item) = item(update)
-                    && !outbox.post(item, false)
-                {
-                    return;
-                }
-                if end {
-                    return;
-                }
-            }
-        });
-        let ring = ring.holding(AbortOnDrop(forwarder.abort_handle()));
-        Ok(Some((initial, ring, rights_at)))
+        Ok(Some((seed, updates.holding(slot), rights_at)))
     }
 }
 
 /// A monitor's place in `max_subscribers`, taken before its upstream lookup
-/// and held by its forwarder: given back when the open is refused or
-/// cancelled, or when the forwarder's future drops, whether it ran to an end
-/// or was aborted before its first poll.
+/// and held by its queue: given back when the open is refused or cancelled,
+/// or when the monitor drops its queue.
 struct SubscriberSlot(Arc<AtomicUsize>);
 
 impl Drop for SubscriberSlot {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-/// The decoded stream's re-frame of `seed`, the merged snapshot a lagging
-/// forwarder resumes from (see the cooked forwarder in `subscribe_inner`).
-fn resynced_update(seed: SourceRead) -> epics_pva_rs::server_native::MonitorUpdate {
-    epics_pva_rs::server_native::MonitorUpdate {
-        overrun: value_overrun_paths(&seed.value),
-        value: seed.value.into(),
-        marked: None,
-        type_changed: false,
-        rights_changed: false,
     }
 }
 
@@ -2293,11 +2059,11 @@ mod tests {
         }
     }
 
-    /// A monitor closed on a PV that never posts again ends its forwarder:
-    /// its subscriber slot frees and the cache entry stops being retained
-    /// by it, on the decoded and the raw path alike.
+    /// A monitor closed on a PV that never posts again gives back its
+    /// subscriber slot and stops retaining the cache entry as it closes, on
+    /// the decoded and the raw path alike.
     #[tokio::test]
-    async fn closing_a_monitor_on_a_quiet_pv_ends_its_forwarder() {
+    async fn closing_a_monitor_on_a_quiet_pv_gives_back_its_slot() {
         let src = make_source();
         for raw in [false, true] {
             src.cache.insert_test_entry("Q:PV").await;
@@ -2307,15 +2073,9 @@ mod tests {
                 src.subscribe(b"Q:PV").await.map(drop)
             };
             assert!(stream.is_some(), "raw {raw}");
-            let deadline =
-                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-            while src.live_subscribers() > 0 {
-                assert!(
-                    Instant::now() < deadline,
-                    "a closed monitor's forwarder kept its slot (raw {raw})"
-                );
-                epics_base_rs::runtime::task::sleep(Duration::from_millis(20)).await;
-            }
+            assert_eq!(src.live_subscribers(), 0, "raw {raw}");
+            let entry = src.cache.peek("Q:PV").await.expect("the entry");
+            assert_eq!(entry.subscriber_count(), 0, "raw {raw}");
         }
     }
 
@@ -4122,99 +3882,9 @@ ASG(DEFAULT) {
         assert_eq!(pooled(&src), ["alice"]);
     }
 
-    // ---- re-framing a lagged subscriber from the merged snapshot -------
-
     use epics_pva_rs::proto::{BitSet, ByteOrder};
     use epics_pva_rs::pvdata::encode::decode_pv_field_with_bitset;
     use epics_pva_rs::pvdata::{ScalarType, ScalarValue};
-
-    /// R19-44: the frame a lagged subscriber gets is a RE-FRAME of the merged
-    /// snapshot — every leaf present, every leaf marked changed — not the next
-    /// delta. This is the boundary the defect lived on: a leaf that moved ONLY
-    /// in a dropped event (an alarm going MAJOR) must still reach the client,
-    /// and a delta cannot carry it (pva2pva accumulates the changed bits and
-    /// copies the merged values instead, `moncache.cpp:156-174`).
-    #[test]
-    fn lag_reframes_every_leaf_of_the_merged_snapshot() {
-        // Structure { a: Int, b: Int }: bit 0 = struct, bit 1 = a, bit 2 = b.
-        let desc = FieldDesc::Structure {
-            struct_id: String::new(),
-            fields: vec![
-                ("a".to_string(), FieldDesc::Scalar(ScalarType::Int)),
-                ("b".to_string(), FieldDesc::Scalar(ScalarType::Int)),
-            ]
-            .into(),
-        };
-        // The merged snapshot: `b` moved in an event this subscriber never saw.
-        let merged = {
-            let mut s = epics_pva_rs::pvdata::PvStructure::new("");
-            s.fields
-                .push(("a".to_string(), PvField::Scalar(ScalarValue::Int(7))));
-            s.fields
-                .push(("b".to_string(), PvField::Scalar(ScalarValue::Int(9))));
-            PvField::Structure(s)
-        };
-
-        let body =
-            reframe_raw_body_after_lag(&merged, &desc, ByteOrder::Little).expect("re-framed body");
-
-        let mut cur = std::io::Cursor::new(body.as_ref());
-        let changed = BitSet::decode(&mut cur, ByteOrder::Little).expect("changed");
-        assert!(
-            changed.get(1) && changed.get(2),
-            "every leaf is marked changed"
-        );
-        let decoded =
-            decode_pv_field_with_bitset(&desc, &changed, 0, &mut cur, ByteOrder::Little).unwrap();
-        assert_eq!(
-            decoded, merged,
-            "the dropped events' values ride the re-frame; a delta would carry only its own leaf"
-        );
-
-        // Loss is still signalled: after a drop any leaf may have taken an
-        // intermediate value the subscriber never observed.
-        let overrun = BitSet::decode(&mut cur, ByteOrder::Little).expect("overrun");
-        assert!(
-            overrun.get(1) && overrun.get(2),
-            "every re-framed leaf is flagged overrun: {overrun:?}"
-        );
-    }
-
-    /// A scalar channel has one leaf and no struct bit — the same rule, on the
-    /// degenerate shape.
-    #[test]
-    fn lag_reframes_a_scalar_channel() {
-        let desc = FieldDesc::Scalar(ScalarType::Double);
-        let value = PvField::Scalar(ScalarValue::Double(42.0));
-
-        let body =
-            reframe_raw_body_after_lag(&value, &desc, ByteOrder::Little).expect("re-framed body");
-
-        let mut cur = std::io::Cursor::new(body.as_ref());
-        let changed = BitSet::decode(&mut cur, ByteOrder::Little).expect("changed");
-        assert!(changed.get(0), "the scalar leaf is marked changed");
-        let decoded =
-            decode_pv_field_with_bitset(&desc, &changed, 0, &mut cur, ByteOrder::Little).unwrap();
-        assert_eq!(decoded, value);
-        let overrun = BitSet::decode(&mut cur, ByteOrder::Little).expect("overrun");
-        assert!(overrun.get(0), "the lost intermediate values are flagged");
-    }
-
-    #[test]
-    fn value_overrun_paths_lists_struct_top_fields() {
-        let mut s = epics_pva_rs::pvdata::PvStructure::new("epics:nt/NTScalar:1.0");
-        s.fields.push((
-            "value".to_string(),
-            PvField::Scalar(ScalarValue::Double(1.0)),
-        ));
-        s.fields
-            .push(("alarm".to_string(), PvField::Scalar(ScalarValue::Int(0))));
-        let paths = value_overrun_paths(&PvField::Structure(s));
-        assert_eq!(paths, vec!["value".to_string(), "alarm".to_string()]);
-
-        // A non-structure value reports no overrun (no gateway PV produces one).
-        assert!(value_overrun_paths(&PvField::Scalar(ScalarValue::Double(1.0))).is_empty());
-    }
 
     async fn next_value(
         rx: &mut MonitorRing<epics_pva_rs::server_native::MonitorUpdate>,
@@ -4240,9 +3910,8 @@ ASG(DEFAULT) {
 
     /// A downstream monitor never delivers an update older than, or equal
     /// to, one it already delivered. A slow consumer leaves both monitors'
-    /// one-deep queues squashing, and their forwarders lagging when they fall
-    /// behind; each stream must stay strictly increasing across a squash or
-    /// a lag's re-frame, and end on the newest value.
+    /// one-deep queues squashing; each stream must stay strictly increasing
+    /// across a squash, and end on the newest value.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lagging_subscriber_receives_strictly_increasing_updates() {
         const N: usize = 200;
@@ -4362,7 +4031,7 @@ ASG(DEFAULT) {
         for (stream, seen) in [("cooked", &cooked_seen), ("raw", &raw_seen)] {
             assert!(
                 seen.len() < N,
-                "{stream}: the slow consumer must have lagged: {seen:?}"
+                "{stream}: the slow consumer must have squashed: {seen:?}"
             );
             assert!(
                 seen.windows(2).all(|w| w[0] < w[1]),
@@ -4370,62 +4039,6 @@ ASG(DEFAULT) {
             );
             assert_eq!(seen.last(), Some(&(N as f64)), "{stream}: {seen:?}");
         }
-    }
-
-    /// Cooked/typed fanout loss accounting: when a subscriber's broadcast
-    /// receiver lags (its forwarder fell behind while the upstream kept
-    /// producing), the update its forwarder sends next must carry the lost
-    /// leaves in its `overrun` set (pva2pva moncache.cpp:160-168).
-    /// Server-side accounting: the cooked DATA frame's trailing overrun bitset
-    /// stays hard-empty, as pvxs's is (servermon.cpp:174-176) — only the raw
-    /// forwarder puts overrun bits on the wire.
-    #[tokio::test]
-    async fn cooked_fanout_reframes_the_snapshot_on_subscriber_lag() {
-        let src = make_source();
-        src.cache.insert_test_entry("OV:PV").await;
-        let (_seed, mut rx) = src
-            .cache
-            .subscribe("OV:PV", None, Duration::from_secs(2), || 0)
-            .await
-            .expect("the parked test entry");
-
-        // Burst far past the broadcast buffer capacity with nothing reading,
-        // so the receiver lags. Each value is FOLDED into the entry, so
-        // `latest` is the merged snapshot a live upstream would leave behind —
-        // 63.0, the value of the last event, which this subscriber never saw.
-        let mk = |v: f64| {
-            let mut s = epics_pva_rs::pvdata::PvStructure::new("epics:nt/NTScalar:1.0");
-            s.fields
-                .push(("value".to_string(), PvField::Scalar(ScalarValue::Double(v))));
-            PvField::Structure(s)
-        };
-        for i in 0..64 {
-            src.cache.test_publish("OV:PV", mk(i as f64)).await;
-        }
-        let Delivery::Resync { seed, .. } = rx.next().await else {
-            panic!("a lagging receiver resumes from the merged snapshot");
-        };
-
-        // R19-44: the post-lag update is a RE-FRAME of the merged snapshot —
-        // whole structure (`marked: None`), carrying the value of an event the
-        // subscriber never received — and it names the lost leaves in `overrun`.
-        // Forwarding the next delta instead would have shipped only that
-        // event's own leaves, losing every transition inside the dropped range.
-        let u = resynced_update(seed);
-        assert!(
-            u.overrun.iter().any(|p| p == "value"),
-            "overrun must name the lost leaf, got {:?}",
-            u.overrun
-        );
-        assert!(
-            u.marked.is_none(),
-            "a re-frame declares the WHOLE structure, not the last delta's leaves"
-        );
-        assert_eq!(
-            *u.value,
-            mk(63.0),
-            "the re-frame must carry the snapshot AS OF THE LAG"
-        );
     }
 
     // RTEMS-EXEC-MODEL-ALLOW(1): checked to pass on the exec backend under

@@ -1555,12 +1555,12 @@ async fn br_r41_typed_subscribe_delivers_updates() {
 /// its stale INIT descriptor.
 ///
 /// Pre-fix the gateway carried the type-change / end-of-stream boundary only
-/// on the RAW fanout (`RawEvent.type_changed`, and the end-of-stream boundary
-/// emitting solely to `tx_raw`). A downstream monitor that negotiated a
+/// on the RAW path (a `type_changed` raw event, the end-of-stream boundary
+/// posted to raw subscribers alone). A downstream monitor that negotiated a
 /// pipeline window (or a field projection / server-side filter) is served by
 /// the gateway's DECODED path (`subscribe_seeded` → `MonitorUpdate` stream),
 /// which carried bare values with no boundary marker — so the boundary was
-/// invisible to it. Post-fix `broadcast_boundary` emits on BOTH streams and
+/// invisible to it. Post-fix the fan-out's boundary goes to BOTH paths and
 /// the decoded server loop turns the `MonitorUpdate::type_change()` into
 /// MONITOR FINISH before encoding any value under the stale descriptor.
 ///
@@ -1904,18 +1904,14 @@ async fn every_monitor_resumes_after_an_upstream_restart() {
 
 /// GW-60 lock (system-level false-positive regression).
 ///
-/// The gateway's per-PV upstream fan-out uses a bounded broadcast ring
-/// (`channel_cache.rs` `BROADCAST_CAPACITY`) that, read in isolation, drops
-/// the OLDEST frame when a downstream forwarder lags — which a parity review
-/// graded a wrong-data divergence from pvxs's coalesce-to-latest server queue.
-/// But a lagging forwarder never resumes from a dropped frame: it re-frames the
-/// merged snapshot as of the drop (`Delivery::Resync`), and the server takes
-/// from the forwarder's queue only the frame it sends next. End-to-end the
-/// client therefore converges to the latest value, matching pvxs.
+/// The gateway's per-PV upstream fan-out posts each frame into every
+/// downstream monitor's own queue, which squashes into its tail when full,
+/// as pvxs's server queue coalesces to the latest value; a parity review once
+/// graded a drop-oldest fan-out a wrong-data divergence from it.
 ///
 /// This drives the FULL pipeline into the exact GW-60 condition: a slow,
 /// pipelined downstream consumer against a fast upstream burst. The slow
-/// consumer stops ACKing, the credit window closes, and the forwarder's queue
+/// consumer stops ACKing, the credit window closes, and the monitor's queue
 /// fills and squashes into its tail. The client
 /// must still converge to the FINAL posted value, and coalescing must actually
 /// have happened (fewer deliveries than posts). If the squash regressed to

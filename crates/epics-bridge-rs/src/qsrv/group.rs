@@ -1082,6 +1082,22 @@ impl GroupChannel {
         }
     }
 
+    /// Whether a read of `member` on `rec` serves metadata a link backs: an
+    /// NT scalar member on a field such as `CALC.A`, whose units and
+    /// precision come from the link's target. A meta member serves only the
+    /// record's own alarm and time, and a plain or `any` member no metadata.
+    fn reads_link_backing(
+        member: &MemberChannel,
+        rec: &epics_base_rs::server::record::RecordCell,
+    ) -> bool {
+        member.def.mapping == FieldMapping::Scalar
+            && rec
+                .read()
+                .record
+                .link_backed_metadata_field(&member.field)
+                .is_some()
+    }
+
     /// Inject an access control context (for [`super::provider::BridgeProvider`]).
     pub fn with_access(mut self, access: super::provider::AccessContext) -> Self {
         self.access = access;
@@ -1299,6 +1315,12 @@ impl GroupChannel {
                 std::collections::HashMap<String, epics_base_rs::server::database::LinkMetadata>,
             > = member_guards
                 .iter()
+                .filter(|(name, rec)| {
+                    self.def
+                        .channels
+                        .iter()
+                        .any(|m| m.names().0 == &name[..] && Self::reads_link_backing(m, rec))
+                })
                 .map(|(name, rec)| (&name[..], self.db.resolve_link_backed_metadata(rec)))
                 .collect();
 
@@ -1412,8 +1434,12 @@ impl GroupChannel {
         // Resolved before the record's own guard: a link-backed member
         // (`CALC.A`) answers its units/precision from the LINK TARGET's
         // record, and that second lock cannot be taken from under this one.
-        let backing = self.db.resolve_link_backed_metadata(&rec);
-        let backing = epics_base_rs::server::database::LinkBacking::resolved(&backing);
+        let resolved = Self::reads_link_backing(member, &rec)
+            .then(|| self.db.resolve_link_backed_metadata(&rec));
+        let backing = match &resolved {
+            Some(resolved) => epics_base_rs::server::database::LinkBacking::resolved(resolved),
+            None => epics_base_rs::server::database::LinkBacking::none(),
+        };
 
         let addr = member.addr(&self.db, &rec);
         let instance = rec.read();

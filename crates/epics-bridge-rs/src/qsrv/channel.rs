@@ -180,6 +180,7 @@ pub struct MemberChannel {
     pub string_view: bool,
     /// [`Self::put_field`].
     put_field: String,
+    path: Vec<super::group::FieldNameComponent>,
     /// The value channel's filter chain — pvxs's `Field::value` filters.
     pub value_filters: Arc<epics_base_rs::server::database::filters::FilterChain>,
     /// The PROPERTY channel's chain: an INDEPENDENT parse of the same
@@ -196,9 +197,11 @@ impl MemberChannel {
     /// whole block on `if(!def.channel.empty())` (`ioc/field.cpp:23`).
     pub fn new(def: GroupMember) -> Self {
         use epics_base_rs::server::database::filters as f;
+        let path = super::group::parse_field_path(&def.field_name);
         if def.channel.is_empty() {
             return Self {
                 def,
+                path,
                 record: RecordName::from(&b""[..]),
                 field: String::new(),
                 pv_name: RecordName::from(&b""[..]),
@@ -228,6 +231,7 @@ impl MemberChannel {
         };
         Self {
             def,
+            path,
             record: cn.record,
             field: cn.field,
             pv_name: RecordName::from(cn.record_path),
@@ -246,6 +250,12 @@ impl MemberChannel {
     /// `(record, FIELD)` as the group paths need them.
     pub fn names(&self) -> (&[u8], &str) {
         (&self.record, &self.field)
+    }
+
+    /// The member's place in the group value, parsed once from
+    /// `def.field_name`.
+    pub(crate) fn path(&self) -> &[super::group::FieldNameComponent] {
+        &self.path
     }
 
     /// The field a put to this member names: `field`, `$` kept, so the

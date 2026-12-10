@@ -111,7 +111,7 @@ pub(crate) fn parse_field_path_checked(path: &str) -> Result<Vec<FieldNameCompon
 /// group-build time. Delegates to the canonical [`parse_field_path_checked`];
 /// a name that somehow fails the grammar yields no components (navigation then
 /// reports not-found), never a silently-normalized different structure.
-fn parse_field_path(path: &str) -> Vec<FieldNameComponent> {
+pub(crate) fn parse_field_path(path: &str) -> Vec<FieldNameComponent> {
     parse_field_path_checked(path).unwrap_or_default()
 }
 
@@ -129,7 +129,13 @@ fn parse_field_path(path: &str) -> Vec<FieldNameComponent> {
 ///
 /// Corresponds to C++ QSRV `FieldName` + `Field::findIn`.
 pub fn get_nested_field<'a>(pv: &'a PvStructure, path: &str) -> Option<Cow<'a, PvField>> {
-    let components = parse_field_path(path);
+    nested_field_at(pv, &parse_field_path(path))
+}
+
+fn nested_field_at<'a>(
+    pv: &'a PvStructure,
+    components: &[FieldNameComponent],
+) -> Option<Cow<'a, PvField>> {
     if components.is_empty() {
         return None;
     }
@@ -273,7 +279,9 @@ fn push_record_options(pv: &mut PvStructure, op_atomic: bool, stamp: OptionsStam
     // an existing `record` structure and replacing only the `_options`
     // child — user `record.*` siblings are left intact.
     hoist_record_member(&mut pv.fields, || PvField::Structure(PvStructure::new("")));
-    set_nested_field(pv, "record._options", PvField::Structure(options));
+    static RECORD_OPTIONS: std::sync::LazyLock<Vec<FieldNameComponent>> =
+        std::sync::LazyLock::new(|| parse_field_path("record._options"));
+    set_nested_field_recursive(pv, &RECORD_OPTIONS, PvField::Structure(options));
 }
 
 /// The `record._options` `(atomic, queueSize)` a read stamps.
@@ -290,14 +298,13 @@ fn record_options(op_atomic: bool, stamp: OptionsStamp) -> (bool, i32) {
 
 /// Where a group read places each member's value and its `record._options`.
 trait GroupSink {
-    /// Place member `idx`, defined by `member`, read as `value`.
-    fn member(&mut self, idx: usize, member: &GroupMember, value: PvField);
+    fn member(&mut self, idx: usize, member: &MemberChannel, value: PvField);
     fn options(&mut self, op_atomic: bool, stamp: OptionsStamp);
 }
 
 impl GroupSink for PvStructure {
-    fn member(&mut self, _idx: usize, member: &GroupMember, value: PvField) {
-        set_member_field(self, member, value);
+    fn member(&mut self, _idx: usize, member: &MemberChannel, value: PvField) {
+        place_member(self, &member.def, member.path(), value);
     }
 
     fn options(&mut self, op_atomic: bool, stamp: OptionsStamp) {
@@ -361,7 +368,7 @@ impl GroupLayout {
                     return Some(MemberAt::Nowhere);
                 }
                 let own = own.as_ref()?;
-                let path = parse_field_path(&def.field_name);
+                let path = m.path();
                 if path.iter().any(|c| c.index.is_some()) {
                     return None;
                 }
@@ -410,7 +417,7 @@ struct FlatSink<'a> {
 }
 
 impl GroupSink for FlatSink<'_> {
-    fn member(&mut self, idx: usize, _member: &GroupMember, value: PvField) {
+    fn member(&mut self, idx: usize, _member: &MemberChannel, value: PvField) {
         let fits = match self.layout.members.get(idx) {
             Some(MemberAt::Node(bit)) => self.value.assign(*bit, value),
             Some(MemberAt::Meta { alarm, time_stamp }) => match value {
@@ -493,6 +500,15 @@ fn record_options_inner_field_desc() -> FieldDesc {
 /// the root `pv` before falling through to the normal nested-path
 /// setter for every other shape.
 pub fn set_member_field(pv: &mut PvStructure, member: &GroupMember, value: PvField) {
+    place_member(pv, member, &parse_field_path(&member.field_name), value);
+}
+
+fn place_member(
+    pv: &mut PvStructure,
+    member: &GroupMember,
+    path: &[FieldNameComponent],
+    value: PvField,
+) {
     use crate::qsrv::FieldMapping;
 
     if member.field_name.is_empty() && member.mapping == FieldMapping::Meta {
@@ -510,7 +526,7 @@ pub fn set_member_field(pv: &mut PvStructure, member: &GroupMember, value: PvFie
         }
         return;
     }
-    set_nested_field(pv, &member.field_name, value);
+    set_nested_field_recursive(pv, path, value);
 }
 
 /// Set a value at a field path within a PvStructure.
@@ -865,11 +881,11 @@ enum MemberPutAction {
 /// which carries exactly the client's marked leaves. `findIn` returns the
 /// value itself for the root path `""` (field.cpp:55-56), so the root is
 /// marked when anything is — the same test as `value.isMarked(true, true)`.
-fn client_marked(value: &PvStructure, field_name: &str) -> bool {
-    if field_name.is_empty() {
+fn client_marked(value: &PvStructure, member: &MemberChannel) -> bool {
+    if member.def.field_name.is_empty() {
         !value.fields.is_empty()
     } else {
-        get_nested_field(value, field_name).is_some()
+        nested_field_at(value, member.path()).is_some()
     }
 }
 
@@ -936,13 +952,13 @@ fn put_marks(channels: &[MemberChannel], value: &PvStructure, atomic: bool) -> P
             if !atomic && !m.has_channel() {
                 return LeafMark::Unmarked;
             }
-            let path = parse_field_path(&m.def.field_name);
+            let path = m.path();
             let mark = if !m.has_channel() {
                 LeafMark::Unmarked
-            } else if client_marked(value, &m.def.field_name) {
+            } else if client_marked(value, m) {
                 LeafMark::Client
             } else if !walked.is_empty() && {
-                let leaf = ValueSite::of(&path);
+                let leaf = ValueSite::of(path);
                 walked.iter().any(|mark| leaf.sees(mark))
             } {
                 LeafMark::FindIn
@@ -961,7 +977,7 @@ fn put_marks(channels: &[MemberChannel], value: &PvStructure, atomic: bool) -> P
         .collect();
     PutMarks {
         leaves,
-        root: client_marked(value, "") || !walked.is_empty(),
+        root: !value.fields.is_empty() || !walked.is_empty(),
     }
 }
 
@@ -1357,7 +1373,7 @@ impl GroupChannel {
                 }
                 let field =
                     self.read_member_locked(member, &guard_map, &member_backings, log_of(idx))?;
-                pv.member(idx, &member.def, field);
+                pv.member(idx, member, field);
             }
         } else {
             for (idx, member) in self.def.channels.iter().enumerate() {
@@ -1372,7 +1388,7 @@ impl GroupChannel {
                     continue;
                 }
                 let field = self.read_member(member, log_of(idx)).await?;
-                pv.member(idx, &member.def, field);
+                pv.member(idx, member, field);
             }
         }
 
@@ -2291,7 +2307,7 @@ impl GroupChannel {
                         // in the pre-write conversion phase, before any member
                         // record is touched — nothing has been applied yet, so
                         // the all-or-nothing guarantee holds.
-                        let pv_field = get_nested_field(value, &member.def.field_name)
+                        let pv_field = nested_field_at(value, member.path())
                             .expect("classifier returned Write only for a supplied field");
                         let canonical = self
                             .db
@@ -2415,7 +2431,7 @@ impl GroupChannel {
                         // Nested-aware lookup (matches read-side
                         // set_nested_field); the classifier proved the field is
                         // present.
-                        let pv_field = get_nested_field(value, &member.def.field_name)
+                        let pv_field = nested_field_at(value, member.path())
                             .expect("classifier returned Write only for a supplied field");
 
                         // The field WAS supplied by the client; failing to

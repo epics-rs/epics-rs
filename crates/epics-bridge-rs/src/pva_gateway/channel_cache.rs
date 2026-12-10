@@ -32,7 +32,7 @@
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
@@ -88,9 +88,6 @@ pub struct UpstreamEntry {
     _monitor_task: AbortOnDrop,
     /// Sticky "recently used" bit, lowered by the cleanup tick.
     drop_poke: parking_lot::Mutex<bool>,
-    /// Lookups waiting for this entry's INIT answer ([`ChannelCache::attach`]),
-    /// counted in under the entries lock.
-    waiting: AtomicUsize,
 }
 
 // **Invariant: a downstream monitor never throttles the upstream** (R18-25).
@@ -358,28 +355,19 @@ impl Setup {
             .map_or(epics_pva_rs::proto::ByteOrder::Little, Cycle::order)
     }
 
-    /// How long after the live subscription ended the next opens, given the
-    /// monitor task's `backoff`: never once refused, and at most `wait_cap`
-    /// while a downstream monitor waits, so it sees an upstream attempt
-    /// within its connect timeout whatever ended the last subscription.
-    fn resubscribe_after(
-        &self,
-        backoff: Duration,
-        wait_cap: Duration,
-        waiting: bool,
-    ) -> Option<Duration> {
-        let after = if waiting {
-            backoff.min(wait_cap)
-        } else {
-            backoff
-        };
+    /// When the next subscription opens, the monitor task's backoff running
+    /// out at `backed_off`: never once refused, and by `owed`, the middle of
+    /// the earliest wait no subscription opened for since it started, so
+    /// every lookup sees one opened within its wait whatever ended the last.
+    fn resubscribe_at(&self, backed_off: Instant, owed: Option<Instant>) -> Option<Instant> {
+        let at = owed.map_or(backed_off, |owed| owed.min(backed_off));
         match self {
             Self::Refused(_) => None,
             Self::Pending
             | Self::Initialized(_)
             | Self::Interrupted(_)
             | Self::Reconnected(_)
-            | Self::Retrying { .. } => Some(after),
+            | Self::Retrying { .. } => Some(at),
         }
     }
 }
@@ -430,6 +418,23 @@ fn monitor_seed(state: &EntryState) -> Option<SourceRead> {
         .map(|snapshot| SourceRead::from(snapshot.value.clone()))
 }
 
+/// The lookups waiting for a [`Fanout`]'s INIT answer.
+#[derive(Default)]
+struct Waiters {
+    count: usize,
+    started: u64,
+    /// Each lookup no subscription opened for since it started waiting.
+    owed: std::collections::BTreeSet<Waiter>,
+}
+
+/// A lookup waiting for a [`Fanout`]'s INIT answer ([`Fanout::start_waiting`]),
+/// ordered by the middle of its wait.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Waiter {
+    middle: Instant,
+    id: u64,
+}
+
 /// One upstream monitor's cached value and the queues of the downstream
 /// monitors it feeds, under pva2pva's one entry mutex (`moncache.cpp:131` in
 /// `monitorEvent`, `:279` in `MonitorUser::start`): an event is cached and
@@ -442,10 +447,14 @@ struct Fanout {
     /// Pulsed when an INIT is accepted or the fan-out refused.
     /// [`ChannelCache::attach`] waits on it.
     answered: Notify,
-    /// Pulsed when a downstream monitor starts waiting for an answer: the
+    /// Pulsed when a lookup owed a subscription starts or stops waiting: the
     /// monitor task waiting to subscribe again weighs its delay anew
     /// ([`Fanout::resubscribe`]).
     waiter: Notify,
+    /// The lookups of every kind waiting for this fan-out's INIT answer, a
+    /// downstream monitor's or one registering none
+    /// ([`ChannelCache::attach`]'s `Waiting`).
+    waiters: parking_lot::Mutex<Waiters>,
     /// The cache's rights, whose changes this fan-out marks in its
     /// downstream monitors' queues.
     rights: Arc<Rights>,
@@ -515,6 +524,7 @@ impl Fanout {
             state: RwLock::new(state),
             answered: Notify::new(),
             waiter: Notify::new(),
+            waiters: parking_lot::Mutex::new(Waiters::default()),
             rights,
         }
     }
@@ -536,7 +546,54 @@ impl Fanout {
         let _held = self.publish.lock();
         let mut state = self.state.write();
         state.subscription += 1;
+        self.waiters.lock().owed.clear();
         SubscriptionId(state.subscription)
+    }
+
+    /// A lookup starts waiting for the answer, from `since` until `deadline`:
+    /// it is owed a subscription opened by the middle of its wait
+    /// ([`Fanout::resubscribe`]).
+    fn start_waiting(&self, since: Instant, deadline: Instant) -> Waiter {
+        let middle = epics_base_rs::runtime::time::deadline_after(
+            since,
+            deadline.saturating_duration_since(since) / 2,
+        );
+        let mut waiters = self.waiters.lock();
+        waiters.count += 1;
+        waiters.started += 1;
+        let waiter = Waiter {
+            middle,
+            id: waiters.started,
+        };
+        waiters.owed.insert(waiter);
+        drop(waiters);
+        self.waiter.notify_waiters();
+        waiter
+    }
+
+    /// `waiter` stops waiting; how many lookups still wait.
+    fn stop_waiting(&self, waiter: Waiter) -> usize {
+        let mut waiters = self.waiters.lock();
+        waiters.count -= 1;
+        let owed = waiters.owed.remove(&waiter);
+        let still = waiters.count;
+        drop(waiters);
+        if owed {
+            self.waiter.notify_waiters();
+        }
+        still
+    }
+
+    /// How many lookups wait for the answer.
+    fn waiting(&self) -> usize {
+        self.waiters.lock().count
+    }
+
+    /// When the next subscription opens, the monitor task's backoff running
+    /// out at `backed_off` ([`Setup::resubscribe_at`]).
+    fn next_subscription(&self, backed_off: Instant) -> Option<Instant> {
+        let owed = self.waiters.lock().owed.first().map(|waiter| waiter.middle);
+        self.state.read().setup.resubscribe_at(backed_off, owed)
     }
 
     /// Subscription `sub`'s INIT was accepted, starting a new cycle: the
@@ -593,7 +650,6 @@ impl Fanout {
             registration: register(&mut monitors.waiting, &state),
             waiting: Some(state.initializations),
         };
-        self.waiter.notify_waiters();
         Ok(registered)
     }
 
@@ -1084,25 +1140,17 @@ impl Fanout {
 
     /// Waits until the next subscription may open after one ended at
     /// `ended`, the monitor task's delay being `backoff`
-    /// ([`Setup::resubscribe_after`]): `false` if none may.
-    async fn resubscribe(&self, ended: Instant, backoff: Duration, wait_cap: Duration) -> bool {
+    /// ([`Fanout::next_subscription`]): `false` if none may.
+    async fn resubscribe(&self, ended: Instant, backoff: Duration) -> bool {
+        let backed_off = epics_base_rs::runtime::time::deadline_after(ended, backoff);
         loop {
             let waiter = self.waiter.notified();
             tokio::pin!(waiter);
             waiter.as_mut().enable();
-            let after = {
-                let mut monitors = self.publish.lock();
-                let waiting = monitors.waiting.open() > 0;
-                self.state
-                    .read()
-                    .setup
-                    .resubscribe_after(backoff, wait_cap, waiting)
-            };
-            let Some(after) = after else {
+            let Some(at) = self.next_subscription(backed_off) else {
                 return false;
             };
-            let left = epics_base_rs::runtime::time::deadline_after(ended, after)
-                .saturating_duration_since(Instant::now());
+            let left = at.saturating_duration_since(Instant::now());
             if left.is_zero()
                 || epics_base_rs::runtime::task::timeout(left, waiter)
                     .await
@@ -1212,9 +1260,7 @@ impl UpstreamEntry {
     /// both paths through this predicate makes that divergence
     /// unrepresentable, whatever else happens to hold an `Arc`.
     fn is_retained(&self) -> bool {
-        *self.drop_poke.lock()
-            || self.subscriber_count() > 0
-            || self.waiting.load(Ordering::Acquire) > 0
+        *self.drop_poke.lock() || self.subscriber_count() > 0 || self.fanout.waiting() > 0
     }
 
     fn poke(&self) {
@@ -1757,33 +1803,18 @@ fn unanswered_setup(why: &OpError) -> bool {
 }
 
 /// The delays between the end of one upstream subscription and the next
-/// ([`resubscribe_backoff`]). `floor` bounds how often an entry subscribes;
-/// `wait_cap` is the longest while a downstream monitor waits
-/// ([`Setup::resubscribe_after`]).
+/// ([`resubscribe_backoff`]), unless a lookup waits ([`Fanout::start_waiting`]).
+/// `floor` bounds how often an entry nobody waits on subscribes.
 #[derive(Clone, Copy)]
 struct Backoff {
     floor: Duration,
     max: Duration,
-    wait_cap: Duration,
 }
 
 const RESUBSCRIBE: Backoff = Backoff {
     floor: Duration::from_millis(250),
     max: Duration::from_secs(30),
-    wait_cap: Duration::from_secs(30),
 };
-
-impl Backoff {
-    /// These delays, `wait_cap` cut to half of `connect_timeout` but not
-    /// below `floor`, so a downstream monitor waiting `connect_timeout` sees
-    /// a subscription opened within its wait.
-    fn within(self, connect_timeout: Duration) -> Self {
-        Self {
-            wait_cap: self.wait_cap.min(connect_timeout / 2).max(self.floor),
-            ..self
-        }
-    }
-}
 
 /// The upstream monitor task of `fanout`: it opens each upstream
 /// subscription through `start` and re-subscribes once one ends, unless its
@@ -1878,10 +1909,7 @@ async fn run_upstream_monitor<S, F>(
         // and pvalink sibling loops that always sleep before
         // re-opening.
         let (delay, next_backoff) = resubscribe_backoff(served, backoff, delays.floor, delays.max);
-        if !fanout
-            .resubscribe(Instant::now(), delay, delays.wait_cap)
-            .await
-        {
+        if !fanout.resubscribe(Instant::now(), delay).await {
             return;
         }
         backoff = next_backoff;
@@ -2158,7 +2186,7 @@ impl ChannelCache {
     ) -> GwResult<T> {
         let pv_request = canonical_request(pv_request);
         let req_key = pv_request_key(pv_request);
-        let entry = {
+        let mut waiting = {
             let mut map = self.entries.lock().await;
             // Existing variant for this (channel, request)? `.cloned()` ends
             // the immutable borrow so the else-branch can mutate `map`.
@@ -2184,46 +2212,76 @@ impl ChannelCache {
                     );
                     return Err(GwError::CacheFull(self.max_entries));
                 }
-                let fresh =
-                    self.spawn_upstream_monitor(pv_name, pv_request.cloned(), connect_timeout);
+                let fresh = self.spawn_upstream_monitor(pv_name, pv_request.cloned());
                 map.entry(pv_name.to_string())
                     .or_insert_with(ChannelEntry::new)
                     .monitors
                     .insert(req_key.clone(), fresh.clone());
                 fresh
             };
-            entry.waiting.fetch_add(1, Ordering::AcqRel);
-            entry
+            Waiting::enter(self, pv_name, &req_key, entry, connect_timeout, &mut map)
         };
+        let entry = waiting.entry.clone();
 
-        // This lookup's place among the ones waiting on `entry`. The last to
-        // leave unanswered (refused, timed out or cancelled) removes an entry
-        // no monitor holds, if the cache still holds it.
+        // This lookup's place among the ones waiting on `entry`, counted in
+        // under the entries lock. The last to leave unanswered (refused, timed
+        // out or cancelled) removes an entry no monitor holds, if the cache
+        // still holds it.
         struct Waiting<'a> {
             cache: &'a ChannelCache,
             pv_name: &'a str,
             req_key: &'a [u8],
             entry: Arc<UpstreamEntry>,
+            waiter: Waiter,
+            deadline: Instant,
             answered: bool,
+        }
+        impl<'a> Waiting<'a> {
+            fn enter(
+                cache: &'a ChannelCache,
+                pv_name: &'a str,
+                req_key: &'a [u8],
+                entry: Arc<UpstreamEntry>,
+                connect_timeout: Duration,
+                _locked: &mut HashMap<String, ChannelEntry>,
+            ) -> Self {
+                let since = Instant::now();
+                let deadline = epics_base_rs::runtime::time::deadline_after(since, connect_timeout);
+                let waiter = entry.fanout.start_waiting(since, deadline);
+                Self {
+                    cache,
+                    pv_name,
+                    req_key,
+                    entry,
+                    waiter,
+                    deadline,
+                    answered: false,
+                }
+            }
         }
         impl Drop for Waiting<'_> {
             fn drop(&mut self) {
                 if self.answered {
-                    self.entry.waiting.fetch_sub(1, Ordering::AcqRel);
+                    self.entry.fanout.stop_waiting(self.waiter);
                     return;
                 }
                 let leave = |map: &mut HashMap<String, ChannelEntry>,
                              pv_name: &str,
                              req_key: &[u8],
-                             entry: &Arc<UpstreamEntry>| {
-                    if entry.waiting.fetch_sub(1, Ordering::AcqRel) == 1
-                        && entry.subscriber_count() == 0
-                    {
+                             entry: &Arc<UpstreamEntry>,
+                             waiter: Waiter| {
+                    if entry.fanout.stop_waiting(waiter) == 0 && entry.subscriber_count() == 0 {
                         remove_variant(map, pv_name, req_key, entry);
                     }
                 };
                 if let Ok(mut map) = self.cache.entries.try_lock() {
-                    leave(&mut map, self.pv_name, self.req_key, &self.entry);
+                    leave(
+                        &mut map,
+                        self.pv_name,
+                        self.req_key,
+                        &self.entry,
+                        self.waiter,
+                    );
                     return;
                 }
                 // Lock contended — spawn a tiny task that takes the
@@ -2235,26 +2293,20 @@ impl ChannelCache {
                 let pv_name = self.pv_name.to_string();
                 let req_key = self.req_key.to_vec();
                 let entry = self.entry.clone();
+                let waiter = self.waiter;
                 self.cache.reactor.spawn(async move {
                     let mut map = entries.lock().await;
-                    leave(&mut map, &pv_name, &req_key, &entry);
+                    leave(&mut map, &pv_name, &req_key, &entry, waiter);
                 });
             }
         }
 
-        let mut waiting = Waiting {
-            cache: self,
-            pv_name,
-            req_key: &req_key,
-            entry: entry.clone(),
-            answered: false,
-        };
         let registered = entry
             .fanout
             .attach(|subscribers, state| register(&entry, subscribers, state))
             .map_err(GwError::UpstreamSetup)?;
         if let Some(since) = registered.waiting {
-            let deadline = epics_base_rs::runtime::time::deadline_from_now(connect_timeout);
+            let deadline = waiting.deadline;
             loop {
                 let answered = entry.fanout.answered.notified();
                 tokio::pin!(answered);
@@ -2394,7 +2446,6 @@ impl ChannelCache {
         &self,
         pv_name: &str,
         pv_request: Option<PvField>,
-        connect_timeout: Duration,
     ) -> Arc<UpstreamEntry> {
         let fanout = self.rights.fanout();
         let client = self.client.clone();
@@ -2408,7 +2459,7 @@ impl ChannelCache {
         let join = self.reactor.spawn(run_upstream_monitor(
             fanout.clone(),
             pv_name.to_string(),
-            RESUBSCRIBE.within(connect_timeout),
+            RESUBSCRIBE,
             start,
         ));
         Arc::new(UpstreamEntry {
@@ -2416,7 +2467,6 @@ impl ChannelCache {
             fanout,
             _monitor_task: AbortOnDrop(join.abort_handle()),
             drop_poke: parking_lot::Mutex::new(true),
-            waiting: AtomicUsize::new(0),
         })
     }
 
@@ -2646,7 +2696,7 @@ impl ChannelCache {
         let map = self.entries.lock().await;
         map.get(pv_name)
             .and_then(|channel| channel.monitors.get(&Vec::<u8>::new()))
-            .map_or(0, |entry| entry.waiting.load(Ordering::Acquire))
+            .map_or(0, |entry| entry.fanout.waiting())
     }
 
     #[cfg(test)]
@@ -2657,7 +2707,6 @@ impl ChannelCache {
             fanout: self.rights.fanout(),
             _monitor_task: AbortOnDrop(task.abort_handle()),
             drop_poke: parking_lot::Mutex::new(false),
-            waiting: AtomicUsize::new(0),
         });
         self.entries
             .lock()
@@ -2732,6 +2781,8 @@ mod tests {
     use super::*;
     use epics_pva_rs::proto::{BitSet, ByteOrder};
     use epics_pva_rs::pvdata::{ScalarType, ScalarValue};
+    #[cfg(tokio_backend)]
+    use std::sync::atomic::AtomicUsize;
     use tokio::sync::mpsc::error::TryRecvError;
 
     /// What a monitor's queue holds now.
@@ -3531,7 +3582,6 @@ mod tests {
             fanout,
             _monitor_task: AbortOnDrop(task.abort_handle()),
             drop_poke: parking_lot::Mutex::new(true),
-            waiting: AtomicUsize::new(0),
         });
         cache
             .entries
@@ -3781,6 +3831,34 @@ mod tests {
         .expect("the monitor is answered")
     }
 
+    /// A lookup's wait, whose middle opens the next subscription of an entry
+    /// backing off beyond any wait.
+    #[cfg(tokio_backend)]
+    const SHORT_WAIT: Duration = Duration::from_millis(100);
+
+    /// Polls `lookup`, of `entry`'s cache, until it waits for the answer,
+    /// then hands it back unpolled, so its own deadline cannot end its wait
+    /// before the test polls it again: it then takes an accepted INIT first.
+    #[cfg(tokio_backend)]
+    async fn started_waiting<F: std::future::Future>(
+        entry: &UpstreamEntry,
+        mut lookup: std::pin::Pin<Box<F>>,
+    ) -> std::pin::Pin<Box<F>> {
+        let before = entry.fanout.waiting();
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut lookup => panic!("the lookup is answered before it waits"),
+                () = tokio::task::yield_now() => {}
+            }
+            if entry.fanout.waiting() > before {
+                return lookup;
+            }
+            assert!(Instant::now() < deadline, "the lookup waits");
+        }
+    }
+
     /// Waits until `entry` retries a subscription that ended unanswered.
     #[cfg(tokio_backend)]
     async fn retrying(entry: &UpstreamEntry) {
@@ -3819,7 +3897,6 @@ mod tests {
         let delays = Backoff {
             floor: Duration::from_millis(1),
             max: Duration::from_millis(1),
-            wait_cap: Duration::from_millis(1),
         };
         let entry = scripted_entry_delayed(&cache, "US:DECLINED", delays, start).await;
         let waiting = entry
@@ -3843,11 +3920,11 @@ mod tests {
     }
 
     /// Subscriptions FINISHed as soon as their INIT is accepted and their
-    /// first value delivered are opened again after a backoff doubling past
-    /// the wait cap, which only a waiting downstream monitor applies.
+    /// first value delivered are opened again after a doubling backoff while
+    /// no lookup waits.
     #[cfg(tokio_backend)]
     #[tokio::test]
-    async fn subscriptions_finished_after_init_back_off_past_the_wait_cap() {
+    async fn subscriptions_finished_after_init_back_off() {
         use epics_pva_rs::proto::Status;
         use fact_budget::FACT_BUDGET;
         let cache = scripted_cache();
@@ -3869,7 +3946,6 @@ mod tests {
         let delays = Backoff {
             floor: Duration::from_millis(5),
             max: FACT_BUDGET * 60,
-            wait_cap: Duration::from_millis(5),
         };
         let _entry = scripted_entry_delayed(&cache, "US:FINISHING", delays, start).await;
         let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
@@ -3887,8 +3963,8 @@ mod tests {
 
     /// A monitor starting to wait after an accepted subscription delivered a
     /// value and FINISHed, the monitor task's delay before the next grown
-    /// beyond the monitor's wait, gets a subscription opened within its wait,
-    /// as it does on a retry.
+    /// beyond the monitor's wait, gets a subscription opened by the middle of
+    /// its wait, as it does on a retry.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn a_monitor_waiting_after_a_finish_gets_a_subscription_within_its_wait() {
@@ -3917,7 +3993,6 @@ mod tests {
         let delays = Backoff {
             floor: beyond_any_wait,
             max: beyond_any_wait,
-            wait_cap: Duration::from_millis(20),
         };
         let entry = scripted_entry_delayed(&cache, "US:FINISHED", delays, start).await;
         let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
@@ -3932,13 +4007,10 @@ mod tests {
             assert!(Instant::now() < deadline, "the first subscription ends");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        tokio::time::timeout(
-            FACT_BUDGET,
-            cache.subscribe_raw("US:FINISHED", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE),
-        )
-        .await
-        .expect("the monitor is answered within its wait")
-        .expect("by the next subscription's INIT");
+        let monitor = cache.subscribe_raw("US:FINISHED", None, SHORT_WAIT, || 0, TEST_QUEUE_SIZE);
+        let monitor = started_waiting(&entry, Box::pin(monitor)).await;
+        opened(&opens, 2).await;
+        monitor.await.expect("by the next subscription's INIT");
         assert_eq!(opens.load(Ordering::Relaxed), 2);
     }
 
@@ -3972,7 +4044,6 @@ mod tests {
         let delays = Backoff {
             floor: Duration::from_millis(5),
             max: Duration::from_millis(40),
-            wait_cap: Duration::from_millis(5),
         };
         let _entry = scripted_entry_delayed(&cache, "US:SLOW", delays, start).await;
         let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
@@ -3988,16 +4059,16 @@ mod tests {
         );
     }
 
-    /// A monitor arriving while the entry retries, the monitor task's delay
-    /// before the next subscription grown beyond the monitor's wait, gets a
-    /// subscription opened within its wait: the upstream that has recovered
-    /// meanwhile.
+    /// An entry retrying, the monitor task's delay before the next
+    /// subscription grown beyond any wait, which the upstream, recovered
+    /// meanwhile, accepts; and the count of subscriptions opened.
     #[cfg(tokio_backend)]
-    #[tokio::test]
-    async fn a_monitor_arriving_on_a_grown_retry_delay_gets_the_recovered_upstream() {
+    async fn retrying_on_a_grown_delay(
+        cache: &ChannelCache,
+        pv_name: &str,
+    ) -> (Arc<UpstreamEntry>, Arc<AtomicUsize>) {
         use epics_pva_rs::proto::Status;
         use fact_budget::FACT_BUDGET;
-        let cache = scripted_cache();
         let opens = Arc::new(AtomicUsize::new(0));
         let start = {
             let opens = opens.clone();
@@ -4015,81 +4086,111 @@ mod tests {
         let delays = Backoff {
             floor: beyond_any_wait,
             max: beyond_any_wait,
-            wait_cap: Duration::from_millis(20),
         };
-        let entry = scripted_entry_delayed(&cache, "US:RECOVERING", delays, start).await;
+        let entry = scripted_entry_delayed(cache, pv_name, delays, start).await;
         retrying(&entry).await;
-        tokio::time::timeout(
-            FACT_BUDGET,
-            cache.subscribe_raw("US:RECOVERING", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE),
-        )
-        .await
-        .expect("the monitor is answered within its wait")
-        .expect("by the recovered upstream");
+        (entry, opens)
+    }
+
+    /// A monitor arriving while the entry retries, the monitor task's delay
+    /// before the next subscription grown beyond the monitor's wait, gets a
+    /// subscription opened by the middle of its wait: the upstream that has
+    /// recovered meanwhile.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_monitor_arriving_on_a_grown_retry_delay_gets_the_recovered_upstream() {
+        let cache = scripted_cache();
+        let (entry, opens) = retrying_on_a_grown_delay(&cache, "US:RECOVERING").await;
+        let monitor = cache.subscribe_raw("US:RECOVERING", None, SHORT_WAIT, || 0, TEST_QUEUE_SIZE);
+        let monitor = started_waiting(&entry, Box::pin(monitor)).await;
+        opened(&opens, 2).await;
+        monitor.await.expect("by the recovered upstream");
         assert_eq!(opens.load(Ordering::Relaxed), 2);
     }
 
-    /// Downstream monitors starting to wait one after another on a retry cut
-    /// the monitor task's delay to the retry cap and no shorter, and open no
-    /// subscription of their own, so a client re-creating its monitor in a
-    /// loop does not set the upstream INIT rate.
+    /// A lookup registering no monitor, as `PvaGateway::prefetch` makes,
+    /// waits as a monitor does: arriving on a grown retry delay, it gets a
+    /// subscription opened by the middle of its wait.
     #[cfg(tokio_backend)]
     #[tokio::test]
-    async fn monitors_waiting_one_after_another_wait_out_the_wait_cap() {
-        use epics_pva_rs::proto::Status;
-        use fact_budget::FACT_BUDGET;
+    async fn a_lookup_arriving_on_a_grown_retry_delay_gets_the_recovered_upstream() {
         let cache = scripted_cache();
-        let opens = Arc::new(parking_lot::Mutex::new(Vec::<Instant>::new()));
+        let (entry, opens) = retrying_on_a_grown_delay(&cache, "US:PREFETCHED").await;
+        let lookup =
+            started_waiting(&entry, Box::pin(cache.lookup("US:PREFETCHED", SHORT_WAIT))).await;
+        opened(&opens, 2).await;
+        lookup.await.expect("by the recovered upstream");
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+    }
+
+    /// A lookup served by a subscription opened since it started waiting
+    /// pulls no other however that one ends: the next waits out the backoff
+    /// until a lookup no subscription opened for starts waiting, so a client
+    /// re-creating its monitor in a loop opens at most one subscription per
+    /// half of the gateway's connect timeout.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_served_lookup_pulls_no_other_subscription() {
+        use epics_pva_rs::proto::Status;
+        let cache = scripted_cache();
+        let (opened_tx, mut opened_rx) = tokio::sync::mpsc::unbounded_channel::<(usize, bool)>();
         let start = {
-            let opens = opens.clone();
-            move |_: UpstreamSubscription| -> Opened {
-                let mut opens = opens.lock();
-                opens.push(Instant::now());
-                if opens.len() > 1 {
-                    return Box::pin(std::future::pending());
-                }
-                Box::pin(std::future::ready(Err(
-                    epics_pva_rs::PvaError::RemoteError(Status::error(UNANSWERED)),
-                )))
+            let (mut opens, mut started) = (0, 0);
+            move |subscription: UpstreamSubscription| -> Opened {
+                opens += 1;
+                let open = opens;
+                let now = subscription.fanout.waiters.lock().started;
+                opened_tx.send((open, now > started)).unwrap();
+                started = now;
+                Box::pin(async move {
+                    match open {
+                        1 => Err(epics_pva_rs::PvaError::RemoteError(Status::error(
+                            UNANSWERED,
+                        ))),
+                        2 => Err(epics_pva_rs::PvaError::Disconnected),
+                        _ => {
+                            subscription.connection(MonitorConnEvent::Initialized);
+                            std::future::pending().await
+                        }
+                    }
+                })
             }
         };
-        let beyond_any_wait = FACT_BUDGET * 60;
-        let wait_cap = Duration::from_millis(50);
+        let beyond_any_wait = fact_budget::FACT_BUDGET * 60;
         let delays = Backoff {
             floor: beyond_any_wait,
             max: beyond_any_wait,
-            wait_cap,
         };
         let entry = scripted_entry_delayed(&cache, "US:LOOPING", delays, start).await;
         retrying(&entry).await;
-        let _holding = entry
-            .fanout
-            .attach(|subscribers, state| {
-                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
-            })
-            .expect("the entry takes monitors");
-        for _ in 0..5 {
-            // not-a-wait: the monitor's own wait, which no accepted INIT ends
-            let window = Duration::from_millis(1);
-            assert!(matches!(
-                cache
-                    .subscribe_raw("US:LOOPING", None, window, || 0, TEST_QUEUE_SIZE)
-                    .await,
-                Err(GwError::UpstreamSetup(_))
-            ));
-        }
-        let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
-        while opens.lock().len() < 2 {
-            assert!(Instant::now() < deadline, "the retry is opened");
+        let first = cache.subscribe_raw("US:LOOPING", None, SHORT_WAIT, || 0, TEST_QUEUE_SIZE);
+        let first = started_waiting(&entry, Box::pin(first)).await;
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while opened_rx.len() < 3
+            && !matches!(
+                entry.fanout.state.read().setup,
+                Setup::Retrying { raced: false, .. }
+            )
+        {
+            assert!(Instant::now() < deadline, "the pulled subscription is lost");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let opens = opens.lock();
-        assert_eq!(opens.len(), 2);
-        assert!(
-            opens[1] - opens[0] >= wait_cap,
-            "the retry waits out the cap: {:?}",
-            opens[1] - opens[0]
-        );
+        let second = cache.subscribe_raw("US:LOOPING", None, SHORT_WAIT, || 0, TEST_QUEUE_SIZE);
+        let second = started_waiting(&entry, Box::pin(second)).await;
+        fact_budget::barrier::until_async(
+            "a subscription opened with no lookup started waiting since the last",
+            |&(open, pulled): &(usize, bool)| open > 1 && !pulled,
+            |&(open, _)| open == 3,
+            async |left| {
+                epics_base_rs::runtime::task::timeout(left, opened_rx.recv())
+                    .await
+                    .ok()
+                    .flatten()
+            },
+        )
+        .await;
+        second.await.expect("by the third subscription's INIT");
+        first.await.expect("by the third subscription's INIT");
     }
 
     /// A subscription refused on the one connection it made, after an
@@ -4131,7 +4232,6 @@ mod tests {
         let delays = Backoff {
             floor: Duration::from_millis(1),
             max: Duration::from_millis(1),
-            wait_cap: Duration::from_millis(1),
         };
         let entry = scripted_entry_delayed(&cache, "US:DENIED", delays, start).await;
         tokio::time::timeout(
@@ -4203,7 +4303,6 @@ mod tests {
         let delays = Backoff {
             floor: Duration::from_millis(1),
             max: Duration::from_millis(1),
-            wait_cap: Duration::from_millis(1),
         };
         let entry = scripted_entry_delayed(&cache, "US:RESTARTED", delays, start).await;
         reconnected(&entry).await;
@@ -4414,7 +4513,6 @@ mod tests {
         let delays = Backoff {
             floor: Duration::from_millis(1),
             max: Duration::from_millis(1),
-            wait_cap: Duration::from_millis(1),
         };
         let entry = scripted_entry_delayed(&cache, "US:CLOSED", delays, start).await;
         let waiting = entry
@@ -4467,7 +4565,6 @@ mod tests {
         let delays = Backoff {
             floor: Duration::from_millis(1),
             max: Duration::from_millis(1),
-            wait_cap: Duration::from_millis(1),
         };
         let entry = scripted_entry_delayed(&cache, "US:RESTARTED", delays, start).await;
         let waiting = entry
@@ -4484,25 +4581,33 @@ mod tests {
         assert_eq!(opens.load(Ordering::Relaxed), 4);
     }
 
-    /// [`Setup::resubscribe_after`], every state: none once refused, else
-    /// the backoff, cut to the wait cap while a monitor waits.
+    /// [`Setup::resubscribe_at`], every state: none once refused, else at
+    /// the backoff's end, or by the owed middle of a wait if that is sooner.
     #[test]
     fn the_next_subscription_waits_the_backoff_but_once_refused() {
-        let (backoff, cap) = (Duration::from_secs(8), Duration::from_secs(1));
+        let after = |secs| {
+            epics_base_rs::runtime::time::deadline_after(Instant::now(), Duration::from_secs(secs))
+        };
+        let (soon, backed_off) = (after(1), after(8));
         for setup in every_state() {
-            let (alone, waited) = match setup {
-                Setup::Refused(_) => (None, None),
-                _ => (Some(backoff), Some(cap)),
+            let open = |at| match setup {
+                Setup::Refused(_) => None,
+                _ => Some(at),
             };
             let state = state_of(&setup);
             assert_eq!(
-                setup.resubscribe_after(backoff, cap, false),
-                alone,
+                setup.resubscribe_at(backed_off, None),
+                open(backed_off),
                 "{state}"
             );
             assert_eq!(
-                setup.resubscribe_after(backoff, cap, true),
-                waited,
+                setup.resubscribe_at(backed_off, Some(soon)),
+                open(soon),
+                "{state}"
+            );
+            assert_eq!(
+                setup.resubscribe_at(soon, Some(backed_off)),
+                open(soon),
                 "{state}"
             );
         }
@@ -4670,7 +4775,6 @@ mod tests {
         let delays = Backoff {
             floor: Duration::from_millis(1),
             max: Duration::from_millis(1),
-            wait_cap: Duration::from_millis(1),
         };
         let entry = scripted_entry_delayed(&cache, "US:BOOTING", delays, start).await;
         interrupted(&entry).await;
@@ -4721,7 +4825,6 @@ mod tests {
         let delays = Backoff {
             floor: Duration::from_millis(1),
             max: Duration::from_millis(1),
-            wait_cap: Duration::from_millis(1),
         };
         let entry = scripted_entry_delayed(&cache, "US:FAILING", delays, start).await;
         fail.notify_one();
@@ -4779,7 +4882,6 @@ mod tests {
         let delays = Backoff {
             floor: Duration::from_millis(1),
             max: Duration::from_millis(1),
-            wait_cap: Duration::from_millis(1),
         };
         let entry = scripted_entry_delayed(&cache, "US:OUTAGE", delays, start).await;
         interrupted(&entry).await;
@@ -4843,24 +4945,33 @@ mod tests {
         assert_eq!(opens.load(Ordering::Relaxed), 1);
     }
 
-    /// The retry cap is half the connect timeout, so a monitor waiting on a
-    /// retry sees a subscription opened within its wait, but never below the
-    /// floor that bounds how often an entry subscribes; the backoff of every
-    /// other end keeps its longest delay.
+    /// [`Fanout::next_subscription`] opens by the middle of the earliest
+    /// wait no subscription opened for since it started, however short the
+    /// wait against the backoff's floor, then by the backoff once one opens
+    /// or the lookup stops waiting.
     #[test]
-    fn the_wait_cap_is_half_the_connect_timeout_and_spares_the_backoff() {
-        let within = RESUBSCRIBE.within(Duration::from_secs(5));
-        assert_eq!(within.wait_cap, Duration::from_millis(2500));
-        assert_eq!(within.max, RESUBSCRIBE.max);
-        assert_eq!(within.floor, RESUBSCRIBE.floor);
-        assert_eq!(
-            RESUBSCRIBE.within(Duration::from_secs(600)).wait_cap,
-            RESUBSCRIBE.wait_cap
-        );
-        assert_eq!(
-            RESUBSCRIBE.within(Duration::from_millis(100)).wait_cap,
-            RESUBSCRIBE.floor
-        );
+    fn the_next_subscription_opens_by_the_middle_of_the_earliest_owed_wait() {
+        let fanout = Fanout::unmarked(Arc::new(Rights::default()));
+        fanout.state.write().setup = Setup::Retrying {
+            error: finished_before_starting(),
+            raced: false,
+        };
+        let since = Instant::now();
+        let after = |millis| {
+            epics_base_rs::runtime::time::deadline_after(since, Duration::from_millis(millis))
+        };
+        let backed_off = epics_base_rs::runtime::time::deadline_after(since, RESUBSCRIBE.floor);
+        let middle = |wait: u64| after(wait / 2);
+        assert_eq!(fanout.next_subscription(backed_off), Some(backed_off));
+        let short = fanout.start_waiting(since, after(200));
+        let shorter = fanout.start_waiting(since, after(100));
+        assert_eq!(fanout.next_subscription(backed_off), Some(middle(100)));
+        assert_eq!(fanout.stop_waiting(shorter), 1);
+        assert_eq!(fanout.next_subscription(backed_off), Some(middle(200)));
+        fanout.open_subscription();
+        assert_eq!(fanout.next_subscription(backed_off), Some(backed_off));
+        assert_eq!(fanout.waiting(), 1);
+        assert_eq!(fanout.stop_waiting(short), 0);
     }
 
     /// A monitor waiting on an upstream monitor is answered by its accepted
@@ -5352,7 +5463,6 @@ mod tests {
             fanout: Arc::new(Fanout::new(Arc::default())),
             _monitor_task: AbortOnDrop(task.abort_handle()),
             drop_poke: parking_lot::Mutex::new(false),
-            waiting: AtomicUsize::new(0),
         })
     }
 
@@ -5419,7 +5529,6 @@ mod tests {
             fanout: Arc::new(Fanout::new(Arc::default())),
             _monitor_task: AbortOnDrop(task.abort_handle()),
             drop_poke: parking_lot::Mutex::new(false),
-            waiting: AtomicUsize::new(0),
         });
         assert_eq!(entry.subscriber_count(), 0);
         let _r1 = entry.subscribe(|| 0);
@@ -5440,7 +5549,6 @@ mod tests {
                 fanout: Arc::new(Fanout::new(Arc::default())),
                 _monitor_task: AbortOnDrop(task.abort_handle()),
                 drop_poke: parking_lot::Mutex::new(drop_poke),
-                waiting: AtomicUsize::new(0),
             }
         }
 
@@ -5468,7 +5576,8 @@ mod tests {
 
         // Waited on by a lookup, poke cleared: retained until its answer.
         let awaited = make(false);
-        awaited.waiting.store(1, Ordering::Release);
+        let now = Instant::now();
+        let _waiting = awaited.fanout.start_waiting(now, now);
         assert!(
             awaited.is_retained(),
             "an entry a lookup waits on must survive the sweeps"

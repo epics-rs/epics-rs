@@ -36,7 +36,8 @@
 //! Validation mirrors `gwmain.cpp:99-130` (at least one client and one
 //! server; version 1, or p4p's version 2) plus `:291-322` (duplicate names rejected,
 //! each server must resolve every referenced client). `-C` /
-//! `--check-config` parses and validates without binding any socket,
+//! `--check-config` parses and validates, reading every client's and
+//! server's settings as startup reads them, without binding any socket,
 //! mirroring `gwmain.cpp`'s `-C` preflight. Named clients/servers are
 //! wired through `MultiTenantPvaGatewayBuilder`, so one downstream can
 //! be backed by a selected subset of named upstream providers
@@ -700,6 +701,32 @@ fn validate(cfg: &GatewayConfigFile) -> Result<(), String> {
     Ok(())
 }
 
+/// A valid config and what it starts, in its order: each client's builder
+/// and each server's config, refused here exactly as startup would refuse
+/// them.
+struct Plan<'a> {
+    cfg: &'a GatewayConfigFile,
+    clients: Vec<PvaClientBuilder>,
+    servers: Vec<PvaServerConfig>,
+}
+
+fn plan(cfg: &GatewayConfigFile) -> Result<Plan<'_>, String> {
+    validate(cfg)?;
+    Ok(Plan {
+        cfg,
+        clients: cfg
+            .clients
+            .iter()
+            .map(|c| upstream_client(c, cfg.version))
+            .collect::<Result<_, _>>()?,
+        servers: cfg
+            .servers
+            .iter()
+            .map(|s| downstream_config(s, cfg.version))
+            .collect::<Result<_, _>>()?,
+    })
+}
+
 /// pvxs takes every definition as text, and p4p fails on any other.
 fn pass_through_is_text(
     entry: &str,
@@ -849,18 +876,17 @@ async fn load_server_policies(
     Ok(out)
 }
 
-/// Build (but do not run) the multi-tenant gateway described by `cfg`,
-/// with `policies` from [`load_server_policies`].
-/// Assumes `cfg` already passed [`validate`].
+/// Build (but do not run) the multi-tenant gateway `plan` describes, with
+/// `policies` from [`load_server_policies`].
 ///
 /// `cleanup` / `connect` / `max_cache_entries` / `max_subscribers` are the
 /// gateway-rs knobs absent from the pva2pva JSON schema; they arrive already
 /// resolved against `EPICS_PVA_GW_*` env. The schema's `readOnly` /
-/// `control_prefix` stay file-authoritative and are read from `cfg`.
+/// `control_prefix` stay file-authoritative and are read from the file.
 #[cfg(tokio_backend)]
 fn build_gateway(
     reactor: &epics_base_rs::runtime::task::Reactor,
-    cfg: &GatewayConfigFile,
+    plan: Plan<'_>,
     cleanup: Period,
     connect: Duration,
     max_cache_entries: usize,
@@ -872,17 +898,17 @@ fn build_gateway(
         .connect_timeout(connect)
         .max_cache_entries(max_cache_entries)
         .max_subscribers(max_subscribers);
+    let cfg = plan.cfg;
     if let Some(path) = cfg.statsdb.as_deref().filter(|p| !p.is_empty()) {
         builder = builder.statsdb(path);
     }
 
-    for c in &cfg.clients {
-        let client = upstream_client(c, cfg.version)?.build();
-        builder = builder.add_upstream(c.name.clone(), Arc::new(client));
+    for (c, client) in cfg.clients.iter().zip(plan.clients) {
+        builder = builder.add_upstream(c.name.clone(), Arc::new(client.build()));
     }
 
-    for (s, (policy, putlog)) in cfg.servers.iter().zip(policies) {
-        let server_config = downstream_config(s, cfg.version)?;
+    for ((s, server_config), (policy, putlog)) in cfg.servers.iter().zip(plan.servers).zip(policies)
+    {
         let upstream_refs: Vec<&str> = s.clients.iter().map(String::as_str).collect();
         let control_prefix = s.control_prefix.as_ref().filter(|p| !p.is_empty()).cloned();
         let control_acf = s.control_acf.as_ref().filter(|p| !p.is_empty()).cloned();
@@ -950,10 +976,13 @@ async fn run_from_config(
     for warning in config_warnings(&cfg) {
         epics_base_rs::stderr_println!("{warning}");
     }
-    if let Err(e) = validate(&cfg) {
-        epics_base_rs::stderr_println!("pva-gateway-rs: {e}");
-        return ExitCode::FAILURE;
-    }
+    let plan = match plan(&cfg) {
+        Ok(p) => p,
+        Err(e) => {
+            epics_base_rs::stderr_println!("pva-gateway-rs: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let config_dir = path.parent().unwrap_or(Path::new(""));
     let policies = match load_server_policies(&cfg, config_dir).await {
         Ok(p) => p,
@@ -971,7 +1000,7 @@ async fn run_from_config(
         .expect("run_from_config is awaited on the daemon's runtime");
     let gw = match build_gateway(
         &reactor,
-        &cfg,
+        plan,
         cleanup,
         connect,
         max_cache_entries,
@@ -1847,7 +1876,7 @@ mod tests {
         let base = PvaGatewayConfig::default();
         let gw = build_gateway(
             &epics_base_rs::runtime::task::Reactor::current().expect("test runtime"),
-            &cfg,
+            plan(&cfg).expect("plan"),
             base.cleanup_interval,
             base.connect_timeout,
             base.max_cache_entries,
@@ -1917,6 +1946,38 @@ mod tests {
         assert_eq!(policies.len(), 1);
         assert_eq!(policies[0].0.files(), &PolicyFiles::default());
         assert!(policies[0].1.is_none());
+    }
+
+    /// `-C` reads every client's and server's settings as startup does, so
+    /// it fails a config whose pass-through value only those settings read.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn check_config_refuses_a_value_startup_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gw.json");
+        let period = Period::new(Duration::from_secs(30)).unwrap();
+        let cases = [
+            ("", "", ExitCode::SUCCESS),
+            ("", r#","EPICS_PVA_CONN_TMO":"soon""#, ExitCode::FAILURE),
+            ("", r#","EPICS_PVAS_SERVER_PORT":"x""#, ExitCode::FAILURE),
+            (
+                r#","EPICS_PVA_AUTO_ADDR_LIST":"maybe""#,
+                "",
+                ExitCode::FAILURE,
+            ),
+        ];
+        for (client, server, exit) in cases {
+            std::fs::write(
+                &path,
+                format!(
+                    r#"{{"version":2,"clients":[{{"name":"c","provider":"pva"{client}}}],
+                        "servers":[{{"name":"s","clients":["c"]{server}}}]}}"#
+                ),
+            )
+            .unwrap();
+            let checked = run_from_config(&path, true, period, Duration::from_secs(5), 1, 1);
+            assert_eq!(checked.await, exit, "client {client:?} server {server:?}");
+        }
     }
 
     /// Policy files resolve from the config file's directory, and servers

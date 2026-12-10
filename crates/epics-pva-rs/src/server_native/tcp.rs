@@ -8621,7 +8621,7 @@ async fn handle_op(
                 source.clone(),
                 ch.name.clone(),
                 intro.clone(),
-                req_desc.clone(),
+                req_desc,
                 ctx,
             );
             let (ready_tx, op_id) = (park.ready_tx.clone(), op.monitor_op_id);

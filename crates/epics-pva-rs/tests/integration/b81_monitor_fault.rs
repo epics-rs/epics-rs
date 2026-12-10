@@ -210,7 +210,7 @@ async fn a_monitor_whose_data_frame_does_not_decode_reports_the_disconnect() {
         .iter()
         .map(|ev| match ev {
             MonitorConnEvent::Connected { .. } => "connected",
-            MonitorConnEvent::Initialized => "initialized",
+            MonitorConnEvent::Initialized { .. } => "initialized",
             MonitorConnEvent::Disconnected => "disconnected",
             _ => "other",
         })

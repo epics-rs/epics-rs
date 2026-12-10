@@ -96,7 +96,7 @@ async fn a_monitor_runs_again_after_its_channel_is_disconnected_from_the_cache()
     while !(connected && initialized && first) {
         match next(&mut rx, "the initial Connected and value").await {
             Ev::Conn(MonitorConnEvent::Connected { .. }) => connected = true,
-            Ev::Conn(MonitorConnEvent::Initialized) => initialized = true,
+            Ev::Conn(MonitorConnEvent::Initialized { .. }) => initialized = true,
             Ev::Value(1.0) => first = true,
             other => panic!("before the cache clear: {other:?}"),
         }

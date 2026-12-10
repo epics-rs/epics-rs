@@ -141,13 +141,13 @@ struct EntryState {
     initializations: u64,
 }
 
-/// One accepted upstream INIT of the live subscription: the byte order of
-/// the connection it came on and what its frames built. The client hands
-/// every frame of one INIT the same descriptor and the next INIT a new one
+/// One accepted upstream INIT of the live subscription: the type it
+/// carried, the byte order of the connection it came on and what its frames
+/// built. The client hands every frame of one INIT that INIT's type
 /// (`pvmonitor_raw_frames_handle`), so a type changes only between cycles,
 /// and nothing of a cycle outlives the subscription's end.
-#[derive(Default)]
 struct Cycle {
+    introspection: Arc<FieldDesc>,
     order: Option<epics_pva_rs::proto::ByteOrder>,
     snapshot: Option<Snapshot>,
 }
@@ -167,6 +167,14 @@ struct Snapshot {
 }
 
 impl Cycle {
+    fn new(introspection: Arc<FieldDesc>) -> Self {
+        Self {
+            introspection,
+            order: None,
+            snapshot: None,
+        }
+    }
+
     /// The order a boundary or rights mark of this cycle is posted in:
     /// its frames', little-endian before its first.
     fn order(&self) -> epics_pva_rs::proto::ByteOrder {
@@ -596,28 +604,44 @@ impl Fanout {
         self.state.read().setup.resubscribe_at(backed_off, owed)
     }
 
-    /// Subscription `sub`'s INIT was accepted, starting a new cycle: the
-    /// downstream monitors waiting on it are answered, as p4p connects its
-    /// setups in `onInit` (`pvxs_gw.cpp:737-756`). Those answered in an
-    /// earlier cycle whose frames had a type are carried to this cycle's
-    /// first frame, which they share only if it has the same type.
-    fn initialized(&self, sub: SubscriptionId) {
+    /// Subscription `sub`'s INIT, carrying `introspection`, was accepted,
+    /// starting a new cycle: the downstream monitors waiting on it are
+    /// answered, as p4p connects its setups in `onInit`
+    /// (`pvxs_gw.cpp:737-756`). Those answered in an earlier cycle, whether
+    /// or not its frames came, take this one's only if its INIT carried the
+    /// same type, and are ended with a boundary otherwise, as pvxs treats a
+    /// type change (`ioc/pvalink_channel.cpp:342-351` `onTypeChange()`): the
+    /// new body under a downstream's original INIT descriptor is
+    /// undecodable. Whether `sub` was live to take it.
+    fn initialized(
+        &self,
+        sub: SubscriptionId,
+        introspection: Arc<FieldDesc>,
+        pv_name: &str,
+    ) -> bool {
         let mut monitors = self.publish.lock();
         {
             let mut state = self.state.write();
             if state.subscription != sub.0 {
-                return;
+                return false;
             }
-            let earlier = std::mem::replace(&mut state.setup, Setup::Initialized(Cycle::default()));
-            if let Some(cycle) = earlier.cycle()
-                && let Some(snapshot) = &cycle.snapshot
+            let cycle = Cycle::new(introspection.clone());
+            let earlier = std::mem::replace(&mut state.setup, Setup::Initialized(cycle));
+            if let Some(earlier) = earlier.cycle()
+                && *earlier.introspection != *introspection
             {
-                monitors.carry(snapshot.introspection.clone(), cycle.order());
+                tracing::warn!(
+                    pv = %pv_name,
+                    "pva-gateway: upstream introspection changed — \
+                     ending the downstream monitors answered under the earlier type"
+                );
+                monitors.answered.end(earlier.order());
             }
             state.initializations += 1;
         }
         monitors.answer_waiting();
         self.answered.notify_waiters();
+        true
     }
 
     /// Register a downstream monitor through `register`, under `publish`, as
@@ -700,7 +724,6 @@ impl Fanout {
     fn publish(
         &self,
         sub: SubscriptionId,
-        pv_name: &str,
         desc: &Arc<FieldDesc>,
         body: bytes::Bytes,
         order: epics_pva_rs::proto::ByteOrder,
@@ -717,7 +740,6 @@ impl Fanout {
         let Setup::Initialized(cycle) = &mut state.setup else {
             return Published::Stale;
         };
-        let first = cycle.snapshot.is_none();
         let Ok(changed) = cycle.fold(desc, &body, order) else {
             // pvxs resets the circuit on a MONITOR frame it cannot decode
             // (clientmon.cpp:601-605) and the reconnect's INIT brings a
@@ -735,9 +757,6 @@ impl Fanout {
             }
             return Published::Undecodable;
         };
-        if first {
-            monitors.share_with_carried(desc, pv_name);
-        }
         let subscribers = &mut monitors.answered;
         // A decoded subscriber registers under `publish`, so with none now
         // no one can take this update.
@@ -779,9 +798,6 @@ impl Fanout {
         }
         monitors.answered.rights_changed(byte_order);
         monitors.waiting.rights_changed(byte_order);
-        if let Some(carried) = &mut monitors.carried {
-            carried.monitors.rights_changed(carried.order);
-        }
     }
 
     /// [`Subscribers::register`] among the answered monitors, whatever the
@@ -841,17 +857,7 @@ pub struct Subscribed<T> {
 #[derive(Default)]
 struct Monitors {
     answered: Subscribers,
-    carried: Option<Carried>,
     waiting: Subscribers,
-}
-
-/// Monitors answered in an earlier cycle of the live subscription, whose
-/// frames carried `introspection` in `order`, waiting for the live cycle's
-/// first frame ([`Monitors::share_with_carried`]).
-struct Carried {
-    introspection: Arc<FieldDesc>,
-    order: epics_pva_rs::proto::ByteOrder,
-    monitors: Subscribers,
 }
 
 impl Monitors {
@@ -860,54 +866,15 @@ impl Monitors {
         self.answered.absorb(waiting);
     }
 
-    /// A new cycle began after one whose frames carried `introspection` in
-    /// `order`: the monitors answered in it wait for the new cycle's first
-    /// frame. A cycle with frames judged any monitors carried into it at its
-    /// first, so none are carried twice.
-    fn carry(&mut self, introspection: Arc<FieldDesc>, order: epics_pva_rs::proto::ByteOrder) {
-        self.carried = Some(Carried {
-            introspection,
-            order,
-            monitors: std::mem::take(&mut self.answered),
-        });
-    }
-
-    /// The live cycle's first frame, carrying `desc`: the carried monitors
-    /// take it and the frames after it if their type is the same, and are
-    /// ended with a boundary otherwise, as pvxs treats a type change
-    /// (ioc/pvalink_channel.cpp:342-351 `onTypeChange()`): the new body
-    /// under a downstream's original INIT descriptor is undecodable.
-    fn share_with_carried(&mut self, desc: &FieldDesc, pv_name: &str) {
-        let Some(carried) = self.carried.take() else {
-            return;
-        };
-        if *carried.introspection == *desc {
-            self.answered.absorb(carried.monitors);
-            return;
-        }
-        tracing::warn!(
-            pv = %pv_name,
-            "pva-gateway: upstream introspection changed — \
-             ending the downstream monitors answered under the earlier type"
-        );
-        let mut monitors = carried.monitors;
-        monitors.end(carried.order);
-    }
-
     /// The subscription ended: every monitor answered in it gets the
     /// boundary, in the order of the frames it took.
     fn end_answered(&mut self, order: epics_pva_rs::proto::ByteOrder) {
         self.answered.end(order);
-        if let Some(mut carried) = self.carried.take() {
-            carried.monitors.end(carried.order);
-        }
     }
 
     /// The downstream monitors still reading their queues.
     fn open(&mut self) -> usize {
-        self.answered.open()
-            + self.waiting.open()
-            + self.carried.as_mut().map_or(0, |c| c.monitors.open())
+        self.answered.open() + self.waiting.open()
     }
 }
 
@@ -1716,10 +1683,7 @@ impl UpstreamSubscription {
         body: bytes::Bytes,
         order: epics_pva_rs::proto::ByteOrder,
     ) {
-        match self
-            .fanout
-            .publish(self.sub, &self.pv_name, desc, body, order)
-        {
+        match self.fanout.publish(self.sub, desc, body, order) {
             Published::Undecodable => self.restart.notify_one(),
             Published::Folded | Published::Stale => {}
         }
@@ -1731,9 +1695,13 @@ impl UpstreamSubscription {
     fn connection(&self, event: MonitorConnEvent) {
         match event {
             MonitorConnEvent::Connected { .. } => self.fanout.connected(self.sub),
-            MonitorConnEvent::Initialized => {
-                let _ = self.accepted.set(Instant::now());
-                self.fanout.initialized(self.sub);
+            MonitorConnEvent::Initialized { introspection } => {
+                if self
+                    .fanout
+                    .initialized(self.sub, introspection, &self.pv_name)
+                {
+                    let _ = self.accepted.set(Instant::now());
+                }
             }
             MonitorConnEvent::Disconnected => {
                 tracing::debug!(
@@ -1752,6 +1720,7 @@ impl UpstreamSubscription {
                 self.fanout
                     .end(self.sub, UpstreamEnd::Lost(finished_before_starting()));
             }
+            _ => {}
         }
     }
 
@@ -2680,7 +2649,17 @@ impl ChannelCache {
         let entry = self.insert_parked(pv_name, req_key).await;
         // The parked variant's INIT is accepted, so a lookup resolves it at
         // once without a live upstream IOC.
-        entry.fanout.initialized(entry.fanout.live_subscription());
+        let nt_double = Arc::new(FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![(
+                "value".into(),
+                FieldDesc::Scalar(epics_pva_rs::pvdata::ScalarType::Double),
+            )]
+            .into(),
+        });
+        entry
+            .fanout
+            .initialized(entry.fanout.live_subscription(), nt_double, pv_name);
     }
 
     /// Test-only: insert a synthetic, parked default-fanout entry for
@@ -2764,7 +2743,7 @@ impl ChannelCache {
             .and_then(|ch| ch.monitors.get(&Vec::new()).cloned())
             .expect("default test monitor variant must exist");
         let sub = entry.fanout.live_subscription();
-        entry.fanout.publish(sub, pv_name, desc, body, order);
+        entry.fanout.publish(sub, desc, body, order);
     }
 }
 
@@ -2940,7 +2919,7 @@ mod tests {
         let desc = Arc::new(desc);
         let fanout = Arc::new(Fanout::new(Arc::default()));
         let sub = fanout.open_subscription();
-        fanout.initialized(sub);
+        fanout.initialized(sub, desc.clone(), "X");
         let publisher = {
             let fanout = fanout.clone();
             let desc = desc.clone();
@@ -2948,7 +2927,7 @@ mod tests {
                 for i in 1..=N {
                     let v = PvField::Scalar(ScalarValue::Double(i as f64));
                     let body = bytes::Bytes::from(encode_body(&desc, &v, &[0]));
-                    fanout.publish(sub, "X", &desc, body, ByteOrder::Little);
+                    fanout.publish(sub, &desc, body, ByteOrder::Little);
                 }
             })
         };
@@ -3003,7 +2982,7 @@ mod tests {
     fn bug2_get_value_tracks_every_monitor_event() {
         let desc = FieldDesc::Scalar(ScalarType::Double);
         let desc = Arc::new(desc);
-        let mut cycle = Cycle::default();
+        let mut cycle = Cycle::new(desc.clone());
 
         // First event: value = 1.0.
         let body1 = encode_body(&desc, &PvField::Scalar(ScalarValue::Double(1.0)), &[0]);
@@ -3081,7 +3060,7 @@ mod tests {
         let publish = |sub, body: Vec<u8>| {
             entry
                 .fanout
-                .publish(sub, "X", &desc, body.into(), ByteOrder::Little)
+                .publish(sub, &desc, body.into(), ByteOrder::Little)
         };
         let seeds = || {
             let seed = entry.fanout.subscribe(|| 0).seed;
@@ -3089,7 +3068,7 @@ mod tests {
             (seed.map(|s| s.value), raw_seed.map(|s| s.value))
         };
         let sub = entry.fanout.open_subscription();
-        entry.fanout.initialized(sub);
+        entry.fanout.initialized(sub, desc.clone(), "X");
         let whole = encode_body(&desc, &value(1, "x", 3), &[0]);
         assert_eq!(publish(sub, whole), Published::Folded);
         let mut before = entry.subscribe(|| 0).updates;
@@ -3122,7 +3101,7 @@ mod tests {
         assert!(entry.fanout.answer(since).is_none(), "still unanswered");
 
         let next = entry.fanout.open_subscription();
-        entry.fanout.initialized(next);
+        entry.fanout.initialized(next, desc.clone(), "X");
         assert!(
             matches!(entry.fanout.answer(since), Some(Ok(()))),
             "the next INIT answers the monitor"
@@ -3155,7 +3134,7 @@ mod tests {
         let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
         let entry = parked_entry();
         let sub = entry.fanout.open_subscription();
-        entry.fanout.initialized(sub);
+        entry.fanout.initialized(sub, desc.clone(), "X");
         let mut decoded = entry.subscribe(|| 0).updates;
         let mut raw = entry.fanout.subscribe_raw(|| 0).updates;
 
@@ -3164,7 +3143,7 @@ mod tests {
         assert_eq!(
             entry
                 .fanout
-                .publish(sub, "X", &desc, torn.into(), ByteOrder::Big),
+                .publish(sub, &desc, torn.into(), ByteOrder::Big),
             Published::Undecodable
         );
         assert!(
@@ -3177,15 +3156,11 @@ mod tests {
         );
 
         let next = entry.fanout.open_subscription();
-        entry.fanout.initialized(next);
+        entry.fanout.initialized(next, desc.clone(), "X");
         assert_eq!(
-            entry.fanout.publish(
-                next,
-                "X",
-                &desc,
-                double_frame(&desc, 2.0),
-                ByteOrder::Little
-            ),
+            entry
+                .fanout
+                .publish(next, &desc, double_frame(&desc, 2.0), ByteOrder::Little),
             Published::Folded
         );
         assert!(decoded.try_recv().is_err(), "the decoded monitor ended");
@@ -3202,7 +3177,7 @@ mod tests {
         let rights = Arc::new(Rights::default());
         let fanout = rights.fanout();
         let sub = fanout.open_subscription();
-        fanout.initialized(sub);
+        fanout.initialized(sub, desc.clone(), "X");
         let mut raw = fanout.subscribe_raw(|| 0).updates;
         let mut changed = BitSet::new();
         changed.set(0);
@@ -3217,7 +3192,7 @@ mod tests {
             &mut frame,
         );
         assert_eq!(
-            fanout.publish(sub, "X", &desc, frame.into(), ByteOrder::Big),
+            fanout.publish(sub, &desc, frame.into(), ByteOrder::Big),
             Published::Folded
         );
         assert!(matches!(raw.try_recv(), Ok(event) if event.byte_order == ByteOrder::Big));
@@ -3261,7 +3236,7 @@ mod tests {
                 .push(("b".to_string(), PvField::Scalar(ScalarValue::Int(b))));
             PvField::Structure(s)
         };
-        let mut cycle = Cycle::default();
+        let mut cycle = Cycle::new(desc.clone());
 
         // First event: full value a=10, b=20 (whole struct marked).
         let body1 = encode_body(&desc, &full(10, 20), &[0, 1, 2]);
@@ -3310,11 +3285,11 @@ mod tests {
         };
         let fanout = Fanout::new(Arc::default());
         let sub = fanout.open_subscription();
-        fanout.initialized(sub);
+        fanout.initialized(sub, desc.clone(), "X");
         let mut rx = fanout.subscribe(|| 0).updates;
         let mut publish = |value: PvField, bits: &[usize]| {
             let body = encode_body(&desc, &value, bits);
-            fanout.publish(sub, "X", &desc, body.into(), ByteOrder::Little);
+            fanout.publish(sub, &desc, body.into(), ByteOrder::Little);
             rx.try_recv()
                 .expect("a decoded subscriber gets every event")
         };
@@ -3420,10 +3395,10 @@ mod tests {
 
         let fanout = Fanout::new(Arc::default());
         let sub = fanout.open_subscription();
-        fanout.initialized(sub);
+        fanout.initialized(sub, Arc::new(desc_a.clone()), "X");
         let publish = |desc: &Arc<FieldDesc>, value: PvField, bits: &[usize]| {
             let body = encode_body(desc, &value, bits);
-            fanout.publish(sub, "X", desc, body.into(), ByteOrder::Little);
+            fanout.publish(sub, desc, body.into(), ByteOrder::Little);
         };
         let assert_seeds = |want: PvField, why: &str| {
             let seed = fanout.subscribe(|| 0).seed;
@@ -3461,16 +3436,16 @@ mod tests {
 
         fanout.disconnected(sub);
         fanout.connected(sub);
-        fanout.initialized(sub);
         let cycle = Arc::new(desc_a);
+        fanout.initialized(sub, cycle.clone(), "X");
         publish(&cycle, a(3.0, 1, "re", "t3"), &[0]);
         publish(&cycle, a(4.0, 0, "", ""), &[1]);
         assert_seeds(a(4.0, 1, "re", "t3"), "a reconnect of the same type");
 
         fanout.disconnected(sub);
         fanout.connected(sub);
-        fanout.initialized(sub);
         let cycle = Arc::new(desc_b);
+        fanout.initialized(sub, cycle.clone(), "X");
         publish(&cycle, b(7, "mm"), &[0]);
         assert_seeds(b(7, "mm"), "a type change replaces the merged state");
         publish(&cycle, b(0, "cm"), &[2]);
@@ -3804,6 +3779,15 @@ mod tests {
         }
     }
 
+    /// The acceptance of a scripted subscription's INIT, whose frames are
+    /// doubles.
+    #[cfg(tokio_backend)]
+    fn scripted_init() -> MonitorConnEvent {
+        MonitorConnEvent::Initialized {
+            introspection: Arc::new(FieldDesc::Scalar(ScalarType::Double)),
+        }
+    }
+
     /// The address a scripted subscription connects to.
     #[cfg(tokio_backend)]
     fn scripted_peer() -> MonitorConnEvent {
@@ -3935,7 +3919,7 @@ mod tests {
                 opens.lock().push(Instant::now());
                 let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
                 subscription.connection(scripted_peer());
-                subscription.connection(MonitorConnEvent::Initialized);
+                subscription.connection(scripted_init());
                 subscription.frame(&desc, double_frame(&desc, 1.0), ByteOrder::Little);
                 subscription.connection(MonitorConnEvent::Finished);
                 Box::pin(std::future::ready(Err(
@@ -3978,7 +3962,7 @@ mod tests {
                 let first = opens.fetch_add(1, Ordering::Relaxed) == 0;
                 let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
                 subscription.connection(scripted_peer());
-                subscription.connection(MonitorConnEvent::Initialized);
+                subscription.connection(scripted_init());
                 subscription.frame(&desc, double_frame(&desc, 1.0), ByteOrder::Little);
                 if !first {
                     return Box::pin(std::future::pending());
@@ -4033,7 +4017,7 @@ mod tests {
                     // not-a-wait: the upstream's slow connect, which the test models
                     tokio::time::sleep(connect).await;
                     subscription.connection(scripted_peer());
-                    subscription.connection(MonitorConnEvent::Initialized);
+                    subscription.connection(scripted_init());
                     subscription.connection(MonitorConnEvent::Finished);
                     Err(epics_pva_rs::PvaError::RemoteError(Status::error(
                         "finished",
@@ -4078,7 +4062,7 @@ mod tests {
                         epics_pva_rs::PvaError::RemoteError(Status::error(UNANSWERED)),
                     )));
                 }
-                subscription.connection(MonitorConnEvent::Initialized);
+                subscription.connection(scripted_init());
                 Box::pin(std::future::pending())
             }
         };
@@ -4149,7 +4133,7 @@ mod tests {
                         ))),
                         2 => Err(epics_pva_rs::PvaError::Disconnected),
                         _ => {
-                            subscription.connection(MonitorConnEvent::Initialized);
+                            subscription.connection(scripted_init());
                             std::future::pending().await
                         }
                     }
@@ -4216,7 +4200,7 @@ mod tests {
                 Box::pin(async move {
                     subscription.connection(scripted_peer());
                     if first {
-                        subscription.connection(MonitorConnEvent::Initialized);
+                        subscription.connection(scripted_init());
                         finish.notified().await;
                         subscription.connection(MonitorConnEvent::Finished);
                         return Err(epics_pva_rs::PvaError::RemoteError(Status::error(
@@ -4291,7 +4275,7 @@ mod tests {
                 let (denied, refuse) = (denied.clone(), refuse.clone());
                 Box::pin(async move {
                     subscription.connection(scripted_peer());
-                    subscription.connection(MonitorConnEvent::Initialized);
+                    subscription.connection(scripted_init());
                     subscription.connection(MonitorConnEvent::Disconnected);
                     subscription.connection(scripted_peer());
                     refuse.notified().await;
@@ -4348,14 +4332,19 @@ mod tests {
         }
     }
 
+    /// A cycle whose INIT carried a double.
+    fn double_cycle() -> Cycle {
+        Cycle::new(Arc::new(FieldDesc::Scalar(ScalarType::Double)))
+    }
+
     /// Every setup state, by its [`state_of`] name.
     fn every_state() -> Vec<Setup> {
         let failed = finished_before_starting;
         vec![
             Setup::Pending,
-            Setup::Initialized(Cycle::default()),
-            Setup::Interrupted(Cycle::default()),
-            Setup::Reconnected(Cycle::default()),
+            Setup::Initialized(double_cycle()),
+            Setup::Interrupted(double_cycle()),
+            Setup::Reconnected(double_cycle()),
             Setup::Retrying {
                 error: failed(),
                 raced: false,
@@ -4460,6 +4449,31 @@ mod tests {
         }
     }
 
+    /// An INIT of a subscription no longer live is not accepted, so it
+    /// starts no serving time for the resubscribe backoff
+    /// ([`resubscribe_backoff`]).
+    #[test]
+    fn a_stale_init_marks_no_acceptance() {
+        let fanout = Arc::new(Fanout::unmarked(Arc::new(Rights::default())));
+        let of = |sub| UpstreamSubscription {
+            fanout: fanout.clone(),
+            sub,
+            pv_name: "X".into(),
+            restart: Arc::new(Notify::new()),
+            accepted: Arc::new(std::sync::OnceLock::new()),
+        };
+        let init = || MonitorConnEvent::Initialized {
+            introspection: Arc::new(FieldDesc::Scalar(ScalarType::Double)),
+        };
+        let stale = of(fanout.open_subscription());
+        fanout.end(stale.sub, UpstreamEnd::Lost(finished_before_starting()));
+        let live = of(fanout.open_subscription());
+        stale.connection(init());
+        assert!(stale.accepted.get().is_none());
+        live.connection(init());
+        assert!(live.accepted.get().is_some());
+    }
+
     /// [`UpstreamEnd::ended`] takes a handle's error end, a NULL type
     /// included, for the upstream's answer, and its clean end for the
     /// channel's loss, named as such.
@@ -4555,7 +4569,7 @@ mod tests {
                         ))),
                         1 => Err(epics_pva_rs::PvaError::Disconnected),
                         _ => {
-                            subscription.connection(MonitorConnEvent::Initialized);
+                            subscription.connection(scripted_init());
                             std::future::pending().await
                         }
                     }
@@ -4619,26 +4633,29 @@ mod tests {
     /// event moves an unanswered setup.
     #[test]
     fn connection_events_move_the_setup() {
+        fn initialized(fanout: &Fanout, sub: SubscriptionId) {
+            fanout.initialized(sub, Arc::new(FieldDesc::Scalar(ScalarType::Double)), "X");
+        }
         let fanout = Fanout::new(Arc::default());
         let sub = fanout.open_subscription();
         let state = || state_of(&fanout.state.read().setup);
         let steps: [(fn(&Fanout, SubscriptionId), &str); 9] = [
             (Fanout::connected, "Pending"),
             (Fanout::disconnected, "Pending"),
-            (Fanout::initialized, "Initialized"),
+            (initialized, "Initialized"),
             (Fanout::connected, "Initialized"),
             (Fanout::disconnected, "Interrupted"),
             (Fanout::disconnected, "Interrupted"),
             (Fanout::connected, "Reconnected"),
             (Fanout::disconnected, "Reconnected"),
-            (Fanout::initialized, "Initialized"),
+            (initialized, "Initialized"),
         ];
         for (i, (event, want)) in steps.into_iter().enumerate() {
             event(&fanout, sub);
             assert_eq!(state(), want, "after step {i}");
         }
         fanout.disconnected(sub);
-        fanout.initialized(sub);
+        initialized(&fanout, sub);
         assert_eq!(
             state(),
             "Initialized",
@@ -4655,11 +4672,10 @@ mod tests {
         let double = Arc::new(FieldDesc::Scalar(ScalarType::Double));
         let int = Arc::new(FieldDesc::Scalar(ScalarType::Int));
         let ended = fanout.open_subscription();
-        fanout.initialized(ended);
+        fanout.initialized(ended, double.clone(), "X");
         assert_eq!(
             fanout.publish(
                 ended,
-                "X",
                 &double,
                 double_frame(&double, 1.0),
                 ByteOrder::Little
@@ -4669,12 +4685,12 @@ mod tests {
         fanout.end(ended, UpstreamEnd::Lost(finished_before_starting()));
 
         let next = fanout.open_subscription();
-        fanout.initialized(next);
+        fanout.initialized(next, int.clone(), "X");
         let mut raw = fanout.subscribe_raw(|| 0).updates;
         let mut decoded = fanout.subscribe(|| 0).updates;
         let frame = encode_body(&int, &PvField::Scalar(ScalarValue::Int(7)), &[0]);
         assert_eq!(
-            fanout.publish(next, "X", &int, frame.into(), ByteOrder::Little),
+            fanout.publish(next, &int, frame.into(), ByteOrder::Little),
             Published::Folded
         );
         assert!(
@@ -4696,7 +4712,7 @@ mod tests {
         let double = Arc::new(FieldDesc::Scalar(ScalarType::Double));
         let int = Arc::new(FieldDesc::Scalar(ScalarType::Int));
         let sub = fanout.open_subscription();
-        fanout.initialized(sub);
+        fanout.initialized(sub, double.clone(), "X");
         let mut earlier = fanout.subscribe_raw(|| 0).updates;
         let mut frame = Vec::new();
         let mut changed = BitSet::new();
@@ -4711,18 +4727,18 @@ mod tests {
             &mut frame,
         );
         assert_eq!(
-            fanout.publish(sub, "X", &double, frame.into(), ByteOrder::Big),
+            fanout.publish(sub, &double, frame.into(), ByteOrder::Big),
             Published::Folded
         );
         assert!(matches!(earlier.try_recv(), Ok(event) if !event.type_changed));
 
         fanout.disconnected(sub);
         fanout.connected(sub);
-        fanout.initialized(sub);
+        fanout.initialized(sub, int.clone(), "X");
         let mut later = fanout.subscribe_raw(|| 0).updates;
         let frame = encode_body(&int, &PvField::Scalar(ScalarValue::Int(7)), &[0]);
         assert_eq!(
-            fanout.publish(sub, "X", &int, frame.into(), ByteOrder::Little),
+            fanout.publish(sub, &int, frame.into(), ByteOrder::Little),
             Published::Folded
         );
         assert!(
@@ -4737,6 +4753,40 @@ mod tests {
             matches!(later.try_recv(), Ok(event) if !event.type_changed),
             "the monitor answered at the reconnect takes its frame"
         );
+    }
+
+    /// Monitors answered in a cycle no frame came in are judged at the
+    /// reconnect's INIT against the type that cycle's INIT carried: the
+    /// same type takes the reconnect's frames, another ends them, in the
+    /// connection's byte order.
+    #[test]
+    fn a_reconnect_judges_the_monitors_of_a_frameless_cycle_by_its_init() {
+        let double = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        let int = Arc::new(FieldDesc::Scalar(ScalarType::Int));
+        for (retype, kept) in [(double.clone(), true), (int.clone(), false)] {
+            let fanout = Fanout::new(Arc::default());
+            let sub = fanout.open_subscription();
+            fanout.initialized(sub, double.clone(), "X");
+            let mut answered = fanout.subscribe_raw(|| 0).updates;
+            fanout.disconnected(sub);
+            fanout.connected(sub);
+            fanout.initialized(sub, retype.clone(), "X");
+            let value = if kept {
+                PvField::Scalar(ScalarValue::Double(1.0))
+            } else {
+                PvField::Scalar(ScalarValue::Int(1))
+            };
+            let frame = encode_body(&retype, &value, &[0]);
+            assert_eq!(
+                fanout.publish(sub, &retype, frame.into(), ByteOrder::Little),
+                Published::Folded
+            );
+            let event = answered.try_recv().expect("the frame or the boundary");
+            assert_eq!(event.type_changed, !kept, "kept {kept}");
+            if !kept {
+                assert!(answered.try_recv().is_err(), "no frame of the new type");
+            }
+        }
     }
 
     /// A subscription lost after its INIT was accepted, whose next ends
@@ -4758,14 +4808,14 @@ mod tests {
                     subscription.connection(scripted_peer());
                     match open {
                         0 => {
-                            subscription.connection(MonitorConnEvent::Initialized);
+                            subscription.connection(scripted_init());
                             subscription.connection(MonitorConnEvent::Disconnected);
                             fail.notified().await;
                             Err(epics_pva_rs::PvaError::Disconnected)
                         }
                         1 => Err(epics_pva_rs::PvaError::Timeout),
                         _ => {
-                            subscription.connection(MonitorConnEvent::Initialized);
+                            subscription.connection(scripted_init());
                             std::future::pending().await
                         }
                     }
@@ -4810,7 +4860,7 @@ mod tests {
                 let fail = fail.clone();
                 Box::pin(async move {
                     subscription.connection(scripted_peer());
-                    subscription.connection(MonitorConnEvent::Initialized);
+                    subscription.connection(scripted_init());
                     if !first {
                         return std::future::pending().await;
                     }
@@ -4866,7 +4916,7 @@ mod tests {
                 let end = end.clone();
                 Box::pin(async move {
                     subscription.connection(scripted_peer());
-                    subscription.connection(MonitorConnEvent::Initialized);
+                    subscription.connection(scripted_init());
                     if !first {
                         return std::future::pending().await;
                     }
@@ -4994,7 +5044,7 @@ mod tests {
             scripted_start(
                 release.clone(),
                 move |subscription| {
-                    subscription.connection(MonitorConnEvent::Initialized);
+                    subscription.connection(scripted_init());
                     subscription.frame(
                         &frame_desc,
                         double_frame(&frame_desc, 1.0),
@@ -5055,7 +5105,7 @@ mod tests {
                 release.clone(),
                 move |subscription| {
                     subscription.connection(scripted_peer());
-                    subscription.connection(MonitorConnEvent::Initialized);
+                    subscription.connection(scripted_init());
                     subscription.frame(
                         &frame_desc,
                         double_frame(&frame_desc, 1.0),
@@ -5421,7 +5471,7 @@ mod tests {
             PvField::Structure(s)
         };
         let mut state = EntryState {
-            setup: Setup::Initialized(Cycle::default()),
+            setup: Setup::Initialized(Cycle::new(desc.clone())),
             ..EntryState::default()
         };
 
@@ -5470,9 +5520,7 @@ mod tests {
         let value = PvField::Scalar(ScalarValue::Double(v));
         let body = bytes::Bytes::from(encode_body(cycle, &value, &[0]));
         let sub = entry.fanout.live_subscription();
-        entry
-            .fanout
-            .publish(sub, "X", cycle, body, ByteOrder::Little);
+        entry.fanout.publish(sub, cycle, body, ByteOrder::Little);
     }
 
     fn update_double(u: &MonitorUpdate) -> f64 {
@@ -5489,8 +5537,8 @@ mod tests {
     async fn a_monitor_behind_squashes_its_tail_and_still_ends() {
         let entry = parked_entry();
         let sub = entry.fanout.open_subscription();
-        entry.fanout.initialized(sub);
         let cycle = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        entry.fanout.initialized(sub, cycle.clone(), "X");
         publish_double(&entry, &cycle, 0.0);
         let mut rx = {
             let mut monitors = entry.fanout.publish.lock();
@@ -5592,8 +5640,8 @@ mod tests {
     fn a_lost_connection_revokes_the_snapshot_and_ends_no_subscriber() {
         let fanout = Fanout::new(Arc::default());
         let sub = fanout.open_subscription();
-        fanout.initialized(sub);
         let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        fanout.initialized(sub, desc.clone(), "X");
         let frame = |v: f64| {
             bytes::Bytes::from(encode_body(
                 &desc,
@@ -5601,7 +5649,7 @@ mod tests {
                 &[0],
             ))
         };
-        fanout.publish(sub, "X", &desc, frame(1.0), ByteOrder::Little);
+        fanout.publish(sub, &desc, frame(1.0), ByteOrder::Little);
         let mut rx = fanout.subscribe(|| 0).updates;
         let mut rx_raw = fanout.subscribe_raw(|| 0).updates;
 
@@ -5613,10 +5661,10 @@ mod tests {
             "nothing is served as live after the loss"
         );
         fanout.connected(sub);
-        fanout.initialized(sub);
+        fanout.initialized(sub, desc.clone(), "X");
 
         assert_eq!(
-            fanout.publish(sub, "X", &desc, frame(2.0), ByteOrder::Little),
+            fanout.publish(sub, &desc, frame(2.0), ByteOrder::Little),
             Published::Folded
         );
         let update = rx.try_recv().expect("the reconnect's frame");
@@ -5638,24 +5686,24 @@ mod tests {
     fn an_end_after_a_retype_revokes_the_retyped_snapshot() {
         let fanout = Fanout::new(Arc::default());
         let sub = fanout.open_subscription();
-        fanout.initialized(sub);
         let double = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        fanout.initialized(sub, double.clone(), "X");
         let byte = Arc::new(FieldDesc::Scalar(ScalarType::Byte));
         let body = |desc: &FieldDesc, v: ScalarValue| {
             bytes::Bytes::from(encode_body(desc, &PvField::Scalar(v), &[0]))
         };
         let first = body(&double, ScalarValue::Double(1.0));
         assert_eq!(
-            fanout.publish(sub, "X", &double, first, ByteOrder::Little),
+            fanout.publish(sub, &double, first, ByteOrder::Little),
             Published::Folded
         );
         fanout.disconnected(sub);
         fanout.connected(sub);
-        fanout.initialized(sub);
+        fanout.initialized(sub, byte.clone(), "X");
         // One byte under a one-byte bitset reads the same in either order.
         let retyped = body(&byte, ScalarValue::Byte(2));
         assert_eq!(
-            fanout.publish(sub, "X", &byte, retyped, ByteOrder::Big),
+            fanout.publish(sub, &byte, retyped, ByteOrder::Big),
             Published::Folded
         );
         let Subscribed {
@@ -5702,7 +5750,7 @@ mod tests {
         let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
         let frame = encode_body(&desc, &PvField::Scalar(ScalarValue::Double(1.0)), &[0]);
         assert_eq!(
-            fanout.publish(sub, "X", &desc, frame.into(), ByteOrder::Little),
+            fanout.publish(sub, &desc, frame.into(), ByteOrder::Little),
             Published::Stale
         );
     }

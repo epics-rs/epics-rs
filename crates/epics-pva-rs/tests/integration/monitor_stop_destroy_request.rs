@@ -551,7 +551,7 @@ async fn a_monitor_ended_by_its_init_reply_reports_no_finished_event() {
             conn[..],
             [
                 MonitorConnEvent::Connected { .. },
-                MonitorConnEvent::Initialized,
+                MonitorConnEvent::Initialized { .. },
                 MonitorConnEvent::Finished
             ]
         ),

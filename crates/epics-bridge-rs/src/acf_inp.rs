@@ -369,10 +369,10 @@ impl InpClient for PvaInpClient {
         let on_conn = {
             let sink = sink.clone();
             move |event| match event {
-                MonitorConnEvent::Connected { .. } | MonitorConnEvent::Initialized => {}
                 MonitorConnEvent::Disconnected | MonitorConnEvent::Finished => {
                     sink.post(InpEvent::Disconnected)
                 }
+                _ => {}
             }
         };
         let subscribed = self

@@ -97,7 +97,9 @@ async fn raw_frames_handle_reports_upstream_loss_without_terminating() {
     );
     assert_eq!(
         next_event(&mut rx, "the INIT reply").await,
-        MonitorConnEvent::Initialized
+        MonitorConnEvent::Initialized {
+            introspection: Arc::new(nt_double_desc())
+        }
     );
 
     drop(server);
@@ -146,7 +148,9 @@ async fn typed_handle_reports_upstream_loss_without_terminating() {
     );
     assert_eq!(
         next_event(&mut rx, "the INIT reply").await,
-        MonitorConnEvent::Initialized
+        MonitorConnEvent::Initialized {
+            introspection: Arc::new(nt_double_desc())
+        }
     );
 
     drop(server);
@@ -190,7 +194,9 @@ async fn one_departure_per_connect_no_disconnect_storm() {
     assert!(matches!(first, MonitorConnEvent::Connected { .. }));
     assert_eq!(
         next_event(&mut rx, "the INIT reply").await,
-        MonitorConnEvent::Initialized
+        MonitorConnEvent::Initialized {
+            introspection: Arc::new(nt_double_desc())
+        }
     );
 
     drop(server);

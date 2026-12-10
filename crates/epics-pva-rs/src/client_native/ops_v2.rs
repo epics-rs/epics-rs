@@ -2312,7 +2312,8 @@ impl Default for MonitorEventMask {
 /// pvxs shape: `pvaLinkChannel` drives its connected/disconnected state from
 /// the monitor's event stream and its `catch(client::Disconnect&)` branch
 /// (`pvxs/ioc/pvalink_channel.cpp:335-373`), never from a subscription call returning.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MonitorConnEvent {
     /// The subscription's channel reached Active and its INIT is going out,
     /// unanswered, as in pvxs (`clientmon.cpp:362-377`). Fires once per
@@ -2320,10 +2321,11 @@ pub enum MonitorConnEvent {
     /// `tools/monitor.cpp:152`).
     Connected { peer: std::net::SocketAddr },
     /// The server answered this cycle's INIT with success: its updates, or
-    /// its end, follow. pvxs calls `onInit` here, before it starts the
-    /// subscription (`clientmon.cpp:634-650`). A refused INIT ends the
-    /// subscription without it.
-    Initialized,
+    /// its end, follow, every update of the cycle under `introspection`, the
+    /// type the INIT carried. pvxs calls `onInit` here with that type, before
+    /// it starts the subscription (`clientmon.cpp:634-650`). A refused INIT,
+    /// or one ending the stream with no type, ends the subscription without it.
+    Initialized { introspection: Arc<FieldDesc> },
     /// The subscription left Active without a clean end-of-stream: the
     /// circuit died (an invalid MONITOR frame resets it), the channel
     /// closed, or the loop hit a remote error. The loop re-subscribes
@@ -2394,10 +2396,11 @@ impl<C: FnMut(MonitorConnEvent)> ConnEventOwner<C> {
         }
     }
 
-    /// The server accepted the INIT of the active subscription.
-    fn initialized(&mut self) {
+    /// The server accepted the INIT of the active subscription, which
+    /// carried `introspection`.
+    fn initialized(&mut self, introspection: Arc<FieldDesc>) {
         if self.connected {
-            (self.callback)(MonitorConnEvent::Initialized);
+            (self.callback)(MonitorConnEvent::Initialized { introspection });
         }
     }
 
@@ -3231,7 +3234,7 @@ where
             self.flow,
             Deliver {
                 callback: relay,
-                initialized: move || conn.lock().initialized(),
+                initialized: move |introspection| conn.lock().initialized(introspection),
                 end: end.clone(),
                 on,
             },
@@ -3289,7 +3292,7 @@ where
             self.flow,
             Deliver {
                 callback: adapter,
-                initialized: move || conn.lock().initialized(),
+                initialized: move |introspection| conn.lock().initialized(introspection),
                 end: end.clone(),
                 on,
             },
@@ -3346,7 +3349,7 @@ where
             self.flow,
             Deliver {
                 callback: data,
-                initialized: || {},
+                initialized: |_| {},
                 end: end.clone(),
                 on,
             },
@@ -3565,7 +3568,8 @@ where
 /// circuit's fence runs it on.
 struct Deliver<'a, F, I> {
     callback: F,
-    /// Called once the server accepts the cycle's INIT, before its START.
+    /// Called once the server accepts the cycle's INIT, before its START,
+    /// with the type it carried.
     initialized: I,
     end: CycleEnd,
     on: &'a DeliveryTask,
@@ -3582,7 +3586,7 @@ fn run_raw_monitor_loop<F, I>(
 ) -> impl std::future::Future<Output = Result<Finish, MonitorEnd>>
 where
     F: FnMut(&Arc<FieldDesc>, bytes::Bytes, ByteOrder) + Send + 'static,
-    I: FnOnce() + Send,
+    I: FnOnce(Arc<FieldDesc>) + Send,
 {
     let Deliver {
         callback,
@@ -3864,7 +3868,7 @@ async fn run_monitor_engine<S, I>(
 ) -> Result<Finish, MonitorEnd>
 where
     S: FrameSink + Send + 'static,
-    I: FnOnce() + Send,
+    I: FnOnce(Arc<FieldDesc>) + Send,
 {
     let MonitorSinks {
         frames: sink,
@@ -3948,11 +3952,16 @@ where
         let e = PvaError::RemoteError(init.status);
         return Err(if last { td.remote(e) } else { td.refused(e) });
     }
+    let intro = reply_type(init.introspection, "MONITOR");
     if last {
-        initialized();
+        // pvxs hands `onInit` an empty prototype for a NULL type; there is
+        // no type to tell here.
+        if let Ok(d) = intro {
+            initialized(Arc::new(d));
+        }
         return td.finished(Finish::AtInit);
     }
-    let intro = match reply_type(init.introspection, "MONITOR") {
+    let intro = match intro {
         Ok(d) => Arc::new(d),
         Err(e) => return Err(td.refused(e)),
     };
@@ -3965,7 +3974,7 @@ where
         .as_ref()
         .map_or_else(Arc::default, |s| s.counters.clone());
     stream.arm(intro.clone(), counters);
-    initialized();
+    initialized(intro.clone());
     // From START on, the circuit's fence hands each update to this step on
     // the client's callback thread; attached first, so none can arrive
     // before it.
@@ -4518,7 +4527,7 @@ fn run_monitor_loop<F, I>(
 ) -> impl std::future::Future<Output = Result<Finish, MonitorEnd>>
 where
     F: FnMut(&Arc<FieldDesc>, &PvField, UpdateMarks<'_>) + Send + 'static,
-    I: FnOnce() + Send,
+    I: FnOnce(Arc<FieldDesc>) + Send,
 {
     let Deliver {
         callback,

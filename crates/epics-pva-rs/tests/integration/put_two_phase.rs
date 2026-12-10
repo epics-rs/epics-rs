@@ -172,10 +172,10 @@ async fn commit_on_a_lost_circuit_is_disconnected_not_requeued() {
         next_conn_event(&mut rx).await,
         MonitorConnEvent::Connected { .. }
     ));
-    assert_eq!(
+    assert!(matches!(
         next_conn_event(&mut rx).await,
-        MonitorConnEvent::Initialized
-    );
+        MonitorConnEvent::Initialized { .. }
+    ));
 
     let op = tokio::time::timeout(T, client.pvput_begin("TP:VAL", None, true))
         .await

@@ -30,6 +30,7 @@ mod a_typed_value_put_leaves_absent_members_alone;
 mod a_unicast_search_is_answered_while_a_client_holds_the_port;
 mod a_union_array_root_pv_keeps_its_variants_on_the_wire;
 mod an_identity_client_searches_where_its_parent_does;
+mod an_init_ending_the_stream_without_a_type_finishes;
 mod an_op_timeout_bounds_every_phase;
 mod b108_value_assign_mismatch;
 mod b110_string_copy_in_lossy;

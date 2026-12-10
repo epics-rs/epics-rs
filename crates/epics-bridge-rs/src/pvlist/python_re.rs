@@ -161,6 +161,9 @@ const IOTA_CLASS: &str = r"[\x{345}\x{399}\x{3B9}\x{1FBE}]";
 
 const FLAGS: &str = "iLmsxatu";
 
+const DOLLAR_FOLLOWED: &str = "a `$` that something able to read a character follows (Python's `$` \
+     also matches before a final newline)";
+
 /// Python's `MAXREPEAT`; a count at or above it overflows.
 const MAX_REPEAT: u64 = u32::MAX as u64;
 
@@ -589,6 +592,7 @@ struct Flags {
     ignore_case: bool,
     ascii: bool,
     verbose: bool,
+    multiline: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -599,13 +603,15 @@ enum Kind {
 }
 
 /// One item of a sequence, emitted as a single regex crate atom so a
-/// repeat can follow it, whether it can match nothing, and the capture
-/// groups it holds, as indices of [`Parser::groups`].
+/// repeat can follow it, whether it can match nothing, the capture groups
+/// it holds, as indices of [`Parser::groups`], and whether it holds a
+/// [`Item::dollar`], which nothing that reads a character may follow.
 struct Item {
     rust: String,
     kind: Kind,
     nullable: bool,
     groups: Range<usize>,
+    last: bool,
 }
 
 impl Item {
@@ -615,6 +621,7 @@ impl Item {
             kind: Kind::Other,
             nullable: false,
             groups: 0..0,
+            last: false,
         }
     }
 
@@ -624,6 +631,18 @@ impl Item {
             kind: Kind::Assertion,
             nullable: true,
             groups: 0..0,
+            last: false,
+        }
+    }
+
+    /// Python's `$`: at the end of the name or before its final newline,
+    /// or under `m` before any newline. The regex crate's multiline `$`
+    /// matches before every newline, which is Python's own only where
+    /// nothing after it reads a character, as the name must then end.
+    fn dollar(flags: Flags) -> Self {
+        Self {
+            last: !flags.multiline,
+            ..Self::assertion("(?m:$)")
         }
     }
 
@@ -674,11 +693,12 @@ struct CaptureGroup {
     repeated: bool,
 }
 
-/// Regex crate source for branches of a pattern, and whether they can match
-/// nothing.
+/// Regex crate source for branches of a pattern, whether they can match
+/// nothing, and whether one holds a [`Item::dollar`].
 struct Branches {
     rust: String,
     nullable: bool,
+    last: bool,
 }
 
 struct Parser<'a> {
@@ -700,6 +720,7 @@ impl Parser<'_> {
             out.rust.push('|');
             out.rust.push_str(&branch.rust);
             out.nullable |= branch.nullable;
+            out.last |= branch.last;
         }
         Ok(out)
     }
@@ -733,13 +754,18 @@ impl Parser<'_> {
                     None => continue,
                 },
                 Tok::Char('^') => Item::assertion("^"),
-                Tok::Char('$') => Item::assertion("$"),
+                Tok::Char('$') => Item::dollar(flags),
                 Tok::Char(c) => Item::literal(c.into(), flags),
             };
             items.push(item);
         }
+        let mut after = items.iter().skip_while(|item| !item.last).skip(1);
+        if after.any(|item| item.kind != Kind::Assertion) {
+            return Err(unsupported(DOLLAR_FOLLOWED));
+        }
         Ok(Branches {
             nullable: items.iter().all(|item| item.nullable),
+            last: items.iter().any(|item| item.last),
             rust: items.into_iter().map(|item| item.rust).collect(),
         })
     }
@@ -805,6 +831,9 @@ impl Parser<'_> {
             ""
         };
         if max.is_none_or(|max| max > 1) {
+            if item.last {
+                return Err(unsupported(DOLLAR_FOLLOWED));
+            }
             for group in &mut self.groups[item.groups.clone()] {
                 group.repeated = true;
             }
@@ -816,6 +845,7 @@ impl Parser<'_> {
             kind: Kind::Repeat,
             nullable: min == 0 || item.nullable,
             groups: item.groups,
+            last: item.last,
         })
     }
 
@@ -1049,6 +1079,7 @@ impl Parser<'_> {
         Ok(Some(Item {
             nullable: body.nullable,
             groups: first..self.groups.len(),
+            last: body.last,
             ..Item::other(format!("{open}{})", body.rust))
         }))
     }
@@ -1132,6 +1163,7 @@ impl Parser<'_> {
         let mut inner = outer;
         inner.ignore_case = (outer.ignore_case || add.contains('i')) && !del.contains('i');
         inner.verbose = (outer.verbose || add.contains('x')) && !del.contains('x');
+        inner.multiline = (outer.multiline || add.contains('m')) && !del.contains('m');
         if add.contains('a') {
             inner.ascii = true;
         } else if add.contains('u') {

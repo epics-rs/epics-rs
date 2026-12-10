@@ -4266,6 +4266,39 @@ mod tests {
         }
     }
 
+    /// Python's `$` also matches before a name's final newline, so p4p's
+    /// `abc$` denies "abc\n", and under `m` before any newline. A `$` that
+    /// something able to read a character follows, which p4p loads, refuses
+    /// the file: the regex crate can say "before the final newline" only
+    /// where the name must end after it.
+    #[test]
+    fn p4p_dollar_matches_before_a_final_newline() {
+        let list =
+            parse_p4p("(?s:.*) ALLOW\nabc$ DENY\n(?m:a$)\\nb DENY\n(a$)? DENY\nab$$ DENY").unwrap();
+        for (name, denied) in [
+            ("abc", true),
+            ("abc\n", true),
+            ("abcd", false),
+            ("abc\nx", false),
+            ("abc\n\n", false),
+            ("a\nb", true),
+            ("a", true),
+            ("a\n", true),
+            ("a\n\n", false),
+            ("ab", true),
+            ("ab\n", true),
+        ] {
+            assert_eq!(served(&list, name).is_none(), denied, "{name:?}");
+        }
+        for pattern in [r"a$\s*", "(?:a$|b)c", "(a$)+", "a$b"] {
+            let err = refusal(&format!("(?s:.*) ALLOW\n{pattern} DENY"));
+            assert!(
+                err.contains("line 2") && err.contains("a `$` that something able to read"),
+                "{pattern}: {err}"
+            );
+        }
+    }
+
     /// Python's Unicode classes and case folding, where the regex crate's
     /// defaults differ: `\w` is a letter, number or `_`, `\s` takes
     /// U+001C-U+001F, ignoring case holds `i`, `I`, `İ` and `ı` equal and

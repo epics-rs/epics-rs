@@ -3531,6 +3531,9 @@ enum MonitorSetup {
     Refused,
     /// Opens it and ends it before posting anything.
     FinishedAtOnce,
+    /// Leaves it unanswered, as a source declining it for good does: the
+    /// server answers with pvxs's `Monitor Create implied error`.
+    Unanswered,
 }
 
 struct MonitorSetupSource {
@@ -3587,6 +3590,7 @@ impl ChannelSource for MonitorSetupSource {
                     },
                 ))
             }
+            MonitorSetup::Unanswered => Ok(None),
         }
     }
 }
@@ -3645,6 +3649,44 @@ async fn a_monitor_the_upstream_refuses_is_refused_downstream_with_its_error() {
             "{refusal:?}"
         );
     }
+}
+
+/// A monitor whose upstream source leaves each setup unanswered is refused at
+/// the downstream INIT with the upstream's error after one retry, long before
+/// the gateway's wait ends: the status is pvxs's for a setup its source
+/// declined for good as well as for one a full TX buffer deferred.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_monitor_the_upstream_leaves_unanswered_is_refused_after_one_retry() {
+    let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (_us_server, us_addr) = spawn_upstream_source(MonitorSetupSource {
+        setup: MonitorSetup::Unanswered,
+        opens: opens.clone(),
+    });
+    let upstream = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let cfg = PvaGatewayConfig {
+        connect_timeout: FACT_BUDGET,
+        ..gateway_cfg(upstream)
+    };
+    let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
+    let ended = tokio::time::timeout(
+        FACT_BUDGET / 2,
+        gw.client_config()
+            .pvmonitor_events("US:SETUP", None, MonitorEventMask::default(), |_| {}),
+    )
+    .await
+    .expect("the downstream monitor is refused before the gateway's wait ends");
+    let refusal = ended.expect_err("the downstream monitor is refused");
+    assert_eq!(
+        remote_message(&refusal),
+        Some("Monitor Create implied error"),
+        "{refusal:?}"
+    );
+    assert_eq!(opens.load(std::sync::atomic::Ordering::Relaxed), 2);
 }
 
 /// A monitor whose upstream monitor finishes right after its INIT is

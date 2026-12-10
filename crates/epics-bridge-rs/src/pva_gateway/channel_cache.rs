@@ -160,6 +160,11 @@ struct EntryState {
     /// was unanswered tells whether one was accepted since
     /// ([`Fanout::answer`]).
     initializations: u64,
+    /// Upstream connections the live subscription made: past the first, it
+    /// lost one and connected again, so its end before an INIT was accepted
+    /// follows an upstream disconnect ([`Fanout::end`]). Its `Disconnected`
+    /// event cannot tell: the client sends one for a refused INIT too.
+    connections: u32,
 }
 
 /// The live upstream subscription's INIT, as a downstream monitor meets it.
@@ -173,10 +178,62 @@ enum Setup {
     /// Accepted: a downstream monitor attaches at once, seeded from the
     /// snapshot once there is one (`pvxs_gw.cpp:783-791`).
     Initialized,
-    /// The subscription ended unanswered: every downstream monitor waiting on
-    /// it is refused with this error, and the fan-out takes no further
-    /// subscription (`pvxs_gw.cpp:626-641`, `:697-719`).
+    /// Unanswered, the last subscription having ended before its INIT was
+    /// accepted with `error`, which another subscription can outlive: it had
+    /// lost its upstream connection and connected again, or the upstream
+    /// answered with a pvxs server's status for a setup no source answered
+    /// ([`unanswered_setup`]), which `raced` marks. The monitor task
+    /// subscribes again and a downstream monitor keeps waiting; one whose
+    /// wait ends first is refused with `error`.
+    Retrying { error: OpError, raced: bool },
+    /// The last subscription ended before its INIT was accepted with this
+    /// error, which no later one is taken to outlive: every downstream
+    /// monitor waiting on it is refused with it at once, and the fan-out
+    /// takes no further subscription (`pvxs_gw.cpp:626-641`, `:697-719`).
     Refused(OpError),
+}
+
+impl Setup {
+    /// The setup once the live subscription ended with `why`. An accepted one
+    /// leaves the next unanswered. An unanswered one is retried after a lost
+    /// connection (`reconnected`), and once until an INIT is accepted on a
+    /// pvxs server's unanswered setup, which a full TX buffer can make of an
+    /// accepted INIT (`servermon.cpp:121-131`): a source declining for good
+    /// sends that status too (an uncreated QSRV group), so its repeat refuses.
+    fn ended(self, why: OpError, reconnected: bool) -> Self {
+        match self {
+            Self::Initialized => Self::Pending,
+            Self::Pending if reconnected => Self::Retrying {
+                error: why,
+                raced: false,
+            },
+            Self::Retrying { raced, .. } if reconnected => Self::Retrying { error: why, raced },
+            Self::Pending | Self::Retrying { raced: false, .. } if unanswered_setup(&why) => {
+                Self::Retrying {
+                    error: why,
+                    raced: true,
+                }
+            }
+            Self::Pending | Self::Retrying { .. } => Self::Refused(why),
+            Self::Refused(error) => Self::Refused(error),
+        }
+    }
+
+    /// How long after the live subscription ended the next opens, given the
+    /// monitor task's `backoff`: never once refused, and at most `retry_cap`
+    /// while a downstream monitor waits on a retry.
+    fn resubscribe_after(
+        &self,
+        backoff: Duration,
+        retry_cap: Duration,
+        waiting: bool,
+    ) -> Option<Duration> {
+        match self {
+            Self::Refused(_) => None,
+            Self::Retrying { .. } if waiting => Some(backoff.min(retry_cap)),
+            Self::Pending | Self::Initialized | Self::Retrying { .. } => Some(backoff),
+        }
+    }
 }
 
 /// The merged upstream value and the byte order its upstream speaks.
@@ -240,12 +297,15 @@ fn monitor_seed(state: &EntryState) -> Option<SourceRead> {
 /// `publish`, so a subscriber gets every event once — in its seed or in its
 /// queue.
 struct Fanout {
-    publish: parking_lot::Mutex<Subscribers>,
+    publish: parking_lot::Mutex<Monitors>,
     state: RwLock<EntryState>,
-    /// Pulsed when the live subscription's INIT is answered: accepted, or
-    /// refused by the subscription's end. [`ChannelCache::attach`] waits on
-    /// it.
+    /// Pulsed when an INIT is accepted or the fan-out refused.
+    /// [`ChannelCache::attach`] waits on it.
     answered: Notify,
+    /// Pulsed when a downstream monitor starts waiting for an answer: the
+    /// monitor task waiting to subscribe again weighs its delay anew
+    /// ([`Fanout::resubscribe`]).
+    waiter: Notify,
     /// The cache's rights, whose changes this fan-out marks in its
     /// downstream monitors' queues.
     rights: Arc<Rights>,
@@ -311,9 +371,10 @@ impl Fanout {
             ..EntryState::default()
         };
         Self {
-            publish: parking_lot::Mutex::new(Subscribers::default()),
+            publish: parking_lot::Mutex::new(Monitors::default()),
             state: RwLock::new(state),
             answered: Notify::new(),
+            waiter: Notify::new(),
             rights,
         }
     }
@@ -325,14 +386,14 @@ impl Fanout {
     /// Mark the latest rights change in every downstream monitor's queue
     /// now, ordered with the frames posted around it.
     fn mark_rights(&self) {
-        let mut subscribers = self.publish.lock();
+        let mut monitors = self.publish.lock();
         let order = self
             .state
             .read()
             .latest
             .as_ref()
             .map_or(epics_pva_rs::proto::ByteOrder::Little, |s| s.order);
-        self.mark_rights_change(&mut subscribers, order);
+        self.mark_rights_change(&mut monitors, order);
     }
 
     /// Make a new upstream subscription the live one, ending the previous.
@@ -340,15 +401,23 @@ impl Fanout {
         let _held = self.publish.lock();
         let mut state = self.state.write();
         state.subscription += 1;
-        state.setup = Setup::Pending;
+        state.connections = 0;
         SubscriptionId(state.subscription)
+    }
+
+    /// Subscription `sub` made an upstream connection.
+    fn connected(&self, sub: SubscriptionId) {
+        let mut state = self.state.write();
+        if state.subscription == sub.0 {
+            state.connections = state.connections.saturating_add(1);
+        }
     }
 
     /// Subscription `sub`'s INIT was accepted: the downstream monitors
     /// waiting on it are answered, as p4p connects its setups in `onInit`
     /// (`pvxs_gw.cpp:737-756`).
     fn initialized(&self, sub: SubscriptionId) {
-        let _held = self.publish.lock();
+        let mut monitors = self.publish.lock();
         {
             let mut state = self.state.write();
             if state.subscription != sub.0 {
@@ -357,6 +426,7 @@ impl Fanout {
             state.setup = Setup::Initialized;
             state.initializations += 1;
         }
+        monitors.answer_waiting();
         self.answered.notify_waiters();
     }
 
@@ -370,17 +440,25 @@ impl Fanout {
         &self,
         register: impl FnOnce(&mut Subscribers, &EntryState) -> T,
     ) -> Result<Registered<T>, OpError> {
-        let mut subscribers = self.publish.lock();
+        let mut monitors = self.publish.lock();
         let state = self.state.read();
-        let waiting = match &state.setup {
+        let answered = match &state.setup {
             Setup::Refused(error) => return Err(error.clone()),
-            Setup::Initialized => None,
-            Setup::Pending => Some(state.initializations),
+            Setup::Initialized => true,
+            Setup::Pending | Setup::Retrying { .. } => false,
         };
-        Ok(Registered {
-            registration: register(&mut subscribers, &state),
-            waiting,
-        })
+        if answered {
+            return Ok(Registered {
+                registration: register(&mut monitors.answered, &state),
+                waiting: None,
+            });
+        }
+        let registered = Registered {
+            registration: register(&mut monitors.waiting, &state),
+            waiting: Some(state.initializations),
+        };
+        self.waiter.notify_waiters();
+        Ok(registered)
     }
 
     /// The answer to a downstream monitor registered while the INIT counted
@@ -393,13 +471,22 @@ impl Fanout {
         }
         match &state.setup {
             Setup::Refused(error) => Some(Err(error.clone())),
-            Setup::Pending | Setup::Initialized => None,
+            Setup::Pending | Setup::Initialized | Setup::Retrying { .. } => None,
         }
     }
 
     /// Whether an unanswered subscription's end refused this fan-out.
     fn refused(&self) -> bool {
         matches!(self.state.read().setup, Setup::Refused(_))
+    }
+
+    /// The error a downstream monitor whose wait ends unanswered is refused
+    /// with, if the last subscription ended before its INIT was accepted.
+    fn refusal(&self) -> Option<OpError> {
+        match &self.state.read().setup {
+            Setup::Retrying { error, .. } => Some(error.clone()),
+            Setup::Pending | Setup::Initialized | Setup::Refused(_) => None,
+        }
     }
 
     /// The live subscription of a fan-out that no monitor task drives.
@@ -418,11 +505,12 @@ impl Fanout {
         body: bytes::Bytes,
         order: epics_pva_rs::proto::ByteOrder,
     ) -> Published {
-        let mut subscribers = self.publish.lock();
+        let mut monitors = self.publish.lock();
         if self.state.read().subscription != sub.0 {
             return Published::Stale;
         }
-        self.mark_rights_change(&mut subscribers, order);
+        self.mark_rights_change(&mut monitors, order);
+        let subscribers = &mut monitors.answered;
         let outcome = match apply_monitor_event(&self.state, desc, &body, order) {
             Ok(outcome) => outcome,
             Err(Torn { revoked }) => {
@@ -505,7 +593,7 @@ impl Fanout {
     /// ([`epics_pva_rs::server_native::source::RightsChanges::InStream`]).
     fn mark_rights_change(
         &self,
-        subscribers: &mut Subscribers,
+        monitors: &mut Monitors,
         byte_order: epics_pva_rs::proto::ByteOrder,
     ) {
         let now = self.rights.now();
@@ -516,21 +604,28 @@ impl Fanout {
             }
             state.rights = now;
         }
-        subscribers.rights_changed(byte_order);
+        monitors.answered.rights_changed(byte_order);
+        monitors.waiting.rights_changed(byte_order);
     }
 
-    /// [`Subscribers::register`] whatever the live subscription's setup.
+    /// [`Subscribers::register`] among the answered monitors, whatever the
+    /// live subscription's setup.
     #[cfg(test)]
     fn subscribe(&self, rights_at: impl FnOnce() -> u64) -> Subscribed<MonitorUpdate> {
-        let mut subscribers = self.publish.lock();
-        subscribers.register(&self.state.read(), rights_at, TEST_QUEUE_SIZE, Some)
+        let mut monitors = self.publish.lock();
+        monitors
+            .answered
+            .register(&self.state.read(), rights_at, TEST_QUEUE_SIZE, Some)
     }
 
-    /// [`Subscribers::register_raw`] whatever the live subscription's setup.
+    /// [`Subscribers::register_raw`] among the answered monitors, whatever
+    /// the live subscription's setup.
     #[cfg(test)]
     fn subscribe_raw(&self, rights_at: impl FnOnce() -> u64) -> Subscribed<RawMonitorEvent> {
-        let mut subscribers = self.publish.lock();
-        subscribers.register_raw(&self.state.read(), rights_at, TEST_QUEUE_SIZE)
+        let mut monitors = self.publish.lock();
+        monitors
+            .answered
+            .register_raw(&self.state.read(), rights_at, TEST_QUEUE_SIZE)
     }
 }
 
@@ -561,10 +656,41 @@ pub struct Subscribed<T> {
     pub rights_at: u64,
 }
 
-/// The queues of the downstream monitors a [`Fanout`] feeds, held under its
-/// `publish` lock. Everything is posted into them there, never from a task: a
-/// downstream channel may be closed right after a post returns, and its
-/// monitor must already hold the item, an end above all, when its server
+/// The downstream monitors of a [`Fanout`], under its `publish` lock. Only
+/// `answered` ones, whose INIT an accepted upstream INIT answered, take its
+/// frames and ends. `waiting` ones take rights-change markers alone until an
+/// accepted INIT moves them to `answered` ([`Fanout::initialized`]), so a
+/// subscription that ends before its INIT is accepted ends none of them.
+#[derive(Default)]
+struct Monitors {
+    answered: Subscribers,
+    waiting: Subscribers,
+}
+
+impl Monitors {
+    fn answer_waiting(&mut self) {
+        let waiting = std::mem::take(&mut self.waiting);
+        self.answered
+            .raw
+            .extend(waiting.raw.into_iter().filter(|queue| !queue.is_closed()));
+        self.answered.decoded.extend(
+            waiting
+                .decoded
+                .into_iter()
+                .filter(|queue| !queue.is_closed()),
+        );
+    }
+
+    /// The downstream monitors still reading their queues.
+    fn open(&mut self) -> usize {
+        self.answered.open() + self.waiting.open()
+    }
+}
+
+/// The queues of a set of downstream monitors a [`Fanout`] feeds, held under
+/// its `publish` lock. Everything is posted into them there, never from a
+/// task: a downstream channel may be closed right after a post returns, and
+/// its monitor must already hold the item, an end above all, when its server
 /// takes the close.
 #[derive(Default)]
 struct Subscribers {
@@ -782,40 +908,69 @@ impl Fanout {
         let mut state = self.state.write();
         if state.subscription == sub.0 {
             state.latest = None;
-            state.setup = Setup::Pending;
+            if let Setup::Initialized = state.setup {
+                state.setup = Setup::Pending;
+            }
         }
     }
 
     /// Subscription `sub` ended, never to deliver again: its snapshot is
-    /// revoked and every downstream monitor on it ends with a boundary
+    /// revoked and every answered downstream monitor ends with a boundary
     /// (MONITOR FINISH), as p4p finishes its downstream monitors on an
     /// upstream `Finished` (`pvxs_gw.cpp:626-641`). Ended with its INIT
-    /// unanswered, it refuses the monitors waiting on it with `why`, and the
-    /// fan-out ([`Setup::Refused`]). It ends once: no later callback of `sub`
-    /// acts on this fan-out.
+    /// unanswered, it refuses the monitors waiting on it with `why` and the
+    /// fan-out, or they wait for the next subscription, as [`Setup::ended`]
+    /// decides. It ends once: no later callback of `sub` acts on this fan-out.
     fn end(&self, sub: SubscriptionId, why: OpError) {
-        let mut subscribers = self.publish.lock();
+        let mut monitors = self.publish.lock();
         let (order, refused) = {
             let mut state = self.state.write();
             if state.subscription != sub.0 {
                 return;
             }
             state.subscription += 1;
-            let refused = matches!(state.setup, Setup::Pending);
-            state.setup = if refused {
-                Setup::Refused(why)
-            } else {
-                Setup::Pending
-            };
+            let reconnected = state.connections > 1;
+            state.setup = std::mem::take(&mut state.setup).ended(why, reconnected);
             let order = state
                 .latest
                 .take()
                 .map_or(epics_pva_rs::proto::ByteOrder::Little, |s| s.order);
-            (order, refused)
+            (order, matches!(state.setup, Setup::Refused(_)))
         };
-        subscribers.end(order);
+        monitors.answered.end(order);
         if refused {
             self.answered.notify_waiters();
+        }
+    }
+
+    /// Waits until the next subscription may open after one ended at
+    /// `ended`, the monitor task's delay being `backoff`
+    /// ([`Setup::resubscribe_after`]): `false` if none may.
+    async fn resubscribe(&self, ended: Instant, backoff: Duration, retry_cap: Duration) -> bool {
+        loop {
+            let waiter = self.waiter.notified();
+            tokio::pin!(waiter);
+            waiter.as_mut().enable();
+            let after = {
+                let mut monitors = self.publish.lock();
+                let waiting = monitors.waiting.open() > 0;
+                self.state
+                    .read()
+                    .setup
+                    .resubscribe_after(backoff, retry_cap, waiting)
+            };
+            let Some(after) = after else {
+                return false;
+            };
+            let left = epics_base_rs::runtime::time::deadline_after(ended, after)
+                .saturating_duration_since(Instant::now());
+            if left.is_zero()
+                || epics_base_rs::runtime::task::timeout(left, waiter)
+                    .await
+                    .is_err()
+            {
+                return true;
+            }
         }
     }
 }
@@ -860,12 +1015,13 @@ impl UpstreamEntry {
         subscribers.register_raw(state, rights_at, queue_size)
     }
 
-    /// [`Self::register`] whatever the live subscription's setup.
+    /// [`Self::register`] among the answered monitors, whatever the live
+    /// subscription's setup.
     #[cfg(test)]
     fn subscribe(&self, rights_at: impl FnOnce() -> u64) -> Subscribed<MonitorUpdate> {
-        let mut subscribers = self.fanout.publish.lock();
+        let mut monitors = self.fanout.publish.lock();
         self.register(
-            &mut subscribers,
+            &mut monitors.answered,
             &self.fanout.state.read(),
             rights_at,
             TEST_QUEUE_SIZE,
@@ -1381,7 +1537,7 @@ impl UpstreamSubscription {
     /// circuit and does not return.
     fn connection(&self, event: MonitorConnEvent) {
         match event {
-            MonitorConnEvent::Connected { .. } => {}
+            MonitorConnEvent::Connected { .. } => self.fanout.connected(self.sub),
             MonitorConnEvent::Initialized => self.fanout.initialized(self.sub),
             MonitorConnEvent::Disconnected => {
                 tracing::debug!(
@@ -1444,17 +1600,54 @@ fn finished_before_starting() -> OpError {
     OpError::failed("Shared monitor finished before starting")
 }
 
+/// pvxs's status for a monitor setup no source answered (`servermon.cpp:393-395`).
+fn unanswered_setup(why: &OpError) -> bool {
+    why.status.as_ref().and_then(|status| status.message()) == Some("Monitor Create implied error")
+}
+
+/// The delays between the end of one upstream subscription and the next
+/// ([`resubscribe_backoff`]). `floor` bounds how often an entry subscribes;
+/// `retry_cap` is the longest while a downstream monitor waits on a retry
+/// ([`Setup::resubscribe_after`]).
+#[derive(Clone, Copy)]
+struct Backoff {
+    floor: Duration,
+    max: Duration,
+    retry_cap: Duration,
+}
+
+const RESUBSCRIBE: Backoff = Backoff {
+    floor: Duration::from_millis(250),
+    max: Duration::from_secs(30),
+    retry_cap: Duration::from_secs(30),
+};
+
+impl Backoff {
+    /// These delays, `retry_cap` cut to half of `connect_timeout` but not
+    /// below `floor`, so a downstream monitor waiting `connect_timeout` on a
+    /// retry sees a subscription opened within its wait.
+    fn within(self, connect_timeout: Duration) -> Self {
+        Self {
+            retry_cap: self.retry_cap.min(connect_timeout / 2).max(self.floor),
+            ..self
+        }
+    }
+}
+
 /// The upstream monitor task of `fanout`: it opens each upstream
-/// subscription through `start` and re-subscribes, after a backoff, once one
-/// ends. One that ends before its INIT is accepted refuses the fan-out and
-/// ends the task ([`Fanout::end`]).
-async fn run_upstream_monitor<S, F>(fanout: Arc<Fanout>, pv_name: String, mut start: S)
-where
+/// subscription through `start` and re-subscribes once one ends, unless its
+/// end refused the fan-out ([`Fanout::end`]), after `delays`
+/// ([`Fanout::resubscribe`]).
+async fn run_upstream_monitor<S, F>(
+    fanout: Arc<Fanout>,
+    pv_name: String,
+    delays: Backoff,
+    mut start: S,
+) where
     S: FnMut(UpstreamSubscription) -> F,
     F: std::future::Future<Output = epics_pva_rs::PvaResult<SubscriptionHandle>>,
 {
-    let mut backoff = Duration::from_millis(250);
-    let max_backoff = Duration::from_secs(30);
+    let mut backoff = delays.floor;
     // Whether the current subscription delivered any upstream event
     // before it ended. Set by `UpstreamSubscription::frame` on each folded
     // frame, read + reset after the subscription ends to decide whether to
@@ -1479,8 +1672,7 @@ where
         // The handle's `pauser()` is deliberately unused: the
         // gateway never throttles a shared upstream (see the
         // invariant above the `UpstreamEntry` fields).
-        let handle = match start(subscription).await {
-            Ok(h) => h,
+        match start(subscription).await {
             Err(e) => {
                 tracing::warn!(
                     pv = %pv_name,
@@ -1488,47 +1680,48 @@ where
                     "pva-gateway: raw upstream monitor failed to start"
                 );
                 fanout.end(sub, upstream_op_error(e));
-                return;
             }
-        };
-        // Why the subscription ENDED — never why it disconnected.
-        // `MonitorTermination` carries no connection state by
-        // construction; the disconnect already reached
-        // `UpstreamSubscription::connection`, whether or not the loop ended.
-        // `None` is a restart for an undecodable frame: dropping the handle
-        // tears the subscription down.
-        let raw_result = {
-            let terminal = handle.wait_terminal();
-            tokio::pin!(terminal);
-            tokio::select! {
-                r = &mut terminal => Some(r),
-                () = restart.notified() => None,
+            Ok(handle) => {
+                // Why the subscription ENDED — never why it disconnected.
+                // `MonitorTermination` carries no connection state by
+                // construction; the disconnect already reached
+                // `UpstreamSubscription::connection`, whether or not the loop
+                // ended. `None` is a restart for an undecodable frame:
+                // dropping the handle tears the subscription down.
+                let raw_result = {
+                    let terminal = handle.wait_terminal();
+                    tokio::pin!(terminal);
+                    tokio::select! {
+                        r = &mut terminal => Some(r),
+                        () = restart.notified() => None,
+                    }
+                };
+                // The subscription ended for good, so the downstream monitors
+                // on it end; the loop re-subscribes for later ones.
+                match raw_result {
+                    Some(MonitorTermination::Failed(e)) => {
+                        tracing::warn!(
+                            pv = %pv_name,
+                            error = %e,
+                            "pva-gateway: raw upstream monitor failed"
+                        );
+                        fanout.end(sub, upstream_op_error(e));
+                    }
+                    Some(MonitorTermination::Ended) => {
+                        fanout.end(sub, finished_before_starting());
+                    }
+                    // The frame that did not decode ended `sub`
+                    // (`Fanout::publish`).
+                    None => tracing::warn!(
+                        pv = %pv_name,
+                        backoff_ms = backoff.as_millis() as u64,
+                        "pva-gateway: upstream monitor frame did not decode, \
+                         restarting the upstream monitor"
+                    ),
+                }
             }
-        };
+        }
         let delivered = event_seen.swap(false, Ordering::Relaxed);
-        // The subscription ended for good, so the downstream monitors
-        // on it end; the loop re-subscribes for later ones.
-        match raw_result {
-            Some(MonitorTermination::Failed(e)) => {
-                tracing::warn!(
-                    pv = %pv_name,
-                    error = %e,
-                    "pva-gateway: raw upstream monitor failed"
-                );
-                fanout.end(sub, upstream_op_error(e));
-            }
-            Some(MonitorTermination::Ended) => fanout.end(sub, finished_before_starting()),
-            // The frame that did not decode ended `sub` (`Fanout::publish`).
-            None => tracing::warn!(
-                pv = %pv_name,
-                backoff_ms = backoff.as_millis() as u64,
-                "pva-gateway: upstream monitor frame did not decode, \
-                 restarting the upstream monitor"
-            ),
-        }
-        if fanout.refused() {
-            return;
-        }
         // Unconditional re-subscribe delay. The loop top re-issues
         // the upstream monitor; sleeping on EVERY iteration — clean
         // FINISH (Ok) and disconnect/error (Err) alike — is what
@@ -1538,14 +1731,19 @@ where
         // without this a complete-then-finish PV spins at the CPU's
         // mercy. pva2pva treats unlisten as terminal
         // (moncache.cpp:214-236); we reconnect transparently but
-        // never with zero delay, matching the ca_gateway and pvalink
-        // sibling loops that always sleep before re-opening. A
-        // subscription that delivered an event re-arms the floor for
-        // a prompt reconnect; one that never delivered one keeps the
-        // grown backoff (see `resubscribe_backoff`).
+        // never with zero delay of our own, matching the ca_gateway
+        // and pvalink sibling loops that always sleep before
+        // re-opening. A subscription that delivered an event re-arms
+        // the floor for a prompt reconnect; one that never delivered
+        // one keeps the grown backoff (see `resubscribe_backoff`).
         let (delay, next_backoff) =
-            resubscribe_backoff(delivered, backoff, Duration::from_millis(250), max_backoff);
-        epics_base_rs::runtime::task::sleep(delay).await;
+            resubscribe_backoff(delivered, backoff, delays.floor, delays.max);
+        if !fanout
+            .resubscribe(Instant::now(), delay, delays.retry_cap)
+            .await
+        {
+            return;
+        }
         backoff = next_backoff;
         // guard removed — cleanup_tick aborts via AbortOnDrop.
 
@@ -1801,7 +1999,8 @@ impl ChannelCache {
     /// snapshot if one is cached, and errs with the upstream's refusal, as
     /// p4p answers each setup on its upstream monitor's `onInit` or early
     /// error (`pvxs_gw.cpp:697-756`). It waits up to `connect_timeout` for
-    /// the answer.
+    /// the answer, through every subscription a [`Setup::Retrying`] fan-out
+    /// opens meanwhile, and errs with the last refusal if its wait ends first.
     ///
     /// Concurrency: spawn-and-insert happens under the same lock, so
     /// two concurrent lookups for the same key cannot each spawn an
@@ -1857,7 +2056,8 @@ impl ChannelCache {
                     );
                     return Err(GwError::CacheFull(self.max_entries));
                 }
-                let fresh = self.spawn_upstream_monitor(pv_name, pv_request.cloned());
+                let fresh =
+                    self.spawn_upstream_monitor(pv_name, pv_request.cloned(), connect_timeout);
                 map.entry(pv_name.to_string())
                     .or_insert_with(ChannelEntry::new)
                     .monitors
@@ -1921,8 +2121,6 @@ impl ChannelCache {
             entry: entry.clone(),
             answered: false,
         };
-        // No negative-result record: the next lookup re-probes upstream
-        // (pva2pva parity).
         let registered = entry
             .fanout
             .attach(|subscribers, state| register(&entry, subscribers, state))
@@ -1943,7 +2141,10 @@ impl ChannelCache {
                     .await
                     .is_err()
                 {
-                    return Err(GwError::UpstreamTimeout(entry.pv_name.clone()));
+                    return Err(match entry.fanout.refusal() {
+                        Some(error) => GwError::UpstreamSetup(error),
+                        None => GwError::UpstreamTimeout(entry.pv_name.clone()),
+                    });
                 }
             }
         }
@@ -2073,6 +2274,7 @@ impl ChannelCache {
         &self,
         pv_name: &str,
         pv_request: Option<PvField>,
+        connect_timeout: Duration,
     ) -> Arc<UpstreamEntry> {
         let fanout = self.rights.fanout();
         let client = self.client.clone();
@@ -2086,6 +2288,7 @@ impl ChannelCache {
         let join = self.reactor.spawn(run_upstream_monitor(
             fanout.clone(),
             pv_name.to_string(),
+            RESUBSCRIBE.within(connect_timeout),
             start,
         ));
         Arc::new(UpstreamEntry {
@@ -2556,12 +2759,16 @@ mod tests {
         let mut subs = Vec::new();
         while !publisher.is_finished() && subs.len() < 200 {
             let decoded = {
-                let mut subscribers = fanout.publish.lock();
-                subscribers.register(&fanout.state.read(), || 0, N + 1, Some)
+                let mut monitors = fanout.publish.lock();
+                monitors
+                    .answered
+                    .register(&fanout.state.read(), || 0, N + 1, Some)
             };
             let raw = {
-                let mut subscribers = fanout.publish.lock();
-                subscribers.register_raw(&fanout.state.read(), || 0, N + 1)
+                let mut monitors = fanout.publish.lock();
+                monitors
+                    .answered
+                    .register_raw(&fanout.state.read(), || 0, N + 1)
             };
             subs.push((decoded, raw));
         }
@@ -3046,10 +3253,28 @@ mod tests {
             + Send
             + 'static,
     {
+        scripted_entry_delayed(cache, pv_name, RESUBSCRIBE, start).await
+    }
+
+    /// A [`scripted_entry`] whose task waits `delays` between subscriptions.
+    #[cfg(tokio_backend)]
+    async fn scripted_entry_delayed<S, F>(
+        cache: &ChannelCache,
+        pv_name: &str,
+        delays: Backoff,
+        start: S,
+    ) -> Arc<UpstreamEntry>
+    where
+        S: FnMut(UpstreamSubscription) -> F + Send + 'static,
+        F: std::future::Future<Output = epics_pva_rs::PvaResult<SubscriptionHandle>>
+            + Send
+            + 'static,
+    {
         let fanout = Arc::new(Fanout::new(Arc::default()));
         let task = crate::test_reactor().spawn(run_upstream_monitor(
             fanout.clone(),
             pv_name.into(),
+            delays,
             start,
         ));
         let entry = Arc::new(UpstreamEntry {
@@ -3221,6 +3446,466 @@ mod tests {
         );
     }
 
+    /// A monitor whose wait ends while the entry retries a pvxs upstream's
+    /// unanswered setup is refused with the upstream's own error, as p4p
+    /// answers its setups (`pvxs_gw.cpp:697-719`), not with a timeout.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_monitor_whose_wait_ends_on_a_retry_gets_the_upstreams_error() {
+        use epics_pva_rs::proto::Status;
+        let cache = scripted_cache();
+        let refusal = Status::error(UNANSWERED);
+        let opens = Arc::new(AtomicUsize::new(0));
+        let start = {
+            let (refusal, opens) = (refusal.clone(), opens.clone());
+            move |_: UpstreamSubscription| -> Opened {
+                if opens.fetch_add(1, Ordering::Relaxed) > 0 {
+                    return Box::pin(std::future::pending());
+                }
+                Box::pin(std::future::ready(Err(
+                    epics_pva_rs::PvaError::RemoteError(refusal.clone()),
+                )))
+            }
+        };
+        let entry = scripted_entry(&cache, "US:REFUSING", start).await;
+        opened(&opens, 2).await;
+        assert!(entry.fanout.refusal().is_some());
+        // not-a-wait: the monitor's own wait, which no accepted INIT ends
+        let window = Duration::from_millis(20);
+        match cache
+            .subscribe_raw("US:REFUSING", None, window, || 0, TEST_QUEUE_SIZE)
+            .await
+        {
+            Err(GwError::UpstreamSetup(error)) => {
+                assert_eq!(error.wire_status(), refusal, "the upstream's own error")
+            }
+            Err(other) => panic!("the monitor got {other}"),
+            Ok(_) => panic!("the monitor was accepted"),
+        }
+    }
+
+    /// The status a pvxs server sends for a monitor setup its source did not
+    /// answer, as `unanswered_setup` reads it.
+    #[cfg(tokio_backend)]
+    const UNANSWERED: &str = "Monitor Create implied error";
+
+    /// The future [`run_upstream_monitor`]'s `start` returns in a scripted
+    /// test.
+    #[cfg(tokio_backend)]
+    type Opened = std::pin::Pin<
+        Box<dyn std::future::Future<Output = epics_pva_rs::PvaResult<SubscriptionHandle>> + Send>,
+    >;
+
+    /// Waits until `opens` counts `count` subscriptions.
+    #[cfg(tokio_backend)]
+    async fn opened(opens: &AtomicUsize, count: usize) {
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while opens.load(Ordering::Relaxed) < count {
+            assert!(Instant::now() < deadline, "subscription {count} is opened");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The address a scripted subscription connects to.
+    #[cfg(tokio_backend)]
+    fn scripted_peer() -> MonitorConnEvent {
+        MonitorConnEvent::Connected {
+            peer: std::net::SocketAddr::from(([127, 0, 0, 1], 5075)),
+        }
+    }
+
+    /// The answer to a monitor registered on `entry` past `since` accepted
+    /// INITs.
+    #[cfg(tokio_backend)]
+    async fn answer_of(entry: &UpstreamEntry, since: u64) -> Result<(), OpError> {
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            loop {
+                let answered = entry.fanout.answered.notified();
+                tokio::pin!(answered);
+                answered.as_mut().enable();
+                if let Some(answer) = entry.fanout.answer(since) {
+                    return answer;
+                }
+                answered.await;
+            }
+        })
+        .await
+        .expect("the monitor is answered")
+    }
+
+    /// Waits until `entry` retries a subscription that ended unanswered.
+    #[cfg(tokio_backend)]
+    async fn retrying(entry: &UpstreamEntry) {
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while entry.fanout.refusal().is_none() {
+            assert!(Instant::now() < deadline, "the entry retries");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A pvxs upstream answering the INIT of the subscription retrying its
+    /// unanswered setup the same way refuses the monitor waiting on the entry
+    /// at once and is not subscribed again: a source declining for good, as
+    /// an uncreated QSRV group does with that status, costs one retry.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_unanswered_setup_repeated_refuses_the_waiting_monitor_at_once() {
+        use epics_pva_rs::proto::Status;
+        let cache = scripted_cache();
+        let refusal = Status::error(UNANSWERED);
+        let opens = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+        let start = {
+            let (refusal, opens, release) = (refusal.clone(), opens.clone(), release.clone());
+            move |_: UpstreamSubscription| -> Opened {
+                let first = opens.fetch_add(1, Ordering::Relaxed) == 0;
+                let (refusal, release) = (refusal.clone(), release.clone());
+                Box::pin(async move {
+                    if first {
+                        release.notified().await;
+                    }
+                    Err(epics_pva_rs::PvaError::RemoteError(refusal))
+                })
+            }
+        };
+        let delays = Backoff {
+            floor: Duration::from_millis(1),
+            max: Duration::from_millis(1),
+            retry_cap: Duration::from_millis(1),
+        };
+        let entry = scripted_entry_delayed(&cache, "US:DECLINED", delays, start).await;
+        let waiting = entry
+            .fanout
+            .attach(|subscribers, state| {
+                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
+            })
+            .expect("the entry takes monitors");
+        release.notify_one();
+        assert_eq!(
+            answer_of(&entry, waiting.waiting.unwrap())
+                .await
+                .map_err(|error| error.wire_status()),
+            Err(refusal),
+            "with the upstream's own error"
+        );
+        assert!(entry.fanout.refused());
+        // not-a-wait: a span many delays long, over which no subscription opens
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+    }
+
+    /// Subscriptions FINISHed as soon as their INIT is accepted are opened
+    /// again after a backoff doubling past the retry cap, which only a
+    /// downstream monitor waiting on a retry applies.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn subscriptions_finished_after_init_back_off_past_the_retry_cap() {
+        use epics_pva_rs::proto::Status;
+        use fact_budget::FACT_BUDGET;
+        let cache = scripted_cache();
+        let opens = Arc::new(parking_lot::Mutex::new(Vec::<Instant>::new()));
+        let start = {
+            let opens = opens.clone();
+            move |subscription: UpstreamSubscription| -> Opened {
+                opens.lock().push(Instant::now());
+                subscription.connection(scripted_peer());
+                subscription.connection(MonitorConnEvent::Initialized);
+                subscription.connection(MonitorConnEvent::Finished);
+                Box::pin(std::future::ready(Err(
+                    epics_pva_rs::PvaError::RemoteError(Status::error("finished")),
+                )))
+            }
+        };
+        let delays = Backoff {
+            floor: Duration::from_millis(1),
+            max: FACT_BUDGET * 60,
+            retry_cap: Duration::from_millis(1),
+        };
+        let _entry = scripted_entry_delayed(&cache, "US:FINISHING", delays, start).await;
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+        while opens.lock().len() < 9 {
+            assert!(Instant::now() < deadline, "subscription 9 is opened");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let opens = opens.lock();
+        assert!(
+            opens[8] - opens[7] >= Duration::from_millis(128),
+            "the eighth end waits out its doubled backoff, not the retry cap: {:?}",
+            opens[8] - opens[7]
+        );
+    }
+
+    /// A monitor arriving while the entry retries, the monitor task's delay
+    /// before the next subscription grown beyond the monitor's wait, gets a
+    /// subscription opened within its wait: the upstream that has recovered
+    /// meanwhile.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_monitor_arriving_on_a_grown_retry_delay_gets_the_recovered_upstream() {
+        use epics_pva_rs::proto::Status;
+        use fact_budget::FACT_BUDGET;
+        let cache = scripted_cache();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let start = {
+            let opens = opens.clone();
+            move |subscription: UpstreamSubscription| -> Opened {
+                if opens.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Box::pin(std::future::ready(Err(
+                        epics_pva_rs::PvaError::RemoteError(Status::error(UNANSWERED)),
+                    )));
+                }
+                subscription.connection(MonitorConnEvent::Initialized);
+                Box::pin(std::future::pending())
+            }
+        };
+        let beyond_any_wait = FACT_BUDGET * 60;
+        let delays = Backoff {
+            floor: beyond_any_wait,
+            max: beyond_any_wait,
+            retry_cap: Duration::from_millis(20),
+        };
+        let entry = scripted_entry_delayed(&cache, "US:RECOVERING", delays, start).await;
+        retrying(&entry).await;
+        tokio::time::timeout(
+            FACT_BUDGET,
+            cache.subscribe_raw("US:RECOVERING", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE),
+        )
+        .await
+        .expect("the monitor is answered within its wait")
+        .expect("by the recovered upstream");
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+    }
+
+    /// Downstream monitors starting to wait one after another on a retry cut
+    /// the monitor task's delay to the retry cap and no shorter, and open no
+    /// subscription of their own, so a client re-creating its monitor in a
+    /// loop does not set the upstream INIT rate.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn monitors_waiting_one_after_another_wait_out_the_retry_cap() {
+        use epics_pva_rs::proto::Status;
+        use fact_budget::FACT_BUDGET;
+        let cache = scripted_cache();
+        let opens = Arc::new(parking_lot::Mutex::new(Vec::<Instant>::new()));
+        let start = {
+            let opens = opens.clone();
+            move |_: UpstreamSubscription| -> Opened {
+                let mut opens = opens.lock();
+                opens.push(Instant::now());
+                if opens.len() > 1 {
+                    return Box::pin(std::future::pending());
+                }
+                Box::pin(std::future::ready(Err(
+                    epics_pva_rs::PvaError::RemoteError(Status::error(UNANSWERED)),
+                )))
+            }
+        };
+        let beyond_any_wait = FACT_BUDGET * 60;
+        let retry_cap = Duration::from_millis(50);
+        let delays = Backoff {
+            floor: beyond_any_wait,
+            max: beyond_any_wait,
+            retry_cap,
+        };
+        let entry = scripted_entry_delayed(&cache, "US:LOOPING", delays, start).await;
+        retrying(&entry).await;
+        let _holding = entry
+            .fanout
+            .attach(|subscribers, state| {
+                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
+            })
+            .expect("the entry takes monitors");
+        for _ in 0..5 {
+            // not-a-wait: the monitor's own wait, which no accepted INIT ends
+            let window = Duration::from_millis(1);
+            assert!(matches!(
+                cache
+                    .subscribe_raw("US:LOOPING", None, window, || 0, TEST_QUEUE_SIZE)
+                    .await,
+                Err(GwError::UpstreamSetup(_))
+            ));
+        }
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+        while opens.lock().len() < 2 {
+            assert!(Instant::now() < deadline, "the retry is opened");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let opens = opens.lock();
+        assert_eq!(opens.len(), 2);
+        assert!(
+            opens[1] - opens[0] >= retry_cap,
+            "the retry waits out the cap: {:?}",
+            opens[1] - opens[0]
+        );
+    }
+
+    /// A subscription refused on the one connection it made, after an
+    /// earlier subscription of the entry was accepted and ended, refuses the
+    /// monitor waiting on it at once, as p4p answers its setups at an early
+    /// error (`pvxs_gw.cpp:697-719`): the upstream accepting INITs before
+    /// says nothing of whether it will again.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_refusal_after_an_accepted_subscription_ended_is_answered_at_once() {
+        use epics_pva_rs::proto::Status;
+        use fact_budget::FACT_BUDGET;
+        let cache = scripted_cache();
+        let denied = Status::error("denied");
+        let opens = Arc::new(AtomicUsize::new(0));
+        let (finish, refuse) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let start = {
+            let (opens, denied) = (opens.clone(), denied.clone());
+            let (finish, refuse) = (finish.clone(), refuse.clone());
+            move |subscription: UpstreamSubscription| -> Opened {
+                let first = opens.fetch_add(1, Ordering::Relaxed) == 0;
+                let (denied, finish, refuse) = (denied.clone(), finish.clone(), refuse.clone());
+                Box::pin(async move {
+                    subscription.connection(scripted_peer());
+                    if first {
+                        subscription.connection(MonitorConnEvent::Initialized);
+                        finish.notified().await;
+                        subscription.connection(MonitorConnEvent::Finished);
+                        return Err(epics_pva_rs::PvaError::RemoteError(Status::error(
+                            "finished",
+                        )));
+                    }
+                    refuse.notified().await;
+                    subscription.connection(MonitorConnEvent::Disconnected);
+                    Err(epics_pva_rs::PvaError::RemoteError(denied))
+                })
+            }
+        };
+        let delays = Backoff {
+            floor: Duration::from_millis(1),
+            max: Duration::from_millis(1),
+            retry_cap: Duration::from_millis(1),
+        };
+        let entry = scripted_entry_delayed(&cache, "US:DENIED", delays, start).await;
+        tokio::time::timeout(
+            FACT_BUDGET,
+            cache.subscribe_raw("US:DENIED", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE),
+        )
+        .await
+        .expect("the first subscription answers")
+        .expect("by accepting");
+        finish.notify_one();
+        opened(&opens, 2).await;
+        let waiting = entry
+            .fanout
+            .attach(|subscribers, state| {
+                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
+            })
+            .expect("the entry takes monitors");
+        refuse.notify_one();
+        let answer = tokio::time::timeout(FACT_BUDGET, async {
+            loop {
+                let answered = entry.fanout.answered.notified();
+                tokio::pin!(answered);
+                answered.as_mut().enable();
+                if let Some(answer) = entry.fanout.answer(waiting.waiting.unwrap()) {
+                    return answer;
+                }
+                answered.await;
+            }
+        })
+        .await
+        .expect("the waiting monitor is answered");
+        assert_eq!(
+            answer.map_err(|error| error.wire_status()),
+            Err(denied),
+            "with the upstream's own error"
+        );
+        assert!(entry.fanout.refused());
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+    }
+
+    /// A subscription refused on a connection it made after losing its
+    /// first is subscribed again, its waiting monitor answered by the next
+    /// subscription's INIT: the refusal follows an upstream disconnect, such
+    /// as an upstream restarting.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_refusal_after_a_reconnect_is_retried() {
+        use epics_pva_rs::proto::Status;
+        use fact_budget::FACT_BUDGET;
+        let cache = scripted_cache();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let refuse = Arc::new(Notify::new());
+        let start = {
+            let (opens, refuse) = (opens.clone(), refuse.clone());
+            move |subscription: UpstreamSubscription| -> Opened {
+                let first = opens.fetch_add(1, Ordering::Relaxed) == 0;
+                let refuse = refuse.clone();
+                Box::pin(async move {
+                    subscription.connection(scripted_peer());
+                    if first {
+                        subscription.connection(MonitorConnEvent::Initialized);
+                        subscription.connection(MonitorConnEvent::Disconnected);
+                        subscription.connection(scripted_peer());
+                        refuse.notified().await;
+                        subscription.connection(MonitorConnEvent::Disconnected);
+                        return Err(epics_pva_rs::PvaError::RemoteError(Status::error("denied")));
+                    }
+                    subscription.connection(MonitorConnEvent::Initialized);
+                    std::future::pending().await
+                })
+            }
+        };
+        let delays = Backoff {
+            floor: Duration::from_millis(1),
+            max: Duration::from_millis(1),
+            retry_cap: Duration::from_millis(1),
+        };
+        let entry = scripted_entry_delayed(&cache, "US:RESTARTED", delays, start).await;
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+        while entry.fanout.state.read().connections < 2 {
+            assert!(Instant::now() < deadline, "the subscription reconnects");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let waiting = entry
+            .fanout
+            .attach(|subscribers, state| {
+                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
+            })
+            .expect("the entry takes monitors");
+        refuse.notify_one();
+        let answer = tokio::time::timeout(FACT_BUDGET, async {
+            loop {
+                let answered = entry.fanout.answered.notified();
+                tokio::pin!(answered);
+                answered.as_mut().enable();
+                if let Some(answer) = entry.fanout.answer(waiting.waiting.unwrap()) {
+                    return answer;
+                }
+                answered.await;
+            }
+        })
+        .await
+        .expect("the waiting monitor is answered");
+        assert!(answer.is_ok(), "by the next subscription's INIT");
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+    }
+
+    /// The retry cap is half the connect timeout, so a monitor waiting on a
+    /// retry sees a subscription opened within its wait, but never below the
+    /// floor that bounds how often an entry subscribes; the backoff of every
+    /// other end keeps its longest delay.
+    #[test]
+    fn the_retry_cap_is_half_the_connect_timeout_and_spares_the_backoff() {
+        let within = RESUBSCRIBE.within(Duration::from_secs(5));
+        assert_eq!(within.retry_cap, Duration::from_millis(2500));
+        assert_eq!(within.max, RESUBSCRIBE.max);
+        assert_eq!(within.floor, RESUBSCRIBE.floor);
+        assert_eq!(
+            RESUBSCRIBE.within(Duration::from_secs(600)).retry_cap,
+            RESUBSCRIBE.retry_cap
+        );
+        assert_eq!(
+            RESUBSCRIBE.within(Duration::from_millis(100)).retry_cap,
+            RESUBSCRIBE.floor
+        );
+    }
+
     /// A monitor waiting on an upstream monitor is answered by its accepted
     /// INIT, however soon the subscription delivers and ends after it, as p4p
     /// connects its setups in `onInit` before the subscription's events
@@ -3276,14 +3961,14 @@ mod tests {
         };
         assert!(end.type_changed, "the subscription's end is its boundary");
         assert!(
-            !entry.fanout.refused(),
-            "an accepted subscription refuses nothing"
+            entry.fanout.refusal().is_none(),
+            "an accepted subscription leaves no refusal"
         );
     }
 
     /// A monitor on an accepted subscription ends when the subscription ends
     /// unanswered after a lost connection, whose reopened INIT the upstream
-    /// refuses: the refusal never leaves a monitor on the fan-out waiting.
+    /// refuses: the refusal never leaves an answered monitor waiting.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn a_refusal_ends_the_monitors_attached_before_it() {
@@ -3300,12 +3985,15 @@ mod tests {
             scripted_start(
                 release.clone(),
                 move |subscription| {
+                    subscription.connection(scripted_peer());
                     subscription.connection(MonitorConnEvent::Initialized);
                     subscription.frame(
                         &frame_desc,
                         double_frame(&frame_desc, 1.0),
                         ByteOrder::Little,
                     );
+                    subscription.connection(MonitorConnEvent::Disconnected);
+                    subscription.connection(scripted_peer());
                     subscription.connection(MonitorConnEvent::Disconnected);
                 },
                 refusal.clone(),
@@ -3335,7 +4023,11 @@ mod tests {
             matches!(end, Some(end) if end.type_changed),
             "the refusal is the monitor's boundary"
         );
-        assert!(entry.fanout.refused());
+        assert_eq!(
+            entry.fanout.refusal().map(|error| error.wire_status()),
+            Some(refusal),
+            "the refusal is kept for the monitors waiting on the retry"
+        );
     }
 
     /// How [`CountedUpstream`] answers a monitor's INIT.
@@ -3343,6 +4035,9 @@ mod tests {
     enum UpstreamOpen {
         /// Refuses the first monitor and accepts the others.
         RefuseFirst,
+        /// Answers the first monitor as a pvxs server answers a setup its
+        /// source did not answer, and accepts the others.
+        UnansweredFirst,
         /// Accepts each once `release` is pulsed.
         AfterRelease(Arc<Notify>),
     }
@@ -3394,7 +4089,12 @@ mod tests {
                         "first monitor refused",
                     )));
                 }
-                UpstreamOpen::RefuseFirst => {}
+                UpstreamOpen::UnansweredFirst if first => {
+                    return Err(OpError::remote(epics_pva_rs::proto::Status::error(
+                        UNANSWERED,
+                    )));
+                }
+                UpstreamOpen::RefuseFirst | UpstreamOpen::UnansweredFirst => {}
                 UpstreamOpen::AfterRelease(release) => release.notified().await,
             }
             let (tx, rx) = tokio::sync::mpsc::channel(4);
@@ -3483,6 +4183,46 @@ mod tests {
             .await
             .expect("a third monitor is answered");
         assert_eq!(replacing.subscriber_count(), 2, "the third shares it");
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+    }
+
+    /// A monitor waiting on an upstream monitor whose first INIT a pvxs
+    /// upstream answers as a setup its source did not answer is answered by
+    /// the subscription after it and gets the upstream's values, and the next
+    /// monitor shares that upstream monitor. A pvxs server answers so an INIT
+    /// it accepted when a full TX buffer defers the reply past
+    /// `~ServerMonitorSetup` (`servermon.cpp:121-131`, `:393-395`).
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_monitor_waiting_through_a_refused_init_is_answered_by_the_next() {
+        use fact_budget::FACT_BUDGET;
+        let opens = Arc::new(AtomicUsize::new(0));
+        let (cache, _server) = counted_cache(UpstreamOpen::UnansweredFirst, opens.clone());
+        let Subscribed {
+            seed,
+            updates: mut first,
+            ..
+        } = tokio::time::timeout(
+            FACT_BUDGET,
+            cache.subscribe_raw("US:COUNTED", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE),
+        )
+        .await
+        .expect("the waiting monitor is answered")
+        .expect("by the subscription after the refused one");
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+        assert!(seed.is_none(), "it registered before any value");
+        let event = tokio::time::timeout(FACT_BUDGET, first.recv())
+            .await
+            .expect("the upstream's value reaches it")
+            .expect("its queue stays open");
+        assert!(!event.type_changed, "no boundary precedes its first value");
+
+        let entry = cache.peek("US:COUNTED").await.expect("its entry");
+        let _sharing = cache
+            .subscribe_raw("US:COUNTED", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE)
+            .await
+            .expect("the next monitor is answered");
+        assert_eq!(entry.subscriber_count(), 2, "the next monitor shares it");
         assert_eq!(opens.load(Ordering::Relaxed), 2);
     }
 
@@ -3735,8 +4475,9 @@ mod tests {
         let cycle = Arc::new(FieldDesc::Scalar(ScalarType::Double));
         publish_double(&entry, &cycle, 0.0);
         let mut rx = {
-            let mut subscribers = entry.fanout.publish.lock();
-            subscribers
+            let mut monitors = entry.fanout.publish.lock();
+            monitors
+                .answered
                 .register(&entry.fanout.state.read(), || 0, 2, Some)
                 .updates
         };

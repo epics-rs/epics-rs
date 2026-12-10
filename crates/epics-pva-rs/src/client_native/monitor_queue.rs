@@ -252,7 +252,7 @@ pub(crate) trait Deliver: Send {
 
 /// What the fence takes for one ready entry.
 enum Next {
-    Frame { frame: Frame, then_closed: bool },
+    Frame(Frame),
     Closed,
     Abandoned,
     Cancelled,
@@ -416,10 +416,7 @@ impl MonitorBacklog {
             match (frame, &g.life) {
                 (_, Life::Abandoned) => Next::Abandoned,
                 (_, Life::Cancelled) => Next::Cancelled,
-                (Some(frame), life) => Next::Frame {
-                    frame,
-                    then_closed: matches!(life, Life::Closed) && g.q.is_empty(),
-                },
+                (Some(frame), _) => Next::Frame(frame),
                 (None, Life::Closed) => Next::Closed,
                 (None, Life::Open) => return,
             }
@@ -429,16 +426,9 @@ impl MonitorBacklog {
             return;
         };
         let ended = match next {
-            Next::Frame { frame, then_closed } => {
-                if !step.deliver(&frame) {
-                    true
-                } else if then_closed {
-                    step.closed();
-                    true
-                } else {
-                    // The cycle may have gone while its callback ran.
-                    matches!(self.inner.lock().life, Life::Abandoned)
-                }
+            Next::Frame(frame) => {
+                // The cycle may have gone while its callback ran.
+                !step.deliver(&frame) || matches!(self.inner.lock().life, Life::Abandoned)
             }
             Next::Closed => {
                 step.closed();
@@ -1115,6 +1105,23 @@ mod tests {
         assert_eq!(log.taken(), ["q 100", "q 200", "q closed"]);
         fence.hand_on_ready();
         assert!(log.taken().is_empty(), "closed is told once");
+    }
+
+    /// A slot's close is told at its own place among the circuit's frames:
+    /// after another subscription's update routed before it.
+    #[test]
+    fn a_close_is_told_after_the_updates_routed_before_it() {
+        let fence = DeliveryFence::new();
+        let log = Log::default();
+        let (sink_a, a) = armed_on(&fence, 4, false);
+        let (sink_b, b) = armed_on(&fence, 4, false);
+        a.attach_unrun(log.step("a"));
+        b.attach_unrun(log.step("b"));
+        sink_a.push(data(&["a"], (1, 0, 0)));
+        sink_b.push(data(&["a"], (2, 0, 0)));
+        drop(sink_a);
+        fence.hand_on_ready();
+        assert_eq!(log.taken(), ["a 100", "b 200", "a closed"]);
     }
 
     /// A step that reports its cycle ended is detached: what is queued

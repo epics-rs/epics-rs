@@ -487,6 +487,29 @@ async fn as_test_reports_the_pvlist_and_acf_rights() {
     );
 }
 
+/// `asTest` judges a test of the caller with the caller's method, and one
+/// of a named user with the `method=` it names, none when it names none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn as_test_judges_a_named_user_by_the_method_it_names() {
+    let us = upstream();
+    let acf = "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE) { METHOD(\"ca\") }\n}\n";
+    let (policy, _dir) = policy(acf, ".* ALLOW\n").await;
+    let gw = gateway(&us, &[("down", "GW:")], policy);
+    let alice = client(&gw, "down", "alice");
+    for (args, put) in [
+        (&[("pv", "ST:A")][..], true),
+        (&[("pv", "ST:A"), ("user", "alice")], false),
+        (&[("pv", "ST:A"), ("user", "alice"), ("method", "ca")], true),
+    ] {
+        let r = as_test(&alice, args).await.expect("asTest");
+        assert_eq!(
+            scalar(path(&r, "permission.put")),
+            &ScalarValue::Boolean(put),
+            "{args:?}"
+        );
+    }
+}
+
 /// `poke`, which runs a full update, is checked as the server's proxied
 /// names are: it needs the ACF's WRITE, and a read-only server refuses it.
 /// `asTest` and `asDebug` answer every peer, as p4p's do.

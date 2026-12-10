@@ -883,15 +883,26 @@ impl StatusRpcSource {
         }
     }
 
-    /// p4p `GWHandler.asTest`.
+    /// p4p `GWHandler.asTest`. p4p's ACF has no `METHOD` or `AUTHORITY`,
+    /// and its `acf.create` takes neither; here a test of the caller takes
+    /// the caller's, as it takes the caller's roles, and a test of a named
+    /// user takes `method=` and `authority=`, empty when absent.
     async fn as_test(&self, args: &PvField, ctx: &ChannelContext) -> Result<Value, String> {
         let pv = query_string(args, "pv");
         let mut user = query_string(args, "user");
         let mut roles = query_strings(args, "roles");
+        let mut method = query_string(args, "method");
+        let mut authority = query_string(args, "authority");
         if user.is_empty() {
             user = ctx.creds.account.to_string();
             if roles.is_empty() {
                 roles = ctx.creds.roles.clone();
+            }
+            if method.is_empty() {
+                method = ctx.creds.method.clone();
+            }
+            if authority.is_empty() {
+                authority = ctx.creds.authority.clone();
             }
         }
         let mut peer = query_string(args, "peer");
@@ -909,8 +920,8 @@ impl StatusRpcSource {
                 host,
                 user.as_bytes(),
                 &roles,
-                &ctx.creds.method,
-                &ctx.creds.authority,
+                &method,
+                &authority,
             )
             .await
         else {

@@ -4681,7 +4681,39 @@ struct SrvTx {
     budget: TxBudget,
     host: Arc<HostQueue>,
     sink: TxSink,
+    bufs: Arc<FrameBufs>,
 }
+
+/// Frame buffers this connection's writer has written, for its next frames
+/// to be encoded into. A frame is built on the thread that ran its op and
+/// written from the writer's, so a buffer per frame was allocated on one
+/// thread and freed on another, which glibc serialises on the allocating
+/// thread's arena lock.
+#[derive(Default)]
+struct FrameBufs(parking_lot::Mutex<Vec<Vec<u8>>>);
+
+impl FrameBufs {
+    /// Buffers kept, each of at most [`FRAME_BUF_CAPACITY`] bytes.
+    const KEPT: usize = 4;
+
+    fn take(&self) -> Vec<u8> {
+        self.0.lock().pop().unwrap_or_default()
+    }
+
+    fn give(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > FRAME_BUF_CAPACITY {
+            return;
+        }
+        buf.clear();
+        let mut kept = self.0.lock();
+        if kept.len() < Self::KEPT {
+            kept.push(buf);
+        }
+    }
+}
+
+/// The largest buffer [`FrameBufs`] keeps.
+const FRAME_BUF_CAPACITY: usize = 4 * 1024;
 
 /// Where a [`SrvTx`]'s frames go.
 #[derive(Clone, Copy)]
@@ -4741,6 +4773,7 @@ impl SrvTx {
                 budget: budget.clone(),
                 host: host.clone(),
                 sink: TxSink::Writer,
+                bufs: Arc::default(),
             },
             rx,
             budget,
@@ -4750,6 +4783,10 @@ impl SrvTx {
                 ready: VecDeque::new(),
             },
         )
+    }
+
+    fn frame(&self) -> FrameBuf {
+        FrameBuf::reusing(self.bufs.take())
     }
 
     /// Queue `frame`, a MONITOR INIT reply, and run the subscriber `make`
@@ -5138,17 +5175,34 @@ impl WriterQueues {
 }
 
 /// The frames of one write, each one's length, and the [`TxBudget`] bytes
-/// they hold until [`Self::write_to`] has written them.
-#[derive(Default)]
+/// they hold until [`Self::write_to`] has written them. The buffers it is
+/// done with go back to the connection's [`FrameBufs`].
 struct WriteBatch {
     wire: WireBatch,
     lens: Vec<usize>,
     held: Option<TxBytes>,
+    bufs: Arc<FrameBufs>,
+}
+
+#[cfg(test)]
+impl Default for WriteBatch {
+    fn default() -> Self {
+        Self::new(Arc::default())
+    }
 }
 
 impl WriteBatch {
+    fn new(bufs: Arc<FrameBufs>) -> Self {
+        Self {
+            wire: WireBatch::default(),
+            lens: Vec::new(),
+            held: None,
+            bufs,
+        }
+    }
+
     fn reset(&mut self) {
-        self.wire.clear();
+        self.bufs.give(self.wire.clear());
         self.lens.clear();
     }
 
@@ -5193,7 +5247,9 @@ impl WriteBatch {
             None => self.held = Some(bytes),
         }
         self.lens.push(frame.len());
-        self.wire.push(frame.head, frame.body);
+        if let Some(spent) = self.wire.push(frame.head, frame.body) {
+            self.bufs.give(spent);
+        }
     }
 
     #[cfg(test)]
@@ -5392,6 +5448,10 @@ impl ChannelTx {
         self.tx
             .send_hosting(frame, |tx| make(ChannelTx::new(tx, self.stat.clone())))
             .await
+    }
+
+    fn frame(&self) -> FrameBuf {
+        self.tx.frame()
     }
 
     /// Register MONITOR `ioid` in this channel's report.
@@ -5694,6 +5754,7 @@ pub(super) async fn handle_connection_io(
     let stall_after = writer_raw.writer_owns_stall().then_some(send_tmo);
     let (tx, rx, writer_budget, subscribers) =
         SrvTx::channel(config.write_queue_depth, tx_limit_bytes);
+    let frame_bufs = tx.bufs.clone();
     let mut queues = WriterQueues::new(rx, subscribers);
     let writer_peer = peer;
     let peer_entry_writer = peer_entry.clone();
@@ -5705,7 +5766,7 @@ pub(super) async fn handle_connection_io(
         // closes the byte budget so producers parked in `TxBudget::acquire`
         // fail instead of waiting on a writer that no longer exists.
         let _budget_guard = TxBudgetCloseGuard(writer_budget);
-        let mut batch = WriteBatch::default();
+        let mut batch = WriteBatch::new(frame_bufs);
         // The inactivity deadline, in pvxs's place rather than in the
         // protocol loop: libevent runs a bufferevent's read timeout
         // (`serverconn.cpp:84-85`, `tcpTimeout` = 40 s) from the I/O layer,
@@ -7806,8 +7867,8 @@ struct ReplyEncoding<'a> {
     types: &'a mut EncodeTypeCache,
 }
 
-/// An op's INIT reply: ioid, subcommand, status and introspection.
 fn init_reply_frame(
+    mut payload: FrameBuf,
     ch: &mut ChannelState,
     kind: OpKind,
     ioid: u32,
@@ -7842,7 +7903,6 @@ fn init_reply_frame(
         subcmd
     };
 
-    let mut payload = Vec::new();
     payload.put_u32(ioid, order);
     payload.put_u8(reply_subcmd);
     Status::ok().write_into(order, &mut payload);
@@ -7867,11 +7927,7 @@ fn init_reply_frame(
             }
         }
     }
-    let h = PvaHeader::application(true, order, cmd.code(), payload.len() as u32);
-    let mut buf = Vec::new();
-    h.write_into(&mut buf);
-    buf.extend_from_slice(&payload);
-    buf
+    payload.seal(true, order, cmd.code())
 }
 
 /// A PUT op's `open_put`, access check included, as the future the read
@@ -7943,7 +7999,15 @@ async fn answer_put_open(
             op.put_sink = sink.map(OpPutSink::new);
             let intro = op.intro.clone();
             ch.insert_op(ioid, op);
-            let buf = init_reply_frame(ch, OpKind::Put, ioid, subcmd, &intro, &mut enc);
+            let buf = init_reply_frame(
+                chan_tx.frame(),
+                ch,
+                OpKind::Put,
+                ioid,
+                subcmd,
+                &intro,
+                &mut enc,
+            );
             let _ = chan_tx.send(buf).await;
             Ok(())
         }
@@ -8049,7 +8113,15 @@ async fn answer_monitor_open(
     };
     let intro = op.intro.clone();
     ch.insert_op(ioid, op);
-    let buf = init_reply_frame(ch, OpKind::Monitor, ioid, subcmd, &intro, &mut enc);
+    let buf = init_reply_frame(
+        chan_tx.frame(),
+        ch,
+        OpKind::Monitor,
+        ioid,
+        subcmd,
+        &intro,
+        &mut enc,
+    );
     // The subscriber rides `rx` behind its INIT reply. Install the end guard
     // + start-control in the same synchronous step as the hand-off (teardown
     // invariant: task-hosted <=> end-installed), so a DESTROY-before-START
@@ -8391,7 +8463,8 @@ async fn handle_op(
             && let Some(MonitorPipelineRequest::Options(o)) = &pipeline_req
         {
             for diag in &o.diagnostics {
-                let frame = build_message_frame(ioid, diag.level, &diag.message, order);
+                let frame =
+                    build_message_frame(chan_tx.frame(), ioid, diag.level, &diag.message, order);
                 let _ = chan_tx.send(frame).await;
             }
         }
@@ -8724,6 +8797,7 @@ async fn handle_op(
 
         ch.insert_op(ioid, op);
         let buf = init_reply_frame(
+            chan_tx.frame(),
             &mut ch,
             kind,
             ioid,
@@ -8880,7 +8954,7 @@ async fn handle_op(
                         .await;
                     return;
                 }
-                let mut payload = FrameBuf::new();
+                let mut payload = tx_clone.frame();
                 payload.put_u32(ioid, order);
                 payload.put_u8(subcmd);
                 Status::ok().write_into(order, &mut payload);
@@ -9006,7 +9080,7 @@ async fn handle_op(
                             return;
                         }
                     };
-                    let mut payload = FrameBuf::new();
+                    let mut payload = tx_clone.frame();
                     payload.put_u32(ioid, order);
                     payload.put_u8(subcmd);
                     Status::ok().write_into(order, &mut payload);
@@ -9145,7 +9219,7 @@ async fn handle_op(
                 // the guard's Drop).
                 exec_fin_guard.set_scratch((intro_t.clone(), delta));
                 flush_remote_log(&op_log, ioid, order, &tx_clone).await;
-                let mut payload = Vec::new();
+                let mut payload = tx_clone.frame();
                 payload.put_u32(ioid, order);
                 payload.put_u8(subcmd);
                 // `replied_ok` mirrors the single status word written below:
@@ -9167,11 +9241,7 @@ async fn handle_op(
                         false
                     }
                 };
-                let h =
-                    PvaHeader::application(true, order, Command::Put.code(), payload.len() as u32);
-                let mut buf = Vec::new();
-                h.write_into(&mut buf);
-                buf.extend_from_slice(&payload);
+                let buf = payload.seal(true, order, Command::Put.code());
                 exec_fin_guard.reply(&tx_clone, buf, replied_ok).await;
             });
             finish_exec_data_task(&mut ch, ioid, subcmd, end);
@@ -9419,7 +9489,7 @@ async fn handle_op(
                 .and_then(|r| r);
                 flush_remote_log(&op_log, ioid, order, &tx_clone).await;
 
-                let mut payload = FrameBuf::new();
+                let mut payload = tx_clone.frame();
                 payload.put_u32(ioid, order);
                 // pvxs `serverget.cpp:83` echoes the request subcmd.
                 payload.put_u8(subcmd);
@@ -9701,16 +9771,17 @@ fn build_op_error_frame(
 /// (1) at `warn!` and `Fatal` (3) at `error!`. Used by the MONITOR INIT
 /// owner to surface [`MonitorOptionDiag`] negotiation diagnostics, and
 /// by [`flush_remote_log`] to surface source-layer ones.
-fn build_message_frame(ioid: u32, level: MessageType, msg: &str, order: ByteOrder) -> Vec<u8> {
-    let mut payload = Vec::new();
+fn build_message_frame(
+    mut payload: FrameBuf,
+    ioid: u32,
+    level: MessageType,
+    msg: &str,
+    order: ByteOrder,
+) -> Vec<u8> {
     payload.put_u32(ioid, order);
     payload.put_u8(level as u8);
     encode_string_into(msg, order, &mut payload);
-    let h = PvaHeader::application(true, order, Command::Message.code(), payload.len() as u32);
-    let mut buf = Vec::new();
-    h.write_into(&mut buf);
-    buf.extend_from_slice(&payload);
-    buf
+    payload.seal(true, order, Command::Message.code())
 }
 
 /// Drain a source's per-operation [`RemoteLog`](crate::server_native::source::RemoteLog) onto the wire as
@@ -9734,7 +9805,13 @@ async fn flush_remote_log(
 ) {
     for m in log.take() {
         if tx
-            .send(build_message_frame(ioid, m.level, &m.message, order))
+            .send(build_message_frame(
+                tx.frame(),
+                ioid,
+                m.level,
+                &m.message,
+                order,
+            ))
             .await
             .is_err()
         {
@@ -25982,6 +26059,54 @@ mod tx_byte_budget_tests {
             "the INIT reply and the hosted frame"
         );
         assert_eq!(budget.sem.available_permits(), 1024 - 1 - 10);
+    }
+
+    /// Replies the writer has written leave their buffers for the
+    /// connection's next replies, whether the batch adopted one as its run or
+    /// copied it in, so a steady stream of replies allocates nothing where
+    /// the op runs for the writer's thread to free. A run grown past
+    /// `FRAME_BUF_CAPACITY` is not kept.
+    #[epics_macros_rs::epics_test]
+    async fn a_written_reply_leaves_its_buffer_for_the_next() {
+        let (tx, rx, _budget, subscribers) = SrvTx::channel(256, 1 << 20);
+        let mut queues = WriterQueues::new(rx, subscribers);
+        let mut batch = WriteBatch::new(tx.bufs.clone());
+        let reply = |len: usize| {
+            let mut payload = tx.frame();
+            payload.resize(PvaHeader::SIZE + len, 7);
+            payload.seal(true, ByteOrder::Little, Command::Put.code())
+        };
+        let mut round = async |replies: [Vec<u8>; 2]| {
+            for r in replies {
+                tx.send(r).await.expect("the writer queue is open");
+            }
+            let first = queues.rx.try_recv().ok();
+            queues.fill(first, &mut batch).await;
+            assert_eq!(batch.frames().len(), 2, "one write takes both replies");
+            let written = batch.write_to(&mut tokio::io::sink(), None).await;
+            assert!(matches!(written, Ok(Ok(()))));
+            batch.reset();
+        };
+
+        round([reply(56), reply(56)]).await;
+        let before = crate::test_alloc::this_thread();
+        let replies = [reply(56), reply(56)];
+        let allocated = crate::test_alloc::this_thread() - before;
+        assert_eq!(
+            allocated, 0,
+            "two replies after a written pair allocate nothing"
+        );
+        round(replies).await;
+
+        round([reply(3000), reply(3000)]).await;
+        assert!(
+            tx.bufs
+                .0
+                .lock()
+                .iter()
+                .all(|b| b.capacity() <= FRAME_BUF_CAPACITY),
+            "a run past the cap is not kept"
+        );
     }
 
     /// A raw MONITOR forward of a 1 MiB body, queued between small frames,

@@ -1501,12 +1501,26 @@ impl EventUser {
         if out.is_some() {
             return std::task::Poll::Ready(());
         }
+        let (poll, displaced) = self.take_or_park(cx, out, freed);
+        drop(displaced);
+        poll
+    }
+
+    /// [`Self::poll_next_freeing`] under the chain lock, handing back the
+    /// waker parking displaced: the last waker of a task drops its future,
+    /// whose drop may take the chain lock.
+    fn take_or_park(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        out: &mut Option<CircuitEvent>,
+        freed: &mut Vec<DeliveryContext>,
+    ) -> (std::task::Poll<()>, Option<std::task::Waker>) {
         let mut chain = self.ques.lock();
         if chain.reply_due() {
             *out = chain.replies.pop_front().map(OwedReply::into_event);
-            return std::task::Poll::Ready(());
+            return (std::task::Poll::Ready(()), None);
         }
-        loop {
+        let displaced = loop {
             if !chain.draining {
                 let mut pend = self.flow.ppendsem();
                 // A queue listed behind the pass is taken once it wraps.
@@ -1516,27 +1530,24 @@ impl EventUser {
                 let Some(at) = next else {
                     // The next wake is a new pass.
                     chain.reading = 0;
-                    let displaced = pend.park(cx);
-                    drop(pend);
-                    drop(displaced);
-                    break;
+                    break pend.park(cx);
                 };
                 chain.reading = at;
             }
             let at = chain.reading;
             chain.draining = chain.ques[at].circuit_take(out, freed);
             if chain.draining {
-                return std::task::Poll::Ready(());
+                return (std::task::Poll::Ready(()), None);
             }
             chain.reading = at + 1;
-        }
+        };
         // Nothing listed is left. An entry a reply still waits for is
         // withheld by EVENTS_OFF, which C's extra labor does not wait on.
         if let Some(reply) = chain.replies.pop_front() {
             *out = Some(reply.into_event());
-            return std::task::Poll::Ready(());
+            return (std::task::Poll::Ready(()), displaced);
         }
-        std::task::Poll::Pending
+        (std::task::Poll::Pending, displaced)
     }
 
     /// C `db_post_extra_labor` for a frame the circuit owes, a put
@@ -3250,6 +3261,49 @@ mod tests {
         assert!(
             !held.load(Ordering::SeqCst),
             "displaced waker dropped under the lock"
+        );
+    }
+
+    /// Records whether the chain lock was held when it was woken or dropped.
+    struct ChainHeldAtDrop(Arc<EventUser>, Arc<std::sync::atomic::AtomicBool>);
+
+    impl ChainHeldAtDrop {
+        fn record(&self) {
+            self.1
+                .store(self.0.ques.try_lock().is_none(), Ordering::SeqCst);
+        }
+    }
+
+    impl std::task::Wake for ChainHeldAtDrop {
+        fn wake(self: Arc<Self>) {
+            self.record();
+        }
+    }
+
+    impl Drop for ChainHeldAtDrop {
+        fn drop(&mut self) {
+            self.record();
+        }
+    }
+
+    /// The circuit consumer's displaced waker drops with the chain lock
+    /// free, so a future whose drop closes the circuit's replies does not
+    /// deadlock on it.
+    #[test]
+    fn a_displaced_circuit_waker_drops_with_the_chain_unlocked() {
+        let user = Arc::new(EventUser::new());
+        let held = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let first = std::task::Waker::from(Arc::new(ChainHeldAtDrop(user.clone(), held.clone())));
+        assert!(
+            user.poll_next(&mut std::task::Context::from_waker(&first))
+                .is_pending()
+        );
+        drop(first);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(user.poll_next(&mut cx).is_pending());
+        assert!(
+            !held.load(Ordering::SeqCst),
+            "displaced waker dropped under the chain lock"
         );
     }
 

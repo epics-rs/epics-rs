@@ -151,7 +151,9 @@ struct EntryState {
     /// The id of the upstream subscription whose callbacks act on this
     /// fan-out ([`Fanout::open_subscription`]). Its end ([`Fanout::end`]) or
     /// a frame that fails to decode moves it past every id handed out, so no
-    /// subscription is live until the monitor task opens the next.
+    /// subscription is live until the monitor task opens the next, and ends
+    /// every answered downstream monitor: none takes the next subscription's
+    /// frames as the same stream.
     subscription: u64,
     /// Where the live subscription's INIT stands with the downstream
     /// monitors.
@@ -243,11 +245,9 @@ struct Snapshot {
 }
 
 /// A frame that did not decode completely. It took the snapshot it was
-/// being folded into, whose byte order `revoked` carries.
+/// being folded into.
 #[cfg_attr(test, derive(Debug))]
-struct Torn {
-    revoked: Option<epics_pva_rs::proto::ByteOrder>,
-}
+struct Torn;
 
 /// An upstream subscription's claim on a [`Fanout`]. Only the live one's
 /// frames and connection events act on it, so the late callbacks of a
@@ -260,8 +260,9 @@ struct SubscriptionId(u64);
 enum Published {
     /// Folded into the snapshot; fanned out unless it changed the type.
     Folded,
-    /// It did not decode, so its subscription has ended and the snapshot is
-    /// revoked. The caller restarts the upstream monitor.
+    /// It did not decode, so its subscription has ended, the snapshot is
+    /// revoked and every downstream monitor on it ended with a boundary. The
+    /// caller restarts the upstream monitor.
     Undecodable,
     /// Its subscription is no longer the live one.
     Stale,
@@ -513,7 +514,7 @@ impl Fanout {
         let subscribers = &mut monitors.answered;
         let outcome = match apply_monitor_event(&self.state, desc, &body, order) {
             Ok(outcome) => outcome,
-            Err(Torn { revoked }) => {
+            Err(Torn) => {
                 // pvxs resets the circuit on a MONITOR frame it cannot decode
                 // (clientmon.cpp:601-605) and the reconnect's INIT brings a
                 // complete first update. Folding this subscription's next
@@ -524,9 +525,7 @@ impl Fanout {
                     state.subscription += 1;
                     state.setup = Setup::Pending;
                 }
-                if let Some(order) = revoked {
-                    subscribers.end(order);
-                }
+                subscribers.end(order);
                 return Published::Undecodable;
             }
         };
@@ -861,11 +860,8 @@ fn apply_monitor_event(
     // Every frame takes the snapshot out and only a completely decoded one
     // puts it back, so a torn copy is never left to serve.
     let prior = s.latest.take();
-    let torn = Torn {
-        revoked: prior.as_ref().map(|snapshot| snapshot.order),
-    };
     let Ok(changed) = changed else {
-        return Err(torn);
+        return Err(Torn);
     };
     let mut value = match prior {
         Some(snapshot) if !type_changed => snapshot.value,
@@ -882,7 +878,7 @@ fn apply_monitor_event(
     )
     .is_err()
     {
-        return Err(torn);
+        return Err(Torn);
     }
     s.latest = Some(Snapshot { value, order });
     s.introspection = Some(desc.clone());
@@ -2943,6 +2939,52 @@ mod tests {
             value(5, "y", 6),
             "the first update is the complete frame"
         );
+    }
+
+    /// A frame failing part-way on a subscription with no snapshot yet ends
+    /// the monitors attached to it, with the frame's byte order, as one with
+    /// a snapshot does: they take nothing of the next subscription.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_undecodable_first_frame_ends_the_monitors_attached_before_it() {
+        let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        let entry = parked_entry();
+        let sub = entry.fanout.open_subscription();
+        entry.fanout.initialized(sub);
+        let mut decoded = entry.subscribe(|| 0).updates;
+        let mut raw = entry.fanout.subscribe_raw(|| 0).updates;
+
+        let mut torn = encode_body(&desc, &PvField::Scalar(ScalarValue::Double(1.0)), &[0]);
+        torn.truncate(torn.len() - 5);
+        assert_eq!(
+            entry
+                .fanout
+                .publish(sub, "X", &desc, torn.into(), ByteOrder::Big),
+            Published::Undecodable
+        );
+        assert!(
+            matches!(decoded.try_recv(), Ok(update) if update.type_changed),
+            "the decoded monitor gets the boundary"
+        );
+        assert!(
+            matches!(raw.try_recv(), Ok(event) if event.type_changed && event.byte_order == ByteOrder::Big),
+            "the raw monitor gets the boundary in the frame's byte order"
+        );
+
+        let next = entry.fanout.open_subscription();
+        entry.fanout.initialized(next);
+        assert_eq!(
+            entry.fanout.publish(
+                next,
+                "X",
+                &desc,
+                double_frame(&desc, 2.0),
+                ByteOrder::Little
+            ),
+            Published::Folded
+        );
+        assert!(decoded.try_recv().is_err(), "the decoded monitor ended");
+        assert!(raw.try_recv().is_err(), "the raw monitor ended");
     }
 
     /// BUG 2 / BUG 3 regression: a delta monitor event (only some

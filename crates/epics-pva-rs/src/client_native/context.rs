@@ -3685,6 +3685,58 @@ mod tests {
         assert!(matches!(end, Err(PvaError::InvalidValue(_))), "{end:?}");
     }
 
+    /// A monitor whose value callback panics tells its connection observer
+    /// `Disconnected` after its `Connected`, as any other end of the cycle.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn a_panicking_monitor_callback_ends_the_connection_it_announced() {
+        use crate::client_native::ops_v2::MonitorConnEvent;
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add("PANIC:PV", pv);
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let client = server.client_config();
+        let (seen, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let _handle = client
+            .pvmonitor_handle(
+                "PANIC:PV",
+                |_, _| panic!("the subscriber's value callback"),
+                move |event| {
+                    let _ = seen.send(event);
+                },
+            )
+            .await
+            .expect("monitor");
+        let mut told = Vec::new();
+        while !matches!(told.last(), Some(MonitorConnEvent::Disconnected)) {
+            let event =
+                epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, events.recv())
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| panic!("no Disconnected after {told:?}"));
+            told.push(event);
+        }
+        assert!(
+            matches!(told[0], MonitorConnEvent::Connected { .. }),
+            "{told:?}"
+        );
+    }
+
     /// A connect handle is not closed while its channel retries a refused
     /// server, and is once the client closes the channel under it.
     #[epics_macros_rs::epics_test]

@@ -4153,7 +4153,16 @@ impl<S: FrameSink> Running<S> {
                 Ok(()) => Ended::Cycle(end),
                 Err(panic) => Ended::Panicked(panic),
             },
-            panicked => panicked,
+            // The cycle raises the panic and never reaches the session's
+            // tell: the subscriber hears of the end as of a lost circuit.
+            Ended::Panicked(panic) => {
+                let _ = epics_base_rs::runtime::background::facility::contain(
+                    std::panic::AssertUnwindSafe(|| {
+                        self.end.tell(&Err(MonitorEnd::ConnectionLost))
+                    }),
+                );
+                Ended::Panicked(panic)
+            }
         };
         if let Some(landed) = self.landed.take() {
             let _ = landed.send(ended);

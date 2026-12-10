@@ -76,13 +76,26 @@ impl GatewayPolicy {
     }
 
     /// The policy one server enforces, whether or not it proxies an
-    /// upstream, the ACF's `INP*` inputs read through `inputs`.
+    /// upstream, the ACF's `INP*` inputs read through `inputs`. Without
+    /// `inputs` they stay disconnected, as p4p's ACF engine without a
+    /// client context leaves them, which is worth a warning.
     #[cfg(tokio_backend)]
     pub(crate) fn server_policy(
         &self,
         reactor: &epics_base_rs::runtime::task::Reactor,
         inputs: Option<Arc<dyn InpClient>>,
     ) -> super::source::ServerPolicy {
+        let reads_inputs = self
+            .acf
+            .as_ref()
+            .is_some_and(|acf| acf.inputs().next().is_some());
+        if let (None, true, Some(path)) = (&inputs, reads_inputs, &self.files.access) {
+            tracing::warn!(
+                "pva-gateway: ACF '{}' reads INP* inputs, but its server names no \
+                 client to read them, so they stay disconnected; add key 'acf_client'",
+                path.display()
+            );
+        }
         super::source::ServerPolicy::new(reactor, self.acf.clone(), self.pvlist.clone(), inputs)
     }
 
@@ -160,6 +173,41 @@ mod tests {
             gated.source(cache(), None);
         });
         assert!(!quiet.contains("no gateway ACF"), "{quiet}");
+    }
+
+    /// A server whose ACF reads `INP*` inputs and that names no client to
+    /// read them, a status-only server without `acf_client`, warns at
+    /// startup; one given a client, or whose ACF reads none, does not.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_acf_reading_inputs_without_a_client_warns_at_startup() {
+        let with_acf = |text: &str| GatewayPolicy {
+            files: PolicyFiles {
+                access: Some("gw.acf".into()),
+                pvlist: None,
+            },
+            acf: Some(Arc::new(parse_acf(text).unwrap())),
+            pvlist: None,
+        };
+        let reading = "ASG(DEFAULT) {\n INPA(gw:enable)\n RULE(1, READ)\n \
+                       RULE(1, WRITE) { CALC(\"A=1\") }\n}\n";
+        let reactor = crate::test_reactor();
+        let unread = logged(|| {
+            with_acf(reading).server_policy(&reactor, None);
+        });
+        assert!(
+            unread.contains("WARN") && unread.contains("ACF 'gw.acf' reads INP* inputs"),
+            "{unread}"
+        );
+        let client: Arc<dyn InpClient> = crate::acf_inp::recording::Recording::new();
+        let read = logged(|| {
+            with_acf(reading).server_policy(&reactor, Some(client));
+        });
+        assert!(!read.contains("INP*"), "{read}");
+        let none = logged(|| {
+            with_acf("ASG(DEFAULT) { RULE(1, READ) }").server_policy(&reactor, None);
+        });
+        assert!(!none.contains("INP*"), "{none}");
     }
 
     /// p4p's `readnproc` exits over a pvlist whose `DENY FROM` host does not

@@ -126,7 +126,7 @@ struct DownstreamSpec {
     /// The upstream whose client reads the ACF's `INP*` inputs (p4p's
     /// `acf_client`); `None` is the first of `upstream_labels`.
     acf_client: Option<String>,
-    /// p4p's `getholdoff`; zero sends every GET upstream.
+    /// p4p's `getholdoff`.
     get_holdoff: Duration,
     /// p4p's `statusprefix`: serve the gateway's status PVs under it.
     status_prefix: Option<String>,
@@ -286,7 +286,8 @@ impl MultiTenantPvaGatewayBuilder {
 
     /// Rate-limit GETs on the most-recently-added downstream as p4p's
     /// `getholdoff` does, per PV of each upstream it proxies (see
-    /// [`GetHoldoffLayer`]); zero, the default, sends every GET upstream.
+    /// [`GetHoldoffLayer`]); with zero, the default, only a GET made while
+    /// an upstream GET of its PV is in flight joins it.
     /// Panics if called before any [`Self::add_downstream`].
     pub fn downstream_get_holdoff(mut self, holdoff: Duration) -> Self {
         let spec = self
@@ -445,9 +446,9 @@ impl MultiTenantPvaGatewayBuilder {
             // diagnostic PVs in each control_prefix namespace.
             // this downstream's access policy wraps *every* one
             // of its upstream proxies. Resolve the defaults once
-            // (permissive ACL / NoopAudit) and apply the same
-            // `Audit( ReadOnly?( Acl( source ) ) )` chain the
-            // single-tenant gateway applies, via the shared
+            // (permissive ACL / NoopAudit) and apply the
+            // single-tenant gateway's chain with p4p's GET combining,
+            // `Audit( GetHoldoff( ReadOnly?( Acl( source ) ) ) )`, via the shared
             // `layer_access_control` owner of the chain shape — so a
             // multi-tenant deployment cannot silently lose access
             // control. The audit sink is shared (`Arc`) across the

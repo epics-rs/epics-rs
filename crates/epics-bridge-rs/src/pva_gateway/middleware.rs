@@ -1846,7 +1846,8 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
 /// As p4p's cached GET (`onGetCached`, `src/pvxs_gw.cpp`): a GET finding an
 /// upstream GET held off or in flight joins it and gets its value or error;
 /// one finding none issues one at once, or after a full `holdoff` when the
-/// last was issued less than `holdoff` ago. The upstream GET is made for no
+/// last was issued less than `holdoff` ago, so a zero `holdoff`, p4p's
+/// default, still joins a GET made while one is in flight. The upstream GET is made for no
 /// downstream peer; each GET it answers is admitted by the inner source on
 /// its own.
 pub struct GetHoldoffLayer {
@@ -1869,27 +1870,17 @@ pub type UpstreamRead =
     std::pin::Pin<Box<dyn std::future::Future<Output = Option<SourceRead>> + Send>>;
 
 impl GetHoldoffLayer {
-    /// `None` for a zero hold-off, p4p's default, under which every GET goes
-    /// upstream.
-    pub fn new(
-        holdoff: Duration,
-        reactor: Reactor,
-        upstream: Arc<dyn HeldUpstream>,
-    ) -> Option<Self> {
-        (!holdoff.is_zero()).then_some(Self {
+    pub fn new(holdoff: Duration, reactor: Reactor, upstream: Arc<dyn HeldUpstream>) -> Self {
+        Self {
             holdoff,
             reactor,
             upstream,
-        })
+        }
     }
 
     /// [`Self::new`] over the upstream PVs the live pvlist of `source`
     /// forwards to, read through its upstream client.
-    pub fn for_source(
-        holdoff: Duration,
-        reactor: Reactor,
-        source: &GatewayChannelSource,
-    ) -> Option<Self> {
+    pub fn for_source(holdoff: Duration, reactor: Reactor, source: &GatewayChannelSource) -> Self {
         Self::new(holdoff, reactor, Arc::new(source.clone()))
     }
 }
@@ -2309,7 +2300,7 @@ impl<S: ChannelSource> ChannelSource for GetHoldoff<S> {
 ///   every PUT regardless of upstream policy.
 /// - `Audit` is outermost so it records the *final* outcome, including
 ///   ACL / read-only denials, not just PUTs that reached the upstream.
-/// - `GetHoldoff` (only with a hold-off) sits under `Audit`, which records
+/// - `GetHoldoff` sits under `Audit`, which records
 ///   each GET it combines, and above `ReadOnly`, so it opens the sink a
 ///   read-only PUT op reads back through rather than hold that read off.
 ///
@@ -2330,7 +2321,7 @@ pub(crate) fn layer_access_control<S>(
     source: S,
     acl: AclConfig,
     read_only: bool,
-    holdoff: Option<GetHoldoffLayer>,
+    holdoff: GetHoldoffLayer,
     audit: Arc<dyn AuditSink>,
 ) -> DynSource
 where
@@ -2347,14 +2338,10 @@ where
 #[cfg(any(tokio_backend, test))]
 fn audited<S: ChannelSource>(
     source: S,
-    holdoff: Option<GetHoldoffLayer>,
+    holdoff: GetHoldoffLayer,
     audit: Arc<dyn AuditSink>,
 ) -> DynSource {
-    let audit = AuditLayer::new(audit);
-    match holdoff {
-        Some(holdoff) => Arc::new(audit.layer(holdoff.layer(source))),
-        None => Arc::new(audit.layer(source)),
-    }
+    Arc::new(AuditLayer::new(audit).layer(holdoff.layer(source)))
 }
 
 #[cfg(test)]
@@ -3505,7 +3492,6 @@ mod tests {
             ..upstream
         };
         GetHoldoffLayer::new(holdoff, crate::test_reactor(), Arc::new(upstream.clone()))
-            .expect("a non-zero hold-off")
             .layer(upstream)
     }
 
@@ -3566,10 +3552,21 @@ mod tests {
         gate.send_replace(true);
     }
 
+    /// As p4p's default `getholdoff` of 0: a GET made while an upstream GET
+    /// is in flight joins it; one made after issues the next at once.
     #[tokio::test]
-    async fn a_zero_holdoff_is_no_layer() {
-        let upstream = Arc::new(CountingUpstream::new());
-        assert!(GetHoldoffLayer::new(Duration::ZERO, crate::test_reactor(), upstream).is_none());
+    async fn a_zero_holdoff_joins_a_get_in_flight() {
+        let (upstream, gate) = CountingUpstream::held();
+        let layer = holdoff(Duration::ZERO, upstream);
+        let (a, b, ()) = tokio::join!(
+            get(&layer, "PV"),
+            get(&layer, "PV"),
+            release_when_joined(&layer, "PV", 2, &gate)
+        );
+        assert_eq!((a, b), (Some(1.0), Some(1.0)));
+        let next =
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, get(&layer, "PV"));
+        assert_eq!(next.await.ok(), Some(Some(2.0)));
     }
 
     #[tokio::test]
@@ -3765,8 +3762,7 @@ mod tests {
             Duration::from_secs(60),
             crate::test_reactor(),
             Arc::new(CountingUpstream::new()),
-        )
-        .expect("a non-zero hold-off");
+        );
         let held = audit(events.clone()).layer(holdoff.layer(failing()));
         let mut sink = held
             .open_put(checked_for("PV").await, desc, test_ctx())
@@ -3865,7 +3861,6 @@ mod tests {
         );
         let layer =
             GetHoldoffLayer::for_source(Duration::from_secs(60), crate::test_reactor(), &gw)
-                .expect("a non-zero hold-off")
                 .layer(gw.clone());
         let as_user = |account: &str, port: u16| ChannelContext {
             peer: SocketAddr::from(([127, 0, 0, 1], port)),

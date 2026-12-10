@@ -245,8 +245,8 @@ struct ServerSpec {
     /// even empty, serves them, as p4p tests for the key.
     #[serde(default)]
     statusprefix: Option<String>,
-    /// p4p: seconds an upstream GET of one PV holds off the next; zero or
-    /// less sends every GET upstream.
+    /// p4p: seconds an upstream GET of one PV holds off the next; with zero
+    /// or less only a GET made while one is in flight joins it.
     getholdoff: Option<f64>,
     #[serde(flatten)]
     other: BTreeMap<String, serde_json::Value>,

@@ -588,13 +588,12 @@ impl ChannelSource for GetCounter {
     }
 }
 
-/// p4p's `getholdoff`, per downstream: zero sends each of three GETs made
-/// while an upstream GET is in flight upstream; a hold-off answers all
-/// three with the one upstream GET.
+/// p4p's `getholdoff`, per downstream: with or without a hold-off, three
+/// GETs made while an upstream GET is in flight are answered by it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multi_tenant_get_holdoff_combines_gets_upstream() {
     const PV: &str = "GW:HOLDOFF:PV";
-    for (holdoff, upstream_gets) in [(Duration::ZERO, 3), (Duration::from_millis(500), 1)] {
+    for holdoff in [Duration::ZERO, Duration::from_millis(500)] {
         let gets = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let source = GetCounter {
             name: PV,
@@ -623,14 +622,10 @@ async fn multi_tenant_get_holdoff_combines_gets_upstream() {
             .map(|r| scalar_double(&r.expect("GET through the gateway").value).expect("a double"))
             .collect();
         values.sort_by(f64::total_cmp);
-        let expected: Vec<f64> = match upstream_gets {
-            1 => vec![1.0; 3],
-            _ => vec![1.0, 2.0, 3.0],
-        };
-        assert_eq!(values, expected, "holdoff {holdoff:?}");
+        assert_eq!(values, [1.0; 3], "holdoff {holdoff:?}");
         assert_eq!(
             gets.load(std::sync::atomic::Ordering::SeqCst),
-            upstream_gets,
+            1,
             "holdoff {holdoff:?}"
         );
     }

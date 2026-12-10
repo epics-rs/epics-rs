@@ -4090,6 +4090,20 @@ impl PvDatabase {
         self.inner.link_list.load()
     }
 
+    /// The revision of the name maps: it moves whenever a record, alias or
+    /// simple PV is added or removed. Read it before reading what it covers,
+    /// so a result tagged with it is never newer than its tag.
+    pub fn name_revision(&self) -> u64 {
+        // Monotonic counters, so their sum changes whenever any does.
+        self.inner.records.revision()
+            + self.inner.aliases.revision()
+            + self.simple_pvs_revision()
+            + self
+                .inner
+                .record_attribute_names_revision
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Resolve an alias to its target record name, or `None` when the
     /// name is not an alias.
     pub fn resolve_alias(&self, name: impl AsRef<[u8]>) -> Option<RecordName> {

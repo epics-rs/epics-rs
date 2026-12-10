@@ -1060,7 +1060,7 @@ async fn ao_with_lent_out_target(
     scan: &str,
     skew: u64,
 ) -> std::sync::Arc<PvDatabase> {
-    use crate::server::record::record_instance::{LinkTargetResolver, OutTarget, PutAddr};
+    use crate::server::record::record_instance::{OutTarget, PutAddr};
     let (db, _) = IocBuilder::new()
         .db_string(
             &format!(
@@ -1113,7 +1113,6 @@ async fn a_current_out_target_is_where_the_frame_puts() {
 
 /// T's OUT target: the cell it lends and the revision it was lent at.
 fn out_target_of(db: &PvDatabase) -> Option<(bool, bool)> {
-    use crate::server::record::record_instance::LinkTargetResolver;
     let a = db.get_record("A").unwrap();
     let t = db.get_record("T").unwrap();
     let target = t.read().parsed_out.out_target();

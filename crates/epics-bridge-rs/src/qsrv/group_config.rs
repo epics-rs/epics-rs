@@ -94,6 +94,9 @@ pub struct GroupPvDef {
     ///
     /// [`MemberChannel`]: super::channel::MemberChannel
     pub channels: std::sync::Arc<Vec<super::channel::MemberChannel>>,
+    /// The group's flat GET layout, which every channel of the group shares,
+    /// begun empty by [`Self::finalize`] for the members it binds.
+    pub(crate) read_layout: std::sync::Arc<super::group::LayoutCache>,
 }
 
 /// A single member within a group PV.
@@ -190,6 +193,7 @@ impl GroupPvDef {
                 .map(super::channel::MemberChannel::new)
                 .collect(),
         );
+        self.read_layout = Default::default();
     }
 
     /// pvxs's `hasTriggers`: some member names a non-empty `+trigger`
@@ -723,6 +727,7 @@ fn raw_to_group_def(
         ),
         // Bound by the `finalize()` below, once `members` is settled.
         channels: std::sync::Arc::new(Vec::new()),
+        read_layout: Default::default(),
     };
     // resolve the per-member self-trigger default now that every
     // member of this (single-source) group is known. Re-run after merge.

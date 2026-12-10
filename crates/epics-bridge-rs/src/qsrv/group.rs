@@ -4,7 +4,7 @@
 //! A group PV combines fields from multiple EPICS database records
 //! into a single PvStructure.
 
-// RTEMS-EXEC-MODEL-ALLOW(6): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(7): checked - these run and pass in the exec-backend
 // suite.
 
 use std::borrow::Cow;
@@ -18,6 +18,7 @@ use epics_base_rs::server::pv::{MonitorEvent, SubscribeRefused};
 use epics_base_rs::server::recgbl::EventMask as DbeMask;
 use epics_base_rs::server::snapshot::PropertySupport;
 use epics_base_rs::types::{DbFieldType, RecordName};
+use epics_pva_rs::pvdata::flat::{FlatType, FlatValue};
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, VariantValue};
 use epics_pva_rs::server_native::source::RemoteLog;
 use epics_pva_rs::server_native::{MonitorRing, MonitorUpdate};
@@ -258,14 +259,7 @@ fn hoist_record_member<T>(fields: &mut Vec<(String, T)>, empty: impl FnOnce() ->
 
 fn push_record_options(pv: &mut PvStructure, op_atomic: bool, stamp: OptionsStamp) {
     use epics_pva_rs::pvdata::ScalarValue;
-    let (atomic, queue_size) = match stamp {
-        OptionsStamp::Get => (op_atomic, 0),
-        // pvxs assigns the `size_t` `stats.limitQueue` into the int32
-        // `record._options.queueSize` member, a truncating cast — which
-        // `as` reproduces for the wrapped limits a client can negotiate
-        // (`queueSize = -1` converts to `op->limit = 0xFFFF_FFFF`).
-        OptionsStamp::Monitor { limit } => (true, limit as i32),
-    };
+    let (atomic, queue_size) = record_options(op_atomic, stamp);
     let mut options = PvStructure::new("");
     options.fields.push((
         "queueSize".into(),
@@ -280,6 +274,190 @@ fn push_record_options(pv: &mut PvStructure, op_atomic: bool, stamp: OptionsStam
     // child — user `record.*` siblings are left intact.
     hoist_record_member(&mut pv.fields, || PvField::Structure(PvStructure::new("")));
     set_nested_field(pv, "record._options", PvField::Structure(options));
+}
+
+/// The `record._options` `(atomic, queueSize)` a read stamps.
+fn record_options(op_atomic: bool, stamp: OptionsStamp) -> (bool, i32) {
+    match stamp {
+        OptionsStamp::Get => (op_atomic, 0),
+        // pvxs assigns the `size_t` `stats.limitQueue` into the int32
+        // `record._options.queueSize` member, a truncating cast — which
+        // `as` reproduces for the wrapped limits a client can negotiate
+        // (`queueSize = -1` converts to `op->limit = 0xFFFF_FFFF`).
+        OptionsStamp::Monitor { limit } => (true, limit as i32),
+    }
+}
+
+/// Where a group read places each member's value and its `record._options`.
+trait GroupSink {
+    /// Place member `idx`, defined by `member`, read as `value`.
+    fn member(&mut self, idx: usize, member: &GroupMember, value: PvField);
+    fn options(&mut self, op_atomic: bool, stamp: OptionsStamp);
+}
+
+impl GroupSink for PvStructure {
+    fn member(&mut self, _idx: usize, member: &GroupMember, value: PvField) {
+        set_member_field(self, member, value);
+    }
+
+    fn options(&mut self, op_atomic: bool, stamp: OptionsStamp) {
+        push_record_options(self, op_atomic, stamp);
+    }
+}
+
+/// A group read laid out flat, pvxs's `valueTemplate`: the group's type with
+/// the leaves a read assigns marked, and the node each member lands on.
+#[derive(Clone)]
+pub(crate) struct GroupLayout {
+    template: FlatValue,
+    members: Vec<MemberAt>,
+    queue_size: usize,
+    atomic: usize,
+}
+
+/// Where a member's value lands, as nodes of the group's type.
+#[derive(Clone, Copy)]
+enum MemberAt {
+    Nowhere,
+    /// A meta member: its `alarm` and `timeStamp` land on those members of
+    /// its node (the root for an empty field name), beside whatever other
+    /// members place there, as pvxs assigns them into the type's template.
+    Meta {
+        alarm: usize,
+        time_stamp: usize,
+    },
+    Node(usize),
+}
+
+impl GroupLayout {
+    /// `None` when a member lands inside a structure array, where `desc` has
+    /// no node, or on a node its own type (`own`, by channel) does not fill,
+    /// such as a structure member with another member under it: no flat
+    /// value of `desc` can hold such a read, so it is composed as a tree.
+    fn new(
+        desc: FieldDesc,
+        def: &GroupPvDef,
+        own: &[Option<FieldDesc>],
+        read_leaves: Vec<String>,
+    ) -> Option<Self> {
+        let ty = FlatType::new(Arc::new(desc));
+        let mut template = FlatValue::new(ty.clone());
+        let PvField::Structure(shape) = template.to_tree() else {
+            return None;
+        };
+        // An empty path marks nothing, as `marked_changed_bitset` reads it.
+        for path in pvif::narrow_enum_value_leaves(read_leaves, &shape) {
+            if !path.is_empty() {
+                template.mark(&path);
+            }
+        }
+        let members = def
+            .channels
+            .iter()
+            .zip(own)
+            .map(|(m, own)| {
+                let def = &m.def;
+                if def.mapping == FieldMapping::Proc {
+                    return Some(MemberAt::Nowhere);
+                }
+                let own = own.as_ref()?;
+                let path = parse_field_path(&def.field_name);
+                if path.iter().any(|c| c.index.is_some()) {
+                    return None;
+                }
+                let names: Vec<&str> = path.iter().map(|c| c.name.as_str()).collect();
+                let node = names.join(".");
+                if def.mapping == FieldMapping::Meta {
+                    let FieldDesc::Structure { fields, .. } = own else {
+                        return None;
+                    };
+                    let under = |leaf: &str| {
+                        let bit = match node.as_str() {
+                            "" => ty.bit_of(leaf),
+                            node => ty.bit_of(&format!("{node}.{leaf}")),
+                        }?;
+                        let (_, sub) = fields.iter().find(|(name, _)| name == leaf)?;
+                        ty.admits(bit, sub).then_some(bit)
+                    };
+                    return Some(MemberAt::Meta {
+                        alarm: under("alarm")?,
+                        time_stamp: under("timeStamp")?,
+                    });
+                }
+                if node.is_empty() {
+                    return Some(MemberAt::Nowhere);
+                }
+                let bit = ty.bit_of(&node)?;
+                ty.admits(bit, own).then_some(MemberAt::Node(bit))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            members,
+            queue_size: ty.bit_of("record._options.queueSize")?,
+            atomic: ty.bit_of("record._options.atomic")?,
+            template,
+        })
+    }
+}
+
+/// A group read into a [`GroupLayout`]; `fits` turns false at the first
+/// value that does not land on nodes of its shape, which is a value not of
+/// its member's own type.
+struct FlatSink<'a> {
+    layout: &'a GroupLayout,
+    value: FlatValue,
+    fits: bool,
+}
+
+impl GroupSink for FlatSink<'_> {
+    fn member(&mut self, idx: usize, _member: &GroupMember, value: PvField) {
+        let fits = match self.layout.members.get(idx) {
+            Some(MemberAt::Node(bit)) => self.value.assign(*bit, value),
+            Some(MemberAt::Meta { alarm, time_stamp }) => match value {
+                PvField::Structure(meta) => meta.fields.into_iter().all(|(name, field)| match name
+                    .as_str()
+                {
+                    "alarm" => self.value.assign(*alarm, field),
+                    "timeStamp" => self.value.assign(*time_stamp, field),
+                    _ => false,
+                }),
+                _ => false,
+            },
+            Some(MemberAt::Nowhere) => true,
+            None => false,
+        };
+        self.fits &= fits;
+    }
+
+    fn options(&mut self, op_atomic: bool, stamp: OptionsStamp) {
+        use epics_pva_rs::pvdata::ScalarValue;
+        let (atomic, queue_size) = record_options(op_atomic, stamp);
+        self.value.assign(
+            self.layout.queue_size,
+            PvField::Scalar(ScalarValue::Int(queue_size)),
+        );
+        self.value.assign(
+            self.layout.atomic,
+            PvField::Scalar(ScalarValue::Boolean(atomic)),
+        );
+    }
+}
+
+/// The leaves a read of `def` assigns, before each enum `value` is narrowed
+/// to its index ([`pvif::narrow_enum_value_leaves`]): `record._options.atomic`,
+/// which pvxs `onGet` assigns before the field loop (`groupsource.cpp:484`),
+/// and each member's [`pvif::read_leaf_paths`].
+pub(crate) async fn read_leaf_paths(db: &PvDatabase, def: &GroupPvDef) -> Vec<String> {
+    let mut paths = vec!["record._options.atomic".to_string()];
+    for m in def.channels.iter() {
+        paths.extend(pvif::read_leaf_paths(
+            &m.def.field_name,
+            m.def.mapping,
+            m.is_value_field(),
+            super::provider::member_property_support(db, m).await,
+        ));
+    }
+    paths
 }
 
 /// Descriptor twin of [`push_record_options`]: the introspection shape
@@ -840,6 +1018,59 @@ pub struct GroupChannel {
     pump: Arc<super::group_pump::GroupPump>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`GroupChannel::compose_group`] calls on this thread.
+    pub(crate) static COMPOSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A group's flat layout for one database under one of its
+/// [`PvDatabase::name_revision`]s, which the layout's types and leaves
+/// follow, or none when [`GroupLayout::new`] found the group's reads cannot
+/// fit one. Every channel of a group, on any connection, reads through the
+/// one its [`GroupPvDef::read_layout`] holds.
+#[derive(Default)]
+pub(crate) struct LayoutCache(std::sync::Mutex<Option<Laid>>);
+
+struct Laid {
+    /// Held weak so no other database takes its address while this is kept.
+    db: std::sync::Weak<PvDatabase>,
+    revision: u64,
+    layout: Option<Arc<GroupLayout>>,
+}
+
+impl LayoutCache {
+    /// The layout kept for `db` under `revision`, `Some(None)` when the
+    /// group has none; `None` when nothing is kept for them.
+    fn at(&self, db: &Arc<PvDatabase>, revision: u64) -> Option<Option<Arc<GroupLayout>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|laid| {
+                laid.revision == revision && std::ptr::eq(laid.db.as_ptr(), Arc::as_ptr(db))
+            })
+            .map(|laid| laid.layout.clone())
+    }
+
+    fn keep(&self, db: &Arc<PvDatabase>, revision: u64, layout: Option<Arc<GroupLayout>>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Laid {
+            db: Arc::downgrade(db),
+            revision,
+            layout,
+        });
+    }
+}
+
+impl std::fmt::Debug for LayoutCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LayoutCache").finish_non_exhaustive()
+    }
+}
+
 impl GroupChannel {
     pub fn new(db: Arc<PvDatabase>, def: GroupPvDef) -> Self {
         Self {
@@ -943,6 +1174,58 @@ impl GroupChannel {
         atomic: bool,
         log: Option<(usize, &MonitorEvent)>,
     ) -> BridgeResult<PvStructure> {
+        let mut pv = PvStructure::new(self.root_struct_id());
+        self.compose_group(atomic, log, &mut pv).await?;
+        Ok(pv)
+    }
+
+    /// The GET read `Channel::get` composes, `atomic` the request's
+    /// override, into this channel's [`GroupLayout`]; `None`, with nothing
+    /// read, when the group has none, which the tree read answers instead.
+    pub(crate) async fn read_flat(&self, atomic: Option<bool>) -> BridgeResult<Option<FlatValue>> {
+        let atomic = atomic.unwrap_or(self.def.atomic);
+        // Read before laying out, so a record added or removed meanwhile
+        // leaves the layout stale instead of tagging it current.
+        let revision = self.db.name_revision();
+        let layout = match self.def.read_layout.at(&self.db, revision) {
+            Some(layout) => layout,
+            None => {
+                let own = self.member_descs().await?;
+                let desc = self.group_desc(own.clone());
+                let leaves = read_leaf_paths(&self.db, &self.def).await;
+                let layout = GroupLayout::new(desc, &self.def, &own, leaves).map(Arc::new);
+                self.def
+                    .read_layout
+                    .keep(&self.db, revision, layout.clone());
+                layout
+            }
+        };
+        let Some(layout) = layout else {
+            return Ok(None);
+        };
+        let mut sink = FlatSink {
+            layout: &layout,
+            value: layout.template.clone(),
+            fits: true,
+        };
+        self.compose_group(atomic, None, &mut sink).await?;
+        if !sink.fits {
+            return Err(BridgeError::TypeMismatch {
+                expected: format!("group {} read as its type", self.def.name),
+                got: "a member value of another shape".into(),
+            });
+        }
+        Ok(Some(sink.value))
+    }
+
+    async fn compose_group<S: GroupSink>(
+        &self,
+        atomic: bool,
+        log: Option<(usize, &MonitorEvent)>,
+        pv: &mut S,
+    ) -> BridgeResult<()> {
+        #[cfg(test)]
+        COMPOSED.set(COMPOSED.get() + 1);
         let log_of = |idx: usize| log.filter(|(at, _)| *at == idx).map(|(_, ev)| ev);
         if !self.access.can_read(self.def.name.as_bytes()).await {
             return Err(BridgeError::PutRejected(format!(
@@ -950,9 +1233,6 @@ impl GroupChannel {
                 self.def.name, self.access.creds.user, self.access.creds.host
             )));
         }
-
-        let struct_id = self.root_struct_id();
-        let mut pv = PvStructure::new(struct_id);
 
         // For atomic groups, hold all record locks simultaneously to
         // prevent intermediate states from being observed (pvxs `onGet`'s
@@ -1055,7 +1335,7 @@ impl GroupChannel {
                 }
                 let field =
                     self.read_member_locked(member, &guard_map, &member_backings, log_of(idx))?;
-                set_member_field(&mut pv, &member.def, field);
+                pv.member(idx, &member.def, field);
             }
         } else {
             for (idx, member) in self.def.channels.iter().enumerate() {
@@ -1070,7 +1350,7 @@ impl GroupChannel {
                     continue;
                 }
                 let field = self.read_member(member, log_of(idx)).await?;
-                set_member_field(&mut pv, &member.def, field);
+                pv.member(idx, &member.def, field);
             }
         }
 
@@ -1081,9 +1361,8 @@ impl GroupChannel {
         // wrong. See [`OptionsStamp`] and [`push_record_options`]. Locking
         // still uses the real `atomic` mode resolved above; only the
         // *stamped* atomicity is forced on the monitor path.
-        push_record_options(&mut pv, atomic, self.stamp);
-
-        Ok(pv)
+        pv.options(atomic, self.stamp);
+        Ok(())
     }
 
     /// Resolve the channel-less mappings (Const / Structure / Proc)
@@ -2215,70 +2494,93 @@ impl super::provider::Channel for GroupChannel {
     }
 
     async fn get_field(&self) -> BridgeResult<FieldDesc> {
+        Ok(self.group_desc(self.member_descs().await?))
+    }
+}
+
+impl GroupChannel {
+    /// Each member's own type, by channel.
+    async fn member_descs(&self) -> BridgeResult<Vec<Option<FieldDesc>>> {
+        let mut own = Vec::with_capacity(self.def.channels.len());
+        for member in self.def.channels.iter() {
+            own.push(self.member_desc(member).await?);
+        }
+        Ok(own)
+    }
+
+    /// `member`'s own type, `None` for a `proc` member, which places none.
+    async fn member_desc(&self, member: &MemberChannel) -> BridgeResult<Option<FieldDesc>> {
+        if member.def.mapping == FieldMapping::Proc {
+            return Ok(None);
+        }
+
+        // Structure and Const have no backing channel — skip introspection.
+        let mut desc = match member.def.mapping {
+            FieldMapping::Structure => {
+                let sid = member.def.struct_id.as_deref().unwrap_or("");
+                FieldDesc::Structure {
+                    struct_id: sid.into(),
+                    fields: Vec::new().into(),
+                }
+            }
+            FieldMapping::Const => {
+                // Derive descriptor from the constant value
+                match &member.def.const_value {
+                    Some(pv_field) => pv_field_to_field_desc(pv_field),
+                    None => FieldDesc::Scalar(ScalarType::Int),
+                }
+            }
+            _ => {
+                let (nt_type, scalar_type) = self.introspect_member(member).await?;
+                match member.def.mapping {
+                    FieldMapping::Scalar => pvif::build_field_desc_for_nt(nt_type, scalar_type),
+                    // A `+type:"plain"` leaf carries the bare value with no
+                    // NT wrapper. Its type is the channel's value type —
+                    // pvxs `addMembersForPlainType`
+                    // (groupconfigprocessor.cpp:886-895) builds the leaf
+                    // straight from `getChannelValueType`, which is
+                    // `valueType.arrayOf()` for an array field and
+                    // `TypeCode::String` for a long string. `BareLeaf` is
+                    // that one decision, and the read path renders its
+                    // value from the same variant, so the descriptor and
+                    // the wire bytes cannot disagree (R18-26).
+                    FieldMapping::Plain => pvif::BareLeaf::from_nt(nt_type, scalar_type).desc(),
+                    FieldMapping::Meta => meta_desc(),
+                    // pvxs advertises `+type:"any"` as `Member(TypeCode
+                    // ::Any, …)` (groupconfigprocessor.cpp:904-911), an
+                    // `any` slot whose concrete payload type is carried
+                    // by the value — not a fixed scalar fixed at
+                    // introspection time.
+                    FieldMapping::Any => FieldDesc::Variant,
+                    _ => return Ok(None),
+                }
+            }
+        };
+        // `+id` names the struct id of a `+type:"structure"` member and
+        // of nothing else: `groupField.id` is read at exactly one place
+        // upstream, `addMembersForStructureType`
+        // (`groupconfigprocessor.cpp:922-931`). The scalar, plain, any
+        // and meta builders never consult it, so an NT leaf keeps the id
+        // its own type definition gives it and a meta member stays
+        // unnamed.
+        if member.def.mapping == FieldMapping::Structure
+            && let Some(member_id) = &member.def.struct_id
+            && let FieldDesc::Structure { struct_id, .. } = &mut desc
+        {
+            *struct_id = member_id.clone();
+        }
+        Ok(Some(desc))
+    }
+
+    /// The group's type, each member's own (`members`, by channel) placed at
+    /// its path.
+    fn group_desc(&self, members: Vec<Option<FieldDesc>>) -> FieldDesc {
         let struct_id = self.root_struct_id();
         let mut fields: Vec<(String, FieldDesc)> = Vec::new();
-
-        for member in self.def.channels.iter() {
-            if member.def.mapping == FieldMapping::Proc {
+        for (member, desc) in self.def.channels.iter().zip(members) {
+            let Some(desc) = desc else {
                 continue;
-            }
-
-            // Structure and Const have no backing channel — skip introspection.
-            let mut desc = match member.def.mapping {
-                FieldMapping::Structure => {
-                    let sid = member.def.struct_id.as_deref().unwrap_or("");
-                    FieldDesc::Structure {
-                        struct_id: sid.into(),
-                        fields: Vec::new().into(),
-                    }
-                }
-                FieldMapping::Const => {
-                    // Derive descriptor from the constant value
-                    match &member.def.const_value {
-                        Some(pv_field) => pv_field_to_field_desc(pv_field),
-                        None => FieldDesc::Scalar(ScalarType::Int),
-                    }
-                }
-                _ => {
-                    let (nt_type, scalar_type) = self.introspect_member(member).await?;
-                    match member.def.mapping {
-                        FieldMapping::Scalar => pvif::build_field_desc_for_nt(nt_type, scalar_type),
-                        // A `+type:"plain"` leaf carries the bare value with no
-                        // NT wrapper. Its type is the channel's value type —
-                        // pvxs `addMembersForPlainType`
-                        // (groupconfigprocessor.cpp:886-895) builds the leaf
-                        // straight from `getChannelValueType`, which is
-                        // `valueType.arrayOf()` for an array field and
-                        // `TypeCode::String` for a long string. `BareLeaf` is
-                        // that one decision, and the read path renders its
-                        // value from the same variant, so the descriptor and
-                        // the wire bytes cannot disagree (R18-26).
-                        FieldMapping::Plain => pvif::BareLeaf::from_nt(nt_type, scalar_type).desc(),
-                        FieldMapping::Meta => meta_desc(),
-                        // pvxs advertises `+type:"any"` as `Member(TypeCode
-                        // ::Any, …)` (groupconfigprocessor.cpp:904-911), an
-                        // `any` slot whose concrete payload type is carried
-                        // by the value — not a fixed scalar fixed at
-                        // introspection time.
-                        FieldMapping::Any => FieldDesc::Variant,
-                        _ => continue,
-                    }
-                }
             };
-            // `+id` names the struct id of a `+type:"structure"` member and
-            // of nothing else: `groupField.id` is read at exactly one place
-            // upstream, `addMembersForStructureType`
-            // (`groupconfigprocessor.cpp:922-931`). The scalar, plain, any
-            // and meta builders never consult it, so an NT leaf keeps the id
-            // its own type definition gives it and a meta member stays
-            // unnamed.
-            if member.def.mapping == FieldMapping::Structure
-                && let Some(member_id) = &member.def.struct_id
-                && let FieldDesc::Structure { struct_id, .. } = &mut desc
-            {
-                *struct_id = member_id.clone();
-            }
-
             // Place the descriptor at its (possibly nested) path.
             // The read side uses set_member_field — introspection must
             // emit the same shape so clients see consistent type info.
@@ -2304,10 +2606,10 @@ impl super::provider::Channel for GroupChannel {
             record_options_inner_field_desc(),
         );
 
-        Ok(FieldDesc::Structure {
+        FieldDesc::Structure {
             struct_id: struct_id.into(),
             fields: fields.into(),
-        })
+        }
     }
 }
 
@@ -3025,6 +3327,39 @@ mod tests {
     use super::*;
     use crate::qsrv::provider::Channel;
     use std::time::Duration;
+
+    /// A value that does not land on the layout's nodes, one not of its
+    /// member's own type, fails the read rather than having it read again.
+    #[tokio::test]
+    async fn a_read_that_does_not_fit_the_layout_fails_composed_once() {
+        use epics_base_rs::server::records::{ai::AiRecord, stringin::StringinRecord};
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("NF:ai", Box::new(AiRecord::new(1.5)))
+            .await
+            .unwrap();
+        db.add_record("NF:si", Box::new(StringinRecord::default()))
+            .await
+            .unwrap();
+        let mut defs = super::super::group_config::parse_group_config(
+            r#"{"NF:A": {"nt": {"+channel": "NF:ai"}},
+                "NF:S": {"nt": {"+channel": "NF:si"}}}"#,
+        )
+        .unwrap();
+        defs.sort_by(|a, b| a.name.cmp(&b.name));
+        let strings = GroupChannel::new(db.clone(), defs.pop().unwrap());
+        let doubles = GroupChannel::new(db.clone(), defs.pop().unwrap());
+        assert!(strings.read_flat(None).await.unwrap().is_some());
+        let revision = db.name_revision();
+        doubles.def.read_layout.keep(
+            &db,
+            revision,
+            strings.def.read_layout.at(&db, revision).flatten(),
+        );
+
+        let composed = COMPOSED.get();
+        assert!(doubles.read_flat(None).await.is_err());
+        assert_eq!(COMPOSED.get() - composed, 1);
+    }
 
     /// Has the record processed since it was added to the database?
     ///
@@ -4511,6 +4846,68 @@ mod tests {
             !has_processed(&db, "META2:rec").await,
             "a member without +putorder is not putable, so it never post-processes"
         );
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(2): checked - these pass under EPICS_RS_BUILD_EXEC_BACKEND=thread.
+    /// A group channel made for another connection reads through the layout
+    /// the first one's read built, so a client connecting per GET does not
+    /// lay the group out on each.
+    #[tokio::test]
+    async fn a_group_s_channels_on_every_connection_share_one_layout() {
+        use super::super::provider::{BridgeProvider, ClientCreds};
+        use epics_base_rs::server::records::ai::AiRecord;
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("SL:ai", Box::new(AiRecord::new(1.5)))
+            .await
+            .unwrap();
+        let provider = BridgeProvider::new(db.clone());
+        provider
+            .load_group_config(r#"{"SL:G": {"v": {"+channel": "SL:ai.VAL", "+type": "plain"}}}"#)
+            .unwrap();
+        assert_eq!(provider.process_groups().await, 1);
+        let connect = |host: &str| {
+            provider.create_group_channel_with_creds(
+                b"SL:G",
+                ClientCreds {
+                    host: host.into(),
+                    ..ClientCreds::default()
+                },
+            )
+        };
+        let first = connect("one").await.unwrap();
+        assert!(first.read_flat(None).await.unwrap().is_some());
+        let second = connect("two").await.unwrap();
+        let revision = db.name_revision();
+        let laid = |ch: &GroupChannel| ch.def.read_layout.at(&db, revision).flatten();
+        assert!(Arc::ptr_eq(&laid(&first).unwrap(), &laid(&second).unwrap()));
+    }
+
+    /// One group definition read on two databases at the same name revision
+    /// lays out on each: a layout follows its own database's record types.
+    #[tokio::test]
+    async fn a_group_on_another_database_lays_out_its_own() {
+        use epics_base_rs::server::records::{ai::AiRecord, stringin::StringinRecord};
+        let doubles = Arc::new(PvDatabase::new());
+        doubles
+            .add_record("SD:x", Box::new(AiRecord::new(1.5)))
+            .await
+            .unwrap();
+        let strings = Arc::new(PvDatabase::new());
+        strings
+            .add_record("SD:x", Box::new(StringinRecord::default()))
+            .await
+            .unwrap();
+        assert_eq!(doubles.name_revision(), strings.name_revision());
+        let def = super::super::group_config::parse_group_config(
+            r#"{"SD:G": {"nt": {"+channel": "SD:x"}}}"#,
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        for db in [doubles, strings] {
+            let read = GroupChannel::new(db, def.clone()).read_flat(None).await;
+            assert!(read.unwrap().is_some());
+        }
     }
 
     // RTEMS-EXEC-MODEL-ALLOW(1): checked - passes under EPICS_RS_BUILD_EXEC_BACKEND=thread.

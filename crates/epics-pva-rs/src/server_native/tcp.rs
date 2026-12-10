@@ -7772,7 +7772,7 @@ async fn handle_tcp_search(
     // requested transport). pvxs fills `Search::source` from the TCP peer
     // (serverchan.cpp:197-222), so a source can still scope advertisement
     // by the established peer endpoint via `searchable_from`.
-    let matched = claims.of(&req, peer);
+    let matched = claims.of(&req, peer, super::search::Asker::Circuit(peer));
     // pvxs `serverchan.cpp:230-231`: emit the response only when
     // there's a match OR MustReply was set. Skip otherwise to
     // avoid leaking server presence on every probe.

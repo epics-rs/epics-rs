@@ -727,9 +727,13 @@ mod tests {
     }
 
     /// Claims "now" on the spot and any other name once a tokio timer has
-    /// fired, which only a lookup running on a tokio reactor can wait on.
+    /// fired, which only a lookup running on a tokio reactor can wait on,
+    /// and at once after that.
     #[cfg(tokio_backend)]
-    struct TimedSource;
+    #[derive(Default)]
+    struct TimedSource {
+        found: parking_lot::Mutex<std::collections::HashSet<Vec<u8>>>,
+    }
 
     #[cfg(tokio_backend)]
     impl crate::server_native::ChannelSource for TimedSource {
@@ -740,10 +744,11 @@ mod tests {
             false
         }
         async fn searchable_from(&self, name: &[u8], _requester: SocketAddr) -> bool {
-            if name != b"now" {
+            if name != b"now" && !self.found.lock().contains(name) {
                 tokio::task::yield_now().await;
                 // not-a-wait: the timer is what the lookup needs a reactor for.
                 tokio::time::sleep(Duration::ZERO).await;
+                self.found.lock().insert(name.to_vec());
             }
             true
         }
@@ -778,10 +783,13 @@ mod tests {
     #[test]
     fn a_lookup_waiting_on_a_tokio_timer_is_claimed() {
         use crate::server_native::blocking::tests::{TestClient, eventually};
-        let serving = BoundPva::bind(Arc::new(TimedSource), on_interfaces(&["127.0.0.1"]))
-            .expect("bind ephemeral")
-            .serve(&harness_reactor())
-            .expect("serve");
+        let serving = BoundPva::bind(
+            Arc::new(TimedSource::default()),
+            on_interfaces(&["127.0.0.1"]),
+        )
+        .expect("bind ephemeral")
+        .serve(&harness_reactor())
+        .expect("serve");
         let (guid, tcp_port) = (serving.server().guid(), serving.server().tcp_port());
         let udp_port = serving.report_handle().report().udp_port;
         let codec = crate::codec::PvaCodec { big_endian: false };

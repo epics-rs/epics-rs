@@ -1455,6 +1455,7 @@ mod tests {
     #[test]
     fn search_matched_cids_honors_requester_endpoint() {
         use crate::pvdata::{FieldDesc, PvField};
+        use crate::server_native::search::Asker;
         use crate::server_native::source::ChannelSource;
         use std::sync::Arc;
 
@@ -1527,12 +1528,12 @@ mod tests {
         let denied: SocketAddr = "192.168.1.1:5076".parse().unwrap();
 
         assert_eq!(
-            search_matched_cids(&claims, &req, "tcp", allowed),
+            search_matched_cids(&claims, &req, "tcp", allowed, Asker::Host(allowed.ip())),
             vec![7],
             "the scoped source must claim the PV for the allowed requester"
         );
         assert!(
-            search_matched_cids(&claims, &req, "tcp", denied).is_empty(),
+            search_matched_cids(&claims, &req, "tcp", denied, Asker::Host(denied.ip())).is_empty(),
             "the scoped source must NOT claim the PV for a different requester"
         );
     }
@@ -1546,6 +1547,7 @@ mod tests {
     #[test]
     fn search_matched_cids_gates_on_protocol() {
         use crate::pvdata::{FieldDesc, PvField, ScalarType};
+        use crate::server_native::search::Asker;
         use crate::server_native::source::ChannelSource;
         use std::sync::Arc;
 
@@ -1606,12 +1608,25 @@ mod tests {
 
         // Server speaks "tcp". Matching protocol → searchable CID returned.
         assert_eq!(
-            search_matched_cids(&claims, &req(vec![b"tcp".to_vec()]), "tcp", requester),
+            search_matched_cids(
+                &claims,
+                &req(vec![b"tcp".to_vec()]),
+                "tcp",
+                requester,
+                Asker::Host(requester.ip())
+            ),
             vec![7]
         );
         // Client asks for "tls" only → no match off a tcp server.
         assert!(
-            search_matched_cids(&claims, &req(vec![b"tls".to_vec()]), "tcp", requester).is_empty()
+            search_matched_cids(
+                &claims,
+                &req(vec![b"tls".to_vec()]),
+                "tcp",
+                requester,
+                Asker::Host(requester.ip())
+            )
+            .is_empty()
         );
         // Empty protocol list (`nproto==0`) → never raises pvxs
         // `protoTCP`, so no names are queued and nothing matches. The
@@ -1620,7 +1635,14 @@ mod tests {
         // empty list was treated as a "tcp" wildcard, letting malformed
         // zero-protocol UDP SEARCHes pull a `found=1` off the server.
         assert!(
-            search_matched_cids(&claims, &req(vec![]), "tcp", requester).is_empty(),
+            search_matched_cids(
+                &claims,
+                &req(vec![]),
+                "tcp",
+                requester,
+                Asker::Host(requester.ip())
+            )
+            .is_empty(),
             "empty protocol list must not be treated as a wildcard match"
         );
         // A protocol entry that is not valid UTF-8 must compare as raw
@@ -1630,7 +1652,14 @@ mod tests {
         // where a non-UTF-8 protocol downgraded to an empty list and
         // matched every tcp server.
         assert!(
-            search_matched_cids(&claims, &req(vec![vec![0xff, 0xfe]]), "tcp", requester).is_empty(),
+            search_matched_cids(
+                &claims,
+                &req(vec![vec![0xff, 0xfe]]),
+                "tcp",
+                requester,
+                Asker::Host(requester.ip())
+            )
+            .is_empty(),
             "non-UTF-8 protocol must not be treated as a wildcard match"
         );
     }
@@ -2331,6 +2360,11 @@ mod tests {
         /// Long enough for a released lookup to end.
         const QUIET: Duration = Duration::from_millis(300);
 
+        /// The group [`held_server_with`] can join for SEARCHes, so one sent
+        /// to it arrives from its sender rather than from the forwarder of
+        /// a unicast SEARCH.
+        const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 9, 17);
+
         /// A loopback server of a [`HeldSource`], its search port, and a
         /// requester.
         async fn held_server() -> (
@@ -2339,26 +2373,46 @@ mod tests {
             u16,
             Arc<tokio::net::UdpSocket>,
         ) {
+            held_server_with(lo_mcast_server()).await
+        }
+
+        async fn held_server_with(
+            config: crate::server_native::PvaServerConfig,
+        ) -> (
+            Arc<HeldSource>,
+            crate::server_native::PvaServer,
+            u16,
+            Arc<tokio::net::UdpSocket>,
+        ) {
             let source = Arc::new(HeldSource::default());
-            let server =
-                crate::server_native::PvaServer::start(source.clone(), lo_mcast_server()).unwrap();
+            let server = crate::server_native::PvaServer::start(source.clone(), config).unwrap();
             let port = server.report().udp_port;
-            let client = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-                .await
-                .unwrap();
+            (
+                source,
+                server,
+                port,
+                Arc::new(requester(Ipv4Addr::LOCALHOST).await),
+            )
+        }
+
+        /// A requester on `ip`, a loopback address.
+        async fn requester(ip: Ipv4Addr) -> tokio::net::UdpSocket {
+            let client = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
             socket2::SockRef::from(&client)
                 .set_multicast_if_v4(&Ipv4Addr::LOCALHOST)
                 .unwrap();
-            (source, server, port, Arc::new(client))
+            client
         }
 
         fn search_frame(client: &tokio::net::UdpSocket, entries: &[(u32, &str)]) -> Vec<u8> {
-            let reply_port = client.local_addr().unwrap().port();
+            let SocketAddr::V4(from) = client.local_addr().unwrap() else {
+                unreachable!("requesters bind IPv4")
+            };
             PvaCodec { big_endian: false }.build_search_batch(
                 1,
                 entries,
-                [127, 0, 0, 1],
-                reply_port,
+                from.ip().octets(),
+                from.port(),
                 true,
             )
         }
@@ -2372,6 +2426,13 @@ mod tests {
 
         async fn search(client: &tokio::net::UdpSocket, port: u16, entries: &[(u32, &str)]) {
             send(client, port, &search_frame(client, entries)).await;
+        }
+
+        async fn search_group(client: &tokio::net::UdpSocket, port: u16, entries: &[(u32, &str)]) {
+            client
+                .send_to(&search_frame(client, entries), (GROUP, port))
+                .await
+                .unwrap();
         }
 
         /// The CIDs of the next SEARCH_RESPONSE within `within`.
@@ -2466,12 +2527,23 @@ mod tests {
             assert_eq!(source.lookups(b"HOLD:X"), 1);
         }
 
-        /// With `LOOKUPS_IN_BACKGROUND` lookups waiting, a name found at once
-        /// is still answered and one not found keeps no lookup; the waiting
-        /// ones' answers are kept for their next SEARCHes.
+        /// A host past its share of `LOOKUPS_IN_BACKGROUND` still has a name
+        /// found at once answered, and one not found keeps no lookup, while
+        /// another host's still keeps one. What the waiting ones found
+        /// answers the next SEARCH of their names.
         #[tokio::test]
-        async fn past_the_bound_a_name_found_at_once_is_still_answered() {
-            let (source, _server, port, client) = held_server().await;
+        async fn a_host_past_its_share_leaves_lookups_to_another() {
+            let (source, _server, port, client) =
+                held_server_with(crate::server_native::PvaServerConfig {
+                    auto_beacon: true,
+                    beacon_destinations: vec![
+                        crate::config::env::Endpoint::parse(&format!("{GROUP}@127.0.0.1"), 5076)
+                            .unwrap(),
+                    ],
+                    ..lo_mcast_server()
+                })
+                .await;
+            let other = requester(Ipv4Addr::new(127, 0, 0, 2)).await;
             let held: Vec<(u32, String)> = (0..LOOKUPS_IN_BACKGROUND as u32)
                 .map(|cid| (cid, format!("HOLD:{cid}")))
                 .collect();
@@ -2493,16 +2565,21 @@ mod tests {
             assert_eq!(next_reply(&client).await, Some(vec![late]));
             for _ in 0..2 {
                 search(&client, port, &[(late + 1, "HOLD:extra")]).await;
+                search_group(&other, port, &[(late + 1, "HOLD:other")]).await;
             }
             search(&client, port, &[(late, "A")]).await;
             assert_eq!(next_reply(&client).await, Some(vec![late]));
+            search_group(&other, port, &[(late, "A")]).await;
+            assert_eq!(next_reply(&other).await, Some(vec![late]));
             assert_eq!(source.lookups(b"HOLD:extra"), 2);
+            assert_eq!(source.lookups(b"HOLD:other"), 1);
 
             source.release.send_replace(true);
             assert_eq!(reply_within(&client, QUIET).await, None);
-            search(&client, port, &[(0, "HOLD:0"), (late + 1, "HOLD:extra")]).await;
-            assert_eq!(next_reply(&client).await, Some(vec![0, late + 1]));
+            search_group(&other, port, &[(0, "HOLD:0"), (late + 1, "HOLD:other")]).await;
+            assert_eq!(next_reply(&other).await, Some(vec![0, late + 1]));
             assert_eq!(source.lookups(b"HOLD:0"), 1);
+            assert_eq!(source.lookups(b"HOLD:other"), 1);
         }
     }
 }

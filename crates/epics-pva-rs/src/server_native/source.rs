@@ -1098,6 +1098,12 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// Default ignores the endpoint and defers to [`Self::searchable`],
     /// so simple sources keep answering every requester the same way.
     /// A source that wants endpoint-scoped advertisement overrides this.
+    ///
+    /// A SEARCH is told what this answers while the SEARCH is handled. An
+    /// answer it cannot give at once goes on in the background, one per
+    /// name for at most 30 s, and is told to no one: the requester's next
+    /// SEARCH asks again, so a source that waits answers that from what the
+    /// wait found, as the gateway's channel cache does.
     fn searchable_from(
         &self,
         name: &[u8],

@@ -3878,11 +3878,11 @@ pub(super) mod tests {
             .expect("the responder ends at the stop");
     }
 
-    /// One bound holds the background lookups of every circuit: past it, a
-    /// name another circuit searches keeps no lookup, so each of its SEARCHes
-    /// asks the source again.
+    /// A circuit past its share of the background lookups keeps no lookup
+    /// for a name it searches, so each of its SEARCHes asks the source
+    /// again, while a name another circuit searches still keeps one.
     #[test]
-    fn circuits_share_one_bound_on_background_lookups() {
+    fn a_circuit_past_its_share_leaves_lookups_to_another() {
         use crate::server_native::search::LOOKUPS_IN_BACKGROUND;
         use crate::server_native::search::held::HeldSource;
         let source = Arc::new(HeldSource::default());
@@ -3913,22 +3913,25 @@ pub(super) mod tests {
             let entries: Vec<(u32, &str)> = chunk.iter().map(|(c, n)| (*c, n.as_str())).collect();
             filling.send(&codec.build_search_batch(1, &entries, [0; 4], 0, false));
         }
-        eventually("the first circuit fills the bound", || {
+        eventually("the first circuit's names are all asked", || {
             source.lookups(b"HOLD:") >= LOOKUPS_IN_BACKGROUND
         });
 
         let mut late = TestClient::connect(addr);
         for _ in 0..2 {
-            late.send(&codec.build_search_batch(
-                2,
-                &[(1, "A"), (2, "HOLD:extra")],
-                [0; 4],
-                0,
-                false,
-            ));
-            late.read_until(Command::SearchResponse);
+            for (circuit, name) in [(&mut filling, "HOLD:extra"), (&mut late, "HOLD:late")] {
+                circuit.send(&codec.build_search_batch(
+                    2,
+                    &[(1, "A"), (2, name)],
+                    [0; 4],
+                    0,
+                    false,
+                ));
+                circuit.read_until(Command::SearchResponse);
+            }
         }
         assert_eq!(source.lookups(b"HOLD:extra"), 2);
+        assert_eq!(source.lookups(b"HOLD:late"), 1);
 
         source.release.send_replace(true);
         filling.close();

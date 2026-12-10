@@ -1344,6 +1344,7 @@ dependencies = [
  "p12",
  "parking_lot",
  "pkcs5",
+ "proptest",
  "rcgen",
  "record-seam-gate",
  "rtems-exec-gate",

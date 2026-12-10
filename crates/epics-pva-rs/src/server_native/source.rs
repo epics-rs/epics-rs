@@ -2428,6 +2428,13 @@ impl PlainMonitor {
         }
     }
 
+    fn poll_holds(&self, cx: &std::task::Context<'_>) -> bool {
+        match &self.0 {
+            PlainMonitorKind::Ring(ring) => ring.poll_holds(cx),
+            PlainMonitorKind::Channel(_) | PlainMonitorKind::Upstream(_) => false,
+        }
+    }
+
     fn admit_only(&self, first: bool, wholly: bool) {
         if let PlainMonitorKind::Ring(ring) = &self.0 {
             ring.admit_only(first, Box::new(move |_| wholly));
@@ -2518,6 +2525,17 @@ impl<T> MonitorStream<T> {
             Self::Ring(_) => None,
             Self::Upstream(up) => Some(up.held()),
             Self::Mapped { inner, .. } => inner.drain_bound(),
+        }
+    }
+
+    /// Whether a [`MonitorStream::Ring`], the op's queue, holds an update or
+    /// its end, taking nothing; `cx` is woken by its next post. A stream the
+    /// server drains holds nothing the op's queue has not taken.
+    pub(crate) fn poll_holds(&self, cx: &std::task::Context<'_>) -> bool {
+        match self {
+            Self::Ring(ring) => ring.poll_holds(cx),
+            Self::Mapped { inner, seated, .. } => seated.is_some() || inner.poll_holds(cx),
+            Self::Channel(_) | Self::Upstream(_) => false,
         }
     }
 

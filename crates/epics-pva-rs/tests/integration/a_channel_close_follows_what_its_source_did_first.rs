@@ -9,12 +9,15 @@
 //! (`sharedpv.cpp:394-415`: subscribers dropped, then each channel closed)
 //! writes MONITOR FINISH and then DESTROY_CHANNEL.
 //!
-//! The same holds for an op the client ends or pauses: pvxs runs the `reply`
-//! or `post` the source made before the client's DESTROY_REQUEST,
-//! CANCEL_REQUEST, MONITOR destroy or STOP reached the loop, and the frames
-//! the loop writes after it come later (`serverconn.cpp:262-319`; a
-//! `doReply` dispatched while Executing still sends after a STOP,
-//! `servermon.cpp:79-86,147-183`).
+//! An op the client pauses or cancels still sends the `reply` or `post` the
+//! source made before the client's CANCEL_REQUEST or STOP reached the loop,
+//! and the frames the loop writes after it come later
+//! (`serverconn.cpp:262-295`; a `doReply` dispatched while Executing still
+//! sends after a STOP, `servermon.cpp:79-86,147-183`). Once the client's
+//! DESTROY_REQUEST or MONITOR destroy is applied nothing more goes out for
+//! the op (`serverconn.cpp:297-320`, `servermon.cpp:115`): its update is
+//! there only if it was written first, which pvxs does not order either, as
+//! a post wakes its loop through a timer and the DESTROY through a read.
 //!
 //! A read right the source withdraws ends a monitor after what the source
 //! posted before withdrawing it: the source marks the change in its stream
@@ -438,19 +441,24 @@ impl Case {
         Case::UpdateThenRevoke,
     ];
 
-    fn expected(self) -> &'static [Seen] {
+    /// Each sequence the case may record.
+    fn expected(self) -> &'static [&'static [Seen]] {
         match self {
-            Case::UpdateThenClose | Case::UpdateThenInvalidate => &[Seen::Update, Seen::Destroyed],
-            Case::FinishThenClose | Case::FinishThenInvalidate => &[Seen::Finish, Seen::Destroyed],
-            Case::PutThenClose => &[Seen::PutDone, Seen::Destroyed],
-            Case::GetThenClose => &[Seen::GetDone, Seen::Destroyed],
-            Case::UpdateThenDestroy
-            | Case::UpdateThenDestroyBit
-            | Case::UpdateThenStop
-            | Case::UpdateThenCancel => &[Seen::Update, Seen::Echo],
-            Case::UpdateThenRevoke => &[Seen::Update, Seen::Finish],
-            Case::PutThenCancel => &[Seen::PutDone, Seen::Echo],
-            Case::GetThenDestroy => &[Seen::GetDone, Seen::Echo],
+            Case::UpdateThenClose | Case::UpdateThenInvalidate => {
+                &[&[Seen::Update, Seen::Destroyed]]
+            }
+            Case::FinishThenClose | Case::FinishThenInvalidate => {
+                &[&[Seen::Finish, Seen::Destroyed]]
+            }
+            Case::PutThenClose => &[&[Seen::PutDone, Seen::Destroyed]],
+            Case::GetThenClose => &[&[Seen::GetDone, Seen::Destroyed]],
+            Case::UpdateThenDestroy | Case::UpdateThenDestroyBit => {
+                &[&[Seen::Update, Seen::Echo], &[Seen::Echo]]
+            }
+            Case::UpdateThenStop | Case::UpdateThenCancel => &[&[Seen::Update, Seen::Echo]],
+            Case::UpdateThenRevoke => &[&[Seen::Update, Seen::Finish]],
+            Case::PutThenCancel => &[&[Seen::PutDone, Seen::Echo]],
+            Case::GetThenDestroy => &[&[Seen::GetDone, Seen::Echo]],
         }
     }
 
@@ -516,7 +524,7 @@ impl Case {
                 rt.block_on(source).expect("the source's task");
             }
         }
-        let last = *self.expected().last().expect("a last frame");
+        let last = *self.expected()[0].last().expect("a last frame");
         wire.record(|ev| ev == last)
     }
 
@@ -586,7 +594,7 @@ fn a_channel_close_follows_what_its_source_did_first() {
         for case in Case::ALL {
             for _ in 0..RUNS {
                 let seen = case.run(&rt, addr, &script);
-                if seen != case.expected() {
+                if !case.expected().contains(&seen.as_slice()) {
                     wrong.push((workers, case, seen));
                 }
             }

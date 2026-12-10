@@ -11,7 +11,7 @@
 //! [`SharedSource`] (collection mapping name → SharedPV).
 //!
 //! Flow control: each subscriber owns a bounded [`MonitorInbox`] backed
-//! by `Mutex<VecDeque>+Notify`. When the queue is full, a normal post
+//! by `Mutex<VecDeque>+AtomicWaker`. When the queue is full, a normal post
 //! replaces the tail entry with the newest value (squash-to-tail;
 //! pvxs `servermon.cpp:283-286`). A `maybe` post is silently dropped.
 //! This matches pvxs semantics: slow subscribers converge to the latest
@@ -210,7 +210,9 @@ impl<T: SquashTail> Admission<T> {
 
 struct MonitorQueueShared<T> {
     inner: Mutex<MonitorQueueInner<T>>,
-    notify: tokio::sync::Notify,
+    /// The reader's waker, left by its last look at the ring and woken by
+    /// the next post: a look that found nothing hears of every post after it.
+    reader: futures_util::task::AtomicWaker,
     /// Set in MonitorInbox::drop; post() checks this to decide whether to remove
     /// the outbox from the subscriber list.
     receiver_dropped: AtomicBool,
@@ -344,7 +346,7 @@ impl<T: SquashTail> MonitorRing<T> {
         let behind = std::mem::replace(&mut inner.items, VecDeque::from([seed]));
         self.requeue(&mut inner, behind);
         drop(inner);
-        self.shared.notify.notify_one();
+        self.shared.reader.wake();
     }
 
     /// [`Self::put_first`] for a seed the reader keeps as another element
@@ -393,7 +395,7 @@ fn make_monitor_queue<T>(limit: usize) -> (MonitorOutbox<T>, MonitorRing<T>) {
             admission: None,
             seat: Seat::Free,
         }),
-        notify: tokio::sync::Notify::new(),
+        reader: futures_util::task::AtomicWaker::new(),
         receiver_dropped: AtomicBool::new(false),
         // Exactly one producer endpoint exists at creation.
         producer_count: AtomicUsize::new(1),
@@ -495,7 +497,7 @@ impl<T: SquashTail> MonitorOutbox<T> {
             posted.count_into(stat);
         }
         drop(inner);
-        self.shared.notify.notify_one();
+        self.shared.reader.wake();
         !self.shared.receiver_dropped.load(Ordering::Relaxed)
     }
 }
@@ -533,7 +535,7 @@ impl<T> Drop for MonitorOutbox<T> {
         // subscriber's inbox is not closed by an internal clone.
         if self.shared.producer_count.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.shared.inner.lock().producer_done = true;
-            self.shared.notify.notify_waiters();
+            self.shared.reader.wake();
         }
     }
 }
@@ -547,24 +549,23 @@ impl<T> Drop for MonitorRing<T> {
 impl<T> MonitorRing<T> {
     /// Async receive. Returns `None` when the producer closed and the queue is drained.
     pub async fn recv(&mut self) -> Option<T> {
-        loop {
-            let notified = self.shared.notify.notified();
-            tokio::pin!(notified);
-            // Register the waiter before checking so a concurrent notify_one()
-            // fired between check and await is captured (same Notify::enable()
-            // pattern as channel.rs wait_until_inactive).
-            notified.as_mut().enable();
-            {
-                let mut inner = self.shared.inner.lock();
-                if let Some(v) = inner.items.pop_front() {
-                    return Some(v);
-                }
-                if inner.producer_done {
-                    return None;
-                }
+        std::future::poll_fn(|cx| {
+            self.shared.reader.register(cx.waker());
+            match self.try_recv() {
+                Ok(v) => std::task::Poll::Ready(Some(v)),
+                Err(TryRecvError::Disconnected) => std::task::Poll::Ready(None),
+                Err(TryRecvError::Empty) => std::task::Poll::Pending,
             }
-            notified.await;
-        }
+        })
+        .await
+    }
+
+    /// Whether the ring holds an update or its end, taking nothing; `cx` is
+    /// woken by the next post.
+    pub(crate) fn poll_holds(&self, cx: &std::task::Context<'_>) -> bool {
+        self.shared.reader.register(cx.waker());
+        let inner = self.shared.inner.lock();
+        !inner.items.is_empty() || inner.producer_done
     }
 
     /// Non-blocking [`Self::recv`] — the port of
@@ -575,7 +576,7 @@ impl<T> MonitorRing<T> {
     /// without entering async at all: the RTEMS backend has no reactor, so the
     /// operation thread takes what is queued with this and only parks (via
     /// `block_on_sync` → `park_on`) when everything is drained. The ring itself
-    /// is already runtime-agnostic — `Mutex<VecDeque>` plus a `tokio::sync::Notify`
+    /// is already runtime-agnostic — `Mutex<VecDeque>` plus an `AtomicWaker`
     /// that stores no reactor state — so this method is the last piece a
     /// non-async consumer needed.
     ///
@@ -584,10 +585,10 @@ impl<T> MonitorRing<T> {
     /// yielding `Ok` and only reports `Disconnected` once empty. Reversing the two
     /// would silently swallow the tail of a monitor whose PV just closed.
     ///
-    /// Unlike [`Self::recv`] this does **not** arm the `Notify` first. Arming
-    /// exists to close the check/await race — register the waiter before
-    /// inspecting so a `notify_one()` landing in between is not lost. There is no
-    /// await here, so there is no race to close and no waiter to register;
+    /// Unlike [`Self::recv`] this registers no waker first. Registering
+    /// exists to close the check/await race — a post landing between the check
+    /// and the wait still wakes the reader. There is no
+    /// await here, so there is no race to close and no waker to register;
     /// `EvQue::try_next` likewise takes the lock and nothing else. The ordering
     /// discipline that *does* carry over is the one above: one lock acquisition,
     /// items examined before the closed flag.

@@ -47,6 +47,8 @@ pub mod driver;
 // it is not part of [`runtime`].
 pub mod config;
 pub mod monitor_control;
+// A MONITOR op's reply turn, which `tcp`'s subscriber replies by.
+mod monitor_turn;
 pub mod op_handle;
 // Per-connection accounting for the report (`pvxsr`). Keyed by peer address
 // and driven from [`tcp`], but it holds no socket of its own.

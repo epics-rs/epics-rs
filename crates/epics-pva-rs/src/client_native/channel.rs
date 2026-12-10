@@ -767,8 +767,8 @@ impl Drop for ClientThread {
 /// `addr` serialized on a dead gate.
 type DialGate = Arc<Mutex<Option<PvaError>>>;
 
-/// `e` again, for each caller that waited on the dial that failed with it.
-fn copy_of(e: &PvaError) -> PvaError {
+/// `e` again, for each caller that waits on the one failure.
+pub(crate) fn copy_of(e: &PvaError) -> PvaError {
     match e {
         PvaError::Io(io) => PvaError::Io(std::io::Error::new(io.kind(), io.to_string())),
         PvaError::Timeout => PvaError::Timeout,
@@ -803,23 +803,31 @@ impl Drop for RemoveSlotOnDrop<'_> {
     }
 }
 
+/// What a closed client refuses every new operation with, as pvxs throws
+/// "Context close()d" (`client.cpp:349-352`).
+pub(crate) fn context_closed() -> PvaError {
+    PvaError::Protocol("context closed".into())
+}
+
 /// The thread in `slot`, started now if it is not yet. A start that fails
-/// leaves `slot` unstarted for the next caller; a released one starts no more.
+/// leaves `slot` unstarted for the next caller; a released one starts no more,
+/// its client having closed.
 fn start_once(
     slot: &parking_lot::Mutex<ClientThreadSlot>,
     name: &str,
-) -> std::io::Result<Arc<ClientThread>> {
+) -> PvaResult<Arc<ClientThread>> {
     let mut slot = slot.lock();
     match &*slot {
         ClientThreadSlot::Running(thread) => return Ok(Arc::clone(thread)),
-        ClientThreadSlot::Released => return Err(std::io::Error::other("client closed")),
+        ClientThreadSlot::Released => return Err(context_closed()),
         ClientThreadSlot::Unstarted => {}
     }
     let exec = epics_base_rs::runtime::background::DedicatedExecutor::new(
         name,
         super::server_conn::PVA_CLIENT_PRIORITY,
         1,
-    )?;
+    )
+    .map_err(|e| PvaError::ResourceExhausted(format!("cannot start thread {name}: {e}")))?;
     let worker = Arc::new(std::sync::OnceLock::new());
     // Queued before the thread is published, so nothing runs on it first.
     drop(epics_base_rs::runtime::background::spawn_future(
@@ -848,7 +856,7 @@ impl ConnectionPool {
     /// The client's callback thread, which [`Self::bind`] starts before the
     /// client builds a channel. A pool a channel was built on without `bind`
     /// starts it here, failing the caller that needed it.
-    pub(crate) fn callbacks(&self) -> std::io::Result<Arc<ClientThread>> {
+    pub(crate) fn callbacks(&self) -> PvaResult<Arc<ClientThread>> {
         start_once(&self.callbacks, "PVAC-cb")
     }
 
@@ -898,14 +906,14 @@ impl ConnectionPool {
     /// Starts the client's threads, if they are not yet, and returns
     /// `reactor` spawning onto its task thread.
     #[cfg(exec_backend)]
-    pub(crate) fn bind(&self, reactor: Reactor) -> std::io::Result<Reactor> {
+    pub(crate) fn bind(&self, reactor: Reactor) -> PvaResult<Reactor> {
         start_once(&self.callbacks, "PVAC-cb")?;
         Ok(reactor.with_executor(start_once(&self.tasks, "PVACTASK")?.exec()))
     }
 
     /// See the `exec_backend` twin: the runtime is the executor here.
     #[cfg(tokio_backend)]
-    pub(crate) fn bind(&self, reactor: Reactor) -> std::io::Result<Reactor> {
+    pub(crate) fn bind(&self, reactor: Reactor) -> PvaResult<Reactor> {
         start_once(&self.callbacks, "PVAC-cb")?;
         Ok(reactor)
     }
@@ -974,7 +982,7 @@ impl ConnectionPool {
         // still open a fresh socket after the context was closed, and
         // the channel-factory gate alone would be a false invariant.
         if self.is_shutdown() {
-            return Err(PvaError::Protocol("context closed".into()));
+            return Err(context_closed());
         }
         // Fast path: existing alive conn.
         if let Some(conn) = self.live(addr) {
@@ -1365,7 +1373,7 @@ impl Channel {
     }
 
     /// The executor this channel's client runs its monitor drains on.
-    pub(crate) fn callbacks(&self) -> std::io::Result<Arc<ClientThread>> {
+    pub(crate) fn callbacks(&self) -> PvaResult<Arc<ClientThread>> {
         self.pool.callbacks()
     }
 
@@ -2164,7 +2172,7 @@ impl Channel {
     pub(crate) fn add_connector(
         self: &Arc<Self>,
         connector: &Arc<Connector>,
-    ) -> std::io::Result<Arc<ClientThread>> {
+    ) -> PvaResult<Arc<ClientThread>> {
         let callbacks = self.callbacks()?;
         let mut c = self.link.connectors.lock();
         self.pool

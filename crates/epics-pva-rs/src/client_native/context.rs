@@ -703,7 +703,7 @@ impl PvaClient {
         // spawn per client, as pvxs's one `ContextImpl`: concurrent first
         // callers wait on it rather than each binding sockets.
         if self.inner.pool.is_shutdown() {
-            return Err(PvaError::Protocol("context closed".into()));
+            return Err(super::channel::context_closed());
         }
         let reactor = self.inner.pool.bind(reactor)?;
         let engine = self
@@ -752,7 +752,7 @@ impl PvaClient {
         // post-close GET/PUT/MONITOR/CONNECT all fail rather than
         // silently re-resolving and opening fresh sockets.
         if self.inner.pool.is_shutdown() {
-            return Err(PvaError::Protocol("context closed".into()));
+            return Err(super::channel::context_closed());
         }
         // The one mint on the client path. `PvaClientBuilder::build` is a
         // plain `fn` that may run before any executor exists, so the client
@@ -2377,10 +2377,7 @@ impl PvaClient {
             Ok(reactor) => reactor,
             Err(e) => {
                 for idx in 0..pv_names.len() {
-                    on_result(
-                        idx,
-                        Err(std::io::Error::new(e.kind(), e.to_string()).into()),
-                    );
+                    on_result(idx, Err(super::channel::copy_of(&e)));
                 }
                 return;
             }
@@ -2457,10 +2454,7 @@ impl PvaClient {
             Ok(reactor) => reactor,
             Err(e) => {
                 for idx in 0..pv_names.len() {
-                    on_result(
-                        idx,
-                        Err(std::io::Error::new(e.kind(), e.to_string()).into()),
-                    );
+                    on_result(idx, Err(super::channel::copy_of(&e)));
                 }
                 return;
             }
@@ -3347,6 +3341,33 @@ mod tests {
         .await
         .expect("the callback thread never drained")
         .unwrap();
+    }
+
+    /// A client that closes after a monitor's channel passed its shutdown
+    /// gate and before the monitor starts refuses it as that gate does: the
+    /// callback thread it would start on is released with the client.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_starting_as_its_client_closes_is_refused_as_closed() {
+        let client = PvaClient::builder()
+            .server_addr(SocketAddr::from(([127, 0, 0, 1], 9)))
+            .build();
+        let ch = client
+            .channel("CLOSING:PV")
+            .await
+            .expect("the channel builds before the close");
+        client.close();
+        let started = crate::client_native::ops_v2::op_monitor_raw_frames_handle(
+            ch,
+            &[],
+            4,
+            |_, _, _| {},
+            |_| {},
+        );
+        let refused = started.err().expect("a closed client starts no monitor");
+        assert!(
+            matches!(&refused, PvaError::Protocol(m) if m == "context closed"),
+            "{refused}"
+        );
     }
 
     /// Every teardown of a handle `exec` built removes its connect: `Drop` in

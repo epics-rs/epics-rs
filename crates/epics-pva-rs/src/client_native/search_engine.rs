@@ -1272,7 +1272,7 @@ async fn bind_ephemeral_udp() -> PvaResult<SearchUdpSocket> {
         .and_then(|p| SearchUdpSocket::bind_ephemeral_on(true, &p));
     #[cfg(not(all(exec_backend, unix)))]
     let bound = SearchUdpSocket::bind_ephemeral(true, "PVAC-UDP", PVA_SEARCH_UDP_PRIORITY);
-    bound.map_err(PvaError::Io)
+    bound.map_err(|e| PvaError::ResourceExhausted(format!("cannot bind the SEARCH socket: {e}")))
 }
 
 /// A UDP socket kept bound. When its receive stops for good (`BrokenPipe`:

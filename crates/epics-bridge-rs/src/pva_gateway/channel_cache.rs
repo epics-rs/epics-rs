@@ -232,9 +232,10 @@ enum UpstreamEnd {
     /// out, the channel closed, a frame did not decode). A later subscription
     /// may get through, so it never refuses the fan-out.
     Lost(OpError),
-    /// The gateway's own client cannot open it: its context closed, or it
-    /// rejected the name or the request. No later subscription does better,
-    /// so it refuses the fan-out at once.
+    /// The gateway's own client cannot open it: its context closed, it
+    /// rejected the name or the request, or it had no thread or socket to
+    /// open it with. This process's failure is no upstream's answer, so it
+    /// refuses the fan-out at once, and the next lookup opens another.
     Fatal(OpError),
 }
 
@@ -247,13 +248,12 @@ impl UpstreamEnd {
             | E::Timeout
             | E::Interrupted
             | E::ChannelNotFound(_)
-            | E::ResourceExhausted(_)
             | E::ConnectionRefused
             | E::Decode(_)
             | E::Disconnected
             | E::Finished
             | E::Connected => Self::Lost,
-            E::Protocol(_) | E::InvalidValue(_) => Self::Fatal,
+            E::Protocol(_) | E::InvalidValue(_) | E::ResourceExhausted(_) => Self::Fatal,
         };
         cause(upstream_op_error(error))
     }
@@ -4499,8 +4499,8 @@ mod tests {
     }
 
     /// [`UpstreamEnd::of`] takes the upstream's status for a refusal, its
-    /// client's own rejection of the subscription for a fatal end, and every
-    /// failure to reach or keep the upstream for a loss.
+    /// client's own failure to open the subscription for a fatal end, and
+    /// every failure to reach or keep the upstream for a loss.
     #[test]
     fn an_end_is_classed_by_its_error() {
         use epics_pva_rs::PvaError as E;
@@ -4519,7 +4519,7 @@ mod tests {
             (E::Timeout, "lost"),
             (E::Interrupted, "lost"),
             (E::ChannelNotFound("X".into()), "lost"),
-            (E::ResourceExhausted("sockets".into()), "lost"),
+            (E::ResourceExhausted("sockets".into()), "fatal"),
             (E::ConnectionRefused, "lost"),
             (E::Decode("short".into()), "lost"),
             (E::Disconnected, "lost"),
@@ -6378,6 +6378,7 @@ mod tests {
         #[derive(Clone, Copy, Debug)]
         enum Start {
             ContextClosed,
+            NoThread,
             EmptyName,
             Timeout,
             Denied,
@@ -6392,6 +6393,7 @@ mod tests {
             ];
             let start = prop_oneof![
                 Just(Start::ContextClosed),
+                Just(Start::NoThread),
                 Just(Start::EmptyName),
                 Just(Start::Timeout),
                 Just(Start::Denied)
@@ -6421,8 +6423,8 @@ mod tests {
             Fatal(&'static str),
         }
 
-        /// Only the client's own rejection of a start is fatal, and every
-        /// end is named by what ended it.
+        /// Only the client's own failure to start one is fatal, and every end
+        /// is named by what ended it.
         fn cause(event: &Event) -> Option<Cause> {
             Some(match event {
                 Event::Finished => Cause::Lost("Shared monitor finished before starting"),
@@ -6435,6 +6437,9 @@ mod tests {
                 }
                 Event::StartFailed(Start::ContextClosed) => {
                     Cause::Fatal("protocol error: context closed")
+                }
+                Event::StartFailed(Start::NoThread) => {
+                    Cause::Fatal("resource exhausted: cannot start thread PVAC-cb")
                 }
                 Event::StartFailed(Start::EmptyName) => {
                     Cause::Fatal("invalid value: empty channel name")
@@ -6614,6 +6619,7 @@ mod tests {
                 }
                 Event::StartFailed(why) => start(match why {
                     Start::ContextClosed => E::Protocol("context closed".into()),
+                    Start::NoThread => E::ResourceExhausted("cannot start thread PVAC-cb".into()),
                     Start::EmptyName => E::InvalidValue("empty channel name".into()),
                     Start::Timeout => E::Timeout,
                     Start::Denied => E::RemoteError(epics_pva_rs::proto::Status::error("denied")),

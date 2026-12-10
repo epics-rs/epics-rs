@@ -92,7 +92,8 @@ fn search_endpoints(extra: &[SocketAddr]) -> Vec<Endpoint> {
 /// regardless of which NIC delivers the IOC's reply. `Exclusive`: pvxs binds
 /// its search socket with no reuse options (`client.cpp:578-590`).
 fn bind_broadcast_socket() -> PvaResult<AsyncUdpV4> {
-    AsyncUdpV4::bind_ephemeral_same_port(PortUse::Exclusive, true).map_err(PvaError::Io)
+    AsyncUdpV4::bind_ephemeral_same_port(PortUse::Exclusive, true)
+        .map_err(|e| PvaError::ResourceExhausted(format!("cannot bind the SEARCH socket: {e}")))
 }
 
 /// Send a SEARCH for `pv_name` and wait for a SEARCH_RESPONSE.

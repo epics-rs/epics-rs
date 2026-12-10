@@ -509,37 +509,28 @@ impl MultiTenantPvaGatewayBuilder {
                     ))
                 })?;
             }
-            if let Some(prefix) = ds.control_prefix.as_ref() {
-                if !prefix.is_empty() {
-                    if let Some((first, rest)) = gw_sources.split_first() {
-                        let mut control = ControlSource::new(prefix, first.clone());
-                        for src in rest {
-                            control = control.with_source(src.clone());
-                        }
-                        // B6: gate the writable RPCs through the
-                        // configured control ACF (closed when absent);
-                        // wire the `:reload` default path. A bad path /
-                        // unparseable file fails this downstream's
-                        // build rather than silently closing the
-                        // surface.
-                        if let Some(path) = ds.control_acf_path.as_deref() {
-                            control =
-                                control.with_control_acf(super::gateway::load_acf_file(path)?);
-                        }
-                        control = control.with_policy_files(
-                            ds.policy.files(),
-                            ds.control_reload_acf_path.clone(),
-                        );
-                        composite
-                            .add_source("__gw_control", Arc::new(control), -100)
-                            .map_err(|e| {
-                                GwError::Other(format!(
-                                    "downstream '{}' control source registration: {e}",
-                                    ds.label
-                                ))
-                            })?;
-                    }
+            if let Some(prefix) = ds.control_prefix.as_ref().filter(|p| !p.is_empty()) {
+                let mut control = ControlSource::over(prefix, policy.clone(), reactor.clone());
+                for src in &gw_sources {
+                    control = control.with_source(src.clone());
                 }
+                // B6: gate the writable RPCs through the configured control
+                // ACF (closed when absent); wire the `:reload` default path.
+                // A bad path / unparseable file fails this downstream's
+                // build rather than silently closing the surface.
+                if let Some(path) = ds.control_acf_path.as_deref() {
+                    control = control.with_control_acf(super::gateway::load_acf_file(path)?);
+                }
+                control = control
+                    .with_policy_files(ds.policy.files(), ds.control_reload_acf_path.clone());
+                composite
+                    .add_source("__gw_control", Arc::new(control), -100)
+                    .map_err(|e| {
+                        GwError::Other(format!(
+                            "downstream '{}' control source registration: {e}",
+                            ds.label
+                        ))
+                    })?;
             }
             if let (Some(status), Some(prefix)) = (&status, &ds.status_prefix) {
                 for (name, source) in status.sources(prefix, &policy, ds.read_only, reactor) {

@@ -724,15 +724,6 @@ impl GatewayChannelSource {
         self.policy.store(cfg.map(Arc::new), None).await;
     }
 
-    /// [`Self::set_acf`], swapping in `pvlist`, when given, with the ACF.
-    pub(super) async fn store_policy(
-        &self,
-        acf: Option<Arc<AccessSecurityConfig>>,
-        pvlist: Option<Arc<PvList>>,
-    ) {
-        self.policy.store(acf, pvlist).await;
-    }
-
     // No accessor hands out the `AcfCell`: a direct cell write would skip
     // `PolicyRights::changed` and the INP publisher, leaving monitors on
     // the old policy and the watcher serving inputs the gate no longer
@@ -773,6 +764,13 @@ impl GatewayChannelSource {
     /// source and every cache it administers share one executor.
     pub fn reactor(&self) -> &Reactor {
         self.cache.reactor()
+    }
+
+    /// The policy of the server this source proxies for.
+    pub(crate) fn server_policy(&self) -> ServerPolicy {
+        ServerPolicy {
+            policy: Arc::clone(&self.policy),
+        }
     }
 
     /// Cache handle — useful for the gateway's own diagnostics.
@@ -1884,6 +1882,25 @@ impl ChannelSource for GatewayChannelSource {
 }
 
 impl ServerPolicy {
+    /// [`SourcePolicy::store`].
+    pub(crate) async fn store(
+        &self,
+        acf: Option<Arc<AccessSecurityConfig>>,
+        pvlist: Option<Arc<PvList>>,
+    ) {
+        self.policy.store(acf, pvlist).await;
+    }
+
+    /// [`SourcePolicy::set_pvlist`].
+    pub(crate) fn set_pvlist(&self, pvlist: Option<Arc<PvList>>) {
+        self.policy.set_pvlist(pvlist);
+    }
+
+    /// Whether `self` and `other` are one server's policy.
+    pub(crate) fn same(&self, other: &ServerPolicy) -> bool {
+        Arc::ptr_eq(&self.policy, &other.policy)
+    }
+
     /// A server's policy enforcing `acf` and `pvlist` from its first check,
     /// its `INP*` inputs read through `inputs` on `reactor`.
     pub(crate) fn new(
@@ -3167,11 +3184,12 @@ ASG(LOCKED) {
         let src = source_pinned_at(upstream.tcp_addr());
         let ctx = make_ctx("", "", "anonymous");
         let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
-        src.store_policy(None, pvlist(".* ALLOW\n")).await;
+        src.server_policy().store(None, pvlist(".* ALLOW\n")).await;
         assert!(src.searchable_from(b"US:A", peer).await);
         assert_eq!(on_the_spot(src.searchable_from(b"US:A", peer)), Some(true));
 
-        src.store_policy(None, pvlist(".* ALLOW\nUS:A DENY\n"))
+        src.server_policy()
+            .store(None, pvlist(".* ALLOW\nUS:A DENY\n"))
             .await;
         assert_ne!(
             on_the_spot(src.searchable_from(b"US:A", peer)),
@@ -3195,7 +3213,7 @@ ASG(LOCKED) {
         let (upstream, _pv) = writable_upstream("US:A");
         let src = source_pinned_at(upstream.tcp_addr());
         let ctx = make_ctx("", "", "anonymous");
-        src.store_policy(None, pvlist(".* ALLOW\n")).await;
+        src.server_policy().store(None, pvlist(".* ALLOW\n")).await;
 
         let lane = MatchLane::pva_gateway().hold();
         let create = tokio::spawn({
@@ -3209,7 +3227,8 @@ ASG(LOCKED) {
         })
         .await
         .expect("the match reached the lane");
-        src.store_policy(None, pvlist(".* ALLOW\nUS:A DENY\n"))
+        src.server_policy()
+            .store(None, pvlist(".* ALLOW\nUS:A DENY\n"))
             .await;
         drop(lane);
         assert!(
@@ -3260,7 +3279,7 @@ ASG(LOCKED) {
         use epics_pva_rs::server_native::{PvaServer, PvaServerConfig};
         let (upstream, _pv) = writable_upstream(name);
         let src = Arc::new(source_pinned_at(upstream.tcp_addr()));
-        src.store_policy(None, pvlist(pvlist_text)).await;
+        src.server_policy().store(None, pvlist(pvlist_text)).await;
         let gateway = PvaServer::start(src.clone(), PvaServerConfig::isolated()).unwrap();
         let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let lane = MatchLane::pva_gateway().hold();
@@ -3280,7 +3299,7 @@ ASG(LOCKED) {
         let (src, _upstream, gateway, sock, lane) =
             search_waiting_on_the_lane("US:A", ".* ALLOW\n").await;
         let denying = pvlist(".* ALLOW\nUS:A DENY\n");
-        src.store_policy(None, denying.clone()).await;
+        src.server_policy().store(None, denying.clone()).await;
         drop(lane);
 
         let (denying, port) = (denying.unwrap(), gateway.config().udp_port);
@@ -3307,7 +3326,7 @@ ASG(LOCKED) {
         let (src, _upstream, gateway, sock, lane) =
             search_waiting_on_the_lane("US:B", ".* ALLOW\nUS:B DENY\n").await;
         let allowing = pvlist(".* ALLOW\n");
-        src.store_policy(None, allowing.clone()).await;
+        src.server_policy().store(None, allowing.clone()).await;
         drop(lane);
 
         let (allowing, port) = (allowing.unwrap(), gateway.config().udp_port);
@@ -3338,12 +3357,13 @@ ASG(LOCKED) {
         let src = source_pinned_at(upstream.tcp_addr());
         let ctx = make_ctx("", "", "anonymous");
         let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
-        src.store_policy(None, pvlist(".* ALLOW\nUS:B DENY\n"))
+        src.server_policy()
+            .store(None, pvlist(".* ALLOW\nUS:B DENY\n"))
             .await;
         assert!(!src.searchable_from(b"US:B", peer).await);
         assert_eq!(on_the_spot(src.searchable_from(b"US:B", peer)), Some(false));
 
-        src.store_policy(None, pvlist(".* ALLOW\n")).await;
+        src.server_policy().store(None, pvlist(".* ALLOW\n")).await;
         assert!(src.searchable_from(b"US:B", peer).await);
         assert!(src.has_pv_checked(b"US:B", ctx.clone()).await);
         let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();

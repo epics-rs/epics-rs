@@ -510,6 +510,41 @@ async fn as_test_judges_a_named_user_by_the_method_it_names() {
     }
 }
 
+/// A server proxying no upstream still serves its control PVs, and their
+/// `reload` installs the re-read ACF on that server's policy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_status_only_server_serves_its_control_pvs() {
+    let us = upstream();
+    let (policy, dir) = policy("ASG(DEFAULT) {\n RULE(1, READ)\n}\n", ".* ALLOW\n").await;
+    let control_acf = dir.path().join("control.acf");
+    std::fs::write(&control_acf, "ASG(DEFAULT) {\n RULE(1, WRITE)\n}\n").unwrap();
+    let gw = builder(&us, &[], policy.clone())
+        .add_downstream(
+            "status",
+            PvaServerConfig::isolated(),
+            &[],
+            Some("CTL".into()),
+        )
+        .downstream_policy(policy, None)
+        .downstream_control_acf(Some(control_acf.display().to_string()), None)
+        .downstream_status_prefix("GW:")
+        .start(&reactor())
+        .expect("gateway starts");
+    let c = client(&gw, "status", "alice");
+
+    let count = get(&c, "CTL:upstreamCount").await;
+    assert_eq!(scalar(path(&count, "value")), &ScalarValue::Long(0));
+    assert!(c.pvput("GW:poke", "1").await.is_err(), "no WRITE yet");
+    std::fs::write(
+        dir.path().join("gw.acf"),
+        "ASG(DEFAULT) {\n RULE(1, WRITE)\n}\n",
+    )
+    .unwrap();
+    let (desc, value) = as_test_args(&[]);
+    c.pvrpc("CTL:reload", &desc, &value).await.expect("reload");
+    poke(&c, "GW:").await;
+}
+
 /// `poke`, which runs a full update, is checked as the server's proxied
 /// names are: it needs the ACF's WRITE, and a read-only server refuses it.
 /// `asTest` and `asDebug` answer every peer, as p4p's do.

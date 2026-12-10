@@ -7,7 +7,7 @@ use epics_base_rs::server::access_security::{AccessSecurityConfig, parse_acf};
 
 use super::channel_cache::ChannelCache;
 use super::error::{GwError, GwResult};
-use super::source::GatewayChannelSource;
+use super::source::{GatewayChannelSource, ServerPolicy};
 use crate::acf_inp::InpClient;
 use crate::error::BridgeError;
 use crate::pvlist::{PvList, PvListSyntax, parse_pvlist};
@@ -84,7 +84,7 @@ impl GatewayPolicy {
         &self,
         reactor: &epics_base_rs::runtime::task::Reactor,
         inputs: Option<Arc<dyn InpClient>>,
-    ) -> super::source::ServerPolicy {
+    ) -> ServerPolicy {
         let reads_inputs = self
             .acf
             .as_ref()
@@ -96,7 +96,7 @@ impl GatewayPolicy {
                 path.display()
             );
         }
-        super::source::ServerPolicy::new(reactor, self.acf.clone(), self.pvlist.clone(), inputs)
+        ServerPolicy::new(reactor, self.acf.clone(), self.pvlist.clone(), inputs)
     }
 
     /// Warn, for a server proxying an upstream, that with no ACF the upstream
@@ -115,15 +115,20 @@ impl GatewayPolicy {
     /// together with the new pvlist, only once its `INP*` inputs hold their
     /// first readings.
     pub async fn install(&self, source: &GatewayChannelSource) {
+        self.install_on(&source.server_policy()).await;
+    }
+
+    /// [`Self::install`] on one server's policy.
+    pub(crate) async fn install_on(&self, policy: &ServerPolicy) {
         match &self.acf {
             Some(acf) => {
-                source
-                    .store_policy(Some(Arc::clone(acf)), self.pvlist.clone())
+                policy
+                    .store(Some(Arc::clone(acf)), self.pvlist.clone())
                     .await
             }
             None => {
                 if let Some(pvlist) = &self.pvlist {
-                    source.set_pvlist(Some(Arc::clone(pvlist)));
+                    policy.set_pvlist(Some(Arc::clone(pvlist)));
                 }
             }
         }

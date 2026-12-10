@@ -71,6 +71,7 @@ use tokio::sync::mpsc;
 
 use super::policy::{GatewayPolicy, PolicyFiles};
 use super::source::GatewayChannelSource;
+use super::source::ServerPolicy;
 
 /// Diagnostic + control PV source that lives behind the gateway's
 /// `control_prefix`. Owned by the gateway alongside the proxy
@@ -91,6 +92,10 @@ pub struct ControlSource {
     /// cache/status paths are client-aware, iterating every configured
     /// client (`p2pApp/server.cpp:102-138`, `:158-310`).
     gateway_sources: Vec<GatewayChannelSource>,
+    /// The policy of each server those sources proxy for, once each, that
+    /// `<prefix>:reload` installs on; a server proxying nothing has its
+    /// own.
+    policies: Vec<ServerPolicy>,
     /// B6: ACF authorization gate for the writable control RPCs. `None`
     /// = the writable surface is closed (every flush/drop/reload
     /// denied) — the safe default that reproduces the original
@@ -126,10 +131,27 @@ const CONTROL_ASG: &str = "DEFAULT";
 
 impl ControlSource {
     pub fn new(prefix: impl Into<String>, gateway_source: GatewayChannelSource) -> Self {
+        Self::over(
+            prefix,
+            gateway_source.server_policy(),
+            gateway_source.reactor().clone(),
+        )
+        .with_source(gateway_source)
+    }
+
+    /// The control surface of a server enforcing `policy`, administering no
+    /// cache until [`Self::with_source`] adds one; its diagnostics refresh
+    /// on `reactor`.
+    pub(crate) fn over(
+        prefix: impl Into<String>,
+        policy: ServerPolicy,
+        reactor: epics_base_rs::runtime::task::Reactor,
+    ) -> Self {
         Self {
             prefix: prefix.into(),
-            reactor: gateway_source.reactor().clone(),
-            gateway_sources: vec![gateway_source],
+            reactor,
+            gateway_sources: Vec::new(),
+            policies: vec![policy],
             // Closed-by-default: with no control ACF the writable
             // surface denies every caller (see `control_gate`).
             control_gate: None,
@@ -139,9 +161,13 @@ impl ControlSource {
 
     /// Register an additional upstream `GatewayChannelSource` under this
     /// control surface. A multi-tenant downstream calls this once per
-    /// upstream label beyond the first so diagnostics and cache
-    /// administration span every tenant, not just the first.
+    /// upstream label so diagnostics and cache administration span every
+    /// tenant.
     pub fn with_source(mut self, gateway_source: GatewayChannelSource) -> Self {
+        let policy = gateway_source.server_policy();
+        if !self.policies.iter().any(|p| p.same(&policy)) {
+            self.policies.push(policy);
+        }
         self.gateway_sources.push(gateway_source);
         self
     }
@@ -427,10 +453,8 @@ impl ControlSource {
             let policy = GatewayPolicy::load(files)
                 .await
                 .map_err(|e| format!("reload: {e}"))?;
-            // Hot-swap the policy on EVERY upstream tenant of this
-            // downstream, not just the first.
-            for src in &self.gateway_sources {
-                policy.install(src).await;
+            for server in &self.policies {
+                policy.install_on(server).await;
             }
             let files = policy.files();
             let shown = |p: &Option<PathBuf>| {

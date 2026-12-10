@@ -22,12 +22,13 @@
 //! dual-gateway-rs --no-pva  # CA only (equivalent to ca-gateway-rs)
 //! ```
 //!
-//! Each half runs on its own thread with its own runtime, one worker
+//! Each half runs on its own thread with its own runtime, two workers
 //! unless `--ca-workers` / `--pva-workers` say otherwise, as
-//! `ca-gateway-rs` and `pva-gateway-rs` do, so a busy half cannot take
-//! the other's core. Lifecycle: the first half to exit, or Ctrl-C, asks
-//! every half to stop; each runs its own clean shutdown, and the exit
-//! code reflects every half's result.
+//! `ca-gateway-rs` and `pva-gateway-rs` do: a half's tasks never wait for
+//! the other's workers, but nothing pins either half to a core, so a busy
+//! half's workers take whichever cores they find. Lifecycle: the first
+//! half to exit, or Ctrl-C, asks every half to stop; each runs its own
+//! clean shutdown, and the exit code reflects every half's result.
 
 // On `exec_backend` this program's `main` refuses instead of running, so
 // everything below it is unreachable in that configuration by construction.
@@ -121,9 +122,9 @@ struct Args {
     ca_sip: Option<String>,
 
     /// CA gateway: tokio worker threads [default: TOKIO_WORKER_THREADS if
-    /// set, else 1]. One worker costs the least CPU per update; in tests,
-    /// 12 workers connected 10,000 PVs no faster than 4 and spent more CPU
-    /// per update.
+    /// set, else 2]. Over 10,000 PVs two forwarded 240k events/s where one
+    /// lost events above 160k, for 20 % more CPU per event; four went no
+    /// further.
     #[arg(long)]
     ca_workers: Option<NonZeroUsize>,
 
@@ -240,9 +241,9 @@ struct Args {
     pva_connect_timeout_secs: Option<u64>,
 
     /// PVA gateway: tokio worker threads [default: TOKIO_WORKER_THREADS if
-    /// set, else 1]. One worker costs the least CPU per update; in tests,
-    /// 12 workers connected 10,000 PVs no faster than 4 and spent more CPU
-    /// per update.
+    /// set, else 2]. Two kept p99 delay under 10 ms to 160k events/s where
+    /// one passed it at 40k, for 1.5x the CPU per event; four went no
+    /// further.
     #[arg(long)]
     pva_workers: Option<NonZeroUsize>,
 

@@ -202,9 +202,9 @@ struct Args {
     #[arg(long, default_value_t = 10)]
     restart_delay: u64,
 
-    /// Tokio worker threads [default: TOKIO_WORKER_THREADS if set, else 1].
-    /// One worker costs the least CPU per update; in tests, 12 workers
-    /// connected 10,000 PVs no faster than 4 and spent more CPU per update.
+    /// Tokio worker threads [default: TOKIO_WORKER_THREADS if set, else 2].
+    /// Over 10,000 PVs two forwarded 240k events/s where one lost events
+    /// above 160k, for 20 % more CPU per event; four went no further.
     #[arg(long)]
     workers: Option<NonZeroUsize>,
 

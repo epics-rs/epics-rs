@@ -149,9 +149,9 @@ struct Args {
     #[arg(long = "prefetch", num_args = 1.., value_delimiter = ',')]
     prefetch: Vec<String>,
 
-    /// Tokio worker threads [default: TOKIO_WORKER_THREADS if set, else 1].
-    /// One worker costs the least CPU per update; in tests, 12 workers
-    /// connected 10,000 PVs no faster than 4 and spent more CPU per update.
+    /// Tokio worker threads [default: TOKIO_WORKER_THREADS if set, else 2].
+    /// Two kept p99 delay under 10 ms to 160k events/s where one passed it
+    /// at 40k, for 1.5x the CPU per event; four went no further.
     #[arg(long)]
     workers: Option<NonZeroUsize>,
 

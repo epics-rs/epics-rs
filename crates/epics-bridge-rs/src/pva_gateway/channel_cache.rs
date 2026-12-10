@@ -1747,18 +1747,6 @@ async fn run_upstream_monitor<S, F>(
             return;
         }
         backoff = next_backoff;
-        // guard removed — cleanup_tick aborts via AbortOnDrop.
-
-        // Both decoded and raw-frame queues feed downstreams;
-        // raw-forwarding is default-on so most production
-        // subscribers are raw and no decoded queue is open.
-        // Only exit when BOTH have no open queue,
-        // otherwise upstream IOC restart silently kills every
-        // raw-path downstream monitor.
-        // guard removed — cleanup_tick evicts idle entries
-        // (subscriber_count==0 && !drop_poke) and aborts this task
-        // via AbortOnDrop. Keeping the task alive until eviction
-        // prevents new subscribers from joining a dead fan-out.
     }
 }
 
@@ -2259,19 +2247,11 @@ impl ChannelCache {
         }
     }
 
-    /// Spawn an upstream monitor task and return a populated
-    /// `UpstreamEntry`. The task writes directly into shared `Arc`s
-    /// (state + snapshot signal + downstream queues) so the entry
-    /// itself doesn't have to exist before the task is spawned.
-    ///
-    /// **Auto-restart**: `pvmonitor_typed` returns when the upstream
-    /// channel ends (transient I/O, IOC restart). Without restart,
-    /// the cache entry would happily serve a stale `snapshot()`
-    /// forever (review §3a). We wrap the call in a backoff loop so a
-    /// re-subscribe is attempted on every drop. When the backoff hits
-    /// the configured ceiling without a successful subscribe AND
-    /// nobody is listening anymore, the loop exits and the cleanup
-    /// tick eventually evicts the orphan entry.
+    /// Spawn the upstream monitor task of a new entry. It feeds the entry's
+    /// fan-out and opens the next subscription after each ends
+    /// ([`run_upstream_monitor`]) until the upstream refuses one, and lives
+    /// no longer than the entry, whose drop aborts it (`AbortOnDrop`) when
+    /// the cleanup tick evicts it.
     fn spawn_upstream_monitor(
         &self,
         pv_name: &str,

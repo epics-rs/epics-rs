@@ -2359,7 +2359,7 @@ struct OpState {
     /// attach it to the [`ChannelContext`](crate::server_native::ChannelContext) forwarded to the source,
     /// letting sources like the QSRV bridge honor process/block
     /// without re-parsing the value (where they no longer live).
-    pv_request: Option<PvField>,
+    pv_request: Option<Arc<PvField>>,
     /// event-affecting MONITOR pvRequest options
     /// (`pipeline` / `queueSize` / `_filter`) decoded at INIT. Passed
     /// to the source's `subscribe_*_seeded` open so a
@@ -7996,7 +7996,7 @@ impl MonitorHost<'_> {
             mon_ctx: crate::server_native::source::ChannelContext {
                 peer: self.peer,
                 creds: self.cred.clone(),
-                pv_request: op.pv_request.clone(),
+                pv_request: op.pv_request.as_deref().cloned(),
                 log: Default::default(),
             },
             window: op.monitor_window.clone(),
@@ -8485,7 +8485,6 @@ async fn handle_op(
         // stores the INIT pvRequest and hands it to the operation
         // controller) so a source — and a gateway forwarding
         // `createChannelRPC(..., pvRequest)` — can inspect it.
-        let stashed_pv_request = req_value.clone();
 
         // capture the event-affecting MONITOR pvRequest
         // options for the source's `subscribe_*_seeded` open.
@@ -8590,7 +8589,7 @@ async fn handle_op(
             monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             monitor_op_id: next_op_id(),
             monitor_filters,
-            pv_request: stashed_pv_request,
+            pv_request: req_value.map(Arc::new),
             monitor_options,
             data_task_end: None,
             monitor_start_ctl: None,
@@ -8608,7 +8607,7 @@ async fn handle_op(
             let ctx = crate::server_native::source::ChannelContext {
                 peer,
                 creds: cred.clone(),
-                pv_request: req_value.clone(),
+                pv_request: op.pv_request.as_deref().cloned(),
                 log: Default::default(),
             };
             let open = put_open(
@@ -8783,7 +8782,7 @@ async fn handle_op(
             // forward the decoded INIT pvRequest into the GET
             // context so QSRV group GET honors `record._options`
             // (e.g. `atomic`). Previously dropped here as `None`.
-            let init_pv_request_t = init_pv_request.clone();
+            let init_pv_request_t = init_pv_request.as_deref().cloned();
             // pvxs `serverget.cpp:467-476` runs a data-phase EXEC
             // only when the op is `Idle`, flips it to `Executing`, and
             // IGNORES a second EXEC that arrives while the first task is in
@@ -8930,7 +8929,7 @@ async fn handle_op(
                 // forward the INIT pvRequest into the PUT
                 // readback GET context so the readback honors the
                 // same `record._options` the GET path would.
-                let init_pv_request_t = init_pv_request.clone();
+                let init_pv_request_t = init_pv_request.as_deref().cloned();
                 // ignore a second EXEC while the readback task is in
                 // flight rather than aborting it (pvxs `serverget.cpp:511-514`).
                 let op_id = match begin_exec(&mut ch, ioid) {
@@ -9067,7 +9066,7 @@ async fn handle_op(
             let tx_clone = chan_tx.clone();
             let intro_t = intro.clone();
             let cred_t = cred.clone();
-            let init_pv_request_t = init_pv_request.clone();
+            let init_pv_request_t = init_pv_request.as_deref().cloned();
             // ignore a second PUT EXEC while the first write is in
             // flight rather than aborting it (pvxs `serverget.cpp:511-514`).
             let op_id = match begin_exec(&mut ch, ioid) {
@@ -9115,8 +9114,7 @@ async fn handle_op(
                     match put_sink {
                         Some(sink) => {
                             let mut sink = sink.0.lock_owned().await;
-                            catch_handler_panic(sink.put(checked, changed, &delta, ctx.clone()))
-                                .await
+                            catch_handler_panic(sink.put(checked, changed, &delta, ctx)).await
                         }
                         None => {
                             catch_handler_panic(src.put_delta_checked(
@@ -9124,7 +9122,7 @@ async fn handle_op(
                                 intro_t.clone(),
                                 changed,
                                 &delta,
-                                ctx.clone(),
+                                ctx,
                             ))
                             .await
                         }
@@ -9364,7 +9362,7 @@ async fn handle_op(
                 // from the `(req_desc, req_value)` EXEC argument decoded
                 // above. A source (or gateway) can now inspect the
                 // create-time request (pvxs serverget.cpp:388-391).
-                pv_request: init_pv_request.clone(),
+                pv_request: init_pv_request.as_deref().cloned(),
                 log: Default::default(),
             };
             // ignore a second RPC EXEC while the first call is in

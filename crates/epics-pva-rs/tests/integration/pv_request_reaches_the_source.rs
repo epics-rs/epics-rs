@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
+use epics_pva_rs::proto::BitSet;
 use epics_pva_rs::pv_request::PvRequestExpr;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 use epics_pva_rs::server_native::source::{
@@ -58,6 +59,7 @@ fn leaf<'a>(v: &'a PvField, path: &str) -> &'a PvField {
 enum Seen {
     Read(Option<PvField>),
     Subscribe(Option<PvField>, u16),
+    Put(Option<PvField>),
 }
 
 /// Serves `value(1.0, 3)` and records the request each op hands it.
@@ -84,6 +86,17 @@ impl ChannelSource for Recording {
         Some(SourceRead::from(value(1.0, 3)))
     }
     async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
+        Ok(())
+    }
+    async fn put_delta_checked(
+        &self,
+        _: AccessChecked,
+        _: Arc<FieldDesc>,
+        _: BitSet,
+        _: &PvField,
+        ctx: ChannelContext,
+    ) -> Result<(), OpError> {
+        let _ = self.seen.send(Seen::Put(ctx.pv_request));
         Ok(())
     }
     async fn is_writable(&self, _: &[u8]) -> bool {
@@ -246,4 +259,23 @@ async fn record_options_still_parse() {
         next(&mut f.seen).await,
         Seen::Subscribe(Some(request(text)), 4)
     );
+}
+
+/// Every PUT of one op hands the source the op's INIT pvRequest, not only
+/// the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_put_of_an_op_carries_its_init_request() {
+    let mut f = fixture();
+    let text = "record[process=true]field(value)";
+    let mut session = f
+        .client
+        .pvput_open(NAME, Some(&request(text)))
+        .await
+        .expect("put op");
+    let mut changed = BitSet::new();
+    changed.set(1);
+    for v in [2.0, 3.0] {
+        session.put(&value(v, 0), &changed).await.expect("put");
+        assert_eq!(next(&mut f.seen).await, Seen::Put(Some(request(text))));
+    }
 }

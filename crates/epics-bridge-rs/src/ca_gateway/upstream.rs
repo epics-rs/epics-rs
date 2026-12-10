@@ -829,7 +829,7 @@ pub(crate) enum Conformed {
 
 /// A test's hold on a step: the step tells `reached` and waits on `release`.
 #[cfg(test)]
-struct Pause {
+pub(crate) struct Pause {
     reached: epics_base_rs::runtime::sync::oneshot::Sender<()>,
     release: epics_base_rs::runtime::sync::oneshot::Receiver<()>,
 }
@@ -837,7 +837,7 @@ struct Pause {
 #[cfg(test)]
 impl Pause {
     /// Arm `gate`: its next step's arrival, and its release.
-    fn arm(
+    pub(crate) fn arm(
         gate: &parking_lot::Mutex<Option<Pause>>,
     ) -> (
         epics_base_rs::runtime::sync::oneshot::Receiver<()>,
@@ -855,7 +855,7 @@ impl Pause {
 
 /// Hold here while `gate` is armed.
 #[cfg(test)]
-async fn pause(gate: &parking_lot::Mutex<Option<Pause>>) {
+pub(crate) async fn pause(gate: &parking_lot::Mutex<Option<Pause>>) {
     let armed = gate.lock().take();
     if let Some(Pause { reached, release }) = armed {
         let _ = reached.send(());

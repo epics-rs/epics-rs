@@ -153,43 +153,48 @@ impl<K: Hash + Eq, T> Drop for JoinedDone<K, T> {
     }
 }
 
-/// A lookup's admission: the name and requester host the pvlist matches by,
-/// and the pvlist itself, by identity, so a lookup made after a reload never
-/// joins one matching on the list it replaced. Holding the list keeps its
-/// address from being reused while the admission is joined.
+/// A name on a pvlist, the list by identity, so work keyed by it after a
+/// reload never joins work on the list it replaced. Holding the list keeps
+/// its address from being reused while the key is joined.
 #[derive(Clone)]
-struct Admission {
+struct Listed {
     name: RecordName,
-    host: Option<IpAddr>,
     pvlist: Arc<PvList>,
+}
+
+impl PartialEq for Listed {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && Arc::ptr_eq(&self.pvlist, &other.pvlist)
+    }
+}
+
+impl Eq for Listed {}
+
+impl Hash for Listed {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+        Arc::as_ptr(&self.pvlist).hash(state);
+    }
+}
+
+/// A lookup's admission: its name on the pvlist served when it was made, and
+/// the requester host that list matches by.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Admission {
+    listed: Listed,
+    host: Option<IpAddr>,
 }
 
 impl Admission {
     /// `name`'s admission for `peer` on the pvlist served now.
     fn now(pvlist: &ArcSwap<PvList>, name: RecordName, peer: Option<SocketAddr>) -> Self {
         Self {
-            name,
+            listed: Listed {
+                name,
+                pvlist: pvlist.load_full(),
+            },
             host: peer.map(|p| p.ip()),
-            pvlist: pvlist.load_full(),
         }
-    }
-}
-
-impl PartialEq for Admission {
-    fn eq(&self, other: &Self) -> bool {
-        self.name == other.name
-            && self.host == other.host
-            && Arc::ptr_eq(&self.pvlist, &other.pvlist)
-    }
-}
-
-impl Eq for Admission {}
-
-impl Hash for Admission {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.name.hash(state);
-        self.host.hash(state);
-        Arc::as_ptr(&self.pvlist).hash(state);
     }
 }
 
@@ -225,12 +230,12 @@ impl Admitting {
     where
         F: Future<Output = bool> + Send + 'static,
     {
-        match MatchLane::decided(&key.pvlist, &key.name, peer) {
+        let Listed { name, pvlist } = &key.listed;
+        match MatchLane::decided(pvlist, name, peer) {
             Some(Some(m)) => then(m).await,
             Some(None) => false,
             None => {
-                let (matching, pvlist, name) =
-                    (self.matching, key.pvlist.clone(), key.name.clone());
+                let (matching, pvlist, name) = (self.matching, pvlist.clone(), name.clone());
                 let admitted = async move {
                     match matching.match_name(pvlist, &name, peer).await {
                         Some(m) => then(m).await,
@@ -557,6 +562,17 @@ pub struct GatewayServer {
     /// main-loop order. `None` when the stats prefix is empty (control PVs
     /// disabled).
     control_flags: Option<Arc<super::control::ControlFlags>>,
+    #[cfg(test)]
+    lookup_gates: Arc<LookupGates>,
+}
+
+/// A test's holds on the search resolver: a lookup before it takes its
+/// admission, and a connect once it has the list the name is served under.
+#[cfg(test)]
+#[derive(Default)]
+struct LookupGates {
+    admission: parking_lot::Mutex<Option<super::upstream::Pause>>,
+    served: parking_lot::Mutex<Option<super::upstream::Pause>>,
 }
 
 #[cfg(tokio_backend)]
@@ -780,6 +796,8 @@ impl GatewayServer {
             beacon_anomaly,
             shutdown: Arc::new(tokio::sync::Notify::new()),
             control_flags,
+            #[cfg(test)]
+            lookup_gates: Arc::default(),
         };
 
         // Pre-register stats PVs in shadow database so downstream can read them
@@ -818,7 +836,9 @@ impl GatewayServer {
         let beacon_anomaly = self.beacon_anomaly.clone();
         let reactor = Reactor::current().expect("the CA gateway is built on its reactor");
         let admitting = Arc::new(Admitting::new(matching, reactor.clone()));
-        let connecting = Arc::new(Joined::<RecordName, Option<Arc<PvList>>>::default());
+        let connecting = Arc::new(Joined::<Listed, Option<Arc<PvList>>>::default());
+        #[cfg(test)]
+        let gates = self.lookup_gates.clone();
 
         let resolver: epics_base_rs::server::database::SearchResolver = std::sync::Arc::new(
             move |name: epics_base_rs::types::RecordName,
@@ -831,6 +851,8 @@ impl GatewayServer {
                 let reactor = reactor.clone();
                 let admitting = admitting.clone();
                 let connecting = connecting.clone();
+                #[cfg(test)]
+                let gates = gates.clone();
                 Box::pin(async move {
                     // 1. Check pvlist. when the downstream
                     //    client address is known, evaluate `.pvlist`
@@ -854,28 +876,31 @@ impl GatewayServer {
                     //    the alias) while connecting upstream to the resolved
                     //    real PV (`m.resolved_name`), so an alias search
                     //    yields a downstream entry under the alias.
-                    let key = Admission::now(&pvlist, name.clone(), peer);
-                    let admitted_on = key.pvlist.clone();
-                    let connected = {
-                        let name = name.clone();
-                        move |m| async move {
-                            let connect = {
-                                let name = name.clone();
-                                async move {
-                                    let subscribed =
-                                        upstream.subscribe_admitted(&admitted_on, &name, m);
-                                    subscribed.await.ok().flatten()
-                                }
-                            };
-                            // Joined by every requester of the name, so each
-                            // matches its own host on the list it is served
-                            // under, which may deny that host.
-                            let served = connecting.join(&reactor, name.clone(), connect).await;
-                            let Some(served) = served.flatten() else {
-                                return false;
-                            };
-                            matching.match_name(served, &name, peer).await.is_some()
-                        }
+                    #[cfg(test)]
+                    super::upstream::pause(&gates.admission).await;
+                    let key = Admission::now(&pvlist, name, peer);
+                    let listed = key.listed.clone();
+                    let connected = move |m| async move {
+                        let connect = {
+                            let Listed { name, pvlist } = listed.clone();
+                            async move {
+                                let subscribed = upstream.subscribe_admitted(&pvlist, &name, m);
+                                let served = subscribed.await.ok().flatten();
+                                #[cfg(test)]
+                                super::upstream::pause(&gates.served).await;
+                                served
+                            }
+                        };
+                        // Joined by the name's requesters admitted on the same
+                        // list, so the list it is served under is never older
+                        // than a joiner's own; on it each matches its own
+                        // host, which it may deny.
+                        let name = listed.name.clone();
+                        let served = connecting.join(&reactor, listed, connect).await;
+                        let Some(served) = served.flatten() else {
+                            return false;
+                        };
+                        matching.match_name(served, &name, peer).await.is_some()
                     };
                     if !admitting.admit(key, peer, connected).await {
                         return false;
@@ -2402,6 +2427,55 @@ mod tests {
 
         assert!(!search.await.unwrap(), "answered a host the reload denies");
         assert!(gw.shadow_db.has_name_from("GW:present", None).await);
+    }
+
+    /// A host a reload stops denying is answered by a connect admitted on
+    /// the new list, though one admitted on the list it replaced, which
+    /// denies that host, is still running for the name.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_host_a_reload_admits_is_answered_beside_a_connect_on_the_old_list() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (gw, _upstream) = gateway_over(
+            &[("GW:present", 1.0)],
+            "GW:.* ALLOW\nGW:present DENY FROM 192.0.2.5\n",
+            Duration::MAX,
+        )
+        .await;
+        let held = |gate| {
+            let (reached, release) = super::super::upstream::Pause::arm(gate);
+            async move {
+                epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, reached)
+                    .await
+                    .expect("the lookup reached its hold")
+                    .expect("the hold is kept");
+                release
+            }
+        };
+        let denied_host = "192.0.2.5:5064".parse().ok();
+        let late = held(&gw.lookup_gates.admission);
+        let search = tokio::spawn({
+            let db = gw.shadow_db.clone();
+            async move { db.has_name_from("GW:present", denied_host).await }
+        });
+        let late = late.await;
+        let connecting = held(&gw.lookup_gates.served);
+        let first = tokio::spawn({
+            let db = gw.shadow_db.clone();
+            async move { db.has_name_from("GW:present", None).await }
+        });
+        let connecting = connecting.await;
+        reload(&gw, "GW:.* ALLOW\n").await;
+        late.send(()).unwrap();
+
+        let answered = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, search)
+            .await
+            .expect("the host waited on the connect admitted on the replaced list");
+        assert!(answered.unwrap(), "the host the reload admits was refused");
+        connecting.send(()).unwrap();
+        assert!(first.await.unwrap());
     }
 
     /// A CA server over `gw`'s database, as its downstream: its UDP and TCP

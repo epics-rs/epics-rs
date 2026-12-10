@@ -191,6 +191,140 @@ fn nested_field_at<'a>(
     None
 }
 
+/// A group PUT value and the fields of it the client marked: pvxs's `Value`
+/// with its mark bits (`from_wire_valid`, serverget.cpp:443-452).
+#[derive(Clone, Copy)]
+pub(crate) enum PutValue<'a> {
+    /// A field present is a field marked.
+    Present(&'a PvStructure),
+    /// The server's decoded delta: `value` holds every field of `desc`, in
+    /// `desc`'s order, and `changed` marks the client's, numbered as on the
+    /// wire.
+    Marked {
+        desc: &'a FieldDesc,
+        changed: &'a epics_pva_rs::proto::BitSet,
+        value: &'a PvStructure,
+    },
+}
+
+/// A field of a [`PutValue::Marked`] the client marked: all of it, or a
+/// structure only some fields of which are.
+enum MarkedField<'a> {
+    Whole(Cow<'a, PvField>),
+    Part {
+        desc: &'a FieldDesc,
+        bit: usize,
+        value: &'a PvField,
+    },
+}
+
+impl<'a> PutValue<'a> {
+    fn any_marked(self) -> bool {
+        match self {
+            Self::Present(value) => !value.fields.is_empty(),
+            Self::Marked { desc, changed, .. } => changed.any_in(0..desc.total_bits()),
+        }
+    }
+
+    fn marked(self, path: &[FieldNameComponent]) -> bool {
+        match self {
+            Self::Present(value) => nested_field_at(value, path).is_some(),
+            Self::Marked {
+                desc,
+                changed,
+                value,
+            } => marked_field_at(desc, changed, 0, value, path).is_some(),
+        }
+    }
+
+    /// The field at `path` holding only what the client marked under it.
+    fn field(self, path: &[FieldNameComponent]) -> Option<Cow<'a, PvField>> {
+        match self {
+            Self::Present(value) => nested_field_at(value, path),
+            Self::Marked {
+                desc,
+                changed,
+                value,
+            } => match marked_field_at(desc, changed, 0, value, path)? {
+                MarkedField::Whole(field) => Some(field),
+                MarkedField::Part { desc, bit, value } => {
+                    epics_pva_rs::pvdata::encode::prune_to_marked(desc, changed, bit, value)
+                        .map(Cow::Owned)
+                }
+            },
+        }
+    }
+}
+
+/// [`nested_field_at`] on `value` pruned to its marks
+/// ([`epics_pva_rs::pvdata::encode::prune_to_marked`]), without the copy:
+/// below a marked field the value is the client's as it stands.
+fn marked_field_at<'a>(
+    desc: &'a FieldDesc,
+    changed: &epics_pva_rs::proto::BitSet,
+    bit: usize,
+    value: &'a PvStructure,
+    path: &[FieldNameComponent],
+) -> Option<MarkedField<'a>> {
+    let (head, rest) = path.split_first()?;
+    if changed.get(bit) {
+        return nested_field_at(value, path).map(MarkedField::Whole);
+    }
+    let FieldDesc::Structure { fields, .. } = desc else {
+        return None;
+    };
+    let mut child_bit = bit + 1;
+    let index = fields.iter().position(|(name, child)| {
+        let found = *name == head.name;
+        if !found {
+            child_bit += child.total_bits();
+        }
+        found
+    })?;
+    let child_desc = &fields[index].1;
+    if !changed.any_in(child_bit..child_bit + child_desc.total_bits()) {
+        return None;
+    }
+    let child = match value.fields.get(index) {
+        Some((name, child)) if *name == head.name => Some(child),
+        _ => value.get_field(&head.name),
+    };
+    let part = matches!(child_desc, FieldDesc::Structure { .. }) && !changed.get(child_bit);
+    match (child, part) {
+        (Some(child @ PvField::Structure(inner)), true) => match (head.index, rest.is_empty()) {
+            (Some(_), _) => None,
+            (None, true) => Some(MarkedField::Part {
+                desc: child_desc,
+                bit: child_bit,
+                value: child,
+            }),
+            (None, false) => marked_field_at(child_desc, changed, child_bit, inner, rest),
+        },
+        (None, _) | (Some(_), true) => default_field_at(child_desc, changed, child_bit, path),
+        (Some(child), false) if head.index.is_none() && rest.is_empty() => {
+            Some(MarkedField::Whole(Cow::Borrowed(child)))
+        }
+        (Some(_), false) => nested_field_at(value, path).map(MarkedField::Whole),
+    }
+}
+
+/// [`marked_field_at`] for a child the delta lacks, or holds as other than
+/// the structure `desc` has: read as its default value, as
+/// [`epics_pva_rs::pvdata::encode::prune_to_marked`] reads it.
+fn default_field_at<'a>(
+    desc: &FieldDesc,
+    changed: &epics_pva_rs::proto::BitSet,
+    bit: usize,
+    path: &[FieldNameComponent],
+) -> Option<MarkedField<'a>> {
+    let (head, _) = path.split_first()?;
+    let default = epics_pva_rs::pvdata::encode::default_value_for(desc);
+    let field = epics_pva_rs::pvdata::encode::prune_to_marked(desc, changed, bit, &default)?;
+    let mut holder = PvStructure::new("");
+    holder.fields.push((head.name.clone(), field));
+    nested_field_at(&holder, path).map(|field| MarkedField::Whole(Cow::Owned(field.into_owned())))
+}
+
 /// Which pvxs `record._options` stamping a composed group value carries.
 ///
 /// The two stamped members (`atomic`, `queueSize`) are one decision — the
@@ -855,11 +989,11 @@ enum MemberPutAction {
 /// which carries exactly the client's marked leaves. `findIn` returns the
 /// value itself for the root path `""` (field.cpp:55-56), so the root is
 /// marked when anything is — the same test as `value.isMarked(true, true)`.
-fn client_marked(value: &PvStructure, member: &MemberChannel) -> bool {
+fn client_marked(value: PutValue<'_>, member: &MemberChannel) -> bool {
     if member.def.field_name.is_empty() {
-        !value.fields.is_empty()
+        value.any_marked()
     } else {
-        nested_field_at(value, member.path()).is_some()
+        value.marked(member.path())
     }
 }
 
@@ -916,7 +1050,7 @@ struct PutMarks {
     root: bool,
 }
 
-fn put_marks(channels: &[MemberChannel], value: &PvStructure, atomic: bool) -> PutMarks {
+fn put_marks(channels: &[MemberChannel], value: PutValue<'_>, atomic: bool) -> PutMarks {
     let mut walked: Vec<ValueSite> = Vec::new();
     let leaves = channels
         .iter()
@@ -951,7 +1085,7 @@ fn put_marks(channels: &[MemberChannel], value: &PvStructure, atomic: bool) -> P
         .collect();
     PutMarks {
         leaves,
-        root: !value.fields.is_empty() || !walked.is_empty(),
+        root: value.any_marked() || !walked.is_empty(),
     }
 }
 
@@ -2017,6 +2151,17 @@ impl GroupChannel {
         atomic_override: Option<bool>,
         log: &RemoteLog,
     ) -> BridgeResult<()> {
+        self.put_value(PutValue::Present(value), opts, atomic_override, log)
+            .await
+    }
+
+    pub(crate) async fn put_value(
+        &self,
+        value: PutValue<'_>,
+        opts: super::channel::PutOptions,
+        atomic_override: Option<bool>,
+        log: &RemoteLog,
+    ) -> BridgeResult<()> {
         if !self.access.can_write(self.def.name.as_bytes()).await {
             // Group-level ACF gate (the per-member gate below mirrors pvxs's
             // per-field SecurityClient). Both are write-ACF denials, so both
@@ -2280,7 +2425,8 @@ impl GroupChannel {
                         // in the pre-write conversion phase, before any member
                         // record is touched — nothing has been applied yet, so
                         // the all-or-nothing guarantee holds.
-                        let pv_field = nested_field_at(value, member.path())
+                        let pv_field = value
+                            .field(member.path())
                             .expect("classifier returned Write only for a supplied field");
                         let slot = slot.expect("a written member has a channel");
                         match self.convert_member_value(member, &pv_field) {
@@ -2398,7 +2544,8 @@ impl GroupChannel {
                         // Nested-aware lookup (matches read-side
                         // set_nested_field); the classifier proved the field is
                         // present.
-                        let pv_field = nested_field_at(value, member.path())
+                        let pv_field = value
+                            .field(member.path())
                             .expect("classifier returned Write only for a supplied field");
 
                         // The field WAS supplied by the client; failing to
@@ -3334,6 +3481,208 @@ mod tests {
     use super::*;
     use crate::qsrv::provider::Channel;
     use std::time::Duration;
+
+    /// Boundary: every mark set over a type with a nested, a partly marked
+    /// and an array level. The marked view reads what `nested_field_at`
+    /// reads on the value pruned to the same marks, at every path a member
+    /// can name.
+    #[test]
+    fn the_marked_view_reads_what_the_pruned_value_holds() {
+        use epics_pva_rs::proto::BitSet;
+        use epics_pva_rs::pvdata::ScalarValue;
+        use epics_pva_rs::pvdata::encode::prune_to_marked;
+        let scalar = |t| FieldDesc::Scalar(t);
+        let structure = |fields: Vec<(&str, FieldDesc)>| FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: fields
+                .into_iter()
+                .map(|(name, d)| (name.to_string(), d))
+                .collect::<Vec<_>>()
+                .into(),
+        };
+        let elem = structure(vec![("p", scalar(ScalarType::Int))]);
+        let desc = structure(vec![
+            (
+                "a",
+                structure(vec![
+                    ("x", scalar(ScalarType::Double)),
+                    (
+                        "y",
+                        structure(vec![
+                            ("p", scalar(ScalarType::Int)),
+                            ("q", scalar(ScalarType::Int)),
+                        ]),
+                    ),
+                ]),
+            ),
+            ("b", FieldDesc::ScalarArray(ScalarType::Double)),
+            (
+                "c",
+                FieldDesc::StructureArray {
+                    struct_id: String::new(),
+                    fields: match elem {
+                        FieldDesc::Structure { fields, .. } => fields,
+                        _ => unreachable!(),
+                    },
+                },
+            ),
+            ("d", structure(vec![])),
+        ]);
+        let mut element = PvStructure::new("");
+        element
+            .fields
+            .push(("p".into(), PvField::Scalar(ScalarValue::Int(7))));
+        let mut y = PvStructure::new("");
+        y.fields
+            .push(("p".into(), PvField::Scalar(ScalarValue::Int(1))));
+        y.fields
+            .push(("q".into(), PvField::Scalar(ScalarValue::Int(2))));
+        let mut a = PvStructure::new("");
+        a.fields
+            .push(("x".into(), PvField::Scalar(ScalarValue::Double(0.5))));
+        a.fields.push(("y".into(), PvField::Structure(y)));
+        let mut value = PvStructure::new("");
+        value.fields.push(("a".into(), PvField::Structure(a)));
+        value.fields.push((
+            "b".into(),
+            PvField::ScalarArray(vec![ScalarValue::Double(1.0), ScalarValue::Double(2.0)]),
+        ));
+        value.fields.push((
+            "c".into(),
+            PvField::StructureArray(vec![Some(element), None]),
+        ));
+        value
+            .fields
+            .push(("d".into(), PvField::Structure(PvStructure::new(""))));
+        let paths = [
+            "a", "a.x", "a.y", "a.y.p", "a.y.q", "a.z", "b", "b[1]", "b[5]", "c", "c[0]", "c[0].p",
+            "c[1].p", "a[0]", "a[0].x", "d", "e",
+        ]
+        .map(|p| (p, parse_field_path(p)));
+        fn reversed(value: &PvStructure) -> PvStructure {
+            let mut out = PvStructure::new(&value.struct_id);
+            for (name, field) in value.fields.iter().rev() {
+                let field = match field {
+                    PvField::Structure(inner) => PvField::Structure(reversed(inner)),
+                    other => other.clone(),
+                };
+                out.fields.push((name.clone(), field));
+            }
+            out
+        }
+        let without = |value: &PvStructure, path: &[&str]| {
+            let mut out = value.clone();
+            let (last, parents) = path.split_last().unwrap();
+            let mut at = &mut out;
+            for name in parents {
+                let Some(PvField::Structure(inner)) = at.get_field_mut(name) else {
+                    unreachable!()
+                };
+                at = inner;
+            }
+            at.fields.retain(|(name, _)| name != last);
+            out
+        };
+        let mut a_scalar = value.clone();
+        *a_scalar.get_field_mut("a").unwrap() = PvField::Scalar(ScalarValue::Int(3));
+        let shapes = [
+            ("as desc", value.clone()),
+            ("reversed", reversed(&value)),
+            ("without a", without(&value, &["a"])),
+            ("without b", without(&value, &["b"])),
+            ("without c", without(&value, &["c"])),
+            ("without d", without(&value, &["d"])),
+            ("without a.x", without(&value, &["a", "x"])),
+            ("without a.y", without(&value, &["a", "y"])),
+            ("without a.y.p", without(&value, &["a", "y", "p"])),
+            ("a a scalar", a_scalar),
+        ];
+        let bits = desc.total_bits();
+        assert_eq!(bits, 9);
+        for (shape, value) in &shapes {
+            for marks in 0u32..1 << bits {
+                let mut changed = BitSet::new();
+                (0..bits)
+                    .filter(|b| marks >> b & 1 == 1)
+                    .for_each(|b| changed.set(b));
+                let pruned =
+                    match prune_to_marked(&desc, &changed, 0, &PvField::Structure(value.clone())) {
+                        Some(PvField::Structure(s)) => s,
+                        _ => PvStructure::new(""),
+                    };
+                let view = PutValue::Marked {
+                    desc: &desc,
+                    changed: &changed,
+                    value,
+                };
+                assert_eq!(
+                    view.any_marked(),
+                    !pruned.fields.is_empty(),
+                    "{shape}, marks {marks:#b}"
+                );
+                for (name, path) in &paths {
+                    let expect = nested_field_at(&pruned, path);
+                    assert_eq!(
+                        view.field(path).as_deref(),
+                        expect.as_deref(),
+                        "{name} in {shape} under marks {marks:#b}"
+                    );
+                    assert_eq!(
+                        view.marked(path),
+                        expect.is_some(),
+                        "{name} in {shape} under marks {marks:#b}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A delta laid out other than its type, as an in-process caller may
+    /// hand one, is read by field name: a field missing is not marked
+    /// unless its bit is, and then reads as its default.
+    #[test]
+    fn a_sparse_or_reordered_delta_is_read_by_field_name() {
+        use epics_pva_rs::proto::BitSet;
+        use epics_pva_rs::pvdata::{ScalarType, ScalarValue};
+        let desc = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![
+                ("a".into(), FieldDesc::Scalar(ScalarType::Double)),
+                ("b".into(), FieldDesc::Scalar(ScalarType::Double)),
+            ]
+            .into(),
+        };
+        let delta = |fields: &[(&str, f64)]| {
+            let mut value = PvStructure::new("");
+            for (name, v) in fields {
+                value
+                    .fields
+                    .push(((*name).into(), PvField::Scalar(ScalarValue::Double(*v))));
+            }
+            value
+        };
+        let read = |value: &PvStructure, marked: &[usize], name: &str| {
+            let mut changed = BitSet::new();
+            marked.iter().for_each(|&bit| changed.set(bit));
+            let view = PutValue::Marked {
+                desc: &desc,
+                changed: &changed,
+                value,
+            };
+            view.field(&parse_field_path(name)).map(Cow::into_owned)
+        };
+        let five = Some(PvField::Scalar(ScalarValue::Double(5.0)));
+        let sparse = delta(&[("b", 5.0)]);
+        assert_eq!(read(&sparse, &[2], "b"), five);
+        assert_eq!(read(&sparse, &[2], "a"), None);
+        assert_eq!(
+            read(&sparse, &[1, 2], "a"),
+            Some(PvField::Scalar(ScalarValue::Double(0.0)))
+        );
+        let reordered = delta(&[("b", 5.0), ("a", 0.0)]);
+        assert_eq!(read(&reordered, &[2], "b"), five);
+        assert_eq!(read(&reordered, &[2], "a"), None);
+    }
 
     /// A value that does not land on the layout's nodes, one not of its
     /// member's own type, fails the read rather than having it read again.

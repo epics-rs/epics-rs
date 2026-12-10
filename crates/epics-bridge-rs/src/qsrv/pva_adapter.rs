@@ -553,29 +553,39 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
             let channel = cached_channel(&provider, &cache, &name, &ctx)
                 .await
                 .map_err(|e| OpError::failed(e.to_string()))?;
-            // Prune to the client's marked members (presence ==
-            // marked). Nothing marked → empty apply, which the
-            // group's own "No fields changed" logic treats as a
-            // silent no-op (pvxs `value.isMarked` false).
-            let pv = match epics_pva_rs::pvdata::encode::prune_to_marked(&desc, &changed, 0, delta)
-            {
-                Some(PvField::Structure(s)) => s,
-                Some(other) => {
-                    return Err(OpError::failed(format!(
-                        "qsrv group PUT expects a structure value, got {other}"
-                    )));
+            // The group writes only what the client marked. Nothing
+            // marked → empty apply, which the group's own "No fields
+            // changed" logic treats as a silent no-op (pvxs
+            // `value.isMarked` false).
+            let PvField::Structure(value) = delta else {
+                return Err(OpError::failed(format!(
+                    "qsrv group PUT expects a structure value, got {delta}"
+                )));
+            };
+            let (opts, atomic_override) = match init_req {
+                Some(req) => (
+                    crate::qsrv::channel::PutOptions::from_pv_request(req, &ctx.log),
+                    crate::qsrv::channel::atomic_from_pv_request(req),
+                ),
+                None => {
+                    let pv = match epics_pva_rs::pvdata::encode::prune_to_marked(
+                        &desc, &changed, 0, delta,
+                    ) {
+                        Some(PvField::Structure(s)) => s,
+                        _ => PvStructure::new(""),
+                    };
+                    (
+                        crate::qsrv::channel::PutOptions::from_pv_request(&pv, &ctx.log),
+                        crate::qsrv::channel::atomic_from_pv_request(&pv),
+                    )
                 }
-                None => PvStructure::new(""),
             };
-            let opts = match init_req {
-                Some(req) => crate::qsrv::channel::PutOptions::from_pv_request(req, &ctx.log),
-                None => crate::qsrv::channel::PutOptions::from_pv_request(&pv, &ctx.log),
+            let value = crate::qsrv::group::PutValue::Marked {
+                desc: &desc,
+                changed: &changed,
+                value,
             };
-            let atomic_override = match init_req {
-                Some(req) => crate::qsrv::channel::atomic_from_pv_request(req),
-                None => crate::qsrv::channel::atomic_from_pv_request(&pv),
-            };
-            let put = channel.put_with_options(&pv, opts, atomic_override, &ctx.log);
+            let put = channel.put_value(value, opts, atomic_override, &ctx.log);
             let result = epics_pva_rs::server::current_op::attached(&ctx, put).await;
             provider.database().events_delivered().await;
             result.map_err(|e| OpError::failed(crate::qsrv::put_status::wire_message(&e)))

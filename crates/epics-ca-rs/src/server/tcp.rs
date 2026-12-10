@@ -2404,12 +2404,16 @@ async fn run_circuit_writer<W: AsyncWrite + Unpin>(
             _ = &mut stop => break,
             batch = drain.next() => batch,
         };
-        sock.write_all(&batch).await?;
+        for piece in batch.pieces() {
+            sock.write_all(piece).await?;
+        }
         sock.flush().await?;
         batch.written();
     }
     let batch = drain.take();
-    sock.write_all(&batch).await?;
+    for piece in batch.pieces() {
+        sock.write_all(piece).await?;
+    }
     sock.flush().await?;
     batch.written();
     Ok(())

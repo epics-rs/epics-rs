@@ -43,8 +43,9 @@
 //! sends. [`FramePool`] closes that for a frame built before it is pushed:
 //! [`FrameBuf::acquire`] borrows the connection's frame buffer, and
 //! [`PooledFrame`]'s `Drop`, once the push has copied the frame into the
-//! circuit's send buffer, returns it. A producer therefore allocates only
-//! when the buffer is already out on loan. A frame built with
+//! circuit's send buffer, or the frame larger than a send has been written
+//! from it, returns it. A producer therefore allocates only when the buffer
+//! is already out on loan. A frame no larger than a send built with
 //! `FrameSink::frame_with` needs neither: it is built in the send buffer.
 //!
 //! One buffer and one lock per connection is C's shape, not an addition to it:
@@ -174,12 +175,11 @@ pub(crate) struct FrameBuf {
 impl FrameBuf {
     /// Borrow the connection's send buffer, reserving header room plus
     /// `payload_hint` bytes of payload. Allocates only when the buffer is out
-    /// on loan to another producer.
+    /// on loan to another producer or smaller than that.
     pub(crate) fn acquire(pool: &Arc<FramePool>, payload_hint: usize) -> Self {
-        let mut buf = pool
-            .take()
-            .unwrap_or_else(|| Vec::with_capacity(HDR_RESERVE + payload_hint));
+        let mut buf = pool.take().unwrap_or_default();
         buf.clear();
+        buf.reserve(HDR_RESERVE + payload_hint);
         buf.resize(HDR_RESERVE, 0);
         Self {
             buf,

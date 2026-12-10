@@ -476,7 +476,7 @@ mod tests {
                     epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, drain.next())
                         .await
                         .expect("the circuit sends its frames");
-                let frames = crate::server::outbox::frames(&batch).len();
+                let frames = crate::server::outbox::frames(&batch.to_vec()).len();
                 batch.written();
                 if frames > 0 {
                     sends.push(frames);

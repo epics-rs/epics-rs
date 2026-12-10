@@ -1434,7 +1434,9 @@ fn write_frame_locked(send_lock: &Mutex<SendBuf>, frame: &[u8]) -> std::io::Resu
 fn drain_outbox_locked(send_lock: &Mutex<SendBuf>, drain: &mut OutboxDrain) -> std::io::Result<()> {
     let mut sb = send_lock.lock().expect("CA send-lock poisoned");
     let batch = drain.take();
-    sb.stage(&batch)?;
+    for piece in batch.pieces() {
+        sb.stage(piece)?;
+    }
     sb.send()?;
     batch.written();
     Ok(())

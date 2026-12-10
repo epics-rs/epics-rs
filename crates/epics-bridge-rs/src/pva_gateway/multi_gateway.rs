@@ -549,14 +549,7 @@ impl MultiTenantPvaGatewayBuilder {
                 }
             }
             if let (Some(status), Some(prefix)) = (&status, &ds.status_prefix) {
-                let (pvs, rpcs) = status.sources(prefix, &policy, reactor);
-                for (name, source) in [
-                    (
-                        "__gw_status",
-                        Arc::new(pvs) as epics_pva_rs::server_native::source::DynSource,
-                    ),
-                    ("__gw_status_rpc", Arc::new(rpcs)),
-                ] {
+                for (name, source) in status.sources(prefix, &policy, ds.read_only, reactor) {
                     composite.add_source(name, source, -100).map_err(|e| {
                         GwError::Other(format!(
                             "downstream '{}' status source registration: {e}",

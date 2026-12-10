@@ -487,6 +487,40 @@ async fn as_test_reports_the_pvlist_and_acf_rights() {
     );
 }
 
+/// `poke`, which runs a full update, is checked as the server's proxied
+/// names are: it needs the ACF's WRITE, and a read-only server refuses it.
+/// `asTest` and `asDebug` answer every peer, as p4p's do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn poke_needs_write_on_a_writable_server_and_as_test_does_not() {
+    let us = upstream();
+    let acf = "UAG(ops) {alice}\nASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE) { UAG(ops) }\n}\n";
+    for read_only in [false, true] {
+        let (policy, _dir) = policy(acf, ".* ALLOW\n").await;
+        let gw = builder(&us, &[("down", "GW:")], policy)
+            .downstream_access(None, read_only, None)
+            .start(&reactor())
+            .expect("gateway starts");
+        for (user, may_poke) in [("alice", !read_only), ("bob", false)] {
+            let c = client(&gw, "down", user);
+            let poked = c.pvput("GW:poke", "1").await;
+            assert_eq!(
+                poked.is_ok(),
+                may_poke,
+                "{user} poke, read_only {read_only}"
+            );
+            let shown = get(&c, "GW:poke").await;
+            assert_eq!(scalar(path(&shown, "value")), &ScalarValue::Int(0));
+            as_test(&c, &[("pv", "ST:A")])
+                .await
+                .unwrap_or_else(|e| panic!("{user} asTest, read_only {read_only}: {e}"));
+            let (desc, value) = as_test_args(&[]);
+            c.pvrpc("GW:asDebug", &desc, &value)
+                .await
+                .unwrap_or_else(|e| panic!("{user} asDebug, read_only {read_only}: {e}"));
+        }
+    }
+}
+
 /// The PVA gateway reads p4p pvlists: a rule naming no ASL, and the
 /// implicit rule when there is no pvlist, are at p4p's level 0, so a
 /// `RULE(0, ...)` grants there and not at an explicit level 1.

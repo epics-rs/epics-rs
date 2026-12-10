@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use epics_base_rs::runtime::task::{
     Instant, Period, Reactor, TaskHandle, deadline_after, sleep_until,
 };
-use epics_base_rs::server::access_security::AccessSecurityConfig;
+use epics_base_rs::server::access_security::{AccessGate, AccessSecurityConfig};
 use epics_base_rs::types::{PvString, RecordName};
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::nt::{NTScalar, NTTable};
@@ -25,13 +25,14 @@ use epics_pva_rs::pvdata::{
     FieldDesc, IntoScalarValue, PvField, RpcReply, ScalarType, ScalarValue, Value,
 };
 use epics_pva_rs::server_native::source::{
-    AccessChecked, ChannelContext, ChannelSource, MonitorOpen, MonitorOptions, MonitorStream,
-    MonitorUpdate, OpError, SourceRead,
+    AccessChecked, ChannelContext, ChannelSource, DynSource, MonitorOpen, MonitorOptions,
+    MonitorStream, MonitorUpdate, OpError, SourceRead,
 };
 use epics_pva_rs::server_native::{PvaServer, SharedPV, SharedSource};
 use tokio::sync::{mpsc, oneshot};
 
 use super::channel_cache::ChannelCache;
+use super::middleware::{Layer, ReadOnlyLayer};
 use super::source::{GatewayChannelSource, ServerPolicy};
 
 /// p4p `App.run`'s period between two updates of the status PVs.
@@ -721,24 +722,35 @@ impl GatewayStatus {
         }
     }
 
-    /// The status PVs under `prefix`: a [`SharedSource`] for the snapshot
-    /// PVs, and the [`StatusRpcSource`] for those that read the caller,
-    /// `policy`'s pvlist and ACF, or the updater. `asTest` resolves host
-    /// names on `reactor`.
+    /// The status PVs under `prefix`, each source with the name a server
+    /// registers it under: a [`SharedSource`] for the snapshot PVs, the
+    /// [`StatusRpcSource`] for those that read the caller or `policy`'s
+    /// pvlist and ACF, and the [`PokeSource`], read-only on a `read_only`
+    /// server. `asTest` resolves host names on `reactor`.
     pub(crate) fn sources(
         &self,
         prefix: &str,
         policy: &ServerPolicy,
+        read_only: bool,
         reactor: &Reactor,
-    ) -> (SharedSource, StatusRpcSource) {
+    ) -> [(&'static str, DynSource); 3] {
         let shared = SharedSource::new();
         for (suffix, pv) in self.pvs.entries() {
             shared.add(format!("{prefix}{suffix}"), pv.clone());
         }
-        (
-            shared,
-            StatusRpcSource::new(prefix, policy.clone(), reactor, self.poke_tx.clone()),
-        )
+        let poke = PokeSource::new(prefix, policy.clone(), self.poke_tx.clone());
+        let poke: DynSource = match read_only {
+            true => Arc::new(ReadOnlyLayer.layer(poke)),
+            false => Arc::new(poke),
+        };
+        [
+            ("__gw_status", Arc::new(shared)),
+            (
+                "__gw_status_rpc",
+                Arc::new(StatusRpcSource::new(prefix, policy.clone(), reactor)),
+            ),
+            ("__gw_status_poke", poke),
+        ]
     }
 
     /// Update every status PV now and on every `poke`, and with the rates
@@ -834,47 +846,32 @@ impl Updater {
 enum RpcPv {
     AsTest,
     AsDebug,
-    Poke,
 }
 
-/// `asTest`, `asDebug` and `poke` under one prefix: the status PVs that read
-/// the caller, the server's pvlist and ACF, or the updater. Their values,
-/// for GET and MONITOR, are constant.
+/// `asTest` and `asDebug` under one prefix: the status PVs that read the
+/// caller or the server's pvlist and ACF, open to every peer as p4p's are.
+/// Their values, for GET and MONITOR, are constant.
 pub(crate) struct StatusRpcSource {
     prefix: String,
     pvs: SharedSource,
     policy: ServerPolicy,
     reactor: Reactor,
-    poke: mpsc::Sender<Poke>,
 }
 
 impl StatusRpcSource {
-    fn new(
-        prefix: &str,
-        policy: ServerPolicy,
-        reactor: &Reactor,
-        poke: mpsc::Sender<Poke>,
-    ) -> Self {
+    fn new(prefix: &str, policy: ServerPolicy, reactor: &Reactor) -> Self {
         let pvs = SharedSource::new();
-        for (suffix, initial) in [
-            ("asTest", nt_string("Only RPC supported.")),
-            ("asDebug", nt_string("Only RPC supported.")),
-            (
-                "poke",
-                nt_value(
-                    NTScalar::new(ScalarType::Int),
-                    PvField::Scalar(ScalarValue::Int(0)),
-                ),
-            ),
-        ] {
-            pvs.add(format!("{prefix}{suffix}"), opened(initial));
+        for suffix in ["asTest", "asDebug"] {
+            pvs.add(
+                format!("{prefix}{suffix}"),
+                opened(nt_string("Only RPC supported.")),
+            );
         }
         Self {
             prefix: prefix.to_owned(),
             pvs,
             policy,
             reactor: reactor.clone(),
-            poke,
         }
     }
 
@@ -882,7 +879,6 @@ impl StatusRpcSource {
         match name.strip_prefix(self.prefix.as_bytes())? {
             b"asTest" => Some(RpcPv::AsTest),
             b"asDebug" => Some(RpcPv::AsDebug),
-            b"poke" => Some(RpcPv::Poke),
             _ => None,
         }
     }
@@ -955,6 +951,39 @@ impl StatusRpcSource {
             .await
             .map_err(|e| format!("name lookup failed: {e}"))?
     }
+}
+
+/// `poke` under one prefix. A PUT runs a full update, so it is checked as
+/// the server's proxied names are: through the server's gate, needing WRITE.
+pub(crate) struct PokeSource {
+    name: String,
+    pv: SharedSource,
+    policy: ServerPolicy,
+    poke: mpsc::Sender<Poke>,
+}
+
+impl PokeSource {
+    fn new(prefix: &str, policy: ServerPolicy, poke: mpsc::Sender<Poke>) -> Self {
+        let name = format!("{prefix}poke");
+        let pv = SharedSource::new();
+        pv.add(
+            name.clone(),
+            opened(nt_value(
+                NTScalar::new(ScalarType::Int),
+                PvField::Scalar(ScalarValue::Int(0)),
+            )),
+        );
+        Self {
+            name,
+            pv,
+            policy,
+            poke,
+        }
+    }
+
+    fn is_poke(&self, name: &[u8]) -> bool {
+        name == self.name.as_bytes()
+    }
 
     async fn poke(&self) -> Result<(), OpError> {
         let (reply, done) = oneshot::channel();
@@ -964,6 +993,63 @@ impl StatusRpcSource {
             .map_err(|_| OpError::failed("the gateway status updater has stopped"))?;
         done.await
             .map_err(|_| OpError::failed("the gateway status updater has stopped"))
+    }
+}
+
+impl ChannelSource for PokeSource {
+    fn access(&self) -> &AccessGate {
+        self.policy.gate()
+    }
+
+    fn list_pvs(&self) -> Vec<RecordName> {
+        self.pv.list_pvs()
+    }
+
+    async fn has_pv(&self, name: &[u8]) -> bool {
+        self.is_poke(name)
+    }
+
+    async fn get_introspection(&self, name: &[u8]) -> Option<FieldDesc> {
+        self.pv.get_introspection(name).await
+    }
+
+    async fn get_value(&self, name: &[u8]) -> Option<PvField> {
+        self.pv.get_value(name).await
+    }
+
+    async fn read_checked(
+        &self,
+        checked: AccessChecked,
+        ctx: ChannelContext,
+    ) -> Option<SourceRead> {
+        self.pv.read_checked(checked, ctx).await
+    }
+
+    async fn is_writable(&self, name: &[u8]) -> bool {
+        self.is_poke(name)
+    }
+
+    /// p4p 4.2.2's `poke` put handler: update every status PV but the
+    /// rates now, and complete once they hold the update. The put value is
+    /// not kept.
+    async fn put_value(&self, name: &[u8], value: PvField) -> Result<(), OpError> {
+        match self.is_poke(name) {
+            true => self.poke().await,
+            false => self.pv.put_value(name, value).await,
+        }
+    }
+
+    async fn subscribe(&self, name: &[u8]) -> Option<MonitorStream<PvField>> {
+        self.pv.subscribe(name).await
+    }
+
+    async fn subscribe_seeded(
+        &self,
+        checked: AccessChecked,
+        ctx: ChannelContext,
+        opts: MonitorOptions,
+    ) -> MonitorOpen<MonitorUpdate> {
+        self.pv.subscribe_seeded(checked, ctx, opts).await
     }
 }
 
@@ -1120,18 +1206,12 @@ impl ChannelSource for StatusRpcSource {
         self.pvs.read_checked(checked, ctx).await
     }
 
-    async fn is_writable(&self, name: &[u8]) -> bool {
-        self.which(name) == Some(RpcPv::Poke)
+    async fn is_writable(&self, _name: &[u8]) -> bool {
+        false
     }
 
-    /// p4p 4.2.2's `poke` put handler: update every status PV but the
-    /// rates now, and complete once they hold the update. The put value is
-    /// not kept.
     async fn put_value(&self, name: &[u8], value: PvField) -> Result<(), OpError> {
-        match self.which(name) {
-            Some(RpcPv::Poke) => self.poke().await,
-            _ => self.pvs.put_value(name, value).await,
-        }
+        self.pvs.put_value(name, value).await
     }
 
     async fn subscribe(&self, name: &[u8]) -> Option<MonitorStream<PvField>> {

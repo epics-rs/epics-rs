@@ -1902,6 +1902,12 @@ impl ServerPolicy {
     pub(crate) fn acf(&self) -> Option<Arc<AccessSecurityConfig>> {
         self.policy.acf.load_full()
     }
+
+    /// The gate the server checks every operation of its proxies with.
+    #[cfg(tokio_backend)]
+    pub(crate) fn gate(&self) -> &epics_base_rs::server::access_security::AccessGate {
+        &self.policy.gate
+    }
 }
 
 /// What [`ServerPolicy::access_test`] resolves: p4p's `asTest`.

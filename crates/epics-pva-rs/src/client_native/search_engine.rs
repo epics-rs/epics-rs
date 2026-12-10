@@ -418,11 +418,19 @@ struct HostIfaces {
 }
 
 impl HostIfaces {
-    fn sample(list: &SearchAddrList) -> Self {
+    /// Before the interfaces are first read.
+    fn unread(list: &SearchAddrList) -> Self {
         Self {
-            v4: epics_base_rs::net::iface_v4::enumerate().unwrap_or_default(),
+            v4: Vec::new(),
             names: crate::config::IfaceMap::for_endpoints(list.extra_targets.iter()),
         }
+    }
+
+    fn sample(list: &SearchAddrList) -> std::io::Result<Self> {
+        Ok(Self {
+            v4: epics_base_rs::net::iface_v4::enumerate()?,
+            ..Self::unread(list)
+        })
     }
 }
 
@@ -434,30 +442,41 @@ impl HostIfaces {
 struct SearchDestinations {
     list: SearchAddrList,
     host: HostIfaces,
-    sampled: Instant,
+    /// When `host` was read; `None` until the interfaces are.
+    sampled: Option<Instant>,
     targets: Vec<SearchTarget>,
 }
 
 impl SearchDestinations {
-    fn new(list: SearchAddrList, host: HostIfaces) -> Self {
-        let targets = search_targets(&list, &host.v4);
-        Self {
+    fn new(list: SearchAddrList, host: std::io::Result<HostIfaces>) -> Self {
+        let mut destinations = Self {
+            host: HostIfaces::unread(&list),
+            targets: search_targets(&list, &[]),
             list,
-            host,
-            sampled: Instant::now(),
-            targets,
-        }
+            sampled: None,
+        };
+        destinations.refresh_from(host);
+        destinations
+    }
+
+    fn due(&self) -> bool {
+        self.sampled
+            .is_none_or(|sampled| sampled.elapsed() >= IFACE_RECHECK)
     }
 
     fn refresh(&mut self) {
-        if self.sampled.elapsed() >= IFACE_RECHECK {
+        if self.due() {
             self.refresh_from(HostIfaces::sample(&self.list));
         }
     }
 
-    /// Takes `host` as sampled now; returns whether the destinations changed.
-    fn refresh_from(&mut self, host: HostIfaces) -> bool {
-        self.sampled = Instant::now();
+    /// Takes `host` as read now; returns whether the destinations changed. A
+    /// failed read keeps the last one, and the next burst reads again.
+    fn refresh_from(&mut self, host: std::io::Result<HostIfaces>) -> bool {
+        let Ok(host) = host else {
+            return false;
+        };
+        self.sampled = Some(Instant::now());
         if host == self.host {
             return false;
         }
@@ -3583,10 +3602,10 @@ mod tests {
                 broadcast_port: 0,
                 auto_addr_list: false,
             },
-            HostIfaces {
+            Ok(HostIfaces {
                 v4: Vec::new(),
                 names: Default::default(),
-            },
+            }),
         )
     }
 
@@ -3648,18 +3667,51 @@ mod tests {
                 broadcast_port: 5076,
                 auto_addr_list: true,
             },
-            host(Ipv4Addr::new(192, 0, 2, 255)),
+            Ok(host(Ipv4Addr::new(192, 0, 2, 255))),
         );
         let addrs =
             |d: &SearchDestinations| d.targets.iter().map(|t| t.ep.addr).collect::<Vec<_>>();
         assert_eq!(addrs(&dests), [SocketAddr::from(([192, 0, 2, 255], 5076))]);
-        assert!(!dests.refresh_from(host(Ipv4Addr::new(192, 0, 2, 255))));
+        assert!(!dests.refresh_from(Ok(host(Ipv4Addr::new(192, 0, 2, 255)))));
         assert_eq!(addrs(&dests), [SocketAddr::from(([192, 0, 2, 255], 5076))]);
-        assert!(dests.refresh_from(host(Ipv4Addr::new(198, 51, 100, 255))));
+        assert!(dests.refresh_from(Ok(host(Ipv4Addr::new(198, 51, 100, 255)))));
         assert_eq!(
             addrs(&dests),
             [SocketAddr::from(([198, 51, 100, 255], 5076))]
         );
+    }
+
+    /// A failed read of the interfaces keeps the destinations of the last
+    /// read, and the next burst reads them again; a bind that could not read
+    /// them reads them at its first burst.
+    #[test]
+    fn a_failed_interface_read_keeps_the_last_destinations() {
+        let list = || SearchAddrList {
+            extra_targets: Vec::new(),
+            client_interfaces: Vec::new(),
+            broadcast_port: 5076,
+            auto_addr_list: true,
+        };
+        let host = Ok(HostIfaces {
+            v4: vec![broadcast_nic(
+                Ipv4Addr::new(192, 0, 2, 1),
+                Ipv4Addr::new(192, 0, 2, 255),
+            )],
+            names: Default::default(),
+        });
+        let failed = || Err(std::io::Error::other("getifaddrs failed"));
+        let mut dests = SearchDestinations::new(list(), host);
+        dests.sampled = Instant::now().checked_sub(IFACE_RECHECK);
+        assert!(dests.due());
+        assert!(!dests.refresh_from(failed()));
+        assert_eq!(
+            dests.targets.iter().map(|t| t.ep.addr).collect::<Vec<_>>(),
+            [SocketAddr::from(([192, 0, 2, 255], 5076))]
+        );
+        assert!(dests.due(), "the next burst reads the interfaces again");
+
+        let unread = SearchDestinations::new(list(), failed());
+        assert!(unread.due());
     }
 
     /// A burst goes to the destinations worked out before it, datagram after
@@ -3693,7 +3745,7 @@ mod tests {
             ),
             search_socket_v6: None,
             beacons: Beacons::none(),
-            destinations: SearchDestinations::new(list, host),
+            destinations: SearchDestinations::new(list, Ok(host)),
         }));
         let entries: Vec<(u32, String)> = (0..120)
             .map(|i| (i, format!("BURST:DESTINATIONS:{i:04}")))
@@ -7651,7 +7703,7 @@ mod tests {
             broadcast_port,
             auto_addr_list,
         };
-        search_targets(&list, &HostIfaces::sample(&list).v4)
+        search_targets(&list, &HostIfaces::sample(&list).expect("interfaces").v4)
     }
 
     /// Test helper: the address set of a target list (drops the per-target
@@ -8083,7 +8135,7 @@ mod tests {
             ),
             search_socket_v6: None,
             beacons: Beacons::none(),
-            destinations: SearchDestinations::new(list, host),
+            destinations: SearchDestinations::new(list, Ok(host)),
         }));
         let port = match &transport {
             SearchTransport::Udp(u) => u.response_port(),
@@ -8211,10 +8263,10 @@ mod tests {
                     broadcast_port: 0,
                     auto_addr_list: false,
                 },
-                HostIfaces {
+                Ok(HostIfaces {
                     v4: Vec::new(),
                     names: Default::default(),
-                },
+                }),
             ),
         }));
         let reply_to = match &transport {
@@ -8286,10 +8338,10 @@ mod tests {
                     broadcast_port: 0,
                     auto_addr_list: false,
                 },
-                HostIfaces {
+                Ok(HostIfaces {
                     v4: Vec::new(),
                     names: Default::default(),
-                },
+                }),
             ),
         }));
         let reply_to = match &transport {

@@ -283,9 +283,26 @@ impl Reply {
     }
 }
 
+/// A virtual circuit to a server, as [`MonitorConnEvent::Connected`] names
+/// it. The client numbers every circuit it opens and never hands a number
+/// out twice, so a connect to the same server on a new circuit is told from
+/// one on the circuit it had.
+///
+/// [`MonitorConnEvent::Connected`]: super::ops_v2::MonitorConnEvent::Connected
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CircuitId(pub u64);
+
+impl CircuitId {
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// A persistent server connection.
 pub struct ServerConn {
     pub addr: SocketAddr,
+    id: CircuitId,
     /// Current outbound byte order, latched from the most recent
     /// SET_BYTE_ORDER control frame the server sent. pvxs latches
     /// `sendBE = header[2] & pva_flags::MSB` on every received SetEndian
@@ -1606,6 +1623,7 @@ impl ServerConn {
 
         Ok(Arc::new(Self {
             addr: target,
+            id: CircuitId::next(),
             out_order,
             server_identity,
             circuit: shared,
@@ -1615,6 +1633,10 @@ impl ServerConn {
             bytes_tx,
             next_ioid: AtomicU32::new(0x1000_2000),
         }))
+    }
+
+    pub fn id(&self) -> CircuitId {
+        self.id
     }
 
     pub fn is_alive(&self) -> bool {

@@ -43,7 +43,7 @@ use super::decode::{
     decode_op_response,
 };
 use super::monitor_queue::DeliveryTask;
-use super::server_conn::{Reply, ServerConn};
+use super::server_conn::{CircuitId, Reply, ServerConn};
 
 /// Decode a one-shot GET/PUT/RPC op-response frame, closing the virtual
 /// circuit on a wire-decode fault.
@@ -2318,8 +2318,12 @@ pub enum MonitorConnEvent {
     /// The subscription's channel reached Active and its INIT is going out,
     /// unanswered, as in pvxs (`clientmon.cpp:362-377`). Fires once per
     /// connect cycle, carrying the server endpoint (pvxs
-    /// `tools/monitor.cpp:152`).
-    Connected { peer: std::net::SocketAddr },
+    /// `tools/monitor.cpp:152`) and the circuit to it, which pvxs does not
+    /// report: a reconnect on the circuit it had keeps it.
+    Connected {
+        peer: std::net::SocketAddr,
+        circuit: CircuitId,
+    },
     /// The server answered this cycle's INIT with success: its updates, or
     /// its end, follow, every update of the cycle under `introspection`, the
     /// type the INIT carried. pvxs calls `onInit` here with that type, before
@@ -2404,13 +2408,16 @@ impl<C: FnMut(MonitorConnEvent)> ConnEventOwner<C> {
         }
     }
 
-    /// The subscription became active on `peer`.
-    fn enter_connected(&mut self, peer: std::net::SocketAddr) {
+    /// The subscription became active on `server`.
+    fn enter_connected(&mut self, server: &ServerConn) {
         if self.connected {
             return;
         }
         self.connected = true;
-        (self.callback)(MonitorConnEvent::Connected { peer });
+        (self.callback)(MonitorConnEvent::Connected {
+            peer: server.addr,
+            circuit: server.id(),
+        });
     }
 
     /// The subscription left Active for any reason other than a clean
@@ -3084,8 +3091,8 @@ trait MonitorCycle {
         end: &CycleEnd,
     ) -> impl std::future::Future<Output = Result<Finish, MonitorEnd>> + Send + 'a;
 
-    /// The cycle about to run is active on `peer`.
-    fn connected(&mut self, peer: std::net::SocketAddr);
+    /// The cycle about to run is active on `server`.
+    fn connected(&mut self, server: &ServerConn);
 
     /// What the subscriber is told of the cycle about to run's end.
     fn end(&self) -> CycleEnd;
@@ -3129,7 +3136,7 @@ where
         {
             return Ok(());
         }
-        cycle.connected(server.addr);
+        cycle.connected(&server);
         let end = cycle.end();
         let ended = cycle.run(server, sid, &on, state.clone(), &end).await;
         end.tell(&ended);
@@ -3242,8 +3249,8 @@ where
         )
     }
 
-    fn connected(&mut self, peer: std::net::SocketAddr) {
-        self.conn.lock().enter_connected(peer);
+    fn connected(&mut self, server: &ServerConn) {
+        self.conn.lock().enter_connected(server);
     }
 
     fn end(&self) -> CycleEnd {
@@ -3300,8 +3307,8 @@ where
         )
     }
 
-    fn connected(&mut self, peer: std::net::SocketAddr) {
-        self.conn.lock().enter_connected(peer);
+    fn connected(&mut self, server: &ServerConn) {
+        self.conn.lock().enter_connected(server);
     }
 
     fn end(&self) -> CycleEnd {
@@ -3357,9 +3364,9 @@ where
         )
     }
 
-    fn connected(&mut self, peer: std::net::SocketAddr) {
+    fn connected(&mut self, server: &ServerConn) {
         if !self.mask.mask_connected {
-            (self.callback.lock())(MonitorEvent::Connected { peer });
+            (self.callback.lock())(MonitorEvent::Connected { peer: server.addr });
         }
     }
 

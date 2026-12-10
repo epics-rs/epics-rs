@@ -1178,6 +1178,7 @@ dependencies = [
  "named-port",
  "own-process",
  "parking_lot",
+ "proptest",
  "raw-ca",
  "regex",
  "regex-syntax",

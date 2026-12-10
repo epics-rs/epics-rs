@@ -44,6 +44,7 @@ use epics_pva_rs::client_native::context::ConnectHandle;
 use epics_pva_rs::client_native::ops_v2::{
     MonitorConnEvent, MonitorTermination, SubscriptionHandle,
 };
+use epics_pva_rs::client_native::server_conn::CircuitId;
 use epics_pva_rs::pvdata::{FieldDesc, PvField};
 use epics_pva_rs::server_native::source::{ChannelControl, OpError, SourceRead};
 use epics_pva_rs::server_native::{
@@ -126,11 +127,11 @@ struct EntryState {
     /// fan-out sent ([`Fanout::mark_rights_change`]).
     rights: u64,
     /// The id of the upstream subscription whose callbacks act on this
-    /// fan-out ([`Fanout::open_subscription`]). Its end ([`Fanout::end`]) or
-    /// a frame that fails to decode moves it past every id handed out, so no
-    /// subscription is live until the monitor task opens the next, and ends
-    /// every answered downstream monitor: none takes the next subscription's
-    /// frames as the same stream.
+    /// fan-out ([`Fanout::open_subscription`]). Its end ([`Fanout::step`]),
+    /// a frame that fails to decode among them, moves it past every id
+    /// handed out, so no subscription is live until the monitor task opens
+    /// the next, and ends every answered downstream monitor: none takes the
+    /// next subscription's frames as the same stream.
     subscription: u64,
     /// Where the live subscription's INIT stands with the downstream
     /// monitors, and the INIT cycle it serves.
@@ -220,7 +221,7 @@ impl Cycle {
     }
 }
 
-/// Why an upstream subscription ended, as [`Setup::ended`] weighs it.
+/// Why an upstream subscription ended, as [`Setup::step`] weighs it.
 enum UpstreamEnd {
     /// The upstream server answered it with an error status, pvxs's
     /// `RemoteError`, or with an INIT it cannot be served under, a NULL
@@ -274,29 +275,22 @@ impl UpstreamEnd {
 /// The live upstream subscription's INIT, as a downstream monitor meets it,
 /// and the INIT cycle it serves: a snapshot is cached and served only while
 /// `Initialized`.
-#[derive(Default)]
 enum Setup {
     /// Unanswered, nothing accepted on the live subscription: a downstream
     /// monitor registers and waits for the answer, as one of p4p's setups
-    /// (`pvxs_gw.cpp:777-781`).
-    #[default]
-    Pending,
+    /// (`pvxs_gw.cpp:777-781`). `on`, the circuit the live subscription
+    /// connected on, once it has.
+    Pending { on: Option<CircuitId> },
     /// Accepted: a downstream monitor attaches at once, seeded from the
     /// cycle's snapshot once there is one (`pvxs_gw.cpp:783-791`).
     Initialized(Cycle),
-    /// Accepted, then the cycle's connection was lost, and no INIT has gone
-    /// out since: a downstream monitor waits for the reconnect's INIT
-    /// ([`Fanout::disconnected`]). The client reports an error status ending
-    /// the accepted stream as such a loss too.
+    /// Accepted, then the subscription left the cycle's connection, and no
+    /// INIT was accepted since: a downstream monitor waits for the next.
     Interrupted(Cycle),
-    /// Interrupted, then the client connected again and sent the reconnect's
-    /// INIT, unanswered ([`Fanout::connected`]).
-    Reconnected(Cycle),
     /// Unanswered, the last subscription having ended with `error` before
     /// its INIT was accepted, and the next is on its way: a downstream
-    /// monitor whose wait ends first is refused with `error`. `raced` once
-    /// the upstream answered with [`unanswered_setup`] since the last loss.
-    Retrying { error: OpError, raced: bool },
+    /// monitor whose wait ends first is refused with `error`.
+    Retrying { error: OpError, race: Race },
     /// The upstream declined the last subscription's INIT with this error,
     /// which no later one is taken to outlive: every downstream monitor
     /// waiting on it is refused with it at once, and the fan-out takes no
@@ -304,44 +298,104 @@ enum Setup {
     Refused(OpError),
 }
 
+impl Default for Setup {
+    fn default() -> Self {
+        Self::Pending { on: None }
+    }
+}
+
 impl Setup {
-    /// The setup once the live subscription ended with `end`. A fatal end
-    /// refuses. An accepted one leaves the next unanswered, as does an error
-    /// status ending its stream. An unanswered one is retried while the
-    /// upstream did not decline it, and once per connection on a pvxs
-    /// server's unanswered setup, which a full TX buffer can make of an
-    /// accepted INIT (`servermon.cpp:121-131`): a source declining for good
-    /// sends that status too (an uncreated QSRV group), so its repeat before
-    /// a loss refuses.
-    fn ended(self, end: UpstreamEnd) -> Self {
-        match (self, end) {
-            (Self::Refused(error), _) => Self::Refused(error),
-            (_, UpstreamEnd::Fatal(error)) => Self::Refused(error),
-            (Self::Initialized(_), _) | (Self::Interrupted(_), UpstreamEnd::Refused(_)) => {
-                Self::Pending
+    /// The one transition of the setup, by what happened to the live
+    /// subscription, and what the downstream monitors are owed for it.
+    ///
+    /// A departure stops the serving and decides nothing else, the client
+    /// reporting one ahead of every error end. The race budget, one retry of
+    /// a pvxs unanswered setup, which a full TX buffer makes of an accepted
+    /// INIT (`servermon.cpp:121-131`) and a source declining for good sends
+    /// too (an uncreated QSRV group), is held per upstream circuit: a
+    /// connection on another circuit than the one it was spent on renews it,
+    /// as do every observed loss and accepted INIT. An end refuses when
+    /// fatal, or when it declines an unanswered setup past the budget; an end
+    /// of an accepted cycle leaves the next subscription to answer.
+    fn step(self, input: SetupInput) -> (Self, Stepped) {
+        use SetupInput as In;
+        use UpstreamEnd as End;
+        let order = self.order();
+        let ended = |setup: Self| {
+            let refused = matches!(setup, Self::Refused(_));
+            (setup, Stepped::Ended { order, refused })
+        };
+        match (self, input) {
+            (Self::Refused(error), In::Ended(_)) => ended(Self::Refused(error)),
+            (Self::Refused(error), In::Connected(_) | In::Disconnected | In::Initialized(_)) => {
+                (Self::Refused(error), Stepped::Quiet)
             }
-            (_, UpstreamEnd::Lost(error)) => Self::Retrying {
+            (Self::Initialized(cycle), In::Disconnected) => {
+                (Self::Interrupted(cycle), Stepped::Quiet)
+            }
+            (Self::Pending { .. }, In::Connected(circuit)) => {
+                (Self::Pending { on: Some(circuit) }, Stepped::Quiet)
+            }
+            (
+                setup @ Self::Retrying {
+                    race: Race::Spent { on },
+                    ..
+                },
+                In::Connected(circuit),
+            ) if on == Some(circuit) => (setup, Stepped::Quiet),
+            (Self::Retrying { error, .. }, In::Connected(circuit)) => (
+                Self::Retrying {
+                    error,
+                    race: Race::Unspent { on: Some(circuit) },
+                },
+                Stepped::Quiet,
+            ),
+            (setup @ (Self::Initialized(_) | Self::Interrupted(_)), In::Connected(_))
+            | (
+                setup @ (Self::Pending { .. } | Self::Interrupted(_) | Self::Retrying { .. }),
+                In::Disconnected,
+            ) => (setup, Stepped::Quiet),
+            (earlier, In::Initialized(introspection)) => {
+                let retyped = earlier
+                    .cycle()
+                    .filter(|cycle| *cycle.introspection != *introspection)
+                    .map(Cycle::order);
+                (
+                    Self::Initialized(Cycle::new(introspection)),
+                    Stepped::Answered { retyped },
+                )
+            }
+            (_, In::Ended(End::Fatal(error))) => ended(Self::Refused(error)),
+            (Self::Initialized(_), In::Ended(_))
+            | (Self::Interrupted(_), In::Ended(End::Refused(_))) => {
+                ended(Self::Pending { on: None })
+            }
+            (_, In::Ended(End::Lost(error))) => ended(Self::Retrying {
                 error,
-                raced: false,
-            },
+                race: Race::Unspent { on: None },
+            }),
             (
-                Self::Pending | Self::Reconnected(_) | Self::Retrying { raced: false, .. },
-                UpstreamEnd::Refused(error),
-            ) if unanswered_setup(&error) => Self::Retrying { error, raced: true },
-            (
-                Self::Pending | Self::Reconnected(_) | Self::Retrying { .. },
-                UpstreamEnd::Refused(error),
-            ) => Self::Refused(error),
+                Self::Pending { on }
+                | Self::Retrying {
+                    race: Race::Unspent { on },
+                    ..
+                },
+                In::Ended(End::Refused(error)),
+            ) if unanswered_setup(&error) => ended(Self::Retrying {
+                error,
+                race: Race::Spent { on },
+            }),
+            (Self::Pending { .. } | Self::Retrying { .. }, In::Ended(End::Refused(error))) => {
+                ended(Self::Refused(error))
+            }
         }
     }
 
     /// The INIT cycle the live subscription is on, accepted or not since.
     fn cycle(&self) -> Option<&Cycle> {
         match self {
-            Self::Initialized(cycle) | Self::Interrupted(cycle) | Self::Reconnected(cycle) => {
-                Some(cycle)
-            }
-            Self::Pending | Self::Retrying { .. } | Self::Refused(_) => None,
+            Self::Initialized(cycle) | Self::Interrupted(cycle) => Some(cycle),
+            Self::Pending { .. } | Self::Retrying { .. } | Self::Refused(_) => None,
         }
     }
 
@@ -349,9 +403,8 @@ impl Setup {
     fn snapshot(&self) -> Option<&Snapshot> {
         match self {
             Self::Initialized(cycle) => cycle.snapshot.as_ref(),
-            Self::Pending
+            Self::Pending { .. }
             | Self::Interrupted(_)
-            | Self::Reconnected(_)
             | Self::Retrying { .. }
             | Self::Refused(_) => None,
         }
@@ -371,13 +424,57 @@ impl Setup {
         let at = owed.map_or(backed_off, |owed| owed.min(backed_off));
         match self {
             Self::Refused(_) => None,
-            Self::Pending
+            Self::Pending { .. }
             | Self::Initialized(_)
             | Self::Interrupted(_)
-            | Self::Reconnected(_)
             | Self::Retrying { .. } => Some(at),
         }
     }
+}
+
+/// A pvxs unanswered setup's one retry per upstream circuit
+/// ([`unanswered_setup`]), held for the circuit `on`: the live
+/// subscription's once it connects, else the last one's, if it connected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Race {
+    /// Not taken on `on` since the last observed loss or accepted INIT.
+    Unspent { on: Option<CircuitId> },
+    /// Taken on `on`.
+    Spent { on: Option<CircuitId> },
+}
+
+/// What happened to the live upstream subscription, as [`Setup::step`]
+/// takes it.
+enum SetupInput {
+    /// It connected on this circuit and sent its INIT.
+    Connected(CircuitId),
+    /// It left its connection: lost it, or about to end on an error.
+    Disconnected,
+    /// The upstream accepted its INIT, which carried this type.
+    Initialized(Arc<FieldDesc>),
+    /// It ended, never to deliver again.
+    Ended(UpstreamEnd),
+}
+
+/// What a [`Setup::step`] owes the downstream monitors.
+enum Stepped {
+    Quiet,
+    /// The INIT was taken, and the waiting monitors are answered. Those
+    /// answered in the earlier cycle end first, in the order `retyped`
+    /// gives, if it carried another type: the new body under a downstream's
+    /// original INIT descriptor is undecodable, as pvxs treats a type change
+    /// (`ioc/pvalink_channel.cpp:342-351` `onTypeChange()`).
+    Answered {
+        retyped: Option<epics_pva_rs::proto::ByteOrder>,
+    },
+    /// The subscription ended: every answered monitor ends in `order`, as
+    /// p4p finishes its downstream monitors on an upstream `Finished`
+    /// (`pvxs_gw.cpp:626-641`), and the waiting ones are answered if it
+    /// `refused` the fan-out.
+    Ended {
+        order: epics_pva_rs::proto::ByteOrder,
+        refused: bool,
+    },
 }
 
 /// A frame that did not decode completely.
@@ -604,46 +701,6 @@ impl Fanout {
         self.state.read().setup.resubscribe_at(backed_off, owed)
     }
 
-    /// Subscription `sub`'s INIT, carrying `introspection`, was accepted,
-    /// starting a new cycle: the downstream monitors waiting on it are
-    /// answered, as p4p connects its setups in `onInit`
-    /// (`pvxs_gw.cpp:737-756`). Those answered in an earlier cycle, whether
-    /// or not its frames came, take this one's only if its INIT carried the
-    /// same type, and are ended with a boundary otherwise, as pvxs treats a
-    /// type change (`ioc/pvalink_channel.cpp:342-351` `onTypeChange()`): the
-    /// new body under a downstream's original INIT descriptor is
-    /// undecodable. Whether `sub` was live to take it.
-    fn initialized(
-        &self,
-        sub: SubscriptionId,
-        introspection: Arc<FieldDesc>,
-        pv_name: &str,
-    ) -> bool {
-        let mut monitors = self.publish.lock();
-        {
-            let mut state = self.state.write();
-            if state.subscription != sub.0 {
-                return false;
-            }
-            let cycle = Cycle::new(introspection.clone());
-            let earlier = std::mem::replace(&mut state.setup, Setup::Initialized(cycle));
-            if let Some(earlier) = earlier.cycle()
-                && *earlier.introspection != *introspection
-            {
-                tracing::warn!(
-                    pv = %pv_name,
-                    "pva-gateway: upstream introspection changed — \
-                     ending the downstream monitors answered under the earlier type"
-                );
-                monitors.answered.end(earlier.order());
-            }
-            state.initializations += 1;
-        }
-        monitors.answer_waiting();
-        self.answered.notify_waiters();
-        true
-    }
-
     /// Register a downstream monitor through `register`, under `publish`, as
     /// p4p registers one under its upstream lock (`pvxs_gw.cpp:767-794`).
     /// Once the live subscription's INIT was accepted the monitor is attached;
@@ -659,10 +716,7 @@ impl Fanout {
         let answered = match &state.setup {
             Setup::Refused(error) => return Err(error.clone()),
             Setup::Initialized(_) => true,
-            Setup::Pending
-            | Setup::Interrupted(_)
-            | Setup::Reconnected(_)
-            | Setup::Retrying { .. } => false,
+            Setup::Pending { .. } | Setup::Interrupted(_) | Setup::Retrying { .. } => false,
         };
         if answered {
             return Ok(Registered {
@@ -687,10 +741,9 @@ impl Fanout {
         }
         match &state.setup {
             Setup::Refused(error) => Some(Err(error.clone())),
-            Setup::Pending
+            Setup::Pending { .. }
             | Setup::Initialized(_)
             | Setup::Interrupted(_)
-            | Setup::Reconnected(_)
             | Setup::Retrying { .. } => None,
         }
     }
@@ -705,10 +758,9 @@ impl Fanout {
     fn refusal(&self) -> Option<OpError> {
         match &self.state.read().setup {
             Setup::Retrying { error, .. } => Some(error.clone()),
-            Setup::Pending
+            Setup::Pending { .. }
             | Setup::Initialized(_)
             | Setup::Interrupted(_)
-            | Setup::Reconnected(_)
             | Setup::Refused(_) => None,
         }
     }
@@ -746,13 +798,15 @@ impl Fanout {
             // complete first update. Folding this subscription's next
             // delta frame onto no snapshot would rebuild it from type
             // defaults.
-            let refused = Self::end_live(
+            let ended = Self::step_live(
                 &mut monitors,
                 &mut state,
-                UpstreamEnd::Lost(OpError::failed("Upstream monitor update did not decode")),
+                SetupInput::Ended(UpstreamEnd::Lost(OpError::failed(
+                    "Upstream monitor update did not decode",
+                ))),
             );
             drop(state);
-            if refused {
+            if let Stepped::Ended { refused: true, .. } = ended {
                 self.answered.notify_waiters();
             }
             return Published::Undecodable;
@@ -852,7 +906,7 @@ pub struct Subscribed<T> {
 /// `answered` ones, whose INIT an accepted upstream INIT answered, take the
 /// live cycle's frames, and the subscription's end. `waiting` ones take
 /// rights-change markers alone until an accepted INIT moves them to
-/// `answered` ([`Fanout::initialized`]), so a subscription that ends before
+/// `answered` ([`Fanout::step`]), so a subscription that ends before
 /// its INIT is accepted ends none of them.
 #[derive(Default)]
 struct Monitors {
@@ -1038,71 +1092,55 @@ fn decoded_update(
 }
 
 impl Fanout {
-    /// Subscription `sub` lost its upstream connection: its cycle's snapshot
-    /// is no longer served, so a subscriber attaching during the outage waits
-    /// for the reconnect's INIT. Nothing is sent downstream. A downstream
-    /// monitor learns of the loss from its channel's close
+    /// Takes `input` for subscription `sub` if it is the live one: the setup
+    /// moves by [`Setup::step`] and the downstream monitors get what the step
+    /// owes them, as p4p connects its setups in `onInit`
+    /// (`pvxs_gw.cpp:737-756`). A departure sends nothing downstream: a
+    /// downstream monitor learns of a loss from its channel's close
     /// ([`Downstream::lose`]), on which its client re-creates it, as p4p
-    /// masks its upstream monitor's disconnect for the upstream connect to
-    /// close the downstream channels (`pvxs_gw.cpp:111-123`, `:692`). A
-    /// boundary here would end each downstream monitor for good: a client
-    /// takes the MONITOR FINISH it becomes as end-of-stream (pvxs
-    /// `clientmon.cpp:743-744`).
-    fn disconnected(&self, sub: SubscriptionId) {
-        self.advance(sub, |setup| match setup {
-            Setup::Initialized(cycle) => Setup::Interrupted(cycle),
-            other => other,
-        });
-    }
-
-    /// Subscription `sub` connected and sent an INIT: after an interrupted
-    /// cycle, the reconnect's, whose refusal is the upstream's answer.
-    fn connected(&self, sub: SubscriptionId) {
-        self.advance(sub, |setup| match setup {
-            Setup::Interrupted(cycle) => Setup::Reconnected(cycle),
-            other => other,
-        });
-    }
-
-    fn advance(&self, sub: SubscriptionId, to: impl FnOnce(Setup) -> Setup) {
-        let _held = self.publish.lock();
-        let mut state = self.state.write();
-        if state.subscription == sub.0 {
-            state.setup = to(std::mem::take(&mut state.setup));
-        }
-    }
-
-    /// Subscription `sub` ended, never to deliver again: its cycle is
-    /// dropped and every answered downstream monitor ends with a boundary
-    /// (MONITOR FINISH), as p4p finishes its downstream monitors on an
-    /// upstream `Finished` (`pvxs_gw.cpp:626-641`). Ended with its INIT
-    /// unanswered, it refuses the monitors waiting on it and the fan-out, or
-    /// they wait for the next subscription, as [`Setup::ended`] decides. It
-    /// ends once: no later callback of `sub` acts on this fan-out.
-    fn end(&self, sub: SubscriptionId, end: UpstreamEnd) {
+    /// masks its upstream monitor's disconnect (`pvxs_gw.cpp:111-123`,
+    /// `:692`); a boundary would end it for good, a client taking the MONITOR
+    /// FINISH it becomes as end-of-stream (pvxs `clientmon.cpp:743-744`). An
+    /// end moves the id on, so no later callback of `sub` acts here. `None`
+    /// once `sub` is not live.
+    fn step(&self, sub: SubscriptionId, input: SetupInput) -> Option<Stepped> {
         let mut monitors = self.publish.lock();
-        let refused = {
+        let stepped = {
             let mut state = self.state.write();
             if state.subscription != sub.0 {
-                return;
+                return None;
             }
-            Self::end_live(&mut monitors, &mut state, end)
+            Self::step_live(&mut monitors, &mut state, input)
         };
-        if refused {
+        if let Stepped::Answered { .. } = stepped {
+            monitors.answer_waiting();
+        }
+        if let Stepped::Answered { .. } | Stepped::Ended { refused: true, .. } = stepped {
             self.answered.notify_waiters();
         }
+        Some(stepped)
     }
 
-    /// The one owner of a subscription's end, under `publish` and `state`:
-    /// the boundary goes out in the order of the frames each answered monitor
-    /// took, the cycle goes with the setup [`Setup::ended`] replaces, and the
-    /// id moves on. Whether it refused the fan-out.
-    fn end_live(monitors: &mut Monitors, state: &mut EntryState, end: UpstreamEnd) -> bool {
-        state.subscription += 1;
-        let setup = std::mem::take(&mut state.setup);
-        monitors.end_answered(setup.order());
-        state.setup = setup.ended(end);
-        matches!(state.setup, Setup::Refused(_))
+    /// [`Self::step`] under `publish` and `state`, the one place the setup
+    /// changes: a boundary goes out in the order of the frames each answered
+    /// monitor took.
+    fn step_live(monitors: &mut Monitors, state: &mut EntryState, input: SetupInput) -> Stepped {
+        let (setup, stepped) = std::mem::take(&mut state.setup).step(input);
+        state.setup = setup;
+        match stepped {
+            Stepped::Quiet => {}
+            Stepped::Answered { retyped } => {
+                if let Some(order) = retyped {
+                    monitors.end_answered(order);
+                }
+                state.initializations += 1;
+            }
+            Stepped::Ended { order, .. } => {
+                state.subscription += 1;
+                monitors.end_answered(order);
+            }
+        }
+        stepped
     }
 
     /// Waits until the next subscription may open after one ended at
@@ -1693,15 +1731,10 @@ impl UpstreamSubscription {
     /// says the upstream went: the handle re-subscribes internally on a lost
     /// circuit and does not return.
     fn connection(&self, event: MonitorConnEvent) {
-        match event {
-            MonitorConnEvent::Connected { .. } => self.fanout.connected(self.sub),
+        let input = match event {
+            MonitorConnEvent::Connected { circuit, .. } => SetupInput::Connected(circuit),
             MonitorConnEvent::Initialized { introspection } => {
-                if self
-                    .fanout
-                    .initialized(self.sub, introspection, &self.pv_name)
-                {
-                    let _ = self.accepted.set(Instant::now());
-                }
+                SetupInput::Initialized(introspection)
             }
             MonitorConnEvent::Disconnected => {
                 tracing::debug!(
@@ -1709,7 +1742,7 @@ impl UpstreamSubscription {
                     "pva-gateway: upstream monitor lost its connection — \
                      revoking the cached value"
                 );
-                self.fanout.disconnected(self.sub);
+                SetupInput::Disconnected
             }
             MonitorConnEvent::Finished => {
                 tracing::debug!(
@@ -1717,10 +1750,19 @@ impl UpstreamSubscription {
                     "pva-gateway: upstream monitor finished — \
                      ending the downstream monitors on it"
                 );
-                self.fanout
-                    .end(self.sub, UpstreamEnd::Lost(finished_before_starting()));
+                SetupInput::Ended(UpstreamEnd::Lost(finished_before_starting()))
             }
-            _ => {}
+            _ => return,
+        };
+        if let Some(Stepped::Answered { retyped }) = self.fanout.step(self.sub, input) {
+            let _ = self.accepted.set(Instant::now());
+            if retyped.is_some() {
+                tracing::warn!(
+                    pv = %self.pv_name,
+                    "pva-gateway: upstream introspection changed — \
+                     ending the downstream monitors answered under the earlier type"
+                );
+            }
         }
     }
 
@@ -1787,7 +1829,7 @@ const RESUBSCRIBE: Backoff = Backoff {
 
 /// The upstream monitor task of `fanout`: it opens each upstream
 /// subscription through `start` and re-subscribes once one ends, unless its
-/// end refused the fan-out ([`Fanout::end`]), after `delays`
+/// end refused the fan-out ([`Fanout::step`]), after `delays`
 /// ([`Fanout::resubscribe`]).
 async fn run_upstream_monitor<S, F>(
     fanout: Arc<Fanout>,
@@ -1823,7 +1865,7 @@ async fn run_upstream_monitor<S, F>(
                     error = %e,
                     "pva-gateway: raw upstream monitor failed to start"
                 );
-                fanout.end(sub, UpstreamEnd::of(e));
+                fanout.step(sub, SetupInput::Ended(UpstreamEnd::of(e)));
             }
             Ok(handle) => {
                 // Why the subscription ENDED — never why it disconnected.
@@ -1851,7 +1893,7 @@ async fn run_upstream_monitor<S, F>(
                                 "pva-gateway: raw upstream monitor failed"
                             );
                         }
-                        fanout.end(sub, UpstreamEnd::ended(termination));
+                        fanout.step(sub, SetupInput::Ended(UpstreamEnd::ended(termination)));
                     }
                     // The frame that did not decode ended `sub`
                     // (`Fanout::publish`).
@@ -2657,9 +2699,10 @@ impl ChannelCache {
             )]
             .into(),
         });
-        entry
-            .fanout
-            .initialized(entry.fanout.live_subscription(), nt_double, pv_name);
+        entry.fanout.step(
+            entry.fanout.live_subscription(),
+            SetupInput::Initialized(nt_double),
+        );
     }
 
     /// Test-only: insert a synthetic, parked default-fanout entry for
@@ -2919,7 +2962,7 @@ mod tests {
         let desc = Arc::new(desc);
         let fanout = Arc::new(Fanout::new(Arc::default()));
         let sub = fanout.open_subscription();
-        fanout.initialized(sub, desc.clone(), "X");
+        fanout.step(sub, SetupInput::Initialized(desc.clone()));
         let publisher = {
             let fanout = fanout.clone();
             let desc = desc.clone();
@@ -3068,7 +3111,9 @@ mod tests {
             (seed.map(|s| s.value), raw_seed.map(|s| s.value))
         };
         let sub = entry.fanout.open_subscription();
-        entry.fanout.initialized(sub, desc.clone(), "X");
+        entry
+            .fanout
+            .step(sub, SetupInput::Initialized(desc.clone()));
         let whole = encode_body(&desc, &value(1, "x", 3), &[0]);
         assert_eq!(publish(sub, whole), Published::Folded);
         let mut before = entry.subscribe(|| 0).updates;
@@ -3101,7 +3146,9 @@ mod tests {
         assert!(entry.fanout.answer(since).is_none(), "still unanswered");
 
         let next = entry.fanout.open_subscription();
-        entry.fanout.initialized(next, desc.clone(), "X");
+        entry
+            .fanout
+            .step(next, SetupInput::Initialized(desc.clone()));
         assert!(
             matches!(entry.fanout.answer(since), Some(Ok(()))),
             "the next INIT answers the monitor"
@@ -3134,7 +3181,9 @@ mod tests {
         let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
         let entry = parked_entry();
         let sub = entry.fanout.open_subscription();
-        entry.fanout.initialized(sub, desc.clone(), "X");
+        entry
+            .fanout
+            .step(sub, SetupInput::Initialized(desc.clone()));
         let mut decoded = entry.subscribe(|| 0).updates;
         let mut raw = entry.fanout.subscribe_raw(|| 0).updates;
 
@@ -3156,7 +3205,9 @@ mod tests {
         );
 
         let next = entry.fanout.open_subscription();
-        entry.fanout.initialized(next, desc.clone(), "X");
+        entry
+            .fanout
+            .step(next, SetupInput::Initialized(desc.clone()));
         assert_eq!(
             entry
                 .fanout
@@ -3177,7 +3228,7 @@ mod tests {
         let rights = Arc::new(Rights::default());
         let fanout = rights.fanout();
         let sub = fanout.open_subscription();
-        fanout.initialized(sub, desc.clone(), "X");
+        fanout.step(sub, SetupInput::Initialized(desc.clone()));
         let mut raw = fanout.subscribe_raw(|| 0).updates;
         let mut changed = BitSet::new();
         changed.set(0);
@@ -3197,13 +3248,16 @@ mod tests {
         );
         assert!(matches!(raw.try_recv(), Ok(event) if event.byte_order == ByteOrder::Big));
 
-        fanout.disconnected(sub);
+        fanout.step(sub, SetupInput::Disconnected);
         rights.changed();
         assert!(
             matches!(raw.try_recv(), Ok(event) if event.rights_changed && event.byte_order == ByteOrder::Big),
             "the rights mark during the outage is in the upstream's byte order"
         );
-        fanout.end(sub, UpstreamEnd::Lost(finished_before_starting()));
+        fanout.step(
+            sub,
+            SetupInput::Ended(UpstreamEnd::Lost(finished_before_starting())),
+        );
         assert!(
             matches!(raw.try_recv(), Ok(event) if event.type_changed && event.byte_order == ByteOrder::Big),
             "the boundary after the outage is in the upstream's byte order"
@@ -3285,7 +3339,7 @@ mod tests {
         };
         let fanout = Fanout::new(Arc::default());
         let sub = fanout.open_subscription();
-        fanout.initialized(sub, desc.clone(), "X");
+        fanout.step(sub, SetupInput::Initialized(desc.clone()));
         let mut rx = fanout.subscribe(|| 0).updates;
         let mut publish = |value: PvField, bits: &[usize]| {
             let body = encode_body(&desc, &value, bits);
@@ -3395,7 +3449,7 @@ mod tests {
 
         let fanout = Fanout::new(Arc::default());
         let sub = fanout.open_subscription();
-        fanout.initialized(sub, Arc::new(desc_a.clone()), "X");
+        fanout.step(sub, SetupInput::Initialized(Arc::new(desc_a.clone())));
         let publish = |desc: &Arc<FieldDesc>, value: PvField, bits: &[usize]| {
             let body = encode_body(desc, &value, bits);
             fanout.publish(sub, desc, body.into(), ByteOrder::Little);
@@ -3434,18 +3488,18 @@ mod tests {
             "a frame with no decoded subscriber",
         );
 
-        fanout.disconnected(sub);
-        fanout.connected(sub);
+        fanout.step(sub, SetupInput::Disconnected);
+        fanout.step(sub, SetupInput::Connected(CircuitId(0)));
         let cycle = Arc::new(desc_a);
-        fanout.initialized(sub, cycle.clone(), "X");
+        fanout.step(sub, SetupInput::Initialized(cycle.clone()));
         publish(&cycle, a(3.0, 1, "re", "t3"), &[0]);
         publish(&cycle, a(4.0, 0, "", ""), &[1]);
         assert_seeds(a(4.0, 1, "re", "t3"), "a reconnect of the same type");
 
-        fanout.disconnected(sub);
-        fanout.connected(sub);
+        fanout.step(sub, SetupInput::Disconnected);
+        fanout.step(sub, SetupInput::Connected(CircuitId(0)));
         let cycle = Arc::new(desc_b);
-        fanout.initialized(sub, cycle.clone(), "X");
+        fanout.step(sub, SetupInput::Initialized(cycle.clone()));
         publish(&cycle, b(7, "mm"), &[0]);
         assert_seeds(b(7, "mm"), "a type change replaces the merged state");
         publish(&cycle, b(0, "cm"), &[2]);
@@ -3788,11 +3842,12 @@ mod tests {
         }
     }
 
-    /// The address a scripted subscription connects to.
+    /// The address and circuit a scripted subscription connects on.
     #[cfg(tokio_backend)]
     fn scripted_peer() -> MonitorConnEvent {
         MonitorConnEvent::Connected {
             peer: std::net::SocketAddr::from(([127, 0, 0, 1], 5075)),
+            circuit: CircuitId(0),
         }
     }
 
@@ -3983,7 +4038,7 @@ mod tests {
         while !matches!(
             &*entry.fanout.state.read(),
             EntryState {
-                setup: Setup::Pending,
+                setup: Setup::Pending { .. },
                 initializations: 1,
                 ..
             }
@@ -4153,7 +4208,10 @@ mod tests {
         while opened_rx.len() < 3
             && !matches!(
                 entry.fanout.state.read().setup,
-                Setup::Retrying { raced: false, .. }
+                Setup::Retrying {
+                    race: Race::Unspent { .. },
+                    ..
+                }
             )
         {
             assert!(Instant::now() < deadline, "the pulled subscription is lost");
@@ -4257,28 +4315,35 @@ mod tests {
     }
 
     /// An accepted subscription refused on a connection it made after losing
-    /// its first refuses the monitor waiting on it at once, and the fan-out:
-    /// the reconnect's refusal is the upstream's answer to its INIT, as p4p
-    /// takes its early error (`pvxs_gw.cpp:697-719`).
+    /// its first leaves the next subscription to answer the monitor waiting
+    /// on it: the client reports a departure ahead of the refusal, which
+    /// interrupts the cycle as a loss does, and an interrupted cycle's end
+    /// refuses nothing.
     #[cfg(tokio_backend)]
     #[tokio::test]
-    async fn a_refusal_after_a_reconnect_is_answered_at_once() {
+    async fn a_refusal_after_a_reconnect_leaves_the_next_subscription_to_answer() {
         use epics_pva_rs::proto::Status;
         let cache = scripted_cache();
         let denied = Status::error("denied");
         let opens = Arc::new(AtomicUsize::new(0));
+        let reconnected = Arc::new(Notify::new());
         let refuse = Arc::new(Notify::new());
         let start = {
-            let (opens, denied, refuse) = (opens.clone(), denied.clone(), refuse.clone());
+            let (opens, denied) = (opens.clone(), denied.clone());
+            let (reconnected, refuse) = (reconnected.clone(), refuse.clone());
             move |subscription: UpstreamSubscription| -> Opened {
-                opens.fetch_add(1, Ordering::Relaxed);
-                let (denied, refuse) = (denied.clone(), refuse.clone());
+                let open = opens.fetch_add(1, Ordering::Relaxed);
+                let (denied, reconnected, refuse) =
+                    (denied.clone(), reconnected.clone(), refuse.clone());
                 Box::pin(async move {
                     subscription.connection(scripted_peer());
-                    subscription.connection(scripted_init());
-                    subscription.connection(MonitorConnEvent::Disconnected);
-                    subscription.connection(scripted_peer());
-                    refuse.notified().await;
+                    if open == 0 {
+                        subscription.connection(scripted_init());
+                        subscription.connection(MonitorConnEvent::Disconnected);
+                        subscription.connection(scripted_peer());
+                        reconnected.notify_one();
+                        refuse.notified().await;
+                    }
                     subscription.connection(MonitorConnEvent::Disconnected);
                     Err(epics_pva_rs::PvaError::RemoteError(denied))
                 })
@@ -4289,7 +4354,7 @@ mod tests {
             max: Duration::from_millis(1),
         };
         let entry = scripted_entry_delayed(&cache, "US:RESTARTED", delays, start).await;
-        reconnected(&entry).await;
+        reconnected.notified().await;
         let waiting = entry
             .fanout
             .attach(|subscribers, state| {
@@ -4305,29 +4370,23 @@ mod tests {
             "with the upstream's own error"
         );
         assert!(entry.fanout.refused());
-        assert_eq!(opens.load(Ordering::Relaxed), 1);
-    }
-
-    /// Waits until `entry`'s accepted subscription has connected again after
-    /// losing its connection.
-    #[cfg(tokio_backend)]
-    async fn reconnected(entry: &UpstreamEntry) {
-        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-        while !matches!(entry.fanout.state.read().setup, Setup::Reconnected(_)) {
-            assert!(Instant::now() < deadline, "the subscription reconnects");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
     }
 
     /// The name of a setup's state, for a transition table.
     fn state_of(setup: &Setup) -> &'static str {
         match setup {
-            Setup::Pending => "Pending",
+            Setup::Pending { .. } => "Pending",
             Setup::Initialized(_) => "Initialized",
             Setup::Interrupted(_) => "Interrupted",
-            Setup::Reconnected(_) => "Reconnected",
-            Setup::Retrying { raced: false, .. } => "Retrying",
-            Setup::Retrying { raced: true, .. } => "Retrying raced",
+            Setup::Retrying {
+                race: Race::Unspent { .. },
+                ..
+            } => "Retrying",
+            Setup::Retrying {
+                race: Race::Spent { .. },
+                ..
+            } => "Retrying raced",
             Setup::Refused(_) => "Refused",
         }
     }
@@ -4337,78 +4396,104 @@ mod tests {
         Cycle::new(Arc::new(FieldDesc::Scalar(ScalarType::Double)))
     }
 
-    /// Every setup state, by its [`state_of`] name.
+    /// Every setup state, by its [`state_of`] name, an unanswered one on
+    /// circuit 0.
     fn every_state() -> Vec<Setup> {
         let failed = finished_before_starting;
+        let on = Some(CircuitId(0));
         vec![
-            Setup::Pending,
+            Setup::Pending { on },
             Setup::Initialized(double_cycle()),
             Setup::Interrupted(double_cycle()),
-            Setup::Reconnected(double_cycle()),
             Setup::Retrying {
                 error: failed(),
-                raced: false,
+                race: Race::Unspent { on },
             },
             Setup::Retrying {
                 error: failed(),
-                raced: true,
+                race: Race::Spent { on },
             },
             Setup::Refused(failed()),
         ]
     }
 
-    /// [`Setup::ended`], every state by every end cause: a fatal end
-    /// refuses; an accepted subscription's end, an error status ending an
-    /// accepted stream included, leaves the next unanswered; a loss is
-    /// retried with the race budget renewed; the upstream's refusal of an
-    /// INIT refuses, but for a pvxs unanswered setup, which is retried once
-    /// per connection.
+    /// [`Setup::step`], every state by every input: a departure stops the
+    /// serving; a connection on another circuit than the one a race was
+    /// spent on renews it; an accepted INIT starts a cycle; a fatal end
+    /// refuses; an accepted cycle's end leaves the next unanswered; a loss
+    /// is retried with the race budget renewed; the upstream's refusal of an
+    /// unanswered INIT refuses, but for a pvxs unanswered setup, retried once
+    /// per circuit.
     #[test]
-    fn an_end_moves_the_setup_by_its_cause() {
+    fn every_input_moves_the_setup_by_the_table() {
         use epics_pva_rs::proto::Status;
-        let lost = || UpstreamEnd::Lost(finished_before_starting());
+        let same = || SetupInput::Connected(CircuitId(0));
+        let other = || SetupInput::Connected(CircuitId(1));
+        let disconnected = || SetupInput::Disconnected;
+        let initialized =
+            || SetupInput::Initialized(Arc::new(FieldDesc::Scalar(ScalarType::Double)));
+        let lost = || SetupInput::Ended(UpstreamEnd::Lost(finished_before_starting()));
         let raced = || {
-            UpstreamEnd::Refused(OpError::remote(Status::error(
+            SetupInput::Ended(UpstreamEnd::Refused(OpError::remote(Status::error(
                 "Monitor Create implied error",
+            ))))
+        };
+        let declined = || {
+            SetupInput::Ended(UpstreamEnd::Refused(OpError::remote(Status::error(
+                "denied",
+            ))))
+        };
+        let fatal = || {
+            SetupInput::Ended(UpstreamEnd::of(epics_pva_rs::PvaError::Protocol(
+                "context closed".into(),
             )))
         };
-        let declined = || UpstreamEnd::Refused(OpError::remote(Status::error("denied")));
-        let fatal = || UpstreamEnd::of(epics_pva_rs::PvaError::Protocol("context closed".into()));
+        let (pending, init, broken) = ("Pending", "Initialized", "Interrupted");
+        let (retry, raced_, refused) = ("Retrying", "Retrying raced", "Refused");
         let table = [
             (
-                "Pending",
-                ["Retrying", "Retrying raced", "Refused", "Refused"],
-            ),
-            ("Initialized", ["Pending", "Pending", "Pending", "Refused"]),
-            ("Interrupted", ["Retrying", "Pending", "Pending", "Refused"]),
-            (
-                "Reconnected",
-                ["Retrying", "Retrying raced", "Refused", "Refused"],
+                pending,
+                [
+                    pending, pending, pending, init, retry, raced_, refused, refused,
+                ],
             ),
             (
-                "Retrying",
-                ["Retrying", "Retrying raced", "Refused", "Refused"],
+                init,
+                [init, init, broken, init, pending, pending, pending, refused],
             ),
             (
-                "Retrying raced",
-                ["Retrying", "Refused", "Refused", "Refused"],
+                broken,
+                [
+                    broken, broken, broken, init, retry, pending, pending, refused,
+                ],
             ),
-            ("Refused", ["Refused", "Refused", "Refused", "Refused"]),
+            (
+                retry,
+                [retry, retry, retry, init, retry, raced_, refused, refused],
+            ),
+            (
+                raced_,
+                [
+                    raced_, retry, raced_, init, retry, refused, refused, refused,
+                ],
+            ),
+            (refused, [refused; 8]),
         ];
-        let ends: [(&str, fn() -> UpstreamEnd); 4] = [
+        let inputs: [(&str, fn() -> SetupInput); 8] = [
+            ("connected on the same circuit", same),
+            ("connected on another circuit", other),
+            ("disconnected", disconnected),
+            ("initialized", initialized),
             ("lost", lost),
             ("raced", raced),
             ("declined", declined),
             ("fatal", fatal),
         ];
-        for (i, (cause, end)) in ends.iter().enumerate() {
+        for (i, (input, make)) in inputs.iter().enumerate() {
             for (setup, (state, next)) in every_state().into_iter().zip(table) {
                 assert_eq!(state_of(&setup), state);
-                assert_eq!(
-                    state_of(&setup.ended(end())),
-                    next[i],
-                    "{state} ended {cause}"
-                );
+                let (setup, _) = setup.step(make());
+                assert_eq!(state_of(&setup), next[i], "{state} on {input}");
             }
         }
     }
@@ -4466,7 +4551,10 @@ mod tests {
             introspection: Arc::new(FieldDesc::Scalar(ScalarType::Double)),
         };
         let stale = of(fanout.open_subscription());
-        fanout.end(stale.sub, UpstreamEnd::Lost(finished_before_starting()));
+        fanout.step(
+            stale.sub,
+            SetupInput::Ended(UpstreamEnd::Lost(finished_before_starting())),
+        );
         let live = of(fanout.open_subscription());
         stale.connection(init());
         assert!(stale.accepted.get().is_none());
@@ -4627,40 +4715,32 @@ mod tests {
         }
     }
 
-    /// The connection events of the live subscription move its setup: a loss
-    /// interrupts an accepted INIT, a later connect sends the reconnect's
-    /// INIT, an accepted INIT starts a cycle from any of them, and neither
-    /// event moves an unanswered setup.
+    /// The connection events of the live subscription move its setup through
+    /// [`Fanout::step`]: a departure interrupts an accepted cycle and keeps
+    /// it interrupted through a reconnect, an accepted INIT starts a cycle
+    /// from any of them, and neither event moves an unanswered setup.
     #[test]
     fn connection_events_move_the_setup() {
-        fn initialized(fanout: &Fanout, sub: SubscriptionId) {
-            fanout.initialized(sub, Arc::new(FieldDesc::Scalar(ScalarType::Double)), "X");
-        }
         let fanout = Fanout::new(Arc::default());
         let sub = fanout.open_subscription();
         let state = || state_of(&fanout.state.read().setup);
-        let steps: [(fn(&Fanout, SubscriptionId), &str); 9] = [
-            (Fanout::connected, "Pending"),
-            (Fanout::disconnected, "Pending"),
+        let initialized =
+            || SetupInput::Initialized(Arc::new(FieldDesc::Scalar(ScalarType::Double)));
+        let steps: [(fn() -> SetupInput, &str); 9] = [
+            (|| SetupInput::Connected(CircuitId(0)), "Pending"),
+            (|| SetupInput::Disconnected, "Pending"),
             (initialized, "Initialized"),
-            (Fanout::connected, "Initialized"),
-            (Fanout::disconnected, "Interrupted"),
-            (Fanout::disconnected, "Interrupted"),
-            (Fanout::connected, "Reconnected"),
-            (Fanout::disconnected, "Reconnected"),
+            (|| SetupInput::Connected(CircuitId(0)), "Initialized"),
+            (|| SetupInput::Disconnected, "Interrupted"),
+            (|| SetupInput::Disconnected, "Interrupted"),
+            (|| SetupInput::Connected(CircuitId(0)), "Interrupted"),
+            (|| SetupInput::Disconnected, "Interrupted"),
             (initialized, "Initialized"),
         ];
-        for (i, (event, want)) in steps.into_iter().enumerate() {
-            event(&fanout, sub);
+        for (i, (input, want)) in steps.into_iter().enumerate() {
+            fanout.step(sub, input());
             assert_eq!(state(), want, "after step {i}");
         }
-        fanout.disconnected(sub);
-        initialized(&fanout, sub);
-        assert_eq!(
-            state(),
-            "Initialized",
-            "an INIT after a loss starts a cycle"
-        );
     }
 
     /// A monitor answered by the next subscription's INIT after an end takes
@@ -4672,7 +4752,7 @@ mod tests {
         let double = Arc::new(FieldDesc::Scalar(ScalarType::Double));
         let int = Arc::new(FieldDesc::Scalar(ScalarType::Int));
         let ended = fanout.open_subscription();
-        fanout.initialized(ended, double.clone(), "X");
+        fanout.step(ended, SetupInput::Initialized(double.clone()));
         assert_eq!(
             fanout.publish(
                 ended,
@@ -4682,10 +4762,13 @@ mod tests {
             ),
             Published::Folded
         );
-        fanout.end(ended, UpstreamEnd::Lost(finished_before_starting()));
+        fanout.step(
+            ended,
+            SetupInput::Ended(UpstreamEnd::Lost(finished_before_starting())),
+        );
 
         let next = fanout.open_subscription();
-        fanout.initialized(next, int.clone(), "X");
+        fanout.step(next, SetupInput::Initialized(int.clone()));
         let mut raw = fanout.subscribe_raw(|| 0).updates;
         let mut decoded = fanout.subscribe(|| 0).updates;
         let frame = encode_body(&int, &PvField::Scalar(ScalarValue::Int(7)), &[0]);
@@ -4712,7 +4795,7 @@ mod tests {
         let double = Arc::new(FieldDesc::Scalar(ScalarType::Double));
         let int = Arc::new(FieldDesc::Scalar(ScalarType::Int));
         let sub = fanout.open_subscription();
-        fanout.initialized(sub, double.clone(), "X");
+        fanout.step(sub, SetupInput::Initialized(double.clone()));
         let mut earlier = fanout.subscribe_raw(|| 0).updates;
         let mut frame = Vec::new();
         let mut changed = BitSet::new();
@@ -4732,9 +4815,9 @@ mod tests {
         );
         assert!(matches!(earlier.try_recv(), Ok(event) if !event.type_changed));
 
-        fanout.disconnected(sub);
-        fanout.connected(sub);
-        fanout.initialized(sub, int.clone(), "X");
+        fanout.step(sub, SetupInput::Disconnected);
+        fanout.step(sub, SetupInput::Connected(CircuitId(0)));
+        fanout.step(sub, SetupInput::Initialized(int.clone()));
         let mut later = fanout.subscribe_raw(|| 0).updates;
         let frame = encode_body(&int, &PvField::Scalar(ScalarValue::Int(7)), &[0]);
         assert_eq!(
@@ -4766,11 +4849,11 @@ mod tests {
         for (retype, kept) in [(double.clone(), true), (int.clone(), false)] {
             let fanout = Fanout::new(Arc::default());
             let sub = fanout.open_subscription();
-            fanout.initialized(sub, double.clone(), "X");
+            fanout.step(sub, SetupInput::Initialized(double.clone()));
             let mut answered = fanout.subscribe_raw(|| 0).updates;
-            fanout.disconnected(sub);
-            fanout.connected(sub);
-            fanout.initialized(sub, retype.clone(), "X");
+            fanout.step(sub, SetupInput::Disconnected);
+            fanout.step(sub, SetupInput::Connected(CircuitId(0)));
+            fanout.step(sub, SetupInput::Initialized(retype.clone()));
             let value = if kept {
                 PvField::Scalar(ScalarValue::Double(1.0))
             } else {
@@ -5004,7 +5087,7 @@ mod tests {
         let fanout = Fanout::unmarked(Arc::new(Rights::default()));
         fanout.state.write().setup = Setup::Retrying {
             error: finished_before_starting(),
-            raced: false,
+            race: Race::Unspent { on: None },
         };
         let since = Instant::now();
         let after = |millis| {
@@ -5087,7 +5170,8 @@ mod tests {
     /// A monitor on an accepted subscription ends when the subscription ends
     /// unanswered after a lost connection, whose reopened INIT the upstream
     /// refuses: the refusal never leaves an answered monitor waiting, and
-    /// refuses the fan-out.
+    /// leaves the next subscription to answer, the departure ahead of it
+    /// having interrupted the cycle.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn a_refusal_ends_the_monitors_attached_before_it() {
@@ -5143,8 +5227,8 @@ mod tests {
             "the refusal is the monitor's boundary"
         );
         assert!(
-            matches!(&entry.fanout.state.read().setup, Setup::Refused(error) if error.wire_status() == refusal),
-            "the reconnect's refusal refuses the fan-out"
+            !entry.fanout.refused(),
+            "an interrupted cycle's refusal refuses nothing"
         );
     }
 
@@ -5538,7 +5622,9 @@ mod tests {
         let entry = parked_entry();
         let sub = entry.fanout.open_subscription();
         let cycle = Arc::new(FieldDesc::Scalar(ScalarType::Double));
-        entry.fanout.initialized(sub, cycle.clone(), "X");
+        entry
+            .fanout
+            .step(sub, SetupInput::Initialized(cycle.clone()));
         publish_double(&entry, &cycle, 0.0);
         let mut rx = {
             let mut monitors = entry.fanout.publish.lock();
@@ -5550,9 +5636,9 @@ mod tests {
         for i in 1..=10 {
             publish_double(&entry, &cycle, f64::from(i));
         }
-        entry.fanout.end(
+        entry.fanout.step(
             entry.fanout.live_subscription(),
-            UpstreamEnd::Lost(finished_before_starting()),
+            SetupInput::Ended(UpstreamEnd::Lost(finished_before_starting())),
         );
         let got = drain(&mut rx);
         let values: Vec<f64> = got[..2].iter().map(update_double).collect();
@@ -5641,7 +5727,7 @@ mod tests {
         let fanout = Fanout::new(Arc::default());
         let sub = fanout.open_subscription();
         let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
-        fanout.initialized(sub, desc.clone(), "X");
+        fanout.step(sub, SetupInput::Initialized(desc.clone()));
         let frame = |v: f64| {
             bytes::Bytes::from(encode_body(
                 &desc,
@@ -5653,15 +5739,15 @@ mod tests {
         let mut rx = fanout.subscribe(|| 0).updates;
         let mut rx_raw = fanout.subscribe_raw(|| 0).updates;
 
-        fanout.disconnected(sub);
+        fanout.step(sub, SetupInput::Disconnected);
         assert!(rx.try_recv().is_err(), "no decoded boundary on a loss");
         assert!(rx_raw.try_recv().is_err(), "no raw boundary on a loss");
         assert!(
             fanout.subscribe(|| 0).seed.is_none(),
             "nothing is served as live after the loss"
         );
-        fanout.connected(sub);
-        fanout.initialized(sub, desc.clone(), "X");
+        fanout.step(sub, SetupInput::Connected(CircuitId(0)));
+        fanout.step(sub, SetupInput::Initialized(desc.clone()));
 
         assert_eq!(
             fanout.publish(sub, &desc, frame(2.0), ByteOrder::Little),
@@ -5687,7 +5773,7 @@ mod tests {
         let fanout = Fanout::new(Arc::default());
         let sub = fanout.open_subscription();
         let double = Arc::new(FieldDesc::Scalar(ScalarType::Double));
-        fanout.initialized(sub, double.clone(), "X");
+        fanout.step(sub, SetupInput::Initialized(double.clone()));
         let byte = Arc::new(FieldDesc::Scalar(ScalarType::Byte));
         let body = |desc: &FieldDesc, v: ScalarValue| {
             bytes::Bytes::from(encode_body(desc, &PvField::Scalar(v), &[0]))
@@ -5697,9 +5783,9 @@ mod tests {
             fanout.publish(sub, &double, first, ByteOrder::Little),
             Published::Folded
         );
-        fanout.disconnected(sub);
-        fanout.connected(sub);
-        fanout.initialized(sub, byte.clone(), "X");
+        fanout.step(sub, SetupInput::Disconnected);
+        fanout.step(sub, SetupInput::Connected(CircuitId(0)));
+        fanout.step(sub, SetupInput::Initialized(byte.clone()));
         // One byte under a one-byte bitset reads the same in either order.
         let retyped = body(&byte, ScalarValue::Byte(2));
         assert_eq!(
@@ -5718,7 +5804,10 @@ mod tests {
             "the retyped snapshot is served"
         );
 
-        fanout.end(sub, UpstreamEnd::Lost(finished_before_starting()));
+        fanout.step(
+            sub,
+            SetupInput::Ended(UpstreamEnd::Lost(finished_before_starting())),
+        );
         assert!(rx.try_recv().expect("decoded boundary").type_changed);
         let raw = rx_raw.try_recv().expect("raw boundary");
         assert!(raw.type_changed && raw.body_bytes.is_empty());
@@ -5739,12 +5828,18 @@ mod tests {
         let mut rx = fanout.subscribe(|| 0).updates;
         let mut rx_raw = fanout.subscribe_raw(|| 0).updates;
 
-        fanout.disconnected(sub);
-        fanout.end(sub, UpstreamEnd::Lost(finished_before_starting()));
+        fanout.step(sub, SetupInput::Disconnected);
+        fanout.step(
+            sub,
+            SetupInput::Ended(UpstreamEnd::Lost(finished_before_starting())),
+        );
         assert!(rx.try_recv().expect("decoded boundary").type_changed);
         assert!(rx_raw.try_recv().expect("raw boundary").type_changed);
 
-        fanout.end(sub, UpstreamEnd::Lost(finished_before_starting()));
+        fanout.step(
+            sub,
+            SetupInput::Ended(UpstreamEnd::Lost(finished_before_starting())),
+        );
         assert!(rx.try_recv().is_err(), "a second end sends nothing");
         assert!(rx_raw.try_recv().is_err(), "a second end sends nothing");
         let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
@@ -6226,5 +6321,408 @@ mod tests {
             "flush removes connection-only admissions"
         );
         assert_eq!(cache.entry_count().await, 0);
+    }
+
+    /// The setup rules as a reference model, written apart from [`Setup`],
+    /// against which a proptest drives a fan-out through the gateway's own
+    /// entry points with random upstream histories.
+    mod setup_model {
+        use super::*;
+        use proptest::prelude::*;
+
+        const RACE: &str = "Monitor Create implied error";
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Ty {
+            Double,
+            Int,
+        }
+
+        impl Ty {
+            fn desc(self) -> Arc<FieldDesc> {
+                Arc::new(FieldDesc::Scalar(match self {
+                    Ty::Double => ScalarType::Double,
+                    Ty::Int => ScalarType::Int,
+                }))
+            }
+        }
+
+        /// What the upstream and its client do to the live subscription.
+        #[derive(Clone, Debug)]
+        enum Event {
+            /// It connected on this circuit.
+            Connected(u64),
+            Disconnected,
+            Initialized(Ty),
+            /// The upstream FINISHed it.
+            Finished,
+            /// Its handle ended on this answer of the upstream's.
+            Failed(Answer),
+            /// Its handle ended cleanly, its channel closed.
+            Closed,
+            /// A frame of it did not decode.
+            Torn,
+            /// It failed to start, before any event of its own.
+            StartFailed(Start),
+            /// A callback of the subscription that ended before the live one.
+            Stale(Box<Event>),
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Answer {
+            Raced,
+            Denied,
+            NullType,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Start {
+            ContextClosed,
+            EmptyName,
+            Timeout,
+            Denied,
+        }
+
+        fn event() -> impl Strategy<Value = Event> {
+            let ty = prop_oneof![Just(Ty::Double), Just(Ty::Int)];
+            let answer = prop_oneof![
+                Just(Answer::Raced),
+                Just(Answer::Denied),
+                Just(Answer::NullType)
+            ];
+            let start = prop_oneof![
+                Just(Start::ContextClosed),
+                Just(Start::EmptyName),
+                Just(Start::Timeout),
+                Just(Start::Denied)
+            ];
+            let live = prop_oneof![
+                4 => (0..3u64).prop_map(Event::Connected),
+                4 => Just(Event::Disconnected),
+                3 => ty.prop_map(Event::Initialized),
+                1 => Just(Event::Finished),
+                3 => answer.prop_map(Event::Failed),
+                1 => Just(Event::Closed),
+                1 => Just(Event::Torn),
+                1 => start.prop_map(Event::StartFailed),
+            ];
+            live.prop_flat_map(|event| {
+                prop_oneof![
+                    9 => Just(event.clone()),
+                    1 => Just(Event::Stale(Box::new(event))),
+                ]
+            })
+        }
+
+        /// How an end weighs, with the error a waiter is refused with.
+        enum Cause {
+            Refused(&'static str),
+            Lost(&'static str),
+            Fatal(&'static str),
+        }
+
+        /// Only the client's own rejection of a start is fatal, and every
+        /// end is named by what ended it.
+        fn cause(event: &Event) -> Option<Cause> {
+            Some(match event {
+                Event::Finished => Cause::Lost("Shared monitor finished before starting"),
+                Event::Closed => Cause::Lost("channel disconnected"),
+                Event::Torn => Cause::Lost("Upstream monitor update did not decode"),
+                Event::Failed(Answer::Raced) => Cause::Refused(RACE),
+                Event::Failed(Answer::Denied) => Cause::Refused("denied"),
+                Event::Failed(Answer::NullType) => {
+                    Cause::Refused("protocol error: MONITOR: a NULL type in a successful reply")
+                }
+                Event::StartFailed(Start::ContextClosed) => {
+                    Cause::Fatal("protocol error: context closed")
+                }
+                Event::StartFailed(Start::EmptyName) => {
+                    Cause::Fatal("invalid value: empty channel name")
+                }
+                Event::StartFailed(Start::Timeout) => Cause::Lost("timeout waiting for response"),
+                Event::StartFailed(Start::Denied) => Cause::Refused("denied"),
+                Event::Connected(_)
+                | Event::Disconnected
+                | Event::Initialized(_)
+                | Event::Stale(_) => return None,
+            })
+        }
+
+        /// The model.
+        #[derive(Debug, Default)]
+        struct Spec {
+            /// Final once set.
+            refused: Option<&'static str>,
+            /// The accepted cycle's type, and whether it is still served.
+            cycle: Option<(Ty, bool)>,
+            /// What a waiter is refused with while unanswered.
+            error: Option<&'static str>,
+            /// The circuit the live subscription connected on.
+            circuit: Option<u64>,
+            /// The circuit the race was taken on, if it was since the last
+            /// loss, accepted INIT, or connection on another circuit.
+            raced_on: Option<Option<u64>>,
+            initializations: u64,
+            /// An INIT of the live subscription was accepted.
+            accepted: bool,
+        }
+
+        impl Spec {
+            /// Whether `event` ended the live subscription.
+            fn take(&mut self, event: &Event) -> bool {
+                if self.refused.is_some() {
+                    return false;
+                }
+                match event {
+                    Event::Connected(circuit) => {
+                        self.circuit = Some(*circuit);
+                        if self.raced_on.is_some_and(|on| on != self.circuit) {
+                            self.raced_on = None;
+                        }
+                    }
+                    Event::Disconnected => {
+                        if let Some((_, serving)) = &mut self.cycle {
+                            *serving = false;
+                        }
+                    }
+                    Event::Initialized(ty) => {
+                        self.cycle = Some((*ty, true));
+                        self.error = None;
+                        self.raced_on = None;
+                        self.initializations += 1;
+                        self.accepted = true;
+                    }
+                    Event::Torn if !matches!(self.cycle, Some((_, true))) => {}
+                    Event::Stale(_) => {}
+                    _ => {
+                        let cause = cause(event).expect("an end");
+                        let circuit = self.circuit.take();
+                        self.accepted = false;
+                        let cycle = self.cycle.take();
+                        match cause {
+                            Cause::Fatal(error) => self.refused = Some(error),
+                            Cause::Lost(error) => {
+                                self.raced_on = None;
+                                self.error = match cycle {
+                                    Some((_, true)) => None,
+                                    _ => Some(error),
+                                };
+                            }
+                            Cause::Refused(_) if cycle.is_some() => self.error = None,
+                            Cause::Refused(error) if error == RACE && self.raced_on.is_none() => {
+                                self.raced_on = Some(circuit);
+                                self.error = Some(error);
+                            }
+                            Cause::Refused(error) => self.refused = Some(error),
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
+
+            fn seen(&self) -> Seen {
+                match (self.refused, self.cycle) {
+                    (Some(error), _) => Seen::Refused(error.into()),
+                    (None, Some((ty, true))) => Seen::Serving(ty),
+                    (None, Some((ty, false))) => Seen::Interrupted(ty),
+                    (None, None) => Seen::Unanswered {
+                        error: self.error.map(String::from),
+                        raced: self.raced_on.is_some(),
+                    },
+                }
+            }
+        }
+
+        /// What a downstream monitor can tell of a setup.
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum Seen {
+            Refused(String),
+            Serving(Ty),
+            Interrupted(Ty),
+            /// `raced`: a pvxs unanswered setup now would refuse.
+            Unanswered {
+                error: Option<String>,
+                raced: bool,
+            },
+        }
+
+        fn seen(setup: &Setup) -> Seen {
+            let text = |error: &OpError| {
+                error
+                    .wire_status()
+                    .message()
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let ty = |cycle: &Cycle| match *cycle.introspection {
+                FieldDesc::Scalar(ScalarType::Double) => Ty::Double,
+                _ => Ty::Int,
+            };
+            match setup {
+                Setup::Refused(error) => Seen::Refused(text(error)),
+                Setup::Initialized(cycle) => Seen::Serving(ty(cycle)),
+                Setup::Interrupted(cycle) => Seen::Interrupted(ty(cycle)),
+                Setup::Pending { .. } => Seen::Unanswered {
+                    error: None,
+                    raced: false,
+                },
+                Setup::Retrying { error, race } => Seen::Unanswered {
+                    error: Some(text(error)),
+                    raced: matches!(race, Race::Spent { .. }),
+                },
+            }
+        }
+
+        /// The gateway's entry points for `event` on `subscription`: the
+        /// connection callback, the handle's end, a frame.
+        fn deliver(subscription: &UpstreamSubscription, event: &Event) {
+            use epics_pva_rs::PvaError as E;
+            let fanout = &subscription.fanout;
+            let sub = subscription.sub;
+            let ended = |termination| {
+                fanout.step(sub, SetupInput::Ended(UpstreamEnd::ended(termination)));
+            };
+            let start = |error| {
+                fanout.step(sub, SetupInput::Ended(UpstreamEnd::of(error)));
+            };
+            match event {
+                Event::Connected(circuit) => subscription.connection(MonitorConnEvent::Connected {
+                    peer: std::net::SocketAddr::from(([127, 0, 0, 1], 5075)),
+                    circuit: CircuitId(*circuit),
+                }),
+                Event::Disconnected => subscription.connection(MonitorConnEvent::Disconnected),
+                Event::Initialized(ty) => subscription.connection(MonitorConnEvent::Initialized {
+                    introspection: ty.desc(),
+                }),
+                Event::Finished => subscription.connection(MonitorConnEvent::Finished),
+                Event::Failed(answer) => ended(MonitorTermination::Failed(match answer {
+                    Answer::Raced => E::RemoteError(epics_pva_rs::proto::Status::error(RACE)),
+                    Answer::Denied => E::RemoteError(epics_pva_rs::proto::Status::error("denied")),
+                    Answer::NullType => {
+                        E::Protocol("MONITOR: a NULL type in a successful reply".into())
+                    }
+                })),
+                Event::Closed => ended(MonitorTermination::Ended),
+                Event::Torn => {
+                    fanout.publish(
+                        sub,
+                        &Ty::Double.desc(),
+                        bytes::Bytes::new(),
+                        ByteOrder::Little,
+                    );
+                }
+                Event::StartFailed(why) => start(match why {
+                    Start::ContextClosed => E::Protocol("context closed".into()),
+                    Start::EmptyName => E::InvalidValue("empty channel name".into()),
+                    Start::Timeout => E::Timeout,
+                    Start::Denied => E::RemoteError(epics_pva_rs::proto::Status::error("denied")),
+                }),
+                Event::Stale(event) => deliver(subscription, event),
+            }
+        }
+
+        fn subscription(fanout: &Arc<Fanout>, sub: SubscriptionId) -> UpstreamSubscription {
+            UpstreamSubscription {
+                fanout: fanout.clone(),
+                sub,
+                pv_name: "MODEL".into(),
+                restart: Arc::new(Notify::new()),
+                accepted: Arc::new(std::sync::OnceLock::new()),
+            }
+        }
+
+        /// Runs `events` against a fresh fan-out and the model, as the
+        /// monitor task opens subscriptions: the next once one ends, unless
+        /// it refused. The setup it ends at.
+        fn check(events: &[Event]) -> Result<Seen, TestCaseError> {
+            let fanout = Arc::new(Fanout::unmarked(Arc::new(Rights::default())));
+            let mut spec = Spec::default();
+            let mut live = subscription(&fanout, fanout.open_subscription());
+            let mut earlier: Option<UpstreamSubscription> = None;
+            let mut fresh = true;
+            for (i, event) in events.iter().enumerate() {
+                match event {
+                    Event::StartFailed(_) if !fresh => continue,
+                    Event::Stale(inner) => {
+                        if let Some(earlier) = &earlier {
+                            deliver(earlier, inner);
+                        }
+                        spec.take(event);
+                    }
+                    _ => {
+                        let was_live = fanout.live_subscription() == live.sub;
+                        deliver(&live, event);
+                        let ended = spec.take(event);
+                        prop_assert_eq!(
+                            was_live && fanout.live_subscription() != live.sub,
+                            ended,
+                            "event {} {:?} ended the subscription",
+                            i,
+                            event
+                        );
+                        fresh = false;
+                        if ended && !fanout.refused() {
+                            let next = subscription(&fanout, fanout.open_subscription());
+                            earlier = Some(std::mem::replace(&mut live, next));
+                            fresh = true;
+                        }
+                    }
+                }
+                let state = fanout.state.read();
+                prop_assert_eq!(
+                    seen(&state.setup),
+                    spec.seen(),
+                    "after event {} {:?}",
+                    i,
+                    event
+                );
+                prop_assert_eq!(state.initializations, spec.initializations);
+                prop_assert_eq!(live.accepted.get().is_some(), spec.accepted);
+            }
+            Ok(spec.seen())
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(2048))]
+            #[test]
+            fn the_setup_follows_the_model(events in proptest::collection::vec(event(), 0..48)) {
+                check(&events)?;
+            }
+        }
+
+        /// The race retry belongs to the circuit it was spent on: a race on
+        /// another circuit, the next subscription's or the one a
+        /// subscription reconnected on, is retried, as when the circuit
+        /// died in the backoff; a race on the spent circuit refuses.
+        #[test]
+        fn a_race_on_another_circuit_is_retried() {
+            use Event::*;
+            let raced = |on| vec![Connected(on), Disconnected, Failed(Answer::Raced)];
+            let reconnected = |on| {
+                vec![
+                    Connected(0),
+                    Disconnected,
+                    Connected(on),
+                    Disconnected,
+                    Failed(Answer::Raced),
+                ]
+            };
+            let retried = Seen::Unanswered {
+                error: Some(RACE.into()),
+                raced: true,
+            };
+            let refused = Seen::Refused(RACE.into());
+            let cases = [
+                ("the next on another circuit", raced(1), retried.clone()),
+                ("a reconnect on another circuit", reconnected(1), retried),
+                ("the next on the same circuit", raced(0), refused.clone()),
+                ("a reconnect on the same circuit", reconnected(0), refused),
+            ];
+            for (case, then, want) in cases {
+                let events = [raced(0), then].concat();
+                assert_eq!(check(&events).unwrap(), want, "{case}");
+            }
+        }
     }
 }

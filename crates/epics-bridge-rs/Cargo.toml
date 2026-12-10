@@ -338,6 +338,7 @@ own-process = { path = "../own-process" }
 # drive the gateway's downstream server as a client would.
 raw-ca = { path = "../raw-ca" }
 tempfile = "3"
+proptest = "1"
 # test-util for `time::pause`: a hold's backoff is measured on tokio's
 # virtual clock, which a loaded runner cannot stretch.
 tokio = { version = "1", features = ["test-util"] }

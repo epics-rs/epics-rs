@@ -533,6 +533,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-pva-rs",
+        "tests/integration/a_monitor_names_the_circuit_it_connects_on.rs",
+    ),
+    (
+        "epics-pva-rs",
         "tests/integration/a_monitor_open_answers_its_init.rs",
     ),
     (

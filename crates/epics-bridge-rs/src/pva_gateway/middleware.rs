@@ -1846,21 +1846,36 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
 /// As p4p's cached GET (`onGetCached`, `src/pvxs_gw.cpp`): a GET finding an
 /// upstream GET held off or in flight joins it and gets its value or error;
 /// one finding none issues one at once, or after a full `holdoff` when the
-/// last was issued less than `holdoff` ago.
+/// last was issued less than `holdoff` ago. The upstream GET is made for no
+/// downstream peer; each GET it answers is admitted by the inner source on
+/// its own.
 pub struct GetHoldoffLayer {
     holdoff: Duration,
     reactor: Reactor,
-    upstream: UpstreamName,
+    upstream: Arc<dyn HeldUpstream>,
 }
 
-/// The upstream PV a downstream name forwards to for a peer, or `None` when
-/// it is not served to that peer.
-pub type UpstreamName = Arc<dyn Fn(&[u8], SocketAddr) -> Option<RecordName> + Send + Sync>;
+/// The upstream a [`GetHoldoffLayer`] holds GETs off for.
+pub trait HeldUpstream: Send + Sync {
+    /// The upstream PV `name` forwards to for `peer`, or `None` when it is
+    /// not served to that peer.
+    fn upstream_name(&self, name: &[u8], peer: SocketAddr) -> Option<RecordName>;
+
+    /// One GET of upstream PV `name`.
+    fn read(&self, name: RecordName) -> UpstreamRead;
+}
+
+pub type UpstreamRead =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<SourceRead>> + Send>>;
 
 impl GetHoldoffLayer {
     /// `None` for a zero hold-off, p4p's default, under which every GET goes
     /// upstream.
-    pub fn new(holdoff: Duration, reactor: Reactor, upstream: UpstreamName) -> Option<Self> {
+    pub fn new(
+        holdoff: Duration,
+        reactor: Reactor,
+        upstream: Arc<dyn HeldUpstream>,
+    ) -> Option<Self> {
         (!holdoff.is_zero()).then_some(Self {
             holdoff,
             reactor,
@@ -1868,17 +1883,14 @@ impl GetHoldoffLayer {
         })
     }
 
-    /// [`Self::new`] with the upstream PVs the live pvlist of `source`
-    /// forwards to.
+    /// [`Self::new`] over the upstream PVs the live pvlist of `source`
+    /// forwards to, read through its upstream client.
     pub fn for_source(
         holdoff: Duration,
         reactor: Reactor,
         source: &GatewayChannelSource,
     ) -> Option<Self> {
-        let source = source.clone();
-        let upstream: UpstreamName =
-            Arc::new(move |name, peer| source.upstream_name(name, Some(peer)));
-        Self::new(holdoff, reactor, upstream)
+        Self::new(holdoff, reactor, Arc::new(source.clone()))
     }
 }
 
@@ -1886,7 +1898,7 @@ pub struct GetHoldoff<S> {
     inner: Arc<S>,
     holdoff: Duration,
     reactor: Reactor,
-    upstream: UpstreamName,
+    upstream: Arc<dyn HeldUpstream>,
     gets: UpstreamGets,
 }
 
@@ -1910,6 +1922,18 @@ impl<S: ChannelSource> Layer<S> for GetHoldoffLayer {
             upstream: self.upstream,
             gets: Default::default(),
         }
+    }
+}
+
+impl<S: ChannelSource> GetHoldoff<S> {
+    /// The upstream PV a GET of `name` by `ctx`'s peer reads, if the inner
+    /// source admits that GET now.
+    async fn admit(&self, name: &RecordName, ctx: &ChannelContext) -> Option<RecordName> {
+        let upstream = self.upstream.upstream_name(name.as_bytes(), ctx.peer)?;
+        self.inner
+            .revalidate_read(name.as_bytes(), ctx.clone())
+            .await?;
+        Some(upstream)
     }
 }
 
@@ -2011,20 +2035,18 @@ impl<S: ChannelSource> PutSink for ReadBack<S> {
 
 /// Holds off, issues and answers the upstream GET [`GetHoldoff::join`] made
 /// pending, then forgets the entry once its hold-off has passed.
-async fn issue_get<S: ChannelSource>(
-    inner: Arc<S>,
+async fn issue_get(
+    upstream: Arc<dyn HeldUpstream>,
     mut get: PendingGet,
     holdoff: Duration,
     delay: Duration,
-    checked: epics_pva_rs::server_native::source::AccessChecked,
-    ctx: ChannelContext,
 ) {
     if !delay.is_zero() {
         epics_base_rs::runtime::task::sleep(delay).await;
     }
     let issued = Instant::now();
     get.last_issued = Some(issued);
-    get.read = inner.read_checked(checked, ctx).await;
+    get.read = upstream.read(get.name.clone()).await;
     let (gets, name) = (get.gets.clone(), get.name.clone());
     let expiry = epics_base_rs::runtime::task::deadline_after(issued, holdoff);
     drop(get);
@@ -2071,8 +2093,8 @@ impl<S: ChannelSource> ChannelSource for GetHoldoff<S> {
     ) -> Option<PvField> {
         self.inner.get_value_checked(checked, ctx).await
     }
-    // A joined reader gets a read issued for another, so it must be
-    // admitted itself, both when it joins and when the read lands.
+    // The upstream read is made for no peer, so each reader is admitted
+    // both when it joins and when the read lands.
     async fn read_checked(
         &self,
         checked: epics_pva_rs::server_native::source::AccessChecked,
@@ -2082,24 +2104,14 @@ impl<S: ChannelSource> ChannelSource for GetHoldoff<S> {
             return None;
         }
         let name = checked.pv_name().clone();
-        let upstream = (self.upstream)(name.as_bytes(), ctx.peer)?;
-        self.inner
-            .revalidate_read(name.as_bytes(), ctx.clone())
-            .await?;
+        let upstream = self.admit(&name, &ctx).await?;
         let (waiter, read) = oneshot::channel();
-        if let Some((get, delay)) = self.join(upstream, waiter) {
-            self.reactor.spawn(issue_get(
-                self.inner.clone(),
-                get,
-                self.holdoff,
-                delay,
-                checked,
-                ctx.clone(),
-            ));
+        if let Some((get, delay)) = self.join(upstream.clone(), waiter) {
+            self.reactor
+                .spawn(issue_get(self.upstream.clone(), get, self.holdoff, delay));
         }
         let read = read.await.ok().flatten()?;
-        self.inner.revalidate_read(name.as_bytes(), ctx).await?;
-        Some(read)
+        (self.admit(&name, &ctx).await? == upstream).then_some(read)
     }
     async fn put_value_checked(
         &self,
@@ -3362,18 +3374,21 @@ mod tests {
 
     // ── GetHoldoff ───────────────────────────────────────────────────
 
-    // RTEMS-EXEC-MODEL-ALLOW(10): checked to pass on the exec backend under
+    // RTEMS-EXEC-MODEL-ALLOW(11): checked to pass on the exec backend under
     // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
     // --features pva-gateway`.
 
     /// Counts the upstream reads of each PV and answers each with its count,
-    /// once `open` holds true; refuses the `refused` peer and, when `fails`,
-    /// every read.
+    /// once `open` holds true; refuses the `refused` peer, as a pvlist
+    /// `DENY FROM` does, and, when `fails`, every read. Forwards each of
+    /// `aliases` to its upstream PV, any other name to itself.
+    #[derive(Clone)]
     struct CountingUpstream {
         reads: Arc<parking_lot::Mutex<HashMap<RecordName, u32>>>,
         open: tokio::sync::watch::Receiver<bool>,
         fails: bool,
-        refused: Option<SocketAddr>,
+        refused: Arc<parking_lot::Mutex<Option<SocketAddr>>>,
+        aliases: &'static [(&'static str, &'static str)],
     }
 
     impl CountingUpstream {
@@ -3393,8 +3408,42 @@ mod tests {
                 reads: Default::default(),
                 open,
                 fails: false,
-                refused: None,
+                refused: Default::default(),
+                aliases: &[],
             }
+        }
+
+        async fn read_upstream(&self, name: RecordName) -> Option<SourceRead> {
+            let count = {
+                let mut reads = self.reads.lock();
+                let count = reads.entry(name).or_insert(0);
+                *count += 1;
+                *count
+            };
+            let _ = self.open.clone().wait_for(|open| *open).await;
+            (!self.fails)
+                .then(|| SourceRead::from(PvField::Scalar(ScalarValue::Double(count.into()))))
+        }
+
+        fn refuses(&self, peer: SocketAddr) -> bool {
+            *self.refused.lock() == Some(peer)
+        }
+    }
+
+    impl HeldUpstream for CountingUpstream {
+        fn upstream_name(&self, name: &[u8], _peer: SocketAddr) -> Option<RecordName> {
+            let name = std::str::from_utf8(name).unwrap();
+            let up = self
+                .aliases
+                .iter()
+                .find(|(a, _)| *a == name)
+                .map_or(name, |(_, u)| u);
+            Some(RecordName::from(up))
+        }
+
+        fn read(&self, name: RecordName) -> UpstreamRead {
+            let this = self.clone();
+            Box::pin(async move { this.read_upstream(name).await })
         }
     }
 
@@ -3423,24 +3472,17 @@ mod tests {
         async fn read_checked(
             &self,
             checked: AccessChecked,
-            _ctx: ChannelContext,
+            ctx: ChannelContext,
         ) -> Option<SourceRead> {
-            let count = {
-                let mut reads = self.reads.lock();
-                let count = reads.entry(checked.pv_name().clone()).or_insert(0);
-                *count += 1;
-                *count
-            };
-            let _ = self.open.clone().wait_for(|open| *open).await;
-            (!self.fails)
-                .then(|| SourceRead::from(PvField::Scalar(ScalarValue::Double(count.into()))))
+            let read = self.read_upstream(checked.pv_name().clone()).await;
+            read.filter(|_| !self.refuses(ctx.peer))
         }
         async fn revalidate_read(
             &self,
             pv_name: &[u8],
             ctx: ChannelContext,
         ) -> Option<AccessChecked> {
-            if self.refused == Some(ctx.peer) {
+            if self.refuses(ctx.peer) {
                 return None;
             }
             Some(checked_for(std::str::from_utf8(pv_name).unwrap()).await)
@@ -3458,15 +3500,11 @@ mod tests {
         upstream: CountingUpstream,
         aliases: &'static [(&'static str, &'static str)],
     ) -> GetHoldoff<CountingUpstream> {
-        let upstream_name: UpstreamName = Arc::new(move |name, _peer| {
-            let name = std::str::from_utf8(name).unwrap();
-            let up = aliases
-                .iter()
-                .find(|(a, _)| *a == name)
-                .map_or(name, |(_, u)| u);
-            Some(RecordName::from(up))
-        });
-        GetHoldoffLayer::new(holdoff, crate::test_reactor(), upstream_name)
+        let upstream = CountingUpstream {
+            aliases,
+            ..upstream
+        };
+        GetHoldoffLayer::new(holdoff, crate::test_reactor(), Arc::new(upstream.clone()))
             .expect("a non-zero hold-off")
             .layer(upstream)
     }
@@ -3508,6 +3546,15 @@ mod tests {
         }
     }
 
+    /// Returns once `n` GETs wait on the upstream GET of `name`.
+    async fn joined<S>(layer: &GetHoldoff<S>, name: &str, n: usize) {
+        let deadline = epics_base_rs::runtime::task::deadline_from_now(fact_budget::FACT_BUDGET);
+        while waiting(layer, name) < n {
+            assert!(Instant::now() < deadline, "{n} GETs of {name} never joined");
+            epics_base_rs::runtime::task::yield_now().await;
+        }
+    }
+
     /// Open `gate` once `n` GETs wait on the upstream GET of `name`.
     async fn release_when_joined(
         layer: &GetHoldoff<CountingUpstream>,
@@ -3515,20 +3562,14 @@ mod tests {
         n: usize,
         gate: &tokio::sync::watch::Sender<bool>,
     ) {
-        let deadline = epics_base_rs::runtime::task::deadline_from_now(fact_budget::FACT_BUDGET);
-        while waiting(layer, name) < n {
-            assert!(Instant::now() < deadline, "{n} GETs of {name} never joined");
-            epics_base_rs::runtime::task::yield_now().await;
-        }
+        joined(layer, name, n).await;
         gate.send_replace(true);
     }
 
     #[tokio::test]
     async fn a_zero_holdoff_is_no_layer() {
-        let upstream_name: UpstreamName = Arc::new(|name, _peer| Some(RecordName::from(name)));
-        assert!(
-            GetHoldoffLayer::new(Duration::ZERO, crate::test_reactor(), upstream_name).is_none()
-        );
+        let upstream = Arc::new(CountingUpstream::new());
+        assert!(GetHoldoffLayer::new(Duration::ZERO, crate::test_reactor(), upstream).is_none());
     }
 
     #[tokio::test]
@@ -3600,14 +3641,7 @@ mod tests {
             .insert(name.clone(), UpstreamGet::Idle(Instant::now()));
         let (waiter, answer) = oneshot::channel();
         let (pending, delay) = layer.join(name, waiter).expect("a new upstream GET");
-        let mut issue = Box::pin(issue_get(
-            layer.inner.clone(),
-            pending,
-            hold,
-            delay,
-            checked_for("PV").await,
-            test_ctx(),
-        ));
+        let mut issue = Box::pin(issue_get(layer.upstream.clone(), pending, hold, delay));
         std::future::poll_fn(|cx| {
             assert!(std::future::Future::poll(issue.as_mut(), cx).is_pending());
             std::task::Poll::Ready(())
@@ -3648,11 +3682,10 @@ mod tests {
         for read_only in [false, true] {
             let upstream = CountingUpstream::new();
             let reads = upstream.reads.clone();
-            let upstream_name: UpstreamName = Arc::new(|name, _peer| Some(RecordName::from(name)));
             let holdoff = GetHoldoffLayer::new(
                 Duration::from_secs(60),
                 crate::test_reactor(),
-                upstream_name,
+                Arc::new(upstream.clone()),
             );
             let chain = layer_access_control(
                 upstream,
@@ -3728,11 +3761,10 @@ mod tests {
             .await;
         assert!(back.is_none());
 
-        let upstream_name: UpstreamName = Arc::new(|name, _peer| Some(RecordName::from(name)));
         let holdoff = GetHoldoffLayer::new(
             Duration::from_secs(60),
             crate::test_reactor(),
-            upstream_name,
+            Arc::new(CountingUpstream::new()),
         )
         .expect("a non-zero hold-off");
         let held = audit(events.clone()).layer(holdoff.layer(failing()));
@@ -3768,7 +3800,7 @@ mod tests {
             release_when_joined(&layer, "UP", 2, &gate)
         );
         assert_eq!((a1, a2), (Some(1.0), Some(1.0)));
-        assert_eq!(reads(&layer, "A1") + reads(&layer, "A2"), 1);
+        assert_eq!(reads(&layer, "UP"), 1);
 
         let held =
             // absence-window: the 60 s hold-off has no event before it ends.
@@ -3863,13 +3895,39 @@ mod tests {
         assert_eq!(reads.lock().get(&RecordName::from("PV")), Some(&1));
     }
 
+    /// The upstream GET is made for no peer: a reload refusing the peer whose
+    /// GET issued it, while that GET is held, still answers every other.
+    #[tokio::test]
+    async fn a_reload_refusing_the_issuing_peer_answers_the_others() {
+        let bob: SocketAddr = "10.0.0.9:40000".parse().unwrap();
+        let (upstream, gate) = CountingUpstream::held();
+        let refused = upstream.refused.clone();
+        let layer = holdoff(Duration::from_millis(300), upstream);
+        let bob_ctx = ChannelContext {
+            peer: bob,
+            ..test_ctx()
+        };
+        let alice = async {
+            joined(&layer, "PV", 1).await;
+            get(&layer, "PV").await
+        };
+        let reload = async {
+            joined(&layer, "PV", 2).await;
+            *refused.lock() = Some(bob);
+            gate.send_replace(true);
+        };
+        let (bob, alice, ()) = tokio::join!(get_from(&layer, "PV", bob_ctx), alice, reload);
+        assert_eq!((bob, alice), (None, Some(1.0)));
+        assert_eq!(reads(&layer, "PV"), 1);
+    }
+
     /// A GET may be answered with a read issued for another peer, so one the
     /// inner source no longer admits neither joins nor issues one.
     #[tokio::test]
     async fn a_get_the_inner_source_refuses_does_not_join() {
         let refused: SocketAddr = "10.0.0.9:40000".parse().unwrap();
-        let (mut upstream, gate) = CountingUpstream::held();
-        upstream.refused = Some(refused);
+        let (upstream, gate) = CountingUpstream::held();
+        *upstream.refused.lock() = Some(refused);
         let layer = holdoff(Duration::from_millis(300), upstream);
         let refused_ctx = ChannelContext {
             peer: refused,

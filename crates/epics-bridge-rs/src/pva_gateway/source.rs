@@ -1929,7 +1929,31 @@ impl GatewayChannelSource {
         self.upstream_of(name, peer)
             .map(|n| epics_base_rs::types::RecordName::from(n.as_ref()))
     }
+}
 
+impl super::middleware::HeldUpstream for GatewayChannelSource {
+    fn upstream_name(
+        &self,
+        name: &[u8],
+        peer: SocketAddr,
+    ) -> Option<epics_base_rs::types::RecordName> {
+        GatewayChannelSource::upstream_name(self, name, Some(peer))
+    }
+
+    /// Through the gateway's own upstream client, under no peer's identity.
+    fn read(&self, name: epics_base_rs::types::RecordName) -> super::middleware::UpstreamRead {
+        let client = Arc::clone(self.cache.client());
+        Box::pin(async move {
+            client
+                .pvget_marked(upstream_name(name.as_bytes())?)
+                .await
+                .ok()
+                .map(upstream_read)
+        })
+    }
+}
+
+impl GatewayChannelSource {
     /// The gateway's upstream client and every per-identity client derived
     /// from it.
     #[cfg(tokio_backend)]

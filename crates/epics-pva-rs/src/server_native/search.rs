@@ -19,7 +19,8 @@
 //! differs per transport, so `udp::search_matched_cids` wraps
 //! `Claims::of` with it and `tcp` calls it directly.
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -198,6 +199,11 @@ const ANSWER_KEPT: Duration = Duration::from_secs(30);
 /// The most lookups one [`Claims`] keeps going in the background.
 pub(crate) const LOOKUPS_IN_BACKGROUND: usize = 4096;
 
+/// The most answers one [`Claims`] keeps; past it the oldest is forgotten.
+/// A UDP requester names its own reply address, so answers kept for
+/// requesters that never search again are bounded by this, not by time.
+const ANSWERS_HELD: usize = 4096;
+
 /// What a server claims in answer to a SEARCH, decided while handling the
 /// SEARCH, as pvxs decides it (`server.cpp:654-748`, `serverchan.cpp:184-244`).
 /// A name the source answers on the spot is claimed or not at once. For any
@@ -321,11 +327,15 @@ fn poll_now<F: Future<Output = bool> + ?Sized>(lookup: Pin<&mut F>) -> Poll<bool
 /// A requester's lookup of a name.
 type LookupKey = (SocketAddr, RecordName);
 
+/// Every answer in `lookups` has one entry in `answered`, which holds at
+/// most [`ANSWERS_HELD`] in the order they were answered; an entry whose
+/// answer was taken or replaced stays until it reaches the front.
 #[derive(Default)]
 struct Book {
     lookups: HashMap<LookupKey, Lookup>,
     running: usize,
-    swept: Option<Instant>,
+    answered: VecDeque<Kept>,
+    answers: u64,
 }
 
 /// A background lookup and the access-gate version it began at.
@@ -336,7 +346,18 @@ struct Lookup {
 
 enum Stage {
     Running,
-    Answered { claimed: bool, at: Instant },
+    Answered {
+        claimed: bool,
+        at: Instant,
+        nth: u64,
+    },
+}
+
+/// The `nth` answer, to `key`, at `at`.
+struct Kept {
+    key: LookupKey,
+    nth: u64,
+    at: Instant,
 }
 
 impl Book {
@@ -352,27 +373,30 @@ impl Book {
         }
         match lookup.stage {
             Stage::Running => Some(false),
-            Stage::Answered { claimed, at } => {
+            Stage::Answered { claimed, at, .. } => {
                 self.lookups.remove(key);
                 (at.elapsed() < ANSWER_KEPT).then_some(claimed)
             }
         }
     }
 
-    /// Forget the answers kept past [`ANSWER_KEPT`], at most once a second.
-    fn sweep(&mut self) {
-        let now = Instant::now();
-        if self
-            .swept
-            .is_some_and(|swept| now - swept < Duration::from_secs(1))
-        {
-            return;
+    /// Forget the answers kept past [`ANSWER_KEPT`] at `now` and, past
+    /// [`ANSWERS_HELD`], the oldest.
+    fn forget_past(&mut self, now: Instant) {
+        loop {
+            let full = self.answered.len() > ANSWERS_HELD;
+            let Some(oldest) = self
+                .answered
+                .pop_front_if(|oldest| full || now - oldest.at >= ANSWER_KEPT)
+            else {
+                return;
+            };
+            if let Entry::Occupied(lookup) = self.lookups.entry(oldest.key)
+                && matches!(lookup.get().stage, Stage::Answered { nth, .. } if nth == oldest.nth)
+            {
+                lookup.remove();
+            }
         }
-        self.swept = Some(now);
-        self.lookups.retain(|_, lookup| match lookup.stage {
-            Stage::Running => true,
-            Stage::Answered { at, .. } => now - at < ANSWER_KEPT,
-        });
     }
 }
 
@@ -391,7 +415,6 @@ impl Running {
     /// [`LOOKUPS_IN_BACKGROUND`] lookups run.
     fn start(book: &Arc<Mutex<Book>>, key: LookupKey, policy: u64) -> Option<Self> {
         let mut entries = book.lock();
-        entries.sweep();
         if entries.running >= LOOKUPS_IN_BACKGROUND {
             return None;
         }
@@ -419,6 +442,7 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         let mut book = self.book.lock();
+        let book = &mut *book;
         book.running -= 1;
         let Some(place) = book.lookups.get_mut(&self.key).filter(|lookup| {
             lookup.policy == self.policy && matches!(lookup.stage, Stage::Running)
@@ -427,10 +451,15 @@ impl Drop for Running {
         };
         match self.claimed {
             Some(claimed) => {
-                place.stage = Stage::Answered {
-                    claimed,
-                    at: Instant::now(),
-                };
+                let (at, nth) = (Instant::now(), book.answers);
+                book.answers += 1;
+                place.stage = Stage::Answered { claimed, at, nth };
+                book.answered.push_back(Kept {
+                    key: self.key.clone(),
+                    nth,
+                    at,
+                });
+                book.forget_past(at);
             }
             None => {
                 book.lookups.remove(&self.key);
@@ -524,6 +553,58 @@ mod tests {
 
         assert_eq!(claims.of(&req, requester), [1, 2]);
         assert_eq!(source.lookups(b"HOLD:a"), 1);
+    }
+
+    /// Requesters that never search again, as spoofed reply addresses do,
+    /// leave at most [`ANSWERS_HELD`] answers kept, the oldest forgotten
+    /// first.
+    #[test]
+    fn answers_kept_are_bounded_oldest_forgotten_first() {
+        type Lookup = Pin<Box<dyn Future<Output = ()> + Send>>;
+        const PAST: usize = 16;
+        let source = Arc::new(HeldSource::default());
+        let started: Arc<Mutex<Vec<Lookup>>> = Arc::default();
+        let claims = Claims::with(source.clone(), {
+            let started = started.clone();
+            Box::new(move |lookup| started.lock().push(lookup))
+        });
+        let req = SearchRequest {
+            seq: 1,
+            byte_order: ByteOrder::Little,
+            queries: vec![(1, "HOLD:a".into())],
+            reply_addr: None,
+            reply_port: 0,
+            must_reply: false,
+            protocols: vec![b"tcp".to_vec()],
+            consumed: 0,
+        };
+        let requester = |i: usize| SocketAddr::from((Ipv4Addr::from(0x0a00_0000 + i as u32), 5075));
+        let total = ANSWERS_HELD + PAST;
+
+        for batch in [0..total / 2, total / 2..total] {
+            source.release.send_replace(false);
+            for i in batch {
+                assert_eq!(claims.of(&req, requester(i)), Vec::<u32>::new());
+            }
+            source.release.send_replace(true);
+            for mut lookup in started.lock().drain(..) {
+                assert!(
+                    lookup
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_ready()
+                );
+            }
+        }
+        assert_eq!(claims.book.lock().lookups.len(), ANSWERS_HELD);
+        assert_eq!(source.lookups(b"HOLD:a"), total);
+
+        assert_eq!(claims.of(&req, requester(total - 1)), [1]);
+        assert_eq!(source.lookups(b"HOLD:a"), total);
+        assert_eq!(claims.of(&req, requester(PAST)), [1]);
+        assert_eq!(source.lookups(b"HOLD:a"), total);
+        assert_eq!(claims.of(&req, requester(PAST - 1)), [1]);
+        assert_eq!(source.lookups(b"HOLD:a"), total + 1);
     }
 }
 

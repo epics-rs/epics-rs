@@ -3978,7 +3978,7 @@ where
     // From START on, the circuit's fence hands each update to this step on
     // the client's callback thread; attached first, so none can arrive
     // before it.
-    let (landed, ended) = tokio::sync::oneshot::channel();
+    let (landed, mut ended) = tokio::sync::oneshot::channel();
     stream.attach(
         Box::new(Running {
             sink,
@@ -4022,26 +4022,31 @@ where
         Ok(false) => return Err(td.cancelled()),
         Err(_) => return Err(td.lost()),
     }
-    let ended = match &state {
-        // Handle present: race the cycle's end against an explicit cancel so
-        // a stop issued while no server data is arriving ends the cycle
-        // immediately instead of parking forever on an idle monitor. pvxs
-        // wakes the worker the same way — `_cancel` runs through
-        // `loop.tryInvoke` (clientmon.cpp:810-824).
-        Some(s) => {
-            if s.stop.load(Ordering::Relaxed) {
-                return Err(td.cancelled());
-            }
-            tokio::select! {
-                biased;
-                // The handle's teardown may already have ended the op;
-                // `MonitorOp::cancel` ends it once, so both orders send the
-                // one DESTROY.
-                _ = s.cancel.notified() => return Err(td.cancelled()),
-                ended = ended => ended,
-            }
+    // Handle present: race the cycle's end against an explicit cancel so
+    // a stop issued while no server data is arriving ends the cycle
+    // immediately instead of parking forever on an idle monitor. pvxs
+    // wakes the worker the same way — `_cancel` runs through
+    // `loop.tryInvoke` (clientmon.cpp:810-824). The handle's teardown may
+    // already have ended the op; `MonitorOp::cancel` ends it once, so both
+    // orders send the one DESTROY.
+    let stopped = async {
+        match &state {
+            Some(s) if !s.stop.load(Ordering::Relaxed) => s.cancel.notified().await,
+            Some(_) => {}
+            None => std::future::pending().await,
         }
-        None => ended.await,
+    };
+    let landed = tokio::select! {
+        biased;
+        () = stopped => None,
+        landed = &mut ended => Some(landed),
+    };
+    let ended = match landed {
+        Some(landed) => landed,
+        None => {
+            stream.cancel();
+            ended.await
+        }
     };
     match ended {
         Ok(Ended::Cycle(end)) => end,
@@ -4168,6 +4173,15 @@ impl<S: FrameSink + Send> super::monitor_queue::Deliver for Running<S> {
             state: self.state.as_ref(),
         };
         let end = Err(td.lost());
+        self.land(Ended::Cycle(end));
+    }
+
+    fn cancelled(&mut self) {
+        let td = MonitorTeardown {
+            op: &self.op,
+            state: self.state.as_ref(),
+        };
+        let end = Err(td.cancelled());
         self.land(Ended::Cycle(end));
     }
 }

@@ -6442,6 +6442,7 @@ pub(crate) mod tests {
                 true
             }
             fn closed(&mut self) {}
+            fn cancelled(&mut self) {}
         }
         let (circuit, _) = fresh_router();
         let Circuit {

@@ -145,6 +145,9 @@ enum Life {
     /// The cycle is gone: what it never took is discarded, and so is what
     /// arrives later.
     Abandoned,
+    /// The subscriber stopped: what the step never took is discarded, and
+    /// the step is told once the fence reaches it.
+    Cancelled,
 }
 
 impl Inner {
@@ -242,6 +245,9 @@ pub(crate) trait Deliver: Send {
     /// The routing slot closed behind the last frame handed on: the cycle
     /// has lost its circuit.
     fn closed(&mut self);
+
+    /// The subscriber stopped the cycle ([`MonitorBacklog::cancel`]).
+    fn cancelled(&mut self);
 }
 
 /// What the fence takes for one ready entry.
@@ -249,6 +255,7 @@ enum Next {
     Frame { frame: Frame, then_closed: bool },
     Closed,
     Abandoned,
+    Cancelled,
 }
 
 /// Bounded, tail-squashing backlog for one MONITOR IOID.
@@ -343,6 +350,28 @@ impl MonitorBacklog {
         }
     }
 
+    /// The subscriber stopped: what is queued is discarded, and the step is
+    /// told after the frame the fence may be handing it now, so no update of
+    /// the cycle reaches the subscriber after the end.
+    fn cancel(self: &Arc<Self>) {
+        let queued = {
+            let mut g = self.inner.lock();
+            if !matches!(g.life, Life::Open | Life::Closed) {
+                return;
+            }
+            g.life = Life::Cancelled;
+            let queued = std::mem::take(&mut g.q);
+            g.publish_depth();
+            match g.taker {
+                Taker::Fence => self.fence.append(Arc::clone(self)),
+                Taker::Cycle => self.notify.notify_one(),
+            }
+            queued
+        };
+        drop(queued);
+        self.fence.flush();
+    }
+
     /// The cycle is gone: what it never took, and what arrives later, is
     /// discarded, and its step is never run again.
     fn abandon(&self) {
@@ -386,6 +415,7 @@ impl MonitorBacklog {
             }
             match (frame, &g.life) {
                 (_, Life::Abandoned) => Next::Abandoned,
+                (_, Life::Cancelled) => Next::Cancelled,
                 (Some(frame), life) => Next::Frame {
                     frame,
                     then_closed: matches!(life, Life::Closed) && g.q.is_empty(),
@@ -412,6 +442,10 @@ impl MonitorBacklog {
             }
             Next::Closed => {
                 step.closed();
+                true
+            }
+            Next::Cancelled => {
+                step.cancelled();
                 true
             }
             Next::Abandoned => true,
@@ -500,6 +534,11 @@ impl MonitorStream {
     pub(crate) fn attach(&self, step: Box<dyn Deliver>, on: &DeliveryTask) {
         on.run_fence(&self.0.fence);
         self.0.attach(step);
+    }
+
+    /// See [`MonitorBacklog::cancel`].
+    pub(crate) fn cancel(&self) {
+        self.0.cancel();
     }
 
     #[cfg(test)]
@@ -880,6 +919,10 @@ mod tests {
         fn closed(&mut self) {
             self.log.0.lock().push(format!("{} closed", self.name));
         }
+
+        fn cancelled(&mut self) {
+            self.log.0.lock().push(format!("{} cancelled", self.name));
+        }
     }
 
     /// Poll `f` once: is it ready?
@@ -1010,6 +1053,7 @@ mod tests {
                 true
             }
             fn closed(&mut self) {}
+            fn cancelled(&mut self) {}
         }
         let fence = DeliveryFence::new();
         let woken = Arc::new(Woken::default());
@@ -1128,6 +1172,7 @@ mod tests {
                 true
             }
             fn closed(&mut self) {}
+            fn cancelled(&mut self) {}
         }
         let fence = DeliveryFence::new();
         let (sink, q) = armed_on(&fence, 4, false);
@@ -1146,6 +1191,62 @@ mod tests {
         sink.push(data(&["a"], (2, 0, 0)));
         fence.hand_on_ready();
         assert_eq!(handed.load(Ordering::Relaxed), 1);
+    }
+
+    /// A cancelled backlog tells its step once, discarding what it held and
+    /// what arrives after.
+    #[test]
+    fn a_cancelled_backlog_tells_its_step_once_without_what_it_held() {
+        let fence = DeliveryFence::new();
+        let log = Log::default();
+        let (sink, q) = armed_on(&fence, 4, false);
+        q.attach_unrun(log.step("q"));
+        sink.push(data(&["a"], (1, 0, 0)));
+        q.cancel();
+        sink.push(data(&["a"], (2, 0, 0)));
+        drop(sink);
+        fence.hand_on_ready();
+        assert_eq!(log.taken(), ["q cancelled"]);
+        fence.hand_on_ready();
+        assert!(log.taken().is_empty(), "cancelled is told once");
+    }
+
+    /// A stop issued while the step hands an update on is told after that
+    /// update, and nothing queued behind it follows.
+    #[test]
+    fn a_cancel_while_the_step_runs_is_told_after_its_update() {
+        struct CancelsStream {
+            stream: Arc<Mutex<Option<MonitorStream>>>,
+            log: Log,
+        }
+        impl Deliver for CancelsStream {
+            fn deliver(&mut self, frame: &Frame) -> bool {
+                if let Some(stream) = &*self.stream.lock() {
+                    stream.cancel();
+                }
+                let (_, a, _, _) = read(frame);
+                self.log.0.lock().push(format!("q {a}"));
+                true
+            }
+            fn closed(&mut self) {}
+            fn cancelled(&mut self) {
+                self.log.0.lock().push("q cancelled".into());
+            }
+        }
+        let fence = DeliveryFence::new();
+        let log = Log::default();
+        let (sink, q) = armed_on(&fence, 4, false);
+        let stream = Arc::new(Mutex::new(None));
+        q.attach_unrun(Box::new(CancelsStream {
+            stream: stream.clone(),
+            log: log.clone(),
+        }));
+        *stream.lock() = Some(q);
+        sink.push(data(&["a"], (1, 0, 0)));
+        sink.push(data(&["a"], (2, 0, 0)));
+        fence.hand_on_ready();
+        fence.hand_on_ready();
+        assert_eq!(log.taken(), ["q 1", "q cancelled"]);
     }
 
     /// The reader wakes the fence's task once per read, not per frame, and
@@ -1237,6 +1338,7 @@ mod tests {
                 true
             }
             fn closed(&mut self) {}
+            fn cancelled(&mut self) {}
         }
 
         let pool = super::super::channel::ConnectionPool::new();

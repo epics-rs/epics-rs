@@ -4231,6 +4231,7 @@ mod tests {
                 true
             }
             fn closed(&mut self) {}
+            fn cancelled(&mut self) {}
         }
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let fence = DeliveryFence::new();

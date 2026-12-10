@@ -366,8 +366,11 @@ struct Shared {
     chan: OnceLock<Arc<dyn ClientChannel>>,
     state: Mutex<State>,
     /// libca's `cbMutex`, per channel: held across every callback, and taken
-    /// by destroy and monitor-off, so none runs once they return. Reentrant,
-    /// so a callback may destroy its own channel.
+    /// by destroy and monitor-off, so none runs once they return. A get or
+    /// put callback leaves `pending` in the hold that runs it, and a
+    /// disconnect fails what is left and tells the handler in one hold, so
+    /// the handler never hears of it between the two. Reentrant, so a
+    /// callback may destroy its own channel.
     callback: ReentrantMutex<()>,
 }
 
@@ -387,6 +390,7 @@ impl Shared {
     /// and put with `ECA_DISCONN`, in the order they were made
     /// (`cac::disconnectAllIO`), then calls the handler.
     fn connection_change(&self, connect: Option<u32>, conn: &dyn Fn(Option<u32>)) {
+        let _cb = self.callback.lock();
         let up = connect.is_some();
         let mut lost: Vec<_> = {
             let mut st = self.state.lock();
@@ -440,6 +444,10 @@ impl Shared {
     /// The server's answer to request `id`, unless a disconnect or destroy
     /// took the request first.
     fn complete(&self, id: u64, result: Result<Option<Snapshot>, String>) {
+        if !self.is_pending(id) {
+            return;
+        }
+        let _cb = self.callback.lock();
         let (pending, connected) = {
             let mut st = self.state.lock();
             (st.pending.remove(&id), st.connected)
@@ -1196,6 +1204,60 @@ mod tests {
         var.shared.connection_change(None, &|_| {});
         var.shared.complete(id, Ok(None));
         assert_eq!(*log.lock(), ["get Minor Virtual circuit disconnect"]);
+    }
+
+    /// A put's failure that comes in while the client's thread is reporting
+    /// the disconnect waits for it, and the report fails the put first: the
+    /// handler never hears of the disconnect ahead of the put's callback.
+    #[test]
+    fn a_completion_racing_the_disconnect_runs_before_the_handler() {
+        let (var, _rx) = var();
+        let log = Log::default();
+        let id = accept(&var, PvEventType::Put, &log, "put");
+        let reporting = var.shared.callback.lock();
+        let shared = var.shared.clone();
+        let (returned, completed) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            shared.complete(id, Err(CaError::Disconnected.to_string()));
+            let _ = returned.send(());
+        });
+        // absence-window: a completion waiting on the report gives no sign.
+        let early = completed.recv_timeout(SETTLE);
+        assert!(early.is_err(), "completed inside the report");
+        let conn_log = log.clone();
+        var.shared.connection_change(None, &move |connect| {
+            conn_log.lock().push(format!("conn {}", connect.is_some()))
+        });
+        drop(reporting);
+        completed
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the completion returned");
+        assert_eq!(
+            *log.lock(),
+            ["put Minor Virtual circuit disconnect", "conn false"]
+        );
+    }
+
+    /// The answer to a request a disconnect already failed returns without
+    /// waiting for a handler that is running.
+    #[test]
+    fn a_completion_of_a_taken_request_does_not_wait_for_a_handler() {
+        let (var, _rx) = var();
+        let log = Log::default();
+        let id = accept(&var, PvEventType::Put, &log, "put");
+        var.shared.connection_change(None, &|_| {});
+        let running = var.shared.callback.lock();
+        let shared = var.shared.clone();
+        let (returned, completed) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            shared.complete(id, Ok(None));
+            let _ = returned.send(());
+        });
+        completed
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("returned while the handler runs");
+        drop(running);
+        assert_eq!(*log.lock(), ["put Minor Virtual circuit disconnect"]);
     }
 
     #[test]

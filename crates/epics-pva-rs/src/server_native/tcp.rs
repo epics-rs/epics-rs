@@ -4694,30 +4694,82 @@ struct SrvTx {
 /// thread and freed on another, which glibc serialises on the allocating
 /// thread's arena lock.
 #[derive(Default)]
-struct FrameBufs(parking_lot::Mutex<Vec<Vec<u8>>>);
+struct FrameBufs(parking_lot::Mutex<KeptBufs>);
 
-impl FrameBufs {
-    /// Buffers kept, each of at most [`FRAME_BUF_CAPACITY`] bytes.
-    const KEPT: usize = 4;
+#[derive(Default)]
+struct KeptBufs {
+    bufs: Vec<Vec<u8>>,
+    /// The capacity of `bufs`, at most [`FRAME_BUFS_KEPT_BYTES`].
+    bytes: usize,
+    /// Buffers taken since the writer last handed its written ones back.
+    taken: usize,
+    /// The largest burst of replies between two writes in this period.
+    peak: usize,
+    /// The most buffers kept: the last period's peak, or this one's once
+    /// larger.
+    keep: usize,
+}
 
-    fn take(&self) -> Vec<u8> {
-        self.0.lock().pop().unwrap_or_default()
+impl KeptBufs {
+    fn pop(&mut self) -> Option<Vec<u8>> {
+        let buf = self.bufs.pop()?;
+        self.bytes -= buf.capacity();
+        Some(buf)
     }
 
-    fn give(&self, mut buf: Vec<u8>) {
-        if buf.capacity() == 0 || buf.capacity() > FRAME_BUF_CAPACITY {
-            return;
-        }
-        buf.clear();
+    fn push(&mut self, buf: Vec<u8>) {
+        self.bytes += buf.capacity();
+        self.bufs.push(buf);
+    }
+}
+
+impl FrameBufs {
+    fn take(&self) -> Vec<u8> {
         let mut kept = self.0.lock();
-        if kept.len() < Self::KEPT {
-            kept.push(buf);
+        kept.taken += 1;
+        kept.pop().unwrap_or_default()
+    }
+
+    /// Keep the buffers of a write for the replies that follow, as many as
+    /// the largest burst of replies between two writes has needed lately and
+    /// at most [`FRAME_BUFS_KEPT_BYTES`] in all. A buffer over
+    /// [`FRAME_BUF_CAPACITY`] is not kept.
+    fn give(&self, written: impl IntoIterator<Item = Vec<u8>>) {
+        let mut kept = self.0.lock();
+        kept.peak = kept.peak.max(kept.taken).min(WRITER_PASS_FRAMES);
+        kept.keep = kept.keep.max(kept.peak);
+        kept.taken = 0;
+        let fit = written
+            .into_iter()
+            .filter(|buf| (1..=FRAME_BUF_CAPACITY).contains(&buf.capacity()));
+        for mut buf in fit {
+            if kept.bufs.len() >= kept.keep {
+                break;
+            }
+            if kept.bytes + buf.capacity() <= FRAME_BUFS_KEPT_BYTES {
+                buf.clear();
+                kept.push(buf);
+            }
+        }
+    }
+
+    /// End a period of the writer's inactivity deadline: keep only as many
+    /// buffers as its largest burst needed, so a connection that sent no
+    /// reply for a whole period keeps none.
+    fn end_period(&self) {
+        let mut kept = self.0.lock();
+        kept.keep = std::mem::take(&mut kept.peak);
+        while kept.bufs.len() > kept.keep {
+            kept.pop();
         }
     }
 }
 
 /// The largest buffer [`FrameBufs`] keeps.
 const FRAME_BUF_CAPACITY: usize = 4 * 1024;
+
+/// The most bytes [`FrameBufs`] keeps for one connection.
+const FRAME_BUFS_KEPT_BYTES: usize = 2 * FRAME_BUF_CAPACITY;
 
 /// Where a [`SrvTx`]'s frames go.
 #[derive(Clone, Copy)]
@@ -5185,6 +5237,7 @@ struct WriteBatch {
     wire: WireBatch,
     lens: Vec<usize>,
     held: Option<TxBytes>,
+    spent: Vec<Vec<u8>>,
     bufs: Arc<FrameBufs>,
 }
 
@@ -5201,12 +5254,15 @@ impl WriteBatch {
             wire: WireBatch::default(),
             lens: Vec::new(),
             held: None,
+            spent: Vec::new(),
             bufs,
         }
     }
 
     fn reset(&mut self) {
-        self.bufs.give(self.wire.clear());
+        let run = self.wire.clear();
+        self.bufs
+            .give(std::iter::once(run).chain(self.spent.drain(..)));
         self.lens.clear();
     }
 
@@ -5251,9 +5307,7 @@ impl WriteBatch {
             None => self.held = Some(bytes),
         }
         self.lens.push(frame.len());
-        if let Some(spent) = self.wire.push(frame.head, frame.body) {
-            self.bufs.give(spent);
-        }
+        self.spent.extend(self.wire.push(frame.head, frame.body));
     }
 
     #[cfg(test)]
@@ -5804,6 +5858,7 @@ pub(super) async fn handle_connection_io(
                 },
                 _ = queues.subscribers.drive() => None,
                 _ = idle_deadline.as_mut() => {
+                    batch.bufs.end_period();
                     let silent = Duration::from_nanos(
                         writer_clock
                             .now_nanos()
@@ -26228,13 +26283,13 @@ mod tx_byte_budget_tests {
         assert_eq!(budget.sem.available_permits(), 1024 - 1 - 10);
     }
 
-    /// Replies the writer has written leave their buffers for the
-    /// connection's next replies, whether the batch adopted one as its run or
-    /// copied it in, so a steady stream of replies allocates nothing where
-    /// the op runs for the writer's thread to free. A run grown past
-    /// `FRAME_BUF_CAPACITY` is not kept.
+    /// The replies of a burst are encoded into the buffers of the last burst
+    /// the writer wrote, so a steady stream of bursts allocates nothing where
+    /// the ops run for the writer's thread to free. Frames the writer hands
+    /// back that no reply took, as a MONITOR update's, are kept only up to the
+    /// largest burst, and a buffer past `FRAME_BUF_CAPACITY` not at all.
     #[epics_macros_rs::epics_test]
-    async fn a_written_reply_leaves_its_buffer_for_the_next() {
+    async fn a_burst_of_replies_reuses_the_buffers_of_the_last() {
         let (tx, rx, _budget, subscribers) = SrvTx::channel(256, 1 << 20);
         let mut queues = WriterQueues::new(rx, subscribers);
         let mut batch = WriteBatch::new(tx.bufs.clone());
@@ -26243,37 +26298,142 @@ mod tx_byte_budget_tests {
             payload.resize(PvaHeader::SIZE + len, 7);
             payload.seal(true, ByteOrder::Little, Command::Put.code())
         };
-        let mut round = async |replies: [Vec<u8>; 2]| {
-            for r in replies {
-                tx.send(r).await.expect("the writer queue is open");
+        let kept = || tx.bufs.0.lock().bufs.len();
+        let mut write = async |frames: Vec<Vec<u8>>| {
+            let n = frames.len();
+            for f in frames {
+                tx.send(f).await.expect("the writer queue is open");
             }
             let first = queues.rx.try_recv().ok();
             queues.fill(first, &mut batch).await;
-            assert_eq!(batch.frames().len(), 2, "one write takes both replies");
+            assert_eq!(batch.frames().len(), n, "one write takes the burst");
             let written = batch.write_to(&mut tokio::io::sink(), None).await;
             assert!(matches!(written, Ok(Ok(()))));
             batch.reset();
         };
+        const BURST: usize = 6;
 
-        round([reply(56), reply(56)]).await;
+        write((0..BURST).map(|_| reply(40)).collect()).await;
+        let mut burst = Vec::with_capacity(BURST);
         let before = crate::test_alloc::this_thread();
-        let replies = [reply(56), reply(56)];
-        let allocated = crate::test_alloc::this_thread() - before;
-        assert_eq!(
-            allocated, 0,
-            "two replies after a written pair allocate nothing"
-        );
-        round(replies).await;
+        burst.extend((0..BURST).map(|_| reply(40)));
+        assert_eq!(crate::test_alloc::this_thread() - before, 0);
+        write(burst).await;
+        assert_eq!(kept(), BURST);
 
-        round([reply(3000), reply(3000)]).await;
+        write((0..2 * BURST).map(|_| vec![0; 64]).collect()).await;
+        assert_eq!(kept(), BURST, "frames no reply took keep no more");
+
+        write(vec![reply(3000), reply(3000)]).await;
         assert!(
             tx.bufs
                 .0
                 .lock()
+                .bufs
                 .iter()
                 .all(|b| b.capacity() <= FRAME_BUF_CAPACITY),
             "a run past the cap is not kept"
         );
+    }
+
+    /// The buffers kept follow the bursts of the writer's last deadline
+    /// period: a spike is given back at the end of the period after it, and
+    /// a period with no reply leaves none.
+    #[epics_macros_rs::epics_test]
+    async fn the_kept_buffers_follow_the_last_period_s_bursts() {
+        let (tx, rx, _budget, subscribers) = SrvTx::channel(256, 1 << 20);
+        let mut queues = WriterQueues::new(rx, subscribers);
+        let mut batch = WriteBatch::new(tx.bufs.clone());
+        let replies = |n: usize| -> Vec<Vec<u8>> {
+            (0..n)
+                .map(|_| {
+                    let mut payload = tx.frame();
+                    payload.resize(PvaHeader::SIZE + 40, 7);
+                    payload.seal(true, ByteOrder::Little, Command::Put.code())
+                })
+                .collect()
+        };
+        let kept = || tx.bufs.0.lock().bufs.len();
+        let mut write = async |frames: Vec<Vec<u8>>| {
+            for f in frames {
+                tx.send(f).await.expect("the writer queue is open");
+            }
+            let first = queues.rx.try_recv().ok();
+            queues.fill(first, &mut batch).await;
+            let written = batch.write_to(&mut tokio::io::sink(), None).await;
+            assert!(matches!(written, Ok(Ok(()))));
+            batch.reset();
+        };
+        const SPIKE: usize = 24;
+        const BURST: usize = 4;
+
+        write(replies(SPIKE)).await;
+        tx.bufs.end_period();
+        assert_eq!(kept(), SPIKE, "the period of the spike keeps it");
+
+        write(replies(BURST)).await;
+        assert_eq!(kept(), SPIKE);
+        tx.bufs.end_period();
+        assert_eq!(kept(), BURST, "the next period keeps its own largest burst");
+
+        tx.bufs.end_period();
+        assert_eq!(kept(), 0, "a period with no reply keeps none");
+
+        write(replies(BURST)).await;
+        assert_eq!(kept(), BURST, "a burst is kept again at once");
+    }
+
+    /// A burst of replies too large to keep whole keeps buffers up to
+    /// `FRAME_BUFS_KEPT_BYTES`, and the bytes counted are the bytes held
+    /// after each write and each period's end.
+    #[epics_macros_rs::epics_test]
+    async fn the_kept_buffers_stay_within_the_byte_cap() {
+        let (tx, rx, _budget, subscribers) = SrvTx::channel(256, 1 << 20);
+        let mut queues = WriterQueues::new(rx, subscribers);
+        let mut batch = WriteBatch::new(tx.bufs.clone());
+        let replies = |n: usize, len: usize| -> Vec<Vec<u8>> {
+            (0..n)
+                .map(|_| {
+                    let mut payload = tx.frame();
+                    payload.resize(PvaHeader::SIZE + len, 7);
+                    payload.seal(true, ByteOrder::Little, Command::Put.code())
+                })
+                .collect()
+        };
+        let kept = || {
+            let kept = tx.bufs.0.lock();
+            assert_eq!(
+                kept.bytes,
+                kept.bufs.iter().map(Vec::capacity).sum::<usize>(),
+                "the bytes counted are the bytes held"
+            );
+            (kept.bufs.len(), kept.bytes)
+        };
+        let mut write = async |frames: Vec<Vec<u8>>| {
+            for f in frames {
+                tx.send(f).await.expect("the writer queue is open");
+            }
+            let first = queues.rx.try_recv().ok();
+            queues.fill(first, &mut batch).await;
+            let written = batch.write_to(&mut tokio::io::sink(), None).await;
+            assert!(matches!(written, Ok(Ok(()))));
+            batch.reset();
+        };
+        const BURST: usize = 6;
+        const LARGE: usize = 3000;
+        const { assert!(BURST * (PvaHeader::SIZE + LARGE) > FRAME_BUFS_KEPT_BYTES) };
+
+        write(replies(BURST, LARGE)).await;
+        let (count, bytes) = kept();
+        assert!(bytes <= FRAME_BUFS_KEPT_BYTES);
+        assert_eq!(count, FRAME_BUFS_KEPT_BYTES / (PvaHeader::SIZE + LARGE));
+
+        write(replies(BURST, 40)).await;
+        assert!(kept().1 <= FRAME_BUFS_KEPT_BYTES);
+        tx.bufs.end_period();
+        kept();
+        tx.bufs.end_period();
+        assert_eq!(kept(), (0, 0), "a period with no reply keeps none");
     }
 
     /// A raw MONITOR forward of a 1 MiB body, queued between small frames,

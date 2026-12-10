@@ -219,7 +219,11 @@ creation match against the client's address, so `DENY FROM host`
 withholds a name from that host only; host names resolve when the file
 loads. `ALIAS` maps the downstream name to the upstream name for every
 operation, and the upstream cache is keyed by the upstream name. A
-refused name never opens an upstream channel.
+refused name never opens an upstream channel. Before any pvlist reads a
+name, with a pvlist or without, the gateway refuses an empty name and one
+holding a newline, a deliberate deviation: no EPICS name carries either,
+and p4p's answers for them turn on its regex quirks (the pattern it joins
+from no `DENY`, a single grant's empty match, `$` before a final newline).
 
 A PUT granted by an ACF `TRAPWRITE` rule writes one line in p4p's
 format (`pvxs_gw.cpp`) before it is forwarded, with `-> value` when the

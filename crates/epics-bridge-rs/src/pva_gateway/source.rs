@@ -571,10 +571,13 @@ impl SourcePolicy {
         self.rights.changed();
     }
 
-    /// The upstream name `name` forwards to, or `None` when the pvlist
-    /// refuses it to `peer`. Paths that carry no peer match host-less, so
-    /// only global `DENY` rules apply there.
+    /// The upstream name `name` forwards to, or `None` when the gateway or
+    /// the pvlist refuses it to `peer`. Paths that carry no peer match
+    /// host-less, so only global `DENY` rules apply there.
     fn upstream_of<'a>(&self, name: &'a [u8], peer: Option<SocketAddr>) -> Option<Cow<'a, str>> {
+        if !answerable(name) {
+            return None;
+        }
         let pvlist = self.pvlist.load();
         let Some(list) = pvlist.as_deref() else {
             return upstream_name(name).map(Cow::Borrowed);
@@ -588,6 +591,9 @@ impl SourcePolicy {
 
     /// [`Self::upstream_of`], matched on [`MatchLane`].
     async fn admit<'a>(&self, name: &'a [u8], peer: Option<SocketAddr>) -> Option<Cow<'a, str>> {
+        if !answerable(name) {
+            return None;
+        }
         let Some(list) = self.pvlist.load_full() else {
             return upstream_name(name).map(Cow::Borrowed);
         };
@@ -1134,6 +1140,15 @@ fn refuse_unwritable(checked: &AccessChecked, ctx: &ChannelContext) -> Result<()
         "pva-gateway: PUT denied by gateway ACF"
     );
     Err(super::error::put_denied())
+}
+
+/// Whether the gateway answers for `name` at all, before any pvlist reads
+/// it: not for an empty name, nor one holding a newline. No EPICS name
+/// carries either, and Python's `re` treats `\n` alone specially, so
+/// p4p's answers for them hinge on its regex quirks (the pattern it joins
+/// from no DENY, a single grant's empty match, `$` before a final newline).
+fn answerable(name: &[u8]) -> bool {
+    !name.is_empty() && !name.contains(&b'\n')
 }
 
 fn upstream_name(name: &[u8]) -> Option<&str> {
@@ -3422,6 +3437,34 @@ ASG(LOCKED) {
                 .as_deref(),
             Some("GW:PV")
         );
+    }
+
+    /// The gateway answers no empty name and no name holding a newline,
+    /// with a pvlist that would serve them or none, for a peer or none.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_empty_name_or_one_holding_a_newline_is_refused_before_the_pvlist() {
+        let src = make_source();
+        let peer: SocketAddr = "10.9.9.9:40000".parse().unwrap();
+        for list in [
+            None,
+            pvlist("(?s:.*) ALLOW\n"),
+            pvlist("(?s:(.*)) ALIAS PFX:\\1\nQQQ ALLOW\nX DENY\n"),
+        ] {
+            let served = list.is_some();
+            src.set_pvlist(list);
+            for name in [&b""[..], b"\n", b"A\n", b"A\nB"] {
+                assert_eq!(src.upstream_of(name, Some(peer)), None, "{name:?} {served}");
+                assert_eq!(src.upstream_of(name, None), None, "{name:?} {served}");
+                assert_eq!(
+                    src.admitted(name, Some(peer)).await,
+                    None,
+                    "{name:?} {served}"
+                );
+            }
+            assert!(src.upstream_of(b"A", Some(peer)).is_some(), "{served}");
+            assert!(src.admitted(b"A", Some(peer)).await.is_some(), "{served}");
+        }
     }
 
     /// An ALIAS sends the downstream name upstream under the rule's

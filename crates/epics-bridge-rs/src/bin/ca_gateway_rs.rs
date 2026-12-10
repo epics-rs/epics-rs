@@ -381,9 +381,8 @@ fn main() -> ExitCode {
     };
     // Multi-thread flavor even at one worker, so `block_on_sync` works from
     // runtime tasks.
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
+    let runtime = match epics_base_rs::runtime::task::ioc_runtime_builder()
         .worker_threads(workers.get())
-        .enable_all()
         .build()
     {
         Ok(rt) => rt,

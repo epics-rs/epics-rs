@@ -8,13 +8,16 @@ use epics_base_rs::runtime::task::ThreadPriority;
 
 use crate::pvlist::{PolicyHost, PvList, PvListMatch};
 
+/// The band of the runtime workers a gateway serves from
+/// (`ioc_runtime_builder`), which wait on this thread to admit a name: on a
+/// FIFO policy a thread below them runs only while every worker idles.
+const BAND: ThreadPriority = ThreadPriority::CaServerLow;
+
 #[cfg(all(feature = "ca-gateway", tokio_backend))]
-static CA_GATEWAY: OffloadPool =
-    OffloadPool::with_max_workers("caGwPvlist", ThreadPriority::Low, 1);
+static CA_GATEWAY: OffloadPool = OffloadPool::with_max_workers("caGwPvlist", BAND, 1);
 
 #[cfg(feature = "pva-gateway")]
-static PVA_GATEWAY: OffloadPool =
-    OffloadPool::with_max_workers("pvaGwPvlist", ThreadPriority::Low, 1);
+static PVA_GATEWAY: OffloadPool = OffloadPool::with_max_workers("pvaGwPvlist", BAND, 1);
 
 /// A gateway's pvlist matches, one at a time on a thread of their own, so a
 /// long pvlist never holds the threads that read search datagrams, and each
@@ -94,5 +97,47 @@ impl Held {
     /// The matches waiting behind the hold.
     pub(crate) fn waiting(&self) -> usize {
         self.lane.queue_depth().0
+    }
+}
+
+#[cfg(all(test, tokio_backend))]
+mod tests {
+    use super::*;
+    use crate::pvlist::{PvListSyntax, parse_pvlist};
+    use epics_base_rs::runtime::task::{ioc_runtime_builder, thread_by_name};
+
+    /// `lane`'s thread, `thread`, runs at or above the band of the workers
+    /// that wait on it.
+    fn assert_at_the_workers_band(lane: MatchLane, thread: &str) {
+        let rt = ioc_runtime_builder()
+            .worker_threads(1)
+            .thread_name("gwLaneBand")
+            .build()
+            .unwrap();
+        rt.block_on(rt.spawn(async {})).unwrap();
+        let workers = thread_by_name("gwLaneBand")
+            .expect("the worker is listed")
+            .epics_priority();
+        let list = Arc::new(parse_pvlist(".* ALLOW\n", PvListSyntax::P4P).unwrap());
+        rt.block_on(lane.match_name(list, "LANE:BAND", None));
+        let band = thread_by_name(thread)
+            .expect("the lane's thread is listed")
+            .epics_priority();
+        assert!(
+            band >= workers,
+            "{thread} at {band}, its workers at {workers}"
+        );
+    }
+
+    #[cfg(feature = "ca-gateway")]
+    #[test]
+    fn the_ca_lane_runs_at_the_workers_band() {
+        assert_at_the_workers_band(MatchLane::ca_gateway(), "caGwPvlist 0");
+    }
+
+    #[cfg(feature = "pva-gateway")]
+    #[test]
+    fn the_pva_lane_runs_at_the_workers_band() {
+        assert_at_the_workers_band(MatchLane::pva_gateway(), "pvaGwPvlist 0");
     }
 }

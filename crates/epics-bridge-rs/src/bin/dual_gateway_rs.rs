@@ -922,9 +922,8 @@ where
 /// runtime tasks.
 #[cfg(tokio_backend)]
 fn half_runtime(workers: NonZeroUsize) -> std::io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_multi_thread()
+    epics_base_rs::runtime::task::ioc_runtime_builder()
         .worker_threads(workers.get())
-        .enable_all()
         .build()
 }
 

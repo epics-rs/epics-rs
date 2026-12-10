@@ -256,7 +256,6 @@ struct Parked {
     /// The upstream PV the channel searches for.
     upstream: RecordName,
     channel: Arc<CaChannel>,
-    events: broadcast::Receiver<ConnectionEvent>,
 }
 
 /// One upstream subscription: the long-lived [`CaChannel`] is shared
@@ -847,10 +846,12 @@ async fn current_rights(channel: &CaChannel) -> Option<AccessRights> {
 /// `camessage.c:1180/1201`; `nciu.cpp:170-177` clears them at a
 /// disconnect), from a receiver taken with the channel. A `Connected` with
 /// none since the last `Disconnected`, which only a lag leaves, asks
-/// `resync` ([`current_rights`]), as a lag does. `None` once the client is
-/// gone.
+/// `resync` ([`current_rights`]), as a lag does; so does a receiver taken
+/// `late`, after the channel's search began, which may have missed the
+/// connect. `None` once the client is gone.
 async fn connect_rights<F>(
     rx: &mut broadcast::Receiver<ConnectionEvent>,
+    late: bool,
     resync: impl Fn() -> F,
 ) -> Option<AccessRights>
 where
@@ -858,8 +859,15 @@ where
 {
     // Rights since the last `Disconnected`, which a following `Connected` owns.
     let mut held = None;
+    let mut lost = late;
     loop {
-        let lost = match rx.recv().await {
+        if lost {
+            match resync().await {
+                Some(rights) => return Some(rights),
+                None => held = None,
+            }
+        }
+        lost = match rx.recv().await {
             Ok(ConnectionEvent::Connected) => match held {
                 Some(rights) => return Some(rights),
                 None => true,
@@ -877,12 +885,6 @@ where
             Err(broadcast::error::RecvError::Lagged(_)) => true,
             Err(broadcast::error::RecvError::Closed) => return None,
         };
-        if lost {
-            match resync().await {
-                Some(rights) => return Some(rights),
-                None => held = None,
-            }
-        }
     }
 }
 
@@ -2084,14 +2086,17 @@ impl UpstreamManager {
         // direct PUT/GET. Stored as Arc so the lifecycle guard fires
         // exactly once when the subscription is dropped.
         // The receiver is taken with the channel, before its search starts:
-        // a connect that wins the race publishes its rights only once.
-        let (channel, mut conn_rx) = match parked {
-            Some(Parked {
-                channel, events, ..
-            }) => (channel, events),
+        // a connect that wins the race publishes its rights only once. A
+        // parked channel's is taken now, so the task never replays what the
+        // channel did while parked.
+        let (channel, mut conn_rx, late) = match parked {
+            Some(Parked { channel, .. }) => {
+                let events = channel.connection_events();
+                (channel, events, true)
+            }
             None => {
                 let (channel, events) = self.client.create_channel_with_events(upstream_name, 0);
-                (Arc::new(channel), events)
+                (Arc::new(channel), events, false)
             }
         };
 
@@ -2109,7 +2114,7 @@ impl UpstreamManager {
         let connected = match channel.wait_connected(self.connect_timeout).await {
             Ok(()) => epics_base_rs::runtime::task::timeout(
                 self.connect_timeout,
-                connect_rights(&mut conn_rx, || current_rights(&channel)),
+                connect_rights(&mut conn_rx, late, || current_rights(&channel)),
             )
             .await
             .ok()
@@ -2137,7 +2142,6 @@ impl UpstreamManager {
                     Parked {
                         upstream: upstream_name.into(),
                         channel,
-                        events: conn_rx,
                     },
                 );
                 return Err(BridgeError::PutRejected(format!(
@@ -3245,7 +3249,7 @@ mod tests {
             send_all(&tx, &events);
             let got = tokio::time::timeout(
                 bound,
-                connect_rights(&mut rx, || async { panic!("no lag, no resync") }),
+                connect_rights(&mut rx, false, || async { panic!("no lag, no resync") }),
             )
             .await
             .expect("bounded");
@@ -3258,7 +3262,17 @@ mod tests {
         send_all(&tx, &[granted, Disconnected, Connected]);
         let got = tokio::time::timeout(
             bound,
-            connect_rights(&mut rx, || async { Some(rights(true, false)) }),
+            connect_rights(&mut rx, false, || async { Some(rights(true, false)) }),
+        )
+        .await
+        .expect("bounded");
+        assert_eq!(got.map(|r| (r.read, r.write)), Some((true, false)));
+
+        // Taken late from a connected channel: the resync's, with nothing sent.
+        let (_tx, mut rx) = broadcast::channel(16);
+        let got = tokio::time::timeout(
+            bound,
+            connect_rights(&mut rx, true, || async { Some(rights(true, false)) }),
         )
         .await
         .expect("bounded");
@@ -3281,7 +3295,7 @@ mod tests {
         send_all(&tx, &flap);
         let got = tokio::time::timeout(
             bound,
-            connect_rights(&mut rx, || async { Some(rights(true, false)) }),
+            connect_rights(&mut rx, false, || async { Some(rights(true, false)) }),
         )
         .await
         .expect("bounded");
@@ -3295,7 +3309,7 @@ mod tests {
         // backlog is read and the wait is for it.
         let (tx, mut rx) = broadcast::channel(16);
         send_all(&tx, &[Disconnected; 18]);
-        let mut got = Box::pin(connect_rights(&mut rx, || async { None }));
+        let mut got = Box::pin(connect_rights(&mut rx, false, || async { None }));
         let early = std::future::poll_fn(|cx| std::task::Poll::Ready(got.as_mut().poll(cx))).await;
         assert!(early.is_pending(), "no connect yet");
         send_all(
@@ -6226,6 +6240,64 @@ ASG(NewGroup) {
                 .state(),
             crate::ca_gateway::PvState::Inactive
         );
+
+        mgr.shutdown().await;
+    }
+
+    /// A kept channel whose upstream booted and rebooted twice while it was
+    /// kept serves the name with the PV its reuse registers: what it saw
+    /// while kept is not replayed, as a death that would remove that PV.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_channel_rebooted_twice_keeps_the_pv_its_reuse_registers() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let name = "Reboot:pv";
+        let upstream_db = Arc::new(PvDatabase::new());
+        let upstream = CaServer::from_parts(upstream_db.clone(), 0, None, None, None)
+            .await
+            .expect("upstream CA server");
+        pin_env(upstream.udp_port());
+        tokio::spawn(async move { upstream.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let mgr = pinned_manager_full(
+            db.clone(),
+            Arc::new(RwLock::new(PvCache::new())),
+            CacheMode::Cached,
+            Duration::from_millis(300),
+        )
+        .await;
+        let search = || mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0);
+        assert!(search().await.is_err(), "upstream lacks the name");
+        let kept = mgr.parked.lock()[name.as_bytes()].channel.clone();
+        let boot = async || {
+            upstream_db
+                .add_pv(name, EpicsValue::Double(1.0))
+                .await
+                .expect("the IOC boots");
+            kept.wait_connected(fact_budget::FACT_BUDGET)
+                .await
+                .expect("the kept channel connects");
+        };
+
+        boot().await;
+        for _reboot in 0..2 {
+            upstream_db.remove_simple_pv(name).await;
+            until("the kept channel loses the IOC", || {
+                kept.native_field_type().is_err()
+            })
+            .await;
+            boot().await;
+        }
+
+        search().await.expect("the kept channel serves the name");
+        let pv = db.find_pv(name).expect("registered at the search");
+        until("the registered PV is readied or removed", || {
+            pv.is_destroyed() || !pv.is_pending()
+        })
+        .await;
+        assert!(!pv.is_destroyed(), "a replayed death removed it");
 
         mgr.shutdown().await;
     }

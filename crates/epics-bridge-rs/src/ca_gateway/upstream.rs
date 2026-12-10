@@ -253,6 +253,8 @@ type PvAclCell = Arc<ArcSwap<PvAcl>>;
 /// its channel until `inactiveDeadCleanup` deletes it (`gatePvData::death`,
 /// gatePv.cc:573-660). The name's next search answers from it.
 struct Parked {
+    /// The upstream PV the channel searches for.
+    upstream: RecordName,
     channel: Arc<CaChannel>,
     events: broadcast::Receiver<ConnectionEvent>,
 }
@@ -264,6 +266,8 @@ struct Parked {
 /// CA-gateway behaviour (cas/io/casChannel.cc) where the upstream
 /// channel is reused across the gateway's lifetime.
 struct UpstreamSubscription {
+    /// The upstream PV `channel` serves the name from.
+    upstream: RecordName,
     channel: Arc<CaChannel>,
     /// Live `.pvlist` ASG/ASL for this shadow PV, shared by-`Arc` with
     /// the read and write hook closures so a `AS`/`PVL` reload can swap
@@ -275,6 +279,8 @@ struct UpstreamSubscription {
     /// Aborted on drop (when the subscription is removed via
     /// `unsubscribe`).
     task: AbortOnDrop,
+    /// The shadow PV the task registered last.
+    shadow: Shadow,
 }
 
 /// Test seam: while held, a monitor's events wait unread in its queue.
@@ -613,6 +619,8 @@ struct Waits {
     connection: ConnectionWait,
     /// The earliest backoff deadline, and the sleep armed for it.
     retry: Option<(epics_base_rs::runtime::task::Instant, Armed<()>)>,
+    /// Ready at the task's start as at every change: the counts live on the
+    /// cache entry, which a task can take over with monitors already open.
     wants: Option<Armed<Arc<Attachments>>>,
 }
 
@@ -691,11 +699,14 @@ impl ShadowLife {
         }
     }
 
-    /// Upstream is gone and the shadow PV removed.
-    fn die(&mut self) {
-        if let Self::Registered(n, _) | Self::Alive(n, _) | Self::Pending(n, _) = *self {
-            *self = Self::Dead(n);
-        }
+    /// Upstream is gone and the shadow PV removed: the PV the life held.
+    fn die(&mut self) -> Option<Arc<ProcessVariable>> {
+        let (Self::Registered(n, pv) | Self::Alive(n, pv) | Self::Pending(n, pv)) = self else {
+            return None;
+        };
+        let (n, pv) = (*n, pv.clone());
+        *self = Self::Dead(n);
+        Some(pv)
     }
 
     /// The next life's PV registered.
@@ -730,6 +741,34 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// The shadow PV a name's subscription has registered, the only one under the
+/// name it may remove: its task registers and removes each life's PV here,
+/// and its end removes the last one once the task is gone. A PV another
+/// subscription of the name registered stays.
+#[derive(Clone, Default)]
+struct Shadow(Arc<parking_lot::Mutex<Option<Arc<ProcessVariable>>>>);
+
+impl Shadow {
+    async fn register(
+        &self,
+        db: &PvDatabase,
+        pv: ProcessVariable,
+    ) -> CaResult<Arc<ProcessVariable>> {
+        let pv = db.add_simple_pv(pv).await?;
+        *self.0.lock() = Some(pv.clone());
+        Ok(pv)
+    }
+
+    /// Remove the PV registered here if it is still the name's.
+    async fn withdraw(&self, db: &PvDatabase) {
+        let Some(pv) = self.0.lock().clone() else {
+            return;
+        };
+        db.remove_this_simple_pv(&pv).await;
+        *self.0.lock() = None;
+    }
+}
+
 /// What [`UpstreamManager::reload`] did to the cached names.
 #[cfg(tokio_backend)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -742,12 +781,52 @@ pub(crate) struct Reloaded {
 
 /// What [`UpstreamManager::conform`] did to a served name.
 #[cfg(tokio_backend)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Conformed {
     /// The pvlist no longer admits it: it is no longer served.
     Pruned,
     /// The pvlist admits it, its ASG/ASL moved when `acl_changed`.
     Kept { acl_changed: bool },
+    /// The pvlist maps the subscribed name to another upstream PV, its
+    /// match: its subscription to the old one is gone, and it is to be
+    /// subscribed anew.
+    Retargeted(PvListMatch),
+}
+
+/// A test's hold on a step: the step tells `reached` and waits on `release`.
+#[cfg(test)]
+struct Pause {
+    reached: epics_base_rs::runtime::sync::oneshot::Sender<()>,
+    release: epics_base_rs::runtime::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+impl Pause {
+    /// Arm `gate`: its next step's arrival, and its release.
+    fn arm(
+        gate: &parking_lot::Mutex<Option<Pause>>,
+    ) -> (
+        epics_base_rs::runtime::sync::oneshot::Receiver<()>,
+        epics_base_rs::runtime::sync::oneshot::Sender<()>,
+    ) {
+        let (reached, arrived) = epics_base_rs::runtime::sync::oneshot::channel();
+        let (release, released) = epics_base_rs::runtime::sync::oneshot::channel();
+        *gate.lock() = Some(Pause {
+            reached,
+            release: released,
+        });
+        (arrived, release)
+    }
+}
+
+/// Hold here while `gate` is armed.
+#[cfg(test)]
+async fn pause(gate: &parking_lot::Mutex<Option<Pause>>) {
+    let armed = gate.lock().take();
+    if let Some(Pause { reached, release }) = armed {
+        let _ = reached.send(());
+        let _ = release.await;
+    }
 }
 
 /// `ensure_subscribed` hands its channel to `reached` and waits on `release`
@@ -951,6 +1030,8 @@ struct PvTask {
     entry: Arc<RwLock<GwPvEntry>>,
     db: Arc<PvDatabase>,
     life: ShadowLife,
+    /// Where each life's PV is registered and removed.
+    shadow: Shadow,
     /// The shadow PV the last death removed, kept for its hooks; `Some`
     /// while dead.
     retired: Option<Arc<ProcessVariable>>,
@@ -1015,7 +1096,7 @@ impl PvTask {
             wants: self
                 .wants
                 .clone()
-                .map(|wants| Armed::new(wants_changed(wants))),
+                .map(|wants| Armed::new(std::future::ready(wants))),
         };
         let mut round = Round::default();
         loop {
@@ -1189,8 +1270,8 @@ impl PvTask {
             entry.set_upstream(UpstreamState::Disconnect);
             entry.clear_event_data();
         }
-        self.retired = self.db.remove_simple_pv(&self.name).await;
-        self.life.die();
+        self.shadow.withdraw(&self.db).await;
+        self.retired = self.life.die();
         self.value.monitor = None;
         self.property.monitor = None;
         self.log.monitor = None;
@@ -1577,7 +1658,7 @@ impl PvTask {
     }
 
     async fn register(&mut self, replacement: ProcessVariable) -> Option<Arc<ProcessVariable>> {
-        let pv = match self.db.add_simple_pv(replacement).await {
+        let pv = match self.shadow.register(&self.db, replacement).await {
             Ok(pv) => pv,
             Err(e) => {
                 tracing::debug!(
@@ -1745,6 +1826,13 @@ pub struct UpstreamManager {
     /// Test-only hold on the next PV's value monitor, likewise.
     #[cfg(test)]
     value_gate: parking_lot::Mutex<Option<epics_base_rs::runtime::sync::oneshot::Receiver<()>>>,
+    /// Test-only hold on the next create past its fast path, before its claim.
+    #[cfg(test)]
+    claim_gate: parking_lot::Mutex<Option<Pause>>,
+    /// Test-only hold on the next subscription's end, between its task's end
+    /// and its shadow PV's removal.
+    #[cfg(test)]
+    end_gate: parking_lot::Mutex<Option<Pause>>,
     /// Detachable handle that re-pushes `CA_PROTO_ACCESS_RIGHTS` to
     /// already-connected downstream clients. Installed via
     /// [`Self::install_access_notifier`] once the downstream `CaServer`
@@ -1844,6 +1932,10 @@ impl UpstreamManager {
             prop_gate: parking_lot::Mutex::new(None),
             #[cfg(test)]
             value_gate: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            claim_gate: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            end_gate: parking_lot::Mutex::new(None),
             access_notifier,
         })
     }
@@ -1929,6 +2021,8 @@ impl UpstreamManager {
         if self.subs.lock().contains_key(served_name) {
             return Ok(());
         }
+        #[cfg(test)]
+        pause(&self.claim_gate).await;
         // Concurrent first-create dedupe. If another task is already
         // wiring this PV up, await its end instead of running the
         // create_channel/get/subscribe work twice.
@@ -1946,6 +2040,10 @@ impl UpstreamManager {
             }
             Claim::Owner(end) => end,
         };
+        // A create that ended since the fast path subscribed it.
+        if self.subs.lock().contains_key(served_name) {
+            return Ok(());
+        }
 
         // A name whose connect missed answers from the channel it kept: a
         // dead PV is does-not-exist until that channel connects, then lives
@@ -1955,12 +2053,17 @@ impl UpstreamManager {
         let parked = {
             let mut parked = self.parked.lock();
             match parked.get(served_name) {
-                Some(kept) if kept.channel.native_field_type().is_err() => {
+                Some(kept)
+                    if *kept.upstream == *upstream_name.as_bytes()
+                        && kept.channel.native_field_type().is_err() =>
+                {
                     return Err(BridgeError::PutRejected(format!(
                         "upstream PV not connected yet: {upstream_name}"
                     )));
                 }
-                _ => parked.remove(served_name),
+                _ => parked
+                    .remove(served_name)
+                    .filter(|kept| *kept.upstream == *upstream_name.as_bytes()),
             }
         };
 
@@ -1983,7 +2086,9 @@ impl UpstreamManager {
         // The receiver is taken with the channel, before its search starts:
         // a connect that wins the race publishes its rights only once.
         let (channel, mut conn_rx) = match parked {
-            Some(Parked { channel, events }) => (channel, events),
+            Some(Parked {
+                channel, events, ..
+            }) => (channel, events),
             None => {
                 let (channel, events) = self.client.create_channel_with_events(upstream_name, 0);
                 (Arc::new(channel), events)
@@ -2030,6 +2135,7 @@ impl UpstreamManager {
                 self.parked.lock().insert(
                     served_name.into(),
                     Parked {
+                        upstream: upstream_name.into(),
                         channel,
                         events: conn_rx,
                     },
@@ -2118,13 +2224,11 @@ impl UpstreamManager {
             }));
         }
 
-        // If a prior subscribe attempt left a stale shadow entry (it
-        // would have been cleaned up by the failure path, but a hot
-        // restart or a crashed task could orphan it), drop it before
-        // re-registering. A genuine collision with a non-gateway
-        // record/alias surfaces as `Err` and we propagate.
-        self.shadow_db.remove_simple_pv(served_name).await;
-        let pv = match self.shadow_db.add_simple_pv(pv).await {
+        // A PV another holder registered under the name, an ending
+        // subscription's or a non-gateway record or alias, is a collision
+        // surfacing as `Err`: only its holder removes it.
+        let shadow = Shadow::default();
+        let pv = match shadow.register(&self.shadow_db, pv).await {
             Ok(pv) => pv,
             Err(e) => {
                 return Err(BridgeError::PutRejected(format!(
@@ -2168,6 +2272,7 @@ impl UpstreamManager {
             entry,
             db: self.shadow_db.clone(),
             life: ShadowLife::Registered(0, pv),
+            shadow: shadow.clone(),
             retired: None,
             notifier: self.access_notifier.clone(),
             beacon_anomaly: self.write_env.beacon_anomaly.clone(),
@@ -2197,7 +2302,13 @@ impl UpstreamManager {
         // and a `.pvlist` reload prunes by the served name it admits.
         self.subs.lock().insert(
             served_name.into(),
-            UpstreamSubscription { channel, acl, task },
+            UpstreamSubscription {
+                upstream: upstream_name.into(),
+                channel,
+                acl,
+                task,
+                shadow,
+            },
         );
         Ok(())
     }
@@ -2246,14 +2357,19 @@ impl UpstreamManager {
     pub async fn unsubscribe(&self, served_name: &[u8]) {
         drop(self.parked.lock().remove(served_name));
         let removed = self.subs.lock().remove(served_name);
-        if let Some(mut sub) = removed {
-            // A revival in flight must not re-add the PV removed below.
-            sub.task.0.abort();
-            let _ = (&mut sub.task.0).await;
+        if let Some(sub) = removed {
+            self.end(sub).await;
         }
-        // Best-effort: if the PV is gone already (concurrent reload
-        // path) `remove_simple_pv` returns None; we don't care.
-        let _ = self.shadow_db.remove_simple_pv(served_name).await;
+    }
+
+    /// Abort `sub`'s task, then remove the shadow PV it registered last.
+    async fn end(&self, mut sub: UpstreamSubscription) {
+        // A revival in flight must not re-add the PV removed below.
+        sub.task.0.abort();
+        let _ = (&mut sub.task.0).await;
+        #[cfg(test)]
+        pause(&self.end_gate).await;
+        sub.shadow.withdraw(&self.shadow_db).await;
     }
 
     /// Forward a put operation to the upstream IOC. Reuses the
@@ -2351,21 +2467,53 @@ impl UpstreamManager {
     }
 
     /// Bring the served name in line with `admitted`, a pvlist's host-less
-    /// match of it: a name the list no longer admits loses its subscription,
-    /// shadow PV and cache entry, as C `gateServer::newAs` kills a PV the new
-    /// list denies; one it admits takes the list's ASG/ASL
-    /// ([`Self::update_acl`]).
+    /// match of it, the one rule for what a name maps to after a reload: a
+    /// name the list no longer admits loses its subscription, shadow PV and
+    /// cache entry, as C `gateServer::newAs` kills a PV the new list denies;
+    /// one it maps to another upstream PV loses what it held of the old one;
+    /// one it admits as it is takes the list's ASG/ASL ([`Self::update_acl`]).
     async fn conform(&self, served_name: &[u8], admitted: Option<PvListMatch>) -> Conformed {
-        match admitted {
-            None => {
-                self.unsubscribe(served_name).await;
-                self.cache.write().await.remove(served_name);
-                Conformed::Pruned
-            }
-            Some(m) => Conformed::Kept {
-                acl_changed: self.update_acl(served_name, m.asg, m.asl),
-            },
+        let Some(m) = admitted else {
+            self.unsubscribe(served_name).await;
+            self.cache.write().await.remove(served_name);
+            return Conformed::Pruned;
+        };
+        if self.release_other_than(served_name, &m.resolved_name).await {
+            return Conformed::Retargeted(m);
         }
+        Conformed::Kept {
+            acl_changed: self.update_acl(served_name, m.asg, m.asl),
+        }
+    }
+
+    /// Drop what `served_name` holds of an upstream other than
+    /// `upstream_name`: its parked channel, or its subscription with the
+    /// task and shadow PV that serve it. Whether it held a subscription: a
+    /// parked channel only searched, so the name's next search connects it
+    /// anew, and a reload subscribes nothing for it, as C `newAs` does not.
+    async fn release_other_than(&self, served_name: &[u8], upstream_name: &[u8]) -> bool {
+        let other = |held: &RecordName| **held != *upstream_name;
+        {
+            let mut parked = self.parked.lock();
+            if parked
+                .get(served_name)
+                .is_some_and(|kept| other(&kept.upstream))
+            {
+                parked.remove(served_name);
+            }
+        }
+        let sub = {
+            let mut subs = self.subs.lock();
+            match subs.get(served_name) {
+                Some(sub) if other(&sub.upstream) => subs.remove(served_name),
+                _ => None,
+            }
+        };
+        let Some(sub) = sub else {
+            return false;
+        };
+        self.end(sub).await;
+        true
     }
 
     /// Serve `pvlist` and conform every cached name to it, C
@@ -2374,17 +2522,29 @@ impl UpstreamManager {
     /// so it leaks no shadow PV or upstream channel; one it admits takes its
     /// ASG/ASL at once, as `newAs` reinstalls the freshly-resolved
     /// `gateAsEntry` (gateServer.cc:603-630). The match is host-less, so a
-    /// `DENY FROM` rule removes nothing other hosts may still use.
-    pub(crate) async fn reload(&self, pvlist: Arc<PvList>) -> Reloaded {
-        let _order = self.conforming.lock().await;
-        self.write_env.pvlist.store(pvlist.clone());
+    /// `DENY FROM` rule removes nothing other hosts may still use. A
+    /// subscribed name it maps to another upstream PV is subscribed to that
+    /// one anew.
+    pub(crate) async fn reload(self: &Arc<Self>, pvlist: Arc<PvList>) -> Reloaded {
         let mut reloaded = Reloaded::default();
-        let cached = self.cache.read().await.names();
-        for name in cached {
-            match self.conform(&name, pvlist.match_name(&name)).await {
-                Conformed::Pruned => reloaded.pruned += 1,
-                Conformed::Kept { acl_changed } => reloaded.acl_changed |= acl_changed,
+        let mut retargeted = Vec::new();
+        {
+            let _order = self.conforming.lock().await;
+            self.write_env.pvlist.store(pvlist.clone());
+            let cached = self.cache.read().await.names();
+            for name in cached {
+                match self.conform(&name, pvlist.match_name(&name)).await {
+                    Conformed::Pruned => reloaded.pruned += 1,
+                    Conformed::Kept { acl_changed } => reloaded.acl_changed |= acl_changed,
+                    Conformed::Retargeted(m) => retargeted.push((name, m)),
+                }
             }
+        }
+        for (name, m) in retargeted {
+            let (upstream, pvlist) = (self.clone(), pvlist.clone());
+            self.reactor.spawn(async move {
+                let _ = upstream.subscribe_admitted(&pvlist, &name, m).await;
+            });
         }
         reloaded
     }
@@ -2401,29 +2561,46 @@ impl UpstreamManager {
         name: &[u8],
         admitted: PvListMatch,
     ) -> BridgeResult<Option<Arc<PvList>>> {
-        self.ensure_subscribed(name, &admitted.resolved_name, admitted.asg, admitted.asl)
-            .await?;
+        let (mut admitted_on, mut admitted) = (admitted_on.clone(), admitted);
+        loop {
+            let asg = admitted.asg.clone();
+            let subscribed = self
+                .ensure_subscribed(name, &admitted.resolved_name, asg, admitted.asl)
+                .await;
+            let (served, conformed) = self.conform_to_served(&admitted_on, name).await;
+            match conformed {
+                Some(Conformed::Pruned) => return subscribed.map(|()| None),
+                Some(Conformed::Retargeted(m)) => (admitted_on, admitted) = (served, m),
+                Some(Conformed::Kept { acl_changed }) => {
+                    if acl_changed {
+                        self.notify_downstream_access_change();
+                    }
+                    return subscribed.map(|()| Some(served));
+                }
+                None => return subscribed.map(|()| Some(served)),
+            }
+        }
+    }
+
+    /// Conform `name` to the pvlist served, unless that is `admitted_on`:
+    /// the list, and what conforming did, if it was done.
+    async fn conform_to_served(
+        &self,
+        admitted_on: &Arc<PvList>,
+        name: &[u8],
+    ) -> (Arc<PvList>, Option<Conformed>) {
         loop {
             let served = self.write_env.pvlist.load_full();
             if Arc::ptr_eq(&served, admitted_on) {
-                return Ok(Some(served));
+                return (served, None);
             }
             let now = MatchLane::ca_gateway()
                 .match_name(served.clone(), name, None)
                 .await;
             let _order = self.conforming.lock().await;
-            if !Arc::ptr_eq(&self.write_env.pvlist.load(), &served) {
-                continue;
+            if Arc::ptr_eq(&self.write_env.pvlist.load(), &served) {
+                return (served, Some(self.conform(name, now).await));
             }
-            return Ok(match self.conform(name, now).await {
-                Conformed::Pruned => None,
-                Conformed::Kept { acl_changed } => {
-                    if acl_changed {
-                        self.notify_downstream_access_change();
-                    }
-                    Some(served)
-                }
-            });
         }
     }
 
@@ -5132,6 +5309,7 @@ ASG(NewGroup) {
         property: Follower,
     ) -> PvTask {
         let entry = cache.write().await.get_or_create(name);
+        let shadow = Shadow(Arc::new(parking_lot::Mutex::new(life.shadow().cloned())));
         PvTask {
             channel,
             name: RecordName::from(name),
@@ -5139,6 +5317,7 @@ ASG(NewGroup) {
             entry,
             db,
             life,
+            shadow,
             retired: None,
             notifier: Arc::new(ArcSwapOption::empty()),
             beacon_anomaly: Arc::new(super::super::beacon::BeaconAnomaly::new()),
@@ -5432,6 +5611,70 @@ ASG(NewGroup) {
             "the successor took the old life's post"
         );
         assert_eq!(posted(&task), 1, "a post to a removed PV was counted");
+    }
+
+    /// A death whose PV another remover already took keeps that PV's hooks
+    /// for the revival, so the name is served again at the reconnect.
+    // Same in-process `CaServer` gate as the tests above.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_death_finding_its_pv_gone_still_revives() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let name = "BR3:taken";
+        let server = CaServer::builder()
+            .port(0)
+            .pv(name, EpicsValue::Double(4.0))
+            .build()
+            .await
+            .expect("CA server");
+        pin_env(server.udp_port());
+        let _upstream = tokio::spawn(async move { server.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mgr = pinned_manager_full(
+            db.clone(),
+            cache.clone(),
+            CacheMode::Cached,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+        let channel = Arc::new(mgr.client.create_channel(name));
+        channel
+            .wait_connected(fact_budget::FACT_BUDGET)
+            .await
+            .expect("upstream connects");
+        cache.write().await.get_or_create(name);
+        let first = db
+            .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
+            .await
+            .expect("the first life's PV");
+        let (events, events_rx) = broadcast::channel(8);
+        let mut pv_task = played_task(
+            Arc::downgrade(&channel),
+            name,
+            cache.clone(),
+            db.clone(),
+            ShadowLife::Alive(0, first),
+            Follower::new(false, None, None),
+            Follower::new(false, None, None),
+        )
+        .await;
+        let task = tokio::spawn(async move { pv_task.run(events_rx).await });
+
+        db.remove_simple_pv(name)
+            .await
+            .expect("another remover takes it");
+        events.send(ConnectionEvent::Disconnected).unwrap();
+        events.send(ConnectionEvent::Connected).unwrap();
+        until("the revival registers the name", || {
+            db.find_pv(name).is_some()
+        })
+        .await;
+
+        task.abort();
+        mgr.shutdown().await;
     }
 
     /// A pending revival's property event readies it as well, as C
@@ -5983,6 +6226,278 @@ ASG(NewGroup) {
                 .state(),
             crate::ca_gateway::PvState::Inactive
         );
+
+        mgr.shutdown().await;
+    }
+
+    /// The channel a missed name kept serves only the upstream PV it
+    /// searches for: asked for another, as after a reload moves an alias,
+    /// the name connects to that one, though the first appears meanwhile.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_channel_serves_only_the_upstream_it_searches() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let upstream_db = Arc::new(PvDatabase::new());
+        upstream_db
+            .add_pv("New:pv", EpicsValue::Double(2.0))
+            .await
+            .expect("upstream hosts the new target");
+        let upstream = CaServer::from_parts(upstream_db.clone(), 0, None, None, None)
+            .await
+            .expect("upstream CA server");
+        pin_env(upstream.udp_port());
+        tokio::spawn(async move { upstream.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mgr = pinned_manager_full(
+            db.clone(),
+            cache,
+            CacheMode::Cached,
+            Duration::from_millis(300),
+        )
+        .await;
+
+        assert!(
+            mgr.ensure_subscribed(b"Alias", b"Old:pv", None, 0)
+                .await
+                .is_err(),
+            "upstream lacks the old target"
+        );
+        upstream_db
+            .add_pv("Old:pv", EpicsValue::Double(1.0))
+            .await
+            .expect("upstream gains the old target");
+        let served = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            loop {
+                if mgr
+                    .ensure_subscribed(b"Alias", b"New:pv", None, 0)
+                    .await
+                    .is_ok()
+                    && let Some(pv) = db.find_pv("Alias")
+                    && !pv.is_pending()
+                {
+                    break pv.read_snapshot().await.expect("a cached read").value;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the name connects to the target asked for");
+        assert_eq!(served, EpicsValue::Double(2.0));
+
+        mgr.shutdown().await;
+    }
+
+    /// A create that found the name unsubscribed, then claimed it after
+    /// another create subscribed it, leaves that subscription and its shadow
+    /// PV as they are.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_create_claiming_a_subscribed_name_keeps_its_shadow_pv() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let upstream_db = Arc::new(PvDatabase::new());
+        upstream_db
+            .add_pv("Up:pv", EpicsValue::Double(1.0))
+            .await
+            .expect("upstream hosts the PV");
+        let upstream = CaServer::from_parts(upstream_db, 0, None, None, None)
+            .await
+            .expect("upstream CA server");
+        pin_env(upstream.udp_port());
+        tokio::spawn(async move { upstream.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let mgr = Arc::new(pinned_manager(db.clone()).await);
+
+        let (arrived, release) = Pause::arm(&mgr.claim_gate);
+        let late = tokio::spawn({
+            let mgr = mgr.clone();
+            async move { mgr.ensure_subscribed(b"Up:pv", b"Up:pv", None, 0).await }
+        });
+        arrived
+            .await
+            .expect("the late create found the name unsubscribed");
+        mgr.ensure_subscribed(b"Up:pv", b"Up:pv", None, 0)
+            .await
+            .expect("the first create subscribes");
+        let served = db.find_pv("Up:pv").expect("the first create's shadow PV");
+        let _ = release.send(());
+        late.await
+            .expect("the late create ran")
+            .expect("the late create finds the name subscribed");
+
+        let now = db.find_pv("Up:pv").expect("the name is served");
+        assert!(Arc::ptr_eq(&served, &now), "the late create replaced it");
+        assert!(!served.is_destroyed());
+        mgr.shutdown().await;
+    }
+
+    /// A name subscribed anew while a reload's release of its old upstream
+    /// ends keeps the shadow PV it registered: the release removes only the
+    /// one the old subscription registered, which its death already took.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_release_leaves_the_shadow_pv_a_new_subscription_registered() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let upstream_db = Arc::new(PvDatabase::new());
+        for (name, value) in [("Old:pv", 1.0), ("New:pv", 2.0)] {
+            upstream_db
+                .add_pv(name, EpicsValue::Double(value))
+                .await
+                .expect("upstream hosts both targets");
+        }
+        let upstream = CaServer::from_parts(upstream_db.clone(), 0, None, None, None)
+            .await
+            .expect("upstream CA server");
+        pin_env(upstream.udp_port());
+        tokio::spawn(async move { upstream.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let mgr = Arc::new(pinned_manager(db.clone()).await);
+        mgr.ensure_subscribed(b"Alias", b"Old:pv", None, 0)
+            .await
+            .expect("the name subscribes its old target");
+        upstream_db.remove_simple_pv("Old:pv").await;
+        until("the old target's death removes its shadow PV", || {
+            db.find_pv("Alias").is_none()
+        })
+        .await;
+
+        let (arrived, release) = Pause::arm(&mgr.end_gate);
+        let releasing = tokio::spawn({
+            let mgr = mgr.clone();
+            async move { mgr.release_other_than(b"Alias", b"New:pv").await }
+        });
+        arrived.await.expect("the old subscription's task ended");
+        mgr.ensure_subscribed(b"Alias", b"New:pv", None, 0)
+            .await
+            .expect("the name subscribes its new target");
+        let registered = db.find_pv("Alias").expect("the new shadow PV");
+        let _ = release.send(());
+        assert!(releasing.await.expect("the release ran"), "it held one");
+
+        let served = db.find_pv("Alias").expect("the name is served");
+        assert!(Arc::ptr_eq(&served, &registered) && !served.is_destroyed());
+        until("the new shadow PV is readied", || !served.is_pending()).await;
+        let value = served.read_snapshot().await.expect("a cached read").value;
+        assert_eq!(value, EpicsValue::Double(2.0));
+        mgr.shutdown().await;
+    }
+
+    /// A reload that maps a name holding only its missed connect's channel
+    /// to another upstream PV drops that channel and keeps the name
+    /// unsubscribed, as C `newAs` subscribes nothing: the name's next search
+    /// connects it, so a reload after an outage sends no search of its own.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reload_moving_a_parked_name_subscribes_nothing() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let upstream = CaServer::from_parts(Arc::new(PvDatabase::new()), 0, None, None, None)
+            .await
+            .expect("upstream CA server");
+        pin_env(upstream.udp_port());
+        tokio::spawn(async move { upstream.run().await });
+        let mgr = pinned_manager_full(
+            Arc::new(PvDatabase::new()),
+            Arc::new(RwLock::new(PvCache::new())),
+            CacheMode::Cached,
+            Duration::from_millis(300),
+        )
+        .await;
+        assert!(
+            mgr.ensure_subscribed(b"Alias", b"Old:pv", None, 0)
+                .await
+                .is_err(),
+            "upstream lacks the old target"
+        );
+        assert!(mgr.parked.lock().contains_key(b"Alias".as_slice()));
+
+        let moved = PvListMatch {
+            resolved_name: RecordName::from("New:pv"),
+            asg: None,
+            asl: 0,
+            is_alias: true,
+        };
+        assert_eq!(
+            mgr.conform(b"Alias", Some(moved)).await,
+            Conformed::Kept { acl_changed: false }
+        );
+        assert!(
+            mgr.parked.lock().is_empty(),
+            "the channel to the old target is dropped"
+        );
+        assert!(mgr.subs.lock().is_empty(), "nothing is subscribed");
+
+        mgr.shutdown().await;
+    }
+
+    /// No-cache, a reload that moves an alias whose downstream monitor stays
+    /// counted across it arms the new target's value monitor: the count is
+    /// the cache entry's, so the new task sees no change to wake on.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reload_moving_a_monitored_alias_arms_the_new_targets_monitor() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let server = CaServer::builder()
+            .port(0)
+            .pv("GW:old", EpicsValue::Double(1.0))
+            .pv("GW:new", EpicsValue::Double(2.0))
+            .build()
+            .await
+            .expect("CA server");
+        pin_env(server.udp_port());
+        let (old, new) = (
+            server.database().find_pv("GW:old").expect("hosted"),
+            server.database().find_pv("GW:new").expect("hosted"),
+        );
+        tokio::spawn(async move { server.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let mgr = Arc::new(
+            pinned_manager_full(
+                db.clone(),
+                Arc::new(RwLock::new(PvCache::new())),
+                CacheMode::NoCache,
+                NO_CONNECT_DEADLINE,
+            )
+            .await,
+        );
+        mgr.ensure_subscribed(b"GW:alias", b"GW:old", None, 0)
+            .await
+            .expect("the alias subscribes");
+        let monitor = open_monitor(&db, "GW:alias", epics_ca_rs::protocol::DBE_VALUE);
+        until("the monitor arms the old target's", || {
+            old.subscriber_count() == 1
+        })
+        .await;
+
+        let moved = crate::pvlist::parse_pvlist(
+            "GW:.* ALLOW\nGW:alias ALIAS GW:new\n",
+            crate::ca_gateway::PVLIST_SYNTAX,
+        )
+        .expect("a pvlist");
+        mgr.reload(Arc::new(moved)).await;
+        until("the monitor held across arms the new target's", || {
+            new.subscriber_count() == 1
+        })
+        .await;
+        until("the old target's is dropped", || {
+            old.subscriber_count() == 0
+        })
+        .await;
+
+        drop(monitor);
+        until("its release drops the new target's", || {
+            new.subscriber_count() == 0
+        })
+        .await;
 
         mgr.shutdown().await;
     }

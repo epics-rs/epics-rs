@@ -249,7 +249,8 @@
 //! the record is looked up, its set taken, the gate taken, and the map entry
 //! re-verified by `Arc::ptr_eq` under the gate, retrying if it changed. Every
 //! other L46 holder (`add_pv`, `add_pv_with_hooks_full`, `remove_simple_pv`,
-//! `add_loaded_record`, `add_alias`, `add_breaktables`) is a registration
+//! `remove_this_simple_pv`, `add_loaded_record`, `add_alias`,
+//! `add_breaktables`) is a registration
 //! entry point reached from `.db` load, iocsh or the gateway, never from
 //! inside a put/process cycle, and reads no record data under the gate
 //! (`add_breaktables` drops it before installing its tables) — verified with

@@ -2524,8 +2524,18 @@ impl PvDatabase {
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
-    fn take_simple_pv(&self, name: &[u8]) -> Option<Arc<ProcessVariable>> {
-        let removed = self.inner.simple_pvs.lock().remove(name);
+    fn take_simple_pv(
+        &self,
+        name: &[u8],
+        which: impl FnOnce(&Arc<ProcessVariable>) -> bool,
+    ) -> Option<Arc<ProcessVariable>> {
+        let removed = {
+            let mut pvs = self.inner.simple_pvs.lock();
+            match pvs.get(name) {
+                Some(pv) if which(pv) => pvs.remove(name),
+                _ => None,
+            }
+        };
         self.inner
             .simple_pvs_revision
             .fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -2632,7 +2642,23 @@ impl PvDatabase {
         // records), but a stale alias whose name MATCHES this PV
         // would have been rejected at add_alias time. No alias
         // cleanup needed for simple-PV removal.
-        let removed = self.take_simple_pv(name);
+        let removed = self.take_simple_pv(name, |_| true);
+        self.destroy_removed(removed)
+    }
+
+    /// [`Self::remove_simple_pv`] of `pv` alone: it goes if it is the PV
+    /// registered under its name, and any other registered under that name
+    /// stays. Whether it went.
+    pub async fn remove_this_simple_pv(&self, pv: &Arc<ProcessVariable>) -> bool {
+        let _gate = self.lock_registration("remove_this_simple_pv");
+        let removed = self.take_simple_pv(pv.name.as_bytes(), |held| Arc::ptr_eq(held, pv));
+        self.destroy_removed(removed).is_some()
+    }
+
+    fn destroy_removed(
+        &self,
+        removed: Option<Arc<ProcessVariable>>,
+    ) -> Option<Arc<ProcessVariable>> {
         if let Some(pv) = &removed {
             // Removal IS destruction: this funnel is `destroy`'s only
             // caller, so a PV cannot leave the directory while a server
@@ -4894,6 +4920,21 @@ mod tests {
             "{}",
             lines[0]
         );
+    }
+
+    /// A PV registered under a name since `pv` left it is not `pv`, so
+    /// removing `pv` leaves it.
+    #[epics_macros_rs::epics_test]
+    async fn removing_a_pv_leaves_its_successor_under_the_name() {
+        let db = PvDatabase::new();
+        let fresh = || ProcessVariable::new("S:pv", EpicsValue::Double(0.0));
+        let first = db.add_simple_pv(fresh()).await.unwrap();
+        assert!(db.remove_this_simple_pv(&first).await);
+        assert!(first.is_destroyed());
+        let successor = db.add_simple_pv(fresh()).await.unwrap();
+        assert!(!db.remove_this_simple_pv(&first).await);
+        let held = db.find_pv("S:pv").expect("the successor stays");
+        assert!(Arc::ptr_eq(&held, &successor) && !successor.is_destroyed());
     }
 
     // epics-base PR #336 — alias parsing + lookup integration tests.

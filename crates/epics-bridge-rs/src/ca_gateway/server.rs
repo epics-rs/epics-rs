@@ -1732,6 +1732,25 @@ mod tests {
         server
     }
 
+    /// A gateway under `pvlist` with each of `names` subscribed upstream, so
+    /// its shadow PV is the subscription's to remove; no lookup has matched
+    /// any of them yet.
+    #[cfg(tokio_backend)]
+    async fn gateway_subscribed(
+        pvlist: &str,
+        names: &[&str],
+    ) -> (GatewayServer, Arc<epics_ca_rs::server::CaServer>) {
+        let hosted: Vec<(&str, f64)> = names.iter().map(|name| (*name, 0.0)).collect();
+        let (gw, upstream) = gateway_over(&hosted, pvlist, Duration::MAX).await;
+        for name in names {
+            gw.upstream
+                .ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+                .await
+                .expect("the name subscribes");
+        }
+        (gw, upstream)
+    }
+
     /// Reload `pvlist` into `server` as its `PVL` command does, pruning the
     /// cached PVs the new list no longer admits.
     #[cfg(tokio_backend)]
@@ -1785,12 +1804,12 @@ mod tests {
     /// destroyed, so the server retires a channel opened on it; the next
     /// request is refused.
     #[cfg(tokio_backend)]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_match_in_flight_across_a_reload_hands_out_only_a_destroyed_pv() {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let server = gateway_caching("PV.* ALLOW\n", &["PV:x"]).await;
+        let (server, _upstream) = gateway_subscribed("PV.* ALLOW\n", &["PV:x"]).await;
         let peer = "192.0.2.5:5064".parse().ok();
 
         let lane = MatchLane::ca_gateway().hold();
@@ -1864,9 +1883,12 @@ mod tests {
     /// destroyed, which retires the downstream channels open on it, and its
     /// cache entry goes.
     #[cfg(tokio_backend)]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_reload_denying_a_cached_name_destroys_its_pv() {
-        let server = gateway_caching("PV.* ALLOW\n", &["PV:x", "PV:kept"]).await;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (server, _upstream) = gateway_subscribed("PV.* ALLOW\n", &["PV:x", "PV:kept"]).await;
         let peer = "192.0.2.5:5064".parse().ok();
         let Some(epics_base_rs::server::database::PvEntry::Simple(pv)) =
             server.shadow_db.find_entry_from("PV:x", peer).await
@@ -1981,32 +2003,87 @@ mod tests {
     /// name upstream lacks stays connecting. Its process is the test's own.
     #[cfg(tokio_backend)]
     async fn gateway_over_upstream_hosting_present() -> GatewayServer {
-        use epics_ca_rs::server::CaServer;
-        let upstream = CaServer::builder()
-            .port(0)
-            .pv("GW:present", epics_base_rs::types::EpicsValue::Double(1.0))
-            .build()
+        gateway_over(&[("GW:present", 1.0)], "GW:.* ALLOW\n", Duration::MAX)
             .await
-            .expect("CA server");
+            .0
+    }
+
+    /// A gateway serving `pvlist` over an in-process upstream server hosting
+    /// `hosted`, missing a connect after `connect_timeout`, and that server.
+    /// Its process is the test's own.
+    #[cfg(tokio_backend)]
+    async fn gateway_over(
+        hosted: &[(&str, f64)],
+        pvlist: &str,
+        connect_timeout: Duration,
+    ) -> (GatewayServer, Arc<epics_ca_rs::server::CaServer>) {
+        let mut upstream = epics_ca_rs::server::CaServer::builder().port(0);
+        for (name, value) in hosted {
+            upstream = upstream.pv(name, epics_base_rs::types::EpicsValue::Double(*value));
+        }
+        let upstream = Arc::new(upstream.build().await.expect("CA server"));
         let port = upstream.udp_port();
-        tokio::spawn(async move { upstream.run().await });
+        tokio::spawn({
+            let upstream = upstream.clone();
+            async move { upstream.run().await }
+        });
         // SAFETY: the one test of its process, before the client it pins.
         unsafe {
             own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
             own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
             own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
         }
-        GatewayServer::build(GatewayConfig {
-            pvlist_content: Some("GW:.* ALLOW\n".to_string()),
+        let gw = GatewayServer::build(GatewayConfig {
+            pvlist_content: Some(pvlist.to_string()),
             server_port: Some(0),
             timeouts: CacheTimeouts {
-                connect_timeout: Duration::MAX,
+                connect_timeout,
                 ..Default::default()
             },
             ..Default::default()
         })
         .await
-        .expect("gateway")
+        .expect("gateway");
+        (gw, upstream)
+    }
+
+    /// The value `gw` serves for `name` once its shadow PV is ready.
+    #[cfg(tokio_backend)]
+    async fn served_value(gw: &GatewayServer, name: &str) -> Option<f64> {
+        let pv = gw.shadow_db.find_pv(name)?;
+        if pv.is_pending() {
+            return None;
+        }
+        match pv.read_snapshot().await.ok()?.value {
+            epics_base_rs::types::EpicsValue::Double(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Until `gw` serves `want` for `name`, each look a search of it when
+    /// `searching`, else only at what it holds.
+    #[cfg(tokio_backend)]
+    async fn until_serving(gw: &GatewayServer, name: &str, want: f64, searching: bool) {
+        let mut seen = None;
+        let served = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            loop {
+                if !searching || gw.shadow_db.has_name_from(name, None).await {
+                    seen = served_value(gw, name).await;
+                    if seen == Some(want) {
+                        return;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(served.is_ok(), "{name} serves {seen:?}, not {want}");
+    }
+
+    /// Until `gw` answers a search of `name` and serves `want` for it.
+    #[cfg(tokio_backend)]
+    async fn until_served(gw: &GatewayServer, name: &str, want: f64) {
+        until_serving(gw, name, want, true).await;
     }
 
     /// Whether `gw` holds anything for `name`: a subscription upstream, a
@@ -2102,6 +2179,81 @@ mod tests {
             gw.upstream.asg_for(b"GW:present"),
             Some((Some("Moved".to_string()), 1))
         );
+    }
+
+    /// A reload that moves an alias whose upstream never connected answers
+    /// its next search from the new target, though the old one appears
+    /// upstream meanwhile.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_moving_a_parked_alias_serves_its_new_target() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (gw, upstream) = gateway_over(
+            &[("GW:new", 2.0)],
+            "GW:.* ALLOW\nGW:alias ALIAS GW:old\n",
+            Duration::from_millis(500),
+        )
+        .await;
+        assert!(!gw.shadow_db.has_name_from("GW:alias", None).await);
+
+        reload(&gw, "GW:.* ALLOW\nGW:alias ALIAS GW:new\n").await;
+        upstream
+            .add_pv("GW:old", epics_base_rs::types::EpicsValue::Double(1.0))
+            .await
+            .unwrap();
+        until_served(&gw, "GW:alias", 2.0).await;
+    }
+
+    /// A reload that moves a subscribed alias re-subscribes it to the new
+    /// target.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_moving_a_subscribed_alias_serves_its_new_target() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (gw, _upstream) = gateway_over(
+            &[("GW:old", 1.0), ("GW:new", 2.0)],
+            "GW:.* ALLOW\nGW:alias ALIAS GW:old\n",
+            Duration::MAX,
+        )
+        .await;
+        until_served(&gw, "GW:alias", 1.0).await;
+
+        reload(&gw, "GW:.* ALLOW\nGW:alias ALIAS GW:new\n").await;
+        until_serving(&gw, "GW:alias", 2.0, false).await;
+    }
+
+    /// A search whose upstream subscribe is still running when a reload
+    /// moves its alias serves the new target.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_subscribing_across_a_reload_moving_its_alias_serves_the_new_target() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (gw, _upstream) = gateway_over(
+            &[("GW:old", 1.0), ("GW:new", 2.0)],
+            "GW:.* ALLOW\nGW:alias ALIAS GW:old\n",
+            Duration::MAX,
+        )
+        .await;
+        let (reached, release) = gw.upstream.hold_watcher();
+        let search = tokio::spawn({
+            let db = gw.shadow_db.clone();
+            async move { db.has_name_from("GW:alias", None).await }
+        });
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, reached)
+            .await
+            .expect("the subscribe reached its commit")
+            .expect("the hold is kept");
+        reload(&gw, "GW:.* ALLOW\nGW:alias ALIAS GW:new\n").await;
+        release.send(()).unwrap();
+
+        assert!(search.await.unwrap(), "a name the reload still allows");
+        until_served(&gw, "GW:alias", 2.0).await;
     }
 
     /// A search that subscribed across one reload and conforms after a

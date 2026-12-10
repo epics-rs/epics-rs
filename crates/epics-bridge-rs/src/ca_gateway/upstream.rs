@@ -1090,9 +1090,10 @@ struct PvTask {
     value: Follower,
     property: Follower,
     log: Follower,
-    /// The log monitor's next event is the one CA sends as it subscribes:
-    /// the current value, not a change past the archive deadband.
-    log_initial: bool,
+    /// Every downstream `DBE_LOG` monitor holds the snapshot the shadow
+    /// stores: each took it at its `EVENT_ADD`, from the readying, or from
+    /// the last post that reached it, and no store has passed them by since.
+    log_in_step: bool,
     /// The control get the last property event triggered; the property
     /// monitor is not read again until it ends.
     refresh: Option<Refresh>,
@@ -1374,7 +1375,7 @@ impl PvTask {
             self.life.arm();
         } else {
             let read = connect_read(channel, &self.name).await;
-            pv.make_ready(read.clone().unwrap_or_else(|| pv.snapshot()), &self.reactor);
+            self.make_ready(&pv, read.clone().unwrap_or_else(|| pv.snapshot()));
             if let Some(snap) = read {
                 self.entry.write().await.set_event_data(snap);
             }
@@ -1443,9 +1444,6 @@ impl PvTask {
         // unless the cache entry was evicted meanwhile (nobody cares anymore).
         let evicted = matches!(result, Err(ref e) if !matches!(e, CaError::Shutdown))
             && self.cache.read().await.get(&self.name).is_none();
-        if monitor == Monitor::Log {
-            self.log_initial = result.is_ok();
-        }
         let name = self.name.clone();
         let follower = self.follower(monitor);
         match result {
@@ -1499,8 +1497,10 @@ impl PvTask {
             }
             if !on {
                 follower.release();
-                if monitor == Monitor::Property {
-                    self.refresh = None;
+                match monitor {
+                    Monitor::Value => {}
+                    Monitor::Property => self.refresh = None,
+                    Monitor::Log => self.log_in_step = true,
                 }
                 continue;
             }
@@ -1535,9 +1535,9 @@ impl PvTask {
         // stays consistent with `clientEventCount`, which counts successes —
         // a failed post (e.g. shadow PV missing) forwarded nothing.
         let post = self.value_post(alarm_changed);
-        match self.life.shadow() {
+        match self.life.shadow().cloned() {
             Some(pv) => {
-                pv.set_snapshot_as(snapshot, post);
+                self.store(&pv, snapshot, post);
                 self.stats.record_post_event();
             }
             None => tracing::debug!(
@@ -1562,13 +1562,32 @@ impl PvTask {
         post
     }
 
+    /// Store `snapshot` in the life's PV, posting it to the monitors that
+    /// select `post`: one leaving out `DBE_LOG` passes by the open `DBE_LOG`
+    /// monitors, which a monitor opened after it does not, as it takes the
+    /// stored snapshot.
+    fn store(&mut self, pv: &ProcessVariable, snapshot: Snapshot, post: EventMask) {
+        pv.set_snapshot_as(snapshot, post);
+        self.log_in_step = post.contains(EventMask::LOG)
+            || self
+                .wants
+                .as_ref()
+                .is_none_or(|wants| wants.open().log == 0);
+    }
+
+    /// Ready the life's PV with `snapshot`, which every monitor takes.
+    fn make_ready(&mut self, pv: &ProcessVariable, snapshot: Snapshot) {
+        pv.make_ready(snapshot, &self.reactor);
+        self.log_in_step = true;
+    }
+
     /// C `logEventCB` (gatePv.cc:1467-1530): a `DBE_LOG` event goes to the
     /// downstream `DBE_LOG` monitors alone. Unlike C it does not replace the
     /// stored value: the value monitor owns that, and the two queues are
     /// read in no common order, so an older log event could overwrite a
-    /// newer value. The subscription's initial event is dropped when
-    /// cached, as the shadow holds that value and each monitor took it at
-    /// its `EVENT_ADD`; no-cache, the shadow's may be older.
+    /// newer value. Nor is an event posted that every one of those monitors
+    /// holds: the stored value and time while they are in step, as a
+    /// subscription's first event, the current value, usually is.
     async fn log_event(&mut self, result: Option<CaResult<Snapshot>>) {
         let snapshot = match result {
             Some(Ok(snapshot)) => snapshot,
@@ -1581,13 +1600,15 @@ impl PvTask {
             }
         };
         self.stats.record_event();
-        if std::mem::take(&mut self.log_initial) && self.cached {
-            return;
-        }
         match self.life.shadow() {
             Some(pv) => {
-                pv.post_snapshot(snapshot, EventMask::LOG);
-                self.stats.record_post_event();
+                let stored = pv.snapshot();
+                let held = snapshot.value == stored.value && snapshot.timestamp == stored.timestamp;
+                if !(held && self.log_in_step) {
+                    pv.post_snapshot(snapshot, EventMask::LOG);
+                    self.stats.record_post_event();
+                    self.log_in_step = held;
+                }
             }
             None => tracing::debug!(
                 pv = %self.name,
@@ -1682,11 +1703,11 @@ impl PvTask {
             ShadowLife::Alive(..) => Some(snapshot),
             ShadowLife::Registered(..) | ShadowLife::Dead(_) => None,
             ShadowLife::Pending(..) => {
-                if let Some(pv) = self.life.shadow() {
+                if let Some(pv) = self.life.shadow().cloned() {
                     if property {
                         pv.set_metadata(ctrl_metadata(&snapshot));
                     }
-                    pv.make_ready(snapshot, &self.reactor);
+                    self.make_ready(&pv, snapshot);
                 }
                 self.life.revive();
                 None
@@ -2564,7 +2585,7 @@ impl UpstreamManager {
             value: Follower::new(cached, None, value_hold),
             property: Follower::new(cached, None, property_hold),
             log: Follower::unwanted(),
-            log_initial: false,
+            log_in_step: true,
             refresh: None,
             initial_property: true,
             seed_succeeded: false,
@@ -5713,7 +5734,7 @@ ASG(NewGroup) {
             value,
             property,
             log: Follower::unwanted(),
-            log_initial: false,
+            log_in_step: true,
             refresh: None,
             initial_property: true,
             seed_succeeded: true,
@@ -7456,6 +7477,180 @@ ASG(NewGroup) {
         let (value, log) = archived_counter(false).await;
         assert_eq!(value, every);
         assert_eq!(log, every);
+    }
+
+    /// The upstream's value `v` as an event stamped at `1 + v` seconds.
+    #[cfg(tokio_backend)]
+    fn stamped(v: u32) -> Snapshot {
+        Snapshot::new(
+            EpicsValue::Double(f64::from(v)),
+            0,
+            0,
+            std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(u64::from(1 + v)),
+        )
+    }
+
+    /// What `rx` has taken so far.
+    #[cfg(tokio_backend)]
+    fn taken(rx: &mut epics_base_rs::server::event_queue::EventReader) -> Vec<f64> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|ev| match ev.value().as_value() {
+                Some(EpicsValue::Double(v)) => *v,
+                other => panic!("a double, got {other:?}"),
+            })
+            .collect()
+    }
+
+    /// A cached, archiving PV's task over an upstream channel to `name`,
+    /// its shadow storing `0.0`, with a downstream DBE_LOG monitor open that
+    /// has taken it, and its log monitor subscribed: the test plays the log
+    /// events. Returns what keeps it all open.
+    #[cfg(tokio_backend)]
+    async fn archiving_task(
+        name: &'static str,
+    ) -> (
+        PvTask,
+        epics_base_rs::server::event_queue::EventReader,
+        Arc<CaChannel>,
+        epics_base_rs::server::pv::Attached,
+        UpstreamManager,
+    ) {
+        use epics_ca_rs::protocol::DBE_LOG;
+        let server = CaServer::builder()
+            .port(0)
+            .pv(name, EpicsValue::Double(0.0))
+            .build()
+            .await
+            .expect("CA server");
+        pin_env(server.udp_port());
+        tokio::spawn(async move { server.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mgr = pinned_manager_full(
+            db.clone(),
+            cache.clone(),
+            CacheMode::Cached,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+        let channel = Arc::new(mgr.client.create_channel(name));
+        channel
+            .wait_connected(fact_budget::FACT_BUDGET)
+            .await
+            .expect("upstream connects");
+        let pv = db
+            .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(0.0)))
+            .await
+            .expect("shadow PV");
+        let mut task = played_task(
+            Arc::downgrade(&channel),
+            name,
+            cache,
+            db.clone(),
+            ShadowLife::Alive(0, pv),
+            Follower::new(true, None, None),
+            Follower::new(true, None, None),
+        )
+        .await;
+        let wants = Arc::new(Attachments::default());
+        task.archive = true;
+        task.wants = Some(wants.clone());
+        task.post_value(stamped(0), false);
+        let open = wants.attach(epics_base_rs::server::pv::Attach::Monitor { mask: DBE_LOG });
+        let mut log = shadow_monitor(&db, name, 1, DBE_LOG);
+        assert_eq!(taken(&mut log), [0.0]);
+        task.log.wanted = true;
+        task.subscribe(Monitor::Log).await;
+        assert!(task.log.monitor.is_some(), "the log monitor subscribes");
+        (task, log, channel, open, mgr)
+    }
+
+    /// A log event carrying the value and time every DBE_LOG monitor holds
+    /// is not posted to them again.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_log_event_the_log_monitors_hold_is_not_posted_again() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (mut task, mut log, _channel, _open, mgr) = archiving_task("LOG:held").await;
+        task.log_event(Some(Ok(stamped(0)))).await;
+        assert_eq!(taken(&mut log), [] as [f64; 0], "the held value came twice");
+        mgr.shutdown().await;
+    }
+
+    /// The first log event of a resubscribe after a gap in which the value
+    /// moved reaches the DBE_LOG monitors, though the shadow stored that
+    /// value meanwhile: archiving, the store passed them by.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resubscribed_log_monitor_posts_the_value_that_moved_in_its_gap() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (mut task, mut log, _channel, _open, mgr) = archiving_task("LOG:gap").await;
+        task.log_event(Some(Ok(stamped(0)))).await;
+        task.log_event(None).await;
+        task.post_value(stamped(1), false);
+        task.log.retry_at = None;
+        task.subscribe(Monitor::Log).await;
+        assert!(task.log.monitor.is_some(), "the log monitor resubscribes");
+        task.log_event(Some(Ok(stamped(1)))).await;
+        assert_eq!(
+            taken(&mut log),
+            [1.0],
+            "the archiver kept the value before the gap"
+        );
+        mgr.shutdown().await;
+    }
+
+    /// Once the last DBE_LOG monitor closes, one opened after it holds what
+    /// the shadow stores, so the new log subscription's first event, that
+    /// value, is not posted to it again.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_log_monitor_opened_after_the_last_closed_takes_its_value_once() {
+        use epics_ca_rs::protocol::DBE_LOG;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (mut task, log, _channel, open, mgr) = archiving_task("LOG:reopen").await;
+        task.post_value(stamped(1), false);
+        drop((open, log));
+        task.follow_wants().await;
+        assert!(task.log.monitor.is_none(), "the log monitor is released");
+
+        let wants = task.wants.clone().expect("archiving");
+        let _open = wants.attach(epics_base_rs::server::pv::Attach::Monitor { mask: DBE_LOG });
+        let mut log = shadow_monitor(&task.db, "LOG:reopen", 2, DBE_LOG);
+        assert_eq!(taken(&mut log), [1.0]);
+        task.follow_wants().await;
+        assert!(
+            task.log.monitor.is_some(),
+            "the log monitor subscribes anew"
+        );
+        task.log_event(Some(Ok(stamped(1)))).await;
+        assert_eq!(taken(&mut log), [] as [f64; 0], "the held value came twice");
+        mgr.shutdown().await;
+    }
+
+    /// A log subscription whose first delivery is an error still posts its
+    /// next event.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_log_event_after_an_errored_first_delivery_is_posted() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (mut task, mut log, _channel, _open, mgr) = archiving_task("LOG:err").await;
+        task.log_event(Some(Err(CaError::Disconnected))).await;
+        task.log_event(Some(Ok(stamped(1)))).await;
+        assert_eq!(
+            taken(&mut log),
+            [1.0],
+            "the event after the error was dropped"
+        );
+        mgr.shutdown().await;
     }
 
     /// Upstream value events after the initial `0.0` (no alarm), each with

@@ -675,6 +675,9 @@ pub struct BlockingPvaServer {
     task_exec: Option<Arc<epics_base_rs::runtime::background::DedicatedExecutor>>,
     writer_exec: Option<Arc<epics_base_rs::runtime::background::DedicatedExecutor>>,
     shutdown: AtomicBool,
+    /// What both SEARCH paths claim, so one bound holds every lookup this
+    /// server keeps going in the background.
+    claims: Arc<Claims>,
     /// What [`serve_udp_search`](Self::serve_udp_search) reads, ended by
     /// [`shutdown`](Self::shutdown).
     search_stops: Mutex<Vec<SearchStop>>,
@@ -780,6 +783,7 @@ impl BlockingPvaServer {
         // run its connections' tasks is a `bind` failure.
         let task_exec = pva_executor(PVA_TASK_EXECUTOR)?;
         let writer_exec = pva_executor(PVA_WRITER_EXECUTOR)?;
+        let claims = Arc::new(Claims::on_callbacks(source.clone()));
         Ok(Self {
             listeners,
             source,
@@ -796,6 +800,7 @@ impl BlockingPvaServer {
             task_exec,
             writer_exec,
             shutdown: AtomicBool::new(false),
+            claims,
             search_stops: Mutex::default(),
         })
     }
@@ -824,6 +829,11 @@ impl BlockingPvaServer {
     /// The served source, `__server` composed in.
     pub fn source(&self) -> &DynSource {
         &self.source
+    }
+
+    /// What both SEARCH paths claim.
+    pub(crate) fn claims(&self) -> &Arc<Claims> {
+        &self.claims
     }
 
     /// The `__builtin` store: pvxs's `Server::addPV` / `removePV`.
@@ -855,7 +865,7 @@ impl BlockingPvaServer {
             return Ok(());
         }
         let replier = SearchReplier {
-            claims: Arc::new(Claims::on_callbacks(self.source.clone())),
+            claims: self.claims.clone(),
             tcp_port: self.config.tcp_port,
             guid: self.config.guid,
             protocol: "tcp",
@@ -1058,6 +1068,7 @@ impl BlockingPvaServer {
             writer_reactor: self.writer_reactor(reactor),
             liveness_clock: LivenessClock::System,
             local_port,
+            claims: self.claims.clone(),
         };
         let conn_reactor = reactor.clone();
         conn_worker.run_detached(format!("PVA connection {peer}"), move || {
@@ -1551,6 +1562,7 @@ pub(super) mod tests {
             let client = TestClient::connect(addr);
             let (server_sock, peer) = listener.accept().expect("accept");
             let (lease, reader_worker, writer_worker) = lease_pumps();
+            let claims = Arc::new(Claims::on_callbacks(source.clone()));
             let conn = tokio::spawn(async move {
                 // Hold the set's lease until the connection — and the two pump
                 // jobs its guards join before `serve_connection_blocking`
@@ -1574,6 +1586,7 @@ pub(super) mod tests {
                         writer_reactor: crate::test_reactor(),
                         liveness_clock,
                         local_port: 5075,
+                        claims,
                     },
                     &registry,
                 )
@@ -1930,6 +1943,7 @@ pub(super) mod tests {
                 writer_reactor: crate::test_reactor(),
                 liveness_clock: LivenessClock::System,
                 local_port: 5075,
+                claims: Arc::new(Claims::on_callbacks(test_source())),
             },
             &ConnRegistry::new(),
         )
@@ -3862,6 +3876,64 @@ pub(super) mod tests {
             .join()
             .expect("the responder thread")
             .expect("the responder ends at the stop");
+    }
+
+    /// One bound holds the background lookups of every circuit: past it, a
+    /// name another circuit searches keeps no lookup, so each of its SEARCHes
+    /// asks the source again.
+    #[test]
+    fn circuits_share_one_bound_on_background_lookups() {
+        use crate::server_native::search::LOOKUPS_IN_BACKGROUND;
+        use crate::server_native::search::held::HeldSource;
+        let source = Arc::new(HeldSource::default());
+        let server = Arc::new(
+            BlockingPvaServer::bind((Ipv4Addr::LOCALHOST, 0), source.clone(), isolated_config())
+                .expect("bind the blocking PVA server"),
+        );
+        let serving = server.clone();
+        let accept = spawn_dedicated_thread(
+            "test-PVAS-accept".into(),
+            PVA_SERVER_PRIORITY,
+            StackSizeClass::Medium,
+            move || {
+                serving
+                    .serve(&harness_reactor(), || true)
+                    .expect("accept threads")
+            },
+        )
+        .expect("accept thread spawned");
+        let addr = server.local_addr().expect("server addr");
+        let codec = crate::codec::PvaCodec { big_endian: false };
+
+        let mut filling = TestClient::connect(addr);
+        let held: Vec<(u32, String)> = (0..LOOKUPS_IN_BACKGROUND as u32)
+            .map(|cid| (cid, format!("HOLD:{cid}")))
+            .collect();
+        for chunk in held.chunks(1024) {
+            let entries: Vec<(u32, &str)> = chunk.iter().map(|(c, n)| (*c, n.as_str())).collect();
+            filling.send(&codec.build_search_batch(1, &entries, [0; 4], 0, false));
+        }
+        eventually("the first circuit fills the bound", || {
+            source.lookups(b"HOLD:") >= LOOKUPS_IN_BACKGROUND
+        });
+
+        let mut late = TestClient::connect(addr);
+        for _ in 0..2 {
+            late.send(&codec.build_search_batch(
+                2,
+                &[(1, "A"), (2, "HOLD:extra")],
+                [0; 4],
+                0,
+                false,
+            ));
+            late.read_until(Command::SearchResponse);
+        }
+        assert_eq!(source.lookups(b"HOLD:extra"), 2);
+
+        source.release.send_replace(true);
+        filling.close();
+        late.close();
+        stop_and_join(&server, accept);
     }
 
     /// A responder started inside a runtime returns before it reads a

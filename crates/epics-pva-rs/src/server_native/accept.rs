@@ -31,6 +31,7 @@ use crate::error::{PvaError, PvaResult};
 
 use super::peers::ConnSlot;
 use super::runtime::PvaServerConfig;
+use super::search::Claims;
 use super::source::{ChannelInvalidator, DynSource};
 use super::tcp::{ConnInit, handle_connection_io};
 use crate::liveness_clock::LivenessClock;
@@ -91,6 +92,22 @@ pub async fn run_tcp_server_on_listener(
     // be force-disconnected out of band (PVA gateway operator `:drop`/`:flush`).
     // See [`ChannelSource::set_channel_invalidator`].
     channel_invalidator: ChannelInvalidator,
+) -> PvaResult<()> {
+    let reactor = epics_base_rs::runtime::task::Reactor::current()
+        .expect("the PVA accept loop is awaited on the server's reactor");
+    let claims = Arc::new(Claims::on(source.clone(), reactor));
+    serve_listener(source, listener, config, peers, channel_invalidator, claims).await
+}
+
+/// [`run_tcp_server_on_listener`] answering TCP SEARCHes through `claims`,
+/// which the server's other listeners and its UDP responder share.
+pub(crate) async fn serve_listener(
+    source: DynSource,
+    listener: TcpListener,
+    config: PvaServerConfig,
+    peers: Arc<crate::server_native::peers::PeerRegistry>,
+    channel_invalidator: ChannelInvalidator,
+    claims: Arc<Claims>,
 ) -> PvaResult<()> {
     let bind_addr = listener.local_addr().map_err(PvaError::Io)?;
     debug!(?bind_addr, "TCP listener up");
@@ -166,6 +183,7 @@ pub async fn run_tcp_server_on_listener(
                 let acceptor = tls_acceptor.clone();
                 let peers_for_task = peers.clone();
                 let conn_invalidator = channel_invalidator.clone();
+                let conn_claims = claims.clone();
                 let conn_reactor = reactor.clone();
                 let writer_reactor = reactor.clone();
                 conn_tasks.spawn(async move {
@@ -331,6 +349,7 @@ pub async fn run_tcp_server_on_listener(
                                             writer_reactor,
                                             liveness_clock: LivenessClock::System,
                                             local_port,
+                                            claims: conn_claims,
                                         },
                                     )
                                     .await
@@ -368,6 +387,7 @@ pub async fn run_tcp_server_on_listener(
                                     writer_reactor,
                                     liveness_clock: LivenessClock::System,
                                     local_port,
+                                    claims: conn_claims,
                                 },
                             )
                             .await

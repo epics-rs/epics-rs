@@ -294,6 +294,9 @@ pub struct ReactorPvaServer {
     /// The executor the connections' writer tasks run on.
     writer_exec: Option<Arc<epics_base_rs::runtime::background::DedicatedExecutor>>,
     shutdown: AtomicBool,
+    /// What both SEARCH paths claim, so one bound holds every lookup this
+    /// server keeps going in the background.
+    claims: Arc<Claims>,
     /// What [`serve_udp_search`](Self::serve_udp_search) reads, ended by
     /// [`shutdown`](Self::shutdown).
     search_stops: Mutex<Vec<crate::udp_collector::SearchStop>>,
@@ -349,6 +352,7 @@ impl ReactorPvaServer {
         // start.
         let task_exec = super::blocking::pva_executor(super::blocking::PVA_TASK_EXECUTOR)?;
         let writer_exec = super::blocking::pva_executor(super::blocking::PVA_WRITER_EXECUTOR)?;
+        let claims = Arc::new(Claims::on_callbacks(source.clone()));
         Ok(Self {
             listeners,
             source,
@@ -361,6 +365,7 @@ impl ReactorPvaServer {
             task_exec,
             writer_exec,
             shutdown: AtomicBool::new(false),
+            claims,
             search_stops: Mutex::default(),
         })
     }
@@ -412,6 +417,11 @@ impl ReactorPvaServer {
         &self.source
     }
 
+    /// What both SEARCH paths claim.
+    pub(crate) fn claims(&self) -> &Arc<Claims> {
+        &self.claims
+    }
+
     /// The `__builtin` store: pvxs's `Server::addPV` / `removePV`.
     pub fn builtin(&self) -> &Arc<SharedSource> {
         &self.builtin
@@ -442,7 +452,7 @@ impl ReactorPvaServer {
             return Ok(());
         }
         let replier = SearchReplier {
-            claims: Arc::new(Claims::on_callbacks(self.source.clone())),
+            claims: self.claims.clone(),
             tcp_port: self.config.tcp_port,
             guid: self.config.guid,
             protocol: "tcp",
@@ -574,6 +584,7 @@ impl ReactorPvaServer {
             writer_reactor: self.writer_reactor(reactor),
             liveness_clock: LivenessClock::System,
             local_port,
+            claims: self.claims.clone(),
         };
         let conn_reactor = reactor.clone();
         let poller = Arc::clone(&self.poller);

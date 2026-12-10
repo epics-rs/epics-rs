@@ -138,6 +138,8 @@ pub type SearchBind = Result<SearchSockets, (u16, io::Error)>;
 /// A bound server whose threads have not started, the search readers aside.
 pub struct BoundPva {
     server: Arc<dyn PvaServerDriver>,
+    /// What the driver's connections claim, for the search answers.
+    claims: Arc<Claims>,
     kind: DriverKind,
     search: SearchBind,
     ended_tx: mpsc::UnboundedSender<PvaResult<()>>,
@@ -296,11 +298,12 @@ impl BoundPva {
         } = sockets;
         let ignore_addrs = config.ignore_addrs.len();
         let beacon_period_secs = config.beacon_period.as_secs();
-        let server = driver::from_listeners(kind, listeners, source, builtin, config)
+        let (server, claims) = driver::from_listeners(kind, listeners, source, builtin, config)
             .map_err(ServeError::Server)?;
         let beacons = server.beacon_sender(udp_port).map_err(ServeError::Beacon)?;
         Ok(Self {
             server,
+            claims,
             kind,
             search,
             ended_tx,
@@ -388,7 +391,7 @@ impl BoundPva {
         )?;
         starting.threads.push(beacon);
         starting.open(SearchReplier {
-            claims: Arc::new(Claims::on(self.server.source().clone(), reactor.clone())),
+            claims: Arc::new(self.claims.lookups_on(reactor.clone())),
             tcp_port: self.server.tcp_port(),
             guid: self.server.guid(),
             protocol: "tcp",
@@ -721,6 +724,105 @@ mod tests {
             "tcp",
         );
         assert_eq!(&buf[..n], &golden[..]);
+    }
+
+    /// Claims "now" on the spot and any other name once a tokio timer has
+    /// fired, which only a lookup running on a tokio reactor can wait on.
+    #[cfg(tokio_backend)]
+    struct TimedSource;
+
+    #[cfg(tokio_backend)]
+    impl crate::server_native::ChannelSource for TimedSource {
+        fn list_pvs(&self) -> Vec<epics_base_rs::types::RecordName> {
+            Vec::new()
+        }
+        async fn has_pv(&self, _name: &[u8]) -> bool {
+            false
+        }
+        async fn searchable_from(&self, name: &[u8], _requester: SocketAddr) -> bool {
+            if name != b"now" {
+                tokio::task::yield_now().await;
+                // not-a-wait: the timer is what the lookup needs a reactor for.
+                tokio::time::sleep(Duration::ZERO).await;
+            }
+            true
+        }
+        async fn get_introspection(&self, _name: &[u8]) -> Option<crate::pvdata::FieldDesc> {
+            None
+        }
+        async fn get_value(&self, _name: &[u8]) -> Option<crate::pvdata::PvField> {
+            None
+        }
+        async fn put_value(
+            &self,
+            _name: &[u8],
+            _value: crate::pvdata::PvField,
+        ) -> Result<(), crate::server_native::source::OpError> {
+            Err("read-only".into())
+        }
+        async fn is_writable(&self, _name: &[u8]) -> bool {
+            false
+        }
+        async fn subscribe(
+            &self,
+            _name: &[u8],
+        ) -> Option<crate::server_native::source::MonitorStream<crate::pvdata::PvField>> {
+            None
+        }
+    }
+
+    /// A name found in the background is claimed on both SEARCH paths when
+    /// its lookup waits on a tokio timer: the lookup runs on the reactor
+    /// serving the SEARCH, not on the callback pool, which has none.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_lookup_waiting_on_a_tokio_timer_is_claimed() {
+        use crate::server_native::blocking::tests::{TestClient, eventually};
+        let serving = BoundPva::bind(Arc::new(TimedSource), on_interfaces(&["127.0.0.1"]))
+            .expect("bind ephemeral")
+            .serve(&harness_reactor())
+            .expect("serve");
+        let (guid, tcp_port) = (serving.server().guid(), serving.server().tcp_port());
+        let udp_port = serving.report_handle().report().udp_port;
+        let codec = crate::codec::PvaCodec { big_endian: false };
+        let names = [(1, "now"), (2, "timed")];
+        let claimed = |seq| {
+            crate::server_native::search::build_search_response_proto(
+                guid,
+                seq,
+                tcp_port,
+                &[1, 2],
+                crate::proto::ByteOrder::Little,
+                "tcp",
+            )
+        };
+
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .unwrap();
+        let reply_port = udp.local_addr().unwrap().port();
+        let mut buf = [0u8; 512];
+        eventually(
+            "a UDP SEARCH claims the name found in the background",
+            || {
+                let search = codec.build_search_batch(7, &names, [0; 4], reply_port, false);
+                udp.send_to(&search, (Ipv4Addr::LOCALHOST, udp_port))
+                    .unwrap();
+                let n = udp.recv(&mut buf).expect("a SEARCH_RESPONSE");
+                buf[..n] == claimed(7)[..]
+            },
+        );
+
+        let mut circuit = TestClient::connect((Ipv4Addr::LOCALHOST, tcp_port).into());
+        eventually(
+            "a TCP SEARCH claims the name found in the background",
+            || {
+                circuit.send(&codec.build_search_batch(8, &names, [0; 4], 0, false));
+                let body = circuit.read_until(crate::proto::Command::SearchResponse);
+                body[..] == claimed(8)[crate::proto::PvaHeader::SIZE..]
+            },
+        );
+        circuit.close();
     }
 
     /// pvxs's collector reads from its bind (`udp_collector.cpp:169`) and
@@ -1083,8 +1185,9 @@ mod tests {
             let config = isolated_config();
             let listeners = ServListeners::bind((Ipv4Addr::LOCALHOST, 0), &config).expect("bind");
             let builtin = Arc::new(SharedSource::new());
-            let server = driver::from_listeners(kind, listeners, test_source(), builtin, config)
-                .expect("driver");
+            let (server, _) =
+                driver::from_listeners(kind, listeners, test_source(), builtin, config)
+                    .expect("driver");
             let port = server.tcp_port();
             let (srv, reactor) = (server.clone(), harness_reactor());
             let serving = thread::spawn(move || srv.serve(&reactor, Box::new(|| true)));

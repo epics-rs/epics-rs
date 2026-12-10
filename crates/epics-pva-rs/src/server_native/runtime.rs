@@ -718,12 +718,13 @@ impl BoundPvaServer {
         // pvxs's search listeners and beacon timer (`server.cpp:555-599`).
         // A send fails only when the responders have ended, which
         // `udp_handle` reports.
+        let claims = Arc::new(Claims::on(
+            dyn_source.clone(),
+            epics_base_rs::runtime::task::Reactor::current()
+                .expect("PvaServer::start spawns on the runtime it is entered on"),
+        ));
         let _ = udp_start.send(Some(SearchReplier {
-            claims: Arc::new(Claims::on(
-                dyn_source.clone(),
-                epics_base_rs::runtime::task::Reactor::current()
-                    .expect("PvaServer::start spawns on the runtime it is entered on"),
-            )),
+            claims: claims.clone(),
             tcp_port: advertised_tcp_port,
             guid,
             protocol,
@@ -744,12 +745,13 @@ impl BoundPvaServer {
         let tcp_handle = tokio::spawn(async move {
             let mut set: tokio::task::JoinSet<PvaResult<()>> = tokio::task::JoinSet::new();
             for listener in tcp_listeners {
-                set.spawn(crate::server_native::tcp::run_tcp_server_on_listener(
+                set.spawn(super::accept::serve_listener(
                     tcp_source.clone(),
                     listener,
                     tcp_config.clone(),
                     tcp_peers.clone(),
                     tcp_invalidator.clone(),
+                    claims.clone(),
                 ));
             }
             while let Some(joined) = set.join_next().await {

@@ -5360,6 +5360,9 @@ pub(super) struct ConnInit {
     /// Listeners can differ in port, so the server-wide `tcp_port` cannot
     /// stand in for it.
     pub(super) local_port: u16,
+    /// The server's SEARCH claims, shared with its UDP responder, so one
+    /// bound holds every lookup the server keeps going in the background.
+    pub(super) claims: Arc<Claims>,
 }
 
 /// The server's ECHO_REQUEST cadence.
@@ -5496,7 +5499,9 @@ pub(super) async fn handle_connection_io(
         writer_reactor,
         liveness_clock,
         local_port,
+        claims,
     } = init;
+    let claims = claims.lookups_on(reactor.clone());
     let op_timeout = config.op_timeout;
     let idle_timeout = config.idle_timeout;
     // Peer liveness, shared because the deadline and the stamp have
@@ -5839,7 +5844,6 @@ pub(super) async fn handle_connection_io(
     // the waiting tasks back to this loop — the only owner of the channel
     // table, so the only place a parked INIT can be replayed or refused.
     let (park_ready_tx, mut park_ready_rx) = mpsc::unbounded_channel::<ParkReady>();
-    let mut claims: Option<Claims> = None;
     // Drive the read loop inside a block so EVERY exit path funnels
     // through the channel-close fan-out below: the writer-died
     // `return Ok(())`, any `?`-propagated decode/IO error, and the
@@ -6667,9 +6671,7 @@ pub(super) async fn handle_connection_io(
                     // had no arm here and the frame fell through to
                     // the silent default — the redirector hung waiting
                     // for SEARCH_RESPONSE.
-                    let claims =
-                        claims.get_or_insert_with(|| Claims::on(source.clone(), reactor.clone()));
-                    handle_tcp_search(claims, &frame, &tx, &config, peer, local_port).await?;
+                    handle_tcp_search(&claims, &frame, &tx, &config, peer, local_port).await?;
                 }
                 Some(Command::DestroyRequest) => {
                     handle_destroy_request(&frame, &mut channels).await?;

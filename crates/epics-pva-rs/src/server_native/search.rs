@@ -222,13 +222,20 @@ type Spawn = Box<dyn Fn(Pin<Box<dyn Future<Output = ()> + Send>>) + Send + Sync>
 
 impl Claims {
     /// Background lookups on `reactor`.
+    #[cfg(tokio_backend)]
     pub(crate) fn on(source: DynSource, reactor: Reactor) -> Self {
-        Self::with(
-            source,
-            Box::new(move |lookup| {
-                reactor.spawn(lookup);
-            }),
-        )
+        Self::with(source, spawn_on(reactor))
+    }
+
+    /// These claims, their bound and answers shared, starting their
+    /// background lookups on `reactor`: the one serving the SEARCHes they
+    /// answer, whose timers and sockets a source's lookup may wait on.
+    pub(crate) fn lookups_on(&self, reactor: Reactor) -> Self {
+        Self {
+            source: self.source.clone(),
+            book: self.book.clone(),
+            spawn: spawn_on(reactor),
+        }
     }
 
     /// Background lookups on the callback pool's middle band, where an
@@ -291,6 +298,12 @@ impl Claims {
             }
         }
     }
+}
+
+fn spawn_on(reactor: Reactor) -> Spawn {
+    Box::new(move |lookup| {
+        reactor.spawn(lookup);
+    })
 }
 
 /// Poll `lookup` once, outside tokio's coop budget: a spent budget would make

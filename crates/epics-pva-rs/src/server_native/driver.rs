@@ -68,6 +68,7 @@ use super::config::PvaServerConfig;
 use super::peers::PeerRegistry;
 #[cfg(unix)]
 use super::reactor::ReactorPvaServer;
+use super::search::Claims;
 use super::serv_iface::ServListeners;
 use super::shared_pv::SharedSource;
 use super::source::DynSource;
@@ -262,22 +263,27 @@ impl DriverKind {
     }
 }
 
-/// The selected driver serving `source` on `listeners`, bound already.
+/// The selected driver serving `source` on `listeners`, bound already, and
+/// the SEARCH claims its connections answer through, for its UDP responder.
 pub(crate) fn from_listeners(
     kind: DriverKind,
     listeners: ServListeners,
     source: DynSource,
     builtin: Arc<SharedSource>,
     config: PvaServerConfig,
-) -> io::Result<Arc<dyn PvaServerDriver>> {
+) -> io::Result<(Arc<dyn PvaServerDriver>, Arc<Claims>)> {
     Ok(match kind {
-        DriverKind::Blocking => Arc::new(BlockingPvaServer::from_listeners(
-            listeners, source, builtin, config,
-        )?),
+        DriverKind::Blocking => {
+            let server = BlockingPvaServer::from_listeners(listeners, source, builtin, config)?;
+            let claims = server.claims().clone();
+            (Arc::new(server), claims)
+        }
         #[cfg(unix)]
-        DriverKind::Reactor => Arc::new(ReactorPvaServer::from_listeners(
-            listeners, source, builtin, config,
-        )?),
+        DriverKind::Reactor => {
+            let server = ReactorPvaServer::from_listeners(listeners, source, builtin, config)?;
+            let claims = server.claims().clone();
+            (Arc::new(server), claims)
+        }
     })
 }
 
@@ -352,7 +358,7 @@ mod tests {
                 ServListeners::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), &config)
                     .expect("bind the listeners");
             let builtin = Arc::new(SharedSource::new());
-            let server = from_listeners(kind, listeners, test_source(), builtin, config)
+            let (server, _) = from_listeners(kind, listeners, test_source(), builtin, config)
                 .unwrap_or_else(|e| panic!("{kind:?} binds: {e}"));
             assert_ne!(server.tcp_port(), 0, "{kind:?} reports its bound port");
             assert_eq!(

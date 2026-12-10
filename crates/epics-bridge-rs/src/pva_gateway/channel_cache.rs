@@ -32,7 +32,7 @@
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
@@ -232,19 +232,24 @@ impl Setup {
     }
 
     /// How long after the live subscription ended the next opens, given the
-    /// monitor task's `backoff`: never once refused, and at most `retry_cap`
-    /// while a downstream monitor waits on a retry.
+    /// monitor task's `backoff`: never once refused, and at most `wait_cap`
+    /// while a downstream monitor waits, so it sees an upstream attempt
+    /// within its connect timeout whatever ended the last subscription.
     fn resubscribe_after(
         &self,
         backoff: Duration,
-        retry_cap: Duration,
+        wait_cap: Duration,
         waiting: bool,
     ) -> Option<Duration> {
+        let after = if waiting {
+            backoff.min(wait_cap)
+        } else {
+            backoff
+        };
         match self {
             Self::Refused(_) => None,
-            Self::Retrying { .. } if waiting => Some(backoff.min(retry_cap)),
             Self::Pending | Self::Initialized | Self::Interrupted | Self::Retrying { .. } => {
-                Some(backoff)
+                Some(after)
             }
         }
     }
@@ -947,7 +952,7 @@ impl Fanout {
     /// Waits until the next subscription may open after one ended at
     /// `ended`, the monitor task's delay being `backoff`
     /// ([`Setup::resubscribe_after`]): `false` if none may.
-    async fn resubscribe(&self, ended: Instant, backoff: Duration, retry_cap: Duration) -> bool {
+    async fn resubscribe(&self, ended: Instant, backoff: Duration, wait_cap: Duration) -> bool {
         loop {
             let waiter = self.waiter.notified();
             tokio::pin!(waiter);
@@ -958,7 +963,7 @@ impl Fanout {
                 self.state
                     .read()
                     .setup
-                    .resubscribe_after(backoff, retry_cap, waiting)
+                    .resubscribe_after(backoff, wait_cap, waiting)
             };
             let Some(after) = after else {
                 return false;
@@ -1482,25 +1487,28 @@ fn pv_request_key(pv_request: Option<&PvField>) -> Vec<u8> {
 /// (moncache.cpp:214-236); the gateway reconnects transparently but must
 /// never do so with zero delay.
 ///
-/// `event_seen` is whether the just-ended subscription delivered at least
-/// one upstream event during its lifetime:
-/// - `true` (a healthy connection that dropped): the delay re-arms the
-///   `floor` so the reconnect is prompt — mirrors ca_gateway/upstream.rs:896.
-/// - `false` (a clean FINISH that ended without ever delivering an event,
-///   or an immediate end): the delay keeps the grown `backoff` so repeated
-///   immediate ends back off geometrically instead of spinning.
+/// `served` is how long the just-ended subscription served, from its first
+/// accepted INIT, or `None` if none was accepted. One that served at least
+/// `backoff` re-arms the `floor`: its serving already spaced its open from
+/// the next as far as the backoff would. A shorter one keeps doubling it,
+/// however much it delivered (a source FINISHes right after its first value
+/// too), and the search and connect before its INIT count for nothing.
 ///
 /// Returns `(delay, next_backoff)`: `delay` is slept now; `next_backoff` is
 /// the running backoff for the following iteration, doubled toward `max`.
 /// The delay is never zero — `floor` and `backoff` are both positive — so a
 /// clean FINISH cannot busy-loop.
 fn resubscribe_backoff(
-    event_seen: bool,
+    served: Option<Duration>,
     backoff: Duration,
     floor: Duration,
     max: Duration,
 ) -> (Duration, Duration) {
-    let delay = if event_seen { floor } else { backoff };
+    let delay = if served.is_some_and(|served| served >= backoff) {
+        floor
+    } else {
+        backoff
+    };
     let next_backoff = std::cmp::min(delay * 2, max);
     (delay, next_backoff)
 }
@@ -1512,8 +1520,9 @@ struct UpstreamSubscription {
     fanout: Arc<Fanout>,
     sub: SubscriptionId,
     pv_name: String,
-    event_seen: Arc<AtomicBool>,
     restart: Arc<Notify>,
+    /// When its first INIT was accepted.
+    accepted: Arc<std::sync::OnceLock<Instant>>,
 }
 
 impl UpstreamSubscription {
@@ -1527,9 +1536,8 @@ impl UpstreamSubscription {
             .fanout
             .publish(self.sub, &self.pv_name, desc, body, order)
         {
-            Published::Folded => self.event_seen.store(true, Ordering::Relaxed),
             Published::Undecodable => self.restart.notify_one(),
-            Published::Stale => {}
+            Published::Folded | Published::Stale => {}
         }
     }
 
@@ -1539,7 +1547,10 @@ impl UpstreamSubscription {
     fn connection(&self, event: MonitorConnEvent) {
         match event {
             MonitorConnEvent::Connected { .. } => {}
-            MonitorConnEvent::Initialized => self.fanout.initialized(self.sub),
+            MonitorConnEvent::Initialized => {
+                let _ = self.accepted.set(Instant::now());
+                self.fanout.initialized(self.sub);
+            }
             MonitorConnEvent::Disconnected => {
                 tracing::debug!(
                     pv = %self.pv_name,
@@ -1608,28 +1619,28 @@ fn unanswered_setup(why: &OpError) -> bool {
 
 /// The delays between the end of one upstream subscription and the next
 /// ([`resubscribe_backoff`]). `floor` bounds how often an entry subscribes;
-/// `retry_cap` is the longest while a downstream monitor waits on a retry
+/// `wait_cap` is the longest while a downstream monitor waits
 /// ([`Setup::resubscribe_after`]).
 #[derive(Clone, Copy)]
 struct Backoff {
     floor: Duration,
     max: Duration,
-    retry_cap: Duration,
+    wait_cap: Duration,
 }
 
 const RESUBSCRIBE: Backoff = Backoff {
     floor: Duration::from_millis(250),
     max: Duration::from_secs(30),
-    retry_cap: Duration::from_secs(30),
+    wait_cap: Duration::from_secs(30),
 };
 
 impl Backoff {
-    /// These delays, `retry_cap` cut to half of `connect_timeout` but not
-    /// below `floor`, so a downstream monitor waiting `connect_timeout` on a
-    /// retry sees a subscription opened within its wait.
+    /// These delays, `wait_cap` cut to half of `connect_timeout` but not
+    /// below `floor`, so a downstream monitor waiting `connect_timeout` sees
+    /// a subscription opened within its wait.
     fn within(self, connect_timeout: Duration) -> Self {
         Self {
-            retry_cap: self.retry_cap.min(connect_timeout / 2).max(self.floor),
+            wait_cap: self.wait_cap.min(connect_timeout / 2).max(self.floor),
             ..self
         }
     }
@@ -1649,23 +1660,16 @@ async fn run_upstream_monitor<S, F>(
     F: std::future::Future<Output = epics_pva_rs::PvaResult<SubscriptionHandle>>,
 {
     let mut backoff = delays.floor;
-    // Whether the current subscription delivered any upstream event
-    // before it ended. Set by `UpstreamSubscription::frame` on each folded
-    // frame, read + reset after the subscription ends to decide whether to
-    // re-arm the backoff floor (healthy connection that dropped) or keep the
-    // grown backoff (a clean MONITOR FINISH that ended without ever
-    // delivering an event, or a frame that never decodes, must not
-    // tight-loop).
-    let event_seen = Arc::new(AtomicBool::new(false));
     loop {
         let sub = fanout.open_subscription();
         let restart = Arc::new(Notify::new());
+        let accepted = Arc::new(std::sync::OnceLock::new());
         let subscription = UpstreamSubscription {
             fanout: fanout.clone(),
             sub,
             pv_name: pv_name.clone(),
-            event_seen: event_seen.clone(),
             restart: restart.clone(),
+            accepted: accepted.clone(),
         };
         // `start` returns immediately with a handle whose internal task
         // drives the monitor loop; we wait for that task to terminate
@@ -1722,7 +1726,7 @@ async fn run_upstream_monitor<S, F>(
                 }
             }
         }
-        let delivered = event_seen.swap(false, Ordering::Relaxed);
+        let served = accepted.get().map(Instant::elapsed);
         // Unconditional re-subscribe delay. The loop top re-issues
         // the upstream monitor; sleeping on EVERY iteration — clean
         // FINISH (Ok) and disconnect/error (Err) alike — is what
@@ -1734,13 +1738,10 @@ async fn run_upstream_monitor<S, F>(
         // (moncache.cpp:214-236); we reconnect transparently but
         // never with zero delay of our own, matching the ca_gateway
         // and pvalink sibling loops that always sleep before
-        // re-opening. A subscription that delivered an event re-arms
-        // the floor for a prompt reconnect; one that never delivered
-        // one keeps the grown backoff (see `resubscribe_backoff`).
-        let (delay, next_backoff) =
-            resubscribe_backoff(delivered, backoff, delays.floor, delays.max);
+        // re-opening.
+        let (delay, next_backoff) = resubscribe_backoff(served, backoff, delays.floor, delays.max);
         if !fanout
-            .resubscribe(Instant::now(), delay, delays.retry_cap)
+            .resubscribe(Instant::now(), delay, delays.wait_cap)
             .await
         {
             return;
@@ -2669,31 +2670,44 @@ mod tests {
     /// completing upstream PV cannot tight-loop INIT→FINISH→resubscribe with
     /// zero delay (the BRPVAGW-1 busy-loop). Pre-fix the Ok path slept 0 and
     /// reset the floor unconditionally. By invariant boundary:
-    /// - delivered an event → re-arm the floor (prompt reconnect);
-    /// - no event, grown backoff → keep it and STILL sleep it (never 0);
+    /// - served at least the backoff → re-arm the floor;
+    /// - served less, or never accepted, grown backoff → keep it and STILL
+    ///   sleep it (never 0);
     /// - doubling saturates at `max`.
     #[test]
-    fn resubscribe_backoff_never_zero_and_floors_only_after_event() {
+    fn resubscribe_backoff_never_zero_and_floors_only_after_serving_the_backoff() {
         let floor = Duration::from_millis(250);
         let max = Duration::from_secs(30);
 
-        // Delivered an event then dropped (healthy): a grown backoff
-        // collapses back to the floor for a prompt reconnect.
-        let (delay, next) = resubscribe_backoff(true, Duration::from_secs(8), floor, max);
-        assert_eq!(delay, floor, "event-bearing subscription re-arms the floor");
+        // Served as long as the grown backoff: it collapses back to the floor.
+        let served = Some(Duration::from_secs(8));
+        let (delay, next) = resubscribe_backoff(served, Duration::from_secs(8), floor, max);
+        assert_eq!(
+            delay, floor,
+            "a subscription serving its backoff re-arms the floor"
+        );
         assert_eq!(
             next,
             Duration::from_millis(500),
             "next backoff doubles the floor"
         );
 
-        // Clean FINISH with NO event: keep the grown backoff and still sleep
-        // it. This is the busy-loop fix — the delay is never zero.
-        let (delay, next) = resubscribe_backoff(false, Duration::from_secs(4), floor, max);
+        // Served less than the grown backoff: keep it.
+        let served = Some(Duration::from_secs(7));
+        let (delay, _next) = resubscribe_backoff(served, Duration::from_secs(8), floor, max);
+        assert_eq!(
+            delay,
+            Duration::from_secs(8),
+            "a short serve keeps the backoff"
+        );
+
+        // Never accepted: keep the grown backoff and still sleep it. This is
+        // the busy-loop fix — the delay is never zero.
+        let (delay, next) = resubscribe_backoff(None, Duration::from_secs(4), floor, max);
         assert_eq!(
             delay,
             Duration::from_secs(4),
-            "no-event end keeps the grown backoff"
+            "an unaccepted end keeps the grown backoff"
         );
         assert_ne!(
             delay,
@@ -2702,13 +2716,13 @@ mod tests {
         );
         assert_eq!(next, Duration::from_secs(8), "backoff doubles toward max");
 
-        // First end with no event still sleeps the floor (> 0), not zero.
-        let (delay, _next) = resubscribe_backoff(false, floor, floor, max);
+        // A first quick end still sleeps the floor (> 0), not zero.
+        let (delay, _next) = resubscribe_backoff(Some(Duration::ZERO), floor, floor, max);
         assert_eq!(delay, floor);
         assert!(delay > Duration::ZERO);
 
         // Doubling saturates at `max`.
-        let (delay, next) = resubscribe_backoff(false, Duration::from_secs(20), floor, max);
+        let (delay, next) = resubscribe_backoff(None, Duration::from_secs(20), floor, max);
         assert_eq!(delay, Duration::from_secs(20));
         assert_eq!(next, max, "next backoff saturates at max");
     }
@@ -3618,7 +3632,7 @@ mod tests {
         let delays = Backoff {
             floor: Duration::from_millis(1),
             max: Duration::from_millis(1),
-            retry_cap: Duration::from_millis(1),
+            wait_cap: Duration::from_millis(1),
         };
         let entry = scripted_entry_delayed(&cache, "US:DECLINED", delays, start).await;
         let waiting = entry
@@ -3641,12 +3655,12 @@ mod tests {
         assert_eq!(opens.load(Ordering::Relaxed), 2);
     }
 
-    /// Subscriptions FINISHed as soon as their INIT is accepted are opened
-    /// again after a backoff doubling past the retry cap, which only a
-    /// downstream monitor waiting on a retry applies.
+    /// Subscriptions FINISHed as soon as their INIT is accepted and their
+    /// first value delivered are opened again after a backoff doubling past
+    /// the wait cap, which only a waiting downstream monitor applies.
     #[cfg(tokio_backend)]
     #[tokio::test]
-    async fn subscriptions_finished_after_init_back_off_past_the_retry_cap() {
+    async fn subscriptions_finished_after_init_back_off_past_the_wait_cap() {
         use epics_pva_rs::proto::Status;
         use fact_budget::FACT_BUDGET;
         let cache = scripted_cache();
@@ -3655,8 +3669,10 @@ mod tests {
             let opens = opens.clone();
             move |subscription: UpstreamSubscription| -> Opened {
                 opens.lock().push(Instant::now());
+                let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
                 subscription.connection(scripted_peer());
                 subscription.connection(MonitorConnEvent::Initialized);
+                subscription.frame(&desc, double_frame(&desc, 1.0), ByteOrder::Little);
                 subscription.connection(MonitorConnEvent::Finished);
                 Box::pin(std::future::ready(Err(
                     epics_pva_rs::PvaError::RemoteError(Status::error("finished")),
@@ -3664,21 +3680,124 @@ mod tests {
             }
         };
         let delays = Backoff {
-            floor: Duration::from_millis(1),
+            floor: Duration::from_millis(5),
             max: FACT_BUDGET * 60,
-            retry_cap: Duration::from_millis(1),
+            wait_cap: Duration::from_millis(5),
         };
         let _entry = scripted_entry_delayed(&cache, "US:FINISHING", delays, start).await;
         let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
-        while opens.lock().len() < 9 {
-            assert!(Instant::now() < deadline, "subscription 9 is opened");
+        while opens.lock().len() < 7 {
+            assert!(Instant::now() < deadline, "subscription 7 is opened");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let opens = opens.lock();
         assert!(
-            opens[8] - opens[7] >= Duration::from_millis(128),
-            "the eighth end waits out its doubled backoff, not the retry cap: {:?}",
-            opens[8] - opens[7]
+            opens[6] - opens[5] >= Duration::from_millis(160),
+            "the sixth end waits out its doubled backoff: {:?}",
+            opens[6] - opens[5]
+        );
+    }
+
+    /// A monitor starting to wait after an accepted subscription delivered a
+    /// value and FINISHed, the monitor task's delay before the next grown
+    /// beyond the monitor's wait, gets a subscription opened within its wait,
+    /// as it does on a retry.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_monitor_waiting_after_a_finish_gets_a_subscription_within_its_wait() {
+        use epics_pva_rs::proto::Status;
+        use fact_budget::FACT_BUDGET;
+        let cache = scripted_cache();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let start = {
+            let opens = opens.clone();
+            move |subscription: UpstreamSubscription| -> Opened {
+                let first = opens.fetch_add(1, Ordering::Relaxed) == 0;
+                let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+                subscription.connection(scripted_peer());
+                subscription.connection(MonitorConnEvent::Initialized);
+                subscription.frame(&desc, double_frame(&desc, 1.0), ByteOrder::Little);
+                if !first {
+                    return Box::pin(std::future::pending());
+                }
+                subscription.connection(MonitorConnEvent::Finished);
+                Box::pin(std::future::ready(Err(
+                    epics_pva_rs::PvaError::RemoteError(Status::error("finished")),
+                )))
+            }
+        };
+        let beyond_any_wait = FACT_BUDGET * 60;
+        let delays = Backoff {
+            floor: beyond_any_wait,
+            max: beyond_any_wait,
+            wait_cap: Duration::from_millis(20),
+        };
+        let entry = scripted_entry_delayed(&cache, "US:FINISHED", delays, start).await;
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+        while !matches!(
+            &*entry.fanout.state.read(),
+            EntryState {
+                setup: Setup::Pending,
+                initializations: 1,
+                ..
+            }
+        ) {
+            assert!(Instant::now() < deadline, "the first subscription ends");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::timeout(
+            FACT_BUDGET,
+            cache.subscribe_raw("US:FINISHED", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE),
+        )
+        .await
+        .expect("the monitor is answered within its wait")
+        .expect("by the next subscription's INIT");
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+    }
+
+    /// Subscriptions whose INIT is accepted only after a slow connect, then
+    /// FINISHed at once, back off as quick ends: the search and connect
+    /// before the INIT are not time served.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn subscriptions_finished_after_a_slow_connect_back_off() {
+        use epics_pva_rs::proto::Status;
+        use fact_budget::FACT_BUDGET;
+        let cache = scripted_cache();
+        let opens = Arc::new(parking_lot::Mutex::new(Vec::<Instant>::new()));
+        let connect = Duration::from_millis(60);
+        let start = {
+            let opens = opens.clone();
+            move |subscription: UpstreamSubscription| -> Opened {
+                opens.lock().push(Instant::now());
+                Box::pin(async move {
+                    // not-a-wait: the upstream's slow connect, which the test models
+                    tokio::time::sleep(connect).await;
+                    subscription.connection(scripted_peer());
+                    subscription.connection(MonitorConnEvent::Initialized);
+                    subscription.connection(MonitorConnEvent::Finished);
+                    Err(epics_pva_rs::PvaError::RemoteError(Status::error(
+                        "finished",
+                    )))
+                })
+            }
+        };
+        let delays = Backoff {
+            floor: Duration::from_millis(5),
+            max: Duration::from_millis(40),
+            wait_cap: Duration::from_millis(5),
+        };
+        let _entry = scripted_entry_delayed(&cache, "US:SLOW", delays, start).await;
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+        while opens.lock().len() < 6 {
+            assert!(Instant::now() < deadline, "subscription 6 is opened");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let opens = opens.lock();
+        assert!(
+            opens[5] - opens[4] >= connect + delays.max,
+            "the fifth end waits out its grown backoff: {:?}",
+            opens[5] - opens[4]
         );
     }
 
@@ -3709,7 +3828,7 @@ mod tests {
         let delays = Backoff {
             floor: beyond_any_wait,
             max: beyond_any_wait,
-            retry_cap: Duration::from_millis(20),
+            wait_cap: Duration::from_millis(20),
         };
         let entry = scripted_entry_delayed(&cache, "US:RECOVERING", delays, start).await;
         retrying(&entry).await;
@@ -3729,7 +3848,7 @@ mod tests {
     /// loop does not set the upstream INIT rate.
     #[cfg(tokio_backend)]
     #[tokio::test]
-    async fn monitors_waiting_one_after_another_wait_out_the_retry_cap() {
+    async fn monitors_waiting_one_after_another_wait_out_the_wait_cap() {
         use epics_pva_rs::proto::Status;
         use fact_budget::FACT_BUDGET;
         let cache = scripted_cache();
@@ -3748,11 +3867,11 @@ mod tests {
             }
         };
         let beyond_any_wait = FACT_BUDGET * 60;
-        let retry_cap = Duration::from_millis(50);
+        let wait_cap = Duration::from_millis(50);
         let delays = Backoff {
             floor: beyond_any_wait,
             max: beyond_any_wait,
-            retry_cap,
+            wait_cap,
         };
         let entry = scripted_entry_delayed(&cache, "US:LOOPING", delays, start).await;
         retrying(&entry).await;
@@ -3780,7 +3899,7 @@ mod tests {
         let opens = opens.lock();
         assert_eq!(opens.len(), 2);
         assert!(
-            opens[1] - opens[0] >= retry_cap,
+            opens[1] - opens[0] >= wait_cap,
             "the retry waits out the cap: {:?}",
             opens[1] - opens[0]
         );
@@ -3825,7 +3944,7 @@ mod tests {
         let delays = Backoff {
             floor: Duration::from_millis(1),
             max: Duration::from_millis(1),
-            retry_cap: Duration::from_millis(1),
+            wait_cap: Duration::from_millis(1),
         };
         let entry = scripted_entry_delayed(&cache, "US:DENIED", delays, start).await;
         tokio::time::timeout(
@@ -3901,7 +4020,7 @@ mod tests {
         let delays = Backoff {
             floor: Duration::from_millis(1),
             max: Duration::from_millis(1),
-            retry_cap: Duration::from_millis(1),
+            wait_cap: Duration::from_millis(1),
         };
         let entry = scripted_entry_delayed(&cache, "US:RESTARTED", delays, start).await;
         interrupted(&entry).await;
@@ -3975,7 +4094,7 @@ mod tests {
         let delays = Backoff {
             floor: Duration::from_millis(1),
             max: Duration::from_millis(1),
-            retry_cap: Duration::from_millis(1),
+            wait_cap: Duration::from_millis(1),
         };
         let entry = scripted_entry_delayed(&cache, "US:OUTAGE", delays, start).await;
         interrupted(&entry).await;
@@ -4044,17 +4163,17 @@ mod tests {
     /// floor that bounds how often an entry subscribes; the backoff of every
     /// other end keeps its longest delay.
     #[test]
-    fn the_retry_cap_is_half_the_connect_timeout_and_spares_the_backoff() {
+    fn the_wait_cap_is_half_the_connect_timeout_and_spares_the_backoff() {
         let within = RESUBSCRIBE.within(Duration::from_secs(5));
-        assert_eq!(within.retry_cap, Duration::from_millis(2500));
+        assert_eq!(within.wait_cap, Duration::from_millis(2500));
         assert_eq!(within.max, RESUBSCRIBE.max);
         assert_eq!(within.floor, RESUBSCRIBE.floor);
         assert_eq!(
-            RESUBSCRIBE.within(Duration::from_secs(600)).retry_cap,
-            RESUBSCRIBE.retry_cap
+            RESUBSCRIBE.within(Duration::from_secs(600)).wait_cap,
+            RESUBSCRIBE.wait_cap
         );
         assert_eq!(
-            RESUBSCRIBE.within(Duration::from_millis(100)).retry_cap,
+            RESUBSCRIBE.within(Duration::from_millis(100)).wait_cap,
             RESUBSCRIBE.floor
         );
     }

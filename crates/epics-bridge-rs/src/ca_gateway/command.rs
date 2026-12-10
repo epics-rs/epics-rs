@@ -357,21 +357,7 @@ impl CommandHandler {
         let pruned = match &self.pvlist {
             // The upstream stores the list and conforms every cached name
             // to it, in order with each subscribe's own conform.
-            Served::Upstream(upstream) => {
-                let reloaded = upstream.reload(new_arc).await;
-                // One asComputeAllAsg-style recompute pass per reload: when any
-                // still-admitted PV's ACL actually changed, re-push
-                // CA_PROTO_ACCESS_RIGHTS to already-connected clients so they see
-                // the new group/level immediately instead of keeping the rights
-                // advertised at first subscription (C `gateServer::newAs` →
-                // `gateChan::resetAsClient`, gateVc.cc:170-199). The downstream
-                // side still filters out channels whose computed level is
-                // unchanged, so a no-op reload emits zero frames.
-                if reloaded.acl_changed {
-                    upstream.notify_downstream_access_change();
-                }
-                reloaded.pruned
-            }
+            Served::Upstream(upstream) => upstream.reload(new_arc).await.pruned,
             Served::Alone(pvlist) => {
                 pvlist.store(new_arc);
                 0

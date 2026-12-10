@@ -5592,6 +5592,12 @@ impl ArmWakers {
         self.due.task.register(cx.waker());
     }
 
+    /// Stop waking the loop task while it handles a wake: a wake reaching
+    /// the running task makes tokio requeue it for another worker to steal.
+    fn release(&self) {
+        self.due.task.take();
+    }
+
     /// `poll` `arm` with the arm's own waker if it is due, else `Pending`.
     fn poll<T>(
         &self,
@@ -6138,6 +6144,7 @@ pub(super) async fn handle_connection_io(
                 })
                 .await
             };
+            arms.release();
             let frame = match wake {
                 // The writer task is gone: it hit a write error, its
                 // `send_timeout`, or its inactivity deadline. Nothing produced
@@ -27116,6 +27123,55 @@ mod hosted_subscriber_tests {
         .write_into(&mut out);
         out.extend_from_slice(&p);
         out
+    }
+
+    /// An arm woken while the loop handles a wake leaves the loop task's
+    /// waker alone and is due on the next pass; one woken while the loop is
+    /// parked wakes it.
+    #[test]
+    fn an_arm_woken_between_passes_waits_for_the_next_pass() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Count(AtomicUsize);
+        impl std::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(count.clone());
+        let cx = std::task::Context::from_waker(&waker);
+        let arms = super::ArmWakers::new();
+        let drain = |arm| arms.poll(arm, |_| std::task::Poll::<()>::Pending);
+        let arm_list = [
+            super::Arm::WriterClosed,
+            super::Arm::Created,
+            super::Arm::MonitorFinished,
+            super::Arm::ExecFinished,
+            super::Arm::ParkReady,
+            super::Arm::Invalidated,
+            super::Arm::Closed,
+            super::Arm::Heartbeat,
+            super::Arm::Deadline,
+            super::Arm::Read,
+        ];
+        arms.register(&cx);
+        arm_list
+            .into_iter()
+            .for_each(|arm| assert!(drain(arm).is_pending()));
+        arms.release();
+
+        arms.wakers[super::Arm::ExecFinished as usize].wake_by_ref();
+        assert_eq!(count.0.load(Ordering::SeqCst), 0);
+        arms.register(&cx);
+        let mut polled = false;
+        let _ = arms.poll(super::Arm::ExecFinished, |_| {
+            polled = true;
+            std::task::Poll::<()>::Pending
+        });
+        assert!(polled, "the arm woken between passes is due");
+
+        arms.wakers[super::Arm::Read as usize].wake_by_ref();
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
     }
 
     /// The connection loop polls a wake source only after its waker fires,

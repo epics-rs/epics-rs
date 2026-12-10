@@ -4,6 +4,8 @@
 //! an ALIAS target is p4p's `_sub_add` rewrite read as a `Match.expand`
 //! template.
 
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -198,6 +200,112 @@ pub(super) fn translate(pattern: &str, escapes: &mut CaGatewayEscapes) -> Result
             })
             .collect(),
     })
+}
+
+/// One of the patterns p4p joins a file's patterns into (`_re_join`), as far
+/// as it is joined: the groups it numbers, the names they take, and the
+/// first name two of its patterns take, over which Python refuses it.
+#[derive(Default)]
+pub(super) struct Joined {
+    groups: usize,
+    names: HashMap<String, usize>,
+    redefined: Option<String>,
+}
+
+impl Joined {
+    /// Joins a pattern of `groups` capture groups, `names` among them, in a
+    /// group of its own when `wrapped`, as p4p wraps a grant's.
+    pub(super) fn push(&mut self, groups: usize, names: &[(String, usize)], wrapped: bool) {
+        self.groups += usize::from(wrapped);
+        for (name, group) in names {
+            let group = self.groups + group;
+            match self.names.entry(name.clone()) {
+                Entry::Occupied(was) => {
+                    self.redefined.get_or_insert_with(|| {
+                        format!(
+                            "redefinition of group name '{name}' as group {group}; was group {}",
+                            was.get()
+                        )
+                    });
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert(group);
+                }
+            }
+        }
+        self.groups += groups;
+    }
+
+    pub(super) fn refusal(&self) -> Result<(), String> {
+        self.redefined.clone().map_or(Ok(()), Err)
+    }
+}
+
+/// A DENY rule's pattern as p4p joins it, and the hosts the rule names, none
+/// for every host.
+#[derive(Debug, Clone)]
+pub(super) struct DenyPattern {
+    text: Box<[u8]>,
+    groups: usize,
+    names: Vec<(String, usize)>,
+    hosts: Vec<String>,
+}
+
+impl DenyPattern {
+    pub(super) fn new(
+        text: &[u8],
+        groups: usize,
+        names: Vec<(String, usize)>,
+        hosts: Vec<String>,
+    ) -> Self {
+        Self {
+            text: text.into(),
+            groups,
+            names,
+            hosts,
+        }
+    }
+}
+
+/// Refuses the DENY patterns p4p cannot join (`_deny_from`, `_deny_all`):
+/// for each address `addresses` resolves a host to, that address's patterns
+/// then every host's, and every host's alone, each set holding a text once.
+pub(super) fn join_denies(
+    denies: &[DenyPattern],
+    addresses: &HashMap<String, String>,
+) -> Result<(), String> {
+    let once = |of: &dyn Fn(&DenyPattern) -> bool| {
+        let mut texts = HashSet::new();
+        denies
+            .iter()
+            .filter(|deny| of(deny) && texts.insert(&deny.text))
+            .collect::<Vec<_>>()
+    };
+    let join = |patterns: &[&DenyPattern]| {
+        let mut joined = Joined::default();
+        for deny in patterns {
+            joined.push(deny.groups, &deny.names, false);
+        }
+        joined.refusal()
+    };
+    let every_host = once(&|deny| deny.hosts.is_empty());
+    let mut denied: Vec<&String> = Vec::new();
+    for address in denies
+        .iter()
+        .flat_map(|deny| &deny.hosts)
+        .filter_map(|h| addresses.get(h))
+    {
+        if !denied.contains(&address) {
+            denied.push(address);
+        }
+    }
+    for address in denied {
+        let mut patterns =
+            once(&|deny| deny.hosts.iter().any(|h| addresses.get(h) == Some(address)));
+        patterns.extend(&every_host);
+        join(&patterns)?;
+    }
+    join(&every_host)
 }
 
 /// The parts of `template` as p4p expands it for a rule whose pattern has

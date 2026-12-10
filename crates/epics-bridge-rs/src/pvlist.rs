@@ -54,7 +54,7 @@
 //!   gateway, whose pvlist files are p4p's. ca-gateway also gives it to an
 //!   ASL without an integer prefix, where p4p refuses the file.
 
-// RTEMS-EXEC-MODEL-ALLOW(10): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(11): checked - these run and pass in the exec-backend
 // suite.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -70,7 +70,7 @@ use crate::error::{BridgeError, BridgeResult};
 
 mod python_re;
 
-use python_re::CaGatewayEscapes;
+use python_re::{CaGatewayEscapes, DenyPattern, Joined};
 
 /// How to combine ALLOW and DENY rules.
 ///
@@ -646,7 +646,7 @@ impl PatternSyntax {
         }
     }
 
-    fn allow(self, rule: RulePattern, pat: &[u8], lineno: usize) -> BridgeResult<Regex> {
+    fn allow(self, rule: &RulePattern, pat: &[u8], lineno: usize) -> BridgeResult<Regex> {
         if self == Self::PythonRe && rule.groups > 0 {
             return Err(BridgeError::GroupConfigError(format!(
                 "line {lineno}: capture groups not permitted with ALLOW '{}'.  Consider \
@@ -654,7 +654,7 @@ impl PatternSyntax {
                 String::from_utf8_lossy(pat)
             )));
         }
-        Ok(rule.regex)
+        Ok(rule.regex.clone())
     }
 
     fn alias_target(
@@ -981,6 +981,7 @@ pub struct PvListMatch {
 pub struct PvList {
     order: EvaluationOrder,
     host_lookup: HostLookup,
+    deny_patterns: Vec<DenyPattern>,
     entries: Vec<PvListEntry>,
     grants: RuleIndex,
     denies: RuleIndex,
@@ -1158,6 +1159,7 @@ impl PvList {
             EvaluationOrder::default(),
             Vec::new(),
             HostLookup::AToIpAddr,
+            Vec::new(),
         )
     }
 
@@ -1165,10 +1167,12 @@ impl PvList {
         order: EvaluationOrder,
         entries: Vec<PvListEntry>,
         host_lookup: HostLookup,
+        deny_patterns: Vec<DenyPattern>,
     ) -> Self {
         Self {
             order,
             host_lookup,
+            deny_patterns,
             grants: RuleIndex::new(&entries, PvListEntry::is_grant),
             denies: RuleIndex::new(&entries, PvListEntry::is_global_deny),
             host_denies: RuleIndex::new(&entries, PvListEntry::is_host_deny),
@@ -1209,13 +1213,16 @@ impl PvList {
     ///
     /// Under [`HostLookup::GetHostByName`] a host is stored as the address
     /// p4p's `socket.gethostbyname` returns, and the first that does not
-    /// resolve is the error, naming it, with the list left as it was.
+    /// resolve is the error, naming it, with the list left as it was. So is
+    /// a group name two patterns denied to one address define, which p4p's
+    /// pattern for that address refuses.
     ///
     /// After this call, every non-empty `from_hosts` vec contains only
     /// IP-address strings, so [`Self::is_host_denied`] can compare them
     /// directly against the TCP peer IP that callers pass.
     pub async fn resolve_hosts(&mut self) -> BridgeResult<()> {
         let mut entries = self.entries.clone();
+        let mut addresses = HashMap::new();
         for entry in &mut entries {
             if let PvListEntry::Deny { from_hosts, .. } = entry {
                 if from_hosts.is_empty() {
@@ -1233,13 +1240,19 @@ impl PvList {
                         }
                     };
                     match ip {
-                        Some(ip) => from_hosts.push(ip.to_string()),
+                        Some(ip) => {
+                            from_hosts.push(ip.to_string());
+                            addresses.insert(token, ip.to_string());
+                        }
                         None => self.host_lookup.unresolved(&token)?,
                     }
                 }
             }
         }
-        *self = Self::from_rules(self.order, entries, self.host_lookup);
+        python_re::join_denies(&self.deny_patterns, &addresses)
+            .map_err(BridgeError::GroupConfigError)?;
+        let deny_patterns = std::mem::take(&mut self.deny_patterns);
+        *self = Self::from_rules(self.order, entries, self.host_lookup, deny_patterns);
         Ok(())
     }
 
@@ -1404,6 +1417,7 @@ pub fn parse_pvlist(content: impl AsRef<[u8]>, syntax: PvListSyntax) -> BridgeRe
         lines.reverse();
     }
     let mut granted: HashSet<&[u8]> = HashSet::new();
+    let mut joins = Joins::default();
     for (lineno, raw) in lines {
         let line = syntax.comments.strip(raw, syntax.text);
         if line.is_empty() {
@@ -1433,7 +1447,7 @@ pub fn parse_pvlist(content: impl AsRef<[u8]>, syntax: PvListSyntax) -> BridgeRe
         if bottom_up && head.next().is_some() && granted.contains(pattern) {
             continue;
         }
-        match parse_rule_line(line, lineno + 1, syntax) {
+        match parse_rule_line(line, lineno + 1, syntax, &mut joins) {
             Ok(entry) => {
                 if bottom_up && entry.is_grant() {
                     granted.insert(pattern);
@@ -1449,8 +1463,43 @@ pub fn parse_pvlist(content: impl AsRef<[u8]>, syntax: PvListSyntax) -> BridgeRe
     if bottom_up {
         entries.reverse();
     }
+    python_re::join_denies(&joins.denies, &HashMap::new())
+        .and_then(|()| joins.grants.refusal())
+        .map_err(BridgeError::GroupConfigError)?;
 
-    Ok(PvList::from_rules(order, entries, syntax.host_lookup))
+    Ok(PvList::from_rules(
+        order,
+        entries,
+        syntax.host_lookup,
+        joins.denies,
+    ))
+}
+
+/// The rules' patterns as p4p joins them: the grants' into one, and the
+/// DENYs' by the address [`PvList::resolve_hosts`] finds for their hosts.
+#[derive(Default)]
+struct Joins {
+    grants: Joined,
+    denies: Vec<DenyPattern>,
+}
+
+impl Joins {
+    fn join(&mut self, entry: &PvListEntry, text: &[u8], pattern: &RulePattern) {
+        match entry {
+            PvListEntry::Deny { from_hosts, .. } if pattern.groups > 0 => {
+                self.denies.push(DenyPattern::new(
+                    text,
+                    pattern.groups,
+                    pattern.names.clone(),
+                    from_hosts.clone(),
+                ));
+            }
+            PvListEntry::Deny { .. } => {}
+            PvListEntry::Allow { .. } | PvListEntry::Alias { .. } => {
+                self.grants.push(pattern.groups, &pattern.names, true);
+            }
+        }
+    }
 }
 
 /// Parse a `.pvlist` file from disk.
@@ -1470,9 +1519,14 @@ fn text_token(token: &[u8], what: &str, lineno: usize) -> BridgeResult<String> {
     })
 }
 
-fn parse_rule_line(line: &[u8], lineno: usize, syntax: PvListSyntax) -> BridgeResult<PvListEntry> {
+fn parse_rule_line(
+    line: &[u8],
+    lineno: usize,
+    syntax: PvListSyntax,
+    joins: &mut Joins,
+) -> BridgeResult<PvListEntry> {
     let mut escapes = CaGatewayEscapes::default();
-    let rule = parse_rule(line, lineno, syntax, &mut escapes);
+    let rule = parse_rule(line, lineno, syntax, &mut escapes, joins);
     if let Some(warning) = escapes.warning() {
         tracing::warn!(
             line = lineno,
@@ -1488,6 +1542,7 @@ fn parse_rule(
     lineno: usize,
     syntax: PvListSyntax,
     escapes: &mut CaGatewayEscapes,
+    joins: &mut Joins,
 ) -> BridgeResult<PvListEntry> {
     let mut tokens = syntax.text.words(line);
 
@@ -1500,7 +1555,7 @@ fn parse_rule(
 
     let pattern = syntax.patterns.compile(pattern_str, lineno, escapes)?;
 
-    match syntax.text.upper(keyword).as_slice() {
+    let entry = match syntax.text.upper(keyword).as_slice() {
         // C ca-gateway (gateAs.cc:617-621) treats ALLOW, ALIAS, PATTERN and
         // PV identically: all four insert a `gateAsEntry` into the same
         // `allow_list` with the same ASG/ASL parsing. PATTERN and PV are
@@ -1508,9 +1563,9 @@ fn parse_rule(
         // and remain accepted for legacy pvlist files). Rejecting them broke
         // load/reload of C-compatible pvlist files that use the older syntax.
         command if syntax.allow_commands.allows(command) => {
-            let pattern = syntax.patterns.allow(pattern, pattern_str, lineno)?;
+            let pattern = syntax.patterns.allow(&pattern, pattern_str, lineno)?;
             let (asg, asl) = parse_asg_asl(&mut tokens, lineno, syntax)?;
-            Ok(PvListEntry::Allow { pattern, asg, asl })
+            PvListEntry::Allow { pattern, asg, asl }
         }
         b"DENY" => {
             // `pattern DENY [FROM] [host ...]`. C ca-gateway (gateAs.cc:539-552,
@@ -1547,10 +1602,10 @@ fn parse_rule(
             let from_hosts = hosts
                 .map(|h| text_token(h, "DENY FROM host", lineno))
                 .collect::<BridgeResult<Vec<String>>>()?;
-            Ok(PvListEntry::Deny {
-                pattern: pattern.regex,
+            PvListEntry::Deny {
+                pattern: pattern.regex.clone(),
                 from_hosts,
-            })
+            }
         }
         b"ALIAS" => {
             let target = tokens.next().ok_or_else(|| {
@@ -1562,19 +1617,23 @@ fn parse_rule(
                 .patterns
                 .alias_target(target, &pattern, lineno, escapes)?;
             let (asg, asl) = parse_asg_asl(&mut tokens, lineno, syntax)?;
-            Ok(PvListEntry::Alias {
-                pattern: pattern.regex,
+            PvListEntry::Alias {
+                pattern: pattern.regex.clone(),
                 target,
                 asg,
                 asl,
-            })
+            }
         }
-        other => Err(BridgeError::GroupConfigError(format!(
-            "line {lineno}: unknown keyword '{}', expected {}",
-            String::from_utf8_lossy(other),
-            syntax.allow_commands.known()
-        ))),
-    }
+        other => {
+            return Err(BridgeError::GroupConfigError(format!(
+                "line {lineno}: unknown keyword '{}', expected {}",
+                String::from_utf8_lossy(other),
+                syntax.allow_commands.known()
+            )));
+        }
+    };
+    joins.join(&entry, pattern_str, &pattern);
+    Ok(entry)
 }
 
 /// Parse the operands of an `[EVALUATION] ORDER <a>, <b>` directive.
@@ -1882,6 +1941,10 @@ mod tests {
 
     fn parse_ca(content: impl AsRef<[u8]>) -> BridgeResult<PvList> {
         parse_pvlist(content, PvListSyntax::CA_GATEWAY)
+    }
+
+    fn ca_rule(line: &[u8]) -> BridgeResult<PvListEntry> {
+        parse_rule_line(line, 1, PvListSyntax::CA_GATEWAY, &mut Joins::default())
     }
 
     /// p4p reads an ASL with Python's `int`, refusing the file over any other
@@ -2391,7 +2454,7 @@ mod tests {
         // to the next line (gateAs.cc:627-629) — the malformed line is dropped,
         // not a whole-file abort. parse_rule_line still reports the error; the
         // file parser skips it.
-        assert!(parse_rule_line(b"foo BAD", 1, PvListSyntax::CA_GATEWAY).is_err());
+        assert!(ca_rule(b"foo BAD").is_err());
         let list = parse_ca("foo BAD").unwrap();
         assert!(list.entries.is_empty(), "unknown command line skipped");
     }
@@ -2458,7 +2521,7 @@ mod tests {
         // Bad pattern: C's gateAsEntry::init() fails, the entry is deleted and
         // the loop continues (gateAs.cc:619-620). parse_rule_line reports the
         // error; the file parser skips just that line.
-        assert!(parse_rule_line(b"[invalid ALLOW", 1, PvListSyntax::CA_GATEWAY).is_err());
+        assert!(ca_rule(b"[invalid ALLOW").is_err());
         let list = parse_ca("[invalid ALLOW").unwrap();
         assert!(list.entries.is_empty(), "invalid-regex line skipped");
     }
@@ -2468,7 +2531,7 @@ mod tests {
         // Missing ALIAS real-name target: C logs "missing real name in ALIAS
         // command" and `continue`s (gateAs.cc:602-605). parse_rule_line reports
         // the error; the file parser skips just that line, not the whole file.
-        assert!(parse_rule_line(b"foo ALIAS", 1, PvListSyntax::CA_GATEWAY).is_err());
+        assert!(ca_rule(b"foo ALIAS").is_err());
         let list = parse_ca("foo ALIAS").unwrap();
         assert!(list.entries.is_empty(), "ALIAS-missing-target line skipped");
     }
@@ -2577,7 +2640,7 @@ mod tests {
         // rule. parse_rule_line rejects it; the file parser skips the line,
         // leaving no entry, distinct from the unparseable-ASL case above which
         // keeps the rule at level 1.
-        assert!(parse_rule_line(b"foo ALIAS", 1, PvListSyntax::CA_GATEWAY).is_err());
+        assert!(ca_rule(b"foo ALIAS").is_err());
         let list = parse_ca("foo ALIAS").unwrap();
         assert!(
             list.entries.is_empty(),
@@ -2985,7 +3048,7 @@ mod tests {
     #[test]
     fn in_pattern_backreference_is_rejected() {
         // parse_rule_line still produces the clear back-reference diagnostic...
-        let err = parse_rule_line(br"\(.*\)\1 ALLOW", 1, PvListSyntax::CA_GATEWAY).unwrap_err();
+        let err = ca_rule(br"\(.*\)\1 ALLOW").unwrap_err();
         let msg = format!("{err}");
         assert!(
             msg.contains("back-reference"),
@@ -3185,6 +3248,34 @@ mod tests {
         let mut ported = parse_p4p("PV.* DENY FROM 1.2.3.4:5\n").unwrap();
         let err = ported.resolve_hosts().await.unwrap_err().to_string();
         assert!(err.contains("'1.2.3.4:5'"), "{err}");
+    }
+
+    /// p4p joins the DENY patterns of each address their hosts resolve to
+    /// with every host's, so two hosts resolving to one address share a
+    /// joined pattern, and a group name two of its patterns define refuses
+    /// the file once the hosts resolve.
+    #[tokio::test]
+    async fn p4p_refuses_a_group_name_two_denies_of_one_address_define() {
+        for text in [
+            "A(?P<n>x) DENY\nA(?P<n>x) DENY FROM 127.0.0.1",
+            "A(?P<n>x) DENY FROM 127.0.0.1\nC(?P<n>y) DENY FROM 127.0.0.1",
+            "A(?P<n>x) DENY FROM 127.0.0.1\nC(?P<n>y) DENY FROM 127.1",
+            "A(?P<n>x) DENY FROM 127.0.0.1 127.0.0.2\nC(?P<n>y) DENY FROM 127.0.0.2",
+        ] {
+            let mut list = parse_p4p(text).unwrap();
+            let err = list.resolve_hosts().await.unwrap_err().to_string();
+            assert!(
+                err.contains("redefinition of group name 'n' as group 2; was group 1"),
+                "{text:?}: {err}"
+            );
+        }
+        for text in [
+            "A(?P<n>x) DENY FROM 127.0.0.1\nC(?P<n>y) DENY FROM 127.0.0.2",
+            "A(?P<n>x) DENY FROM 127.0.0.1\nA(?P<n>x) DENY FROM 127.0.0.1",
+        ] {
+            let mut list = parse_p4p(text).unwrap();
+            list.resolve_hosts().await.unwrap();
+        }
     }
 
     /// An IPv6 literal in `DENY FROM` is dropped — C `aToIPAddr` is
@@ -3971,6 +4062,47 @@ mod tests {
         ] {
             let err = refusal(line);
             assert!(err.contains(why), "{line}: {err}");
+        }
+    }
+
+    /// p4p joins every grant's pattern into one and the global DENYs' into
+    /// another, and Python refuses a joined pattern two of whose patterns
+    /// define one group name, after any line p4p refuses. A set of DENY
+    /// patterns holds a text once, a grant repeating a lower one's text is
+    /// skipped, and a grant's pattern is never joined with a DENY's.
+    #[test]
+    fn p4p_refuses_a_group_name_two_joined_patterns_define() {
+        for (text, why) in [
+            (
+                "A(?P<n>x) ALIAS B\nC(?P<n>y) ALIAS D",
+                "redefinition of group name 'n' as group 4; was group 2",
+            ),
+            (
+                "A(?P<n>x)(?P<m>z) ALIAS B\nC(?P<k>y)(?P<n>y) ALIAS D",
+                "redefinition of group name 'n' as group 5; was group 3",
+            ),
+            (
+                "A(?P<n>x) DENY\nA(?P<n>x) ALIAS D\nC(?P<n>y) ALIAS E",
+                "redefinition of group name 'n' as group 4; was group 2",
+            ),
+            (
+                "A(?P<n>x) DENY\nC(?P<n>y) DENY",
+                "redefinition of group name 'n' as group 2; was group 1",
+            ),
+            (
+                "A(?P<n>x) ALIAS B\nC(?P<n>y) ALIAS D\nX BOGUS",
+                "unknown keyword 'BOGUS'",
+            ),
+        ] {
+            let err = refusal(text);
+            assert!(err.contains(why), "{text:?}: {err}");
+        }
+        for text in [
+            "A(?P<n>x) ALIAS B\nA(?P<n>x) ALIAS D",
+            "A(?P<n>x) DENY\nA(?P<n>x) DENY",
+            "A(?P<n>x) DENY\nC(?P<n>y) ALIAS D",
+        ] {
+            assert!(parse_p4p(text).is_ok(), "{text:?}");
         }
     }
 

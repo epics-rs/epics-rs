@@ -172,7 +172,9 @@ match as Python does: lookaround, backreferences, conditional and atomic
 groups, possessive repeats, `\N{...}`, `\b`/`\B` outside `(?a:...)`,
 `(?a:...)` ignoring case, a global `(?flags)` (p4p's joined pattern
 refuses those on Python 3.11 and later) and, ignoring case, a range past
-U+FFFF. So does an `ALIAS` target p4p cannot expand, one naming a
+U+FFFF. So does a group name two patterns p4p joins into one define:
+every `ALLOW` and `ALIAS` pattern, or the `DENY` patterns of one address
+with those of every host. So does an `ALIAS` target p4p cannot expand, one naming a
 group of p4p's joined pattern (`\g<N>`, or `\N` after a backslash), or
 one naming a group inside a repeat that can run more than once, or any
 group of a pattern that repeats more than once something that can match

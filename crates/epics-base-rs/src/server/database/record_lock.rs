@@ -241,15 +241,18 @@
 //! that order: it is a leaf taken UNDER the sets — a mover holds its region
 //! first and consults or edits the registry inside — and no lock set is ever
 //! acquired while it is held. A guard's release path deliberately does not
-//! touch it — everything a release needs lives in the set's own cell.
+//! touch it — everything a release needs lives in the set's own cell. The
+//! alias table is written under it in one place, [`NameHold::alias`]; no
+//! alias-table guard is held while it is taken.
 //!
-//! **Owner/Gate:** [`PvDatabase::update_scan_index`] and
-//! `PvDatabase::remove_record` are the **only** production functions that
-//! take L46 from inside an L1-held window, and each does it the same way:
-//! the record is looked up, its set taken, the gate taken, and the map entry
-//! re-verified by `Arc::ptr_eq` under the gate, retrying if it changed. Every
+//! **Owner/Gate:** [`PvDatabase::update_scan_index`],
+//! `PvDatabase::remove_record` and [`PvDatabase::add_alias`] are the
+//! **only** production functions that take L46 from inside an L1-held
+//! window, and each does it the same way: the record or name is looked up,
+//! its set taken, the gate taken, and the entry re-verified by
+//! `Arc::ptr_eq` under the gate, retrying if it changed. Every
 //! other L46 holder (`add_pv`, `add_pv_with_hooks_full`, `remove_simple_pv`,
-//! `remove_this_simple_pv`, `add_loaded_record`, `add_alias`,
+//! `remove_this_simple_pv`, `add_loaded_record`,
 //! `add_breaktables`) is a registration
 //! entry point reached from `.db` load, iocsh or the gateway, never from
 //! inside a put/process cycle, and reads no record data under the gate
@@ -2180,11 +2183,6 @@ impl RecordLockRegistry {
         registry.built.then_some(registry.revision)
     }
 
-    /// Which set `record` is behind right now, without creating one.
-    fn set_id_of(&self, record: &[u8]) -> Option<u64> {
-        self.lock().real_set_of(record).map(|set| set.id)
-    }
-
     /// See [`Registry::adopt`].
     pub(crate) fn adopt(&self, name: &[u8], lr: &Arc<LockRecord>) {
         self.lock().adopt(name, lr);
@@ -2534,6 +2532,18 @@ impl PvDatabase {
         })
     }
 
+    /// Hold the set `name` is behind, without minting one: the stray set a
+    /// by-name lock gave a name no record has, or none. Taken before L46.
+    pub(super) fn hold_name(&self, name: &[u8]) -> NameHold<'_> {
+        let cell = self.inner.record_locks.lock().of_record.get(name).cloned();
+        NameHold {
+            db: self,
+            name: RecordName::from(name),
+            _held: cell.as_ref().map(|cell| cell.acquire()),
+            cell,
+        }
+    }
+
     /// **The single owner of the lock-set partition after `iocInit`.**
     ///
     /// A link put replays C's split and merge ([`Registry::relink_field`]);
@@ -2758,6 +2768,39 @@ pub(crate) struct LockSetEdit<'a> {
 impl Drop for LockSetEdit<'_> {
     fn drop(&mut self) {
         self.db.relink_lock_sets(&self.record, &self.scope);
+    }
+}
+
+/// [`PvDatabase::hold_name`]'s hold: a name becomes an alias only through
+/// it, so a by-name lock holding the set the name reached never sees the
+/// name re-pointed under it.
+pub(super) struct NameHold<'a> {
+    db: &'a PvDatabase,
+    name: RecordName,
+    cell: Option<Arc<LockRecord>>,
+    _held: Option<SetGuard>,
+}
+
+impl NameHold<'_> {
+    /// Insert `node` as the held name's alias node, unless the name was given
+    /// a cell other than the one held. The registry is locked over the
+    /// insertion, so a cell minted for the name is minted either before it,
+    /// and refused here, or after, and its locker then sees the alias.
+    pub(super) fn alias(&self, node: impl FnOnce() -> super::AliasNode) -> bool {
+        let registry = self.db.inner.record_locks.lock();
+        let unchanged = match (registry.of_record.get(&self.name), &self.cell) {
+            (None, None) => true,
+            (Some(now), Some(held)) => Arc::ptr_eq(now, held),
+            _ => false,
+        };
+        if unchanged {
+            self.db
+                .inner
+                .aliases
+                .write()
+                .insert(self.name.clone(), node());
+        }
+        unchanged
     }
 }
 
@@ -2998,7 +3041,9 @@ impl PvDatabase {
     /// target always reach the same set and no caller has to resolve first to
     /// make that true. Resolution borrows — a name that is not an alias, which
     /// is every name in a database that declares none, reaches the lookup
-    /// without a copy of itself being made.
+    /// without a copy of itself being made. The hold is kept only if `record`
+    /// still resolves under it as it did when its set was picked:
+    /// [`Self::add_alias`] re-points a name while holding the set it reached.
     ///
     /// **Blocks the calling thread** when another thread holds the set. A
     /// thread that already holds it recurses, as C's recursive `epicsMutex`
@@ -3007,11 +3052,13 @@ impl PvDatabase {
     /// twice.
     pub fn lock_record(&self, record: impl AsRef<[u8]>) -> RecordWriteGuard {
         let record = record.as_ref();
-        let resolved = self.resolve_alias(record);
-        let canonical: &[u8] = resolved.as_deref().unwrap_or(record);
-        let lr = self.ensure_set(canonical);
-        RecordWriteGuard {
-            _guard: lr.acquire(),
+        loop {
+            let resolved = self.resolve_alias(record);
+            let lr = self.ensure_set(resolved.as_deref().unwrap_or(record));
+            let guard = lr.acquire();
+            if self.holds_as_resolved(&[record], &[(resolved, lr.set())]) {
+                return RecordWriteGuard { _guard: guard };
+            }
         }
     }
 
@@ -3077,40 +3124,84 @@ impl PvDatabase {
         I: IntoIterator<Item = S>,
         S: AsRef<[u8]>,
     {
-        let names: Vec<RecordName> = records
+        let records: Vec<RecordName> = records
             .into_iter()
-            .map(|record| {
-                let record = record.as_ref();
-                self.resolve_alias(record)
-                    .unwrap_or_else(|| RecordName::from(record))
-            })
+            .map(|record| RecordName::from(record.as_ref()))
             .collect();
-        let cells: Vec<Arc<LockRecord>> = names.iter().map(|name| self.ensure_set(name)).collect();
-
         loop {
-            let taken: Vec<Set> = cells.iter().map(|lr| lr.set()).collect();
-            let mut sets = taken.clone();
-            sets.sort_unstable_by_key(|set| set.id);
-            sets.dedup_by_key(|set| set.id);
-
-            let guards: Vec<SetGuard> = sets.iter().map(|set| set.acquire()).collect();
-
-            // `dbLockUpdateRefs(locker, 0)` (`dbLock.c:432-436`): if a merge
-            // moved any member while the sets were being taken, release
-            // everything and start again. Each member against the set taken
-            // for it, as C compares each ref: a member that moved into
-            // another taken set left its own emptied, on the free list, and
-            // no reference may be counted on that (`dbLock.c:571`).
-            if names
+            let resolved = self.resolve_sets(&records);
+            let guards: Vec<SetGuard> = in_lock_order(&resolved)
                 .iter()
-                .zip(&taken)
-                .all(|(name, set)| self.inner.record_locks.set_id_of(name) == Some(set.id))
-            {
+                .map(|set| set.acquire())
+                .collect();
+            // `dbLockUpdateRefs(locker, 0)` (`dbLock.c:432-436`): if a merge
+            // moved any member, or `add_alias` re-pointed one, while the sets
+            // were being taken, release everything and start again. Each
+            // member against the set taken for it, as C compares each ref: a
+            // member that moved into another taken set left its own emptied,
+            // on the free list, and no reference may be counted on that
+            // (`dbLock.c:571`).
+            if self.holds_as_resolved(&records, &resolved) {
                 return ManyRecordWriteGuard::new(guards);
             }
             drop(guards);
         }
     }
+
+    /// Each of `records`' alias target, if any, and the set it is behind,
+    /// minted for a name that has none.
+    fn resolve_sets(&self, records: &[RecordName]) -> Vec<(Option<RecordName>, Set)> {
+        let cells: Vec<(Option<RecordName>, Arc<LockRecord>)> = records
+            .iter()
+            .map(|record| {
+                let target = self.resolve_alias(record);
+                let cell = self.ensure_set(target.as_ref().unwrap_or(record));
+                (target, cell)
+            })
+            .collect();
+        #[cfg(test)]
+        if let Some(step) = tests::AFTER_RESOLVE.take() {
+            step(self);
+        }
+        cells
+            .into_iter()
+            .map(|(target, cell)| (target, cell.set()))
+            .collect()
+    }
+
+    /// Whether each of `records` still resolves as `resolved` resolved it and
+    /// is behind the set `resolved` names for it. Sets are never freed, so
+    /// one of another database's can never pass for one of this one's.
+    fn holds_as_resolved(
+        &self,
+        records: &[impl AsRef<[u8]>],
+        resolved: &[(Option<RecordName>, Set)],
+    ) -> bool {
+        let unmoved = {
+            let aliases = self.inner.aliases.read();
+            records.iter().zip(resolved).all(|(record, (target, _))| {
+                aliases.get(record.as_ref()).map(|node| &node.target) == target.as_ref()
+            })
+        };
+        unmoved && {
+            let registry = self.inner.record_locks.lock();
+            records.iter().zip(resolved).all(|(record, (target, set))| {
+                let name = target.as_deref().unwrap_or(record.as_ref());
+                registry
+                    .real_set_of(name)
+                    .is_some_and(|now| std::ptr::eq(now, *set))
+            })
+        }
+    }
+}
+
+/// `resolved`'s sets in id order, each once — `dbScanLockMany`'s order
+/// (`dbLock.c:399-402`).
+fn in_lock_order(resolved: &[(Option<RecordName>, Set)]) -> Vec<Set> {
+    let mut sets: Vec<Set> = resolved.iter().map(|(_, set)| *set).collect();
+    sets.sort_unstable_by_key(|set| set.id);
+    sets.dedup_by_key(|set| set.id);
+    sets
 }
 
 /// C `DBManyLock` (`dbLockerAlloc`, `dbLock.c:353-382`): a fixed list of
@@ -3175,7 +3266,7 @@ impl PvDatabase {
                 return self.lock_records(&lock.records);
             };
             let guards: Vec<SetGuard> = plan.sets.iter().map(|set| set.acquire()).collect();
-            if self.holds_as_planned(lock, &plan) {
+            if self.holds_as_resolved(&lock.records, &plan.records) {
                 return ManyRecordWriteGuard::new(guards);
             }
             drop(guards);
@@ -3201,26 +3292,8 @@ impl PvDatabase {
         {
             return Some(plan.clone());
         }
-        let cells: Vec<(Option<RecordName>, Arc<LockRecord>)> = lock
-            .records
-            .iter()
-            .map(|record| {
-                let target = self.resolve_alias(record);
-                let cell = self.ensure_set(target.as_ref().unwrap_or(record));
-                (target, cell)
-            })
-            .collect();
-        #[cfg(test)]
-        if let Some(step) = tests::AFTER_RESOLVE.take() {
-            step(self);
-        }
-        let records: Vec<(Option<RecordName>, Set)> = cells
-            .into_iter()
-            .map(|(target, cell)| (target, cell.set()))
-            .collect();
-        let mut sets: Vec<Set> = records.iter().map(|(_, set)| *set).collect();
-        sets.sort_unstable_by_key(|set| set.id);
-        sets.dedup_by_key(|set| set.id);
+        let records = self.resolve_sets(&lock.records);
+        let sets = in_lock_order(&records);
         let plan = Arc::new(ManyLockPlan {
             registry,
             revision,
@@ -3232,33 +3305,6 @@ impl PvDatabase {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(plan.clone());
         Some(plan)
-    }
-
-    /// Whether each of `lock`'s records still resolves as `plan` resolved it
-    /// and is behind the set `plan` holds for it. Sets are never freed, so
-    /// one of another database's can never pass for one of this one's.
-    fn holds_as_planned(&self, lock: &ManyLock, plan: &ManyLockPlan) -> bool {
-        let resolved = {
-            let aliases = self.inner.aliases.read();
-            lock.records
-                .iter()
-                .zip(&plan.records)
-                .all(|(record, (target, _))| {
-                    aliases.get(record.as_ref()).map(|node| &node.target) == target.as_ref()
-                })
-        };
-        resolved && {
-            let registry = self.inner.record_locks.lock();
-            lock.records
-                .iter()
-                .zip(&plan.records)
-                .all(|(record, (target, set))| {
-                    let name = target.as_ref().unwrap_or(record);
-                    registry
-                        .real_set_of(name)
-                        .is_some_and(|now| std::ptr::eq(now, *set))
-                })
-        }
     }
 }
 
@@ -3280,9 +3326,16 @@ mod tests {
     /// contender through, short enough not to dominate the suite.
     const SETTLE: Duration = Duration::from_millis(50);
 
+    impl RecordLockRegistry {
+        /// Which set `record` is behind right now, without creating one.
+        fn set_id_of(&self, record: &[u8]) -> Option<u64> {
+            self.lock().real_set_of(record).map(|set| set.id)
+        }
+    }
+
     thread_local! {
-        /// Runs once in [`PvDatabase::many_lock_plan`], after the names are
-        /// resolved and before the plan is kept.
+        /// Runs once in [`PvDatabase::resolve_sets`], between resolving the
+        /// names and reading their sets.
         pub(super) static AFTER_RESOLVE: std::cell::Cell<Option<fn(&PvDatabase)>> =
             const { std::cell::Cell::new(None) };
     }
@@ -3544,6 +3597,118 @@ mod tests {
             drop(stalled);
             adding.join().unwrap().expect("add_alias");
         });
+    }
+
+    /// Whether a thread is waiting to take `set`.
+    fn waited_for(set: Set) -> bool {
+        WAITS
+            .lock()
+            .takers()
+            .any(|taker| std::ptr::eq(taker.taking.load(Ordering::Acquire), set))
+    }
+
+    /// Boundary: `add_alias` re-points a name only under the set the name
+    /// reaches, so a group transaction holding that set finishes on it.
+    #[test]
+    fn add_alias_waits_for_a_transaction_holding_the_name_s_set() {
+        use crate::server::records::ai::AiRecord;
+
+        let db = PvDatabase::new();
+        ready(db.add_record("AH:Y", Box::new(AiRecord::new(0.0)))).expect("add_record");
+        db.build_lock_sets();
+        let lock = ManyLock::new(["AH:AL"]);
+        let held = db.lock_many(&lock);
+        let stray = db.ensure_set(b"AH:AL").set();
+        let target = db.ensure_set(b"AH:Y").set();
+        assert_eq!(stray.owner.load(Ordering::Relaxed), thread_key());
+
+        std::thread::scope(|s| {
+            let adding = s.spawn(|| ready(db.add_alias("AH:AL", "AH:Y")));
+            while !waited_for(stray) {
+                assert!(!adding.is_finished(), "add_alias returned under the hold");
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                db.resolve_alias("AH:AL"),
+                None,
+                "AH:AL was re-pointed under a transaction holding its set"
+            );
+            drop(held);
+            adding.join().unwrap().expect("add_alias");
+        });
+
+        let held = db.lock_many(&lock);
+        assert_eq!(target.owner.load(Ordering::Relaxed), thread_key());
+        assert!(!stray.is_locked());
+        drop(held);
+    }
+
+    /// Boundary: a name given a cell after it was held with none is not made
+    /// an alias through that hold, since the cell's locker may be inside it.
+    #[test]
+    fn a_name_given_a_cell_after_its_hold_is_not_aliased_through_it() {
+        let db = PvDatabase::new();
+        let node = || super::super::AliasNode {
+            target: RecordName::from("NC:Y"),
+            order: 0,
+        };
+        let unminted = db.hold_name(b"NC:AL");
+        let locked = db.lock_record("NC:AL");
+        assert!(!unminted.alias(node));
+        assert_eq!(db.resolve_alias("NC:AL"), None);
+        drop(unminted);
+        drop(locked);
+
+        assert!(db.hold_name(b"NC:AL").alias(node));
+        assert_eq!(db.resolve_alias("NC:AL"), Some(RecordName::from("NC:Y")));
+    }
+
+    /// Boundary: a by-name locker waiting on a name's set, which its holder
+    /// re-points to an alias, holds the alias target's set once it gets in.
+    #[test]
+    fn a_locker_waiting_on_a_re_pointed_name_holds_its_new_target_s_set() {
+        fn holds_target(db: &PvDatabase) -> bool {
+            db.ensure_set(b"AQ:Y").set().owner.load(Ordering::Relaxed) == thread_key()
+        }
+        let lockers: [(&str, fn(&PvDatabase) -> bool); 3] = [
+            ("lock_record", |db| {
+                let _held = db.lock_record("AQ:AL");
+                holds_target(db)
+            }),
+            ("lock_records", |db| {
+                let _held = db.lock_records(["AQ:AL"]);
+                holds_target(db)
+            }),
+            ("lock_many", |db| {
+                let _held = db.lock_many(&ManyLock::new(["AQ:AL"]));
+                holds_target(db)
+            }),
+        ];
+        for (locker, locks) in lockers {
+            let db = PvDatabase::new();
+            db.build_lock_sets();
+            let stray = db.ensure_set(b"AQ:AL").set();
+            let holding = db.lock_record("AQ:AL");
+            std::thread::scope(|s| {
+                let waiting = s.spawn(|| locks(&db));
+                while !waited_for(stray) {
+                    assert!(!waiting.is_finished(), "{locker} took a held set");
+                    std::thread::yield_now();
+                }
+                db.inner.aliases.write().insert(
+                    RecordName::from("AQ:AL"),
+                    super::super::AliasNode {
+                        target: RecordName::from("AQ:Y"),
+                        order: 0,
+                    },
+                );
+                drop(holding);
+                assert!(
+                    waiting.join().unwrap(),
+                    "{locker} holds AQ:AL's own set, not AQ:Y's"
+                );
+            });
+        }
     }
 
     /// One [`ManyLock`] shared by two databases at the same revision holds

@@ -4015,31 +4015,32 @@ impl PvDatabase {
         // Declared above the gate so the relink, which takes lock sets, runs
         // after L46 is released.
         let _relink = self.lock_set_membership_change(target);
-        let _gate = self.lock_registration("add_alias");
-        if !self.inner.records.read().contains_key(target) {
-            return Err(CaError::ChannelNotFound(format!(
-                "alias target '{}' is not a registered record",
-                String::from_utf8_lossy(target)
-            )));
-        }
-        self.check_name_free(alias)?;
-        // An alias is a node of the database, so it takes a sequence from the
-        // same counter the records draw from — C numbers it identically,
-        // `pnewnode->order = pdbentry->pdbbase->no_records++`
-        // (`dbStaticLib.c:1704`), which is what puts an alias at its own load
-        // position in the list `dbl` and `dbglob` walk.
-        let order = self
-            .inner
-            .load_order_counter
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.inner.aliases.write().insert(
-            RecordName::from(alias),
-            AliasNode {
+        loop {
+            let name = self.hold_name(alias);
+            let _gate = self.lock_registration("add_alias");
+            if !self.inner.records.read().contains_key(target) {
+                return Err(CaError::ChannelNotFound(format!(
+                    "alias target '{}' is not a registered record",
+                    String::from_utf8_lossy(target)
+                )));
+            }
+            self.check_name_free(alias)?;
+            // An alias is a node of the database, so it takes a sequence from
+            // the same counter the records draw from — C numbers it
+            // identically, `pnewnode->order = pdbentry->pdbbase->no_records++`
+            // (`dbStaticLib.c:1704`), which is what puts an alias at its own
+            // load position in the list `dbl` and `dbglob` walk.
+            let aliased = name.alias(|| AliasNode {
                 target: RecordName::from(target),
-                order,
-            },
-        );
-        Ok(())
+                order: self
+                    .inner
+                    .load_order_counter
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            });
+            if aliased {
+                return Ok(());
+            }
+        }
     }
 
     /// The current breakpoint-table registry snapshot. C reaches the same

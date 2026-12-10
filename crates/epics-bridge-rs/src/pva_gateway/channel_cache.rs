@@ -125,26 +125,6 @@ pub struct UpstreamEntry {
 
 #[derive(Default)]
 struct EntryState {
-    /// Most recent value seen on the upstream monitor: the merge of every
-    /// upstream event since the snapshot began (a first event, an
-    /// introspection change, or a disconnect starts a new one). A delta
-    /// event's changed leaves are decoded into it in place
-    /// (`apply_monitor_event`), so this is always a whole structure.
-    ///
-    /// It carries no mark set of its own, because a monitor seed built from
-    /// it does not declare one: pva2pva's seed is `elem->changedBitSet->set(0)`
-    /// — the ROOT bit, "all changed" (`moncache.cpp:304-312`). See
-    /// `monitor_seed`, the one owner of that rule.
-    ///
-    /// Downstream may have been served it, so the end of its subscription
-    /// removes it with a boundary ([`Fanout::end`]); a lost connection
-    /// removes it without one, the downstream channels' close standing for
-    /// it ([`Fanout::disconnected`]).
-    latest: Option<Snapshot>,
-    /// The descriptor `latest` was decoded under: the `Arc` the client hands
-    /// every frame of that upstream INIT cycle. Each INIT allocates a new
-    /// one, so a frame's descriptor is compared only when its `Arc` is new.
-    introspection: Option<Arc<FieldDesc>>,
     /// The cache's rights epoch as of the last rights-change marker this
     /// fan-out sent ([`Fanout::mark_rights_change`]).
     rights: u64,
@@ -156,7 +136,7 @@ struct EntryState {
     /// frames as the same stream.
     subscription: u64,
     /// Where the live subscription's INIT stands with the downstream
-    /// monitors.
+    /// monitors, and the INIT cycle it serves.
     setup: Setup,
     /// INITs accepted so far, so a downstream monitor registered while one
     /// was unanswered tells whether one was accepted since
@@ -164,19 +144,80 @@ struct EntryState {
     initializations: u64,
 }
 
-impl EntryState {
-    /// End the live subscription with `why`, as [`Setup::ended`] decides: no
-    /// later callback of it acts on the fan-out. Whether it refused the
-    /// fan-out.
-    fn end_subscription(&mut self, why: OpError) -> bool {
-        self.subscription += 1;
-        self.setup = std::mem::take(&mut self.setup).ended(why);
-        matches!(self.setup, Setup::Refused(_))
+/// One accepted upstream INIT of the live subscription: the byte order of
+/// the connection it came on and what its frames built. The client hands
+/// every frame of one INIT the same descriptor and the next INIT a new one
+/// (`pvmonitor_raw_frames_handle`), so a type changes only between cycles,
+/// and nothing of a cycle outlives the subscription's end.
+#[derive(Default)]
+struct Cycle {
+    order: Option<epics_pva_rs::proto::ByteOrder>,
+    snapshot: Option<Snapshot>,
+}
+
+/// A cycle's frames folded into one value under the descriptor they carry.
+struct Snapshot {
+    introspection: Arc<FieldDesc>,
+    /// The merge of every frame of the cycle. A delta frame's changed leaves
+    /// are decoded into it in place ([`Cycle::fold`]), so this is always a
+    /// whole structure.
+    ///
+    /// It carries no mark set of its own, because a monitor seed built from
+    /// it does not declare one: pva2pva's seed is `elem->changedBitSet->set(0)`
+    /// — the ROOT bit, "all changed" (`moncache.cpp:304-312`). See
+    /// `monitor_seed`, the one owner of that rule.
+    value: PvField,
+}
+
+impl Cycle {
+    /// The order a boundary or rights mark of this cycle is posted in:
+    /// its frames', little-endian before its first.
+    fn order(&self) -> epics_pva_rs::proto::ByteOrder {
+        self.order.unwrap_or(epics_pva_rs::proto::ByteOrder::Little)
+    }
+
+    /// Decode one upstream raw monitor frame, the wire `changed | value |
+    /// overrun` triplet, into the snapshot: its changed leaves in place, the
+    /// others keeping their value, and the cycle's first frame onto the
+    /// type's defaults. [`Torn`] when it does not decode completely, which
+    /// ends the subscription and the cycle with it ([`Fanout::publish`]).
+    ///
+    /// BUG 2: this runs for EVERY upstream monitor event so a gateway GET
+    /// (`UpstreamEntry::snapshot` → `get_value`) always returns the
+    /// CURRENT upstream value.
+    fn fold(
+        &mut self,
+        desc: &Arc<FieldDesc>,
+        body: &[u8],
+        order: epics_pva_rs::proto::ByteOrder,
+    ) -> Result<epics_pva_rs::proto::BitSet, Torn> {
+        use epics_pva_rs::pvdata::encode::{
+            TypeCache, decode_pv_field_with_bitset_into, default_value_for,
+        };
+        self.order = Some(order);
+        let mut cur = std::io::Cursor::new(body);
+        let changed = epics_pva_rs::proto::BitSet::decode(&mut cur, order).map_err(|_| Torn)?;
+        let snapshot = self.snapshot.get_or_insert_with(|| Snapshot {
+            introspection: desc.clone(),
+            value: default_value_for(desc),
+        });
+        decode_pv_field_with_bitset_into(
+            &mut snapshot.value,
+            desc,
+            &changed,
+            0,
+            &mut cur,
+            order,
+            &mut TypeCache::new(),
+        )
+        .map_err(|_| Torn)?;
+        Ok(changed)
     }
 }
 
-/// The live upstream subscription's INIT, as a downstream monitor meets it.
-/// A snapshot (`EntryState::latest`) is cached only while `Initialized`.
+/// The live upstream subscription's INIT, as a downstream monitor meets it,
+/// and the INIT cycle it serves: a snapshot is cached and served only while
+/// `Initialized`.
 #[derive(Default)]
 enum Setup {
     /// Unanswered, nothing accepted on the live subscription: a downstream
@@ -185,12 +226,11 @@ enum Setup {
     #[default]
     Pending,
     /// Accepted: a downstream monitor attaches at once, seeded from the
-    /// snapshot once there is one (`pvxs_gw.cpp:783-791`).
-    Initialized,
-    /// Accepted, then the live subscription lost its upstream connection: a
-    /// downstream monitor waits for the reconnect's INIT
-    /// ([`Fanout::disconnected`]).
-    Interrupted,
+    /// cycle's snapshot once there is one (`pvxs_gw.cpp:783-791`).
+    Initialized(Cycle),
+    /// Accepted, then the cycle's connection was lost: a downstream monitor
+    /// waits for the reconnect's INIT ([`Fanout::disconnected`]).
+    Interrupted(Cycle),
     /// Unanswered, the last subscription having ended with `error` while
     /// [`Setup::Interrupted`], or before its INIT was accepted with a pvxs
     /// server's status for a setup no source answered
@@ -215,8 +255,8 @@ impl Setup {
     /// group), so its repeat refuses.
     fn ended(self, why: OpError) -> Self {
         match self {
-            Self::Initialized => Self::Pending,
-            Self::Interrupted => Self::Retrying {
+            Self::Initialized(_) => Self::Pending,
+            Self::Interrupted(_) => Self::Retrying {
                 error: why,
                 raced: false,
             },
@@ -229,6 +269,28 @@ impl Setup {
             Self::Pending | Self::Retrying { .. } => Self::Refused(why),
             Self::Refused(error) => Self::Refused(error),
         }
+    }
+
+    /// The INIT cycle the live subscription is on, accepted or not since.
+    fn cycle(&self) -> Option<&Cycle> {
+        match self {
+            Self::Initialized(cycle) | Self::Interrupted(cycle) => Some(cycle),
+            Self::Pending | Self::Retrying { .. } | Self::Refused(_) => None,
+        }
+    }
+
+    /// The snapshot served as the upstream's current value.
+    fn snapshot(&self) -> Option<&Snapshot> {
+        match self {
+            Self::Initialized(cycle) => cycle.snapshot.as_ref(),
+            Self::Pending | Self::Interrupted(_) | Self::Retrying { .. } | Self::Refused(_) => None,
+        }
+    }
+
+    /// The order a boundary or rights mark is posted in now.
+    fn order(&self) -> epics_pva_rs::proto::ByteOrder {
+        self.cycle()
+            .map_or(epics_pva_rs::proto::ByteOrder::Little, Cycle::order)
     }
 
     /// How long after the live subscription ended the next opens, given the
@@ -248,21 +310,14 @@ impl Setup {
         };
         match self {
             Self::Refused(_) => None,
-            Self::Pending | Self::Initialized | Self::Interrupted | Self::Retrying { .. } => {
+            Self::Pending | Self::Initialized(_) | Self::Interrupted(_) | Self::Retrying { .. } => {
                 Some(after)
             }
         }
     }
 }
 
-/// The merged upstream value and the byte order its upstream speaks.
-struct Snapshot {
-    value: PvField,
-    order: epics_pva_rs::proto::ByteOrder,
-}
-
-/// A frame that did not decode completely. It took the snapshot it was
-/// being folded into.
+/// A frame that did not decode completely.
 #[cfg_attr(test, derive(Debug))]
 struct Torn;
 
@@ -275,13 +330,13 @@ struct SubscriptionId(u64);
 /// What [`Fanout::publish`] did with one upstream frame.
 #[derive(Debug, PartialEq, Eq)]
 enum Published {
-    /// Folded into the snapshot; fanned out unless it changed the type.
+    /// Folded into the live cycle's snapshot and fanned out.
     Folded,
-    /// It did not decode, so its subscription has ended, the snapshot is
-    /// revoked and every downstream monitor on it ended with a boundary. The
-    /// caller restarts the upstream monitor.
+    /// It did not decode, so its subscription has ended with its cycle, and
+    /// every downstream monitor answered in it with a boundary. The caller
+    /// restarts the upstream monitor.
     Undecodable,
-    /// Its subscription is no longer the live one.
+    /// Its subscription is no longer the live one, or has no accepted INIT.
     Stale,
 }
 
@@ -303,8 +358,8 @@ enum Published {
 /// all: the downstream monitor's first frame is the first upstream update.
 fn monitor_seed(state: &EntryState) -> Option<SourceRead> {
     state
-        .latest
-        .as_ref()
+        .setup
+        .snapshot()
         .map(|snapshot| SourceRead::from(snapshot.value.clone()))
 }
 
@@ -405,12 +460,7 @@ impl Fanout {
     /// now, ordered with the frames posted around it.
     fn mark_rights(&self) {
         let mut monitors = self.publish.lock();
-        let order = self
-            .state
-            .read()
-            .latest
-            .as_ref()
-            .map_or(epics_pva_rs::proto::ByteOrder::Little, |s| s.order);
+        let order = self.state.read().setup.order();
         self.mark_rights_change(&mut monitors, order);
     }
 
@@ -422,9 +472,11 @@ impl Fanout {
         SubscriptionId(state.subscription)
     }
 
-    /// Subscription `sub`'s INIT was accepted: the downstream monitors
-    /// waiting on it are answered, as p4p connects its setups in `onInit`
-    /// (`pvxs_gw.cpp:737-756`).
+    /// Subscription `sub`'s INIT was accepted, starting a new cycle: the
+    /// downstream monitors waiting on it are answered, as p4p connects its
+    /// setups in `onInit` (`pvxs_gw.cpp:737-756`). Those answered in an
+    /// earlier cycle whose frames had a type are carried to this cycle's
+    /// first frame, which they share only if it has the same type.
     fn initialized(&self, sub: SubscriptionId) {
         let mut monitors = self.publish.lock();
         {
@@ -432,7 +484,12 @@ impl Fanout {
             if state.subscription != sub.0 {
                 return;
             }
-            state.setup = Setup::Initialized;
+            let earlier = std::mem::replace(&mut state.setup, Setup::Initialized(Cycle::default()));
+            if let Some(cycle) = earlier.cycle()
+                && let Some(snapshot) = &cycle.snapshot
+            {
+                monitors.carry(snapshot.introspection.clone(), cycle.order());
+            }
             state.initializations += 1;
         }
         monitors.answer_waiting();
@@ -453,8 +510,8 @@ impl Fanout {
         let state = self.state.read();
         let answered = match &state.setup {
             Setup::Refused(error) => return Err(error.clone()),
-            Setup::Initialized => true,
-            Setup::Pending | Setup::Interrupted | Setup::Retrying { .. } => false,
+            Setup::Initialized(_) => true,
+            Setup::Pending | Setup::Interrupted(_) | Setup::Retrying { .. } => false,
         };
         if answered {
             return Ok(Registered {
@@ -480,9 +537,10 @@ impl Fanout {
         }
         match &state.setup {
             Setup::Refused(error) => Some(Err(error.clone())),
-            Setup::Pending | Setup::Initialized | Setup::Interrupted | Setup::Retrying { .. } => {
-                None
-            }
+            Setup::Pending
+            | Setup::Initialized(_)
+            | Setup::Interrupted(_)
+            | Setup::Retrying { .. } => None,
         }
     }
 
@@ -496,7 +554,9 @@ impl Fanout {
     fn refusal(&self) -> Option<OpError> {
         match &self.state.read().setup {
             Setup::Retrying { error, .. } => Some(error.clone()),
-            Setup::Pending | Setup::Initialized | Setup::Interrupted | Setup::Refused(_) => None,
+            Setup::Pending | Setup::Initialized(_) | Setup::Interrupted(_) | Setup::Refused(_) => {
+                None
+            }
         }
     }
 
@@ -506,8 +566,8 @@ impl Fanout {
         SubscriptionId(self.state.read().subscription)
     }
 
-    /// Fold one frame of subscription `sub` into the cache and post it to
-    /// every downstream monitor.
+    /// Fold one frame of subscription `sub`'s accepted INIT into its cycle
+    /// and post it to every downstream monitor answered in that cycle.
     fn publish(
         &self,
         sub: SubscriptionId,
@@ -517,52 +577,43 @@ impl Fanout {
         order: epics_pva_rs::proto::ByteOrder,
     ) -> Published {
         let mut monitors = self.publish.lock();
-        if self.state.read().subscription != sub.0 {
-            return Published::Stale;
+        {
+            let state = self.state.read();
+            if state.subscription != sub.0 || !matches!(state.setup, Setup::Initialized(_)) {
+                return Published::Stale;
+            }
         }
         self.mark_rights_change(&mut monitors, order);
-        let subscribers = &mut monitors.answered;
-        let outcome = match apply_monitor_event(&self.state, desc, &body, order) {
-            Ok(outcome) => outcome,
-            Err(Torn) => {
-                // pvxs resets the circuit on a MONITOR frame it cannot decode
-                // (clientmon.cpp:601-605) and the reconnect's INIT brings a
-                // complete first update. Folding this subscription's next
-                // delta frame onto no snapshot would rebuild it from type
-                // defaults.
-                let refused = self
-                    .state
-                    .write()
-                    .end_subscription(finished_before_starting());
-                subscribers.end(order);
-                if refused {
-                    self.answered.notify_waiters();
-                }
-                return Published::Undecodable;
-            }
+        let mut state = self.state.write();
+        let Setup::Initialized(cycle) = &mut state.setup else {
+            return Published::Stale;
         };
-        if outcome.type_changed {
-            tracing::warn!(
-                pv = %pv_name,
-                "pva-gateway: upstream introspection changed — \
-                 emitting type-change boundary to downstream monitors \
-                 (cache descriptor reset)"
-            );
-            // pvxs treats a type change as a subscription boundary
-            // (ioc/pvalink_channel.cpp:342-351 `onTypeChange()`): the new body
-            // under a downstream's original INIT descriptor is undecodable, so
-            // the boundary (MONITOR FINISH downstream) replaces it, on both
-            // paths.
-            subscribers.end(order);
-            return Published::Folded;
+        let first = cycle.snapshot.is_none();
+        let Ok(changed) = cycle.fold(desc, &body, order) else {
+            // pvxs resets the circuit on a MONITOR frame it cannot decode
+            // (clientmon.cpp:601-605) and the reconnect's INIT brings a
+            // complete first update. Folding this subscription's next
+            // delta frame onto no snapshot would rebuild it from type
+            // defaults.
+            let refused = Self::end_live(&mut monitors, &mut state, finished_before_starting());
+            drop(state);
+            if refused {
+                self.answered.notify_waiters();
+            }
+            return Published::Undecodable;
+        };
+        if first {
+            monitors.share_with_carried(desc, pv_name);
         }
+        let subscribers = &mut monitors.answered;
         // A decoded subscriber registers under `publish`, so with none now
         // no one can take this update.
         if subscribers.any_decoded()
-            && let Some(update) = self.decoded_update(desc, &outcome.changed)
+            && let Some(snapshot) = &cycle.snapshot
         {
-            subscribers.post_decoded(update);
+            subscribers.post_decoded(decoded_update(snapshot, desc, &changed));
         }
+        drop(state);
         subscribers.post_raw(RawMonitorEvent {
             body_bytes: body,
             byte_order: order,
@@ -571,28 +622,6 @@ impl Fanout {
             intro: Some(desc.clone()),
         });
         Published::Folded
-    }
-
-    /// The decoded stream's update for the frame just folded in: the merged
-    /// snapshot, marked with that frame's own changed leaves, as pva2pva
-    /// copies the upstream changedBitSet onto each element
-    /// (`moncache.cpp:142,187`). A set root bit is the whole structure,
-    /// which has no path: `marked: None`.
-    fn decoded_update(
-        &self,
-        desc: &FieldDesc,
-        changed: &epics_pva_rs::proto::BitSet,
-    ) -> Option<MonitorUpdate> {
-        let value = self.state.read().latest.as_ref()?.value.clone();
-        let marked = (!changed.get(0))
-            .then(|| epics_pva_rs::pvdata::encode::changed_bitset_paths(desc, changed).into());
-        Some(MonitorUpdate {
-            value: value.into(),
-            marked,
-            type_changed: false,
-            rights_changed: false,
-            overrun: Vec::new(),
-        })
     }
 
     /// Put a rights-change marker in every downstream monitor's queue once
@@ -617,6 +646,9 @@ impl Fanout {
         }
         monitors.answered.rights_changed(byte_order);
         monitors.waiting.rights_changed(byte_order);
+        if let Some(carried) = &mut monitors.carried {
+            carried.monitors.rights_changed(carried.order);
+        }
     }
 
     /// [`Subscribers::register`] among the answered monitors, whatever the
@@ -668,33 +700,81 @@ pub struct Subscribed<T> {
 }
 
 /// The downstream monitors of a [`Fanout`], under its `publish` lock. Only
-/// `answered` ones, whose INIT an accepted upstream INIT answered, take its
-/// frames and ends. `waiting` ones take rights-change markers alone until an
-/// accepted INIT moves them to `answered` ([`Fanout::initialized`]), so a
-/// subscription that ends before its INIT is accepted ends none of them.
+/// `answered` ones, whose INIT an accepted upstream INIT answered, take the
+/// live cycle's frames, and the subscription's end. `waiting` ones take
+/// rights-change markers alone until an accepted INIT moves them to
+/// `answered` ([`Fanout::initialized`]), so a subscription that ends before
+/// its INIT is accepted ends none of them.
 #[derive(Default)]
 struct Monitors {
     answered: Subscribers,
+    carried: Option<Carried>,
     waiting: Subscribers,
+}
+
+/// Monitors answered in an earlier cycle of the live subscription, whose
+/// frames carried `introspection` in `order`, waiting for the live cycle's
+/// first frame ([`Monitors::share_with_carried`]).
+struct Carried {
+    introspection: Arc<FieldDesc>,
+    order: epics_pva_rs::proto::ByteOrder,
+    monitors: Subscribers,
 }
 
 impl Monitors {
     fn answer_waiting(&mut self) {
         let waiting = std::mem::take(&mut self.waiting);
-        self.answered
-            .raw
-            .extend(waiting.raw.into_iter().filter(|queue| !queue.is_closed()));
-        self.answered.decoded.extend(
-            waiting
-                .decoded
-                .into_iter()
-                .filter(|queue| !queue.is_closed()),
+        self.answered.absorb(waiting);
+    }
+
+    /// A new cycle began after one whose frames carried `introspection` in
+    /// `order`: the monitors answered in it wait for the new cycle's first
+    /// frame. A cycle with frames judged any monitors carried into it at its
+    /// first, so none are carried twice.
+    fn carry(&mut self, introspection: Arc<FieldDesc>, order: epics_pva_rs::proto::ByteOrder) {
+        self.carried = Some(Carried {
+            introspection,
+            order,
+            monitors: std::mem::take(&mut self.answered),
+        });
+    }
+
+    /// The live cycle's first frame, carrying `desc`: the carried monitors
+    /// take it and the frames after it if their type is the same, and are
+    /// ended with a boundary otherwise, as pvxs treats a type change
+    /// (ioc/pvalink_channel.cpp:342-351 `onTypeChange()`): the new body
+    /// under a downstream's original INIT descriptor is undecodable.
+    fn share_with_carried(&mut self, desc: &FieldDesc, pv_name: &str) {
+        let Some(carried) = self.carried.take() else {
+            return;
+        };
+        if *carried.introspection == *desc {
+            self.answered.absorb(carried.monitors);
+            return;
+        }
+        tracing::warn!(
+            pv = %pv_name,
+            "pva-gateway: upstream introspection changed — \
+             ending the downstream monitors answered under the earlier type"
         );
+        let mut monitors = carried.monitors;
+        monitors.end(carried.order);
+    }
+
+    /// The subscription ended: every monitor answered in it gets the
+    /// boundary, in the order of the frames it took.
+    fn end_answered(&mut self, order: epics_pva_rs::proto::ByteOrder) {
+        self.answered.end(order);
+        if let Some(mut carried) = self.carried.take() {
+            carried.monitors.end(carried.order);
+        }
     }
 
     /// The downstream monitors still reading their queues.
     fn open(&mut self) -> usize {
-        self.answered.open() + self.waiting.open()
+        self.answered.open()
+            + self.waiting.open()
+            + self.carried.as_mut().map_or(0, |c| c.monitors.open())
     }
 }
 
@@ -746,7 +826,14 @@ impl Subscribers {
         }
     }
 
-    /// Whether a decoded monitor still reads its queue.
+    /// Take `other`'s monitors still reading their queues.
+    fn absorb(&mut self, other: Subscribers) {
+        self.raw
+            .extend(other.raw.into_iter().filter(|queue| !queue.is_closed()));
+        self.decoded
+            .extend(other.decoded.into_iter().filter(|queue| !queue.is_closed()));
+    }
+
     fn any_decoded(&mut self) -> bool {
         self.decoded.retain(|queue| !queue.is_closed());
         !self.decoded.is_empty()
@@ -829,81 +916,31 @@ impl<T: SquashTail + Send + 'static> DecodedQueue for Mapped<T> {
     }
 }
 
-/// A frame folded into [`EntryState`].
-#[derive(Debug, Clone)]
-struct MonitorEventOutcome {
-    /// The upstream introspection changed vs. the cached descriptor.
-    type_changed: bool,
-    /// The frame's changed bitset.
-    changed: epics_pva_rs::proto::BitSet,
-}
-
-/// Decode one upstream raw monitor frame and fold it into `state`; [`Torn`]
-/// when it does not decode completely.
-///
-/// BUG 2: this runs for EVERY upstream monitor event so a gateway GET
-/// (`UpstreamEntry::snapshot` → `get_value`) always returns the
-/// CURRENT upstream value. Pre-fix the callback decoded only the first
-/// event, freezing `state.latest` forever.
-///
-/// `body` is the wire `changed | value | overrun` triplet. Its changed
-/// leaves are decoded straight into the snapshot and the others keep their
-/// value, so the snapshot is never rebuilt per event. A frame with no
-/// snapshot to fold onto, which is an INIT cycle's complete first frame,
-/// or an introspection change starts a new snapshot from the type's
-/// defaults.
-fn apply_monitor_event(
-    state: &RwLock<EntryState>,
-    desc: &Arc<FieldDesc>,
-    body: &[u8],
-    order: epics_pva_rs::proto::ByteOrder,
-) -> Result<MonitorEventOutcome, Torn> {
-    use epics_pva_rs::pvdata::encode::{
-        TypeCache, decode_pv_field_with_bitset_into, default_value_for,
-    };
-    let mut cur = std::io::Cursor::new(body);
-    let changed = epics_pva_rs::proto::BitSet::decode(&mut cur, order);
-    let mut s = state.write();
-    let s = &mut *s;
-    let type_changed = s
-        .introspection
-        .as_ref()
-        .is_some_and(|cached| !Arc::ptr_eq(cached, desc) && **cached != **desc);
-    // Every frame takes the snapshot out and only a completely decoded one
-    // puts it back, so a torn copy is never left to serve.
-    let prior = s.latest.take();
-    let Ok(changed) = changed else {
-        return Err(Torn);
-    };
-    let mut value = match prior {
-        Some(snapshot) if !type_changed => snapshot.value,
-        _ => default_value_for(desc),
-    };
-    if decode_pv_field_with_bitset_into(
-        &mut value,
-        desc,
-        &changed,
-        0,
-        &mut cur,
-        order,
-        &mut TypeCache::new(),
-    )
-    .is_err()
-    {
-        return Err(Torn);
+/// The decoded stream's update for the frame just folded into `snapshot`:
+/// the merged value, marked with that frame's own changed leaves, as
+/// pva2pva copies the upstream changedBitSet onto each element
+/// (`moncache.cpp:142,187`). A set root bit is the whole structure, which
+/// has no path: `marked: None`.
+fn decoded_update(
+    snapshot: &Snapshot,
+    desc: &FieldDesc,
+    changed: &epics_pva_rs::proto::BitSet,
+) -> MonitorUpdate {
+    let marked = (!changed.get(0))
+        .then(|| epics_pva_rs::pvdata::encode::changed_bitset_paths(desc, changed).into());
+    MonitorUpdate {
+        value: snapshot.value.clone().into(),
+        marked,
+        type_changed: false,
+        rights_changed: false,
+        overrun: Vec::new(),
     }
-    s.latest = Some(Snapshot { value, order });
-    s.introspection = Some(desc.clone());
-    Ok(MonitorEventOutcome {
-        type_changed,
-        changed,
-    })
 }
 
 impl Fanout {
-    /// Subscription `sub` lost its upstream connection: its snapshot is no
-    /// longer live, so a subscriber attaching during the outage waits for
-    /// the reconnect's INIT. Nothing is sent downstream. A downstream
+    /// Subscription `sub` lost its upstream connection: its cycle's snapshot
+    /// is no longer served, so a subscriber attaching during the outage waits
+    /// for the reconnect's INIT. Nothing is sent downstream. A downstream
     /// monitor learns of the loss from its channel's close
     /// ([`Downstream::lose`]), on which its client re-creates it, as p4p
     /// masks its upstream monitor's disconnect for the upstream connect to
@@ -915,38 +952,44 @@ impl Fanout {
         let _held = self.publish.lock();
         let mut state = self.state.write();
         if state.subscription == sub.0 {
-            state.latest = None;
-            if let Setup::Initialized = state.setup {
-                state.setup = Setup::Interrupted;
-            }
+            state.setup = match std::mem::take(&mut state.setup) {
+                Setup::Initialized(cycle) => Setup::Interrupted(cycle),
+                other => other,
+            };
         }
     }
 
-    /// Subscription `sub` ended, never to deliver again: its snapshot is
-    /// revoked and every answered downstream monitor ends with a boundary
-    /// (MONITOR FINISH), as p4p finishes its downstream monitors on an
-    /// upstream `Finished` (`pvxs_gw.cpp:626-641`). Ended with its INIT
-    /// unanswered, it refuses the monitors waiting on it with `why` and the
-    /// fan-out, or they wait for the next subscription, as [`Setup::ended`]
-    /// decides. It ends once: no later callback of `sub` acts on this fan-out.
+    /// Subscription `sub` ended with `why`, never to deliver again: its
+    /// cycle is dropped and every answered downstream monitor ends with a
+    /// boundary (MONITOR FINISH), as p4p finishes its downstream monitors on
+    /// an upstream `Finished` (`pvxs_gw.cpp:626-641`). Ended with its INIT
+    /// unanswered, it refuses the monitors waiting on it and the fan-out, or
+    /// they wait for the next subscription, as [`Setup::ended`] decides. It
+    /// ends once: no later callback of `sub` acts on this fan-out.
     fn end(&self, sub: SubscriptionId, why: OpError) {
         let mut monitors = self.publish.lock();
-        let (order, refused) = {
+        let refused = {
             let mut state = self.state.write();
             if state.subscription != sub.0 {
                 return;
             }
-            let refused = state.end_subscription(why);
-            let order = state
-                .latest
-                .take()
-                .map_or(epics_pva_rs::proto::ByteOrder::Little, |s| s.order);
-            (order, refused)
+            Self::end_live(&mut monitors, &mut state, why)
         };
-        monitors.answered.end(order);
         if refused {
             self.answered.notify_waiters();
         }
+    }
+
+    /// The one owner of a subscription's end, under `publish` and `state`:
+    /// the boundary goes out in the order of the frames each answered monitor
+    /// took, the cycle goes with the setup [`Setup::ended`] replaces, and the
+    /// id moves on. Whether it refused the fan-out.
+    fn end_live(monitors: &mut Monitors, state: &mut EntryState, why: OpError) -> bool {
+        state.subscription += 1;
+        let setup = std::mem::take(&mut state.setup);
+        monitors.end_answered(setup.order());
+        state.setup = setup.ended(why);
+        matches!(state.setup, Setup::Refused(_))
     }
 
     /// Waits until the next subscription may open after one ended at
@@ -991,9 +1034,14 @@ impl UpstreamEntry {
         monitor_seed(&self.fanout.state.read())
     }
 
-    /// Cached introspection if known.
+    /// The descriptor of the served snapshot.
     pub fn introspection(&self) -> Option<Arc<FieldDesc>> {
-        self.fanout.state.read().introspection.clone()
+        self.fanout
+            .state
+            .read()
+            .setup
+            .snapshot()
+            .map(|snapshot| snapshot.introspection.clone())
     }
 
     /// [`Subscribers::register`], counted as a use of this entry.
@@ -1404,7 +1452,7 @@ impl ChannelEntry {
             || self
                 .monitors
                 .values()
-                .any(|e| e.fanout.state.read().latest.is_some())
+                .any(|e| e.fanout.state.read().setup.snapshot().is_some())
     }
 
     /// `true` while any variant still holds its `drop_poke` recency grace.
@@ -2601,11 +2649,22 @@ mod tests {
         std::iter::from_fn(|| queue.try_recv().ok()).collect()
     }
 
-    /// The cached snapshot's merged value. What a monitor seed built from it
-    /// declares on the wire is asserted by
+    /// The cycle's merged value. What a monitor seed built from it declares
+    /// on the wire is asserted by
     /// [`r18_28_monitor_seed_declares_the_whole_structure`].
-    fn latest_value(state: &RwLock<EntryState>) -> Option<PvField> {
-        state.read().latest.as_ref().map(|s| s.value.clone())
+    fn value_of(cycle: &Cycle) -> Option<PvField> {
+        cycle
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.value.clone())
+    }
+
+    /// Fold `body` into the accepted INIT cycle `state` serves.
+    fn fold(state: &mut EntryState, desc: &Arc<FieldDesc>, body: &[u8]) {
+        let Setup::Initialized(cycle) = &mut state.setup else {
+            panic!("an accepted INIT");
+        };
+        cycle.fold(desc, body, ByteOrder::Little).expect("decodes");
     }
 
     /// Absent, empty and default requests are one request; a field
@@ -2740,6 +2799,7 @@ mod tests {
         let desc = Arc::new(desc);
         let fanout = Arc::new(Fanout::new(Arc::default()));
         let sub = fanout.open_subscription();
+        fanout.initialized(sub);
         let publisher = {
             let fanout = fanout.clone();
             let desc = desc.clone();
@@ -2793,8 +2853,8 @@ mod tests {
         }
     }
 
-    /// BUG 2 regression: `apply_monitor_event` must update
-    /// `state.latest` on EVERY upstream monitor event, so a gateway
+    /// BUG 2 regression: `Cycle::fold` must update the snapshot on EVERY
+    /// upstream monitor event, so a gateway
     /// GET (`UpstreamEntry::snapshot` → `get_value`) returns the live
     /// value. Pre-fix only the first event was decoded — the snapshot
     /// froze at the first value forever.
@@ -2802,32 +2862,37 @@ mod tests {
     fn bug2_get_value_tracks_every_monitor_event() {
         let desc = FieldDesc::Scalar(ScalarType::Double);
         let desc = Arc::new(desc);
-        let state = RwLock::new(EntryState::default());
+        let mut cycle = Cycle::default();
 
         // First event: value = 1.0.
         let body1 = encode_body(&desc, &PvField::Scalar(ScalarValue::Double(1.0)), &[0]);
-        let o1 = apply_monitor_event(&state, &desc, &body1, ByteOrder::Little).expect("decodes");
-        assert!(!o1.type_changed);
+        cycle
+            .fold(&desc, &body1, ByteOrder::Little)
+            .expect("decodes");
         assert_eq!(
-            latest_value(&state),
+            value_of(&cycle),
             Some(PvField::Scalar(ScalarValue::Double(1.0)))
         );
 
         // Second event: value = 2.0. Pre-fix this was DROPPED — the
         // snapshot would still read 1.0.
         let body2 = encode_body(&desc, &PvField::Scalar(ScalarValue::Double(2.0)), &[0]);
-        apply_monitor_event(&state, &desc, &body2, ByteOrder::Little).expect("decodes");
+        cycle
+            .fold(&desc, &body2, ByteOrder::Little)
+            .expect("decodes");
         assert_eq!(
-            latest_value(&state),
+            value_of(&cycle),
             Some(PvField::Scalar(ScalarValue::Double(2.0))),
             "snapshot must reflect the 2nd monitor event, not freeze at the 1st"
         );
 
         // Third event: value = 3.0.
         let body3 = encode_body(&desc, &PvField::Scalar(ScalarValue::Double(3.0)), &[0]);
-        apply_monitor_event(&state, &desc, &body3, ByteOrder::Little).expect("decodes");
+        cycle
+            .fold(&desc, &body3, ByteOrder::Little)
+            .expect("decodes");
         assert_eq!(
-            latest_value(&state),
+            value_of(&cycle),
             Some(PvField::Scalar(ScalarValue::Double(3.0))),
             "snapshot must track the live value across many events"
         );
@@ -2986,6 +3051,49 @@ mod tests {
         assert!(raw.try_recv().is_err(), "the raw monitor ended");
     }
 
+    /// A rights change during an outage and the end of the subscription
+    /// after it reach the raw monitors in the byte order of a big-endian
+    /// upstream, though the outage revoked the snapshot.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn events_after_an_outage_keep_the_upstreams_byte_order() {
+        let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        let rights = Arc::new(Rights::default());
+        let fanout = rights.fanout();
+        let sub = fanout.open_subscription();
+        fanout.initialized(sub);
+        let mut raw = fanout.subscribe_raw(|| 0).updates;
+        let mut changed = BitSet::new();
+        changed.set(0);
+        let mut frame = Vec::new();
+        changed.write_into(ByteOrder::Big, &mut frame);
+        epics_pva_rs::pvdata::encode::encode_pv_field_with_bitset(
+            &PvField::Scalar(ScalarValue::Double(1.0)),
+            &desc,
+            &changed,
+            0,
+            ByteOrder::Big,
+            &mut frame,
+        );
+        assert_eq!(
+            fanout.publish(sub, "X", &desc, frame.into(), ByteOrder::Big),
+            Published::Folded
+        );
+        assert!(matches!(raw.try_recv(), Ok(event) if event.byte_order == ByteOrder::Big));
+
+        fanout.disconnected(sub);
+        rights.changed();
+        assert!(
+            matches!(raw.try_recv(), Ok(event) if event.rights_changed && event.byte_order == ByteOrder::Big),
+            "the rights mark during the outage is in the upstream's byte order"
+        );
+        fanout.end(sub, finished_before_starting());
+        assert!(
+            matches!(raw.try_recv(), Ok(event) if event.type_changed && event.byte_order == ByteOrder::Big),
+            "the boundary after the outage is in the upstream's byte order"
+        );
+    }
+
     /// BUG 2 / BUG 3 regression: a delta monitor event (only some
     /// fields marked changed) must be MERGED onto the prior snapshot,
     /// so unmarked fields keep their current value rather than being
@@ -3012,19 +3120,23 @@ mod tests {
                 .push(("b".to_string(), PvField::Scalar(ScalarValue::Int(b))));
             PvField::Structure(s)
         };
-        let state = RwLock::new(EntryState::default());
+        let mut cycle = Cycle::default();
 
         // First event: full value a=10, b=20 (whole struct marked).
         let body1 = encode_body(&desc, &full(10, 20), &[0, 1, 2]);
-        apply_monitor_event(&state, &desc, &body1, ByteOrder::Little).expect("decodes");
-        assert_eq!(latest_value(&state), Some(full(10, 20)));
+        cycle
+            .fold(&desc, &body1, ByteOrder::Little)
+            .expect("decodes");
+        assert_eq!(value_of(&cycle), Some(full(10, 20)));
 
         // Delta event: only `a` changed → bit 1. `b` is unmarked and
         // arrives zero-filled; the merge must restore b=20.
         let body2 = encode_body(&desc, &full(99, 0), &[1]);
-        apply_monitor_event(&state, &desc, &body2, ByteOrder::Little).expect("decodes");
+        cycle
+            .fold(&desc, &body2, ByteOrder::Little)
+            .expect("decodes");
         assert_eq!(
-            latest_value(&state),
+            value_of(&cycle),
             Some(full(99, 20)),
             "delta merge must keep unmarked field `b` at its prior value"
         );
@@ -3057,6 +3169,7 @@ mod tests {
         };
         let fanout = Fanout::new(Arc::default());
         let sub = fanout.open_subscription();
+        fanout.initialized(sub);
         let mut rx = fanout.subscribe(|| 0).updates;
         let mut publish = |value: PvField, bits: &[usize]| {
             let body = encode_body(&desc, &value, bits);
@@ -3166,6 +3279,7 @@ mod tests {
 
         let fanout = Fanout::new(Arc::default());
         let sub = fanout.open_subscription();
+        fanout.initialized(sub);
         let publish = |desc: &Arc<FieldDesc>, value: PvField, bits: &[usize]| {
             let body = encode_body(desc, &value, bits);
             fanout.publish(sub, "X", desc, body.into(), ByteOrder::Little);
@@ -3205,12 +3319,14 @@ mod tests {
         );
 
         fanout.disconnected(sub);
+        fanout.initialized(sub);
         let cycle = Arc::new(desc_a);
         publish(&cycle, a(3.0, 1, "re", "t3"), &[0]);
         publish(&cycle, a(4.0, 0, "", ""), &[1]);
         assert_seeds(a(4.0, 1, "re", "t3"), "a reconnect of the same type");
 
         fanout.disconnected(sub);
+        fanout.initialized(sub);
         let cycle = Arc::new(desc_b);
         publish(&cycle, b(7, "mm"), &[0]);
         assert_seeds(b(7, "mm"), "a type change replaces the merged state");
@@ -3375,7 +3491,6 @@ mod tests {
         }
     }
 
-    #[cfg(tokio_backend)]
     fn double_frame(desc: &FieldDesc, v: f64) -> bytes::Bytes {
         encode_body(desc, &PvField::Scalar(ScalarValue::Double(v)), &[0]).into()
     }
@@ -4028,11 +4143,103 @@ mod tests {
         assert_eq!(opens.load(Ordering::Relaxed), 2);
     }
 
+    /// A monitor answered by the next subscription's INIT after an end takes
+    /// that subscription's frames whatever the ended one's type: nothing of
+    /// a subscription outlives its end.
+    #[test]
+    fn a_monitor_answered_after_an_end_takes_the_next_subscriptions_type() {
+        let fanout = Fanout::new(Arc::default());
+        let double = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        let int = Arc::new(FieldDesc::Scalar(ScalarType::Int));
+        let ended = fanout.open_subscription();
+        fanout.initialized(ended);
+        assert_eq!(
+            fanout.publish(
+                ended,
+                "X",
+                &double,
+                double_frame(&double, 1.0),
+                ByteOrder::Little
+            ),
+            Published::Folded
+        );
+        fanout.end(ended, finished_before_starting());
+
+        let next = fanout.open_subscription();
+        fanout.initialized(next);
+        let mut raw = fanout.subscribe_raw(|| 0).updates;
+        let mut decoded = fanout.subscribe(|| 0).updates;
+        let frame = encode_body(&int, &PvField::Scalar(ScalarValue::Int(7)), &[0]);
+        assert_eq!(
+            fanout.publish(next, "X", &int, frame.into(), ByteOrder::Little),
+            Published::Folded
+        );
+        assert!(
+            matches!(raw.try_recv(), Ok(event) if !event.type_changed),
+            "the raw monitor takes the frame, not a boundary"
+        );
+        assert!(
+            matches!(decoded.try_recv(), Ok(update) if !update.type_changed && *update.value == PvField::Scalar(ScalarValue::Int(7))),
+            "the decoded monitor takes the value, not a boundary"
+        );
+    }
+
+    /// A reconnect whose INIT brings another type ends the monitors answered
+    /// under the earlier one, in that one's byte order, and the monitors
+    /// answered at the reconnect's INIT take its frames.
+    #[test]
+    fn a_reconnect_retype_ends_only_the_monitors_answered_under_the_earlier_type() {
+        let fanout = Fanout::new(Arc::default());
+        let double = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        let int = Arc::new(FieldDesc::Scalar(ScalarType::Int));
+        let sub = fanout.open_subscription();
+        fanout.initialized(sub);
+        let mut earlier = fanout.subscribe_raw(|| 0).updates;
+        let mut frame = Vec::new();
+        let mut changed = BitSet::new();
+        changed.set(0);
+        changed.write_into(ByteOrder::Big, &mut frame);
+        epics_pva_rs::pvdata::encode::encode_pv_field_with_bitset(
+            &PvField::Scalar(ScalarValue::Double(1.0)),
+            &double,
+            &changed,
+            0,
+            ByteOrder::Big,
+            &mut frame,
+        );
+        assert_eq!(
+            fanout.publish(sub, "X", &double, frame.into(), ByteOrder::Big),
+            Published::Folded
+        );
+        assert!(matches!(earlier.try_recv(), Ok(event) if !event.type_changed));
+
+        fanout.disconnected(sub);
+        fanout.initialized(sub);
+        let mut later = fanout.subscribe_raw(|| 0).updates;
+        let frame = encode_body(&int, &PvField::Scalar(ScalarValue::Int(7)), &[0]);
+        assert_eq!(
+            fanout.publish(sub, "X", &int, frame.into(), ByteOrder::Little),
+            Published::Folded
+        );
+        assert!(
+            matches!(earlier.try_recv(), Ok(event) if event.type_changed && event.byte_order == ByteOrder::Big),
+            "the monitor answered under the earlier type ends, in its byte order"
+        );
+        assert!(
+            earlier.try_recv().is_err(),
+            "and takes no frame of the new type"
+        );
+        assert!(
+            matches!(later.try_recv(), Ok(event) if !event.type_changed),
+            "the monitor answered at the reconnect takes its frame"
+        );
+    }
+
     /// Waits until `entry`'s accepted subscription has lost its connection.
     #[cfg(tokio_backend)]
     async fn interrupted(entry: &UpstreamEntry) {
         let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-        while !matches!(entry.fanout.state.read().setup, Setup::Interrupted) {
+        while !matches!(entry.fanout.state.read().setup, Setup::Interrupted(_)) {
             assert!(
                 Instant::now() < deadline,
                 "the subscription loses its connection"
@@ -4604,22 +4811,19 @@ mod tests {
                 .push(("b".to_string(), PvField::Scalar(ScalarValue::Int(b))));
             PvField::Structure(s)
         };
-        let state = RwLock::new(EntryState::default());
+        let mut state = EntryState {
+            setup: Setup::Initialized(Cycle::default()),
+            ..EntryState::default()
+        };
 
         // No upstream event yet: pva2pva's `!havedata` — no seed element at
         // all, so the downstream monitor's first frame is the first update.
-        assert!(monitor_seed(&state.read()).is_none());
+        assert!(monitor_seed(&state).is_none());
 
         // First event marks only `a`. The seed still declares the whole
         // structure: pva2pva sets the root bit on the merged element.
-        apply_monitor_event(
-            &state,
-            &desc,
-            &encode_body(&desc, &full(10, 0), &[1]),
-            ByteOrder::Little,
-        )
-        .expect("decodes");
-        let seed = monitor_seed(&state.read()).expect("an upstream event ⟹ a seed");
+        fold(&mut state, &desc, &encode_body(&desc, &full(10, 0), &[1]));
+        let seed = monitor_seed(&state).expect("an upstream event ⟹ a seed");
         assert_eq!(seed.value, full(10, 0));
         assert!(
             seed.marked.is_none(),
@@ -4627,68 +4831,20 @@ mod tests {
         );
 
         // A `b` delta merges onto the snapshot; the seed is still whole.
-        apply_monitor_event(
-            &state,
-            &desc,
-            &encode_body(&desc, &full(0, 20), &[2]),
-            ByteOrder::Little,
-        )
-        .expect("decodes");
-        let seed = monitor_seed(&state.read()).expect("an upstream event ⟹ a seed");
+        fold(&mut state, &desc, &encode_body(&desc, &full(0, 20), &[2]));
+        let seed = monitor_seed(&state).expect("an upstream event ⟹ a seed");
         assert_eq!(seed.value, full(10, 20));
         assert!(seed.marked.is_none());
 
         // A root-bit event — the same seed, no special case.
-        apply_monitor_event(
-            &state,
+        fold(
+            &mut state,
             &desc,
             &encode_body(&desc, &full(1, 2), &[0, 1, 2]),
-            ByteOrder::Little,
-        )
-        .expect("decodes");
-        let seed = monitor_seed(&state.read()).expect("an upstream event ⟹ a seed");
+        );
+        let seed = monitor_seed(&state).expect("an upstream event ⟹ a seed");
         assert_eq!(seed.value, full(1, 2));
         assert!(seed.marked.is_none());
-    }
-
-    /// `apply_monitor_event` flags a descriptor change so
-    /// the gateway loop can emit a type-change marker event instead
-    /// of forwarding the now-mismatched body. Prior code logged a
-    /// warning and forwarded the bytes anyway; the downstream
-    /// client decoded garbage under its stale INIT descriptor.
-    #[test]
-    fn br_r42_apply_monitor_event_flags_descriptor_change() {
-        // Start: scalar double, value 1.0.
-        let desc1 = Arc::new(FieldDesc::Scalar(ScalarType::Double));
-        let state = RwLock::new(EntryState::default());
-        let body1 = encode_body(&desc1, &PvField::Scalar(ScalarValue::Double(1.0)), &[0]);
-        let o1 = apply_monitor_event(&state, &desc1, &body1, ByteOrder::Little).expect("decodes");
-        assert!(
-            !o1.type_changed,
-            "first event must NOT report type_changed (no prior descriptor to compare)"
-        );
-
-        // Same descriptor, new value — type_changed must stay false.
-        let body2 = encode_body(&desc1, &PvField::Scalar(ScalarValue::Double(2.0)), &[0]);
-        let o2 = apply_monitor_event(&state, &desc1, &body2, ByteOrder::Little).expect("decodes");
-        assert!(
-            !o2.type_changed,
-            "same-descriptor event must NOT flag type_changed"
-        );
-
-        // Now upstream reconnects with a different shape — Int
-        // instead of Double. The body bytes are encoded for `desc2`,
-        // so the apply_monitor_event call MUST flag `type_changed=true`
-        // so the gateway loop suppresses fan-out under the old INIT
-        // descriptor and emits the marker event instead.
-        let desc2 = Arc::new(FieldDesc::Scalar(ScalarType::Int));
-        let body3 = encode_body(&desc2, &PvField::Scalar(ScalarValue::Int(42)), &[0]);
-        let o3 = apply_monitor_event(&state, &desc2, &body3, ByteOrder::Little)
-            .expect("the new-descriptor body still decodes cleanly");
-        assert!(
-            o3.type_changed,
-            "introspection change must be flagged for the marker path"
-        );
     }
 
     fn parked_entry() -> Arc<UpstreamEntry> {
@@ -4724,6 +4880,8 @@ mod tests {
     #[tokio::test]
     async fn a_monitor_behind_squashes_its_tail_and_still_ends() {
         let entry = parked_entry();
+        let sub = entry.fanout.open_subscription();
+        entry.fanout.initialized(sub);
         let cycle = Arc::new(FieldDesc::Scalar(ScalarType::Double));
         publish_double(&entry, &cycle, 0.0);
         let mut rx = {
@@ -4826,6 +4984,7 @@ mod tests {
     fn a_lost_connection_revokes_the_snapshot_and_ends_no_subscriber() {
         let fanout = Fanout::new(Arc::default());
         let sub = fanout.open_subscription();
+        fanout.initialized(sub);
         let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
         let frame = |v: f64| {
             bytes::Bytes::from(encode_body(
@@ -4845,6 +5004,7 @@ mod tests {
             fanout.subscribe(|| 0).seed.is_none(),
             "nothing is served as live after the loss"
         );
+        fanout.initialized(sub);
 
         assert_eq!(
             fanout.publish(sub, "X", &desc, frame(2.0), ByteOrder::Little),
@@ -4860,15 +5020,16 @@ mod tests {
         assert!(!rx_raw.try_recv().expect("the raw frame").type_changed);
     }
 
-    /// A retype leaves a snapshot under the new descriptor, served to a
-    /// subscriber that attaches after the type-change boundary, so the end of
-    /// the subscription right after it revokes that snapshot with a boundary
-    /// in the retyped upstream's byte order, on BOTH streams: a field-masked
-    /// / pipelined downstream monitor rides the decoded one.
+    /// A reconnect's retype leaves a snapshot under the new descriptor,
+    /// served to a subscriber that attaches after it, so the end of the
+    /// subscription right after it revokes that snapshot with a boundary in
+    /// the retyped upstream's byte order, on BOTH streams: a field-masked /
+    /// pipelined downstream monitor rides the decoded one.
     #[test]
     fn an_end_after_a_retype_revokes_the_retyped_snapshot() {
         let fanout = Fanout::new(Arc::default());
         let sub = fanout.open_subscription();
+        fanout.initialized(sub);
         let double = Arc::new(FieldDesc::Scalar(ScalarType::Double));
         let byte = Arc::new(FieldDesc::Scalar(ScalarType::Byte));
         let body = |desc: &FieldDesc, v: ScalarValue| {
@@ -4879,6 +5040,8 @@ mod tests {
             fanout.publish(sub, "X", &double, first, ByteOrder::Little),
             Published::Folded
         );
+        fanout.disconnected(sub);
+        fanout.initialized(sub);
         // One byte under a one-byte bitset reads the same in either order.
         let retyped = body(&byte, ScalarValue::Byte(2));
         assert_eq!(

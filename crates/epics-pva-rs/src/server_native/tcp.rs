@@ -1866,8 +1866,8 @@ mod chan_table {
     use std::ops::{Deref, DerefMut};
 
     use super::{
-        Arc, ByteOrder, ChannelControl, ClientCredentials, DynSource, FieldDesc, OpEnded, OpState,
-        ParkedOp, PvField, RecordName,
+        Arc, ByteOrder, ChannelControl, ClientCredentials, DynSource, FieldDesc, InitRequestCache,
+        OpEnded, OpState, ParkedOp, PvField, RecordName,
     };
 
     // Not `Clone`: `parked` owns the end handles for the descriptor waits
@@ -1948,6 +1948,9 @@ mod chan_table {
         /// (`!emit_type_cache`) branch consults it — the 0xFD/0xFE
         /// TypeStore path already collapses repeats to 3-byte references.
         pub(super) intro_wire: Option<(Arc<FieldDesc>, ByteOrder, Vec<u8>)>,
+        /// The INIT pvRequest decode the channel's ops share, channel-level
+        /// for the same reason as `put_scratch`.
+        pub(super) init_request: InitRequestCache,
     }
 
     /// What CREATE_CHANNEL knows about a channel at admission. Everything
@@ -1987,6 +1990,7 @@ mod chan_table {
                 parked: ParkedOps::default(),
                 put_scratch: None,
                 intro_wire: None,
+                init_request: InitRequestCache::default(),
             }
         }
 
@@ -7051,6 +7055,71 @@ fn decode_init_pv_request(
     Ok((Some(req_desc), Some(req_value)))
 }
 
+/// The last INIT pvRequest a channel decoded that the connection's type
+/// cache took no part in, for the next INIT sending the same bytes: a pvput
+/// client opens an op per put, each with the same pvRequest.
+#[derive(Default)]
+struct InitRequestCache(Option<InitRequest>);
+
+/// The longest pvRequest [`InitRequestCache`] keeps.
+const INIT_REQUEST_KEPT_BYTES: usize = 256;
+
+struct InitRequest {
+    order: ByteOrder,
+    wire: Vec<u8>,
+    desc: Arc<FieldDesc>,
+    value: Arc<PvField>,
+}
+
+/// An INIT's pvRequest descriptor and value; both absent for a null
+/// descriptor.
+type InitPvRequest = (Option<Arc<FieldDesc>>, Option<Arc<PvField>>);
+
+impl InitRequestCache {
+    /// [`decode_init_pv_request`], answered from the cache when `cur` starts
+    /// with the bytes it holds. A pvRequest that decodes against an empty
+    /// type cache and defines nothing in it is fixed by its bytes alone, so
+    /// only such a one is kept, and only up to [`INIT_REQUEST_KEPT_BYTES`].
+    fn decode(
+        &mut self,
+        cur: &mut std::io::Cursor<&[u8]>,
+        order: ByteOrder,
+        decode_cache: &mut TypeCache,
+    ) -> Result<InitPvRequest, String> {
+        let start = cur.position() as usize;
+        let rest: &[u8] = cur.get_ref().get(start..).unwrap_or_default();
+        if let Some(kept) = &self.0
+            && kept.order == order
+            && rest.starts_with(&kept.wire)
+        {
+            cur.set_position((start + kept.wire.len()) as u64);
+            return Ok((Some(kept.desc.clone()), Some(kept.value.clone())));
+        }
+        let mut alone = TypeCache::new();
+        let mut trial = cur.clone();
+        if let Ok((desc, value)) = decode_init_pv_request(&mut trial, order, &mut alone)
+            && alone.is_empty()
+        {
+            let decoded = (desc.map(Arc::new), value.map(Arc::new));
+            let wire = &rest[..trial.position() as usize - start];
+            if let (Some(desc), Some(value)) = &decoded
+                && wire.len() <= INIT_REQUEST_KEPT_BYTES
+            {
+                self.0 = Some(InitRequest {
+                    order,
+                    wire: wire.to_vec(),
+                    desc: desc.clone(),
+                    value: value.clone(),
+                });
+            }
+            *cur = trial;
+            return Ok(decoded);
+        }
+        let (desc, value) = decode_init_pv_request(cur, order, decode_cache)?;
+        Ok((desc.map(Arc::new), value.map(Arc::new)))
+    }
+}
+
 /// Decode an RPC EXEC argument body (`type + full value`), keeping the
 /// "parameterless" case structurally distinct from the "malformed"
 /// case.
@@ -7940,7 +8009,7 @@ async fn put_open(
     source: DynSource,
     name: RecordName,
     intro: Arc<FieldDesc>,
-    req_desc: Option<FieldDesc>,
+    req_desc: Option<Arc<FieldDesc>>,
     ctx: crate::server_native::source::ChannelContext,
 ) -> PutOpen {
     let checked = source
@@ -7961,7 +8030,7 @@ async fn put_open(
         .and_then(|r| r)
         .and_then(|sink| {
             let intro = sink.as_ref().map_or(intro, |sink| sink.desc());
-            let mask = crate::pv_request::request_to_mask(&intro, req_desc.as_ref())
+            let mask = crate::pv_request::request_to_mask(&intro, req_desc.as_deref())
                 .map_err(|e| OpError::failed(e.to_string()))?;
             Ok(OpenedPut { sink, intro, mask })
         });
@@ -8305,13 +8374,15 @@ async fn handle_op(
         // A NULL (`0xFF`) descriptor is NOT a fault — see
         // `decode_init_pv_request`.
         let (req_desc, req_value) =
-            match decode_init_pv_request(&mut cur, inbound_order, decode_cache) {
+            match ch
+                .init_request
+                .decode(&mut cur, inbound_order, decode_cache)
+            {
                 Ok(v) => v,
                 Err(e) => {
                     return Err(PvaError::Decode(format!("INIT pvRequest: {e}")));
                 }
             };
-        let req_value = req_value.map(Arc::new);
         // An RPC is never masked. pvxs `serverget.cpp:402` connects it with a
         // default-constructed (falsy) prototype — `ctrl->connect(Value())` —
         // so `ServerGPRConnect::connect`'s `if(prototype)` arm
@@ -8330,7 +8401,7 @@ async fn handle_op(
         let mask = if matches!(kind, OpKind::Rpc | OpKind::Put) {
             crate::proto::BitSet::new()
         } else {
-            match crate::pv_request::request_to_mask(&intro, req_desc.as_ref()) {
+            match crate::pv_request::request_to_mask(&intro, req_desc.as_deref()) {
                 Ok(m) => m,
                 Err(e) => {
                     // The only variant today is `EmptyMask`: pvRequest
@@ -11653,6 +11724,102 @@ mod tests {
         let opts = parsed_opts(&req);
         assert!(!opts.enabled, "pipeline=false stays non-pipeline");
         assert_eq!(opts.queue_size, 4, "invalid queueSize → default 4");
+    }
+
+    /// INITs on one channel that send one pvRequest share its decode, and a
+    /// repeat allocates nothing. Other bytes, another byte order, or a
+    /// pvRequest that defines a type-cache slot are decoded afresh, the last
+    /// still defining its slot in the connection's cache each time.
+    #[test]
+    fn an_init_request_is_reused_only_for_the_same_self_contained_bytes() {
+        use crate::pv_request::{build_pv_request_fields, build_pv_request_pipeline};
+        let decode =
+            |cache: &mut InitRequestCache, wire: &[u8], order: ByteOrder, types: &mut TypeCache| {
+                let mut cur = std::io::Cursor::new(wire);
+                let (desc, value) = cache.decode(&mut cur, order, types).expect("a pvRequest");
+                (
+                    desc.expect("a descriptor"),
+                    value.expect("a value"),
+                    cur.position(),
+                )
+            };
+        let (le, be) = (ByteOrder::Little, ByteOrder::Big);
+        let mut cache = InitRequestCache::default();
+        let mut types = TypeCache::new();
+
+        let request = build_pv_request_pipeline(&["value"], 4, false);
+        let mut wire = request.clone();
+        wire.extend_from_slice(&[0xAA; 4]);
+        let (desc, value, at) = decode(&mut cache, &wire, le, &mut types);
+        assert_eq!(at as usize, request.len());
+        let before = crate::test_alloc::this_thread();
+        let (again_desc, again, again_at) = decode(&mut cache, &wire, le, &mut types);
+        assert_eq!(crate::test_alloc::this_thread() - before, 0);
+        assert_eq!(again_at, at, "the repeat stops where the first did");
+        assert!(Arc::ptr_eq(&again, &value) && Arc::ptr_eq(&again_desc, &desc));
+
+        let alarm = build_pv_request_fields(&["alarm"], false);
+        let (alarm_desc, _, _) = decode(&mut cache, &alarm, le, &mut types);
+        assert_ne!(
+            *alarm_desc, *desc,
+            "other bytes decode to their own request"
+        );
+
+        let alarm_be = build_pv_request_fields(&["alarm"], true);
+        let (_, be_value, _) = decode(&mut cache, &alarm_be, be, &mut types);
+        let (_, le_value, _) = decode(&mut cache, &alarm, le, &mut types);
+        assert!(
+            !Arc::ptr_eq(&be_value, &le_value),
+            "a byte order is its own key"
+        );
+
+        let mut defining = vec![0xFD];
+        defining.put_u16(7, le);
+        crate::pvdata::encode::encode_type_desc(
+            &FieldDesc::Structure {
+                struct_id: String::new(),
+                fields: Vec::new().into(),
+            },
+            le,
+            &mut defining,
+        );
+        let (_, first, _) = decode(&mut cache, &defining, le, &mut types);
+        types.clear();
+        let (_, second, _) = decode(&mut cache, &defining, le, &mut types);
+        assert!(types.contains_key(&7), "each decode defines the slot");
+        assert!(!Arc::ptr_eq(&first, &second));
+    }
+
+    /// A pvRequest up to `INIT_REQUEST_KEPT_BYTES` long is kept; a longer one
+    /// is decoded afresh at each INIT and leaves the kept one in place.
+    #[test]
+    fn an_init_request_is_kept_only_up_to_the_byte_limit() {
+        use crate::pv_request::build_pv_request_fields;
+        let decode = |cache: &mut InitRequestCache, wire: &[u8]| {
+            let mut cur = std::io::Cursor::new(wire);
+            let (_, value) = cache
+                .decode(&mut cur, ByteOrder::Little, &mut TypeCache::new())
+                .expect("a pvRequest");
+            value.expect("a value")
+        };
+        let names: Vec<String> = (0..64).map(|i| format!("member{i:02}")).collect();
+        let request = |n: usize| {
+            let names: Vec<&str> = names[..n].iter().map(String::as_str).collect();
+            build_pv_request_fields(&names, false)
+        };
+        let over = (1..names.len())
+            .find(|&n| request(n).len() > INIT_REQUEST_KEPT_BYTES)
+            .expect("a request over the limit");
+        let (at_most, longer) = (request(over - 1), request(over));
+        let mut cache = InitRequestCache::default();
+
+        let kept = decode(&mut cache, &at_most);
+        assert!(Arc::ptr_eq(&kept, &decode(&mut cache, &at_most)));
+        assert!(!Arc::ptr_eq(
+            &decode(&mut cache, &longer),
+            &decode(&mut cache, &longer)
+        ));
+        assert!(Arc::ptr_eq(&kept, &decode(&mut cache, &at_most)));
     }
 
     /// Finding (Medium): the INIT pvRequest VALUE decode must

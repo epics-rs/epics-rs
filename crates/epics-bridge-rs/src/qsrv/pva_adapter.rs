@@ -6,7 +6,7 @@
 //! All values flow through [`epics_pva_rs::pvdata::PvField`] end-to-end —
 //! only native types appear in this module.
 
-// RTEMS-EXEC-MODEL-ALLOW(15): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(16): checked - these run and pass in the exec-backend
 // suite.
 
 use epics_base_rs::types::RecordName;
@@ -1932,6 +1932,78 @@ mod tests {
             marked_wire_changed_bitset(&desc, &changed_bitset_paths(&desc, flat.marks()), &all),
             marked_wire_changed_bitset(&desc, &tree_marks, &all)
         );
+    }
+
+    /// A meta member placed after a plain value at its node assigns its
+    /// alarm and timeStamp beside that value, in the group's type and in
+    /// its value, as pvxs assigns both into the group's template; a flat
+    /// GET and a tree read answer alike.
+    #[tokio::test]
+    async fn a_meta_member_after_a_value_at_its_node_keeps_the_value() {
+        use epics_base_rs::server::database::PvDatabase;
+        use epics_base_rs::server::records::longin::LonginRecord;
+        use epics_pva_rs::pvdata::ScalarValue;
+        use epics_pva_rs::server_native::ChannelSource;
+        use epics_pva_rs::server_native::source::{AccessGate, ChannelContext};
+
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("MV:li", Box::new(LonginRecord::new(7)))
+            .await
+            .unwrap();
+        let provider = Arc::new(BridgeProvider::new(db.clone()));
+        provider
+            .load_group_config(
+                r#"{"MV:G": {
+                    "m.value": {"+channel": "MV:li.VAL", "+type": "plain"},
+                    "m": {"+channel": "MV:li", "+type": "meta", "+putorder": 0}
+                }}"#,
+            )
+            .unwrap();
+        assert_eq!(provider.process_groups().await, 1);
+        let store = QsrvPvStore::new(crate::test_reactor(), provider);
+        let conn = ChannelContext {
+            peer: "127.0.0.1:5075".parse().unwrap(),
+            creds: std::sync::Arc::new(epics_pva_rs::server_native::config::ClientCredentials {
+                account: "anonymous".into(),
+                method: "anonymous".into(),
+                host: "127.0.0.1".into(),
+                authority: String::new(),
+                roles: Vec::new(),
+            }),
+            pv_request: None,
+            log: Default::default(),
+        };
+
+        let desc = store.get_introspection(b"MV:G").await.expect("MV:G type");
+        let FieldDesc::Structure { fields, .. } = &desc else {
+            panic!("a group type is a structure");
+        };
+        let Some((_, FieldDesc::Structure { fields: m, .. })) =
+            fields.iter().find(|(name, _)| name == "m")
+        else {
+            panic!("m is a structure: {desc:?}");
+        };
+        let mut names: Vec<&str> = m.iter().map(|(name, _)| name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["alarm", "timeStamp", "value"]);
+
+        let checked = AccessGate::open()
+            .check("MV:G", "127.0.0.1", "anonymous", "anonymous", "")
+            .await;
+        let tree = store.read_checked(checked, conn.clone()).await.unwrap();
+        let PvField::Structure(value) = &tree.value else {
+            panic!("a group value is a structure");
+        };
+        let Some(PvField::Structure(m)) = value.get_field("m") else {
+            panic!("m is a structure: {value:?}");
+        };
+        assert_eq!(
+            m.get_field("value"),
+            Some(&PvField::Scalar(ScalarValue::Int(7)))
+        );
+        assert!(m.get_field("alarm").is_some() && m.get_field("timeStamp").is_some());
+
+        assert_flat_reads_as_tree(&store, "MV:G", &conn).await;
     }
 
     /// A member record removed and added again as another type is laid out

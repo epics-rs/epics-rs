@@ -645,22 +645,26 @@ fn place_member(
 ) {
     use crate::qsrv::FieldMapping;
 
-    if member.field_name.is_empty() && member.mapping == FieldMapping::Meta {
-        // Meta builds `{alarm, timeStamp}` — merge each sub-leaf onto
-        // the root, overwriting if a previous member already placed
-        // a field of the same name.
+    if member.mapping == FieldMapping::Meta {
+        // pvxs assigns a meta member's `alarm` and `timeStamp` into its node
+        // of the template (the root for an empty field name), beside
+        // whatever else lands there.
         if let PvField::Structure(meta) = value {
+            let node = node_at(pv, path);
             for (name, sub) in meta.fields {
-                if let Some(pos) = pv.fields.iter().position(|(n, _)| n == &name) {
-                    pv.fields[pos].1 = sub;
-                } else {
-                    pv.fields.push((name, sub));
-                }
+                set_field(node, name, sub);
             }
         }
         return;
     }
     set_nested_field_recursive(pv, path, value);
+}
+
+fn set_field(pv: &mut PvStructure, name: String, value: PvField) {
+    match pv.fields.iter_mut().find(|(n, _)| *n == name) {
+        Some((_, field)) => *field = value,
+        None => pv.fields.push((name, value)),
+    }
 }
 
 /// Set a value at a field path within a PvStructure.
@@ -679,52 +683,48 @@ fn set_nested_field_recursive(
     components: &[FieldNameComponent],
     value: PvField,
 ) {
-    if components.is_empty() {
+    let Some((last, parents)) = components.split_last() else {
         return;
-    }
-
-    let comp = &components[0];
-
-    if components.len() == 1 && comp.index.is_none() {
-        // Leaf: direct field set
-        if let Some(pos) = pv.fields.iter().position(|(n, _)| n == &comp.name) {
-            pv.fields[pos].1 = value;
-        } else {
-            pv.fields.push((comp.name.clone(), value));
-        }
-        return;
-    }
-
-    // An indexed component (`field[N]…`) addresses a StructureArray
-    // element, not a plain sub-structure. pvxs builds the group type
-    // leaf-to-root and wraps indexed components with `StructA(...)`
-    // (groupconfigprocessor.cpp:1005-1037); the runtime value then lands
-    // in element `[N]` of that structure array (groupsource.cpp:414-425).
-    if let Some(idx) = comp.index {
-        let arr = get_or_create_struct_array_field(pv, &comp.name);
-        let i = idx as usize;
-        if arr.len() <= i {
-            arr.resize_with(i + 1, || None);
-        }
-        if components.len() == 1 {
-            // Terminal indexed component: the element itself is the value.
-            // Only a Structure can inhabit a StructureArray element; group
-            // configs always recurse into a child field after the index,
-            // so a scalar terminal index has no representation and is
-            // dropped.
+    };
+    let node = node_at(pv, parents);
+    match last.index {
+        None => set_field(node, last.name.clone(), value),
+        // Terminal indexed component: the element itself is the value.
+        // Only a Structure can inhabit a StructureArray element; group
+        // configs always recurse into a child field after the index, so a
+        // scalar terminal index has no representation and is dropped.
+        Some(idx) => {
+            let element = struct_array_element(node, &last.name, idx as usize);
             if let PvField::Structure(s) = value {
-                arr[i] = Some(s);
+                *element = Some(s);
             }
-            return;
         }
-        let element = arr[i].get_or_insert_with(|| PvStructure::new(""));
-        set_nested_field_recursive(element, &components[1..], value);
-        return;
     }
+}
 
-    // Plain (non-indexed) intermediate: navigate/create a sub-structure.
-    let sub = get_or_create_struct_field(pv, &comp.name);
-    set_nested_field_recursive(sub, &components[1..], value);
+/// The structure at `path` within `pv`, created as needed. An indexed
+/// component (`field[N]`) addresses a StructureArray element, not a plain
+/// sub-structure: pvxs builds the group type leaf-to-root and wraps indexed
+/// components with `StructA(...)` (groupconfigprocessor.cpp:1005-1037), and
+/// the runtime value lands in element `[N]` (groupsource.cpp:414-425).
+fn node_at<'a>(pv: &'a mut PvStructure, path: &[FieldNameComponent]) -> &'a mut PvStructure {
+    path.iter().fold(pv, |node, comp| match comp.index {
+        None => get_or_create_struct_field(node, &comp.name),
+        Some(idx) => struct_array_element(node, &comp.name, idx as usize)
+            .get_or_insert_with(|| PvStructure::new("")),
+    })
+}
+
+fn struct_array_element<'a>(
+    pv: &'a mut PvStructure,
+    name: &str,
+    index: usize,
+) -> &'a mut Option<PvStructure> {
+    let arr = get_or_create_struct_array_field(pv, name);
+    if arr.len() <= index {
+        arr.resize_with(index + 1, || None);
+    }
+    &mut arr[index]
 }
 
 /// Find or create a named sub-structure within `pv`.
@@ -791,18 +791,19 @@ pub fn set_member_field_desc(
 ) {
     use crate::qsrv::FieldMapping;
 
-    if member.field_name.is_empty() && member.mapping == FieldMapping::Meta {
+    if member.mapping == FieldMapping::Meta {
+        // `alarm` and `timeStamp` join the node's other members, as pvxs
+        // merges the member types into one (`TypeDef::_append`).
         if let FieldDesc::Structure {
             fields: meta_fields,
             ..
         } = leaf
         {
+            let mut path = parse_field_path(&member.field_name);
             for (name, sub) in meta_fields {
-                if let Some(pos) = fields.iter().position(|(n, _)| n == &name) {
-                    fields[pos].1 = sub;
-                } else {
-                    fields.push((name, sub));
-                }
+                path.push(FieldNameComponent { name, index: None });
+                set_nested_field_desc_recursive(fields, &path, sub);
+                path.pop();
             }
         }
         return;

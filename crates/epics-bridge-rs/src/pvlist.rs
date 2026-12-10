@@ -681,27 +681,37 @@ impl PatternSyntax {
         self,
         template: &[u8],
         rule: &RulePattern,
+        wrapper: usize,
         lineno: usize,
         escapes: &mut CaGatewayEscapes,
-    ) -> BridgeResult<AliasTarget> {
+    ) -> BridgeResult<(AliasTarget, Vec<String>)> {
         let fail = |e: &str| {
             BridgeError::GroupConfigError(format!(
                 "line {lineno}: ALIAS target '{}': {e}",
                 String::from_utf8_lossy(template)
             ))
         };
-        let parts = match self {
-            Self::GnuBre => gnu_bre_template(template),
+        let (parts, borrowed) = match self {
+            Self::GnuBre => (gnu_bre_template(template), Vec::new()),
             Self::PythonRe => {
                 let text = std::str::from_utf8(template).map_err(|_| fail("not UTF-8"))?;
-                python_re::alias(text, rule.groups, &rule.names, &rule.unnamable, escapes)
-                    .map_err(|e| fail(&e))?
+                let alias = python_re::alias(
+                    text,
+                    rule.groups,
+                    &rule.names,
+                    &rule.unnamable,
+                    wrapper,
+                    escapes,
+                )
+                .map_err(|e| fail(&e))?;
+                (alias.parts, alias.borrowed)
             }
         };
-        Ok(AliasTarget {
+        let target = AliasTarget {
             template: template.to_vec(),
             parts,
-        })
+        };
+        Ok((target, borrowed))
     }
 }
 
@@ -1488,22 +1498,43 @@ pub fn parse_pvlist(content: impl AsRef<[u8]>, syntax: PvListSyntax) -> BridgeRe
     if bottom_up {
         entries.reverse();
     }
-    python_re::join_denies(&joins.denies, &HashMap::new())
-        .and_then(|()| joins.grants.refusal())
-        .map_err(BridgeError::GroupConfigError)?;
+    joins.refusal()?;
 
     Ok(PvList::from_rules(order, entries, syntax, joins.denies))
 }
 
 /// The rules' patterns as p4p joins them: the grants' into one, and the
-/// DENYs' by the address [`PvList::resolve_hosts`] finds for their hosts.
+/// DENYs' by the address [`PvList::resolve_hosts`] finds for their hosts;
+/// and the group names ALIAS targets take from other grants.
 #[derive(Default)]
 struct Joins {
     grants: Joined,
     denies: Vec<DenyPattern>,
+    borrowed: Vec<Borrowed>,
+}
+
+struct Borrowed {
+    lineno: usize,
+    template: Vec<u8>,
+    name: String,
 }
 
 impl Joins {
+    fn refusal(&self) -> BridgeResult<()> {
+        python_re::join_denies(&self.denies, &HashMap::new())
+            .and_then(|()| self.grants.refusal())
+            .map_err(BridgeError::GroupConfigError)?;
+        match self.borrowed.iter().find(|b| !self.grants.defines(&b.name)) {
+            Some(b) => Err(BridgeError::GroupConfigError(format!(
+                "line {}: ALIAS target '{}': unknown group name '{}'",
+                b.lineno,
+                String::from_utf8_lossy(&b.template),
+                b.name
+            ))),
+            None => Ok(()),
+        }
+    }
+
     fn join(&mut self, entry: &PvListEntry, text: &[u8], pattern: &RulePattern) {
         match entry {
             PvListEntry::Deny { from_hosts, .. } if pattern.groups > 0 => {
@@ -1633,10 +1664,18 @@ fn parse_rule(
                     "line {lineno}: ALIAS requires a target name"
                 ))
             })?;
-            let target = syntax
+            let wrapper = joins.grants.next_group();
+            let (target, borrowed) = syntax
                 .patterns
-                .alias_target(target, &pattern, lineno, escapes)?;
+                .alias_target(target, &pattern, wrapper, lineno, escapes)?;
             let (asg, asl) = parse_asg_asl(&mut tokens, lineno, syntax)?;
+            joins
+                .borrowed
+                .extend(borrowed.into_iter().map(|name| Borrowed {
+                    lineno,
+                    template: target.template().to_vec(),
+                    name,
+                }));
             PvListEntry::Alias {
                 pattern: pattern.regex.clone(),
                 target,
@@ -3954,6 +3993,53 @@ mod tests {
         }
     }
 
+    /// p4p rewrites `\N` to the number of the rule's group N in its joined
+    /// pattern, which counts the groups of every grant below, and Python
+    /// reads at most two digits of it as a group, or three octal ones as a
+    /// character: past 99, `\N` names a character, another rule's group,
+    /// which is empty, or the rule's whole match, the other digits following.
+    #[test]
+    fn p4p_numbers_an_alias_group_as_its_joined_pattern() {
+        let file = |below: usize, pattern: &str, target: &str| {
+            let mut text = format!("{pattern} ALIAS {target}\n");
+            for i in 0..below {
+                text.push_str(&format!("B{i} ALLOW\n"));
+            }
+            text
+        };
+        for (below, target, want) in [
+            (0, r"\1", "Q"),
+            (9, r"\1", "Q"),
+            (97, r"\1", "Q"),
+            (98, r"\1", "@"),
+            (99, r"\1", "A"),
+            (149, r"\1", "i"),
+            (188, r"\1", "0"),
+            (189, r"x\1y", "x1y"),
+            (999, r"\1", "@1"),
+            (99, r"\1\1", "AA"),
+        ] {
+            let list = parse_p4p(&file(below, "A(.)", target)).unwrap();
+            assert_eq!(
+                served(&list, "AQ"),
+                Some(want.as_bytes().to_vec()),
+                "{target} over {below} grants"
+            );
+        }
+        let list = parse_p4p(&file(97, "A(.)(.)", r"<\1|\2>")).unwrap();
+        assert_eq!(served(&list, "AQR"), Some(b"<Q|@>".to_vec()));
+
+        let name = format!("A{}", "x".repeat(98));
+        let list = parse_p4p(&file(9, &format!("A{}", "(.)".repeat(98)), r"\98")).unwrap();
+        assert_eq!(served(&list, &name), Some(format!("{name}8").into_bytes()));
+
+        let err = refusal(&file(398, "A(.)", r"\1"));
+        assert!(
+            err.contains(r"p4p rewrites \1 to \400: octal escape value \400 outside of range"),
+            "{err}"
+        );
+    }
+
     /// p4p serves no name whose upstream name is empty, as an ALIAS target
     /// expanding to nothing makes it, and the rule still decides the name;
     /// ca-gateway's match stands.
@@ -3965,6 +4051,34 @@ mod tests {
         assert_eq!(served(&list, "Y"), Some(b"Y".to_vec()));
         let ca = parse_ca(".* ALLOW\nX\\(.*\\) ALIAS \\1").unwrap();
         assert_eq!(served(&ca, "X"), Some(Vec::new()));
+    }
+
+    /// A `\g<name>` naming another grant's group, above or below, expands to
+    /// nothing: p4p's joined pattern has the name, and a match never sets
+    /// it. A name no grant defines, a DENY's among them, refuses the file, as
+    /// it fails every p4p lookup.
+    #[test]
+    fn p4p_alias_takes_a_group_name_from_another_grant() {
+        for text in [
+            "A(?P<a>.) ALIAS X\\g<b>Y\nB(?P<b>.) ALIAS Z\\g<b>",
+            "B(?P<b>.) ALIAS Z\\g<b>\nA(?P<a>.) ALIAS X\\g<b>Y",
+        ] {
+            let list = parse_p4p(text).unwrap();
+            assert_eq!(served(&list, "AQ"), Some(b"XY".to_vec()), "{text:?}");
+            assert_eq!(served(&list, "BQ"), Some(b"ZQ".to_vec()), "{text:?}");
+        }
+        for (text, name) in [
+            ("A(?P<a>.) ALIAS X\\g<zz>Y\nB(?P<b>.) ALIAS Z\\g<b>", "zz"),
+            ("A(?P<a>.) ALIAS X\\g<d>Y\nB(?P<d>.) DENY", "d"),
+        ] {
+            let err = refusal(text);
+            assert!(
+                err.contains(&format!(
+                    "line 1: ALIAS target 'X\\g<{name}>Y': unknown group name '{name}'"
+                )),
+                "{text:?}: {err}"
+            );
+        }
     }
 
     /// An ALIAS target naming a group inside a repeat that can run more than
@@ -4013,16 +4127,24 @@ mod tests {
     /// An ALIAS target naming any group of a pattern that repeats, more than
     /// once, something that can match nothing refuses the file: there the two
     /// engines can split the name differently (`(?:b|a??)*(a*)` holds `a` in
-    /// group 1 for Python and nothing for the regex crate on `ba`). `\g<0>`,
-    /// and a pattern whose repeats cannot match nothing or run at most once,
-    /// are served as p4p serves them.
+    /// group 1 for Python and nothing for the regex crate on `ba`). So does
+    /// one naming the whole match, by `\g<0>` or by a `\N` p4p renumbers onto
+    /// the group wrapping the rule. A pattern whose repeats cannot match
+    /// nothing or run at most once is served as p4p serves it.
     #[test]
     fn p4p_refuses_an_alias_into_a_pattern_with_an_empty_repeat() {
+        let onto_wrapper = format!(
+            "(?:B?)*A{} ALIAS \\98\n{}",
+            "(.)".repeat(98),
+            (0..9).map(|i| format!("B{i} ALLOW\n")).collect::<String>()
+        );
         for (line, reference) in [
             (r"(?:b|a??)*(a*) ALIAS \1", r"\1 names group 1"),
             (r"(A)(?:B?){2,} ALIAS \1", r"\1 names group 1"),
             (r"(?P<a>A)(?:|B)+ ALIAS \g<a>", r"\g<a> names group 1"),
             (r"(A(?:B*C?)*) ALIAS \1", r"\1 names group 1"),
+            (r"(?:B?)*A ALIAS x\g<0>", r"\g<0> names group 0"),
+            (&onto_wrapper, r"\98 names group 0"),
         ] {
             let err = refusal(line);
             assert!(
@@ -4034,7 +4156,7 @@ mod tests {
             (r"(A)(?:B)* ALIAS \1", "ABB", "A"),
             (r"(A)(?:B?)? ALIAS \1", "AB", "A"),
             (r"(A)(?:B?C)+ ALIAS \1", "ABCC", "A"),
-            (r"(?:B?)*A ALIAS x\g<0>", "BA", "xBA"),
+            (r"(?:B)*A ALIAS x\g<0>", "BA", "xBA"),
         ] {
             let list = parse_p4p(line).unwrap();
             assert_eq!(

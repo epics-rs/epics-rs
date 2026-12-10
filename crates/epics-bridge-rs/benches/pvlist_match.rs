@@ -9,7 +9,7 @@ use std::hint::black_box;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use epics_bridge_rs::pvlist::{PolicyHost, PvList, PvListSyntax, parse_pvlist};
+use epics_bridge_rs::pvlist::{PatternSyntax, PolicyHost, PvList, PvListSyntax, parse_pvlist};
 
 const RULES: usize = 5_040;
 const NAMES: usize = 10_000;
@@ -20,11 +20,16 @@ fn prefix(p: usize) -> String {
     format!("S{:02}{}{}:", p % 40 + 1, SYSTEMS[(p / 40) % 7], p / 280)
 }
 
+/// Rule `k`'s ALIAS group and the target's name for it. p4p numbers a `\1`
+/// after every group of the grants below, which past 99 names no group.
+fn alias_group(patterns: PatternSyntax, k: usize) -> (String, String) {
+    match patterns {
+        PatternSyntax::GnuBre => (r"\(.*\)".into(), r"\1".into()),
+        PatternSyntax::PythonRe => (format!("(?P<g{k}>.*)"), format!(r"\g<g{k}>")),
+    }
+}
+
 fn pvlist_text(syntax: PvListSyntax, unprefixed_percent: usize) -> String {
-    let (group, backref) = match syntax.patterns {
-        epics_bridge_rs::pvlist::PatternSyntax::GnuBre => (r"\(.*\)", r"\1"),
-        epics_bridge_rs::pvlist::PatternSyntax::PythonRe => ("(.*)", r"\1"),
-    };
     let mut text = String::from(".* ALLOW\n");
     for k in 0..RULES - 1 {
         let p = prefix(k / 6);
@@ -36,7 +41,10 @@ fn pvlist_text(syntax: PvListSyntax, unprefixed_percent: usize) -> String {
         let line = match k % 6 {
             0 => format!("{lead}{p}.* ALLOW ASG{} 1", k % 8),
             1 => format!("{lead}{p}.*:SP DENY"),
-            2 => format!("{lead}{p}{group} ALIAS U{p}{backref}"),
+            2 => {
+                let (group, backref) = alias_group(syntax.patterns, k);
+                format!("{lead}{p}{group} ALIAS U{p}{backref}")
+            }
             3 => format!("{lead}{p}[0-9]+:.* ALLOW"),
             4 => format!(r"{lead}{p}.*\.VAL ALLOW"),
             _ => format!("{lead}{p}.* DENY FROM 10.0.{}.1", k % 250),
@@ -116,6 +124,9 @@ fn main() {
         for unprefixed_percent in [10, 50, 100] {
             let text = pvlist_text(syntax, unprefixed_percent);
             let case = format!("{dialect} {unprefixed_percent:>3}%");
+            if let Err(e) = parse_pvlist(&text, syntax) {
+                panic!("the {case} list does not load: {e}");
+            }
             let load = load_time(syntax, &text).as_millis();
             println!("{case:<15} load  {load:>10} ms (median of {RUNS})");
             for (scenario, passes) in [("cold", 1), ("storm", 3)] {

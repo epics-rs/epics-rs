@@ -187,9 +187,9 @@ pub(super) fn translate(pattern: &str, escapes: &mut CaGatewayEscapes) -> Result
         source: format!(r"^((?:{body}))\n?\z"),
         groups: parser.groups.len(),
         names: parser.names,
-        unnamable: (1..)
-            .zip(&parser.groups)
-            .filter_map(|(g, group)| {
+        unnamable: std::iter::once((0, Divergence::EmptyRepeat))
+            .filter(|_| parser.empty_repeat)
+            .chain((1..).zip(&parser.groups).filter_map(|(g, group)| {
                 if group.repeated {
                     Some((g, Divergence::InRepeat))
                 } else if parser.empty_repeat {
@@ -197,7 +197,7 @@ pub(super) fn translate(pattern: &str, escapes: &mut CaGatewayEscapes) -> Result
                 } else {
                     None
                 }
-            })
+            }))
             .collect(),
     })
 }
@@ -213,6 +213,11 @@ pub(super) struct Joined {
 }
 
 impl Joined {
+    /// The number of the group p4p wraps the next grant's pattern in.
+    pub(super) fn next_group(&self) -> usize {
+        self.groups + 1
+    }
+
     /// Joins a pattern of `groups` capture groups, `names` among them, in a
     /// group of its own when `wrapped`, as p4p wraps a grant's.
     pub(super) fn push(&mut self, groups: usize, names: &[(String, usize)], wrapped: bool) {
@@ -234,6 +239,10 @@ impl Joined {
             }
         }
         self.groups += groups;
+    }
+
+    pub(super) fn defines(&self, name: &str) -> bool {
+        self.names.contains_key(name)
     }
 
     pub(super) fn refusal(&self) -> Result<(), String> {
@@ -310,16 +319,19 @@ pub(super) fn join_denies(
 
 /// The parts of `template` as p4p expands it for a rule whose pattern has
 /// `groups` capture groups, `names` among them and `unnamable` ones it may
-/// not name. p4p rewrites `\N` to its joined pattern's numbering unless the
-/// backslash follows another, so `\N` names this rule's group N; Python then
-/// reads the result as a template.
+/// not name, wrapped in group `wrapper` of p4p's joined pattern. p4p
+/// rewrites `\N` to `\{wrapper + N}` unless the backslash follows another,
+/// and Python reads the result as a template, taking at most two digits as
+/// a group number, or three octal ones as a character.
 pub(super) fn alias(
     template: &str,
     groups: usize,
     names: &[(String, usize)],
     unnamable: &[(usize, Divergence)],
+    wrapper: usize,
     escapes: &mut CaGatewayEscapes,
-) -> Result<Vec<TemplatePart>, String> {
+) -> Result<Alias, String> {
+    let mut borrowed = Vec::new();
     let mut first_unnamable = None;
     let mut group_part = |reference: String, group: usize| {
         if let Some((_, why)) = unnamable.iter().find(|(g, _)| *g == group) {
@@ -347,7 +359,36 @@ pub(super) fn alias(
                 .ok_or_else(|| {
                     format!("Out of range substitution {n}.  Must be in [1, {groups}]")
                 })?;
-            parts.group(group_part(format!("\\{n}"), group));
+            let joined: Vec<char> = (wrapper + group).to_string().chars().collect();
+            let read = if joined.len() >= 3 && joined[..3].iter().all(|d| d.is_digit(8)) {
+                let value = octal(joined[0], &joined[1..3]);
+                if value > 0o377 {
+                    let escape: String = joined[..3].iter().collect();
+                    return Err(format!(
+                        "p4p rewrites \\{n} to \\{}: octal escape value \\{escape} outside of \
+                         range 0-0o377",
+                        wrapper + group
+                    ));
+                }
+                parts.char(char::from(value as u8));
+                3
+            } else {
+                let read = joined.len().min(2);
+                let named = joined[..read]
+                    .iter()
+                    .fold(0, |v, d| v * 10 + d.to_digit(10).unwrap_or(0) as usize);
+                match named.checked_sub(wrapper) {
+                    Some(0) => parts.group(group_part(format!("\\{n}"), 0)),
+                    Some(own) if own <= groups => {
+                        parts.group(group_part(format!("\\{n}"), own));
+                    }
+                    _ => {}
+                }
+                read
+            };
+            for &d in &joined[read..] {
+                parts.char(d);
+            }
             i += 1 + digits;
             continue;
         }
@@ -398,14 +439,15 @@ pub(super) fn alias(
                              write \\N for this rule's group N"
                         ));
                     }
-                    parts.group(1);
+                    parts.group(group_part(format!("\\g<{name}>"), 0));
                 } else {
                     check_group_name(&name)?;
-                    let (_, group) = names
-                        .iter()
-                        .find(|(n, _)| *n == name)
-                        .ok_or_else(|| format!("unknown group name '{name}'"))?;
-                    parts.group(group_part(format!("\\g<{name}>"), *group));
+                    match names.iter().find(|(n, _)| *n == name) {
+                        Some((_, group)) => {
+                            parts.group(group_part(format!("\\g<{name}>"), *group));
+                        }
+                        None => borrowed.push(name),
+                    }
                 }
             }
             'a' => parts.char('\x07'),
@@ -427,7 +469,18 @@ pub(super) fn alias(
     if let Some((reference, group, why)) = first_unnamable {
         return Err(format!("{reference} names group {group}, {}", why.reason()));
     }
-    Ok(parts.finish())
+    Ok(Alias {
+        parts: parts.finish(),
+        borrowed,
+    })
+}
+
+/// An ALIAS target as p4p expands it, and the group names it takes from
+/// other grants: a match never sets those, so each expands to nothing, but
+/// one p4p's joined pattern lacks fails every p4p lookup.
+pub(super) struct Alias {
+    pub(super) parts: Vec<TemplatePart>,
+    pub(super) borrowed: Vec<String>,
 }
 
 fn octal(first: char, rest: &[char]) -> u32 {

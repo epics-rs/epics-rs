@@ -165,10 +165,18 @@ reads `INP` channels through its PVA upstream client. In code these are
 
 The pvlist is read in p4p's syntax (`PvListSyntax::P4P`): patterns
 are Python `re`, matched against the whole name read as UTF-8, and an
-`ALIAS` target expands as p4p's does, `\N` being the rule's group N and
-`\g<0>` the name. A line without an ASL gets 0, and a malformed line
-refuses the file, as in p4p. So does a pattern the `regex` crate cannot
-match as Python does: lookaround, backreferences, conditional and atomic
+`ALIAS` target expands as p4p's does, `\N` being the rule's group N,
+`\g<0>` the name and `\g<name>` the group of that name, empty when
+another grant's pattern defines it.
+p4p numbers group N after every group of the grants
+below the rule, and Python reads at most two digits of that number as a
+group, so once 99 groups lie below, `\N` reads as p4p reads it: as an
+octal escape, as another rule's group, which is empty, or as the whole
+name, with the remaining digits after it. A number whose octal escape is
+past `\377`, which fails every p4p lookup, refuses the file. A line
+without an ASL gets 0, and a malformed line refuses the file, as in
+p4p. So does a pattern the `regex` crate cannot match as Python does:
+lookaround, backreferences, conditional and atomic
 groups, possessive repeats, `\N{...}`, `\b`/`\B` outside `(?a:...)`,
 `(?a:...)` ignoring case, a global `(?flags)` (p4p's joined pattern
 refuses those on Python 3.11 and later) and, ignoring case, a range past
@@ -177,8 +185,9 @@ every `ALLOW` and `ALIAS` pattern, or the `DENY` patterns of one address
 with those of every host. So does an `ALIAS` target p4p cannot expand, one naming a
 group of p4p's joined pattern (`\g<N>`, or `\N` after a backslash), or
 one naming a group inside a repeat that can run more than once, or any
-group of a pattern that repeats more than once something that can match
-nothing: there Python and the `regex` crate can capture different text.
+group or the whole match of a pattern that repeats more than once
+something that can match nothing: there Python and the `regex` crate can
+capture different text.
 A pattern or `ALIAS` target spelling `\(` `\)` `\|` `\{` `\}` `\+` or `\?`
 loads, as in p4p, with a warning naming the line: ca-gateway groups and
 alternates with the first three, and in p4p syntax each matches the

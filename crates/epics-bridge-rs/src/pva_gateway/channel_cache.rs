@@ -30,9 +30,10 @@
 // `pva-gateway`, so re-run that combo when touching this module.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::num::NonZeroU64;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
@@ -1327,11 +1328,15 @@ struct UpstreamHold {
     /// to read.
     downstream: Arc<Downstream>,
     upstream: String,
-    /// Recency grace, lowered one cleaner tick at a time like
-    /// [`UpstreamEntry::drop_poke`].
-    poke: bool,
-    /// `None` when the connect failed to open.
-    connect: Option<ConnectHandle>,
+    /// Set by the cache's task that opens the connect, so the hold is stored
+    /// before anything awaits; unset while it opens.
+    connect: Arc<OnceLock<HoldConnect>>,
+}
+
+/// How a hold's connect opened.
+enum HoldConnect {
+    Open(ConnectHandle),
+    Failed,
 }
 
 /// A held upstream channel's connection state.
@@ -1342,7 +1347,7 @@ enum Link {
     Up,
     /// Disconnected at this instant.
     Down(Instant),
-    /// The hold was dropped.
+    /// The hold was dropped, or its connect failed to open.
     Ended,
 }
 
@@ -1352,6 +1357,9 @@ struct HoldLink {
     link: parking_lot::Mutex<Link>,
     /// Pulsed at each change of `link`.
     changed: Notify,
+    /// Recency grace, set by each ask and lowered one cleaner tick at a time
+    /// like [`UpstreamEntry::drop_poke`].
+    poked: AtomicBool,
 }
 
 impl HoldLink {
@@ -1359,11 +1367,25 @@ impl HoldLink {
         Arc::new(Self {
             link: parking_lot::Mutex::new(link),
             changed: Notify::new(),
+            poked: AtomicBool::new(true),
         })
     }
 
     fn get(&self) -> Link {
         *self.link.lock()
+    }
+
+    fn poke(&self) {
+        self.poked.store(true, Ordering::Relaxed);
+    }
+
+    fn is_poked(&self) -> bool {
+        self.poked.load(Ordering::Relaxed)
+    }
+
+    /// Lowers the grace; whether it was set.
+    fn take_poke(&self) -> bool {
+        self.poked.swap(false, Ordering::Relaxed)
     }
 
     /// `to` applied to the link unless the hold has ended, which no later
@@ -1446,6 +1468,15 @@ impl Downstream {
         }
     }
 
+    /// Whether `upstream`'s live hold is connected, poking it; `None` while
+    /// none is held.
+    fn searched(&self, upstream: &str) -> Option<bool> {
+        let c = self.0.lock();
+        let link = c.links.get(upstream)?;
+        link.poke();
+        Some(matches!(link.get(), Link::Up))
+    }
+
     fn register(&self, upstream: &str, link: &Arc<HoldLink>) {
         self.0
             .lock()
@@ -1499,57 +1530,83 @@ impl Downstream {
 }
 
 impl UpstreamHold {
-    fn new(
-        link: Arc<HoldLink>,
-        connect: Option<ConnectHandle>,
-        upstream: &str,
+    /// A hold of `pv_name`, registered at once; its connect opens on a task
+    /// on `reactor`, which a failure to open ends the link from.
+    fn open(
+        reactor: &Reactor,
+        client: &Arc<PvaClient>,
+        pv_name: &str,
         downstream: &Arc<Downstream>,
     ) -> Self {
+        let link = HoldLink::new(Link::Opening(Instant::now()));
+        downstream.register(pv_name, &link);
+        let connect = Arc::new(OnceLock::new());
+        reactor.spawn({
+            let (client, connect, link) = (client.clone(), connect.clone(), link.clone());
+            let (downstream, upstream) = (Arc::clone(downstream), pv_name.to_owned());
+            async move {
+                let (up, down, lost) = (link.clone(), link.clone(), downstream.clone());
+                let lost_name = upstream.clone();
+                let opened = client
+                    .connect(&upstream)
+                    .on_connect(move || {
+                        up.update(|_| Some(Link::Up));
+                    })
+                    .on_disconnect(move || lost.lose(&lost_name, &down))
+                    .exec()
+                    .await;
+                let opened = match opened {
+                    Ok(connect) => HoldConnect::Open(connect),
+                    Err(e) => {
+                        tracing::debug!(
+                            pv = %upstream,
+                            error = %e,
+                            "pva-gateway: upstream hold failed to open"
+                        );
+                        link.update(|_| Some(Link::Ended));
+                        downstream.unregister(&upstream, &link);
+                        HoldConnect::Failed
+                    }
+                };
+                let _ = connect.set(opened);
+            }
+        });
+        Self {
+            link,
+            downstream: Arc::clone(downstream),
+            upstream: pv_name.to_owned(),
+            connect,
+        }
+    }
+
+    /// Test-only: a hold of `upstream` on `link` with no connect behind it,
+    /// as one whose connect failed to open.
+    #[cfg(test)]
+    fn standing(link: Arc<HoldLink>, upstream: &str, downstream: &Arc<Downstream>) -> Self {
         downstream.register(upstream, &link);
         Self {
             link,
             downstream: Arc::clone(downstream),
             upstream: upstream.to_owned(),
-            poke: true,
-            connect,
+            connect: Arc::new(OnceLock::from(HoldConnect::Failed)),
         }
-    }
-
-    async fn open(client: &PvaClient, pv_name: &str, downstream: &Arc<Downstream>) -> Self {
-        let link = HoldLink::new(Link::Opening(Instant::now()));
-        let (up, down) = (link.clone(), link.clone());
-        let (lost, upstream) = (Arc::clone(downstream), pv_name.to_owned());
-        let connect = client
-            .connect(pv_name)
-            .on_connect(move || {
-                up.update(|_| Some(Link::Up));
-            })
-            .on_disconnect(move || lost.lose(&upstream, &down))
-            .exec()
-            .await
-            .inspect_err(|e| {
-                tracing::debug!(
-                    pv = %pv_name,
-                    error = %e,
-                    "pva-gateway: upstream hold failed to open"
-                )
-            })
-            .ok();
-        Self::new(link, connect, pv_name, downstream)
     }
 
     fn is_connected(&self) -> bool {
         matches!(self.link.get(), Link::Up)
     }
 
-    /// Whether its channel still searches and reconnects itself: not once the
-    /// connect failed to open, nor once its client closed.
+    /// Whether its channel still searches and reconnects itself, or is still
+    /// opening: not once the connect failed to open, nor once its client
+    /// closed.
     fn is_driven(&self) -> bool {
-        self.connect.as_ref().is_some_and(|connect| {
-            std::pin::pin!(connect.closed())
+        match self.connect.get() {
+            None => true,
+            Some(HoldConnect::Open(connect)) => std::pin::pin!(connect.closed())
                 .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
-                .is_pending()
-        })
+                .is_pending(),
+            Some(HoldConnect::Failed) => false,
+        }
     }
 
     /// When it was opened, while it has never connected.
@@ -1968,9 +2025,37 @@ pub struct ChannelCache {
     /// entry through [`Self::drop_entry`] / [`Self::flush`], the single
     /// removal owner.
     downstream: Arc<Downstream>,
+    /// The upstream names [`Self::searched`] is holding on a task of its own.
+    opening: Arc<parking_lot::Mutex<HashSet<String>>>,
     /// Moved by [`Self::rights_changed`], which every live fan-out marks in
     /// its downstream monitors' queues.
     rights: Arc<Rights>,
+}
+
+/// A name's one background job, listed in its set until the job drops this.
+pub(super) struct ByName<K: Hash + Eq> {
+    running: Arc<parking_lot::Mutex<HashSet<K>>>,
+    name: K,
+}
+
+impl<K: Hash + Eq + Clone> ByName<K> {
+    /// The job for `name`, unless one is listed already.
+    pub(super) fn start(running: &Arc<parking_lot::Mutex<HashSet<K>>>, name: K) -> Option<Self> {
+        running.lock().insert(name.clone()).then(|| Self {
+            running: Arc::clone(running),
+            name,
+        })
+    }
+
+    pub(super) fn name(&self) -> &K {
+        &self.name
+    }
+}
+
+impl<K: Hash + Eq> Drop for ByName<K> {
+    fn drop(&mut self) {
+        self.running.lock().remove(&self.name);
+    }
 }
 
 /// One cached channel's status row for the control report.
@@ -2032,6 +2117,7 @@ impl ChannelCache {
             cleaner_runs: AtomicU64::new(0),
             cleaner_removed: AtomicU64::new(0),
             downstream: Arc::default(),
+            opening: Arc::default(),
             rights: Arc::default(),
         });
         let weak = Arc::downgrade(&cache);
@@ -2357,7 +2443,11 @@ impl ChannelCache {
         }
         map.retain(|name, ch| {
             ch.monitors.retain(|_, e| e.is_retained());
-            if ch.upstream.as_ref().is_some_and(|hold| !hold.poke) && !self.downstream.in_use(name)
+            if ch
+                .upstream
+                .as_ref()
+                .is_some_and(|hold| !hold.link.is_poked())
+                && !self.downstream.in_use(name)
             {
                 ch.upstream = None;
             }
@@ -2379,7 +2469,7 @@ impl ChannelCache {
     /// poke its recency, and return its connection state. Only a brand-new
     /// channel may be refused by the admission cap, when
     /// [`Self::make_room`] frees no slot.
-    async fn hold(
+    fn hold(
         &self,
         map: &mut HashMap<String, ChannelEntry>,
         pv_name: &str,
@@ -2398,12 +2488,33 @@ impl ChannelCache {
             .or_insert_with(ChannelEntry::new);
         let hold = match &mut channel.upstream {
             Some(hold) if hold.is_driven() => hold,
-            ended => {
-                ended.insert(UpstreamHold::open(&self.client, pv_name, &self.downstream).await)
-            }
+            ended => ended.insert(UpstreamHold::open(
+                &self.reactor,
+                &self.client,
+                pv_name,
+                &self.downstream,
+            )),
         };
-        hold.poke = true;
+        hold.link.poke();
         Ok(hold.link.clone())
+    }
+
+    /// Whether `upstream`'s held channel is connected now, poking its recency
+    /// as p4p's `GWSource::test` unmarks its upstream (`pvxs_gw.cpp:849-881`).
+    /// A name not held yet is held by a task of the cache's own, one per name
+    /// at a time, whatever becomes of the search that asked.
+    pub(crate) fn searched(self: &Arc<Self>, upstream: &str) -> bool {
+        if let Some(up) = self.downstream.searched(upstream) {
+            return up;
+        }
+        if let Some(opening) = ByName::start(&self.opening, upstream.to_owned()) {
+            let cache = Arc::clone(self);
+            self.reactor.spawn(async move {
+                let mut map = cache.entries.lock().await;
+                let _ = cache.hold(&mut map, opening.name());
+            });
+        }
+        false
     }
 
     /// Admit a channel by upstream CONNECTION only (no monitor): hold it,
@@ -2417,7 +2528,7 @@ impl ChannelCache {
     pub async fn admit_connection(&self, pv_name: &str, connect_timeout: Duration) -> GwResult<()> {
         let link = {
             let mut map = self.entries.lock().await;
-            self.hold(&mut map, pv_name).await?
+            self.hold(&mut map, pv_name)?
         };
         let closed = || {
             Err(GwError::Other(format!(
@@ -2512,12 +2623,9 @@ impl ChannelCache {
             // exactly one idle tick, unless a downstream channel is open on
             // it, as p4p's sweep skips an upstream a downstream channel
             // holds (pvxs_gw.cpp:919).
-            let upstream_retained = match channel.upstream.as_mut() {
+            let upstream_retained = match channel.upstream.as_ref() {
                 Some(_) if self.downstream.in_use(name) => true,
-                Some(hold) if hold.poke => {
-                    hold.poke = false;
-                    true
-                }
+                Some(hold) if hold.link.take_poke() => true,
                 Some(_) => {
                     channel.upstream = None;
                     false
@@ -2746,11 +2854,27 @@ impl ChannelCache {
     /// without a live upstream IOC.
     #[cfg(test)]
     pub(crate) async fn insert_test_connection(&self, pv_name: &str) {
-        let hold = UpstreamHold::new(HoldLink::new(Link::Up), None, pv_name, &self.downstream);
+        let hold = UpstreamHold::standing(HoldLink::new(Link::Up), pv_name, &self.downstream);
         let mut map = self.entries.lock().await;
         map.entry(pv_name.to_string())
             .or_insert_with(ChannelEntry::new)
             .upstream = Some(hold);
+    }
+
+    /// Test-only: whether `upstream`'s live hold is connected, without
+    /// poking it; `None` while none is held.
+    #[cfg(all(test, tokio_backend))]
+    pub(crate) fn held_up(&self, upstream: &str) -> Option<bool> {
+        let c = self.downstream.0.lock();
+        c.links
+            .get(upstream)
+            .map(|link| matches!(link.get(), Link::Up))
+    }
+
+    /// Test-only: the holds [`Self::searched`] is opening.
+    #[cfg(all(test, tokio_backend))]
+    pub(crate) fn opening_count(&self) -> usize {
+        self.opening.lock().len()
     }
 
     /// Test-only: `pv_name`'s held upstream disconnects.
@@ -5983,8 +6107,16 @@ mod tests {
         async fn ends(cache: &ChannelCache, pv_name: &str) -> Arc<HoldLink> {
             let map = cache.entries.lock().await;
             let hold = map[pv_name].upstream.as_ref().expect("held");
-            let connect = hold.connect.as_ref().expect("opened");
-            tokio::time::timeout(FACT_BUDGET, connect.closed())
+            let stopped = async {
+                loop {
+                    match hold.connect.get() {
+                        Some(HoldConnect::Open(connect)) => return connect.closed().await,
+                        Some(HoldConnect::Failed) => return,
+                        None => tokio::task::yield_now().await,
+                    }
+                }
+            };
+            tokio::time::timeout(FACT_BUDGET, stopped)
                 .await
                 .expect("the hold's driver stops with its client");
             assert!(!hold.is_driven());
@@ -6234,13 +6366,14 @@ mod tests {
                 2,
             );
             for name in ["US:A", "US:B"] {
-                let mut hold = UpstreamHold::new(
+                let hold = UpstreamHold::standing(
                     HoldLink::new(Link::Opening(Instant::now())),
-                    None,
                     name,
                     &cache.downstream,
                 );
-                hold.poke = poke;
+                if !poke {
+                    hold.link.take_poke();
+                }
                 cache.entries.lock().await.insert(
                     name.to_string(),
                     ChannelEntry {

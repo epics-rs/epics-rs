@@ -19,12 +19,24 @@ static CA_GATEWAY: OffloadPool = OffloadPool::with_max_workers("caGwPvlist", BAN
 #[cfg(feature = "pva-gateway")]
 static PVA_GATEWAY: OffloadPool = OffloadPool::with_max_workers("pvaGwPvlist", BAND, 1);
 
+#[cfg(feature = "pva-gateway")]
+static PVA_SEARCHES: parking_lot::Mutex<Backlog> = parking_lot::const_mutex(Backlog {
+    waiting: std::collections::VecDeque::new(),
+    on_lane: false,
+});
+
+/// How many matches a lane's searches may leave waiting: past it, a search
+/// of a name the pvlist has not decided is answered "not found" and leaves
+/// no match behind, as p4p's search thread, matching as it reads, takes no
+/// more datagrams while it matches.
+#[cfg(feature = "pva-gateway")]
+pub(crate) const SEARCH_BACKLOG: usize = 16_384;
+
 /// A gateway's pvlist matches, one at a time on a thread of their own, so a
 /// long pvlist never holds the threads that read search datagrams, and each
 /// pattern's regex cache stays on the one thread that uses it. A name the
 /// pvlist has decided already is answered at once, without the thread: the
-/// search responder polls a lookup once and answers it on the spot only if
-/// it is ready.
+/// search responder answers on the spot only what is ready.
 #[derive(Clone, Copy)]
 pub(crate) struct MatchLane(&'static OffloadPool);
 
@@ -96,6 +108,112 @@ impl MatchLane {
     }
 }
 
+/// A search's match, run with nobody awaiting it.
+#[cfg(feature = "pva-gateway")]
+type Search = Box<dyn FnOnce() + Send>;
+
+/// The matches a lane's searches left, waiting their turn.
+#[cfg(feature = "pva-gateway")]
+struct Backlog {
+    waiting: std::collections::VecDeque<Search>,
+    /// A turn is queued or running on the lane: set by the search that
+    /// finds none, cleared only by the turn that finds `waiting` empty.
+    on_lane: bool,
+}
+
+/// A [`MatchLane`] whose searches' matches wait in a backlog of their own and
+/// go to the lane one at a time, each at the lane's tail: an admission
+/// waits behind at most one of them, however many a flood of searches left.
+#[cfg(feature = "pva-gateway")]
+#[derive(Clone, Copy)]
+pub(crate) struct SearchLane {
+    lane: MatchLane,
+    backlog: &'static parking_lot::Mutex<Backlog>,
+}
+
+#[cfg(feature = "pva-gateway")]
+impl SearchLane {
+    pub(crate) fn pva_gateway() -> Self {
+        Self {
+            lane: MatchLane::pva_gateway(),
+            backlog: &PVA_SEARCHES,
+        }
+    }
+
+    /// [`MatchLane::match_name`], for an admission.
+    pub(crate) async fn match_name(
+        &self,
+        pvlist: Arc<PvList>,
+        name: impl AsRef<[u8]>,
+        peer: Option<SocketAddr>,
+    ) -> Option<PvListMatch> {
+        self.lane.match_name(pvlist, name, peer).await
+    }
+
+    /// Run `search` on the lane after the searches waiting already, with
+    /// nobody awaiting it; `false`, and `search` dropped unrun, when
+    /// [`SEARCH_BACKLOG`] are waiting.
+    pub(crate) fn search(self, search: impl FnOnce() + Send + 'static) -> bool {
+        let mut backlog = self.backlog.lock();
+        if backlog.waiting.len() >= SEARCH_BACKLOG {
+            return false;
+        }
+        backlog.waiting.push_back(Box::new(search));
+        if !std::mem::replace(&mut backlog.on_lane, true) {
+            drop(backlog);
+            self.queue_turn();
+        }
+        true
+    }
+
+    /// Queue a turn at the lane's tail that runs the next waiting search.
+    fn queue_turn(self) {
+        if let Err(e) = self.lane.0.spawn(move || Turn(self).run()) {
+            tracing::error!(error = %e, "pvlist match thread did not start");
+            let dropped = {
+                let mut backlog = self.backlog.lock();
+                backlog.on_lane = false;
+                std::mem::take(&mut backlog.waiting)
+            };
+            drop(dropped);
+        }
+    }
+
+    /// The searches waiting their turn.
+    #[cfg(all(test, tokio_backend))]
+    pub(crate) fn waiting(&self) -> usize {
+        self.backlog.lock().waiting.len()
+    }
+}
+
+/// A [`SearchLane`]'s turn on the lane. However it ends, it queues the next
+/// turn or, finding no search waiting, leaves the lane.
+#[cfg(feature = "pva-gateway")]
+struct Turn(SearchLane);
+
+#[cfg(feature = "pva-gateway")]
+impl Turn {
+    fn run(self) {
+        let search = self.0.backlog.lock().waiting.pop_front();
+        if let Some(search) = search {
+            search();
+        }
+    }
+}
+
+#[cfg(feature = "pva-gateway")]
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut backlog = self.0.backlog.lock();
+        if backlog.waiting.is_empty() {
+            backlog.on_lane = false;
+        } else {
+            drop(backlog);
+            self.0.queue_turn();
+        }
+    }
+}
+
 /// A test's hold on a [`MatchLane`]'s thread, released when dropped.
 #[cfg(all(test, tokio_backend))]
 pub(crate) struct Held {
@@ -150,5 +268,73 @@ mod tests {
     #[test]
     fn the_pva_lane_runs_at_the_workers_band() {
         assert_at_the_workers_band(MatchLane::pva_gateway(), "pvaGwPvlist 0");
+    }
+
+    #[cfg(feature = "pva-gateway")]
+    mod searches {
+        use super::*;
+        use std::sync::mpsc;
+
+        fn next(ran: &mpsc::Receiver<String>) -> String {
+            ran.recv_timeout(fact_budget::FACT_BUDGET)
+                .expect("the lane ran the next job")
+        }
+
+        /// A search sending `label` to `ran`.
+        fn labelled(ran: &mpsc::Sender<String>, label: String) -> impl FnOnce() + Send + 'static {
+            let ran = ran.clone();
+            move || ran.send(label).unwrap()
+        }
+
+        /// Three searches waiting and an admission queued after them: the
+        /// admission's match runs after the first search only.
+        #[test]
+        fn an_admission_waits_behind_one_search() {
+            let lane = SearchLane::pva_gateway();
+            let (tx, ran) = mpsc::channel();
+            let held = lane.lane.hold();
+            for i in 0..3 {
+                assert!(lane.search(labelled(&tx, format!("search {i}"))));
+            }
+            assert_eq!(held.waiting(), 1, "one turn on the lane");
+            let admission = labelled(&tx, "admission".into());
+            let _admitted = lane.lane.0.run(admission).unwrap();
+            assert_eq!(held.waiting(), 2);
+            drop(held);
+            let order: Vec<String> = (0..4).map(|_| next(&ran)).collect();
+            assert_eq!(order, ["search 0", "admission", "search 1", "search 2"]);
+        }
+
+        /// A full backlog refuses the next search, which never runs, and a
+        /// search after the backlog drained is taken again.
+        #[test]
+        fn a_search_past_the_backlog_is_refused() {
+            let lane = SearchLane::pva_gateway();
+            let (tx, ran) = mpsc::channel();
+            let held = lane.lane.hold();
+            for i in 0..SEARCH_BACKLOG {
+                assert!(lane.search(labelled(&tx, format!("search {i}"))));
+            }
+            assert!(!lane.search(labelled(&tx, "refused".into())));
+            assert_eq!(lane.waiting(), SEARCH_BACKLOG);
+            drop(held);
+            for i in 0..SEARCH_BACKLOG {
+                assert_eq!(next(&ran), format!("search {i}"));
+            }
+            assert!(lane.search(labelled(&tx, "after".into())));
+            assert_eq!(next(&ran), "after");
+        }
+
+        /// A search that panics ends its turn, and the next one runs.
+        #[test]
+        fn a_panicking_search_leaves_the_next_its_turn() {
+            let lane = SearchLane::pva_gateway();
+            let (tx, ran) = mpsc::channel();
+            let held = lane.lane.hold();
+            assert!(lane.search(|| panic!("a search's match panicked")));
+            assert!(lane.search(labelled(&tx, "next".into())));
+            drop(held);
+            assert_eq!(next(&ran), "next");
+        }
     }
 }

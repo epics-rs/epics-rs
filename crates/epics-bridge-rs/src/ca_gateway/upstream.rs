@@ -5,7 +5,8 @@
 //! `UpstreamManager` to:
 //!
 //! 1. Create a CA channel to the upstream IOC
-//! 2. Subscribe with a monitor + a one-shot GET to learn the native type
+//! 2. Register a shadow PV of the connected channel's native type, whose
+//!    task seeds its metadata with a control get and arms its monitors
 //! 3. Spawn a task that forwards events into the [`PvCache`] and a
 //!    shadow [`PvDatabase`] (which the downstream CaServer queries)
 //! 4. Install a [`WriteHook`] on the shadow PV so client-originated
@@ -18,7 +19,7 @@
 //!
 //! The gateway uses two stores in parallel:
 //!
-//! - [`PvCache`] — gateway's view (state machine, subscriber list, stats)
+//! - [`PvCache`] — gateway's view (state machine, attachment counts, stats)
 //! - [`PvDatabase`] — `epics-ca-rs::server::CaServer`'s view (the actual
 //!   PVs that downstream clients see)
 //!
@@ -34,8 +35,9 @@
 //! exponential-backoff retry loop so a transient upstream disconnect
 //! does not strand the cache entry forever (the entry's `cached`
 //! snapshot would otherwise be served indefinitely while no further
-//! events arrive). On terminal failure the entry transitions to the
-//! `Disconnect` state, which the cleanup tick eventually evicts.
+//! events arrive). A lost upstream connection is the PV's death: the entry
+//! goes to the `Disconnect` state and its shadow PV is withdrawn until the
+//! channel reconnects, or the cleanup tick evicts it.
 
 // RTEMS-EXEC-MODEL-ALLOW(2): checked - `cached_old_for_audit_boundaries` and
 // `connect_rights_resyncs_a_lagged_receiver` run and pass in the exec-backend

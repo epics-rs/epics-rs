@@ -205,8 +205,8 @@ impl Drop for Detach {
 /// One PV in the gateway cache.
 ///
 /// Tracks the upstream connection state, the most recent value snapshot
-/// (for serving cached reads), the list of downstream subscriber IDs
-/// (for fan-out), and timing information for cleanup heuristics.
+/// (for serving cached reads), what downstream clients have open on it,
+/// and timing information for cleanup heuristics.
 #[derive(Debug)]
 pub struct GwPvEntry {
     /// Upstream PV name (after alias resolution).
@@ -223,7 +223,7 @@ pub struct GwPvEntry {
     /// Total events received from upstream (for stats).
     pub event_count: u64,
     /// cumulative time spent in any "upstream alive" state
-    /// (Inactive or Active). Updated by `set_state` whenever the
+    /// (Inactive or Active). Updated by `set_upstream` whenever the
     /// previous state was alive and we transition out.
     pub total_alive: Duration,
     /// Cumulative time spent in any "upstream not alive" state

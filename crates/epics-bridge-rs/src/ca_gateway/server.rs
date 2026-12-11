@@ -1042,8 +1042,14 @@ impl GatewayServer {
             // serve under the preload-file name (which may be
             // an alias) while connecting to the resolved real PV.
             let subscribed = self.upstream.subscribe_admitted(&admitted_on, name, m);
-            if subscribed.await?.is_some() {
-                count += 1;
+            match subscribed.await {
+                Ok(Some(_)) => count += 1,
+                Ok(None) => {}
+                Err(e) => tracing::warn!(
+                    pv = %String::from_utf8_lossy(name),
+                    error = %e,
+                    "ca-gateway-rs: preload PV not subscribed; skipping it"
+                ),
             }
         }
 
@@ -2292,6 +2298,32 @@ mod tests {
 
         reload(&gw, "GW:.* ALLOW\nGW:alias ALIAS GW:new\n").await;
         until_serving(&gw, "GW:alias", 2.0, false).await;
+    }
+
+    /// A preload name whose upstream does not connect is skipped: the names
+    /// after it are still subscribed and the gateway goes on to serve.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_preload_name_that_misses_is_skipped() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (mut gw, _upstream) = gateway_over(
+            &[("GW:a", 1.0)],
+            "GW:.* ALLOW\n",
+            Duration::from_millis(300),
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("temp");
+        let preload = dir.path().join("preload");
+        std::fs::write(&preload, "GW:absent\nGW:a\n").expect("preload file");
+        gw.config.preload_path = Some(preload);
+        let preloaded =
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, gw.preload_pvs())
+                .await
+                .expect("the preload ends");
+        assert_eq!(preloaded.ok(), Some(1));
+        until_serving(&gw, "GW:a", 1.0, false).await;
     }
 
     /// A put through an alias is refused by a `DENY FROM` on the name the

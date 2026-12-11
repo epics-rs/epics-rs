@@ -718,11 +718,7 @@ impl BoundPvaServer {
         // pvxs's search listeners and beacon timer (`server.cpp:555-599`).
         // A send fails only when the responders have ended, which
         // `udp_handle` reports.
-        let claims = Arc::new(Claims::on(
-            dyn_source.clone(),
-            epics_base_rs::runtime::task::Reactor::current()
-                .expect("PvaServer::start spawns on the runtime it is entered on"),
-        ));
+        let claims = Arc::new(Claims::new(dyn_source.clone()));
         let _ = udp_start.send(Some(SearchReplier {
             claims: claims.clone(),
             tcp_port: advertised_tcp_port,

@@ -93,9 +93,7 @@ pub async fn run_tcp_server_on_listener(
     // See [`ChannelSource::set_channel_invalidator`].
     channel_invalidator: ChannelInvalidator,
 ) -> PvaResult<()> {
-    let reactor = epics_base_rs::runtime::task::Reactor::current()
-        .expect("the PVA accept loop is awaited on the server's reactor");
-    let claims = Arc::new(Claims::on(source.clone(), reactor));
+    let claims = Arc::new(Claims::new(source.clone()));
     serve_listener(source, listener, config, peers, channel_invalidator, claims).await
 }
 

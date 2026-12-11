@@ -468,12 +468,7 @@ pub(crate) fn process_search_datagram(
                     // The requester endpoint is the resolved reply
                     // destination (pvxs fills Search::source from
                     // msg.replyDest, src/server.cpp:674-704).
-                    // Charged to the datagram's source, never to a reply
-                    // address its sender names: a forwarded SEARCH is
-                    // charged to its forwarder.
-                    let asker = super::search::Asker::Host(udp_src.ip());
-                    let matched_cids =
-                        search_matched_cids(claims, &req, protocol, reply_dest, asker);
+                    let matched_cids = search_matched_cids(claims, &req, protocol, reply_dest);
                     // pvxs `src/server.cpp:715-717`: when `nreply==0` AND the
                     // SEARCH header did not set `MustReply`, drop the
                     // SEARCH silently. Honouring `MustReply` even with
@@ -552,14 +547,12 @@ pub(crate) fn process_search_datagram(
 /// `requester` is the SEARCH's resolved reply destination (UDP) or the
 /// established peer (TCP circuit); it is forwarded to
 /// [`ChannelSource::searchable_from`](crate::server_native::ChannelSource::searchable_from) so a source can scope
-/// advertisement by client endpoint (pvxs `Search::source()`). A lookup it
-/// starts is charged to `asker`.
+/// advertisement by client endpoint (pvxs `Search::source()`).
 pub(crate) fn search_matched_cids(
     claims: &Claims,
     req: &SearchRequest,
     protocol: &str,
     requester: SocketAddr,
-    asker: super::search::Asker,
 ) -> Vec<u32> {
     // Byte-exact protocol gate (pvxs udp_collector.cpp:414-418 compares
     // the raw wire string to "tcp"). pvxs `protoTCP` starts false and is
@@ -575,7 +568,7 @@ pub(crate) fn search_matched_cids(
     if !protocol_ok {
         return Vec::new();
     }
-    claims.of(req, requester, asker)
+    claims.of(req, requester)
 }
 
 /// How a SEARCH packet reached us. Mirrors pvxs `udp_collector.cpp`'s

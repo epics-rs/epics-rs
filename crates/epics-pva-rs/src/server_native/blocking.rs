@@ -783,7 +783,7 @@ impl BlockingPvaServer {
         // run its connections' tasks is a `bind` failure.
         let task_exec = pva_executor(PVA_TASK_EXECUTOR)?;
         let writer_exec = pva_executor(PVA_WRITER_EXECUTOR)?;
-        let claims = Arc::new(Claims::on_callbacks(source.clone()));
+        let claims = Arc::new(Claims::new(source.clone()));
         Ok(Self {
             listeners,
             source,
@@ -1562,7 +1562,7 @@ pub(super) mod tests {
             let client = TestClient::connect(addr);
             let (server_sock, peer) = listener.accept().expect("accept");
             let (lease, reader_worker, writer_worker) = lease_pumps();
-            let claims = Arc::new(Claims::on_callbacks(source.clone()));
+            let claims = Arc::new(Claims::new(source.clone()));
             let conn = tokio::spawn(async move {
                 // Hold the set's lease until the connection — and the two pump
                 // jobs its guards join before `serve_connection_blocking`
@@ -1943,7 +1943,7 @@ pub(super) mod tests {
                 writer_reactor: crate::test_reactor(),
                 liveness_clock: LivenessClock::System,
                 local_port: 5075,
-                claims: Arc::new(Claims::on_callbacks(test_source())),
+                claims: Arc::new(Claims::new(test_source())),
             },
             &ConnRegistry::new(),
         )
@@ -3834,7 +3834,7 @@ pub(super) mod tests {
         let search_addr = socket.local_addr().expect("search addr");
         let source = Arc::new(HeldSource::default());
         let replier = SearchReplier {
-            claims: Arc::new(Claims::on_callbacks(source.clone())),
+            claims: Arc::new(Claims::new(source.clone())),
             tcp_port: 5075,
             guid: [0; 12],
             protocol: "tcp",
@@ -3865,78 +3865,17 @@ pub(super) mod tests {
 
         search(&[(1, "A"), (2, "HOLD:X")]);
         assert_eq!(reply_within(RETIRE_BOUND), Some(vec![1]));
+        assert_eq!(source.waiting(), 0);
         source.release.send_replace(true);
-        assert_eq!(reply_within(Duration::from_millis(300)), None);
         search(&[(2, "HOLD:X")]);
         assert_eq!(reply_within(RETIRE_BOUND), Some(vec![2]));
-        assert_eq!(source.lookups(b"HOLD:X"), 1);
+        assert_eq!(source.asks(b"HOLD:X"), 2);
 
         drop(stop);
         responder
             .join()
             .expect("the responder thread")
             .expect("the responder ends at the stop");
-    }
-
-    /// A circuit past its share of the background lookups keeps no lookup
-    /// for a name it searches, so each of its SEARCHes asks the source
-    /// again, while a name another circuit searches still keeps one.
-    #[test]
-    fn a_circuit_past_its_share_leaves_lookups_to_another() {
-        use crate::server_native::search::LOOKUPS_IN_BACKGROUND;
-        use crate::server_native::search::held::HeldSource;
-        let source = Arc::new(HeldSource::default());
-        let server = Arc::new(
-            BlockingPvaServer::bind((Ipv4Addr::LOCALHOST, 0), source.clone(), isolated_config())
-                .expect("bind the blocking PVA server"),
-        );
-        let serving = server.clone();
-        let accept = spawn_dedicated_thread(
-            "test-PVAS-accept".into(),
-            PVA_SERVER_PRIORITY,
-            StackSizeClass::Medium,
-            move || {
-                serving
-                    .serve(&harness_reactor(), || true)
-                    .expect("accept threads")
-            },
-        )
-        .expect("accept thread spawned");
-        let addr = server.local_addr().expect("server addr");
-        let codec = crate::codec::PvaCodec { big_endian: false };
-
-        let mut filling = TestClient::connect(addr);
-        let held: Vec<(u32, String)> = (0..LOOKUPS_IN_BACKGROUND as u32)
-            .map(|cid| (cid, format!("HOLD:{cid}")))
-            .collect();
-        for chunk in held.chunks(1024) {
-            let entries: Vec<(u32, &str)> = chunk.iter().map(|(c, n)| (*c, n.as_str())).collect();
-            filling.send(&codec.build_search_batch(1, &entries, [0; 4], 0, false));
-        }
-        eventually("the first circuit's names are all asked", || {
-            source.lookups(b"HOLD:") >= LOOKUPS_IN_BACKGROUND
-        });
-
-        let mut late = TestClient::connect(addr);
-        for _ in 0..2 {
-            for (circuit, name) in [(&mut filling, "HOLD:extra"), (&mut late, "HOLD:late")] {
-                circuit.send(&codec.build_search_batch(
-                    2,
-                    &[(1, "A"), (2, name)],
-                    [0; 4],
-                    0,
-                    false,
-                ));
-                circuit.read_until(Command::SearchResponse);
-            }
-        }
-        assert_eq!(source.lookups(b"HOLD:extra"), 2);
-        assert_eq!(source.lookups(b"HOLD:late"), 1);
-
-        source.release.send_replace(true);
-        filling.close();
-        late.close();
-        stop_and_join(&server, accept);
     }
 
     /// A responder started inside a runtime returns before it reads a

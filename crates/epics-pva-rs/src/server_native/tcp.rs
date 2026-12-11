@@ -5647,7 +5647,6 @@ pub(super) async fn handle_connection_io(
         local_port,
         claims,
     } = init;
-    let claims = claims.lookups_on(reactor.clone());
     let op_timeout = config.op_timeout;
     let idle_timeout = config.idle_timeout;
     // Peer liveness, shared because the deadline and the stamp have
@@ -7772,7 +7771,7 @@ async fn handle_tcp_search(
     // requested transport). pvxs fills `Search::source` from the TCP peer
     // (serverchan.cpp:197-222), so a source can still scope advertisement
     // by the established peer endpoint via `searchable_from`.
-    let matched = claims.of(&req, peer, super::search::Asker::Circuit(peer));
+    let matched = claims.of(&req, peer);
     // pvxs `serverchan.cpp:230-231`: emit the response only when
     // there's a match OR MustReply was set. Skip otherwise to
     // avoid leaking server presence on every probe.
@@ -16748,7 +16747,7 @@ mod tests {
         let shared = SharedSource::new();
         shared.add("MY:PV", SharedPV::new());
         let source: DynSource = Arc::new(shared);
-        let claims = Claims::on_callbacks(source);
+        let claims = Claims::new(source);
         // Plaintext TCP server: tls = None, so `protocol` == "tcp", while
         // the SEARCH below advertises only "tls".
         let config = PvaServerConfig::default();
@@ -16816,7 +16815,7 @@ mod tests {
         let shared = SharedSource::new();
         shared.add("MY:PV", SharedPV::new());
         let source: DynSource = Arc::new(shared);
-        let claims = Claims::on_callbacks(source);
+        let claims = Claims::new(source);
         let config = PvaServerConfig::default();
         let peer: SocketAddr = "127.0.0.1:34567".parse().unwrap();
 
@@ -16841,7 +16840,7 @@ mod tests {
 
         let order = ByteOrder::Little;
         let source = Arc::new(HeldSource::default());
-        let claims = Claims::on_callbacks(source.clone());
+        let claims = Claims::new(source.clone());
         let config = PvaServerConfig::default();
         let peer: SocketAddr = "127.0.0.1:34567".parse().unwrap();
         let (tx, mut rx) = test_srv_tx(8);
@@ -16863,16 +16862,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(claimed(), Some(vec![51]));
+        assert_eq!(source.waiting(), 0);
         source.release.send_replace(true);
-        // absence-window: a reply the released lookup sent of itself lands here.
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(300)).await;
-        assert_eq!(claimed(), None);
         let frame = search(&[(50, "HOLD:X")]);
         handle_tcp_search(&claims, &frame, &tx, &config, peer, 5075)
             .await
             .unwrap();
         assert_eq!(claimed(), Some(vec![50]));
-        assert_eq!(source.lookups(b"HOLD:X"), 1);
+        assert_eq!(source.asks(b"HOLD:X"), 2);
     }
 
     #[test]

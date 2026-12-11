@@ -1099,11 +1099,12 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// so simple sources keep answering every requester the same way.
     /// A source that wants endpoint-scoped advertisement overrides this.
     ///
-    /// A SEARCH is told what this answers while the SEARCH is handled. An
-    /// answer it cannot give at once goes on in the background, one per
-    /// name for at most 30 s, and is told to no one: the requester's next
-    /// SEARCH asks again, so a source that waits answers that from what the
-    /// wait found, as the gateway's channel cache does.
+    /// The server polls this once while it handles the SEARCH and drops it:
+    /// only `true` on that first poll claims the name, as pvxs's `onSearch`
+    /// answers synchronously. A source whose answer needs async work runs
+    /// that work itself, on a task it owns, and answers a later SEARCH from
+    /// what it found, as the gateway opens an upstream channel a later
+    /// search finds connected (p4p `GWSource::test`, `pvxs_gw.cpp:849-881`).
     fn searchable_from(
         &self,
         name: &[u8],

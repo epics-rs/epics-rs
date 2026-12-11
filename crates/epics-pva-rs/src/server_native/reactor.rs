@@ -352,7 +352,7 @@ impl ReactorPvaServer {
         // start.
         let task_exec = super::blocking::pva_executor(super::blocking::PVA_TASK_EXECUTOR)?;
         let writer_exec = super::blocking::pva_executor(super::blocking::PVA_WRITER_EXECUTOR)?;
-        let claims = Arc::new(Claims::on_callbacks(source.clone()));
+        let claims = Arc::new(Claims::new(source.clone()));
         Ok(Self {
             listeners,
             source,

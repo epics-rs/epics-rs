@@ -6344,8 +6344,7 @@ pub(crate) mod tests {
 
     /// A reply wakes its waiter once the op table is unlocked, whatever kind
     /// of slot it waits in: a waiter on another thread that is woken under
-    /// the table's guard spins on it at its next lookup. Revert-verify:
-    /// handing the reply over under the guard fails it.
+    /// the table's guard spins on it at its next lookup.
     #[test]
     fn a_reply_wakes_its_waiter_with_the_op_table_unlocked() {
         use std::task::{Context, Wake, Waker};
@@ -6453,8 +6452,7 @@ pub(crate) mod tests {
 
     /// A reply settles once the monitor frame its connection routed before
     /// it is handed on, as pvxs runs the update's and the reply's callbacks
-    /// on one loop in wire order. Revert-verify: routing the reply with no
-    /// fence point fails it.
+    /// on one loop in wire order.
     #[test]
     fn a_reply_settles_after_the_monitor_frame_routed_before_it() {
         struct Count(Arc<std::sync::atomic::AtomicUsize>);

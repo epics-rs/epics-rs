@@ -198,9 +198,7 @@ mod tests {
     }
 
     /// Removing an entry that is not the last moves the last one into its
-    /// place; that one must still be found by its fd. Revert-verify: skip
-    /// the index update after `swap_remove` and the last disarm reaches
-    /// through `c`'s stale index past the end.
+    /// place; that one must still be found by its fd.
     #[test]
     fn a_disarm_keeps_the_entry_moved_into_its_place() {
         let backend = PollBackend::new("test").expect("backend");

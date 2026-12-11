@@ -444,37 +444,6 @@ pub type SearchResolver = Arc<
         + Sync,
 >;
 
-/// How many names [`PvDatabase::has_name_or_resolve`] may have the search
-/// resolver looking up at once.
-pub const RESOLVING_AT_ONCE: usize = 16_384;
-
-/// A name handed to the search resolver, listed until its task drops this.
-struct Resolving {
-    names: Arc<parking_lot::Mutex<std::collections::HashSet<RecordName>>>,
-    name: RecordName,
-}
-
-impl Resolving {
-    /// The task for `name`, unless one runs already or [`RESOLVING_AT_ONCE`]
-    /// do.
-    fn start(
-        names: &Arc<parking_lot::Mutex<std::collections::HashSet<RecordName>>>,
-        name: RecordName,
-    ) -> Option<Self> {
-        let mut listed = names.lock();
-        (listed.len() < RESOLVING_AT_ONCE && listed.insert(name.clone())).then(|| Self {
-            names: Arc::clone(names),
-            name,
-        })
-    }
-}
-
-impl Drop for Resolving {
-    fn drop(&mut self) {
-        self.names.lock().remove(&self.name);
-    }
-}
-
 /// Per-request admission gate for an **already-registered** simple PV.
 ///
 /// A plain IOC's simple PVs are authoritative: once registered they
@@ -992,9 +961,6 @@ struct PvDatabaseInner {
     /// an [`ArcSwapOption`] store IS the mutation and no writer gate is
     /// needed. Readers take the `Arc` with no lock at all (§3 row L8g).
     search_resolver: ArcSwapOption<SearchResolver>,
-    /// The names [`PvDatabase::has_name_or_resolve`] handed `search_resolver`,
-    /// each until its task ends.
-    resolving: Arc<parking_lot::Mutex<std::collections::HashSet<RecordName>>>,
     /// Optional per-request gate consulted before a *cached* simple PV is
     /// advertised as existing (e.g. CA gateway host/state admission). See
     /// [`ExistenceGate`]. `None` for a plain IOC (short-circuit unchanged).
@@ -1666,7 +1632,6 @@ impl PvDatabase {
                     breakpoints: ArcSwapOption::empty(),
                     debugging: std::sync::atomic::AtomicBool::new(false),
                     search_resolver: ArcSwapOption::empty(),
-                    resolving: Arc::default(),
                     existence_gate: ArcSwapOption::empty(),
                     acf: crate::server::access_security::new_acf_cell(None),
                     link_sets: SnapshotCell::new(link_sets),
@@ -2018,6 +1983,12 @@ impl PvDatabase {
         self.inner.search_resolver.store(None);
     }
 
+    /// The installed search resolver, the same `Arc` while it stays
+    /// installed.
+    pub fn search_resolver(&self) -> Option<Arc<SearchResolver>> {
+        self.inner.search_resolver.load_full()
+    }
+
     /// Install the per-request existence gate (see [`ExistenceGate`]).
     /// Replaces any previously installed gate. Used by the CA gateway so
     /// a cached shadow PV re-runs host/state admission per request.
@@ -2049,21 +2020,22 @@ impl PvDatabase {
     /// "cached simple PV ⇒ exists" short-circuit is closed uniformly on
     /// both the create and search paths.
     async fn simple_pv_gate_denies(&self, name: &[u8], peer: Option<std::net::SocketAddr>) -> bool {
-        let Some(gate) = self.inner.existence_gate.load_full() else {
+        let Some((gate, record_path)) = self.existence_gate_for(name) else {
             return false;
         };
-        let gate = (*gate).clone();
+        !gate(record_path, peer).await
+    }
+
+    /// The installed [`ExistenceGate`] and the record path it decides `name`
+    /// by, when `name` is a cached simple PV; `None` when no gate decides it.
+    pub fn existence_gate_for(&self, name: &[u8]) -> Option<(Arc<ExistenceGate>, RecordName)> {
+        let gate = self.inner.existence_gate.load_full()?;
         // Strip the channel-filter suffix exactly as the lookups do
         // (CA-FR-8) so the gate sees the same record-path key the
         // simple-PV map and the gateway cache are keyed on.
         let record_path = RecordName::from(filters::split_channel_name(name).record_path);
-        // Own statement: the `!Send` guard must be down before the gate's
-        // `.await` below (see the `simple_pvs` field doc).
         let known = self.inner.simple_pvs.lock().contains_key(&record_path);
-        if !known {
-            return false;
-        }
-        !gate(record_path, peer).await
+        known.then_some((gate, record_path))
     }
 
     /// The database debugger, or `None` when nothing is being debugged.
@@ -4430,43 +4402,6 @@ impl PvDatabase {
         false
     }
 
-    /// [`Self::has_name_from`] for a search asked once and dropped, as pvxs
-    /// `onSearch` is: a name not found goes to the search resolver on a task
-    /// of the database's own, which runs whatever becomes of the search, so
-    /// a later search finds what the resolver made resolvable. One task per
-    /// name at a time and at most [`RESOLVING_AT_ONCE`] at once; past that, or
-    /// with no reactor captured, a name not found is not looked up.
-    pub async fn has_name_or_resolve(
-        &self,
-        name: impl AsRef<[u8]>,
-        peer: Option<std::net::SocketAddr>,
-    ) -> bool {
-        let name = name.as_ref();
-        if self.has_name_no_resolve(name) {
-            return !self.simple_pv_gate_denies(name, peer).await;
-        }
-        self.resolve_in_background(name, peer);
-        false
-    }
-
-    fn resolve_in_background(&self, name: &[u8], peer: Option<std::net::SocketAddr>) {
-        let Some(resolver) = self.inner.search_resolver.load_full() else {
-            return;
-        };
-        let Some(network) = self.inner.link_puts.network() else {
-            return;
-        };
-        let Some(resolving) = Resolving::start(&self.inner.resolving, RecordName::from(name))
-        else {
-            return;
-        };
-        let resolver = (*resolver).clone();
-        network.spawn(async move {
-            resolver(resolving.name.clone(), peer).await;
-            drop(resolving);
-        });
-    }
-
     /// Ask the installed [`SearchResolver`] to make `name` resolvable.
     async fn search_resolver_admits(
         &self,
@@ -5739,86 +5674,6 @@ mod tests {
             (r1.is_ok() && r2.is_err()) || (r1.is_err() && r2.is_ok()),
             "exactly one of the racing inserts must succeed: r1={r1:?} r2={r2:?}",
         );
-    }
-
-    /// What `lookup` answers on its first poll, the one a search gives it.
-    fn on_the_spot(lookup: impl std::future::Future<Output = bool>) -> Option<bool> {
-        let lookup = std::pin::pin!(lookup);
-        match lookup.poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
-            std::task::Poll::Ready(found) => Some(found),
-            std::task::Poll::Pending => None,
-        }
-    }
-
-    /// A database whose search resolver counts its lookups and, once
-    /// `release` turns true, makes the name it was asked for a simple PV.
-    async fn lazily_resolving() -> (
-        PvDatabase,
-        Arc<std::sync::atomic::AtomicUsize>,
-        tokio::sync::watch::Sender<bool>,
-    ) {
-        let db = PvDatabase::new();
-        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (release, released) = tokio::sync::watch::channel(false);
-        let resolver: SearchResolver = {
-            let (db, asked) = (db.clone(), asked.clone());
-            Arc::new(move |name, _peer| {
-                let (db, mut released) = (db.clone(), released.clone());
-                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Box::pin(async move {
-                    released.wait_for(|r| *r).await.is_ok()
-                        && db.add_pv(name, EpicsValue::Double(1.0)).await.is_ok()
-                })
-            })
-        };
-        db.set_search_resolver(resolver).await;
-        (db, asked, release)
-    }
-
-    /// The search that hands a name to the resolver does not find it; the
-    /// lookup runs once however often the name is searched meanwhile, and a
-    /// search after it finds the name.
-    #[epics_macros_rs::epics_test]
-    async fn a_name_left_to_the_resolver_is_found_by_a_later_search() {
-        let (db, asked, release) = lazily_resolving().await;
-        for _ in 0..2 {
-            assert_eq!(
-                on_the_spot(db.has_name_or_resolve("LAZY:1", None)),
-                Some(false)
-            );
-        }
-        release.send_replace(true);
-        crate::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
-            while !db.has_name_no_resolve(b"LAZY:1") {
-                crate::runtime::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the resolver made the name resolvable");
-        assert_eq!(
-            on_the_spot(db.has_name_or_resolve("LAZY:1", None)),
-            Some(true)
-        );
-        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
-    }
-
-    /// With [`RESOLVING_AT_ONCE`] names being looked up, a search of another
-    /// leaves the resolver unasked.
-    #[epics_macros_rs::epics_test]
-    async fn the_resolver_looks_up_at_most_its_bound_at_once() {
-        let (db, _asked, release) = lazily_resolving().await;
-        for i in 0..=RESOLVING_AT_ONCE {
-            let name = format!("LAZY:{i}");
-            assert_eq!(
-                on_the_spot(db.has_name_or_resolve(&name, None)),
-                Some(false)
-            );
-        }
-        let resolving = db.inner.resolving.lock();
-        assert_eq!(resolving.len(), RESOLVING_AT_ONCE);
-        assert!(!resolving.contains(format!("LAZY:{RESOLVING_AT_ONCE}").as_bytes()));
-        drop(resolving);
-        drop(release);
     }
 
     #[epics_macros_rs::epics_test]

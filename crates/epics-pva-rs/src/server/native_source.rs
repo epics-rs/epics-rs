@@ -14,15 +14,16 @@ use crate::channel_shape::{ChannelShape, ChannelValue};
 use crate::nt::NTScalar;
 use crate::pvdata::flat::{FlatType, FlatValue};
 use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, TypedScalarArray};
+use crate::server_native::search_work::poll_now;
 use crate::server_native::source::{FlatRead, PutOptions, RecordPutKind, SourceRead};
-use crate::server_native::{ChannelSource, OpError};
+use crate::server_native::{ChannelSource, OpError, SEARCH_WORK_LIMIT, SearchContext, SearchWork};
 use epics_base_rs::server::database::char_view::{
     ChannelAddr, CharServed, DollarView, long_string_field_text,
 };
 
 use crate::server_native::source::{MonitorStream, UpstreamMonitor};
 use epics_base_rs::server::database::filters::{ChannelName, FilterChain, db_channel_create};
-use epics_base_rs::server::database::{PvDatabase, PvEntry};
+use epics_base_rs::server::database::{ExistenceGate, PvDatabase, PvEntry, SearchResolver};
 use epics_base_rs::server::pv::MonitorEvent;
 use epics_base_rs::server::recgbl::{alarm_condition_string, alarm_status};
 use epics_base_rs::server::snapshot::Snapshot;
@@ -136,6 +137,106 @@ pub struct PvDatabaseSource {
     /// Every record monitor's two subscriptions attach here; see
     /// [`RecordEvents`].
     events: Arc<RecordEvents>,
+    /// See [`DatabaseSearches`].
+    searches: DatabaseSearches,
+}
+
+/// A hook the database has installed, the same while it stays installed.
+struct Installed<H>(Arc<H>);
+
+impl<H> Clone for Installed<H> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<H> PartialEq for Installed<H> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<H> Eq for Installed<H> {}
+
+impl<H> std::hash::Hash for Installed<H> {
+    fn hash<S: std::hash::Hasher>(&self, state: &mut S) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+
+/// A name a SEARCH left to the database hook installed when it asked.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Lookup {
+    /// The search resolver making the name resolvable.
+    Resolve(Installed<SearchResolver>, RecordName),
+    /// The existence gate deciding a cached simple PV's record path.
+    Gate(Installed<ExistenceGate>, RecordName),
+}
+
+/// What SEARCHes leave the database's search resolver and existence gate,
+/// as [`SearchWork`] jobs, and the gate's answers each kept for the next
+/// SEARCH of its name.
+struct DatabaseSearches {
+    work: SearchWork<Lookup>,
+    answers: Arc<parking_lot::Mutex<HashMap<Lookup, bool>>>,
+}
+
+impl DatabaseSearches {
+    fn new(db: &Arc<PvDatabase>) -> Self {
+        let db = Arc::clone(db);
+        let work = SearchWork::new(SEARCH_WORK_LIMIT, move |lookup: &Lookup| match lookup {
+            Lookup::Resolve(resolver, _) => db
+                .search_resolver()
+                .is_some_and(|now| Arc::ptr_eq(&now, &resolver.0)),
+            Lookup::Gate(gate, path) => db
+                .existence_gate_for(path.as_bytes())
+                .is_some_and(|(now, _)| Arc::ptr_eq(&now, &gate.0)),
+        });
+        Self {
+            work,
+            answers: Arc::default(),
+        }
+    }
+
+    /// Leave `name` to `resolver`, for a later SEARCH to find.
+    fn resolve(&self, search: &SearchContext<'_>, resolver: Arc<SearchResolver>, name: &[u8]) {
+        let name = RecordName::from(name);
+        let lookup = Lookup::Resolve(Installed(Arc::clone(&resolver)), name.clone());
+        let resolved = async move {
+            resolver(name, None).await;
+            None
+        };
+        self.work
+            .start(search, lookup, resolved, |()| std::future::ready(|| {}));
+    }
+
+    /// `gate`'s answer for `path` when it comes at once; otherwise the answer
+    /// a SEARCH before this one left, and this one's left to finish for the
+    /// next.
+    fn admits(
+        &self,
+        search: &SearchContext<'_>,
+        gate: Arc<ExistenceGate>,
+        path: RecordName,
+    ) -> bool {
+        let mut answer = gate(path.clone(), None);
+        if let std::task::Poll::Ready(exists) = poll_now(&mut answer) {
+            return exists;
+        }
+        let lookup = Lookup::Gate(Installed(gate), path);
+        let earlier = self.answers.lock().remove(&lookup);
+        let (answers, kept) = (Arc::clone(&self.answers), lookup.clone());
+        let answered = async move { Some(answer.await) };
+        self.work.start(search, lookup, answered, move |exists| {
+            std::future::ready(move || {
+                let mut answers = answers.lock();
+                if answers.len() < SEARCH_WORK_LIMIT {
+                    answers.insert(kept, exists);
+                }
+            })
+        });
+        earlier.unwrap_or(false)
+    }
 }
 
 impl PvDatabaseSource {
@@ -270,6 +371,7 @@ impl PvDatabaseSource {
     pub fn new(db: Arc<PvDatabase>) -> Self {
         let gate = Self::build_gate(db.clone(), None);
         Self {
+            searches: DatabaseSearches::new(&db),
             db,
             gate,
             channels: Default::default(),
@@ -288,6 +390,7 @@ impl PvDatabaseSource {
     ) -> Self {
         let gate = Self::build_gate(db.clone(), Some(acl_version));
         Self {
+            searches: DatabaseSearches::new(&db),
             db,
             gate,
             channels: Default::default(),
@@ -1461,22 +1564,36 @@ impl ChannelSource for PvDatabaseSource {
     }
 
     /// Whether `name` is SEARCH-advertised — deliberately the looser,
-    /// record-level [`PvDatabase::has_name_or_resolve`] rather than
-    /// [`Self::has_pv`].
+    /// record-level [`PvDatabase::has_name`] rather than [`Self::has_pv`].
     ///
     /// pvxs claims at search everything `dbChannelTest` resolves and only
     /// refuses at create (see [`Self::has_pv`]), so a channel that cannot be
     /// served must still be ANSWERED — otherwise the client never sends
     /// CREATE_CHANNEL and a prompt "Refused to create Channel" degrades into a
     /// silent search timeout, which is a different divergence, not a fix.
-    /// Keeping the record-level lookup here also keeps the search reply
-    /// cheap: no snapshot is built for a broadcast that may match nothing.
-    /// A name the database's search resolver must look up is left to it and
-    /// found by a later search.
+    /// Keeping `has_name` here also keeps the search reply cheap: no snapshot
+    /// is built for a broadcast that may match nothing.
     fn searchable(&self, name: &[u8]) -> impl std::future::Future<Output = bool> + Send {
         let db = self.db.clone();
         let name = RecordName::from(name);
-        async move { db.has_name_or_resolve(&name, None).await }
+        async move { db.has_name(&name).await }
+    }
+
+    /// [`Self::searchable`]'s answer on the spot, as pvxs `onSearch` answers:
+    /// a name only the search resolver can make resolvable is left to it, and
+    /// an existence gate still deciding a cached simple PV is left to
+    /// finish, each for a later SEARCH to find.
+    fn claims(&self, name: &[u8], search: &SearchContext<'_>) -> bool {
+        if !self.db.has_name_no_resolve(name) {
+            if let Some(resolver) = self.db.search_resolver() {
+                self.searches.resolve(search, resolver, name);
+            }
+            return false;
+        }
+        match self.db.existence_gate_for(name) {
+            None => true,
+            Some((gate, path)) => self.searches.admits(search, gate, path),
+        }
     }
 
     fn get_introspection(
@@ -4252,16 +4369,6 @@ mod tests {
         );
     }
 
-    /// The search/create gates by boundary, one case per boundary rather than
-    /// per scenario. `searchable` is the dbd-name question (pvxs
-    /// `dbChannelTest`); `has_pv` is the can-this-be-served question (pvxs
-    /// `getValuePrototype`). The two answers must differ exactly on a name
-    /// whose record exists but whose field cannot be served.
-    ///
-    /// Measured against `softIocPVX` on `record(ai,"ORACLE:AI")`:
-    /// `pvxget ORACLE:AI.MLOK` → `Refused to create Channel`, i.e. the search
-    /// WAS answered (a refusal can only follow a CREATE_CHANNEL, which only
-    /// follows a successful search) and the create was refused.
     /// A database whose search resolver makes a name a simple PV after a
     /// yield, as a lookup upstream would, served over PVA: the SEARCH that
     /// hands the name to the resolver is answered
@@ -4327,6 +4434,126 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
+    /// Until the work `src`'s SEARCHes left has ended.
+    async fn settled(src: &PvDatabaseSource) {
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while src.searches.work.running() > 0 {
+                epics_base_rs::runtime::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the SEARCHes' work ended");
+    }
+
+    fn requester() -> SocketAddr {
+        "127.0.0.1:5076".parse().unwrap()
+    }
+
+    /// A cached simple PV whose existence gate does not answer at once is
+    /// not claimed by the SEARCH that asked, and is by the next, from the
+    /// answer the gate gave meanwhile.
+    #[epics_macros_rs::epics_test]
+    async fn a_gate_still_deciding_is_answered_for_the_next_search() {
+        use epics_base_rs::server::database::ExistenceGate;
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("GATED:PV", EpicsValue::Double(1.0))
+            .await
+            .unwrap();
+        let gate: ExistenceGate = Arc::new(|_, _| {
+            Box::pin(async {
+                epics_base_rs::runtime::task::yield_now().await;
+                true
+            })
+        });
+        db.set_existence_gate(gate).await;
+        let src = PvDatabaseSource::new(db);
+        let reactor = crate::test_reactor();
+        let search = SearchContext::new(requester(), &reactor);
+        assert!(!src.claims(b"GATED:PV", &search));
+        settled(&src).await;
+        assert!(src.claims(b"GATED:PV", &search));
+    }
+
+    /// A search resolver that never answers holds its name for
+    /// [`SEARCH_WORK_TIME_LIMIT`] and no longer: a SEARCH then asks it again.
+    #[cfg(tokio_backend)]
+    #[tokio::test(start_paused = true)]
+    async fn a_resolver_never_answering_is_asked_again_after_the_time_limit() {
+        use crate::server_native::SEARCH_WORK_TIME_LIMIT;
+        use epics_base_rs::server::database::SearchResolver;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let db = Arc::new(PvDatabase::new());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let resolver: SearchResolver = {
+            let asked = asked.clone();
+            Arc::new(move |_, _| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                Box::pin(std::future::pending())
+            })
+        };
+        db.set_search_resolver(resolver).await;
+        let src = PvDatabaseSource::new(db);
+        let reactor = crate::test_reactor();
+        let search = SearchContext::new(requester(), &reactor);
+        let asked_after = async |searches: usize| {
+            for _ in 0..searches {
+                assert!(!src.claims(b"NEVER:PV", &search));
+            }
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+            }
+            asked.load(Ordering::SeqCst)
+        };
+        assert_eq!(asked_after(2).await, 1);
+        tokio::time::advance(SEARCH_WORK_TIME_LIMIT).await;
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(src.searches.work.running(), 0, "the lookup held its name");
+        assert_eq!(asked_after(1).await, 2);
+    }
+
+    /// A database built off any runtime, so with no reactor of its own, has
+    /// its search resolver run for a SEARCH all the same, on the reactor the
+    /// SEARCH is served on.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_database_without_a_reactor_resolves_on_the_searchs() {
+        use epics_base_rs::server::database::SearchResolver;
+        let db = Arc::new(PvDatabase::new());
+        assert!(!db.ca_link_init(), "the database captured a reactor");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let resolver: SearchResolver = {
+                let db = db.clone();
+                Arc::new(move |name, _| {
+                    let db = db.clone();
+                    Box::pin(async move { db.add_pv(name, EpicsValue::Double(1.0)).await.is_ok() })
+                })
+            };
+            db.set_search_resolver(resolver).await;
+            let src = PvDatabaseSource::new(db.clone());
+            let reactor = crate::test_reactor();
+            let search = SearchContext::new(requester(), &reactor);
+            assert!(!src.claims(b"LAZY:PV", &search));
+            settled(&src).await;
+            assert!(src.claims(b"LAZY:PV", &search));
+        });
+    }
+
+    /// The search/create gates by boundary, one case per boundary rather than
+    /// per scenario. `searchable` is the dbd-name question (pvxs
+    /// `dbChannelTest`); `has_pv` is the can-this-be-served question (pvxs
+    /// `getValuePrototype`). The two answers must differ exactly on a name
+    /// whose record exists but whose field cannot be served.
+    ///
+    /// Measured against `softIocPVX` on `record(ai,"ORACLE:AI")`:
+    /// `pvxget ORACLE:AI.MLOK` → `Refused to create Channel`, i.e. the search
+    /// WAS answered (a refusal can only follow a CREATE_CHANNEL, which only
+    /// follows a successful search) and the create was refused.
     #[epics_macros_rs::epics_test]
     async fn search_claims_every_dbd_name_but_create_gates_on_a_servable_field() {
         use epics_base_rs::server::records::ai::AiRecord;

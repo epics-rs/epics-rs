@@ -1956,7 +1956,7 @@ impl Slots {
             {
                 (None, Step::Gone)
             }
-            (None, Event::Release(_)) => (None, Step::Gone),
+            (None, Event::Release(None)) => (None, Step::Gone),
             (Some(Slot::Ending { .. }), Event::Ended) => (None, Step::Idle),
             (held, _) => (held, Step::Idle),
         };
@@ -2705,26 +2705,18 @@ impl UpstreamManager {
     /// or real), so the `.pvlist` reload prune passes the served name it
     /// reads from the cache. Whether it ended a subscription.
     pub async fn unsubscribe(&self, served_name: &[u8]) -> bool {
-        loop {
-            let retired = self.retire(&mut *self.cache.write().await, served_name);
-            match retired {
-                Retired::Ending(end) => {
-                    let _ = end.await;
-                    return true;
-                }
-                Retired::Busy(Some(running)) => over(running).await,
-                Retired::Gone | Retired::Busy(None) => return false,
-            }
-        }
+        self.release(served_name, None).await
     }
 
-    /// Take `served_name` out of `cache` with what its slot holds, in one
-    /// step under the cache lock: an entry leaves the cache only with the
-    /// subscription it counts, so no name is served without its entry. A
-    /// name whose create runs keeps its entry, that create's own conform
-    /// judging it, and one whose end runs is left to it.
-    fn retire(&self, cache: &mut PvCache, served_name: &[u8]) -> Retired {
-        match self.slots.transition(served_name, Event::Release(None)) {
+    /// Take `served_name` out of `cache` with what its slot holds of an
+    /// upstream other than `keep`, or of any, in one step under the cache
+    /// lock: an entry leaves the cache only with the subscription it counts,
+    /// so no name is served without its entry, and none outlives the
+    /// subscription it counted into the next. A name whose create runs keeps
+    /// its entry, that create's own conform judging it, and one whose end
+    /// runs is left to it.
+    fn retire(&self, cache: &mut PvCache, served_name: &[u8], keep: Option<&[u8]>) -> Retired {
+        match self.slots.transition(served_name, Event::Release(keep)) {
             Step::End(turn, leaving) => {
                 cache.remove(served_name);
                 Retired::Ending(self.slots.end(turn, leaving))
@@ -2738,17 +2730,19 @@ impl UpstreamManager {
         }
     }
 
-    /// End what `served_name` holds of an upstream other than `keep`, or of
-    /// any, once a running end is over: whether it ended a subscription.
+    /// Retire what `served_name` holds of an upstream other than `keep`, or
+    /// of any, with its cache entry, once a running end is over: whether it
+    /// ended a subscription.
     async fn release(&self, served_name: &[u8], keep: Option<&[u8]>) -> bool {
         loop {
-            match self.slots.transition(served_name, Event::Release(keep)) {
-                Step::End(turn, leaving) => {
-                    let _ = self.slots.end(turn, leaving).await;
+            let retired = self.retire(&mut *self.cache.write().await, served_name, keep);
+            match retired {
+                Retired::Ending(end) => {
+                    let _ = end.await;
                     return true;
                 }
-                Step::Wait(done) => over(done).await,
-                _ => return false,
+                Retired::Busy(Some(running)) => over(running).await,
+                Retired::Gone | Retired::Busy(None) => return false,
             }
         }
     }
@@ -2858,8 +2852,9 @@ impl UpstreamManager {
     }
 
     /// Drop what `served_name` holds of an upstream other than
-    /// `upstream_name`: its parked channel, or its subscription with the
-    /// task and shadow PV that serve it. Whether it held a subscription: a
+    /// `upstream_name`, with its cache entry: its parked channel, or its
+    /// subscription with the task and shadow PV that serve it. Whether it
+    /// held a subscription: a
     /// parked channel only searched, so the name's next search connects it
     /// anew, and a reload subscribes nothing for it, as C `newAs` does not.
     async fn release_other_than(&self, served_name: &[u8], upstream_name: &[u8]) -> bool {
@@ -2977,7 +2972,7 @@ impl UpstreamManager {
                         entry.set_upstream(UpstreamState::Dead);
                         None
                     }
-                    Expiry::Evict => Some(self.retire(&mut cache, &name)),
+                    Expiry::Evict => Some(self.retire(&mut cache, &name, None)),
                 });
                 match retired {
                     Some(Retired::Ending(end)) => {
@@ -3003,7 +2998,7 @@ impl UpstreamManager {
             let mut cache = self.cache.write().await;
             names
                 .iter()
-                .filter_map(|name| match self.retire(&mut cache, name) {
+                .filter_map(|name| match self.retire(&mut cache, name, None) {
                     Retired::Ending(end) => Some(end),
                     Retired::Gone | Retired::Busy(_) => None,
                 })
@@ -7164,13 +7159,12 @@ ASG(NewGroup) {
         mgr.shutdown().await;
     }
 
-    /// No-cache, a reload that moves an alias whose downstream monitor stays
-    /// counted across it, then the name's next request, arm the new target's
-    /// value monitor: the count is the cache entry's, so the new task sees
-    /// no change to wake on.
+    /// No-cache, a monitor left on the PV a reload moved an alias away from
+    /// counts for that PV alone: the new target's value monitor follows the
+    /// monitors of the PV the name's next request registers.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_reload_moving_a_monitored_alias_arms_the_new_targets_monitor() {
+    async fn a_monitor_on_the_pv_an_alias_moved_from_holds_nothing_of_the_new_target() {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
@@ -7200,7 +7194,7 @@ ASG(NewGroup) {
         mgr.ensure_subscribed(b"GW:alias", b"GW:old", None, 0)
             .await
             .expect("the alias subscribes");
-        let monitor = open_monitor(&db, "GW:alias", epics_ca_rs::protocol::DBE_VALUE);
+        let left = open_monitor(&db, "GW:alias", epics_ca_rs::protocol::DBE_VALUE);
         until("the monitor arms the old target's", || {
             old.subscriber_count() == 1
         })
@@ -7212,15 +7206,16 @@ ASG(NewGroup) {
         )
         .expect("a pvlist");
         mgr.reload(Arc::new(moved)).await;
+        until("the old target's is dropped", || {
+            old.subscriber_count() == 0
+        })
+        .await;
         mgr.ensure_subscribed(b"GW:alias", b"GW:new", None, 0)
             .await
             .expect("the next request subscribes the new target");
-        until("the monitor held across arms the new target's", || {
+        let monitor = open_monitor(&db, "GW:alias", epics_ca_rs::protocol::DBE_VALUE);
+        until("the new PV's monitor arms the new target's", || {
             new.subscriber_count() == 1
-        })
-        .await;
-        until("the old target's is dropped", || {
-            old.subscriber_count() == 0
         })
         .await;
 
@@ -7230,6 +7225,46 @@ ASG(NewGroup) {
         })
         .await;
 
+        drop(left);
+        mgr.shutdown().await;
+    }
+
+    /// A name a reload maps to another upstream PV leaves the cache with its
+    /// old subscription: no entry goes on reporting the old target connected,
+    /// with its value, while nothing serves the name.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_retargeted_name_leaves_the_cache_with_its_old_subscription() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let server = CaServer::builder()
+            .port(0)
+            .pv("GW:old", EpicsValue::Double(1.0))
+            .build()
+            .await
+            .expect("CA server");
+        pin_env(server.udp_port());
+        tokio::spawn(async move { server.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let mgr = pinned_manager(db.clone()).await;
+        mgr.ensure_subscribed(b"GW:alias", b"GW:old", None, 0)
+            .await
+            .expect("the alias subscribes its old target");
+        let moved = crate::pvlist::parse_pvlist(
+            "GW:.* ALLOW\nGW:alias ALIAS GW:new\n",
+            crate::ca_gateway::PVLIST_SYNTAX,
+        )
+        .expect("a pvlist")
+        .match_name(b"GW:alias");
+        assert!(matches!(
+            mgr.conform(b"GW:alias", moved).await,
+            Conformed::Retargeted(_)
+        ));
+        assert!(
+            mgr.cache.read().await.get("GW:alias").is_none(),
+            "the old target's entry stays"
+        );
         mgr.shutdown().await;
     }
 
@@ -8648,7 +8683,7 @@ ASG(NewGroup) {
                 (Creating(u), Told::CreatedMissed) => (Missed(u), Next::Idle),
                 (Live(v), Told::Release(keep)) if keep != Some(v) => (Ending, Next::End),
                 (Missed(v), Told::Release(keep)) if keep != Some(v) => (Absent, Next::Gone),
-                (Absent, Told::Release(_)) => (Absent, Next::Gone),
+                (Absent, Told::Release(None)) => (Absent, Next::Gone),
                 (Ending, Told::Release(_)) => (model, Next::Wait),
                 (Ending, Told::Ended) => (Absent, Next::Idle),
                 _ => (model, Next::Idle),

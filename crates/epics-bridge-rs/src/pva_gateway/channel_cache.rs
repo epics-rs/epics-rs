@@ -36,7 +36,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 
 use epics_base_rs::runtime::task::{Period, Reactor};
 use epics_pva_rs::client::PvaClient;
@@ -1467,15 +1467,6 @@ impl Downstream {
         }
     }
 
-    /// Whether `upstream`'s live hold is connected, poking it; `None` while
-    /// none is held.
-    fn searched(&self, upstream: &str) -> Option<bool> {
-        let c = self.0.lock();
-        let link = c.links.get(upstream)?;
-        link.poke();
-        Some(matches!(link.get(), Link::Up))
-    }
-
     fn register(&self, upstream: &str, link: &Arc<HoldLink>) {
         self.0
             .lock()
@@ -1999,7 +1990,7 @@ pub struct ChannelCache {
     /// [`ChannelEntry`] nests the per-pvRequest upstream monitors for that
     /// name, so `cacheSize`, the admission cap, and the cleaner counters
     /// all operate on channels, not monitor variants.
-    entries: Arc<Mutex<HashMap<String, ChannelEntry>>>,
+    entries: parking_lot::Mutex<HashMap<String, ChannelEntry>>,
     /// Cleanup-tick handle. Aborted on `ChannelCache` drop.
     cleanup_task: parking_lot::Mutex<Option<epics_base_rs::runtime::task::TaskHandle<()>>>,
     /// Hard cap on the number of cached *channels* (`entries.len()`) —
@@ -2082,7 +2073,7 @@ impl ChannelCache {
         let cache = Arc::new(Self {
             reactor,
             client,
-            entries: Arc::new(Mutex::new(HashMap::new())),
+            entries: parking_lot::Mutex::default(),
             cleanup_task: parking_lot::Mutex::new(None),
             max_entries,
             cleaner_runs: AtomicU64::new(0),
@@ -2127,7 +2118,7 @@ impl ChannelCache {
     /// `has_pv`/`get_value`/`subscribe`/`is_writable` etc. that genuinely need
     /// to resolve (connect) the PV.
     pub async fn peek(&self, pv_name: &str) -> Option<Arc<UpstreamEntry>> {
-        let map = self.entries.lock().await;
+        let map = self.entries.lock();
         // Existence probe by PV name: return any cached monitor variant for
         // the channel — callers here need only the entry, not a specific
         // request variant.
@@ -2254,7 +2245,7 @@ impl ChannelCache {
         let pv_request = canonical_request(pv_request);
         let req_key = pv_request_key(pv_request);
         let mut waiting = {
-            let mut map = self.entries.lock().await;
+            let mut map = self.entries.lock();
             // Existing variant for this (channel, request)? `.cloned()` ends
             // the immutable borrow so the else-branch can mutate `map`.
             let existing = map
@@ -2332,39 +2323,12 @@ impl ChannelCache {
                     self.entry.fanout.stop_waiting(self.waiter);
                     return;
                 }
-                let leave = |map: &mut HashMap<String, ChannelEntry>,
-                             pv_name: &str,
-                             req_key: &[u8],
-                             entry: &Arc<UpstreamEntry>,
-                             waiter: Waiter| {
-                    if entry.fanout.stop_waiting(waiter) == 0 && entry.subscriber_count() == 0 {
-                        remove_variant(map, pv_name, req_key, entry);
-                    }
-                };
-                if let Ok(mut map) = self.cache.entries.try_lock() {
-                    leave(
-                        &mut map,
-                        self.pv_name,
-                        self.req_key,
-                        &self.entry,
-                        self.waiter,
-                    );
-                    return;
+                let mut map = self.cache.entries.lock();
+                if self.entry.fanout.stop_waiting(self.waiter) == 0
+                    && self.entry.subscriber_count() == 0
+                {
+                    remove_variant(&mut map, self.pv_name, self.req_key, &self.entry);
                 }
-                // Lock contended — spawn a tiny task that takes the
-                // async lock and leaves under it. Without this,
-                // the orphan survives a full cleanup TTL because
-                // cleanup_tick treats drop_poke=true (initial state)
-                // as "recently used, keep".
-                let entries = self.cache.entries.clone();
-                let pv_name = self.pv_name.to_string();
-                let req_key = self.req_key.to_vec();
-                let entry = self.entry.clone();
-                let waiter = self.waiter;
-                self.cache.reactor.spawn(async move {
-                    let mut map = entries.lock().await;
-                    leave(&mut map, &pv_name, &req_key, &entry, waiter);
-                });
             }
         }
 
@@ -2469,20 +2433,14 @@ impl ChannelCache {
         Ok(hold.link.clone())
     }
 
-    /// Whether `upstream`'s held channel is connected now, poking its recency
-    /// as p4p's `GWSource::test` unmarks its upstream (`pvxs_gw.cpp:849-881`);
-    /// `None` while it is not held.
-    pub(crate) fn searched(&self, upstream: &str) -> Option<bool> {
-        self.downstream.searched(upstream)
-    }
-
-    /// Take the cache's lock for a hold of `upstream` a search decided, and
-    /// return the hold, made under that lock when called.
-    pub(crate) async fn hold_searched(self: Arc<Self>, upstream: String) -> impl FnOnce() + Send {
-        let mut map = Arc::clone(&self.entries).lock_owned().await;
-        move || {
-            let _ = self.hold(&mut map, &upstream);
-        }
+    /// Hold `upstream`'s channel — opening it on first ask — and whether it
+    /// is connected now, as p4p's `GWSource::test` creates or unmarks its
+    /// upstream under its source's lock and answers its connection state
+    /// (`pvxs_gw.cpp:849-881`).
+    pub(crate) fn searched(&self, upstream: &str) -> bool {
+        let mut map = self.entries.lock();
+        self.hold(&mut map, upstream)
+            .is_ok_and(|link| matches!(link.get(), Link::Up))
     }
 
     /// Admit a channel by upstream CONNECTION only (no monitor): hold it,
@@ -2495,7 +2453,7 @@ impl ChannelCache {
     /// and is reachable by `:drop`/`:flush`.
     pub async fn admit_connection(&self, pv_name: &str, connect_timeout: Duration) -> GwResult<()> {
         let link = {
-            let mut map = self.entries.lock().await;
+            let mut map = self.entries.lock();
             self.hold(&mut map, pv_name)?
         };
         let closed = || {
@@ -2564,7 +2522,7 @@ impl ChannelCache {
     /// cleanup tick AND has zero downstream subscribers and no downstream
     /// channel open on its upstream. Mirrors p2pApp `cacheClean::expire`.
     async fn cleanup_tick(&self) {
-        let mut map = self.entries.lock().await;
+        let mut map = self.entries.lock();
         let before = map.len();
         map.retain(|name, channel| {
             // Evict idle monitor variants within the channel, then drop the
@@ -2618,7 +2576,7 @@ impl ChannelCache {
     /// regardless of how many pvRequest variants it holds), so the keys are
     /// already unique; just sort for a stable listing.
     pub async fn names(&self) -> Vec<String> {
-        let map = self.entries.lock().await;
+        let map = self.entries.lock();
         let mut names: Vec<String> = map.keys().cloned().collect();
         drop(map);
         names.sort_unstable();
@@ -2628,7 +2586,7 @@ impl ChannelCache {
     /// Diagnostic: total cached channels (one per PV name, irrespective of
     /// how many pvRequest variants each holds) — pva2pva `entries.size()`.
     pub async fn entry_count(&self) -> usize {
-        self.entries.lock().await.len()
+        self.entries.lock().len()
     }
 
     /// Configured hard cap on cached entries for this cache, for
@@ -2656,7 +2614,7 @@ impl ChannelCache {
     /// produce a multi-megabyte report PV; the returned `truncated`
     /// flag reports how many rows were dropped.
     pub async fn entry_status(&self, limit: usize) -> CacheStatus {
-        let map = self.entries.lock().await;
+        let map = self.entries.lock();
         let total = map.len();
         let mut entries: Vec<EntryStatus> = Vec::with_capacity(total.min(limit));
         for (pv_name, channel) in map.iter().take(limit) {
@@ -2721,13 +2679,7 @@ impl ChannelCache {
     /// downstream channel outlives its entry to bind to the one the next
     /// search creates.
     pub async fn flush(&self) -> usize {
-        let names: Vec<String> = self
-            .entries
-            .lock()
-            .await
-            .drain()
-            .map(|(name, _)| name)
-            .collect();
+        let names: Vec<String> = self.entries.lock().drain().map(|(name, _)| name).collect();
         for name in &names {
             self.downstream.close_on(name);
         }
@@ -2742,7 +2694,7 @@ impl ChannelCache {
     /// On a removal, also closes the downstream channels open on it (same
     /// rationale as [`Self::flush`]).
     pub async fn drop_entry(&self, pv_name: &str) -> bool {
-        let removed = self.entries.lock().await.remove(pv_name).is_some();
+        let removed = self.entries.lock().remove(pv_name).is_some();
         if removed {
             self.downstream.close_on(pv_name);
         }
@@ -2791,7 +2743,7 @@ impl ChannelCache {
     /// Test-only: the lookups waiting on `pv_name`'s default-fanout INIT.
     #[cfg(test)]
     pub(crate) async fn init_waiters(&self, pv_name: &str) -> usize {
-        let map = self.entries.lock().await;
+        let map = self.entries.lock();
         map.get(pv_name)
             .and_then(|channel| channel.monitors.get(&Vec::<u8>::new()))
             .map_or(0, |entry| entry.fanout.waiting())
@@ -2808,7 +2760,6 @@ impl ChannelCache {
         });
         self.entries
             .lock()
-            .await
             .entry(pv_name.to_string())
             .or_insert_with(ChannelEntry::new)
             .monitors
@@ -2823,16 +2774,10 @@ impl ChannelCache {
     #[cfg(test)]
     pub(crate) async fn insert_test_connection(&self, pv_name: &str) {
         let hold = UpstreamHold::standing(HoldLink::new(Link::Up), pv_name, &self.downstream);
-        let mut map = self.entries.lock().await;
+        let mut map = self.entries.lock();
         map.entry(pv_name.to_string())
             .or_insert_with(ChannelEntry::new)
             .upstream = Some(hold);
-    }
-
-    /// Test-only: the cache's lock, held until the guard drops.
-    #[cfg(all(test, tokio_backend))]
-    pub(crate) async fn locked(&self) -> impl Send + '_ {
-        self.entries.lock().await
     }
 
     /// Test-only: whether `upstream`'s live hold is connected, without
@@ -2848,7 +2793,7 @@ impl ChannelCache {
     /// Test-only: `pv_name`'s held upstream disconnects.
     #[cfg(all(test, tokio_backend))]
     pub(crate) async fn lose_test_connection(&self, pv_name: &str) {
-        let map = self.entries.lock().await;
+        let map = self.entries.lock();
         let hold = map[pv_name].upstream.as_ref().expect("a held upstream");
         self.downstream.lose(pv_name, &hold.link);
     }
@@ -2873,7 +2818,6 @@ impl ChannelCache {
         let entry = self
             .entries
             .lock()
-            .await
             .get(pv_name)
             .and_then(|ch| ch.monitors.get(&Vec::new()).cloned())
             .expect("default test monitor variant must exist");
@@ -3707,7 +3651,6 @@ mod tests {
         cache
             .entries
             .lock()
-            .await
             .entry(pv_name.into())
             .or_insert_with(ChannelEntry::new)
             .monitors
@@ -6073,11 +6016,14 @@ mod tests {
         use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
         use fact_budget::FACT_BUDGET;
         async fn ends(cache: &ChannelCache, pv_name: &str) -> Arc<HoldLink> {
-            let map = cache.entries.lock().await;
-            let hold = map[pv_name].upstream.as_ref().expect("held");
+            let (connect, link) = {
+                let map = cache.entries.lock();
+                let hold = map[pv_name].upstream.as_ref().expect("held");
+                (Arc::clone(&hold.connect), hold.link.clone())
+            };
             let stopped = async {
                 loop {
-                    match hold.connect.get() {
+                    match connect.get() {
                         Some(HoldConnect::Open(connect)) => return connect.closed().await,
                         Some(HoldConnect::Failed) => return,
                         None => tokio::task::yield_now().await,
@@ -6087,8 +6033,9 @@ mod tests {
             tokio::time::timeout(FACT_BUDGET, stopped)
                 .await
                 .expect("the hold's driver stops with its client");
-            assert!(!hold.is_driven());
-            hold.link.clone()
+            let map = cache.entries.lock();
+            assert!(!map[pv_name].upstream.as_ref().expect("held").is_driven());
+            link
         }
         async fn replaced(cache: &ChannelCache, pv_name: &str, ended: &Arc<HoldLink>) {
             assert!(
@@ -6097,7 +6044,7 @@ mod tests {
                     .await
                     .is_err()
             );
-            let map = cache.entries.lock().await;
+            let map = cache.entries.lock();
             let hold = map[pv_name].upstream.as_ref().expect("held");
             assert!(!Arc::ptr_eq(&hold.link, ended), "the ended hold was kept");
         }
@@ -6342,7 +6289,7 @@ mod tests {
                 if !poke {
                     hold.link.take_poke();
                 }
-                cache.entries.lock().await.insert(
+                cache.entries.lock().insert(
                     name.to_string(),
                     ChannelEntry {
                         upstream: Some(hold),

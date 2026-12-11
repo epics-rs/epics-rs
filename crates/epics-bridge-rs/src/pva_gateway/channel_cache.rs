@@ -1701,17 +1701,28 @@ impl Entries {
         }
     }
 
-    /// Evict into `deferred` the channel of the oldest offered hold still
-    /// opening alone on it, with no downstream channel open on it.
-    fn evict_opening(&mut self, downstream: &Downstream, deferred: &mut Deferred) -> bool {
-        while let Some((name, offered)) = self.opening.pop_front() {
-            if still_offered(&self.channels, &name, &offered)
-                && !downstream.in_use(&name)
-                && let Some(channel) = self.channels.remove(&name)
-            {
-                deferred.channel(channel);
+    /// Whether the oldest offer is a hold still opening alone on its
+    /// channel, with no downstream channel open on it, dropping the offers
+    /// before it that no longer are.
+    fn evictable(&mut self, downstream: &Downstream) -> bool {
+        while let Some((name, offered)) = self.opening.front() {
+            if still_offered(&self.channels, name, offered) && !downstream.in_use(name) {
                 return true;
             }
+            self.opening.pop_front();
+        }
+        false
+    }
+
+    /// Evict into `deferred` the channel of the oldest offered hold that is
+    /// [`Self::evictable`].
+    fn evict_opening(&mut self, downstream: &Downstream, deferred: &mut Deferred) -> bool {
+        if self.evictable(downstream)
+            && let Some((name, _)) = self.opening.pop_front()
+            && let Some(channel) = self.channels.remove(&name)
+        {
+            deferred.channel(channel);
+            return true;
         }
         false
     }
@@ -1797,6 +1808,18 @@ thread_local! {
     static SPAWN_GATE: std::cell::RefCell<
         Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     > = const { std::cell::RefCell::new(None) };
+    /// Runs once on this thread right after the next pass that places a hold
+    /// or a monitor variant returns.
+    static AFTER_PLACE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only: this thread's hook after a placing pass.
+#[cfg(test)]
+fn after_place() {
+    if let Some(hook) = AFTER_PLACE.take() {
+        hook();
+    }
 }
 
 /// Test-only: a spawn is outside every pass under a cache's lock, and first
@@ -2497,21 +2520,25 @@ impl ChannelCache {
                     .and_then(|ch| ch.monitors.get(&req_key))
                     .filter(|entry| !entry.fanout.refused())
                     .cloned();
+                // The admission cap counts CHANNELS (pva2pva
+                // `ChannelCacheEntry` count), so only a brand-new channel may
+                // be refused; adding another pvRequest variant to an
+                // already-cached channel never trips it.
+                let new_channel = !entries.channels.contains_key(pv_name);
                 let entry = if let Some(existing) = existing {
                     deferred.monitors.extend(fresh.take());
                     existing.poke();
                     existing
-                } else if !entries.channels.contains_key(pv_name)
-                    && !self.make_room(entries, deferred)
-                {
-                    // The admission cap counts CHANNELS (pva2pva
-                    // `ChannelCacheEntry` count), so only a brand-new channel
-                    // may be refused; adding another pvRequest variant to an
-                    // already-cached channel never trips it.
-                    deferred.monitors.extend(fresh.take());
-                    return Some(Err(GwError::CacheFull(self.max_entries)));
                 } else {
-                    let fresh = fresh.take()?;
+                    let Some(fresh) = fresh.take() else {
+                        return (new_channel && !self.has_room(entries))
+                            .then_some(Err(GwError::CacheFull(self.max_entries)));
+                    };
+                    if new_channel && !self.make_room(entries, deferred) {
+                        deferred.monitors.push(fresh);
+                        return Some(Err(GwError::CacheFull(self.max_entries)));
+                    }
+                    fresh.poke();
                     deferred.monitors.extend(
                         entries
                             .channels
@@ -2532,6 +2559,8 @@ impl ChannelCache {
                     deferred,
                 )))
             });
+            #[cfg(test)]
+            after_place();
             match placed {
                 Some(waiting) => break waiting,
                 None => fresh = Some(self.upstream_monitor(pv_name, pv_request.cloned())),
@@ -2647,8 +2676,15 @@ impl ChannelCache {
             || entries.evict_opening(&self.downstream, deferred)
     }
 
-    /// Hold `pv_name`'s upstream channel open — opening it on first ask —
-    /// poke its recency, and return its connection state. A new hold is
+    /// Whether [`Self::make_room`] would free a slot, evicting nothing: a pass
+    /// that has no new channel to place yet leaves the eviction to the pass
+    /// that places one, by when the cache may have room of its own.
+    fn has_room(&self, entries: &mut Entries) -> bool {
+        entries.channels.len() < self.max_entries || entries.evictable(&self.downstream)
+    }
+
+    /// Hold `pv_name`'s upstream channel open — opening it on first ask — and
+    /// return its connection state. A new hold is
     /// opened outside the lock, its open started, and only then placed
     /// ([`Self::place_hold`]), as p4p builds a new upstream outside its lock
     /// and only emplaces it under it (`pvxs_gw.cpp:855-870`): every hold an
@@ -2656,10 +2692,13 @@ impl ChannelCache {
     fn hold(&self, pv_name: &str) -> GwResult<Arc<HoldLink>> {
         let mut fresh = None;
         loop {
-            match self
-                .locked(|entries, deferred| self.place_hold(entries, pv_name, &mut fresh, deferred))
-            {
-                Some(held) => return held.inspect(|link| link.poke()),
+            let placed = self.locked(|entries, deferred| {
+                self.place_hold(entries, pv_name, &mut fresh, deferred)
+            });
+            #[cfg(test)]
+            after_place();
+            match placed {
+                Some(held) => return held,
                 None => {
                     fresh = Some(UpstreamHold::open(
                         &self.reactor,
@@ -2672,7 +2711,8 @@ impl ChannelCache {
         }
     }
 
-    /// `pv_name`'s driven hold, else `fresh` placed as its hold; `None` when
+    /// `pv_name`'s driven hold, else `fresh` placed as its hold, poked under
+    /// the lock so no sweep evicts it before the asker uses it; `None` when
     /// there is neither, for the caller to open one outside the lock. Only a
     /// brand-new channel may be refused by the admission cap, when
     /// [`Self::make_room`] frees no slot. What it takes out of the cache — an
@@ -2691,15 +2731,21 @@ impl ChannelCache {
             .and_then(|channel| channel.upstream.as_ref())
             .filter(|hold| hold.is_driven())
         {
+            hold.link.poke();
             deferred.holds.extend(fresh.take());
             return Some(Ok(Arc::clone(&hold.link)));
         }
-        if !entries.channels.contains_key(pv_name) && !self.make_room(entries, deferred) {
-            deferred.holds.extend(fresh.take());
+        let new_channel = !entries.channels.contains_key(pv_name);
+        let Some(fresh) = fresh.take() else {
+            return (new_channel && !self.has_room(entries))
+                .then_some(Err(GwError::CacheFull(self.max_entries)));
+        };
+        if new_channel && !self.make_room(entries, deferred) {
+            deferred.holds.push(fresh);
             return Some(Err(GwError::CacheFull(self.max_entries)));
         }
-        let fresh = fresh.take()?;
         let link = Arc::clone(&fresh.link);
+        link.poke();
         self.downstream.register(pv_name, &link);
         deferred.holds.extend(
             entries
@@ -6575,6 +6621,93 @@ mod tests {
             assert!(
                 matches!(connect.get(), Some(HoldConnect::Open(_))),
                 "{name}'s open did not run"
+            );
+        }
+    }
+
+    /// A hold an asker finds stays poked from the moment it is found: a sweep
+    /// between the find and the asker's use of it leaves it held.
+    #[epics_base_rs::epics_test]
+    async fn a_sweep_after_an_asker_finds_a_hold_keeps_it() {
+        use fact_budget::FACT_BUDGET;
+        let refused = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let client = PvaClient::builder()
+            .server_addr(refused)
+            .timeout(FACT_BUDGET)
+            .build();
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(client),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        let held = |cache: &ChannelCache| {
+            cache
+                .entries
+                .lock()
+                .channels
+                .get("US:FOUND")
+                .and_then(|channel| channel.upstream.as_ref().map(|hold| Arc::clone(&hold.link)))
+        };
+        assert!(!cache.searched("US:FOUND"));
+        let found = held(&cache).expect("the search holds its name");
+        cache.cleanup_tick_for_test().await;
+        assert!(held(&cache).is_some(), "a poked hold outlives one tick");
+        AFTER_PLACE.set(Some(Box::new({
+            let cache = Arc::clone(&cache);
+            move || cache.locked(|entries, deferred| cache.sweep(entries, deferred))
+        })));
+        assert!(!cache.searched("US:FOUND"));
+        assert!(
+            held(&cache).is_some_and(|link| Arc::ptr_eq(&link, &found)),
+            "the sweep evicted the hold the search found"
+        );
+        assert!(!matches!(found.get(), Link::Ended), "{:?}", found.get());
+    }
+
+    /// At a full cache, a new name's first pass, which has no hold or monitor
+    /// variant to place yet, evicts nothing: when a slot frees itself before
+    /// it places one, the offered hold that pass could have evicted stays.
+    #[epics_base_rs::epics_test]
+    async fn a_new_name_evicts_nothing_before_it_has_something_to_place() {
+        for monitored in [false, true] {
+            let cache = ChannelCache::with_max_entries(
+                crate::test_reactor(),
+                Arc::new(PvaClient::builder().build()),
+                Period::new(Duration::from_secs(60)).unwrap(),
+                2,
+            );
+            cache.insert_test_hold(
+                "US:OFFERED",
+                UpstreamHold::standing(
+                    HoldLink::new(Link::Opening(Instant::now())),
+                    "US:OFFERED",
+                    &cache.downstream,
+                ),
+            );
+            cache.insert_test_connection("US:FREED").await;
+            AFTER_PLACE.set(Some(Box::new({
+                let cache = Arc::clone(&cache);
+                move || {
+                    assert!(
+                        cache.entries.lock().channels.contains_key("US:OFFERED"),
+                        "the first pass evicted the offered hold (monitored: {monitored})"
+                    );
+                    cache.locked(|entries, deferred| {
+                        deferred.channel(entries.channels.remove("US:FREED").unwrap());
+                    });
+                }
+            })));
+            if monitored {
+                assert!(cache.lookup("US:NEW", Duration::ZERO).await.is_err());
+            } else {
+                assert!(!cache.searched("US:NEW"));
+            }
+            assert!(
+                cache.entries.lock().channels.contains_key("US:OFFERED"),
+                "monitored: {monitored}"
             );
         }
     }

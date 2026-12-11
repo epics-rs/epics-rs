@@ -4751,12 +4751,10 @@ mod tests {
         }
     }
 
-    /// Python's `$` also matches before a name's final newline, so p4p's
-    /// `abc$` denies "abc\n", and under `m` before any newline. A `$` that
-    /// something able to read a newline follows, which p4p loads, refuses
-    /// the file: the regex crate's `$` matches before any newline, which
-    /// only such a follower can tell from Python's; what can read no
-    /// newline after a `$` loads.
+    /// A `$` that something able to read a newline follows, which p4p
+    /// loads, refuses the file: the regex crate's `$` matches before any
+    /// newline, which only such a follower can tell from Python's; what can
+    /// read no newline after a `$` loads.
     #[test]
     fn p4p_dollar_matches_before_a_final_newline() {
         let list =

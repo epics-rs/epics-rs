@@ -1221,11 +1221,8 @@ fn refuse_unwritable(checked: &AccessChecked, ctx: &ChannelContext) -> Result<()
     Err(super::error::put_denied())
 }
 
-/// Whether the gateway answers for `name` at all, before any pvlist reads
-/// it: not for an empty name, nor one holding a newline. No EPICS name
-/// carries either, and Python's `re` treats `\n` alone specially, so
-/// p4p's answers for them hinge on its regex quirks (the pattern it joins
-/// from no DENY, a single grant's empty match, `$` before a final newline).
+/// No EPICS name is empty or holds a newline, and p4p's answers for such
+/// names hinge on quirks of Python's `re`.
 fn answerable(name: &[u8]) -> bool {
     !name.is_empty() && !name.contains(&b'\n')
 }
@@ -3830,8 +3827,6 @@ ASG(LOCKED) {
         );
     }
 
-    /// The gateway answers no empty name and no name holding a newline,
-    /// with a pvlist that would serve them or none, for a peer or none.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn an_empty_name_or_one_holding_a_newline_is_refused_before_the_pvlist() {

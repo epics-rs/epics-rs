@@ -3800,9 +3800,6 @@ pub(crate) async fn dispatch_message(
             } = match created {
                 Ok(channel) => channel,
                 Err(refusal) => {
-                    let mut fail = CaHeader::new(CA_PROTO_CREATE_CH_FAIL);
-                    fail.cid = client_cid;
-                    writer.push(fail.to_bytes().to_vec());
                     let reason = match refusal {
                         CreateRefusal::NotFound
                         | CreateRefusal::Channel(ChannelCreateError::NotFound) => Some("not_found"),
@@ -3811,13 +3808,10 @@ pub(crate) async fn dispatch_message(
                         }
                         CreateRefusal::Refused => None,
                     };
-                    if let Some(reason) = reason {
-                        state.audit("create_chan", pv_name, "", reason);
-                    }
+                    refuse_create(writer, state, pv_name, client_cid, reason);
                     return Ok(Dispatched::Done);
                 }
             };
-            let sid = state.alloc_sid();
 
             // DoS guard: refuse new channels once an opt-in per-client
             // cap is hit, where C's `casCreateChannel` fails: after
@@ -3893,8 +3887,17 @@ pub(crate) async fn dispatch_message(
             let access_level = rights.access().level();
             let access = ChannelRights::wire_bits(access_level);
 
-            let shared_name: Arc<[u8]> = pv_name.into();
             let attached = attach(&target, epics_base_rs::server::pv::Attach::Channel);
+            // Asked once attached: the CA gateway retires an idle PV in the
+            // step that counts its channels, so a lookup before it can hand
+            // out a PV that no attach after it may keep.
+            if !still_served(db, &target, pv_name, peer).await {
+                drop(attached);
+                refuse_create(writer, state, pv_name, client_cid, Some("not_found"));
+                return Ok(Dispatched::Done);
+            }
+            let sid = state.alloc_sid();
+            let shared_name: Arc<[u8]> = pv_name.into();
             state.channels.insert(
                 sid,
                 ChannelEntry {
@@ -9094,6 +9097,44 @@ async fn run_write_notify_queue(
         if write.settle(&outbox, &events, minor.get()) {
             owed.pushed();
         }
+    }
+}
+
+/// C `claim_ciu_action`'s answer to a channel it cannot make
+/// (`camessage.c:1211-1220`); `reason` is what the audit log records.
+fn refuse_create(
+    writer: &Outbox,
+    state: &ClientState,
+    pv_name: &[u8],
+    cid: u32,
+    reason: Option<&str>,
+) {
+    let mut fail = CaHeader::new(CA_PROTO_CREATE_CH_FAIL);
+    fail.cid = cid;
+    writer.push(fail.to_bytes().to_vec());
+    if let Some(reason) = reason {
+        state.audit("create_chan", pv_name, "", reason);
+    }
+}
+
+/// Whether the database still serves `target` as `pv_name` to `peer`: a
+/// simple PV not destroyed that the existence gate, if one is installed,
+/// still admits. A record field is never withdrawn.
+async fn still_served(
+    db: &PvDatabase,
+    target: &ChannelTarget,
+    pv_name: &[u8],
+    peer: SocketAddr,
+) -> bool {
+    let ChannelTarget::SimplePv(pv) = target else {
+        return true;
+    };
+    if pv.is_destroyed() {
+        return false;
+    }
+    match db.existence_gate_for(pv_name) {
+        Some((gate, record_path)) => gate(record_path, Some(peer)).await,
+        None => true,
     }
 }
 
@@ -19007,6 +19048,68 @@ mod attach_hook_tests {
 
         drop(state);
         assert_eq!(counts(), (0, 0), "the circuit's");
+    }
+
+    /// A create whose PV stops being served between its lookup and its
+    /// attach is refused, as C `claim_ciu_action` refuses a channel
+    /// `dbChannel_create` cannot make (`camessage.c:1211-1220`): the CA
+    /// gateway retires an idle PV in the step that judges its channels, so
+    /// a channel attaching after the judgment finds its name withdrawn.
+    #[epics_macros_rs::epics_test]
+    async fn a_create_whose_pv_is_withdrawn_as_it_attaches_is_refused() {
+        use crate::protocol::CA_PROTO_CREATE_CH_FAIL;
+        let open = Arc::new(Open::default());
+        let withdrawn = Arc::new(AtomicBool::new(false));
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("AT:W", EpicsValue::Double(1.0)).await.unwrap();
+        let counting = counted(&open);
+        db.find_pv("AT:W").unwrap().set_attach_hook({
+            let withdrawn = withdrawn.clone();
+            Arc::new(move |what| {
+                withdrawn.store(true, Ordering::SeqCst);
+                counting(what)
+            })
+        });
+        db.set_existence_gate({
+            let withdrawn = withdrawn.clone();
+            Arc::new(move |_, _| {
+                let served = !withdrawn.load(Ordering::SeqCst);
+                Box::pin(async move { served })
+            })
+        })
+        .await;
+        let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
+        let mut version = CaHeader::new(CA_PROTO_VERSION);
+        version.count = CA_MINOR_VERSION;
+        send(&mut state, &db, version, Vec::new()).await;
+
+        let name = pad_string("AT:W");
+        let mut create = CaHeader::new(CA_PROTO_CREATE_CHAN);
+        create.cid = 7;
+        create.available = CA_MINOR_VERSION as u32;
+        create.postsize = name.len() as u16;
+        let (outbox, mut drain) = crate::server::outbox::channel();
+        dispatch_message(
+            &create,
+            &name,
+            &mut state,
+            &db,
+            &outbox,
+            "127.0.0.1:55993".parse().unwrap(),
+            None,
+            SubscriptionDelivery::HandOff(&ended_event_thread()),
+        )
+        .await
+        .unwrap();
+        let answers: Vec<(u16, u32)> = std::iter::from_fn(|| drain.try_next())
+            .map(|f| {
+                let hdr = CaHeader::from_bytes(&f).expect("a header");
+                (hdr.cmmd, hdr.cid)
+            })
+            .collect();
+        assert_eq!(answers, [(CA_PROTO_CREATE_CH_FAIL, 7)]);
+        assert!(state.channels.is_empty(), "a channel on the withdrawn PV");
+        assert_eq!(open.channels.load(Ordering::Relaxed), 0, "its attachment");
     }
 }
 

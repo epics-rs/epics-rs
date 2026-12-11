@@ -187,10 +187,6 @@ impl Cycle {
     /// others keeping their value, and the cycle's first frame onto the
     /// type's defaults. [`Torn`] when it does not decode completely, which
     /// ends the subscription and the cycle with it ([`Fanout::publish`]).
-    ///
-    /// BUG 2: this runs for EVERY upstream monitor event so a gateway GET
-    /// (`UpstreamEntry::snapshot` → `get_value`) always returns the
-    /// CURRENT upstream value.
     fn fold(
         &mut self,
         desc: &Arc<FieldDesc>,
@@ -1363,8 +1359,8 @@ impl Opening {
     }
 }
 
-/// A hold ended without its connect is not driven before its link ends, so
-/// an admission the end wakes replaces it.
+/// A hold ended without its connect is not driven by the time its link
+/// ends, so the next ask replaces it; an admission the end wakes is refused.
 impl Drop for Opening {
     fn drop(&mut self) {
         if self.connect.set(HoldConnect::Failed).is_ok() {
@@ -1797,13 +1793,13 @@ thread_local! {
     static SPAWN_GATE: std::cell::RefCell<
         Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     > = const { std::cell::RefCell::new(None) };
-    /// Runs once on this thread right after the next pass that places a hold
-    /// or a monitor variant returns.
+    /// Runs once on this thread right after the next pass under the cache's
+    /// lock in `hold` or `attach` returns, whether or not it placed anything.
     static AFTER_PLACE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Test-only: this thread's hook after a placing pass.
+/// Test-only: this thread's hook after a pass in `hold` or `attach`.
 #[cfg(test)]
 fn after_place() {
     if let Some(hook) = AFTER_PLACE.take() {
@@ -3450,13 +3446,10 @@ mod tests {
         }
     }
 
-    /// BUG 2 regression: `Cycle::fold` must update the snapshot on EVERY
-    /// upstream monitor event, so a gateway
-    /// GET (`UpstreamEntry::snapshot` → `get_value`) returns the live
-    /// value. Pre-fix only the first event was decoded — the snapshot
-    /// froze at the first value forever.
+    /// `Cycle::fold` folds every upstream monitor event into the snapshot,
+    /// so a monitor attaching later is seeded with the latest value.
     #[test]
-    fn bug2_get_value_tracks_every_monitor_event() {
+    fn the_snapshot_tracks_every_monitor_event() {
         let desc = FieldDesc::Scalar(ScalarType::Double);
         let desc = Arc::new(desc);
         let mut cycle = Cycle::new(desc.clone());
@@ -3471,8 +3464,7 @@ mod tests {
             Some(PvField::Scalar(ScalarValue::Double(1.0)))
         );
 
-        // Second event: value = 2.0. Pre-fix this was DROPPED — the
-        // snapshot would still read 1.0.
+        // Second event: value = 2.0.
         let body2 = encode_body(&desc, &PvField::Scalar(ScalarValue::Double(2.0)), &[0]);
         cycle
             .fold(&desc, &body2, ByteOrder::Little)
@@ -3696,14 +3688,11 @@ mod tests {
         );
     }
 
-    /// BUG 2 / BUG 3 regression: a delta monitor event (only some
-    /// fields marked changed) must be MERGED onto the prior snapshot,
-    /// so unmarked fields keep their current value rather than being
-    /// zero-filled. This is what makes the gateway's default
-    /// `put_delta_checked` (get_value → fill_unmarked_from_prior →
-    /// pvput) merge against CURRENT upstream data.
+    /// A delta monitor event, only some fields marked changed, is merged
+    /// onto the prior snapshot: its unmarked fields keep their value rather
+    /// than being zero-filled.
     #[test]
-    fn bug2_delta_event_merges_onto_prior_snapshot() {
+    fn a_delta_event_merges_onto_the_prior_snapshot() {
         // A 2-field structure: bit 0 = struct, 1 = a, 2 = b.
         let desc = FieldDesc::Structure {
             struct_id: String::new(),

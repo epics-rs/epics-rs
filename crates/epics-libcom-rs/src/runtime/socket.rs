@@ -592,8 +592,101 @@ pub fn enable_keepalive(sock: &TcpStream) -> io::Result<()> {
 /// `errno` the resolver leaves, which is all a C caller's
 /// `epicsSocketConvertErrnoToString` can print; `getaddrinfo` does not promise
 /// one, so it may be `0` or left over from an earlier call, as it is in C.
+/// `name` is read as glibc's `getaddrinfo` reads it before any lookup, on
+/// every target, and only a host name reaches the resolver: Windows' refuses
+/// `127.1` and macOS's reads `010.0.0.1` as decimal.
 pub fn host_to_ip_addr(name: &str) -> Result<Ipv4Addr, io::Error> {
-    sys::host_to_ip_addr(name)
+    match read_host(name) {
+        HostText::Address(ip) => Ok(ip),
+        HostText::NotAName => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "neither an IPv4 address nor a host name",
+        )),
+        HostText::Name => sys::host_to_ip_addr(name),
+    }
+}
+
+/// What glibc's `getaddrinfo(AF_INET)` makes of a name before any lookup.
+#[derive(Debug, PartialEq)]
+enum HostText {
+    /// `inet_aton`'s address, or an IPv4-mapped IPv6 literal's, whose scope
+    /// can only be a decimal number.
+    Address(Ipv4Addr),
+    /// Another IPv6 literal, or a name with a `:` or `%` or a numeric top
+    /// label, which no host name has (RFC 1123 §2.1).
+    NotAName,
+    Name,
+}
+
+fn read_host(name: &str) -> HostText {
+    if let Some(ip) = inet_aton(name) {
+        return HostText::Address(ip);
+    }
+    let (v6, scope) = name
+        .split_once('%')
+        .map_or((name, None), |(a, s)| (a, Some(s)));
+    if let Ok(v6) = v6.parse::<std::net::Ipv6Addr>() {
+        let scoped = scope.is_none_or(|s| {
+            s.starts_with(|c: char| c.is_ascii_digit()) && s.parse::<u32>().is_ok()
+        });
+        return match v6.to_ipv4_mapped() {
+            Some(ip) if scoped => HostText::Address(ip),
+            _ => HostText::NotAName,
+        };
+    }
+    let top = name.strip_suffix('.').unwrap_or(name).rsplit('.').next();
+    let top = top.unwrap_or_default();
+    let number = match top.strip_prefix("0x").or_else(|| top.strip_prefix("0X")) {
+        Some(hex) => hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        None => top.bytes().all(|b| b.is_ascii_digit()),
+    };
+    if number || name.contains([':', '%']) {
+        HostText::NotAName
+    } else {
+        HostText::Name
+    }
+}
+
+/// glibc's `__inet_aton_exact`: one to four parts, each a C
+/// `strtoul(.., 0)` that starts with a digit, every part but the last one
+/// byte and the last the bytes left, with nothing after it.
+fn inet_aton(name: &str) -> Option<Ipv4Addr> {
+    fn part(s: &[u8]) -> Option<(u32, &[u8])> {
+        if !s.first()?.is_ascii_digit() {
+            return None;
+        }
+        let (radix, digits) = match s {
+            [b'0', b'x' | b'X', h, ..] if h.is_ascii_hexdigit() => (16, &s[2..]),
+            [b'0', ..] => (8, s),
+            _ => (10, s),
+        };
+        let len = digits
+            .iter()
+            .take_while(|&&d| char::from(d).is_digit(radix))
+            .count();
+        let (digits, rest) = digits.split_at(len);
+        let mut value = 0u32;
+        for &d in digits {
+            value = value
+                .checked_mul(radix)?
+                .checked_add(char::from(d).to_digit(radix)?)?;
+        }
+        Some((value, rest))
+    }
+
+    let (mut head, mut parts, mut rest) = (0u32, 0, name.as_bytes());
+    loop {
+        let (value, after) = part(rest)?;
+        match after {
+            [] if value <= u32::MAX >> (8 * parts) => return Some(Ipv4Addr::from(head | value)),
+            [b'.', tail @ ..] if parts < 3 && value <= 0xff => {
+                head |= value << (24 - 8 * parts);
+                parts += 1;
+                rest = tail;
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// C `aToIPAddr` (`aToIPAddr.c:75-194`): its six `sscanf` patterns in C's
@@ -1511,6 +1604,111 @@ mod tests {
             elapsed >= Duration::from_millis(1),
             "a 500 us poll must wait, not probe: {elapsed:?}"
         );
+    }
+
+    /// Rows from glibc 2.39's `getaddrinfo`, through Python's
+    /// `socket.gethostbyname`, which p4p resolves a `DENY FROM` host with.
+    #[test]
+    fn inet_aton_reads_a_numeric_host_as_glibc_getaddrinfo() {
+        for (name, want) in [
+            ("1.2.3.4", Some([1, 2, 3, 4])),
+            ("010.0.0.1", Some([8, 0, 0, 1])),
+            ("127.1", Some([127, 0, 0, 1])),
+            ("127.0.1", Some([127, 0, 0, 1])),
+            ("0x7f.1", Some([127, 0, 0, 1])),
+            ("0X1A.0.0.1", Some([26, 0, 0, 1])),
+            ("1.0x10.3", Some([1, 16, 0, 3])),
+            ("1.010.3.4", Some([1, 8, 3, 4])),
+            ("0377.0377.0377.0377", Some([255, 255, 255, 255])),
+            ("1.2.65535", Some([1, 2, 255, 255])),
+            ("1.2.0xffff", Some([1, 2, 255, 255])),
+            ("1.16777215", Some([1, 255, 255, 255])),
+            ("4294967295", Some([255, 255, 255, 255])),
+            ("0xffffffff", Some([255, 255, 255, 255])),
+            ("037777777777", Some([255, 255, 255, 255])),
+            ("0", Some([0, 0, 0, 0])),
+            ("0000000000000000000000000001", Some([0, 0, 0, 1])),
+            ("0x00000000000000000001", Some([0, 0, 0, 1])),
+            ("4294967296", None),
+            ("0xFFFFFFFFF", None),
+            ("99999999999999999999999", None),
+            ("1.2.65536", None),
+            ("1.2.0x10000", None),
+            ("1.16777216", None),
+            ("256.1.1.1", None),
+            ("0400.0.0.1", None),
+            ("1.2.3.256", None),
+            ("1.2.3.4.5", None),
+            ("08.0.0.1", None),
+            ("00x1", None),
+            ("0x", None),
+            ("0x.1", None),
+            ("0xg", None),
+            ("1e3", None),
+            ("1..2", None),
+            ("1.2.3.", None),
+            (".1.2.3", None),
+            ("+1.2.3.4", None),
+            ("-1.2.3.4", None),
+            ("1.-2.3.4", None),
+            (" 1.2.3.4", None),
+            ("1.2.3.4 ", None),
+            ("1.2.3.4\t", None),
+            ("1.2.3.4x", None),
+            ("1.2.3.4:5", None),
+            ("1.2.3.4\u{a0}", None),
+            ("\u{661}.2.3.4", None),
+            ("", None),
+            ("localhost", None),
+        ] {
+            assert_eq!(inet_aton(name), want.map(Ipv4Addr::from), "{name:?}");
+        }
+    }
+
+    /// Glibc 2.39's `getaddrinfo(AF_INET)`, through Python's
+    /// `socket.gethostbyname`, answers each `NotAName` row without a lookup
+    /// or with one that fails, and an OS's own resolver may not.
+    #[test]
+    fn a_host_reaches_the_resolver_only_as_a_name() {
+        use HostText::{Address, Name, NotAName};
+        let at = |a, b, c, d| Address(Ipv4Addr::new(a, b, c, d));
+        for (name, want) in [
+            ("010.0.0.1", at(8, 0, 0, 1)),
+            ("127.1", at(127, 0, 0, 1)),
+            ("::ffff:1.2.3.4", at(1, 2, 3, 4)),
+            ("::FFFF:1.2.3.4", at(1, 2, 3, 4)),
+            ("::ffff:0102:0304", at(1, 2, 3, 4)),
+            ("0:0:0:0:0:ffff:1.2.3.4", at(1, 2, 3, 4)),
+            ("::1", NotAName),
+            ("::", NotAName),
+            ("::1.2.3.4", NotAName),
+            ("::ffff:010.2.3.4", NotAName),
+            ("::ffff:1.2.3.4%0", at(1, 2, 3, 4)),
+            ("::ffff:102:304%1", at(1, 2, 3, 4)),
+            ("::ffff:1.2.3.4%lo", NotAName),
+            ("::ffff:1.2.3.4%", NotAName),
+            ("::ffff:1.2.3.4%+1", NotAName),
+            ("::ffff:1.2.3.4%4294967295", at(1, 2, 3, 4)),
+            ("::ffff:1.2.3.4%4294967296", NotAName),
+            ("fe80::1%lo", NotAName),
+            ("1.2.3.4%1", NotAName),
+            ("[::1]", NotAName),
+            ("1.2.3.4:5", NotAName),
+            ("08.0.0.1", NotAName),
+            ("256.1.1.1", NotAName),
+            ("1.2.3.4.5", NotAName),
+            ("1.2.3.4.", NotAName),
+            ("1.2.3.0x100", NotAName),
+            ("1..2", NotAName),
+            ("", NotAName),
+            ("localhost", Name),
+            ("localhost.", Name),
+            ("1host", Name),
+            ("1.2.3.4x", Name),
+            ("this.hostname.definitely.does.not.exist.invalid", Name),
+        ] {
+            assert_eq!(read_host(name), want, "{name:?}");
+        }
     }
 
     /// Rows from libCom's own `aToIPAddr` with default port 5064.

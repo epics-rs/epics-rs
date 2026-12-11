@@ -562,8 +562,9 @@ pub(crate) enum LogData {
     Owned(Box<EpicsValue>),
     /// A value posted alone, which the field does not hold, to a monitor
     /// that would read the field at delivery. It stands for the field, so
-    /// the queue keeps the latest one as it keeps one [`Self::Ref`].
-    Held(Box<EpicsValue>),
+    /// the queue keeps the latest one as it keeps one [`Self::Ref`], and
+    /// every monitor the post reaches holds the one copy.
+    Held(Arc<EpicsValue>),
 }
 
 impl LogData {
@@ -805,7 +806,8 @@ impl MonitorEvent {
     pub fn value(&self) -> LogValue<'_> {
         match &self.log.value {
             LogData::Val(v) => LogValue::Val(v.value()),
-            LogData::Owned(v) | LogData::Held(v) => LogValue::Owned(v),
+            LogData::Owned(v) => LogValue::Owned(v),
+            LogData::Held(v) => LogValue::Owned(v),
             LogData::Ref => LogValue::Ref,
         }
     }
@@ -865,7 +867,8 @@ impl MonitorEvent {
     pub fn replace_value(&mut self, value: EpicsValue) -> EpicsValue {
         match std::mem::replace(&mut self.log.value, LogData::holding(value)) {
             LogData::Val(v) => v.value(),
-            LogData::Owned(v) | LogData::Held(v) => *v,
+            LogData::Owned(v) => *v,
+            LogData::Held(v) => Arc::unwrap_or_clone(v),
             LogData::Ref => {
                 debug_assert!(false, "replace_value on a log read at delivery");
                 EpicsValue::Long(0)
@@ -922,7 +925,8 @@ impl MonitorEvent {
     pub(crate) fn into_value(self) -> Option<EpicsValue> {
         match self.log.value {
             LogData::Val(v) => Some(v.value()),
-            LogData::Owned(v) | LogData::Held(v) => Some(*v),
+            LogData::Owned(v) => Some(*v),
+            LogData::Held(v) => Some(Arc::unwrap_or_clone(v)),
             LogData::Ref => None,
         }
     }
@@ -1095,18 +1099,22 @@ impl Subscriber {
     }
 
     /// [`Self::post`] of a value the PV does not store, which a log read at
-    /// delivery would not find: each log holds it.
+    /// delivery would not find: each log holds it, those of one post the one
+    /// copy in `held`, made by the first log that needs it.
     pub(crate) fn post_held(
         &self,
         burst: &mut PostBurst,
         head: &LogHead,
         value: &EpicsValue,
+        held: &mut Option<Arc<EpicsValue>>,
         origin: u64,
         mask: crate::server::recgbl::EventMask,
     ) {
         let value = match (self.sink.kind(), NativeValue::of(value)) {
             (crate::server::event_queue::LogKind::Val, Some(v)) => LogData::Val(v),
-            _ => LogData::Held(Box::new(value.clone())),
+            _ => LogData::Held(Arc::clone(
+                held.get_or_insert_with(|| Arc::new(value.clone())),
+            )),
         };
         self.post_log(burst, head, value, origin, mask);
     }
@@ -1940,6 +1948,7 @@ impl ProcessVariable {
         let subs = self.subscribers.load();
         let mut burst = PostBurst::new();
         let mut head = None;
+        let mut held = None;
         for sub in subs.of(0) {
             // Paused subscribers (`db_event_disable`) receive nothing —
             // skip before any work so a disabled monitor stops the event
@@ -1960,7 +1969,9 @@ impl ProcessVariable {
             let head = head.get_or_insert_with(|| LogHead::of(&snapshot));
             match posted {
                 Posted::Stored => sub.post(&mut burst, head, Some(&snapshot.value), origin, mask),
-                Posted::Alone => sub.post_held(&mut burst, head, &snapshot.value, origin, mask),
+                Posted::Alone => {
+                    sub.post_held(&mut burst, head, &snapshot.value, &mut held, origin, mask)
+                }
             }
         }
     }
@@ -2586,6 +2597,36 @@ mod mask_gate_tests {
         let ev = log.try_recv().expect("the LOG monitor hears it");
         assert_eq!(ev.value().as_value(), Some(&wave(1.0)));
         assert_eq!(pv.snapshot().value, wave(2.0));
+    }
+
+    /// Every monitor a waveform's `DBE_LOG` post reaches holds the one copy
+    /// the post made, not a copy each.
+    #[epics_macros_rs::epics_test]
+    async fn the_monitors_of_a_waveform_log_post_share_one_copy() {
+        use crate::server::recgbl::EventMask;
+        let wave = |v: f64| EpicsValue::DoubleArray(vec![v; 4].into());
+        let pv = Arc::new(ProcessVariable::new("test:wave", wave(0.0)));
+        let mut first = pv
+            .add_subscriber(1, DbFieldType::Double, DBE_LOG)
+            .expect("subscriber added");
+        let mut second = pv
+            .add_subscriber(2, DbFieldType::Double, DBE_LOG)
+            .expect("subscriber added");
+
+        pv.post_snapshot(
+            Snapshot::new(wave(1.0), 0, 0, std::time::SystemTime::UNIX_EPOCH),
+            EventMask::LOG,
+        );
+        let (a, b) = (
+            first.try_recv().expect("the first monitor hears it"),
+            second.try_recv().expect("the second monitor hears it"),
+        );
+        let (a, b) = (a.value(), b.value());
+        let (Some(a), Some(b)) = (a.as_value(), b.as_value()) else {
+            panic!("each log holds the posted value");
+        };
+        assert_eq!(a, &wave(1.0));
+        assert!(std::ptr::eq(a, b), "each monitor holds a copy of its own");
     }
 
     /// However many `DBE_LOG` posts a waveform monitor's consumer has not

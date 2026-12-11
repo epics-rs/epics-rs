@@ -1328,8 +1328,35 @@ struct UpstreamHold {
     downstream: Arc<Downstream>,
     upstream: String,
     /// Set by the cache's task that opens the connect, so the hold is stored
-    /// before anything awaits; unset while it opens.
+    /// before anything awaits; unset while that task lives ([`Opening`]).
     connect: Arc<OnceLock<HoldConnect>>,
+}
+
+/// The task opening a hold's connect. However the task ends — the connect
+/// opened or failed, or the task cancelled, even unrun — it leaves the
+/// hold's `connect` set.
+struct Opening {
+    connect: Arc<OnceLock<HoldConnect>>,
+    link: Arc<HoldLink>,
+    downstream: Arc<Downstream>,
+    upstream: String,
+}
+
+impl Opening {
+    fn opened(self, connect: ConnectHandle) {
+        let _ = self.connect.set(HoldConnect::Open(connect));
+    }
+}
+
+/// A hold ended without its connect is not driven before its link ends, so
+/// an admission the end wakes replaces it.
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if self.connect.set(HoldConnect::Failed).is_ok() {
+            self.link.update(|_| Some(Link::Ended));
+            self.downstream.unregister(&self.upstream, &self.link);
+        }
+    }
 }
 
 /// How a hold's connect opened.
@@ -1530,7 +1557,7 @@ impl Downstream {
 
 impl UpstreamHold {
     /// A hold of `pv_name`, registered at once; its connect opens on a task
-    /// on `reactor`, which a failure to open ends the link from.
+    /// on `reactor`, whose end without it ends the link ([`Opening`]).
     fn open(
         reactor: &Reactor,
         client: &Arc<PvaClient>,
@@ -1540,34 +1567,31 @@ impl UpstreamHold {
         let link = HoldLink::new(Link::Opening(Instant::now()));
         downstream.register(pv_name, &link);
         let connect = Arc::new(OnceLock::new());
-        reactor.spawn({
-            let (client, connect, link) = (client.clone(), connect.clone(), link.clone());
-            let (downstream, upstream) = (Arc::clone(downstream), pv_name.to_owned());
-            async move {
-                let (up, down, lost) = (link.clone(), link.clone(), downstream.clone());
-                let lost_name = upstream.clone();
-                let opened = client
-                    .connect(&upstream)
-                    .on_connect(move || {
-                        up.update(|_| Some(Link::Up));
-                    })
-                    .on_disconnect(move || lost.lose(&lost_name, &down))
-                    .exec()
-                    .await;
-                let opened = match opened {
-                    Ok(connect) => HoldConnect::Open(connect),
-                    Err(e) => {
-                        tracing::debug!(
-                            pv = %upstream,
-                            error = %e,
-                            "pva-gateway: upstream hold failed to open"
-                        );
-                        link.update(|_| Some(Link::Ended));
-                        downstream.unregister(&upstream, &link);
-                        HoldConnect::Failed
-                    }
-                };
-                let _ = connect.set(opened);
+        let opening = Opening {
+            connect: Arc::clone(&connect),
+            link: Arc::clone(&link),
+            downstream: Arc::clone(downstream),
+            upstream: pv_name.to_owned(),
+        };
+        let client = client.clone();
+        reactor.spawn(async move {
+            let (up, down) = (opening.link.clone(), opening.link.clone());
+            let (lost, lost_name) = (opening.downstream.clone(), opening.upstream.clone());
+            let opened = client
+                .connect(&opening.upstream)
+                .on_connect(move || {
+                    up.update(|_| Some(Link::Up));
+                })
+                .on_disconnect(move || lost.lose(&lost_name, &down))
+                .exec()
+                .await;
+            match opened {
+                Ok(connect) => opening.opened(connect),
+                Err(e) => tracing::debug!(
+                    pv = %opening.upstream,
+                    error = %e,
+                    "pva-gateway: upstream hold failed to open"
+                ),
             }
         });
         Self {
@@ -6165,6 +6189,29 @@ mod tests {
         );
     }
 
+    /// A hold whose opening task ended without opening its connect — here,
+    /// lost unrun — is not driven: its link ends with its connect set, and
+    /// the next ask opens a hold in its place.
+    #[epics_base_rs::epics_test]
+    async fn a_hold_whose_open_was_lost_is_replaced_by_the_next_ask() {
+        let cache = ChannelCache::new(
+            reactor_losing_spawns(),
+            Arc::new(PvaClient::builder().build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        let ask = || cache.hold(&mut cache.entries.lock(), "US:LOST").unwrap();
+        let lost = ask();
+        assert!(matches!(lost.get(), Link::Ended), "{:?}", lost.get());
+        assert!(
+            !cache.entries.lock()["US:LOST"]
+                .upstream
+                .as_ref()
+                .unwrap()
+                .is_driven()
+        );
+        assert!(!Arc::ptr_eq(&lost, &ask()), "the lost hold was kept");
+    }
+
     /// Holds a search storm opens for names the upstream does not serve fill
     /// the cache; a new name then takes the slot of the one that has waited
     /// longest without connecting, so a served name still connects.
@@ -6793,5 +6840,36 @@ mod tests {
                 assert_eq!(check(&events).unwrap(), want, "{case}");
             }
         }
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): the tokio twin of the exec_backend
+    // `reactor_losing_spawns` below; the tests using them pass under
+    // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs --features pva-gateway`.
+    /// A reactor that loses every spawn: each future is dropped unrun.
+    #[cfg(tokio_backend)]
+    fn reactor_losing_spawns() -> Reactor {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let reactor = {
+            let _entered = runtime.enter();
+            Reactor::current().unwrap()
+        };
+        runtime.shutdown_background();
+        reactor
+    }
+
+    /// A reactor that loses every spawn: each future is dropped unrun.
+    #[cfg(exec_backend)]
+    fn reactor_losing_spawns() -> Reactor {
+        let exec = epics_base_rs::runtime::background::DedicatedExecutor::new(
+            "GWLOST",
+            epics_base_rs::runtime::task::ThreadPriority::Medium,
+            1,
+        )
+        .unwrap();
+        let reactor = Reactor::default().with_executor(&exec);
+        drop(exec);
+        reactor
     }
 }

@@ -9,7 +9,7 @@
 //! loop {
 //!     tokio::select! {
 //!         _ = downstream.run()    => break,    // CaServer drives downstream
-//!         _ = cleanup_tick.tick() => cache.cleanup() + upstream.sweep_orphaned()
+//!         _ = cleanup_tick.tick() => upstream.cleanup()
 //!         _ = stats_tick.tick()   => stats.refresh() + publish to gateway:* PVs
 //!         _ = heartbeat_tick.tick() => heartbeat counter ++
 //!         _ = signal_handler      => reload pvlist / dump report
@@ -1147,7 +1147,6 @@ impl GatewayServer {
             .expect("the CA gateway run loop is awaited on its reactor");
 
         // Cleanup task
-        let cache_for_cleanup = cache.clone();
         let upstream_for_cleanup = upstream.clone();
         let stats_for_cleanup = stats.clone();
         let cleanup_handle = reactor.spawn(async move {
@@ -1161,10 +1160,9 @@ impl GatewayServer {
                 // fdManager event-loop pass that drives gateServer::
                 // loopCount.
                 stats_for_cleanup.record_loop();
-                let removed = cache_for_cleanup.write().await.cleanup(&timeouts).await;
-                if !removed.is_empty() {
-                    upstream_for_cleanup.sweep_orphaned().await;
-                    tracing::info!(evicted = removed.len(), "ca-gateway-rs: cache eviction");
+                let evicted = upstream_for_cleanup.cleanup(&timeouts).await;
+                if !evicted.is_empty() {
+                    tracing::info!(evicted = evicted.len(), "ca-gateway-rs: cache eviction");
                 }
             }
         });
@@ -2298,6 +2296,79 @@ mod tests {
 
         reload(&gw, "GW:.* ALLOW\nGW:alias ALIAS GW:new\n").await;
         until_serving(&gw, "GW:alias", 2.0, false).await;
+    }
+
+    /// A connect completing while the reaper is busy with another entry is
+    /// not demoted after it: the reaper decides and applies each entry's
+    /// transition under that entry's lock, so a create's `Connected` lands
+    /// before the decision or after the demotion, never between them.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_connect_completing_during_a_cleanup_pass_is_not_demoted() {
+        let gw = GatewayServer::build(GatewayConfig {
+            server_port: Some(0),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        {
+            let mut cache = gw.cache.write().await;
+            cache.get_or_create("PV:a");
+            cache.get_or_create("PV:b");
+        }
+        let (connecting, busy) = {
+            let cache = gw.cache.read().await;
+            let order = cache.names();
+            (
+                cache.get(&order[0]).expect("first"),
+                cache.get(&order[1]).expect("second"),
+            )
+        };
+        let held = busy.write().await;
+        let upstream = gw.upstream.clone();
+        let reaper = tokio::spawn(async move {
+            let timeouts = CacheTimeouts {
+                connect_timeout: Duration::ZERO,
+                ..Default::default()
+            };
+            upstream.cleanup(&timeouts).await
+        });
+        // The reaper takes the first entry and waits on the second.
+        tokio::task::yield_now().await;
+        connecting
+            .write()
+            .await
+            .set_upstream(crate::ca_gateway::UpstreamState::Connected);
+        drop(held);
+        reaper.await.expect("the pass ends");
+        assert_eq!(
+            connecting.read().await.state(),
+            crate::ca_gateway::PvState::Inactive
+        );
+    }
+
+    /// A name a reload prunes while its create runs, and a later reload
+    /// admits again before that create ends, is served with its cache entry:
+    /// an entry leaves the cache only with the subscription it counts.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_name_pruned_and_readmitted_while_its_create_runs_keeps_its_entry() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (gw, _upstream) = gateway_over(&[("GW:x", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+        let (held, release) = gw.upstream.hold_watcher();
+        let search = tokio::spawn({
+            let db = gw.shadow_db.clone();
+            async move { db.has_name_from("GW:x", None).await }
+        });
+        let _channel = held.await.expect("the create reaches its hold");
+        reload(&gw, "GW:y ALLOW\n").await;
+        reload(&gw, "GW:.* ALLOW\n").await;
+        let _ = release.send(());
+        assert!(search.await.expect("the search ends"), "GW:x is served");
+        let entry = gw.cache.read().await.get("GW:x");
+        assert!(entry.is_some(), "the served name has its cache entry");
     }
 
     /// A preload name whose upstream does not connect is skipped: the names

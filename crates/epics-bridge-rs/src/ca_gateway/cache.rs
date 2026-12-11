@@ -320,6 +320,31 @@ impl GwPvEntry {
         };
         since.elapsed()
     }
+
+    /// What the cache reaper does with the entry now, C `connectCleanup` +
+    /// `inactiveDeadCleanup`: a `Connecting` entry past `connect_timeout` is
+    /// demoted to `Dead`, so a later search can reuse the channel it kept
+    /// once the IOC appears, and evicted only after `dead_timeout`; an
+    /// `Inactive`, `Dead` or `Disconnect` one is evicted past its timeout.
+    /// An `Active` PV is never evicted.
+    pub(crate) fn expiry(&self, timeouts: &CacheTimeouts) -> Option<Expiry> {
+        let elapsed = self.time_in_state();
+        let (timeout, expiry) = match self.state() {
+            PvState::Connecting => (timeouts.connect_timeout, Expiry::ConnectTimedOut),
+            PvState::Inactive => (timeouts.inactive_timeout, Expiry::Evict),
+            PvState::Dead => (timeouts.dead_timeout, Expiry::Evict),
+            PvState::Disconnect => (timeouts.disconnect_timeout, Expiry::Evict),
+            PvState::Active => return None,
+        };
+        (elapsed > timeout).then_some(expiry)
+    }
+}
+
+/// What has come due for a cache entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Expiry {
+    ConnectTimedOut,
+    Evict,
 }
 
 /// Timeout configuration for cache cleanup.
@@ -397,9 +422,18 @@ impl PvCache {
         self.insert(GwPvEntry::new_connecting(name))
     }
 
-    /// Remove an entry by name.
-    pub fn remove(&mut self, name: impl AsRef<[u8]>) -> Option<Arc<RwLock<GwPvEntry>>> {
+    /// Remove an entry by name: the upstream manager's, which takes the
+    /// name's subscription with it.
+    pub(crate) fn remove(&mut self, name: impl AsRef<[u8]>) -> Option<Arc<RwLock<GwPvEntry>>> {
         self.entries.remove(name.as_ref())
+    }
+
+    /// Every entry, by name.
+    pub(crate) fn entries(&self) -> Vec<(RecordName, Arc<RwLock<GwPvEntry>>)> {
+        self.entries
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.clone()))
+            .collect()
     }
 
     /// All entry names (for stats / introspection).
@@ -462,62 +496,6 @@ impl PvCache {
             }
         }
         (connecting, active, inactive, dead, disconnect, vc)
-    }
-
-    /// Sweep expired entries based on timeouts.
-    /// Returns the names of removed entries.
-    ///
-    /// Mirrors `gateServer::connectCleanup` + `inactiveDeadCleanup`. The
-    /// FSM is two-stage for the connect-failure path: a `Connecting`
-    /// entry that times out is *demoted* to `Dead` first (so a fresh
-    /// search from the same client can reuse the upstream subscription
-    /// once the IOC reappears) and only evicted after `dead_timeout`
-    /// further elapses. Same for `Disconnect` → kept as-is and only
-    /// evicted after `disconnect_timeout`.
-    pub async fn cleanup(&mut self, timeouts: &CacheTimeouts) -> Vec<RecordName> {
-        let mut to_remove = Vec::new();
-        let mut to_demote: Vec<RecordName> = Vec::new();
-
-        for (name, entry) in &self.entries {
-            let entry_guard = entry.read().await;
-            let elapsed = entry_guard.time_in_state();
-            match entry_guard.state() {
-                PvState::Connecting => {
-                    if elapsed > timeouts.connect_timeout {
-                        to_demote.push(name.clone());
-                    }
-                }
-                PvState::Inactive => {
-                    if elapsed > timeouts.inactive_timeout {
-                        to_remove.push(name.clone());
-                    }
-                }
-                PvState::Dead => {
-                    if elapsed > timeouts.dead_timeout {
-                        to_remove.push(name.clone());
-                    }
-                }
-                PvState::Disconnect => {
-                    if elapsed > timeouts.disconnect_timeout {
-                        to_remove.push(name.clone());
-                    }
-                }
-                PvState::Active => { /* Active PVs are never evicted */ }
-            }
-        }
-
-        // Demote connect-timeouts to Dead (resets state_since so the
-        // dead_timeout window starts now).
-        for name in &to_demote {
-            if let Some(arc) = self.entries.get(name) {
-                arc.write().await.set_upstream(UpstreamState::Dead);
-            }
-        }
-
-        for name in &to_remove {
-            self.entries.remove(name);
-        }
-        to_remove
     }
 }
 
@@ -678,62 +656,33 @@ mod tests {
         assert_eq!(cache.count_by_state(PvState::Dead).await, 0);
     }
 
-    #[tokio::test]
-    async fn cache_cleanup_removes_expired() {
-        let mut cache = PvCache::new();
-        let dead = cache.insert(GwPvEntry::new_connecting("DEAD"));
-        let active = cache.insert(GwPvEntry::new_connecting("ALIVE"));
-
-        // Put the dead one in Dead state. `state_since` stays "now"; expiry is
-        // driven by a zero `dead_timeout` below rather than back-dating the
-        // Instant (`Instant - Duration` panics on Windows, where Instant is
-        // QPC-since-boot, when uptime is shorter than the span).
-        dead.write().await.set_upstream(UpstreamState::Dead);
-        let mut e = active.write().await;
-        e.set_upstream(UpstreamState::Connected);
-        let _channel = e.attachments.attach(Attach::Channel);
-        drop(e);
-
+    /// A `Dead` entry past `dead_timeout` is evicted; an `Active` one,
+    /// with a channel open, never is.
+    #[test]
+    fn an_entry_past_its_state_timeout_is_evicted_unless_active() {
+        let mut dead = GwPvEntry::new_connecting("DEAD");
+        dead.set_upstream(UpstreamState::Dead);
+        let mut active = GwPvEntry::new_connecting("ALIVE");
+        active.set_upstream(UpstreamState::Connected);
+        let _channel = active.attachments.attach(Attach::Channel);
         let timeouts = CacheTimeouts {
             dead_timeout: Duration::ZERO,
+            inactive_timeout: Duration::ZERO,
             ..CacheTimeouts::default()
         };
-        let removed = cache.cleanup(&timeouts).await;
-
-        assert_eq!(removed, vec!["DEAD".to_string()]);
-        assert!(cache.get("DEAD").is_none());
-        assert!(cache.get("ALIVE").is_some());
+        assert_eq!(dead.expiry(&timeouts), Some(Expiry::Evict));
+        assert_eq!(active.expiry(&timeouts), None);
     }
 
-    #[tokio::test]
-    async fn cache_cleanup_demotes_connecting_to_dead() {
-        let mut cache = PvCache::new();
-        let stuck = cache.insert(GwPvEntry::new_connecting("STUCK"));
-
-        // Drive timing via injected timeouts rather than back-dating
-        // `state_since` (`Instant - Duration` panics on Windows when the
-        // machine's uptime is shorter than the span). A zero `connect_timeout`
-        // demotes the Connecting entry on the first sweep; the default
-        // `dead_timeout` keeps it alive that same pass.
+    /// A `Connecting` entry past `connect_timeout` is demoted, not evicted.
+    #[test]
+    fn a_connecting_entry_past_its_timeout_is_demoted() {
+        let stuck = GwPvEntry::new_connecting("STUCK");
         let demote = CacheTimeouts {
             connect_timeout: Duration::ZERO,
             ..CacheTimeouts::default()
         };
-        let removed = cache.cleanup(&demote).await;
-
-        // First sweep: still in cache, but now in Dead state.
-        assert!(removed.is_empty());
-        assert!(cache.get("STUCK").is_some());
-        assert_eq!(stuck.read().await.state(), PvState::Dead);
-
-        // Second sweep with a zero `dead_timeout`: evicts the now-Dead entry
-        // (demotion reset `state_since` to "now", so a zero window suffices).
-        let evict = CacheTimeouts {
-            dead_timeout: Duration::ZERO,
-            ..CacheTimeouts::default()
-        };
-        let removed = cache.cleanup(&evict).await;
-        assert_eq!(removed, vec!["STUCK".to_string()]);
-        assert!(cache.get("STUCK").is_none());
+        assert_eq!(stuck.expiry(&demote), Some(Expiry::ConnectTimedOut));
+        assert_eq!(stuck.expiry(&CacheTimeouts::default()), None);
     }
 }

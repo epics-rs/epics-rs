@@ -73,7 +73,7 @@ use crate::error::{BridgeError, BridgeResult};
 use crate::match_lane::MatchLane;
 
 use super::access::AccessSlot;
-use super::cache::{Attachments, GwPvEntry, Open, PvCache, UpstreamState};
+use super::cache::{Attachments, CacheTimeouts, Expiry, GwPvEntry, Open, PvCache, UpstreamState};
 use super::putlog::{PutLog, PutLogLine, PutLogScope, PutOutcome};
 use super::pvlist::{PolicyHost, PvList, PvListMatch};
 use super::server::CacheMode;
@@ -1816,6 +1816,8 @@ enum Step {
     Create(CreateTurn, Option<Arc<CaChannel>>),
     /// The asker runs the name's end of `Leaving`.
     End(EndTurn, Leaving),
+    /// The name holds nothing now.
+    Gone,
     Idle,
 }
 
@@ -1938,8 +1940,9 @@ impl Slots {
             (Some(Slot::Missed(kept)), Event::Release(keep))
                 if keep.is_none_or(|keep| *kept.upstream != *keep) =>
             {
-                (None, Step::Idle)
+                (None, Step::Gone)
             }
+            (None, Event::Release(_)) => (None, Step::Gone),
             (Some(Slot::Ending { .. }), Event::Ended)
             | (Some(Slot::Live(_) | Slot::Missed(_)), Event::Shutdown) => (None, Step::Idle),
             (held, _) => (held, Step::Idle),
@@ -2066,6 +2069,17 @@ impl Drop for EndTurn {
 #[cfg(tokio_backend)]
 async fn over(mut done: watch::Receiver<bool>) {
     while done.changed().await.is_ok() {}
+}
+
+/// What a retire left of a name.
+#[cfg(tokio_backend)]
+enum Retired {
+    /// Its subscription's end, which removes its shadow PV.
+    Ending(TaskHandle<()>),
+    /// It held nothing more.
+    Gone,
+    /// A create or an end of it runs: the end's to wait out, if any.
+    Busy(Option<watch::Receiver<bool>>),
 }
 
 /// What a create found its name served from.
@@ -2370,7 +2384,9 @@ impl UpstreamManager {
                 }
                 Step::Wait(done) => over(done).await,
                 Step::Create(turn, parked) => break (turn, parked),
-                Step::End(..) | Step::Idle => unreachable!("a create is handed no end"),
+                Step::End(..) | Step::Gone | Step::Idle => {
+                    unreachable!("a create is handed no end")
+                }
             }
         };
 
@@ -2648,15 +2664,46 @@ impl UpstreamManager {
     /// drops the corresponding shadow PV from the database so its
     /// (now-stale) `WriteHook` — which captures the soon-to-be-aborted
     /// upstream channel — cannot be invoked by a downstream client
-    /// that opened the channel before the eviction landed.
+    /// that opened the channel before the eviction landed, and the cache
+    /// entry with it ([`Self::retire`]).
     /// Mirrors C ca-gateway's `gatePvData::deactivate` cleanup.
     ///
     /// keyed by the *served* name — both the name's slot and the
     /// shadow PV are registered under the downstream-facing name (alias
-    /// or real), so callers (`.pvlist` reload prune, `sweep_orphaned`)
-    /// pass the served name they read from the cache / slots.
+    /// or real), so the `.pvlist` reload prune passes the served name it
+    /// reads from the cache.
     pub async fn unsubscribe(&self, served_name: &[u8]) {
-        self.release(served_name, None).await;
+        loop {
+            let retired = self.retire(&mut *self.cache.write().await, served_name);
+            match retired {
+                Retired::Ending(end) => {
+                    let _ = end.await;
+                    return;
+                }
+                Retired::Busy(Some(running)) => over(running).await,
+                Retired::Gone | Retired::Busy(None) => return,
+            }
+        }
+    }
+
+    /// Take `served_name` out of `cache` with what its slot holds, in one
+    /// step under the cache lock: an entry leaves the cache only with the
+    /// subscription it counts, so no name is served without its entry. A
+    /// name whose create runs keeps its entry, that create's own conform
+    /// judging it, and one whose end runs is left to it.
+    fn retire(&self, cache: &mut PvCache, served_name: &[u8]) -> Retired {
+        match self.slots.transition(served_name, Event::Release(None)) {
+            Step::End(turn, leaving) => {
+                cache.remove(served_name);
+                Retired::Ending(self.slots.end(turn, leaving))
+            }
+            Step::Gone => {
+                cache.remove(served_name);
+                Retired::Gone
+            }
+            Step::Wait(running) => Retired::Busy(Some(running)),
+            _ => Retired::Busy(None),
+        }
     }
 
     /// End what `served_name` holds of an upstream other than `keep`, or of
@@ -2767,7 +2814,6 @@ impl UpstreamManager {
     async fn conform(&self, served_name: &[u8], admitted: Option<PvListMatch>) -> Conformed {
         let Some(m) = admitted else {
             self.unsubscribe(served_name).await;
-            self.cache.write().await.remove(served_name);
             return Conformed::Pruned;
         };
         if self.release_other_than(served_name, &m.resolved_name).await {
@@ -2883,25 +2929,38 @@ impl UpstreamManager {
         }
     }
 
-    /// Sweep cache and remove upstream subscriptions for entries that
-    /// no longer exist in the cache (e.g., evicted by cleanup).
-    pub async fn sweep_orphaned(&self) {
-        let cache = self.cache.read().await;
-        let orphans: Vec<RecordName> = self
-            .slots
-            .map
-            .lock()
-            .iter()
-            .filter(|(name, slot)| {
-                matches!(slot, Slot::Live(_) | Slot::Missed(_)) && cache.get(name).is_none()
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
-        drop(cache);
-
-        for name in orphans {
-            self.unsubscribe(&name).await;
+    /// C `connectCleanup` + `inactiveDeadCleanup` (gateServer.cc): each
+    /// cache entry's expiry decided and applied under its own lock, so no
+    /// transition lands on a state it was not decided from. A `Connecting`
+    /// entry past `connect_timeout` is demoted to `Dead`, so the channel it
+    /// kept goes on searching until `dead_timeout`; an expired `Inactive`,
+    /// `Dead` or `Disconnect` one is retired with its subscription. The
+    /// names evicted.
+    pub async fn cleanup(&self, timeouts: &CacheTimeouts) -> Vec<RecordName> {
+        let mut evicted = Vec::new();
+        let mut ends = Vec::new();
+        {
+            let mut cache = self.cache.write().await;
+            for (name, entry) in cache.entries() {
+                let mut entry = entry.write().await;
+                match entry.expiry(timeouts) {
+                    Some(Expiry::ConnectTimedOut) => entry.set_upstream(UpstreamState::Dead),
+                    Some(Expiry::Evict) => match self.retire(&mut cache, &name) {
+                        Retired::Ending(end) => {
+                            ends.push(end);
+                            evicted.push(name);
+                        }
+                        Retired::Gone => evicted.push(name),
+                        Retired::Busy(_) => {}
+                    },
+                    None => {}
+                }
+            }
         }
+        for end in ends {
+            let _ = end.await;
+        }
+        evicted
     }
 
     /// Abort all active subscriptions and shut down.
@@ -8248,6 +8307,7 @@ ASG(NewGroup) {
             Wait,
             Create,
             End,
+            Gone,
             Idle,
         }
 
@@ -8265,7 +8325,8 @@ ASG(NewGroup) {
                 (Creating(u), Told::CreatedLive) => (Live(u), Next::Idle),
                 (Creating(u), Told::CreatedMissed) => (Missed(u), Next::Idle),
                 (Live(v), Told::Release(keep)) if keep != Some(v) => (Ending, Next::End),
-                (Missed(v), Told::Release(keep)) if keep != Some(v) => (Absent, Next::Idle),
+                (Missed(v), Told::Release(keep)) if keep != Some(v) => (Absent, Next::Gone),
+                (Absent, Told::Release(_)) => (Absent, Next::Gone),
                 (Ending, Told::Release(_)) => (model, Next::Wait),
                 (Ending, Told::Ended) => (Absent, Next::Idle),
                 _ => (model, Next::Idle),
@@ -8298,6 +8359,7 @@ ASG(NewGroup) {
                 Step::Wait(_) => Next::Wait,
                 Step::Create(..) => Next::Create,
                 Step::End(..) => Next::End,
+                Step::Gone => Next::Gone,
                 Step::Idle => Next::Idle,
             }
         }
@@ -8430,7 +8492,9 @@ ASG(NewGroup) {
                                 self.shadows.push(turn.shadow.clone());
                                 At::Connect(turn)
                             }
-                            Step::End(..) | Step::Idle => unreachable!("checked by the rule"),
+                            Step::End(..) | Step::Gone | Step::Idle => {
+                                unreachable!("checked by the rule")
+                            }
                         }
                     }
                     (&Role::Create { upstream, .. }, At::Join(done, joined)) => {

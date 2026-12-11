@@ -656,6 +656,7 @@ impl PatternSyntax {
         pat: &[u8],
         lineno: usize,
         escapes: &mut CaGatewayEscapes,
+        pcre: &mut PcreReadings,
     ) -> BridgeResult<RulePattern> {
         let fail = |e: &str| {
             BridgeError::GroupConfigError(format!(
@@ -665,7 +666,7 @@ impl PatternSyntax {
         };
         match self {
             Self::GnuBre => {
-                let regex = build_pattern(pat, lineno)?;
+                let regex = build_pattern(pat, lineno, pcre)?;
                 Ok(RulePattern {
                     groups: regex.captures_len() - 1,
                     names: Vec::new(),
@@ -1635,8 +1636,9 @@ fn parse_rule_line(
     joins: &mut Joins,
 ) -> BridgeResult<PvListEntry> {
     let mut escapes = CaGatewayEscapes::default();
-    let rule = parse_rule(line, lineno, syntax, &mut escapes, joins);
-    if let Some(warning) = escapes.warning() {
+    let mut pcre = PcreReadings::default();
+    let rule = parse_rule(line, lineno, syntax, &mut escapes, &mut pcre, joins);
+    for warning in [escapes.warning(), pcre.warning()].into_iter().flatten() {
         tracing::warn!(
             line = lineno,
             text = %String::from_utf8_lossy(line),
@@ -1651,6 +1653,7 @@ fn parse_rule(
     lineno: usize,
     syntax: PvListSyntax,
     escapes: &mut CaGatewayEscapes,
+    pcre: &mut PcreReadings,
     joins: &mut Joins,
 ) -> BridgeResult<PvListEntry> {
     let mut tokens = syntax.text.words(line);
@@ -1662,7 +1665,9 @@ fn parse_rule(
         .next()
         .ok_or_else(|| BridgeError::GroupConfigError(format!("line {lineno}: missing keyword")))?;
 
-    let pattern = syntax.patterns.compile(pattern_str, lineno, escapes)?;
+    let pattern = syntax
+        .patterns
+        .compile(pattern_str, lineno, escapes, pcre)?;
 
     let entry = match syntax.text.upper(keyword).as_slice() {
         // C ca-gateway (gateAs.cc:617-621) treats ALLOW, ALIAS, PATTERN and
@@ -1820,7 +1825,7 @@ fn parse_asg_asl<'a>(
     Ok((asg, asl))
 }
 
-fn build_pattern(pat: &[u8], lineno: usize) -> BridgeResult<Regex> {
+fn build_pattern(pat: &[u8], lineno: usize, pcre: &mut PcreReadings) -> BridgeResult<Regex> {
     let shown = String::from_utf8_lossy(pat);
     // C ca-gateway's DEFAULT build compiles `.pvlist` patterns as GNU basic
     // regular expressions: configure/CONFIG_SITE leaves USE_PCRE commented out
@@ -1839,7 +1844,7 @@ fn build_pattern(pat: &[u8], lineno: usize) -> BridgeResult<Regex> {
     // Translate GNU/BRE → Rust at this single compile boundary (the one owner
     // of "pattern string -> Regex") so capture-group numbering lines up with
     // the `\1`..`\9` template expansion in `gnu_bre_template` by construction.
-    let translated = translate_gnu_bre_to_rust(pat).map_err(|e| {
+    let translated = translate_gnu_bre_to_rust(pat, pcre).map_err(|e| {
         BridgeError::GroupConfigError(format!("line {lineno}: pvlist pattern '{shown}': {e}"))
     })?;
     // Anchor the pattern to match the full PV name (C++ ca-gateway behavior:
@@ -1882,7 +1887,7 @@ fn compile_rule(source: &str) -> Result<Regex, regex::Error> {
 /// ([`translate_bracket_expr`]), and a repeat of a repeat repeats it whole.
 /// A `\)` closing no group is refused, and so is a `\1`–`\9`
 /// back-reference, which has no regex crate equivalent.
-fn translate_gnu_bre_to_rust(pat: &[u8]) -> Result<String, String> {
+fn translate_gnu_bre_to_rust(pat: &[u8], pcre: &mut PcreReadings) -> Result<String, String> {
     let mut out = String::with_capacity(pat.len() + 8);
     let mut open = Vec::new();
     let mut prev = BreToken::Start;
@@ -1936,12 +1941,16 @@ fn translate_gnu_bre_to_rust(pat: &[u8]) -> Result<String, String> {
                         BreToken::Anchor
                     }
                     other => {
+                        if PCRE_ESCAPES.contains(&other) {
+                            pcre.note(format!("\\{}", char::from(other)));
+                        }
                         push_literal(&mut out, other);
                         BreToken::Atom(at)
                     }
                 }
             }
             (b'*' | b'+' | b'?', BreToken::Start | BreToken::Anchor) => {
+                pcre.note(format!("a leading {}", char::from(c)));
                 push_literal(&mut out, c);
                 BreToken::Atom(at)
             }
@@ -1963,15 +1972,33 @@ fn translate_gnu_bre_to_rust(pat: &[u8]) -> Result<String, String> {
                 out.push_str("(?m:$)");
                 BreToken::Anchor
             }
+            (b'^' | b'$', _) => {
+                pcre.note(match c {
+                    b'^' => "^ past the start",
+                    _ => "$ before the end",
+                });
+                push_literal(&mut out, c);
+                BreToken::Atom(at)
+            }
             (b'.', _) => {
                 out.push('.');
                 BreToken::Atom(at)
             }
             (b'[', _) => {
-                i = translate_bracket_expr(pat, i, &mut out)?;
+                i = translate_bracket_expr(pat, i, &mut out, pcre)?;
                 BreToken::Atom(at)
             }
             (other, _) => {
+                match other {
+                    b'(' if pat.get(i) == Some(&b'?') => pcre.note("(?"),
+                    b'(' | b')' | b'|' => pcre.note(char::from(other)),
+                    b'{' => {
+                        if let Some(count) = pcre_count(&pat[i..]) {
+                            pcre.note(format!("{{{}", String::from_utf8_lossy(count)));
+                        }
+                    }
+                    _ => {}
+                }
                 push_literal(&mut out, other);
                 BreToken::Atom(at)
             }
@@ -1997,6 +2024,76 @@ enum BreToken {
     Repeated(usize),
 }
 
+/// The constructs a ca-gateway pattern spells that GNU regex, which the
+/// default build compiles it with (`gateAs.cc:236`), reads as characters,
+/// and a ca-gateway built with `USE_PCRE` reads as an operator, an escape
+/// or an error: each once, in the order written. GNU's own operators
+/// (`\(` `\)` `\|` `\<` `\>`), which every pvlist in that dialect spells,
+/// are left out, as are `\w` `\W` `\s` `\S` `\b` `\B`, which PCRE reads alike.
+#[derive(Default)]
+struct PcreReadings(Vec<String>);
+
+impl PcreReadings {
+    fn note(&mut self, spelled: impl Into<String>) {
+        let spelled = spelled.into();
+        if !self.0.contains(&spelled) {
+            self.0.push(spelled);
+        }
+    }
+
+    fn warning(&self) -> Option<String> {
+        (!self.0.is_empty()).then(|| {
+            format!(
+                "the pattern reads {} as ca-gateway's default build (GNU regex) does; a \
+                 ca-gateway built with USE_PCRE reads them differently",
+                self.0.join(", ")
+            )
+        })
+    }
+}
+
+/// The letters and digit PCRE gives an escaped meaning that GNU regex reads
+/// as the character itself.
+const PCRE_ESCAPES: &[u8] = b"aAcCdDeEfgGhHkKlLnNopPQrRtuUvVxXzZ0";
+
+/// A PCRE count after `{`, `rest` following it: `{n}`, `{n,}` or `{n,m}`.
+fn pcre_count(rest: &[u8]) -> Option<&[u8]> {
+    let digits = |from: usize| {
+        rest[from..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count()
+    };
+    let mut end = digits(0);
+    if end == 0 {
+        return None;
+    }
+    if rest.get(end) == Some(&b',') {
+        end += 1 + digits(end + 1);
+    }
+    (rest.get(end) == Some(&b'}')).then(|| &rest[..=end])
+}
+
+/// Note a bracket member at `member` that PCRE reads otherwise: a
+/// backslash, which escapes there, and `[:class:]`, `[.c.]` or `[=c=]`.
+fn note_bracket_pcre(member: &[u8], pcre: &mut PcreReadings) {
+    match member {
+        [b'\\', ..] => pcre.note("\\ in a bracket"),
+        [b'[', open @ (b':' | b'.' | b'='), rest @ ..] => {
+            let end = rest
+                .windows(2)
+                .position(|w| w == [*open, b']'])
+                .map_or(rest.len(), |at| at + 2);
+            pcre.note(format!(
+                "[{}{}",
+                char::from(*open),
+                String::from_utf8_lossy(&rest[..end])
+            ));
+        }
+        _ => {}
+    }
+}
+
 /// Whether `rest` follows the last character of the pattern, a group or an
 /// alternative.
 fn ends_expression(rest: &[u8]) -> bool {
@@ -2010,7 +2107,12 @@ fn ends_expression(rest: &[u8]) -> bool {
 /// class, as `RE_CHAR_CLASSES` is off. `^` first negates it, newline
 /// included, a `]` first is a member, and a `-` is one only first, last or
 /// ending a range.
-fn translate_bracket_expr(bytes: &[u8], start: usize, out: &mut String) -> Result<usize, String> {
+fn translate_bracket_expr(
+    bytes: &[u8],
+    start: usize,
+    out: &mut String,
+    pcre: &mut PcreReadings,
+) -> Result<usize, String> {
     let mut i = start;
     let negate = bytes.get(i) == Some(&b'^');
     if negate {
@@ -2027,10 +2129,12 @@ fn translate_bracket_expr(bytes: &[u8], start: usize, out: &mut String) -> Resul
             }
             _ => first = false,
         }
+        note_bracket_pcre(&bytes[i..], pcre);
         let (lo, next) = bracket_member(bytes, i)?;
         i = next;
         let hi = match bytes.get(i..i + 2) {
             Some([b'-', end]) if *end != b']' => {
+                note_bracket_pcre(&bytes[i + 1..], pcre);
                 let (hi, next) = bracket_member(bytes, i + 1)?;
                 if lo.equivalence || hi.equivalence {
                     return Err("invalid range end".into());
@@ -3327,6 +3431,55 @@ mod tests {
             assert!(
                 ca_rule(format!("{refused} ALLOW").as_bytes()).is_err(),
                 "{refused}"
+            );
+        }
+    }
+
+    /// A pattern spelling what a ca-gateway built with `USE_PCRE` reads
+    /// otherwise warns once, naming the line, and still loads; GNU's own
+    /// operators and what PCRE reads alike stay quiet.
+    #[test]
+    fn ca_warns_of_a_pattern_a_pcre_build_reads_otherwise() {
+        let warnings = |text: &str| {
+            let mut list = None;
+            let log = crate::logged(|| list = Some(parse_ca(text)));
+            assert!(list.unwrap().is_ok(), "{text}");
+            log.lines()
+                .filter(|l| l.contains("USE_PCRE"))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let warned = warnings(".* ALLOW\nS:\\d DENY\n");
+        assert!(
+            matches!(warned.as_slice(), [w] if w.contains("line=2")
+                && w.contains(r"the pattern reads \d as ca-gateway's default build")
+                && w.contains("a ca-gateway built with USE_PCRE reads them differently")),
+            "{warned:?}"
+        );
+        let plain = "Beam:.* ALLOW\n\
+                     ps\\([0-9]*\\) ALIAS PS\\1\n\
+                     \\w\\s\\b\\<x\\>\\S\\W ALLOW\n\
+                     a\\{2\\}\\+\\?\\.\\* DENY\n\
+                     a\\|b DENY\n\
+                     [-a-z_:]*$ ALLOW\n";
+        assert_eq!(warnings(plain), Vec::<String>::new());
+        for (pattern, spelled) in [
+            (r"S:\D", r"\D"),
+            (r"S:\n\t\x41", r"\n, \t, \x"),
+            ("[[:digit:]]", "[:digit:]"),
+            ("[[.a.]]", "[.a.]"),
+            (r"[\w]", r"\ in a bracket"),
+            ("(?i)x", "(?, )"),
+            ("(a|b)", "(, |, )"),
+            ("a{2}", "{2}"),
+            ("*x", "a leading *"),
+            ("a^b", "^ past the start"),
+            ("a$b", "$ before the end"),
+        ] {
+            let warned = warnings(&format!("{pattern} ALLOW"));
+            assert!(
+                matches!(warned.as_slice(), [w] if w.contains(&format!("reads {spelled} as"))),
+                "{pattern}: {warned:?}"
             );
         }
     }

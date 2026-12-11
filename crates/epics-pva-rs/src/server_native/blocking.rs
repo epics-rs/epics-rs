@@ -131,21 +131,20 @@
 //! # Discovery
 //!
 //! [`BlockingPvaServer::serve_udp_search`] is the second loop, on its own
-//! thread at `PVA_UDP_PRIORITY`: one `std::net::UdpSocket`, a 200 ms read
-//! timeout as the stop seam, and [`super::search_engine`]'s decode driven
-//! through a `ParkToken` taken when it starts. It sends what the decode
-//! returns and decides nothing about the protocol itself, so its replies are
-//! byte-identical to the hosted responder's.
+//! thread at `PVA_UDP_PRIORITY`: the SEARCHes the process's
+//! [`crate::udp_collector`] hands one listener, until
+//! [`shutdown`](BlockingPvaServer::shutdown) ends its deliveries, and
+//! [`super::search_engine`]'s decode, which never waits on a source. It sends
+//! what the decode returns and decides nothing about the protocol itself, so
+//! its replies are byte-identical to the hosted responder's.
 //!
 //! # Not here
 //!
-//! Beacons and the per-NIC send bundle need the interface enumerator, and the
-//! loopback-multicast ORIGIN_TAG channel needs socket options, that do not
-//! cross to RTEMS (no `socket2` there), so an embedded build has no
-//! ORIGIN_TAG: every datagram is `Direct`. A client that unicasts or broadcasts
-//! a SEARCH to this server's port is answered; one that relies on being told we
-//! exist is not, yet. The hosted build joins the group on its one search socket
-//! ([`bind_udp_search`]).
+//! Beacons need the interface enumerator, and the loopback-multicast
+//! ORIGIN_TAG channel needs socket options, that do not cross to RTEMS (no
+//! `socket2` there), so an embedded build has no ORIGIN_TAG: every datagram is
+//! `Direct`. A client that unicasts or broadcasts a SEARCH to this server's
+//! port is answered; one that relies on being told we exist is not, yet.
 
 // RTEMS-EXEC-MODEL-ALLOW(22): checked - all 22 run and pass in the
 // exec-backend suite. The three inactivity-deadline tests were added to the
@@ -158,38 +157,32 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{
     IpAddr, Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs,
-    UdpSocket,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
 
-#[cfg(unix)]
-use epics_base_rs::net::{PortOrigin, bind_fanout};
 use epics_base_rs::runtime::accept::AcceptBackoff;
 use epics_base_rs::runtime::blocking_io::{
-    DEFAULT_READ_CHUNK, SendStallOwner, is_socket_timeout, spawn_reader_pump, spawn_writer_pump,
+    DEFAULT_READ_CHUNK, SendStallOwner, spawn_reader_pump, spawn_writer_pump,
 };
 use epics_base_rs::runtime::task::{
-    ParkToken, StackSizeClass, ThreadPriority, block_on_sync, enter_ioc_thread,
+    ParkToken, Reactor, StackSizeClass, ThreadPriority, block_on_sync, enter_ioc_thread,
 };
 use epics_base_rs::runtime::worker_pool::{AcquireError, Worker, WorkerPool, WorkerRole};
 use tracing::{debug, warn};
 
 use super::config::PvaServerConfig;
 use super::peers::{ConnSlot, PeerEntry, PeerRegistry};
-use super::search_engine::{
-    Origin, SearchOutput, SearchReplier, filter_inbound, process_search_datagram, random_guid,
-};
-#[cfg(not(epics_embedded_target))]
-use super::search_engine::{SearchListeners, ServerInterfaces, local_v4_addrs};
+use super::search::Claims;
+use super::search_engine::{SearchReplier, ServerInterfaces, answer_search, random_guid};
 use super::serv_iface::ServListeners;
 use super::shared_pv::SharedSource;
 use super::source::{ChannelInvalidator, DynSource};
 use super::tcp::{ConnInit, TX_LIMIT_FALLBACK, handle_connection_io};
 use crate::error::{PvaError, PvaResult};
 use crate::liveness_clock::LivenessClock;
+use crate::udp_collector::{Dests, Family, SearchListener, SearchStop, UdpManager};
 
 /// The EPICS priority every PVA server thread runs at.
 ///
@@ -682,6 +675,12 @@ pub struct BlockingPvaServer {
     task_exec: Option<Arc<epics_base_rs::runtime::background::DedicatedExecutor>>,
     writer_exec: Option<Arc<epics_base_rs::runtime::background::DedicatedExecutor>>,
     shutdown: AtomicBool,
+    /// What both SEARCH paths claim, so one bound holds every lookup this
+    /// server keeps going in the background.
+    claims: Arc<Claims>,
+    /// What [`serve_udp_search`](Self::serve_udp_search) reads, ended by
+    /// [`shutdown`](Self::shutdown).
+    search_stops: Mutex<Vec<SearchStop>>,
 }
 
 /// The three roles one PVA connection borrows together, in the order
@@ -784,6 +783,7 @@ impl BlockingPvaServer {
         // run its connections' tasks is a `bind` failure.
         let task_exec = pva_executor(PVA_TASK_EXECUTOR)?;
         let writer_exec = pva_executor(PVA_WRITER_EXECUTOR)?;
+        let claims = Arc::new(Claims::new(source.clone()));
         Ok(Self {
             listeners,
             source,
@@ -800,6 +800,8 @@ impl BlockingPvaServer {
             task_exec,
             writer_exec,
             shutdown: AtomicBool::new(false),
+            claims,
+            search_stops: Mutex::default(),
         })
     }
 
@@ -829,6 +831,11 @@ impl BlockingPvaServer {
         &self.source
     }
 
+    /// What both SEARCH paths claim.
+    pub(crate) fn claims(&self) -> &Arc<Claims> {
+        &self.claims
+    }
+
     /// The `__builtin` store: pvxs's `Server::addPV` / `removePV`.
     pub fn builtin(&self) -> &Arc<SharedSource> {
         &self.builtin
@@ -847,28 +854,29 @@ impl BlockingPvaServer {
     /// it a thread of its own — a *different* one from [`serve`](Self::serve),
     /// which runs higher.
     ///
-    /// Bind the socket with [`bind_udp_search`] and pass it in, rather than
-    /// having this bind it: the same reason [`bind`](Self::bind) binds the
-    /// listener. The caller then knows the search port is owned before any
-    /// thread exists, and for an ephemeral port can read the number back off
-    /// the socket it still holds.
-    pub fn serve_udp_search(&self, socket: SearchSocket) -> PvaResult<()> {
-        let udp_port = socket
-            .local_addr()
-            .map_or(self.config.udp_port, |a| a.port());
+    /// Bind with [`bind_udp_search`] and pass it in, rather than having this
+    /// bind: the same reason [`bind`](Self::bind) binds the listener. The
+    /// caller then knows the search port is owned before any thread exists,
+    /// and for an ephemeral port can read the number back first.
+    ///
+    /// What a SEARCH answer leaves behind runs on `reactor`, bound to this
+    /// server's executor as its connection work is.
+    pub fn serve_udp_search(&self, socket: SearchSocket, reactor: &Reactor) -> PvaResult<()> {
+        let SearchSocket { listener, .. } = socket;
+        search_stops(&self.search_stops).push(listener.stop());
+        if self.shutdown.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let replier = SearchReplier {
-            source: self.source.clone(),
+            claims: self.claims.clone(),
+            reactor: self.conn_reactor(reactor),
             tcp_port: self.config.tcp_port,
             guid: self.config.guid,
             protocol: "tcp",
         };
-        handle_udp_search_blocking(
-            socket,
-            &self.config.ignore_addrs,
-            udp_port,
-            || Some(&replier),
-            &self.shutdown,
-        )
+        handle_udp_search_blocking(listener, &self.config.ignore_addrs, || {
+            (!self.shutdown.load(Ordering::Acquire)).then_some(&replier)
+        })
     }
 
     /// This server's beacons; see
@@ -883,7 +891,7 @@ impl BlockingPvaServer {
     /// Called once per `serve`, at the top, so nothing below it can reach the
     /// caller's reactor by accident: the band is a property of the server, not
     /// of the call site that happens to spawn.
-    fn conn_reactor(
+    pub(super) fn conn_reactor(
         &self,
         reactor: &epics_base_rs::runtime::task::Reactor,
     ) -> epics_base_rs::runtime::task::Reactor {
@@ -1064,6 +1072,7 @@ impl BlockingPvaServer {
             writer_reactor: self.writer_reactor(reactor),
             liveness_clock: LivenessClock::System,
             local_port,
+            claims: self.claims.clone(),
         };
         let conn_reactor = reactor.clone();
         conn_worker.run_detached(format!("PVA connection {peer}"), move || {
@@ -1092,25 +1101,34 @@ impl BlockingPvaServer {
     /// Stop accepting, stop answering SEARCHes, and end the connections
     /// already running. Idempotent.
     ///
-    /// Two operations because there are two things to stop, and neither
-    /// implies the other: stopping the listeners returns the parked
-    /// `accept`, and [`ConnRegistry::stop`] shuts every live connection's
-    /// socket. Without the second, a peer that never speaks and never hangs up
-    /// would hold three threads until the process exits — the semantic CA's
-    /// blocking server still has, and the reason the registry exists.
-    ///
-    /// [`serve_udp_search`](Self::serve_udp_search) needs no third operation:
-    /// nothing parks it for longer than its 200 ms read timeout, so the
-    /// `shutdown` flag alone retires it within one tick.
+    /// Three operations because there are three things to stop, and none
+    /// implies another: dropping each
+    /// [`serve_udp_search`](Self::serve_udp_search) responder's `SearchStop`
+    /// ends its listener's deliveries, so its parked read returns once the
+    /// queue drains; stopping the listeners returns the parked `accept`; and
+    /// [`ConnRegistry::stop`] shuts every live connection's socket. Without
+    /// the last, a peer that never speaks and never hangs up would hold three
+    /// threads until the process exits — the semantic CA's blocking server
+    /// still has, and the reason the registry exists.
     ///
     /// Returns once the wakes are issued; each connection retires on its own
     /// pool worker. Nobody joins those connections, so a caller that must
     /// observe them gone watches [`active_connections`](Self::active_connections).
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
+        search_stops(&self.search_stops).clear();
         self.listeners.stop();
         self.connections.stop();
     }
+}
+
+/// `stops`, its poison ignored: a stop is dropped or held whole.
+pub(super) fn search_stops(
+    stops: &Mutex<Vec<SearchStop>>,
+) -> std::sync::MutexGuard<'_, Vec<SearchStop>> {
+    stops
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Drop for BlockingPvaServer {
@@ -1133,166 +1151,64 @@ impl Drop for BlockingPvaServer {
 // UDP SEARCH responder (item 7 stage D)
 // ---------------------------------------------------------------------------
 
-/// How long a `recv_from` may park before the loop re-reads the shutdown flag.
-/// Not a protocol timeout: it exists only so a stopped server does not keep a
-/// thread until the next datagram happens to arrive. Same value and same role
-/// as CA's blocking responder (`epics-ca-rs` `server/blocking.rs`).
-const UDP_STOP_TICK: Duration = Duration::from_millis(200);
-
-/// 64 KB — the IPv4 maximum datagram, so a recv never truncates.
-const UDP_RECV_BUF: usize = 64 * 1024;
-
-/// Bind a blocking UDP SEARCH socket.
+/// Listen for the UDP SEARCHes sent to `addr` on the process's collector on
+/// its port, pvxs's `UDPManager::onSearch`: the wildcard takes what `config`'s
+/// interfaces listen for and joins its beacon groups, as pvxs's `Server`
+/// constructor does (`server.cpp:411-438`), and one address takes what is
+/// sent to it. Port 0 opens a collector on a number the kernel picks.
 ///
-/// On unix, raw `libc` for the socket options rather than `socket2`, because
-/// `socket2` is one of the three crates that do not cross to RTEMS (`mod.rs`)
-/// — the same reason CA's blocking driver hand-rolls its bind. The Windows
-/// arm uses `socket2`.
-///
-/// `SO_REUSEADDR` + `SO_REUSEPORT` are set on every port, 0 included, as pvxs
-/// does for every `UDPCollector` socket
-/// (`epicsSocketEnableAddressUseForDatagramFanout`, `udp_collector.cpp:136`;
-/// see `:140-151` for why the bind is wildcard rather than to the multicast
-/// address) — after the bind on 0 on unix, before it on Windows
-/// ([`epics_base_rs::net::bind_fanout`]). A pvxs client told an
-/// ephemeral port as its broadcast port binds its beacon receiver there with
-/// fanout, which a bare socket refuses. The cost pvxs accepts too: on a
-/// configured number a collision does *not* fail, so there is no error to
-/// detect afterwards.
-///
-/// Nor is there a message to read. CA announces the same situation — a
-/// `cas WARNING: ... two or more servers share the same UDP port` from
-/// `rsrv` — but PVA has no equivalent on either side of the wire, so a
-/// silently shared search port is invisible to the process that shared it.
-/// The only positive evidence of exclusive ownership is a client-side
-/// listing (`pvxlist`) that sees exactly the expected server.
-///
-/// A wildcard socket also joins `config`'s beacon groups and reads the
-/// interface map here, as pvxs's `UDPCollector` does in the `Server`
-/// constructor, so a group SEARCH sent before the responder thread runs is
-/// queued, and a failed interface read fails the bind.
+/// The collector sets `SO_REUSEADDR` + `SO_REUSEPORT` on every port, as pvxs
+/// does (`udp_collector.cpp:136`), so a pvxs client's beacon receiver told
+/// this number co-binds. The cost pvxs accepts too: on a configured number a
+/// second process co-binds without an error, and PVA, unlike CA's `rsrv`
+/// warning, has nothing on the wire to tell either of them. The only positive
+/// evidence of exclusive ownership is a client-side listing (`pvxlist`) that
+/// sees exactly the expected server.
 pub fn bind_udp_search(addr: SocketAddrV4, config: &PvaServerConfig) -> io::Result<SearchSocket> {
-    let socket = bind_udp_search_socket(addr)?;
-    socket.set_read_timeout(Some(UDP_STOP_TICK))?;
-    // pvxs's `UDPCollector` is one wildcard socket that is also the ORIGIN_TAG
-    // channel (`udp_collector.cpp:124-151`). A second wildcard socket on this
-    // port would share its reuse group and take about half the unicast SEARCHes,
-    // so the search socket itself joins the group. A socket bound to one
-    // address cannot receive the group's datagrams, so it does not.
-    #[cfg(not(epics_embedded_target))]
-    let role = if addr.ip().is_unspecified() {
-        epics_base_rs::net::enable_loopback_mcast(socket2::SockRef::from(&socket));
-        #[cfg(any(unix, windows))]
-        epics_base_rs::net::udp_rx::enable(&socket, false)?;
-        Role::Collector(Routing {
-            listeners: search_listeners(&socket, config)?,
-            local_v4: local_v4_addrs(),
-        })
+    bind_udp_search_on(&UdpManager::instance(true), addr, config)
+}
+
+fn bind_udp_search_on(
+    manager: &UdpManager,
+    addr: SocketAddrV4,
+    config: &PvaServerConfig,
+) -> io::Result<SearchSocket> {
+    let listener = if addr.ip().is_unspecified() {
+        ServerInterfaces::resolve(
+            &config.interfaces,
+            &config.beacon_destinations,
+            config.auto_beacon,
+        )?
+        .listen_v4(manager, addr.port())?
     } else {
-        Role::Bound
+        let dests = Dests::Only(vec![IpAddr::V4(*addr.ip())]);
+        manager.on_search(Family::V4, addr.port(), dests, &[])?
     };
-    #[cfg(epics_embedded_target)]
-    let _ = config;
     Ok(SearchSocket {
-        socket,
-        #[cfg(not(epics_embedded_target))]
-        role,
+        listener,
+        ip: *addr.ip(),
     })
 }
 
-/// pvxs's v6 collector on `port`: `[::]` with `IPV6_V6ONLY` at the OS
-/// default, which pvxs never sets (`udp_collector.cpp:124-151`), with the
-/// fanout flags and `IPV6_RECVPKTINFO` pvxs sets on every collector socket,
-/// joined to the v6 groups of `interfaces`. Not the ORIGIN_TAG channel,
-/// which is v4, so it answers what its listeners take and forwards nothing.
-pub(crate) fn bind_udp_search_v6(
-    port: u16,
-    interfaces: &super::search_engine::ServerInterfaces,
-    listen: super::search_engine::V6Listen,
-) -> io::Result<SearchSocket> {
-    #[cfg(not(epics_embedded_target))]
-    {
-        use socket2::{Domain, Protocol, Socket, Type};
-        let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-        let any = SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), port);
-        epics_base_rs::net::PortUse::Shared.bind(
-            &socket,
-            any,
-            epics_base_rs::net::PortOrigin::Configured,
-        )?;
-        for &(group, index) in &interfaces.groups_v6 {
-            if let Err(e) = socket.join_multicast_v6(&group, index) {
-                debug!("join {group}%{index} failed: {e}");
-            }
-        }
-        let socket = UdpSocket::from(socket);
-        #[cfg(any(unix, windows))]
-        epics_base_rs::net::udp_rx::enable(&socket, true)?;
-        socket.set_read_timeout(Some(UDP_STOP_TICK))?;
-        Ok(SearchSocket {
-            socket,
-            role: Role::V6(listen),
-        })
-    }
-    #[cfg(epics_embedded_target)]
-    {
-        let _ = (port, interfaces, listen);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "an embedded build has no v6 UDP",
-        ))
-    }
-}
-
-/// A socket [`bind_udp_search`] or the v6 collector bind bound, with the
-/// listeners that decide which datagrams it answers. Never routed on an
-/// embedded target, whose build has no `socket2`.
+/// The SEARCHes [`bind_udp_search`] listens for, to answer with
+/// [`BlockingPvaServer::serve_udp_search`].
 pub struct SearchSocket {
-    socket: UdpSocket,
-    #[cfg(not(epics_embedded_target))]
-    role: Role,
-}
-
-/// What a [`SearchSocket`] is to pvxs.
-#[cfg(not(epics_embedded_target))]
-enum Role {
-    /// Bound to one address: answers what arrives.
-    Bound,
-    /// The v4 collector, also the ORIGIN_TAG channel: joined to
-    /// `224.0.0.128` on loopback, so a unicast SEARCH is forwarded to the
-    /// group and every local PVA server answers it, as in the tokio backend.
-    Collector(Routing),
-    /// The v6 collector.
-    V6(super::search_engine::V6Listen),
-}
-
-/// The collector's listeners, and the origin-locality set of a tagged
-/// datagram (pvxs `ifinfo.byAddr`).
-#[cfg(not(epics_embedded_target))]
-struct Routing {
-    listeners: SearchListeners,
-    local_v4: std::collections::HashSet<Ipv4Addr>,
+    pub(super) listener: SearchListener,
+    ip: Ipv4Addr,
 }
 
 impl SearchSocket {
-    /// Whether a datagram's destination is read off the socket.
-    fn pktinfo(&self) -> bool {
-        #[cfg(not(epics_embedded_target))]
-        return !matches!(self.role, Role::Bound);
-        #[cfg(epics_embedded_target)]
-        return false;
-    }
-
-    /// The bound address, the port to read back when 0 was asked for.
+    /// The address listened on, at the collector's port: the number to read
+    /// back when 0 was asked for.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.socket.local_addr()
+        Ok(SocketAddr::from((self.ip, self.listener.port())))
     }
 }
 
 /// `SO_SNDBUF × TCP_TX_LIMIT_MULT` for an accepted socket — the byte cap
 /// pvxs applies to a connection's queued TX (`tcp_tx_limit`,
-/// `serverconn.cpp:20,61`). Raw `libc` rather than `socket2` for the same
-/// RTEMS reason as [`bind_udp_search`]; on a failed read the connection is
+/// `serverconn.cpp:20,61`). Raw `libc` rather than `socket2`, which does not
+/// build for RTEMS; on a failed read the connection is
 /// served under [`TX_LIMIT_FALLBACK`] instead of refused as pvxs does.
 #[cfg(unix)]
 pub(super) fn tx_limit_bytes(stream: &TcpStream) -> usize {
@@ -1324,268 +1240,27 @@ pub(super) fn tx_limit_bytes(_stream: &TcpStream) -> usize {
     TX_LIMIT_FALLBACK
 }
 
-#[cfg(unix)]
-fn set_reuse_opt(fd: std::os::fd::RawFd, opt: libc::c_int) -> io::Result<()> {
-    let one: libc::c_int = 1;
-    // SAFETY: `fd` is a valid open socket; `one` outlives the call; the size
-    // matches a `c_int` option value.
-    let rc = unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            opt,
-            &one as *const libc::c_int as *const libc::c_void,
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn bind_udp_search_socket(addr: SocketAddrV4) -> io::Result<UdpSocket> {
-    use std::os::fd::AsRawFd;
-    let socket = UdpSocket::from(epics_base_rs::runtime::socket::os_socket(
-        libc::AF_INET,
-        libc::SOCK_DGRAM,
-        libc::IPPROTO_UDP,
-    )?);
-    let fd = socket.as_raw_fd();
-    // The wildcard socket is the ORIGIN_TAG channel: it takes only the group it
-    // joins, from the first datagram on.
-    #[cfg(not(epics_embedded_target))]
-    if addr.ip().is_unspecified() {
-        epics_base_rs::net::deny_unjoined_multicast(socket2::SockRef::from(&socket));
-    }
-    // Build sockaddr_in via zeroed to avoid touching platform-specific fields
-    // (`sin_len`/`sin_zero`); s_addr and sin_port are network byte order.
-    // SAFETY: `sockaddr_in` is a plain-old-data C struct; all-zero is a valid
-    // initial value.
-    let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    sin.sin_family = libc::AF_INET as libc::sa_family_t;
-    sin.sin_port = addr.port().to_be();
-    sin.sin_addr = libc::in_addr {
-        s_addr: u32::from(*addr.ip()).to_be(),
-    };
-    bind_fanout(
-        addr.port(),
-        PortOrigin::Configured,
-        || {
-            set_reuse_opt(fd, libc::SO_REUSEADDR)?;
-            set_reuse_opt(fd, libc::SO_REUSEPORT)
-        },
-        || {
-            // SAFETY: `sin` is a fully-initialized sockaddr_in; the length is exact.
-            let rc = unsafe {
-                libc::bind(
-                    fd,
-                    &sin as *const libc::sockaddr_in as *const libc::sockaddr,
-                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-                )
-            };
-            if rc != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        },
-    )?;
-    Ok(socket)
-}
-
-#[cfg(not(unix))]
-fn bind_udp_search_socket(addr: SocketAddrV4) -> io::Result<UdpSocket> {
-    // The same fanout as the Unix arm: on WIN32
-    // `epicsSocketEnableAddressUseForDatagramFanout` is `SO_REUSEADDR`
-    // (`osdSockAddrReuse.cpp`), and a plain bind refuses a second server.
-    use epics_base_rs::net::{PortOrigin, PortUse};
-    use socket2::{Domain, Protocol, Socket, Type};
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    PortUse::Shared.bind(&socket, addr.into(), PortOrigin::Configured)?;
-    Ok(socket.into())
-}
-
-/// Receive one datagram, with the `(destination, interface index)` of its
-/// arrival (`udp_rx`) — what pvxs reads to tell a forward from a
-/// direct datagram (`origin = Forwarded` at `udp_collector.cpp:278`; any other
-/// `CMD_ORIGIN_TAG` is ignored, `:522`) and which listener takes it.
+/// Answer the SEARCHes `listener` is sent until its deliveries end, while
+/// `replier` names who answers: before that each is read and dropped, as
+/// pvxs's collector reads from its bind and its server listens only from
+/// `Server::Pvt::start` (`server.cpp:555-599`).
 ///
-/// Only a collector asked for it ([`bind_udp_search`]); a datagram with none
-/// is read as the group's, so a tag sent to the unicast port is honoured
-/// there.
-fn recv_search_datagram(
-    socket: &UdpSocket,
-    buf: &mut [u8],
-    pktinfo: bool,
-) -> io::Result<(usize, SocketAddr, Option<(IpAddr, u32)>)> {
-    #[cfg(all(not(epics_embedded_target), any(unix, windows)))]
-    if pktinfo {
-        let d = epics_base_rs::net::udp_rx::recv(socket, buf)?;
-        return Ok((d.len, d.src, d.dest.map(|dest| (dest, d.ifindex))));
-    }
-    let _ = pktinfo;
-    let (len, src) = socket.recv_from(buf)?;
-    Ok((len, src, None))
-}
-
-/// Send a SEARCH reply from `socket`, pinned on Linux as `reply_pin` says.
-fn send_search_reply(
-    socket: &UdpSocket,
-    bytes: &[u8],
-    dest: SocketAddr,
-    iface_ip: Option<Ipv4Addr>,
-) -> io::Result<usize> {
-    #[cfg(target_os = "linux")]
-    if let Some((dest, src)) = super::search_engine::reply_pin(dest, iface_ip) {
-        return super::search_engine::send_from_v4(socket, bytes, dest, src);
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = iface_ip;
-    socket.send_to(bytes, dest)
-}
-
-/// Read UDP SEARCHes on one socket until `shutdown` is set, answering them
-/// while `replier` names who answers: before that it only forwards a local
-/// unicast one, as pvxs's collector does between its bind and `Server::start`.
-///
-/// The decode is [`process_search_datagram`] — the same function the hosted
-/// responder drives, moved onto neutral ground by stage D part 1 — so replies
-/// are byte-identical between the two drivers, including the
+/// The decode is [`answer_search`], the one the hosted responder drives, so
+/// replies are byte-identical between the two drivers, including the
 /// `MustReply`-with-no-matches reply that lets `pvlist` see this server at all.
-/// This loop owns only the socket: recv, filter, decode, send.
-///
-/// Two arguments the hosted responder computes per NIC are fixed here, because
-/// there is one wildcard socket and not a bundle:
-///
-/// * `reply_iface_ip` — `UNSPECIFIED` for what arrives on the socket, so the
-///   decode resolves `iface_hint` to `None` and the OS routes. For a datagram
-///   peeled out of an ORIGIN_TAG prefix it is the tag's address, and the reply
-///   leaves with that source address ([`send_search_reply`]).
-/// * `origin` — `Direct` for what arrives on the socket, `FromOriginTag` for a
-///   datagram peeled out of an ORIGIN_TAG prefix. A [`SearchSocket`] is joined
-///   to the group, so it receives the tagged copies of its own forwards.
 pub(super) fn handle_udp_search_blocking<'r>(
-    socket: SearchSocket,
+    mut listener: SearchListener,
     ignore_addrs: &[(IpAddr, u16)],
-    udp_port: u16,
     replier: impl Fn() -> Option<&'r SearchReplier>,
-    shutdown: &AtomicBool,
 ) -> PvaResult<()> {
-    // Every datagram parks this thread on the decode, and nothing here enters
-    // a runtime, so whether it may park is asked once, here.
     let park = ParkToken::here().ok_or_else(|| {
         PvaError::Protocol("blocking UDP responder: thread is inside an async runtime".into())
     })?;
-    let want_pktinfo = socket.pktinfo();
-    #[cfg(not(epics_embedded_target))]
-    let SearchSocket { socket, role } = socket;
-    #[cfg(epics_embedded_target)]
-    let SearchSocket { socket } = socket;
     let _ = enter_ioc_thread(PVA_UDP_PRIORITY);
-    let mut buf = vec![0u8; UDP_RECV_BUF];
-
-    while !shutdown.load(Ordering::Acquire) {
-        let (len, src, pktinfo) = match recv_search_datagram(&socket, &mut buf, want_pktinfo) {
-            Ok(v) => v,
-            // The stop tick fired; nothing arrived. Re-check the flag.
-            Err(ref e) if is_socket_timeout(e.kind()) => continue,
-            // Every other recv error is logged and skipped, with no
-            // classification — byte-for-byte the hosted responder's rule
-            // (`udp.rs`, `Err(e) => { debug!("udp recv error: {e}"); continue; }`).
-            // A datagram socket's errors describe a *peer*, not us: an earlier
-            // reply drawing an ICMP port-unreachable surfaces here as
-            // ECONNREFUSED long after that peer is gone. Ending the loop on one
-            // would let any client kill this server's discovery by closing its
-            // port at the right moment, and would make the two drivers disagree
-            // about what a recv error means.
-            Err(e) => {
-                debug!(error = %e, "blocking UDP responder: recv error");
-                continue;
-            }
-        };
-        if !filter_inbound(src, ignore_addrs) {
-            continue;
-        }
-
-        #[cfg(not(epics_embedded_target))]
-        let routed = match &role {
-            Role::Collector(r) => {
-                let v4 = pktinfo.and_then(|(dest, index)| match dest {
-                    IpAddr::V4(dest) => Some((dest, index)),
-                    IpAddr::V6(_) => None,
-                });
-                r.listeners.route(&buf[..len], &r.local_v4, v4)
-            }
-            Role::V6(listen) if !listen.takes(src, pktinfo.map(|(dest, _)| dest)) => None,
-            Role::Bound | Role::V6(_) => {
-                Some((&buf[..len], Ipv4Addr::UNSPECIFIED, Origin::Direct, false))
-            }
-        };
-        // An embedded build has no ORIGIN_TAG, so nothing asks where it arrived.
-        #[cfg(epics_embedded_target)]
-        let _ = pktinfo;
-        #[cfg(epics_embedded_target)]
-        let routed = Some((&buf[..len], Ipv4Addr::UNSPECIFIED, Origin::Direct, false));
-        let Some((frame, reply_iface_ip, origin, forward)) = routed else {
-            continue;
-        };
-
-        // The decode's only suspension point is the source name lookup.
-        let outputs = park.block_on(process_search_datagram(
-            replier(),
-            forward,
-            udp_port,
-            frame,
-            src,
-            reply_iface_ip,
-            origin,
-        ));
-
-        for out in outputs {
-            match out {
-                SearchOutput::Reply {
-                    dest,
-                    bytes,
-                    iface_hint,
-                } => {
-                    if let Err(e) = send_search_reply(&socket, &bytes, dest, iface_hint) {
-                        debug!(%dest, error = %e, "blocking UDP SEARCH reply send failed");
-                    }
-                }
-                // Produced only for the collector, and then the socket is a
-                // member of the group, so the send loops back into this
-                // responder and every local peer.
-                SearchOutput::OriginTagForward { dest, bytes } => {
-                    if let Err(e) = socket.send_to(&bytes, dest) {
-                        debug!(%dest, error = %e, "blocking UDP ORIGIN_TAG forward failed");
-                    }
-                }
-            }
-        }
+    while let Some(search) = park.block_on(listener.recv()) {
+        answer_search(&listener, &search, ignore_addrs, replier());
     }
     Ok(())
-}
-
-/// The collector's listeners for `config`, with its beacon groups joined on
-/// `socket` — the tokio backend's `bind_udp` plan on one wildcard socket.
-#[cfg(not(epics_embedded_target))]
-fn search_listeners(socket: &UdpSocket, config: &PvaServerConfig) -> io::Result<SearchListeners> {
-    let interfaces = ServerInterfaces::resolve(
-        &config.interfaces,
-        &config.beacon_destinations,
-        config.auto_beacon,
-    )?;
-    let sock = socket2::SockRef::from(socket);
-    for &(group, iface) in &interfaces.groups {
-        if let Err(e) = sock.join_multicast_v4(&group, &iface) {
-            debug!("join {group}@{iface} failed: {e}");
-        }
-    }
-    Ok(SearchListeners::new(
-        &interfaces,
-        &epics_base_rs::net::IfaceMap::new()?.all(),
-    ))
 }
 
 #[cfg(test)]
@@ -1599,16 +1274,21 @@ pub(super) mod tests {
     use crate::pvdata::encode::encode_type_desc;
     use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
     use crate::server_native::search::build_search_response_proto;
+    use crate::server_native::source::{ChannelSource, MonitorStream, OpError};
     use crate::server_native::{SharedPV, SharedSource};
     use epics_base_rs::runtime::blocking_io::circuit_roster;
+    use epics_base_rs::runtime::blocking_io::is_socket_timeout;
     use epics_base_rs::runtime::task::spawn_dedicated_thread;
     use epics_base_rs::runtime::worker_pool::SetLease;
+    use epics_base_rs::types::RecordName;
     use source_guard::{Comments, production};
     use std::io::{Cursor, Read, Write};
     use std::net::IpAddr;
+    use std::net::UdpSocket;
     use std::sync::LazyLock;
     use std::task::{Context, Poll, Waker};
     use std::thread;
+    use std::time::Duration;
     use std::time::Instant;
 
     /// A process-lifetime pool the pump and connection tests borrow their
@@ -1886,6 +1566,7 @@ pub(super) mod tests {
             let client = TestClient::connect(addr);
             let (server_sock, peer) = listener.accept().expect("accept");
             let (lease, reader_worker, writer_worker) = lease_pumps();
+            let claims = Arc::new(Claims::new(source.clone()));
             let conn = tokio::spawn(async move {
                 // Hold the set's lease until the connection — and the two pump
                 // jobs its guards join before `serve_connection_blocking`
@@ -1909,6 +1590,7 @@ pub(super) mod tests {
                         writer_reactor: crate::test_reactor(),
                         liveness_clock,
                         local_port: 5075,
+                        claims,
                     },
                     &registry,
                 )
@@ -2265,6 +1947,7 @@ pub(super) mod tests {
                 writer_reactor: crate::test_reactor(),
                 liveness_clock: LivenessClock::System,
                 local_port: 5075,
+                claims: Arc::new(Claims::new(test_source())),
             },
             &ConnRegistry::new(),
         )
@@ -3778,7 +3461,9 @@ pub(super) mod tests {
             PVA_UDP_PRIORITY,
             StackSizeClass::Medium,
             move || {
-                responding.serve_udp_search(socket).expect("UDP responder");
+                responding
+                    .serve_udp_search(socket, &harness_reactor())
+                    .expect("UDP responder");
             },
         )
         .expect("UDP responder thread spawned");
@@ -3804,31 +3489,13 @@ pub(super) mod tests {
             PVA_UDP_PRIORITY,
             StackSizeClass::Medium,
             move || {
-                responding.serve_udp_search(socket).expect("UDP responder");
+                responding
+                    .serve_udp_search(socket, &harness_reactor())
+                    .expect("UDP responder");
             },
         )
         .expect("UDP responder thread spawned");
         (server, accept, udp)
-    }
-
-    /// [`start_udp_responder_on`] with the local address set the responder
-    /// checks a tag against given, not enumerated.
-    #[cfg(target_os = "linux")]
-    #[allow(clippy::type_complexity)]
-    fn start_udp_responder_with_locals(
-        mut socket: SearchSocket,
-        config: PvaServerConfig,
-        locals: &[Ipv4Addr],
-    ) -> (
-        Arc<BlockingPvaServer>,
-        thread::JoinHandle<()>,
-        thread::JoinHandle<()>,
-    ) {
-        let Role::Collector(routing) = &mut socket.role else {
-            panic!("a wildcard socket routes");
-        };
-        routing.local_v4 = locals.iter().copied().collect();
-        start_udp_responder_on(socket, config)
     }
 
     fn wildcard_search_socket(config: &PvaServerConfig) -> (SearchSocket, u16) {
@@ -3844,16 +3511,6 @@ pub(super) mod tests {
     #[test]
     fn the_origin_tag_group_is_joined_when_the_bind_returns() {
         let (socket, port) = wildcard_search_socket(&isolated_config());
-        // Another process on the host may hold the group and make a wildcard
-        // socket receive it anyway; this socket's own membership is what the
-        // kernel option below shows.
-        #[cfg(target_os = "linux")]
-        assert!(
-            !socket2::SockRef::from(&socket.socket)
-                .multicast_all_v4()
-                .expect("IP_MULTICAST_ALL"),
-            "the search socket must take only the groups it joined"
-        );
         let client = SearchClient::new();
         socket2::SockRef::from(&client.0)
             .set_multicast_if_v4(&Ipv4Addr::LOCALHOST)
@@ -3896,13 +3553,15 @@ pub(super) mod tests {
         stop_all(&server, accept, udp);
     }
 
-    /// Two servers on one port: the one the kernel hands the unicast datagram
-    /// forwards it to the group, so both answer. Without the forward only the
-    /// recipient replies, and a client of the other server never hears it.
+    /// Two servers on one port in two processes, each with a collector of
+    /// its own: the one the kernel hands the unicast datagram forwards it to
+    /// the group, so both answer. Without the forward only the recipient
+    /// replies, and a client of the other server never hears it.
     #[test]
     fn a_unicast_search_reaches_every_server_sharing_the_port() {
         let (first, port) = wildcard_search_socket(&isolated_config());
-        let second = bind_udp_search(
+        let second = bind_udp_search_on(
+            &UdpManager::instance(false),
             SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port),
             &isolated_config(),
         )
@@ -4104,15 +3763,23 @@ pub(super) mod tests {
     }
 
     /// The reply to a tagged SEARCH leaves with the tag's address as its
-    /// source (`udp_collector.cpp:514-518`). `127.0.0.2` is local to every
-    /// Linux host and is not what the route to `127.0.0.1` would pick.
+    /// source (`udp_collector.cpp:514-518`). A local address off loopback is
+    /// not what the route to `127.0.0.1` picks; a host with none has nothing
+    /// to tell apart.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_reply_to_a_tagged_search_comes_from_the_tag_address() {
-        let tag = Ipv4Addr::new(127, 0, 0, 2);
+        let Some(tag) = epics_base_rs::net::IfaceMap::new()
+            .expect("the interface list")
+            .all()
+            .into_iter()
+            .map(|i| i.ip)
+            .find(|ip| !ip.is_loopback())
+        else {
+            return;
+        };
         let (socket, port) = wildcard_search_socket(&isolated_config());
-        let (server, accept, udp) =
-            start_udp_responder_with_locals(socket, isolated_config(), &[tag]);
+        let (server, accept, udp) = start_udp_responder_on(socket, isolated_config());
         let client = group_client();
         let codec = PvaCodec { big_endian: false };
         let mut datagram = PvaCodec::build_origin_tag_prefix(tag).to_vec();
@@ -4144,55 +3811,11 @@ pub(super) mod tests {
         stop_all(&server, accept, udp);
     }
 
-    /// A pinned reply leaves with the pinned source address, an unpinned one
-    /// with whatever the route gives; `127.0.0.2` is not what the route to
-    /// `127.0.0.1` picks.
-    #[cfg(target_os = "linux")]
+    /// pvxs binds no socket to one address: a listener on it takes the copy
+    /// of a unicast SEARCH the collector forwards through the group under
+    /// that address's tag (`udp_collector.cpp:385-396`, `:451`).
     #[test]
-    fn a_pinned_search_reply_carries_the_pinned_source_address() {
-        let sender = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("sender bind");
-        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("client bind");
-        client
-            .set_read_timeout(Some(RETIRE_BOUND))
-            .expect("client read timeout");
-        let to = client.local_addr().expect("client addr");
-        let mut buf = [0u8; 8];
-
-        send_search_reply(&sender, b"pinned", to, Some(Ipv4Addr::new(127, 0, 0, 2)))
-            .expect("pinned send");
-        let (n, from) = client.recv_from(&mut buf).expect("pinned reply");
-        assert_eq!(&buf[..n], b"pinned");
-        assert_eq!(from.ip(), IpAddr::from(Ipv4Addr::new(127, 0, 0, 2)));
-
-        send_search_reply(&sender, b"routed", to, None).expect("unpinned send");
-        let (n, from) = client.recv_from(&mut buf).expect("unpinned reply");
-        assert_eq!(&buf[..n], b"routed");
-        assert_eq!(from.ip(), IpAddr::from(Ipv4Addr::LOCALHOST));
-    }
-
-    /// No `ParkToken` is taken under a runtime, so a responder started inside
-    /// one returns before it reads a datagram.
-    #[cfg(tokio_backend)]
-    #[test]
-    fn a_responder_inside_a_runtime_returns_before_its_first_datagram() {
-        let config = isolated_config();
-        let socket = bind_udp_search(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), &config)
-            .expect("bind the blocking search socket");
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .unwrap();
-        let _entered = rt.enter();
-        let stop = AtomicBool::new(false);
-        let res = handle_udp_search_blocking(socket, &[], 0, || None, &stop);
-        assert!(matches!(res, Err(PvaError::Protocol(_))), "{res:?}");
-    }
-
-    /// A socket bound to one address cannot receive the group, so it does not
-    /// forward: a unicast-flagged SEARCH is answered directly, not lost to a
-    /// forward nobody receives.
-    #[test]
-    fn a_socket_bound_to_one_address_answers_a_unicast_search_directly() {
+    fn a_listener_on_one_address_answers_a_unicast_search_to_it() {
         let (server, search_addr, accept, udp) = start_udp_responder(isolated_config());
         let client = SearchClient::new();
         let codec = PvaCodec { big_endian: false };
@@ -4204,6 +3827,186 @@ pub(super) mod tests {
         let header = PvaHeader::decode(&mut Cursor::new(&reply)).expect("reply header");
         assert_eq!(header.command, Command::SearchResponse.code());
         stop_all(&server, accept, udp);
+    }
+
+    /// The blocking responder answers as the hosted one does: a name found
+    /// later sends nothing when found, and is answered by its next SEARCH.
+    #[test]
+    fn a_name_found_later_is_answered_by_its_next_search() {
+        use crate::server_native::search::held::HeldSource;
+        let socket = bind_udp_search(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            &isolated_config(),
+        )
+        .expect("bind the blocking search socket");
+        let search_addr = socket.local_addr().expect("search addr");
+        let source = Arc::new(HeldSource::default());
+        let replier = SearchReplier {
+            claims: Arc::new(Claims::new(source.clone())),
+            reactor: harness_reactor(),
+            tcp_port: 5075,
+            guid: [0; 12],
+            protocol: "tcp",
+        };
+        let stop = socket.listener.stop();
+        let responder = thread::spawn(move || {
+            handle_udp_search_blocking(socket.listener, &[], || Some(&replier))
+        });
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("requester bind");
+        let reply_port = client.local_addr().expect("requester addr").port();
+        let search = |entries: &[(u32, &str)]| {
+            let frame = PvaCodec { big_endian: false }.build_search_batch(
+                1,
+                entries,
+                [127, 0, 0, 1],
+                reply_port,
+                true,
+            );
+            client.send_to(&frame, search_addr).expect("requester send");
+        };
+        let reply_within = |within: Duration| {
+            client.set_read_timeout(Some(within)).expect("read timeout");
+            let mut buf = [0u8; 1500];
+            let (n, _) = client.recv_from(&mut buf).ok()?;
+            let (frame, _) = crate::decode::try_parse_frame(&buf[..n]).unwrap().unwrap();
+            Some(crate::decode::decode_search_response(&frame).unwrap().cids)
+        };
+
+        search(&[(1, "A"), (2, "HOLD:X")]);
+        assert_eq!(reply_within(RETIRE_BOUND), Some(vec![1]));
+        assert_eq!(source.waiting(), 0);
+        source.release.send_replace(true);
+        search(&[(2, "HOLD:X")]);
+        assert_eq!(reply_within(RETIRE_BOUND), Some(vec![2]));
+        assert_eq!(source.asks(b"HOLD:X"), 2);
+
+        drop(stop);
+        responder
+            .join()
+            .expect("the responder thread")
+            .expect("the responder ends at the stop");
+    }
+
+    /// A responder started inside a runtime returns before it reads a
+    /// SEARCH, where parking on its queue would panic.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_responder_inside_a_runtime_returns_before_its_first_search() {
+        let config = isolated_config();
+        let socket = bind_udp_search(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), &config)
+            .expect("bind the blocking search socket");
+        let server = BlockingPvaServer::bind((Ipv4Addr::LOCALHOST, 0), test_source(), config)
+            .expect("bind the blocking PVA server");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let res = rt.block_on(async { server.serve_udp_search(socket, &crate::test_reactor()) });
+        assert!(matches!(res, Err(PvaError::Protocol(_))), "{res:?}");
+    }
+
+    /// Claims every name, and shuts its server down while it looks up "STOP".
+    #[derive(Default)]
+    pub(crate) struct StopsOnSearch {
+        pub(crate) stop: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    }
+
+    impl ChannelSource for StopsOnSearch {
+        fn list_pvs(&self) -> Vec<RecordName> {
+            Vec::new()
+        }
+        async fn has_pv(&self, _name: &[u8]) -> bool {
+            false
+        }
+        async fn searchable_from(&self, name: &[u8], _requester: SocketAddr) -> bool {
+            if name == b"STOP"
+                && let Some(stop) = self.stop.get()
+            {
+                stop();
+            }
+            true
+        }
+        async fn get_introspection(&self, _name: &[u8]) -> Option<FieldDesc> {
+            None
+        }
+        async fn get_value(&self, _name: &[u8]) -> Option<PvField> {
+            None
+        }
+        async fn put_value(&self, _name: &[u8], _value: PvField) -> Result<(), OpError> {
+            Err("read-only".into())
+        }
+        async fn is_writable(&self, _name: &[u8]) -> bool {
+            false
+        }
+        async fn subscribe(&self, _name: &[u8]) -> Option<MonitorStream<PvField>> {
+            None
+        }
+    }
+
+    /// A SEARCH still queued when the server built by `bind` shuts down goes
+    /// unanswered: the port it would advertise no longer accepts.
+    pub(crate) fn assert_a_search_queued_at_shutdown_is_not_answered<S: Send + Sync + 'static>(
+        bind: impl FnOnce(DynSource) -> Arc<S>,
+        shutdown: fn(&S),
+        serve_udp_search: fn(&S, SearchSocket, &Reactor) -> PvaResult<()>,
+    ) {
+        let config = isolated_config();
+        let socket = bind_udp_search(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), &config)
+            .expect("bind the blocking search socket");
+        let search_addr = socket.local_addr().expect("search addr");
+        let source = Arc::new(StopsOnSearch::default());
+        let server = bind(source.clone());
+        let stopping = Arc::downgrade(&server);
+        let _ = source.stop.set(Box::new(move || {
+            if let Some(server) = stopping.upgrade() {
+                shutdown(&server);
+            }
+        }));
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("requester bind");
+        let reply_port = client.local_addr().expect("requester addr").port();
+        for (cid, name) in [(1, "STOP"), (2, "A")] {
+            let frame = PvaCodec { big_endian: false }.build_search_batch(
+                1,
+                &[(cid, name)],
+                [127, 0, 0, 1],
+                reply_port,
+                true,
+            );
+            client.send_to(&frame, search_addr).expect("requester send");
+        }
+        eventually("both SEARCHes are queued", || socket.listener.queued() == 2);
+        let responding = server.clone();
+        let responder =
+            thread::spawn(move || serve_udp_search(&responding, socket, &harness_reactor()));
+        eventually("shutdown ends the responder", || responder.is_finished());
+        responder
+            .join()
+            .expect("the responder thread")
+            .expect("the responder ends at the shutdown");
+        client.set_nonblocking(true).expect("nonblocking requester");
+        let mut answered = Vec::new();
+        let mut buf = [0u8; 1500];
+        while let Ok((n, _)) = client.recv_from(&mut buf) {
+            let (frame, _) = crate::decode::try_parse_frame(&buf[..n]).unwrap().unwrap();
+            answered.extend(crate::decode::decode_search_response(&frame).unwrap().cids);
+        }
+        assert!(
+            !answered.contains(&2),
+            "answered after shutdown: {answered:?}"
+        );
+    }
+
+    #[test]
+    fn a_search_queued_at_shutdown_is_not_answered() {
+        assert_a_search_queued_at_shutdown_is_not_answered(
+            |source| {
+                Arc::new(
+                    BlockingPvaServer::bind((Ipv4Addr::LOCALHOST, 0), source, isolated_config())
+                        .expect("bind the blocking PVA server"),
+                )
+            },
+            BlockingPvaServer::shutdown,
+            BlockingPvaServer::serve_udp_search,
+        );
     }
 
     /// pvxs throws out of the `Server` constructor when the collector cannot
@@ -4479,28 +4282,19 @@ pub(super) mod tests {
         );
     }
 
-    /// The stop seam. Nothing wakes the responder — it is parked in
-    /// `recv_from` — so the read timeout is the only thing that returns it to
-    /// the flag. A regression that drops or lengthens the timeout leaves a
-    /// thread alive after `shutdown`, and this is where that surfaces.
-    ///
-    /// Both durations below are absolute, deliberately **not** expressed in
-    /// [`UDP_STOP_TICK`]. Written as `UDP_STOP_TICK * 2` the settle sleep moves
-    /// with the constant under test, so lengthening the tick to 30 s lands the
-    /// shutdown exactly on a timeout boundary and the test still passes — it
-    /// pins the loop's shape but not its latency. Absolute numbers make the
-    /// mutation visible.
+    /// The stop seam. Nothing arrives, so the responder waits on its queue
+    /// and only `shutdown` ending the listener's deliveries returns it. A
+    /// regression that leaves the deliveries running leaves a thread alive
+    /// after `shutdown`, and this is where that surfaces.
     #[test]
     fn shutdown_retires_the_udp_responder_without_a_datagram() {
-        /// Long enough that the responder is provably parked mid-`recv_from`,
-        /// short enough to be nowhere near a lengthened tick's boundary.
+        /// Long enough that the responder is provably waiting on its queue.
         const SETTLE: Duration = Duration::from_millis(500);
-        /// Generous against scheduler noise, still an order of magnitude below
-        /// any tick a regression would plausibly introduce.
+        /// Generous against scheduler noise.
         const RETIRE_WITHIN: Duration = Duration::from_secs(2);
 
         let (server, _search_addr, accept, udp) = start_udp_responder(isolated_config());
-        // Deliberately send nothing: the loop must be parked in `recv_from`,
+        // Deliberately send nothing: the loop must be waiting on its queue,
         // not returning through the top on its own.
         thread::sleep(SETTLE);
         assert!(!udp.is_finished(), "the responder must still be running");
@@ -4513,15 +4307,16 @@ pub(super) mod tests {
         let elapsed = t0.elapsed();
         assert!(
             elapsed < RETIRE_WITHIN,
-            "the responder must retire within one stop tick, not on the next datagram \
+            "the responder must retire at the stop, not on the next datagram \
              (took {elapsed:?})"
         );
         udp.join().expect("UDP thread joined");
         stop_and_join(&server, accept);
     }
 
-    /// An ephemeral search port takes a fanout co-bind, as a pvxs client's
-    /// beacon receiver on that port needs (`client.cpp:641-642`).
+    /// An ephemeral search port takes a fanout co-bind, as another
+    /// process's pvxs client beacon receiver on that port needs
+    /// (`client.cpp:641-642`).
     #[test]
     fn an_ephemeral_search_port_takes_a_fanout_co_bind() {
         let first = bind_udp_search(
@@ -4532,7 +4327,8 @@ pub(super) mod tests {
         let port = first.local_addr().expect("addr").port();
         assert_ne!(port, 0, "an ephemeral bind resolves the port");
 
-        bind_udp_search(
+        bind_udp_search_on(
+            &UdpManager::instance(false),
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
             &isolated_config(),
         )

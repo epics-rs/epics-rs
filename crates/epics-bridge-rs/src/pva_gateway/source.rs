@@ -8,7 +8,7 @@
 //! through a per-entry tokio broadcast channel so multiple downstream
 //! clients share one upstream subscription.
 
-// RTEMS-EXEC-MODEL-ALLOW(25): checked to pass on the exec backend under
+// RTEMS-EXEC-MODEL-ALLOW(24): checked to pass on the exec backend under
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
 // --features pva-gateway` (the gateway's spawns/timers ride the runtime::task
 // seam; 678 run, 678 passed on this tree). The default exec-backend gate omits
@@ -16,7 +16,6 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::hash::Hash;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -37,15 +36,17 @@ use epics_pva_rs::error::PvaError;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, RpcReply};
 use epics_pva_rs::server::native_source::AcfCell;
 use epics_pva_rs::server_native::source::{
-    AccessChecked, ChannelContext, ChannelControl, ChannelSource, MonitorStream, OpError, PutSink,
-    SourceRead,
+    AccessChecked, ChannelContext, ChannelControl, ChannelSource, FlatRead, MonitorStream, OpError,
+    PutSink, SourceRead,
 };
 
-use super::channel_cache::{AbortOnDrop, ChannelCache, Delivery};
+use super::channel_cache::{ChannelCache, Subscribed};
+use super::error::GwError;
 use crate::acf_inp::{InpClient, PolicyPublisher};
+use crate::match_lane::{LaneSearch, SearchLane};
 use crate::putlog::PutLog;
 use crate::pvlist::{PolicyHost, PvList, PvListMatch};
-use epics_pva_rs::server_native::{MonitorRing, SquashTail};
+use epics_pva_rs::server_native::{MonitorRing, SearchContext, SquashTail};
 
 /// An upstream GET as the downstream framing
 /// contract sees it: the value plus the leaves the UPSTREAM marked.
@@ -63,125 +64,28 @@ fn upstream_read(read: MarkedRead) -> SourceRead {
     }
 }
 
-/// Raw upstream MONITOR DATA body bytes flowing through the
-/// per-entry broadcast channel. `body` is the wire-format
-/// `changed | value | overrun` triplet refcount-shared via `Bytes`.
-#[derive(Debug, Clone)]
-pub struct RawEvent {
-    pub body: bytes::Bytes,
-    pub byte_order: epics_pva_rs::proto::ByteOrder,
-    /// when set, this event signals an upstream descriptor
-    /// change. The body is meaningless under the downstream's
-    /// original INIT descriptor — the downstream wire layer must
-    /// emit `MONITOR FINISH` rather than forwarding the body bytes,
-    /// because they were encoded for the new (incompatible)
-    /// upstream descriptor.
-    pub type_changed: bool,
-    /// The introspection `body` is encoded against; `None` on a boundary.
-    pub intro: Option<Arc<FieldDesc>>,
-}
-
-/// The frame a subscriber gets after the gateway fanout dropped events under
-/// its OWN backpressure (a tokio `broadcast::Lagged`) — a **re-frame** of the
-/// channel's merged snapshot, never the next delta.
-///
-/// pva2pva does not forward a delta across a downstream overflow. The
-/// `MonitorUser` enters overflow and folds every dropped event into one
-/// coalesced element (`moncache.cpp:156-174`):
-///
-/// ```text
-/// overrun |= lastelem->overrun            // upstream overflows
-/// overrun |= changed & lastelem->changed  // downstream overflows
-/// changed |= lastelem->changed            // ACCUMULATE the changed bits
-/// value.copyUnchecked(lastelem->value, lastelem->changed)
-/// ```
-///
-/// The changed BITS accumulate and the VALUES come from the merged element,
-/// so a transition that happened only in a dropped event — an alarm going
-/// MAJOR — still reaches the client. Forwarding the next event's delta
-/// unchanged loses exactly that: the next event marks only ITS OWN leaves, and
-/// on the raw path carries only its own bytes, so the alarm transition is gone
-/// from the wire for good.
-///
-/// The broadcast ring has overwritten the dropped events, so their individual
-/// changed bitsets are unrecoverable — but their EFFECT is not: the channel
-/// cache's `latest` is the merge of every upstream event
-/// ([`crate::pva_gateway::channel_cache::UpstreamEntry::snapshot`], the same whole-structure element a monitor seed
-/// is built from). Re-framing from it delivers every accumulated value with
-/// every leaf marked changed — a superset of pva2pva's accumulated bitset, and
-/// the same values. No transition can be lost, and the subscriber needs no
-/// "next delta is special" state to carry the loss forward.
-///
-/// The overrun bitset flags every leaf: after a drop, any leaf may have taken
-/// an intermediate value the subscriber never saw. That is pva2pva's
-/// `overrun |= changed & lastelem->changed` under a full changed set, and the
-/// conservative direction — it can over-report "you may have missed a value",
-/// never hide a real loss.
-fn reframe_raw_body_after_lag(
-    value: &PvField,
-    desc: &FieldDesc,
-    order: epics_pva_rs::proto::ByteOrder,
-) -> Option<bytes::Bytes> {
-    use epics_pva_rs::proto::BitSet;
-    // pva2pva's "all changed" is the root bit (`elem->changedBitSet->set(0)`,
-    // moncache.cpp:304-312). Our encoder cannot emit bit 0 (it trims to leaves,
-    // as pvxs's `Value::mark` does), so the decodable equivalent is the
-    // canonical FULL leaf set — the identical rule `SourceRead { marked: None }`
-    // frames a seed with. Select every bit, canonicalise to the leaves.
-    let mut all = BitSet::new();
-    for b in 0..desc.total_bits() {
-        all.set(b);
-    }
-    let changed = epics_pva_rs::pvdata::encode::canonical_changed_bitset(desc, &all);
-    if changed.is_empty() {
-        return None;
-    }
-    let mut body = Vec::new();
-    changed.write_into(order, &mut body);
-    epics_pva_rs::pvdata::encode::encode_pv_field_with_bitset(
-        value, desc, &changed, 0, order, &mut body,
-    );
-    // overrun == changed: every leaf of the re-framed structure may have had an
-    // unobserved intermediate value across the dropped range.
-    changed.write_into(order, &mut body);
-    Some(bytes::Bytes::from(body))
-}
-
-/// Lost-leaf paths to record in a cooked [`epics_pva_rs::server_native::source::MonitorUpdate::overrun`] after a
-/// fanout broadcast lag — the port's own loss accounting, mirroring pva2pva
-/// unioning the surviving element's changed leaves into the overrun bitset on
-/// downstream overflow (`overrun |= changed & lastelem->changed`,
-/// epics-base/modules/pva2pva/p2pApp/moncache.cpp:160-168). The cooked gateway
-/// fanout re-encodes the whole value (changed = full selection mask) on every
-/// event, so a dropped intermediate may have moved any leaf; the surviving
-/// snapshot's changed leaves are therefore the value's own leaves, named here
-/// as top-level fields. A non-structure value (no gateway PV produces one)
-/// reports no overrun.
-///
-/// Unlike `reframe_raw_body_after_lag`, which writes into the raw body the
-/// forwarder puts on the wire, this set stays SERVER-SIDE: every cooked MONITOR
-/// DATA frame ends in a hard-empty overrun bitset, as pvxs's does
-/// (`servermon.cpp:174-176`). See `MonitorUpdate::overrun`.
-fn value_overrun_paths(value: &PvField) -> Vec<String> {
-    match value {
-        PvField::Structure(s) => s.fields.iter().map(|(k, _)| k.clone()).collect(),
-        _ => Vec::new(),
-    }
+/// One upstream GET of `name` on `client`, failing with the upstream's error.
+async fn get_upstream(client: &PvaClient, name: &str) -> Result<SourceRead, OpError> {
+    client
+        .pvget_marked(name)
+        .await
+        .map(upstream_read)
+        .map_err(upstream_op_error)
 }
 
 /// The ASG and ASL the gateway's ACF check uses for `name`. With no pvlist,
-/// and for a name the pvlist refuses, that is ca-gateway's implicit
-/// `.* ALLOW`: the `DEFAULT` group at [`PvListMatch::effective_asl`]'s level.
+/// and for a name the pvlist refuses, that is p4p's implicit `.* ALLOW`: the
+/// `DEFAULT` group at the pvlist's default level.
 fn asg_asl(pvlist: Option<&PvList>, name: &[u8]) -> (String, u8) {
     let m = pvlist
         .and_then(|list| list.match_name(name))
         .unwrap_or_else(|| PvListMatch {
             resolved_name: name.into(),
             asg: None,
-            asl: None,
+            asl: super::policy::PVLIST_SYNTAX.default_asl,
             is_alias: false,
         });
-    let asl = m.effective_asl().clamp(0, u8::MAX.into()) as u8;
+    let asl = m.asl.clamp(0, u8::MAX.into()) as u8;
     (m.asg.unwrap_or_else(|| "DEFAULT".to_string()), asl)
 }
 
@@ -449,8 +353,7 @@ impl UpstreamIdentities {
 pub struct GatewayChannelSource {
     cache: Arc<ChannelCache>,
     /// How long a downstream channel creation or monitor waits for its
-    /// upstream channel to connect or deliver a first event. A SEARCH never
-    /// waits (see [`ChannelCache::answer_search`]).
+    /// upstream channel to connect or answer the monitor's INIT.
     pub connect_timeout: Duration,
     /// Per-call timeout for forwarded RPC requests. Configurable so
     /// long-running channelArchiver-style RPCs don't get cut off at
@@ -491,6 +394,56 @@ pub struct GatewayChannelSource {
     /// The ACF and pvlist this source enforces, shared with every source
     /// serving the same downstream ([`Self::share_policy`]).
     policy: Arc<SourcePolicy>,
+    /// What its SEARCHes leave on the lane.
+    searching: Arc<LaneHold>,
+}
+
+/// What a SEARCH finds of the pvlist's decision on a name.
+enum Searched<'a> {
+    /// Forwarded to this upstream name.
+    Upstream(Cow<'a, str>),
+    /// Refused, or not served yet.
+    Refused,
+    /// Not decided: only a match on the list decides it.
+    Undecided,
+}
+
+/// A source's searches on its [`SearchLane`]: the pvlist's match of the
+/// name, then the hold of the upstream channel the match admits, as the
+/// requester's next SEARCH would make it, in the order p4p's `testChannel`
+/// matches and then tests (`p4p/gw.py:370-380`). The hold is made by a task
+/// on the cache's reactor, never on the lane's thread: a thread the busy
+/// workers can keep off the CPU must not hold the lock every admission and
+/// monitor attach waits on.
+struct LaneHold {
+    policy: Arc<SourcePolicy>,
+    cache: Arc<ChannelCache>,
+}
+
+impl LaneHold {
+    fn new(policy: &Arc<SourcePolicy>, cache: &Arc<ChannelCache>) -> Arc<Self> {
+        Arc::new(Self {
+            policy: Arc::clone(policy),
+            cache: Arc::clone(cache),
+        })
+    }
+}
+
+impl LaneSearch for LaneHold {
+    fn search(&self, name: &[u8], host: &PolicyHost) {
+        if let Some(list) = self.policy.pvlist.load_full() {
+            list.match_name_for_host(name, host);
+        }
+        if let Searched::Upstream(_) = self.policy.searched(name, host) {
+            let (policy, cache) = (Arc::clone(&self.policy), Arc::clone(&self.cache));
+            let (name, host) = (name.to_vec(), host.clone());
+            self.cache.reactor().spawn(async move {
+                if let Searched::Upstream(upstream) = policy.searched(&name, &host) {
+                    cache.searched(&upstream);
+                }
+            });
+        }
+    }
 }
 
 /// The one place an upstream client-side failure becomes a downstream
@@ -508,9 +461,20 @@ pub struct GatewayChannelSource {
 ///
 /// Anything else (a timeout, a dropped circuit, a decode error) is OUR
 /// failure, not a forwarded one, and is authored here as a local error.
-fn upstream_op_error(e: epics_pva_rs::error::PvaError) -> OpError {
+pub(super) fn upstream_op_error(e: epics_pva_rs::error::PvaError) -> OpError {
     match e {
         epics_pva_rs::error::PvaError::RemoteError(status) => OpError::remote(status),
+        other => OpError::failed(other.to_string()),
+    }
+}
+
+/// What a downstream monitor whose upstream lookup failed is refused with:
+/// the upstream's own error when its upstream monitor failed to start, as
+/// p4p answers the monitors waiting on a failed upstream setup with it
+/// (`pvxs_gw.cpp:697-719`), else the gateway's.
+fn monitor_refusal(error: GwError) -> OpError {
+    match error {
+        GwError::UpstreamSetup(error) => error,
         other => OpError::failed(other.to_string()),
     }
 }
@@ -529,11 +493,58 @@ struct SourcePolicy {
     /// answered for, the upstream name each forwards to, and the ASG/ASL
     /// of its ACF check. `None` serves every name unchanged.
     pvlist: Arc<ArcSwapOption<PvList>>,
+    /// Where SEARCH and CREATE_CHANNEL admission match `pvlist`.
+    matching: SearchLane,
     /// Type-state-enforced access gate over `acf`, resolving ASG/ASL
     /// through `pvlist` on every check.
     gate: epics_base_rs::server::access_security::AccessGate,
     /// Every ACF reaches the `INP*` watcher here before `acf` takes it.
     publisher: PolicyPublisher,
+    /// Where every change to what `gate` decides is announced.
+    rights: Arc<PolicyRights>,
+}
+
+/// The ACF and pvlist one downstream server enforces (p4p's per-server
+/// `access` and `pvlist`), with the `INP*` watcher that feeds the ACF: one
+/// per server, whether or not it proxies an upstream, shared by every
+/// source proxying for it and by its status PVs.
+#[derive(Clone)]
+pub(crate) struct ServerPolicy {
+    policy: Arc<SourcePolicy>,
+}
+
+/// The one owner of a change to a policy's access decisions: the gate's
+/// version moves first, so a check made after the change misses the gate's
+/// cache, then every cache the policy serves marks the change in its
+/// fan-outs' streams, where a downstream monitor re-checks read access in
+/// order with the frames published around it.
+struct PolicyRights {
+    gate: epics_base_rs::server::access_security::AccessGate,
+    caches: parking_lot::Mutex<Vec<std::sync::Weak<ChannelCache>>>,
+}
+
+impl PolicyRights {
+    fn changed(&self) {
+        self.gate.bump_acl_version();
+        self.caches.lock().retain(|cache| match cache.upgrade() {
+            Some(cache) => {
+                cache.rights_changed();
+                true
+            }
+            None => false,
+        });
+    }
+
+    /// Announce the policy's changes on `cache` from now on.
+    fn serve(&self, cache: &Arc<ChannelCache>) {
+        let mut caches = self.caches.lock();
+        if !caches
+            .iter()
+            .any(|served| std::ptr::eq(served.as_ptr(), Arc::as_ptr(cache)))
+        {
+            caches.push(Arc::downgrade(cache));
+        }
+    }
 }
 
 impl SourcePolicy {
@@ -551,17 +562,23 @@ impl SourcePolicy {
         let pvlist = Arc::new(ArcSwapOption::new(pvlist));
         let gate = Self::build_gate(cell.clone(), Arc::clone(&pvlist));
         let publisher = PolicyPublisher::new(acf);
+        let rights = Arc::new(PolicyRights {
+            gate: gate.clone(),
+            caches: parking_lot::Mutex::default(),
+        });
         if let Some(client) = inputs {
-            let gate = gate.clone();
+            let rights = rights.clone();
             crate::acf_inp::spawn_inp_watcher(reactor, publisher.subscribe(), client, move || {
-                gate.bump_acl_version()
+                rights.changed()
             });
         }
         Self {
             acf: cell,
             pvlist,
+            matching: SearchLane::pva_gateway(),
             gate,
             publisher,
+            rights,
         }
     }
 
@@ -593,21 +610,22 @@ impl SourcePolicy {
             })
             .await;
         if committed {
-            // Monitors compare this generation on every event and re-check
-            // when it moves; without the bump they keep the old policy.
-            self.gate.bump_acl_version();
+            self.rights.changed();
         }
     }
 
     fn set_pvlist(&self, pvlist: Option<Arc<PvList>>) {
         self.pvlist.store(pvlist);
-        self.gate.bump_acl_version();
+        self.rights.changed();
     }
 
-    /// The upstream name `name` forwards to, or `None` when the pvlist
-    /// refuses it to `peer`. Paths that carry no peer match host-less, so
-    /// only global `DENY` rules apply there.
+    /// The upstream name `name` forwards to, or `None` when the gateway or
+    /// the pvlist refuses it to `peer`. Paths that carry no peer match
+    /// host-less, so only global `DENY` rules apply there.
     fn upstream_of<'a>(&self, name: &'a [u8], peer: Option<SocketAddr>) -> Option<Cow<'a, str>> {
+        if !answerable(name) {
+            return None;
+        }
         let pvlist = self.pvlist.load();
         let Some(list) = pvlist.as_deref() else {
             return upstream_name(name).map(Cow::Borrowed);
@@ -616,7 +634,37 @@ impl SourcePolicy {
             Some(host) => list.match_name_for_host(name, &host),
             None => list.match_name(name),
         }?;
-        upstream_name(&m.resolved_name).map(|n| Cow::Owned(n.to_owned()))
+        forwarded(&m)
+    }
+
+    /// What a SEARCH of `name` from `host` finds of the pvlist's decision.
+    fn searched<'a>(&self, name: &'a [u8], host: &PolicyHost) -> Searched<'a> {
+        if !self.publisher.is_served() || !answerable(name) {
+            return Searched::Refused;
+        }
+        let Some(list) = self.pvlist.load_full() else {
+            return upstream_name(name).map_or(Searched::Refused, |name| {
+                Searched::Upstream(Cow::Borrowed(name))
+            });
+        };
+        match list.decided(name, Some(host)) {
+            None => Searched::Undecided,
+            Some(decided) => decided
+                .as_ref()
+                .and_then(forwarded)
+                .map_or(Searched::Refused, Searched::Upstream),
+        }
+    }
+
+    /// [`Self::upstream_of`], matched on [`SearchLane`].
+    async fn admit<'a>(&self, name: &'a [u8], peer: Option<SocketAddr>) -> Option<Cow<'a, str>> {
+        if !answerable(name) {
+            return None;
+        }
+        let Some(list) = self.pvlist.load_full() else {
+            return upstream_name(name).map(Cow::Borrowed);
+        };
+        forwarded(&self.matching.match_name(list, name, peer).await?)
     }
 
     fn upstream_of_op<'a>(
@@ -647,8 +695,17 @@ impl GatewayChannelSource {
         pvlist: Option<Arc<PvList>>,
         inputs: Option<Arc<dyn InpClient>>,
     ) -> Self {
-        let policy = Arc::new(SourcePolicy::new(cache.reactor(), acf, pvlist, inputs));
+        let policy = ServerPolicy::new(cache.reactor(), acf, pvlist, inputs);
+        Self::under(cache, &policy)
+    }
+
+    /// A source over `cache` enforcing `policy`, which the server's other
+    /// sources and status PVs share.
+    pub(crate) fn under(cache: Arc<ChannelCache>, policy: &ServerPolicy) -> Self {
+        let policy = Arc::clone(&policy.policy);
+        policy.rights.serve(&cache);
         let identities = UpstreamIdentities::new(cache.client().clone());
+        let searching = LaneHold::new(&policy, &cache);
         Self {
             cache,
             connect_timeout: Duration::from_secs(5),
@@ -658,6 +715,7 @@ impl GatewayChannelSource {
             subscriber_count: Arc::new(AtomicUsize::new(0)),
             identities,
             policy,
+            searching,
         }
     }
 
@@ -665,6 +723,8 @@ impl GatewayChannelSource {
     /// `INP*` watcher, for a source serving the same downstream.
     pub fn share_policy(mut self, other: &GatewayChannelSource) -> Self {
         self.policy = Arc::clone(&other.policy);
+        self.policy.rights.serve(&self.cache);
+        self.searching = LaneHold::new(&self.policy, &self.cache);
         self
     }
 
@@ -680,13 +740,13 @@ impl GatewayChannelSource {
         self.policy.upstream_of(name, peer)
     }
 
-    /// [`Self::upstream_of`] once the ACF's `INP*` inputs hold their first
+    /// [`SourcePolicy::admit`] once the ACF's `INP*` inputs hold their first
     /// readings (or 4 s pass). C serves no client before `gateAsCa` ends; a
     /// channel admitted earlier would meet CALC rules reading inputs not
     /// yet read, and be refused what the first readings grant.
     async fn admitted<'a>(&self, name: &'a [u8], peer: Option<SocketAddr>) -> Option<Cow<'a, str>> {
         self.policy.publisher.served().await;
-        self.upstream_of(name, peer)
+        self.policy.admit(name, peer).await
     }
 
     fn upstream_of_op<'a>(
@@ -695,6 +755,39 @@ impl GatewayChannelSource {
         peer: Option<SocketAddr>,
     ) -> Result<Cow<'a, str>, OpError> {
         self.policy.upstream_of_op(name, peer)
+    }
+
+    /// The upstream GET a downstream GET forwards to, failing with the
+    /// upstream's error.
+    async fn forward_get(
+        &self,
+        checked: AccessChecked,
+        ctx: ChannelContext,
+    ) -> Result<SourceRead, OpError> {
+        let name = self
+            .upstream_of(checked.pv_name(), Some(ctx.peer))
+            .ok_or_else(OpError::not_found)?;
+        if !checked.allows_read() {
+            return Err(OpError::not_found());
+        }
+        get_upstream(self.cache.client(), &name).await
+    }
+
+    /// Whether `name`, admitted for `peer`, connects upstream within
+    /// `connect_timeout`. Admission is on upstream CONNECTION, not on a first
+    /// MONITOR event: pva2pva `ChannelCache::lookup` (`chancache.cpp:166-199`)
+    /// never creates a monitor, and gating on the monitor cache made a
+    /// connectable PV that is slow to (or never does) produce a monitor event
+    /// look "not found". The cache holds the upstream channel, so the
+    /// GET/PUT/RPC that follow reuse it.
+    async fn connects(&self, name: &[u8], peer: Option<SocketAddr>) -> bool {
+        let Some(name) = self.admitted(name, peer).await else {
+            return false;
+        };
+        self.cache
+            .admit_connection(&name, self.connect_timeout)
+            .await
+            .is_ok()
     }
 
     /// Install (or hot-swap) the gateway-side ACF policy. `None` disables
@@ -707,17 +800,8 @@ impl GatewayChannelSource {
         self.policy.store(cfg.map(Arc::new), None).await;
     }
 
-    /// [`Self::set_acf`], swapping in `pvlist`, when given, with the ACF.
-    pub(super) async fn store_policy(
-        &self,
-        acf: Option<Arc<AccessSecurityConfig>>,
-        pvlist: Option<Arc<PvList>>,
-    ) {
-        self.policy.store(acf, pvlist).await;
-    }
-
     // No accessor hands out the `AcfCell`: a direct cell write would skip
-    // `gate.bump_acl_version()` and the INP publisher, leaving monitors on
+    // `PolicyRights::changed` and the INP publisher, leaving monitors on
     // the old policy and the watcher serving inputs the gate no longer
     // reads. Every policy mutation flows through `SourcePolicy::store` or
     // `SourcePolicy::set_pvlist`.
@@ -758,6 +842,13 @@ impl GatewayChannelSource {
         self.cache.reactor()
     }
 
+    /// The policy of the server this source proxies for.
+    pub(crate) fn server_policy(&self) -> ServerPolicy {
+        ServerPolicy {
+            policy: Arc::clone(&self.policy),
+        }
+    }
+
     /// Cache handle — useful for the gateway's own diagnostics.
     pub fn cache(&self) -> &Arc<ChannelCache> {
         &self.cache
@@ -786,9 +877,29 @@ impl GatewayChannelSource {
         self.cache.entry_count().await
     }
 
-    /// Diagnostic: live subscribe-bridge tasks.
+    /// Diagnostic: open downstream monitors.
     pub fn live_subscribers(&self) -> usize {
         self.subscriber_count.load(Ordering::Relaxed)
+    }
+
+    fn subscriber_slot(&self, name: &str) -> Option<SubscriberSlot> {
+        let reserved =
+            self.subscriber_count
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
+                    (live < self.max_subscribers).then_some(live + 1)
+                });
+        match reserved {
+            Ok(_) => Some(SubscriberSlot(self.subscriber_count.clone())),
+            Err(live) => {
+                tracing::warn!(
+                    pv = %name,
+                    live,
+                    cap = self.max_subscribers,
+                    "pva-gateway: subscriber cap reached, refusing"
+                );
+                None
+            }
+        }
     }
 
     /// Internal raw-subscribe helper behind `subscribe_raw` and the
@@ -799,111 +910,46 @@ impl GatewayChannelSource {
         name: &str,
         pv_request: Option<&PvField>,
         queue_size: u32,
-    ) -> Option<(
-        Option<SourceRead>,
-        MonitorRing<epics_pva_rs::server_native::RawMonitorEvent>,
-    )> {
+    ) -> Result<
+        Option<(
+            Option<SourceRead>,
+            MonitorRing<epics_pva_rs::server_native::RawMonitorEvent>,
+            u64,
+        )>,
+        OpError,
+    > {
         // default ON — opt out via EPICS_PVA_GW_RAW_FRAMES=NO.
         if let Some(v) = epics_base_rs::runtime::env::get_lossy("EPICS_PVA_GW_RAW_FRAMES") {
             if v.eq_ignore_ascii_case("NO") || v.eq_ignore_ascii_case("FALSE") || v == "0" {
-                return None;
+                return Ok(None);
             }
         }
-        // bump counter before spawning forwarder.
-        let prev = self.subscriber_count.fetch_add(1, Ordering::Relaxed);
-        if prev >= self.max_subscribers {
-            self.subscriber_count.fetch_sub(1, Ordering::Relaxed);
-            tracing::warn!(
-                pv = %name,
-                live = prev,
-                cap = self.max_subscribers,
-                "pva-gateway: raw subscriber cap reached, refusing"
-            );
-            return None;
-        }
-        let entry = match cache
-            .lookup_with_request(name, pv_request, self.connect_timeout)
-            .await
-        {
-            Ok(e) => e,
-            Err(_) => {
-                self.subscriber_count.fetch_sub(1, Ordering::Relaxed);
-                return None;
-            }
+        let Some(slot) = self.subscriber_slot(name) else {
+            return Ok(None);
         };
         // Single-seed: the connect-time value is returned as the
         // SubscriptionSeed seed (a decoded `PvField`, since the server
         // encodes the START frame through the regular path even on the
         // raw path) and emitted by the server — NOT replayed into this
         // raw stream. pva2pva moncache.cpp:285-311 delivers `lastelem`
-        // once on start(); `subscribe_raw` takes the seed and the receiver
-        // together, so no event is in both.
-        let (initial_decoded, initial_order, mut bcast) = entry.subscribe_raw();
-        // The monitor's own queue, as pvxs sizes one by its queueSize
-        // (`servermon.cpp:533-543`): the forwarder never waits on the
-        // downstream, so an overload squashes here and nowhere behind it.
-        let (outbox, ring) = MonitorRing::bounded(queue_size as usize);
-        let slot = SubscriberSlot(self.subscriber_count.clone());
-        let forwarder = cache.reactor().spawn(async move {
-            let _slot = slot;
-            // updates-only: the cached snapshot is delivered once via the
-            // SubscriptionSeed seed, not replayed here.
-            // The byte order of a boundary marker: the one the upstream is
-            // speaking, refreshed on every event.
-            let mut order = initial_order.unwrap_or(epics_pva_rs::proto::ByteOrder::Little);
-            loop {
-                let out = match bcast.next().await {
-                    Delivery::Event(ev) => {
-                        order = ev.byte_order;
-                        epics_pva_rs::server_native::RawMonitorEvent {
-                            body_bytes: ev.body,
-                            byte_order: ev.byte_order,
-                            type_changed: ev.type_changed,
-                            intro: ev.intro,
-                        }
-                    }
-                    // Events dropped under this receiver's own backpressure.
-                    // Close the loss HERE, from the channel's merged snapshot —
-                    // the delta that arrives next carries neither the dropped
-                    // events' changed bits nor (on this raw path) their bytes,
-                    // so forwarding it loses an alarm transition that happened
-                    // only in a dropped event. See [`reframe_raw_body_after_lag`].
-                    Delivery::Resync {
-                        seed,
-                        desc,
-                        order: resync_order,
-                    } => {
-                        order = resync_order;
-                        let Some(body) = reframe_raw_body_after_lag(&seed.value, &desc, order)
-                        else {
-                            continue;
-                        };
-                        epics_pva_rs::server_native::RawMonitorEvent {
-                            body_bytes: body,
-                            byte_order: order,
-                            type_changed: false,
-                            intro: Some(desc),
-                        }
-                    }
-                    Delivery::Boundary => epics_pva_rs::server_native::RawMonitorEvent {
-                        body_bytes: bytes::Bytes::new(),
-                        byte_order: order,
-                        type_changed: true,
-                        intro: None,
-                    },
-                    Delivery::Closed => return,
-                };
-                // type-change marker is end-of-stream.
-                let end = out.type_changed;
-                if !outbox.post(out, false) || end {
-                    return;
-                }
-            }
-        });
-        // The ring owns its forwarder, which otherwise learns the monitor
-        // closed only at its next post, never for a PV that stops posting.
-        let ring = ring.holding(AbortOnDrop(forwarder.abort_handle()));
-        Some((initial_decoded, ring))
+        // once on start(); `subscribe_raw` takes the seed and registers the
+        // queue together, so no event is in both.
+        let gate = self.policy.gate.clone();
+        let Subscribed {
+            seed,
+            updates,
+            rights_at,
+        } = cache
+            .subscribe_raw(
+                name,
+                pv_request,
+                self.connect_timeout,
+                || gate.acl_version(),
+                queue_size as usize,
+            )
+            .await
+            .map_err(monitor_refusal)?;
+        Ok(Some((seed, updates.holding(slot), rights_at)))
     }
 
     /// Internal typed-subscribe helper. Routes `subscribe`,
@@ -920,80 +966,33 @@ impl GatewayChannelSource {
         pv_request: Option<&PvField>,
         queue_size: u32,
         item: fn(epics_pva_rs::server_native::MonitorUpdate) -> Option<T>,
-    ) -> Option<(Option<SourceRead>, MonitorRing<T>)> {
-        // Gateway-wide subscriber cap.
-        let prev = self.subscriber_count.fetch_add(1, Ordering::Relaxed);
-        if prev >= self.max_subscribers {
-            self.subscriber_count.fetch_sub(1, Ordering::Relaxed);
-            tracing::warn!(
-                pv = %name,
-                live = prev,
-                cap = self.max_subscribers,
-                "pva-gateway: subscriber cap reached, refusing"
-            );
-            return None;
-        }
-        let entry = match cache
-            .lookup_with_request(name, pv_request, self.connect_timeout)
-            .await
-        {
-            Ok(e) => e,
-            Err(_) => {
-                self.subscriber_count.fetch_sub(1, Ordering::Relaxed);
-                return None;
-            }
+    ) -> Result<Option<(Option<SourceRead>, MonitorRing<T>, u64)>, OpError> {
+        let Some(slot) = self.subscriber_slot(name) else {
+            return Ok(None);
         };
-        let (initial, mut bcast_rx) = entry.subscribe();
-        // The monitor's own queue: see `subscribe_raw_inner`.
-        let (outbox, ring) = MonitorRing::bounded(queue_size as usize);
-        let slot = SubscriberSlot(self.subscriber_count.clone());
-        let forwarder = cache.reactor().spawn(async move {
-            let _slot = slot;
-            // updates-only: the connect-time `initial` snapshot is
-            // returned as the SubscriptionSeed seed and emitted by the
-            // server, NOT replayed into this stream (double-seed fix).
-            loop {
-                let update = match bcast_rx.next().await {
-                    Delivery::Event(update) => update,
-                    // Drops under this receiver's backpressure. Close the loss
-                    // HERE, by re-framing the channel's merged snapshot — the
-                    // same rule as the raw path ([`reframe_raw_body_after_lag`]),
-                    // and the same rule a monitor seed follows: a frame built
-                    // from `latest` declares the WHOLE structure. The next
-                    // event's delta marks only its own leaves, so forwarding it
-                    // would drop the changed bits of everything the dropped
-                    // events moved — an alarm transition among them.
-                    //
-                    // The lost leaves are also recorded in the cooked `overrun`
-                    // set, which stays SERVER-SIDE: the cooked DATA frame ends in
-                    // pvxs's hard-empty overrun bitset (`servermon.cpp:174-176`),
-                    // so only a downstream on the raw path sees overrun bits.
-                    Delivery::Resync { seed, .. } => resynced_update(seed),
-                    Delivery::Boundary => epics_pva_rs::server_native::MonitorUpdate::type_change(),
-                    Delivery::Closed => return,
-                };
-                // A `type_changed` boundary is the last event the decoded
-                // stream carries: forward it so the server emits MONITOR
-                // FINISH, then end the forwarder.
-                let end = update.type_changed;
-                if let Some(item) = item(update)
-                    && !outbox.post(item, false)
-                {
-                    return;
-                }
-                if end {
-                    return;
-                }
-            }
-        });
-        let ring = ring.holding(AbortOnDrop(forwarder.abort_handle()));
-        Some((initial, ring))
+        let gate = self.policy.gate.clone();
+        let Subscribed {
+            seed,
+            updates,
+            rights_at,
+        } = cache
+            .subscribe(
+                name,
+                pv_request,
+                self.connect_timeout,
+                || gate.acl_version(),
+                queue_size as usize,
+                item,
+            )
+            .await
+            .map_err(monitor_refusal)?;
+        Ok(Some((seed, updates.holding(slot), rights_at)))
     }
 }
 
-/// A forwarder's place in `max_subscribers`, given back when its task's
-/// future drops, whether it ran to an end or was aborted before its first
-/// poll.
+/// A monitor's place in `max_subscribers`, taken before its upstream lookup
+/// and held by its queue: given back when the open is refused or cancelled,
+/// or when the monitor drops its queue.
 struct SubscriberSlot(Arc<AtomicUsize>);
 
 impl Drop for SubscriberSlot {
@@ -1002,25 +1001,14 @@ impl Drop for SubscriberSlot {
     }
 }
 
-/// The decoded stream's re-frame of `seed`, the merged snapshot a lagging
-/// forwarder resumes from (see the cooked forwarder in `subscribe_inner`).
-fn resynced_update(seed: SourceRead) -> epics_pva_rs::server_native::MonitorUpdate {
-    epics_pva_rs::server_native::MonitorUpdate {
-        overrun: value_overrun_paths(&seed.value),
-        value: seed.value.into(),
-        marked: None,
-        type_changed: false,
-    }
-}
-
 /// A decoded update as the legacy ctx-less `subscribe` / `subscribe_checked`
 /// trait methods carry it (direct/test callers, NOT the server's
-/// wire-dispatch path): a bare `PvField`. A `type_changed` boundary has no
-/// representation there, so it is left out; only the server's
-/// `subscribe_seeded` path keeps the `MonitorUpdate` stream and turns the
-/// boundary into MONITOR FINISH.
+/// wire-dispatch path): a bare `PvField`. A `type_changed` boundary or a
+/// rights-change marker has no representation there, so it is left out; only
+/// the server's `subscribe_seeded` path keeps the `MonitorUpdate` stream and
+/// acts on them.
 fn plain_value(update: epics_pva_rs::server_native::MonitorUpdate) -> Option<PvField> {
-    (!update.type_changed).then(|| update.value.into_owned())
+    (!update.type_changed && !update.rights_changed).then(|| update.value.into_owned())
 }
 
 /// Upstream `PvaClient` names are text: a downstream name that is not UTF-8
@@ -1224,8 +1212,22 @@ fn refuse_unwritable(checked: &AccessChecked, ctx: &ChannelContext) -> Result<()
     Err(super::error::put_denied())
 }
 
+/// Whether the gateway answers for `name` at all, before any pvlist reads
+/// it: not for an empty name, nor one holding a newline. No EPICS name
+/// carries either, and Python's `re` treats `\n` alone specially, so
+/// p4p's answers for them hinge on its regex quirks (the pattern it joins
+/// from no DENY, a single grant's empty match, `$` before a final newline).
+fn answerable(name: &[u8]) -> bool {
+    !name.is_empty() && !name.contains(&b'\n')
+}
+
 fn upstream_name(name: &[u8]) -> Option<&str> {
     std::str::from_utf8(name).ok()
+}
+
+/// The upstream name a pvlist match forwards to.
+fn forwarded(m: &PvListMatch) -> Option<Cow<'static, str>> {
+    upstream_name(&m.resolved_name).map(|n| Cow::Owned(n.to_owned()))
 }
 
 fn upstream_name_op(name: &[u8]) -> Result<&str, OpError> {
@@ -1277,37 +1279,37 @@ impl ChannelSource for GatewayChannelSource {
     }
 
     async fn has_pv(&self, name: &[u8]) -> bool {
-        let Some(name) = self.admitted(name, None).await else {
-            return false;
-        };
-        // Admit a channel on upstream CONNECTION, not on a first MONITOR
-        // event: pva2pva `ChannelCache::lookup` (`chancache.cpp:166-199`)
-        // never creates a monitor. Gating admission on the monitor cache made
-        // a connectable PV that is slow to (or never does) produce a monitor
-        // event look "not found". The cache holds the upstream channel, so
-        // the GET/PUT/RPC that follow reuse it.
-        self.cache
-            .admit_connection(&name, self.connect_timeout)
-            .await
-            .is_ok()
+        self.connects(name, None).await
     }
 
-    /// The SEARCH half of `has_pv`: answered from the cache without waiting
-    /// on the upstream (see [`ChannelCache::answer_search`]).
-    async fn searchable(&self, name: &[u8]) -> bool {
-        let Some(name) = self.admitted(name, None).await else {
-            return false;
-        };
-        self.cache.answer_search(&name).await
-    }
-
-    /// [`Self::searchable`], matched against the requester so a pvlist
-    /// `DENY FROM` withholds the reply (p4p `GWHandler::testChannel`).
+    /// [`Self::claims`]'s answer, holding, poking and matching nothing.
     async fn searchable_from(&self, name: &[u8], requester: SocketAddr) -> bool {
-        let Some(name) = self.admitted(name, Some(requester)).await else {
-            return false;
-        };
-        self.cache.answer_search(&name).await
+        match self
+            .policy
+            .searched(name, &PolicyHost::from_peer(requester))
+        {
+            Searched::Upstream(upstream) => self.cache.connected(&upstream),
+            Searched::Refused | Searched::Undecided => false,
+        }
+    }
+
+    /// Answered at once, as p4p's `GWSource::test` answers
+    /// (`pvxs_gw.cpp:849-881`): found when the pvlist has decided `name` for
+    /// the requester and its upstream channel, held from this search on, is
+    /// connected. A name the pvlist has not decided is left to its
+    /// `SearchLane`, whatever becomes of this search: matched there, and
+    /// its upstream channel held there if the match admits it, for the
+    /// requester's next SEARCH.
+    fn claims(&self, name: &[u8], search: &SearchContext<'_>) -> bool {
+        let host = PolicyHost::from_peer(search.requester());
+        match self.policy.searched(name, &host) {
+            Searched::Upstream(upstream) => self.cache.searched(&upstream),
+            Searched::Refused => false,
+            Searched::Undecided => {
+                self.policy.matching.search(&self.searching, name, host);
+                false
+            }
+        }
     }
 
     async fn get_introspection(&self, name: &[u8]) -> Option<FieldDesc> {
@@ -1333,13 +1335,7 @@ impl ChannelSource for GatewayChannelSource {
     /// `p2pApp/server.cpp:35-57` / `chancache.cpp:166-199` rationale); only
     /// the pvlist's `DENY FROM` makes the peer matter here.
     async fn has_pv_checked(&self, name: &[u8], ctx: ChannelContext) -> bool {
-        let Some(name) = self.admitted(name, Some(ctx.peer)).await else {
-            return false;
-        };
-        self.cache
-            .admit_connection(&name, self.connect_timeout)
-            .await
-            .is_ok()
+        self.connects(name, Some(ctx.peer)).await
     }
 
     /// A name the pvlist no longer serves to this peer (after `:reload`)
@@ -1679,7 +1675,9 @@ impl ChannelSource for GatewayChannelSource {
             epics_pva_rs::server_native::source::DEFAULT_MONITOR_QUEUE_LIMIT,
         )
         .await
-        .map(|(_initial, updates)| MonitorStream::Ring(updates))
+        .ok()
+        .flatten()
+        .map(|(_initial, updates, _)| MonitorStream::Ring(updates))
     }
 
     async fn subscribe(&self, name: &[u8]) -> Option<MonitorStream<PvField>> {
@@ -1696,7 +1694,9 @@ impl ChannelSource for GatewayChannelSource {
             plain_value,
         )
         .await
-        .map(|(_initial, updates)| MonitorStream::Ring(updates))
+        .ok()
+        .flatten()
+        .map(|(_initial, updates, _)| MonitorStream::Ring(updates))
     }
 
     /// Forward GET through the shared upstream client. Pre-fix this
@@ -1727,16 +1727,15 @@ impl ChannelSource for GatewayChannelSource {
         checked: AccessChecked,
         ctx: ChannelContext,
     ) -> Option<SourceRead> {
-        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
-        if !checked.allows_read() {
-            return None;
-        }
-        self.cache
-            .client()
-            .pvget_marked(&name)
-            .await
-            .ok()
-            .map(upstream_read)
+        self.forward_get(checked, ctx).await.ok()
+    }
+
+    async fn try_read_flat_checked(
+        &self,
+        checked: AccessChecked,
+        ctx: ChannelContext,
+    ) -> Result<FlatRead, OpError> {
+        self.forward_get(checked, ctx).await.map(FlatRead::Tree)
     }
 
     async fn get_value_checked(
@@ -1814,7 +1813,9 @@ impl ChannelSource for GatewayChannelSource {
             plain_value,
         )
         .await
-        .map(|(_initial, updates)| MonitorStream::Ring(updates))
+        .ok()
+        .flatten()
+        .map(|(_initial, updates, _)| MonitorStream::Ring(updates))
     }
 
     /// Raw-path counterpart of [`Self::subscribe_checked_opts`]. Same
@@ -1836,7 +1837,9 @@ impl ChannelSource for GatewayChannelSource {
             opts.queue_size,
         )
         .await
-        .map(|(_initial, updates)| MonitorStream::Ring(updates))
+        .ok()
+        .flatten()
+        .map(|(_initial, updates, _)| MonitorStream::Ring(updates))
     }
 
     /// Single-seed MONITOR (the server's monitor START dispatch path).
@@ -1855,16 +1858,17 @@ impl ChannelSource for GatewayChannelSource {
         checked: AccessChecked,
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
-    ) -> Option<
-        epics_pva_rs::server_native::source::SubscriptionSeed<
-            epics_pva_rs::server_native::source::MonitorUpdate,
-        >,
+    ) -> epics_pva_rs::server_native::source::MonitorOpen<
+        epics_pva_rs::server_native::source::MonitorUpdate,
     > {
-        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
+        let Some(name) = self.upstream_of(checked.pv_name(), Some(ctx.peer)) else {
+            return Ok(None);
+        };
         if !checked.allows_read() {
-            return None;
+            return Ok(None);
         }
-        let (initial, updates) = self
+        let checked_at = checked.acl_version();
+        let Some((initial, updates, rights_at)) = self
             .subscribe_inner(
                 self.cache.clone(),
                 &name,
@@ -1872,7 +1876,10 @@ impl ChannelSource for GatewayChannelSource {
                 opts.queue_size,
                 Some,
             )
-            .await?;
+            .await?
+        else {
+            return Ok(None);
+        };
         // `subscribe_inner` already yields a `MonitorUpdate` stream that
         // carries the `type_changed` boundary; forward it as the
         // seed's update stream so the server's decoded loop emits MONITOR
@@ -1880,19 +1887,24 @@ impl ChannelSource for GatewayChannelSource {
         // The gateway suspends its single upstream subscription per
         // `(name, ctx)` cache layer via `notify_monitor_start`, not per
         // downstream op, so no per-op `MonitorGate` here.
-        Some(epics_pva_rs::server_native::source::SubscriptionSeed {
-            // The seed is the cache's merged upstream snapshot, declared
-            // whole-structure — pva2pva's `changedBitSet->set(0)` on the
-            // element it hands a starting MonitorUser (`moncache.cpp:304-312`),
-            // rendered as the canonical full leaf bitset because our encoder
-            // cannot emit the root bit. `channel_cache::monitor_seed` owns that
-            // rule; nothing here may re-declare it. Post-seed updates are the
-            // other rule — they carry the upstream event's own changed bitset
-            // through `MonitorUpdate::marked` (`moncache.cpp:142`).
-            initial,
-            updates: MonitorStream::Ring(updates),
-            on_start: None,
-        })
+        Ok(Some(
+            epics_pva_rs::server_native::source::SubscriptionSeed {
+                // The seed is the cache's merged upstream snapshot, declared
+                // whole-structure — pva2pva's `changedBitSet->set(0)` on the
+                // element it hands a starting MonitorUser (`moncache.cpp:304-312`),
+                // rendered as the canonical full leaf bitset because our encoder
+                // cannot emit the root bit. `channel_cache::monitor_seed` owns that
+                // rule; nothing here may re-declare it. Post-seed updates are the
+                // other rule — they carry the upstream event's own changed bitset
+                // through `MonitorUpdate::marked` (`moncache.cpp:142`).
+                initial,
+                updates: MonitorStream::Ring(updates),
+                on_start: None,
+                rights: epics_pva_rs::server_native::source::RightsChanges::InStream {
+                    stale_check: rights_at != checked_at,
+                },
+            },
+        ))
     }
 
     /// Raw-path counterpart of [`Self::subscribe_seeded`]. Same cached
@@ -1904,32 +1916,41 @@ impl ChannelSource for GatewayChannelSource {
         checked: AccessChecked,
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
-    ) -> Option<
-        epics_pva_rs::server_native::source::SubscriptionSeed<
-            epics_pva_rs::server_native::RawMonitorEvent,
-        >,
+    ) -> epics_pva_rs::server_native::source::MonitorOpen<
+        epics_pva_rs::server_native::RawMonitorEvent,
     > {
-        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
+        let Some(name) = self.upstream_of(checked.pv_name(), Some(ctx.peer)) else {
+            return Ok(None);
+        };
         if !checked.allows_read() {
-            return None;
+            return Ok(None);
         }
-        let (initial, updates) = self
+        let checked_at = checked.acl_version();
+        let Some((initial, updates, rights_at)) = self
             .subscribe_raw_inner(
                 self.cache.clone(),
                 &name,
                 ctx.pv_request.as_ref(),
                 opts.queue_size,
             )
-            .await?;
-        Some(epics_pva_rs::server_native::source::SubscriptionSeed {
-            // Same contract as `subscribe_seeded`: the seed is whole-structure
-            // (`channel_cache::monitor_seed`). The raw path's seed is encoded
-            // through the decoded path, so it goes on the wire with exactly
-            // that bitset.
-            initial,
-            updates: MonitorStream::Ring(updates),
-            on_start: None,
-        })
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            epics_pva_rs::server_native::source::SubscriptionSeed {
+                // Same contract as `subscribe_seeded`: the seed is whole-structure
+                // (`channel_cache::monitor_seed`). The raw path's seed is encoded
+                // through the decoded path, so it goes on the wire with exactly
+                // that bitset.
+                initial,
+                updates: MonitorStream::Ring(updates),
+                on_start: None,
+                rights: epics_pva_rs::server_native::source::RightsChanges::InStream {
+                    stale_check: rights_at != checked_at,
+                },
+            },
+        ))
     }
 
     /// The gateway declares NO pipeline-window watermarks, and therefore
@@ -1958,11 +1979,139 @@ impl ChannelSource for GatewayChannelSource {
         let _ = name;
         None
     }
+
+    /// The upstream name, p4p's `GWChanInfo::usname`: the gateway status
+    /// tables group downstream traffic by it.
+    async fn channel_report_info(&self, name: &[u8], ctx: ChannelContext) -> Option<String> {
+        self.upstream_name(name, Some(ctx.peer))
+            .map(|n| String::from_utf8_lossy(&n).into_owned())
+    }
+}
+
+impl ServerPolicy {
+    /// [`SourcePolicy::store`].
+    pub(crate) async fn store(
+        &self,
+        acf: Option<Arc<AccessSecurityConfig>>,
+        pvlist: Option<Arc<PvList>>,
+    ) {
+        self.policy.store(acf, pvlist).await;
+    }
+
+    /// [`SourcePolicy::set_pvlist`].
+    pub(crate) fn set_pvlist(&self, pvlist: Option<Arc<PvList>>) {
+        self.policy.set_pvlist(pvlist);
+    }
+
+    /// Whether `self` and `other` are one server's policy.
+    pub(crate) fn same(&self, other: &ServerPolicy) -> bool {
+        Arc::ptr_eq(&self.policy, &other.policy)
+    }
+
+    /// A server's policy enforcing `acf` and `pvlist` from its first check,
+    /// its `INP*` inputs read through `inputs` on `reactor`.
+    pub(crate) fn new(
+        reactor: &Reactor,
+        acf: Option<Arc<AccessSecurityConfig>>,
+        pvlist: Option<Arc<PvList>>,
+        inputs: Option<Arc<dyn InpClient>>,
+    ) -> Self {
+        Self {
+            policy: Arc::new(SourcePolicy::new(reactor, acf, pvlist, inputs)),
+        }
+    }
+
+    /// The rights the server grants `user` with `roles` from `host` on
+    /// `name`, through its pvlist and gate; `None` when the pvlist does not
+    /// serve `name` to `host`.
+    #[cfg(tokio_backend)]
+    pub(crate) async fn access_test(
+        &self,
+        name: &[u8],
+        host: std::net::IpAddr,
+        user: &[u8],
+        roles: &[epics_base_rs::types::PvString],
+        method: &str,
+        authority: &str,
+    ) -> Option<AccessTest> {
+        self.policy
+            .upstream_of(name, Some(SocketAddr::new(host, 0)))?;
+        let (asg, asl) = asg_asl(self.policy.pvlist.load().as_deref(), name);
+        let checked = self
+            .policy
+            .gate
+            .check_with_roles(name, &host.to_string(), user, roles, method, authority)
+            .await;
+        Some(AccessTest { asg, asl, checked })
+    }
+
+    /// The ACF the server enforces, read-only.
+    #[cfg(tokio_backend)]
+    pub(crate) fn acf(&self) -> Option<Arc<AccessSecurityConfig>> {
+        self.policy.acf.load_full()
+    }
+
+    /// The gate the server checks every operation of its proxies with.
+    #[cfg(tokio_backend)]
+    pub(crate) fn gate(&self) -> &epics_base_rs::server::access_security::AccessGate {
+        &self.policy.gate
+    }
+}
+
+/// What [`ServerPolicy::access_test`] resolves: p4p's `asTest`.
+#[cfg(tokio_backend)]
+pub(crate) struct AccessTest {
+    pub(crate) asg: String,
+    pub(crate) asl: u8,
+    pub(crate) checked: AccessChecked,
+}
+
+impl GatewayChannelSource {
+    /// The upstream name `peer`'s `name` resolves to through the live
+    /// pvlist; `None` when the pvlist does not serve it to `peer`.
+    pub(crate) fn upstream_name(
+        &self,
+        name: &[u8],
+        peer: Option<SocketAddr>,
+    ) -> Option<epics_base_rs::types::RecordName> {
+        self.upstream_of(name, peer)
+            .map(|n| epics_base_rs::types::RecordName::from(n.as_ref()))
+    }
+}
+
+impl super::middleware::HeldUpstream for GatewayChannelSource {
+    fn upstream_name(
+        &self,
+        name: &[u8],
+        peer: SocketAddr,
+    ) -> Option<epics_base_rs::types::RecordName> {
+        GatewayChannelSource::upstream_name(self, name, Some(peer))
+    }
+
+    /// Through the gateway's own upstream client, under no peer's identity.
+    fn read(&self, name: epics_base_rs::types::RecordName) -> super::middleware::UpstreamRead {
+        let client = Arc::clone(self.cache.client());
+        Box::pin(async move { get_upstream(&client, upstream_name_op(name.as_bytes())?).await })
+    }
+}
+
+impl GatewayChannelSource {
+    /// The gateway's upstream client and every per-identity client derived
+    /// from it.
+    #[cfg(tokio_backend)]
+    pub(crate) fn upstream_clients(&self) -> Vec<Arc<PvaClient>> {
+        let pool = self.identities.pool.lock();
+        std::iter::once(Arc::clone(&self.identities.base))
+            .chain(pool.slots.values().map(|slot| Arc::clone(&slot.client)))
+            .collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(tokio_backend)]
+    use crate::match_lane::MatchLane;
     use epics_base_rs::runtime::task::Period;
     use epics_base_rs::server::access_security::parse_acf;
     use epics_pva_rs::server_native::source::OpErrorKind;
@@ -2084,11 +2233,11 @@ mod tests {
         }
     }
 
-    /// A monitor closed on a PV that never posts again ends its forwarder:
-    /// its subscriber slot frees and the cache entry stops being retained
-    /// by it, on the decoded and the raw path alike.
+    /// A monitor closed on a PV that never posts again gives back its
+    /// subscriber slot and stops retaining the cache entry as it closes, on
+    /// the decoded and the raw path alike.
     #[tokio::test]
-    async fn closing_a_monitor_on_a_quiet_pv_ends_its_forwarder() {
+    async fn closing_a_monitor_on_a_quiet_pv_gives_back_its_slot() {
         let src = make_source();
         for raw in [false, true] {
             src.cache.insert_test_entry("Q:PV").await;
@@ -2098,15 +2247,9 @@ mod tests {
                 src.subscribe(b"Q:PV").await.map(drop)
             };
             assert!(stream.is_some(), "raw {raw}");
-            let deadline =
-                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-            while src.live_subscribers() > 0 {
-                assert!(
-                    Instant::now() < deadline,
-                    "a closed monitor's forwarder kept its slot (raw {raw})"
-                );
-                epics_base_rs::runtime::task::sleep(Duration::from_millis(20)).await;
-            }
+            assert_eq!(src.live_subscribers(), 0, "raw {raw}");
+            let entry = src.cache.peek("Q:PV").await.expect("the entry");
+            assert_eq!(entry.subscriber_count(), 0, "raw {raw}");
         }
     }
 
@@ -2272,7 +2415,9 @@ ASG(DEFAULT) {
     }
 
     fn pvlist(text: &str) -> Option<Arc<PvList>> {
-        Some(Arc::new(crate::pvlist::parse_pvlist(text).unwrap()))
+        Some(Arc::new(
+            crate::pvlist::parse_pvlist(text, crate::pva_gateway::policy::PVLIST_SYNTAX).unwrap(),
+        ))
     }
 
     /// The gateway no longer hard-codes the ASG name to
@@ -2420,9 +2565,11 @@ ASG(LOCKED) {
         }
     }
 
-    /// Search and channel creation wait for the ACF's first readings, as C
-    /// serves no client before `gateAsCa` ends. The pvlist refuses the name
-    /// so the answer needs no upstream: only when it comes is under test.
+    /// Nothing is found and no channel admitted before the ACF's first
+    /// readings, as C serves no client before `gateAsCa` ends: a search is
+    /// answered "not found" at once, and a creation waits for them. The
+    /// pvlist refuses the name so the answer needs no upstream: only when it
+    /// comes is under test.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn admission_waits_for_the_inp_first_readings() {
@@ -2434,16 +2581,18 @@ ASG(LOCKED) {
             Some(client.clone()),
         );
         client.live_until(&["gw:enable"]).await;
-        let mut search =
-            std::pin::pin!(src.searchable_from(b"GW:PV", "127.0.0.1:5000".parse().unwrap()));
+        let peer: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        assert!(!claimed(&src, b"GW:PV", peer));
+        let mut create =
+            std::pin::pin!(src.has_pv_checked(b"GW:PV", make_ctx("", "", "anonymous")));
         tokio::select! {
             biased;
-            _ = &mut search => panic!("answered before the input was read"),
+            _ = &mut create => panic!("answered before the input was read"),
             () = std::future::ready(()) => {}
         }
         client.sink("gw:enable").post(reading(1.0));
         assert!(
-            !tokio::time::timeout(fact_budget::FACT_BUDGET, search)
+            !tokio::time::timeout(fact_budget::FACT_BUDGET, create)
                 .await
                 .expect("answered once the input is read")
         );
@@ -2836,33 +2985,45 @@ ASG(LOCKED) {
         assert!(refused.to_string().contains("in flight"), "{refused}");
     }
 
-    /// The search answer for `name`, which must come on the first poll: the
-    /// UDP responder awaits each name in turn, so any upstream wait here
-    /// stalls every other search.
+    /// Whether searches of `name` from `peer`, made again as a client makes
+    /// them, find it within the fact budget.
     #[cfg(tokio_backend)]
-    async fn answer_at_once(src: &GatewayChannelSource, name: &[u8]) -> bool {
-        let search = std::pin::pin!(src.searchable_from(name, "127.0.0.1:5000".parse().unwrap()));
-        tokio::select! {
-            biased;
-            found = search => found,
-            () = std::future::ready(()) => panic!(
-                "the search for {} waited on the upstream",
-                String::from_utf8_lossy(name)
-            ),
-        }
+    async fn found_by_searching(src: &GatewayChannelSource, name: &[u8], peer: SocketAddr) -> bool {
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while !claimed(src, name, peer) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// The server's SEARCH answer for `name` from `requester`, the work it
+    /// leaves run on this test's reactor.
+    fn claimed(src: &GatewayChannelSource, name: &[u8], requester: SocketAddr) -> bool {
+        let reactor = crate::test_reactor();
+        src.claims(name, &SearchContext::new(requester, &reactor))
+    }
+
+    /// [`claimed`] from one requester.
+    #[cfg(tokio_backend)]
+    fn answer_at_once(src: &GatewayChannelSource, name: &[u8]) -> bool {
+        claimed(src, name, "127.0.0.1:5000".parse().unwrap())
     }
 
     /// An upstream that accepts the TCP connection and never validates it:
-    /// the search for a name not yet held opens the upstream channel and is
-    /// answered "not found" at once.
+    /// the search for a name not yet held is answered "not found" at once and
+    /// leaves the upstream channel held, and so is each search after it
+    /// while the channel stays unconnected.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_search_for_an_unheld_name_never_waits_on_the_upstream() {
+    async fn a_search_for_an_unheld_name_holds_it_without_waiting() {
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let src = source_pinned_at(silent.local_addr().unwrap());
-        assert!(!answer_at_once(&src, b"US:SILENT").await);
-        assert!(!answer_at_once(&src, b"US:SILENT").await);
-        assert_eq!(src.cache.entry_count().await, 1, "the channel is held");
+        assert!(!answer_at_once(&src, b"US:SILENT"));
+        assert_eq!(src.cache.entry_count().await, 1, "the search's hold opened");
+        assert!(!answer_at_once(&src, b"US:SILENT"));
+        assert_eq!(src.cache.entry_count().await, 1, "the channel is held once");
     }
 
     /// A channel admission waits for the held upstream channel only until
@@ -2884,9 +3045,9 @@ ASG(LOCKED) {
         }
     }
 
-    /// Once the held upstream channel connects, a search is answered at once
-    /// — also after the client's idle reaper has swept twice, since the
-    /// cache, not a pending search, keeps the channel.
+    /// A search finds a name once its held upstream channel connects, and
+    /// after that at once — also after the client's idle reaper has swept
+    /// twice, since the cache, not a pending search, keeps the channel.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_held_channel_answers_a_search_without_waiting() {
@@ -2911,22 +3072,19 @@ ASG(LOCKED) {
         let server = PvaServer::start(Arc::new(upstream), PvaServerConfig::isolated()).unwrap();
         let src = source_pinned_at(server.tcp_addr());
 
-        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
-            while !answer_at_once(&src, b"US:HELD").await {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the held channel connects");
+        assert!(
+            found_by_searching(&src, b"US:HELD", "127.0.0.1:5000".parse().unwrap()).await,
+            "the held channel connects"
+        );
         for _ in 0..2 {
             src.cache.client().cache_clear("").await;
         }
-        assert!(answer_at_once(&src, b"US:HELD").await);
+        assert!(answer_at_once(&src, b"US:HELD"));
     }
 
     /// A search for a name whose upstream is not listening yet holds the
     /// channel, and the hold keeps trying: once a server starts on the
-    /// pinned port, the search is answered at once.
+    /// pinned port, the search finds the name.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_search_hold_connects_once_its_upstream_starts_listening() {
@@ -2938,7 +3096,11 @@ ASG(LOCKED) {
             .local_addr()
             .unwrap();
         let src = source_pinned_at(addr);
-        assert!(!answer_at_once(&src, b"US:LATE").await);
+        let peer: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        assert!(
+            !answer_at_once(&src, b"US:LATE"),
+            "found before its upstream listened"
+        );
 
         let pv = SharedPV::new();
         let mut value = PvStructure::new("epics:nt/NTScalar:1.0");
@@ -2961,13 +3123,10 @@ ASG(LOCKED) {
         };
         let _server = PvaServer::start(Arc::new(upstream), config).unwrap();
 
-        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
-            while !answer_at_once(&src, b"US:LATE").await {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the held channel connects once its upstream listens");
+        assert!(
+            found_by_searching(&src, b"US:LATE", peer).await,
+            "the held channel connects once its upstream listens"
+        );
     }
 
     /// A new ACF reaches the gate only with its inputs' first readings, so
@@ -3037,11 +3196,11 @@ ASG(LOCKED) {
 
     /// A rule applies iff the channel's ASL is at most the rule's level, so
     /// the pvlist ASL decides between `RULE(0, WRITE)` and `RULE(1, READ)`.
-    /// An omitted ASL, and no pvlist at all, is ca-gateway's level 1: a
-    /// level-0 grant does not apply there.
+    /// An omitted ASL, and no pvlist at all, is p4p's level 0: a level-0
+    /// grant applies there, and only an explicit level 1 withholds it.
     #[cfg(tokio_backend)]
     #[tokio::test]
-    async fn pvlist_asl_zero_reaches_level_zero_rules_and_the_default_is_one() {
+    async fn pvlist_asl_decides_level_zero_rules_and_the_default_is_zero() {
         let src = make_source();
         src.set_acf(Some(
             parse_acf("ASG(DEFAULT) {\n RULE(1, READ)\n RULE(0, WRITE)\n}\n").unwrap(),
@@ -3049,14 +3208,533 @@ ASG(LOCKED) {
         .await;
         let ctx = make_ctx("h", "anyone", "anonymous");
 
-        assert_eq!(check(&src, "B:X", &ctx).await.level(), AccessLevel::Read);
-
-        src.set_pvlist(pvlist(".* ALLOW\nA:.* ALLOW DEFAULT 0\n"));
         assert_eq!(
-            check(&src, "A:X", &ctx).await.level(),
+            check(&src, "B:X", &ctx).await.level(),
             AccessLevel::ReadWrite
         );
-        assert_eq!(check(&src, "B:X", &ctx).await.level(), AccessLevel::Read);
+
+        src.set_pvlist(pvlist(".* ALLOW\nA:.* ALLOW DEFAULT 1\n"));
+        assert_eq!(check(&src, "A:X", &ctx).await.level(), AccessLevel::Read);
+        assert_eq!(
+            check(&src, "B:X", &ctx).await.level(),
+            AccessLevel::ReadWrite
+        );
+    }
+
+    /// The search responder answers each name on the thread that reads its
+    /// socket, so the pvlist is matched elsewhere: a SEARCH for a name the
+    /// pvlist has not decided yet is answered "not found" at once and leaves
+    /// one match on the lane, which a repeat of it while the match waits
+    /// does not add to.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_search_leaves_one_pvlist_match_on_the_lane() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let src = make_source();
+        src.set_pvlist(pvlist(".* DENY\n"));
+        let lane = MatchLane::pva_gateway().hold();
+        let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
+        for _ in 0..2 {
+            assert!(!claimed(&src, b"GW:PV", peer));
+            assert_eq!(SearchLane::pva_gateway().waiting(), 1);
+            assert_eq!(lane.waiting(), 1, "the SEARCH's match takes its turn");
+        }
+    }
+
+    /// `searchable_from` answers as the SEARCH does and leaves nothing: no
+    /// match of a name the pvlist has not decided, no hold of one it has,
+    /// and found once a SEARCH's hold connected.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn searchable_from_answers_as_a_search_and_leaves_nothing() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (upstream, _pv) = writable_upstream("US:A");
+        let src = source_pinned_at(upstream.tcp_addr());
+        let list = pvlist(".* ALLOW\n").unwrap();
+        src.set_pvlist(Some(list.clone()));
+        let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
+        let lane = MatchLane::pva_gateway().hold();
+        assert!(!src.searchable_from(b"US:A", peer).await);
+        assert_eq!(SearchLane::pva_gateway().waiting(), 0, "a match was left");
+        drop(lane);
+        assert!(list.match_name(b"US:A").is_some());
+        assert!(!src.searchable_from(b"US:A", peer).await);
+        assert_eq!(
+            src.cache.entry_count().await,
+            0,
+            "the decided name was held"
+        );
+        assert!(found_by_searching(&src, b"US:A", peer).await);
+        assert!(src.searchable_from(b"US:A", peer).await);
+    }
+
+    /// Until `done`, yielding to the work searches left.
+    #[cfg(tokio_backend)]
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while !done() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    }
+
+    /// SEARCHes of `FLOOD:<i>` from `peer`, from `i = 0`, each answered "not
+    /// found", until one leaves nothing on the lane; how many did.
+    #[cfg(tokio_backend)]
+    fn flood_lane(src: &GatewayChannelSource, peer: SocketAddr) -> usize {
+        let mut left = 0;
+        loop {
+            assert!(!claimed(src, format!("FLOOD:{left}").as_bytes(), peer));
+            if SearchLane::pva_gateway().waiting() == left {
+                return left;
+            }
+            left += 1;
+        }
+    }
+
+    /// A flood of SEARCHes for names the pvlist has not decided fills the
+    /// lane's backlog and no more: the name past it is answered "not found"
+    /// and leaves nothing behind, and a SEARCH of it after the matches ended
+    /// leaves its match.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_search_flood_leaves_at_most_the_lane_backlog() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let src = make_source();
+        let list = pvlist(".* DENY\n").unwrap();
+        src.set_pvlist(Some(list.clone()));
+        let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
+        let lane = MatchLane::pva_gateway().hold();
+        let left = flood_lane(&src, peer);
+        drop(lane);
+
+        let (last, past) = (format!("FLOOD:{}", left - 1), format!("FLOOD:{left}"));
+        decided_by(&list, last.as_bytes()).await;
+        assert!(
+            list.decided(past.as_bytes(), None).is_none(),
+            "the name past the backlog was matched"
+        );
+        assert!(!claimed(&src, past.as_bytes(), peer));
+        decided_by(&list, past.as_bytes()).await;
+    }
+
+    /// A reload while a SEARCH's match waits has it made on the new list:
+    /// the replaced list is not kept for it, the name the reload denies is
+    /// decided by the new list alone, and nothing is held.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_while_a_match_waits_decides_on_the_new_list() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (upstream, _pv) = writable_upstream("US:A");
+        let src = source_pinned_at(upstream.tcp_addr());
+        let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
+        let allowing = pvlist(".* ALLOW\n").unwrap();
+        let replaced = Arc::downgrade(&allowing);
+        src.set_pvlist(Some(allowing));
+        let lane = MatchLane::pva_gateway().hold();
+        assert!(!claimed(&src, b"US:A", peer));
+        let denying = pvlist(".* ALLOW\nUS:A DENY\n");
+        src.set_pvlist(denying.clone());
+        assert!(!claimed(&src, b"US:A", peer));
+        assert_eq!(SearchLane::pva_gateway().waiting(), 1);
+        assert!(replaced.upgrade().is_none(), "the replaced list is kept");
+        drop(lane);
+
+        decided_by(&denying.unwrap(), b"US:A").await;
+        assert!(!claimed(&src, b"US:A", peer));
+        assert_eq!(src.cache.entry_count().await, 0, "the denied name is held");
+    }
+
+    /// A CREATE_CHANNEL's pvlist match waits behind one of the matches a
+    /// flood of SEARCHes left, not behind all of them.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_admission_waits_behind_one_search_match() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (upstream, _pv) = writable_upstream("US:A");
+        let src = source_pinned_at(upstream.tcp_addr());
+        src.set_pvlist(pvlist(".* ALLOW\nFLOOD:.* DENY\n"));
+        let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
+        let lane = MatchLane::pva_gateway().hold();
+        for i in 0..100 {
+            let name = format!("FLOOD:{i}");
+            assert!(!claimed(&src, name.as_bytes(), peer));
+        }
+        assert_eq!(SearchLane::pva_gateway().waiting(), 100);
+        let create = tokio::spawn({
+            let (src, ctx) = (src.clone(), make_ctx("", "", "anonymous"));
+            async move { src.has_pv_checked(b"US:A", ctx).await }
+        });
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while lane.waiting() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the CREATE's match reached the lane");
+        assert_eq!(lane.waiting(), 2, "the CREATE's match is second in line");
+        assert_eq!(SearchLane::pva_gateway().waiting(), 100);
+        drop(lane);
+        assert!(create.await.unwrap(), "the CREATE is admitted");
+    }
+
+    /// A SEARCH of a decided name holds its upstream channel by the time it
+    /// is answered, on each of two sources sharing one cache as a
+    /// multi-downstream gateway's do: no hold waits for another source's,
+    /// nor for the CREATE that follows it.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn sources_sharing_a_cache_each_hold_before_answering() {
+        let (upstream, _pv) = writable_upstream("US:A");
+        let first = source_pinned_at(upstream.tcp_addr());
+        let second = GatewayChannelSource::new(Arc::clone(&first.cache));
+        let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
+        assert!(!claimed(&first, b"US:A", peer));
+        assert!(first.cache.held_up("US:A").is_some());
+        assert!(!claimed(&second, b"US:B", peer));
+        assert!(first.cache.held_up("US:B").is_some());
+        assert_eq!(first.cache.entry_count().await, 2);
+        let ctx = make_ctx("", "", "anonymous");
+        assert!(
+            second.has_pv_checked(b"US:A", ctx).await,
+            "the CREATE is admitted"
+        );
+    }
+
+    /// The lane never takes the cache's lock: with the lock held elsewhere it
+    /// matches a name its pvlist admits and then the next one, and each
+    /// name's hold is made once the lock is free.
+    #[epics_base_rs::epics_test]
+    async fn the_lane_matches_while_the_cache_lock_is_held_elsewhere() {
+        let unserved = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let client = PvaClient::builder()
+            .server_addr(unserved)
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        let src = GatewayChannelSource::new(ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(client),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        ));
+        let list = pvlist("US:.* ALLOW\n").unwrap();
+        src.set_pvlist(Some(list.clone()));
+        let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
+        let host = PolicyHost::from_peer(peer);
+        let names = [&b"US:A"[..], b"US:B"];
+        {
+            let _locked = src.cache.lock_for_test();
+            let deadline =
+                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            for name in names {
+                assert!(!claimed(&src, name, peer));
+                while list.decided(name, Some(&host)).is_none() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the lane waited on the cache's lock"
+                    );
+                    std::thread::yield_now();
+                }
+            }
+        }
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while ["US:A", "US:B"]
+                .iter()
+                .any(|name| src.cache.held_up(name).is_none())
+            {
+                epics_base_rs::runtime::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the lane's matches left their holds");
+    }
+
+    /// A flood of SEARCHes for names the pvlist has not decided, filling
+    /// the lane's backlog, leaves a SEARCH of a decided name its hold: the
+    /// matches waiting take nothing the holds need.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_match_flood_leaves_a_decided_name_its_hold() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (upstream, _pv) = writable_upstream("US:A");
+        let src = source_pinned_at(upstream.tcp_addr());
+        let list = pvlist(".* ALLOW\nFLOOD:.* DENY\n").unwrap();
+        src.set_pvlist(Some(list.clone()));
+        let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
+        assert!(list.match_name(b"US:A").is_some());
+        let lane = MatchLane::pva_gateway().hold();
+        flood_lane(&src, peer);
+        assert!(!claimed(&src, b"US:A", peer));
+        assert!(
+            src.cache.held_up("US:A").is_some(),
+            "the decided name is not held"
+        );
+        assert!(found_by_searching(&src, b"US:A", peer).await);
+        drop(lane);
+    }
+
+    /// A name the pvlist has decided, its upstream channel held and
+    /// connected, is claimed in the reply to the first SEARCH for it: the
+    /// server answers on the spot only a lookup ready at its first poll.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_channel_through_a_pvlist_answers_the_first_search() {
+        use epics_pva_rs::decode::{decode_search_response, try_parse_frame};
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig};
+
+        let (upstream, _pv) = writable_upstream("US:HELD");
+        let src = Arc::new(source_pinned_at(upstream.tcp_addr()));
+        src.set_pvlist(pvlist(".* ALLOW\n"));
+        assert!(
+            found_by_searching(&src, b"US:HELD", "127.0.0.1:5000".parse().unwrap()).await,
+            "the held channel connects"
+        );
+        let gateway = PvaServer::start(src, PvaServerConfig::isolated()).unwrap();
+
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let reply_port = sock.local_addr().unwrap().port();
+        let search = epics_pva_rs::codec::PvaCodec { big_endian: false }
+            .build_search(1, 7, "US:HELD", [0; 4], reply_port, true);
+        sock.send_to(&search, ("127.0.0.1", gateway.config().udp_port))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 1500];
+        let n =
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, sock.recv(&mut buf))
+                .await
+                .expect("the first SEARCH went unanswered")
+                .unwrap();
+        let (frame, _) = try_parse_frame(&buf[..n]).unwrap().unwrap();
+        let reply = decode_search_response(&frame).unwrap();
+        assert!(reply.found);
+        assert_eq!(reply.cids, [7]);
+    }
+
+    /// Until `list` has decided `name`, which a search left to its lane.
+    #[cfg(tokio_backend)]
+    async fn decided_by(list: &PvList, name: &[u8]) {
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while list.decided(name, None).is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the lane decided the name");
+    }
+
+    /// A reloaded list decides every name afresh: a name the old list had
+    /// decided, and answered on the spot, is refused once a reload denies
+    /// it, on SEARCH and CREATE alike.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_denying_a_decided_name_refuses_it() {
+        let (upstream, _pv) = writable_upstream("US:A");
+        let src = source_pinned_at(upstream.tcp_addr());
+        let ctx = make_ctx("", "", "anonymous");
+        let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
+        src.server_policy().store(None, pvlist(".* ALLOW\n")).await;
+        assert!(found_by_searching(&src, b"US:A", peer).await);
+        assert!(claimed(&src, b"US:A", peer));
+
+        let denying = pvlist(".* ALLOW\nUS:A DENY\n");
+        src.server_policy().store(None, denying.clone()).await;
+        assert!(
+            !claimed(&src, b"US:A", peer),
+            "answered from the list the reload replaced"
+        );
+        decided_by(&denying.unwrap(), b"US:A").await;
+        assert!(!claimed(&src, b"US:A", peer));
+        assert!(!src.has_pv_checked(b"US:A", ctx).await);
+    }
+
+    /// A match on the lane when a reload lands answers from the list it
+    /// began on, so the CREATE it serves is told the name exists; the
+    /// channel then opens under the new list, which closes it, and the
+    /// next CREATE is refused.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_match_in_flight_across_a_reload_opens_no_channel() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (upstream, _pv) = writable_upstream("US:A");
+        let src = source_pinned_at(upstream.tcp_addr());
+        let ctx = make_ctx("", "", "anonymous");
+        src.server_policy().store(None, pvlist(".* ALLOW\n")).await;
+
+        let lane = MatchLane::pva_gateway().hold();
+        let create = tokio::spawn({
+            let (src, ctx) = (src.clone(), ctx.clone());
+            async move { src.has_pv_checked(b"US:A", ctx).await }
+        });
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while lane.waiting() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the match reached the lane");
+        src.server_policy()
+            .store(None, pvlist(".* ALLOW\nUS:A DENY\n"))
+            .await;
+        drop(lane);
+        assert!(
+            create.await.unwrap(),
+            "the match answered from the list it began on"
+        );
+
+        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        src.notify_channel_open(b"US:A", &ctx, &ChannelControl::new(1, tx));
+        assert_eq!(closed.try_recv().ok().map(|c| c.sid()), Some(1));
+        assert!(!src.has_pv_checked(b"US:A", ctx).await);
+    }
+
+    /// One must-reply SEARCH of `name` from `sock` to the server listening
+    /// on UDP `port`: whether the reply claims the name.
+    #[cfg(tokio_backend)]
+    async fn search_claims(sock: &tokio::net::UdpSocket, port: u16, seq: u32, name: &str) -> bool {
+        use epics_pva_rs::decode::{decode_search_response, try_parse_frame};
+        let reply_port = sock.local_addr().unwrap().port();
+        let mut search = epics_pva_rs::codec::PvaCodec { big_endian: false }
+            .build_search(seq, 7, name, [0; 4], reply_port, true);
+        search[12] |= 0x01;
+        sock.send_to(&search, ("127.0.0.1", port)).await.unwrap();
+        let mut buf = [0u8; 1500];
+        let n =
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, sock.recv(&mut buf))
+                .await
+                .expect("the SEARCH went unanswered")
+                .unwrap();
+        let (frame, _) = try_parse_frame(&buf[..n]).unwrap().unwrap();
+        decode_search_response(&frame).unwrap().cids == [7]
+    }
+
+    /// A gateway serving `pvlist` over an upstream of `name`, a requester's
+    /// socket, and a held lane on which the requester's SEARCH of `name`
+    /// waits to be matched against `pvlist`.
+    #[cfg(tokio_backend)]
+    async fn search_waiting_on_the_lane(
+        name: &str,
+        pvlist_text: &str,
+    ) -> (
+        Arc<GatewayChannelSource>,
+        epics_pva_rs::server_native::PvaServer,
+        epics_pva_rs::server_native::PvaServer,
+        tokio::net::UdpSocket,
+        crate::match_lane::Held,
+    ) {
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig};
+        let (upstream, _pv) = writable_upstream(name);
+        let src = Arc::new(source_pinned_at(upstream.tcp_addr()));
+        src.server_policy().store(None, pvlist(pvlist_text)).await;
+        let gateway = PvaServer::start(src.clone(), PvaServerConfig::isolated()).unwrap();
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let lane = MatchLane::pva_gateway().hold();
+        assert!(!search_claims(&sock, gateway.config().udp_port, 1, name).await);
+        until("the SEARCH's lookup waits on the lane", || {
+            lane.waiting() == 1
+        })
+        .await;
+        (src, upstream, gateway, sock, lane)
+    }
+
+    /// A lookup in flight when a reload denies its name does not answer a
+    /// SEARCH made after the reload: every one is the new list's to answer.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_after_a_reload_denying_its_name_is_never_claimed() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (src, _upstream, gateway, sock, lane) =
+            search_waiting_on_the_lane("US:A", ".* ALLOW\n").await;
+        let denying = pvlist(".* ALLOW\nUS:A DENY\n");
+        src.server_policy().store(None, denying.clone()).await;
+        drop(lane);
+
+        let (denying, port) = (denying.unwrap(), gateway.config().udp_port);
+        let mut seq = 2;
+        while denying.decided(b"US:A", None).is_none() {
+            assert!(
+                !search_claims(&sock, port, seq, "US:A").await,
+                "SEARCH {seq} claimed the name the reload denies"
+            );
+            seq += 1;
+        }
+        assert!(!search_claims(&sock, port, seq, "US:A").await);
+    }
+
+    /// The first SEARCH after a reload allowing a name looks it up on the
+    /// new list, though a lookup on the old one was in flight, and a later
+    /// one claims it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_after_a_reload_allowing_its_name_looks_it_up_afresh() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (src, _upstream, gateway, sock, lane) =
+            search_waiting_on_the_lane("US:B", ".* ALLOW\nUS:B DENY\n").await;
+        let allowing = pvlist(".* ALLOW\n");
+        src.server_policy().store(None, allowing.clone()).await;
+        drop(lane);
+
+        let (allowing, port) = (allowing.unwrap(), gateway.config().udp_port);
+        assert!(!search_claims(&sock, port, 2, "US:B").await);
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while allowing.decided(b"US:B", None).is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the SEARCH after the reload looked the name up on the new list");
+        let mut seq = 3;
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while !search_claims(&sock, port, seq, "US:B").await {
+                seq += 1;
+            }
+        })
+        .await
+        .expect("a SEARCH claims the newly allowed name");
+    }
+
+    /// A reload that allows a name the old list had decided to refuse
+    /// answers it, and its channel stays open.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_allowing_a_refused_name_answers_it() {
+        let (upstream, _pv) = writable_upstream("US:B");
+        let src = source_pinned_at(upstream.tcp_addr());
+        let ctx = make_ctx("", "", "anonymous");
+        let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
+        let refusing = pvlist(".* ALLOW\nUS:B DENY\n");
+        src.server_policy().store(None, refusing.clone()).await;
+        assert!(!claimed(&src, b"US:B", peer));
+        decided_by(&refusing.unwrap(), b"US:B").await;
+        assert!(!claimed(&src, b"US:B", peer));
+
+        src.server_policy().store(None, pvlist(".* ALLOW\n")).await;
+        assert!(found_by_searching(&src, b"US:B", peer).await);
+        assert!(src.has_pv_checked(b"US:B", ctx.clone()).await);
+        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        src.notify_channel_open(b"US:B", &ctx, &ChannelControl::new(1, tx));
+        assert!(closed.try_recv().is_err(), "the allowed channel was closed");
     }
 
     /// A name the pvlist refuses is answered for no peer and never reaches
@@ -3092,8 +3770,12 @@ ASG(LOCKED) {
     #[tokio::test]
     async fn deny_from_refuses_only_the_named_peer() {
         let src = make_source();
-        let mut list = crate::pvlist::parse_pvlist(".* ALLOW\nGW:PV DENY FROM 10.1.2.3\n").unwrap();
-        list.resolve_hosts().await;
+        let mut list = crate::pvlist::parse_pvlist(
+            ".* ALLOW\nGW:PV DENY FROM 10.1.2.3\n",
+            crate::pva_gateway::policy::PVLIST_SYNTAX,
+        )
+        .unwrap();
+        list.resolve_hosts().await.unwrap();
         src.set_pvlist(Some(Arc::new(list)));
         let denied: SocketAddr = "10.1.2.3:40000".parse().unwrap();
         let mut ctx = make_ctx("h", "alice", "ca");
@@ -3108,13 +3790,41 @@ ASG(LOCKED) {
         );
     }
 
+    /// The gateway answers no empty name and no name holding a newline,
+    /// with a pvlist that would serve them or none, for a peer or none.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_empty_name_or_one_holding_a_newline_is_refused_before_the_pvlist() {
+        let src = make_source();
+        let peer: SocketAddr = "10.9.9.9:40000".parse().unwrap();
+        for list in [
+            None,
+            pvlist("(?s:.*) ALLOW\n"),
+            pvlist("(?s:(.*)) ALIAS PFX:\\1\nQQQ ALLOW\nX DENY\n"),
+        ] {
+            let served = list.is_some();
+            src.set_pvlist(list);
+            for name in [&b""[..], b"\n", b"A\n", b"A\nB"] {
+                assert_eq!(src.upstream_of(name, Some(peer)), None, "{name:?} {served}");
+                assert_eq!(src.upstream_of(name, None), None, "{name:?} {served}");
+                assert_eq!(
+                    src.admitted(name, Some(peer)).await,
+                    None,
+                    "{name:?} {served}"
+                );
+            }
+            assert!(src.upstream_of(b"A", Some(peer)).is_some(), "{served}");
+            assert!(src.admitted(b"A", Some(peer)).await.is_some(), "{served}");
+        }
+    }
+
     /// An ALIAS sends the downstream name upstream under the rule's
     /// expansion, for every op and every peer.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn alias_maps_the_downstream_name_to_the_upstream_name() {
         let src = make_source();
-        src.set_pvlist(pvlist(".* ALLOW\nGW:\\(.*\\) ALIAS IOC:\\1\n"));
+        src.set_pvlist(pvlist(".* ALLOW\nGW:(.*) ALIAS IOC:\\1\n"));
         let peer: SocketAddr = "10.9.9.9:40000".parse().unwrap();
         assert_eq!(
             src.upstream_of(b"GW:TEMP", Some(peer)).as_deref(),
@@ -3634,105 +4344,375 @@ ASG(DEFAULT) {
         assert_eq!(pooled(&src), ["alice"]);
     }
 
-    // ---- re-framing a lagged subscriber from the merged snapshot -------
+    /// The searches' background work: what a SEARCH leaves undecided or
+    /// unheld goes on by name on the gateway's own lane and tasks, whatever
+    /// becomes of the SEARCH, and the next SEARCH is answered from it.
+    #[cfg(tokio_backend)]
+    mod by_name {
+        use super::*;
+        use epics_pva_rs::pvdata::{ScalarType, ScalarValue};
+        use epics_pva_rs::server_native::{MonitorStream, PvaServer, PvaServerConfig};
+        use proptest::prelude::*;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        const NAMES: [&str; 6] = ["US:0", "US:1", "US:2", "US:3", "US:4", "US:5"];
+        const PVLIST: &str = "US:[0-3] ALLOW\nUS:1 DENY FROM 127.0.0.2\n";
+
+        fn admitted(name: &str) -> bool {
+            matches!(name, "US:0" | "US:1" | "US:2" | "US:3")
+        }
+
+        /// Whether [`PVLIST`] admits `name` to requester `r`.
+        fn admitted_to(name: &str, r: usize) -> bool {
+            admitted(name) && !(name == "US:1" && r == 1)
+        }
+
+        fn served(name: &str) -> bool {
+            matches!(name, "US:0" | "US:1" | "US:4")
+        }
+
+        /// What a SEARCH of `name` from requester `r` finds once the work its
+        /// searches left is done and an admitted requester searched it.
+        fn found(name: &str, r: usize) -> bool {
+            admitted_to(name, r) && served(name)
+        }
+
+        fn requester(r: usize) -> SocketAddr {
+            SocketAddr::from(([127, 0, 0, 1 + r as u8], 5076))
+        }
+
+        /// An upstream serving [`served`] names, counting the channels each
+        /// name's CREATE_CHANNELs opened.
+        #[derive(Default)]
+        struct Upstream {
+            creates: Mutex<HashMap<String, usize>>,
+        }
+
+        impl ChannelSource for Upstream {
+            fn list_pvs(&self) -> Vec<epics_base_rs::types::RecordName> {
+                Vec::new()
+            }
+            async fn has_pv(&self, name: &[u8]) -> bool {
+                std::str::from_utf8(name).is_ok_and(served)
+            }
+            fn notify_channel_open(&self, name: &[u8], _: &ChannelContext, _: &ChannelControl) {
+                let name = String::from_utf8_lossy(name).into_owned();
+                *self.creates.lock().entry(name).or_default() += 1;
+            }
+            async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
+                Some(FieldDesc::Scalar(ScalarType::Double))
+            }
+            async fn get_value(&self, _: &[u8]) -> Option<PvField> {
+                Some(PvField::Scalar(ScalarValue::Double(1.0)))
+            }
+            async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
+                Err(OpError::denied("read-only fixture"))
+            }
+            async fn is_writable(&self, _: &[u8]) -> bool {
+                false
+            }
+            async fn subscribe(&self, _: &[u8]) -> Option<MonitorStream<PvField>> {
+                None
+            }
+        }
+
+        /// A gateway source over a fresh [`Upstream`] enforcing [`PVLIST`].
+        async fn gateway() -> (GatewayChannelSource, Arc<Upstream>, PvaServer) {
+            let upstream = Arc::new(Upstream::default());
+            let server = PvaServer::start(upstream.clone(), PvaServerConfig::isolated()).unwrap();
+            let src = source_pinned_at(server.tcp_addr());
+            let mut list =
+                crate::pvlist::parse_pvlist(PVLIST, crate::pva_gateway::policy::PVLIST_SYNTAX)
+                    .unwrap();
+            list.resolve_hosts().await.unwrap();
+            src.set_pvlist(Some(Arc::new(list)));
+            (src, upstream, server)
+        }
+
+        /// What the model knows of the searches made so far.
+        #[derive(Default)]
+        struct Searches {
+            /// Each name searched, with the requester of its first SEARCH.
+            first: BTreeMap<&'static str, usize>,
+            /// The names the pvlist has decided: searched before work the
+            /// searches left was last waited out.
+            decided: BTreeSet<&'static str>,
+            /// The names a requester they are admitted to searched: each held
+            /// once the work its SEARCH left is done, by that SEARCH itself
+            /// once the name is decided.
+            asked: BTreeSet<&'static str>,
+        }
+
+        impl Searches {
+            fn note(&mut self, name: &'static str, r: usize) {
+                self.first.entry(name).or_insert(r);
+                if admitted_to(name, r) {
+                    self.asked.insert(name);
+                }
+            }
+
+            /// The work the searches left was waited out: every name searched
+            /// is decided.
+            fn settled(&mut self) {
+                self.decided.extend(self.first.keys().copied());
+            }
+        }
+
+        /// The list `src` enforces.
+        fn list_of(src: &GatewayChannelSource) -> Arc<PvList> {
+            src.policy.pvlist.load_full().expect("the model's pvlist")
+        }
+
+        /// SEARCH every name searched so far from every requester, each
+        /// answer found only where the model finds it.
+        fn probe(src: &GatewayChannelSource, searches: &mut Searches) -> Result<(), TestCaseError> {
+            let names: Vec<&'static str> = searches.first.keys().copied().collect();
+            for name in names {
+                for r in 0..2 {
+                    let answer = claimed(src, name.as_bytes(), requester(r));
+                    prop_assert!(!answer || found(name, r), "{} found for {}", name, r);
+                    searches.note(name, r);
+                    prop_assert!(
+                        !(searches.decided.contains(name) && admitted_to(name, r))
+                            || src.cache.held_up(name).is_some(),
+                        "{} not held when its SEARCH answered",
+                        name
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        /// Once the work is done, the cache holds exactly the names an
+        /// admitted requester asked for.
+        fn held_within(
+            src: &GatewayChannelSource,
+            searches: &Searches,
+        ) -> Result<(), TestCaseError> {
+            for name in NAMES {
+                prop_assert_eq!(
+                    src.cache.held_up(name).is_some(),
+                    searches.asked.contains(name),
+                    "{} held",
+                    name
+                );
+            }
+            Ok(())
+        }
+
+        /// Until the work the searches left is done: every name searched
+        /// decided and no search waiting, every name an admitted requester
+        /// asked for held, and every held served name connected.
+        async fn settle(src: &GatewayChannelSource, searches: &mut Searches) {
+            let list = list_of(src);
+            let done = || {
+                SearchLane::pva_gateway().waiting() == 0
+                    && searches
+                        .first
+                        .keys()
+                        .all(|name| list.decided(name.as_bytes(), None).is_some())
+                    && searches
+                        .asked
+                        .iter()
+                        .all(|name| src.cache.held_up(name).is_some())
+                    && NAMES
+                        .iter()
+                        .all(|name| src.cache.held_up(name) != Some(false) || !served(name))
+            };
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+                while !done() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the searches' background work ends");
+            searches.settled();
+        }
+
+        /// SEARCH rounds of (name, requester), each followed or not by
+        /// waiting out the work they left.
+        type Rounds = Vec<(Vec<(usize, usize)>, bool)>;
+
+        fn rounds() -> impl Strategy<Value = Rounds> {
+            proptest::collection::vec(
+                (
+                    proptest::collection::vec((0..NAMES.len(), 0..2usize), 1..8),
+                    any::<bool>(),
+                ),
+                1..6,
+            )
+        }
+
+        /// Settle, check what is held, then SEARCH every name from every
+        /// requester and settle again: every name searched is then held if
+        /// any requester is admitted to it.
+        async fn settle_and_probe(
+            src: &GatewayChannelSource,
+            searches: &mut Searches,
+        ) -> Result<(), TestCaseError> {
+            settle(src, searches).await;
+            held_within(src, searches)?;
+            probe(src, searches)?;
+            settle(src, searches).await;
+            Ok(())
+        }
+
+        /// Every SEARCH is answered on its first poll and dropped. None finds
+        /// a name before its first SEARCH, nor one the model refuses its
+        /// requester, and none holds a name for a requester the pvlist
+        /// refuses it. Once the work is done and every requester searched,
+        /// every searched name is found for exactly the requesters the model
+        /// finds it for. The first round, all of whose names are undecided,
+        /// holds nothing and leaves one match per name and host waiting, one
+        /// turn on the lane, and each served admitted name searched is
+        /// created upstream once.
+        fn check(rt: &tokio::runtime::Runtime, rounds: &Rounds) -> Result<(), TestCaseError> {
+            rt.block_on(async {
+                let (src, upstream, _server) = gateway().await;
+                let mut searches = Searches::default();
+                let mut lane = Some(MatchLane::pva_gateway().hold());
+                for (round, settled) in rounds {
+                    for &(n, r) in round {
+                        let name = NAMES[n];
+                        let answer = claimed(&src, name.as_bytes(), requester(r));
+                        prop_assert!(!answer || found(name, r), "{} found for {}", name, r);
+                        prop_assert!(
+                            !answer || searches.first.contains_key(name),
+                            "{} found by its first SEARCH",
+                            name
+                        );
+                        searches.note(name, r);
+                    }
+                    if let Some(held) = lane.take() {
+                        let asked: BTreeSet<_> = round.iter().copied().collect();
+                        prop_assert_eq!(held.waiting(), 1, "turns on the lane");
+                        prop_assert_eq!(
+                            SearchLane::pva_gateway().waiting(),
+                            asked.len(),
+                            "matches waiting"
+                        );
+                        prop_assert_eq!(src.cache.entry_count().await, 0, "held channels");
+                    }
+                    if *settled {
+                        settle_and_probe(&src, &mut searches).await?;
+                        for &name in searches.first.keys() {
+                            for r in 0..2 {
+                                let answer = claimed(&src, name.as_bytes(), requester(r));
+                                prop_assert_eq!(answer, found(name, r), "{} for {}", name, r);
+                            }
+                        }
+                    }
+                }
+                settle_and_probe(&src, &mut searches).await?;
+                let creates = upstream.creates.lock().clone();
+                for name in NAMES {
+                    let once = usize::from(
+                        searches.first.contains_key(name) && admitted(name) && served(name),
+                    );
+                    prop_assert_eq!(
+                        creates.get(name).copied().unwrap_or(0),
+                        once,
+                        "{} created",
+                        name
+                    );
+                }
+                prop_assert_eq!(
+                    src.cache.entry_count().await,
+                    searches.first.keys().filter(|name| admitted(name)).count(),
+                    "held channels"
+                );
+                Ok(())
+            })
+        }
+
+        #[cfg(tokio_backend)]
+        #[test]
+        fn searches_follow_the_model() {
+            if own_process::rerun_with_env::<&str>(&[]) {
+                return;
+            }
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            proptest::test_runner::TestRunner::new(ProptestConfig::with_cases(32))
+                .run(&rounds(), |rounds| check(&rt, &rounds))
+                .unwrap();
+        }
+
+        /// A SEARCH from a requester a `DENY FROM` refuses holds nothing
+        /// upstream for the name, though the pvlist admits it to others; a
+        /// SEARCH from one it admits holds and finds it.
+        #[cfg(tokio_backend)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refused_requester_holds_nothing_upstream() {
+            let (src, upstream, _server) = gateway().await;
+            let mut searches = Searches::default();
+            assert!(!claimed(&src, b"US:1", requester(1)));
+            searches.note("US:1", 1);
+            settle(&src, &mut searches).await;
+            assert_eq!(src.cache.held_up("US:1"), None);
+            assert_eq!(src.cache.entry_count().await, 0);
+            assert!(found_by_searching(&src, b"US:1", requester(0)).await);
+            assert_eq!(upstream.creates.lock().get("US:1"), Some(&1));
+        }
+
+        /// One SEARCH round, which the gateway server answers "not found" and
+        /// drops, leaves its name matched and its upstream channel held: one
+        /// retry, once that channel connected, is answered from it, and the
+        /// upstream sees one CREATE_CHANNEL.
+        #[cfg(tokio_backend)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn one_search_round_and_one_retry_find_a_name() {
+            let (src, upstream, _server) = gateway().await;
+            let src = Arc::new(src);
+            let gateway = PvaServer::start(src.clone(), PvaServerConfig::isolated()).unwrap();
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = gateway.config().udp_port;
+            assert!(!search_claims(&sock, port, 1, "US:0").await);
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+                while src.cache.held_up("US:0") != Some(true) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the first SEARCH's match held and connected its upstream channel");
+            assert!(search_claims(&sock, port, 2, "US:0").await);
+            assert_eq!(upstream.creates.lock().get("US:0"), Some(&1));
+        }
+    }
 
     use epics_pva_rs::proto::{BitSet, ByteOrder};
     use epics_pva_rs::pvdata::encode::decode_pv_field_with_bitset;
     use epics_pva_rs::pvdata::{ScalarType, ScalarValue};
 
-    /// R19-44: the frame a lagged subscriber gets is a RE-FRAME of the merged
-    /// snapshot — every leaf present, every leaf marked changed — not the next
-    /// delta. This is the boundary the defect lived on: a leaf that moved ONLY
-    /// in a dropped event (an alarm going MAJOR) must still reach the client,
-    /// and a delta cannot carry it (pva2pva accumulates the changed bits and
-    /// copies the merged values instead, `moncache.cpp:156-174`).
-    #[test]
-    fn lag_reframes_every_leaf_of_the_merged_snapshot() {
-        // Structure { a: Int, b: Int }: bit 0 = struct, bit 1 = a, bit 2 = b.
-        let desc = FieldDesc::Structure {
-            struct_id: String::new(),
-            fields: vec![
-                ("a".to_string(), FieldDesc::Scalar(ScalarType::Int)),
-                ("b".to_string(), FieldDesc::Scalar(ScalarType::Int)),
-            ]
-            .into(),
-        };
-        // The merged snapshot: `b` moved in an event this subscriber never saw.
-        let merged = {
-            let mut s = epics_pva_rs::pvdata::PvStructure::new("");
-            s.fields
-                .push(("a".to_string(), PvField::Scalar(ScalarValue::Int(7))));
-            s.fields
-                .push(("b".to_string(), PvField::Scalar(ScalarValue::Int(9))));
-            PvField::Structure(s)
-        };
-
-        let body =
-            reframe_raw_body_after_lag(&merged, &desc, ByteOrder::Little).expect("re-framed body");
-
-        let mut cur = std::io::Cursor::new(body.as_ref());
-        let changed = BitSet::decode(&mut cur, ByteOrder::Little).expect("changed");
-        assert!(
-            changed.get(1) && changed.get(2),
-            "every leaf is marked changed"
-        );
-        let decoded =
-            decode_pv_field_with_bitset(&desc, &changed, 0, &mut cur, ByteOrder::Little).unwrap();
-        assert_eq!(
-            decoded, merged,
-            "the dropped events' values ride the re-frame; a delta would carry only its own leaf"
-        );
-
-        // Loss is still signalled: after a drop any leaf may have taken an
-        // intermediate value the subscriber never observed.
-        let overrun = BitSet::decode(&mut cur, ByteOrder::Little).expect("overrun");
-        assert!(
-            overrun.get(1) && overrun.get(2),
-            "every re-framed leaf is flagged overrun: {overrun:?}"
-        );
+    async fn next_value(
+        rx: &mut MonitorRing<epics_pva_rs::server_native::MonitorUpdate>,
+    ) -> Option<epics_pva_rs::server_native::MonitorUpdate> {
+        loop {
+            let u = rx.recv().await?;
+            if !u.rights_changed {
+                return Some(u);
+            }
+        }
     }
 
-    /// A scalar channel has one leaf and no struct bit — the same rule, on the
-    /// degenerate shape.
-    #[test]
-    fn lag_reframes_a_scalar_channel() {
-        let desc = FieldDesc::Scalar(ScalarType::Double);
-        let value = PvField::Scalar(ScalarValue::Double(42.0));
-
-        let body =
-            reframe_raw_body_after_lag(&value, &desc, ByteOrder::Little).expect("re-framed body");
-
-        let mut cur = std::io::Cursor::new(body.as_ref());
-        let changed = BitSet::decode(&mut cur, ByteOrder::Little).expect("changed");
-        assert!(changed.get(0), "the scalar leaf is marked changed");
-        let decoded =
-            decode_pv_field_with_bitset(&desc, &changed, 0, &mut cur, ByteOrder::Little).unwrap();
-        assert_eq!(decoded, value);
-        let overrun = BitSet::decode(&mut cur, ByteOrder::Little).expect("overrun");
-        assert!(overrun.get(0), "the lost intermediate values are flagged");
-    }
-
-    #[test]
-    fn value_overrun_paths_lists_struct_top_fields() {
-        let mut s = epics_pva_rs::pvdata::PvStructure::new("epics:nt/NTScalar:1.0");
-        s.fields.push((
-            "value".to_string(),
-            PvField::Scalar(ScalarValue::Double(1.0)),
-        ));
-        s.fields
-            .push(("alarm".to_string(), PvField::Scalar(ScalarValue::Int(0))));
-        let paths = value_overrun_paths(&PvField::Structure(s));
-        assert_eq!(paths, vec!["value".to_string(), "alarm".to_string()]);
-
-        // A non-structure value reports no overrun (no gateway PV produces one).
-        assert!(value_overrun_paths(&PvField::Scalar(ScalarValue::Double(1.0))).is_empty());
+    async fn next_raw_value(
+        rx: &mut MonitorRing<epics_pva_rs::server_native::RawMonitorEvent>,
+    ) -> Option<epics_pva_rs::server_native::RawMonitorEvent> {
+        loop {
+            let ev = rx.recv().await?;
+            if !ev.rights_changed {
+                return Some(ev);
+            }
+        }
     }
 
     /// A downstream monitor never delivers an update older than, or equal
     /// to, one it already delivered. A slow consumer leaves both monitors'
-    /// one-deep queues squashing, and their forwarders lagging when they fall
-    /// behind; each stream must stay strictly increasing across a squash or
-    /// a lag's re-frame, and end on the newest value.
+    /// one-deep queues squashing; each stream must stay strictly increasing
+    /// across a squash, and end on the newest value.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lagging_subscriber_receives_strictly_increasing_updates() {
         const N: usize = 200;
@@ -3771,13 +4751,15 @@ ASG(DEFAULT) {
         src.cache
             .test_publish_frame("ORD:PV", &desc, frame(0.0), ByteOrder::Little)
             .await;
-        let (_, mut cooked) = src
+        let (_, mut cooked, _) = src
             .subscribe_inner(src.cache.clone(), "ORD:PV", None, 1, Some)
             .await
+            .expect("cooked open")
             .expect("cooked subscribe");
-        let (_, mut raw) = src
+        let (_, mut raw, _) = src
             .subscribe_raw_inner(src.cache.clone(), "ORD:PV", None, 1)
             .await
+            .expect("raw open")
             .expect("raw subscribe");
         for i in 1..=N {
             src.cache
@@ -3798,7 +4780,7 @@ ASG(DEFAULT) {
             |_| false,
             |v: &f64| *v == newest,
             async |remaining| {
-                let u = tokio::time::timeout(remaining, cooked.recv())
+                let u = tokio::time::timeout(remaining, next_value(&mut cooked))
                     .await
                     .ok()??;
                 Some(value_of(&u.value))
@@ -3810,7 +4792,9 @@ ASG(DEFAULT) {
             |_| false,
             |v: &f64| *v == newest,
             async |remaining| {
-                let ev = tokio::time::timeout(remaining, raw.recv()).await.ok()??;
+                let ev = tokio::time::timeout(remaining, next_raw_value(&mut raw))
+                    .await
+                    .ok()??;
                 Some(raw_value(&ev))
             },
         )
@@ -3826,7 +4810,7 @@ ASG(DEFAULT) {
             |v: &f64| *v != last,
             |v: &f64| *v == last,
             async |remaining| {
-                let u = tokio::time::timeout(remaining, cooked.recv())
+                let u = tokio::time::timeout(remaining, next_value(&mut cooked))
                     .await
                     .ok()??;
                 Some(value_of(&u.value))
@@ -3838,7 +4822,9 @@ ASG(DEFAULT) {
             |v: &f64| *v != last,
             |v: &f64| *v == last,
             async |remaining| {
-                let ev = tokio::time::timeout(remaining, raw.recv()).await.ok()??;
+                let ev = tokio::time::timeout(remaining, next_raw_value(&mut raw))
+                    .await
+                    .ok()??;
                 Some(raw_value(&ev))
             },
         )
@@ -3846,7 +4832,7 @@ ASG(DEFAULT) {
         for (stream, seen) in [("cooked", &cooked_seen), ("raw", &raw_seen)] {
             assert!(
                 seen.len() < N,
-                "{stream}: the slow consumer must have lagged: {seen:?}"
+                "{stream}: the slow consumer must have squashed: {seen:?}"
             );
             assert!(
                 seen.windows(2).all(|w| w[0] < w[1]),
@@ -3856,60 +4842,92 @@ ASG(DEFAULT) {
         }
     }
 
-    /// Cooked/typed fanout loss accounting: when a subscriber's broadcast
-    /// receiver lags (its forwarder fell behind while the upstream kept
-    /// producing), the update its forwarder sends next must carry the lost
-    /// leaves in its `overrun` set (pva2pva moncache.cpp:160-168).
-    /// Server-side accounting: the cooked DATA frame's trailing overrun bitset
-    /// stays hard-empty, as pvxs's is (servermon.cpp:174-176) — only the raw
-    /// forwarder puts overrun bits on the wire.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked to pass on the exec backend under
+    // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
+    // --features pva-gateway`.
+    /// A monitor whose open is cancelled while it waits on its upstream INIT
+    /// gives back its subscriber slot, on the decoded and the raw path alike.
     #[tokio::test]
-    async fn cooked_fanout_reframes_the_snapshot_on_subscriber_lag() {
+    async fn a_monitor_cancelled_during_its_lookup_gives_back_its_slot() {
         let src = make_source();
-        src.cache.insert_test_entry("OV:PV").await;
-        let entry = src
-            .cache
-            .lookup_with_request("OV:PV", None, Duration::from_secs(2))
-            .await
-            .expect("the parked test entry");
-        let (_seed, mut rx) = entry.subscribe();
-
-        // Burst far past the broadcast buffer capacity with nothing reading,
-        // so the receiver lags. Each value is FOLDED into the entry, so
-        // `latest` is the merged snapshot a live upstream would leave behind —
-        // 63.0, the value of the last event, which this subscriber never saw.
-        let mk = |v: f64| {
-            let mut s = epics_pva_rs::pvdata::PvStructure::new("epics:nt/NTScalar:1.0");
-            s.fields
-                .push(("value".to_string(), PvField::Scalar(ScalarValue::Double(v))));
-            PvField::Structure(s)
-        };
-        for i in 0..64 {
-            src.cache.test_publish("OV:PV", mk(i as f64)).await;
+        for raw in [false, true] {
+            src.cache.insert_unanswered_test_entry("Q:PV").await;
+            let mut open = Box::pin(async {
+                if raw {
+                    src.subscribe_raw(b"Q:PV").await.map(drop)
+                } else {
+                    src.subscribe(b"Q:PV").await.map(drop)
+                }
+            });
+            let deadline =
+                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while src.cache.init_waiters("Q:PV").await == 0 {
+                std::future::poll_fn(|cx| {
+                    let polled = std::future::Future::poll(open.as_mut(), cx);
+                    assert!(
+                        polled.is_pending(),
+                        "the open waits on the INIT (raw {raw})"
+                    );
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                assert!(
+                    Instant::now() < deadline,
+                    "the open never waited on the INIT (raw {raw})"
+                );
+                epics_base_rs::runtime::task::yield_now().await;
+            }
+            drop(open);
+            assert_eq!(src.live_subscribers(), 0, "raw {raw}");
         }
-        let Delivery::Resync { seed, .. } = rx.next().await else {
-            panic!("a lagging receiver resumes from the merged snapshot");
-        };
+    }
 
-        // R19-44: the post-lag update is a RE-FRAME of the merged snapshot —
-        // whole structure (`marked: None`), carrying the value of an event the
-        // subscriber never received — and it names the lost leaves in `overrun`.
-        // Forwarding the next delta instead would have shipped only that
-        // event's own leaves, losing every transition inside the dropped range.
-        let u = resynced_update(seed);
-        assert!(
-            u.overrun.iter().any(|p| p == "value"),
-            "overrun must name the lost leaf, got {:?}",
-            u.overrun
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked to pass on the exec backend under
+    // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
+    // --features pva-gateway`.
+    /// A monitor closing while another is refused at the cap leaves its
+    /// place to the next: the refused one never takes a place of its own.
+    #[tokio::test]
+    async fn a_monitor_refused_at_the_cap_holds_no_place_in_it() {
+        use tracing_subscriber::layer::SubscriberExt;
+        struct OnEvent(Box<dyn Fn() + Send + Sync>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for OnEvent {
+            fn on_event(
+                &self,
+                _: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                (self.0)();
+            }
+        }
+        let mut src = make_source();
+        src.max_subscribers = 1;
+        let src = Arc::new(src);
+        let open = Arc::new(parking_lot::Mutex::new(src.subscriber_slot("A")));
+        assert!(open.lock().is_some(), "the first monitor takes the place");
+        let next = Arc::new(parking_lot::Mutex::new(None));
+        let close_then_open = {
+            let (src, open, next) = (src.clone(), open.clone(), next.clone());
+            move || {
+                if open.lock().take().is_some() {
+                    let admitted = src.subscriber_slot("C").is_some();
+                    *next.lock() = Some(admitted);
+                }
+            }
+        };
+        let refused = tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(OnEvent(Box::new(close_then_open))),
+            || src.subscriber_slot("B"),
         );
         assert!(
-            u.marked.is_none(),
-            "a re-frame declares the WHOLE structure, not the last delta's leaves"
+            refused.is_none(),
+            "the second monitor is refused at the cap"
         );
         assert_eq!(
-            *u.value,
-            mk(63.0),
-            "the re-frame must carry the snapshot AS OF THE LAG"
+            *next.lock(),
+            Some(true),
+            "a monitor opened after the first closed, during the refusal, is admitted"
         );
+        assert_eq!(src.live_subscribers(), 0);
     }
 }

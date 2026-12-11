@@ -40,10 +40,9 @@
 //!
 //! ## Lifecycle
 //!
-//! - **Search** — answered by
-//!   [`channel_cache::ChannelCache::answer_search`] without waiting on the
-//!   upstream: the first search for a PV opens and holds its upstream
-//!   channel and is not answered; a later search finds it connected.
+//! - **Search** — the first search for a PV opens and holds its upstream
+//!   channel in the background and is not answered; the requester's next
+//!   search is answered once that channel connected.
 //! - **GET** — uses the cached snapshot; same value the upstream
 //!   server would return on a fresh GET.
 //! - **MONITOR** — every downstream subscriber receives a fresh
@@ -77,6 +76,10 @@ pub mod middleware;
 pub mod multi_gateway;
 pub mod policy;
 pub mod source;
+#[cfg(all(tokio_backend, feature = "pva-gateway-statsdb"))]
+mod statsdb;
+#[cfg(tokio_backend)]
+mod status;
 
 pub use channel_cache::{ChannelCache, DEFAULT_CLEANUP_INTERVAL, UpstreamEntry};
 pub use control::ControlSource;

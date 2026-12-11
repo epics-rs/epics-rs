@@ -13,6 +13,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
+use std::task::Waker;
 
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::background::{DedicatedExecutor, facility};
@@ -885,9 +886,8 @@ pub(crate) struct ChannelLane {
     /// under `pending`.
     edge: AtomicU64,
     /// The newest generation whose events were sent, written under
-    /// `pending` and notified on `sent`.
+    /// `pending`, which wakes the readers waiting for it.
     sent_generation: AtomicU64,
-    sent: tokio::sync::Notify,
     /// The items past which a rights change merges and a connect drops the
     /// epochs nothing of which has run.
     capacity: usize,
@@ -922,6 +922,9 @@ struct Pending {
     sent: ConnState,
     /// `wait_connected` callers, each with the generation it waits past.
     waiters: Vec<(u64, oneshot::Sender<()>)>,
+    /// Monitor queue readers holding an update read past `sent`: each
+    /// reader's id, the generation whose send releases it, and its waker.
+    readers: Vec<(usize, u64, Waker)>,
 }
 
 struct Epoch {
@@ -1198,13 +1201,13 @@ impl ChannelLane {
                 announced: ConnState::INITIAL,
                 sent: ConnState::INITIAL,
                 waiters: Vec::new(),
+                readers: Vec::new(),
             }),
             events,
             fold: AtomicU64::new(ConnState::INITIAL.fold.pack()),
             generation: AtomicU64::new(0),
             edge: AtomicU64::new(0),
             sent_generation: AtomicU64::new(0),
-            sent: tokio::sync::Notify::new(),
             capacity,
             lane,
         });
@@ -1432,9 +1435,28 @@ impl ChannelLane {
         self.sent_generation.load(Ordering::Acquire)
     }
 
-    /// Resolved at the next send of a connection item's events.
-    pub(crate) fn next_sent(&self) -> tokio::sync::futures::Notified<'_> {
-        self.sent.notified()
+    /// Wake `waker` once the events of `generation` were sent: false if
+    /// they already were. A reader registers once, however often it polls,
+    /// until it is [forgotten](Self::forget_reader).
+    pub(crate) fn wake_when_sent(&self, reader: usize, generation: u64, waker: &Waker) -> bool {
+        let mut pending = self.lock();
+        if self.sent_generation() >= generation {
+            return false;
+        }
+        match pending.readers.iter_mut().find(|(id, ..)| *id == reader) {
+            Some((_, waits_for, kept)) => {
+                *waits_for = (*waits_for).min(generation);
+                if !kept.will_wake(waker) {
+                    kept.clone_from(waker);
+                }
+            }
+            None => pending.readers.push((reader, generation, waker.clone())),
+        }
+        true
+    }
+
+    pub(crate) fn forget_reader(&self, reader: usize) {
+        self.lock().readers.retain(|(id, ..)| *id != reader);
     }
 
     /// A turn at `place`: its items, which stop arriving as it starts.
@@ -1472,19 +1494,26 @@ impl ChannelLane {
                     self.fold.store(fold.pack(), Ordering::Release);
                     let _ = self.events.send(evt);
                 }
-                let woken: Vec<_> = {
+                let (woken, readers): (Vec<_>, Vec<_>) = {
                     let mut pending = self.lock();
                     self.sent_generation.fetch_max(generation, Ordering::AcqRel);
-                    if target.fold.connected {
+                    let woken = if target.fold.connected {
                         pending
                             .waiters
                             .extract_if(.., |(waits_past, _)| *waits_past <= generation)
                             .collect()
                     } else {
                         Vec::new()
-                    }
+                    };
+                    let readers = pending
+                        .readers
+                        .extract_if(.., |(_, waits_for, _)| *waits_for <= generation)
+                        .collect();
+                    (woken, readers)
                 };
-                self.sent.notify_waiters();
+                for (.., reader) in readers {
+                    reader.wake();
+                }
                 for (_, waiter) in woken {
                     let _ = waiter.send(());
                 }

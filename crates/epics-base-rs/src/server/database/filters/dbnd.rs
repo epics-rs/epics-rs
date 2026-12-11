@@ -37,6 +37,7 @@
 use parking_lot::Mutex;
 
 use super::{FilteredMonitorEvent, SubscriptionFilter};
+use crate::server::pv::LogValue;
 use crate::server::recgbl::EventMask;
 use crate::types::EpicsValue;
 
@@ -143,12 +144,14 @@ impl SubscriptionFilter for DeadbandFilter {
     }
 
     fn apply(&self, event: FilteredMonitorEvent) -> Option<FilteredMonitorEvent> {
-        // Non-numeric values (strings, raw byte arrays, etc.) have no
-        // deadband semantic — pass unconditionally and don't touch the
-        // state. C reaches this by way of its `send = 1` initialiser
-        // and the `pfl->type == dbfl_type_val` gate a non-scalar skips
-        // (`dbnd.c:69, 75`).
-        let Some(cur) = event.event.value().as_value().and_then(EpicsValue::to_f64) else {
+        // C deadbands a `dbfl_type_val` log alone (`dbnd.c:75`): any other
+        // log, a string or an array whatever it holds, and a value that does
+        // not convert pass and leave the state alone (`send = 1`, `:69`).
+        let cur = match event.event.value() {
+            LogValue::Val(v) => v.to_f64(),
+            LogValue::Owned(_) | LogValue::Ref => None,
+        };
+        let Some(cur) = cur else {
             return Some(event);
         };
 

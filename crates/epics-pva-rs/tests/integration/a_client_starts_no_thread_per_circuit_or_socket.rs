@@ -153,8 +153,8 @@ async fn a_client_starts_no_thread_per_circuit_or_socket() {
         clients.push(client);
     }
     // Nothing answers the search, so the GET only runs it, and ends once its
-    // SEARCH is out; one client on the shared beacon collectors, one on its
-    // own sockets.
+    // SEARCH is out; one client on the process's UDP collectors, one on
+    // collectors of its own.
     let port = std::net::UdpSocket::bind("0.0.0.0:0")
         .and_then(|s| s.local_addr())
         .expect("a free UDP port")
@@ -187,7 +187,7 @@ async fn a_client_starts_no_thread_per_circuit_or_socket() {
         .filter(|n| n.starts_with("PVAC"))
         .collect();
     let count = |prefix: &str| names.iter().filter(|n| n.starts_with(prefix)).count();
-    for per_socket in ["PVAC-reader", "PVAC-writer", "PVAC-UDP", "PVAC-BEACON6"] {
+    for per_socket in ["PVAC-reader", "PVAC-writer", "PVAC-UDP"] {
         assert_eq!(count(per_socket), 0, "{per_socket} threads in {names:?}");
     }
     assert_eq!(
@@ -200,9 +200,18 @@ async fn a_client_starts_no_thread_per_circuit_or_socket() {
         1,
         "one poller for the process: {names:?}"
     );
+    let families = if std::net::UdpSocket::bind("[::]:0").is_ok() {
+        2
+    } else {
+        1
+    };
+    let collectors = thread_report()
+        .into_iter()
+        .filter(|t| t.name() == "PVXUDP")
+        .count();
     assert_eq!(
-        count("PVAC-beacon"),
-        1,
-        "one shared beacon thread: {names:?}"
+        collectors,
+        2 * families,
+        "one collector thread per family for the shared client and for the other"
     );
 }

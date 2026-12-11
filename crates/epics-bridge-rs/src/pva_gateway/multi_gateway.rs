@@ -68,7 +68,7 @@
 //! # Ok(()) }
 //! ```
 
-// RTEMS-EXEC-MODEL-ALLOW(2): this file does not build on the exec backend —
+// RTEMS-EXEC-MODEL-ALLOW(3): this file does not build on the exec backend —
 // `pva_gateway/mod.rs` declares it under `#[cfg(tokio_backend)] pub mod
 // multi_gateway;`, because each downstream owns a `PvaServer`, which needs a
 // reactor.
@@ -80,12 +80,13 @@ use epics_base_rs::runtime::task::Period;
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::server_native::{CompositeSource, PvaServer, PvaServerConfig};
 
-use super::channel_cache::{ChannelCache, DEFAULT_CLEANUP_INTERVAL};
+use super::channel_cache::{AbortOnDrop, ChannelCache, DEFAULT_CLEANUP_INTERVAL};
 use super::control::ControlSource;
 use super::error::{GwError, GwResult};
-use super::middleware::{AclConfig, AuditSink, NoopAudit, layer_access_control};
+use super::middleware::{AclConfig, AuditSink, GetHoldoffLayer, NoopAudit, layer_access_control};
 use super::policy::GatewayPolicy;
 use super::source::GatewayChannelSource;
+use super::status::{GatewayStatus, STATS_PERIOD, StatusInputs};
 use crate::acf_inp::{InpClient, PvaInpClient};
 use crate::putlog::PutLog;
 
@@ -125,6 +126,10 @@ struct DownstreamSpec {
     /// The upstream whose client reads the ACF's `INP*` inputs (p4p's
     /// `acf_client`); `None` is the first of `upstream_labels`.
     acf_client: Option<String>,
+    /// p4p's `getholdoff`.
+    get_holdoff: Duration,
+    /// p4p's `statusprefix`: serve the gateway's status PVs under it.
+    status_prefix: Option<String>,
 }
 
 /// Builder for [`MultiTenantPvaGateway`]. Add upstreams first, then
@@ -136,6 +141,9 @@ pub struct MultiTenantPvaGatewayBuilder {
     connect_timeout: Duration,
     max_cache_entries: usize,
     max_subscribers: usize,
+    status_period: Period,
+    #[cfg(feature = "pva-gateway-statsdb")]
+    statsdb: Option<std::path::PathBuf>,
 }
 
 impl Default for MultiTenantPvaGatewayBuilder {
@@ -153,6 +161,9 @@ impl MultiTenantPvaGatewayBuilder {
             connect_timeout: Duration::from_secs(5),
             max_cache_entries: super::channel_cache::DEFAULT_MAX_ENTRIES,
             max_subscribers: 100_000,
+            status_period: STATS_PERIOD,
+            #[cfg(feature = "pva-gateway-statsdb")]
+            statsdb: None,
         }
     }
 
@@ -168,7 +179,8 @@ impl MultiTenantPvaGatewayBuilder {
 
     /// Register a downstream tenant. `upstream_labels` lists the
     /// upstreams to proxy in priority order — earlier labels are tried
-    /// first when a downstream search arrives. `control_prefix`, when
+    /// first when a downstream search arrives; with none, the downstream
+    /// proxies no PV, as p4p's status-only server. `control_prefix`, when
     /// `Some`, exposes diagnostic PVs scoped to *this* downstream only
     /// (each downstream's stats are independent).
     pub fn add_downstream(
@@ -191,6 +203,8 @@ impl MultiTenantPvaGatewayBuilder {
             policy: GatewayPolicy::default(),
             putlog: None,
             acf_client: None,
+            get_holdoff: Duration::ZERO,
+            status_prefix: None,
         });
         self
     }
@@ -270,6 +284,51 @@ impl MultiTenantPvaGatewayBuilder {
         self
     }
 
+    /// Rate-limit GETs on the most-recently-added downstream as p4p's
+    /// `getholdoff` does, per PV of each upstream it proxies (see
+    /// [`GetHoldoffLayer`]); with zero, the default, only a GET made while
+    /// an upstream GET of its PV is in flight joins it.
+    /// Panics if called before any [`Self::add_downstream`].
+    pub fn downstream_get_holdoff(mut self, holdoff: Duration) -> Self {
+        let spec = self
+            .downstreams
+            .last_mut()
+            .expect("downstream_get_holdoff called before add_downstream");
+        spec.get_holdoff = holdoff;
+        self
+    }
+
+    /// Serve the gateway's status PVs on the most-recently-added
+    /// downstream, each named `prefix` and its suffix (p4p's
+    /// `statusprefix`). Every such downstream serves the same PVs,
+    /// aggregated over the whole gateway. Panics if called before any
+    /// [`Self::add_downstream`].
+    pub fn downstream_status_prefix(mut self, prefix: impl Into<String>) -> Self {
+        let spec = self
+            .downstreams
+            .last_mut()
+            .expect("downstream_status_prefix called before add_downstream");
+        spec.status_prefix = Some(prefix.into());
+        self
+    }
+
+    /// Write the status tables to the sqlite file `path` every
+    /// [`Self::status_period`] (p4p's `statsdb`), whether or not a
+    /// downstream serves the status PVs.
+    #[cfg(feature = "pva-gateway-statsdb")]
+    pub fn statsdb(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.statsdb = Some(path.into());
+        self
+    }
+
+    /// The period the status bandwidth rates are averaged over and posted
+    /// at; p4p's fixed 30 s by default. A `poke` refreshes every other
+    /// status PV and leaves the rates as the last period posted them.
+    pub fn status_period(mut self, period: Period) -> Self {
+        self.status_period = period;
+        self
+    }
+
     pub fn cleanup_interval(mut self, d: Period) -> Self {
         self.cleanup_interval = d;
         self
@@ -337,12 +396,6 @@ impl MultiTenantPvaGatewayBuilder {
                     )));
                 }
             }
-            if a.upstream_labels.is_empty() {
-                return Err(GwError::Other(format!(
-                    "downstream '{}' must reference at least one upstream",
-                    a.label
-                )));
-            }
         }
         // Build a cache per upstream. Sized identically — the per-PV
         // entry is per-client so the budgets don't share.
@@ -357,6 +410,12 @@ impl MultiTenantPvaGatewayBuilder {
             caches.push((u.label.clone(), c));
         }
 
+        let status = self
+            .downstreams
+            .iter()
+            .any(|ds| ds.status_prefix.is_some())
+            .then(GatewayStatus::new);
+        let mut all_gw_sources: Vec<GatewayChannelSource> = Vec::new();
         let mut servers: Vec<DownstreamHandle> = Vec::with_capacity(self.downstreams.len());
         for ds in self.downstreams {
             // Resolve each label to a cache; refuse unknown labels at
@@ -387,26 +446,31 @@ impl MultiTenantPvaGatewayBuilder {
             // diagnostic PVs in each control_prefix namespace.
             // this downstream's access policy wraps *every* one
             // of its upstream proxies. Resolve the defaults once
-            // (permissive ACL / NoopAudit) and apply the same
-            // `Audit( ReadOnly?( Acl( source ) ) )` chain the
-            // single-tenant gateway applies, via the shared
+            // (permissive ACL / NoopAudit) and apply the
+            // single-tenant gateway's chain with p4p's GET combining,
+            // `Audit( GetHoldoff( ReadOnly?( Acl( source ) ) ) )`, via the shared
             // `layer_access_control` owner of the chain shape — so a
             // multi-tenant deployment cannot silently lose access
             // control. The audit sink is shared (`Arc`) across the
             // downstream's proxies.
-            let acf_label = ds.acf_client.as_ref().unwrap_or(&ds.upstream_labels[0]);
-            let acf_client = self
-                .upstreams
-                .iter()
-                .find(|u| &u.label == acf_label)
-                .ok_or_else(|| {
-                    GwError::Other(format!(
-                        "downstream '{}' acf_client names unknown upstream label '{acf_label}'",
-                        ds.label
-                    ))
-                })?;
-            let inputs: Arc<dyn InpClient> =
-                Arc::new(PvaInpClient::new(PvaClient::clone(&acf_client.client)));
+            let inputs = match ds.acf_client.as_ref().or(ds.upstream_labels.first()) {
+                Some(acf_label) => {
+                    let acf_client = self
+                        .upstreams
+                        .iter()
+                        .find(|u| &u.label == acf_label)
+                        .ok_or_else(|| {
+                            GwError::Other(format!(
+                                "downstream '{}' acf_client names unknown upstream label '{acf_label}'",
+                                ds.label
+                            ))
+                        })?;
+                    let inputs: Arc<dyn InpClient> =
+                        Arc::new(PvaInpClient::new(PvaClient::clone(&acf_client.client)));
+                    Some(inputs)
+                }
+                None => None,
+            };
             let acl_cfg = ds.acl.clone().unwrap_or_default();
             let audit_sink: Arc<dyn AuditSink> =
                 ds.audit.clone().unwrap_or_else(|| Arc::new(NoopAudit));
@@ -415,20 +479,29 @@ impl MultiTenantPvaGatewayBuilder {
             // just the first. The control
             // source operates on the unlayered proxies — its diagnostic
             // PVs are not access-gated.
+            // The server's policy stands with or without an upstream: its
+            // proxies share it, and so do its status PVs.
+            let policy = ds.policy.server_policy(reactor, inputs);
+            if !sources.is_empty() {
+                ds.policy.warn_if_ungated();
+            }
             let mut gw_sources: Vec<GatewayChannelSource> = Vec::new();
             for (i, (label, cache)) in sources.iter().enumerate() {
-                let mut src = match gw_sources.first() {
-                    Some(first) => GatewayChannelSource::new(cache.clone()).share_policy(first),
-                    None => ds.policy.source(cache.clone(), Some(inputs.clone())),
-                };
+                let mut src = GatewayChannelSource::under(cache.clone(), &policy);
                 src.connect_timeout = self.connect_timeout;
                 src.max_subscribers = self.max_subscribers;
                 src.putlog = ds.putlog.clone();
                 gw_sources.push(src.clone());
                 let order = i as i32; // earlier labels win
                 let name = format!("gateway:{label}");
-                let layered =
-                    layer_access_control(src, acl_cfg.clone(), ds.read_only, audit_sink.clone());
+                let holdoff = GetHoldoffLayer::for_source(ds.get_holdoff, reactor.clone(), &src);
+                let layered = layer_access_control(
+                    src,
+                    acl_cfg.clone(),
+                    ds.read_only,
+                    holdoff,
+                    audit_sink.clone(),
+                );
                 composite.add_source(&name, layered, order).map_err(|e| {
                     GwError::Other(format!(
                         "downstream '{}' source '{name}' registration: {e}",
@@ -436,52 +509,81 @@ impl MultiTenantPvaGatewayBuilder {
                     ))
                 })?;
             }
-            if let Some(prefix) = ds.control_prefix.as_ref() {
-                if !prefix.is_empty() {
-                    if let Some((first, rest)) = gw_sources.split_first() {
-                        let mut control = ControlSource::new(prefix, first.clone());
-                        for src in rest {
-                            control = control.with_source(src.clone());
-                        }
-                        // B6: gate the writable RPCs through the
-                        // configured control ACF (closed when absent);
-                        // wire the `:reload` default path. A bad path /
-                        // unparseable file fails this downstream's
-                        // build rather than silently closing the
-                        // surface.
-                        if let Some(path) = ds.control_acf_path.as_deref() {
-                            control =
-                                control.with_control_acf(super::gateway::load_acf_file(path)?);
-                        }
-                        control = control.with_policy_files(
-                            ds.policy.files(),
-                            ds.control_reload_acf_path.clone(),
-                        );
-                        composite
-                            .add_source("__gw_control", Arc::new(control), -100)
-                            .map_err(|e| {
-                                GwError::Other(format!(
-                                    "downstream '{}' control source registration: {e}",
-                                    ds.label
-                                ))
-                            })?;
-                    }
+            if let Some(prefix) = ds.control_prefix.as_ref().filter(|p| !p.is_empty()) {
+                let mut control = ControlSource::over(prefix, policy.clone(), reactor.clone());
+                for src in &gw_sources {
+                    control = control.with_source(src.clone());
+                }
+                // B6: gate the writable RPCs through the configured control
+                // ACF (closed when absent); wire the `:reload` default path.
+                // A bad path / unparseable file fails this downstream's
+                // build rather than silently closing the surface.
+                if let Some(path) = ds.control_acf_path.as_deref() {
+                    control = control.with_control_acf(super::gateway::load_acf_file(path)?);
+                }
+                control = control
+                    .with_policy_files(ds.policy.files(), ds.control_reload_acf_path.clone());
+                composite
+                    .add_source("__gw_control", Arc::new(control), -100)
+                    .map_err(|e| {
+                        GwError::Other(format!(
+                            "downstream '{}' control source registration: {e}",
+                            ds.label
+                        ))
+                    })?;
+            }
+            if let (Some(status), Some(prefix)) = (&status, &ds.status_prefix) {
+                for (name, source) in status.sources(prefix, &policy, ds.read_only, reactor) {
+                    composite.add_source(name, source, -100).map_err(|e| {
+                        GwError::Other(format!(
+                            "downstream '{}' status source registration: {e}",
+                            ds.label
+                        ))
+                    })?;
                 }
             }
+            all_gw_sources.extend(gw_sources);
             let server = PvaServer::start(composite, ds.config).map_err(GwError::Downstream)?;
             servers.push(DownstreamHandle {
                 label: ds.label,
-                server,
+                server: Arc::new(server),
             });
         }
 
-        Ok(MultiTenantPvaGateway { caches, servers })
+        // Only once every server listens: a start that fails leaves the
+        // tables a running gateway writes to it alone.
+        #[cfg(feature = "pva-gateway-statsdb")]
+        let status = match self.statsdb {
+            Some(path) => {
+                let db = super::statsdb::StatsDb::create(path, reactor.clone())?;
+                Some(status.unwrap_or_else(GatewayStatus::new).writing_to(db))
+            }
+            None => status,
+        };
+        let status = status.map(|status| {
+            let inputs = StatusInputs {
+                caches: caches.iter().map(|(_, c)| c.clone()).collect(),
+                gateways: all_gw_sources,
+                servers: servers.iter().map(|h| Arc::downgrade(&h.server)).collect(),
+            };
+            AbortOnDrop(
+                status
+                    .start(reactor, inputs, self.status_period)
+                    .abort_handle(),
+            )
+        });
+
+        Ok(MultiTenantPvaGateway {
+            caches,
+            servers,
+            _status: status,
+        })
     }
 }
 
 struct DownstreamHandle {
     label: String,
-    server: PvaServer,
+    server: Arc<PvaServer>,
 }
 
 /// Running multi-tenant gateway. Drop to tear down all servers;
@@ -490,6 +592,8 @@ struct DownstreamHandle {
 pub struct MultiTenantPvaGateway {
     caches: Vec<(String, Arc<ChannelCache>)>,
     servers: Vec<DownstreamHandle>,
+    /// The status updater, when a downstream serves the status PVs.
+    _status: Option<AbortOnDrop>,
 }
 
 impl MultiTenantPvaGateway {
@@ -508,7 +612,7 @@ impl MultiTenantPvaGateway {
         self.servers
             .iter()
             .find(|h| h.label == label)
-            .map(|h| &h.server)
+            .map(|h| &*h.server)
     }
 
     /// Look up an upstream cache by its label.
@@ -573,5 +677,17 @@ mod tests {
             "an upstream the downstream does not proxy still reads the inputs"
         );
         assert!(build("nope").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_downstream_may_proxy_no_upstream() {
+        let client = Arc::new(PvaClient::builder().build());
+        let gw = MultiTenantPvaGatewayBuilder::new()
+            .add_upstream("up", client)
+            .add_downstream("status", PvaServerConfig::isolated(), &[], None)
+            .start(&crate::test_reactor())
+            .expect("a downstream with no upstream starts");
+        assert!(gw.downstream("status").is_some());
+        gw.stop_all();
     }
 }

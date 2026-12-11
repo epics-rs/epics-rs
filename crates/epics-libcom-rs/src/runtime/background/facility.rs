@@ -93,15 +93,30 @@ pub fn contain<R>(f: impl FnOnce() -> R + UnwindSafe) -> std::thread::Result<R> 
 
 /// [`contain`] for a future, in place of `FutureExt::catch_unwind`: each poll
 /// is a boundary, and a panic in one resolves to `Err` with its payload.
-pub async fn contain_future<F: Future + UnwindSafe>(fut: F) -> std::thread::Result<F::Output> {
-    let mut fut = std::pin::pin!(fut);
-    std::future::poll_fn(
-        move |cx| match contain(AssertUnwindSafe(|| fut.as_mut().poll(cx))) {
+pub fn contain_future<F: Future + UnwindSafe>(
+    fut: F,
+) -> impl Future<Output = std::thread::Result<F::Output>> {
+    Contained { fut }
+}
+
+/// [`contain_future`]'s future, which is `F` alone: an `async fn` keeps its
+/// argument for its whole life beside the pinned copy it polls, twice `F`.
+struct Contained<F> {
+    fut: F,
+}
+
+impl<F: Future + UnwindSafe> Future for Contained<F> {
+    type Output = std::thread::Result<F::Output>;
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: `fut` is structurally pinned: `Contained` has no `Drop`, is
+        // not `Unpin` unless `F` is, and nothing moves the field out.
+        let fut = unsafe { self.map_unchecked_mut(|c| &mut c.fut) };
+        match contain(AssertUnwindSafe(|| fut.poll(cx))) {
             Ok(polled) => polled.map(Ok),
             Err(payload) => Poll::Ready(Err(payload)),
-        },
-    )
-    .await
+        }
+    }
 }
 
 /// `resume_unwind` that the panic hook's line goes with: a panic another
@@ -423,6 +438,18 @@ mod tests {
         assert_eq!(seen, [true]);
         assert!(matches!(ok, Poll::Ready(Ok(7))));
         assert!(matches!(caught, Poll::Ready(Err(_))));
+    }
+
+    #[test]
+    fn a_contained_future_is_the_size_of_its_future() {
+        let fut = async {
+            let held = [7u8; 1024];
+            std::future::ready(()).await;
+            held.len()
+        };
+        let size = std::mem::size_of_val(&fut);
+        assert!(size >= 1024);
+        assert_eq!(std::mem::size_of_val(&contain_future(fut)), size);
     }
 
     #[test]

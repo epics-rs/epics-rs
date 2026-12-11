@@ -56,6 +56,9 @@ mod harness_paths;
 #[path = "interop_pvxs_mods/large_array.rs"]
 mod large_array;
 #[cfg(unix)]
+#[path = "interop_pvxs_mods/monitor_refused_at_init.rs"]
+mod monitor_refused_at_init;
+#[cfg(unix)]
 #[path = "interop_pvxs_mods/monitor_seed_mask.rs"]
 mod monitor_seed_mask;
 #[cfg(unix)]

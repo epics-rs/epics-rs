@@ -27,54 +27,63 @@ pub(crate) async fn deliver_monitor_event(
     if let Some(ref s) = m.stats {
         s.subscription_events_posted.fetch_add(1, Ordering::Relaxed);
     }
-    if m.read_denied() {
-        m.gate
-            .deliver(|| super::tcp::send_denied_event(m, outbox, client_minor));
+    if m.read_denied() && super::tcp::deliver_denied(m, outbox, client_minor) {
         return;
     }
-    // Back-pressure, taken once this event is known to become a frame:
-    // after the access gate, so a suppressed delivery spends none
-    // (`super::outbox` invariant). With the outbox full this parks the
-    // circuit's event task, and every later post then coalesces in the ring
-    // instead of queueing — which is what stops a client that has stopped
-    // reading from growing the server without limit. C's `event_task`
-    // blocks in the socket send the same way.
+    // Back-pressure, taken once this event is known to become a frame. With
+    // the outbox full this parks the circuit's event task, and every later
+    // post then coalesces in the ring instead of queueing — which is what
+    // stops a client that has stopped reading from growing the server
+    // without limit. C's `event_task` blocks in the socket send the same way.
     let credit = outbox.reserve().await;
     let mut read = None;
-    let Some(update) = with_live_options(m.data_type, Cow::Owned(event), &mut read, || {
+    let update = with_live_options(m.data_type, Cow::Owned(event), &mut read, || {
         m.live_options()
-    }) else {
-        super::tcp::send_get_fail_event(
-            outbox,
-            m.refusal_channel(),
-            m.data_type,
-            m.data_count,
-            m.sub_id,
-            m.reply(client_minor),
-        );
-        return;
-    };
+    });
     // C `db_cancel_event` nulls `user_sub` under LOCKEVQUE before
     // `event_cancel_reply` writes the delete-confirmed echo, so this
     // frame either precedes the echo or never exists. `deliver` is
-    // that decision: the enqueue happens inside it, and the teardown
+    // that decision: the append happens inside it, and the teardown
     // revokes before it queues the echo. `None` = cancelled while this
     // delivery was between its ring and the outbox.
+    //
+    // The read check and the append share the send lock, as `read_reply`'s
+    // `asCheckGet` does (`camessage.c:493-530`): an access change sends its
+    // `CA_PROTO_ACCESS_RIGHTS` after the level moved, so no value can follow
+    // a no-read notice.
     let delivered = m.gate.deliver(|| {
-        send_event(
-            m.refusal_channel(),
-            m.data_type,
-            m.data_count,
-            m.sub_id,
-            update,
-            outbox,
-            credit,
-            &m.stage,
-            client_minor,
-            &m.req_hdr,
-        )
+        outbox.with_send_lock(|sink| {
+            if m.read_denied() {
+                super::tcp::send_denied_event(m, sink, client_minor);
+                return false;
+            }
+            let Some(update) = update else {
+                super::tcp::send_get_fail_event(
+                    sink,
+                    m.refusal_channel(),
+                    m.data_type,
+                    m.data_count,
+                    m.sub_id,
+                    m.reply(client_minor),
+                );
+                return false;
+            };
+            send_event(
+                m.refusal_channel(),
+                m.data_type,
+                m.data_count,
+                m.sub_id,
+                update,
+                sink,
+                credit,
+                &m.stage,
+                client_minor,
+                &m.req_hdr,
+            );
+            true
+        })
     });
-    if delivered.is_none() {
+    if delivered != Some(true) {
         return;
     }
     // Successfully written to the client — PCAS
@@ -392,8 +401,23 @@ mod tests {
             epics_base_rs::runtime::task::TaskHandle<()>,
             epics_base_rs::server::event_queue::EventReader,
         ) {
+            let (task, mut readers) =
+                start_circuit_of(std::slice::from_ref(pv), denied, stats, outbox);
+            (task, readers.pop().expect("one monitor"))
+        }
+
+        /// [`start_circuit`] with one monitor on each of `pvs`, all on the
+        /// one circuit.
+        fn start_circuit_of(
+            pvs: &[Arc<ProcessVariable>],
+            denied: bool,
+            stats: &Arc<ServerStats>,
+            outbox: Outbox,
+        ) -> (
+            epics_base_rs::runtime::task::TaskHandle<()>,
+            Vec<epics_base_rs::server::event_queue::EventReader>,
+        ) {
             let user = Arc::new(epics_base_rs::server::event_queue::EventUser::new());
-            let target = crate::server::tcp::ChannelTarget::SimplePv(pv.clone());
             let db = Arc::new(epics_base_rs::server::database::PvDatabase::new());
             if denied {
                 db.acf().store(Some(Arc::new(
@@ -403,27 +427,35 @@ mod tests {
                     .unwrap(),
                 )));
             }
-            let context: epics_base_rs::server::event_queue::DeliveryContext =
-                Arc::new(crate::server::tcp::CircuitMonitor {
-                    rights: Arc::new(crate::server::tcp::ChannelRights::new(
-                        Arc::new(crate::server::tcp::CircuitRights::new(&db)),
-                        target.clone(),
-                    )),
-                    target,
-                    db,
-                    cid: 0,
-                    sub_id: 1,
-                    data_type: DBR_DOUBLE,
-                    data_count: 0,
-                    gate: crate::server::outbox::MonitorGate::open(),
-                    stage: crate::server::DeliveryStage::plain(),
-                    req_hdr: crate::protocol::CaHeader::new(crate::protocol::CA_PROTO_EVENT_ADD),
-                    stats: Some(stats.clone()),
-                    ended: AtomicBool::new(false),
-                });
-            let reader = pv
-                .add_subscriber_on(&user, 1, DbFieldType::Double, DBE_VALUE, &context)
-                .expect("subscriber added");
+            let readers = pvs
+                .iter()
+                .zip(1..)
+                .map(|(pv, sub_id)| {
+                    let target = crate::server::tcp::ChannelTarget::SimplePv(pv.clone());
+                    let context: epics_base_rs::server::event_queue::DeliveryContext =
+                        Arc::new(crate::server::tcp::CircuitMonitor {
+                            rights: Arc::new(crate::server::tcp::ChannelRights::new(
+                                Arc::new(crate::server::tcp::CircuitRights::new(&db)),
+                                target.clone(),
+                            )),
+                            target,
+                            db: db.clone(),
+                            cid: 0,
+                            sub_id,
+                            data_type: DBR_DOUBLE,
+                            data_count: 0,
+                            gate: crate::server::outbox::MonitorGate::open(),
+                            stage: crate::server::DeliveryStage::plain(),
+                            req_hdr: crate::protocol::CaHeader::new(
+                                crate::protocol::CA_PROTO_EVENT_ADD,
+                            ),
+                            stats: Some(stats.clone()),
+                            ended: AtomicBool::new(false),
+                        });
+                    pv.add_subscriber_on(&user, sub_id, DbFieldType::Double, DBE_VALUE, &context)
+                        .expect("subscriber added")
+                })
+                .collect();
             let reactor = epics_base_rs::runtime::task::Reactor::current()
                 .expect("the test driver enters an executor");
             let task = reactor.spawn(crate::server::tcp::run_circuit_monitors(
@@ -431,7 +463,57 @@ mod tests {
                 outbox,
                 crate::server::tcp::CircuitMinor::new(crate::protocol::CA_MINOR_VERSION),
             ));
-            (task, reader)
+            (task, readers)
+        }
+
+        /// The sizes, in frames, of the sends the next `n` frames leave
+        /// `drain` in.
+        #[cfg(tokio_backend)]
+        async fn sends(drain: &mut OutboxDrain, n: usize) -> Vec<usize> {
+            let mut sends = Vec::new();
+            while sends.iter().sum::<usize>() < n {
+                let batch =
+                    epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, drain.next())
+                        .await
+                        .expect("the circuit sends its frames");
+                let frames = crate::server::outbox::frames(&batch.to_vec()).len();
+                batch.written();
+                if frames > 0 {
+                    sends.push(frames);
+                }
+            }
+            sends
+        }
+
+        /// Posts made by tasks scheduled together leave in one send: the
+        /// event task runs after them, as C's runs a priority level below
+        /// the CA server's (`caservertask.c:1508-1515`). One worker, so the
+        /// posters and the event task share the run queue whose LIFO slot
+        /// would run the event task straight after each post.
+        #[cfg(tokio_backend)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+        async fn posts_from_tasks_scheduled_together_leave_in_one_send() {
+            let pvs: Vec<_> = (0..4)
+                .map(|i| {
+                    Arc::new(ProcessVariable::new(
+                        format!("c:pv{i}"),
+                        EpicsValue::Double(0.0),
+                    ))
+                })
+                .collect();
+            let stats = Arc::new(ServerStats::default());
+            let (outbox, mut drain) = live_outbox();
+            let (task, _readers) = start_circuit_of(&pvs, false, &stats, outbox);
+            tokio::spawn({
+                let pvs = pvs.clone();
+                async move {
+                    for pv in pvs {
+                        tokio::spawn(async move { pv.set(EpicsValue::Double(1.0)) });
+                    }
+                }
+            });
+            assert_eq!(sends(&mut drain, pvs.len()).await, [pvs.len()]);
+            task.abort();
         }
 
         /// Poll `counter` until it reaches `want`, driving the

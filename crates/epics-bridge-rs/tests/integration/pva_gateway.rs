@@ -52,7 +52,7 @@ use epics_pva_rs::pvdata::{
 };
 use epics_pva_rs::server_native::source::{AccessChecked, ChannelContext, OpError, SourceRead};
 use epics_pva_rs::server_native::{
-    ChannelSource, PvaServer, PvaServerConfig, SharedPV, SharedSource,
+    ChannelSource, PvaServer, PvaServerConfig, SearchContext, SharedPV, SharedSource,
 };
 use fact_budget::FACT_BUDGET;
 
@@ -541,6 +541,146 @@ async fn multi_tenant_gateway_routes_to_correct_upstream() {
     assert_eq!(v, 2.0);
 }
 
+/// One NTScalar PV whose GETs each take `latency` and answer with how many
+/// GETs have reached it.
+struct GetCounter {
+    name: &'static str,
+    gets: Arc<std::sync::atomic::AtomicU32>,
+    latency: Duration,
+}
+
+impl ChannelSource for GetCounter {
+    fn list_pvs(&self) -> Vec<RecordName> {
+        vec![self.name.into()]
+    }
+    async fn has_pv(&self, name: &[u8]) -> bool {
+        name == self.name.as_bytes()
+    }
+    async fn get_introspection(&self, name: &[u8]) -> Option<FieldDesc> {
+        (name == self.name.as_bytes()).then(nt_double_desc)
+    }
+    async fn get_value(&self, _name: &[u8]) -> Option<PvField> {
+        let gets = self.gets.load(std::sync::atomic::Ordering::SeqCst);
+        Some(nt_double_value(gets.into()))
+    }
+    async fn put_value(&self, _name: &[u8], _value: PvField) -> Result<(), OpError> {
+        Err(OpError::denied("read-only"))
+    }
+    async fn is_writable(&self, _name: &[u8]) -> bool {
+        false
+    }
+    async fn subscribe(
+        &self,
+        _name: &[u8],
+    ) -> Option<epics_pva_rs::server_native::MonitorStream<PvField>> {
+        None
+    }
+    async fn read_checked(
+        &self,
+        _checked: AccessChecked,
+        _ctx: ChannelContext,
+    ) -> Option<SourceRead> {
+        let gets = self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        // not-a-wait: how long this upstream takes to answer, the window the
+        // GETs under test are made in.
+        epics_base_rs::runtime::task::sleep(self.latency).await;
+        Some(SourceRead::from(nt_double_value(gets.into())))
+    }
+}
+
+/// p4p's `getholdoff`, per downstream: with or without a hold-off, three
+/// GETs made while an upstream GET is in flight are answered by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_tenant_get_holdoff_combines_gets_upstream() {
+    const PV: &str = "GW:HOLDOFF:PV";
+    for holdoff in [Duration::ZERO, Duration::from_millis(500)] {
+        let gets = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let source = GetCounter {
+            name: PV,
+            gets: gets.clone(),
+            latency: Duration::from_secs(1),
+        };
+        let us = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).expect("upstream");
+        let client = Arc::new(
+            PvaClient::builder()
+                .server_addr(us.tcp_addr())
+                .timeout(FACT_BUDGET)
+                .build(),
+        );
+        let gw = MultiTenantPvaGatewayBuilder::new()
+            .add_upstream("U", client)
+            .add_downstream("D", PvaServerConfig::isolated(), &["U"], None)
+            .downstream_get_holdoff(holdoff)
+            .connect_timeout(FACT_BUDGET)
+            .start(&test_reactor())
+            .expect("multi-tenant start");
+        let ds = gw.downstream("D").expect("downstream").client_config();
+
+        let (a, b, c) = tokio::join!(ds.pvget_full(PV), ds.pvget_full(PV), ds.pvget_full(PV));
+        let mut values: Vec<f64> = [a, b, c]
+            .into_iter()
+            .map(|r| scalar_double(&r.expect("GET through the gateway").value).expect("a double"))
+            .collect();
+        values.sort_by(f64::total_cmp);
+        assert_eq!(values, [1.0; 3], "holdoff {holdoff:?}");
+        assert_eq!(
+            gets.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "holdoff {holdoff:?}"
+        );
+    }
+}
+
+/// Two pvlist aliases of one upstream PV share its hold-off, as p4p keys
+/// it by upstream channel: their overlapping GETs make one upstream GET.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_tenant_get_holdoff_is_shared_by_aliases_of_one_upstream_pv() {
+    const PV: &str = "GW:HOLDOFF:UP";
+    let gets = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let source = GetCounter {
+        name: PV,
+        gets: gets.clone(),
+        latency: Duration::from_secs(1),
+    };
+    let us = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).expect("upstream");
+    let client = Arc::new(
+        PvaClient::builder()
+            .server_addr(us.tcp_addr())
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let pvlist = dir.path().join("gw.pvlist");
+    std::fs::write(
+        &pvlist,
+        format!(".* ALLOW\nGW:ONE ALIAS {PV}\nGW:TWO ALIAS {PV}\n"),
+    )
+    .unwrap();
+    let policy = epics_bridge_rs::pva_gateway::GatewayPolicy::load(
+        epics_bridge_rs::pva_gateway::PolicyFiles {
+            access: None,
+            pvlist: Some(pvlist),
+        },
+    )
+    .await
+    .expect("pvlist loads");
+    let gw = MultiTenantPvaGatewayBuilder::new()
+        .add_upstream("U", client)
+        .add_downstream("D", PvaServerConfig::isolated(), &["U"], None)
+        .downstream_policy(policy, None)
+        .downstream_get_holdoff(Duration::from_millis(500))
+        .connect_timeout(FACT_BUDGET)
+        .start(&test_reactor())
+        .expect("multi-tenant start");
+    let ds = gw.downstream("D").expect("downstream").client_config();
+
+    let (one, two) = tokio::join!(ds.pvget_full("GW:ONE"), ds.pvget_full("GW:TWO"));
+    let one = scalar_double(&one.expect("GET GW:ONE").value);
+    let two = scalar_double(&two.expect("GET GW:TWO").value);
+    assert_eq!((one, two), (Some(1.0), Some(1.0)));
+    assert_eq!(gets.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 /// Regression: a per-downstream ACL deny list installed via
 /// `downstream_access` must short-circuit a denied PV name before it
 /// reaches *any* of that downstream's upstreams — and an allowed name
@@ -755,6 +895,14 @@ async fn a_default_request_monitor_shares_the_prefetched_upstream_monitor() {
             .collect()
     };
     gw.prefetch(&[PV]).await;
+    let entry = gw.cache().peek(PV).await.expect("the prefetched entry");
+    tokio::time::timeout(FACT_BUDGET, async {
+        while entry.snapshot().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the prefetched upstream monitor delivers its first value");
     let prefetched = monitor_frames();
 
     let mut pvxs_default = PvStructure::new("");
@@ -1401,19 +1549,19 @@ async fn br_r41_typed_subscribe_delivers_updates() {
 /// as a raw-path-eligible monitor — it must NOT keep serving values under
 /// its stale INIT descriptor.
 ///
-/// Pre-fix the gateway carried the type-change / disconnect boundary only on
-/// the RAW fanout (`RawEvent.type_changed`, and `signal_disconnect_boundary`
-/// emitting solely to `tx_raw`). A downstream monitor that negotiated a
+/// Pre-fix the gateway carried the type-change / end-of-stream boundary only
+/// on the RAW path (a `type_changed` raw event, the end-of-stream boundary
+/// posted to raw subscribers alone). A downstream monitor that negotiated a
 /// pipeline window (or a field projection / server-side filter) is served by
 /// the gateway's DECODED path (`subscribe_seeded` → `MonitorUpdate` stream),
 /// which carried bare values with no boundary marker — so the boundary was
-/// invisible to it. Post-fix `broadcast_boundary` emits on BOTH streams and
+/// invisible to it. Post-fix the fan-out's boundary goes to BOTH paths and
 /// the decoded server loop turns the `MonitorUpdate::type_change()` into
 /// MONITOR FINISH before encoding any value under the stale descriptor.
 ///
 /// Upstream parity: pva2pva stops a monitor on a new upstream type
-/// (`moncache.cpp:56-83`) and surfaces a lost upstream as downstream
-/// *unlisten* (`moncache.cpp:212-235`); pvxs treats reconnect / type-change
+/// (`moncache.cpp:56-83`) and passes an upstream end-of-stream on as
+/// downstream *unlisten* (`moncache.cpp:212-235`); pvxs treats reconnect / type-change
 /// as a subscription boundary (`ioc/pvalink_channel.cpp:342-351 onTypeChange()`).
 ///
 /// Topology: two downstream clients on the SAME gateway PV. The raw-vs-
@@ -1500,8 +1648,7 @@ async fn br_99_decoded_monitor_gets_finish_on_upstream_descriptor_change() {
     });
 
     // Both subscriptions take the seed (1.0) and the update through the
-    // gateway's shared upstream monitor, which caches the snapshot and so arms
-    // `signal_disconnect_boundary` (it no-ops without a cached snapshot).
+    // gateway's shared upstream monitor.
     let took = |seen: &std::sync::Mutex<Vec<f64>>, v: f64| seen.lock().unwrap().contains(&v);
     wait_until("both monitors take the seed", || {
         took(&seen_raw, 1.0) && took(&seen_pipe, 1.0)
@@ -1515,8 +1662,8 @@ async fn br_99_decoded_monitor_gets_finish_on_upstream_descriptor_change() {
 
     // Upstream descriptor change: close() revokes the descriptor and drops
     // all subscribers. The upstream server sends MONITOR FINISH to the
-    // gateway's upstream client; the gateway's upstream monitor task ends and
-    // `signal_disconnect_boundary` fires the boundary on BOTH fanout streams.
+    // gateway's upstream client; the gateway's upstream subscription ends and
+    // `Fanout::end` sends the boundary on BOTH fanout streams.
     us_pv.close();
 
     // BOTH monitors must observe the boundary within the timeout. Pre-fix
@@ -1537,35 +1684,23 @@ async fn br_99_decoded_monitor_gets_finish_on_upstream_descriptor_change() {
 }
 
 /// §12.10: a PLAIN upstream loss — the IOC dies, nothing is closed
-/// gracefully — must revoke the gateway's cached value with a
-/// monitor-unlisten boundary.
+/// gracefully — reaches the downstream monitor as a disconnect, its channel's
+/// close, and revokes the gateway's cached value, so no later subscriber is
+/// seeded with the dead IOC's value at NoAlarm. It ends no monitor: a MONITOR
+/// FINISH would end it for good (see
+/// `every_monitor_resumes_after_an_upstream_restart`).
 ///
-/// This is the third site of the "disconnect inferred from the subscription
-/// future returning" family (commit f75f1e56 closed the two pvalink sites).
-/// The gateway's upstream task learned about the upstream ONLY from
-/// `handle.wait()` returning — and the client's raw-frames handle
-/// re-subscribes INTERNALLY on
-/// `MonitorEnd::ConnectionLost` (announce, sleep 200 ms, loop), so on a plain
-/// upstream loss it never returns. `signal_disconnect_boundary` therefore
-/// never fired, and every downstream monitor kept being served the dead IOC's
-/// last value at NoAlarm — the exact failure the boundary exists to prevent.
-///
-/// Distinguishing it from `br_99_...` above matters: THAT test kills the
-/// upstream with `SharedPV::close()`, a clean MONITOR FINISH that DOES end
-/// the handle, so it passes with or without the fix. Only a plain circuit
-/// loss (`drop(server)`) separates the two designs.
-///
-/// Post-fix the transition comes from the monitor handle's
-/// `MonitorConnEvent` stream, so the downstream monitor observes a
-/// subscription boundary while the upstream subscription is still alive and
-/// retrying. Upstream parity: pva2pva surfaces a lost upstream as downstream
-/// *unlisten* (`moncache.cpp:212-235`) rather than fabricating an INVALID
-/// alarm value.
+/// The client's raw-frames handle re-subscribes INTERNALLY on
+/// `MonitorEnd::ConnectionLost`, so on a plain loss it never returns; the
+/// revocation comes from the handle's `MonitorConnEvent` stream. Unlike
+/// `br_99_...` above, whose `SharedPV::close()` is a clean MONITOR FINISH that
+/// does end the handle, only a plain circuit loss (`drop(server)`) shows it.
 ///
 /// Proven by mutation: with the `conn_cb` wiring in
-/// `channel_cache::spawn_upstream_monitor` removed, this times out.
+/// `channel_cache::spawn_upstream_monitor` removed, the cached value outlives
+/// the upstream and this times out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gw_plain_upstream_loss_fires_the_disconnect_boundary() {
+async fn gw_plain_upstream_loss_revokes_the_cached_value() {
     use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
     use epics_pva_rs::pv_request::PvRequestExpr;
 
@@ -1580,13 +1715,12 @@ async fn gw_plain_upstream_loss_fires_the_disconnect_boundary() {
         PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
     let c = gw.client_config();
 
-    let (boundary_tx, mut boundary_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let (left_tx, mut left_rx) = tokio::sync::mpsc::channel::<MonitorEvent>(1);
     let seen = Arc::new(std::sync::Mutex::new(Vec::<f64>::new()));
     let seen_cb = seen.clone();
     // `field(value)` is the full mask for this single-field PV and carries no
     // pipeline option, so the downstream monitor is raw-path eligible and is
-    // served straight off the gateway's raw fanout — the stream
-    // `signal_disconnect_boundary` revokes.
+    // served straight off the gateway's raw fanout.
     let req = PvRequestExpr::parse("field(value)").expect("parse pvRequest");
     let mon = tokio::spawn(async move {
         let _ = c
@@ -1601,7 +1735,7 @@ async fn gw_plain_upstream_loss_fires_the_disconnect_boundary() {
                         seen_cb.lock().unwrap().push(d);
                     }
                     if matches!(ev, MonitorEvent::Finished | MonitorEvent::Disconnected) {
-                        let _ = boundary_tx.try_send(());
+                        let _ = left_tx.try_send(ev);
                     }
                 },
             )
@@ -1609,9 +1743,7 @@ async fn gw_plain_upstream_loss_fires_the_disconnect_boundary() {
     });
 
     // The downstream monitor takes the seed and an update through the
-    // gateway's shared upstream monitor: `signal_disconnect_boundary` is
-    // idempotent per outage by no-opping without a cached snapshot, so the
-    // cache must be armed before the loss for the boundary to mean anything.
+    // gateway's shared upstream monitor, whose snapshot is then cached.
     wait_until("the monitor takes the seed", || {
         seen.lock().unwrap().contains(&1.0)
     })
@@ -1629,33 +1761,152 @@ async fn gw_plain_upstream_loss_fires_the_disconnect_boundary() {
     // handle does not return.
     drop(us_server);
 
-    tokio::time::timeout(FACT_BUDGET, boundary_rx.recv())
+    let left = tokio::time::timeout(FACT_BUDGET, left_rx.recv())
         .await
-        .expect(
-            "a plain upstream loss must revoke the cached value with a \
-             monitor-unlisten boundary; pre-fix the gateway inferred the \
-             disconnect from `handle.wait()` returning, which a re-subscribing \
-             monitor never does, so this times out",
-        )
-        .expect("boundary channel must not close empty");
+        .expect("a plain upstream loss must reach the downstream monitor")
+        .expect("the event channel must not close empty");
+    assert!(
+        matches!(left, MonitorEvent::Disconnected),
+        "a plain upstream loss ended the downstream monitor: {left:?}"
+    );
+    let deadline = epics_base_rs::runtime::task::deadline_from_now(FACT_BUDGET);
+    while let Some(entry) = gw.cache().peek("GW:LOSS:PV").await
+        && entry.snapshot().is_some()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the gateway still caches the lost upstream's value"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     mon.abort();
 }
 
+/// Every downstream monitor resumes on an upstream that restarts. A lost
+/// upstream reaches a downstream monitor only as its channel's close, on
+/// which the client re-creates the monitor; p4p masks its upstream monitor's
+/// disconnect for that reason (`pvxs_gw.cpp:692`, closing at `:111-123`).
+/// A MONITOR FINISH puts a pvxs subscription in `Done`
+/// (`clientmon.cpp:743-744`), which a later disconnect leaves there
+/// (`:399-401`). Many monitors on several workers, because each one's FINISH
+/// went out on its own task while the channel close waited on its
+/// connection's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_monitor_resumes_after_an_upstream_restart() {
+    const N: usize = 32;
+    let names: Vec<String> = (0..N).map(|i| format!("GW:RESUME:{i}")).collect();
+    let serve = |config: PvaServerConfig, value: f64| {
+        let source = SharedSource::new();
+        for name in &names {
+            let pv = SharedPV::new();
+            pv.open(nt_double_desc(), nt_double_value(value)).unwrap();
+            source.add(name.as_str(), pv);
+        }
+        PvaServer::start(Arc::new(source), config).expect("upstream starts")
+    };
+    let us = serve(PvaServerConfig::isolated(), 1.0);
+    let us_addr = us.tcp_addr();
+    let upstream_client = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let gw =
+        PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
+    let client = Arc::new(gw.client_config());
+
+    let seen = Arc::new(std::sync::Mutex::new(vec![Vec::<f64>::new(); N]));
+    let finished = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let monitors: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let (client, name) = (client.clone(), name.clone());
+            let (seen, finished) = (seen.clone(), finished.clone());
+            tokio::spawn(async move {
+                let cb_name = name.clone();
+                let _ =
+                    client
+                        .pvmonitor_events(&name, None, MonitorEventMask::default(), move |ev| {
+                            match &ev {
+                                MonitorEvent::Data { value, .. } => {
+                                    if let Some(d) = scalar_double(value) {
+                                        seen.lock().unwrap()[i].push(d);
+                                    }
+                                }
+                                MonitorEvent::Finished => {
+                                    finished.lock().unwrap().push(cb_name.clone())
+                                }
+                                _ => {}
+                            }
+                        })
+                        .await;
+            })
+        })
+        .collect();
+    let every_monitor_took = |v: f64| seen.lock().unwrap().iter().all(|s| s.contains(&v));
+    wait_until("every monitor takes its seed", || every_monitor_took(1.0)).await;
+    // Which reaches a client first, a FINISH or the close, is a race; the
+    // stream the gateway source serves a monitor shows the FINISH every time.
+    let mut stream = gw
+        .source()
+        .subscribe_raw(names[0].as_bytes())
+        .await
+        .expect("the gateway source serves a monitor");
+
+    drop(us);
+    let _us = serve(
+        PvaServerConfig {
+            tcp_port: us_addr.port(),
+            ..PvaServerConfig::isolated()
+        },
+        2.0,
+    );
+
+    let first = tokio::time::timeout(FACT_BUDGET, stream.recv())
+        .await
+        .expect("the restarted upstream's first update reaches the stream")
+        .expect("the stream stays open");
+    assert!(
+        !first.type_changed,
+        "an upstream restart ended the gateway's monitor stream"
+    );
+    let deadline = epics_base_rs::runtime::task::deadline_from_now(FACT_BUDGET);
+    while !every_monitor_took(2.0) {
+        let finished = finished.lock().unwrap().clone();
+        assert!(
+            finished.is_empty(),
+            "an upstream restart ended these downstream monitors: {finished:?}"
+        );
+        let stuck = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| !s.contains(&2.0))
+            .count();
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{stuck} of {N} monitors never resumed on the restarted upstream"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for monitor in monitors {
+        monitor.abort();
+    }
+}
+
 /// GW-60 lock (system-level false-positive regression).
 ///
-/// The gateway's per-PV upstream fan-out uses a bounded broadcast ring
-/// (`channel_cache.rs` `BROADCAST_CAPACITY`) that, read in isolation, drops
-/// the OLDEST frame when a downstream forwarder lags — which a parity review
-/// graded a wrong-data divergence from pvxs's coalesce-to-latest server queue.
-/// But a lagging forwarder never resumes from a dropped frame: it re-frames the
-/// merged snapshot as of the drop (`Delivery::Resync`), and the server takes
-/// from the forwarder's queue only the frame it sends next. End-to-end the
-/// client therefore converges to the latest value, matching pvxs.
+/// The gateway's per-PV upstream fan-out posts each frame into every
+/// downstream monitor's own queue, which squashes into its tail when full,
+/// as pvxs's server queue coalesces to the latest value; a parity review once
+/// graded a drop-oldest fan-out a wrong-data divergence from it.
 ///
 /// This drives the FULL pipeline into the exact GW-60 condition: a slow,
 /// pipelined downstream consumer against a fast upstream burst. The slow
-/// consumer stops ACKing, the credit window closes, and the forwarder's queue
+/// consumer stops ACKing, the credit window closes, and the monitor's queue
 /// fills and squashes into its tail. The client
 /// must still converge to the FINAL posted value, and coalescing must actually
 /// have happened (fewer deliveries than posts). If the squash regressed to
@@ -2286,6 +2537,17 @@ async fn r18_28_gateway_monitor_seed_declares_whole_structure() {
         upstream_client,
         Period::new(Duration::from_secs(60)).unwrap(),
     );
+    let entry = cache
+        .lookup(pv, Duration::from_secs(5))
+        .await
+        .expect("the upstream monitor opens");
+    tokio::time::timeout(FACT_BUDGET, async {
+        while entry.snapshot().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the upstream monitor's seed reaches the cache");
     let mut src = GatewayChannelSource::new(cache);
     src.connect_timeout = Duration::from_secs(5);
 
@@ -2313,6 +2575,7 @@ async fn r18_28_gateway_monitor_seed_declares_whole_structure() {
             epics_pva_rs::server_native::MonitorOptions::default(),
         )
         .await
+        .expect("the gateway opens the monitor")
         .expect("the gateway must seed a monitor for a connectable upstream PV");
     let initial = seed
         .initial
@@ -2702,9 +2965,9 @@ async fn a_put_op_takes_the_type_its_upstream_projects() {
     assert_eq!(*puts.lock().unwrap(), [4.0]);
 }
 
-/// An upstream IOC that refuses the write with a `Status` of its own —
-/// `Fatal`, with a message AND a stack. Everything the downstream client is
-/// owed is in that Status; the gateway's only job is not to touch it.
+/// An upstream IOC that refuses every read and write with a `Status` of its
+/// own — `Fatal`, with a message AND a stack. Everything the downstream client
+/// is owed is in that Status; the gateway's only job is not to touch it.
 struct RefusingUpstream;
 
 impl RefusingUpstream {
@@ -2739,6 +3002,16 @@ impl ChannelSource for RefusingUpstream {
         true
     }
     async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
+        Err(OpError::remote(Self::refusal()))
+    }
+    async fn read_checked(&self, _: AccessChecked, _: ChannelContext) -> Option<SourceRead> {
+        None
+    }
+    async fn try_read_flat_checked(
+        &self,
+        _: AccessChecked,
+        _: ChannelContext,
+    ) -> Result<epics_pva_rs::server_native::source::FlatRead, OpError> {
         Err(OpError::remote(Self::refusal()))
     }
     async fn subscribe(
@@ -2793,6 +3066,36 @@ async fn r18_27_gateway_forwards_the_upstream_status_verbatim() {
     );
 }
 
+/// A GET the upstream refuses is answered downstream, through the gateway's
+/// layers, with the upstream's own Status, as p4p answers each GET with the
+/// upstream's error (`pvxs_gw.cpp:413-415`), not "PV not found" for a PV the
+/// client has just connected to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_gateway_forwards_the_upstream_get_refusal() {
+    let (_us, us_addr) = spawn_upstream_source(RefusingUpstream);
+    let upstream_client = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let gw =
+        PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
+
+    let err = gw
+        .client_config()
+        .pvget_full(RefusingUpstream::PV)
+        .await
+        .expect_err("the upstream refuses this read, so the gateway GET must fail");
+
+    match err {
+        epics_pva_rs::error::PvaError::RemoteError(status) => {
+            assert_eq!(status, RefusingUpstream::refusal())
+        }
+        other => panic!("the GET must fail with the upstream's Status, got: {other:?}"),
+    }
+}
+
 fn ctx_from(peer: &str, account: &str, method: &str) -> ChannelContext {
     ChannelContext {
         peer: peer.parse().unwrap(),
@@ -2839,8 +3142,11 @@ async fn a_trapwrite_put_writes_one_p4p_audit_line() {
     ))
     .await;
     src.set_pvlist(Some(Arc::new(
-        epics_bridge_rs::pvlist::parse_pvlist(".* ALLOW\nGW:\\(.*\\) ALIAS US:\\1 TRAPPED\n")
-            .unwrap(),
+        epics_bridge_rs::pvlist::parse_pvlist(
+            ".* ALLOW\nGW:(.*) ALIAS US:\\1 TRAPPED\n",
+            epics_bridge_rs::pvlist::PvListSyntax::P4P,
+        )
+        .unwrap(),
     )));
     let ctx = ctx_from("127.0.0.1:1234", "alice", "ca");
 
@@ -2971,14 +3277,12 @@ async fn a_pvlist_deny_from_refuses_the_named_peer() {
     ds.pvget_full("US:HOSTED")
         .await
         .expect_err("DENY FROM 127.0.0.1 must refuse the loopback peer");
-    // The first search opens the upstream channel; a repeat, as a client
-    // retries, is answered once it connects.
+    // The first search decides the name and a repeat, as a client retries,
+    // opens the upstream channel; one after it is answered once it connects.
+    let reactor = epics_base_rs::runtime::task::Reactor::current().unwrap();
+    let search = SearchContext::new("10.1.1.1:40000".parse().unwrap(), &reactor);
     tokio::time::timeout(FACT_BUDGET, async {
-        while !gw
-            .source()
-            .searchable_from(b"US:HOSTED", "10.1.1.1:40000".parse().unwrap())
-            .await
-        {
+        while !gw.source().claims(b"US:HOSTED", &search) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -2991,7 +3295,7 @@ async fn a_pvlist_deny_from_refuses_the_named_peer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pvlist_alias_routes_to_the_upstream_name() {
     let (_us, us_addr, _pv) = spawn_upstream("US:REAL", 12.25);
-    let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\nGW:\\(.*\\) ALIAS US:\\1\n").await;
+    let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\nGW:(.*) ALIAS US:\\1\n").await;
     let ds = gw.client_config();
 
     assert_eq!(
@@ -3008,6 +3312,125 @@ async fn a_pvlist_alias_routes_to_the_upstream_name() {
         .collect();
     assert!(cached.iter().any(|n| n == "US:REAL"), "{cached:?}");
     assert!(!cached.iter().any(|n| n == "GW:REAL"), "{cached:?}");
+}
+
+/// Swap `text`, read as the gateway reads a pvlist, into `gw`.
+fn reload_pvlist(gw: &PvaGateway, text: &str) {
+    gw.source().set_pvlist(Some(Arc::new(
+        epics_bridge_rs::pvlist::parse_pvlist(text, epics_bridge_rs::pvlist::PvListSyntax::P4P)
+            .unwrap(),
+    )));
+}
+
+/// A client of `gw` whose monitor of `name` has delivered its first value,
+/// and the events the monitor delivers from then on.
+async fn monitoring(
+    gw: &PvaGateway,
+    name: &'static str,
+) -> (
+    PvaClient,
+    tokio::sync::mpsc::UnboundedReceiver<MonitorEvent>,
+) {
+    let (seen, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let client = gw.client_config();
+    let monitor = client.clone();
+    tokio::spawn(async move {
+        monitor
+            .pvmonitor_events(name, None, MonitorEventMask::default(), move |ev| {
+                let _ = seen.send(ev);
+            })
+            .await
+    });
+    tokio::time::timeout(FACT_BUDGET, async {
+        while !matches!(
+            events.recv().await.expect("the monitor ended unread"),
+            MonitorEvent::Data { .. }
+        ) {}
+    })
+    .await
+    .expect("the monitor's first value");
+    (client, events)
+}
+
+/// The events up to and including the monitor's end.
+async fn until_ended(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<MonitorEvent>,
+) -> Vec<MonitorEvent> {
+    tokio::time::timeout(FACT_BUDGET, async {
+        let mut after = Vec::new();
+        while let Some(event) = events.recv().await {
+            let ended = matches!(event, MonitorEvent::Finished | MonitorEvent::Disconnected);
+            after.push(event);
+            if ended {
+                break;
+            }
+        }
+        after
+    })
+    .await
+    .expect("the monitor outlived the change")
+}
+
+/// A reload that denies a name ends the monitor open on it at once, as a
+/// revoked READ would, though its upstream never posts again, and refuses
+/// the next GET of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_denying_a_name_ends_its_quiet_monitor_and_refuses_its_get() {
+    let (_us, us_addr, _pv) = spawn_upstream("US:LIVE", 3.5);
+    let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\n").await;
+    let (client, mut events) = monitoring(&gw, "US:LIVE").await;
+
+    reload_pvlist(&gw, ".* ALLOW\nUS:LIVE DENY\n");
+    let after = until_ended(&mut events).await;
+    assert!(matches!(after[..], [MonitorEvent::Finished]), "{after:?}");
+    client
+        .pvget_full("US:LIVE")
+        .await
+        .expect_err("a GET of the denied name");
+}
+
+/// An ACF that revokes READ ends the monitor open on a PV whose upstream
+/// never posts again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acf_revoking_read_ends_a_quiet_monitor() {
+    let (_us, us_addr, _pv) = spawn_upstream("US:QUIET", 1.5);
+    let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\n").await;
+    let (_client, mut events) = monitoring(&gw, "US:QUIET").await;
+
+    gw.source()
+        .set_acf(Some(
+            epics_base_rs::server::access_security::parse_acf(
+                "UAG(none) { nobody }\nASG(DEFAULT) {\n RULE(1, READ) { UAG(none) }\n}\n",
+            )
+            .unwrap(),
+        ))
+        .await;
+    let after = until_ended(&mut events).await;
+    assert!(matches!(after[..], [MonitorEvent::Finished]), "{after:?}");
+}
+
+/// A reload that allows a name the gateway refused serves it. The client
+/// asked again is a new one: a refused direct CREATE holds its client off
+/// for `DIRECT_REFUSAL_HOLDOFF`, which no reload shortens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_allowing_a_name_serves_it() {
+    let (_us, us_addr, _pv) = spawn_upstream("US:LATER", 6.25);
+    let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\nUS:LATER DENY\n").await;
+    gw.client_config()
+        .pvget_full("US:LATER")
+        .await
+        .expect_err("a GET of the denied name");
+
+    reload_pvlist(&gw, ".* ALLOW\n");
+    assert_eq!(
+        get_double(
+            gw.client_config()
+                .pvget_full("US:LATER")
+                .await
+                .expect("served after the reload")
+        ),
+        6.25
+    );
 }
 
 /// An `InpClient` whose inputs subscribe but never post.
@@ -3132,4 +3555,206 @@ async fn the_acf_inputs_are_read_through_the_upstream_client() {
     })
     .await
     .expect("A=0 refuses the read");
+}
+
+/// How [`MonitorSetupSource`] answers a monitor.
+#[derive(Clone, Copy)]
+enum MonitorSetup {
+    /// Refuses it at INIT.
+    Refused,
+    /// Opens it and ends it before posting anything.
+    FinishedAtOnce,
+    /// Leaves it unanswered, as a source declining it for good does: the
+    /// server answers with pvxs's `Monitor Create implied error`.
+    Unanswered,
+}
+
+struct MonitorSetupSource {
+    setup: MonitorSetup,
+    opens: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ChannelSource for MonitorSetupSource {
+    fn list_pvs(&self) -> Vec<RecordName> {
+        vec!["US:SETUP".into()]
+    }
+    async fn has_pv(&self, n: &[u8]) -> bool {
+        n == b"US:SETUP"
+    }
+    async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
+        Some(nt_double_desc())
+    }
+    async fn get_value(&self, _: &[u8]) -> Option<PvField> {
+        Some(nt_double_value(1.0))
+    }
+    async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
+        Err(OpError::denied("read-only fixture"))
+    }
+    async fn is_writable(&self, _: &[u8]) -> bool {
+        false
+    }
+    async fn subscribe(
+        &self,
+        _: &[u8],
+    ) -> Option<epics_pva_rs::server_native::MonitorStream<PvField>> {
+        None
+    }
+    async fn subscribe_seeded(
+        &self,
+        _: AccessChecked,
+        _: ChannelContext,
+        _: epics_pva_rs::server_native::MonitorOptions,
+    ) -> epics_pva_rs::server_native::source::MonitorOpen<epics_pva_rs::server_native::MonitorUpdate>
+    {
+        self.opens
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match self.setup {
+            MonitorSetup::Refused => Err(OpError::remote(epics_pva_rs::proto::Status::error(
+                "monitor refused upstream",
+            ))),
+            MonitorSetup::FinishedAtOnce => {
+                let (_ended, updates) = tokio::sync::mpsc::channel(1);
+                Ok(Some(
+                    epics_pva_rs::server_native::source::SubscriptionSeed {
+                        initial: None,
+                        updates: updates.into(),
+                        on_start: None,
+                        rights: epics_pva_rs::server_native::source::RightsChanges::Polled,
+                    },
+                ))
+            }
+            MonitorSetup::Unanswered => Ok(None),
+        }
+    }
+}
+
+/// Two downstream monitors, one after the other, on an upstream answering
+/// each monitor with `setup`: each is refused at its INIT with the error the
+/// downstream client sees, and each opens an upstream monitor of its own.
+async fn downstream_monitors_refused(setup: MonitorSetup) -> Vec<epics_pva_rs::error::PvaError> {
+    let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (_us_server, us_addr) = spawn_upstream_source(MonitorSetupSource {
+        setup,
+        opens: opens.clone(),
+    });
+    let upstream = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let gw = PvaGateway::start(&test_reactor(), gateway_cfg(upstream)).expect("gateway start");
+    let mut refusals = Vec::new();
+    for n in 1..=2 {
+        let client = gw.client_config();
+        let ended = tokio::time::timeout(
+            FACT_BUDGET,
+            client.pvmonitor_events("US:SETUP", None, MonitorEventMask::default(), |_| {}),
+        )
+        .await
+        .expect("the downstream monitor is answered");
+        refusals.push(ended.expect_err("the downstream monitor is refused"));
+        assert_eq!(
+            opens.load(std::sync::atomic::Ordering::Relaxed),
+            n,
+            "each downstream monitor opens its own upstream monitor"
+        );
+    }
+    refusals
+}
+
+fn remote_message(error: &epics_pva_rs::error::PvaError) -> Option<&str> {
+    match error {
+        epics_pva_rs::error::PvaError::RemoteError(status) => status.message(),
+        _ => None,
+    }
+}
+
+/// A monitor the upstream refuses is refused at the downstream INIT with the
+/// upstream's own error, as p4p answers the monitors waiting on a failed
+/// upstream setup with it (`pvxs_gw.cpp:697-719`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_monitor_the_upstream_refuses_is_refused_downstream_with_its_error() {
+    for refusal in downstream_monitors_refused(MonitorSetup::Refused).await {
+        assert_eq!(
+            remote_message(&refusal),
+            Some("monitor refused upstream"),
+            "{refusal:?}"
+        );
+    }
+}
+
+/// A monitor whose upstream source leaves each setup unanswered is refused at
+/// the downstream INIT with the upstream's error after one retry, long before
+/// the gateway's wait ends: the status is pvxs's for a setup its source
+/// declined for good as well as for one a full TX buffer deferred.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_monitor_the_upstream_leaves_unanswered_is_refused_after_one_retry() {
+    let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (_us_server, us_addr) = spawn_upstream_source(MonitorSetupSource {
+        setup: MonitorSetup::Unanswered,
+        opens: opens.clone(),
+    });
+    let upstream = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let cfg = PvaGatewayConfig {
+        connect_timeout: FACT_BUDGET,
+        ..gateway_cfg(upstream)
+    };
+    let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
+    let ended = tokio::time::timeout(
+        FACT_BUDGET / 2,
+        gw.client_config()
+            .pvmonitor_events("US:SETUP", None, MonitorEventMask::default(), |_| {}),
+    )
+    .await
+    .expect("the downstream monitor is refused before the gateway's wait ends");
+    let refusal = ended.expect_err("the downstream monitor is refused");
+    assert_eq!(
+        remote_message(&refusal),
+        Some("Monitor Create implied error"),
+        "{refusal:?}"
+    );
+    assert_eq!(opens.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+/// A monitor whose upstream monitor finishes right after its INIT is
+/// accepted gets INIT OK and then FINISH, as p4p connects its setups on the
+/// upstream INIT (`pvxs_gw.cpp:737-756`) and finishes them on the upstream's
+/// `Finished` (`:626-641`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_monitor_whose_upstream_finishes_at_once_is_finished() {
+    let (_us_server, us_addr) = spawn_upstream_source(MonitorSetupSource {
+        setup: MonitorSetup::FinishedAtOnce,
+        opens: Arc::default(),
+    });
+    let upstream = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let gw = PvaGateway::start(&test_reactor(), gateway_cfg(upstream)).expect("gateway start");
+    for _ in 0..2 {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = events.clone();
+        let ended = tokio::time::timeout(
+            FACT_BUDGET,
+            gw.client_config().pvmonitor_events(
+                "US:SETUP",
+                None,
+                MonitorEventMask::default(),
+                move |event| log.lock().unwrap().push(event),
+            ),
+        )
+        .await
+        .expect("the downstream monitor is answered");
+        assert!(ended.is_ok(), "the downstream INIT is accepted: {ended:?}");
+        let events = events.lock().unwrap();
+        assert!(matches!(events[..], [MonitorEvent::Finished]), "{events:?}");
+    }
 }

@@ -7,9 +7,13 @@ use epics_base_rs::server::access_security::{AccessSecurityConfig, parse_acf};
 
 use super::channel_cache::ChannelCache;
 use super::error::{GwError, GwResult};
-use super::source::GatewayChannelSource;
+use super::source::{GatewayChannelSource, ServerPolicy};
 use crate::acf_inp::InpClient;
-use crate::pvlist::{PvList, parse_pvlist};
+use crate::error::BridgeError;
+use crate::pvlist::{PvList, PvListSyntax, parse_pvlist};
+
+/// The PVA gateway reads p4p's pvlist files.
+pub(crate) const PVLIST_SYNTAX: PvListSyntax = PvListSyntax::P4P;
 
 /// The files a gateway's policy is read from; `<prefix>:reload` re-reads them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -44,9 +48,11 @@ impl GatewayPolicy {
         };
         let pvlist = match &files.pvlist {
             Some(path) => {
-                let mut list = parse_pvlist(read(path, "pvlist").await?)
-                    .map_err(|e| GwError::Other(format!("pvlist '{}': {e}", path.display())))?;
-                list.resolve_hosts().await;
+                let fail =
+                    |e: BridgeError| GwError::Other(format!("pvlist '{}': {e}", path.display()));
+                let mut list =
+                    parse_pvlist(read(path, "pvlist").await?, PVLIST_SYNTAX).map_err(fail)?;
+                list.resolve_hosts().await.map_err(fail)?;
                 Some(Arc::new(list))
             }
             None => None,
@@ -65,6 +71,37 @@ impl GatewayPolicy {
         cache: Arc<ChannelCache>,
         inputs: Option<Arc<dyn InpClient>>,
     ) -> GatewayChannelSource {
+        self.warn_if_ungated();
+        GatewayChannelSource::enforcing(cache, self.acf.clone(), self.pvlist.clone(), inputs)
+    }
+
+    /// The policy one server enforces, whether or not it proxies an
+    /// upstream, the ACF's `INP*` inputs read through `inputs`. Without
+    /// `inputs` they stay disconnected, as p4p's ACF engine without a
+    /// client context leaves them, which is worth a warning.
+    #[cfg(tokio_backend)]
+    pub(crate) fn server_policy(
+        &self,
+        reactor: &epics_base_rs::runtime::task::Reactor,
+        inputs: Option<Arc<dyn InpClient>>,
+    ) -> ServerPolicy {
+        let reads_inputs = self
+            .acf
+            .as_ref()
+            .is_some_and(|acf| acf.inputs().next().is_some());
+        if let (None, true, Some(path)) = (&inputs, reads_inputs, &self.files.access) {
+            tracing::warn!(
+                "pva-gateway: ACF '{}' reads INP* inputs, but its server names no \
+                 client to read them, so they stay disconnected; add key 'acf_client'",
+                path.display()
+            );
+        }
+        ServerPolicy::new(reactor, self.acf.clone(), self.pvlist.clone(), inputs)
+    }
+
+    /// Warn, for a server proxying an upstream, that with no ACF the upstream
+    /// cannot refuse one peer a read.
+    pub(crate) fn warn_if_ungated(&self) {
         if self.acf.is_none() {
             tracing::warn!(
                 "pva-gateway: no gateway ACF; every peer's reads reach the upstream \
@@ -72,22 +109,26 @@ impl GatewayPolicy {
                  one peer a read"
             );
         }
-        GatewayChannelSource::enforcing(cache, self.acf.clone(), self.pvlist.clone(), inputs)
     }
 
     /// Replace the present parts on `source`. A new ACF reaches its gate,
     /// together with the new pvlist, only once its `INP*` inputs hold their
     /// first readings.
     pub async fn install(&self, source: &GatewayChannelSource) {
+        self.install_on(&source.server_policy()).await;
+    }
+
+    /// [`Self::install`] on one server's policy.
+    pub(crate) async fn install_on(&self, policy: &ServerPolicy) {
         match &self.acf {
             Some(acf) => {
-                source
-                    .store_policy(Some(Arc::clone(acf)), self.pvlist.clone())
+                policy
+                    .store(Some(Arc::clone(acf)), self.pvlist.clone())
                     .await
             }
             None => {
                 if let Some(pvlist) = &self.pvlist {
-                    source.set_pvlist(Some(Arc::clone(pvlist)));
+                    policy.set_pvlist(Some(Arc::clone(pvlist)));
                 }
             }
         }
@@ -100,35 +141,13 @@ async fn read(path: &Path, what: &str) -> GwResult<Vec<u8>> {
         .map_err(|e| GwError::Other(format!("{what} '{}': {e}", path.display())))
 }
 
-// RTEMS-EXEC-MODEL-ALLOW(1): checked to pass on the exec backend under
+// RTEMS-EXEC-MODEL-ALLOW(2): checked to pass on the exec backend under
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
 // --features pva-gateway`.
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The log lines `run` writes on this thread.
-    fn logged(run: impl FnOnce()) -> String {
-        #[derive(Clone, Default)]
-        struct Lines(Arc<parking_lot::Mutex<Vec<u8>>>);
-        impl std::io::Write for Lines {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let lines = Lines::default();
-        let sink = lines.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || sink.clone())
-            .with_ansi(false)
-            .finish();
-        tracing::subscriber::with_default(subscriber, run);
-        String::from_utf8(lines.0.lock().clone()).unwrap()
-    }
+    use crate::logged;
 
     fn cache() -> Arc<ChannelCache> {
         ChannelCache::new(
@@ -159,5 +178,61 @@ mod tests {
             gated.source(cache(), None);
         });
         assert!(!quiet.contains("no gateway ACF"), "{quiet}");
+    }
+
+    /// A server whose ACF reads `INP*` inputs and that names no client to
+    /// read them, a status-only server without `acf_client`, warns at
+    /// startup; one given a client, or whose ACF reads none, does not.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_acf_reading_inputs_without_a_client_warns_at_startup() {
+        let with_acf = |text: &str| GatewayPolicy {
+            files: PolicyFiles {
+                access: Some("gw.acf".into()),
+                pvlist: None,
+            },
+            acf: Some(Arc::new(parse_acf(text).unwrap())),
+            pvlist: None,
+        };
+        let reading = "ASG(DEFAULT) {\n INPA(gw:enable)\n RULE(1, READ)\n \
+                       RULE(1, WRITE) { CALC(\"A=1\") }\n}\n";
+        let reactor = crate::test_reactor();
+        let unread = logged(|| {
+            with_acf(reading).server_policy(&reactor, None);
+        });
+        assert!(
+            unread.contains("WARN") && unread.contains("ACF 'gw.acf' reads INP* inputs"),
+            "{unread}"
+        );
+        let client: Arc<dyn InpClient> = crate::acf_inp::recording::Recording::new();
+        let read = logged(|| {
+            with_acf(reading).server_policy(&reactor, Some(client));
+        });
+        assert!(!read.contains("INP*"), "{read}");
+        let none = logged(|| {
+            with_acf("ASG(DEFAULT) { RULE(1, READ) }").server_policy(&reactor, None);
+        });
+        assert!(!none.contains("INP*"), "{none}");
+    }
+
+    /// p4p's `readnproc` exits over a pvlist whose `DENY FROM` host does not
+    /// resolve: the load fails, naming the file and the host.
+    #[tokio::test]
+    async fn a_pvlist_deny_from_host_that_does_not_resolve_fails_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let pvlist = dir.path().join("gw.pvlist");
+        let host = "this.hostname.definitely.does.not.exist.invalid";
+        std::fs::write(&pvlist, format!(".* ALLOW\nX DENY FROM {host}\n")).unwrap();
+        let err = GatewayPolicy::load(PolicyFiles {
+            access: None,
+            pvlist: Some(pvlist.clone()),
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(&pvlist.display().to_string()) && err.contains(host),
+            "{err}"
+        );
     }
 }

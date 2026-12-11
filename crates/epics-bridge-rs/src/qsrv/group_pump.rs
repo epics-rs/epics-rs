@@ -253,6 +253,7 @@ impl EventDelivery for MemberDelivery {
                 value: epics_pva_rs::server_native::PostValue::Owned(PvField::Structure(value)),
                 marked: Some(marked.into()),
                 type_changed: false,
+                rights_changed: false,
                 overrun: Vec::new(),
             },
             false,

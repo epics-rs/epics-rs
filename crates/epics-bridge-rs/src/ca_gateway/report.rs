@@ -73,7 +73,7 @@ pub struct PvReportEntry {
     pub events: u64,
     /// AS group from the matched pvlist rule; `None` renders as `DEFAULT`.
     pub asg: Option<String>,
-    /// Effective AS level (pvlist `effective_asl`, C-default 1).
+    /// AS level of the matched pvlist rule.
     pub asl: i32,
     /// Alias target, when the matched rule rewrote the name.
     pub resolved_name: Option<String>,
@@ -203,19 +203,19 @@ pub fn render_r3(
         "  {:<30} {:<16} {:>3} {}\n",
         "pattern", "asg", "asl", "alias"
     ));
-    for entry in &pvlist.entries {
+    for entry in pvlist.entries() {
         match entry {
             PvListEntry::Allow { pattern, asg, asl } => {
                 out.push_str(&format!(
                     "  {:<30} {:<16} {:>3}\n",
                     pattern.as_str(),
                     asg_label(asg),
-                    asl.unwrap_or(1),
+                    asl,
                 ));
             }
             PvListEntry::Alias {
                 pattern,
-                target_template,
+                target,
                 asg,
                 asl,
             } => {
@@ -223,8 +223,8 @@ pub fn render_r3(
                     "  {:<30} {:<16} {:>3} {}\n",
                     pattern.as_str(),
                     asg_label(asg),
-                    asl.unwrap_or(1),
-                    String::from_utf8_lossy(target_template),
+                    asl,
+                    String::from_utf8_lossy(target.template()),
                 ));
             }
             PvListEntry::Deny { .. } => {}
@@ -236,7 +236,7 @@ pub fn render_r3(
     // per-host denies grouped by host.
     out.push_str("--- denied PV report ---\n");
     let global: Vec<&str> = pvlist
-        .entries
+        .entries()
         .iter()
         .filter_map(|e| match e {
             PvListEntry::Deny {
@@ -255,7 +255,7 @@ pub fn render_r3(
     // Per-host denies, grouped by host in a stable (sorted) order.
     let mut by_host: std::collections::BTreeMap<&str, Vec<&str>> =
         std::collections::BTreeMap::new();
-    for entry in &pvlist.entries {
+    for entry in pvlist.entries() {
         if let PvListEntry::Deny {
             pattern,
             from_hosts,
@@ -277,7 +277,7 @@ pub fn render_r3(
     }
 
     // ---- Evaluation order + rules-installed flags (gateAs.cc:811-817) ----
-    out.push_str(match pvlist.order {
+    out.push_str(match pvlist.order() {
         EvaluationOrder::DenyAllow => "evaluation order: deny, allow\n",
         EvaluationOrder::AllowDeny => "evaluation order: allow, deny\n",
     });
@@ -393,33 +393,15 @@ mod tests {
     }
 
     fn sample_pvlist() -> PvList {
-        use regex::bytes::Regex;
-        PvList {
-            order: EvaluationOrder::DenyAllow,
-            entries: vec![
-                PvListEntry::Allow {
-                    pattern: Regex::new("^(?:BEAM:.*)$").unwrap(),
-                    asg: Some("RWGROUP".to_string()),
-                    asl: Some(1),
-                },
-                PvListEntry::Alias {
-                    pattern: Regex::new("^(?:GW:(.*))$").unwrap(),
-                    target_template: b"UPSTREAM:$1".to_vec(),
-                    asg: None,
-                    asl: None,
-                },
-                // Global (FROM-less) deny.
-                PvListEntry::Deny {
-                    pattern: Regex::new("^(?:SECRET:.*)$").unwrap(),
-                    from_hosts: vec![],
-                },
-                // Host-targeted deny (from_hosts hold resolved addresses).
-                PvListEntry::Deny {
-                    pattern: Regex::new("^(?:LOCAL:.*)$").unwrap(),
-                    from_hosts: vec!["10.0.0.5".to_string()],
-                },
-            ],
-        }
+        crate::pvlist::parse_pvlist(
+            "EVALUATION ORDER DENY, ALLOW\n\
+             BEAM:.* ALLOW RWGROUP 1\n\
+             GW:\\(.*\\) ALIAS UPSTREAM:$1\n\
+             SECRET:.* DENY\n\
+             LOCAL:.* DENY FROM 10.0.0.5\n",
+            super::super::PVLIST_SYNTAX,
+        )
+        .unwrap()
     }
 
     #[test]

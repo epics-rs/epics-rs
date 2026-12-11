@@ -33,8 +33,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use epics_base_rs::server::pv::{Attach, AttachHook, Attached};
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::RecordName;
+use epics_ca_rs::protocol::{DBE_LOG, DBE_PROPERTY};
 use tokio::sync::RwLock;
 
 /// State of a cached PV in the gateway.
@@ -48,9 +50,9 @@ pub enum PvState {
     Dead,
     /// Upstream connect in progress.
     Connecting,
-    /// Upstream connected, no active downstream subscribers.
+    /// Upstream connected, no downstream channel open.
     Inactive,
-    /// Upstream connected, ≥1 downstream subscriber.
+    /// Upstream connected, ≥1 downstream channel open.
     Active,
     /// Upstream connection lost, cleanup pending.
     Disconnect,
@@ -63,6 +65,138 @@ impl PvState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UpstreamState {
+    Dead,
+    Connecting,
+    Connected,
+    Disconnect,
+}
+
+/// What downstream clients have open on a PV, across its shadow lives, as
+/// the server's attach hook counts it: C counts a vc's channels as the
+/// server creates and destroys them (gateVc.cc `addChan` / `removeChan`), so
+/// a PV is `Active` exactly while one is open (gatePv.cc:384-405, 433-447).
+/// No-cache, the open monitors hold the upstream value and property monitors
+/// (gatePv.cc:1737-1753); archiving, those selecting `DBE_LOG` hold the log
+/// monitor (gatePv.cc:1707-1712).
+#[derive(Debug, Default)]
+pub struct Attachments {
+    open: parking_lot::Mutex<Open>,
+    changed: tokio::sync::Notify,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Open {
+    pub channels: usize,
+    pub monitors: usize,
+    /// Monitors selecting `DBE_PROPERTY`.
+    pub property: usize,
+    /// Monitors selecting `DBE_LOG`.
+    pub log: usize,
+    /// When the last channel closed.
+    pub idle_since: Option<Instant>,
+}
+
+impl Attachments {
+    pub fn open(&self) -> Open {
+        *self.open.lock()
+    }
+
+    /// Count `what` open until the result drops.
+    pub fn attach(self: &Arc<Self>, what: Attach) -> Attached {
+        let counted = Counted::of(what);
+        self.apply(counted, Open::add);
+        Box::new(Detach {
+            from: self.clone(),
+            counted,
+        })
+    }
+
+    /// The hook a shadow PV counts its channels and monitors into.
+    pub fn hook(self: &Arc<Self>) -> AttachHook {
+        let attachments = self.clone();
+        Arc::new(move |what| attachments.attach(what))
+    }
+
+    /// Resolves at the next change of whether monitors, property monitors or
+    /// log monitors are open, or at once for one since the last wait.
+    pub async fn interest_changed(&self) {
+        self.changed.notified().await
+    }
+
+    fn apply(&self, counted: Counted, step: fn(&mut Open, Counted)) {
+        let mut open = self.open.lock();
+        let before = open.interest();
+        step(&mut open, counted);
+        if open.interest() != before {
+            self.changed.notify_one();
+        }
+    }
+}
+
+/// What one attachment added to the counts.
+#[derive(Debug, Clone, Copy)]
+struct Counted {
+    channel: bool,
+    monitor: bool,
+    property: bool,
+    log: bool,
+}
+
+impl Counted {
+    fn of(what: Attach) -> Self {
+        match what {
+            Attach::Channel => Self {
+                channel: true,
+                monitor: false,
+                property: false,
+                log: false,
+            },
+            Attach::Monitor { mask } => Self {
+                channel: false,
+                monitor: true,
+                property: mask & DBE_PROPERTY != 0,
+                log: mask & DBE_LOG != 0,
+            },
+        }
+    }
+}
+
+impl Open {
+    fn interest(&self) -> [bool; 3] {
+        [self.monitors > 0, self.property > 0, self.log > 0]
+    }
+
+    fn add(&mut self, c: Counted) {
+        self.channels += usize::from(c.channel);
+        self.monitors += usize::from(c.monitor);
+        self.property += usize::from(c.property);
+        self.log += usize::from(c.log);
+    }
+
+    fn remove(&mut self, c: Counted) {
+        self.channels -= usize::from(c.channel);
+        self.monitors -= usize::from(c.monitor);
+        self.property -= usize::from(c.property);
+        self.log -= usize::from(c.log);
+        if c.channel && self.channels == 0 {
+            self.idle_since = Some(Instant::now());
+        }
+    }
+}
+
+struct Detach {
+    from: Arc<Attachments>,
+    counted: Counted,
+}
+
+impl Drop for Detach {
+    fn drop(&mut self) {
+        self.from.apply(self.counted, Open::remove);
+    }
+}
+
 /// One PV in the gateway cache.
 ///
 /// Tracks the upstream connection state, the most recent value snapshot
@@ -72,36 +206,12 @@ impl PvState {
 pub struct GwPvEntry {
     /// Upstream PV name (after alias resolution).
     pub name: RecordName,
-    /// Current state in the lifecycle FSM.
-    pub state: PvState,
-    /// Most recent value + metadata received from upstream.
-    /// `None` until the first event arrives after upstream connection.
+    upstream: UpstreamState,
+    pub attachments: Arc<Attachments>,
+    /// The event data, C vc `event_data`: the current life's last value
+    /// event, or the no-cache connect read before one. `None` before
+    /// either, and from the life's death.
     pub cached: Option<Snapshot>,
-    /// Subscription IDs of downstream clients monitoring this PV.
-    /// Used as a reference count: when empty, the PV transitions
-    /// from `Active` to `Inactive`.
-    pub subscribers: Vec<u32>,
-    /// Synthetic IDs of downstream clients that have an *open monitor*
-    /// (`CA_PROTO_EVENT_ADD`) on this PV — a strict subset of
-    /// [`Self::subscribers`] (a plain `caget` opens a channel but no
-    /// monitor). Drives the no-cache lazy upstream monitor: the upstream
-    /// subscription exists only while this is non-empty. Empty (and
-    /// unused) in [`CacheMode::Cached`](super::server::CacheMode::Cached),
-    /// where the upstream monitor is always present. Mirrors C ca-gateway
-    /// `vc->needPosting()` gating `pv->monitor()` under `-no_cache`
-    /// (`gatePv.cc:1737-1753`).
-    pub monitor_interest: Vec<u32>,
-    /// Synthetic IDs of downstream clients with an open `DBE_PROPERTY`
-    /// monitor on this PV — a subset of [`Self::monitor_interest`] (a
-    /// downstream monitor may select value-only, property-only, or both).
-    /// Drives the no-cache lazy upstream *property* monitor independently
-    /// of the value monitor: the upstream property subscription exists
-    /// only while this is non-empty. Empty (and unused) in
-    /// [`CacheMode::Cached`](super::server::CacheMode::Cached), where the
-    /// property monitor is always present. Mirrors C ca-gateway gating
-    /// `pv->propMonitor()` on `vc->needPosting() && client_mask ==
-    /// DBE_PROPERTY` under `-no_cache` (`gatePv.cc:1749-1752`).
-    pub prop_interest: Vec<u32>,
     /// When the current state was entered. Used by cleanup to evict
     /// PVs that have been Inactive/Dead/Disconnect for too long.
     pub state_since: Instant,
@@ -121,11 +231,9 @@ impl GwPvEntry {
     pub fn new_connecting(name: impl Into<RecordName>) -> Self {
         Self {
             name: name.into(),
-            state: PvState::Connecting,
+            upstream: UpstreamState::Connecting,
+            attachments: Arc::default(),
             cached: None,
-            subscribers: Vec::new(),
-            monitor_interest: Vec::new(),
-            prop_interest: Vec::new(),
             state_since: Instant::now(),
             event_count: 0,
             total_alive: Duration::ZERO,
@@ -133,118 +241,84 @@ impl GwPvEntry {
         }
     }
 
-    /// Transition to a new state and reset the state timestamp.
+    /// The lifecycle state: the upstream's, with a connected PV `Active`
+    /// while a downstream channel is open on it.
+    pub fn state(&self) -> PvState {
+        match self.upstream {
+            UpstreamState::Dead => PvState::Dead,
+            UpstreamState::Connecting => PvState::Connecting,
+            UpstreamState::Disconnect => PvState::Disconnect,
+            UpstreamState::Connected if self.subscriber_count() > 0 => PvState::Active,
+            UpstreamState::Connected => PvState::Inactive,
+        }
+    }
+
+    pub fn upstream(&self) -> UpstreamState {
+        self.upstream
+    }
+
+    /// Move the upstream half to `new` and reset the state timestamp.
     /// also accumulate the elapsed time into `total_alive`
     /// or `total_dead` based on the previous state, so operators
     /// can read per-PV uptime histograms via gateway stats.
-    pub fn set_state(&mut self, new: PvState) {
-        if self.state != new {
+    pub fn set_upstream(&mut self, new: UpstreamState) {
+        if self.upstream != new {
             let elapsed = self.state_since.elapsed();
-            if self.state.is_existent() {
+            if self.upstream == UpstreamState::Connected {
                 self.total_alive = self.total_alive.saturating_add(elapsed);
             } else {
                 self.total_dead = self.total_dead.saturating_add(elapsed);
             }
-            self.state = new;
+            self.upstream = new;
             self.state_since = Instant::now();
         }
     }
 
-    /// Add a downstream subscriber. If this is the first subscriber and
-    /// the PV is Inactive, transition to Active.
-    pub fn add_subscriber(&mut self, sid: u32) {
-        if !self.subscribers.contains(&sid) {
-            self.subscribers.push(sid);
-        }
-        if self.state == PvState::Inactive && !self.subscribers.is_empty() {
-            self.set_state(PvState::Active);
-        }
-    }
-
-    /// Remove a downstream subscriber. If this was the last subscriber
-    /// and the PV is Active, transition to Inactive.
-    pub fn remove_subscriber(&mut self, sid: u32) {
-        self.subscribers.retain(|s| *s != sid);
-        if self.state == PvState::Active && self.subscribers.is_empty() {
-            self.set_state(PvState::Inactive);
-        }
-    }
-
-    /// How many downstream subscribers are currently attached.
+    /// How many downstream channels are open on the PV.
     pub fn subscriber_count(&self) -> usize {
-        self.subscribers.len()
+        self.attachments.open().channels
     }
 
-    /// Record a downstream monitor (`EVENT_ADD`) opening on this PV.
-    /// Returns `true` when this is the *first* monitor — the no-cache
-    /// owner uses that edge to create the upstream subscription. No-op
-    /// (returns `false`) if `sid` is already counted, so a duplicate or
-    /// replayed event cannot double-create the upstream monitor.
-    pub fn add_monitor_interest(&mut self, sid: u32) -> bool {
-        if self.monitor_interest.contains(&sid) {
-            return false;
-        }
-        let was_empty = self.monitor_interest.is_empty();
-        self.monitor_interest.push(sid);
-        was_empty
-    }
-
-    /// Record a downstream monitor (`EVENT_CANCEL` / channel teardown)
-    /// closing on this PV. Returns `true` when this was the *last*
-    /// monitor — the no-cache owner uses that edge to drop the upstream
-    /// subscription. No-op (returns `false`) if `sid` was not counted.
-    pub fn remove_monitor_interest(&mut self, sid: u32) -> bool {
-        let before = self.monitor_interest.len();
-        self.monitor_interest.retain(|s| *s != sid);
-        before != self.monitor_interest.len() && self.monitor_interest.is_empty()
-    }
-
-    /// How many downstream monitors are currently open on this PV.
-    pub fn monitor_interest_count(&self) -> usize {
-        self.monitor_interest.len()
-    }
-
-    /// Record a downstream `DBE_PROPERTY` monitor (`EVENT_ADD` with the
-    /// property select bit) opening on this PV. Returns `true` when this is
-    /// the *first* property monitor — the no-cache owner uses that edge to
-    /// create the upstream property monitor. No-op (returns `false`) if
-    /// `sid` is already counted, so a duplicate/replayed event cannot
-    /// double-create the upstream property subscription.
-    pub fn add_property_interest(&mut self, sid: u32) -> bool {
-        if self.prop_interest.contains(&sid) {
-            return false;
-        }
-        let was_empty = self.prop_interest.is_empty();
-        self.prop_interest.push(sid);
-        was_empty
-    }
-
-    /// Record a downstream `DBE_PROPERTY` monitor closing on this PV.
-    /// Returns `true` when this was the *last* property monitor — the
-    /// no-cache owner uses that edge to drop the upstream property monitor.
-    /// No-op (returns `false`) if `sid` was not counted (e.g. a value-only
-    /// monitor closing), so an unconditional call on every subscription
-    /// close is safe.
-    pub fn remove_property_interest(&mut self, sid: u32) -> bool {
-        let before = self.prop_interest.len();
-        self.prop_interest.retain(|s| *s != sid);
-        before != self.prop_interest.len() && self.prop_interest.is_empty()
-    }
-
-    /// How many downstream `DBE_PROPERTY` monitors are open on this PV.
-    pub fn property_interest_count(&self) -> usize {
-        self.prop_interest.len()
-    }
-
-    /// Update cached snapshot from a new upstream event.
-    pub fn update(&mut self, snap: Snapshot) {
-        self.cached = Some(snap);
+    /// Store an upstream value event as the event data, counted: whether
+    /// its status or severity differ from the stored one's, as C
+    /// `setEventData` returns `stat_sevr_changed` (gateVc.cc:572-666) —
+    /// true with none stored.
+    pub fn update(&mut self, snap: Snapshot) -> bool {
         self.event_count += 1;
+        self.set_event_data(snap)
     }
 
-    /// Time elapsed in the current state.
+    /// [`Self::update`] for a read, which is no event: C `getTimeCB`
+    /// stores its value the same way (gatePv.cc:1789-1794).
+    pub fn set_event_data(&mut self, snap: Snapshot) -> bool {
+        let alarm = |s: &Snapshot| (s.alarm.status, s.alarm.severity);
+        let changed = self
+            .cached
+            .as_ref()
+            .is_none_or(|old| alarm(old) != alarm(&snap));
+        self.cached = Some(snap);
+        changed
+    }
+
+    /// End the event data with the life it belongs to, as C `death` deletes
+    /// the vc holding it (gatePv.cc:599-601).
+    pub fn clear_event_data(&mut self) {
+        self.cached = None;
+    }
+
+    /// Time elapsed in the current state: an `Inactive` PV's from the later
+    /// of its connect and its last channel closing, as C `setInactiveTime`
+    /// runs at both (gatePv.cc:446).
     pub fn time_in_state(&self) -> Duration {
-        self.state_since.elapsed()
+        let since = match self.state() {
+            PvState::Inactive => self
+                .attachments
+                .open()
+                .idle_since
+                .map_or(self.state_since, |idle| idle.max(self.state_since)),
+            _ => self.state_since,
+        };
+        since.elapsed()
     }
 }
 
@@ -346,7 +420,7 @@ impl PvCache {
         let entries: Vec<Arc<RwLock<GwPvEntry>>> = self.entries.values().cloned().collect();
         let mut count = 0;
         for entry in entries {
-            if entry.read().await.state == state {
+            if entry.read().await.state() == state {
                 count += 1;
             }
         }
@@ -379,7 +453,7 @@ impl PvCache {
             if guard.subscriber_count() > 0 {
                 vc += 1;
             }
-            match guard.state {
+            match guard.state() {
                 PvState::Connecting => connecting += 1,
                 PvState::Active => active += 1,
                 PvState::Inactive => inactive += 1,
@@ -407,7 +481,7 @@ impl PvCache {
         for (name, entry) in &self.entries {
             let entry_guard = entry.read().await;
             let elapsed = entry_guard.time_in_state();
-            match entry_guard.state {
+            match entry_guard.state() {
                 PvState::Connecting => {
                     if elapsed > timeouts.connect_timeout {
                         to_demote.push(name.clone());
@@ -436,7 +510,7 @@ impl PvCache {
         // dead_timeout window starts now).
         for name in &to_demote {
             if let Some(arc) = self.entries.get(name) {
-                arc.write().await.set_state(PvState::Dead);
+                arc.write().await.set_upstream(UpstreamState::Dead);
             }
         }
 
@@ -451,6 +525,7 @@ impl PvCache {
 mod tests {
     use super::*;
     use epics_base_rs::types::EpicsValue;
+    use epics_ca_rs::protocol::DBE_VALUE;
     use std::time::SystemTime;
 
     fn dummy_snapshot(v: f64) -> Snapshot {
@@ -466,217 +541,89 @@ mod tests {
         assert!(!PvState::Disconnect.is_existent());
     }
 
+    /// A connected PV is `Active` exactly while a channel is open on it: the
+    /// first opens it, one of two closing leaves it, the last closes it.
     #[test]
-    fn entry_subscriber_lifecycle() {
+    fn a_connected_pv_is_active_while_a_channel_is_open() {
         let mut e = GwPvEntry::new_connecting("TEMP");
-        assert_eq!(e.state, PvState::Connecting);
-        assert_eq!(e.subscriber_count(), 0);
-
-        // Simulate upstream connect → Inactive
-        e.set_state(PvState::Inactive);
-        assert_eq!(e.state, PvState::Inactive);
-
-        // First subscriber → Active
-        e.add_subscriber(1);
-        assert_eq!(e.state, PvState::Active);
-        assert_eq!(e.subscriber_count(), 1);
-
-        // Second subscriber stays Active
-        e.add_subscriber(2);
-        assert_eq!(e.state, PvState::Active);
-        assert_eq!(e.subscriber_count(), 2);
-
-        // Duplicate add is a no-op
-        e.add_subscriber(2);
-        assert_eq!(e.subscriber_count(), 2);
-
-        // Remove first subscriber stays Active
-        e.remove_subscriber(1);
-        assert_eq!(e.state, PvState::Active);
-        assert_eq!(e.subscriber_count(), 1);
-
-        // Remove last subscriber → Inactive
-        e.remove_subscriber(2);
-        assert_eq!(e.state, PvState::Inactive);
+        let first = e.attachments.attach(Attach::Channel);
+        assert_eq!(e.state(), PvState::Connecting, "connecting stays so");
+        e.set_upstream(UpstreamState::Connected);
+        assert_eq!(e.state(), PvState::Active);
+        let second = e.attachments.attach(Attach::Channel);
+        drop(first);
+        assert_eq!(e.state(), PvState::Active, "one of two closed");
+        drop(second);
+        assert_eq!(e.state(), PvState::Inactive, "the last closed");
         assert_eq!(e.subscriber_count(), 0);
     }
 
-    /// `add_monitor_interest` returns `true` only on the empty→first edge;
-    /// `remove_monitor_interest` returns `true` only on the last→empty edge.
-    /// These two booleans are what the no-cache owner uses to create and
-    /// drop the upstream subscription exactly once.
+    /// A monitor counts as a monitor, and as a property or log monitor by
+    /// the classes its mask selects; a channel is no monitor.
     #[test]
-    fn monitor_interest_edge_transitions() {
-        let mut e = GwPvEntry::new_connecting("TEMP");
-        assert_eq!(e.monitor_interest_count(), 0);
-
-        // empty → first: became-first edge fires
-        assert!(
-            e.add_monitor_interest(1),
-            "first monitor is the create edge"
-        );
-        assert_eq!(e.monitor_interest_count(), 1);
-
-        // first → second: no edge
-        assert!(
-            !e.add_monitor_interest(2),
-            "second monitor must not re-fire the create edge"
-        );
-        assert_eq!(e.monitor_interest_count(), 2);
-
-        // duplicate add: no-op, no edge
-        assert!(
-            !e.add_monitor_interest(2),
-            "duplicate sid cannot double-create the upstream monitor"
-        );
-        assert_eq!(e.monitor_interest_count(), 2);
-
-        // second → first: not the last, no drop edge
-        assert!(
-            !e.remove_monitor_interest(1),
-            "removing one of two monitors must not fire the drop edge"
-        );
-        assert_eq!(e.monitor_interest_count(), 1);
-
-        // remove uncounted sid: no-op, no edge
-        assert!(
-            !e.remove_monitor_interest(999),
-            "removing an uncounted sid is a no-op"
-        );
-        assert_eq!(e.monitor_interest_count(), 1);
-
-        // first → empty: last→empty edge fires
-        assert!(
-            e.remove_monitor_interest(2),
-            "removing the last monitor is the drop edge"
-        );
-        assert_eq!(e.monitor_interest_count(), 0);
-
-        // remove from empty: no-op, no edge
-        assert!(
-            !e.remove_monitor_interest(2),
-            "removing from an empty set is a no-op"
-        );
-    }
-
-    /// `add_property_interest` returns `true` only on the empty→first edge;
-    /// `remove_property_interest` returns `true` only on the last→empty
-    /// edge. These two booleans are what the no-cache owner uses to create
-    /// and drop the upstream DBE_PROPERTY monitor exactly once. Boundary
-    /// values are enumerated, not narrated.
-    #[test]
-    fn property_interest_edge_transitions() {
-        let mut e = GwPvEntry::new_connecting("TEMP");
-        assert_eq!(e.property_interest_count(), 0);
-
-        // empty → first: became-first edge fires (create the prop monitor)
-        assert!(
-            e.add_property_interest(1),
-            "first DBE_PROPERTY monitor is the create edge"
-        );
-        assert_eq!(e.property_interest_count(), 1);
-
-        // first → second: no edge
-        assert!(
-            !e.add_property_interest(2),
-            "second property monitor must not re-fire the create edge"
-        );
-        assert_eq!(e.property_interest_count(), 2);
-
-        // duplicate add: no-op, no edge
-        assert!(
-            !e.add_property_interest(2),
-            "duplicate sid cannot double-create the upstream property monitor"
-        );
-        assert_eq!(e.property_interest_count(), 2);
-
-        // second → first: not the last, no drop edge
-        assert!(
-            !e.remove_property_interest(1),
-            "removing one of two property monitors must not fire the drop edge"
-        );
-        assert_eq!(e.property_interest_count(), 1);
-
-        // remove uncounted sid: no-op, no edge
-        assert!(
-            !e.remove_property_interest(999),
-            "removing an uncounted sid is a no-op"
-        );
-        assert_eq!(e.property_interest_count(), 1);
-
-        // first → empty: last→empty edge fires (drop the prop monitor)
-        assert!(
-            e.remove_property_interest(2),
-            "removing the last property monitor is the drop edge"
-        );
-        assert_eq!(e.property_interest_count(), 0);
-
-        // remove from empty: no-op, no edge
-        assert!(
-            !e.remove_property_interest(2),
-            "removing from an empty set is a no-op"
-        );
-    }
-
-    /// Value interest and property interest are independent refcounts: a
-    /// value-only subscription (no DBE_PROPERTY bit) never adds to
-    /// `prop_interest`, so `remove_property_interest` on its sid at close is
-    /// a no-op edge — this is what lets `SubscriptionClosed`/`Disconnected`
-    /// withdraw property interest unconditionally without spuriously
-    /// dropping the upstream property monitor. Conversely a property
-    /// subscription adds to BOTH (a DBE_PROPERTY EVENT_ADD also satisfies C
-    /// `needPosting()`, gatePv.cc:1737/1749).
-    #[test]
-    fn value_and_property_interest_are_independent() {
-        let mut e = GwPvEntry::new_connecting("TEMP");
-
-        // A value-only subscription: value interest only.
-        assert!(e.add_monitor_interest(10));
-        assert_eq!(e.monitor_interest_count(), 1);
+    fn a_monitor_counts_by_the_classes_it_selects() {
+        let a = Arc::new(Attachments::default());
+        let held = [
+            a.attach(Attach::Channel),
+            a.attach(Attach::Monitor { mask: DBE_VALUE }),
+            a.attach(Attach::Monitor {
+                mask: DBE_VALUE | DBE_PROPERTY,
+            }),
+            a.attach(Attach::Monitor {
+                mask: DBE_LOG | DBE_PROPERTY,
+            }),
+        ];
+        let open = a.open();
         assert_eq!(
-            e.property_interest_count(),
-            0,
-            "a value-only subscription must not touch property interest"
+            (open.channels, open.monitors, open.property, open.log),
+            (1, 3, 2, 1)
         );
+        drop(held);
+        let open = a.open();
+        assert_eq!(
+            (open.channels, open.monitors, open.property, open.log),
+            (0, 0, 0, 0)
+        );
+    }
 
-        // Withdrawing property interest for that value-only sid is a no-op
-        // edge — never fires the prop-monitor drop.
+    /// The task following the monitors is woken when the first monitor of a
+    /// class opens and when the last closes, and not between.
+    #[test]
+    fn interest_changes_only_at_the_first_and_the_last_monitor() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        let a = Arc::new(Attachments::default());
+        let woken = |a: &Attachments| {
+            let wait = std::pin::pin!(a.interest_changed());
+            wait.poll(&mut Context::from_waker(Waker::noop())) == Poll::Ready(())
+        };
+        let value = |a: &Arc<Attachments>| a.attach(Attach::Monitor { mask: DBE_VALUE });
+        let first = value(&a);
+        assert!(woken(&a), "the first monitor");
+        let second = value(&a);
+        let channel = a.attach(Attach::Channel);
+        drop(first);
         assert!(
-            !e.remove_property_interest(10),
-            "withdrawing property interest for a value-only sid must not fire the drop edge"
+            !woken(&a),
+            "a second monitor, a channel, one of two closing"
         );
+        drop(second);
+        assert!(woken(&a), "the last monitor");
+        drop(channel);
+        assert!(!woken(&a), "a channel closing");
+    }
 
-        // A property subscription adds to both interests. Its value
-        // interest is the second value sid (10 already present), so it is
-        // NOT the value-monitor create edge; its property interest IS the
-        // prop-monitor create edge (first property sid).
-        assert!(
-            !e.add_monitor_interest(20),
-            "second value interest must not re-fire the value-monitor create edge"
-        );
-        assert!(
-            e.add_property_interest(20),
-            "first property subscription is the prop-monitor create edge"
-        );
-        assert_eq!(e.monitor_interest_count(), 2);
-        assert_eq!(e.property_interest_count(), 1);
-
-        // Closing the value-only sid drops neither to empty.
-        assert!(!e.remove_monitor_interest(10));
-        assert_eq!(e.monitor_interest_count(), 1);
-
-        // Closing the property sid: value interest hits empty (drop value
-        // monitor) AND property interest hits empty (drop prop monitor).
-        assert!(
-            e.remove_monitor_interest(20),
-            "removing the last value interest is the value-monitor drop edge"
-        );
-        assert!(
-            e.remove_property_interest(20),
-            "removing the last property interest is the prop-monitor drop edge"
-        );
-        assert_eq!(e.monitor_interest_count(), 0);
-        assert_eq!(e.property_interest_count(), 0);
+    /// An `Inactive` PV's time in its state runs from its last channel's
+    /// close, not from its connect.
+    #[test]
+    fn an_inactive_pv_is_idle_from_its_last_channel() {
+        let mut e = GwPvEntry::new_connecting("TEMP");
+        e.set_upstream(UpstreamState::Connected);
+        let connected = e.state_since;
+        drop(e.attachments.attach(Attach::Channel));
+        let idle = e.attachments.open().idle_since.expect("closed");
+        assert!(idle >= connected);
+        assert!(e.time_in_state() <= idle.elapsed());
     }
 
     #[test]
@@ -700,7 +647,7 @@ mod tests {
 
         let arc1 = cache.get_or_create("TEMP");
         assert_eq!(cache.len(), 1);
-        assert_eq!(arc1.read().await.state, PvState::Connecting);
+        assert_eq!(arc1.read().await.state(), PvState::Connecting);
 
         // Repeated call returns same Arc
         let arc2 = cache.get_or_create("TEMP");
@@ -719,8 +666,11 @@ mod tests {
         let b = cache.insert(GwPvEntry::new_connecting("B"));
         let _c = cache.insert(GwPvEntry::new_connecting("C"));
 
-        a.write().await.set_state(PvState::Active);
-        b.write().await.set_state(PvState::Inactive);
+        let mut a = a.write().await;
+        a.set_upstream(UpstreamState::Connected);
+        let _channel = a.attachments.attach(Attach::Channel);
+        drop(a);
+        b.write().await.set_upstream(UpstreamState::Connected);
 
         assert_eq!(cache.count_by_state(PvState::Connecting).await, 1);
         assert_eq!(cache.count_by_state(PvState::Inactive).await, 1);
@@ -738,14 +688,11 @@ mod tests {
         // driven by a zero `dead_timeout` below rather than back-dating the
         // Instant (`Instant - Duration` panics on Windows, where Instant is
         // QPC-since-boot, when uptime is shorter than the span).
-        {
-            let mut e = dead.write().await;
-            e.state = PvState::Dead;
-        }
-        {
-            let mut e = active.write().await;
-            e.state = PvState::Active;
-        }
+        dead.write().await.set_upstream(UpstreamState::Dead);
+        let mut e = active.write().await;
+        e.set_upstream(UpstreamState::Connected);
+        let _channel = e.attachments.attach(Attach::Channel);
+        drop(e);
 
         let timeouts = CacheTimeouts {
             dead_timeout: Duration::ZERO,
@@ -777,7 +724,7 @@ mod tests {
         // First sweep: still in cache, but now in Dead state.
         assert!(removed.is_empty());
         assert!(cache.get("STUCK").is_some());
-        assert_eq!(stuck.read().await.state, PvState::Dead);
+        assert_eq!(stuck.read().await.state(), PvState::Dead);
 
         // Second sweep with a zero `dead_timeout`: evicts the now-Dead entry
         // (demotion reset `state_since` to "now", so a zero window suffices).

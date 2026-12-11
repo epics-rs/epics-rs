@@ -4,7 +4,7 @@
 //! response framing — this module owns one UDP *datagram*: the chained-message
 //! drain, the ORIGIN_TAG forward decision, the reply-destination resolution,
 //! and the source filter that decides whether a datagram is looked at at all.
-//! It decides *what* to send and returns it as a `SearchOutput` list; the
+//! It decides *what* to send and returns it as a `SearchReply` list; the
 //! caller owns the sockets and performs the sends.
 //!
 //! **Why it is its own module.** `aa1af842` already made
@@ -22,18 +22,22 @@
 //! Nothing here names a socket type, a runtime, or an address enumerator.
 
 use std::io::{self, Cursor};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
+#[cfg(target_os = "linux")]
+use std::net::SocketAddrV4;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 
-use epics_base_rs::net::ORIGIN_TAG_MCAST_GROUP;
 use tracing::debug;
 
+#[cfg(not(epics_embedded_target))]
 use crate::codec::PvaCodec;
-use crate::proto::{ByteOrder, PvaHeader, ip_to_bytes};
+use crate::proto::PvaHeader;
+#[cfg(not(epics_embedded_target))]
+use crate::proto::{ByteOrder, ip_to_bytes};
 
-use super::search::{
-    SearchRequest, build_search_response_proto, matched_cids_for_requester, parse_search_request,
-};
-use super::source::DynSource;
+use super::search::{Claims, SearchRequest, build_search_response_proto, parse_search_request};
+use crate::udp_collector::{Dests, Family, Group, SearchListener, UdpManager};
+use epics_base_rs::runtime::task::Reactor;
 /// Generate a 12-byte server GUID from the platform's entropy source.
 ///
 /// pvxs `Server::Pvt::randomGUID` parity (commit ca594f40 "server: randomize
@@ -160,6 +164,7 @@ fn fill_entropy(_buf: &mut [u8; 12]) -> io::Result<()> {
 /// |   5    |  3   | reserved         |
 /// |   8    | 16   | response_addr    |
 /// |  24    |  2   | response_port    |
+#[cfg(not(epics_embedded_target))]
 pub(crate) fn try_build_forward_frame(frame: &[u8], reply_dest: SocketAddr) -> Option<Vec<u8>> {
     let req = parse_search_request(frame)?;
     if frame.len() < PvaHeader::SIZE + 26 {
@@ -196,6 +201,7 @@ pub(crate) fn try_build_forward_frame(frame: &[u8], reply_dest: SocketAddr) -> O
 ///
 /// `orig_dest` is the tag's original destination, which a server's listener
 /// predicate matches (`udp_collector.cpp:451,509-523`).
+#[cfg(not(epics_embedded_target))]
 pub(crate) fn origin_tag_forward(
     frame: &[u8],
     udp_src: SocketAddr,
@@ -243,32 +249,19 @@ pub(crate) fn filter_inbound(peer: SocketAddr, ignore_addrs: &[(IpAddr, u16)]) -
     !ignored
 }
 
-/// One datagram the search decoder decided to emit, and the path it must
-/// leave by. The decoder does not own a socket, so this is how it says
-/// "send this" — see [`process_search_datagram`].
-///
-/// Two variants because the two outputs genuinely leave by different
-/// sockets, not because one field means two things: a SEARCH_RESPONSE goes
-/// out on the per-NIC bundle (and may be pinned to a NIC), while an
-/// ORIGIN_TAG re-broadcast goes out on the loopback multicast socket (where
-/// a NIC hint would be meaningless).
+/// A SEARCH_RESPONSE the decoder decided to send. The decoder does not own
+/// a socket, so this is how it says "send this" — see
+/// [`process_search_datagram`].
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum SearchOutput {
-    /// SEARCH_RESPONSE for the per-NIC bundle.
-    Reply {
-        dest: SocketAddr,
-        /// NIC to send from. `None` means "let the OS route" — the
-        /// `reply_iface_ip = UNSPECIFIED` case, which arrives on
-        /// FromOriginTag packets whose peeled origDest was the all-zeros
-        /// `isAny()` and so carries no useful NIC pin.
-        iface_hint: Option<Ipv4Addr>,
-        bytes: Vec<u8>,
-    },
-    /// ORIGIN_TAG-prefixed re-broadcast for the loopback multicast socket.
-    OriginTagForward { dest: SocketAddr, bytes: Vec<u8> },
+pub(crate) struct SearchReply {
+    pub(crate) dest: SocketAddr,
+    /// The address to send from; `None` lets the OS route, as for a SEARCH
+    /// forwarded under a wildcard ORIGIN_TAG, which names no interface.
+    pub(crate) iface_hint: Option<Ipv4Addr>,
+    pub(crate) bytes: Vec<u8>,
 }
 
-/// The source a [`SearchOutput::Reply`] leaves with: `iface_hint` when the
+/// The source a [`SearchReply`] leaves with: `iface_hint` when the
 /// decode named one (`udp_collector.cpp:514-518` pins a tagged SEARCH's
 /// reply to the tag's address). The one wildcard collector has no per-NIC
 /// socket to pin with, so the source goes in an `IP_PKTINFO` control message
@@ -332,7 +325,7 @@ pub(crate) fn send_from_v4<S: std::os::fd::AsFd>(
             ipi_addr: libc::in_addr { s_addr: 0 },
         };
         std::ptr::write(libc::CMSG_DATA(cmsg) as *mut libc::in_pktinfo, info);
-        let n = libc::sendmsg(socket.as_fd().as_raw_fd(), &msg, 0);
+        let n = libc::sendmsg(socket.as_fd().as_raw_fd(), &msg, libc::MSG_DONTWAIT);
         if n < 0 {
             Err(io::Error::last_os_error())
         } else {
@@ -346,69 +339,79 @@ pub(crate) fn send_from_v4<S: std::os::fd::AsFd>(
 /// (`server.cpp:555-599`). A bound collector reads without one.
 #[derive(Clone)]
 pub(crate) struct SearchReplier {
-    pub(crate) source: DynSource,
+    pub(crate) claims: Arc<Claims>,
+    /// Where what a SEARCH answer leaves behind runs.
+    pub(crate) reactor: Reactor,
     /// The port advertised for `protocol`.
     pub(crate) tcp_port: u16,
     pub(crate) guid: [u8; 12],
     pub(crate) protocol: &'static str,
 }
 
-/// Process one fully-received UDP datagram: drain it for chained PVA
-/// messages (pvxs `udp_collector.cpp::process_one` L329) and reply to
-/// each SEARCH that matches a hosted PV. Replies route via the NIC
-/// matched by `reply_iface_ip` (with OS fallback), or to the SEARCH
-/// payload's announced reply addr when present.
+/// Answer one SEARCH a collector delivered, from that collector's socket;
+/// nothing before the server starts.
+pub(crate) fn answer_search(
+    listener: &crate::udp_collector::SearchListener,
+    search: &crate::udp_collector::Search,
+    ignore_addrs: &[(IpAddr, u16)],
+    replier: Option<&SearchReplier>,
+) {
+    let replies = process_search_datagram(
+        replier,
+        ignore_addrs,
+        &search.frame,
+        search.src,
+        search.reply_from,
+        search.origin,
+    );
+    for SearchReply {
+        dest,
+        iface_hint,
+        bytes,
+    } in replies
+    {
+        if let Err(e) = listener.reply(&bytes, dest, iface_hint) {
+            debug!(%dest, ?iface_hint, "SEARCH reply: {e}");
+        }
+    }
+}
+
+/// Process one SEARCH datagram: drain it for chained PVA messages (pvxs
+/// `udp_collector.cpp::process_one` L329) and reply to each SEARCH that
+/// matches a hosted PV. Replies leave from `reply_iface_ip` (with OS
+/// fallback), to the SEARCH payload's announced reply addr when present.
 ///
 /// **I/O-free.** It decides *what* to send and returns it; the caller owns
-/// the sockets and performs the sends (`dispatch_search_outputs` is the
-/// async responder's tail). That split exists so the blocking RTEMS driver
-/// — one `std::net::UdpSocket`, no `AsyncUdpV4`, no runtime — can reuse
-/// this decode verbatim and produce byte-identical replies, the same shape
-/// CA took for its blocking front-end (`epics-ca-rs` `ad477153`:
-/// `parse_search_datagram` pure, `send_reply_dg` the tail). RTEMS phase 6
-/// item 7 stage B.
-///
-/// `forward` is pvxs `Forwarding`: the datagram was sent to an address of
-/// the interface it arrived on (`IfaceRoutes::classify`) and the caller
-/// can reach the ORIGIN_TAG group. Such a SEARCH is forwarded, flagged or
-/// not, and answered only when the forward loops back
-/// (`udp_collector.cpp:385-396`).
+/// the socket and performs the sends ([`answer_search`]), so every driver
+/// produces byte-identical replies.
 ///
 /// `origin` controls forwarding-related semantics:
 /// - [`Origin::Direct`]: no special handling; reply to the UDP source
 ///   when the SEARCH announced no specific addr.
-/// - `Origin::FromOriginTag`: the SEARCH came in via the loopback
-///   ORIGIN_TAG channel. Drop SEARCHes that announced
+/// - `Origin::FromOriginTag` and `Origin::Forwarded`: the SEARCH came in
+///   through the ORIGIN_TAG group. Drop SEARCHes that announced
 ///   `server.isAny()` since they would route the reply back to the
 ///   forwarder, not the original requester (pvxs warning at
 ///   `udp_collector.cpp:367-371`).
 ///
-/// `replier` is `None` until the server starts: the forward is still
-/// decided, and nothing is answered.
-pub(crate) async fn process_search_datagram(
+/// `ignore_addrs` drops a SEARCH by its sender. A forwarded one names its
+/// sender only in the reply address the forwarder wrote into its body
+/// (`udp_collector.cpp:385-396`); its UDP source is a collector of this
+/// host, so it is checked by that address.
+///
+/// `replier` is `None` until the server starts, and nothing is answered.
+pub(crate) fn process_search_datagram(
     replier: Option<&SearchReplier>,
-    forward: bool,
-    udp_port: u16,
+    ignore_addrs: &[(IpAddr, u16)],
     frame: &[u8],
     udp_src: SocketAddr,
     reply_iface_ip: Ipv4Addr,
     origin: Origin,
-) -> Vec<SearchOutput> {
-    let mut out_dgs: Vec<SearchOutput> = Vec::new();
-    // After forwarding we return: the group loops the packet back, where it
-    // re-enters as `FromOriginTag` and is answered (anti-loop: a peeled
-    // packet is never forwarded again).
-    if origin == Origin::Direct {
-        if forward {
-            if let Some(bytes) = origin_tag_forward(frame, udp_src, reply_iface_ip) {
-                let dest = SocketAddr::V4(SocketAddrV4::new(ORIGIN_TAG_MCAST_GROUP, udp_port));
-                out_dgs.push(SearchOutput::OriginTagForward { dest, bytes });
-                return out_dgs;
-            }
-        }
-    }
+) -> Vec<SearchReply> {
+    let mut out_dgs: Vec<SearchReply> = Vec::new();
     let Some(SearchReplier {
-        source,
+        claims,
+        reactor,
         tcp_port,
         guid,
         protocol,
@@ -458,44 +461,52 @@ pub(crate) async fn process_search_datagram(
                     }
                 };
 
-                // Protocol-gated match set, shared with the v6 UDP and
-                // TCP-circuit responders. See `search_matched_cids`.
-                // The requester endpoint is the resolved reply
-                // destination (pvxs fills Search::source from
-                // msg.replyDest, src/server.cpp:674-704).
-                let matched_cids = search_matched_cids(source, &req, protocol, reply_dest).await;
-                // pvxs `src/server.cpp:715-717`: when `nreply==0` AND the
-                // SEARCH header did not set `MustReply`, drop the
-                // SEARCH silently. Honouring `MustReply` even with
-                // `nreply==0` is what lets `pvlist` build its server
-                // list — without this, our server stays invisible to
-                // discovery probes.
-                if !matched_cids.is_empty() || req.must_reply {
-                    let resp = build_search_response_proto(
-                        *guid,
-                        req.seq,
-                        *tcp_port,
-                        &matched_cids,
-                        req.byte_order,
-                        protocol,
-                    );
-                    // `reply_iface_ip = UNSPECIFIED` is the sentinel
-                    // we set on FromOriginTag packets whose peeled
-                    // origDest was the all-zeros isAny() — there's no
-                    // useful NIC pin so go straight to OS routing
-                    // instead of paying the AddrNotAvailable round-trip.
-                    // Resolved to `None` here so the field the caller reads
-                    // means one thing: a NIC to send from.
-                    let iface_hint = if reply_iface_ip.is_unspecified() {
-                        None
-                    } else {
-                        Some(reply_iface_ip)
-                    };
-                    out_dgs.push(SearchOutput::Reply {
-                        dest: reply_dest,
-                        iface_hint,
-                        bytes: resp,
-                    });
+                let sender = if origin == Origin::Direct {
+                    udp_src
+                } else {
+                    reply_dest
+                };
+                if filter_inbound(sender, ignore_addrs) {
+                    // Protocol-gated match set, shared with the v6 UDP and
+                    // TCP-circuit responders. See `search_matched_cids`.
+                    // The requester endpoint is the resolved reply
+                    // destination (pvxs fills Search::source from
+                    // msg.replyDest, src/server.cpp:674-704).
+                    let matched_cids =
+                        search_matched_cids(claims, &req, protocol, reply_dest, reactor);
+                    // pvxs `src/server.cpp:715-717`: when `nreply==0` AND the
+                    // SEARCH header did not set `MustReply`, drop the
+                    // SEARCH silently. Honouring `MustReply` even with
+                    // `nreply==0` is what lets `pvlist` build its server
+                    // list — without this, our server stays invisible to
+                    // discovery probes.
+                    if !matched_cids.is_empty() || req.must_reply {
+                        let resp = build_search_response_proto(
+                            *guid,
+                            req.seq,
+                            *tcp_port,
+                            &matched_cids,
+                            req.byte_order,
+                            protocol,
+                        );
+                        // `reply_iface_ip = UNSPECIFIED` is the sentinel
+                        // we set on FromOriginTag packets whose peeled
+                        // origDest was the all-zeros isAny() — there's no
+                        // useful NIC pin so go straight to OS routing
+                        // instead of paying the AddrNotAvailable round-trip.
+                        // Resolved to `None` here so the field the caller reads
+                        // means one thing: a NIC to send from.
+                        let iface_hint = if reply_iface_ip.is_unspecified() {
+                            None
+                        } else {
+                            Some(reply_iface_ip)
+                        };
+                        out_dgs.push(SearchReply {
+                            dest: reply_dest,
+                            iface_hint,
+                            bytes: resp,
+                        });
+                    }
                 }
                 consumed
             }
@@ -520,7 +531,7 @@ pub(crate) async fn process_search_datagram(
 /// The CIDs in `req` whose names this server will answer, gated by the
 /// advertised transport protocol — the match rule shared by the v4 UDP
 /// and v6 UDP SEARCH responders (the TCP-circuit responder calls the
-/// ungated [`matched_cids_for_requester`] directly, mirroring pvxs
+/// ungated [`Claims::of`] directly, mirroring pvxs
 /// `serverchan.cpp` which does not re-gate on an established circuit).
 ///
 /// pvxs `udp_collector.cpp:411-441` starts `protoTCP=false`, sets it true
@@ -540,13 +551,14 @@ pub(crate) async fn process_search_datagram(
 ///
 /// `requester` is the SEARCH's resolved reply destination (UDP) or the
 /// established peer (TCP circuit); it is forwarded to
-/// [`ChannelSource::searchable_from`](crate::server_native::ChannelSource::searchable_from) so a source can scope
+/// [`ChannelSource::claims`](crate::server_native::ChannelSource::claims) so a source can scope
 /// advertisement by client endpoint (pvxs `Search::source()`).
-pub(crate) async fn search_matched_cids(
-    source: &DynSource,
+pub(crate) fn search_matched_cids(
+    claims: &Claims,
     req: &SearchRequest,
     protocol: &str,
     requester: SocketAddr,
+    reactor: &Reactor,
 ) -> Vec<u32> {
     // Byte-exact protocol gate (pvxs udp_collector.cpp:414-418 compares
     // the raw wire string to "tcp"). pvxs `protoTCP` starts false and is
@@ -562,7 +574,7 @@ pub(crate) async fn search_matched_cids(
     if !protocol_ok {
         return Vec::new();
     }
-    matched_cids_for_requester(source, req, requester).await
+    claims.of(req, requester, reactor)
 }
 
 /// How a SEARCH packet reached us. Mirrors pvxs `udp_collector.cpp`'s
@@ -590,13 +602,10 @@ pub(crate) async fn search_matched_cids(
 ///
 /// Both forwarded origins exist only where a **loopback multicast socket**
 /// does, because that socket is the only thing that can deliver one. A host
-/// build has it on both backends: `super::udp` joins `224.0.0.128` on
-/// loopback with a socket of its own and classifies what arrives there, and
-/// the blocking responder does the same on its one search socket
-/// (`route_search_socket_datagram`). An embedded target has neither — its
-/// responder serves one plain `std::net::UdpSocket`, passes
-/// `origin_tag_forwarding = false`, and can only ever produce
-/// [`Origin::Direct`] — because `socket2`, which sets the multicast options,
+/// build's [`crate::udp_collector`] joins `224.0.0.128` on loopback and
+/// reads each datagram's destination to tell what arrived there. An embedded
+/// target's collector reads no destination and can only ever produce
+/// [`Origin::Direct`], because `socket2`, which sets the multicast options,
 /// does not build there.
 ///
 /// So on the target these are not merely unused, they are unreachable, and
@@ -659,17 +668,6 @@ pub(crate) enum LoopbackClass<'a> {
     Drop,
 }
 
-/// Snapshot the host's IPv4 interface addresses for the loopback
-/// origin-locality check (pvxs caches the same set as `ifinfo.byAddr`).
-/// Taken once at responder startup like the beacon destinations — a NIC
-/// added later needs a server restart to be recognised.
-#[cfg(not(epics_embedded_target))]
-pub(crate) fn local_v4_addrs() -> std::collections::HashSet<Ipv4Addr> {
-    epics_base_rs::net::iface_v4::enumerate()
-        .map(|ifaces| ifaces.into_iter().map(|i| i.ip).collect())
-        .unwrap_or_default()
-}
-
 /// Classify a loopback `CMD_ORIGIN_TAG` socket datagram by its first PVA
 /// header. See [`LoopbackClass`] for the pvxs parity rules this enforces.
 #[cfg(not(epics_embedded_target))]
@@ -715,57 +713,6 @@ pub(crate) fn classify_loopback_datagram<'a>(
     }
 }
 
-/// A datagram on the one search socket of a driver whose socket is also the
-/// ORIGIN_TAG channel (pvxs `UDPCollector`): the frame to decode, the NIC the
-/// reply is pinned to, and how it arrived. `None` is a datagram to drop.
-///
-/// `via_group` is whether `IP_PKTINFO` says the datagram arrived on loopback
-/// addressed to the group, `None` without `IP_PKTINFO`. A first message of
-/// `CMD_ORIGIN_TAG` is routed through [`classify_loopback_datagram`], and
-/// honoured unless `IP_PKTINFO` says it did not come through the group
-/// (`:278`, `:522`). Any other datagram through the group is pvxs `Forwarded`
-/// (`:278-284`), from a peer that forwards without the tag; one that is not,
-/// or is not known to be, is a direct datagram, whose first message the
-/// decode itself sorts out.
-#[cfg(not(epics_embedded_target))]
-pub(crate) fn route_search_socket_datagram<'a>(
-    raw: &'a [u8],
-    local_v4: &std::collections::HashSet<Ipv4Addr>,
-    via_group: Option<bool>,
-) -> Option<(&'a [u8], Ipv4Addr, Origin)> {
-    let tagged = PvaHeader::decode(&mut Cursor::new(raw))
-        .is_ok_and(|h| h.command == crate::proto::Command::OriginTag.code());
-    if !tagged {
-        let origin = if via_group == Some(true) {
-            Origin::Forwarded
-        } else {
-            Origin::Direct
-        };
-        return Some((raw, Ipv4Addr::UNSPECIFIED, origin));
-    }
-    if via_group == Some(false) {
-        return None;
-    }
-    match classify_loopback_datagram(raw, local_v4) {
-        LoopbackClass::OriginTag {
-            reply_iface_ip,
-            inner,
-        } => Some((inner, reply_iface_ip, Origin::FromOriginTag)),
-        LoopbackClass::BareSearch | LoopbackClass::Drop => None,
-    }
-}
-
-/// pvxs's search listeners on the collector socket (`server.cpp:411-437`):
-/// one per [`ServerInterfaces`] address, each listed address's broadcasts,
-/// and each joined group. A wildcard entry, or none, is a listener that
-/// takes everything.
-#[cfg(not(epics_embedded_target))]
-pub(crate) struct SearchListeners {
-    any: bool,
-    listen: std::collections::HashSet<Ipv4Addr>,
-    routes: IfaceRoutes,
-}
-
 /// pvxs `ifinfo.byIndex` and its destination rule (`udp_collector.cpp:286-313`):
 /// the one place that decides whether a datagram was sent to an address of
 /// the interface it arrived on, which is what makes a SEARCH `Forwarding`.
@@ -795,117 +742,6 @@ struct IfaceAddrs {
     bcast: Vec<(Ipv4Addr, Ipv4Addr)>,
 }
 
-/// Where a datagram the collector socket received goes.
-#[cfg(not(epics_embedded_target))]
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Arrival {
-    /// The ORIGIN_TAG channel, or no `IP_PKTINFO` to tell: classify by the
-    /// first header.
-    OriginTag,
-    /// Sent to this interface address, pvxs `Forwarding`: a SEARCH is
-    /// forwarded to local peers, flagged or not.
-    Unicast(Ipv4Addr),
-    /// Sent to a broadcast or group, pvxs `Broadcast`: answered from this
-    /// interface address, never forwarded.
-    Broadcast(Ipv4Addr),
-    /// No listener takes it.
-    Drop,
-}
-
-#[cfg(not(epics_embedded_target))]
-impl SearchListeners {
-    pub(crate) fn new(server: &ServerInterfaces, ifaces: &[epics_base_rs::net::IfaceInfo]) -> Self {
-        let interfaces = server.v4();
-        let mut listen: std::collections::HashSet<Ipv4Addr> = interfaces.iter().copied().collect();
-        // `server.cpp:433-437`: each listed interface's broadcasts.
-        listen.extend(
-            ifaces
-                .iter()
-                .filter(|i| interfaces.contains(&i.ip))
-                .filter_map(|i| i.broadcast),
-        );
-        listen.extend(server.groups.iter().map(|&(group, _)| group));
-        Self {
-            any: server.any(),
-            listen,
-            routes: IfaceRoutes::new(ifaces),
-        }
-    }
-
-    /// Whether a SEARCH with this `IP_PKTINFO` is pvxs `Forwarding`: sent to
-    /// an address of the interface it arrived on. One through the group is
-    /// `Forwarded` and never forwarded again; without `IP_PKTINFO` nothing
-    /// says it was sent to this host.
-    pub(crate) fn forwards(&self, pktinfo: Option<(Ipv4Addr, u32)>) -> bool {
-        pktinfo.is_some_and(|(dest, ifindex)| {
-            dest != ORIGIN_TAG_MCAST_GROUP
-                && self.routes.classify(dest, ifindex) == DestClass::Unicast(dest)
-        })
-    }
-
-    /// pvxs's listener predicate for a destination
-    /// (`L->dest.addr.isAny() || L->dest.addr==origDest`,
-    /// `udp_collector.cpp:451`): a forwarded datagram's is its tag's
-    /// address, or the wildcard when it carries none.
-    pub(crate) fn listens_for(&self, dest: Ipv4Addr) -> bool {
-        self.any || self.listen.contains(&dest)
-    }
-
-    /// Route a datagram by the `(destination, interface index)` its
-    /// `IP_PKTINFO` named; `None` where there is none.
-    pub(crate) fn arrival(&self, pktinfo: Option<(Ipv4Addr, u32)>) -> Arrival {
-        let Some((dest, ifindex)) = pktinfo else {
-            return Arrival::OriginTag;
-        };
-        if dest == ORIGIN_TAG_MCAST_GROUP {
-            return if self.routes.is_loopback(ifindex) {
-                Arrival::OriginTag
-            } else {
-                Arrival::Drop
-            };
-        }
-        if !self.listens_for(dest) {
-            return Arrival::Drop;
-        }
-        match self.routes.classify(dest, ifindex) {
-            DestClass::Unicast(ip) => Arrival::Unicast(ip),
-            DestClass::Broadcast(ip) => Arrival::Broadcast(ip),
-        }
-    }
-
-    /// A datagram on a driver's one search socket, routed by [`Self::arrival`]
-    /// and [`route_search_socket_datagram`]: the frame to decode, the NIC the
-    /// reply is pinned to, how it arrived, and whether it is forwarded
-    /// ([`Self::forwards`]). `None` is a datagram to drop.
-    ///
-    /// Through the group, the tag's address — or the wildcard, untagged — is
-    /// the destination a listener must match (`udp_collector.cpp:514-524`).
-    /// Without `IP_PKTINFO` only a tag says a datagram was forwarded.
-    pub(crate) fn route<'a>(
-        &self,
-        raw: &'a [u8],
-        local_v4: &std::collections::HashSet<Ipv4Addr>,
-        pktinfo: Option<(Ipv4Addr, u32)>,
-    ) -> Option<(&'a [u8], Ipv4Addr, Origin, bool)> {
-        // A direct datagram is answered, and a forward tagged, from the
-        // address pvxs takes as `replySrc` (`:286-318`).
-        let (via_group, reply_from) = match self.arrival(pktinfo) {
-            Arrival::Drop => return None,
-            Arrival::OriginTag => (true, None),
-            Arrival::Unicast(ip) | Arrival::Broadcast(ip) => (false, Some(ip)),
-        };
-        let forward = self.forwards(pktinfo);
-        let via_group = pktinfo.map(|_| via_group);
-        let (frame, dest, origin) = route_search_socket_datagram(raw, local_v4, via_group)?;
-        (origin == Origin::Direct || self.listens_for(dest)).then_some((
-            frame,
-            reply_from.unwrap_or(dest),
-            origin,
-            forward,
-        ))
-    }
-}
-
 #[cfg(not(epics_embedded_target))]
 impl IfaceRoutes {
     /// Each interface's addresses in pvxs's `std::map` order
@@ -930,12 +766,6 @@ impl IfaceRoutes {
                 map
             });
         Self { by_index }
-    }
-
-    fn is_loopback(&self, ifindex: u32) -> bool {
-        self.by_index
-            .get(&ifindex)
-            .is_some_and(|i| i.addrs.iter().any(Ipv4Addr::is_loopback))
     }
 
     /// `dest` as it arrived on `ifindex` (0: not reported): its broadcast
@@ -1141,9 +971,32 @@ impl ServerInterfaces {
         self.addrs.is_empty() || self.v4().contains(&Ipv4Addr::UNSPECIFIED)
     }
 
-    /// The v6 collector's listeners, `None` when no entry is v6 and pvxs
-    /// opens none.
-    pub(crate) fn v6(&self) -> Option<V6Listen> {
+    /// What pvxs's listeners on the v4 collector take (`server.cpp:411-437`):
+    /// everything under [`Self::any`], else each listed address, its
+    /// broadcasts on `ifaces`, and each joined group.
+    #[cfg(not(epics_embedded_target))]
+    pub(crate) fn v4_dests(&self, ifaces: &[epics_base_rs::net::IfaceInfo]) -> Dests {
+        if self.any() {
+            return Dests::Any;
+        }
+        let listed = self.v4();
+        let mut dests: Vec<IpAddr> = listed.iter().map(|&a| a.into()).collect();
+        dests.extend(
+            ifaces
+                .iter()
+                .filter(|i| listed.contains(&i.ip))
+                .filter_map(|i| i.broadcast.map(IpAddr::V4)),
+        );
+        dests.extend(self.groups.iter().map(|&(group, _)| IpAddr::V4(group)));
+        Dests::Only(dests)
+    }
+
+    /// What pvxs's listeners on its `[::]` collector take, `None` when no
+    /// entry is v6 and pvxs opens none. pvxs's is dual-stack where the OS
+    /// defaults `IPV6_V6ONLY` off (`udp_collector.cpp:124-151`) yet answers
+    /// no v4 sender, its reply going from a v6 address (`:299-313`); this one
+    /// is v6-only (see [`epics_base_rs::net::search_udp::CollectorUdpSocket`]).
+    pub(crate) fn v6(&self) -> Option<Dests> {
         let v6: Vec<Ipv6Addr> = self
             .addrs
             .iter()
@@ -1155,13 +1008,93 @@ impl ServerInterfaces {
         if v6.is_empty() && self.groups_v6.is_empty() {
             return None;
         }
-        Some(V6Listen {
-            any: v6.contains(&Ipv6Addr::UNSPECIFIED),
-            dests: v6
-                .into_iter()
+        if v6.contains(&Ipv6Addr::UNSPECIFIED) {
+            return Some(Dests::Any);
+        }
+        Some(Dests::Only(
+            v6.into_iter()
                 .chain(self.groups_v6.iter().map(|&(g, _)| g))
+                .map(IpAddr::V6)
                 .collect(),
-        })
+        ))
+    }
+
+    /// pvxs's v4 search listeners on `manager`'s collector on `port`, its
+    /// groups joined.
+    pub(crate) fn listen_v4(&self, manager: &UdpManager, port: u16) -> io::Result<SearchListener> {
+        #[cfg(not(epics_embedded_target))]
+        let dests = self.v4_dests(&epics_base_rs::net::IfaceMap::new()?.all());
+        #[cfg(epics_embedded_target)]
+        let dests = Dests::Any;
+        manager.on_search(Family::V4, port, dests, &self.joins())
+    }
+
+    fn joins(&self) -> Vec<Group> {
+        let v4 = self
+            .groups
+            .iter()
+            .map(|&(group, iface)| Group::V4 { group, iface });
+        let v6 = self
+            .groups_v6
+            .iter()
+            .map(|&(group, index)| Group::V6 { group, index });
+        v4.chain(v6).collect()
+    }
+
+    /// pvxs's search listeners for these interfaces (`server.cpp:411-438`),
+    /// on `manager`'s collector of each family with an entry, all on `port`.
+    ///
+    /// v4 goes first, so that under port 0 the number is the kernel's pick:
+    /// under the fanout flags a guessed one would co-bind silently. v6 then
+    /// takes that number, and a start holds both families or fails, as pvxs
+    /// throws out of its `Server` constructor (`udp_collector.cpp:151`). A
+    /// number held on v6 by a socket without fanout, under port 0, drops the
+    /// pair and asks the kernel again; pvxs does not retry.
+    pub(crate) fn listen(&self, manager: &UdpManager, port: u16) -> io::Result<SearchListeners> {
+        const EPHEMERAL_TRIES: usize = 32;
+        let joins = self.joins();
+        let v6 = self.v6();
+        if !self.has_v4() {
+            let dests = v6.ok_or_else(|| io::Error::other("no search interface to bind"))?;
+            let v6 = manager.on_search(Family::V6, port, dests, &joins)?;
+            return Ok(SearchListeners {
+                port: v6.port(),
+                v4: None,
+                v6: Some(v6),
+            });
+        }
+        let mut tries = 1;
+        loop {
+            let v4 = self.listen_v4(manager, port)?;
+            let bound = v4.port();
+            let Some(dests) = v6.clone() else {
+                return Ok(SearchListeners {
+                    v4: Some(v4),
+                    v6: None,
+                    port: bound,
+                });
+            };
+            #[cfg(test)]
+            BEFORE_V6_BIND.with_borrow_mut(|hook| hook.as_mut().map(|h| h(bound)));
+            match manager.on_search(Family::V6, bound, dests, &joins) {
+                Ok(v6) => {
+                    return Ok(SearchListeners {
+                        v4: Some(v4),
+                        v6: Some(v6),
+                        port: bound,
+                    });
+                }
+                Err(e)
+                    if port == 0
+                        && epics_base_rs::net::port_held(&e)
+                        && tries < EPHEMERAL_TRIES =>
+                {
+                    debug!("a v6 companion's UDP port is held; choosing another search port");
+                    tries += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// The interfaces whose broadcasts `auto_beacon` adds, pvxs
@@ -1185,36 +1118,20 @@ impl ServerInterfaces {
     }
 }
 
-/// pvxs's listeners on its `[::]` collector, dual-stack where the OS
-/// defaults `IPV6_V6ONLY` off: pvxs never sets it (`udp_collector.cpp:124-151`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct V6Listen {
-    any: bool,
-    dests: Vec<Ipv6Addr>,
+/// A server's search listeners, pvxs's `Server::Pvt::listeners`: on its v4
+/// collector, its v6 one, or both, every one on [`Self::port`].
+pub(crate) struct SearchListeners {
+    pub(crate) v4: Option<SearchListener>,
+    pub(crate) v6: Option<SearchListener>,
+    pub(crate) port: u16,
 }
 
-impl V6Listen {
-    /// Whether a listener takes a datagram from `src` to `dest`
-    /// (`L->dest.addr.isAny() || L->dest.addr==origDest`,
-    /// `udp_collector.cpp:451`). A v4 datagram the dual socket also receives
-    /// is never answered: pvxs's reply goes from a v6 address of the
-    /// arrival interface to the v4-mapped sender and the send fails
-    /// (`:299-313`), as softIocPVX's does under `EPICS_PVAS_INTF_ADDR_LIST=[::]`.
-    /// An embedded build has no destination address to route on.
-    #[cfg(not(epics_embedded_target))]
-    pub(crate) fn takes(&self, src: SocketAddr, dest: Option<IpAddr>) -> bool {
-        let SocketAddr::V6(src) = src else {
-            return false;
-        };
-        if src.ip().to_ipv4_mapped().is_some() {
-            return false;
-        }
-        self.any
-            || dest.is_some_and(|d| match d {
-                IpAddr::V6(d) => self.dests.contains(&d),
-                IpAddr::V4(_) => false,
-            })
-    }
+#[cfg(test)]
+thread_local! {
+    /// Called with each number [`ServerInterfaces::listen`] is about to
+    /// take on v6.
+    pub(crate) static BEFORE_V6_BIND: std::cell::RefCell<Option<Box<dyn FnMut(u16)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -1226,22 +1143,20 @@ mod tests {
 
     /// A message claiming more than the datagram holds ends the datagram,
     /// however close to `u32::MAX` its length is.
-    #[epics_macros_rs::epics_test]
-    async fn a_message_longer_than_its_datagram_ends_it() {
+    #[test]
+    fn a_message_longer_than_its_datagram_ends_it() {
         for len in [0xFFFF_FFF8u32, 0xFFFF_FFFF] {
             let mut wire = vec![0xCA, 0x02, 0x00, 0x00];
             wire.extend_from_slice(&len.to_le_bytes());
             wire.extend_from_slice(&[0; 16]);
             let out = process_search_datagram(
                 None,
-                false,
-                5076,
+                &[],
                 &wire,
                 "127.0.0.1:5076".parse().unwrap(),
                 Ipv4Addr::LOCALHOST,
                 Origin::Direct,
-            )
-            .await;
+            );
             assert!(out.is_empty(), "length {len:#x}");
         }
     }
@@ -1318,45 +1233,43 @@ mod tests {
         );
     }
 
-    /// `FromOriginTag` is `cfg`-gated off every embedded target, and this pins
-    /// the fact that makes that sound: the blocking responder reaches an
-    /// origin other than [`Origin::Direct`] only through
-    /// [`route_search_socket_datagram`], and only under
-    /// `cfg(not(epics_embedded_target))`.
-    ///
-    /// `FromOriginTag` carries pvxs's anti-loop rule and its refusal of an
-    /// `isAny()` reply address (`udp_collector.cpp:367-371`). On the target the
-    /// responder has one plain `std::net::UdpSocket` that never joined the
-    /// group and passes `origin_tag_forwarding = false`, so no tagged datagram
-    /// reaches it. A call to the router that lost its gate would not compile
-    /// there; a router call or a named variant that moved outside the gate by
-    /// hand fails here, on a host, rather than as a forwarding loop on a board.
+    /// `FromOriginTag` and `Forwarded` are `cfg`-gated off every embedded
+    /// target, and this pins the fact that makes that sound: only the
+    /// collector names them, each under the same gate, and every server
+    /// responder answers with the origin it was handed. They carry pvxs's
+    /// anti-loop rule and its refusal of an `isAny()` reply address
+    /// (`udp_collector.cpp:367-371`); a responder that picked an origin of its
+    /// own fails here, on a host, rather than as a forwarding loop on a board.
     #[test]
-    fn the_blocking_udp_responder_reaches_a_tagged_origin_only_through_the_gated_router() {
-        let prod = production(include_str!("blocking.rs"), Comments::Strip);
-        for named in ["Origin::FromOriginTag", "Origin::Forwarded"] {
+    fn only_the_collector_names_a_forwarded_origin() {
+        for (file, src) in [
+            ("blocking.rs", include_str!("blocking.rs")),
+            ("reactor.rs", include_str!("reactor.rs")),
+            ("serving.rs", include_str!("serving.rs")),
+            ("udp.rs", include_str!("udp.rs")),
+        ] {
             assert_eq!(
-                prod.matches(named).count(),
+                production(src, Comments::Strip).matches("Origin::").count(),
                 0,
-                "`{named}` belongs to the router in search_engine; the responder \
-                 must not pick an origin itself"
+                "{file} picks a SEARCH origin; only the collector may"
             );
         }
-        assert_eq!(
-            prod.matches("listeners.route(").count(),
-            1,
-            "the responder routes through one call"
-        );
-        assert!(
-            prod.contains("#[cfg(not(epics_embedded_target))]\n        let routed = match &role {"),
-            "the router call must sit under cfg(not(epics_embedded_target))"
-        );
-        assert!(
-            prod.contains(
-                "#[cfg(epics_embedded_target)]\n        let routed = Some((&buf[..len], Ipv4Addr::UNSPECIFIED, Origin::Direct, false));"
+        let collector = production(include_str!("../udp_collector.rs"), Comments::Strip);
+        for (named, arm) in [
+            ("Origin::Forwarded", "Arrival::Group => (Origin::Forwarded"),
+            (
+                "Origin::FromOriginTag",
+                "Arrival::Tagged(ip) => (Origin::FromOriginTag",
             ),
-            "the embedded arm must route everything Direct"
-        );
+        ] {
+            assert_eq!(collector.matches(named).count(), 1, "{named}");
+            assert!(
+                collector.contains(&format!(
+                    "#[cfg(not(epics_embedded_target))]\n                {arm}"
+                )),
+                "`{named}` must sit under cfg(not(epics_embedded_target))"
+            );
+        }
     }
 
     /// No arm may substitute a derived value for entropy it could not get.
@@ -1601,11 +1514,14 @@ mod tests {
             broadcast: Some(bcast),
             up_non_loopback: true,
         };
-        let listeners = SearchListeners::new(&got, &[d0]);
-        for dest in [Ipv4Addr::LOCALHOST, nic, bcast, group] {
-            assert!(listeners.listens_for(dest), "{dest}");
-        }
-        assert!(!listeners.listens_for(Ipv4Addr::new(10, 8, 0, 1)));
+        assert_eq!(
+            got.v4_dests(&[d0]),
+            Dests::Only(
+                [Ipv4Addr::LOCALHOST, nic, bcast, group]
+                    .map(IpAddr::V4)
+                    .to_vec()
+            )
+        );
     }
 
     /// `addGroups` (`config.cpp:310-335`) runs only under `auto_beacon`, and
@@ -1694,34 +1610,23 @@ mod tests {
         } else {
             Vec::new()
         };
-        let v6 = |any: bool, dests: &[Ipv6Addr]| {
-            Some(V6Listen {
-                any,
-                dests: dests.to_vec(),
-            })
-        };
-        let cases: [(&[&str], bool, bool, Option<V6Listen>, Vec<Ipv4Addr>); 5] = [
+        let only = |dest: Ipv6Addr| Some(Dests::Only(vec![IpAddr::V6(dest)]));
+        let cases: [(&[&str], bool, bool, Option<Dests>, Vec<Ipv4Addr>); 5] = [
             (&[], true, true, None, vec![any]),
             (&["127.0.0.1"], true, false, None, vec![Ipv4Addr::LOCALHOST]),
-            (
-                &["[::]"],
-                false,
-                false,
-                v6(true, &[Ipv6Addr::UNSPECIFIED]),
-                linux_any.clone(),
-            ),
+            (&["[::]"], false, false, Some(Dests::Any), linux_any.clone()),
             (
                 &["::1"],
                 false,
                 false,
-                v6(false, &[Ipv6Addr::LOCALHOST]),
+                only(Ipv6Addr::LOCALHOST),
                 Vec::new(),
             ),
             (
                 &["0.0.0.0", "[::]"],
                 true,
                 true,
-                v6(true, &[Ipv6Addr::UNSPECIFIED]),
+                Some(Dests::Any),
                 [vec![any], linux_any].concat(),
             ),
         ];
@@ -1764,41 +1669,13 @@ mod tests {
         assert!(got.groups.is_empty() && got.has_v4());
     }
 
-    /// The dual-stack collector's listener rule, per boundary: a v4 or
-    /// v4-mapped sender is never taken; a wildcard takes any v6 one; a
-    /// listed destination takes only its own.
-    #[test]
-    fn the_v6_listener_takes_only_its_v6_destinations() {
-        let v6_src = SocketAddr::from((Ipv6Addr::LOCALHOST, 9));
-        let mapped = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), 9));
-        let v4_src = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
-        let lo6 = Some(IpAddr::V6(Ipv6Addr::LOCALHOST));
-        let wildcard = V6Listen {
-            any: true,
-            dests: vec![Ipv6Addr::UNSPECIFIED],
-        };
-        assert!(wildcard.takes(v6_src, None));
-        assert!(!wildcard.takes(mapped, lo6));
-        assert!(!wildcard.takes(v4_src, lo6));
-        let listed = V6Listen {
-            any: false,
-            dests: vec![Ipv6Addr::LOCALHOST],
-        };
-        assert!(listed.takes(v6_src, lo6));
-        assert!(!listed.takes(
-            v6_src,
-            Some(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)))
-        ));
-        assert!(!listed.takes(v6_src, None));
-    }
-
     /// pvxs classifies against every address of the arrival interface
     /// (`udp_collector.cpp:286-313`). An aliased interface carries several; a
     /// map holding one of them read a SEARCH to another as broadcast, so it
     /// was never forwarded to the servers sharing the port.
     #[cfg(not(epics_embedded_target))]
     #[test]
-    fn arrival_reads_every_address_of_the_arrival_interface() {
+    fn classify_reads_every_address_of_the_arrival_interface() {
         let nic = |index, ip: [u8; 4], broadcast: Option<[u8; 4]>| epics_base_rs::net::IfaceInfo {
             index,
             name: format!("if{index}"),
@@ -1812,27 +1689,30 @@ mod tests {
             nic(2, [10, 0, 1, 1], Some([10, 0, 1, 255])),
             nic(3, [10, 9, 0, 1], None),
         ];
-        let listeners = SearchListeners::new(&ServerInterfaces::default(), &ifaces);
-        let on = |dest: [u8; 4], index| listeners.arrival(Some((dest.into(), index)));
+        let routes = IfaceRoutes::new(&ifaces);
+        let on = |dest: [u8; 4], index| routes.classify(dest.into(), index);
         let ip = |o: [u8; 4]| Ipv4Addr::from(o);
-        assert_eq!(on([10, 0, 0, 1], 2), Arrival::Unicast(ip([10, 0, 0, 1])));
-        assert_eq!(on([10, 0, 1, 1], 2), Arrival::Unicast(ip([10, 0, 1, 1])));
+        assert_eq!(on([10, 0, 0, 1], 2), DestClass::Unicast(ip([10, 0, 0, 1])));
+        assert_eq!(on([10, 0, 1, 1], 2), DestClass::Unicast(ip([10, 0, 1, 1])));
         assert_eq!(
             on([10, 0, 1, 255], 2),
-            Arrival::Broadcast(ip([10, 0, 1, 1]))
+            DestClass::Broadcast(ip([10, 0, 1, 1]))
         );
         assert_eq!(
             on([10, 0, 0, 255], 2),
-            Arrival::Broadcast(ip([10, 0, 0, 1]))
+            DestClass::Broadcast(ip([10, 0, 0, 1]))
         );
         // Another interface's address arriving here is no unicast to it.
-        assert_eq!(on([10, 9, 0, 1], 2), Arrival::Broadcast(ip([10, 0, 0, 1])));
-        assert_eq!(on([10, 9, 0, 1], 3), Arrival::Unicast(ip([10, 9, 0, 1])));
+        assert_eq!(
+            on([10, 9, 0, 1], 2),
+            DestClass::Broadcast(ip([10, 0, 0, 1]))
+        );
+        assert_eq!(on([10, 9, 0, 1], 3), DestClass::Unicast(ip([10, 9, 0, 1])));
         // An index the map does not know: any local address is unicast.
-        assert_eq!(on([10, 0, 1, 1], 9), Arrival::Unicast(ip([10, 0, 1, 1])));
+        assert_eq!(on([10, 0, 1, 1], 9), DestClass::Unicast(ip([10, 0, 1, 1])));
         assert_eq!(
             on([224, 0, 7, 7], 9),
-            Arrival::Broadcast(Ipv4Addr::UNSPECIFIED)
+            DestClass::Broadcast(Ipv4Addr::UNSPECIFIED)
         );
     }
     /// A NIC's addresses in pvxs's map order, `s_addr` as a native integer,
@@ -1856,21 +1736,20 @@ mod tests {
             (a, b)
         };
         for ifaces in [[nic(a), nic(b)], [nic(b), nic(a)]] {
-            let listeners = SearchListeners::new(&ServerInterfaces::default(), &ifaces);
-            let on = |dest: [u8; 4]| listeners.arrival(Some((dest.into(), 2)));
-            assert_eq!(on([224, 0, 2, 3]), Arrival::Broadcast(first.into()));
-            assert_eq!(on([10, 0, 255, 255]), Arrival::Broadcast(last.into()));
+            let routes = IfaceRoutes::new(&ifaces);
+            let on = |dest: [u8; 4]| routes.classify(dest.into(), 2);
+            assert_eq!(on([224, 0, 2, 3]), DestClass::Broadcast(first.into()));
+            assert_eq!(on([10, 0, 255, 255]), DestClass::Broadcast(last.into()));
         }
     }
 
     /// pvxs forwards a SEARCH by its destination alone
     /// (`udp_collector.cpp:286-306`, `:385-396`): an address of the arrival
-    /// interface is `Forwarding`; its broadcast, a group, or the ORIGIN_TAG
-    /// group itself (`Forwarded`) is not, and neither is a datagram with no
-    /// `IP_PKTINFO` to say where it was sent.
+    /// interface is `Forwarding`, loopback's included; its broadcast or a
+    /// group is not.
     #[cfg(not(epics_embedded_target))]
     #[test]
-    fn forwards_reads_the_destination_not_the_flag() {
+    fn classify_reads_the_destination_not_the_flag() {
         let nic = |index, ip: [u8; 4], broadcast: Option<[u8; 4]>| epics_base_rs::net::IfaceInfo {
             index,
             name: format!("if{index}"),
@@ -1883,13 +1762,13 @@ mod tests {
             nic(1, [127, 0, 0, 1], None),
             nic(2, [10, 0, 0, 1], Some([10, 0, 0, 255])),
         ];
-        let listeners = SearchListeners::new(&ServerInterfaces::default(), &ifaces);
-        let on = |dest: [u8; 4], index| listeners.forwards(Some((dest.into(), index)));
-        assert!(on([10, 0, 0, 1], 2));
-        assert!(on([127, 0, 0, 1], 1));
-        assert!(!on([10, 0, 0, 255], 2));
-        assert!(!on([224, 0, 2, 3], 2));
-        assert!(!on(ORIGIN_TAG_MCAST_GROUP.octets(), 1));
-        assert!(!listeners.forwards(None));
+        let routes = IfaceRoutes::new(&ifaces);
+        let unicast = |dest: [u8; 4], index| {
+            routes.classify(dest.into(), index) == DestClass::Unicast(dest.into())
+        };
+        assert!(unicast([10, 0, 0, 1], 2));
+        assert!(unicast([127, 0, 0, 1], 1));
+        assert!(!unicast([10, 0, 0, 255], 2));
+        assert!(!unicast([224, 0, 2, 3], 2));
     }
 }

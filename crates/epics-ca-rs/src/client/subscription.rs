@@ -3,11 +3,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex as StdMutex, MutexGuard};
-use std::task::Poll;
+use std::task::{Context, Poll, Waker};
 use std::time::SystemTime;
 
 use epics_base_rs::runtime::sync::mpsc;
-use tokio::sync::Notify;
 
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::snapshot::Snapshot;
@@ -15,7 +14,7 @@ use epics_base_rs::types::{DbFieldType, EpicsValue, decode_dbr};
 
 use super::callbacks::ChannelLane;
 use super::state::ConnEventsView;
-use super::types::{CircuitIo, TransportCommand};
+use super::types::{CircuitIo, Installation, TransportCommand};
 
 /// The delivery queue of one [`super::MonitorHandle`], shared between the
 /// coordinator (producer, through [`QueueTx`]) and the handle (consumer,
@@ -29,7 +28,8 @@ use super::types::{CircuitIo, TransportCommand};
 ///
 /// - `items` — values and errors in arrival order. Each is boxed on its
 ///   own, so a subscription holds memory for what it has queued, not for
-///   its capacity.
+///   its capacity, and for one box more: the last one taken, which the
+///   next arrival is written into.
 /// - `merge` — off, or coalescing with the merge slot open or closed: on
 ///   from the arrival that finds `capacity` queued until the take that
 ///   empties `items`.
@@ -86,11 +86,12 @@ use super::types::{CircuitIo, TransportCommand};
 ///   takes at once, since the events it would wait for queue behind it.
 ///   Entries keep their order, as merging replaces only the newest.
 ///
-/// The queue, the cell and the pause flag live under one mutex, so every
-/// producer and consumer operation is atomic against the others.
+/// The queue, the cell, the pause flag and the reader's waker live under
+/// one mutex, so every producer and consumer operation is atomic against
+/// the others, and a reader parks in the same critical section that found
+/// nothing to take.
 pub(crate) struct MonitorQueue {
     inner: StdMutex<QueueInner>,
-    notify: Notify,
     channel: Arc<ChannelLane>,
 }
 
@@ -105,6 +106,9 @@ struct QueueInner {
     items: VecDeque<Queued>,
     capacity: usize,
     merge: Merge,
+    /// The box of the entry taken last, for the next arrival. Its value is
+    /// never read.
+    spare: Option<Box<CaResult<Snapshot>>>,
     /// INVARIANT: `Some` ⟹ `paused` and not `tx_gone`.
     gated: Option<(u64, Box<Snapshot>)>,
     paused: bool,
@@ -112,6 +116,15 @@ struct QueueInner {
     tx_gone: bool,
     /// The [`QueueRx`] was dropped.
     rx_gone: bool,
+    reader: Reader,
+}
+
+/// The consumer's side of the wait.
+enum Reader {
+    /// Not waiting; the waker it last parked on, kept for its next wait.
+    Running(Option<Waker>),
+    /// Waiting for what [`QueueInner::wake`] signals.
+    Parked(Waker),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,10 +143,48 @@ impl QueueInner {
             items: VecDeque::new(),
             capacity,
             merge: Merge::Off,
+            spare: None,
             gated: None,
             paused: false,
             tx_gone: false,
             rx_gone: false,
+            reader: Reader::Running(None),
+        }
+    }
+
+    /// The parked reader's waker: an entry was queued, the pause ended or
+    /// the producer went. The reader keeps its own for its next wait.
+    fn wake(&mut self) -> Option<Waker> {
+        match std::mem::replace(&mut self.reader, Reader::Running(None)) {
+            Reader::Parked(waker) => {
+                let wake = waker.clone();
+                self.reader = Reader::Running(Some(waker));
+                Some(wake)
+            }
+            running => {
+                self.reader = running;
+                None
+            }
+        }
+    }
+
+    /// Park the reader on `waker`, cloning it only when it is not the one
+    /// kept.
+    fn park(&mut self, waker: &Waker) {
+        let kept = match std::mem::replace(&mut self.reader, Reader::Running(None)) {
+            Reader::Running(Some(kept)) | Reader::Parked(kept) if kept.will_wake(waker) => kept,
+            _ => waker.clone(),
+        };
+        self.reader = Reader::Parked(kept);
+    }
+
+    /// The front entry once its channel's events were sent (I4); `None`
+    /// once the [`QueueTx`] is gone and nothing is queued.
+    fn take(&mut self, sent: u64) -> Poll<Option<CaResult<Snapshot>>> {
+        match self.pop(sent) {
+            Some(item) => Poll::Ready(Some(item)),
+            None if self.tx_gone && self.items.is_empty() => Poll::Ready(None),
+            None => Poll::Pending,
         }
     }
 
@@ -148,20 +199,31 @@ impl QueueInner {
         if matches!(entry, Err(CaError::Disconnected)) {
             return self.push_disconnect(generation);
         }
-        let entry = Queued {
-            generation,
-            msg: Box::new(entry),
-        };
         if self.has_room() {
-            self.items.push_back(entry);
+            self.append(generation, entry);
             return MonitorDeliveryOutcome::Delivered;
         }
         match self.items.back_mut() {
-            Some(newest) if self.merge == Merge::Open => *newest = entry,
-            _ => self.items.push_back(entry),
+            Some(newest) if self.merge == Merge::Open => {
+                newest.generation = generation;
+                *newest.msg = entry;
+            }
+            _ => self.append(generation, entry),
         }
         self.merge = Merge::Open;
         MonitorDeliveryOutcome::Slotted
+    }
+
+    /// Queue `msg` last, in the spare box if there is one.
+    fn append(&mut self, generation: u64, msg: CaResult<Snapshot>) {
+        let msg = match self.spare.take() {
+            Some(mut spare) => {
+                *spare = msg;
+                spare
+            }
+            None => Box::new(msg),
+        };
+        self.items.push_back(Queued { generation, msg });
     }
 
     /// The disconnect error (I2), never replaced; one not yet taken stands
@@ -181,10 +243,7 @@ impl QueueInner {
             self.merge = Merge::Closed;
             MonitorDeliveryOutcome::Slotted
         };
-        self.items.push_back(Queued {
-            generation,
-            msg: Box::new(Err(CaError::Disconnected)),
-        });
+        self.append(generation, Err(CaError::Disconnected));
         outcome
     }
 
@@ -204,11 +263,13 @@ impl QueueInner {
         if self.items.front()?.generation > sent {
             return None;
         }
-        let item = self.items.pop_front()?;
+        let Queued { mut msg, .. } = self.items.pop_front()?;
         if self.items.is_empty() {
             self.merge = Merge::Off;
         }
-        Some(*item.msg)
+        let taken = std::mem::replace(&mut *msg, Err(CaError::Disconnected));
+        self.spare = Some(msg);
+        Some(taken)
     }
 }
 
@@ -218,7 +279,6 @@ impl MonitorQueue {
     pub fn on(channel: &ConnEventsView, capacity: usize) -> (QueueTx, QueueRx) {
         let queue = Arc::new(Self {
             inner: StdMutex::new(QueueInner::new(capacity)),
-            notify: Notify::new(),
             channel: channel.lane().clone(),
         });
         (QueueTx(queue.clone()), QueueRx(queue))
@@ -236,6 +296,16 @@ impl MonitorQueue {
         self.inner.lock().expect("MonitorQueue mutex poisoned")
     }
 
+    /// Unlock, then wake the reader `g` woke: woken under the lock, a reader
+    /// on another thread can run only to block on it.
+    fn unlock_waking(mut g: MutexGuard<'_, QueueInner>) {
+        let waker = g.wake();
+        drop(g);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
     /// The edge generation sent: every one in a callback (I4).
     fn sent(&self) -> u64 {
         if super::callbacks::in_callback() {
@@ -248,7 +318,7 @@ impl MonitorQueue {
     /// Set/clear the pause flag. Returns the previous value.
     ///
     /// RESUME pushes any `gated` value as the value that arrives now and
-    /// wakes `recv`. This is the SOLE place `gated` is emptied but an
+    /// wakes the reader. This is the SOLE place `gated` is emptied but an
     /// error, so the invariant `gated.is_some() ⟹ paused` holds.
     /// Pause ENTRY needs no special handling — `gated` is already empty by
     /// the invariant.
@@ -256,13 +326,11 @@ impl MonitorQueue {
         let mut g = self.lock();
         let prev = g.paused;
         g.paused = paused;
-        let resuming = prev && !paused;
-        if resuming && let Some((generation, value)) = g.gated.take() {
-            g.push(generation, Ok(*value));
-        }
-        drop(g);
-        if resuming {
-            self.notify.notify_one();
+        if prev && !paused {
+            if let Some((generation, value)) = g.gated.take() {
+                g.push(generation, Ok(*value));
+            }
+            Self::unlock_waking(g);
         }
         prev
     }
@@ -271,7 +339,7 @@ impl MonitorQueue {
         self.lock().paused
     }
 
-    /// Test-only: what `recv` would take next, without waiting.
+    /// Test-only: what the reader would take next, without waiting.
     #[cfg(test)]
     pub(super) fn take_deliverable(&self) -> Option<CaResult<Snapshot>> {
         self.lock().pop(self.sent())
@@ -309,12 +377,17 @@ impl QueueTx {
             return MonitorDeliveryOutcome::ConsumerGone;
         }
         if g.paused {
-            g.gated = Some((generation, Box::new(snapshot)));
+            match &mut g.gated {
+                Some((held, value)) => {
+                    *held = generation;
+                    **value = snapshot;
+                }
+                None => g.gated = Some((generation, Box::new(snapshot))),
+            }
             return MonitorDeliveryOutcome::Slotted;
         }
         let outcome = g.push(generation, Ok(snapshot));
-        drop(g);
-        self.0.notify.notify_one();
+        MonitorQueue::unlock_waking(g);
         outcome
     }
 
@@ -329,8 +402,7 @@ impl QueueTx {
         }
         g.gated = None;
         let outcome = g.push(generation, Err(err));
-        drop(g);
-        self.0.notify.notify_one();
+        MonitorQueue::unlock_waking(g);
         outcome
     }
 
@@ -349,8 +421,7 @@ impl Drop for QueueTx {
         let mut g = self.0.lock();
         g.tx_gone = true;
         g.gated = None;
-        drop(g);
-        self.0.notify.notify_one();
+        MonitorQueue::unlock_waking(g);
     }
 }
 
@@ -359,36 +430,44 @@ impl Drop for QueueTx {
 pub(crate) struct QueueRx(Arc<MonitorQueue>);
 
 impl QueueRx {
-    /// The front of the queue once its channel's events were sent (I4);
-    /// `None` once the [`QueueTx`] is gone and the queue is drained.
+    /// Test-only: [`QueueInner::take`] without parking.
+    #[cfg(test)]
     fn take(&self) -> Poll<Option<CaResult<Snapshot>>> {
         let sent = self.0.sent();
-        let mut g = self.0.lock();
-        match g.pop(sent) {
-            Some(item) => Poll::Ready(Some(item)),
-            None if g.tx_gone && g.items.is_empty() => Poll::Ready(None),
-            None => Poll::Pending,
-        }
+        self.0.lock().take(sent)
     }
 
-    /// The next update. A write between `take` and the wait leaves the
-    /// `notify_one` permit that ends the wait, and a send of the channel's
-    /// events after the wait was armed ends it too; a value written while
-    /// paused notifies nobody, so `recv` stays parked until resume or an
-    /// error.
-    pub(super) async fn recv(&self) -> Option<CaResult<Snapshot>> {
-        loop {
-            let sent = self.0.channel.next_sent();
-            let mut sent = std::pin::pin!(sent);
-            sent.as_mut().enable();
-            if let Poll::Ready(msg) = self.take() {
-                return msg;
-            }
-            tokio::select! {
-                () = self.0.notify.notified() => {}
-                () = sent => {}
-            }
+    /// The next update, or the task parked in the same critical section
+    /// that found none: woken by the next entry, the resume, the producer's
+    /// drop, or the send of the connection events the front entry waits
+    /// for (I4). A value written while paused wakes nobody.
+    pub(super) fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Option<CaResult<Snapshot>>> {
+        let sent = self.0.sent();
+        let mut g = self.0.lock();
+        let taken = g.take(sent);
+        if taken.is_ready() {
+            return taken;
         }
+        g.park(cx.waker());
+        let held = g.items.front().map(|entry| entry.generation);
+        drop(g);
+        if let Some(generation) = held
+            && !self
+                .0
+                .channel
+                .wake_when_sent(self.reader_id(), generation, cx.waker())
+        {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    }
+
+    pub(super) async fn recv(&self) -> Option<CaResult<Snapshot>> {
+        std::future::poll_fn(|cx| self.poll_recv(cx)).await
+    }
+
+    fn reader_id(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
     }
 }
 
@@ -404,8 +483,12 @@ impl Drop for QueueRx {
         let mut g = self.0.lock();
         g.rx_gone = true;
         g.items.clear();
+        g.spare = None;
         g.merge = Merge::Off;
         g.gated = None;
+        g.reader = Reader::Running(None);
+        drop(g);
+        self.0.channel.forget_reader(self.reader_id());
     }
 }
 
@@ -491,6 +574,172 @@ impl Consumer {
     }
 }
 
+/// The delivering half of a subscription: its consumer and its deadband.
+/// Shared by its record and the circuit its EVENT_ADD went out on, whose
+/// read loop delivers to it in the order the circuit carries the updates
+/// while the coordinator delivers its disconnects; the lock orders the two.
+/// Closed when its record goes, so nothing reaches the consumer after.
+pub(crate) struct SubscriptionSink(parking_lot::Mutex<Option<Delivering>>);
+
+struct Delivering {
+    consumer: Consumer,
+    /// Client-side deadband: suppress callback if |new - old| < deadband.
+    deadband: f64,
+    /// Last delivered scalar value (for deadband filtering) on the current
+    /// connection.
+    last_value: Option<f64>,
+    /// Diagnostic counter — number of overflow-coalesce events for
+    /// this subscription. Mirrors `dbEvent.c::pevent->nreplace`.
+    nreplace: u64,
+}
+
+impl Delivering {
+    fn value(&mut self, snapshot: Snapshot) -> MonitorDeliveryOutcome {
+        if self.deadband > 0.0
+            && let Some(new_val) = snapshot.value.to_f64()
+        {
+            if let Some(old_val) = self.last_value
+                && (new_val - old_val).abs() < self.deadband
+            {
+                return MonitorDeliveryOutcome::Filtered;
+            }
+            self.last_value = Some(new_val);
+        }
+        let outcome = self.consumer.value(snapshot);
+        if let MonitorDeliveryOutcome::Slotted = outcome {
+            self.nreplace = self.nreplace.saturating_add(1);
+        }
+        outcome
+    }
+}
+
+/// An `EVENT_ADD` payload (or a recovery re-read's) as its subscription
+/// takes it.
+fn decode_update(data_type: u16, count: u32, data: &[u8]) -> CaResult<Snapshot> {
+    if data_type <= 6 {
+        // Same wire carrier as the read path: an EVENT_ADD payload is
+        // `dbr_char_t` for the CHAR row, so a monitored CHAR waveform
+        // delivers unsigned bytes.
+        let dbr_type = DbFieldType::from_u16(data_type).map(DbFieldType::wire_carrier)?;
+        let value = EpicsValue::from_bytes_array(dbr_type, data, count as usize)?;
+        Ok(Snapshot::new(value, 0, 0, SystemTime::now()))
+    } else {
+        decode_dbr(data_type, data, count as usize)
+    }
+}
+
+impl SubscriptionSink {
+    fn new(consumer: Consumer, deadband: f64) -> Arc<Self> {
+        Arc::new(Self(parking_lot::Mutex::new(Some(Delivering {
+            consumer,
+            deadband,
+            last_value: None,
+            nreplace: 0,
+        }))))
+    }
+
+    fn deliver(
+        &self,
+        deliver: impl FnOnce(&mut Delivering) -> MonitorDeliveryOutcome,
+    ) -> MonitorDeliveryOutcome {
+        let mut state = self.0.lock();
+        let Some(delivering) = state.as_mut() else {
+            return MonitorDeliveryOutcome::NotFound;
+        };
+        // Checked before routing: a pause-held value goes to the slot
+        // without touching the channel and would never see it closed.
+        if delivering.consumer.is_gone() {
+            return MonitorDeliveryOutcome::ConsumerGone;
+        }
+        deliver(delivering)
+    }
+
+    pub(crate) fn data(&self, data_type: u16, count: u32, data: &[u8]) -> MonitorDeliveryOutcome {
+        let update = decode_update(data_type, count, data);
+        self.deliver(|delivering| match update {
+            Ok(snapshot) => delivering.value(snapshot),
+            Err(e) => delivering.consumer.error(e),
+        })
+    }
+
+    pub(crate) fn status(&self, eca_status: u32) -> MonitorDeliveryOutcome {
+        self.deliver(|delivering| {
+            delivering.consumer.error(super::types::server_failure(
+                eca_status,
+                CaError::ServerError,
+            ))
+        })
+    }
+
+    /// The channel left the connected set: the deadband starts over with
+    /// the next connection.
+    fn disconnected(&self) {
+        self.deliver(|delivering| {
+            delivering.last_value = None;
+            delivering.consumer.error(CaError::Disconnected)
+        });
+    }
+
+    fn is_gone(&self) -> bool {
+        self.0
+            .lock()
+            .as_ref()
+            .is_none_or(|delivering| delivering.consumer.is_gone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nreplace(&self) -> u64 {
+        self.0
+            .lock()
+            .as_ref()
+            .map_or(0, |delivering| delivering.nreplace)
+    }
+}
+
+/// A record's [`SubscriptionSink`], closed when the record goes.
+pub(crate) struct OwnedSink(Arc<SubscriptionSink>);
+
+impl OwnedSink {
+    pub(crate) fn new(consumer: Consumer, deadband: f64) -> Self {
+        Self(SubscriptionSink::new(consumer, deadband))
+    }
+}
+
+impl std::ops::Deref for OwnedSink {
+    type Target = SubscriptionSink;
+    fn deref(&self) -> &SubscriptionSink {
+        &self.0
+    }
+}
+
+impl Drop for OwnedSink {
+    fn drop(&mut self) {
+        let closed = self.0.0.lock().take();
+        drop(closed);
+    }
+}
+
+/// Test-only: a subscription installed on a circuit, what its read loop
+/// delivers to it taken from `rx`.
+#[cfg(test)]
+pub(crate) struct InstalledForTest {
+    pub(crate) rx: QueueRx,
+    _installed: Option<Installation>,
+    _sink: OwnedSink,
+}
+
+#[cfg(test)]
+pub(crate) fn install_for_test(circuit: &Arc<CircuitIo>, subid: u32) -> InstalledForTest {
+    let (tx, rx) = MonitorQueue::pair(64);
+    let sink = OwnedSink::new(Consumer::Handle(tx), 0.0);
+    let installed = circuit.install_subscription(subid, &sink.0);
+    InstalledForTest {
+        rx,
+        _installed: installed,
+        _sink: sink,
+    }
+}
+
 pub(crate) struct SubscriptionRecord {
     pub subid: u32,
     pub cid: u32,
@@ -503,20 +752,28 @@ pub(crate) struct SubscriptionRecord {
     /// `server_addr` can change). `(server_addr, priority)` is the
     /// circuit this subscription's flow control accounts against.
     pub priority: u8,
-    pub consumer: Consumer,
+    pub sink: OwnedSink,
+    /// Where its updates are read: the circuit its EVENT_ADD went out on,
+    /// until the channel leaves that circuit.
+    pub installed: Option<Installation>,
     pub needs_restore: bool,
-    /// Client-side deadband: suppress callback if |new - old| < deadband.
-    pub deadband: f64,
-    /// Last delivered scalar value (for deadband filtering) on the current
-    /// connection.
-    pub last_value: Option<f64>,
-    /// Diagnostic counter — number of overflow-coalesce events for
-    /// this subscription. Mirrors `dbEvent.c::pevent->nreplace`.
-    pub nreplace: u64,
+}
+
+impl SubscriptionRecord {
+    /// Take updates off `circuit`, ahead of the EVENT_ADD that asks for
+    /// them, and off no other.
+    pub(crate) fn install_on(&mut self, circuit: &Arc<CircuitIo>) {
+        self.installed = None;
+        self.installed = circuit.install_subscription(self.subid, &self.sink.0);
+    }
 }
 
 pub(crate) struct SubscriptionRegistry {
     subscriptions: HashMap<u32, SubscriptionRecord>,
+    /// Each channel's subids in creation order. Written only by
+    /// [`Self::add`] and [`Self::remove`], so it lists exactly the records
+    /// in `subscriptions` whose `cid` is the key.
+    by_cid: HashMap<u32, Vec<u32>>,
     /// monotonic `subid` source owned by the registry that
     /// holds the live subscriptions. [`Self::alloc_subid`] probes
     /// `subscriptions` so a counter wrapping through 2^32 cannot
@@ -645,6 +902,7 @@ impl SubscriptionRegistry {
     pub fn new() -> Self {
         Self {
             subscriptions: HashMap::new(),
+            by_cid: HashMap::new(),
             next_subid: AtomicU32::new(1),
         }
     }
@@ -669,29 +927,38 @@ impl SubscriptionRegistry {
     }
 
     pub fn add(&mut self, rec: SubscriptionRecord) {
-        self.subscriptions.insert(rec.subid, rec);
+        let (subid, cid) = (rec.subid, rec.cid);
+        if let Some(old) = self.subscriptions.insert(subid, rec) {
+            self.unindex(old.cid, subid);
+        }
+        self.by_cid.entry(cid).or_default().push(subid);
     }
 
     pub fn remove(&mut self, subid: u32) -> Option<SubscriptionRecord> {
-        self.subscriptions.remove(&subid)
+        let rec = self.subscriptions.remove(&subid)?;
+        self.unindex(rec.cid, subid);
+        Some(rec)
     }
 
-    /// Deliver a non-NORMAL monitor status (libca `pmiu->exception`
-    /// path, `cac.cpp:971-975`) to the per-subscription consumer as
-    /// [`super::types::server_failure`] reads it.
-    pub fn on_monitor_error(&mut self, subid: u32, eca_status: u32) -> MonitorDeliveryOutcome {
-        let Some(rec) = self.subscriptions.get_mut(&subid) else {
-            return MonitorDeliveryOutcome::NotFound;
-        };
-        if rec.consumer.is_gone() {
-            return MonitorDeliveryOutcome::ConsumerGone;
+    fn unindex(&mut self, cid: u32, subid: u32) {
+        if let Some(subids) = self.by_cid.get_mut(&cid) {
+            subids.retain(|&s| s != subid);
+            if subids.is_empty() {
+                self.by_cid.remove(&cid);
+            }
         }
-        rec.consumer.error(super::types::server_failure(
-            eca_status,
-            CaError::ServerError,
-        ))
     }
 
+    #[cfg(test)]
+    pub fn on_monitor_error(&mut self, subid: u32, eca_status: u32) -> MonitorDeliveryOutcome {
+        self.subscriptions
+            .get(&subid)
+            .map_or(MonitorDeliveryOutcome::NotFound, |rec| {
+                rec.sink.status(eca_status)
+            })
+    }
+
+    #[cfg(test)]
     pub fn on_monitor_data(
         &mut self,
         subid: u32,
@@ -699,56 +966,11 @@ impl SubscriptionRegistry {
         count: u32,
         data: &[u8],
     ) -> MonitorDeliveryOutcome {
-        let Some(rec) = self.subscriptions.get_mut(&subid) else {
-            return MonitorDeliveryOutcome::NotFound;
-        };
-        // Checked before routing: a pause-held value goes to the slot
-        // without touching the channel and would never see it closed.
-        if rec.consumer.is_gone() {
-            return MonitorDeliveryOutcome::ConsumerGone;
-        }
-        let snapshot = if data_type <= 6 {
-            // Same wire carrier as the read path: an EVENT_ADD payload is
-            // `dbr_char_t` for the CHAR row, so a monitored CHAR waveform
-            // delivers unsigned bytes.
-            let dbr_type = match DbFieldType::from_u16(data_type).map(DbFieldType::wire_carrier) {
-                Ok(t) => t,
-                Err(e) => {
-                    return rec.consumer.error(e);
-                }
-            };
-            match EpicsValue::from_bytes_array(dbr_type, data, count as usize) {
-                Ok(value) => Snapshot::new(value, 0, 0, SystemTime::now()),
-                Err(e) => {
-                    return rec.consumer.error(e);
-                }
-            }
-        } else {
-            match decode_dbr(data_type, data, count as usize) {
-                Ok(s) => s,
-                Err(e) => {
-                    return rec.consumer.error(e);
-                }
-            }
-        };
-
-        // Client-side deadband filtering (scalar values only)
-        if rec.deadband > 0.0 {
-            if let Some(new_val) = snapshot.value.to_f64() {
-                if let Some(old_val) = rec.last_value {
-                    if (new_val - old_val).abs() < rec.deadband {
-                        return MonitorDeliveryOutcome::Filtered;
-                    }
-                }
-                rec.last_value = Some(new_val);
-            }
-        }
-
-        let outcome = rec.consumer.value(snapshot);
-        if let MonitorDeliveryOutcome::Slotted = outcome {
-            rec.nreplace = rec.nreplace.saturating_add(1);
-        }
-        outcome
+        self.subscriptions
+            .get(&subid)
+            .map_or(MonitorDeliveryOutcome::NotFound, |rec| {
+                rec.sink.data(data_type, count, data)
+            })
     }
 
     /// Mark all subscriptions for a given server's channels as needing restore.
@@ -763,11 +985,24 @@ impl SubscriptionRegistry {
     /// for reconnect, so a libca-style `MonitorHandle::recv()` saw
     /// nothing when the circuit died.
     pub fn mark_disconnected(&mut self, cids: &[u32]) {
-        for rec in self.subscriptions.values_mut() {
-            if cids.contains(&rec.cid) {
-                rec.needs_restore = true;
-                rec.last_value = None;
-                rec.consumer.error(CaError::Disconnected);
+        for cid in cids {
+            for subid in self.by_cid.get(cid).into_iter().flatten() {
+                if let Some(rec) = self.subscriptions.get_mut(subid) {
+                    rec.needs_restore = true;
+                    rec.sink.disconnected();
+                }
+            }
+        }
+    }
+
+    /// The channels `cids` left the circuits they were on: no update read
+    /// there reaches their subscriptions again.
+    pub fn leave_circuit(&mut self, cids: &[u32]) {
+        for cid in cids {
+            for subid in self.by_cid.get(cid).into_iter().flatten() {
+                if let Some(rec) = self.subscriptions.get_mut(subid) {
+                    rec.installed = None;
+                }
             }
         }
     }
@@ -803,17 +1038,23 @@ impl SubscriptionRegistry {
         let mut failed = 0u32;
         // Collect stale subids first (callback receiver dropped)
         let stale: Vec<u32> = self
-            .subscriptions
-            .values()
-            .filter(|rec| rec.cid == cid && rec.needs_restore && rec.consumer.is_gone())
-            .map(|rec| rec.subid)
+            .for_cid(cid)
+            .into_iter()
+            .filter(|subid| {
+                self.subscriptions
+                    .get(subid)
+                    .is_some_and(|rec| rec.needs_restore && rec.sink.is_gone())
+            })
             .collect();
-        for subid in &stale {
-            self.subscriptions.remove(subid);
+        for subid in stale {
+            self.remove(subid);
             failed += 1;
         }
-        for rec in self.subscriptions.values_mut() {
-            if rec.cid == cid && rec.needs_restore {
+        for subid in self.by_cid.get(&cid).into_iter().flatten() {
+            let Some(rec) = self.subscriptions.get_mut(subid) else {
+                continue;
+            };
+            if rec.needs_restore {
                 rec.needs_restore = false;
                 rec.server_addr = server_addr;
                 // A redefined record re-derives a derived pair, the `-#`
@@ -848,6 +1089,7 @@ impl SubscriptionRegistry {
                         continue;
                     }
                 };
+                rec.install_on(circuit);
                 let _ = transport_tx.send(TransportCommand::Subscribe {
                     sid: new_sid,
                     data_type,
@@ -880,11 +1122,11 @@ impl SubscriptionRegistry {
         let closed: Vec<u32> = self
             .subscriptions
             .iter()
-            .filter(|(_, rec)| rec.consumer.is_gone())
+            .filter(|(_, rec)| rec.sink.is_gone())
             .map(|(&subid, _)| subid)
             .collect();
-        for subid in &closed {
-            self.subscriptions.remove(subid);
+        for &subid in &closed {
+            self.remove(subid);
         }
         closed
     }
@@ -896,11 +1138,7 @@ impl SubscriptionRegistry {
 
     /// Get all subscriptions for a given cid
     pub fn for_cid(&self, cid: u32) -> Vec<u32> {
-        self.subscriptions
-            .iter()
-            .filter(|(_, rec)| rec.cid == cid)
-            .map(|(&subid, _)| subid)
-            .collect()
+        self.by_cid.get(&cid).cloned().unwrap_or_default()
     }
 }
 
@@ -932,11 +1170,9 @@ mod tests {
             mask: 1,
             server_addr: addr(),
             priority: 0,
-            consumer: Consumer::Handle(tx),
+            sink: OwnedSink::new(Consumer::Handle(tx), 0.0),
+            installed: None,
             needs_restore: true,
-            deadband: 0.0,
-            last_value: None,
-            nreplace: 0,
         };
         (rec, rx)
     }
@@ -982,6 +1218,95 @@ mod tests {
             "must not reissue a subid held by a live subscription"
         );
         assert!(reg.get(next).is_none(), "allocated subid must be free");
+    }
+
+    fn subscribed_subids(rx: &mut mpsc::UnboundedReceiver<TransportCommand>) -> Vec<u32> {
+        std::iter::from_fn(|| match rx.try_recv() {
+            Ok(TransportCommand::Subscribe { subid, .. }) => Some(subid),
+            Ok(_) => panic!("expected only Subscribe commands"),
+            Err(_) => None,
+        })
+        .collect()
+    }
+
+    fn restore(
+        reg: &mut SubscriptionRegistry,
+        cid: u32,
+        tx: &mpsc::UnboundedSender<TransportCommand>,
+    ) -> (u32, u32) {
+        reg.restore_for_channel(
+            cid,
+            7,
+            DbFieldType::Double,
+            1,
+            false,
+            addr(),
+            &circuit(13),
+            tx,
+        )
+    }
+
+    #[test]
+    fn a_connect_restores_only_its_own_channels_subscriptions() {
+        let mut reg = SubscriptionRegistry::new();
+        let (a, _a) = record(1, 100, derived(None));
+        let (b, _b) = record(2, 200, derived(None));
+        let (c, _c) = record(3, 100, derived(None));
+        reg.add(a);
+        reg.add(b);
+        reg.add(c);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        assert_eq!(restore(&mut reg, 100, &tx), (2, 0));
+        assert_eq!(subscribed_subids(&mut rx), [1, 3]);
+        assert!(reg.get(2).unwrap().needs_restore);
+        assert_eq!(restore(&mut reg, 100, &tx), (0, 0));
+        assert_eq!(restore(&mut reg, 200, &tx), (1, 0));
+        assert_eq!(subscribed_subids(&mut rx), [2]);
+    }
+
+    #[test]
+    fn a_subscription_leaves_its_channel_when_removed_replaced_or_stale() {
+        let mut reg = SubscriptionRegistry::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let (a, _a) = record(1, 100, derived(None));
+        reg.add(a);
+        reg.remove(1);
+        assert!(reg.for_cid(100).is_empty());
+
+        let (b, _b) = record(2, 100, derived(None));
+        reg.add(b);
+        let (moved, _moved) = record(2, 300, derived(None));
+        reg.add(moved);
+        assert!(reg.for_cid(100).is_empty());
+        assert_eq!(reg.for_cid(300), [2]);
+
+        let (gone, gone_rx) = record(4, 100, derived(None));
+        reg.add(gone);
+        drop(gone_rx);
+        assert_eq!(restore(&mut reg, 100, &tx), (0, 1));
+        assert!(reg.get(4).is_none());
+        assert!(reg.for_cid(100).is_empty());
+        assert!(subscribed_subids(&mut rx).is_empty());
+    }
+
+    #[test]
+    fn a_disconnect_reaches_only_the_listed_channels() {
+        let mut reg = SubscriptionRegistry::new();
+        let (a, a_rx) = record(1, 100, derived(None));
+        let (b, b_rx) = record(2, 200, derived(None));
+        reg.add(a);
+        reg.add(b);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        restore(&mut reg, 100, &tx);
+        restore(&mut reg, 200, &tx);
+
+        reg.mark_disconnected(&[200]);
+        assert!(!reg.get(1).unwrap().needs_restore);
+        assert!(reg.get(2).unwrap().needs_restore);
+        assert!(drain(&a_rx).is_empty());
+        assert_eq!(drain(&b_rx), [Err(ECA_DISCONN)]);
     }
 
     /// Fresh registry hands out distinct, non-zero subids.
@@ -1342,6 +1667,10 @@ mod tests {
     }
 
     fn long_record(subid: u32, consumer: Consumer) -> SubscriptionRecord {
+        deadband_record(subid, consumer, 0.0)
+    }
+
+    fn deadband_record(subid: u32, consumer: Consumer, deadband: f64) -> SubscriptionRecord {
         const DBR_TIME_LONG: u16 = 19;
         SubscriptionRecord {
             subid,
@@ -1350,11 +1679,9 @@ mod tests {
             mask: 1,
             server_addr: addr(),
             priority: 0,
-            consumer,
+            sink: OwnedSink::new(consumer, deadband),
+            installed: None,
             needs_restore: false,
-            deadband: 0.0,
-            last_value: None,
-            nreplace: 0,
         }
     }
 
@@ -1395,7 +1722,7 @@ mod tests {
         }
 
         // C `dbEvent.c::nreplace` parity — 3 overflow events.
-        assert_eq!(reg.get(1).expect("rec").nreplace, 3);
+        assert_eq!(reg.get(1).expect("rec").sink.nreplace(), 3);
 
         // The first two values, in order, then the LATEST (the DMOV
         // transition); 3 and 4 were coalesced into it as designed.
@@ -1460,7 +1787,7 @@ mod tests {
             drain(&rx),
             [Ok(EpicsValue::Long(5)), Ok(EpicsValue::Long(6))]
         );
-        assert_eq!(reg.get(1).expect("rec").nreplace, 2);
+        assert_eq!(reg.get(1).expect("rec").sink.nreplace(), 2);
     }
 
     /// While coalescing a value or an error takes the place of the newest
@@ -1657,9 +1984,7 @@ mod tests {
     fn the_first_update_after_an_outage_passes_the_deadband() {
         let mut reg = SubscriptionRegistry::new();
         let (tx, rx) = MonitorQueue::pair(4);
-        let mut rec = slotted_record(tx);
-        rec.deadband = 5.0;
-        reg.add(rec);
+        reg.add(deadband_record(1, Consumer::Handle(tx), 5.0));
         post_long(&mut reg, 10);
         assert!(matches!(
             post_long(&mut reg, 12),
@@ -2091,6 +2416,51 @@ mod tests {
         assert!(rx.recv().await.is_none(), "producer gone, FIFO drained");
     }
 
+    /// A reader parks on its waker once however often it polls, a write
+    /// wakes it once, and a write while it is not parked wakes nobody.
+    #[test]
+    fn a_write_wakes_only_a_parked_reader() {
+        use std::sync::atomic::AtomicUsize;
+        struct Wakes(AtomicUsize);
+        impl std::task::Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        let woken = || wakes.0.load(Ordering::SeqCst);
+        let (tx, rx) = MonitorQueue::pair(4);
+
+        assert!(rx.poll_recv(&mut cx).is_pending());
+        assert!(rx.poll_recv(&mut cx).is_pending());
+        assert_eq!(
+            Arc::strong_count(&wakes),
+            3,
+            "one waker kept, not one per poll"
+        );
+        tx.value(long_snap(1));
+        assert_eq!(woken(), 1, "the parked reader is woken");
+        tx.value(long_snap(2));
+        assert_eq!(woken(), 1, "a reader not parked again is not woken");
+        for want in [1, 2] {
+            let Poll::Ready(Some(Ok(got))) = rx.poll_recv(&mut cx) else {
+                panic!("queued values are taken in order");
+            };
+            assert_eq!(got.value, EpicsValue::Long(want));
+        }
+        assert!(rx.poll_recv(&mut cx).is_pending());
+        assert_eq!(
+            Arc::strong_count(&wakes),
+            3,
+            "parked again on the waker it kept"
+        );
+        drop(tx);
+        assert_eq!(woken(), 2, "the producer's end wakes the parked reader");
+        assert!(matches!(rx.poll_recv(&mut cx), Poll::Ready(None)));
+    }
+
     /// A value a pause holds when the producer goes is never delivered:
     /// `recv` ends with `None` and stays ended across a resume.
     #[epics_macros_rs::epics_test]
@@ -2439,6 +2809,50 @@ mod tests {
             .expect("delivered once the connect was sent");
         assert!(matches!(value, Some(Ok(_))));
         assert!(events.try_recv().is_ok(), "the connect was sent first");
+    }
+
+    /// A reader dropped while its value waits for the reconnect before it
+    /// gives up its waker at once, not once the reconnect is sent.
+    #[epics_macros_rs::epics_test]
+    async fn a_reader_dropped_while_its_value_waits_gives_up_its_waker() {
+        use crate::channel::AccessRights;
+        use crate::client::callbacks::CallbackThread;
+        use crate::client::state::ConnEvents;
+        use fact_budget::FACT_BUDGET;
+        struct Task(std::sync::atomic::AtomicBool);
+        impl std::task::Wake for Task {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let reactor = epics_base_rs::runtime::task::Reactor::current().expect("reactor");
+        let thread = CallbackThread::start(&reactor).expect("lane");
+        let lane = thread.lane().clone();
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        lane.run(move || {
+            let _ = entered_tx.send(());
+            let _ = gate.recv_timeout(FACT_BUDGET);
+        });
+        entered.await.unwrap();
+        let (conn, _events) = ConnEvents::new(16, 256, lane);
+        let view = conn.view();
+        let (tx, rx) = MonitorQueue::on(&view, 4);
+        let all = AccessRights {
+            read: true,
+            write: true,
+        };
+        view.lane()
+            .announce(|s| s.connected(all, Some(DbFieldType::Long), 1));
+        tx.value(long_snap(1));
+        let task = Arc::new(Task(std::sync::atomic::AtomicBool::new(false)));
+        let waker = Waker::from(task.clone());
+        assert!(rx.poll_recv(&mut Context::from_waker(&waker)).is_pending());
+        drop(waker);
+        drop(rx);
+        assert_eq!(Arc::strong_count(&task), 1, "a waker outlives its reader");
+        open.send(()).unwrap();
     }
 
     /// A handle's value read after a rights change is handed over while the

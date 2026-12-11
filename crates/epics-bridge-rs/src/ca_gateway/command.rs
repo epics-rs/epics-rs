@@ -86,17 +86,12 @@ impl GatewayCommand {
 /// Handles runtime commands against a live gateway.
 pub struct CommandHandler {
     cache: Arc<RwLock<PvCache>>,
-    pvlist: Arc<ArcSwap<PvList>>,
+    pvlist: Served,
     /// Live access-security config slot. SIGUSR1 `AS` (RELOAD_ACCESS)
     /// re-reads the file and `store`s it, so every per-PV hook picks up
     /// the new rules and the `INP*` watcher resubscribes, as
     /// `reInitialize` runs `gateAsCaClear` and `gateAsCa` around the load.
     access: Arc<AccessSlot>,
-    /// Upstream subscription manager. ReloadPvList walks this on a
-    /// pvlist edit and unsubscribes any PVs that no longer match —
-    /// without the unsubscribe step, removed entries leak shadow
-    /// PVs and upstream channels until restart.
-    upstream: Option<Arc<UpstreamManager>>,
     pvlist_path: Option<PathBuf>,
     access_path: Option<PathBuf>,
     /// Beacon-anomaly throttle. After a successful `AS`/`PVL` pvlist
@@ -115,6 +110,26 @@ pub struct CommandHandler {
     report_path: Option<PathBuf>,
 }
 
+/// The pvlist a handler reports and reloads, held by whoever stores it.
+#[cfg(tokio_backend)]
+enum Served {
+    /// The upstream's, which a reload stores as it conforms every cached
+    /// name to it.
+    Upstream(Arc<UpstreamManager>),
+    /// With no upstream, no name to conform.
+    Alone(Arc<ArcSwap<PvList>>),
+}
+
+#[cfg(tokio_backend)]
+impl Served {
+    fn load(&self) -> Arc<PvList> {
+        match self {
+            Self::Upstream(upstream) => upstream.pvlist(),
+            Self::Alone(pvlist) => pvlist.load_full(),
+        }
+    }
+}
+
 #[cfg(tokio_backend)]
 impl CommandHandler {
     pub fn new(
@@ -126,9 +141,8 @@ impl CommandHandler {
     ) -> Self {
         Self {
             cache,
-            pvlist,
+            pvlist: Served::Alone(pvlist),
             access,
-            upstream: None,
             pvlist_path,
             access_path,
             beacon_anomaly: None,
@@ -140,8 +154,10 @@ impl CommandHandler {
     /// Attach the upstream manager so ReloadPvList can prune
     /// subscriptions for removed PVs. Must be called before
     /// the handler is used; cache-stat commands work without it.
+    /// From then on the handler serves the upstream's pvlist, not the one it
+    /// was built with.
     pub fn with_upstream(mut self, upstream: Arc<UpstreamManager>) -> Self {
-        self.upstream = Some(upstream);
+        self.pvlist = Served::Upstream(upstream);
         self
     }
 
@@ -197,10 +213,10 @@ impl CommandHandler {
                 let mode = access.mode_summary();
                 let as_dump = access.dump_report();
                 let acf_path = self.access_path.as_ref().map(|p| p.display().to_string());
-                let pvlist = self.pvlist.load_full();
+                let pvlist = self.pvlist.load();
                 let section =
                     report::render_r3(mode, acf_path.as_deref(), &pvlist, as_dump.as_deref());
-                let rules = pvlist.entries.len();
+                let rules = pvlist.entries().len();
                 self.emit_report("R3", section, format!("{rules} pvlist rules"))
             }
             GatewayCommand::ReloadPvList => match self.reload_pvlist_and_prune().await? {
@@ -295,7 +311,7 @@ impl CommandHandler {
     /// cache entry itself does not store ASG/ASL — it is a property of the
     /// matched rule, re-derived here as the report is built).
     async fn collect_pv_report(&self) -> Vec<PvReportEntry> {
-        let pvlist = self.pvlist.load_full();
+        let pvlist = self.pvlist.load();
         let cache = self.cache.read().await;
         let mut out = Vec::with_capacity(cache.len());
         for name in cache.names() {
@@ -305,16 +321,12 @@ impl CommandHandler {
             };
             let entry = entry_arc.read().await;
             let (asg, asl, resolved_name) = match pvlist.match_name(&name) {
-                Some(m) => (
-                    m.asg.clone(),
-                    m.effective_asl(),
-                    Some(m.resolved_name.to_string()),
-                ),
-                None => (None, 1, None),
+                Some(m) => (m.asg.clone(), m.asl, Some(m.resolved_name.to_string())),
+                None => (None, super::PVLIST_SYNTAX.default_asl, None),
             };
             out.push(PvReportEntry {
                 name: entry.name.to_string(),
-                state: entry.state,
+                state: entry.state(),
                 subscribers: entry.subscriber_count(),
                 events: entry.event_count,
                 asg,
@@ -338,61 +350,19 @@ impl CommandHandler {
             Some(p) => p,
             None => return Ok(None),
         };
-        let mut new = parse_pvlist_file(path)?;
-        new.resolve_hosts().await;
-        let count = new.entries.len();
+        let mut new = parse_pvlist_file(path, super::PVLIST_SYNTAX)?;
+        new.resolve_hosts().await?;
+        let count = new.entries().len();
         let new_arc = Arc::new(new);
-        self.pvlist.store(new_arc.clone());
-
-        // Walk every cached PV against the new pvlist, matching C
-        // `gateServer::newAs`'s two-part pv_list walk (gateServer.cc):
-        //
-        // - No longer admitted → prune. Without this, removed entries
-        //   leak shadow PVs and upstream channels until process restart;
-        //   mirrors `pv->death()` + `list->remove()` for each denied PV.
-        // - Still admitted → re-resolve its ASG/ASL and swap the live
-        //   per-PV ACL so the read/write hooks enforce the new group/level
-        //   immediately, instead of keeping the identity captured at first
-        //   subscription. Mirrors `newAs` reinstalling the freshly-resolved
-        //   `gateAsEntry` on each still-allowed PV (gateServer.cc:603-630).
-        //   Already-connected downstream clients are then re-notified once
-        //   after the walk (see the `notify_downstream_access_change` call
-        //   below) — C `gateChan::resetAsClient` posting an access-rights
-        //   event, gateVc.cc:170-199.
-        //
-        // Match via the same host-less `match_name` the resolver-prune
-        // uses so alias rewrites are honored and only global rules apply.
-        let mut pruned: usize = 0;
-        if let Some(upstream) = &self.upstream {
-            let cached_names = self.cache.read().await.names();
-            let mut acl_changed = false;
-            for name in cached_names {
-                match new_arc.match_name(&name) {
-                    None => {
-                        upstream.unsubscribe(&name).await;
-                        self.cache.write().await.remove(&name);
-                        pruned += 1;
-                    }
-                    Some(m) => {
-                        let asl = m.effective_asl();
-                        if upstream.update_acl(&name, m.asg, asl) {
-                            acl_changed = true;
-                        }
-                    }
-                }
+        let pruned = match &self.pvlist {
+            // The upstream stores the list and conforms every cached name
+            // to it, in order with each subscribe's own conform.
+            Served::Upstream(upstream) => upstream.reload(new_arc).await.pruned,
+            Served::Alone(pvlist) => {
+                pvlist.store(new_arc);
+                0
             }
-            // One asComputeAllAsg-style recompute pass per reload: when any
-            // still-admitted PV's ACL actually changed, re-push
-            // CA_PROTO_ACCESS_RIGHTS to already-connected clients so they see
-            // the new group/level immediately instead of keeping the rights
-            // advertised at first subscription (C `gateServer::newAs` →
-            // `gateChan::resetAsClient`, gateVc.cc:170-199). The downstream
-            // side still filters out channels whose computed level is
-            // unchanged, so a no-op reload emits zero frames.
-            if acl_changed {
-                upstream.notify_downstream_access_change();
-            }
-        }
+        };
 
         // Announce the reload: a pvlist edit can newly admit PVs, so emit
         // a beacon anomaly to make downstream CA clients re-search and
@@ -475,8 +445,9 @@ impl CommandHandler {
 
 #[cfg(test)]
 mod tests {
-    use super::super::cache::PvState;
+    use super::super::cache::UpstreamState;
     use super::*;
+    use epics_base_rs::server::pv::Attach;
 
     #[test]
     fn parse_known_commands() {
@@ -562,17 +533,17 @@ mod tests {
         // Two PVs in distinct states so the R1 virtual-connection list and
         // the R2 state-grouped inventory both have representative content.
         let cache = Arc::new(RwLock::new(PvCache::new()));
-        {
+        let _channel = {
             let mut c = cache.write().await;
-            c.get_or_create("BEAM:CURRENT")
-                .write()
-                .await
-                .set_state(PvState::Active);
             c.get_or_create("VAC:PRESSURE")
                 .write()
                 .await
-                .set_state(PvState::Dead);
-        }
+                .set_upstream(UpstreamState::Dead);
+            let active = c.get_or_create("BEAM:CURRENT");
+            let mut active = active.write().await;
+            active.set_upstream(UpstreamState::Connected);
+            active.attachments.attach(Attach::Channel)
+        };
         let pvlist = Arc::new(ArcSwap::from_pointee(PvList::new()));
         // R3 renders the *parsed* access-security structures (the
         // UAG/HAG/ASG/RULE dump), not the raw ACF file text — so load the
@@ -660,7 +631,7 @@ mod tests {
             Some(pvl_path.clone()),
             Some(acf_path.clone()),
         );
-        assert_eq!(pvlist.load().entries.len(), 0, "starts empty");
+        assert_eq!(pvlist.load().entries().len(), 0, "starts empty");
 
         let out = handler
             .dispatch(GatewayCommand::ReloadAccess)
@@ -676,13 +647,38 @@ mod tests {
             "AS must ALSO reload the pvlist (C reInitialize): {out:?}"
         );
         assert_eq!(
-            pvlist.load().entries.len(),
+            pvlist.load().entries().len(),
             2,
             "AS must apply the new pvlist rules"
         );
 
         let _ = std::fs::remove_file(&acf_path);
         let _ = std::fs::remove_file(&pvl_path);
+    }
+
+    /// The CA gateway reads ca-gateway pvlist files: a rule naming no ASL
+    /// is at C's `lev=1`, not p4p's 0 the PVA gateway uses.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_pvlist_rule_without_asl_is_level_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let pvl_path = dir.path().join("gw.pvlist");
+        std::fs::write(&pvl_path, "Beam.*  ALLOW\nGrp.*  ALLOW grp\n").unwrap();
+        let pvlist = Arc::new(ArcSwap::from_pointee(PvList::new()));
+        let handler = CommandHandler::new(
+            Arc::new(RwLock::new(PvCache::new())),
+            pvlist.clone(),
+            Arc::new(AccessSlot::new(AccessConfig::allow_all())),
+            Some(pvl_path),
+            None,
+        );
+        handler
+            .dispatch(GatewayCommand::ReloadPvList)
+            .await
+            .unwrap();
+        let list = pvlist.load();
+        assert_eq!(list.match_name("Beam:x").expect("Beam").asl, 1);
+        assert_eq!(list.match_name("Grp:x").expect("Grp").asl, 1);
     }
 
     #[cfg(tokio_backend)]

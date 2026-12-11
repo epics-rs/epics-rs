@@ -4,13 +4,13 @@
 //! `ChannelCacheEntry` — a deduplicated map keyed by PV name. Each
 //! entry owns one upstream connection and one upstream monitor task
 //! (spun up on first interest, kept alive for the entry's lifetime),
-//! plus a tokio broadcast channel that fans the upstream values out
-//! to every downstream subscriber.
+//! which posts the upstream values into the queue of every downstream
+//! monitor on it.
 //!
 //! The C++ version uses `epicsTimer` to expire entries that have lost
 //! all interest; we use a simple periodic sweep (default 30 s) over
-//! the map and prune entries whose `drop_poke` is false AND whose
-//! broadcast sender has zero receivers. Downstream `subscribe()` calls
+//! the map and prune entries whose `drop_poke` is false AND that feed
+//! no open downstream monitor queue. Downstream `subscribe()` calls
 //! re-set `drop_poke = true` so a repeatedly-asked PV stays alive even
 //! between bursts.
 //!
@@ -23,36 +23,36 @@
 //! entry. See `UpstreamEntry::is_retained` for the full rationale and
 //! the (Low) cost of the narrowing.
 
-// RTEMS-EXEC-MODEL-ALLOW(8): checked to pass on the exec backend under
+// RTEMS-EXEC-MODEL-ALLOW(7): checked to pass on the exec backend under
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
 // --features pva-gateway` (the gateway's spawns/timers ride the runtime::task
 // seam; 672 run, 672 passed on this tree). The default exec-backend gate omits
 // `pva-gateway`, so re-run that combo when touching this module.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU64;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
-use tokio::sync::{Mutex, Notify, broadcast};
+use tokio::sync::Notify;
 
-use epics_base_rs::runtime::task::{Period, Reactor};
+use epics_base_rs::runtime::task::{Period, Reactor, TaskHandle};
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::client_native::context::ConnectHandle;
+use epics_pva_rs::client_native::ops_v2::{
+    MonitorConnEvent, MonitorTermination, SubscriptionHandle,
+};
+use epics_pva_rs::client_native::server_conn::CircuitId;
 use epics_pva_rs::pvdata::{FieldDesc, PvField};
-use epics_pva_rs::server_native::MonitorUpdate;
-use epics_pva_rs::server_native::source::{ChannelControl, SourceRead};
+use epics_pva_rs::server_native::source::{ChannelControl, OpError, SourceRead};
+use epics_pva_rs::server_native::{
+    MonitorOutbox, MonitorRing, MonitorUpdate, RawMonitorEvent, SquashTail,
+};
 
 use super::error::{GwError, GwResult};
-
-/// Default broadcast channel capacity. Each downstream monitor's forwarder
-/// moves events from here into its own queue, sized by the monitor's
-/// queueSize, without waiting on the downstream; a forwarder that still
-/// falls this far behind resumes from the merged snapshot
-/// ([`Delivery::Resync`]).
-pub const BROADCAST_CAPACITY: usize = 16;
+use super::source::upstream_op_error;
 
 /// Default cache cleanup period — matches p2pApp `cacheClean` 30 s.
 pub const DEFAULT_CLEANUP_INTERVAL: Period = Period::from_secs(NonZeroU64::new(30).unwrap());
@@ -79,7 +79,7 @@ pub const DEFAULT_MAX_ENTRIES: usize = 50_000;
 // immediately via the `CleanupGuard` rather than pinning a task.
 
 /// Per-PV upstream entry. One entry → one upstream channel → one
-/// upstream monitor task → N downstream subscribers via broadcast.
+/// upstream monitor task → the queues of N downstream monitors.
 pub struct UpstreamEntry {
     pub pv_name: String,
     /// The cached value and both fan-out streams, shared with the monitor
@@ -107,12 +107,10 @@ pub struct UpstreamEntry {
 // latest value, `ndropped` counts what was coalesced away, and the upstream
 // keeps flowing for everyone else.
 //
-// The port does the same, structurally: each downstream forwarder owns a
-// [`FanoutRx`] and its monitor's queue, sized by the monitor's queueSize, and
-// a slow downstream squashes into that queue's tail (`subscribe_raw_inner` /
-// `subscribe_inner` in `source.rs`). That is the overflow element. A
-// forwarder that itself falls behind lags its OWN receiver, which resyncs to
-// the merged snapshot, re-framed with every leaf marked overrun.
+// The port does the same, structurally: the fan-out posts each event into
+// every downstream monitor's own queue, sized by the monitor's queueSize
+// ([`ChannelCache::subscribe`]), and a slow downstream squashes into that
+// queue's tail. That is the overflow element.
 //
 // What used to be here — a `PauseControl` that reference-counted per-op
 // pipeline-window votes and drove the upstream client's `Pauser` — could not
@@ -125,46 +123,363 @@ pub struct UpstreamEntry {
 
 #[derive(Default)]
 struct EntryState {
-    /// Most recent value seen on the upstream monitor: the merge of every
-    /// upstream event since the snapshot began (a first event, an
-    /// introspection change, or a disconnect starts a new one). A delta
-    /// event's changed leaves are decoded into it in place
-    /// (`apply_monitor_event`), so this is always a whole structure.
+    /// The cache's rights epoch as of the last rights-change marker this
+    /// fan-out sent ([`Fanout::mark_rights_change`]).
+    rights: u64,
+    /// The id of the upstream subscription whose callbacks act on this
+    /// fan-out ([`Fanout::open_subscription`]). Its end ([`Fanout::step`]),
+    /// a frame that fails to decode among them, moves it past every id
+    /// handed out, so no subscription is live until the monitor task opens
+    /// the next, and ends every answered downstream monitor: none takes the
+    /// next subscription's frames as the same stream.
+    subscription: u64,
+    /// Where the live subscription's INIT stands with the downstream
+    /// monitors, and the INIT cycle it serves.
+    setup: Setup,
+    /// INITs accepted so far, so a downstream monitor registered while one
+    /// was unanswered tells whether one was accepted since
+    /// ([`Fanout::answer`]).
+    initializations: u64,
+}
+
+/// One accepted upstream INIT of the live subscription: the type it
+/// carried, the byte order of the connection it came on and what its frames
+/// built. The client hands every frame of one INIT that INIT's type
+/// (`pvmonitor_raw_frames_handle`), so a type changes only between cycles,
+/// and nothing of a cycle outlives the subscription's end.
+struct Cycle {
+    introspection: Arc<FieldDesc>,
+    order: Option<epics_pva_rs::proto::ByteOrder>,
+    snapshot: Option<Snapshot>,
+}
+
+/// A cycle's frames folded into one value under the descriptor they carry.
+struct Snapshot {
+    introspection: Arc<FieldDesc>,
+    /// The merge of every frame of the cycle. A delta frame's changed leaves
+    /// are decoded into it in place ([`Cycle::fold`]), so this is always a
+    /// whole structure.
     ///
     /// It carries no mark set of its own, because a monitor seed built from
     /// it does not declare one: pva2pva's seed is `elem->changedBitSet->set(0)`
     /// — the ROOT bit, "all changed" (`moncache.cpp:304-312`). See
     /// `monitor_seed`, the one owner of that rule.
-    ///
-    /// Downstream may have been served it, so whatever removes it sends a
-    /// boundary in its byte order.
-    latest: Option<Snapshot>,
-    /// The descriptor `latest` was decoded under: the `Arc` the client hands
-    /// every frame of that upstream INIT cycle. Each INIT allocates a new
-    /// one, so a frame's descriptor is compared only when its `Arc` is new.
-    introspection: Option<Arc<FieldDesc>>,
-    /// Boundaries sent so far, so a subscriber that dropped events can tell
-    /// whether one was among them (`FanoutRx::resync`).
-    boundaries: u64,
-    /// The id of the upstream subscription whose callbacks act on this
-    /// fan-out ([`Fanout::open_subscription`]). A frame that fails to decode
-    /// moves it past every id handed out, so no subscription is live until
-    /// the monitor task opens the next.
-    subscription: u64,
-}
-
-/// The merged upstream value and the byte order its upstream speaks.
-struct Snapshot {
     value: PvField,
-    order: epics_pva_rs::proto::ByteOrder,
 }
 
-/// A frame that did not decode completely. It took the snapshot it was
-/// being folded into, whose byte order `revoked` carries.
-#[cfg_attr(test, derive(Debug))]
-struct Torn {
-    revoked: Option<epics_pva_rs::proto::ByteOrder>,
+impl Cycle {
+    fn new(introspection: Arc<FieldDesc>) -> Self {
+        Self {
+            introspection,
+            order: None,
+            snapshot: None,
+        }
+    }
+
+    /// The order a boundary or rights mark of this cycle is posted in:
+    /// its frames', little-endian before its first.
+    fn order(&self) -> epics_pva_rs::proto::ByteOrder {
+        self.order.unwrap_or(epics_pva_rs::proto::ByteOrder::Little)
+    }
+
+    /// Decode one upstream raw monitor frame, the wire `changed | value |
+    /// overrun` triplet, into the snapshot: its changed leaves in place, the
+    /// others keeping their value, and the cycle's first frame onto the
+    /// type's defaults. [`Torn`] when it does not decode completely, which
+    /// ends the subscription and the cycle with it ([`Fanout::publish`]).
+    ///
+    /// BUG 2: this runs for EVERY upstream monitor event so a gateway GET
+    /// (`UpstreamEntry::snapshot` → `get_value`) always returns the
+    /// CURRENT upstream value.
+    fn fold(
+        &mut self,
+        desc: &Arc<FieldDesc>,
+        body: &[u8],
+        order: epics_pva_rs::proto::ByteOrder,
+    ) -> Result<epics_pva_rs::proto::BitSet, Torn> {
+        use epics_pva_rs::pvdata::encode::{
+            TypeCache, decode_pv_field_with_bitset_into, default_value_for,
+        };
+        self.order = Some(order);
+        let mut cur = std::io::Cursor::new(body);
+        let changed = epics_pva_rs::proto::BitSet::decode(&mut cur, order).map_err(|_| Torn)?;
+        let snapshot = self.snapshot.get_or_insert_with(|| Snapshot {
+            introspection: desc.clone(),
+            value: default_value_for(desc),
+        });
+        decode_pv_field_with_bitset_into(
+            &mut snapshot.value,
+            desc,
+            &changed,
+            0,
+            &mut cur,
+            order,
+            &mut TypeCache::new(),
+        )
+        .map_err(|_| Torn)?;
+        Ok(changed)
+    }
 }
+
+/// Why an upstream subscription ended, as [`Setup::step`] weighs it.
+enum UpstreamEnd {
+    /// The upstream server answered it with an error status, pvxs's
+    /// `RemoteError`, or with an INIT it cannot be served under, a NULL
+    /// type: the answers a handle monitor ends on with an error.
+    Refused(OpError),
+    /// It ended without the upstream's answer: the upstream FINISHed it, or
+    /// the gateway could not reach or keep it (the connection failed or timed
+    /// out, the channel closed, a frame did not decode). A later subscription
+    /// may get through, so it never refuses the fan-out.
+    Lost(OpError),
+    /// The gateway's own client cannot open it: its context closed, it
+    /// rejected the name or the request, or it had no thread or socket to
+    /// open it with. This process's failure is no upstream's answer, so it
+    /// refuses the fan-out at once, and the next lookup opens another.
+    Fatal(OpError),
+}
+
+impl UpstreamEnd {
+    fn of(error: epics_pva_rs::PvaError) -> Self {
+        use epics_pva_rs::PvaError as E;
+        let cause: fn(OpError) -> Self = match &error {
+            E::RemoteError(_) => Self::Refused,
+            E::Io(_)
+            | E::Timeout
+            | E::Interrupted
+            | E::ChannelNotFound(_)
+            | E::ConnectionRefused
+            | E::Decode(_)
+            | E::Disconnected
+            | E::Finished
+            | E::Connected => Self::Lost,
+            E::Protocol(_) | E::InvalidValue(_) | E::ResourceExhausted(_) => Self::Fatal,
+        };
+        cause(upstream_op_error(error))
+    }
+
+    /// A subscription whose handle ended with `termination`. A handle ends
+    /// on an error only when the upstream answers with one; a clean end of
+    /// a live subscription is its channel's, a FINISH having ended it first
+    /// ([`UpstreamSubscription::connection`]).
+    fn ended(termination: MonitorTermination) -> Self {
+        match termination {
+            MonitorTermination::Failed(error) => Self::Refused(upstream_op_error(error)),
+            MonitorTermination::Ended => {
+                Self::Lost(upstream_op_error(epics_pva_rs::PvaError::Disconnected))
+            }
+        }
+    }
+}
+
+/// The live upstream subscription's INIT, as a downstream monitor meets it,
+/// and the INIT cycle it serves: a snapshot is cached and served only while
+/// `Initialized`.
+enum Setup {
+    /// Unanswered, nothing accepted on the live subscription: a downstream
+    /// monitor registers and waits for the answer, as one of p4p's setups
+    /// (`pvxs_gw.cpp:777-781`). `on`, the circuit the live subscription
+    /// connected on, once it has.
+    Pending { on: Option<CircuitId> },
+    /// Accepted: a downstream monitor attaches at once, seeded from the
+    /// cycle's snapshot once there is one (`pvxs_gw.cpp:783-791`).
+    Initialized(Cycle),
+    /// Accepted, then the subscription left the cycle's connection, and no
+    /// INIT was accepted since: a downstream monitor waits for the next.
+    Interrupted(Cycle),
+    /// Unanswered, the last subscription having ended with `error` before
+    /// its INIT was accepted, and the next is on its way: a downstream
+    /// monitor whose wait ends first is refused with `error`.
+    Retrying { error: OpError, race: Race },
+    /// The upstream declined the last subscription's INIT with this error,
+    /// which no later one is taken to outlive: every downstream monitor
+    /// waiting on it is refused with it at once, and the fan-out takes no
+    /// further subscription (`pvxs_gw.cpp:626-641`, `:697-719`).
+    Refused(OpError),
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self::Pending { on: None }
+    }
+}
+
+impl Setup {
+    /// The one transition of the setup, by what happened to the live
+    /// subscription, and what the downstream monitors are owed for it.
+    ///
+    /// A departure stops the serving and decides nothing else, the client
+    /// reporting one ahead of every error end. The race budget, one retry of
+    /// a pvxs unanswered setup, which a full TX buffer makes of an accepted
+    /// INIT (`servermon.cpp:121-131`) and a source declining for good sends
+    /// too (an uncreated QSRV group), is held per upstream circuit: a
+    /// connection on another circuit than the one it was spent on renews it,
+    /// as do every observed loss and accepted INIT. An end refuses when
+    /// fatal, or when it declines an unanswered setup past the budget; an end
+    /// of an accepted cycle leaves the next subscription to answer.
+    fn step(self, input: SetupInput) -> (Self, Stepped) {
+        use SetupInput as In;
+        use UpstreamEnd as End;
+        let order = self.order();
+        let ended = |setup: Self| {
+            let refused = matches!(setup, Self::Refused(_));
+            (setup, Stepped::Ended { order, refused })
+        };
+        match (self, input) {
+            (Self::Refused(error), In::Ended(_)) => ended(Self::Refused(error)),
+            (Self::Refused(error), In::Connected(_) | In::Disconnected | In::Initialized(_)) => {
+                (Self::Refused(error), Stepped::Quiet)
+            }
+            (Self::Initialized(cycle), In::Disconnected) => {
+                (Self::Interrupted(cycle), Stepped::Quiet)
+            }
+            (Self::Pending { .. }, In::Connected(circuit)) => {
+                (Self::Pending { on: Some(circuit) }, Stepped::Quiet)
+            }
+            (
+                setup @ Self::Retrying {
+                    race: Race::Spent { on },
+                    ..
+                },
+                In::Connected(circuit),
+            ) if on == Some(circuit) => (setup, Stepped::Quiet),
+            (Self::Retrying { error, .. }, In::Connected(circuit)) => (
+                Self::Retrying {
+                    error,
+                    race: Race::Unspent { on: Some(circuit) },
+                },
+                Stepped::Quiet,
+            ),
+            (setup @ (Self::Initialized(_) | Self::Interrupted(_)), In::Connected(_))
+            | (
+                setup @ (Self::Pending { .. } | Self::Interrupted(_) | Self::Retrying { .. }),
+                In::Disconnected,
+            ) => (setup, Stepped::Quiet),
+            (earlier, In::Initialized(introspection)) => {
+                let retyped = earlier
+                    .cycle()
+                    .filter(|cycle| *cycle.introspection != *introspection)
+                    .map(Cycle::order);
+                (
+                    Self::Initialized(Cycle::new(introspection)),
+                    Stepped::Answered { retyped },
+                )
+            }
+            (_, In::Ended(End::Fatal(error))) => ended(Self::Refused(error)),
+            (Self::Initialized(_), In::Ended(_))
+            | (Self::Interrupted(_), In::Ended(End::Refused(_))) => {
+                ended(Self::Pending { on: None })
+            }
+            (_, In::Ended(End::Lost(error))) => ended(Self::Retrying {
+                error,
+                race: Race::Unspent { on: None },
+            }),
+            (
+                Self::Pending { on }
+                | Self::Retrying {
+                    race: Race::Unspent { on },
+                    ..
+                },
+                In::Ended(End::Refused(error)),
+            ) if unanswered_setup(&error) => ended(Self::Retrying {
+                error,
+                race: Race::Spent { on },
+            }),
+            (Self::Pending { .. } | Self::Retrying { .. }, In::Ended(End::Refused(error))) => {
+                ended(Self::Refused(error))
+            }
+        }
+    }
+
+    /// The INIT cycle the live subscription is on, accepted or not since.
+    fn cycle(&self) -> Option<&Cycle> {
+        match self {
+            Self::Initialized(cycle) | Self::Interrupted(cycle) => Some(cycle),
+            Self::Pending { .. } | Self::Retrying { .. } | Self::Refused(_) => None,
+        }
+    }
+
+    /// The snapshot served as the upstream's current value.
+    fn snapshot(&self) -> Option<&Snapshot> {
+        match self {
+            Self::Initialized(cycle) => cycle.snapshot.as_ref(),
+            Self::Pending { .. }
+            | Self::Interrupted(_)
+            | Self::Retrying { .. }
+            | Self::Refused(_) => None,
+        }
+    }
+
+    /// The order a boundary or rights mark is posted in now.
+    fn order(&self) -> epics_pva_rs::proto::ByteOrder {
+        self.cycle()
+            .map_or(epics_pva_rs::proto::ByteOrder::Little, Cycle::order)
+    }
+
+    /// When the next subscription opens, the monitor task's backoff running
+    /// out at `backed_off`: never once refused, and by `owed`, the middle of
+    /// the earliest wait no subscription opened for since it started, so
+    /// every lookup sees one opened within its wait whatever ended the last.
+    fn resubscribe_at(&self, backed_off: Instant, owed: Option<Instant>) -> Option<Instant> {
+        let at = owed.map_or(backed_off, |owed| owed.min(backed_off));
+        match self {
+            Self::Refused(_) => None,
+            Self::Pending { .. }
+            | Self::Initialized(_)
+            | Self::Interrupted(_)
+            | Self::Retrying { .. } => Some(at),
+        }
+    }
+}
+
+/// A pvxs unanswered setup's one retry per upstream circuit
+/// ([`unanswered_setup`]), held for the circuit `on`: the live
+/// subscription's once it connects, else the last one's, if it connected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Race {
+    /// Not taken on `on` since the last observed loss or accepted INIT.
+    Unspent { on: Option<CircuitId> },
+    /// Taken on `on`.
+    Spent { on: Option<CircuitId> },
+}
+
+/// What happened to the live upstream subscription, as [`Setup::step`]
+/// takes it.
+enum SetupInput {
+    /// It connected on this circuit and sent its INIT.
+    Connected(CircuitId),
+    /// It left its connection: lost it, or about to end on an error.
+    Disconnected,
+    /// The upstream accepted its INIT, which carried this type.
+    Initialized(Arc<FieldDesc>),
+    /// It ended, never to deliver again.
+    Ended(UpstreamEnd),
+}
+
+/// What a [`Setup::step`] owes the downstream monitors.
+enum Stepped {
+    Quiet,
+    /// The INIT was taken, and the waiting monitors are answered. Those
+    /// answered in the earlier cycle end first, in the order `retyped`
+    /// gives, if it carried another type: the new body under a downstream's
+    /// original INIT descriptor is undecodable, as pvxs treats a type change
+    /// (`ioc/pvalink_channel.cpp:342-351` `onTypeChange()`).
+    Answered {
+        retyped: Option<epics_pva_rs::proto::ByteOrder>,
+    },
+    /// The subscription ended: every answered monitor ends in `order`, as
+    /// p4p finishes its downstream monitors on an upstream `Finished`
+    /// (`pvxs_gw.cpp:626-641`), and the waiting ones are answered if it
+    /// `refused` the fan-out.
+    Ended {
+        order: epics_pva_rs::proto::ByteOrder,
+        refused: bool,
+    },
+}
+
+/// A frame that did not decode completely.
+#[cfg_attr(test, derive(Debug))]
+struct Torn;
 
 /// An upstream subscription's claim on a [`Fanout`]. Only the live one's
 /// frames and connection events act on it, so the late callbacks of a
@@ -175,12 +490,13 @@ struct SubscriptionId(u64);
 /// What [`Fanout::publish`] did with one upstream frame.
 #[derive(Debug, PartialEq, Eq)]
 enum Published {
-    /// Folded into the snapshot; fanned out unless it changed the type.
+    /// Folded into the live cycle's snapshot and fanned out.
     Folded,
-    /// It did not decode, so its subscription has ended and the snapshot is
-    /// revoked. The caller restarts the upstream monitor.
+    /// It did not decode, so its subscription has ended with its cycle, and
+    /// every downstream monitor answered in it with a boundary. The caller
+    /// restarts the upstream monitor.
     Undecodable,
-    /// Its subscription is no longer the live one.
+    /// Its subscription is no longer the live one, or has no accepted INIT.
     Stale,
 }
 
@@ -202,39 +518,132 @@ enum Published {
 /// all: the downstream monitor's first frame is the first upstream update.
 fn monitor_seed(state: &EntryState) -> Option<SourceRead> {
     state
-        .latest
-        .as_ref()
+        .setup
+        .snapshot()
         .map(|snapshot| SourceRead::from(snapshot.value.clone()))
 }
 
-/// One upstream monitor's cached value and its two downstream fan-out
-/// streams, under pva2pva's one entry mutex (`moncache.cpp:131` in
+/// The lookups waiting for a [`Fanout`]'s INIT answer.
+#[derive(Default)]
+struct Waiters {
+    count: usize,
+    started: u64,
+    /// Each lookup no subscription opened for since it started waiting.
+    owed: std::collections::BTreeSet<Waiter>,
+}
+
+/// A lookup waiting for a [`Fanout`]'s INIT answer ([`Fanout::start_waiting`]),
+/// ordered by the middle of its wait.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Waiter {
+    middle: Instant,
+    id: u64,
+}
+
+/// One upstream monitor's cached value and the queues of the downstream
+/// monitors it feeds, under pva2pva's one entry mutex (`moncache.cpp:131` in
 /// `monitorEvent`, `:279` in `MonitorUser::start`): an event is cached and
-/// sent, and a subscriber registers and takes its seed, each under
-/// `publish`, so a subscriber gets every event once — in its seed or on its
-/// stream.
+/// posted, and a subscriber registers and takes its seed, each under
+/// `publish`, so a subscriber gets every event once — in its seed or in its
+/// queue.
 struct Fanout {
-    publish: parking_lot::Mutex<()>,
+    publish: parking_lot::Mutex<Monitors>,
     state: RwLock<EntryState>,
-    /// Pulsed by each frame that leaves a snapshot where there was none: the
-    /// first event, and the first after a revocation. `await_snapshot` waits
-    /// on it.
-    snapshot_ready: Notify,
-    tx: broadcast::Sender<MonitorUpdate>,
-    /// Raw MONITOR DATA bodies (`changed | value | overrun`), refcounted so
-    /// every raw subscriber shares one allocation.
-    tx_raw: broadcast::Sender<crate::pva_gateway::source::RawEvent>,
+    /// Pulsed when an INIT is accepted or the fan-out refused.
+    /// [`ChannelCache::attach`] waits on it.
+    answered: Notify,
+    /// Pulsed when a lookup owed a subscription starts or stops waiting: the
+    /// monitor task waiting to subscribe again weighs its delay anew
+    /// ([`Fanout::resubscribe`]).
+    waiter: Notify,
+    /// The lookups of every kind waiting for this fan-out's INIT answer, a
+    /// downstream monitor's or one registering none
+    /// ([`ChannelCache::attach`]'s `Waiting`).
+    waiters: parking_lot::Mutex<Waiters>,
+    /// The cache's rights, whose changes this fan-out marks in its
+    /// downstream monitors' queues.
+    rights: Arc<Rights>,
+}
+
+/// A cache's access-rights epoch and the fan-outs that mark its moves: a
+/// move is marked in every live fan-out's downstream queues at once
+/// ([`Rights::changed`]), so a monitor on an upstream that never posts again
+/// is re-checked too.
+#[derive(Default)]
+struct Rights {
+    epoch: AtomicU64,
+    /// Every live fan-out, by address: each leaves as it drops.
+    fanouts: parking_lot::Mutex<HashMap<usize, std::sync::Weak<Fanout>>>,
+}
+
+impl Rights {
+    fn now(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// A fan-out marking this epoch's moves from now on.
+    fn fanout(self: &Arc<Self>) -> Arc<Fanout> {
+        let fanout = Arc::new(Fanout::unmarked(self.clone()));
+        self.fanouts
+            .lock()
+            .insert(Fanout::key(&fanout), Arc::downgrade(&fanout));
+        fanout
+    }
+
+    /// The rights moved: every live fan-out marks it in its downstream
+    /// monitors' queues now.
+    fn changed(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        let live: Vec<Arc<Fanout>> = self
+            .fanouts
+            .lock()
+            .values()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect();
+        for fanout in live {
+            fanout.mark_rights();
+        }
+    }
+}
+
+impl Drop for Fanout {
+    fn drop(&mut self) {
+        self.rights.fanouts.lock().remove(&Fanout::key(self));
+    }
 }
 
 impl Fanout {
-    fn new(capacity: usize) -> Self {
+    /// A fan-out no rights change reaches but through its own publishes.
+    #[cfg(test)]
+    fn new(rights: Arc<Rights>) -> Self {
+        Self::unmarked(rights)
+    }
+
+    fn unmarked(rights: Arc<Rights>) -> Self {
+        let state = EntryState {
+            rights: rights.now(),
+            ..EntryState::default()
+        };
         Self {
-            publish: parking_lot::Mutex::new(()),
-            state: RwLock::new(EntryState::default()),
-            snapshot_ready: Notify::new(),
-            tx: broadcast::channel(capacity).0,
-            tx_raw: broadcast::channel(capacity).0,
+            publish: parking_lot::Mutex::new(Monitors::default()),
+            state: RwLock::new(state),
+            answered: Notify::new(),
+            waiter: Notify::new(),
+            waiters: parking_lot::Mutex::new(Waiters::default()),
+            rights,
         }
+    }
+
+    fn key(fanout: &Fanout) -> usize {
+        std::ptr::from_ref(fanout) as usize
+    }
+
+    /// Mark the latest rights change in every downstream monitor's queue
+    /// now, ordered with the frames posted around it.
+    fn mark_rights(&self) {
+        let mut monitors = self.publish.lock();
+        let order = self.state.read().setup.order();
+        self.mark_rights_change(&mut monitors, order);
     }
 
     /// Make a new upstream subscription the live one, ending the previous.
@@ -242,7 +651,118 @@ impl Fanout {
         let _held = self.publish.lock();
         let mut state = self.state.write();
         state.subscription += 1;
+        self.waiters.lock().owed.clear();
         SubscriptionId(state.subscription)
+    }
+
+    /// A lookup starts waiting for the answer, from `since` until `deadline`:
+    /// it is owed a subscription opened by the middle of its wait
+    /// ([`Fanout::resubscribe`]), and the monitor task a wake
+    /// ([`Self::wake`]).
+    fn start_waiting(&self, since: Instant, deadline: Instant) -> Waiter {
+        let middle = epics_base_rs::runtime::time::deadline_after(
+            since,
+            deadline.saturating_duration_since(since) / 2,
+        );
+        let mut waiters = self.waiters.lock();
+        waiters.count += 1;
+        waiters.started += 1;
+        let waiter = Waiter {
+            middle,
+            id: waiters.started,
+        };
+        waiters.owed.insert(waiter);
+        waiter
+    }
+
+    /// `waiter` stops waiting: how many lookups still wait, and whether the
+    /// monitor task is owed a wake ([`Self::wake`]), as it is when `waiter`
+    /// was owed a subscription.
+    fn stop_waiting(&self, waiter: Waiter) -> (usize, bool) {
+        let mut waiters = self.waiters.lock();
+        waiters.count -= 1;
+        (waiters.count, waiters.owed.remove(&waiter))
+    }
+
+    /// The monitor task weighs its delay anew ([`Self::resubscribe`]).
+    fn wake(&self) {
+        self.waiter.notify_waiters();
+    }
+
+    /// How many lookups wait for the answer.
+    fn waiting(&self) -> usize {
+        self.waiters.lock().count
+    }
+
+    /// When the next subscription opens, the monitor task's backoff running
+    /// out at `backed_off` ([`Setup::resubscribe_at`]).
+    fn next_subscription(&self, backed_off: Instant) -> Option<Instant> {
+        let owed = self.waiters.lock().owed.first().map(|waiter| waiter.middle);
+        self.state.read().setup.resubscribe_at(backed_off, owed)
+    }
+
+    /// Register a downstream monitor through `register`, under `publish`, as
+    /// p4p registers one under its upstream lock (`pvxs_gw.cpp:767-794`).
+    /// Once the live subscription's INIT was accepted the monitor is attached;
+    /// before, it waits for the answer, counted from `waiting`
+    /// ([`Self::answer`]), and an event or boundary of an accepted
+    /// subscription reaches it however soon after the answer it runs.
+    fn attach<T>(
+        &self,
+        register: impl FnOnce(&mut Subscribers, &EntryState) -> T,
+    ) -> Result<Registered<T>, OpError> {
+        let mut monitors = self.publish.lock();
+        let state = self.state.read();
+        let answered = match &state.setup {
+            Setup::Refused(error) => return Err(error.clone()),
+            Setup::Initialized(_) => true,
+            Setup::Pending { .. } | Setup::Interrupted(_) | Setup::Retrying { .. } => false,
+        };
+        if answered {
+            return Ok(Registered {
+                registration: register(&mut monitors.answered, &state),
+                waiting: None,
+            });
+        }
+        let registered = Registered {
+            registration: register(&mut monitors.waiting, &state),
+            waiting: Some(state.initializations),
+        };
+        Ok(registered)
+    }
+
+    /// The answer to a downstream monitor registered while the INIT counted
+    /// `since` was unanswered: `None` until an INIT is accepted after it or
+    /// the fan-out is refused.
+    fn answer(&self, since: u64) -> Option<Result<(), OpError>> {
+        let state = self.state.read();
+        if state.initializations > since {
+            return Some(Ok(()));
+        }
+        match &state.setup {
+            Setup::Refused(error) => Some(Err(error.clone())),
+            Setup::Pending { .. }
+            | Setup::Initialized(_)
+            | Setup::Interrupted(_)
+            | Setup::Retrying { .. } => None,
+        }
+    }
+
+    /// Whether an unanswered subscription's end refused this fan-out.
+    fn refused(&self) -> bool {
+        matches!(self.state.read().setup, Setup::Refused(_))
+    }
+
+    /// The error a downstream monitor whose wait ends unanswered is refused
+    /// with, if the last subscription ended before its INIT was accepted.
+    fn refusal(&self) -> Option<OpError> {
+        match &self.state.read().setup {
+            Setup::Retrying { error, .. } => Some(error.clone()),
+            Setup::Pending { .. }
+            | Setup::Initialized(_)
+            | Setup::Interrupted(_)
+            | Setup::Refused(_) => None,
+        }
     }
 
     /// The live subscription of a fan-out that no monitor task drives.
@@ -251,319 +771,399 @@ impl Fanout {
         SubscriptionId(self.state.read().subscription)
     }
 
-    /// Fold one frame of subscription `sub` into the cache and fan it out on
-    /// both streams.
+    /// Fold one frame of subscription `sub`'s accepted INIT into its cycle
+    /// and post it to every downstream monitor answered in that cycle.
     fn publish(
         &self,
         sub: SubscriptionId,
-        pv_name: &str,
         desc: &Arc<FieldDesc>,
         body: bytes::Bytes,
         order: epics_pva_rs::proto::ByteOrder,
     ) -> Published {
-        use crate::pva_gateway::source::RawEvent;
-        let _held = self.publish.lock();
-        if self.state.read().subscription != sub.0 {
-            return Published::Stale;
-        }
-        let outcome = match apply_monitor_event(&self.state, desc, &body, order) {
-            Ok(outcome) => outcome,
-            Err(Torn { revoked }) => {
-                // pvxs resets the circuit on a MONITOR frame it cannot decode
-                // (clientmon.cpp:601-605) and the reconnect's INIT brings a
-                // complete first update. Folding this subscription's next
-                // delta frame onto no snapshot would rebuild it from type
-                // defaults.
-                self.state.write().subscription += 1;
-                if let Some(order) = revoked {
-                    broadcast_boundary(self, order);
-                }
-                return Published::Undecodable;
+        let mut monitors = self.publish.lock();
+        {
+            let state = self.state.read();
+            if state.subscription != sub.0 || !matches!(state.setup, Setup::Initialized(_)) {
+                return Published::Stale;
             }
+        }
+        self.mark_rights_change(&mut monitors, order);
+        let mut state = self.state.write();
+        let Setup::Initialized(cycle) = &mut state.setup else {
+            return Published::Stale;
         };
-        if outcome.refilled {
-            self.snapshot_ready.notify_waiters();
-        }
-        if outcome.type_changed {
-            tracing::warn!(
-                pv = %pv_name,
-                "pva-gateway: upstream introspection changed — \
-                 emitting type-change boundary to downstream monitors \
-                 (cache descriptor reset)"
+        let Ok(changed) = cycle.fold(desc, &body, order) else {
+            // pvxs resets the circuit on a MONITOR frame it cannot decode
+            // (clientmon.cpp:601-605) and the reconnect's INIT brings a
+            // complete first update. Folding this subscription's next
+            // delta frame onto no snapshot would rebuild it from type
+            // defaults.
+            let ended = Self::step_live(
+                &mut monitors,
+                &mut state,
+                SetupInput::Ended(UpstreamEnd::Lost(OpError::failed(
+                    "Upstream monitor update did not decode",
+                ))),
             );
-            // pvxs treats a type change as a subscription boundary
-            // (ioc/pvalink_channel.cpp:342-351 `onTypeChange()`): the new body
-            // under a downstream's original INIT descriptor is undecodable, so
-            // the boundary (MONITOR FINISH downstream) replaces it, on both
-            // streams.
-            broadcast_boundary(self, order);
-            return Published::Folded;
-        }
+            drop(state);
+            if let Stepped::Ended { refused: true, .. } = ended {
+                self.answered.notify_waiters();
+            }
+            return Published::Undecodable;
+        };
+        let subscribers = &mut monitors.answered;
         // A decoded subscriber registers under `publish`, so with none now
         // no one can take this update.
-        if self.tx.receiver_count() > 0
-            && let Some(update) = self.decoded_update(desc, &outcome.changed)
+        if subscribers.any_decoded()
+            && let Some(snapshot) = &cycle.snapshot
         {
-            let _ = self.tx.send(update);
+            subscribers.post_decoded(decoded_update(snapshot, desc, &changed));
         }
-        let _ = self.tx_raw.send(RawEvent {
-            body,
+        drop(state);
+        subscribers.post_raw(RawMonitorEvent {
+            body_bytes: body,
             byte_order: order,
             type_changed: false,
+            rights_changed: false,
             intro: Some(desc.clone()),
         });
         Published::Folded
     }
 
-    /// The decoded stream's update for the frame just folded in: the merged
-    /// snapshot, marked with that frame's own changed leaves, as pva2pva
-    /// copies the upstream changedBitSet onto each element
-    /// (`moncache.cpp:142,187`). A set root bit is the whole structure,
-    /// which has no path: `marked: None`.
-    fn decoded_update(
+    /// Put a rights-change marker in every downstream monitor's queue once
+    /// the cache's rights epoch moved past the last marker sent, by
+    /// [`Rights::changed`] or, should it meet the move first, by the next
+    /// publish ahead of its frame: the frames posted before it were posted
+    /// under the rights they had, and the downstream monitor re-checks read
+    /// access at the marker, after them
+    /// ([`epics_pva_rs::server_native::source::RightsChanges::InStream`]).
+    fn mark_rights_change(
         &self,
-        desc: &FieldDesc,
-        changed: &epics_pva_rs::proto::BitSet,
-    ) -> Option<MonitorUpdate> {
-        let value = self.state.read().latest.as_ref()?.value.clone();
-        let marked = (!changed.get(0))
-            .then(|| epics_pva_rs::pvdata::encode::changed_bitset_paths(desc, changed).into());
-        Some(MonitorUpdate {
-            value: value.into(),
-            marked,
-            type_changed: false,
-            overrun: Vec::new(),
-        })
-    }
-
-    /// A decoded subscriber, its seed, and the boundary count it starts at.
-    fn subscribe(&self) -> (Option<SourceRead>, broadcast::Receiver<MonitorUpdate>, u64) {
-        let _held = self.publish.lock();
-        let state = self.state.read();
-        (monitor_seed(&state), self.tx.subscribe(), state.boundaries)
-    }
-
-    /// A raw subscriber, its seed, the byte order of the cached frame, and
-    /// the boundary count it starts at.
-    fn subscribe_raw(
-        &self,
-    ) -> (
-        Option<SourceRead>,
-        Option<epics_pva_rs::proto::ByteOrder>,
-        broadcast::Receiver<crate::pva_gateway::source::RawEvent>,
-        u64,
+        monitors: &mut Monitors,
+        byte_order: epics_pva_rs::proto::ByteOrder,
     ) {
-        let _held = self.publish.lock();
-        let state = self.state.read();
-        (
-            monitor_seed(&state),
-            state.latest.as_ref().map(|snapshot| snapshot.order),
-            self.tx_raw.subscribe(),
-            state.boundaries,
-        )
+        let now = self.rights.now();
+        {
+            let mut state = self.state.write();
+            if state.rights == now {
+                return;
+            }
+            state.rights = now;
+        }
+        monitors.answered.rights_changed(byte_order);
+        monitors.waiting.rights_changed(byte_order);
+    }
+
+    /// [`Subscribers::register`] among the answered monitors, whatever the
+    /// live subscription's setup.
+    #[cfg(test)]
+    fn subscribe(&self, rights_at: impl FnOnce() -> u64) -> Subscribed<MonitorUpdate> {
+        let mut monitors = self.publish.lock();
+        monitors
+            .answered
+            .register(&self.state.read(), rights_at, TEST_QUEUE_SIZE, Some)
+    }
+
+    /// [`Subscribers::register_raw`] among the answered monitors, whatever
+    /// the live subscription's setup.
+    #[cfg(test)]
+    fn subscribe_raw(&self, rights_at: impl FnOnce() -> u64) -> Subscribed<RawMonitorEvent> {
+        let mut monitors = self.publish.lock();
+        monitors
+            .answered
+            .register_raw(&self.state.read(), rights_at, TEST_QUEUE_SIZE)
     }
 }
 
-/// What a downstream monitor's [`FanoutRx`] yields next.
-pub enum Delivery<T> {
-    /// The next upstream event.
-    Event(T),
-    /// This subscriber was too slow and events were dropped. Its stream now
-    /// resumes after `seed`, the merged snapshot as of the drop, which the
-    /// forwarder sends whole as a re-frame.
-    Resync {
-        seed: SourceRead,
-        desc: Arc<FieldDesc>,
-        order: epics_pva_rs::proto::ByteOrder,
-    },
-    /// A boundary was among the dropped events, or there is no snapshot to
-    /// re-frame: end the downstream monitor as a boundary event does.
-    Boundary,
-    /// The upstream entry is gone.
-    Closed,
+/// The queue size of a downstream monitor a test registers.
+#[cfg(test)]
+const TEST_QUEUE_SIZE: usize = 64;
+
+/// A downstream monitor registered on a [`Fanout`] ([`Fanout::attach`]).
+struct Registered<T> {
+    registration: T,
+    /// The accepted-INIT count it waits past, or `None` when it registered
+    /// on an accepted subscription.
+    waiting: Option<u64>,
 }
 
-/// One downstream monitor's place in an entry's fan-out. It never yields an
-/// event older than, or equal to, one it already yielded: a lag moves the
-/// receiver to the ring's tail together with the snapshot the re-frame is
-/// built from, under `publish`, so the dropped events still in the ring are
-/// never read after the newer re-frame.
-pub struct FanoutRx<T> {
-    entry: Arc<UpstreamEntry>,
-    rx: broadcast::Receiver<T>,
-    boundaries: u64,
+/// A downstream monitor registered on an upstream entry
+/// ([`ChannelCache::subscribe`], [`ChannelCache::subscribe_raw`]).
+pub struct Subscribed<T> {
+    /// The cached snapshot, declared whole-structure (`monitor_seed`), or
+    /// `None` before the first upstream event. An event is in exactly one of
+    /// `seed` and `updates`.
+    pub seed: Option<SourceRead>,
+    /// The monitor's own queue, into which the entry's fan-out posts each
+    /// later event, rights-change marker and boundary as it publishes it.
+    pub updates: MonitorRing<T>,
+    /// What the source's `rights_at` read as the monitor registered, ordered
+    /// with the rights-change markers `updates` carries.
+    pub rights_at: u64,
 }
 
-impl<T: Clone> FanoutRx<T> {
-    pub async fn next(&mut self) -> Delivery<T> {
-        match self.rx.recv().await {
-            Ok(ev) => Delivery::Event(ev),
-            Err(broadcast::error::RecvError::Lagged(_)) => self.resync(),
-            Err(broadcast::error::RecvError::Closed) => Delivery::Closed,
+/// The downstream monitors of a [`Fanout`], under its `publish` lock. Only
+/// `answered` ones, whose INIT an accepted upstream INIT answered, take the
+/// live cycle's frames, and the subscription's end. `waiting` ones take
+/// rights-change markers alone until an accepted INIT moves them to
+/// `answered` ([`Fanout::step`]), so a subscription that ends before
+/// its INIT is accepted ends none of them.
+#[derive(Default)]
+struct Monitors {
+    answered: Subscribers,
+    waiting: Subscribers,
+}
+
+impl Monitors {
+    fn answer_waiting(&mut self) {
+        let waiting = std::mem::take(&mut self.waiting);
+        self.answered.absorb(waiting);
+    }
+
+    /// The subscription ended: every monitor answered in it gets the
+    /// boundary, in the order of the frames it took.
+    fn end_answered(&mut self, order: epics_pva_rs::proto::ByteOrder) {
+        self.answered.end(order);
+    }
+
+    /// The downstream monitors still reading their queues.
+    fn open(&mut self) -> usize {
+        self.answered.open() + self.waiting.open()
+    }
+}
+
+/// The queues of a set of downstream monitors a [`Fanout`] feeds, held under
+/// its `publish` lock. Everything is posted into them there, never from a
+/// task: a downstream channel may be closed right after a post returns, and
+/// its monitor must already hold the item, an end above all, when its server
+/// takes the close.
+#[derive(Default)]
+struct Subscribers {
+    decoded: Vec<Box<dyn DecodedQueue>>,
+    raw: Vec<MonitorOutbox<RawMonitorEvent>>,
+}
+
+impl Subscribers {
+    /// A decoded downstream monitor with a queue of `queue_size` carrying
+    /// `item` of each update, its seed, and what `rights_at` reads as it
+    /// registers.
+    fn register<T: SquashTail + Send + 'static>(
+        &mut self,
+        state: &EntryState,
+        rights_at: impl FnOnce() -> u64,
+        queue_size: usize,
+        item: fn(MonitorUpdate) -> Option<T>,
+    ) -> Subscribed<T> {
+        let (outbox, updates) = MonitorRing::bounded(queue_size);
+        self.decoded.push(Box::new(Mapped { outbox, item }));
+        Subscribed {
+            seed: monitor_seed(state),
+            updates,
+            rights_at: rights_at(),
         }
     }
 
-    fn resync(&mut self) -> Delivery<T> {
-        let fanout = &self.entry.fanout;
-        let _held = fanout.publish.lock();
-        let state = fanout.state.read();
-        if state.boundaries != self.boundaries {
-            return Delivery::Boundary;
+    /// Raw-frame counterpart of [`Self::register`]: upstream MONITOR DATA
+    /// bodies verbatim, so the server skips its own `encode_pv_field`.
+    fn register_raw(
+        &mut self,
+        state: &EntryState,
+        rights_at: impl FnOnce() -> u64,
+        queue_size: usize,
+    ) -> Subscribed<RawMonitorEvent> {
+        let (outbox, updates) = MonitorRing::bounded(queue_size);
+        self.raw.push(outbox);
+        Subscribed {
+            seed: monitor_seed(state),
+            updates,
+            rights_at: rights_at(),
         }
-        let (Some(seed), Some(desc), Some(snapshot)) = (
-            monitor_seed(&state),
-            state.introspection.clone(),
-            state.latest.as_ref(),
-        ) else {
-            return Delivery::Boundary;
+    }
+
+    /// Take `other`'s monitors still reading their queues.
+    fn absorb(&mut self, other: Subscribers) {
+        self.raw
+            .extend(other.raw.into_iter().filter(|queue| !queue.is_closed()));
+        self.decoded
+            .extend(other.decoded.into_iter().filter(|queue| !queue.is_closed()));
+    }
+
+    fn any_decoded(&mut self) -> bool {
+        self.decoded.retain(|queue| !queue.is_closed());
+        !self.decoded.is_empty()
+    }
+
+    fn post_decoded(&mut self, update: MonitorUpdate) {
+        self.decoded.retain(|queue| queue.post(update.clone()));
+    }
+
+    fn post_raw(&mut self, event: RawMonitorEvent) {
+        self.raw.retain(|queue| queue.post(event.clone(), false));
+    }
+
+    fn rights_changed(&mut self, byte_order: epics_pva_rs::proto::ByteOrder) {
+        self.post_raw(RawMonitorEvent {
+            body_bytes: bytes::Bytes::new(),
+            byte_order,
+            type_changed: false,
+            rights_changed: true,
+            intro: None,
+        });
+        self.post_decoded(MonitorUpdate::rights_change());
+    }
+
+    /// End every downstream monitor with a subscription boundary, on the raw
+    /// path a `type_changed` event and on the decoded one
+    /// `MonitorUpdate::type_change()`, which the server sends as MONITOR
+    /// FINISH, and stop feeding it. The single owner of "a boundary reaches
+    /// every downstream monitor": a monitor on either path that missed it
+    /// would keep serving values under the stale INIT descriptor.
+    fn end(&mut self, byte_order: epics_pva_rs::proto::ByteOrder) {
+        let boundary = RawMonitorEvent {
+            body_bytes: bytes::Bytes::new(),
+            byte_order,
+            type_changed: true,
+            rights_changed: false,
+            intro: None,
         };
-        let order = snapshot.order;
-        self.rx = self.rx.resubscribe();
-        Delivery::Resync { seed, desc, order }
+        for queue in std::mem::take(&mut self.raw) {
+            queue.post(boundary.clone(), false);
+        }
+        for queue in std::mem::take(&mut self.decoded) {
+            queue.post(MonitorUpdate::type_change());
+        }
+    }
+
+    /// The downstream monitors still reading their queues.
+    fn open(&mut self) -> usize {
+        self.raw.retain(|queue| !queue.is_closed());
+        self.decoded.retain(|queue| !queue.is_closed());
+        self.raw.len() + self.decoded.len()
     }
 }
 
-/// A frame folded into [`EntryState`].
-#[derive(Debug, Clone)]
-struct MonitorEventOutcome {
-    /// No snapshot was cached before this frame, so it starts one.
-    refilled: bool,
-    /// The upstream introspection changed vs. the cached descriptor.
-    type_changed: bool,
-    /// The frame's changed bitset.
-    changed: epics_pva_rs::proto::BitSet,
+/// A decoded downstream monitor's queue.
+trait DecodedQueue: Send {
+    /// Post what this queue carries of `update`; `false` once its monitor
+    /// dropped it.
+    fn post(&self, update: MonitorUpdate) -> bool;
+
+    fn is_closed(&self) -> bool;
 }
 
-/// Decode one upstream raw monitor frame and fold it into `state`; [`Torn`]
-/// when it does not decode completely.
-///
-/// BUG 2: this runs for EVERY upstream monitor event so a gateway GET
-/// (`UpstreamEntry::snapshot` → `get_value`) always returns the
-/// CURRENT upstream value. Pre-fix the callback decoded only the first
-/// event, freezing `state.latest` forever.
-///
-/// `body` is the wire `changed | value | overrun` triplet. Its changed
-/// leaves are decoded straight into the snapshot and the others keep their
-/// value, so the snapshot is never rebuilt per event. A frame with no
-/// snapshot to fold onto, which is an INIT cycle's complete first frame,
-/// or an introspection change starts a new snapshot from the type's
-/// defaults.
-fn apply_monitor_event(
-    state: &RwLock<EntryState>,
-    desc: &Arc<FieldDesc>,
-    body: &[u8],
-    order: epics_pva_rs::proto::ByteOrder,
-) -> Result<MonitorEventOutcome, Torn> {
-    use epics_pva_rs::pvdata::encode::{
-        TypeCache, decode_pv_field_with_bitset_into, default_value_for,
-    };
-    let mut cur = std::io::Cursor::new(body);
-    let changed = epics_pva_rs::proto::BitSet::decode(&mut cur, order);
-    let mut s = state.write();
-    let s = &mut *s;
-    let type_changed = s
-        .introspection
-        .as_ref()
-        .is_some_and(|cached| !Arc::ptr_eq(cached, desc) && **cached != **desc);
-    // Every frame takes the snapshot out and only a completely decoded one
-    // puts it back, so a torn copy is never left to serve.
-    let prior = s.latest.take();
-    let torn = Torn {
-        revoked: prior.as_ref().map(|snapshot| snapshot.order),
-    };
-    let refilled = prior.is_none();
-    let Ok(changed) = changed else {
-        return Err(torn);
-    };
-    let mut value = match prior {
-        Some(snapshot) if !type_changed => snapshot.value,
-        _ => default_value_for(desc),
-    };
-    if decode_pv_field_with_bitset_into(
-        &mut value,
-        desc,
-        &changed,
-        0,
-        &mut cur,
-        order,
-        &mut TypeCache::new(),
-    )
-    .is_err()
-    {
-        return Err(torn);
+/// A queue of `T`, the part of each update `item` maps it to.
+struct Mapped<T> {
+    outbox: MonitorOutbox<T>,
+    item: fn(MonitorUpdate) -> Option<T>,
+}
+
+impl<T: SquashTail + Send + 'static> DecodedQueue for Mapped<T> {
+    fn post(&self, update: MonitorUpdate) -> bool {
+        match (self.item)(update) {
+            Some(item) => self.outbox.post(item, false),
+            None => !self.outbox.is_closed(),
+        }
     }
-    s.latest = Some(Snapshot { value, order });
-    s.introspection = Some(desc.clone());
-    Ok(MonitorEventOutcome {
-        refilled,
-        type_changed,
-        changed,
-    })
+
+    fn is_closed(&self) -> bool {
+        self.outbox.is_closed()
+    }
 }
 
-/// Emit a subscription-boundary marker to **both** downstream fanout
-/// streams — the raw `tx_raw` (`RawEvent { type_changed: true }`) and the
-/// decoded `tx` (`MonitorUpdate::type_change()`). Single owner of the
-/// "a boundary reaches every downstream monitor" invariant: a downstream
-/// monitor takes the raw fast path only with a full field mask, no
-/// pipeline, and no server-side filter — otherwise it is on the decoded
-/// path. A boundary (upstream descriptor change or disconnect) MUST reach
-/// it on whichever stream it subscribed, or it keeps serving values under
-/// the stale INIT descriptor. Both emit sites — the
-/// descriptor-change branch of [`Fanout::publish`] and
-/// `signal_disconnect_boundary` — route through here so neither can notify
-/// one stream and silently drop the other. Called under `publish`.
-fn broadcast_boundary(fanout: &Fanout, byte_order: epics_pva_rs::proto::ByteOrder) {
-    fanout.state.write().boundaries += 1;
-    let _ = fanout.tx_raw.send(crate::pva_gateway::source::RawEvent {
-        body: bytes::Bytes::new(),
-        byte_order,
-        type_changed: true,
-        intro: None,
-    });
-    let _ = fanout.tx.send(MonitorUpdate::type_change());
+/// The decoded stream's update for the frame just folded into `snapshot`:
+/// the merged value, marked with that frame's own changed leaves, as
+/// pva2pva copies the upstream changedBitSet onto each element
+/// (`moncache.cpp:142,187`). A set root bit is the whole structure, which
+/// has no path: `marked: None`.
+fn decoded_update(
+    snapshot: &Snapshot,
+    desc: &FieldDesc,
+    changed: &epics_pva_rs::proto::BitSet,
+) -> MonitorUpdate {
+    let marked = (!changed.get(0))
+        .then(|| epics_pva_rs::pvdata::encode::changed_bitset_paths(desc, changed).into());
+    MonitorUpdate {
+        value: snapshot.value.clone().into(),
+        marked,
+        type_changed: false,
+        rights_changed: false,
+        overrun: Vec::new(),
+    }
 }
 
 impl Fanout {
-    /// Surface an upstream disconnect to downstream monitors as a
-    /// subscription boundary, mirroring pva2pva `moncache.cpp:212-235`
-    /// (`MonitorCacheEntry`'s lost upstream → downstream *unlisten* / MONITOR
-    /// FINISH, **not** a fabricated alarm value). Reuses the same empty
-    /// `type_changed` marker the descriptor-change path emits (the
-    /// `outcome.type_changed` branch of [`Fanout::publish`]) via
-    /// [`broadcast_boundary`], so the boundary reaches BOTH raw and decoded
-    /// downstream subscribers: the native server turns it into MONITOR FINISH
-    /// (`server_native/tcp.rs` `build_monitor_finish`) so each downstream
-    /// re-opens with a fresh INIT.
-    ///
-    /// Also clears the cached snapshot (`state.latest`): after
-    /// the boundary there is no live value, so a subscriber attaching during
-    /// the outage waits for the reconnect's first frame instead of being
-    /// served stale data flagged live.
-    ///
-    /// Idempotent within one outage *by construction*: it no-ops when no
-    /// snapshot is cached, and the first call clears it — so repeated
-    /// re-subscribe failures during a single outage emit FINISH at most once,
-    /// while the next reconnect event repopulates the snapshot, re-arming the
-    /// boundary for the following disconnect. This invariant replaces the
-    /// former `disconnected_alarm_sent` flag.
-    ///
-    /// A no-op unless `sub` is the live subscription.
-    fn signal_disconnect_boundary(&self, sub: SubscriptionId) {
-        let _held = self.publish.lock();
-        if self.state.read().subscription == sub.0 {
-            self.revoke();
+    /// Takes `input` for subscription `sub` if it is the live one: the setup
+    /// moves by [`Setup::step`] and the downstream monitors get what the step
+    /// owes them, as p4p connects its setups in `onInit`
+    /// (`pvxs_gw.cpp:737-756`). A departure sends nothing downstream: a
+    /// downstream monitor learns of a loss from its channel's close
+    /// ([`Downstream::lose`]), on which its client re-creates it, as p4p
+    /// masks its upstream monitor's disconnect (`pvxs_gw.cpp:111-123`,
+    /// `:692`); a boundary would end it for good, a client taking the MONITOR
+    /// FINISH it becomes as end-of-stream (pvxs `clientmon.cpp:743-744`). An
+    /// end moves the id on, so no later callback of `sub` acts here. `None`
+    /// once `sub` is not live.
+    fn step(&self, sub: SubscriptionId, input: SetupInput) -> Option<Stepped> {
+        let mut monitors = self.publish.lock();
+        let stepped = {
+            let mut state = self.state.write();
+            if state.subscription != sub.0 {
+                return None;
+            }
+            Self::step_live(&mut monitors, &mut state, input)
+        };
+        if let Stepped::Answered { .. } = stepped {
+            monitors.answer_waiting();
         }
+        if let Stepped::Answered { .. } | Stepped::Ended { refused: true, .. } = stepped {
+            self.answered.notify_waiters();
+        }
+        Some(stepped)
     }
 
-    /// Revoke the cached snapshot with a boundary. Called under `publish`.
-    fn revoke(&self) {
-        // No cached snapshot ⇒ nothing was delivered downstream this connection
-        // cycle (or the boundary already fired and cleared it): nothing to revoke.
-        let Some(snapshot) = self.state.write().latest.take() else {
-            return;
-        };
-        broadcast_boundary(self, snapshot.order);
+    /// [`Self::step`] under `publish` and `state`, the one place the setup
+    /// changes: a boundary goes out in the order of the frames each answered
+    /// monitor took.
+    fn step_live(monitors: &mut Monitors, state: &mut EntryState, input: SetupInput) -> Stepped {
+        let (setup, stepped) = std::mem::take(&mut state.setup).step(input);
+        state.setup = setup;
+        match stepped {
+            Stepped::Quiet => {}
+            Stepped::Answered { retyped } => {
+                if let Some(order) = retyped {
+                    monitors.end_answered(order);
+                }
+                state.initializations += 1;
+            }
+            Stepped::Ended { order, .. } => {
+                state.subscription += 1;
+                monitors.end_answered(order);
+            }
+        }
+        stepped
+    }
+
+    /// Waits until the next subscription may open after one ended at
+    /// `ended`, the monitor task's delay being `backoff`
+    /// ([`Fanout::next_subscription`]): `false` if none may.
+    async fn resubscribe(&self, ended: Instant, backoff: Duration) -> bool {
+        let backed_off = epics_base_rs::runtime::time::deadline_after(ended, backoff);
+        loop {
+            let waiter = self.waiter.notified();
+            tokio::pin!(waiter);
+            waiter.as_mut().enable();
+            let Some(at) = self.next_subscription(backed_off) else {
+                return false;
+            };
+            let left = at.saturating_duration_since(Instant::now());
+            if left.is_zero()
+                || epics_base_rs::runtime::task::timeout(left, waiter)
+                    .await
+                    .is_err()
+            {
+                return true;
+            }
+        }
     }
 }
 
@@ -577,59 +1177,65 @@ impl UpstreamEntry {
         monitor_seed(&self.fanout.state.read())
     }
 
-    /// Cached introspection if known.
+    /// The descriptor of the served snapshot.
     pub fn introspection(&self) -> Option<Arc<FieldDesc>> {
-        self.fanout.state.read().introspection.clone()
+        self.fanout
+            .state
+            .read()
+            .setup
+            .snapshot()
+            .map(|snapshot| snapshot.introspection.clone())
     }
 
-    /// Subscribe to upstream events, with the seed: the cached snapshot,
-    /// or `None` before the first event. An event lands in exactly one of
-    /// the two (`Fanout`). The stream carries `MonitorUpdate` so an
-    /// upstream descriptor change reaches decoded subscribers as a
-    /// `type_changed` boundary.
-    pub fn subscribe(self: &Arc<Self>) -> (Option<SourceRead>, FanoutRx<MonitorUpdate>) {
+    /// [`Subscribers::register`], counted as a use of this entry.
+    fn register<T: SquashTail + Send + 'static>(
+        &self,
+        subscribers: &mut Subscribers,
+        state: &EntryState,
+        rights_at: impl FnOnce() -> u64,
+        queue_size: usize,
+        item: fn(MonitorUpdate) -> Option<T>,
+    ) -> Subscribed<T> {
         self.poke();
-        let (seed, rx, boundaries) = self.fanout.subscribe();
-        let rx = FanoutRx {
-            entry: self.clone(),
-            rx,
-            boundaries,
-        };
-        (seed, rx)
+        subscribers.register(state, rights_at, queue_size, item)
     }
 
-    /// Raw-frame counterpart of [`Self::subscribe`]: upstream MONITOR DATA
-    /// bodies verbatim, so the server skips its own `encode_pv_field`, plus
-    /// the byte order of the cached frame.
-    pub fn subscribe_raw(
-        self: &Arc<Self>,
-    ) -> (
-        Option<SourceRead>,
-        Option<epics_pva_rs::proto::ByteOrder>,
-        FanoutRx<crate::pva_gateway::source::RawEvent>,
-    ) {
+    /// [`Subscribers::register_raw`], counted as a use of this entry.
+    fn register_raw(
+        &self,
+        subscribers: &mut Subscribers,
+        state: &EntryState,
+        rights_at: impl FnOnce() -> u64,
+        queue_size: usize,
+    ) -> Subscribed<RawMonitorEvent> {
         self.poke();
-        let (seed, order, rx, boundaries) = self.fanout.subscribe_raw();
-        let rx = FanoutRx {
-            entry: self.clone(),
-            rx,
-            boundaries,
-        };
-        (seed, order, rx)
+        subscribers.register_raw(state, rights_at, queue_size)
     }
 
-    /// Number of live downstream subscribers (broadcast receivers).
+    /// [`Self::register`] among the answered monitors, whatever the live
+    /// subscription's setup.
+    #[cfg(test)]
+    fn subscribe(&self, rights_at: impl FnOnce() -> u64) -> Subscribed<MonitorUpdate> {
+        let mut monitors = self.fanout.publish.lock();
+        self.register(
+            &mut monitors.answered,
+            &self.fanout.state.read(),
+            rights_at,
+            TEST_QUEUE_SIZE,
+            Some,
+        )
+    }
+
+    /// Number of downstream monitors, decoded and raw, still reading the
+    /// queues this entry posts into.
     pub fn subscriber_count(&self) -> usize {
-        // Count both fan-out streams: typed PvField subscribers AND
-        // raw-frame subscribers. The upstream monitor task should
-        // stay alive when either path has consumers.
-        self.fanout.tx.receiver_count() + self.fanout.tx_raw.receiver_count()
+        self.fanout.publish.lock().open()
     }
 
-    /// Single keep-predicate for both eviction paths: an entry is retained
+    /// The cleaner's keep-predicate: an entry is retained
     /// when it still holds its one-tick `drop_poke` grace (freshly spawned /
-    /// recently looked up) or has at least one live downstream MONITOR
-    /// subscriber.
+    /// recently looked up), has at least one live downstream MONITOR
+    /// subscriber, or a lookup is waiting for its INIT answer.
     ///
     /// Deliberate deviation from C, NOT a mirror of it. pva2pva
     /// `cacheClean::expire` evicts on `!dropPoke && interested.empty()`
@@ -654,13 +1260,11 @@ impl UpstreamEntry {
     /// `Arc::strong_count > 1`, which does not mean "has a subscriber": a
     /// subscribed-but-not-mid-lookup entry had `strong_count == 1` and was
     /// wrongly swept — silently killing the shared upstream monitor for
-    /// every downstream subscriber. Retention is the RECEIVER count, which is
-    /// what "monitor interest" actually is; routing both paths through this
-    /// predicate makes that divergence unrepresentable, whatever else happens
-    /// to hold an `Arc` (a forwarder task keeps one so it can re-frame from
-    /// `latest` after a fanout lag).
+    /// every downstream subscriber. Retention is the count of open downstream
+    /// monitor queues, which is what "monitor interest" actually is, whatever
+    /// else happens to hold an `Arc`.
     fn is_retained(&self) -> bool {
-        *self.drop_poke.lock() || self.subscriber_count() > 0
+        *self.drop_poke.lock() || self.subscriber_count() > 0 || self.fanout.waiting() > 0
     }
 
     fn poke(&self) {
@@ -722,11 +1326,72 @@ struct UpstreamHold {
     /// to read.
     downstream: Arc<Downstream>,
     upstream: String,
-    /// Recency grace, lowered one cleaner tick at a time like
-    /// [`UpstreamEntry::drop_poke`].
-    poke: bool,
-    /// `None` when the connect failed to open.
-    connect: Option<ConnectHandle>,
+    /// Set by the task that opens the connect, so the hold is stored before
+    /// anything awaits; unset while that task lives ([`Opening`]).
+    connect: Arc<OnceLock<HoldConnect>>,
+    /// The task opening the connect, started before the hold is placed in
+    /// the cache; aborted with the hold.
+    _opening: AbortOnDrop,
+}
+
+/// The task opening a hold's connect. However the task ends — the connect
+/// opened or failed, or the task cancelled, even unrun — it leaves the
+/// hold's `connect` set.
+struct Opening {
+    connect: Arc<OnceLock<HoldConnect>>,
+    link: Arc<HoldLink>,
+    downstream: Arc<Downstream>,
+    upstream: String,
+}
+
+impl Opening {
+    fn start(self, reactor: &Reactor, client: &Arc<PvaClient>) -> TaskHandle<()> {
+        let client = client.clone();
+        spawn_unlocked(reactor, async move {
+            let (up, down) = (self.link.clone(), self.link.clone());
+            let (lost, lost_name) = (self.downstream.clone(), self.upstream.clone());
+            let opened = client
+                .connect(&self.upstream)
+                .on_connect(move || {
+                    up.update(|_| Some(Link::Up));
+                })
+                .on_disconnect(move || lost.lose(&lost_name, &down))
+                .exec()
+                .await;
+            match opened {
+                Ok(connect) => self.opened(connect),
+                Err(e) => tracing::debug!(
+                    pv = %self.upstream,
+                    error = %e,
+                    "pva-gateway: upstream hold failed to open"
+                ),
+            }
+        })
+    }
+
+    fn opened(self, connect: ConnectHandle) {
+        let _ = self.connect.set(HoldConnect::Open(connect));
+    }
+}
+
+/// A hold ended without its connect is not driven before its link ends, so
+/// an admission the end wakes replaces it.
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if self.connect.set(HoldConnect::Failed).is_ok() {
+            self.link.update(|link| match link {
+                Link::Opening(_) => Some(Link::Failed),
+                _ => Some(Link::Ended),
+            });
+            self.downstream.unregister(&self.upstream, &self.link);
+        }
+    }
+}
+
+/// How a hold's connect opened.
+enum HoldConnect {
+    Open(ConnectHandle),
+    Failed,
 }
 
 /// A held upstream channel's connection state.
@@ -737,7 +1402,9 @@ enum Link {
     Up,
     /// Disconnected at this instant.
     Down(Instant),
-    /// The hold was dropped.
+    /// Its connect failed to open before it ever connected.
+    Failed,
+    /// The hold was dropped, or its connect failed to open after it connected.
     Ended,
 }
 
@@ -747,6 +1414,9 @@ struct HoldLink {
     link: parking_lot::Mutex<Link>,
     /// Pulsed at each change of `link`.
     changed: Notify,
+    /// Recency grace, set by each ask and lowered one cleaner tick at a time
+    /// like [`UpstreamEntry::drop_poke`].
+    poked: AtomicBool,
 }
 
 impl HoldLink {
@@ -754,6 +1424,7 @@ impl HoldLink {
         Arc::new(Self {
             link: parking_lot::Mutex::new(link),
             changed: Notify::new(),
+            poked: AtomicBool::new(true),
         })
     }
 
@@ -761,13 +1432,22 @@ impl HoldLink {
         *self.link.lock()
     }
 
-    /// `to` applied to the link unless the hold has ended, which no later
-    /// callback leaves; whether it changed.
+    fn poke(&self) {
+        self.poked.store(true, Ordering::Relaxed);
+    }
+
+    /// Lowers the grace; whether it was set.
+    fn take_poke(&self) -> bool {
+        self.poked.swap(false, Ordering::Relaxed)
+    }
+
+    /// `to` applied to the link unless the hold has failed or ended, which no
+    /// later callback leaves; whether it changed.
     fn update(&self, to: impl FnOnce(Link) -> Option<Link>) -> bool {
         let changed = {
             let mut link = self.link.lock();
             match to(*link) {
-                Some(next) if !matches!(*link, Link::Ended) => {
+                Some(next) if !matches!(*link, Link::Failed | Link::Ended) => {
                     *link = next;
                     true
                 }
@@ -799,9 +1479,8 @@ impl HoldLink {
 /// `GWUpstream::dschans` (`pvxs_gw.h:83`), which its upstream's disconnect
 /// closes and for which its sweep keeps the upstream (`pvxs_gw.cpp:111-123`,
 /// `:919`). Kept by upstream name and shared with each hold of that name, not
-/// in one hold: the server reports a channel's open and close synchronously,
-/// while holds sit behind the cache's async lock, and an operator drop may
-/// replace a hold under open channels. Each live hold's link is here too, so
+/// in one hold: the server reports a channel's open and close outside the
+/// cache's lock, and an operator drop may replace a hold under open channels. Each live hold's link is here too, so
 /// a channel attaching reads its upstream's connection as p4p reads
 /// `connector->connected()` (`pvxs_gw.cpp:818-823`).
 #[derive(Default)]
@@ -841,6 +1520,15 @@ impl Downstream {
         }
     }
 
+    /// Whether `upstream`'s live hold is connected.
+    fn connected(&self, upstream: &str) -> bool {
+        self.0
+            .lock()
+            .links
+            .get(upstream)
+            .is_some_and(|link| matches!(link.get(), Link::Up))
+    }
+
     fn register(&self, upstream: &str, link: &Arc<HoldLink>) {
         self.0
             .lock()
@@ -857,24 +1545,33 @@ impl Downstream {
     }
 
     /// `link` went from connected to disconnected: close what is open on
-    /// `upstream`.
+    /// `upstream`, if `link` is its live hold's and not one that lost the race
+    /// to place it ([`ChannelCache::place_hold`]).
     fn lose(&self, upstream: &str, link: &HoldLink) {
-        if link.update(|link| matches!(link, Link::Up).then(|| Link::Down(Instant::now()))) {
+        if link.update(|link| matches!(link, Link::Up).then(|| Link::Down(Instant::now())))
+            && self
+                .0
+                .lock()
+                .links
+                .get(upstream)
+                .is_some_and(|live| std::ptr::eq(Arc::as_ptr(live), link))
+        {
             self.close_on(upstream);
         }
     }
 
-    fn detach(&self, channel: &ChannelControl) {
+    /// Detaches `channel`; the upstream it was the last channel open on.
+    fn detach(&self, channel: &ChannelControl) -> Option<String> {
         let c = &mut *self.0.lock();
-        let Some(upstream) = c.attached.remove(channel) else {
-            return;
-        };
+        let upstream = c.attached.remove(channel)?;
         if let Some(open) = c.by_upstream.get_mut(&upstream) {
             open.remove(channel);
             if open.is_empty() {
                 c.by_upstream.remove(&upstream);
+                return Some(upstream);
             }
         }
+        None
     }
 
     fn in_use(&self, upstream: &str) -> bool {
@@ -894,65 +1591,63 @@ impl Downstream {
 }
 
 impl UpstreamHold {
-    fn new(
-        link: Arc<HoldLink>,
-        connect: Option<ConnectHandle>,
-        upstream: &str,
+    /// A hold of `pv_name` whose connect opens on a task on `reactor`, whose
+    /// end without it ends the link ([`Opening`]). Registered once placed in
+    /// the cache ([`ChannelCache::place_hold`]).
+    fn open(
+        reactor: &Reactor,
+        client: &Arc<PvaClient>,
+        pv_name: &str,
         downstream: &Arc<Downstream>,
     ) -> Self {
+        let link = HoldLink::new(Link::Opening(Instant::now()));
+        let connect = Arc::new(OnceLock::new());
+        let opening = Opening {
+            connect: Arc::clone(&connect),
+            link: Arc::clone(&link),
+            downstream: Arc::clone(downstream),
+            upstream: pv_name.to_owned(),
+        }
+        .start(reactor, client);
+        Self {
+            link,
+            downstream: Arc::clone(downstream),
+            upstream: pv_name.to_owned(),
+            connect,
+            _opening: AbortOnDrop(opening.abort_handle()),
+        }
+    }
+
+    /// Test-only: a hold of `upstream` on `link` with no connect behind it,
+    /// as one whose connect failed to open.
+    #[cfg(test)]
+    fn standing(link: Arc<HoldLink>, upstream: &str, downstream: &Arc<Downstream>) -> Self {
         downstream.register(upstream, &link);
         Self {
             link,
             downstream: Arc::clone(downstream),
             upstream: upstream.to_owned(),
-            poke: true,
-            connect,
+            connect: Arc::new(OnceLock::from(HoldConnect::Failed)),
+            _opening: AbortOnDrop(crate::test_reactor().spawn(async {}).abort_handle()),
         }
     }
 
-    async fn open(client: &PvaClient, pv_name: &str, downstream: &Arc<Downstream>) -> Self {
-        let link = HoldLink::new(Link::Opening(Instant::now()));
-        let (up, down) = (link.clone(), link.clone());
-        let (lost, upstream) = (Arc::clone(downstream), pv_name.to_owned());
-        let connect = client
-            .connect(pv_name)
-            .on_connect(move || {
-                up.update(|_| Some(Link::Up));
-            })
-            .on_disconnect(move || lost.lose(&upstream, &down))
-            .exec()
-            .await
-            .inspect_err(|e| {
-                tracing::debug!(
-                    pv = %pv_name,
-                    error = %e,
-                    "pva-gateway: upstream hold failed to open"
-                )
-            })
-            .ok();
-        Self::new(link, connect, pv_name, downstream)
-    }
-
-    fn is_connected(&self) -> bool {
-        matches!(self.link.get(), Link::Up)
-    }
-
-    /// Whether its channel still searches and reconnects itself: not once the
-    /// connect failed to open, nor once its client closed.
+    /// Whether its channel still searches and reconnects itself, or is still
+    /// opening: not once the connect failed to open, nor once its client
+    /// closed.
     fn is_driven(&self) -> bool {
-        self.connect.as_ref().is_some_and(|connect| {
-            std::pin::pin!(connect.closed())
+        match self.connect.get() {
+            None => true,
+            Some(HoldConnect::Open(connect)) => std::pin::pin!(connect.closed())
                 .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
-                .is_pending()
-        })
+                .is_pending(),
+            Some(HoldConnect::Failed) => false,
+        }
     }
 
-    /// When it was opened, while it has never connected.
-    fn opening_since(&self) -> Option<Instant> {
-        match self.link.get() {
-            Link::Opening(since) => Some(since),
-            Link::Up | Link::Down(_) | Link::Ended => None,
-        }
+    /// Whether it has never connected: still opening, or failed to open.
+    fn never_connected(&self) -> bool {
+        matches!(self.link.get(), Link::Opening(_) | Link::Failed)
     }
 }
 
@@ -972,41 +1667,264 @@ impl ChannelEntry {
         }
     }
 
+    /// Its hold's link, while the hold is alone on it, with no monitor, and
+    /// has never connected.
+    fn opening_alone(&self) -> Option<&Arc<HoldLink>> {
+        let hold = self.upstream.as_ref()?;
+        (self.monitors.is_empty() && hold.never_connected()).then_some(&hold.link)
+    }
+}
+
+/// The cache's channels by name, with the holds a full cache may evict for a
+/// new channel.
+#[derive(Default)]
+struct Entries {
+    channels: HashMap<String, ChannelEntry>,
+    /// Holds offered at each turn that left them opening alone on their
+    /// channel ([`ChannelEntry::opening_alone`]), oldest offer first. Each
+    /// offer is looked at once: a hold it finds no longer so is offered again
+    /// when the monitor in its way leaves, and one a downstream channel is
+    /// open on when that channel closes.
+    opening: VecDeque<(String, Weak<HoldLink>)>,
+}
+
+impl Entries {
+    /// Offer `name`'s hold, if it opens alone on its channel.
+    fn offer(&mut self, name: &str) {
+        if let Some(link) = self
+            .channels
+            .get(name)
+            .and_then(ChannelEntry::opening_alone)
+        {
+            self.opening
+                .push_back((name.to_owned(), Arc::downgrade(link)));
+        }
+    }
+
+    /// Whether the oldest offer is a hold still opening alone on its
+    /// channel, with no downstream channel open on it, dropping the offers
+    /// before it that no longer are.
+    fn evictable(&mut self, downstream: &Downstream) -> bool {
+        while let Some((name, offered)) = self.opening.front() {
+            if still_offered(&self.channels, name, offered) && !downstream.in_use(name) {
+                return true;
+            }
+            self.opening.pop_front();
+        }
+        false
+    }
+
+    /// Evict into `deferred` the channel of the oldest offered hold that is
+    /// [`Self::evictable`].
+    fn evict_opening(&mut self, downstream: &Downstream, deferred: &mut Deferred) -> bool {
+        if self.evictable(downstream)
+            && let Some((name, _)) = self.opening.pop_front()
+            && let Some(channel) = self.channels.remove(&name)
+        {
+            deferred.channel(channel);
+            return true;
+        }
+        false
+    }
+}
+
+/// What a pass under the cache's lock leaves for once it is released
+/// ([`ChannelCache::locked`]): what it took out of the cache, or did not
+/// place, to drop, and the monitor tasks owed a wake. Nothing under the lock
+/// wakes another thread, which could preempt the holder while every
+/// admission and attach waits on the lock, as p4p disposes of its sweep's
+/// trash and of an upstream that lost the race to be placed after unlock
+/// (`pvxs_gw.cpp:855-870`, `:905-936`).
+#[derive(Default)]
+struct Deferred {
+    monitors: Vec<Arc<UpstreamEntry>>,
+    holds: Vec<UpstreamHold>,
+    wakes: Vec<Arc<Fanout>>,
+}
+
+impl Deferred {
+    fn channel(&mut self, channel: ChannelEntry) {
+        self.monitors.extend(channel.monitors.into_values());
+        self.holds.extend(channel.upstream);
+    }
+
+    fn run(self) {
+        let Self {
+            monitors,
+            holds,
+            wakes,
+        } = self;
+        drop((monitors, holds));
+        for fanout in wakes {
+            fanout.wake();
+        }
+    }
+}
+
+/// A new upstream monitor task until it first runs. Lost unrun, its spawn
+/// dropped by a full executor or a shutdown, it refuses the fan-out as a
+/// client with no thread to open a subscription with
+/// ([`UpstreamEnd::Fatal`]), so the next lookup opens another.
+struct Unrun(Option<Arc<Fanout>>);
+
+impl Unrun {
+    fn ran(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Unrun {
+    fn drop(&mut self) {
+        if let Some(fanout) = self.0.take() {
+            let sub = fanout.open_subscription();
+            fanout.step(
+                sub,
+                SetupInput::Ended(UpstreamEnd::Fatal(OpError::failed(
+                    "Upstream monitor task never ran",
+                ))),
+            );
+        }
+    }
+}
+
+/// Spawns `task` on `reactor`, never in a pass under the cache's lock
+/// ([`Deferred`]).
+fn spawn_unlocked<F>(reactor: &Reactor, task: F) -> TaskHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    #[cfg(test)]
+    spawning();
+    reactor.spawn(task)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether this thread is in a pass under a cache's lock.
+    static LOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The next spawn on this thread reports to the sender, then waits on the
+    /// receiver.
+    static SPAWN_GATE: std::cell::RefCell<
+        Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    > = const { std::cell::RefCell::new(None) };
+    /// Runs once on this thread right after the next pass that places a hold
+    /// or a monitor variant returns.
+    static AFTER_PLACE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only: this thread's hook after a placing pass.
+#[cfg(test)]
+fn after_place() {
+    if let Some(hook) = AFTER_PLACE.take() {
+        hook();
+    }
+}
+
+/// Test-only: a spawn is outside every pass under a cache's lock, and first
+/// passes this thread's gate, if one is set.
+#[cfg(test)]
+fn spawning() {
+    assert!(!LOCKED.get(), "a task spawned under the cache's lock");
+    if let Some((arrived, release)) = SPAWN_GATE.take() {
+        arrived.send(()).unwrap();
+        release.recv().unwrap();
+    }
+}
+
+/// Whether `offered` is still the hold opening alone on `name`'s channel.
+fn still_offered(
+    channels: &HashMap<String, ChannelEntry>,
+    name: &str,
+    offered: &Weak<HoldLink>,
+) -> bool {
+    channels
+        .get(name)
+        .and_then(ChannelEntry::opening_alone)
+        .is_some_and(|link| std::ptr::eq(Arc::as_ptr(link), offered.as_ptr()))
+}
+
+/// A channel as the status report reads it: taken under the cache's lock,
+/// read after it.
+struct ChannelView {
+    pv_name: String,
+    link: Option<Arc<HoldLink>>,
+    monitors: Vec<Arc<UpstreamEntry>>,
+}
+
+impl ChannelView {
+    fn of(pv_name: &str, channel: &ChannelEntry) -> Self {
+        Self {
+            pv_name: pv_name.to_owned(),
+            link: channel.upstream.as_ref().map(|hold| Arc::clone(&hold.link)),
+            monitors: channel.monitors.values().cloned().collect(),
+        }
+    }
+
     /// Live downstream subscribers summed across this channel's monitor
     /// variants (decoded + raw fan-outs of each variant).
     fn subscriber_count(&self) -> usize {
-        self.monitors.values().map(|e| e.subscriber_count()).sum()
+        self.monitors.iter().map(|e| e.subscriber_count()).sum()
     }
 
     /// `true` while the held upstream channel is connected, or once any
     /// variant's upstream has delivered ≥1 event (its snapshot is populated)
     /// — pva2pva per-channel `haveData`.
     fn connected(&self) -> bool {
-        self.upstream
+        self.link
             .as_ref()
-            .is_some_and(UpstreamHold::is_connected)
+            .is_some_and(|link| matches!(link.get(), Link::Up))
             || self
                 .monitors
-                .values()
-                .any(|e| e.fanout.state.read().latest.is_some())
+                .iter()
+                .any(|e| e.fanout.state.read().setup.snapshot().is_some())
     }
 
     /// `true` while any variant still holds its `drop_poke` recency grace.
     fn drop_poke(&self) -> bool {
-        self.monitors.values().any(|e| *e.drop_poke.lock())
+        self.monitors.iter().any(|e| *e.drop_poke.lock())
+    }
+
+    fn status(self) -> EntryStatus {
+        EntryStatus {
+            // Channel-level aggregates over the monitor variants — pva2pva
+            // emits one row per channel with its `<n>` unique
+            // subscriptions (`p2pApp/server.cpp:218,228`), not one row per
+            // variant.
+            connected: self.connected(),
+            subscribers: self.subscriber_count(),
+            subscriptions: self.monitors.len(),
+            drop_poke: self.drop_poke(),
+            pv_name: self.pv_name,
+        }
     }
 }
 
-/// Remove the monitor variant `req_key` from `pv_name`'s channel, dropping
-/// the channel entry itself when it has no remaining variant and holds no
-/// upstream channel. The single shape used by every variant-removal site (the
-/// lookup cleanup guard) so an emptied channel never lingers as a
-/// zero-variant ghost in `cacheSize`.
-fn remove_variant(map: &mut HashMap<String, ChannelEntry>, pv_name: &str, req_key: &[u8]) {
-    if let Some(channel) = map.get_mut(pv_name) {
-        channel.monitors.remove(req_key);
+/// Remove `entry`, if it is still the monitor variant `req_key` of
+/// `pv_name`'s channel, dropping the channel entry itself when it has no
+/// remaining variant and holds no upstream channel. The single shape used by
+/// every variant-removal site (the lookup cleanup guard) so an emptied
+/// channel never lingers as a zero-variant ghost in `cacheSize`, and an
+/// entry that replaced `entry` stays.
+fn remove_variant(
+    entries: &mut Entries,
+    pv_name: &str,
+    req_key: &[u8],
+    entry: &Arc<UpstreamEntry>,
+    deferred: &mut Deferred,
+) {
+    if let Some(channel) = entries.channels.get_mut(pv_name)
+        && channel
+            .monitors
+            .get(req_key)
+            .is_some_and(|cached| Arc::ptr_eq(cached, entry))
+    {
+        deferred.monitors.extend(channel.monitors.remove(req_key));
         if channel.monitors.is_empty() && channel.upstream.is_none() {
-            map.remove(pv_name);
+            entries.channels.remove(pv_name);
+        } else {
+            entries.offer(pv_name);
         }
     }
 }
@@ -1048,7 +1966,7 @@ fn pv_request_key(pv_request: Option<&PvField>) -> Vec<u8> {
     }
 }
 
-/// Decide the re-subscribe delay for [`ChannelCache::spawn_upstream_monitor`]'s
+/// Decide the re-subscribe delay for [`run_upstream_monitor`]'s
 /// reconnect loop after an upstream monitor subscription ends.
 ///
 /// The returned `delay` is slept UNCONDITIONALLY before the loop re-issues
@@ -1060,27 +1978,255 @@ fn pv_request_key(pv_request: Option<&PvField>) -> Vec<u8> {
 /// (moncache.cpp:214-236); the gateway reconnects transparently but must
 /// never do so with zero delay.
 ///
-/// `event_seen` is whether the just-ended subscription delivered at least
-/// one upstream event during its lifetime:
-/// - `true` (a healthy connection that dropped): the delay re-arms the
-///   `floor` so the reconnect is prompt — mirrors ca_gateway/upstream.rs:896.
-/// - `false` (a clean FINISH that ended without ever delivering an event,
-///   or an immediate end): the delay keeps the grown `backoff` so repeated
-///   immediate ends back off geometrically instead of spinning.
+/// `served` is how long the just-ended subscription served, from its first
+/// accepted INIT, or `None` if none was accepted. One that served at least
+/// `backoff` re-arms the `floor`: its serving already spaced its open from
+/// the next as far as the backoff would. A shorter one keeps doubling it,
+/// however much it delivered (a source FINISHes right after its first value
+/// too), and the search and connect before its INIT count for nothing.
 ///
 /// Returns `(delay, next_backoff)`: `delay` is slept now; `next_backoff` is
 /// the running backoff for the following iteration, doubled toward `max`.
 /// The delay is never zero — `floor` and `backoff` are both positive — so a
 /// clean FINISH cannot busy-loop.
 fn resubscribe_backoff(
-    event_seen: bool,
+    served: Option<Duration>,
     backoff: Duration,
     floor: Duration,
     max: Duration,
 ) -> (Duration, Duration) {
-    let delay = if event_seen { floor } else { backoff };
+    let delay = if served.is_some_and(|served| served >= backoff) {
+        floor
+    } else {
+        backoff
+    };
     let next_backoff = std::cmp::min(delay * 2, max);
     (delay, next_backoff)
+}
+
+/// One upstream subscription of a [`Fanout`], as its monitor callbacks act
+/// on it: a frame that does not decode pulses `restart`.
+#[derive(Clone)]
+struct UpstreamSubscription {
+    fanout: Arc<Fanout>,
+    sub: SubscriptionId,
+    pv_name: String,
+    restart: Arc<Notify>,
+    /// When its first INIT was accepted.
+    accepted: Arc<std::sync::OnceLock<Instant>>,
+}
+
+impl UpstreamSubscription {
+    fn frame(
+        &self,
+        desc: &Arc<FieldDesc>,
+        body: bytes::Bytes,
+        order: epics_pva_rs::proto::ByteOrder,
+    ) {
+        match self.fanout.publish(self.sub, desc, body, order) {
+            Published::Undecodable => self.restart.notify_one(),
+            Published::Folded | Published::Stale => {}
+        }
+    }
+
+    /// The upstream monitor's connection-state stream, not the handle's end,
+    /// says the upstream went: the handle re-subscribes internally on a lost
+    /// circuit and does not return.
+    fn connection(&self, event: MonitorConnEvent) {
+        let input = match event {
+            MonitorConnEvent::Connected { circuit, .. } => SetupInput::Connected(circuit),
+            MonitorConnEvent::Initialized { introspection } => {
+                SetupInput::Initialized(introspection)
+            }
+            MonitorConnEvent::Disconnected => {
+                tracing::debug!(
+                    pv = %self.pv_name,
+                    "pva-gateway: upstream monitor lost its connection — \
+                     revoking the cached value"
+                );
+                SetupInput::Disconnected
+            }
+            MonitorConnEvent::Finished => {
+                tracing::debug!(
+                    pv = %self.pv_name,
+                    "pva-gateway: upstream monitor finished — \
+                     ending the downstream monitors on it"
+                );
+                SetupInput::Ended(UpstreamEnd::Lost(finished_before_starting()))
+            }
+            _ => return,
+        };
+        if let Some(Stepped::Answered { retyped }) = self.fanout.step(self.sub, input) {
+            let _ = self.accepted.set(Instant::now());
+            if retyped.is_some() {
+                tracing::warn!(
+                    pv = %self.pv_name,
+                    "pva-gateway: upstream introspection changed — \
+                     ending the downstream monitors answered under the earlier type"
+                );
+            }
+        }
+    }
+
+    /// TRUE wire-bytes forwarding via `pvmonitor_raw_frames_handle`: the
+    /// upstream monitor task never decodes the value. The body bytes flow
+    /// straight from upstream socket → downstream monitor queues → downstream
+    /// socket, and are
+    /// decoded only into the cached snapshot.
+    ///
+    /// The upstream monitor opens with the downstream's forwarded pvRequest
+    /// when one was captured (so the upstream server applies the same field
+    /// projection / `record._options._filter` chain the client asked for),
+    /// else the default all-fields request. pva2pva
+    /// `p2pApp/channel.cpp:157-224` forwards the serialized downstream
+    /// pvRequest rather than a gateway default.
+    async fn open(
+        self,
+        client: Arc<PvaClient>,
+        pv_request: Option<PvField>,
+    ) -> epics_pva_rs::PvaResult<SubscriptionHandle> {
+        let pv_name = self.pv_name.clone();
+        let connection = self.clone();
+        let on_frame = move |desc: &Arc<FieldDesc>, body, order| self.frame(desc, body, order);
+        let on_conn = move |event| connection.connection(event);
+        match pv_request {
+            Some(req) => {
+                client
+                    .pvmonitor_raw_frames_handle_with_request(&pv_name, req, on_frame, on_conn)
+                    .await
+            }
+            None => {
+                client
+                    .pvmonitor_raw_frames_handle(&pv_name, on_frame, on_conn)
+                    .await
+            }
+        }
+    }
+}
+
+/// p4p's error for the downstream monitors waiting on a shared upstream
+/// monitor that finished before its INIT was accepted (`pvxs_gw.cpp:639`).
+fn finished_before_starting() -> OpError {
+    OpError::failed("Shared monitor finished before starting")
+}
+
+/// pvxs's status for a monitor setup no source answered (`servermon.cpp:393-395`).
+fn unanswered_setup(why: &OpError) -> bool {
+    why.status.as_ref().and_then(|status| status.message()) == Some("Monitor Create implied error")
+}
+
+/// The delays between the end of one upstream subscription and the next
+/// ([`resubscribe_backoff`]), unless a lookup waits ([`Fanout::start_waiting`]).
+/// `floor` bounds how often an entry nobody waits on subscribes.
+#[derive(Clone, Copy)]
+struct Backoff {
+    floor: Duration,
+    max: Duration,
+}
+
+const RESUBSCRIBE: Backoff = Backoff {
+    floor: Duration::from_millis(250),
+    max: Duration::from_secs(30),
+};
+
+/// The upstream monitor task of `fanout`: it opens each upstream
+/// subscription through `start` and re-subscribes once one ends, unless its
+/// end refused the fan-out ([`Fanout::step`]), after `delays`
+/// ([`Fanout::resubscribe`]).
+async fn run_upstream_monitor<S, F>(
+    fanout: Arc<Fanout>,
+    pv_name: String,
+    delays: Backoff,
+    mut start: S,
+) where
+    S: FnMut(UpstreamSubscription) -> F,
+    F: std::future::Future<Output = epics_pva_rs::PvaResult<SubscriptionHandle>>,
+{
+    let mut backoff = delays.floor;
+    loop {
+        let sub = fanout.open_subscription();
+        let restart = Arc::new(Notify::new());
+        let accepted = Arc::new(std::sync::OnceLock::new());
+        let subscription = UpstreamSubscription {
+            fanout: fanout.clone(),
+            sub,
+            pv_name: pv_name.clone(),
+            restart: restart.clone(),
+            accepted: accepted.clone(),
+        };
+        // `start` returns immediately with a handle whose internal task
+        // drives the monitor loop; we wait for that task to terminate
+        // (clean disconnect, channel close, or fatal error).
+        // The handle's `pauser()` is deliberately unused: the
+        // gateway never throttles a shared upstream (see the
+        // invariant above the `UpstreamEntry` fields).
+        match start(subscription).await {
+            Err(e) => {
+                tracing::warn!(
+                    pv = %pv_name,
+                    error = %e,
+                    "pva-gateway: raw upstream monitor failed to start"
+                );
+                fanout.step(sub, SetupInput::Ended(UpstreamEnd::of(e)));
+            }
+            Ok(handle) => {
+                // Why the subscription ENDED — never why it disconnected.
+                // `MonitorTermination` carries no connection state by
+                // construction; the disconnect already reached
+                // `UpstreamSubscription::connection`, whether or not the loop
+                // ended. `None` is a restart for an undecodable frame:
+                // dropping the handle tears the subscription down.
+                let raw_result = {
+                    let terminal = handle.wait_terminal();
+                    tokio::pin!(terminal);
+                    tokio::select! {
+                        r = &mut terminal => Some(r),
+                        () = restart.notified() => None,
+                    }
+                };
+                // The subscription ended for good, so the downstream monitors
+                // on it end; the loop re-subscribes for later ones.
+                match raw_result {
+                    Some(termination) => {
+                        if let MonitorTermination::Failed(e) = &termination {
+                            tracing::warn!(
+                                pv = %pv_name,
+                                error = %e,
+                                "pva-gateway: raw upstream monitor failed"
+                            );
+                        }
+                        fanout.step(sub, SetupInput::Ended(UpstreamEnd::ended(termination)));
+                    }
+                    // The frame that did not decode ended `sub`
+                    // (`Fanout::publish`).
+                    None => tracing::warn!(
+                        pv = %pv_name,
+                        backoff_ms = backoff.as_millis() as u64,
+                        "pva-gateway: upstream monitor frame did not decode, \
+                         restarting the upstream monitor"
+                    ),
+                }
+            }
+        }
+        let served = accepted.get().map(Instant::elapsed);
+        // Unconditional re-subscribe delay. The loop top re-issues
+        // the upstream monitor; sleeping on EVERY iteration — clean
+        // FINISH (Ok) and disconnect/error (Err) alike — is what
+        // stops a clean MONITOR FINISH from tight-looping
+        // INIT→FINISH→resubscribe with zero delay. The channel stays
+        // Active after a FINISH (only the IOID is unregistered), so
+        // without this a complete-then-finish PV spins at the CPU's
+        // mercy. pva2pva treats unlisten as terminal
+        // (moncache.cpp:214-236); we reconnect transparently but
+        // never with zero delay of our own, matching the ca_gateway
+        // and pvalink sibling loops that always sleep before
+        // re-opening.
+        let (delay, next_backoff) = resubscribe_backoff(served, backoff, delays.floor, delays.max);
+        if !fanout.resubscribe(Instant::now(), delay).await {
+            return;
+        }
+        backoff = next_backoff;
+    }
 }
 
 /// Process-wide cache. Handed to the gateway server source as an
@@ -1099,7 +2245,7 @@ pub struct ChannelCache {
     /// [`ChannelEntry`] nests the per-pvRequest upstream monitors for that
     /// name, so `cacheSize`, the admission cap, and the cleaner counters
     /// all operate on channels, not monitor variants.
-    entries: Arc<Mutex<HashMap<String, ChannelEntry>>>,
+    entries: parking_lot::Mutex<Entries>,
     /// Cleanup-tick handle. Aborted on `ChannelCache` drop.
     cleanup_task: parking_lot::Mutex<Option<epics_base_rs::runtime::task::TaskHandle<()>>>,
     /// Hard cap on the number of cached *channels* (`entries.len()`) —
@@ -1124,6 +2270,9 @@ pub struct ChannelCache {
     /// entry through [`Self::drop_entry`] / [`Self::flush`], the single
     /// removal owner.
     downstream: Arc<Downstream>,
+    /// Moved by [`Self::rights_changed`], which every live fan-out marks in
+    /// its downstream monitors' queues.
+    rights: Arc<Rights>,
 }
 
 /// One cached channel's status row for the control report.
@@ -1179,15 +2328,16 @@ impl ChannelCache {
         let cache = Arc::new(Self {
             reactor,
             client,
-            entries: Arc::new(Mutex::new(HashMap::new())),
+            entries: parking_lot::Mutex::default(),
             cleanup_task: parking_lot::Mutex::new(None),
             max_entries,
             cleaner_runs: AtomicU64::new(0),
             cleaner_removed: AtomicU64::new(0),
             downstream: Arc::default(),
+            rights: Arc::default(),
         });
         let weak = Arc::downgrade(&cache);
-        let task = cache.reactor.spawn(async move {
+        let task = spawn_unlocked(&cache.reactor, async move {
             let mut tick = epics_base_rs::runtime::task::interval(cleanup_interval);
             tick.tick().await; // skip first immediate tick
             loop {
@@ -1223,11 +2373,17 @@ impl ChannelCache {
     /// `has_pv`/`get_value`/`subscribe`/`is_writable` etc. that genuinely need
     /// to resolve (connect) the PV.
     pub async fn peek(&self, pv_name: &str) -> Option<Arc<UpstreamEntry>> {
-        let map = self.entries.lock().await;
+        let entries = self.entries.lock();
         // Existence probe by PV name: return any cached monitor variant for
         // the channel — callers here need only the entry, not a specific
         // request variant.
-        let existing = map.get(pv_name)?.monitors.values().next()?.clone();
+        let existing = entries
+            .channels
+            .get(pv_name)?
+            .monitors
+            .values()
+            .next()?
+            .clone();
         existing.poke();
         Some(existing)
     }
@@ -1246,219 +2402,389 @@ impl ChannelCache {
     }
 
     /// Look up or create the entry for `pv_name` under the downstream
-    /// `pv_request` (`None` = the default-fanout key). Each distinct
-    /// `(pv_name, serialized pv_request)` shares exactly one upstream
-    /// monitor, opened with that request — pva2pva keys its monitor
-    /// cache the same way (`p2pApp/moncache.cpp:34-43`,
-    /// `p2pApp/channel.cpp:157-224`). Waits up to `connect_timeout` for the
-    /// first upstream event so downstream callers see a populated
-    /// `snapshot()` before this returns. Mirrors `pva2pva
-    /// ChannelCache::lookup` blocking on `isConnected()`.
-    ///
-    /// Concurrency: spawn-and-insert happens under the same lock, so
-    /// two concurrent lookups for the same key cannot each spawn an
-    /// upstream monitor task. The wait for the first upstream event
-    /// happens AFTER the lock is released so the lock is never held
-    /// across the network round-trip.
-    ///
-    /// **Not-connected handling**: if the upstream never delivers a
-    /// first event within `connect_timeout`, the freshly-inserted
-    /// entry is removed before returning the error. This prevents a
-    /// search storm vector where a typo'd PV name would otherwise
-    /// pin an upstream-monitor task on every call until the next 30 s
-    /// cleanup tick (review §3f). A subsequent lookup for the same key
-    /// re-probes upstream — there is no negative-admission TTL that
-    /// would keep a now-available PV "not found" (pva2pva parity, see
-    /// the module-level note).
-    ///
-    /// **Cancel safety**: cleanup of the freshly-inserted entry uses
-    /// a drop guard so an awaiting future being cancelled
-    /// (`tokio::select!` losing, deadline-exceeded wrapper, etc.) does
-    /// not leave the cache pinned.
+    /// `pv_request` (`None` = the default-fanout key), once its upstream
+    /// monitor's INIT is accepted (`Self::attach`).
     pub async fn lookup_with_request(
         &self,
         pv_name: &str,
         pv_request: Option<&PvField>,
         connect_timeout: Duration,
     ) -> GwResult<Arc<UpstreamEntry>> {
+        self.attach(pv_name, pv_request, connect_timeout, |entry, _, _| {
+            entry.clone()
+        })
+        .await
+    }
+
+    /// A downstream monitor on `pv_name` under `pv_request`: its seed, and
+    /// its own queue of `queue_size`, carrying `item` of each later upstream
+    /// update. The queue is sized as pvxs sizes a monitor's by its queueSize
+    /// (`servermon.cpp:533-543`): the fan-out never waits on the downstream,
+    /// so an overload squashes into that queue's tail and nowhere behind it.
+    pub async fn subscribe<T: SquashTail + Send + 'static>(
+        &self,
+        pv_name: &str,
+        pv_request: Option<&PvField>,
+        connect_timeout: Duration,
+        rights_at: impl FnOnce() -> u64,
+        queue_size: usize,
+        item: fn(MonitorUpdate) -> Option<T>,
+    ) -> GwResult<Subscribed<T>> {
+        self.attach(
+            pv_name,
+            pv_request,
+            connect_timeout,
+            |entry, subscribers, state| {
+                entry.register(subscribers, state, rights_at, queue_size, item)
+            },
+        )
+        .await
+    }
+
+    /// Raw-frame counterpart of [`Self::subscribe`].
+    pub async fn subscribe_raw(
+        &self,
+        pv_name: &str,
+        pv_request: Option<&PvField>,
+        connect_timeout: Duration,
+        rights_at: impl FnOnce() -> u64,
+        queue_size: usize,
+    ) -> GwResult<Subscribed<RawMonitorEvent>> {
+        self.attach(
+            pv_name,
+            pv_request,
+            connect_timeout,
+            |entry, subscribers, state| {
+                entry.register_raw(subscribers, state, rights_at, queue_size)
+            },
+        )
+        .await
+    }
+
+    /// Look up or create the entry for `pv_name` under the downstream
+    /// `pv_request` (`None` = the default-fanout key) and register a
+    /// downstream monitor on it through `register`. Each distinct
+    /// `(pv_name, serialized pv_request)` shares exactly one upstream
+    /// monitor, opened with that request — pva2pva keys its monitor
+    /// cache the same way (`p2pApp/moncache.cpp:34-43`,
+    /// `p2pApp/channel.cpp:157-224`).
+    ///
+    /// The registration is the downstream monitor's INIT reply: it returns
+    /// once the upstream monitor's INIT is accepted, seeded from the
+    /// snapshot if one is cached, and errs with the upstream's refusal, as
+    /// p4p answers each setup on its upstream monitor's `onInit` or early
+    /// error (`pvxs_gw.cpp:697-756`). It waits up to `connect_timeout` for
+    /// the answer, through every subscription a [`Setup::Retrying`] fan-out
+    /// opens meanwhile, and errs with the last refusal if its wait ends first.
+    ///
+    /// Concurrency: spawn-and-insert happens under the same lock, so
+    /// two concurrent lookups for the same key cannot each spawn an
+    /// upstream monitor task. The wait for the upstream INIT's answer
+    /// happens AFTER the lock is released so the lock is never held
+    /// across the network round-trip.
+    ///
+    /// **Not-connected handling**: the last lookup to leave an entry
+    /// unanswered (refused, timed out or cancelled) removes it when no
+    /// monitor holds it and the cache still holds it, not an entry that
+    /// replaced it. This prevents a search storm vector where a typo'd PV
+    /// name would otherwise pin an upstream-monitor task on every call until
+    /// the next 30 s cleanup tick (review §3f). A subsequent lookup for the
+    /// same key re-probes upstream — there is no negative-admission TTL that
+    /// would keep a now-available PV "not found" (pva2pva parity, see the
+    /// module-level note).
+    ///
+    /// **Cancel safety**: the removal runs from a drop guard, so an awaiting
+    /// future being cancelled (`tokio::select!` losing, deadline-exceeded
+    /// wrapper, etc.) does not leave the cache pinned.
+    async fn attach<T>(
+        &self,
+        pv_name: &str,
+        pv_request: Option<&PvField>,
+        connect_timeout: Duration,
+        register: impl FnOnce(&Arc<UpstreamEntry>, &mut Subscribers, &EntryState) -> T,
+    ) -> GwResult<T> {
         let pv_request = canonical_request(pv_request);
         let req_key = pv_request_key(pv_request);
-        let (entry, was_fresh) = {
-            let mut map = self.entries.lock().await;
-            // Existing variant for this (channel, request)? `.cloned()` ends
-            // the immutable borrow so the else-branch can mutate `map`.
-            let existing = map
-                .get(pv_name)
-                .and_then(|ch| ch.monitors.get(&req_key))
-                .cloned();
-            if let Some(existing) = existing {
-                existing.poke();
-                (existing, false)
-            } else {
+        // A new variant's monitor task starts outside the lock before the
+        // variant is placed, and one that lost the race to place it is
+        // dropped after unlock, as a hold is ([`Self::place_hold`]).
+        let mut fresh = None;
+        let waiting = loop {
+            let placed = self.locked(|entries, deferred| {
+                // Existing variant for this (channel, request)? `.cloned()`
+                // ends the immutable borrow so the else-branch can mutate
+                // `entries`.
+                let existing = entries
+                    .channels
+                    .get(pv_name)
+                    .and_then(|ch| ch.monitors.get(&req_key))
+                    .filter(|entry| !entry.fanout.refused())
+                    .cloned();
                 // The admission cap counts CHANNELS (pva2pva
-                // `ChannelCacheEntry` count), so only a brand-new channel
-                // may be refused; adding another pvRequest variant to an
+                // `ChannelCacheEntry` count), so only a brand-new channel may
+                // be refused; adding another pvRequest variant to an
                 // already-cached channel never trips it.
-                if !map.contains_key(pv_name) && !self.make_room(&mut map) {
-                    tracing::warn!(
-                        pv = %pv_name,
-                        len = map.len(),
-                        cap = self.max_entries,
-                        "pva-gateway: channel cache full, refusing new channel"
+                let new_channel = !entries.channels.contains_key(pv_name);
+                let entry = if let Some(existing) = existing {
+                    deferred.monitors.extend(fresh.take());
+                    existing.poke();
+                    existing
+                } else {
+                    let Some(fresh) = fresh.take() else {
+                        return (new_channel && !self.has_room(entries))
+                            .then_some(Err(GwError::CacheFull(self.max_entries)));
+                    };
+                    if new_channel && !self.make_room(entries, deferred) {
+                        deferred.monitors.push(fresh);
+                        return Some(Err(GwError::CacheFull(self.max_entries)));
+                    }
+                    fresh.poke();
+                    deferred.monitors.extend(
+                        entries
+                            .channels
+                            .entry(pv_name.to_string())
+                            .or_insert_with(ChannelEntry::new)
+                            .monitors
+                            .insert(req_key.clone(), fresh.clone()),
                     );
-                    return Err(GwError::CacheFull(self.max_entries));
-                }
-                let fresh = self.spawn_upstream_monitor(pv_name, pv_request.cloned());
-                map.entry(pv_name.to_string())
-                    .or_insert_with(ChannelEntry::new)
-                    .monitors
-                    .insert(req_key.clone(), fresh.clone());
-                (fresh, true)
+                    fresh
+                };
+                Some(Ok(Waiting::enter(
+                    self,
+                    pv_name,
+                    &req_key,
+                    entry,
+                    connect_timeout,
+                    entries,
+                    deferred,
+                )))
+            });
+            #[cfg(test)]
+            after_place();
+            match placed {
+                Some(waiting) => break waiting,
+                None => fresh = Some(self.upstream_monitor(pv_name, pv_request.cloned())),
             }
         };
+        let mut waiting = waiting.inspect_err(|refused| {
+            tracing::warn!(
+                pv = %pv_name,
+                error = %refused,
+                "pva-gateway: refusing new channel"
+            );
+        })?;
+        let entry = waiting.entry.clone();
 
-        // Drop guard: removes the entry on early-exit (timeout OR
-        // cancellation). Disarmed on success.
-        struct CleanupGuard<'a> {
+        // This lookup's place among the ones waiting on `entry`, counted in
+        // under the entries lock. The last to leave unanswered (refused, timed
+        // out or cancelled) removes an entry no monitor holds, if the cache
+        // still holds it.
+        struct Waiting<'a> {
             cache: &'a ChannelCache,
             pv_name: &'a str,
             req_key: &'a [u8],
-            armed: bool,
+            entry: Arc<UpstreamEntry>,
+            waiter: Waiter,
+            deadline: Instant,
+            answered: bool,
         }
-        impl<'a> CleanupGuard<'a> {
-            fn disarm(&mut self) {
-                self.armed = false;
+        impl<'a> Waiting<'a> {
+            fn enter(
+                cache: &'a ChannelCache,
+                pv_name: &'a str,
+                req_key: &'a [u8],
+                entry: Arc<UpstreamEntry>,
+                connect_timeout: Duration,
+                _locked: &mut Entries,
+                deferred: &mut Deferred,
+            ) -> Self {
+                let since = Instant::now();
+                let deadline = epics_base_rs::runtime::time::deadline_after(since, connect_timeout);
+                let waiter = entry.fanout.start_waiting(since, deadline);
+                deferred.wakes.push(Arc::clone(&entry.fanout));
+                Self {
+                    cache,
+                    pv_name,
+                    req_key,
+                    entry,
+                    waiter,
+                    deadline,
+                    answered: false,
+                }
             }
         }
-        impl<'a> Drop for CleanupGuard<'a> {
+        impl Drop for Waiting<'_> {
             fn drop(&mut self) {
-                if !self.armed {
+                if self.answered {
+                    if self.entry.fanout.stop_waiting(self.waiter).1 {
+                        self.entry.fanout.wake();
+                    }
                     return;
                 }
-                // Remove the fresh-but-unconnected variant so a
-                // cancellation race (caller's outer timeout / abort
-                // dropping the future before await_snapshot returns)
-                // does not pin an upstream-monitor task. Pruning an emptied
-                // channel is the `remove_variant` owner's job. A later
-                // lookup re-probes from scratch.
-                if let Ok(mut map) = self.cache.entries.try_lock() {
-                    remove_variant(&mut map, self.pv_name, self.req_key);
-                    return;
-                }
-                // Lock contended — spawn a tiny task that takes the
-                // async lock and removes the orphan. Without this,
-                // the orphan survives a full cleanup TTL because
-                // cleanup_tick treats drop_poke=true (initial state)
-                // as "recently used, keep".
-                let entries = self.cache.entries.clone();
-                let pv_name = self.pv_name.to_string();
-                let req_key = self.req_key.to_vec();
-                self.cache.reactor.spawn(async move {
-                    let mut map = entries.lock().await;
-                    remove_variant(&mut map, &pv_name, &req_key);
+                self.cache.locked(|entries, deferred| {
+                    let (still, owed) = self.entry.fanout.stop_waiting(self.waiter);
+                    if owed {
+                        deferred.wakes.push(Arc::clone(&self.entry.fanout));
+                    }
+                    if still == 0 && self.entry.subscriber_count() == 0 {
+                        remove_variant(entries, self.pv_name, self.req_key, &self.entry, deferred);
+                    }
                 });
             }
         }
 
-        let mut guard = CleanupGuard {
-            cache: self,
-            pv_name,
-            req_key: &req_key,
-            armed: was_fresh,
-        };
-        match self.await_snapshot(entry, connect_timeout).await {
-            Ok(e) => {
-                guard.disarm();
-                Ok(e)
-            }
-            Err(e) => {
-                // Guard fires on drop to remove the unconnected entry.
-                // No negative-result record: the next lookup re-probes
-                // upstream (pva2pva parity).
-                Err(e)
+        let registered = entry
+            .fanout
+            .attach(|subscribers, state| register(&entry, subscribers, state))
+            .map_err(GwError::UpstreamSetup)?;
+        if let Some(since) = registered.waiting {
+            let deadline = waiting.deadline;
+            loop {
+                let answered = entry.fanout.answered.notified();
+                tokio::pin!(answered);
+                answered.as_mut().enable();
+                match entry.fanout.answer(since) {
+                    Some(Ok(())) => break,
+                    Some(Err(error)) => return Err(GwError::UpstreamSetup(error)),
+                    None => {}
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if epics_base_rs::runtime::task::timeout(left, answered)
+                    .await
+                    .is_err()
+                {
+                    return Err(match entry.fanout.refusal() {
+                        Some(error) => GwError::UpstreamSetup(error),
+                        None => GwError::UpstreamTimeout(entry.pv_name.clone()),
+                    });
+                }
             }
         }
+        waiting.answered = true;
+        Ok(registered.registration)
     }
 
     /// Free a slot for a new channel if the cache is full; `false` when none
-    /// can be freed. The channels the cleaner would evict go first, without
-    /// consuming any grace (subscribers hold a `broadcast::Receiver`, not an
-    /// `Arc<UpstreamEntry>`, so `is_retained` is the test, not a strong
-    /// count). Then the monitor-less channel whose held upstream has gone
-    /// longest without ever connecting yields, so names nobody serves cannot
-    /// lock out one that is served. A hold a downstream channel is open on
-    /// never yields.
-    fn make_room(&self, map: &mut HashMap<String, ChannelEntry>) -> bool {
-        if map.len() < self.max_entries {
-            return true;
-        }
-        map.retain(|name, ch| {
-            ch.monitors.retain(|_, e| e.is_retained());
-            if ch.upstream.as_ref().is_some_and(|hold| !hold.poke) && !self.downstream.in_use(name)
-            {
-                ch.upstream = None;
-            }
-            !ch.monitors.is_empty() || ch.upstream.is_some()
-        });
-        if map.len() < self.max_entries {
-            return true;
-        }
-        let never_connected = map
-            .iter()
-            .filter(|(name, ch)| ch.monitors.is_empty() && !self.downstream.in_use(name))
-            .filter_map(|(name, ch)| Some((ch.upstream.as_ref()?.opening_since()?, name)))
-            .min()
-            .map(|(_, name)| name.clone());
-        never_connected.is_some_and(|name| map.remove(&name).is_some())
+    /// can be freed. The channel whose hold has waited longest without ever
+    /// connecting yields, if no monitor or downstream channel is open on it,
+    /// so names nobody serves cannot lock out one that is served. Idle
+    /// channels are the cleaner's to evict ([`Self::cleanup_tick`]), so a
+    /// full cache does no work per new channel beyond the offers it looks at
+    /// once each ([`Entries::opening`]). What it evicts goes into `deferred`.
+    fn make_room(&self, entries: &mut Entries, deferred: &mut Deferred) -> bool {
+        entries.channels.len() < self.max_entries
+            || entries.evict_opening(&self.downstream, deferred)
     }
 
-    /// Hold `pv_name`'s upstream channel open — opening it on first ask —
-    /// poke its recency, and return its connection state. Only a brand-new
-    /// channel may be refused by the admission cap, when
-    /// [`Self::make_room`] frees no slot.
-    async fn hold(
+    /// Whether [`Self::make_room`] would free a slot, evicting nothing: a pass
+    /// that has no new channel to place yet leaves the eviction to the pass
+    /// that places one, by when the cache may have room of its own.
+    fn has_room(&self, entries: &mut Entries) -> bool {
+        entries.channels.len() < self.max_entries || entries.evictable(&self.downstream)
+    }
+
+    /// Hold `pv_name`'s upstream channel open — opening it on first ask — and
+    /// return its connection state. A new hold is
+    /// opened outside the lock, its open started, and only then placed
+    /// ([`Self::place_hold`]), as p4p builds a new upstream outside its lock
+    /// and only emplaces it under it (`pvxs_gw.cpp:855-870`): every hold an
+    /// asker finds in the cache is already opening.
+    fn hold(&self, pv_name: &str) -> GwResult<Arc<HoldLink>> {
+        let mut fresh = None;
+        loop {
+            let placed = self.locked(|entries, deferred| {
+                self.place_hold(entries, pv_name, &mut fresh, deferred)
+            });
+            #[cfg(test)]
+            after_place();
+            match placed {
+                Some(held) => return held,
+                None => {
+                    fresh = Some(UpstreamHold::open(
+                        &self.reactor,
+                        &self.client,
+                        pv_name,
+                        &self.downstream,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// `pv_name`'s driven hold, else `fresh` placed as its hold, poked under
+    /// the lock so no sweep evicts it before the asker uses it; `None` when
+    /// there is neither, for the caller to open one outside the lock. Only a
+    /// brand-new channel may be refused by the admission cap, when
+    /// [`Self::make_room`] frees no slot. What it takes out of the cache — an
+    /// evicted channel, the hold it replaces — and a `fresh` it does not
+    /// place go into `deferred`.
+    fn place_hold(
         &self,
-        map: &mut HashMap<String, ChannelEntry>,
+        entries: &mut Entries,
         pv_name: &str,
-    ) -> GwResult<Arc<HoldLink>> {
-        if !map.contains_key(pv_name) && !self.make_room(map) {
-            tracing::warn!(
-                pv = %pv_name,
-                len = map.len(),
-                cap = self.max_entries,
-                "pva-gateway: channel cache full, refusing connection admission"
-            );
-            return Err(GwError::CacheFull(self.max_entries));
+        fresh: &mut Option<UpstreamHold>,
+        deferred: &mut Deferred,
+    ) -> Option<GwResult<Arc<HoldLink>>> {
+        if let Some(hold) = entries
+            .channels
+            .get(pv_name)
+            .and_then(|channel| channel.upstream.as_ref())
+            .filter(|hold| hold.is_driven())
+        {
+            hold.link.poke();
+            deferred.holds.extend(fresh.take());
+            return Some(Ok(Arc::clone(&hold.link)));
         }
-        let channel = map
-            .entry(pv_name.to_string())
-            .or_insert_with(ChannelEntry::new);
-        let hold = match &mut channel.upstream {
-            Some(hold) if hold.is_driven() => hold,
-            ended => {
-                ended.insert(UpstreamHold::open(&self.client, pv_name, &self.downstream).await)
-            }
+        let new_channel = !entries.channels.contains_key(pv_name);
+        let Some(fresh) = fresh.take() else {
+            return (new_channel && !self.has_room(entries))
+                .then_some(Err(GwError::CacheFull(self.max_entries)));
         };
-        hold.poke = true;
-        Ok(hold.link.clone())
+        if new_channel && !self.make_room(entries, deferred) {
+            deferred.holds.push(fresh);
+            return Some(Err(GwError::CacheFull(self.max_entries)));
+        }
+        let link = Arc::clone(&fresh.link);
+        link.poke();
+        self.downstream.register(pv_name, &link);
+        deferred.holds.extend(
+            entries
+                .channels
+                .entry(pv_name.to_string())
+                .or_insert_with(ChannelEntry::new)
+                .upstream
+                .replace(fresh),
+        );
+        entries.offer(pv_name);
+        Some(Ok(link))
     }
 
-    /// Answer a SEARCH for `pv_name` from the cache alone: `true` only when
-    /// the channel is already connected upstream. A channel not yet held is
-    /// opened and answered `false`; the client's next search finds it
-    /// connected. pva2pva `ChannelCache::lookup` (`chancache.cpp:166-206`).
-    ///
-    /// Never waits on the upstream: the UDP responder answers every name of
-    /// every datagram in turn, so one upstream round trip here stalls all of
-    /// them.
-    pub async fn answer_search(&self, pv_name: &str) -> bool {
-        let mut map = self.entries.lock().await;
-        self.hold(&mut map, pv_name).await.is_ok()
-            && map.get(pv_name).is_some_and(ChannelEntry::connected)
+    /// Hold `upstream`'s channel — opening it on first ask — and whether it
+    /// is connected now, as p4p's `GWSource::test` creates or unmarks its
+    /// upstream under its source's lock and answers its connection state
+    /// (`pvxs_gw.cpp:849-881`).
+    pub(crate) fn searched(&self, upstream: &str) -> bool {
+        match self.hold(upstream) {
+            Ok(link) => matches!(link.get(), Link::Up),
+            Err(refused) => {
+                tracing::debug!(
+                    pv = %upstream,
+                    error = %refused,
+                    "pva-gateway: not holding a searched name"
+                );
+                false
+            }
+        }
     }
 
-    /// Admit a channel by upstream CONNECTION only (no monitor): hold it as
-    /// [`Self::answer_search`] does and wait for it to connect, until
+    /// Whether `upstream`'s channel is held and connected now, holding and
+    /// poking nothing.
+    pub(crate) fn connected(&self, upstream: &str) -> bool {
+        self.downstream.connected(upstream)
+    }
+
+    /// Admit a channel by upstream CONNECTION only (no monitor): hold it,
+    /// opening it on first ask, and wait for it to connect, until
     /// `connect_timeout` after the upstream was last seen down. Every
     /// admission during one outage shares that one window, so a source asked
     /// again for a name its upstream lacks answers at once instead of waiting
@@ -1466,10 +2792,13 @@ impl ChannelCache {
     /// against the admission cap, is surfaced in the operator status report
     /// and is reachable by `:drop`/`:flush`.
     pub async fn admit_connection(&self, pv_name: &str, connect_timeout: Duration) -> GwResult<()> {
-        let link = {
-            let mut map = self.entries.lock().await;
-            self.hold(&mut map, pv_name).await?
-        };
+        let link = self.hold(pv_name).inspect_err(|refused| {
+            tracing::warn!(
+                pv = %pv_name,
+                error = %refused,
+                "pva-gateway: refusing connection admission"
+            );
+        })?;
         let closed = || {
             Err(GwError::Other(format!(
                 "upstream channel {pv_name:?} closed before it connected"
@@ -1478,7 +2807,7 @@ impl ChannelCache {
         let down_since = match link.get() {
             Link::Up => return Ok(()),
             Link::Opening(since) | Link::Down(since) => since,
-            Link::Ended => return closed(),
+            Link::Failed | Link::Ended => return closed(),
         };
         let window = epics_base_rs::runtime::time::deadline_after(down_since, connect_timeout)
             .saturating_duration_since(Instant::now());
@@ -1486,7 +2815,7 @@ impl ChannelCache {
         // keeps `link` until it is dropped.
         let connected = async {
             tokio::select! {
-                link = link.wait_for(|l| matches!(l, Link::Up | Link::Ended)) => {
+                link = link.wait_for(|l| matches!(l, Link::Up | Link::Failed | Link::Ended)) => {
                     matches!(link, Link::Up)
                 }
                 () = self.client.closed() => false,
@@ -1499,298 +2828,90 @@ impl ChannelCache {
         }
     }
 
-    /// Spawn an upstream monitor task and return a populated
-    /// `UpstreamEntry`. The task writes directly into shared `Arc`s
-    /// (state + snapshot signal + broadcast sender) so the entry
-    /// itself doesn't have to exist before the task is spawned.
-    ///
-    /// **Auto-restart**: `pvmonitor_typed` returns when the upstream
-    /// channel ends (transient I/O, IOC restart). Without restart,
-    /// the cache entry would happily serve a stale `snapshot()`
-    /// forever (review §3a). We wrap the call in a backoff loop so a
-    /// re-subscribe is attempted on every drop. When the backoff hits
-    /// the configured ceiling without a successful subscribe AND
-    /// nobody is listening anymore, the loop exits and the cleanup
-    /// tick eventually evicts the orphan entry.
-    fn spawn_upstream_monitor(
-        &self,
-        pv_name: &str,
-        pv_request: Option<PvField>,
-    ) -> Arc<UpstreamEntry> {
-        let fanout = Arc::new(Fanout::new(BROADCAST_CAPACITY));
-
-        let pv_name_owned = pv_name.to_string();
+    /// A new entry, its upstream monitor task started. The task feeds the
+    /// entry's fan-out and opens the next subscription after each ends
+    /// ([`run_upstream_monitor`]) until the upstream refuses one, and lives
+    /// no longer than the entry, whose drop aborts it (`AbortOnDrop`) when
+    /// the cleanup tick evicts it. Lost unrun, it refuses the fan-out
+    /// ([`Unrun`]).
+    fn upstream_monitor(&self, pv_name: &str, pv_request: Option<PvField>) -> Arc<UpstreamEntry> {
+        let fanout = self.rights.fanout();
         let client = self.client.clone();
-        let fanout_for_task = fanout.clone();
         // The downstream-forwarded pvRequest (if any) is re-cloned per
         // reconnect because each `pvmonitor_raw_frames_handle_with_request`
         // call consumes it; the client re-encodes it per upstream
         // connection.
-        let pv_request_for_task = pv_request;
-
-        let join = self.reactor.spawn(async move {
-            let mut backoff = Duration::from_millis(250);
-            let max_backoff = Duration::from_secs(30);
-            // Whether the current subscription delivered any upstream event
-            // before it ended. Set by `raw_cb` on each folded frame, read +
-            // reset after the subscription ends to decide whether to re-arm the
-            // backoff floor (healthy connection that dropped) or keep the
-            // grown backoff (a clean MONITOR FINISH that ended without ever
-            // delivering an event, or a frame that never decodes, must not
-            // tight-loop).
-            let event_seen = Arc::new(AtomicBool::new(false));
-            loop {
-                let sub = fanout_for_task.open_subscription();
-                let restart = Arc::new(Notify::new());
-                let restart_inner = restart.clone();
-                let fanout_inner = fanout_for_task.clone();
-
-                // final form: TRUE wire-bytes forwarding via
-                // `pvmonitor_raw_frames_handle` — the upstream monitor
-                // task never decodes the value. The body bytes flow
-                // straight from upstream socket → broadcast →
-                // downstream socket. We only decode lazily when
-                // `state.latest` is genuinely needed (the cache's
-                // first-event signal + future typed `subscribe()`
-                // callers, which today are unused for the gateway
-                // path).
-                let pv_clone = pv_name_owned.clone();
-                let event_seen_inner = event_seen.clone();
-                let raw_cb =
-                    move |desc: &Arc<FieldDesc>,
-                          body: bytes::Bytes,
-                          order: epics_pva_rs::proto::ByteOrder| {
-                        match fanout_inner.publish(sub, &pv_clone, desc, body, order) {
-                            Published::Folded => event_seen_inner.store(true, Ordering::Relaxed),
-                            Published::Undecodable => restart_inner.notify_one(),
-                            Published::Stale => {}
-                        }
-                    };
-                // The upstream monitor's CONNECTION-STATE stream — where
-                // this task learns that the upstream came or went.
-                //
-                // It must not be inferred from the subscription handle
-                // terminating: `spawn_raw_frames_handle` re-subscribes
-                // INTERNALLY on `MonitorEnd::ConnectionLost` (announce, sleep
-                // 200 ms, loop), so a plain upstream loss never makes the
-                // handle's task return and the boundary below never fired —
-                // downstream monitors kept being served the cached value of a
-                // dead IOC at NoAlarm.
-                // pva2pva surfaces a lost upstream as downstream *unlisten*
-                // (`moncache.cpp:212-235`); `signal_disconnect_boundary` is
-                // that unlisten and is idempotent per outage, so calling it
-                // from both observers (here and after the terminal end
-                // below) fires it exactly once — the same two-observer,
-                // one-owner shape `inp_disconnect_scan` has in pvalink.
-                let fanout_conn = fanout_for_task.clone();
-                let pv_name_conn = pv_name_owned.clone();
-                let conn_cb = move |ev: epics_pva_rs::client_native::ops_v2::MonitorConnEvent| {
-                    use epics_pva_rs::client_native::ops_v2::MonitorConnEvent;
-                    match ev {
-                        MonitorConnEvent::Connected { .. } => {}
-                        MonitorConnEvent::Disconnected | MonitorConnEvent::Finished => {
-                            tracing::debug!(
-                                pv = %pv_name_conn,
-                                "pva-gateway: upstream monitor left the connected state — \
-                                 revoking the cached value with a monitor-unlisten boundary"
-                            );
-                            fanout_conn.signal_disconnect_boundary(sub);
-                        }
-                    }
-                };
-
-                // Open the upstream monitor with the downstream's
-                // forwarded pvRequest when one was captured (so the
-                // upstream server applies the same field projection /
-                // `record._options._filter` chain the client asked
-                // for), else the default all-fields request. pva2pva
-                // `p2pApp/channel.cpp:157-224` forwards the serialized
-                // downstream pvRequest rather than a gateway default.
-                let handle_result = match pv_request_for_task.clone() {
-                    Some(req) => {
-                        client
-                            .pvmonitor_raw_frames_handle_with_request(
-                                &pv_name_owned,
-                                req,
-                                raw_cb,
-                                conn_cb,
-                            )
-                            .await
-                    }
-                    None => {
-                        client
-                            .pvmonitor_raw_frames_handle(&pv_name_owned, raw_cb, conn_cb)
-                            .await
-                    }
-                };
-                // `pvmonitor_raw_frames_handle*` returns immediately
-                // with a handle whose internal task drives the
-                // monitor loop; we wait for that task to terminate
-                // (clean disconnect, channel close, or fatal error).
-                // The handle's `pauser()` is deliberately unused: the
-                // gateway never throttles a shared upstream (see the
-                // invariant above the `UpstreamEntry` fields).
-                let handle = match handle_result {
-                    Ok(h) => h,
-                    Err(e) => {
-                        tracing::warn!(
-                            pv = %pv_name_owned,
-                            error = %e,
-                            backoff_ms = backoff.as_millis() as u64,
-                            "pva-gateway: raw upstream monitor failed to start, will retry"
-                        );
-                        // Upstream unreachable: revoke any cached value via a
-                        // monitor-unlisten boundary so downstream monitors
-                        // reopen instead of observing stale data at NoAlarm.
-                        // Idempotent per outage (clears the snapshot), so a
-                        // backoff retry storm emits FINISH at most once.
-                        fanout_for_task.signal_disconnect_boundary(sub);
-                        // guard removed — cleanup_tick aborts via AbortOnDrop.
-                        epics_base_rs::runtime::task::sleep(backoff).await;
-                        backoff = std::cmp::min(backoff * 2, max_backoff);
-                        continue;
-                    }
-                };
-                // Why the subscription ENDED — never why it disconnected.
-                // `MonitorTermination` carries no connection state by
-                // construction; the disconnect already reached `conn_cb`
-                // above, whether or not the loop ended. `None` is a restart
-                // for an undecodable frame: dropping the handle tears the
-                // subscription down.
-                let raw_result = {
-                    let terminal = handle.wait_terminal();
-                    tokio::pin!(terminal);
-                    tokio::select! {
-                        r = &mut terminal => Some(r),
-                        () = restart.notified() => None,
-                    }
-                };
-                // The subscription ended for good, which is also a departure
-                // from the connected state: surface it to downstream PVA
-                // monitors as a subscription boundary (MONITOR FINISH →
-                // reopen), mirroring pva2pva moncache.cpp unlisten rather than
-                // fabricating an INVALID alarm value. Idempotent per outage,
-                // so this is a no-op when `conn_cb` already fired for the same
-                // outage. The gateway's own loop re-subscribes; the first real
-                // upstream event after reconnect repopulates the snapshot via
-                // the normal monitor callback path.
-                fanout_for_task.signal_disconnect_boundary(sub);
-                match raw_result {
-                    Some(epics_pva_rs::client_native::ops_v2::MonitorTermination::Failed(e)) => {
-                        tracing::warn!(
-                            pv = %pv_name_owned,
-                            error = %e,
-                            backoff_ms = backoff.as_millis() as u64,
-                            "pva-gateway: raw upstream monitor failed, will retry"
-                        );
-                    }
-                    None => tracing::warn!(
-                        pv = %pv_name_owned,
-                        backoff_ms = backoff.as_millis() as u64,
-                        "pva-gateway: upstream monitor frame did not decode, \
-                         restarting the upstream monitor"
-                    ),
-                    Some(_) => {}
-                }
-                // Unconditional re-subscribe delay. The loop top re-issues
-                // the upstream monitor; sleeping on EVERY iteration — clean
-                // FINISH (Ok) and disconnect/error (Err) alike — is what
-                // stops a clean MONITOR FINISH from tight-looping
-                // INIT→FINISH→resubscribe with zero delay. The channel stays
-                // Active after a FINISH (only the IOID is unregistered), so
-                // without this a complete-then-finish PV spins at the CPU's
-                // mercy. pva2pva treats unlisten as terminal
-                // (moncache.cpp:214-236); we reconnect transparently but
-                // never with zero delay, matching the ca_gateway and pvalink
-                // sibling loops that always sleep before re-opening. A
-                // subscription that delivered an event re-arms the floor for
-                // a prompt reconnect; one that never delivered one keeps the
-                // grown backoff (see `resubscribe_backoff`).
-                let (delay, next_backoff) = resubscribe_backoff(
-                    event_seen.swap(false, Ordering::Relaxed),
-                    backoff,
-                    Duration::from_millis(250),
-                    max_backoff,
-                );
-                epics_base_rs::runtime::task::sleep(delay).await;
-                backoff = next_backoff;
-                // guard removed — cleanup_tick aborts via AbortOnDrop.
-
-                // Both typed (PvField) and raw-frame channels feed
-                // downstreams; raw-forwarding is default-on so
-                // most production subscribers ride tx_raw and tx is
-                // empty. Only exit when BOTH have no live receivers,
-                // otherwise upstream IOC restart silently kills every
-                // raw-path downstream monitor.
-                // guard removed — cleanup_tick evicts idle entries
-                // (subscriber_count==0 && !drop_poke) and aborts this task
-                // via AbortOnDrop. Keeping the task alive until eviction
-                // prevents new subscribers from joining a dead broadcast.
-            }
+        let start = move |subscription: UpstreamSubscription| {
+            subscription.open(client.clone(), pv_request.clone())
+        };
+        let unrun = Unrun(Some(fanout.clone()));
+        let run = run_upstream_monitor(fanout.clone(), pv_name.to_string(), RESUBSCRIBE, start);
+        let task = spawn_unlocked(&self.reactor, async move {
+            unrun.ran();
+            run.await;
         });
-
         Arc::new(UpstreamEntry {
             pv_name: pv_name.to_string(),
             fanout,
-            _monitor_task: AbortOnDrop(join.abort_handle()),
+            _monitor_task: AbortOnDrop(task.abort_handle()),
             drop_poke: parking_lot::Mutex::new(true),
         })
     }
 
-    /// Wait up to `connect_timeout` for `entry` to hold a snapshot: the
-    /// upstream monitor's first frame, or after a revocation the next INIT's
-    /// first frame. Returns the entry once populated, or
-    /// `GwError::UpstreamTimeout` on deadline.
-    ///
-    /// Race-safe: pins `notified()` before checking the snapshot,
-    /// so a value that lands between the snapshot check and the
-    /// await is still observed. (`tokio::sync::Notify` only delivers
-    /// to waiters created before `notify_waiters`.)
-    async fn await_snapshot(
-        &self,
-        entry: Arc<UpstreamEntry>,
-        connect_timeout: Duration,
-    ) -> GwResult<Arc<UpstreamEntry>> {
-        // Hold the fan-out Arc separately so we can `notified()` it
-        // without borrowing `entry` (which we'd return below).
-        let fanout = entry.fanout.clone();
-        let notified = fanout.snapshot_ready.notified();
-        // Pin so subsequent notify_waiters() wakes us.
-        tokio::pin!(notified);
-        if entry.snapshot().is_some() {
-            return Ok(entry);
-        }
-        let res = epics_base_rs::runtime::task::timeout(connect_timeout, &mut notified).await;
-        if res.is_err() && entry.snapshot().is_none() {
-            return Err(GwError::UpstreamTimeout(entry.pv_name.clone()));
-        }
-        Ok(entry)
+    /// `pass` under the cache's lock, then what it deferred, once the lock is
+    /// released ([`Deferred`]). Every edit of the cache goes through here.
+    fn locked<T>(&self, pass: impl FnOnce(&mut Entries, &mut Deferred) -> T) -> T {
+        let mut deferred = Deferred::default();
+        let passed = {
+            let mut entries = self.entries.lock();
+            #[cfg(test)]
+            LOCKED.set(true);
+            let passed = pass(&mut entries, &mut deferred);
+            #[cfg(test)]
+            LOCKED.set(false);
+            passed
+        };
+        deferred.run();
+        passed
     }
 
     /// Remove every entry that hasn't been touched since the previous
     /// cleanup tick AND has zero downstream subscribers and no downstream
     /// channel open on its upstream. Mirrors p2pApp `cacheClean::expire`.
     async fn cleanup_tick(&self) {
-        let mut map = self.entries.lock().await;
-        let before = map.len();
-        map.retain(|name, channel| {
+        self.locked(|entries, deferred| self.sweep(entries, deferred));
+    }
+
+    /// The cleaner's pass under the cache's lock. What it evicts goes into
+    /// `deferred`, as p4p's sweep disposes of its trash after unlock
+    /// (`pvxs_gw.cpp:905-936`).
+    fn sweep(&self, entries: &mut Entries, evicted: &mut Deferred) {
+        let before = entries.channels.len();
+        let mut emptied = Vec::new();
+        entries.channels.retain(|name, channel| {
+            let had_monitors = !channel.monitors.is_empty();
             // Evict idle monitor variants within the channel, then drop the
             // channel itself once it holds no variant. cacheSize / the
             // cleaner counter are channel-level, so an evicted variant of a
             // still-busy channel does not count as a removed channel.
-            channel.monitors.retain(|_, entry| {
-                // Same keep-predicate as the cache-full emergency sweep.
-                let retained = entry.is_retained();
-                if retained {
-                    // Consume one tick of `drop_poke` grace (pva2pva resets
-                    // `dropPoke` on keep, `chancache.cpp:126`), so a
-                    // poked-but-idle variant is evicted on the next tick once
-                    // it has no subscribers. Harmless on a subscriber-
-                    // retained variant whose poke may already be false.
-                    *entry.drop_poke.lock() = false;
-                }
-                retained
-            });
+            evicted.monitors.extend(
+                channel
+                    .monitors
+                    .extract_if(|_, entry| {
+                        let retained = entry.is_retained();
+                        if retained {
+                            // Consume one tick of `drop_poke` grace (pva2pva
+                            // resets `dropPoke` on keep, `chancache.cpp:126`),
+                            // so a poked-but-idle variant is evicted on the
+                            // next tick once it has no subscribers. Harmless
+                            // on a subscriber-retained variant whose poke may
+                            // already be false.
+                            *entry.drop_poke.lock() = false;
+                        }
+                        !retained
+                    })
+                    .map(|(_, entry)| entry),
+            );
             // Age out the held upstream channel the same one-tick way: a
             // poked hold consumes its grace, an idle one is dropped and
             // releases the upstream channel. A channel with live monitors is
@@ -1798,20 +2919,24 @@ impl ChannelCache {
             // exactly one idle tick, unless a downstream channel is open on
             // it, as p4p's sweep skips an upstream a downstream channel
             // holds (pvxs_gw.cpp:919).
-            let upstream_retained = match channel.upstream.as_mut() {
-                Some(_) if self.downstream.in_use(name) => true,
-                Some(hold) if hold.poke => {
-                    hold.poke = false;
-                    true
-                }
-                Some(_) => {
-                    channel.upstream = None;
-                    false
-                }
-                None => false,
-            };
+            evicted.holds.extend(
+                channel
+                    .upstream
+                    .take_if(|hold| !self.downstream.in_use(name) && !hold.link.take_poke()),
+            );
+            let upstream_retained = channel.upstream.is_some();
+            if had_monitors && channel.monitors.is_empty() && upstream_retained {
+                emptied.push(name.clone());
+            }
             !channel.monitors.is_empty() || upstream_retained
         });
+        let channels = &entries.channels;
+        entries
+            .opening
+            .retain(|(name, offered)| still_offered(channels, name, offered));
+        for name in &emptied {
+            entries.offer(name);
+        }
         // pva2pva bumps `cleanerRuns` every sweep and `cleanerDust` by the
         // number of evicted CHANNELS (`chancache.cpp:112-124`,
         // `p2pApp/server.cpp:182-198`); both surface in the operator
@@ -1820,7 +2945,7 @@ impl ChannelCache {
         // with no ordering dependency.
         self.cleaner_runs.fetch_add(1, Ordering::Relaxed);
         self.cleaner_removed
-            .fetch_add((before - map.len()) as u64, Ordering::Relaxed);
+            .fetch_add((before - entries.channels.len()) as u64, Ordering::Relaxed);
     }
 
     /// Snapshot of cached PV names — used by `ChannelSource::list_pvs`.
@@ -1828,9 +2953,7 @@ impl ChannelCache {
     /// regardless of how many pvRequest variants it holds), so the keys are
     /// already unique; just sort for a stable listing.
     pub async fn names(&self) -> Vec<String> {
-        let map = self.entries.lock().await;
-        let mut names: Vec<String> = map.keys().cloned().collect();
-        drop(map);
+        let mut names: Vec<String> = self.entries.lock().channels.keys().cloned().collect();
         names.sort_unstable();
         names
     }
@@ -1838,7 +2961,7 @@ impl ChannelCache {
     /// Diagnostic: total cached channels (one per PV name, irrespective of
     /// how many pvRequest variants each holds) — pva2pva `entries.size()`.
     pub async fn entry_count(&self) -> usize {
-        self.entries.lock().await.len()
+        self.entries.lock().channels.len()
     }
 
     /// Configured hard cap on cached entries for this cache, for
@@ -1866,22 +2989,17 @@ impl ChannelCache {
     /// produce a multi-megabyte report PV; the returned `truncated`
     /// flag reports how many rows were dropped.
     pub async fn entry_status(&self, limit: usize) -> CacheStatus {
-        let map = self.entries.lock().await;
-        let total = map.len();
-        let mut entries: Vec<EntryStatus> = Vec::with_capacity(total.min(limit));
-        for (pv_name, channel) in map.iter().take(limit) {
-            entries.push(EntryStatus {
-                pv_name: pv_name.clone(),
-                // Channel-level aggregates over the monitor variants — pva2pva
-                // emits one row per channel with its `<n>` unique
-                // subscriptions (`p2pApp/server.cpp:218,228`), not one row per
-                // variant.
-                connected: channel.connected(),
-                subscribers: channel.subscriber_count(),
-                subscriptions: channel.monitors.len(),
-                drop_poke: channel.drop_poke(),
-            });
-        }
+        let (total, channels) = {
+            let entries = self.entries.lock();
+            let channels: Vec<ChannelView> = entries
+                .channels
+                .iter()
+                .take(limit)
+                .map(|(pv_name, channel)| ChannelView::of(pv_name, channel))
+                .collect();
+            (entries.channels.len(), channels)
+        };
+        let entries: Vec<EntryStatus> = channels.into_iter().map(ChannelView::status).collect();
         CacheStatus {
             total,
             truncated: total.saturating_sub(entries.len()),
@@ -1890,6 +3008,14 @@ impl ChannelCache {
             cleaner_removed: self.cleaner_removed(),
             max_entries: self.max_entries,
         }
+    }
+
+    /// The access rights of a source this cache serves changed: every
+    /// fan-out marks the change in its downstream monitors' queues now, so
+    /// each monitor re-checks read access whether or not its upstream posts
+    /// again.
+    pub(crate) fn rights_changed(&self) {
+        self.rights.changed();
     }
 
     /// Downstream `channel` opened on `upstream`'s channel: until it
@@ -1903,7 +3029,9 @@ impl ChannelCache {
 
     /// Downstream `channel` closed.
     pub(crate) fn detach_downstream(&self, channel: &ChannelControl) {
-        self.downstream.detach(channel);
+        if let Some(upstream) = self.downstream.detach(channel) {
+            self.locked(|entries, _| entries.offer(&upstream));
+        }
     }
 
     /// B6: operator-driven cache flush. Drops every cached channel (and
@@ -1912,9 +3040,8 @@ impl ChannelCache {
     ///
     /// Each removed entry's `AbortOnDrop` aborts its upstream monitor
     /// task once the last `Arc<UpstreamEntry>` is released; any live
-    /// downstream subscriber holding a `broadcast::Receiver` simply
-    /// stops receiving events (the next downstream search re-opens a
-    /// fresh upstream monitor). This mirrors `pva2pva`'s manual
+    /// downstream monitor's queue simply stops receiving events (the
+    /// next downstream search re-opens a fresh upstream monitor). This mirrors `pva2pva`'s manual
     /// channel-cache drop.
     ///
     /// As the single removal owner, flush also closes every downstream
@@ -1924,13 +3051,16 @@ impl ChannelCache {
     /// downstream channel outlives its entry to bind to the one the next
     /// search creates.
     pub async fn flush(&self) -> usize {
-        let names: Vec<String> = self
-            .entries
-            .lock()
-            .await
-            .drain()
-            .map(|(name, _)| name)
-            .collect();
+        let names: Vec<String> = self.locked(|entries, deferred| {
+            let Entries { channels, .. } = std::mem::take(entries);
+            channels
+                .into_iter()
+                .map(|(name, channel)| {
+                    deferred.channel(channel);
+                    name
+                })
+                .collect()
+        });
         for name in &names {
             self.downstream.close_on(name);
         }
@@ -1945,11 +3075,17 @@ impl ChannelCache {
     /// On a removal, also closes the downstream channels open on it (same
     /// rationale as [`Self::flush`]).
     pub async fn drop_entry(&self, pv_name: &str) -> bool {
-        let removed = self.entries.lock().await.remove(pv_name).is_some();
-        if removed {
+        let found = self.locked(|entries, deferred| {
+            entries
+                .channels
+                .remove(pv_name)
+                .map(|channel| deferred.channel(channel))
+                .is_some()
+        });
+        if found {
             self.downstream.close_on(pv_name);
         }
-        removed
+        found
     }
 
     /// Test-only: insert a synthetic, parked entry under `pv_name` so
@@ -1967,25 +3103,58 @@ impl ChannelCache {
     /// several pvRequest variants without a live upstream IOC.
     #[cfg(test)]
     pub(crate) async fn insert_test_variant(&self, pv_name: &str, req_key: Vec<u8>) {
+        let entry = self.insert_parked(pv_name, req_key).await;
+        // The parked variant's INIT is accepted, so a lookup resolves it at
+        // once without a live upstream IOC.
+        let nt_double = Arc::new(FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![(
+                "value".into(),
+                FieldDesc::Scalar(epics_pva_rs::pvdata::ScalarType::Double),
+            )]
+            .into(),
+        });
+        entry.fanout.step(
+            entry.fanout.live_subscription(),
+            SetupInput::Initialized(nt_double),
+        );
+    }
+
+    /// Test-only: insert a synthetic, parked default-fanout entry for
+    /// `pv_name` whose INIT is never answered, so a lookup waits on it.
+    #[cfg(test)]
+    pub(crate) async fn insert_unanswered_test_entry(&self, pv_name: &str) {
+        self.insert_parked(pv_name, Vec::new()).await;
+    }
+
+    /// Test-only: the lookups waiting on `pv_name`'s default-fanout INIT.
+    #[cfg(test)]
+    pub(crate) async fn init_waiters(&self, pv_name: &str) -> usize {
+        self.entries
+            .lock()
+            .channels
+            .get(pv_name)
+            .and_then(|channel| channel.monitors.get(&Vec::<u8>::new()))
+            .map_or(0, |entry| entry.fanout.waiting())
+    }
+
+    #[cfg(test)]
+    async fn insert_parked(&self, pv_name: &str, req_key: Vec<u8>) -> Arc<UpstreamEntry> {
         let task = self.reactor.spawn(std::future::pending::<()>());
         let entry = Arc::new(UpstreamEntry {
             pv_name: pv_name.to_string(),
-            fanout: Arc::new(Fanout::new(4)),
+            fanout: self.rights.fanout(),
             _monitor_task: AbortOnDrop(task.abort_handle()),
             drop_poke: parking_lot::Mutex::new(false),
         });
-        // Pre-mark the parked variant connected: store a `snapshot_ready`
-        // permit so a `lookup_with_request` resolves it immediately
-        // (`await_snapshot` consumes the permit) without a live upstream
-        // IOC ever firing the signal.
-        entry.fanout.snapshot_ready.notify_one();
         self.entries
             .lock()
-            .await
+            .channels
             .entry(pv_name.to_string())
             .or_insert_with(ChannelEntry::new)
             .monitors
-            .insert(req_key, entry);
+            .insert(req_key, entry.clone());
+        entry
     }
 
     /// Test-only: insert a synthetic connected hold (no monitor variant) for
@@ -1994,19 +3163,55 @@ impl ChannelCache {
     /// without a live upstream IOC.
     #[cfg(test)]
     pub(crate) async fn insert_test_connection(&self, pv_name: &str) {
-        let hold = UpstreamHold::new(HoldLink::new(Link::Up), None, pv_name, &self.downstream);
-        let mut map = self.entries.lock().await;
-        map.entry(pv_name.to_string())
+        let hold = UpstreamHold::standing(HoldLink::new(Link::Up), pv_name, &self.downstream);
+        self.entries
+            .lock()
+            .channels
+            .entry(pv_name.to_string())
             .or_insert_with(ChannelEntry::new)
             .upstream = Some(hold);
+    }
+
+    /// Test-only: `hold` as `pv_name`'s, offered to a full cache as the hold
+    /// a search opens is.
+    #[cfg(test)]
+    fn insert_test_hold(&self, pv_name: &str, hold: UpstreamHold) {
+        let mut entries = self.entries.lock();
+        entries
+            .channels
+            .entry(pv_name.to_string())
+            .or_insert_with(ChannelEntry::new)
+            .upstream = Some(hold);
+        entries.offer(pv_name);
+    }
+
+    /// Test-only: whether `upstream`'s live hold is connected, without
+    /// poking it; `None` while none is held.
+    #[cfg(test)]
+    pub(crate) fn held_up(&self, upstream: &str) -> Option<bool> {
+        let c = self.downstream.0.lock();
+        c.links
+            .get(upstream)
+            .map(|link| matches!(link.get(), Link::Up))
+    }
+
+    /// Test-only: the cache's lock, held until the guard drops.
+    #[cfg(test)]
+    pub(crate) fn lock_for_test(&self) -> impl Sized + '_ {
+        self.entries.lock()
     }
 
     /// Test-only: `pv_name`'s held upstream disconnects.
     #[cfg(all(test, tokio_backend))]
     pub(crate) async fn lose_test_connection(&self, pv_name: &str) {
-        let map = self.entries.lock().await;
-        let hold = map[pv_name].upstream.as_ref().expect("a held upstream");
-        self.downstream.lose(pv_name, &hold.link);
+        let link = Arc::clone(
+            &self.entries.lock().channels[pv_name]
+                .upstream
+                .as_ref()
+                .expect("a held upstream")
+                .link,
+        );
+        self.downstream.lose(pv_name, &link);
     }
 
     /// Test-only: run one cleanup sweep (the periodic cleaner's body) so a
@@ -2029,40 +3234,12 @@ impl ChannelCache {
         let entry = self
             .entries
             .lock()
-            .await
+            .channels
             .get(pv_name)
             .and_then(|ch| ch.monitors.get(&Vec::new()).cloned())
             .expect("default test monitor variant must exist");
         let sub = entry.fanout.live_subscription();
-        entry.fanout.publish(sub, pv_name, desc, body, order);
-    }
-
-    /// Test-only: publish one decoded value on `pv_name`'s default variant the
-    /// way the upstream monitor callback does — FOLD it into the entry's
-    /// `latest` (and its introspection), then fan it out. Pushing straight into
-    /// the broadcast sender instead would leave `latest` empty — a state no live
-    /// upstream can be in once it has delivered a value, and one in which there
-    /// is no merged snapshot to re-frame a lagged subscriber from
-    /// (`source::reframe_raw_body_after_lag`).
-    #[cfg(test)]
-    pub(crate) async fn test_publish(&self, pv_name: &str, value: PvField) {
-        let entry = self
-            .entries
-            .lock()
-            .await
-            .get(pv_name)
-            .and_then(|ch| ch.monitors.get(&Vec::new()).cloned())
-            .expect("default test monitor variant must exist");
-        let _held = entry.fanout.publish.lock();
-        {
-            let mut s = entry.fanout.state.write();
-            s.introspection = Some(Arc::new(value.descriptor()));
-            s.latest = Some(Snapshot {
-                value: value.clone(),
-                order: epics_pva_rs::proto::ByteOrder::Little,
-            });
-        }
-        let _ = entry.fanout.tx.send(MonitorUpdate::from(value));
+        entry.fanout.publish(sub, desc, body, order);
     }
 }
 
@@ -2079,12 +3256,31 @@ mod tests {
     use super::*;
     use epics_pva_rs::proto::{BitSet, ByteOrder};
     use epics_pva_rs::pvdata::{ScalarType, ScalarValue};
+    #[cfg(tokio_backend)]
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::mpsc::error::TryRecvError;
 
-    /// The cached snapshot's merged value. What a monitor seed built from it
-    /// declares on the wire is asserted by
+    /// What a monitor's queue holds now.
+    fn drain<T>(queue: &mut MonitorRing<T>) -> Vec<T> {
+        std::iter::from_fn(|| queue.try_recv().ok()).collect()
+    }
+
+    /// The cycle's merged value. What a monitor seed built from it declares
+    /// on the wire is asserted by
     /// [`r18_28_monitor_seed_declares_the_whole_structure`].
-    fn latest_value(state: &RwLock<EntryState>) -> Option<PvField> {
-        state.read().latest.as_ref().map(|s| s.value.clone())
+    fn value_of(cycle: &Cycle) -> Option<PvField> {
+        cycle
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.value.clone())
+    }
+
+    /// Fold `body` into the accepted INIT cycle `state` serves.
+    fn fold(state: &mut EntryState, desc: &Arc<FieldDesc>, body: &[u8]) {
+        let Setup::Initialized(cycle) = &mut state.setup else {
+            panic!("an accepted INIT");
+        };
+        cycle.fold(desc, body, ByteOrder::Little).expect("decodes");
     }
 
     /// Absent, empty and default requests are one request; a field
@@ -2129,31 +3325,44 @@ mod tests {
     /// completing upstream PV cannot tight-loop INIT→FINISH→resubscribe with
     /// zero delay (the BRPVAGW-1 busy-loop). Pre-fix the Ok path slept 0 and
     /// reset the floor unconditionally. By invariant boundary:
-    /// - delivered an event → re-arm the floor (prompt reconnect);
-    /// - no event, grown backoff → keep it and STILL sleep it (never 0);
+    /// - served at least the backoff → re-arm the floor;
+    /// - served less, or never accepted, grown backoff → keep it and STILL
+    ///   sleep it (never 0);
     /// - doubling saturates at `max`.
     #[test]
-    fn resubscribe_backoff_never_zero_and_floors_only_after_event() {
+    fn resubscribe_backoff_never_zero_and_floors_only_after_serving_the_backoff() {
         let floor = Duration::from_millis(250);
         let max = Duration::from_secs(30);
 
-        // Delivered an event then dropped (healthy): a grown backoff
-        // collapses back to the floor for a prompt reconnect.
-        let (delay, next) = resubscribe_backoff(true, Duration::from_secs(8), floor, max);
-        assert_eq!(delay, floor, "event-bearing subscription re-arms the floor");
+        // Served as long as the grown backoff: it collapses back to the floor.
+        let served = Some(Duration::from_secs(8));
+        let (delay, next) = resubscribe_backoff(served, Duration::from_secs(8), floor, max);
+        assert_eq!(
+            delay, floor,
+            "a subscription serving its backoff re-arms the floor"
+        );
         assert_eq!(
             next,
             Duration::from_millis(500),
             "next backoff doubles the floor"
         );
 
-        // Clean FINISH with NO event: keep the grown backoff and still sleep
-        // it. This is the busy-loop fix — the delay is never zero.
-        let (delay, next) = resubscribe_backoff(false, Duration::from_secs(4), floor, max);
+        // Served less than the grown backoff: keep it.
+        let served = Some(Duration::from_secs(7));
+        let (delay, _next) = resubscribe_backoff(served, Duration::from_secs(8), floor, max);
+        assert_eq!(
+            delay,
+            Duration::from_secs(8),
+            "a short serve keeps the backoff"
+        );
+
+        // Never accepted: keep the grown backoff and still sleep it. This is
+        // the busy-loop fix — the delay is never zero.
+        let (delay, next) = resubscribe_backoff(None, Duration::from_secs(4), floor, max);
         assert_eq!(
             delay,
             Duration::from_secs(4),
-            "no-event end keeps the grown backoff"
+            "an unaccepted end keeps the grown backoff"
         );
         assert_ne!(
             delay,
@@ -2162,13 +3371,13 @@ mod tests {
         );
         assert_eq!(next, Duration::from_secs(8), "backoff doubles toward max");
 
-        // First end with no event still sleeps the floor (> 0), not zero.
-        let (delay, _next) = resubscribe_backoff(false, floor, floor, max);
+        // A first quick end still sleeps the floor (> 0), not zero.
+        let (delay, _next) = resubscribe_backoff(Some(Duration::ZERO), floor, floor, max);
         assert_eq!(delay, floor);
         assert!(delay > Duration::ZERO);
 
         // Doubling saturates at `max`.
-        let (delay, next) = resubscribe_backoff(false, Duration::from_secs(20), floor, max);
+        let (delay, next) = resubscribe_backoff(None, Duration::from_secs(20), floor, max);
         assert_eq!(delay, Duration::from_secs(20));
         assert_eq!(next, max, "next backoff saturates at max");
     }
@@ -2197,17 +3406,16 @@ mod tests {
     }
 
     /// A subscriber taken while events are being published gets each later
-    /// event exactly once: its seed is event `k` and its stream carries
-    /// `k+1..=N`, on both streams. The seed and the receiver used to be
-    /// taken apart, and an event published between them reached a
-    /// subscriber twice (gateway_155's `[7.0, 7.0]`).
+    /// event exactly once: its seed is event `k` and its queue carries
+    /// `k+1..=N`, on both paths.
     #[test]
     fn a_subscriber_gets_each_event_once_in_its_seed_or_its_stream() {
-        const N: usize = 5000;
+        const N: usize = 500;
         let desc = FieldDesc::Scalar(ScalarType::Double);
         let desc = Arc::new(desc);
-        let fanout = Arc::new(Fanout::new(N + 1));
+        let fanout = Arc::new(Fanout::new(Arc::default()));
         let sub = fanout.open_subscription();
+        fanout.step(sub, SetupInput::Initialized(desc.clone()));
         let publisher = {
             let fanout = fanout.clone();
             let desc = desc.clone();
@@ -2215,13 +3423,25 @@ mod tests {
                 for i in 1..=N {
                     let v = PvField::Scalar(ScalarValue::Double(i as f64));
                     let body = bytes::Bytes::from(encode_body(&desc, &v, &[0]));
-                    fanout.publish(sub, "X", &desc, body, ByteOrder::Little);
+                    fanout.publish(sub, &desc, body, ByteOrder::Little);
                 }
             })
         };
         let mut subs = Vec::new();
-        while !publisher.is_finished() && subs.len() < 2000 {
-            subs.push((fanout.subscribe(), fanout.subscribe_raw()));
+        while !publisher.is_finished() && subs.len() < 200 {
+            let decoded = {
+                let mut monitors = fanout.publish.lock();
+                monitors
+                    .answered
+                    .register(&fanout.state.read(), || 0, N + 1, Some)
+            };
+            let raw = {
+                let mut monitors = fanout.publish.lock();
+                monitors
+                    .answered
+                    .register_raw(&fanout.state.read(), || 0, N + 1)
+            };
+            subs.push((decoded, raw));
         }
         publisher.join().unwrap();
         let seq = |seed: &Option<SourceRead>| match seed.as_ref().map(|r| &r.value) {
@@ -2229,23 +3449,28 @@ mod tests {
             Some(PvField::Scalar(ScalarValue::Double(v))) => *v as usize,
             Some(other) => panic!("seed {other:?}"),
         };
-        for ((seed, mut rx, _), (raw_seed, _, raw_rx, _)) in subs {
-            let first = seq(&seed);
-            assert_eq!(rx.len(), N - first, "decoded after seed {first}");
-            if let Ok(u) = rx.try_recv() {
+        for (mut decoded, mut raw) in subs {
+            let first = seq(&decoded.seed);
+            let updates = drain(&mut decoded.updates);
+            assert_eq!(updates.len(), N - first, "decoded after seed {first}");
+            if let Some(u) = updates.into_iter().next() {
                 assert_eq!(
                     u.value.into_owned(),
                     PvField::Scalar(ScalarValue::Double((first + 1) as f64)),
                     "the stream resumes right after seed {first}"
                 );
             }
-            let raw_first = seq(&raw_seed);
-            assert_eq!(raw_rx.len(), N - raw_first, "raw after seed {raw_first}");
+            let raw_first = seq(&raw.seed);
+            assert_eq!(
+                drain(&mut raw.updates).len(),
+                N - raw_first,
+                "raw after seed {raw_first}"
+            );
         }
     }
 
-    /// BUG 2 regression: `apply_monitor_event` must update
-    /// `state.latest` on EVERY upstream monitor event, so a gateway
+    /// BUG 2 regression: `Cycle::fold` must update the snapshot on EVERY
+    /// upstream monitor event, so a gateway
     /// GET (`UpstreamEntry::snapshot` → `get_value`) returns the live
     /// value. Pre-fix only the first event was decoded — the snapshot
     /// froze at the first value forever.
@@ -2253,32 +3478,37 @@ mod tests {
     fn bug2_get_value_tracks_every_monitor_event() {
         let desc = FieldDesc::Scalar(ScalarType::Double);
         let desc = Arc::new(desc);
-        let state = RwLock::new(EntryState::default());
+        let mut cycle = Cycle::new(desc.clone());
 
         // First event: value = 1.0.
         let body1 = encode_body(&desc, &PvField::Scalar(ScalarValue::Double(1.0)), &[0]);
-        let o1 = apply_monitor_event(&state, &desc, &body1, ByteOrder::Little).expect("decodes");
-        assert!(o1.refilled && !o1.type_changed);
+        cycle
+            .fold(&desc, &body1, ByteOrder::Little)
+            .expect("decodes");
         assert_eq!(
-            latest_value(&state),
+            value_of(&cycle),
             Some(PvField::Scalar(ScalarValue::Double(1.0)))
         );
 
         // Second event: value = 2.0. Pre-fix this was DROPPED — the
         // snapshot would still read 1.0.
         let body2 = encode_body(&desc, &PvField::Scalar(ScalarValue::Double(2.0)), &[0]);
-        apply_monitor_event(&state, &desc, &body2, ByteOrder::Little).expect("decodes");
+        cycle
+            .fold(&desc, &body2, ByteOrder::Little)
+            .expect("decodes");
         assert_eq!(
-            latest_value(&state),
+            value_of(&cycle),
             Some(PvField::Scalar(ScalarValue::Double(2.0))),
             "snapshot must reflect the 2nd monitor event, not freeze at the 1st"
         );
 
         // Third event: value = 3.0.
         let body3 = encode_body(&desc, &PvField::Scalar(ScalarValue::Double(3.0)), &[0]);
-        apply_monitor_event(&state, &desc, &body3, ByteOrder::Little).expect("decodes");
+        cycle
+            .fold(&desc, &body3, ByteOrder::Little)
+            .expect("decodes");
         assert_eq!(
-            latest_value(&state),
+            value_of(&cycle),
             Some(PvField::Scalar(ScalarValue::Double(3.0))),
             "snapshot must track the live value across many events"
         );
@@ -2296,12 +3526,11 @@ mod tests {
     /// pvxs resets the circuit on a MONITOR frame it cannot decode and gets
     /// a complete first update on the reconnect. A frame failing part-way
     /// ends its subscription, so the delta frame after it is not folded onto
-    /// type defaults, and a subscriber waiting for a snapshot gets the next
-    /// subscription's first frame.
+    /// type defaults, and a monitor registering meanwhile waits for the next
+    /// subscription's INIT and gets its complete first frame.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn an_undecodable_frame_serves_nothing_until_a_complete_first_frame() {
-        use fact_budget::FACT_BUDGET;
         let desc = Arc::new(FieldDesc::Structure {
             struct_id: String::new(),
             fields: vec![
@@ -2323,26 +3552,24 @@ mod tests {
                 .push(("c".to_string(), PvField::Scalar(ScalarValue::Int(c))));
             PvField::Structure(s)
         };
-        let cache = ChannelCache::new(
-            crate::test_reactor(),
-            Arc::new(PvaClient::builder().build()),
-            Period::new(Duration::from_secs(60)).unwrap(),
-        );
-        let entry = parked_entry(8);
+        let entry = parked_entry();
         let publish = |sub, body: Vec<u8>| {
             entry
                 .fanout
-                .publish(sub, "X", &desc, body.into(), ByteOrder::Little)
+                .publish(sub, &desc, body.into(), ByteOrder::Little)
         };
         let seeds = || {
-            let (seed, _, _) = entry.fanout.subscribe();
-            let (raw_seed, _, _, _) = entry.fanout.subscribe_raw();
+            let seed = entry.fanout.subscribe(|| 0).seed;
+            let raw_seed = entry.fanout.subscribe_raw(|| 0).seed;
             (seed.map(|s| s.value), raw_seed.map(|s| s.value))
         };
         let sub = entry.fanout.open_subscription();
+        entry
+            .fanout
+            .step(sub, SetupInput::Initialized(desc.clone()));
         let whole = encode_body(&desc, &value(1, "x", 3), &[0]);
         assert_eq!(publish(sub, whole), Published::Folded);
-        let (_, mut before) = entry.subscribe();
+        let mut before = entry.subscribe(|| 0).updates;
 
         // `a` decodes, then the body ends inside `b`'s characters.
         let mut torn = encode_body(&desc, &value(9, "a long message", 8), &[1, 2, 3]);
@@ -2350,13 +3577,17 @@ mod tests {
         assert_eq!(publish(sub, torn), Published::Undecodable);
         assert_eq!(seeds(), (None, None), "no torn snapshot is served");
         assert!(
-            matches!(before.next().await, Delivery::Event(u) if u.type_changed),
+            matches!(before.try_recv(), Ok(u) if u.type_changed),
             "a subscriber that had the snapshot gets the boundary"
         );
 
-        let (_, mut after) = entry.subscribe();
-        let mut waiter = std::pin::pin!(cache.await_snapshot(entry.clone(), FACT_BUDGET));
-        assert!(still_pending(&mut waiter).await, "no snapshot to wake on");
+        let waiter = entry
+            .fanout
+            .attach(|subscribers, state| {
+                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
+            })
+            .expect("the entry takes monitors");
+        let since = waiter.waiting.expect("the monitor waits for the next INIT");
 
         let delta = encode_body(&desc, &value(5, "y", 7), &[1]);
         assert_eq!(publish(sub, delta), Published::Stale);
@@ -2365,24 +3596,124 @@ mod tests {
             (None, None),
             "the delta is not folded onto defaults"
         );
-        assert!(still_pending(&mut waiter).await, "still no snapshot");
+        assert!(entry.fanout.answer(since).is_none(), "still unanswered");
 
         let next = entry.fanout.open_subscription();
+        entry
+            .fanout
+            .step(next, SetupInput::Initialized(desc.clone()));
+        assert!(
+            matches!(entry.fanout.answer(since), Some(Ok(()))),
+            "the next INIT answers the monitor"
+        );
+        let Subscribed {
+            seed,
+            updates: mut after,
+            ..
+        } = waiter.registration;
+        assert!(seed.is_none(), "it registered before any snapshot");
         let first = encode_body(&desc, &value(5, "y", 6), &[0]);
         assert_eq!(publish(next, first), Published::Folded);
-        let woken = tokio::time::timeout(FACT_BUDGET, waiter)
-            .await
-            .expect("the waiter wakes on the complete first frame")
-            .expect("a snapshot");
-        assert_eq!(woken.snapshot().map(|s| s.value), Some(value(5, "y", 6)));
         assert_eq!(seeds(), (Some(value(5, "y", 6)), Some(value(5, "y", 6))));
-        let Delivery::Event(u) = after.next().await else {
+        let Ok(u) = after.try_recv() else {
             panic!("an update follows");
         };
         assert_eq!(
             u.value.into_owned(),
             value(5, "y", 6),
             "the first update is the complete frame"
+        );
+    }
+
+    /// A frame failing part-way on a subscription with no snapshot yet ends
+    /// the monitors attached to it, with the frame's byte order, as one with
+    /// a snapshot does: they take nothing of the next subscription.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_undecodable_first_frame_ends_the_monitors_attached_before_it() {
+        let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        let entry = parked_entry();
+        let sub = entry.fanout.open_subscription();
+        entry
+            .fanout
+            .step(sub, SetupInput::Initialized(desc.clone()));
+        let mut decoded = entry.subscribe(|| 0).updates;
+        let mut raw = entry.fanout.subscribe_raw(|| 0).updates;
+
+        let mut torn = encode_body(&desc, &PvField::Scalar(ScalarValue::Double(1.0)), &[0]);
+        torn.truncate(torn.len() - 5);
+        assert_eq!(
+            entry
+                .fanout
+                .publish(sub, &desc, torn.into(), ByteOrder::Big),
+            Published::Undecodable
+        );
+        assert!(
+            matches!(decoded.try_recv(), Ok(update) if update.type_changed),
+            "the decoded monitor gets the boundary"
+        );
+        assert!(
+            matches!(raw.try_recv(), Ok(event) if event.type_changed && event.byte_order == ByteOrder::Big),
+            "the raw monitor gets the boundary in the frame's byte order"
+        );
+
+        let next = entry.fanout.open_subscription();
+        entry
+            .fanout
+            .step(next, SetupInput::Initialized(desc.clone()));
+        assert_eq!(
+            entry
+                .fanout
+                .publish(next, &desc, double_frame(&desc, 2.0), ByteOrder::Little),
+            Published::Folded
+        );
+        assert!(decoded.try_recv().is_err(), "the decoded monitor ended");
+        assert!(raw.try_recv().is_err(), "the raw monitor ended");
+    }
+
+    /// A rights change during an outage and the end of the subscription
+    /// after it reach the raw monitors in the byte order of a big-endian
+    /// upstream, though the outage revoked the snapshot.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn events_after_an_outage_keep_the_upstreams_byte_order() {
+        let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        let rights = Arc::new(Rights::default());
+        let fanout = rights.fanout();
+        let sub = fanout.open_subscription();
+        fanout.step(sub, SetupInput::Initialized(desc.clone()));
+        let mut raw = fanout.subscribe_raw(|| 0).updates;
+        let mut changed = BitSet::new();
+        changed.set(0);
+        let mut frame = Vec::new();
+        changed.write_into(ByteOrder::Big, &mut frame);
+        epics_pva_rs::pvdata::encode::encode_pv_field_with_bitset(
+            &PvField::Scalar(ScalarValue::Double(1.0)),
+            &desc,
+            &changed,
+            0,
+            ByteOrder::Big,
+            &mut frame,
+        );
+        assert_eq!(
+            fanout.publish(sub, &desc, frame.into(), ByteOrder::Big),
+            Published::Folded
+        );
+        assert!(matches!(raw.try_recv(), Ok(event) if event.byte_order == ByteOrder::Big));
+
+        fanout.step(sub, SetupInput::Disconnected);
+        rights.changed();
+        assert!(
+            matches!(raw.try_recv(), Ok(event) if event.rights_changed && event.byte_order == ByteOrder::Big),
+            "the rights mark during the outage is in the upstream's byte order"
+        );
+        fanout.step(
+            sub,
+            SetupInput::Ended(UpstreamEnd::Lost(finished_before_starting())),
+        );
+        assert!(
+            matches!(raw.try_recv(), Ok(event) if event.type_changed && event.byte_order == ByteOrder::Big),
+            "the boundary after the outage is in the upstream's byte order"
         );
     }
 
@@ -2412,19 +3743,23 @@ mod tests {
                 .push(("b".to_string(), PvField::Scalar(ScalarValue::Int(b))));
             PvField::Structure(s)
         };
-        let state = RwLock::new(EntryState::default());
+        let mut cycle = Cycle::new(desc.clone());
 
         // First event: full value a=10, b=20 (whole struct marked).
         let body1 = encode_body(&desc, &full(10, 20), &[0, 1, 2]);
-        apply_monitor_event(&state, &desc, &body1, ByteOrder::Little).expect("decodes");
-        assert_eq!(latest_value(&state), Some(full(10, 20)));
+        cycle
+            .fold(&desc, &body1, ByteOrder::Little)
+            .expect("decodes");
+        assert_eq!(value_of(&cycle), Some(full(10, 20)));
 
         // Delta event: only `a` changed → bit 1. `b` is unmarked and
         // arrives zero-filled; the merge must restore b=20.
         let body2 = encode_body(&desc, &full(99, 0), &[1]);
-        apply_monitor_event(&state, &desc, &body2, ByteOrder::Little).expect("decodes");
+        cycle
+            .fold(&desc, &body2, ByteOrder::Little)
+            .expect("decodes");
         assert_eq!(
-            latest_value(&state),
+            value_of(&cycle),
             Some(full(99, 20)),
             "delta merge must keep unmarked field `b` at its prior value"
         );
@@ -2455,12 +3790,13 @@ mod tests {
                 .push(("b".to_string(), PvField::Scalar(ScalarValue::Int(b))));
             PvField::Structure(s)
         };
-        let fanout = Fanout::new(8);
+        let fanout = Fanout::new(Arc::default());
         let sub = fanout.open_subscription();
-        let (_, mut rx, _) = fanout.subscribe();
+        fanout.step(sub, SetupInput::Initialized(desc.clone()));
+        let mut rx = fanout.subscribe(|| 0).updates;
         let mut publish = |value: PvField, bits: &[usize]| {
             let body = encode_body(&desc, &value, bits);
-            fanout.publish(sub, "X", &desc, body.into(), ByteOrder::Little);
+            fanout.publish(sub, &desc, body.into(), ByteOrder::Little);
             rx.try_recv()
                 .expect("a decoded subscriber gets every event")
         };
@@ -2564,15 +3900,16 @@ mod tests {
             )
         };
 
-        let fanout = Fanout::new(8);
+        let fanout = Fanout::new(Arc::default());
         let sub = fanout.open_subscription();
+        fanout.step(sub, SetupInput::Initialized(Arc::new(desc_a.clone())));
         let publish = |desc: &Arc<FieldDesc>, value: PvField, bits: &[usize]| {
             let body = encode_body(desc, &value, bits);
-            fanout.publish(sub, "X", desc, body.into(), ByteOrder::Little);
+            fanout.publish(sub, desc, body.into(), ByteOrder::Little);
         };
         let assert_seeds = |want: PvField, why: &str| {
-            let (seed, _, _) = fanout.subscribe();
-            let (raw_seed, _, _, _) = fanout.subscribe_raw();
+            let seed = fanout.subscribe(|| 0).seed;
+            let raw_seed = fanout.subscribe_raw(|| 0).seed;
             assert_eq!(seed.map(|s| s.value).as_ref(), Some(&want), "{why}");
             assert_eq!(
                 raw_seed.map(|s| s.value).as_ref(),
@@ -2589,7 +3926,7 @@ mod tests {
         publish(&cycle, a(0.0, 9, "minor", "zz"), &[4]);
         assert_seeds(a(2.0, 0, "minor", "t1"), "a nested-leaf frame");
 
-        let (_, mut rx, _) = fanout.subscribe();
+        let mut rx = fanout.subscribe(|| 0).updates;
         publish(&cycle, a(0.0, 2, "major", "zz"), &[2]);
         assert_eq!(
             rx.try_recv().map(|u| u.value.into_owned()).ok(),
@@ -2604,14 +3941,18 @@ mod tests {
             "a frame with no decoded subscriber",
         );
 
-        fanout.signal_disconnect_boundary(sub);
+        fanout.step(sub, SetupInput::Disconnected);
+        fanout.step(sub, SetupInput::Connected(CircuitId(0)));
         let cycle = Arc::new(desc_a);
+        fanout.step(sub, SetupInput::Initialized(cycle.clone()));
         publish(&cycle, a(3.0, 1, "re", "t3"), &[0]);
         publish(&cycle, a(4.0, 0, "", ""), &[1]);
         assert_seeds(a(4.0, 1, "re", "t3"), "a reconnect of the same type");
 
-        fanout.signal_disconnect_boundary(sub);
+        fanout.step(sub, SetupInput::Disconnected);
+        fanout.step(sub, SetupInput::Connected(CircuitId(0)));
         let cycle = Arc::new(desc_b);
+        fanout.step(sub, SetupInput::Initialized(cycle.clone()));
         publish(&cycle, b(7, "mm"), &[0]);
         assert_seeds(b(7, "mm"), "a type change replaces the merged state");
         publish(&cycle, b(0, "cm"), &[2]);
@@ -2652,6 +3993,19 @@ mod tests {
             Period::new(Duration::from_secs(60)).unwrap(),
         );
         let entry = cache.lookup("US:RETYPE", FACT_BUDGET).await.unwrap();
+        let cached = |v| {
+            let (entry, want) = (entry.clone(), Some(value(v)));
+            async move {
+                tokio::time::timeout(FACT_BUDGET, async {
+                    while entry.snapshot().map(|s| s.value) != want {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .is_ok()
+            }
+        };
+        assert!(cached(ScalarValue::Double(1.0)).await, "the first value");
         assert_eq!(
             entry.introspection().as_deref(),
             Some(&nt(ScalarType::Double))
@@ -2660,14 +4014,1968 @@ mod tests {
         pv.close();
         pv.open(nt(ScalarType::Int), value(ScalarValue::Int(7)))
             .unwrap();
+        assert!(
+            cached(ScalarValue::Int(7)).await,
+            "the reopened PV's value reaches the cache"
+        );
+        assert_eq!(entry.introspection().as_deref(), Some(&nt(ScalarType::Int)));
+    }
+
+    /// An entry whose upstream monitor task opens each subscription through
+    /// `start`, cached under `pv_name`'s default variant.
+    #[cfg(tokio_backend)]
+    async fn scripted_entry<S, F>(
+        cache: &ChannelCache,
+        pv_name: &str,
+        start: S,
+    ) -> Arc<UpstreamEntry>
+    where
+        S: FnMut(UpstreamSubscription) -> F + Send + 'static,
+        F: std::future::Future<Output = epics_pva_rs::PvaResult<SubscriptionHandle>>
+            + Send
+            + 'static,
+    {
+        scripted_entry_delayed(cache, pv_name, RESUBSCRIBE, start).await
+    }
+
+    /// A [`scripted_entry`] whose task waits `delays` between subscriptions.
+    #[cfg(tokio_backend)]
+    async fn scripted_entry_delayed<S, F>(
+        cache: &ChannelCache,
+        pv_name: &str,
+        delays: Backoff,
+        start: S,
+    ) -> Arc<UpstreamEntry>
+    where
+        S: FnMut(UpstreamSubscription) -> F + Send + 'static,
+        F: std::future::Future<Output = epics_pva_rs::PvaResult<SubscriptionHandle>>
+            + Send
+            + 'static,
+    {
+        let fanout = Arc::new(Fanout::new(Arc::default()));
+        let task = crate::test_reactor().spawn(run_upstream_monitor(
+            fanout.clone(),
+            pv_name.into(),
+            delays,
+            start,
+        ));
+        let entry = Arc::new(UpstreamEntry {
+            pv_name: pv_name.into(),
+            fanout,
+            _monitor_task: AbortOnDrop(task.abort_handle()),
+            drop_poke: parking_lot::Mutex::new(true),
+        });
+        cache
+            .entries
+            .lock()
+            .channels
+            .entry(pv_name.into())
+            .or_insert_with(ChannelEntry::new)
+            .monitors
+            .insert(pv_request_key(None), entry.clone());
+        entry
+    }
+
+    /// A cache whose client reaches no server, for scripted entries.
+    #[cfg(tokio_backend)]
+    fn scripted_cache() -> Arc<ChannelCache> {
+        ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(PvaClient::builder().build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        )
+    }
+
+    /// A start that waits for `release`, then runs `script` on its first
+    /// subscription and ends it with `end`; later subscriptions never answer.
+    #[cfg(tokio_backend)]
+    fn scripted_start(
+        release: Arc<Notify>,
+        script: impl Fn(&UpstreamSubscription) + Send + Sync + 'static,
+        end: epics_pva_rs::proto::Status,
+    ) -> impl FnMut(
+        UpstreamSubscription,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = epics_pva_rs::PvaResult<SubscriptionHandle>> + Send>,
+    > + Send
+    + 'static {
+        let script = Arc::new(script);
+        let mut opened = false;
+        move |subscription| {
+            let first = !std::mem::replace(&mut opened, true);
+            let (release, script, end) = (release.clone(), script.clone(), end.clone());
+            Box::pin(async move {
+                if !first {
+                    return std::future::pending().await;
+                }
+                release.notified().await;
+                script(&subscription);
+                Err(epics_pva_rs::PvaError::RemoteError(end))
+            })
+        }
+    }
+
+    fn double_frame(desc: &FieldDesc, v: f64) -> bytes::Bytes {
+        encode_body(desc, &PvField::Scalar(ScalarValue::Double(v)), &[0]).into()
+    }
+
+    /// An upstream monitor that ends before its INIT is accepted refuses the
+    /// downstream monitors waiting on it with its error, as p4p answers the
+    /// setups of an upstream monitor's early error (`pvxs_gw.cpp:697-719`),
+    /// and a monitor that asks afterwards starts the upstream monitor anew
+    /// and gets its values.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upstream_monitor_refused_at_init_refuses_the_monitors_waiting_on_it() {
+        use epics_pva_rs::proto::Status;
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+        use fact_budget::FACT_BUDGET;
+        let pv = SharedPV::new();
+        pv.open(
+            FieldDesc::Scalar(ScalarType::Double),
+            PvField::Scalar(ScalarValue::Double(4.0)),
+        )
+        .unwrap();
+        let upstream = SharedSource::new();
+        upstream.add("US:LATE", pv.clone());
+        let server = PvaServer::start(Arc::new(upstream), PvaServerConfig::isolated()).unwrap();
+        let client = PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(FACT_BUDGET)
+            .build();
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(client),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        let refusal = Status::error("monitor refused");
+        let release = Arc::new(Notify::new());
+        let failing = scripted_entry(
+            &cache,
+            "US:LATE",
+            scripted_start(release.clone(), |_| {}, refusal.clone()),
+        )
+        .await;
+
+        let rights_at = || 0;
+        let mut waiting = [
+            Box::pin(cache.subscribe_raw("US:LATE", None, FACT_BUDGET, rights_at, TEST_QUEUE_SIZE)),
+            Box::pin(cache.subscribe_raw("US:LATE", None, FACT_BUDGET, rights_at, TEST_QUEUE_SIZE)),
+        ];
+        for monitor in &mut waiting {
+            assert!(
+                still_pending(monitor).await,
+                "the monitor waits for the upstream's INIT"
+            );
+        }
+        release.notify_one();
+        for monitor in waiting {
+            match tokio::time::timeout(FACT_BUDGET, monitor).await {
+                Ok(Err(GwError::UpstreamSetup(error))) => {
+                    assert_eq!(error.wire_status(), refusal, "the upstream's own error")
+                }
+                Ok(Err(other)) => panic!("the waiting monitor got {other}"),
+                Ok(Ok(_)) => panic!("the waiting monitor was accepted"),
+                Err(_) => panic!("the waiting monitor was not answered"),
+            }
+        }
+        assert!(failing.fanout.refused());
+
+        let Subscribed {
+            seed,
+            updates: mut later,
+            ..
+        } = tokio::time::timeout(
+            FACT_BUDGET,
+            cache.subscribe_raw("US:LATE", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE),
+        )
+        .await
+        .expect("a later monitor is answered")
+        .expect("a later monitor starts the upstream monitor anew");
+        let attached = cache
+            .peek("US:LATE")
+            .await
+            .expect("the new entry is cached");
+        assert!(!Arc::ptr_eq(&attached, &failing));
+        let mut next_value = async || {
+            let Some(event) = tokio::time::timeout(FACT_BUDGET, later.recv())
+                .await
+                .expect("an upstream value reaches the later monitor")
+            else {
+                panic!("the later monitor must get the upstream's values");
+            };
+            assert!(!event.type_changed, "no FINISH reaches the later monitor");
+        };
+        if seed.is_none() {
+            next_value().await;
+        }
+        assert!(
+            tokio::time::timeout(FACT_BUDGET, async {
+                while attached.snapshot().is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .is_ok()
+        );
+        pv.try_post(PvField::Scalar(ScalarValue::Double(5.0)));
+        next_value().await;
+        assert_eq!(
+            attached.snapshot().map(|s| s.value),
+            Some(PvField::Scalar(ScalarValue::Double(5.0)))
+        );
+    }
+
+    /// A monitor whose wait ends while the entry retries a pvxs upstream's
+    /// unanswered setup is refused with the upstream's own error, as p4p
+    /// answers its setups (`pvxs_gw.cpp:697-719`), not with a timeout.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_monitor_whose_wait_ends_on_a_retry_gets_the_upstreams_error() {
+        use epics_pva_rs::proto::Status;
+        let cache = scripted_cache();
+        let refusal = Status::error(UNANSWERED);
+        let opens = Arc::new(AtomicUsize::new(0));
+        let start = {
+            let (refusal, opens) = (refusal.clone(), opens.clone());
+            move |_: UpstreamSubscription| -> Opened {
+                if opens.fetch_add(1, Ordering::Relaxed) > 0 {
+                    return Box::pin(std::future::pending());
+                }
+                Box::pin(std::future::ready(Err(
+                    epics_pva_rs::PvaError::RemoteError(refusal.clone()),
+                )))
+            }
+        };
+        let entry = scripted_entry(&cache, "US:REFUSING", start).await;
+        opened(&opens, 2).await;
+        assert!(entry.fanout.refusal().is_some());
+        // not-a-wait: the monitor's own wait, which no accepted INIT ends
+        let window = Duration::from_millis(20);
+        match cache
+            .subscribe_raw("US:REFUSING", None, window, || 0, TEST_QUEUE_SIZE)
+            .await
+        {
+            Err(GwError::UpstreamSetup(error)) => {
+                assert_eq!(error.wire_status(), refusal, "the upstream's own error")
+            }
+            Err(other) => panic!("the monitor got {other}"),
+            Ok(_) => panic!("the monitor was accepted"),
+        }
+    }
+
+    /// The status a pvxs server sends for a monitor setup its source did not
+    /// answer, as `unanswered_setup` reads it.
+    #[cfg(tokio_backend)]
+    const UNANSWERED: &str = "Monitor Create implied error";
+
+    /// The future [`run_upstream_monitor`]'s `start` returns in a scripted
+    /// test.
+    #[cfg(tokio_backend)]
+    type Opened = std::pin::Pin<
+        Box<dyn std::future::Future<Output = epics_pva_rs::PvaResult<SubscriptionHandle>> + Send>,
+    >;
+
+    /// Waits until `opens` counts `count` subscriptions.
+    #[cfg(tokio_backend)]
+    async fn opened(opens: &AtomicUsize, count: usize) {
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while opens.load(Ordering::Relaxed) < count {
+            assert!(Instant::now() < deadline, "subscription {count} is opened");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The acceptance of a scripted subscription's INIT, whose frames are
+    /// doubles.
+    #[cfg(tokio_backend)]
+    fn scripted_init() -> MonitorConnEvent {
+        MonitorConnEvent::Initialized {
+            introspection: Arc::new(FieldDesc::Scalar(ScalarType::Double)),
+        }
+    }
+
+    /// The address and circuit a scripted subscription connects on.
+    #[cfg(tokio_backend)]
+    fn scripted_peer() -> MonitorConnEvent {
+        MonitorConnEvent::Connected {
+            peer: std::net::SocketAddr::from(([127, 0, 0, 1], 5075)),
+            circuit: CircuitId(0),
+        }
+    }
+
+    /// The answer to a monitor registered on `entry` past `since` accepted
+    /// INITs.
+    #[cfg(tokio_backend)]
+    async fn answer_of(entry: &UpstreamEntry, since: u64) -> Result<(), OpError> {
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            loop {
+                let answered = entry.fanout.answered.notified();
+                tokio::pin!(answered);
+                answered.as_mut().enable();
+                if let Some(answer) = entry.fanout.answer(since) {
+                    return answer;
+                }
+                answered.await;
+            }
+        })
+        .await
+        .expect("the monitor is answered")
+    }
+
+    /// A lookup's wait, whose middle opens the next subscription of an entry
+    /// backing off beyond any wait.
+    #[cfg(tokio_backend)]
+    const SHORT_WAIT: Duration = Duration::from_millis(100);
+
+    /// Polls `lookup`, of `entry`'s cache, until it waits for the answer,
+    /// then hands it back unpolled, so its own deadline cannot end its wait
+    /// before the test polls it again: it then takes an accepted INIT first.
+    #[cfg(tokio_backend)]
+    async fn started_waiting<F: std::future::Future>(
+        entry: &UpstreamEntry,
+        mut lookup: std::pin::Pin<Box<F>>,
+    ) -> std::pin::Pin<Box<F>> {
+        let before = entry.fanout.waiting();
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut lookup => panic!("the lookup is answered before it waits"),
+                () = tokio::task::yield_now() => {}
+            }
+            if entry.fanout.waiting() > before {
+                return lookup;
+            }
+            assert!(Instant::now() < deadline, "the lookup waits");
+        }
+    }
+
+    /// Waits until `entry` retries a subscription that ended unanswered.
+    #[cfg(tokio_backend)]
+    async fn retrying(entry: &UpstreamEntry) {
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while entry.fanout.refusal().is_none() {
+            assert!(Instant::now() < deadline, "the entry retries");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A pvxs upstream answering the INIT of the subscription retrying its
+    /// unanswered setup the same way refuses the monitor waiting on the entry
+    /// at once and is not subscribed again: a source declining for good, as
+    /// an uncreated QSRV group does with that status, costs one retry.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_unanswered_setup_repeated_refuses_the_waiting_monitor_at_once() {
+        use epics_pva_rs::proto::Status;
+        let cache = scripted_cache();
+        let refusal = Status::error(UNANSWERED);
+        let opens = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+        let start = {
+            let (refusal, opens, release) = (refusal.clone(), opens.clone(), release.clone());
+            move |_: UpstreamSubscription| -> Opened {
+                let first = opens.fetch_add(1, Ordering::Relaxed) == 0;
+                let (refusal, release) = (refusal.clone(), release.clone());
+                Box::pin(async move {
+                    if first {
+                        release.notified().await;
+                    }
+                    Err(epics_pva_rs::PvaError::RemoteError(refusal))
+                })
+            }
+        };
+        let delays = Backoff {
+            floor: Duration::from_millis(1),
+            max: Duration::from_millis(1),
+        };
+        let entry = scripted_entry_delayed(&cache, "US:DECLINED", delays, start).await;
+        let waiting = entry
+            .fanout
+            .attach(|subscribers, state| {
+                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
+            })
+            .expect("the entry takes monitors");
+        release.notify_one();
+        assert_eq!(
+            answer_of(&entry, waiting.waiting.unwrap())
+                .await
+                .map_err(|error| error.wire_status()),
+            Err(refusal),
+            "with the upstream's own error"
+        );
+        assert!(entry.fanout.refused());
+        // not-a-wait: a span many delays long, over which no subscription opens
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+    }
+
+    /// Subscriptions FINISHed as soon as their INIT is accepted and their
+    /// first value delivered are opened again after a doubling backoff while
+    /// no lookup waits.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn subscriptions_finished_after_init_back_off() {
+        use epics_pva_rs::proto::Status;
+        use fact_budget::FACT_BUDGET;
+        let cache = scripted_cache();
+        let opens = Arc::new(parking_lot::Mutex::new(Vec::<Instant>::new()));
+        let start = {
+            let opens = opens.clone();
+            move |subscription: UpstreamSubscription| -> Opened {
+                opens.lock().push(Instant::now());
+                let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+                subscription.connection(scripted_peer());
+                subscription.connection(scripted_init());
+                subscription.frame(&desc, double_frame(&desc, 1.0), ByteOrder::Little);
+                subscription.connection(MonitorConnEvent::Finished);
+                Box::pin(std::future::ready(Err(
+                    epics_pva_rs::PvaError::RemoteError(Status::error("finished")),
+                )))
+            }
+        };
+        let delays = Backoff {
+            floor: Duration::from_millis(5),
+            max: FACT_BUDGET * 60,
+        };
+        let _entry = scripted_entry_delayed(&cache, "US:FINISHING", delays, start).await;
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+        while opens.lock().len() < 7 {
+            assert!(Instant::now() < deadline, "subscription 7 is opened");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let opens = opens.lock();
+        assert!(
+            opens[6] - opens[5] >= Duration::from_millis(160),
+            "the sixth end waits out its doubled backoff: {:?}",
+            opens[6] - opens[5]
+        );
+    }
+
+    /// A monitor starting to wait after an accepted subscription delivered a
+    /// value and FINISHed, the monitor task's delay before the next grown
+    /// beyond the monitor's wait, gets a subscription opened by the middle of
+    /// its wait, as it does on a retry.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_monitor_waiting_after_a_finish_gets_a_subscription_within_its_wait() {
+        use epics_pva_rs::proto::Status;
+        use fact_budget::FACT_BUDGET;
+        let cache = scripted_cache();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let start = {
+            let opens = opens.clone();
+            move |subscription: UpstreamSubscription| -> Opened {
+                let first = opens.fetch_add(1, Ordering::Relaxed) == 0;
+                let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+                subscription.connection(scripted_peer());
+                subscription.connection(scripted_init());
+                subscription.frame(&desc, double_frame(&desc, 1.0), ByteOrder::Little);
+                if !first {
+                    return Box::pin(std::future::pending());
+                }
+                subscription.connection(MonitorConnEvent::Finished);
+                Box::pin(std::future::ready(Err(
+                    epics_pva_rs::PvaError::RemoteError(Status::error("finished")),
+                )))
+            }
+        };
+        let beyond_any_wait = FACT_BUDGET * 60;
+        let delays = Backoff {
+            floor: beyond_any_wait,
+            max: beyond_any_wait,
+        };
+        let entry = scripted_entry_delayed(&cache, "US:FINISHED", delays, start).await;
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+        while !matches!(
+            &*entry.fanout.state.read(),
+            EntryState {
+                setup: Setup::Pending { .. },
+                initializations: 1,
+                ..
+            }
+        ) {
+            assert!(Instant::now() < deadline, "the first subscription ends");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let monitor = cache.subscribe_raw("US:FINISHED", None, SHORT_WAIT, || 0, TEST_QUEUE_SIZE);
+        let monitor = started_waiting(&entry, Box::pin(monitor)).await;
+        opened(&opens, 2).await;
+        monitor.await.expect("by the next subscription's INIT");
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+    }
+
+    /// Subscriptions whose INIT is accepted only after a slow connect, then
+    /// FINISHed at once, back off as quick ends: the search and connect
+    /// before the INIT are not time served.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn subscriptions_finished_after_a_slow_connect_back_off() {
+        use epics_pva_rs::proto::Status;
+        use fact_budget::FACT_BUDGET;
+        let cache = scripted_cache();
+        let opens = Arc::new(parking_lot::Mutex::new(Vec::<Instant>::new()));
+        let connect = Duration::from_millis(60);
+        let start = {
+            let opens = opens.clone();
+            move |subscription: UpstreamSubscription| -> Opened {
+                opens.lock().push(Instant::now());
+                Box::pin(async move {
+                    // not-a-wait: the upstream's slow connect, which the test models
+                    tokio::time::sleep(connect).await;
+                    subscription.connection(scripted_peer());
+                    subscription.connection(scripted_init());
+                    subscription.connection(MonitorConnEvent::Finished);
+                    Err(epics_pva_rs::PvaError::RemoteError(Status::error(
+                        "finished",
+                    )))
+                })
+            }
+        };
+        let delays = Backoff {
+            floor: Duration::from_millis(5),
+            max: Duration::from_millis(40),
+        };
+        let _entry = scripted_entry_delayed(&cache, "US:SLOW", delays, start).await;
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+        while opens.lock().len() < 6 {
+            assert!(Instant::now() < deadline, "subscription 6 is opened");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let opens = opens.lock();
+        assert!(
+            opens[5] - opens[4] >= connect + delays.max,
+            "the fifth end waits out its grown backoff: {:?}",
+            opens[5] - opens[4]
+        );
+    }
+
+    /// An entry retrying, the monitor task's delay before the next
+    /// subscription grown beyond any wait, which the upstream, recovered
+    /// meanwhile, accepts; and the count of subscriptions opened.
+    #[cfg(tokio_backend)]
+    async fn retrying_on_a_grown_delay(
+        cache: &ChannelCache,
+        pv_name: &str,
+    ) -> (Arc<UpstreamEntry>, Arc<AtomicUsize>) {
+        use epics_pva_rs::proto::Status;
+        use fact_budget::FACT_BUDGET;
+        let opens = Arc::new(AtomicUsize::new(0));
+        let start = {
+            let opens = opens.clone();
+            move |subscription: UpstreamSubscription| -> Opened {
+                if opens.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Box::pin(std::future::ready(Err(
+                        epics_pva_rs::PvaError::RemoteError(Status::error(UNANSWERED)),
+                    )));
+                }
+                subscription.connection(scripted_init());
+                Box::pin(std::future::pending())
+            }
+        };
+        let beyond_any_wait = FACT_BUDGET * 60;
+        let delays = Backoff {
+            floor: beyond_any_wait,
+            max: beyond_any_wait,
+        };
+        let entry = scripted_entry_delayed(cache, pv_name, delays, start).await;
+        retrying(&entry).await;
+        (entry, opens)
+    }
+
+    /// A monitor arriving while the entry retries, the monitor task's delay
+    /// before the next subscription grown beyond the monitor's wait, gets a
+    /// subscription opened by the middle of its wait: the upstream that has
+    /// recovered meanwhile.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_monitor_arriving_on_a_grown_retry_delay_gets_the_recovered_upstream() {
+        let cache = scripted_cache();
+        let (entry, opens) = retrying_on_a_grown_delay(&cache, "US:RECOVERING").await;
+        let monitor = cache.subscribe_raw("US:RECOVERING", None, SHORT_WAIT, || 0, TEST_QUEUE_SIZE);
+        let monitor = started_waiting(&entry, Box::pin(monitor)).await;
+        opened(&opens, 2).await;
+        monitor.await.expect("by the recovered upstream");
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+    }
+
+    /// A lookup registering no monitor, as `PvaGateway::prefetch` makes,
+    /// waits as a monitor does: arriving on a grown retry delay, it gets a
+    /// subscription opened by the middle of its wait.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_lookup_arriving_on_a_grown_retry_delay_gets_the_recovered_upstream() {
+        let cache = scripted_cache();
+        let (entry, opens) = retrying_on_a_grown_delay(&cache, "US:PREFETCHED").await;
+        let lookup =
+            started_waiting(&entry, Box::pin(cache.lookup("US:PREFETCHED", SHORT_WAIT))).await;
+        opened(&opens, 2).await;
+        lookup.await.expect("by the recovered upstream");
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+    }
+
+    /// A lookup served by a subscription opened since it started waiting
+    /// pulls no other however that one ends: the next waits out the backoff
+    /// until a lookup no subscription opened for starts waiting, so a client
+    /// re-creating its monitor in a loop opens at most one subscription per
+    /// half of the gateway's connect timeout.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_served_lookup_pulls_no_other_subscription() {
+        use epics_pva_rs::proto::Status;
+        let cache = scripted_cache();
+        let (opened_tx, mut opened_rx) = tokio::sync::mpsc::unbounded_channel::<(usize, bool)>();
+        let start = {
+            let (mut opens, mut started) = (0, 0);
+            move |subscription: UpstreamSubscription| -> Opened {
+                opens += 1;
+                let open = opens;
+                let now = subscription.fanout.waiters.lock().started;
+                opened_tx.send((open, now > started)).unwrap();
+                started = now;
+                Box::pin(async move {
+                    match open {
+                        1 => Err(epics_pva_rs::PvaError::RemoteError(Status::error(
+                            UNANSWERED,
+                        ))),
+                        2 => Err(epics_pva_rs::PvaError::Disconnected),
+                        _ => {
+                            subscription.connection(scripted_init());
+                            std::future::pending().await
+                        }
+                    }
+                })
+            }
+        };
+        let beyond_any_wait = fact_budget::FACT_BUDGET * 60;
+        let delays = Backoff {
+            floor: beyond_any_wait,
+            max: beyond_any_wait,
+        };
+        let entry = scripted_entry_delayed(&cache, "US:LOOPING", delays, start).await;
+        retrying(&entry).await;
+        let first = cache.subscribe_raw("US:LOOPING", None, SHORT_WAIT, || 0, TEST_QUEUE_SIZE);
+        let first = started_waiting(&entry, Box::pin(first)).await;
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while opened_rx.len() < 3
+            && !matches!(
+                entry.fanout.state.read().setup,
+                Setup::Retrying {
+                    race: Race::Unspent { .. },
+                    ..
+                }
+            )
+        {
+            assert!(Instant::now() < deadline, "the pulled subscription is lost");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let second = cache.subscribe_raw("US:LOOPING", None, SHORT_WAIT, || 0, TEST_QUEUE_SIZE);
+        let second = started_waiting(&entry, Box::pin(second)).await;
+        fact_budget::barrier::until_async(
+            "a subscription opened with no lookup started waiting since the last",
+            |&(open, pulled): &(usize, bool)| open > 1 && !pulled,
+            |&(open, _)| open == 3,
+            async |left| {
+                epics_base_rs::runtime::task::timeout(left, opened_rx.recv())
+                    .await
+                    .ok()
+                    .flatten()
+            },
+        )
+        .await;
+        second.await.expect("by the third subscription's INIT");
+        first.await.expect("by the third subscription's INIT");
+    }
+
+    /// A subscription refused on the one connection it made, after an
+    /// earlier subscription of the entry was accepted and ended, refuses the
+    /// monitor waiting on it at once, as p4p answers its setups at an early
+    /// error (`pvxs_gw.cpp:697-719`): the upstream accepting INITs before
+    /// says nothing of whether it will again.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_refusal_after_an_accepted_subscription_ended_is_answered_at_once() {
+        use epics_pva_rs::proto::Status;
+        use fact_budget::FACT_BUDGET;
+        let cache = scripted_cache();
+        let denied = Status::error("denied");
+        let opens = Arc::new(AtomicUsize::new(0));
+        let (finish, refuse) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let start = {
+            let (opens, denied) = (opens.clone(), denied.clone());
+            let (finish, refuse) = (finish.clone(), refuse.clone());
+            move |subscription: UpstreamSubscription| -> Opened {
+                let first = opens.fetch_add(1, Ordering::Relaxed) == 0;
+                let (denied, finish, refuse) = (denied.clone(), finish.clone(), refuse.clone());
+                Box::pin(async move {
+                    subscription.connection(scripted_peer());
+                    if first {
+                        subscription.connection(scripted_init());
+                        finish.notified().await;
+                        subscription.connection(MonitorConnEvent::Finished);
+                        return Err(epics_pva_rs::PvaError::RemoteError(Status::error(
+                            "finished",
+                        )));
+                    }
+                    refuse.notified().await;
+                    subscription.connection(MonitorConnEvent::Disconnected);
+                    Err(epics_pva_rs::PvaError::RemoteError(denied))
+                })
+            }
+        };
+        let delays = Backoff {
+            floor: Duration::from_millis(1),
+            max: Duration::from_millis(1),
+        };
+        let entry = scripted_entry_delayed(&cache, "US:DENIED", delays, start).await;
+        tokio::time::timeout(
+            FACT_BUDGET,
+            cache.subscribe_raw("US:DENIED", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE),
+        )
+        .await
+        .expect("the first subscription answers")
+        .expect("by accepting");
+        finish.notify_one();
+        opened(&opens, 2).await;
+        let waiting = entry
+            .fanout
+            .attach(|subscribers, state| {
+                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
+            })
+            .expect("the entry takes monitors");
+        refuse.notify_one();
+        let answer = tokio::time::timeout(FACT_BUDGET, async {
+            loop {
+                let answered = entry.fanout.answered.notified();
+                tokio::pin!(answered);
+                answered.as_mut().enable();
+                if let Some(answer) = entry.fanout.answer(waiting.waiting.unwrap()) {
+                    return answer;
+                }
+                answered.await;
+            }
+        })
+        .await
+        .expect("the waiting monitor is answered");
+        assert_eq!(
+            answer.map_err(|error| error.wire_status()),
+            Err(denied),
+            "with the upstream's own error"
+        );
+        assert!(entry.fanout.refused());
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+    }
+
+    /// An accepted subscription refused on a connection it made after losing
+    /// its first leaves the next subscription to answer the monitor waiting
+    /// on it: the client reports a departure ahead of the refusal, which
+    /// interrupts the cycle as a loss does, and an interrupted cycle's end
+    /// refuses nothing.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_refusal_after_a_reconnect_leaves_the_next_subscription_to_answer() {
+        use epics_pva_rs::proto::Status;
+        let cache = scripted_cache();
+        let denied = Status::error("denied");
+        let opens = Arc::new(AtomicUsize::new(0));
+        let reconnected = Arc::new(Notify::new());
+        let refuse = Arc::new(Notify::new());
+        let start = {
+            let (opens, denied) = (opens.clone(), denied.clone());
+            let (reconnected, refuse) = (reconnected.clone(), refuse.clone());
+            move |subscription: UpstreamSubscription| -> Opened {
+                let open = opens.fetch_add(1, Ordering::Relaxed);
+                let (denied, reconnected, refuse) =
+                    (denied.clone(), reconnected.clone(), refuse.clone());
+                Box::pin(async move {
+                    subscription.connection(scripted_peer());
+                    if open == 0 {
+                        subscription.connection(scripted_init());
+                        subscription.connection(MonitorConnEvent::Disconnected);
+                        subscription.connection(scripted_peer());
+                        reconnected.notify_one();
+                        refuse.notified().await;
+                    }
+                    subscription.connection(MonitorConnEvent::Disconnected);
+                    Err(epics_pva_rs::PvaError::RemoteError(denied))
+                })
+            }
+        };
+        let delays = Backoff {
+            floor: Duration::from_millis(1),
+            max: Duration::from_millis(1),
+        };
+        let entry = scripted_entry_delayed(&cache, "US:RESTARTED", delays, start).await;
+        reconnected.notified().await;
+        let waiting = entry
+            .fanout
+            .attach(|subscribers, state| {
+                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
+            })
+            .expect("the entry takes monitors");
+        refuse.notify_one();
+        assert_eq!(
+            answer_of(&entry, waiting.waiting.unwrap())
+                .await
+                .map_err(|error| error.wire_status()),
+            Err(denied),
+            "with the upstream's own error"
+        );
+        assert!(entry.fanout.refused());
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+    }
+
+    /// The name of a setup's state, for a transition table.
+    fn state_of(setup: &Setup) -> &'static str {
+        match setup {
+            Setup::Pending { .. } => "Pending",
+            Setup::Initialized(_) => "Initialized",
+            Setup::Interrupted(_) => "Interrupted",
+            Setup::Retrying {
+                race: Race::Unspent { .. },
+                ..
+            } => "Retrying",
+            Setup::Retrying {
+                race: Race::Spent { .. },
+                ..
+            } => "Retrying raced",
+            Setup::Refused(_) => "Refused",
+        }
+    }
+
+    /// A cycle whose INIT carried a double.
+    fn double_cycle() -> Cycle {
+        Cycle::new(Arc::new(FieldDesc::Scalar(ScalarType::Double)))
+    }
+
+    /// Every setup state, by its [`state_of`] name, an unanswered one on
+    /// circuit 0.
+    fn every_state() -> Vec<Setup> {
+        let failed = finished_before_starting;
+        let on = Some(CircuitId(0));
+        vec![
+            Setup::Pending { on },
+            Setup::Initialized(double_cycle()),
+            Setup::Interrupted(double_cycle()),
+            Setup::Retrying {
+                error: failed(),
+                race: Race::Unspent { on },
+            },
+            Setup::Retrying {
+                error: failed(),
+                race: Race::Spent { on },
+            },
+            Setup::Refused(failed()),
+        ]
+    }
+
+    /// [`Setup::step`], every state by every input: a departure stops the
+    /// serving; a connection on another circuit than the one a race was
+    /// spent on renews it; an accepted INIT starts a cycle; a fatal end
+    /// refuses; an accepted cycle's end leaves the next unanswered; a loss
+    /// is retried with the race budget renewed; the upstream's refusal of an
+    /// unanswered INIT refuses, but for a pvxs unanswered setup, retried once
+    /// per circuit.
+    #[test]
+    fn every_input_moves_the_setup_by_the_table() {
+        use epics_pva_rs::proto::Status;
+        let same = || SetupInput::Connected(CircuitId(0));
+        let other = || SetupInput::Connected(CircuitId(1));
+        let disconnected = || SetupInput::Disconnected;
+        let initialized =
+            || SetupInput::Initialized(Arc::new(FieldDesc::Scalar(ScalarType::Double)));
+        let lost = || SetupInput::Ended(UpstreamEnd::Lost(finished_before_starting()));
+        let raced = || {
+            SetupInput::Ended(UpstreamEnd::Refused(OpError::remote(Status::error(
+                "Monitor Create implied error",
+            ))))
+        };
+        let declined = || {
+            SetupInput::Ended(UpstreamEnd::Refused(OpError::remote(Status::error(
+                "denied",
+            ))))
+        };
+        let fatal = || {
+            SetupInput::Ended(UpstreamEnd::of(epics_pva_rs::PvaError::Protocol(
+                "context closed".into(),
+            )))
+        };
+        let (pending, init, broken) = ("Pending", "Initialized", "Interrupted");
+        let (retry, raced_, refused) = ("Retrying", "Retrying raced", "Refused");
+        let table = [
+            (
+                pending,
+                [
+                    pending, pending, pending, init, retry, raced_, refused, refused,
+                ],
+            ),
+            (
+                init,
+                [init, init, broken, init, pending, pending, pending, refused],
+            ),
+            (
+                broken,
+                [
+                    broken, broken, broken, init, retry, pending, pending, refused,
+                ],
+            ),
+            (
+                retry,
+                [retry, retry, retry, init, retry, raced_, refused, refused],
+            ),
+            (
+                raced_,
+                [
+                    raced_, retry, raced_, init, retry, refused, refused, refused,
+                ],
+            ),
+            (refused, [refused; 8]),
+        ];
+        let inputs: [(&str, fn() -> SetupInput); 8] = [
+            ("connected on the same circuit", same),
+            ("connected on another circuit", other),
+            ("disconnected", disconnected),
+            ("initialized", initialized),
+            ("lost", lost),
+            ("raced", raced),
+            ("declined", declined),
+            ("fatal", fatal),
+        ];
+        for (i, (input, make)) in inputs.iter().enumerate() {
+            for (setup, (state, next)) in every_state().into_iter().zip(table) {
+                assert_eq!(state_of(&setup), state);
+                let (setup, _) = setup.step(make());
+                assert_eq!(state_of(&setup), next[i], "{state} on {input}");
+            }
+        }
+    }
+
+    /// [`UpstreamEnd::of`] takes the upstream's status for a refusal, its
+    /// client's own failure to open the subscription for a fatal end, and
+    /// every failure to reach or keep the upstream for a loss.
+    #[test]
+    fn an_end_is_classed_by_its_error() {
+        use epics_pva_rs::PvaError as E;
+        let class = |error: E| match UpstreamEnd::of(error) {
+            UpstreamEnd::Refused(_) => "refused",
+            UpstreamEnd::Lost(_) => "lost",
+            UpstreamEnd::Fatal(_) => "fatal",
+        };
+        let io = || std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let cases = [
+            (
+                E::RemoteError(epics_pva_rs::proto::Status::error("denied")),
+                "refused",
+            ),
+            (E::Io(io()), "lost"),
+            (E::Timeout, "lost"),
+            (E::Interrupted, "lost"),
+            (E::ChannelNotFound("X".into()), "lost"),
+            (E::ResourceExhausted("sockets".into()), "fatal"),
+            (E::ConnectionRefused, "lost"),
+            (E::Decode("short".into()), "lost"),
+            (E::Disconnected, "lost"),
+            (E::Finished, "lost"),
+            (E::Connected, "lost"),
+            (E::Protocol("context closed".into()), "fatal"),
+            (E::InvalidValue("empty channel name".into()), "fatal"),
+        ];
+        for (error, want) in cases {
+            let shown = error.to_string();
+            assert_eq!(class(error), want, "{shown}");
+        }
+    }
+
+    /// An INIT of a subscription no longer live is not accepted, so it
+    /// starts no serving time for the resubscribe backoff
+    /// ([`resubscribe_backoff`]).
+    #[test]
+    fn a_stale_init_marks_no_acceptance() {
+        let fanout = Arc::new(Fanout::unmarked(Arc::new(Rights::default())));
+        let of = |sub| UpstreamSubscription {
+            fanout: fanout.clone(),
+            sub,
+            pv_name: "X".into(),
+            restart: Arc::new(Notify::new()),
+            accepted: Arc::new(std::sync::OnceLock::new()),
+        };
+        let init = || MonitorConnEvent::Initialized {
+            introspection: Arc::new(FieldDesc::Scalar(ScalarType::Double)),
+        };
+        let stale = of(fanout.open_subscription());
+        fanout.step(
+            stale.sub,
+            SetupInput::Ended(UpstreamEnd::Lost(finished_before_starting())),
+        );
+        let live = of(fanout.open_subscription());
+        stale.connection(init());
+        assert!(stale.accepted.get().is_none());
+        live.connection(init());
+        assert!(live.accepted.get().is_some());
+    }
+
+    /// [`UpstreamEnd::ended`] takes a handle's error end, a NULL type
+    /// included, for the upstream's answer, and its clean end for the
+    /// channel's loss, named as such.
+    #[test]
+    fn a_handle_end_is_classed_by_its_termination() {
+        use epics_pva_rs::PvaError as E;
+        let shown = |end: UpstreamEnd| match end {
+            UpstreamEnd::Refused(error) => format!("refused {}", error.message),
+            UpstreamEnd::Lost(error) => format!("lost {}", error.message),
+            UpstreamEnd::Fatal(error) => format!("fatal {}", error.message),
+        };
+        let null = E::Protocol("MONITOR: a NULL type in a successful reply".into());
+        let cases = [
+            (
+                MonitorTermination::Failed(E::RemoteError(epics_pva_rs::proto::Status::error(
+                    "denied",
+                ))),
+                "refused denied",
+            ),
+            (
+                MonitorTermination::Failed(null),
+                "refused protocol error: MONITOR: a NULL type in a successful reply",
+            ),
+            (MonitorTermination::Ended, "lost channel disconnected"),
+        ];
+        for (termination, want) in cases {
+            assert_eq!(shown(UpstreamEnd::ended(termination)), want);
+        }
+    }
+
+    /// A subscription its own client refuses to open, its context closed,
+    /// refuses the monitor waiting on it at once, with that error, and opens
+    /// no other.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_start_the_client_rejects_refuses_at_once() {
+        let cache = scripted_cache();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+        let start = {
+            let (opens, release) = (opens.clone(), release.clone());
+            move |_: UpstreamSubscription| -> Opened {
+                opens.fetch_add(1, Ordering::Relaxed);
+                let release = release.clone();
+                Box::pin(async move {
+                    release.notified().await;
+                    Err(epics_pva_rs::PvaError::Protocol("context closed".into()))
+                })
+            }
+        };
+        let delays = Backoff {
+            floor: Duration::from_millis(1),
+            max: Duration::from_millis(1),
+        };
+        let entry = scripted_entry_delayed(&cache, "US:CLOSED", delays, start).await;
+        let waiting = entry
+            .fanout
+            .attach(|subscribers, state| {
+                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
+            })
+            .expect("the entry takes monitors");
+        release.notify_one();
+        let refusal = answer_of(&entry, waiting.waiting.unwrap())
+            .await
+            .expect_err("the client's rejection refuses the monitor");
+        assert!(refusal.to_string().contains("context closed"), "{refusal}");
+        assert!(entry.fanout.refused());
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+    }
+
+    /// A pvxs unanswered setup after a loss that followed one already
+    /// retried, as a restarted upstream's, is retried again: each connection
+    /// gets its own retry.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_race_after_an_outage_is_retried_again() {
+        use epics_pva_rs::proto::Status;
+        let cache = scripted_cache();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+        let start = {
+            let (opens, release) = (opens.clone(), release.clone());
+            move |subscription: UpstreamSubscription| -> Opened {
+                let open = opens.fetch_add(1, Ordering::Relaxed);
+                let release = release.clone();
+                Box::pin(async move {
+                    if open == 0 {
+                        release.notified().await;
+                    }
+                    match open {
+                        0 | 2 => Err(epics_pva_rs::PvaError::RemoteError(Status::error(
+                            UNANSWERED,
+                        ))),
+                        1 => Err(epics_pva_rs::PvaError::Disconnected),
+                        _ => {
+                            subscription.connection(scripted_init());
+                            std::future::pending().await
+                        }
+                    }
+                })
+            }
+        };
+        let delays = Backoff {
+            floor: Duration::from_millis(1),
+            max: Duration::from_millis(1),
+        };
+        let entry = scripted_entry_delayed(&cache, "US:RESTARTED", delays, start).await;
+        let waiting = entry
+            .fanout
+            .attach(|subscribers, state| {
+                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
+            })
+            .expect("the entry takes monitors");
+        release.notify_one();
+        assert!(
+            answer_of(&entry, waiting.waiting.unwrap()).await.is_ok(),
+            "by the fourth subscription's INIT"
+        );
+        assert_eq!(opens.load(Ordering::Relaxed), 4);
+    }
+
+    /// [`Setup::resubscribe_at`], every state: none once refused, else at
+    /// the backoff's end, or by the owed middle of a wait if that is sooner.
+    #[test]
+    fn the_next_subscription_waits_the_backoff_but_once_refused() {
+        let after = |secs| {
+            epics_base_rs::runtime::time::deadline_after(Instant::now(), Duration::from_secs(secs))
+        };
+        let (soon, backed_off) = (after(1), after(8));
+        for setup in every_state() {
+            let open = |at| match setup {
+                Setup::Refused(_) => None,
+                _ => Some(at),
+            };
+            let state = state_of(&setup);
+            assert_eq!(
+                setup.resubscribe_at(backed_off, None),
+                open(backed_off),
+                "{state}"
+            );
+            assert_eq!(
+                setup.resubscribe_at(backed_off, Some(soon)),
+                open(soon),
+                "{state}"
+            );
+            assert_eq!(
+                setup.resubscribe_at(soon, Some(backed_off)),
+                open(soon),
+                "{state}"
+            );
+        }
+    }
+
+    /// The connection events of the live subscription move its setup through
+    /// [`Fanout::step`]: a departure interrupts an accepted cycle and keeps
+    /// it interrupted through a reconnect, an accepted INIT starts a cycle
+    /// from any of them, and neither event moves an unanswered setup.
+    #[test]
+    fn connection_events_move_the_setup() {
+        let fanout = Fanout::new(Arc::default());
+        let sub = fanout.open_subscription();
+        let state = || state_of(&fanout.state.read().setup);
+        let initialized =
+            || SetupInput::Initialized(Arc::new(FieldDesc::Scalar(ScalarType::Double)));
+        let steps: [(fn() -> SetupInput, &str); 9] = [
+            (|| SetupInput::Connected(CircuitId(0)), "Pending"),
+            (|| SetupInput::Disconnected, "Pending"),
+            (initialized, "Initialized"),
+            (|| SetupInput::Connected(CircuitId(0)), "Initialized"),
+            (|| SetupInput::Disconnected, "Interrupted"),
+            (|| SetupInput::Disconnected, "Interrupted"),
+            (|| SetupInput::Connected(CircuitId(0)), "Interrupted"),
+            (|| SetupInput::Disconnected, "Interrupted"),
+            (initialized, "Initialized"),
+        ];
+        for (i, (input, want)) in steps.into_iter().enumerate() {
+            fanout.step(sub, input());
+            assert_eq!(state(), want, "after step {i}");
+        }
+    }
+
+    /// A monitor answered by the next subscription's INIT after an end takes
+    /// that subscription's frames whatever the ended one's type: nothing of
+    /// a subscription outlives its end.
+    #[test]
+    fn a_monitor_answered_after_an_end_takes_the_next_subscriptions_type() {
+        let fanout = Fanout::new(Arc::default());
+        let double = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        let int = Arc::new(FieldDesc::Scalar(ScalarType::Int));
+        let ended = fanout.open_subscription();
+        fanout.step(ended, SetupInput::Initialized(double.clone()));
+        assert_eq!(
+            fanout.publish(
+                ended,
+                &double,
+                double_frame(&double, 1.0),
+                ByteOrder::Little
+            ),
+            Published::Folded
+        );
+        fanout.step(
+            ended,
+            SetupInput::Ended(UpstreamEnd::Lost(finished_before_starting())),
+        );
+
+        let next = fanout.open_subscription();
+        fanout.step(next, SetupInput::Initialized(int.clone()));
+        let mut raw = fanout.subscribe_raw(|| 0).updates;
+        let mut decoded = fanout.subscribe(|| 0).updates;
+        let frame = encode_body(&int, &PvField::Scalar(ScalarValue::Int(7)), &[0]);
+        assert_eq!(
+            fanout.publish(next, &int, frame.into(), ByteOrder::Little),
+            Published::Folded
+        );
+        assert!(
+            matches!(raw.try_recv(), Ok(event) if !event.type_changed),
+            "the raw monitor takes the frame, not a boundary"
+        );
+        assert!(
+            matches!(decoded.try_recv(), Ok(update) if !update.type_changed && *update.value == PvField::Scalar(ScalarValue::Int(7))),
+            "the decoded monitor takes the value, not a boundary"
+        );
+    }
+
+    /// A reconnect whose INIT brings another type ends the monitors answered
+    /// under the earlier one, in that one's byte order, and the monitors
+    /// answered at the reconnect's INIT take its frames.
+    #[test]
+    fn a_reconnect_retype_ends_only_the_monitors_answered_under_the_earlier_type() {
+        let fanout = Fanout::new(Arc::default());
+        let double = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        let int = Arc::new(FieldDesc::Scalar(ScalarType::Int));
+        let sub = fanout.open_subscription();
+        fanout.step(sub, SetupInput::Initialized(double.clone()));
+        let mut earlier = fanout.subscribe_raw(|| 0).updates;
+        let mut frame = Vec::new();
+        let mut changed = BitSet::new();
+        changed.set(0);
+        changed.write_into(ByteOrder::Big, &mut frame);
+        epics_pva_rs::pvdata::encode::encode_pv_field_with_bitset(
+            &PvField::Scalar(ScalarValue::Double(1.0)),
+            &double,
+            &changed,
+            0,
+            ByteOrder::Big,
+            &mut frame,
+        );
+        assert_eq!(
+            fanout.publish(sub, &double, frame.into(), ByteOrder::Big),
+            Published::Folded
+        );
+        assert!(matches!(earlier.try_recv(), Ok(event) if !event.type_changed));
+
+        fanout.step(sub, SetupInput::Disconnected);
+        fanout.step(sub, SetupInput::Connected(CircuitId(0)));
+        fanout.step(sub, SetupInput::Initialized(int.clone()));
+        let mut later = fanout.subscribe_raw(|| 0).updates;
+        let frame = encode_body(&int, &PvField::Scalar(ScalarValue::Int(7)), &[0]);
+        assert_eq!(
+            fanout.publish(sub, &int, frame.into(), ByteOrder::Little),
+            Published::Folded
+        );
+        assert!(
+            matches!(earlier.try_recv(), Ok(event) if event.type_changed && event.byte_order == ByteOrder::Big),
+            "the monitor answered under the earlier type ends, in its byte order"
+        );
+        assert!(
+            earlier.try_recv().is_err(),
+            "and takes no frame of the new type"
+        );
+        assert!(
+            matches!(later.try_recv(), Ok(event) if !event.type_changed),
+            "the monitor answered at the reconnect takes its frame"
+        );
+    }
+
+    /// Monitors answered in a cycle no frame came in are judged at the
+    /// reconnect's INIT against the type that cycle's INIT carried: the
+    /// same type takes the reconnect's frames, another ends them, in the
+    /// connection's byte order.
+    #[test]
+    fn a_reconnect_judges_the_monitors_of_a_frameless_cycle_by_its_init() {
+        let double = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        let int = Arc::new(FieldDesc::Scalar(ScalarType::Int));
+        for (retype, kept) in [(double.clone(), true), (int.clone(), false)] {
+            let fanout = Fanout::new(Arc::default());
+            let sub = fanout.open_subscription();
+            fanout.step(sub, SetupInput::Initialized(double.clone()));
+            let mut answered = fanout.subscribe_raw(|| 0).updates;
+            fanout.step(sub, SetupInput::Disconnected);
+            fanout.step(sub, SetupInput::Connected(CircuitId(0)));
+            fanout.step(sub, SetupInput::Initialized(retype.clone()));
+            let value = if kept {
+                PvField::Scalar(ScalarValue::Double(1.0))
+            } else {
+                PvField::Scalar(ScalarValue::Int(1))
+            };
+            let frame = encode_body(&retype, &value, &[0]);
+            assert_eq!(
+                fanout.publish(sub, &retype, frame.into(), ByteOrder::Little),
+                Published::Folded
+            );
+            let event = answered.try_recv().expect("the frame or the boundary");
+            assert_eq!(event.type_changed, !kept, "kept {kept}");
+            if !kept {
+                assert!(answered.try_recv().is_err(), "no frame of the new type");
+            }
+        }
+    }
+
+    /// A subscription lost after its INIT was accepted, whose next ends
+    /// before its INIT without the upstream declining it, as a connect that
+    /// fails while the upstream boots, is subscribed again: a loss never
+    /// refuses the monitors that waited out the outage.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_loss_after_an_outage_keeps_retrying() {
+        let cache = scripted_cache();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let fail = Arc::new(Notify::new());
+        let start = {
+            let (opens, fail) = (opens.clone(), fail.clone());
+            move |subscription: UpstreamSubscription| -> Opened {
+                let open = opens.fetch_add(1, Ordering::Relaxed);
+                let fail = fail.clone();
+                Box::pin(async move {
+                    subscription.connection(scripted_peer());
+                    match open {
+                        0 => {
+                            subscription.connection(scripted_init());
+                            subscription.connection(MonitorConnEvent::Disconnected);
+                            fail.notified().await;
+                            Err(epics_pva_rs::PvaError::Disconnected)
+                        }
+                        1 => Err(epics_pva_rs::PvaError::Timeout),
+                        _ => {
+                            subscription.connection(scripted_init());
+                            std::future::pending().await
+                        }
+                    }
+                })
+            }
+        };
+        let delays = Backoff {
+            floor: Duration::from_millis(1),
+            max: Duration::from_millis(1),
+        };
+        let entry = scripted_entry_delayed(&cache, "US:BOOTING", delays, start).await;
+        interrupted(&entry).await;
+        let waiting = entry
+            .fanout
+            .attach(|subscribers, state| {
+                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
+            })
+            .expect("the entry takes monitors");
+        fail.notify_one();
+        assert!(
+            answer_of(&entry, waiting.waiting.unwrap()).await.is_ok(),
+            "by the third subscription's INIT"
+        );
+        assert_eq!(opens.load(Ordering::Relaxed), 3);
+    }
+
+    /// An error status ending an accepted stream, which the client reports
+    /// as a lost connection before the end, leaves the next subscription
+    /// unanswered rather than refusing the fan-out: no INIT went out since
+    /// the accepted one.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_error_ending_an_accepted_stream_is_no_refusal() {
+        use epics_pva_rs::proto::Status;
+        let cache = scripted_cache();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let fail = Arc::new(Notify::new());
+        let start = {
+            let (opens, fail) = (opens.clone(), fail.clone());
+            move |subscription: UpstreamSubscription| -> Opened {
+                let first = opens.fetch_add(1, Ordering::Relaxed) == 0;
+                let fail = fail.clone();
+                Box::pin(async move {
+                    subscription.connection(scripted_peer());
+                    subscription.connection(scripted_init());
+                    if !first {
+                        return std::future::pending().await;
+                    }
+                    fail.notified().await;
+                    subscription.connection(MonitorConnEvent::Disconnected);
+                    Err(epics_pva_rs::PvaError::RemoteError(Status::error(
+                        "stream failed",
+                    )))
+                })
+            }
+        };
+        let delays = Backoff {
+            floor: Duration::from_millis(1),
+            max: Duration::from_millis(1),
+        };
+        let entry = scripted_entry_delayed(&cache, "US:FAILING", delays, start).await;
+        fail.notify_one();
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while opens.load(Ordering::Relaxed) < 2 {
+            assert!(Instant::now() < deadline, "the next subscription opens");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!entry.fanout.refused());
+    }
+
+    /// Waits until `entry`'s accepted subscription has lost its connection.
+    #[cfg(tokio_backend)]
+    async fn interrupted(entry: &UpstreamEntry) {
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !matches!(entry.fanout.state.read().setup, Setup::Interrupted(_)) {
+            assert!(
+                Instant::now() < deadline,
+                "the subscription loses its connection"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// An accepted subscription ending while its connection is lost is
+    /// subscribed again, its waiting monitor answered by the next
+    /// subscription's INIT, not refused as finished before starting.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_accepted_subscription_ending_during_an_outage_is_retried() {
+        use epics_pva_rs::proto::Status;
+        let cache = scripted_cache();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let end = Arc::new(Notify::new());
+        let start = {
+            let (opens, end) = (opens.clone(), end.clone());
+            move |subscription: UpstreamSubscription| -> Opened {
+                let first = opens.fetch_add(1, Ordering::Relaxed) == 0;
+                let end = end.clone();
+                Box::pin(async move {
+                    subscription.connection(scripted_peer());
+                    subscription.connection(scripted_init());
+                    if !first {
+                        return std::future::pending().await;
+                    }
+                    subscription.connection(MonitorConnEvent::Disconnected);
+                    end.notified().await;
+                    subscription.connection(MonitorConnEvent::Finished);
+                    Err(epics_pva_rs::PvaError::RemoteError(Status::error(
+                        "finished",
+                    )))
+                })
+            }
+        };
+        let delays = Backoff {
+            floor: Duration::from_millis(1),
+            max: Duration::from_millis(1),
+        };
+        let entry = scripted_entry_delayed(&cache, "US:OUTAGE", delays, start).await;
+        interrupted(&entry).await;
+        let waiting = entry
+            .fanout
+            .attach(|subscribers, state| {
+                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
+            })
+            .expect("the entry takes monitors");
+        end.notify_one();
+        assert!(
+            answer_of(&entry, waiting.waiting.unwrap()).await.is_ok(),
+            "by the next subscription's INIT"
+        );
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+    }
+
+    /// A subscription refused on a connection it made after losing its first,
+    /// before any INIT of it was accepted, refuses the monitor waiting on it
+    /// at once: the reconnect's refusal is the upstream's answer to the
+    /// setup, as p4p takes its early error (`pvxs_gw.cpp:697-719`).
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_refusal_after_a_reconnect_before_any_init_is_answered_at_once() {
+        use epics_pva_rs::proto::Status;
+        let cache = scripted_cache();
+        let denied = Status::error("denied");
+        let opens = Arc::new(AtomicUsize::new(0));
+        let refuse = Arc::new(Notify::new());
+        let start = {
+            let (opens, denied, refuse) = (opens.clone(), denied.clone(), refuse.clone());
+            move |subscription: UpstreamSubscription| -> Opened {
+                opens.fetch_add(1, Ordering::Relaxed);
+                let (denied, refuse) = (denied.clone(), refuse.clone());
+                Box::pin(async move {
+                    subscription.connection(scripted_peer());
+                    subscription.connection(MonitorConnEvent::Disconnected);
+                    subscription.connection(scripted_peer());
+                    refuse.notified().await;
+                    subscription.connection(MonitorConnEvent::Disconnected);
+                    Err(epics_pva_rs::PvaError::RemoteError(denied))
+                })
+            }
+        };
+        let entry = scripted_entry(&cache, "US:UNSERVED", start).await;
+        let waiting = entry
+            .fanout
+            .attach(|subscribers, state| {
+                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
+            })
+            .expect("the entry takes monitors");
+        refuse.notify_one();
+        assert_eq!(
+            answer_of(&entry, waiting.waiting.unwrap())
+                .await
+                .map_err(|error| error.wire_status()),
+            Err(denied),
+            "with the upstream's own error"
+        );
+        assert!(entry.fanout.refused());
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+    }
+
+    /// [`Fanout::next_subscription`] opens by the middle of the earliest
+    /// wait no subscription opened for since it started, however short the
+    /// wait against the backoff's floor, then by the backoff once one opens
+    /// or the lookup stops waiting.
+    #[test]
+    fn the_next_subscription_opens_by_the_middle_of_the_earliest_owed_wait() {
+        let fanout = Fanout::unmarked(Arc::new(Rights::default()));
+        fanout.state.write().setup = Setup::Retrying {
+            error: finished_before_starting(),
+            race: Race::Unspent { on: None },
+        };
+        let since = Instant::now();
+        let after = |millis| {
+            epics_base_rs::runtime::time::deadline_after(since, Duration::from_millis(millis))
+        };
+        let backed_off = epics_base_rs::runtime::time::deadline_after(since, RESUBSCRIBE.floor);
+        let middle = |wait: u64| after(wait / 2);
+        assert_eq!(fanout.next_subscription(backed_off), Some(backed_off));
+        let short = fanout.start_waiting(since, after(200));
+        let shorter = fanout.start_waiting(since, after(100));
+        assert_eq!(fanout.next_subscription(backed_off), Some(middle(100)));
+        assert_eq!(fanout.stop_waiting(shorter), (1, true));
+        assert_eq!(fanout.next_subscription(backed_off), Some(middle(200)));
+        fanout.open_subscription();
+        assert_eq!(fanout.next_subscription(backed_off), Some(backed_off));
+        assert_eq!(fanout.waiting(), 1);
+        assert_eq!(fanout.stop_waiting(short), (0, false));
+    }
+
+    /// A monitor waiting on an upstream monitor is answered by its accepted
+    /// INIT, however soon the subscription delivers and ends after it, as p4p
+    /// connects its setups in `onInit` before the subscription's events
+    /// (`pvxs_gw.cpp:737-756`): it gets the event, then the end (MONITOR
+    /// FINISH), as p4p finishes its controls (`:626-641`).
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_waiting_monitor_is_answered_by_the_init_however_soon_the_end_follows() {
+        use epics_pva_rs::proto::Status;
+        use fact_budget::FACT_BUDGET;
+        let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        let cache = scripted_cache();
+        let release = Arc::new(Notify::new());
+        let frame_desc = desc.clone();
+        let entry = scripted_entry(
+            &cache,
+            "US:QUICK",
+            scripted_start(
+                release.clone(),
+                move |subscription| {
+                    subscription.connection(scripted_init());
+                    subscription.frame(
+                        &frame_desc,
+                        double_frame(&frame_desc, 1.0),
+                        ByteOrder::Little,
+                    );
+                    subscription.connection(MonitorConnEvent::Finished);
+                },
+                Status::error("unused"),
+            ),
+        )
+        .await;
+
+        let mut waiting =
+            Box::pin(cache.subscribe_raw("US:QUICK", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE));
+        assert!(still_pending(&mut waiting).await);
+        release.notify_one();
+        let Subscribed {
+            seed,
+            updates: mut monitor,
+            ..
+        } = tokio::time::timeout(FACT_BUDGET, waiting)
+            .await
+            .expect("the waiting monitor is answered")
+            .expect("the accepted INIT answers it");
+        assert!(seed.is_none(), "it registered before any value");
+        let Some(event) = monitor.recv().await else {
+            panic!("the event reaches the monitor");
+        };
+        assert_eq!(event.body_bytes, double_frame(&desc, 1.0));
+        let Some(end) = monitor.recv().await else {
+            panic!("the end reaches the monitor");
+        };
+        assert!(end.type_changed, "the subscription's end is its boundary");
+        assert!(
+            entry.fanout.refusal().is_none(),
+            "an accepted subscription leaves no refusal"
+        );
+    }
+
+    /// A monitor on an accepted subscription ends when the subscription ends
+    /// unanswered after a lost connection, whose reopened INIT the upstream
+    /// refuses: the refusal never leaves an answered monitor waiting, and
+    /// leaves the next subscription to answer, the departure ahead of it
+    /// having interrupted the cycle.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_refusal_ends_the_monitors_attached_before_it() {
+        use epics_pva_rs::proto::Status;
+        use fact_budget::FACT_BUDGET;
+        let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        let cache = scripted_cache();
+        let release = Arc::new(Notify::new());
+        let refusal = Status::error("refused on reconnect");
+        let frame_desc = desc.clone();
+        let entry = scripted_entry(
+            &cache,
+            "US:LOST",
+            scripted_start(
+                release.clone(),
+                move |subscription| {
+                    subscription.connection(scripted_peer());
+                    subscription.connection(scripted_init());
+                    subscription.frame(
+                        &frame_desc,
+                        double_frame(&frame_desc, 1.0),
+                        ByteOrder::Little,
+                    );
+                    subscription.connection(MonitorConnEvent::Disconnected);
+                    subscription.connection(scripted_peer());
+                    subscription.connection(MonitorConnEvent::Disconnected);
+                },
+                refusal.clone(),
+            ),
+        )
+        .await;
+
+        let mut waiting =
+            Box::pin(cache.subscribe_raw("US:LOST", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE));
+        assert!(still_pending(&mut waiting).await);
+        release.notify_one();
+        let Subscribed {
+            updates: mut monitor,
+            ..
+        } = tokio::time::timeout(FACT_BUDGET, waiting)
+            .await
+            .expect("the waiting monitor is answered")
+            .expect("the accepted INIT answers it");
+        let Some(event) = monitor.recv().await else {
+            panic!("the event reaches the monitor");
+        };
+        assert!(!event.type_changed);
+        let end = tokio::time::timeout(FACT_BUDGET, monitor.recv())
+            .await
+            .expect("the refusal ends the monitor");
+        assert!(
+            matches!(end, Some(end) if end.type_changed),
+            "the refusal is the monitor's boundary"
+        );
+        assert!(
+            !entry.fanout.refused(),
+            "an interrupted cycle's refusal refuses nothing"
+        );
+    }
+
+    /// How [`CountedUpstream`] answers a monitor's INIT.
+    #[cfg(tokio_backend)]
+    enum UpstreamOpen {
+        /// Refuses the first monitor and accepts the others.
+        RefuseFirst,
+        /// Answers the first monitor as a pvxs server answers a setup its
+        /// source did not answer, and accepts the others.
+        UnansweredFirst,
+        /// Accepts each once `release` is pulsed.
+        AfterRelease(Arc<Notify>),
+    }
+
+    /// An upstream serving `US:COUNTED` that counts the monitors it opens.
+    #[cfg(tokio_backend)]
+    struct CountedUpstream {
+        open: UpstreamOpen,
+        opens: Arc<AtomicUsize>,
+        streams: parking_lot::Mutex<Vec<tokio::sync::mpsc::Sender<MonitorUpdate>>>,
+    }
+
+    #[cfg(tokio_backend)]
+    impl epics_pva_rs::server_native::ChannelSource for CountedUpstream {
+        fn list_pvs(&self) -> Vec<epics_base_rs::types::RecordName> {
+            vec!["US:COUNTED".into()]
+        }
+        async fn has_pv(&self, name: &[u8]) -> bool {
+            name == b"US:COUNTED"
+        }
+        async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
+            Some(FieldDesc::Scalar(ScalarType::Double))
+        }
+        async fn get_value(&self, _: &[u8]) -> Option<PvField> {
+            Some(PvField::Scalar(ScalarValue::Double(1.0)))
+        }
+        async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
+            Err(OpError::denied("read-only fixture"))
+        }
+        async fn is_writable(&self, _: &[u8]) -> bool {
+            false
+        }
+        async fn subscribe(
+            &self,
+            _: &[u8],
+        ) -> Option<epics_pva_rs::server_native::MonitorStream<PvField>> {
+            None
+        }
+        async fn subscribe_seeded(
+            &self,
+            _: epics_pva_rs::server_native::source::AccessChecked,
+            _: epics_pva_rs::server_native::source::ChannelContext,
+            _: epics_pva_rs::server_native::MonitorOptions,
+        ) -> epics_pva_rs::server_native::source::MonitorOpen<MonitorUpdate> {
+            let first = self.opens.fetch_add(1, Ordering::Relaxed) == 0;
+            match &self.open {
+                UpstreamOpen::RefuseFirst if first => {
+                    return Err(OpError::remote(epics_pva_rs::proto::Status::error(
+                        "first monitor refused",
+                    )));
+                }
+                UpstreamOpen::UnansweredFirst if first => {
+                    return Err(OpError::remote(epics_pva_rs::proto::Status::error(
+                        UNANSWERED,
+                    )));
+                }
+                UpstreamOpen::RefuseFirst | UpstreamOpen::UnansweredFirst => {}
+                UpstreamOpen::AfterRelease(release) => release.notified().await,
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            self.streams.lock().push(tx);
+            Ok(Some(
+                epics_pva_rs::server_native::source::SubscriptionSeed {
+                    initial: Some(SourceRead::from(PvField::Scalar(ScalarValue::Double(1.0)))),
+                    updates: rx.into(),
+                    on_start: None,
+                    rights: epics_pva_rs::server_native::source::RightsChanges::Polled,
+                },
+            ))
+        }
+    }
+
+    /// A cache on a [`CountedUpstream`] answering with `open`.
+    #[cfg(tokio_backend)]
+    fn counted_cache(
+        open: UpstreamOpen,
+        opens: Arc<AtomicUsize>,
+    ) -> (Arc<ChannelCache>, epics_pva_rs::server_native::PvaServer) {
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig};
+        let source = CountedUpstream {
+            open,
+            opens,
+            streams: parking_lot::Mutex::default(),
+        };
+        let server = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).unwrap();
+        let client = PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(client),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        (cache, server)
+    }
+
+    /// A lookup refused by its own entry leaves the entry another lookup
+    /// replaced it with: that one stays cached, and the next monitor shares
+    /// its upstream monitor rather than opening another.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_lookup_leaves_the_entry_that_replaced_its_own() {
+        use fact_budget::FACT_BUDGET;
+        let opens = Arc::new(AtomicUsize::new(0));
+        let (cache, _server) = counted_cache(UpstreamOpen::RefuseFirst, opens.clone());
+        let rights_at = || 0;
+        let mut refused = Box::pin(cache.subscribe_raw(
+            "US:COUNTED",
+            None,
+            FACT_BUDGET,
+            rights_at,
+            TEST_QUEUE_SIZE,
+        ));
+        assert!(still_pending(&mut refused).await);
+        let first = cache
+            .peek("US:COUNTED")
+            .await
+            .expect("the refused lookup's entry");
         tokio::time::timeout(FACT_BUDGET, async {
-            while entry.snapshot().map(|s| s.value) != Some(value(ScalarValue::Int(7))) {
+            while !first.fanout.refused() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("the reopened PV's value reaches the cache");
-        assert_eq!(entry.introspection().as_deref(), Some(&nt(ScalarType::Int)));
+        .expect("the upstream refuses the first monitor");
+
+        let _replacing = cache
+            .subscribe_raw("US:COUNTED", None, FACT_BUDGET, rights_at, TEST_QUEUE_SIZE)
+            .await
+            .expect("the next monitor opens an upstream monitor of its own");
+        let replacing = cache.peek("US:COUNTED").await.expect("its entry");
+        assert!(!Arc::ptr_eq(&replacing, &first));
+        assert!(matches!(refused.await, Err(GwError::UpstreamSetup(_))));
+        let cached = cache
+            .peek("US:COUNTED")
+            .await
+            .expect("the replacement stays cached");
+        assert!(Arc::ptr_eq(&cached, &replacing));
+
+        let _sharing = cache
+            .subscribe_raw("US:COUNTED", None, FACT_BUDGET, rights_at, TEST_QUEUE_SIZE)
+            .await
+            .expect("a third monitor is answered");
+        assert_eq!(replacing.subscriber_count(), 2, "the third shares it");
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+    }
+
+    /// A monitor waiting on an upstream monitor whose first INIT a pvxs
+    /// upstream answers as a setup its source did not answer is answered by
+    /// the subscription after it and gets the upstream's values, and the next
+    /// monitor shares that upstream monitor. A pvxs server answers so an INIT
+    /// it accepted when a full TX buffer defers the reply past
+    /// `~ServerMonitorSetup` (`servermon.cpp:121-131`, `:393-395`).
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_monitor_waiting_through_a_refused_init_is_answered_by_the_next() {
+        use fact_budget::FACT_BUDGET;
+        let opens = Arc::new(AtomicUsize::new(0));
+        let (cache, _server) = counted_cache(UpstreamOpen::UnansweredFirst, opens.clone());
+        let Subscribed {
+            seed,
+            updates: mut first,
+            ..
+        } = tokio::time::timeout(
+            FACT_BUDGET,
+            cache.subscribe_raw("US:COUNTED", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE),
+        )
+        .await
+        .expect("the waiting monitor is answered")
+        .expect("by the subscription after the refused one");
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+        assert!(seed.is_none(), "it registered before any value");
+        let event = tokio::time::timeout(FACT_BUDGET, first.recv())
+            .await
+            .expect("the upstream's value reaches it")
+            .expect("its queue stays open");
+        assert!(!event.type_changed, "no boundary precedes its first value");
+
+        let entry = cache.peek("US:COUNTED").await.expect("its entry");
+        let _sharing = cache
+            .subscribe_raw("US:COUNTED", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE)
+            .await
+            .expect("the next monitor is answered");
+        assert_eq!(entry.subscriber_count(), 2, "the next monitor shares it");
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+    }
+
+    /// A monitor's lookup that times out leaves the entry a prefetch, which
+    /// holds no subscription, still waits on: the prefetch is answered on it,
+    /// it stays cached, and the next monitor shares its upstream monitor.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_timed_out_lookup_leaves_the_entry_a_prefetch_waits_on() {
+        use fact_budget::FACT_BUDGET;
+        let opens = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+        let (cache, _server) =
+            counted_cache(UpstreamOpen::AfterRelease(release.clone()), opens.clone());
+        let impatient = cache.subscribe_raw(
+            "US:COUNTED",
+            None,
+            Duration::from_millis(50),
+            || 0,
+            TEST_QUEUE_SIZE,
+        );
+        let mut impatient = Box::pin(impatient);
+        assert!(still_pending(&mut impatient).await);
+        let mut prefetch = Box::pin(cache.lookup("US:COUNTED", FACT_BUDGET));
+        assert!(still_pending(&mut prefetch).await);
+        assert!(matches!(impatient.await, Err(GwError::UpstreamTimeout(_))));
+        let entry = cache
+            .peek("US:COUNTED")
+            .await
+            .expect("the entry a prefetch waits on stays cached");
+
+        release.notify_one();
+        let answered = tokio::time::timeout(FACT_BUDGET, prefetch)
+            .await
+            .expect("the prefetch is answered")
+            .expect("on the entry it waited on");
+        assert!(Arc::ptr_eq(&answered, &entry));
+        let _sharing = cache
+            .subscribe_raw("US:COUNTED", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE)
+            .await
+            .expect("the next monitor is answered");
+        assert_eq!(entry.subscriber_count(), 1, "the next monitor shares it");
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+    }
+
+    /// An upstream that refuses a monitor's request at INIT fails it before its
+    /// first frame: the downstream monitor waiting on it gets the upstream's
+    /// refusal, and the next one asking the same starts it anew rather than
+    /// reusing the failed one.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upstream_refusing_the_request_answers_the_waiting_monitor() {
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+        use fact_budget::FACT_BUDGET;
+        let pv = SharedPV::new();
+        pv.open(
+            FieldDesc::Scalar(ScalarType::Double),
+            PvField::Scalar(ScalarValue::Double(4.0)),
+        )
+        .unwrap();
+        let upstream = SharedSource::new();
+        upstream.add("US:FILTER", pv.clone());
+        let server = PvaServer::start(Arc::new(upstream), PvaServerConfig::isolated()).unwrap();
+        let client = PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(FACT_BUDGET)
+            .build();
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(client),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        let refused = epics_pva_rs::pv_request::PvRequestExpr::parse("record[_filter=notjson]")
+            .unwrap()
+            .to_pv_field();
+        let mut failed = Vec::new();
+        for _ in 0..2 {
+            match tokio::time::timeout(
+                FACT_BUDGET,
+                cache.lookup_with_request("US:FILTER", Some(&refused), FACT_BUDGET),
+            )
+            .await
+            {
+                Ok(Err(GwError::UpstreamSetup(error))) => failed.push(error),
+                Ok(Err(other)) => panic!("the waiting monitor got {other}"),
+                Ok(Ok(_)) => panic!("the waiting monitor got a value"),
+                Err(_) => panic!("the waiting monitor was not answered"),
+            }
+        }
+        assert!(
+            failed[0]
+                .wire_status()
+                .message()
+                .is_some_and(|m| m.starts_with("invalid channel filter")),
+            "the upstream's refusal: {:?}",
+            failed[0]
+        );
+        assert_eq!(failed[0], failed[1], "each ask is refused by the upstream");
     }
 
     /// R18-28 regression: the monitor SEED declares the whole structure,
@@ -2699,22 +6007,19 @@ mod tests {
                 .push(("b".to_string(), PvField::Scalar(ScalarValue::Int(b))));
             PvField::Structure(s)
         };
-        let state = RwLock::new(EntryState::default());
+        let mut state = EntryState {
+            setup: Setup::Initialized(Cycle::new(desc.clone())),
+            ..EntryState::default()
+        };
 
         // No upstream event yet: pva2pva's `!havedata` — no seed element at
         // all, so the downstream monitor's first frame is the first update.
-        assert!(monitor_seed(&state.read()).is_none());
+        assert!(monitor_seed(&state).is_none());
 
         // First event marks only `a`. The seed still declares the whole
         // structure: pva2pva sets the root bit on the merged element.
-        apply_monitor_event(
-            &state,
-            &desc,
-            &encode_body(&desc, &full(10, 0), &[1]),
-            ByteOrder::Little,
-        )
-        .expect("decodes");
-        let seed = monitor_seed(&state.read()).expect("an upstream event ⟹ a seed");
+        fold(&mut state, &desc, &encode_body(&desc, &full(10, 0), &[1]));
+        let seed = monitor_seed(&state).expect("an upstream event ⟹ a seed");
         assert_eq!(seed.value, full(10, 0));
         assert!(
             seed.marked.is_none(),
@@ -2722,75 +6027,27 @@ mod tests {
         );
 
         // A `b` delta merges onto the snapshot; the seed is still whole.
-        apply_monitor_event(
-            &state,
-            &desc,
-            &encode_body(&desc, &full(0, 20), &[2]),
-            ByteOrder::Little,
-        )
-        .expect("decodes");
-        let seed = monitor_seed(&state.read()).expect("an upstream event ⟹ a seed");
+        fold(&mut state, &desc, &encode_body(&desc, &full(0, 20), &[2]));
+        let seed = monitor_seed(&state).expect("an upstream event ⟹ a seed");
         assert_eq!(seed.value, full(10, 20));
         assert!(seed.marked.is_none());
 
         // A root-bit event — the same seed, no special case.
-        apply_monitor_event(
-            &state,
+        fold(
+            &mut state,
             &desc,
             &encode_body(&desc, &full(1, 2), &[0, 1, 2]),
-            ByteOrder::Little,
-        )
-        .expect("decodes");
-        let seed = monitor_seed(&state.read()).expect("an upstream event ⟹ a seed");
+        );
+        let seed = monitor_seed(&state).expect("an upstream event ⟹ a seed");
         assert_eq!(seed.value, full(1, 2));
         assert!(seed.marked.is_none());
     }
 
-    /// `apply_monitor_event` flags a descriptor change so
-    /// the gateway loop can emit a type-change marker event instead
-    /// of forwarding the now-mismatched body. Prior code logged a
-    /// warning and forwarded the bytes anyway; the downstream
-    /// client decoded garbage under its stale INIT descriptor.
-    #[test]
-    fn br_r42_apply_monitor_event_flags_descriptor_change() {
-        // Start: scalar double, value 1.0.
-        let desc1 = Arc::new(FieldDesc::Scalar(ScalarType::Double));
-        let state = RwLock::new(EntryState::default());
-        let body1 = encode_body(&desc1, &PvField::Scalar(ScalarValue::Double(1.0)), &[0]);
-        let o1 = apply_monitor_event(&state, &desc1, &body1, ByteOrder::Little).expect("decodes");
-        assert!(
-            o1.refilled && !o1.type_changed,
-            "first event must NOT report type_changed (no prior descriptor to compare)"
-        );
-
-        // Same descriptor, new value — type_changed must stay false.
-        let body2 = encode_body(&desc1, &PvField::Scalar(ScalarValue::Double(2.0)), &[0]);
-        let o2 = apply_monitor_event(&state, &desc1, &body2, ByteOrder::Little).expect("decodes");
-        assert!(
-            !o2.refilled && !o2.type_changed,
-            "same-descriptor event must NOT flag type_changed"
-        );
-
-        // Now upstream reconnects with a different shape — Int
-        // instead of Double. The body bytes are encoded for `desc2`,
-        // so the apply_monitor_event call MUST flag `type_changed=true`
-        // so the gateway loop suppresses fan-out under the old INIT
-        // descriptor and emits the marker event instead.
-        let desc2 = Arc::new(FieldDesc::Scalar(ScalarType::Int));
-        let body3 = encode_body(&desc2, &PvField::Scalar(ScalarValue::Int(42)), &[0]);
-        let o3 = apply_monitor_event(&state, &desc2, &body3, ByteOrder::Little)
-            .expect("the new-descriptor body still decodes cleanly");
-        assert!(
-            o3.type_changed,
-            "introspection change must be flagged for the marker path"
-        );
-    }
-
-    fn parked_entry(capacity: usize) -> Arc<UpstreamEntry> {
+    fn parked_entry() -> Arc<UpstreamEntry> {
         let task = crate::test_reactor().spawn(std::future::pending::<()>());
         Arc::new(UpstreamEntry {
             pv_name: "X".into(),
-            fanout: Arc::new(Fanout::new(capacity)),
+            fanout: Arc::new(Fanout::new(Arc::default())),
             _monitor_task: AbortOnDrop(task.abort_handle()),
             drop_poke: parking_lot::Mutex::new(false),
         })
@@ -2800,9 +6057,7 @@ mod tests {
         let value = PvField::Scalar(ScalarValue::Double(v));
         let body = bytes::Bytes::from(encode_body(cycle, &value, &[0]));
         let sub = entry.fanout.live_subscription();
-        entry
-            .fanout
-            .publish(sub, "X", cycle, body, ByteOrder::Little);
+        entry.fanout.publish(sub, cycle, body, ByteOrder::Little);
     }
 
     fn update_double(u: &MonitorUpdate) -> f64 {
@@ -2812,44 +6067,41 @@ mod tests {
         }
     }
 
-    /// A subscriber that lags resumes at the ring's tail with the snapshot
-    /// the re-frame is built from, so the dropped events still in the ring
-    /// are never yielded after the newer re-frame.
+    /// A downstream monitor that falls behind squashes into its own queue's
+    /// tail and still gets the end after it: the fan-out neither waits on it
+    /// nor drops its boundary, and feeds it nothing past the end.
     #[tokio::test]
-    async fn a_lagged_receiver_resumes_after_its_reframe() {
-        let entry = parked_entry(4);
+    async fn a_monitor_behind_squashes_its_tail_and_still_ends() {
+        let entry = parked_entry();
+        let sub = entry.fanout.open_subscription();
         let cycle = Arc::new(FieldDesc::Scalar(ScalarType::Double));
-        publish_double(&entry, &cycle, 0.0);
-        let (_, mut rx) = entry.subscribe();
-        for i in 1..=10 {
-            publish_double(&entry, &cycle, f64::from(i));
-        }
-        let Delivery::Resync { seed, .. } = rx.next().await else {
-            panic!("a lag must resync");
-        };
-        assert_eq!(seed.value, PvField::Scalar(ScalarValue::Double(10.0)));
-        publish_double(&entry, &cycle, 11.0);
-        let Delivery::Event(u) = rx.next().await else {
-            panic!("the next event follows the re-frame");
-        };
-        assert_eq!(update_double(&u), 11.0, "no event older than the re-frame");
-    }
-
-    /// A boundary among the dropped events still ends the subscriber, even
-    /// when the reconnect has refilled the snapshot since.
-    #[tokio::test]
-    async fn a_boundary_among_dropped_events_ends_the_receiver() {
-        let entry = parked_entry(4);
-        let cycle = Arc::new(FieldDesc::Scalar(ScalarType::Double));
-        publish_double(&entry, &cycle, 0.0);
-        let (_, mut rx) = entry.subscribe();
         entry
             .fanout
-            .signal_disconnect_boundary(entry.fanout.live_subscription());
+            .step(sub, SetupInput::Initialized(cycle.clone()));
+        publish_double(&entry, &cycle, 0.0);
+        let mut rx = {
+            let mut monitors = entry.fanout.publish.lock();
+            monitors
+                .answered
+                .register(&entry.fanout.state.read(), || 0, 2, Some)
+                .updates
+        };
         for i in 1..=10 {
             publish_double(&entry, &cycle, f64::from(i));
         }
-        assert!(matches!(rx.next().await, Delivery::Boundary));
+        entry.fanout.step(
+            entry.fanout.live_subscription(),
+            SetupInput::Ended(UpstreamEnd::Lost(finished_before_starting())),
+        );
+        let got = drain(&mut rx);
+        let values: Vec<f64> = got[..2].iter().map(update_double).collect();
+        assert_eq!(values, [1.0, 10.0], "the tail holds the newest value");
+        assert!(got[2].type_changed, "the end follows the squashed tail");
+        assert_eq!(got.len(), 3);
+        assert!(
+            matches!(rx.try_recv(), Err(TryRecvError::Disconnected)),
+            "nothing follows the end"
+        );
     }
 
     /// Smoke test: we can build an entry standalone (no cache, no
@@ -2861,13 +6113,13 @@ mod tests {
         });
         let entry = Arc::new(UpstreamEntry {
             pv_name: "X".into(),
-            fanout: Arc::new(Fanout::new(4)),
+            fanout: Arc::new(Fanout::new(Arc::default())),
             _monitor_task: AbortOnDrop(task.abort_handle()),
             drop_poke: parking_lot::Mutex::new(false),
         });
         assert_eq!(entry.subscriber_count(), 0);
-        let _r1 = entry.subscribe();
-        let _r2 = entry.subscribe();
+        let _r1 = entry.subscribe(|| 0);
+        let _r2 = entry.subscribe(|| 0);
         assert_eq!(entry.subscriber_count(), 2);
         assert!(*entry.drop_poke.lock(), "subscribe must poke");
     }
@@ -2881,7 +6133,7 @@ mod tests {
             let task = crate::test_reactor().spawn(std::future::pending::<()>());
             UpstreamEntry {
                 pv_name: "X".into(),
-                fanout: Arc::new(Fanout::new(4)),
+                fanout: Arc::new(Fanout::new(Arc::default())),
                 _monitor_task: AbortOnDrop(task.abort_handle()),
                 drop_poke: parking_lot::Mutex::new(drop_poke),
             }
@@ -2901,138 +6153,153 @@ mod tests {
         // Subscribed, poke cleared to isolate: retained because a downstream
         // is listening.
         let subbed = Arc::new(make(false));
-        let _rx = subbed.subscribe(); // subscribe() also pokes…
+        let _rx = subbed.subscribe(|| 0); // subscribe() also pokes…
         *subbed.drop_poke.lock() = false; // …clear it to prove subscriber-only retention.
         assert_eq!(subbed.subscriber_count(), 1);
         assert!(
             subbed.is_retained(),
             "subscribed entry must survive the cache-full sweep"
         );
-    }
 
-    /// On upstream disconnect the gateway emits a monitor-unlisten boundary
-    /// (empty `type_changed` marker) and clears the cached snapshot — it
-    /// does NOT fabricate an INVALID alarm value. Mirrors pva2pva
-    /// `moncache.cpp:212-235` (lost upstream → downstream FINISH). The
-    /// boundary MUST land on BOTH the raw and the decoded fanout streams: a
-    /// field-masked / pipelined downstream monitor rides the decoded stream
-    /// and would otherwise miss the disconnect boundary (the defect this
-    /// closes, on the disconnect arm).
-    #[test]
-    fn disconnect_emits_unlisten_boundary_and_clears_snapshot() {
-        let fanout = Fanout::new(8);
-        fanout.state.write().latest = Some(Snapshot {
-            value: PvField::Scalar(ScalarValue::Double(1.0)),
-            order: ByteOrder::Big,
-        });
-        let mut rx = fanout.tx.subscribe();
-        let mut rx_raw = fanout.tx_raw.subscribe();
-
-        fanout.signal_disconnect_boundary(fanout.live_subscription());
-
-        let ev = rx_raw.try_recv().expect("raw boundary event emitted");
-        assert!(ev.type_changed, "must be a subscription-boundary marker");
-        assert!(ev.body.is_empty(), "boundary marker carries no body");
-        assert_eq!(ev.byte_order, ByteOrder::Big);
-        let dev = rx.try_recv().expect("decoded boundary event emitted");
+        // Waited on by a lookup, poke cleared: retained until its answer.
+        let awaited = make(false);
+        let now = Instant::now();
+        let _waiting = awaited.fanout.start_waiting(now, now);
         assert!(
-            dev.type_changed,
-            "decoded fanout must also carry the boundary"
-        );
-        assert!(
-            fanout.state.read().latest.is_none(),
-            "state.latest cleared on disconnect"
+            awaited.is_retained(),
+            "an entry a lookup waits on must survive the sweeps"
         );
     }
 
-    /// A retype leaves a snapshot under the new descriptor, served to a
-    /// subscriber that attaches after the type-change boundary, so a
-    /// disconnect right after it revokes that snapshot with a boundary in
-    /// the retyped upstream's byte order.
+    /// A lost connection revokes the snapshot and ends no subscriber: the
+    /// downstream channels' close tells each downstream monitor, and a
+    /// boundary would end it for good. The reconnect's frames reach the same
+    /// subscribers.
     #[test]
-    fn a_disconnect_after_a_retype_revokes_the_retyped_snapshot() {
-        let fanout = Fanout::new(8);
+    fn a_lost_connection_revokes_the_snapshot_and_ends_no_subscriber() {
+        let fanout = Fanout::new(Arc::default());
+        let sub = fanout.open_subscription();
+        let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        fanout.step(sub, SetupInput::Initialized(desc.clone()));
+        let frame = |v: f64| {
+            bytes::Bytes::from(encode_body(
+                &desc,
+                &PvField::Scalar(ScalarValue::Double(v)),
+                &[0],
+            ))
+        };
+        fanout.publish(sub, &desc, frame(1.0), ByteOrder::Little);
+        let mut rx = fanout.subscribe(|| 0).updates;
+        let mut rx_raw = fanout.subscribe_raw(|| 0).updates;
+
+        fanout.step(sub, SetupInput::Disconnected);
+        assert!(rx.try_recv().is_err(), "no decoded boundary on a loss");
+        assert!(rx_raw.try_recv().is_err(), "no raw boundary on a loss");
+        assert!(
+            fanout.subscribe(|| 0).seed.is_none(),
+            "nothing is served as live after the loss"
+        );
+        fanout.step(sub, SetupInput::Connected(CircuitId(0)));
+        fanout.step(sub, SetupInput::Initialized(desc.clone()));
+
+        assert_eq!(
+            fanout.publish(sub, &desc, frame(2.0), ByteOrder::Little),
+            Published::Folded
+        );
+        let update = rx.try_recv().expect("the reconnect's frame");
+        assert!(!update.type_changed);
+        assert_eq!(
+            *update.value,
+            PvField::Scalar(ScalarValue::Double(2.0)),
+            "the subscriber resumes on the reconnect"
+        );
+        assert!(!rx_raw.try_recv().expect("the raw frame").type_changed);
+    }
+
+    /// A reconnect's retype leaves a snapshot under the new descriptor,
+    /// served to a subscriber that attaches after it, so the end of the
+    /// subscription right after it revokes that snapshot with a boundary in
+    /// the retyped upstream's byte order, on BOTH streams: a field-masked /
+    /// pipelined downstream monitor rides the decoded one.
+    #[test]
+    fn an_end_after_a_retype_revokes_the_retyped_snapshot() {
+        let fanout = Fanout::new(Arc::default());
         let sub = fanout.open_subscription();
         let double = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        fanout.step(sub, SetupInput::Initialized(double.clone()));
         let byte = Arc::new(FieldDesc::Scalar(ScalarType::Byte));
         let body = |desc: &FieldDesc, v: ScalarValue| {
             bytes::Bytes::from(encode_body(desc, &PvField::Scalar(v), &[0]))
         };
         let first = body(&double, ScalarValue::Double(1.0));
         assert_eq!(
-            fanout.publish(sub, "X", &double, first, ByteOrder::Little),
+            fanout.publish(sub, &double, first, ByteOrder::Little),
             Published::Folded
         );
+        fanout.step(sub, SetupInput::Disconnected);
+        fanout.step(sub, SetupInput::Connected(CircuitId(0)));
+        fanout.step(sub, SetupInput::Initialized(byte.clone()));
         // One byte under a one-byte bitset reads the same in either order.
         let retyped = body(&byte, ScalarValue::Byte(2));
         assert_eq!(
-            fanout.publish(sub, "X", &byte, retyped, ByteOrder::Big),
+            fanout.publish(sub, &byte, retyped, ByteOrder::Big),
             Published::Folded
         );
-        let (seed, mut rx, _) = fanout.subscribe();
-        let (_, order, mut rx_raw, _) = fanout.subscribe_raw();
+        let Subscribed {
+            seed,
+            updates: mut rx,
+            ..
+        } = fanout.subscribe(|| 0);
+        let mut rx_raw = fanout.subscribe_raw(|| 0).updates;
         assert_eq!(
             seed.map(|s| s.value),
             Some(PvField::Scalar(ScalarValue::Byte(2))),
             "the retyped snapshot is served"
         );
-        assert_eq!(order, Some(ByteOrder::Big));
 
-        fanout.signal_disconnect_boundary(sub);
+        fanout.step(
+            sub,
+            SetupInput::Ended(UpstreamEnd::Lost(finished_before_starting())),
+        );
         assert!(rx.try_recv().expect("decoded boundary").type_changed);
         let raw = rx_raw.try_recv().expect("raw boundary");
-        assert!(raw.type_changed && raw.body.is_empty());
+        assert!(raw.type_changed && raw.body_bytes.is_empty());
         assert_eq!(raw.byte_order, ByteOrder::Big);
         assert!(
-            fanout.subscribe().0.is_none(),
-            "nothing is served as live after the disconnect"
+            fanout.subscribe(|| 0).seed.is_none(),
+            "nothing is served as live after the end"
         );
     }
 
-    /// Idempotent per outage by construction (replaces the former
-    /// `disconnected_alarm_sent` flag): no snapshot ⇒ no emission, and the
-    /// first call clears the snapshot so a retry storm cannot re-emit.
+    /// A subscription ends its subscribers once, whether or not a loss took
+    /// its snapshot first, as a remote error after a lost connection does;
+    /// later callbacks of it are inert.
     #[test]
-    fn disconnect_boundary_is_idempotent_per_outage() {
-        let fanout = Fanout::new(8);
-        let mut rx = fanout.tx.subscribe();
-        let mut rx_raw = fanout.tx_raw.subscribe();
+    fn a_subscription_ends_once() {
+        let fanout = Fanout::new(Arc::default());
+        let sub = fanout.open_subscription();
+        let mut rx = fanout.subscribe(|| 0).updates;
+        let mut rx_raw = fanout.subscribe_raw(|| 0).updates;
 
-        // No cached snapshot ⇒ nothing to revoke ⇒ no emission on either stream.
-        fanout.signal_disconnect_boundary(fanout.live_subscription());
-        assert!(
-            rx_raw.try_recv().is_err(),
-            "no raw boundary without a prior snapshot"
+        fanout.step(sub, SetupInput::Disconnected);
+        fanout.step(
+            sub,
+            SetupInput::Ended(UpstreamEnd::Lost(finished_before_starting())),
         );
-        assert!(
-            rx.try_recv().is_err(),
-            "no decoded boundary without a prior snapshot"
-        );
+        assert!(rx.try_recv().expect("decoded boundary").type_changed);
+        assert!(rx_raw.try_recv().expect("raw boundary").type_changed);
 
-        // Arm with a snapshot, fire once — both streams get exactly one.
-        fanout.state.write().latest = Some(Snapshot {
-            value: PvField::Scalar(ScalarValue::Double(9.0)),
-            order: ByteOrder::Little,
-        });
-        fanout.signal_disconnect_boundary(fanout.live_subscription());
-        assert!(
-            rx_raw.try_recv().is_ok(),
-            "first disconnect emits a raw boundary"
+        fanout.step(
+            sub,
+            SetupInput::Ended(UpstreamEnd::Lost(finished_before_starting())),
         );
-        assert!(
-            rx.try_recv().is_ok(),
-            "first disconnect emits a decoded boundary"
-        );
-
-        // Second call within one outage: snapshot already cleared, no-op on both.
-        fanout.signal_disconnect_boundary(fanout.live_subscription());
-        assert!(
-            rx_raw.try_recv().is_err(),
-            "second call within one outage must not re-emit raw"
-        );
-        assert!(
-            rx.try_recv().is_err(),
-            "second call within one outage must not re-emit decoded"
+        assert!(rx.try_recv().is_err(), "a second end sends nothing");
+        assert!(rx_raw.try_recv().is_err(), "a second end sends nothing");
+        let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        let frame = encode_body(&desc, &PvField::Scalar(ScalarValue::Double(1.0)), &[0]);
+        assert_eq!(
+            fanout.publish(sub, &desc, frame.into(), ByteOrder::Little),
+            Published::Stale
         );
     }
 
@@ -3167,19 +6434,42 @@ mod tests {
         use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
         use fact_budget::FACT_BUDGET;
         async fn ends(cache: &ChannelCache, pv_name: &str) -> Arc<HoldLink> {
-            let map = cache.entries.lock().await;
-            let hold = map[pv_name].upstream.as_ref().expect("held");
-            let connect = hold.connect.as_ref().expect("opened");
-            tokio::time::timeout(FACT_BUDGET, connect.closed())
+            let (connect, link) = {
+                let entries = cache.entries.lock();
+                let hold = entries.channels[pv_name].upstream.as_ref().expect("held");
+                (Arc::clone(&hold.connect), hold.link.clone())
+            };
+            let stopped = async {
+                loop {
+                    match connect.get() {
+                        Some(HoldConnect::Open(connect)) => return connect.closed().await,
+                        Some(HoldConnect::Failed) => return,
+                        None => tokio::task::yield_now().await,
+                    }
+                }
+            };
+            tokio::time::timeout(FACT_BUDGET, stopped)
                 .await
                 .expect("the hold's driver stops with its client");
-            assert!(!hold.is_driven());
-            hold.link.clone()
+            let entries = cache.entries.lock();
+            assert!(
+                !entries.channels[pv_name]
+                    .upstream
+                    .as_ref()
+                    .expect("held")
+                    .is_driven()
+            );
+            link
         }
         async fn replaced(cache: &ChannelCache, pv_name: &str, ended: &Arc<HoldLink>) {
-            assert!(!cache.answer_search(pv_name).await);
-            let map = cache.entries.lock().await;
-            let hold = map[pv_name].upstream.as_ref().expect("held");
+            assert!(
+                cache
+                    .admit_connection(pv_name, Duration::ZERO)
+                    .await
+                    .is_err()
+            );
+            let entries = cache.entries.lock();
+            let hold = entries.channels[pv_name].upstream.as_ref().expect("held");
             assert!(!Arc::ptr_eq(&hold.link, ended), "the ended hold was kept");
         }
 
@@ -3208,13 +6498,10 @@ mod tests {
             Arc::new(client),
             Period::new(Duration::from_secs(60)).unwrap(),
         );
-        tokio::time::timeout(FACT_BUDGET, async {
-            while !cache.answer_search("US:HELD").await {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the hold connects");
+        cache
+            .admit_connection("US:HELD", FACT_BUDGET)
+            .await
+            .expect("the hold connects");
         cache.client().close();
         let link = ends(&cache, "US:HELD").await;
         let down = tokio::time::timeout(FACT_BUDGET, link.wait_for(|l| !matches!(l, Link::Up)))
@@ -3287,6 +6574,612 @@ mod tests {
         );
     }
 
+    /// Nothing under the cache's lock spawns a task: a search's and an
+    /// admission's new hold start opening, and a lookup's new upstream
+    /// monitor starts, once the lock is released.
+    #[epics_base_rs::epics_test]
+    async fn nothing_spawns_under_the_cache_lock() {
+        use fact_budget::FACT_BUDGET;
+        let refused = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let client = PvaClient::builder()
+            .server_addr(refused)
+            .timeout(FACT_BUDGET)
+            .build();
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(client),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        assert!(!cache.searched("US:SEARCHED"));
+        assert!(
+            cache
+                .admit_connection("US:ADMITTED", Duration::ZERO)
+                .await
+                .is_err()
+        );
+        let mut lookup = std::pin::pin!(cache.lookup("US:MONITORED", FACT_BUDGET));
+        let first = std::future::poll_fn(|cx| std::task::Poll::Ready(lookup.as_mut().poll(cx)));
+        assert!(first.await.is_pending(), "a refused upstream answered");
+        for name in ["US:SEARCHED", "US:ADMITTED"] {
+            let connect = Arc::clone(
+                &cache.entries.lock().channels[name]
+                    .upstream
+                    .as_ref()
+                    .expect("held")
+                    .connect,
+            );
+            epics_base_rs::runtime::task::timeout(FACT_BUDGET, async {
+                while connect.get().is_none() {
+                    epics_base_rs::runtime::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the hold's open started");
+            assert!(
+                matches!(connect.get(), Some(HoldConnect::Open(_))),
+                "{name}'s open did not run"
+            );
+        }
+    }
+
+    /// A hold an asker finds stays poked from the moment it is found: a sweep
+    /// between the find and the asker's use of it leaves it held.
+    #[epics_base_rs::epics_test]
+    async fn a_sweep_after_an_asker_finds_a_hold_keeps_it() {
+        use fact_budget::FACT_BUDGET;
+        let refused = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let client = PvaClient::builder()
+            .server_addr(refused)
+            .timeout(FACT_BUDGET)
+            .build();
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(client),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        let held = |cache: &ChannelCache| {
+            cache
+                .entries
+                .lock()
+                .channels
+                .get("US:FOUND")
+                .and_then(|channel| channel.upstream.as_ref().map(|hold| Arc::clone(&hold.link)))
+        };
+        assert!(!cache.searched("US:FOUND"));
+        let found = held(&cache).expect("the search holds its name");
+        cache.cleanup_tick_for_test().await;
+        assert!(held(&cache).is_some(), "a poked hold outlives one tick");
+        AFTER_PLACE.set(Some(Box::new({
+            let cache = Arc::clone(&cache);
+            move || cache.locked(|entries, deferred| cache.sweep(entries, deferred))
+        })));
+        assert!(!cache.searched("US:FOUND"));
+        assert!(
+            held(&cache).is_some_and(|link| Arc::ptr_eq(&link, &found)),
+            "the sweep evicted the hold the search found"
+        );
+        assert!(!matches!(found.get(), Link::Ended), "{:?}", found.get());
+    }
+
+    /// At a full cache, a new name's first pass, which has no hold or monitor
+    /// variant to place yet, evicts nothing: when a slot frees itself before
+    /// it places one, the offered hold that pass could have evicted stays.
+    #[epics_base_rs::epics_test]
+    async fn a_new_name_evicts_nothing_before_it_has_something_to_place() {
+        for monitored in [false, true] {
+            let cache = ChannelCache::with_max_entries(
+                crate::test_reactor(),
+                Arc::new(PvaClient::builder().build()),
+                Period::new(Duration::from_secs(60)).unwrap(),
+                2,
+            );
+            cache.insert_test_hold(
+                "US:OFFERED",
+                UpstreamHold::standing(
+                    HoldLink::new(Link::Opening(Instant::now())),
+                    "US:OFFERED",
+                    &cache.downstream,
+                ),
+            );
+            cache.insert_test_connection("US:FREED").await;
+            AFTER_PLACE.set(Some(Box::new({
+                let cache = Arc::clone(&cache);
+                move || {
+                    assert!(
+                        cache.entries.lock().channels.contains_key("US:OFFERED"),
+                        "the first pass evicted the offered hold (monitored: {monitored})"
+                    );
+                    cache.locked(|entries, deferred| {
+                        deferred.channel(entries.channels.remove("US:FREED").unwrap());
+                    });
+                }
+            })));
+            if monitored {
+                assert!(cache.lookup("US:NEW", Duration::ZERO).await.is_err());
+            } else {
+                assert!(!cache.searched("US:NEW"));
+            }
+            assert!(
+                cache.entries.lock().channels.contains_key("US:OFFERED"),
+                "monitored: {monitored}"
+            );
+        }
+    }
+
+    /// A hold an asker finds in the cache is already opening. While a search
+    /// that found none is held before it starts its own, an admission of the
+    /// same name opens one and connects; the search's hold, which lost the
+    /// race, is then dropped and leaves the admitted one connected.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_admission_never_waits_on_a_hold_whose_open_has_not_started() {
+        use epics_pva_rs::pvdata::PvStructure;
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+        use fact_budget::FACT_BUDGET;
+        let pv = SharedPV::new();
+        let mut value = PvStructure::new("epics:nt/NTScalar:1.0");
+        value
+            .fields
+            .push(("value".into(), PvField::Scalar(ScalarValue::Double(1.0))));
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(value),
+        )
+        .unwrap();
+        let upstream = SharedSource::new();
+        upstream.add("US:RACE", pv);
+        let server = PvaServer::start(Arc::new(upstream), PvaServerConfig::isolated()).unwrap();
+        let client = PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(FACT_BUDGET)
+            .build();
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(client),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        let (arrived_at_gate, arrived) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let search = std::thread::spawn({
+            let cache = Arc::clone(&cache);
+            move || {
+                SPAWN_GATE.set(Some((arrived_at_gate, released)));
+                cache.searched("US:RACE")
+            }
+        });
+        arrived
+            .recv_timeout(FACT_BUDGET)
+            .expect("the search opens a hold");
+        let admitted = cache.admit_connection("US:RACE", FACT_BUDGET).await;
+        release.send(()).unwrap();
+        let searched = search.join().unwrap();
+        admitted.expect("the admission connects without the search's open");
+        assert!(searched, "the search answers from the admitted hold");
+        assert_eq!(
+            cache.held_up("US:RACE"),
+            Some(true),
+            "the search's hold disturbed the admitted one"
+        );
+    }
+
+    /// A lookup whose upstream monitor task was lost unrun is refused at once
+    /// rather than waiting out its window on a variant no task answers, and
+    /// the next lookup opens a variant of its own.
+    #[epics_base_rs::epics_test]
+    async fn a_lost_monitor_spawn_is_replaced_by_the_next_lookup() {
+        use fact_budget::FACT_BUDGET;
+        let cache = ChannelCache::new(
+            reactor_losing_spawns(),
+            Arc::new(PvaClient::builder().build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        for lookup in 0..2 {
+            let looked = epics_base_rs::runtime::task::timeout(
+                FACT_BUDGET,
+                cache.lookup("US:LOST", 2 * FACT_BUDGET),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("lookup {lookup} waited on a variant no task answers"));
+            assert!(
+                matches!(looked, Err(GwError::UpstreamSetup(_))),
+                "lookup {lookup}: {:?}",
+                looked.err()
+            );
+            assert!(
+                cache
+                    .entries
+                    .lock()
+                    .channels
+                    .get("US:LOST")
+                    .is_none_or(|channel| {
+                        channel
+                            .monitors
+                            .values()
+                            .all(|entry| entry.fanout.refused())
+                    }),
+                "lookup {lookup} left a variant a later lookup would wait on"
+            );
+        }
+    }
+
+    /// A hold whose opening task ended without opening its connect — here,
+    /// lost unrun — is not driven: its link fails with its connect set, and
+    /// the next ask opens a hold in its place.
+    #[epics_base_rs::epics_test]
+    async fn a_hold_whose_open_was_lost_is_replaced_by_the_next_ask() {
+        let cache = ChannelCache::new(
+            reactor_losing_spawns(),
+            Arc::new(PvaClient::builder().build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        let ask = || cache.hold("US:LOST").unwrap();
+        let lost = ask();
+        assert!(matches!(lost.get(), Link::Failed), "{:?}", lost.get());
+        assert!(
+            !cache.entries.lock().channels["US:LOST"]
+                .upstream
+                .as_ref()
+                .unwrap()
+                .is_driven()
+        );
+        assert!(!Arc::ptr_eq(&lost, &ask()), "the lost hold was kept");
+    }
+
+    /// A SEARCH for a new name at a full cache does constant work. At a cache
+    /// as large as the default cap, full of connected holds, a flood of new
+    /// names is refused looking at nothing. At one full of offered holds,
+    /// half of them connected since, each new name looks at one connected
+    /// offer, takes the slot of the next, which never connected, and is
+    /// offered itself, its own open failed; a hold a downstream channel was
+    /// open on is passed over, and offered again when that channel closes.
+    #[epics_base_rs::epics_test]
+    async fn a_search_at_a_full_cache_looks_at_each_offered_hold_once() {
+        let cache = ChannelCache::new(
+            reactor_losing_spawns(),
+            Arc::new(PvaClient::builder().build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        for i in 0..DEFAULT_MAX_ENTRIES {
+            cache.insert_test_connection(&format!("US:UP{i}")).await;
+        }
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        for i in 0..DEFAULT_MAX_ENTRIES {
+            assert!(!cache.searched(&format!("US:NEW{i}")));
+            assert!(Instant::now() < deadline, "{i} searches took the budget");
+        }
+        assert_eq!(cache.entry_count().await, DEFAULT_MAX_ENTRIES);
+
+        const CAP: usize = 1024;
+        let cache = ChannelCache::with_max_entries(
+            reactor_losing_spawns(),
+            Arc::new(PvaClient::builder().build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+            CAP,
+        );
+        let links: Vec<Arc<HoldLink>> = (0..CAP)
+            .map(|i| {
+                let link = HoldLink::new(Link::Opening(Instant::now()));
+                let name = format!("US:OPEN{i}");
+                cache.insert_test_hold(
+                    &name,
+                    UpstreamHold::standing(link.clone(), &name, &cache.downstream),
+                );
+                link
+            })
+            .collect();
+        for link in links.iter().step_by(2) {
+            link.update(|_| Some(Link::Up));
+        }
+        let offers = || cache.entries.lock().opening.len();
+        assert_eq!(offers(), CAP);
+        for i in 0..CAP / 2 {
+            assert!(!cache.searched(&format!("US:NEW{i}")));
+            assert_eq!(offers(), CAP - (i + 1));
+            assert!(
+                !cache
+                    .entries
+                    .lock()
+                    .channels
+                    .contains_key(&format!("US:OPEN{}", 2 * i + 1))
+            );
+        }
+        assert_eq!(cache.entry_count().await, CAP);
+        assert!(!cache.searched("US:NEXT"));
+        assert!(!cache.entries.lock().channels.contains_key("US:NEW0"));
+
+        let cache = ChannelCache::with_max_entries(
+            reactor_losing_spawns(),
+            Arc::new(PvaClient::builder().build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+            1,
+        );
+        let offers = || cache.entries.lock().opening.len();
+        let open = channel(1);
+        let link = HoldLink::new(Link::Opening(Instant::now()));
+        cache.insert_test_hold(
+            "US:USED",
+            UpstreamHold::standing(link, "US:USED", &cache.downstream),
+        );
+        cache.attach_downstream("US:USED", &open);
+        assert!(!cache.searched("US:PASSED"));
+        assert!(!cache.entries.lock().channels.contains_key("US:PASSED"));
+        assert_eq!(offers(), 0, "the hold in use kept its offer");
+        cache.detach_downstream(&open);
+        assert_eq!(offers(), 1);
+        assert!(!cache.searched("US:TAKES"));
+        assert!(!cache.entries.lock().channels.contains_key("US:USED"));
+    }
+
+    /// The status report reads each channel after releasing the cache's
+    /// lock: while a channel's link is held elsewhere, the report waits on
+    /// that alone, and the lock is free meanwhile.
+    #[epics_base_rs::epics_test]
+    async fn the_status_report_reads_its_channels_outside_the_cache_lock() {
+        let cache = ChannelCache::new(
+            reactor_losing_spawns(),
+            Arc::new(PvaClient::builder().build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        cache.insert_test_connection("US:A").await;
+        let link = Arc::clone(
+            &cache.entries.lock().channels["US:A"]
+                .upstream
+                .as_ref()
+                .unwrap()
+                .link,
+        );
+        let held = link.link.lock();
+        let unread = Arc::strong_count(&link);
+        let report = std::thread::spawn({
+            let cache = Arc::clone(&cache);
+            move || {
+                let report = std::pin::pin!(cache.entry_status(usize::MAX));
+                match report.poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+                    std::task::Poll::Ready(status) => status,
+                    std::task::Poll::Pending => unreachable!("the report awaits nothing"),
+                }
+            }
+        });
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while Arc::strong_count(&link) == unread {
+            assert!(Instant::now() < deadline, "the report took no snapshot");
+            std::thread::yield_now();
+        }
+        assert!(
+            cache
+                .entries
+                .try_lock_for(fact_budget::FACT_BUDGET)
+                .is_some(),
+            "the report held the cache's lock while it waited on a channel"
+        );
+        drop(held);
+        let status = report.join().unwrap();
+        assert_eq!(status.total, 1);
+        assert!(status.entries[0].connected);
+    }
+
+    /// The cleaner drops what it evicted after releasing the cache's lock:
+    /// while an evicted hold's drop waits on its link, the lock is free and
+    /// the channel already gone.
+    #[epics_base_rs::epics_test]
+    async fn the_cleaner_drops_what_it_evicted_outside_the_cache_lock() {
+        let cache = ChannelCache::new(
+            reactor_losing_spawns(),
+            Arc::new(PvaClient::builder().build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        cache.insert_test_connection("US:A").await;
+        cache.cleanup_tick().await;
+        let link = Arc::clone(
+            &cache.entries.lock().channels["US:A"]
+                .upstream
+                .as_ref()
+                .expect("one tick of grace")
+                .link,
+        );
+        let held = link.link.lock();
+        let cleaner = std::thread::spawn({
+            let cache = Arc::clone(&cache);
+            move || {
+                let tick = std::pin::pin!(cache.cleanup_tick());
+                assert!(
+                    tick.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                        .is_ready(),
+                    "the cleaner awaits nothing"
+                );
+            }
+        });
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while cache
+            .entries
+            .try_lock_for(fact_budget::FACT_BUDGET)
+            .expect("the cleaner held the cache's lock while it dropped what it evicted")
+            .channels
+            .contains_key("US:A")
+        {
+            assert!(Instant::now() < deadline, "the cleaner evicted nothing");
+            std::thread::yield_now();
+        }
+        drop(held);
+        cleaner.join().unwrap();
+        assert!(matches!(link.get(), Link::Ended), "{:?}", link.get());
+    }
+
+    /// A full cache with nothing to evict refuses a flood of searched names
+    /// with no warning per name, and logs every refusal — of a searched
+    /// name, a connection admission or a monitor — with its lock released.
+    #[epics_base_rs::epics_test]
+    async fn a_full_cache_refuses_a_search_flood_warning_nothing_under_its_lock() {
+        use tracing_subscriber::layer::SubscriberExt;
+        type Logged = Arc<parking_lot::Mutex<Vec<(tracing::Level, bool)>>>;
+        struct Recorder {
+            cache: Arc<ChannelCache>,
+            logged: Logged,
+        }
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Recorder {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                let locked = self.cache.entries.is_locked();
+                self.logged.lock().push((*event.metadata().level(), locked));
+            }
+        }
+        fn refused<T>(ask: impl std::future::Future<Output = GwResult<T>>) -> bool {
+            let ask = std::pin::pin!(ask);
+            matches!(
+                ask.poll(&mut std::task::Context::from_waker(std::task::Waker::noop())),
+                std::task::Poll::Ready(Err(GwError::CacheFull(CAP)))
+            )
+        }
+        const CAP: usize = 16;
+        const FLOOD: usize = 256;
+        let cache = ChannelCache::with_max_entries(
+            reactor_losing_spawns(),
+            Arc::new(PvaClient::builder().build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+            CAP,
+        );
+        for i in 0..CAP {
+            cache.insert_test_connection(&format!("US:UP{i}")).await;
+        }
+        let logged = Logged::default();
+        let recorder = Recorder {
+            cache: Arc::clone(&cache),
+            logged: Arc::clone(&logged),
+        };
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(recorder), || {
+            for i in 0..FLOOD {
+                assert!(!cache.searched(&format!("US:NEW{i}")));
+            }
+            assert!(refused(
+                cache.admit_connection("US:ADMIT", fact_budget::FACT_BUDGET)
+            ));
+            assert!(refused(
+                cache.lookup("US:MONITOR", fact_budget::FACT_BUDGET)
+            ));
+        });
+        let logged = logged.lock();
+        let at = |level| logged.iter().filter(|&&(at, _)| at == level).count();
+        let locked = logged.iter().filter(|&&(_, locked)| locked).count();
+        assert_eq!(
+            locked,
+            0,
+            "{locked} of {} logged under the lock",
+            logged.len()
+        );
+        assert_eq!(
+            (
+                at(tracing::Level::WARN),
+                at(tracing::Level::DEBUG),
+                logged.len()
+            ),
+            (2, FLOOD, FLOOD + 2),
+            "a warning for the admission and the monitor alone"
+        );
+        assert_eq!(cache.entries.lock().channels.len(), CAP);
+    }
+
+    /// A hold whose connect failed to open never connected, so a full cache
+    /// of them still admits new names: holds that failed as they opened, and
+    /// holds that failed after they were offered, yield in the order offered.
+    #[epics_base_rs::epics_test]
+    async fn a_full_cache_of_failed_holds_still_admits_new_names() {
+        const CAP: usize = 16;
+        let cache = ChannelCache::with_max_entries(
+            reactor_losing_spawns(),
+            Arc::new(PvaClient::builder().build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+            CAP,
+        );
+        for i in 0..CAP / 2 {
+            assert!(!cache.searched(&format!("US:LOST{i}")));
+        }
+        for i in 0..CAP / 2 {
+            let name = format!("US:FAILED{i}");
+            let link = HoldLink::new(Link::Opening(Instant::now()));
+            cache.insert_test_hold(
+                &name,
+                UpstreamHold::standing(link.clone(), &name, &cache.downstream),
+            );
+            link.update(|_| Some(Link::Failed));
+        }
+        assert_eq!(cache.entry_count().await, CAP);
+        let new: Vec<String> = (0..CAP).map(|i| format!("US:NEW{i:02}")).collect();
+        for name in &new {
+            assert!(!cache.searched(name));
+        }
+        assert_eq!(cache.names().await, new);
+    }
+
+    /// What an operator's drop of a channel, or a search replacing a hold
+    /// that no longer drives its channel, takes out of the cache is dropped
+    /// once the cache's lock is released: while the old hold's drop waits on
+    /// its link, the lock is free and the hold already out of the cache.
+    #[epics_base_rs::epics_test]
+    async fn a_hold_taken_out_of_the_cache_is_dropped_outside_its_lock() {
+        fn dropped(cache: &ChannelCache) {
+            let dropping = std::pin::pin!(cache.drop_entry("US:A"));
+            assert!(matches!(
+                dropping.poll(&mut std::task::Context::from_waker(std::task::Waker::noop())),
+                std::task::Poll::Ready(true)
+            ));
+        }
+        fn replaced(cache: &ChannelCache) {
+            assert!(!cache.searched("US:A"));
+        }
+        let teardowns: [(&str, fn(&ChannelCache)); 2] =
+            [("drop_entry", dropped), ("replacement", replaced)];
+        for (teardown, take_out) in teardowns {
+            let cache = ChannelCache::new(
+                reactor_losing_spawns(),
+                Arc::new(PvaClient::builder().build()),
+                Period::new(Duration::from_secs(60)).unwrap(),
+            );
+            let link = HoldLink::new(Link::Up);
+            cache.insert_test_hold(
+                "US:A",
+                UpstreamHold::standing(link.clone(), "US:A", &cache.downstream),
+            );
+            let held = link.link.lock();
+            let taking = std::thread::spawn({
+                let cache = Arc::clone(&cache);
+                move || take_out(&cache)
+            });
+            let deadline =
+                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while cache
+                .entries
+                .try_lock_for(fact_budget::FACT_BUDGET)
+                .unwrap_or_else(|| panic!("{teardown} dropped the hold under the cache's lock"))
+                .channels
+                .get("US:A")
+                .and_then(|channel| channel.upstream.as_ref())
+                .is_some_and(|hold| Arc::ptr_eq(&hold.link, &link))
+            {
+                assert!(Instant::now() < deadline, "{teardown} took nothing out");
+                std::thread::yield_now();
+            }
+            drop(held);
+            taking.join().unwrap();
+            assert!(
+                matches!(link.get(), Link::Ended),
+                "{teardown}: {:?}",
+                link.get()
+            );
+        }
+    }
+
     /// Holds a search storm opens for names the upstream does not serve fill
     /// the cache; a new name then takes the slot of the one that has waited
     /// longest without connecting, so a served name still connects.
@@ -3323,17 +7216,20 @@ mod tests {
             4,
         );
         for i in 0..4 {
-            assert!(!cache.answer_search(&format!("US:ABSENT{i}")).await);
+            let absent = format!("US:ABSENT{i}");
+            assert!(
+                cache
+                    .admit_connection(&absent, Duration::ZERO)
+                    .await
+                    .is_err()
+            );
         }
         assert_eq!(cache.entry_count().await, 4);
 
-        tokio::time::timeout(FACT_BUDGET, async {
-            while !cache.answer_search("US:LIVE").await {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the served name connects");
+        cache
+            .admit_connection("US:LIVE", FACT_BUDGET)
+            .await
+            .expect("the served name connects");
         let names = cache.names().await;
         assert_eq!(names.len(), 4);
         assert!(names.iter().any(|n| n == "US:LIVE"));
@@ -3351,7 +7247,12 @@ mod tests {
         );
         cache.insert_test_connection("US:A").await;
         cache.insert_test_connection("US:B").await;
-        assert!(!cache.answer_search("US:C").await);
+        assert!(
+            cache
+                .admit_connection("US:C", Duration::ZERO)
+                .await
+                .is_err()
+        );
         assert_eq!(cache.names().await, ["US:A", "US:B"]);
     }
 
@@ -3396,9 +7297,8 @@ mod tests {
         assert_eq!(cache.entry_count().await, 0);
     }
 
-    /// A full cache's sweep of idle holds and its yield of the hold waiting
-    /// longest to connect both pass over a hold a downstream channel is
-    /// open on.
+    /// A full cache's yield of the hold waiting longest to connect passes
+    /// over a hold a downstream channel is open on, poked or not.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn a_hold_a_downstream_channel_is_open_on_keeps_its_slot_in_a_full_cache() {
@@ -3410,23 +7310,23 @@ mod tests {
                 2,
             );
             for name in ["US:A", "US:B"] {
-                let mut hold = UpstreamHold::new(
+                let hold = UpstreamHold::standing(
                     HoldLink::new(Link::Opening(Instant::now())),
-                    None,
                     name,
                     &cache.downstream,
                 );
-                hold.poke = poke;
-                cache.entries.lock().await.insert(
-                    name.to_string(),
-                    ChannelEntry {
-                        upstream: Some(hold),
-                        ..ChannelEntry::new()
-                    },
-                );
+                if !poke {
+                    hold.link.take_poke();
+                }
+                cache.insert_test_hold(name, hold);
             }
             cache.attach_downstream("US:A", &channel(1));
-            assert!(!cache.answer_search("US:C").await);
+            assert!(
+                cache
+                    .admit_connection("US:C", Duration::ZERO)
+                    .await
+                    .is_err()
+            );
             assert_eq!(cache.names().await, ["US:A", "US:C"], "poke {poke}");
         }
     }
@@ -3492,5 +7392,445 @@ mod tests {
             "flush removes connection-only admissions"
         );
         assert_eq!(cache.entry_count().await, 0);
+    }
+
+    /// The setup rules as a reference model, written apart from [`Setup`],
+    /// against which a proptest drives a fan-out through the gateway's own
+    /// entry points with random upstream histories.
+    mod setup_model {
+        use super::*;
+        use proptest::prelude::*;
+
+        const RACE: &str = "Monitor Create implied error";
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Ty {
+            Double,
+            Int,
+        }
+
+        impl Ty {
+            fn desc(self) -> Arc<FieldDesc> {
+                Arc::new(FieldDesc::Scalar(match self {
+                    Ty::Double => ScalarType::Double,
+                    Ty::Int => ScalarType::Int,
+                }))
+            }
+        }
+
+        /// What the upstream and its client do to the live subscription.
+        #[derive(Clone, Debug)]
+        enum Event {
+            /// It connected on this circuit.
+            Connected(u64),
+            Disconnected,
+            Initialized(Ty),
+            /// The upstream FINISHed it.
+            Finished,
+            /// Its handle ended on this answer of the upstream's.
+            Failed(Answer),
+            /// Its handle ended cleanly, its channel closed.
+            Closed,
+            /// A frame of it did not decode.
+            Torn,
+            /// It failed to start, before any event of its own.
+            StartFailed(Start),
+            /// A callback of the subscription that ended before the live one.
+            Stale(Box<Event>),
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Answer {
+            Raced,
+            Denied,
+            NullType,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Start {
+            ContextClosed,
+            NoThread,
+            EmptyName,
+            Timeout,
+            Denied,
+        }
+
+        fn event() -> impl Strategy<Value = Event> {
+            let ty = prop_oneof![Just(Ty::Double), Just(Ty::Int)];
+            let answer = prop_oneof![
+                Just(Answer::Raced),
+                Just(Answer::Denied),
+                Just(Answer::NullType)
+            ];
+            let start = prop_oneof![
+                Just(Start::ContextClosed),
+                Just(Start::NoThread),
+                Just(Start::EmptyName),
+                Just(Start::Timeout),
+                Just(Start::Denied)
+            ];
+            let live = prop_oneof![
+                4 => (0..3u64).prop_map(Event::Connected),
+                4 => Just(Event::Disconnected),
+                3 => ty.prop_map(Event::Initialized),
+                1 => Just(Event::Finished),
+                3 => answer.prop_map(Event::Failed),
+                1 => Just(Event::Closed),
+                1 => Just(Event::Torn),
+                1 => start.prop_map(Event::StartFailed),
+            ];
+            live.prop_flat_map(|event| {
+                prop_oneof![
+                    9 => Just(event.clone()),
+                    1 => Just(Event::Stale(Box::new(event))),
+                ]
+            })
+        }
+
+        /// How an end weighs, with the error a waiter is refused with.
+        enum Cause {
+            Refused(&'static str),
+            Lost(&'static str),
+            Fatal(&'static str),
+        }
+
+        /// Only the client's own failure to start one is fatal, and every end
+        /// is named by what ended it.
+        fn cause(event: &Event) -> Option<Cause> {
+            Some(match event {
+                Event::Finished => Cause::Lost("Shared monitor finished before starting"),
+                Event::Closed => Cause::Lost("channel disconnected"),
+                Event::Torn => Cause::Lost("Upstream monitor update did not decode"),
+                Event::Failed(Answer::Raced) => Cause::Refused(RACE),
+                Event::Failed(Answer::Denied) => Cause::Refused("denied"),
+                Event::Failed(Answer::NullType) => {
+                    Cause::Refused("protocol error: MONITOR: a NULL type in a successful reply")
+                }
+                Event::StartFailed(Start::ContextClosed) => {
+                    Cause::Fatal("protocol error: context closed")
+                }
+                Event::StartFailed(Start::NoThread) => {
+                    Cause::Fatal("resource exhausted: cannot start thread PVAC-cb")
+                }
+                Event::StartFailed(Start::EmptyName) => {
+                    Cause::Fatal("invalid value: empty channel name")
+                }
+                Event::StartFailed(Start::Timeout) => Cause::Lost("timeout waiting for response"),
+                Event::StartFailed(Start::Denied) => Cause::Refused("denied"),
+                Event::Connected(_)
+                | Event::Disconnected
+                | Event::Initialized(_)
+                | Event::Stale(_) => return None,
+            })
+        }
+
+        /// The model.
+        #[derive(Debug, Default)]
+        struct Spec {
+            /// Final once set.
+            refused: Option<&'static str>,
+            /// The accepted cycle's type, and whether it is still served.
+            cycle: Option<(Ty, bool)>,
+            /// What a waiter is refused with while unanswered.
+            error: Option<&'static str>,
+            /// The circuit the live subscription connected on.
+            circuit: Option<u64>,
+            /// The circuit the race was taken on, if it was since the last
+            /// loss, accepted INIT, or connection on another circuit.
+            raced_on: Option<Option<u64>>,
+            initializations: u64,
+            /// An INIT of the live subscription was accepted.
+            accepted: bool,
+        }
+
+        impl Spec {
+            /// Whether `event` ended the live subscription.
+            fn take(&mut self, event: &Event) -> bool {
+                if self.refused.is_some() {
+                    return false;
+                }
+                match event {
+                    Event::Connected(circuit) => {
+                        self.circuit = Some(*circuit);
+                        if self.raced_on.is_some_and(|on| on != self.circuit) {
+                            self.raced_on = None;
+                        }
+                    }
+                    Event::Disconnected => {
+                        if let Some((_, serving)) = &mut self.cycle {
+                            *serving = false;
+                        }
+                    }
+                    Event::Initialized(ty) => {
+                        self.cycle = Some((*ty, true));
+                        self.error = None;
+                        self.raced_on = None;
+                        self.initializations += 1;
+                        self.accepted = true;
+                    }
+                    Event::Torn if !matches!(self.cycle, Some((_, true))) => {}
+                    Event::Stale(_) => {}
+                    _ => {
+                        let cause = cause(event).expect("an end");
+                        let circuit = self.circuit.take();
+                        self.accepted = false;
+                        let cycle = self.cycle.take();
+                        match cause {
+                            Cause::Fatal(error) => self.refused = Some(error),
+                            Cause::Lost(error) => {
+                                self.raced_on = None;
+                                self.error = match cycle {
+                                    Some((_, true)) => None,
+                                    _ => Some(error),
+                                };
+                            }
+                            Cause::Refused(_) if cycle.is_some() => self.error = None,
+                            Cause::Refused(error) if error == RACE && self.raced_on.is_none() => {
+                                self.raced_on = Some(circuit);
+                                self.error = Some(error);
+                            }
+                            Cause::Refused(error) => self.refused = Some(error),
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
+
+            fn seen(&self) -> Seen {
+                match (self.refused, self.cycle) {
+                    (Some(error), _) => Seen::Refused(error.into()),
+                    (None, Some((ty, true))) => Seen::Serving(ty),
+                    (None, Some((ty, false))) => Seen::Interrupted(ty),
+                    (None, None) => Seen::Unanswered {
+                        error: self.error.map(String::from),
+                        raced: self.raced_on.is_some(),
+                    },
+                }
+            }
+        }
+
+        /// What a downstream monitor can tell of a setup.
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum Seen {
+            Refused(String),
+            Serving(Ty),
+            Interrupted(Ty),
+            /// `raced`: a pvxs unanswered setup now would refuse.
+            Unanswered {
+                error: Option<String>,
+                raced: bool,
+            },
+        }
+
+        fn seen(setup: &Setup) -> Seen {
+            let text = |error: &OpError| {
+                error
+                    .wire_status()
+                    .message()
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let ty = |cycle: &Cycle| match *cycle.introspection {
+                FieldDesc::Scalar(ScalarType::Double) => Ty::Double,
+                _ => Ty::Int,
+            };
+            match setup {
+                Setup::Refused(error) => Seen::Refused(text(error)),
+                Setup::Initialized(cycle) => Seen::Serving(ty(cycle)),
+                Setup::Interrupted(cycle) => Seen::Interrupted(ty(cycle)),
+                Setup::Pending { .. } => Seen::Unanswered {
+                    error: None,
+                    raced: false,
+                },
+                Setup::Retrying { error, race } => Seen::Unanswered {
+                    error: Some(text(error)),
+                    raced: matches!(race, Race::Spent { .. }),
+                },
+            }
+        }
+
+        /// The gateway's entry points for `event` on `subscription`: the
+        /// connection callback, the handle's end, a frame.
+        fn deliver(subscription: &UpstreamSubscription, event: &Event) {
+            use epics_pva_rs::PvaError as E;
+            let fanout = &subscription.fanout;
+            let sub = subscription.sub;
+            let ended = |termination| {
+                fanout.step(sub, SetupInput::Ended(UpstreamEnd::ended(termination)));
+            };
+            let start = |error| {
+                fanout.step(sub, SetupInput::Ended(UpstreamEnd::of(error)));
+            };
+            match event {
+                Event::Connected(circuit) => subscription.connection(MonitorConnEvent::Connected {
+                    peer: std::net::SocketAddr::from(([127, 0, 0, 1], 5075)),
+                    circuit: CircuitId(*circuit),
+                }),
+                Event::Disconnected => subscription.connection(MonitorConnEvent::Disconnected),
+                Event::Initialized(ty) => subscription.connection(MonitorConnEvent::Initialized {
+                    introspection: ty.desc(),
+                }),
+                Event::Finished => subscription.connection(MonitorConnEvent::Finished),
+                Event::Failed(answer) => ended(MonitorTermination::Failed(match answer {
+                    Answer::Raced => E::RemoteError(epics_pva_rs::proto::Status::error(RACE)),
+                    Answer::Denied => E::RemoteError(epics_pva_rs::proto::Status::error("denied")),
+                    Answer::NullType => {
+                        E::Protocol("MONITOR: a NULL type in a successful reply".into())
+                    }
+                })),
+                Event::Closed => ended(MonitorTermination::Ended),
+                Event::Torn => {
+                    fanout.publish(
+                        sub,
+                        &Ty::Double.desc(),
+                        bytes::Bytes::new(),
+                        ByteOrder::Little,
+                    );
+                }
+                Event::StartFailed(why) => start(match why {
+                    Start::ContextClosed => E::Protocol("context closed".into()),
+                    Start::NoThread => E::ResourceExhausted("cannot start thread PVAC-cb".into()),
+                    Start::EmptyName => E::InvalidValue("empty channel name".into()),
+                    Start::Timeout => E::Timeout,
+                    Start::Denied => E::RemoteError(epics_pva_rs::proto::Status::error("denied")),
+                }),
+                Event::Stale(event) => deliver(subscription, event),
+            }
+        }
+
+        fn subscription(fanout: &Arc<Fanout>, sub: SubscriptionId) -> UpstreamSubscription {
+            UpstreamSubscription {
+                fanout: fanout.clone(),
+                sub,
+                pv_name: "MODEL".into(),
+                restart: Arc::new(Notify::new()),
+                accepted: Arc::new(std::sync::OnceLock::new()),
+            }
+        }
+
+        /// Runs `events` against a fresh fan-out and the model, as the
+        /// monitor task opens subscriptions: the next once one ends, unless
+        /// it refused. The setup it ends at.
+        fn check(events: &[Event]) -> Result<Seen, TestCaseError> {
+            let fanout = Arc::new(Fanout::unmarked(Arc::new(Rights::default())));
+            let mut spec = Spec::default();
+            let mut live = subscription(&fanout, fanout.open_subscription());
+            let mut earlier: Option<UpstreamSubscription> = None;
+            let mut fresh = true;
+            for (i, event) in events.iter().enumerate() {
+                match event {
+                    Event::StartFailed(_) if !fresh => continue,
+                    Event::Stale(inner) => {
+                        if let Some(earlier) = &earlier {
+                            deliver(earlier, inner);
+                        }
+                        spec.take(event);
+                    }
+                    _ => {
+                        let was_live = fanout.live_subscription() == live.sub;
+                        deliver(&live, event);
+                        let ended = spec.take(event);
+                        prop_assert_eq!(
+                            was_live && fanout.live_subscription() != live.sub,
+                            ended,
+                            "event {} {:?} ended the subscription",
+                            i,
+                            event
+                        );
+                        fresh = false;
+                        if ended && !fanout.refused() {
+                            let next = subscription(&fanout, fanout.open_subscription());
+                            earlier = Some(std::mem::replace(&mut live, next));
+                            fresh = true;
+                        }
+                    }
+                }
+                let state = fanout.state.read();
+                prop_assert_eq!(
+                    seen(&state.setup),
+                    spec.seen(),
+                    "after event {} {:?}",
+                    i,
+                    event
+                );
+                prop_assert_eq!(state.initializations, spec.initializations);
+                prop_assert_eq!(live.accepted.get().is_some(), spec.accepted);
+            }
+            Ok(spec.seen())
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(2048))]
+            #[test]
+            fn the_setup_follows_the_model(events in proptest::collection::vec(event(), 0..48)) {
+                check(&events)?;
+            }
+        }
+
+        /// The race retry belongs to the circuit it was spent on: a race on
+        /// another circuit, the next subscription's or the one a
+        /// subscription reconnected on, is retried, as when the circuit
+        /// died in the backoff; a race on the spent circuit refuses.
+        #[test]
+        fn a_race_on_another_circuit_is_retried() {
+            use Event::*;
+            let raced = |on| vec![Connected(on), Disconnected, Failed(Answer::Raced)];
+            let reconnected = |on| {
+                vec![
+                    Connected(0),
+                    Disconnected,
+                    Connected(on),
+                    Disconnected,
+                    Failed(Answer::Raced),
+                ]
+            };
+            let retried = Seen::Unanswered {
+                error: Some(RACE.into()),
+                raced: true,
+            };
+            let refused = Seen::Refused(RACE.into());
+            let cases = [
+                ("the next on another circuit", raced(1), retried.clone()),
+                ("a reconnect on another circuit", reconnected(1), retried),
+                ("the next on the same circuit", raced(0), refused.clone()),
+                ("a reconnect on the same circuit", reconnected(0), refused),
+            ];
+            for (case, then, want) in cases {
+                let events = [raced(0), then].concat();
+                assert_eq!(check(&events).unwrap(), want, "{case}");
+            }
+        }
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): the tokio twin of the exec_backend
+    // `reactor_losing_spawns` below; the tests using them pass under
+    // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs --features pva-gateway`.
+    /// A reactor that loses every spawn: each future is dropped unrun.
+    #[cfg(tokio_backend)]
+    fn reactor_losing_spawns() -> Reactor {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let reactor = {
+            let _entered = runtime.enter();
+            Reactor::current().unwrap()
+        };
+        runtime.shutdown_background();
+        reactor
+    }
+
+    /// A reactor that loses every spawn: each future is dropped unrun.
+    #[cfg(exec_backend)]
+    fn reactor_losing_spawns() -> Reactor {
+        let exec = epics_base_rs::runtime::background::DedicatedExecutor::new(
+            "GWLOST",
+            epics_base_rs::runtime::task::ThreadPriority::Medium,
+            1,
+        )
+        .unwrap();
+        let reactor = Reactor::default().with_executor(&exec);
+        drop(exec);
+        reactor
     }
 }

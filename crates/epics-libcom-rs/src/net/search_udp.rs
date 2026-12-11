@@ -40,6 +40,7 @@
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// One received SEARCH datagram, and what the receiving path knows about it.
 ///
@@ -136,6 +137,17 @@ impl SearchUdpSocket {
         self.0.recv(buf).await
     }
 
+    /// A reply datagram already queued, without waiting: `WouldBlock` when
+    /// there is none. The host build and the exec backend's poller-bound
+    /// socket (`bind_ephemeral_on`) read the socket itself, so a task that
+    /// has not yielded since the datagram arrived still sees it. The exec
+    /// backend's [`Self::bind_ephemeral`] socket reads its receive thread's
+    /// queue, which holds a datagram only once the thread has taken it from
+    /// the socket. Errors otherwise as [`Self::recv`].
+    pub fn try_recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
+        self.0.try_recv(buf)
+    }
+
     /// Send one datagram to one destination.
     pub async fn send_to(&self, buf: &[u8], dest: SocketAddr) -> io::Result<usize> {
         self.0.send_to(buf, dest).await
@@ -177,59 +189,456 @@ impl SearchUdpSocket {
     }
 }
 
-/// A client's IPv4 beacon listener: **one wildcard socket** on a fixed port,
-/// on every target.
+/// One datagram a [`CollectorUdpSocket`] read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollectedDatagram {
+    /// Bytes written into the caller's buffer; a longer datagram is
+    /// truncated, as `recvfrom(2)` truncates.
+    pub n: usize,
+    pub src: SocketAddr,
+    /// The address it was sent to: unicast, broadcast or group. `None` where
+    /// the build reads no destination (the embedded targets) or the OS
+    /// attached none.
+    pub dest: Option<std::net::IpAddr>,
+    /// The arrival interface's index, 0 when none was reported.
+    pub ifindex: u32,
+    /// `SO_RXQ_OVFL`'s running drop count; 0 off Linux.
+    pub drops: u32,
+}
+
+/// pvxs's `UDPCollector` socket (`udp_collector.cpp:124-167`), on every
+/// target and both backends: the family's wildcard on a port every collector
+/// on the host shares (`SO_REUSEADDR` + `SO_REUSEPORT`, as
+/// `epicsSocketEnableAddressUseForDatagramFanout`, `:136`), each datagram
+/// read with its destination and arrival interface where the build has them
+/// (`crate::net::udp_rx`, `:137`).
 ///
-/// pvxs's `UDPCollector` (`udp_collector.cpp:124-151`): bound to the
-/// wildcard because only a wildcard (or group) bound socket receives a
-/// joined group's datagrams, and shared with whatever server holds the port
-/// (`SO_REUSEADDR` + `SO_REUSEPORT`). Its own type rather than a
-/// [`SearchUdpSocket`] constructor: the host SEARCH socket is a per-NIC
-/// bundle, and a bundle bound to unicast addresses can join a group but
-/// never receive it.
-pub struct BeaconUdpSocket(sys::Beacon);
+/// The v4 socket is also the ORIGIN_TAG channel where the build has one —
+/// joined to `224.0.0.128` on loopback, its multicast sends looped back and
+/// kept on the host (`:157-161`) — and receives broadcasts. The v6 socket
+/// is `IPV6_V6ONLY`, which pvxs leaves at the OS default: Darwin and the BSDs
+/// check a v4 bind against only the first socket on the port that takes v4
+/// (`in_pcbbind`), so a dual-stack one there lets the v4 socket bind beside
+/// a holder that shares nothing.
+///
+/// Blocking, read by its owner's thread: a receive returns `Ok(None)` once
+/// [`COLLECTOR_WAKE`] passes with nothing, so the reader sees a stop, and
+/// [`Self::wake`] ends a waiting receive at once.
+pub struct CollectorUdpSocket {
+    socket: std::net::UdpSocket,
+    woken: AtomicBool,
+    /// What a receive waits on beside `socket` on Windows, where no
+    /// `shutdown` ends a blocked receive. A datagram to the shared port
+    /// could reach another collector's socket instead.
+    #[cfg(windows)]
+    waker: WakeSocket,
+}
 
-impl BeaconUdpSocket {
-    /// Bind `0.0.0.0:port`. `pump_name`/`pump_priority` describe the
-    /// `exec_backend` receive thread, as on [`SearchUdpSocket::bind_ephemeral`].
-    pub fn bind(
-        port: u16,
-        pump_name: &str,
-        pump_priority: crate::runtime::task::ThreadPriority,
-    ) -> io::Result<Self> {
-        sys::Beacon::bind(port, pump_name, pump_priority).map(Self)
+/// A loopback socket connected to itself, so that only its own
+/// [`Self::wake`] reaches it.
+#[cfg(any(windows, test))]
+struct WakeSocket(std::net::UdpSocket);
+
+#[cfg(any(windows, test))]
+impl WakeSocket {
+    fn bind() -> io::Result<Self> {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        socket.connect(socket.local_addr()?)?;
+        socket.set_nonblocking(true)?;
+        Ok(Self(socket))
     }
 
-    /// [`Self::bind`] with no receive thread, as on
-    /// [`SearchUdpSocket::bind_ephemeral_on`].
-    #[cfg(all(exec_backend, unix))]
-    pub fn bind_on(
-        port: u16,
-        poller: &std::sync::Arc<crate::runtime::readiness::Poller>,
-    ) -> io::Result<Self> {
-        sys::Beacon::bind_on(port, poller).map(Self)
+    fn wake(&self) {
+        let _ = self.0.send(&[0]);
     }
 
-    /// Join an IPv4 multicast group on the interface whose address is
-    /// `iface` (`IP_ADD_MEMBERSHIP`); `0.0.0.0` lets the routing table
-    /// choose, as pvxs's `INADDR_ANY` join does.
-    pub fn join_multicast_v4(&self, group: Ipv4Addr, iface: Ipv4Addr) -> io::Result<()> {
-        self.0.join_multicast_v4(group, iface)
-    }
-
-    /// The one bound address.
-    pub fn local_addrs(&self) -> Vec<SocketAddr> {
-        self.0.local_addrs()
-    }
-
-    /// The next datagram, with its `IP_PKTINFO` where the platform reports it.
-    /// Errors as [`SearchUdpSocket::recv`].
-    pub async fn recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
-        self.0.recv(buf).await
+    fn drain(&self) {
+        while self.0.recv(&mut [0u8; 1]).is_ok() {}
     }
 }
 
-/// A client's IPv6 UDP SEARCH or beacon socket, on **every** target.
+/// The longest a [`CollectorUdpSocket`] receive waits before returning
+/// `Ok(None)`.
+pub const COLLECTOR_WAKE: std::time::Duration = std::time::Duration::from_millis(200);
+
+impl CollectorUdpSocket {
+    /// Whether a receive reports the address each datagram was sent to:
+    /// where it does not, a socket bound to one address is what keeps out
+    /// the datagrams sent to the host's others.
+    pub const READS_DEST: bool = cfg!(all(not(epics_embedded_target), any(unix, windows)));
+
+    /// Bind `0.0.0.0:port`; 0 is the kernel's pick.
+    pub fn bind_v4(port: u16) -> io::Result<Self> {
+        Self::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
+    }
+
+    /// Bind `[::]:port`. A host with no IPv6 stack fails here.
+    pub fn bind_v6(port: u16) -> io::Result<Self> {
+        Self::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)))
+    }
+
+    /// Bind `addr`: its family's wildcard, or one address of this host,
+    /// sharing the port as the wildcard does.
+    pub fn bind(addr: SocketAddr) -> io::Result<Self> {
+        Ok(Self {
+            socket: collector::bind(addr)?,
+            woken: AtomicBool::new(false),
+            #[cfg(windows)]
+            waker: WakeSocket::bind()?,
+        })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
+    /// The bytes the kernel's receive buffer holds for this socket
+    /// (`SO_RCVBUF`), as the kernel reports them.
+    pub fn recv_buffer_size(&self) -> io::Result<usize> {
+        collector::recv_buffer_size(&self.socket)
+    }
+
+    /// `IP_ADD_MEMBERSHIP` on the interface whose address is `iface`;
+    /// `0.0.0.0` lets the routing table choose, as pvxs's `INADDR_ANY` join.
+    pub fn join_multicast_v4(&self, group: Ipv4Addr, iface: Ipv4Addr) -> io::Result<()> {
+        self.socket.join_multicast_v4(&group, &iface)
+    }
+
+    /// `IPV6_JOIN_GROUP` on interface index `iface`, 0 for the routing
+    /// table's choice.
+    pub fn join_multicast_v6(&self, group: Ipv6Addr, iface: u32) -> io::Result<()> {
+        self.socket.join_multicast_v6(&group, iface)
+    }
+
+    /// The next datagram, or `None` once [`COLLECTOR_WAKE`] passed without
+    /// one or [`Self::wake`] ended the wait. A woken socket reads nothing
+    /// more: what its shut read side returns is no datagram.
+    pub fn recv(&self, buf: &mut [u8]) -> io::Result<Option<CollectedDatagram>> {
+        #[cfg(windows)]
+        {
+            if self.woken.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            let (readable, wake) = collector::wait(&self.socket, &self.waker.0)?;
+            if self.woken.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            if wake {
+                self.waker.drain();
+            }
+            if !readable {
+                return Ok(None);
+            }
+        }
+        let read = collector::recv(&self.socket, buf);
+        if self.woken.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        match read {
+            Ok(d) => Ok(Some(d)),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// One datagram to `dest`. On a unix host, a send the stack would have
+    /// to wait for fails with `WouldBlock` instead, as from pvxs's
+    /// non-blocking collector socket, so neither the reader nor a reactor
+    /// task answering from this socket is parked by it.
+    pub fn send_to(&self, buf: &[u8], dest: SocketAddr) -> io::Result<usize> {
+        #[cfg(all(unix, not(epics_embedded_target)))]
+        {
+            socket2::SockRef::from(&self.socket).send_to_with_flags(
+                buf,
+                &dest.into(),
+                libc::MSG_DONTWAIT,
+            )
+        }
+        #[cfg(not(all(unix, not(epics_embedded_target))))]
+        {
+            self.socket.send_to(buf, dest)
+        }
+    }
+
+    /// The socket, for a send with options of the caller's own.
+    pub fn socket(&self) -> &std::net::UdpSocket {
+        &self.socket
+    }
+
+    /// End a receive waiting on this socket now, for a reader being
+    /// stopped. Every later receive returns `Ok(None)` at once, so the
+    /// socket is done with: it is shut for reading, or on Windows its waker
+    /// holds a datagram.
+    pub fn wake(&self) {
+        self.woken.store(true, Ordering::Release);
+        #[cfg(unix)]
+        dislodge_reader(&self.socket);
+        #[cfg(windows)]
+        self.waker.wake();
+    }
+}
+
+mod collector {
+    use super::{CollectedDatagram, SocketAddr, io};
+
+    /// A shared-port wildcard bind with the options of
+    /// [`super::CollectorUdpSocket`], through `socket2`.
+    #[cfg(not(epics_embedded_target))]
+    pub(super) fn bind(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+        use crate::net::fanout::{PortOrigin, PortUse};
+        use socket2::{Domain, Protocol, SockRef, Socket, Type};
+        let v4 = addr.is_ipv4();
+        let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+        if v4 {
+            crate::net::deny_unjoined_multicast(SockRef::from(&sock));
+        } else {
+            sock.set_only_v6(true)?;
+        }
+        PortUse::Shared.bind(&sock, addr, PortOrigin::Configured)?;
+        if v4 {
+            sock.set_broadcast(true)?;
+            crate::net::enable_loopback_mcast(SockRef::from(&sock));
+        }
+        let sock = std::net::UdpSocket::from(sock);
+        #[cfg(any(unix, windows))]
+        crate::net::udp_rx::enable(&sock, !v4)?;
+        #[cfg(target_os = "linux")]
+        if let Err(e) = rxq_ovfl(&sock) {
+            tracing::debug!(target: "epics_base_rs::net", error = %e, "SO_RXQ_OVFL refused");
+        }
+        sock.set_read_timeout(Some(super::COLLECTOR_WAKE))?;
+        Ok(sock)
+    }
+
+    /// The same bind in raw `libc`: `socket2` does not build for the
+    /// embedded targets, which read no destination either.
+    #[cfg(epics_embedded_target)]
+    pub(super) fn bind(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+        use crate::net::fanout::{PortOrigin, bind_fanout};
+        use std::os::fd::AsRawFd;
+        let (domain, v4) = match addr {
+            SocketAddr::V4(_) => (libc::AF_INET, true),
+            SocketAddr::V6(_) => (libc::AF_INET6, false),
+        };
+        let sock = std::net::UdpSocket::from(crate::runtime::socket::os_socket(
+            domain,
+            libc::SOCK_DGRAM,
+            libc::IPPROTO_UDP,
+        )?);
+        let fd = sock.as_raw_fd();
+        let set = |level: libc::c_int, name: libc::c_int| -> io::Result<()> {
+            let on: libc::c_int = 1;
+            // SAFETY: `fd` is owned by `sock`, which outlives the call; `on`
+            // is a live `c_int` and the length matches it.
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd,
+                    level,
+                    name,
+                    std::ptr::addr_of!(on).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        };
+        let bind = || {
+            // Zeroed rather than field-by-field: `sin_len`/`sin6_len` exist on
+            // the BSD stacks and not on Linux, and all-zero is valid for both.
+            // SAFETY: both are plain-old-data, fully initialised below, and
+            // each length is exact.
+            let rc = unsafe {
+                match addr {
+                    SocketAddr::V4(a) => {
+                        let mut sin: libc::sockaddr_in = std::mem::zeroed();
+                        sin.sin_family = libc::AF_INET as libc::sa_family_t;
+                        sin.sin_port = a.port().to_be();
+                        sin.sin_addr.s_addr = u32::from_ne_bytes(a.ip().octets());
+                        libc::bind(
+                            fd,
+                            std::ptr::addr_of!(sin).cast(),
+                            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                        )
+                    }
+                    SocketAddr::V6(a) => {
+                        let mut sin6: libc::sockaddr_in6 = std::mem::zeroed();
+                        sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                        sin6.sin6_port = a.port().to_be();
+                        sin6.sin6_addr.s6_addr = a.ip().octets();
+                        sin6.sin6_scope_id = a.scope_id();
+                        libc::bind(
+                            fd,
+                            std::ptr::addr_of!(sin6).cast(),
+                            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                        )
+                    }
+                }
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        };
+        if !v4 {
+            set(libc::IPPROTO_IPV6, libc::IPV6_V6ONLY)?;
+        }
+        bind_fanout(
+            addr.port(),
+            PortOrigin::Configured,
+            || {
+                set(libc::SOL_SOCKET, libc::SO_REUSEADDR)?;
+                set(libc::SOL_SOCKET, libc::SO_REUSEPORT)
+            },
+            bind,
+        )?;
+        if v4 {
+            sock.set_broadcast(true)?;
+        }
+        sock.set_read_timeout(Some(super::COLLECTOR_WAKE))?;
+        Ok(sock)
+    }
+
+    #[cfg(not(epics_embedded_target))]
+    pub(super) fn recv_buffer_size(sock: &std::net::UdpSocket) -> io::Result<usize> {
+        socket2::SockRef::from(sock).recv_buffer_size()
+    }
+
+    #[cfg(epics_embedded_target)]
+    pub(super) fn recv_buffer_size(sock: &std::net::UdpSocket) -> io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        let mut size: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: the fd is owned by `sock`, borrowed for the call; `size`
+        // and `len` outlive it and `len` is `size`'s length.
+        let rc = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                std::ptr::addr_of_mut!(size).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        usize::try_from(size).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn rxq_ovfl(sock: &std::net::UdpSocket) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let on: libc::c_int = 1;
+        // SAFETY: the fd is owned by `sock`, borrowed for the call; `on`
+        // outlives it.
+        let rc = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RXQ_OVFL,
+                std::ptr::addr_of!(on).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[cfg(all(not(epics_embedded_target), any(unix, windows)))]
+    pub(super) fn recv(
+        sock: &std::net::UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<CollectedDatagram> {
+        let d = crate::net::udp_rx::recv(sock, buf)?;
+        Ok(CollectedDatagram {
+            n: d.len,
+            src: d.src,
+            dest: d.dest,
+            ifindex: d.ifindex,
+            drops: d.drops,
+        })
+    }
+
+    /// Whether `socket` and `waker` have something to read, waiting up to
+    /// [`super::COLLECTOR_WAKE`] for either.
+    #[cfg(windows)]
+    pub(super) fn wait(
+        socket: &std::net::UdpSocket,
+        waker: &std::net::UdpSocket,
+    ) -> io::Result<(bool, bool)> {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            POLLRDNORM, SOCKET, WSAGetLastError, WSAPOLLFD, WSAPoll,
+        };
+        let mut fds = [socket, waker].map(|s| WSAPOLLFD {
+            fd: s.as_raw_socket() as SOCKET,
+            events: POLLRDNORM,
+            revents: 0,
+        });
+        let wait = super::COLLECTOR_WAKE.as_millis() as i32;
+        // SAFETY: `fds` is two live entries, borrowed for the call; both
+        // sockets outlive it.
+        let rc = unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, wait) };
+        if rc < 0 {
+            // SAFETY: no precondition.
+            return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+        }
+        Ok((fds[0].revents != 0, fds[1].revents != 0))
+    }
+
+    #[cfg(not(all(not(epics_embedded_target), any(unix, windows))))]
+    pub(super) fn recv(
+        sock: &std::net::UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<CollectedDatagram> {
+        let (n, src) = sock.recv_from(buf)?;
+        Ok(CollectedDatagram {
+            n,
+            src,
+            dest: None,
+            ifindex: 0,
+            drops: 0,
+        })
+    }
+}
+
+/// End a receive blocked on `socket` at once with `shutdown(SHUT_RD)`.
+/// Linux shuts an unconnected socket's read side, answering `ENOTCONN`, so
+/// a socket sharing its port with other collectors stays unconnected there.
+/// XNU's `shutdown()` does nothing on an unconnected socket, so elsewhere
+/// the socket is first connected to itself.
+#[cfg(unix)]
+fn dislodge_reader(socket: &std::net::UdpSocket) {
+    use std::os::fd::AsRawFd;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    if let Ok(local) = socket.local_addr() {
+        use std::net::IpAddr;
+        let peer = match local.ip() {
+            IpAddr::V4(ip) if ip.is_unspecified() => (Ipv4Addr::LOCALHOST.into(), local.port()),
+            IpAddr::V6(ip) if ip.is_unspecified() => (Ipv6Addr::LOCALHOST.into(), local.port()),
+            ip => (ip, local.port()),
+        };
+        let _ = socket.connect(SocketAddr::from(peer));
+    }
+    // SAFETY: the fd is owned by `socket` and outlives the call.
+    unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_RD) };
+}
+
+#[cfg(all(exec_backend, not(unix)))]
+fn dislodge_reader(_socket: &std::net::UdpSocket) {}
+
+/// A client's IPv6 UDP SEARCH socket, on **every** target.
 ///
 /// Separate from [`SearchUdpSocket`] rather than a variant of it, because the
 /// two families differ in what a socket *is* here and not only in the address
@@ -274,31 +683,6 @@ impl SearchUdpSocketV6 {
         sys::SockV6::bind_search_on(poller).map(Self)
     }
 
-    /// Bind a v6 beacon listener on `[::]:port`, sharing the port with
-    /// whatever server already holds it (`SO_REUSEADDR` + `SO_REUSEPORT`).
-    ///
-    /// The v6 counterpart of [`BeaconUdpSocket::bind`], and shared for
-    /// the same reason: pvxs puts every UDP socket through
-    /// `epicsSocketEnableAddressUseForDatagramFanout`
-    /// (`udp_collector.cpp:136`), which has no `_WIN32` carve-out.
-    pub fn bind_beacon(
-        port: u16,
-        pump_name: &str,
-        pump_priority: crate::runtime::task::ThreadPriority,
-    ) -> io::Result<Self> {
-        sys::SockV6::bind_beacon(port, pump_name, pump_priority).map(Self)
-    }
-
-    /// [`Self::bind_beacon`] with no receive thread, as on
-    /// [`SearchUdpSocket::bind_ephemeral_on`].
-    #[cfg(all(exec_backend, unix))]
-    pub fn bind_beacon_on(
-        port: u16,
-        poller: &std::sync::Arc<crate::runtime::readiness::Poller>,
-    ) -> io::Result<Self> {
-        sys::SockV6::bind_beacon_on(port, poller).map(Self)
-    }
-
     /// Join an IPv6 multicast group (`IPV6_JOIN_GROUP`).
     ///
     /// `iface` is a scope index; `0` lets the routing table choose, which is
@@ -336,6 +720,11 @@ impl SearchUdpSocketV6 {
     /// The next datagram. Errors as [`SearchUdpSocket::recv`].
     pub async fn recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
         self.0.recv(buf).await
+    }
+
+    /// A datagram already queued, as [`SearchUdpSocket::try_recv`].
+    pub fn try_recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
+        self.0.try_recv(buf)
     }
 
     /// Send one datagram to one destination.
@@ -403,13 +792,12 @@ mod sys {
 
         pub(super) async fn recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
             let (meta, drops) = self.0.recv_with_meta_with_drops(buf).await?;
-            Ok(SearchDatagram {
-                n: meta.n,
-                src: meta.src,
-                iface_ip: Some(meta.iface_ip),
-                pktinfo: meta.dst_ip.map(|d| (d, meta.ifindex.unwrap_or(0))),
-                drops,
-            })
+            Ok(datagram(meta, drops))
+        }
+
+        pub(super) fn try_recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
+            let (meta, drops) = self.0.recv_queued_with_drops(buf)?;
+            Ok(datagram(meta, drops))
         }
 
         pub(super) async fn send_to(&self, buf: &[u8], dest: SocketAddr) -> io::Result<usize> {
@@ -461,75 +849,13 @@ mod sys {
         }
     }
 
-    pub(super) struct Beacon(tokio::net::UdpSocket);
-
-    impl Beacon {
-        pub(super) fn bind(
-            port: u16,
-            pump_name: &str,
-            pump_priority: crate::runtime::task::ThreadPriority,
-        ) -> io::Result<Self> {
-            // No pump: the reactor is the pump.
-            let _ = (pump_name, pump_priority);
-            use socket2::{Domain, Protocol, Socket, Type};
-            let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-            crate::net::fanout::PortUse::Shared.bind(
-                &sock,
-                SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port)),
-                crate::net::fanout::PortOrigin::Configured,
-            )?;
-            sock.set_broadcast(true)?;
-            sock.set_nonblocking(true)?;
-            let sock = tokio::net::UdpSocket::from_std(sock.into())?;
-            #[cfg(any(unix, windows))]
-            crate::net::udp_rx::enable(&sock, false)?;
-            Ok(Self(sock))
-        }
-
-        pub(super) fn join_multicast_v4(
-            &self,
-            group: std::net::Ipv4Addr,
-            iface: std::net::Ipv4Addr,
-        ) -> io::Result<()> {
-            self.0.join_multicast_v4(group, iface)
-        }
-
-        pub(super) fn local_addrs(&self) -> Vec<SocketAddr> {
-            self.0.local_addr().into_iter().collect()
-        }
-
-        #[cfg(any(unix, windows))]
-        pub(super) async fn recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
-            loop {
-                self.0.readable().await?;
-                match self.0.try_io(tokio::io::Interest::READABLE, || {
-                    crate::net::udp_rx::recv(&self.0, buf)
-                }) {
-                    Ok(d) => {
-                        return Ok(SearchDatagram {
-                            n: d.len,
-                            src: d.src,
-                            iface_ip: None,
-                            pktinfo: d.v4_pktinfo(),
-                            drops: d.drops,
-                        });
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-
-        #[cfg(not(any(unix, windows)))]
-        pub(super) async fn recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
-            let (n, src) = self.0.recv_from(buf).await?;
-            Ok(SearchDatagram {
-                n,
-                src,
-                iface_ip: None,
-                pktinfo: None,
-                drops: 0,
-            })
+    fn datagram(meta: crate::net::async_udp_v4::RecvMeta, drops: u32) -> SearchDatagram {
+        SearchDatagram {
+            n: meta.n,
+            src: meta.src,
+            iface_ip: Some(meta.iface_ip),
+            pktinfo: meta.dst_ip.map(|d| (d, meta.ifindex.unwrap_or(0))),
+            drops,
         }
     }
 
@@ -548,21 +874,6 @@ mod sys {
             // reaches the link.
             let _ = sock.set_multicast_hops_v6(1);
             sock.bind(&v6_bind_addr(0).into())?;
-            Self::adopt(sock)
-        }
-
-        pub(super) fn bind_beacon(
-            port: u16,
-            pump_name: &str,
-            pump_priority: crate::runtime::task::ThreadPriority,
-        ) -> io::Result<Self> {
-            let _ = (pump_name, pump_priority);
-            let sock = new_v6_socket()?;
-            crate::net::fanout::PortUse::Shared.bind(
-                &sock,
-                v6_bind_addr(port),
-                crate::net::fanout::PortOrigin::Configured,
-            )?;
             Self::adopt(sock)
         }
 
@@ -594,20 +905,29 @@ mod sys {
 
         pub(super) async fn recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
             let (n, src) = self.0.recv_from(buf).await?;
-            Ok(SearchDatagram {
-                n,
-                src,
-                // `IP_PKTINFO` attribution is the v4 bundle's; a single v6
-                // socket reports no receiving NIC, the same `None` the exec
-                // arm reports for the same reason.
-                iface_ip: None,
-                pktinfo: None,
-                drops: 0,
-            })
+            Ok(datagram_v6(n, src))
+        }
+
+        pub(super) fn try_recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
+            let (n, src) = crate::net::async_udp_v4::recv_now(&self.0, buf)?;
+            Ok(datagram_v6(n, src))
         }
 
         pub(super) async fn send_to(&self, buf: &[u8], dest: SocketAddr) -> io::Result<usize> {
             self.0.send_to(buf, dest).await
+        }
+    }
+
+    fn datagram_v6(n: usize, src: SocketAddr) -> SearchDatagram {
+        SearchDatagram {
+            n,
+            src,
+            // `IP_PKTINFO` attribution is the v4 bundle's; a single v6
+            // socket reports no receiving NIC, the same `None` the exec
+            // arm reports for the same reason.
+            iface_ip: None,
+            pktinfo: None,
+            drops: 0,
         }
     }
 
@@ -640,9 +960,7 @@ mod sys {
 
 #[cfg(exec_backend)]
 mod sys {
-    use super::{Ipv4Addr, SearchDatagram, SocketAddr, io};
-    #[cfg(unix)]
-    use crate::net::fanout::{PortOrigin, bind_fanout};
+    use super::{Ipv4Addr, SearchDatagram, SocketAddr, dislodge_reader, io};
     use crate::runtime::task::{StackSizeClass, ThreadPriority, spawn_dedicated_thread};
     use std::net::UdpSocket;
     use std::sync::Arc;
@@ -870,22 +1188,40 @@ mod sys {
                     });
                 }
             };
-            let Some((bytes, src, pktinfo)) = p.rx.lock().await.recv().await else {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "SEARCH receive pump stopped",
-                ));
-            };
-            // Truncate as `recvfrom(2)` truncates.
-            let n = bytes.len().min(buf.len());
-            buf[..n].copy_from_slice(&bytes[..n]);
-            Ok(SearchDatagram {
-                n,
-                src,
-                iface_ip: None,
-                pktinfo,
-                drops: 0,
-            })
+            match p.rx.lock().await.recv().await {
+                Some(pumped) => Ok(copied(pumped, buf)),
+                None => Err(pump_stopped()),
+            }
+        }
+
+        pub(super) fn try_recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
+            match self {
+                Self::Pump(p) => {
+                    let Ok(mut rx) = p.rx.try_lock() else {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    };
+                    match rx.try_recv() {
+                        Ok(pumped) => Ok(copied(pumped, buf)),
+                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                            Err(io::ErrorKind::WouldBlock.into())
+                        }
+                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                            Err(pump_stopped())
+                        }
+                    }
+                }
+                #[cfg(unix)]
+                Self::Ready(r) => {
+                    let (n, src, pktinfo) = recv_with_pktinfo(r.socket(), buf)?;
+                    Ok(SearchDatagram {
+                        n,
+                        src,
+                        iface_ip: None,
+                        pktinfo,
+                        drops: 0,
+                    })
+                }
+            }
         }
 
         /// Every send on either arm. The Ready arm's socket is non-blocking,
@@ -1009,12 +1345,6 @@ mod sys {
         Ok(socket)
     }
 
-    fn beacon_v4(port: u16) -> io::Result<UdpSocket> {
-        let socket = bind_shared_port(port)?;
-        socket.set_broadcast(true)?;
-        Ok(socket)
-    }
-
     impl Drop for Pump {
         /// Stop the pump and **wait for it**, so that the socket is closed
         /// before `drop` returns.
@@ -1031,50 +1361,18 @@ mod sys {
         ///
         /// The join must not wait out the pump's read timeout: a client drops
         /// its engine's sockets on the callback band every client shares, so
-        /// each wait there stalls every other client's work. `shutdown(SHUT_RD)`
-        /// on the socket connected to itself dislodges the blocked receive at
-        /// once on Linux, libbsd and XNU; where the connect fails (a second
-        /// socket on the same shared port connected to the same peer at the
-        /// same moment), [`PUMP_WAKE_INTERVAL`] still bounds the wait.
+        /// each wait there stalls every other client's work. `dislodge_reader`
+        /// dislodges the blocked receive at once on Linux, libbsd and XNU;
+        /// where it cannot (off unix, or where the connect to itself it makes
+        /// off Linux fails because a second socket on the same shared port
+        /// connected to the same peer at the same moment),
+        /// [`PUMP_WAKE_INTERVAL`] still bounds the wait.
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Release);
             dislodge_reader(&self.socket);
             if let Some(pump) = self.pump.take() {
                 let _ = pump.join();
             }
-        }
-    }
-
-    /// The beacon listener, over the same pump.
-    pub(super) struct Beacon(Sock);
-
-    impl Beacon {
-        pub(super) fn bind(
-            port: u16,
-            pump_name: &str,
-            pump_priority: ThreadPriority,
-        ) -> io::Result<Self> {
-            Sock::with_pump(beacon_v4(port)?, pump_name, pump_priority).map(Self)
-        }
-
-        #[cfg(unix)]
-        pub(super) fn bind_on(
-            port: u16,
-            poller: &std::sync::Arc<crate::runtime::readiness::Poller>,
-        ) -> io::Result<Self> {
-            Sock::on_poller(beacon_v4(port)?, poller).map(Self)
-        }
-
-        pub(super) fn join_multicast_v4(&self, group: Ipv4Addr, iface: Ipv4Addr) -> io::Result<()> {
-            self.0.socket().join_multicast_v4(&group, &iface)
-        }
-
-        pub(super) fn local_addrs(&self) -> Vec<SocketAddr> {
-            self.0.local_addrs()
-        }
-
-        pub(super) async fn recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
-            self.0.recv(buf).await
         }
     }
 
@@ -1092,18 +1390,14 @@ mod sys {
             pump_name: &str,
             pump_priority: ThreadPriority,
         ) -> io::Result<Self> {
-            Self::search(Sock::with_pump(
-                bind_v6(0, false)?,
-                pump_name,
-                pump_priority,
-            )?)
+            Self::search(Sock::with_pump(bind_v6()?, pump_name, pump_priority)?)
         }
 
         #[cfg(unix)]
         pub(super) fn bind_search_on(
             poller: &std::sync::Arc<crate::runtime::readiness::Poller>,
         ) -> io::Result<Self> {
-            Self::search(Sock::on_poller(bind_v6(0, false)?, poller)?)
+            Self::search(Sock::on_poller(bind_v6()?, poller)?)
         }
 
         fn search(sock: Sock) -> io::Result<Self> {
@@ -1112,22 +1406,6 @@ mod sys {
             // a stack that refuses the option still reaches the link.
             let _ = this.set_multicast_hops_v6(1);
             Ok(this)
-        }
-
-        pub(super) fn bind_beacon(
-            port: u16,
-            pump_name: &str,
-            pump_priority: ThreadPriority,
-        ) -> io::Result<Self> {
-            Sock::with_pump(bind_v6(port, true)?, pump_name, pump_priority).map(Self)
-        }
-
-        #[cfg(unix)]
-        pub(super) fn bind_beacon_on(
-            port: u16,
-            poller: &std::sync::Arc<crate::runtime::readiness::Poller>,
-        ) -> io::Result<Self> {
-            Sock::on_poller(bind_v6(port, true)?, poller).map(Self)
         }
 
         pub(super) fn join_multicast_v6(
@@ -1159,21 +1437,42 @@ mod sys {
             self.0.recv(buf).await
         }
 
+        pub(super) fn try_recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
+            self.0.try_recv(buf)
+        }
+
         pub(super) async fn send_to(&self, buf: &[u8], dest: SocketAddr) -> io::Result<usize> {
             self.0.send_to(buf, dest).await
         }
     }
 
-    /// An `AF_INET6` datagram socket bound to `[::]:port`, with `IPV6_V6ONLY`
+    /// A pumped datagram in `buf`, truncated as `recvfrom(2)` truncates.
+    fn copied((bytes, src, pktinfo): Pumped, buf: &mut [u8]) -> SearchDatagram {
+        let n = bytes.len().min(buf.len());
+        buf[..n].copy_from_slice(&bytes[..n]);
+        SearchDatagram {
+            n,
+            src,
+            iface_ip: None,
+            pktinfo,
+            drops: 0,
+        }
+    }
+
+    fn pump_stopped() -> io::Error {
+        io::Error::new(io::ErrorKind::BrokenPipe, "SEARCH receive pump stopped")
+    }
+
+    /// An ephemeral `AF_INET6` datagram socket on `[::]`, with `IPV6_V6ONLY`
     /// set **before** the bind, which is the only point at which it takes
-    /// effect, and for a shared listener the reuse options ordered by
-    /// [`bind_fanout`].
+    /// effect.
     ///
-    /// Hand-rolled for that ordering, the same reason as [`bind_shared_port`]. `IPV6_V6ONLY` is not optional here: without it a
+    /// Hand-rolled for that ordering, as `std::net::UdpSocket::bind` binds as
+    /// it constructs. `IPV6_V6ONLY` is not optional here: without it a
     /// dual-stack bind would take the v4-mapped copy of traffic the v4 SEARCH
     /// socket is already receiving, and the engine would see every reply twice.
     #[cfg(unix)]
-    fn bind_v6(port: u16, share: bool) -> io::Result<UdpSocket> {
+    fn bind_v6() -> io::Result<UdpSocket> {
         use std::os::fd::AsRawFd;
         let socket = UdpSocket::from(crate::runtime::socket::os_socket(
             libc::AF_INET6,
@@ -1187,31 +1486,22 @@ mod sys {
         // SAFETY: `sockaddr_in6` is plain-old-data.
         let mut sin6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
         sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-        sin6.sin6_port = port.to_be();
-        let bind = || {
-            // SAFETY: `sin6` is fully initialized and the length is exact.
-            let rc = unsafe {
-                libc::bind(
-                    fd,
-                    std::ptr::addr_of!(sin6).cast(),
-                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-                )
-            };
-            if rc != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
+        // SAFETY: `sin6` is fully initialized and the length is exact.
+        let rc = unsafe {
+            libc::bind(
+                fd,
+                std::ptr::addr_of!(sin6).cast(),
+                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+            )
         };
-        if share {
-            bind_fanout(port, PortOrigin::Configured, || set_fanout(&socket), bind)?;
-        } else {
-            bind()?;
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
         }
         Ok(socket)
     }
 
     #[cfg(not(unix))]
-    fn bind_v6(_port: u16, _share: bool) -> io::Result<UdpSocket> {
+    fn bind_v6() -> io::Result<UdpSocket> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "IPv6 bind on a non-Unix exec-backend socket",
@@ -1333,85 +1623,6 @@ mod sys {
         pub(super) const IPV6_MULTICAST_HOPS: libc::c_int = libc::IPV6_MULTICAST_HOPS;
     }
 
-    /// Bind the wildcard address on a well-known port that a server on this
-    /// host already holds.
-    ///
-    /// Hand-rolled because on a configured number `SO_REUSEADDR`/`SO_REUSEPORT`
-    /// have to be set *before* the bind ([`bind_fanout`]) and
-    /// `std::net::UdpSocket::bind` binds as it constructs.
-    #[cfg(unix)]
-    fn bind_shared_port(port: u16) -> io::Result<UdpSocket> {
-        use std::os::fd::AsRawFd;
-        let socket = UdpSocket::from(crate::runtime::socket::os_socket(
-            libc::AF_INET,
-            libc::SOCK_DGRAM,
-            libc::IPPROTO_UDP,
-        )?);
-        let fd = socket.as_raw_fd();
-        // Zeroed rather than field-by-field: `sin_len` exists on the BSD
-        // targets and not on Linux, and all-zero is valid for both.
-        // SAFETY: `sockaddr_in` is plain-old-data.
-        let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-        sin.sin_family = libc::AF_INET as libc::sa_family_t;
-        sin.sin_port = port.to_be();
-        bind_fanout(
-            port,
-            PortOrigin::Configured,
-            || set_fanout(&socket),
-            || {
-                // SAFETY: `sin` is fully initialized and the length is exact.
-                let rc = unsafe {
-                    libc::bind(
-                        fd,
-                        std::ptr::addr_of!(sin).cast(),
-                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-                    )
-                };
-                if rc != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            },
-        )?;
-        Ok(socket)
-    }
-
-    #[cfg(unix)]
-    fn dislodge_reader(socket: &UdpSocket) {
-        use std::net::{IpAddr, Ipv6Addr};
-        use std::os::fd::AsRawFd;
-        // XNU's shutdown() does nothing on an unconnected socket, so the
-        // socket is first connected to itself.
-        if let Ok(local) = socket.local_addr() {
-            let peer = match local.ip() {
-                IpAddr::V4(ip) if ip.is_unspecified() => (Ipv4Addr::LOCALHOST.into(), local.port()),
-                IpAddr::V6(ip) if ip.is_unspecified() => (Ipv6Addr::LOCALHOST.into(), local.port()),
-                ip => (ip, local.port()),
-            };
-            let _ = socket.connect(SocketAddr::from(peer));
-        }
-        // SAFETY: the fd is owned by `socket` and outlives the call.
-        unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_RD) };
-    }
-
-    #[cfg(not(unix))]
-    fn dislodge_reader(_socket: &UdpSocket) {}
-
-    /// `SO_REUSEADDR` + `SO_REUSEPORT`, both or the error.
-    #[cfg(unix)]
-    fn set_fanout(socket: &UdpSocket) -> io::Result<()> {
-        set_int_opt(socket, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
-        set_int_opt(socket, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)
-    }
-
-    #[cfg(not(unix))]
-    fn bind_shared_port(_port: u16) -> io::Result<UdpSocket> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "port-sharing bind on a non-Unix exec-backend socket",
-        ))
-    }
-
     #[cfg(unix)]
     fn set_int_opt(
         socket: &UdpSocket,
@@ -1486,20 +1697,13 @@ mod tests {
     }
 
     /// Dropping a socket dislodges its pump instead of waiting out the read
-    /// timeout, for a beacon on a shared port as for an ephemeral socket.
+    /// timeout.
     #[cfg(all(exec_backend, unix))]
     #[epics_macros_rs::epics_test]
     async fn a_dropped_socket_does_not_wait_out_its_pump() {
-        let (_server, port) = crate::net::fanout::held_fanout_port();
-        let searches: Vec<_> = (0..4).map(|_| bind()).collect();
-        let beacons: Vec<_> = (0..4)
-            .map(|_| {
-                BeaconUdpSocket::bind(port, "test-BEACON", ThreadPriority::Medium)
-                    .expect("beacon bind")
-            })
-            .collect();
+        let searches: Vec<_> = (0..8).map(|_| bind()).collect();
         let start = std::time::Instant::now();
-        drop((searches, beacons));
+        drop(searches);
         let took = start.elapsed();
         assert!(
             took < sys::PUMP_WAKE_INTERVAL,
@@ -1507,32 +1711,24 @@ mod tests {
         );
     }
 
-    /// A fixed-port beacon listener binds and reports that port while a
-    /// server's fanout socket holds it, on either arm — the property the PVA
-    /// client's optional beacon socket needs, and the one the exec arm's
-    /// hand-rolled `SO_REUSEPORT` bind exists for.
-    #[epics_macros_rs::epics_test]
-    async fn beacon_binds_the_port_it_was_given() {
+    /// A collector binds the port it was given while another fanout socket
+    /// holds it, the property every collector of a host needs to share one.
+    #[test]
+    fn a_collector_binds_a_port_another_collector_holds() {
         let (_server, port) = crate::net::fanout::held_fanout_port();
-        let beacon = BeaconUdpSocket::bind(port, "test-BEACON", ThreadPriority::Medium)
-            .expect("beacon bind");
-        assert!(
-            beacon.local_addrs().iter().any(|a| a.port() == port),
-            "a beacon listener must bind the port it was given; got {:?}",
-            beacon.local_addrs()
-        );
+        let collector = CollectorUdpSocket::bind_v4(port).expect("collector bind");
+        assert_eq!(collector.local_addr().expect("local address").port(), port);
     }
 
-    /// A group joined on an interface reaches the beacon socket, loopback
-    /// included, as on pvxs's wildcard collector: a socket bound to a NIC's
-    /// unicast address takes the membership but never the group's datagrams.
-    #[epics_macros_rs::epics_test]
-    async fn a_joined_group_reaches_the_beacon_socket() {
+    /// A datagram sent to the port reaches the collector with the address it
+    /// was sent to, where the build reads one; a group joined on loopback
+    /// reaches it too, as it reaches pvxs's wildcard collector.
+    #[test]
+    fn a_collector_reads_what_its_port_and_its_groups_receive() {
         let group = Ipv4Addr::new(224, 0, 9, 41);
-        let beacon =
-            BeaconUdpSocket::bind(0, "test-BEACON", ThreadPriority::Medium).expect("beacon bind");
-        let port = beacon.local_addrs()[0].port();
-        beacon
+        let collector = CollectorUdpSocket::bind_v4(0).expect("collector bind");
+        let port = collector.local_addr().expect("local address").port();
+        collector
             .join_multicast_v4(group, Ipv4Addr::LOCALHOST)
             .expect("join on loopback");
         let tx = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("tx");
@@ -1540,20 +1736,152 @@ mod tests {
             .set_multicast_if_v4(&Ipv4Addr::LOCALHOST)
             .expect("multicast if");
         tx.set_multicast_loop_v4(true).expect("multicast loop");
-        tx.send_to(b"BEACON", (group, port)).expect("send");
-        let mut buf = [0u8; 64];
-        let dg =
-            crate::runtime::task::timeout(std::time::Duration::from_secs(5), beacon.recv(&mut buf))
-                .await
-                .expect("the group's datagram arrives")
-                .expect("recv");
-        assert_eq!(&buf[..dg.n], b"BEACON");
-        #[cfg(target_os = "linux")]
-        assert_eq!(
-            dg.pktinfo.map(|p| p.0),
-            Some(group),
-            "IP_PKTINFO destination"
+        for (dest, body) in [
+            (Ipv4Addr::LOCALHOST, b"UNICAST".as_slice()),
+            (group, b"GROUP".as_slice()),
+        ] {
+            tx.send_to(body, (dest, port)).expect("send");
+            let mut buf = [0u8; 64];
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            let got = loop {
+                if let Some(d) = collector.recv(&mut buf).expect("recv") {
+                    break d;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "nothing reached {dest}"
+                );
+            };
+            assert_eq!(&buf[..got.n], body);
+            #[cfg(all(target_os = "linux", not(epics_embedded_target)))]
+            assert_eq!(
+                got.dest,
+                Some(std::net::IpAddr::V4(dest)),
+                "IP_PKTINFO destination"
+            );
+        }
+    }
+
+    /// A woken collector's waiting receive returns `Ok(None)` at once rather
+    /// than at its next wake tick, and so does every later receive.
+    /// Revert-verify: without the woken check, the shut socket's empty read
+    /// is the error "recvmsg returned unsupported address family 0".
+    #[test]
+    fn a_woken_collector_receive_returns_none_at_once() {
+        let collector =
+            std::sync::Arc::new(CollectorUdpSocket::bind_v4(0).expect("collector bind"));
+        let reader = std::sync::Arc::clone(&collector);
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let read = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            entered.send(()).expect("the test waits");
+            let start = std::time::Instant::now();
+            let got = reader.recv(&mut buf);
+            (got, start.elapsed())
+        });
+        waiting.recv().expect("the reader started");
+        collector.wake();
+        let (got, took) = read.join().expect("the reader ends");
+        assert!(matches!(got, Ok(None)), "a woken receive read {got:?}");
+        assert!(
+            took < COLLECTOR_WAKE,
+            "a woken receive took {took:?}, its full wake tick"
         );
+        let start = std::time::Instant::now();
+        let later = collector.recv(&mut [0u8; 64]);
+        assert!(matches!(later, Ok(None)), "a later receive read {later:?}");
+        assert!(start.elapsed() < COLLECTOR_WAKE, "a later receive waited");
+    }
+
+    /// Only a wake socket's own wake reaches it: a datagram from any other
+    /// socket is not read before the wake that follows it, and a wake stays
+    /// to be read until drained. On unix the stray's connected sender learns
+    /// of the refusal, which orders it before the wake; Windows drops it
+    /// without a word. Revert-verify: unconnected, the stray reaches it.
+    #[test]
+    fn only_its_own_wake_reaches_a_wake_socket() {
+        let waker = WakeSocket::bind().expect("wake socket");
+        let stray = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("stray bind");
+        stray
+            .connect(waker.0.local_addr().expect("local address"))
+            .expect("connect");
+        stray.send(&[1]).expect("send");
+        #[cfg(unix)]
+        {
+            stray
+                .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+                .expect("read timeout");
+            assert_eq!(
+                stray.recv(&mut [0u8; 1]).map_err(|e| e.kind()),
+                Err(io::ErrorKind::ConnectionRefused),
+                "the stray datagram found a receiver"
+            );
+        }
+        let unread = || waker.0.recv(&mut [0u8; 1]).map_err(|e| e.kind());
+        assert_eq!(unread(), Err(io::ErrorKind::WouldBlock));
+
+        let read = |remaining| {
+            let deadline = crate::runtime::time::deadline_from_now(remaining);
+            loop {
+                let mut byte = [0u8; 1];
+                match waker.0.recv(&mut byte) {
+                    Ok(_) => return Some(byte[0]),
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::yield_now();
+                    }
+                    Err(_) => return None,
+                }
+            }
+        };
+        waker.wake();
+        fact_budget::barrier::until("the wake socket", |b| *b == 1, |b| *b == 0, read);
+
+        waker.wake();
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while let Err(e) = waker.0.peek(&mut [0u8; 1]) {
+            assert!(
+                e.kind() == io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline,
+                "the wake never arrived: {e}"
+            );
+        }
+        waker.drain();
+        assert_eq!(unread(), Err(io::ErrorKind::WouldBlock), "drained");
+    }
+
+    /// Of two collectors on one port, the one left after the other is woken
+    /// and dropped still receives every unicast datagram sent to the port,
+    /// from any source port.
+    #[test]
+    fn a_collector_left_on_its_port_receives_its_unicast() {
+        let kept = CollectorUdpSocket::bind_v4(0).expect("collector bind");
+        let port = kept.local_addr().expect("local address").port();
+        let dropped = CollectorUdpSocket::bind_v4(port).expect("second collector bind");
+        dropped.wake();
+        drop(dropped);
+        let sent: Vec<Vec<u8>> = (0..16u8).map(|i| vec![b'U', i]).collect();
+        for body in &sent {
+            let tx = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("tx");
+            tx.send_to(body, (Ipv4Addr::LOCALHOST, port)).expect("send");
+        }
+        let mut got = Vec::new();
+        let mut buf = [0u8; 64];
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while got.len() < sent.len() {
+            if let Some(d) = kept.recv(&mut buf).expect("recv") {
+                got.push(buf[..d.n].to_vec());
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the kept collector read {} of {}",
+                got.len(),
+                sent.len()
+            );
+        }
+        got.sort();
+        assert_eq!(got, sent);
     }
 
     /// A Ready-arm send that finds the send buffer full waits for room, as

@@ -1983,6 +1983,12 @@ impl PvDatabase {
         self.inner.search_resolver.store(None);
     }
 
+    /// The installed search resolver, the same `Arc` while it stays
+    /// installed.
+    pub fn search_resolver(&self) -> Option<Arc<SearchResolver>> {
+        self.inner.search_resolver.load_full()
+    }
+
     /// Install the per-request existence gate (see [`ExistenceGate`]).
     /// Replaces any previously installed gate. Used by the CA gateway so
     /// a cached shadow PV re-runs host/state admission per request.
@@ -2014,21 +2020,22 @@ impl PvDatabase {
     /// "cached simple PV ⇒ exists" short-circuit is closed uniformly on
     /// both the create and search paths.
     async fn simple_pv_gate_denies(&self, name: &[u8], peer: Option<std::net::SocketAddr>) -> bool {
-        let Some(gate) = self.inner.existence_gate.load_full() else {
+        let Some((gate, record_path)) = self.existence_gate_for(name) else {
             return false;
         };
-        let gate = (*gate).clone();
+        !gate(record_path, peer).await
+    }
+
+    /// The installed [`ExistenceGate`] and the record path it decides `name`
+    /// by, when `name` is a cached simple PV; `None` when no gate decides it.
+    pub fn existence_gate_for(&self, name: &[u8]) -> Option<(Arc<ExistenceGate>, RecordName)> {
+        let gate = self.inner.existence_gate.load_full()?;
         // Strip the channel-filter suffix exactly as the lookups do
         // (CA-FR-8) so the gate sees the same record-path key the
         // simple-PV map and the gateway cache are keyed on.
         let record_path = RecordName::from(filters::split_channel_name(name).record_path);
-        // Own statement: the `!Send` guard must be down before the gate's
-        // `.await` below (see the `simple_pvs` field doc).
         let known = self.inner.simple_pvs.lock().contains_key(&record_path);
-        if !known {
-            return false;
-        }
-        !gate(record_path, peer).await
+        known.then_some((gate, record_path))
     }
 
     /// The database debugger, or `None` when nothing is being debugged.
@@ -2524,8 +2531,18 @@ impl PvDatabase {
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
-    fn take_simple_pv(&self, name: &[u8]) -> Option<Arc<ProcessVariable>> {
-        let removed = self.inner.simple_pvs.lock().remove(name);
+    fn take_simple_pv(
+        &self,
+        name: &[u8],
+        which: impl FnOnce(&Arc<ProcessVariable>) -> bool,
+    ) -> Option<Arc<ProcessVariable>> {
+        let removed = {
+            let mut pvs = self.inner.simple_pvs.lock();
+            match pvs.get(name) {
+                Some(pv) if which(pv) => pvs.remove(name),
+                _ => None,
+            }
+        };
         self.inner
             .simple_pvs_revision
             .fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -2632,7 +2649,23 @@ impl PvDatabase {
         // records), but a stale alias whose name MATCHES this PV
         // would have been rejected at add_alias time. No alias
         // cleanup needed for simple-PV removal.
-        let removed = self.take_simple_pv(name);
+        let removed = self.take_simple_pv(name, |_| true);
+        self.destroy_removed(removed)
+    }
+
+    /// [`Self::remove_simple_pv`] of `pv` alone: it goes if it is the PV
+    /// registered under its name, and any other registered under that name
+    /// stays. Whether it went.
+    pub async fn remove_this_simple_pv(&self, pv: &Arc<ProcessVariable>) -> bool {
+        let _gate = self.lock_registration("remove_this_simple_pv");
+        let removed = self.take_simple_pv(pv.name.as_bytes(), |held| Arc::ptr_eq(held, pv));
+        self.destroy_removed(removed).is_some()
+    }
+
+    fn destroy_removed(
+        &self,
+        removed: Option<Arc<ProcessVariable>>,
+    ) -> Option<Arc<ProcessVariable>> {
         if let Some(pv) = &removed {
             // Removal IS destruction: this funnel is `destroy`'s only
             // caller, so a PV cannot leave the directory while a server
@@ -2651,13 +2684,15 @@ impl PvDatabase {
     /// the caller already holds, which is what a proxy re-installing a
     /// [`ProcessVariable::respawn`]ed replacement needs — the hooks and
     /// shadow metadata travel on the object instead of being re-derived at
-    /// every call site.
-    pub async fn add_simple_pv(&self, pv: ProcessVariable) -> CaResult<()> {
+    /// every call site. It returns the registered PV, so a caller that posts
+    /// to it holds it instead of looking the name up again.
+    pub async fn add_simple_pv(&self, pv: ProcessVariable) -> CaResult<Arc<ProcessVariable>> {
         let _gate = self.lock_registration("add_simple_pv");
         self.check_name_free(pv.name.as_bytes())?;
         let name = pv.name.clone();
-        self.insert_simple_pv(name, Arc::new(pv));
-        Ok(())
+        let pv = Arc::new(pv);
+        self.insert_simple_pv(name, pv.clone());
+        Ok(pv)
     }
 
     /// Subscribe to the "something was removed" wake-up.
@@ -4892,6 +4927,21 @@ mod tests {
             "{}",
             lines[0]
         );
+    }
+
+    /// A PV registered under a name since `pv` left it is not `pv`, so
+    /// removing `pv` leaves it.
+    #[epics_macros_rs::epics_test]
+    async fn removing_a_pv_leaves_its_successor_under_the_name() {
+        let db = PvDatabase::new();
+        let fresh = || ProcessVariable::new("S:pv", EpicsValue::Double(0.0));
+        let first = db.add_simple_pv(fresh()).await.unwrap();
+        assert!(db.remove_this_simple_pv(&first).await);
+        assert!(first.is_destroyed());
+        let successor = db.add_simple_pv(fresh()).await.unwrap();
+        assert!(!db.remove_this_simple_pv(&first).await);
+        let held = db.find_pv("S:pv").expect("the successor stays");
+        assert!(Arc::ptr_eq(&held, &successor) && !successor.is_destroyed());
     }
 
     // epics-base PR #336 — alias parsing + lookup integration tests.

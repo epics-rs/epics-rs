@@ -7,11 +7,13 @@ use std::sync::Arc;
 
 use crate::error::{PvaError, PvaResult};
 
+use super::search::Claims;
 use super::search_engine::ServerInterfaces;
 use super::serv_iface::tcp_bind_addresses;
 use super::source::{ChannelInvalidator, ChannelSource, ChannelSourceObj, DynSource};
 use super::udp::{SearchReplier, random_guid, serve_udp};
 use crate::sock_attach::can_ipv6;
+use crate::udp_collector::UdpManager;
 
 // The config record moved to [`super::config`] so the protocol layer can name
 // it without inheriting this module's host-only gate. Re-exported here so
@@ -188,7 +190,7 @@ impl PvaServer {
         // search socket sets SO_REUSEPORT unconditionally, so a
         // collision does not fail — a second server binds the same
         // number and the two answer searches at random, with no error
-        // to detect afterwards. `bind_udp`'s own contract says the port
+        // to detect afterwards. `ServerInterfaces::listen`'s contract says the port
         // must be read back and never probed; this was the one caller
         // still probing it.
         Self::start(source, PvaServerConfig::isolated())
@@ -336,7 +338,7 @@ impl PvaServer {
         // Each family's socket is bound here as well, on the same number,
         // so a start that cannot hold both fails here.
         let requested_udp_port = config.udp_port;
-        let udp = crate::server_native::udp::bind_udp(config.udp_port, &interfaces)?;
+        let udp = interfaces.listen(&UdpManager::instance(true), config.udp_port)?;
         config.udp_port = udp.port;
         // After the sockets, as pvxs draws it (`server.cpp:497-539`).
         // `?` and not a fallback: a host with no entropy source must fail to
@@ -716,8 +718,11 @@ impl BoundPvaServer {
         // pvxs's search listeners and beacon timer (`server.cpp:555-599`).
         // A send fails only when the responders have ended, which
         // `udp_handle` reports.
+        let claims = Arc::new(Claims::new(dyn_source.clone()));
         let _ = udp_start.send(Some(SearchReplier {
-            source: dyn_source.clone(),
+            claims: claims.clone(),
+            reactor: epics_base_rs::runtime::task::Reactor::current()
+                .expect("PvaServer::start runs on the runtime it spawns its server on"),
             tcp_port: advertised_tcp_port,
             guid,
             protocol,
@@ -738,12 +743,13 @@ impl BoundPvaServer {
         let tcp_handle = tokio::spawn(async move {
             let mut set: tokio::task::JoinSet<PvaResult<()>> = tokio::task::JoinSet::new();
             for listener in tcp_listeners {
-                set.spawn(crate::server_native::tcp::run_tcp_server_on_listener(
+                set.spawn(super::accept::serve_listener(
                     tcp_source.clone(),
                     listener,
                     tcp_config.clone(),
                     tcp_peers.clone(),
                     tcp_invalidator.clone(),
+                    claims.clone(),
                 ));
             }
             while let Some(joined) = set.join_next().await {
@@ -2062,7 +2068,7 @@ mod with_env_preserve_tests {
 /// unobservable: the search socket sets `SO_REUSEPORT`, so the collision this
 /// prevents does not fail a bind — the second server takes the same number and
 /// the two answer searches at random, with no error afterwards to assert on.
-/// What can be asserted is the shape `bind_udp`'s contract asks for, that no
+/// What can be asserted is the shape `ServerInterfaces::listen` asks for, that no
 /// port reaches `start` from a socket the caller has already let go.
 #[cfg(test)]
 mod ports_are_read_back_not_probed {

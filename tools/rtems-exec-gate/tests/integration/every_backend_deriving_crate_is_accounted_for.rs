@@ -182,6 +182,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-bridge-rs",
+        "tests/integration/a_gateway_peer_sees_one_order_at_any_worker_count.rs",
+    ),
+    (
+        "epics-bridge-rs",
         "tests/integration/gw_upstream_unresponsive_window.rs",
     ),
     (
@@ -193,6 +197,7 @@ const SCOPE_GATED: &[(&str, &str)] = &[
         "epics-bridge-rs",
         "tests/integration/pva_gateway_hold_downstream.rs",
     ),
+    ("epics-bridge-rs", "tests/integration/pva_gateway_status.rs"),
     (
         "epics-bridge-rs",
         "tests/integration/pva_link_empty_name_processes_invalid.rs",
@@ -270,6 +275,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     (
         "epics-ca-rs",
         "tests/integration/a_loopback_interface_binds_two_responder_sockets.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/alloc/a_monitor_update_allocates_nothing_on_the_client.rs",
     ),
     (
         "epics-ca-rs",
@@ -501,12 +510,15 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ("epics-ca-rs", "tests/integration/b90_pre_v45_reply_port.rs"),
     ("epics-ca-rs", "tests/integration/b91_pre_v44_claim.rs"),
     ("epics-ca-rs", "tests/integration/b92_pre_v42_connect.rs"),
-    ("epics-libcom-rs", "src/net/loopback_mcast.rs"),
     (
         "epics-libcom-rs",
         "tests/integration/a_panic_tokio_catches_is_contained.rs",
     ),
     ("epics-pva-rs", "src/server/pva_server.rs"),
+    (
+        "epics-pva-rs",
+        "tests/integration/a_channel_close_follows_what_its_source_did_first.rs",
+    ),
     (
         "epics-pva-rs",
         "tests/integration/a_closed_client_finishes_its_callbacks.rs",
@@ -518,6 +530,14 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     (
         "epics-pva-rs",
         "tests/integration/a_flooded_monitor_keeps_delivering_beside_a_get.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/a_monitor_names_the_circuit_it_connects_on.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/a_monitor_open_answers_its_init.rs",
     ),
     (
         "epics-pva-rs",
@@ -583,6 +603,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     (
         "epics-pva-rs",
         "tests/integration/interop_pvxs_mods/field_projection.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/interop_pvxs_mods/monitor_refused_at_init.rs",
     ),
     (
         "epics-pva-rs",

@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
 
 use crate::proto::{MessageType, Status};
+use crate::pvdata::flat::FlatValue;
 use crate::pvdata::{FieldDesc, NoConvert, PvField, PvStructure, RpcReply, ScalarValue, convert};
 pub use epics_base_rs::server::access_security::{AccessChecked, AccessGate};
 pub use epics_base_rs::server::database::ProcessMode;
@@ -740,6 +741,12 @@ impl OpError {
         }
     }
 
+    /// The refusal of a read a source does not make: the GET reply for a
+    /// [`ChannelSource::read_flat_checked`] that returns `None`.
+    pub fn not_found() -> Self {
+        Self::failed("PV not found")
+    }
+
     /// An upstream `Status`, to be forwarded downstream **verbatim** — the
     /// error a proxying source (the PVA gateway) returns when its upstream
     /// refused the operation.
@@ -1091,6 +1098,8 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// Default ignores the endpoint and defers to [`Self::searchable`],
     /// so simple sources keep answering every requester the same way.
     /// A source that wants endpoint-scoped advertisement overrides this.
+    ///
+    /// The server's SEARCH asks [`Self::claims`] instead.
     fn searchable_from(
         &self,
         name: &[u8],
@@ -1098,6 +1107,19 @@ pub trait ChannelSource: Send + Sync + 'static {
     ) -> impl std::future::Future<Output = bool> + Send {
         let _ = requester;
         self.searchable(name)
+    }
+
+    /// Whether `name` is claimed for `search`, answered on the spot: the
+    /// server asks once per requester and name while it handles the SEARCH,
+    /// as pvxs asks `onSearch` (`server.cpp:654-748`). Work the answer needs
+    /// runs after it through a [`SearchWork`](crate::server_native::SearchWork)
+    /// on `search`'s reactor, and a later SEARCH finds what it left.
+    ///
+    /// The default is what [`Self::searchable_from`] answers on its first
+    /// poll. A source that wraps another forwards this to it.
+    fn claims(&self, name: &[u8], search: &crate::server_native::SearchContext<'_>) -> bool {
+        let mut answer = std::pin::pin!(self.searchable_from(name, search.requester()));
+        crate::server_native::search_work::poll_now(&mut answer) == std::task::Poll::Ready(true)
     }
 
     /// Fetch the type descriptor for a PV (used by GET-INIT and GET_FIELD).
@@ -1256,6 +1278,40 @@ pub trait ChannelSource: Send + Sync + 'static {
             self.get_value_checked(checked, ctx)
                 .await
                 .map(SourceRead::from)
+        }
+    }
+
+    /// [`Self::read_checked`] for the GET reply, which frames a
+    /// [`FlatRead::Flat`] without building a tree. Only the GET reply takes
+    /// this; the PUT readback and the monitor seed take `read_checked`.
+    ///
+    /// The default is `read_checked`'s tree, so every gate a source puts on
+    /// that read still applies. A source overrides this only to serve flat
+    /// storage, and must then gate it as `read_checked` does.
+    fn read_flat_checked(
+        &self,
+        checked: AccessChecked,
+        ctx: ChannelContext,
+    ) -> impl std::future::Future<Output = Option<FlatRead>> + Send {
+        async move { self.read_checked(checked, ctx).await.map(FlatRead::Tree) }
+    }
+
+    /// [`Self::read_flat_checked`] with why a read failed, for the GET reply
+    /// to send as the error's [`OpError::wire_status`], as pvxs answers a GET
+    /// with the error its source gave.
+    ///
+    /// The default refuses a read `read_flat_checked` does not make with
+    /// [`OpError::not_found`]. A source overrides this only to say why a
+    /// read failed, and must then gate it as `read_flat_checked` does.
+    fn try_read_flat_checked(
+        &self,
+        checked: AccessChecked,
+        ctx: ChannelContext,
+    ) -> impl std::future::Future<Output = Result<FlatRead, OpError>> + Send {
+        async move {
+            self.read_flat_checked(checked, ctx)
+                .await
+                .ok_or_else(OpError::not_found)
         }
     }
 
@@ -1449,8 +1505,8 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// before `connect()` sends the INIT reply, using the throwing
     /// `Value::as<T>()`. An option whose storage no `copyOut` arm converts
     /// raises `NoConvert`. The port splits the two halves of `onSubscribe`:
-    /// this check runs at INIT, while the subscription itself is opened at
-    /// START.
+    /// this check runs first, and the subscription itself is opened by
+    /// [`Self::subscribe_seeded`] once it passes.
     ///
     /// DEVIATION from C++, deliberate — CBUG-C2. In pvxs's QSRV sources
     /// (`ioc/singlesource.cpp:147`, `ioc/groupsource.cpp:399`) that `NoConvert`
@@ -1603,8 +1659,8 @@ pub trait ChannelSource: Send + Sync + 'static {
         self.subscribe_raw_checked(checked, ctx)
     }
 
-    /// **Single MONITOR seed owner.** The server's monitor START
-    /// dispatch calls this (not [`Self::subscribe_checked_opts_marked`]
+    /// **Single MONITOR seed owner.** The server's monitor INIT
+    /// calls this (not [`Self::subscribe_checked_opts_marked`]
     /// directly) so the connect-time seed and the post-seed update
     /// stream come back together as one [`SubscriptionSeed`]; the server
     /// emits `initial` then drains `updates` and never issues its own
@@ -1622,22 +1678,32 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// atomically with subscriber registration (the PVA gateway's shared
     /// upstream-monitor `snapshot`) overrides this to return both from
     /// one critical section.
+    ///
+    /// The server opens the subscription at the op's INIT and answers the
+    /// INIT with how it went, as a pvxs `onSubscribe` does through
+    /// `connect()` or `error()`: `Err` refuses the op with that error, and
+    /// `Ok(None)`, a subscription the source did not open, refuses it with
+    /// pvxs's `Monitor Create implied error` (`servermon.cpp:393-395`).
     fn subscribe_seeded(
         &self,
         checked: AccessChecked,
         ctx: ChannelContext,
         opts: MonitorOptions,
-    ) -> impl std::future::Future<Output = Option<SubscriptionSeed<MonitorUpdate>>> + Send {
+    ) -> impl std::future::Future<Output = MonitorOpen<MonitorUpdate>> + Send {
         async move {
-            let updates = self
+            let Some(updates) = self
                 .subscribe_checked_opts_marked(checked.clone(), ctx.clone(), opts)
-                .await?;
+                .await
+            else {
+                return Ok(None);
+            };
             let initial = self.read_checked(checked, ctx).await;
-            Some(SubscriptionSeed {
+            Ok(Some(SubscriptionSeed {
                 initial,
                 updates,
                 on_start: None,
-            })
+                rights: RightsChanges::Polled,
+            }))
         }
     }
 
@@ -1645,24 +1711,29 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// a decoded [`SourceRead`] seed (the server encodes the START frame
     /// through the regular path even on the raw path) plus the raw
     /// update stream. Default seeds via [`Self::read_checked`] and
-    /// delegates the stream to [`Self::subscribe_raw_checked_opts`];
-    /// returns `None` when the source exposes no raw path.
+    /// delegates the stream to [`Self::subscribe_raw_checked_opts`].
+    /// `Ok(None)` is a source with no raw path, for which the server opens
+    /// [`Self::subscribe_seeded`] instead; `Err` refuses the op's INIT.
     fn subscribe_raw_seeded(
         &self,
         checked: AccessChecked,
         ctx: ChannelContext,
         opts: MonitorOptions,
-    ) -> impl std::future::Future<Output = Option<SubscriptionSeed<RawMonitorEvent>>> + Send {
+    ) -> impl std::future::Future<Output = MonitorOpen<RawMonitorEvent>> + Send {
         async move {
-            let updates = self
+            let Some(updates) = self
                 .subscribe_raw_checked_opts(checked.clone(), ctx.clone(), opts)
-                .await?;
+                .await
+            else {
+                return Ok(None);
+            };
             let initial = self.read_checked(checked, ctx).await;
-            Some(SubscriptionSeed {
+            Ok(Some(SubscriptionSeed {
                 initial,
                 updates,
                 on_start: None,
-            })
+                rights: RightsChanges::Polled,
+            }))
         }
     }
 
@@ -1897,6 +1968,13 @@ pub struct MonitorUpdate {
     /// gateway's fanout sets this; sources that own their descriptor
     /// leave it `false`.
     pub type_changed: bool,
+    /// When `true`, this event is the place in the stream at which the
+    /// source's access rights changed, not a value: the server re-checks
+    /// read access here, after what was posted before it and before what
+    /// is posted after it, and ends the monitor with `MONITOR FINISH` when
+    /// the check denies. `value`/`marked` are meaningless. Only a stream
+    /// whose seed declares [`RightsChanges::InStream`] carries one.
+    pub rights_changed: bool,
     /// Dot-separated field paths whose intermediate transitions were
     /// LOST before this event — the port's own loss accounting, NOT a
     /// wire field.
@@ -2046,6 +2124,18 @@ impl MonitorUpdate {
             value: PvField::Null.into(),
             marked: None,
             type_changed: true,
+            rights_changed: false,
+            overrun: Vec::new(),
+        }
+    }
+
+    /// A rights-change marker ([`Self::rights_changed`]).
+    pub fn rights_change() -> Self {
+        Self {
+            value: PvField::Null.into(),
+            marked: None,
+            type_changed: false,
+            rights_changed: true,
             overrun: Vec::new(),
         }
     }
@@ -2060,6 +2150,7 @@ impl From<PvField> for MonitorUpdate {
             value: value.into(),
             marked: None,
             type_changed: false,
+            rights_changed: false,
             overrun: Vec::new(),
         }
     }
@@ -2110,6 +2201,10 @@ impl crate::server_native::shared_pv::SquashTail for MonitorUpdate {
 
     fn is_terminal(&self) -> bool {
         self.type_changed
+    }
+
+    fn is_rights_change(&self) -> bool {
+        self.rights_changed
     }
 }
 
@@ -2177,6 +2272,32 @@ impl SourceRead {
     }
 }
 
+/// A GET read, from [`ChannelSource::read_flat_checked`].
+#[derive(Debug, Clone)]
+pub enum FlatRead {
+    /// Flat storage; its marks are the leaves the source assigned, and a
+    /// marked root is a wholly-assigned value.
+    Flat(FlatValue),
+    /// A tree read, as [`ChannelSource::read_checked`] returns it.
+    Tree(SourceRead),
+}
+
+impl FlatRead {
+    /// The same read as a tree.
+    pub(crate) fn into_tree(self) -> SourceRead {
+        match self {
+            Self::Tree(read) => read,
+            Self::Flat(v) => SourceRead {
+                value: v.to_tree(),
+                marked: (!v.marks().get(0)).then(|| ReadMarks::Bits {
+                    desc: v.ty().desc().clone(),
+                    bits: v.marks().clone(),
+                }),
+            },
+        }
+    }
+}
+
 impl From<PvField> for SourceRead {
     /// A wholly-assigned value: the server frames every leaf the request
     /// selected, which is what pvxs's fully-marked `Value` frames.
@@ -2197,6 +2318,7 @@ impl From<SourceRead> for MonitorUpdate {
             value: read.value.into(),
             marked: read.marked.map(|m| Marks::from(m.into_paths())),
             type_changed: false,
+            rights_changed: false,
             overrun: Vec::new(),
         }
     }
@@ -2346,6 +2468,13 @@ impl PlainMonitor {
         }
     }
 
+    fn poll_holds(&self, cx: &std::task::Context<'_>) -> bool {
+        match &self.0 {
+            PlainMonitorKind::Ring(ring) => ring.poll_holds(cx),
+            PlainMonitorKind::Channel(_) | PlainMonitorKind::Upstream(_) => false,
+        }
+    }
+
     fn admit_only(&self, first: bool, wholly: bool) {
         if let PlainMonitorKind::Ring(ring) = &self.0 {
             ring.admit_only(first, Box::new(move |_| wholly));
@@ -2436,6 +2565,17 @@ impl<T> MonitorStream<T> {
             Self::Ring(_) => None,
             Self::Upstream(up) => Some(up.held()),
             Self::Mapped { inner, .. } => inner.drain_bound(),
+        }
+    }
+
+    /// Whether a [`MonitorStream::Ring`], the op's queue, holds an update or
+    /// its end, taking nothing; `cx` is woken by its next post. A stream the
+    /// server drains holds nothing the op's queue has not taken.
+    pub(crate) fn poll_holds(&self, cx: &std::task::Context<'_>) -> bool {
+        match self {
+            Self::Ring(ring) => ring.poll_holds(cx),
+            Self::Mapped { inner, seated, .. } => seated.is_some() || inner.poll_holds(cx),
+            Self::Channel(_) | Self::Upstream(_) => false,
         }
     }
 
@@ -2677,11 +2817,27 @@ pub struct RawMonitorEvent {
     /// type-change as a subscription boundary (pvxs/ioc/pvalink_channel.cpp:
     /// 342-351 `onTypeChange()`); the gateway mirrors that here.
     pub type_changed: bool,
+    /// [`MonitorUpdate::rights_changed`]: a rights-change marker, whose
+    /// `body_bytes` are meaningless.
+    pub rights_changed: bool,
     /// The introspection `body_bytes` is encoded against; `None` on a
     /// boundary. A full monitor queue merges the next body into this one by
     /// it, as pvxs assigns the newer value into its queue's tail
     /// (`servermon.cpp:283-286`).
     pub intro: Option<Arc<FieldDesc>>,
+}
+
+impl RawMonitorEvent {
+    /// A rights-change marker ([`Self::rights_changed`]).
+    pub fn rights_change() -> Self {
+        Self {
+            body_bytes: bytes::Bytes::new(),
+            byte_order: crate::proto::ByteOrder::Little,
+            type_changed: false,
+            rights_changed: true,
+            intro: None,
+        }
+    }
 }
 
 impl crate::server_native::shared_pv::SquashTail for RawMonitorEvent {
@@ -2725,6 +2881,10 @@ impl crate::server_native::shared_pv::SquashTail for RawMonitorEvent {
 
     fn is_terminal(&self) -> bool {
         self.type_changed
+    }
+
+    fn is_rights_change(&self) -> bool {
+        self.rights_changed
     }
 }
 
@@ -2771,6 +2931,29 @@ pub struct SubscriptionSeed<T> {
     /// default for sources that own no suspendable upstream — direct
     /// records, the fanout gateway) leaves the stream ungated.
     pub on_start: Option<MonitorGate>,
+    /// How the subscription learns of a change to the source's access
+    /// rights.
+    pub rights: RightsChanges,
+}
+
+/// A source's answer to a MONITOR's subscription open
+/// ([`ChannelSource::subscribe_seeded`]), which the op's INIT reply carries.
+pub type MonitorOpen<T> = Result<Option<SubscriptionSeed<T>>, OpError>;
+
+/// How a subscription learns that its source's access rights changed
+/// ([`AccessGate::bump_acl_version`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RightsChanges {
+    /// The server re-checks read access as it takes an update, once the
+    /// gate's version has moved, whenever the update was posted.
+    Polled,
+    /// The stream carries a marker ([`MonitorUpdate::rights_change`],
+    /// [`RawMonitorEvent::rights_change`]) in its place among the posts for
+    /// every change made after the subscription registered.
+    /// `stale_check`: the source's gate moved between the [`AccessChecked`]
+    /// the source was handed ([`AccessChecked::acl_version`]) and the
+    /// registration, so read access is checked again before the seed.
+    InStream { stale_check: bool },
 }
 
 /// Per-op MONITOR START/STOP gate carried on a [`SubscriptionSeed`]. Wraps
@@ -2886,6 +3069,8 @@ pub trait ChannelSourceObj: Send + Sync {
         name: &'a [u8],
         requester: SocketAddr,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
+    /// Dyn forwarder for [`ChannelSource::claims`].
+    fn claims(&self, name: &[u8], search: &crate::server_native::SearchContext<'_>) -> bool;
     fn get_introspection<'a>(
         &'a self,
         name: &'a [u8],
@@ -2936,6 +3121,20 @@ pub trait ChannelSourceObj: Send + Sync {
         checked: AccessChecked,
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<SourceRead>> + Send + 'a>>;
+    /// The GET reply's read. Dyn forwarder; the default is the tree read.
+    fn read_flat_checked<'a>(
+        &'a self,
+        checked: AccessChecked,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<FlatRead>> + Send + 'a>> {
+        Box::pin(async move { self.read_checked(checked, ctx).await.map(FlatRead::Tree) })
+    }
+    /// The GET reply's read with its error. Dyn forwarder.
+    fn try_read_flat_checked<'a>(
+        &'a self,
+        checked: AccessChecked,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<FlatRead, OpError>> + Send + 'a>>;
     /// Per-source access gate. Dyn forwarder.
     fn access_gate(&self) -> &AccessGate;
     /// Source-registry beacon-change counter. Dyn forwarder.
@@ -3052,15 +3251,13 @@ pub trait ChannelSourceObj: Send + Sync {
         Box<dyn std::future::Future<Output = Option<MonitorStream<RawMonitorEvent>>> + Send + 'a>,
     >;
     /// dyn forwarder for the single-seed cooked MONITOR. The server's
-    /// monitor START dispatch uses this.
+    /// monitor INIT uses this.
     fn subscribe_seeded<'a>(
         &'a self,
         checked: AccessChecked,
         ctx: ChannelContext,
         opts: MonitorOptions,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Option<SubscriptionSeed<MonitorUpdate>>> + Send + 'a>,
-    >;
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = MonitorOpen<MonitorUpdate>> + Send + 'a>>;
     /// dyn forwarder for the single-seed raw MONITOR fast path.
     fn subscribe_raw_seeded<'a>(
         &'a self,
@@ -3068,9 +3265,7 @@ pub trait ChannelSourceObj: Send + Sync {
         ctx: ChannelContext,
         opts: MonitorOptions,
     ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Option<SubscriptionSeed<RawMonitorEvent>>> + Send + 'a,
-        >,
+        Box<dyn std::future::Future<Output = MonitorOpen<RawMonitorEvent>> + Send + 'a>,
     >;
     fn rpc<'a>(
         &'a self,
@@ -3121,6 +3316,9 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
         Box::pin(<Self as ChannelSource>::searchable_from(
             self, name, requester,
         ))
+    }
+    fn claims(&self, name: &[u8], search: &crate::server_native::SearchContext<'_>) -> bool {
+        <Self as ChannelSource>::claims(self, name, search)
     }
     fn get_introspection<'a>(
         &'a self,
@@ -3190,6 +3388,25 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<SourceRead>> + Send + 'a>> {
         Box::pin(<Self as ChannelSource>::read_checked(self, checked, ctx))
+    }
+    fn read_flat_checked<'a>(
+        &'a self,
+        checked: AccessChecked,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<FlatRead>> + Send + 'a>> {
+        Box::pin(<Self as ChannelSource>::read_flat_checked(
+            self, checked, ctx,
+        ))
+    }
+    fn try_read_flat_checked<'a>(
+        &'a self,
+        checked: AccessChecked,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<FlatRead, OpError>> + Send + 'a>>
+    {
+        Box::pin(<Self as ChannelSource>::try_read_flat_checked(
+            self, checked, ctx,
+        ))
     }
     fn access_gate(&self) -> &AccessGate {
         <Self as ChannelSource>::access(self)
@@ -3346,9 +3563,8 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
         checked: AccessChecked,
         ctx: ChannelContext,
         opts: MonitorOptions,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Option<SubscriptionSeed<MonitorUpdate>>> + Send + 'a>,
-    > {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = MonitorOpen<MonitorUpdate>> + Send + 'a>>
+    {
         Box::pin(<Self as ChannelSource>::subscribe_seeded(
             self, checked, ctx, opts,
         ))
@@ -3359,9 +3575,7 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
         ctx: ChannelContext,
         opts: MonitorOptions,
     ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Option<SubscriptionSeed<RawMonitorEvent>>> + Send + 'a,
-        >,
+        Box<dyn std::future::Future<Output = MonitorOpen<RawMonitorEvent>> + Send + 'a>,
     > {
         Box::pin(<Self as ChannelSource>::subscribe_raw_seeded(
             self, checked, ctx, opts,
@@ -3542,6 +3756,7 @@ mod tests {
             value: PvField::Scalar(ScalarValue::Int(v)).into(),
             marked: Some(paths.iter().map(|p| p.to_string()).collect()),
             type_changed: false,
+            rights_changed: false,
             overrun: Vec::new(),
         }
     }
@@ -3665,6 +3880,7 @@ mod tests {
                 body_bytes: body.into(),
                 byte_order: ByteOrder::Little,
                 type_changed: false,
+                rights_changed: false,
                 intro: intro.then(|| desc.clone()),
             }
         };

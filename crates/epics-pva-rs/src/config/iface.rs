@@ -32,7 +32,7 @@ pub(crate) fn pvxs_v4_order(ip: &Ipv4Addr) -> u32 {
 }
 
 /// A snapshot of this host's up interfaces.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IfaceMap {
     /// In name order, pvxs `all_external`'s.
     ifaces: Vec<Iface>,

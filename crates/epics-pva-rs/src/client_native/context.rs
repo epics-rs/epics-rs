@@ -31,7 +31,7 @@ use crate::pvdata::{FieldDesc, PvField, RpcReply};
 use super::channel::{Channel, ClientThread, ConnectCb, ConnectionPool, Connector};
 use super::ops_v2::{
     MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, PutSession, RpcArg,
-    SubscriptionHandle, get_exec_reply, monitor_values, op_get, op_monitor_events,
+    SubscriptionHandle, get_exec_reply, monitor_values, op_get_value, op_monitor_events,
     op_monitor_handle, op_monitor_raw_frames_handle, op_monitor_raw_frames_handle_with_request,
     op_put, op_rpc, sentinel_all_fields, take_cached_get,
 };
@@ -703,7 +703,7 @@ impl PvaClient {
         // spawn per client, as pvxs's one `ContextImpl`: concurrent first
         // callers wait on it rather than each binding sockets.
         if self.inner.pool.is_shutdown() {
-            return Err(PvaError::Protocol("context closed".into()));
+            return Err(super::channel::context_closed());
         }
         let reactor = self.inner.pool.bind(reactor)?;
         let engine = self
@@ -752,7 +752,7 @@ impl PvaClient {
         // post-close GET/PUT/MONITOR/CONNECT all fail rather than
         // silently re-resolving and opening fresh sockets.
         if self.inner.pool.is_shutdown() {
-            return Err(PvaError::Protocol("context closed".into()));
+            return Err(super::channel::context_closed());
         }
         // The one mint on the client path. `PvaClientBuilder::build` is a
         // plain `fn` that may run before any executor exists, so the client
@@ -842,8 +842,7 @@ impl PvaClient {
     /// known endpoint without affecting the cache for that PV name.
     pub async fn pvget_from(&self, pv_name: &str, server: SocketAddr) -> PvaResult<PvField> {
         let ch = self.channel_with_forced(pv_name, Some(server)).await?;
-        let (_, v) = op_get(&ch, &[], self.inner.config.timeout).await?;
-        Ok(v)
+        op_get_value(&ch, self.inner.config.timeout).await
     }
 
     /// Same as [`Self::pvput`] but pins the operation to `server`.
@@ -859,8 +858,7 @@ impl PvaClient {
 
     pub async fn pvget(&self, pv_name: &str) -> PvaResult<PvField> {
         let ch = self.channel(pv_name).await?;
-        let (_, v) = op_get(&ch, &[], self.inner.config.timeout).await?;
-        Ok(v)
+        op_get_value(&ch, self.inner.config.timeout).await
     }
 
     /// [`Self::pvget`] keeping the reply's marked leaves — the GET a PVA
@@ -967,7 +965,7 @@ impl PvaClient {
     /// ```
     pub async fn pvget_typed<T: crate::nt::TypedNT>(&self, pv_name: &str) -> PvaResult<T> {
         let ch = self.channel(pv_name).await?;
-        let (_, v) = op_get(&ch, &[], self.inner.config.timeout).await?;
+        let v = op_get_value(&ch, self.inner.config.timeout).await?;
         T::from_pv_field(&v).map_err(|e| crate::error::PvaError::InvalidValue(e.to_string()))
     }
 
@@ -2301,7 +2299,7 @@ impl PvaClient {
                 } = match get {
                     Get::Failed(e) => return Err(e),
                     Get::Cold(channel) => {
-                        return op_get(&channel, &[], remaining()).await.map(|(_, v)| v);
+                        return op_get_value(&channel, remaining()).await;
                     }
                     Get::Warm(req) => req,
                 };
@@ -2327,7 +2325,7 @@ impl PvaClient {
                     // puts a GET back on its channel (clientget.cpp:380-404).
                     Err(PvaError::Disconnected) => {
                         drop(warm);
-                        op_get(&channel, &[], remaining()).await.map(|(_, v)| v)
+                        op_get_value(&channel, remaining()).await
                     }
                     Err(e) => Err(e),
                 }
@@ -2379,10 +2377,7 @@ impl PvaClient {
             Ok(reactor) => reactor,
             Err(e) => {
                 for idx in 0..pv_names.len() {
-                    on_result(
-                        idx,
-                        Err(std::io::Error::new(e.kind(), e.to_string()).into()),
-                    );
+                    on_result(idx, Err(super::channel::copy_of(&e)));
                 }
                 return;
             }
@@ -2459,10 +2454,7 @@ impl PvaClient {
             Ok(reactor) => reactor,
             Err(e) => {
                 for idx in 0..pv_names.len() {
-                    on_result(
-                        idx,
-                        Err(std::io::Error::new(e.kind(), e.to_string()).into()),
-                    );
+                    on_result(idx, Err(super::channel::copy_of(&e)));
                 }
                 return;
             }
@@ -3351,6 +3343,33 @@ mod tests {
         .unwrap();
     }
 
+    /// A client that closes after a monitor's channel passed its shutdown
+    /// gate and before the monitor starts refuses it as that gate does: the
+    /// callback thread it would start on is released with the client.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_starting_as_its_client_closes_is_refused_as_closed() {
+        let client = PvaClient::builder()
+            .server_addr(SocketAddr::from(([127, 0, 0, 1], 9)))
+            .build();
+        let ch = client
+            .channel("CLOSING:PV")
+            .await
+            .expect("the channel builds before the close");
+        client.close();
+        let started = crate::client_native::ops_v2::op_monitor_raw_frames_handle(
+            ch,
+            &[],
+            4,
+            |_, _, _| {},
+            |_| {},
+        );
+        let refused = started.err().expect("a closed client starts no monitor");
+        assert!(
+            matches!(&refused, PvaError::Protocol(m) if m == "context closed"),
+            "{refused}"
+        );
+    }
+
     /// Every teardown of a handle `exec` built removes its connect: `Drop` in
     /// either `sync_cancel` mode, and `wait()`. Its callbacks are dropped, and
     /// the channel stops resolving itself at once: it makes no further connect
@@ -3685,6 +3704,58 @@ mod tests {
         .await
         .expect("the monitor ran on past a value it could not decode");
         assert!(matches!(end, Err(PvaError::InvalidValue(_))), "{end:?}");
+    }
+
+    /// A monitor whose value callback panics tells its connection observer
+    /// `Disconnected` after its `Connected`, as any other end of the cycle.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn a_panicking_monitor_callback_ends_the_connection_it_announced() {
+        use crate::client_native::ops_v2::MonitorConnEvent;
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add("PANIC:PV", pv);
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let client = server.client_config();
+        let (seen, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let _handle = client
+            .pvmonitor_handle(
+                "PANIC:PV",
+                |_, _| panic!("the subscriber's value callback"),
+                move |event| {
+                    let _ = seen.send(event);
+                },
+            )
+            .await
+            .expect("monitor");
+        let mut told = Vec::new();
+        while !matches!(told.last(), Some(MonitorConnEvent::Disconnected)) {
+            let event =
+                epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, events.recv())
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| panic!("no Disconnected after {told:?}"));
+            told.push(event);
+        }
+        assert!(
+            matches!(told[0], MonitorConnEvent::Connected { .. }),
+            "{told:?}"
+        );
     }
 
     /// A connect handle is not closed while its channel retries a refused

@@ -34,6 +34,7 @@ use tokio::sync::{Mutex, Notify};
 use crate::error::{PvaError, PvaResult};
 
 use super::beacon_throttle::BeaconTracker;
+use super::monitor_queue::{DeliveryFence, FencePoint};
 use super::search_engine::{Entry, SearchEngine, SearchHit, SearchReason, SearchWaiter};
 use super::server_conn::{ChanStat, ConnConfig, CreateReply, CreatedSid, ServerConn};
 
@@ -287,13 +288,15 @@ impl Binding {
     /// Ends the SID: marks it destroyed and runs `teardown`, then, if the
     /// channel is still bound to it, tells each connector, resolves a channel
     /// connectors hold again and wakes the SID's waiters. Whoever took the
-    /// SID's close registration calls it.
-    pub(crate) fn end<R>(&self, teardown: impl FnOnce() -> R) -> R {
+    /// SID's close registration calls it. The connectors' edge runs once
+    /// `fence`, its circuit's, has handed on what was routed before the end,
+    /// as pvxs tells a channel's connectors after its ops, in wire order.
+    pub(crate) fn end<R>(&self, fence: &Arc<DeliveryFence>, teardown: impl FnOnce() -> R) -> R {
         let _ = self.ended_at.set(std::time::Instant::now());
         self.destroyed.store(true, Ordering::Relaxed);
         let r = teardown();
         if let Some(link) = &self.link {
-            link.ended(self);
+            link.ended(self, fence.point());
         }
         self.ended.notify_waiters();
         r
@@ -303,7 +306,7 @@ impl Binding {
 impl Link {
     /// `binding` ended: a late end of a SID the channel has since replaced
     /// tells no one.
-    fn ended(&self, binding: &Binding) {
+    fn ended(&self, binding: &Binding, after: FencePoint) {
         {
             let mut c = self.connectors.lock();
             if !c
@@ -318,7 +321,7 @@ impl Link {
                 && let Some(ch) = c.channel.upgrade()
             {
                 for k in &c.list {
-                    if k.edge(false) {
+                    if k.edge(false, after.clone()) {
                         ch.deliver(k);
                     }
                 }
@@ -339,7 +342,7 @@ impl Link {
         }
         c.bound = Some(Arc::downgrade(binding));
         for k in &c.list {
-            if k.edge(true) {
+            if k.edge(true, FencePoint::default()) {
                 ch.deliver(k);
             }
         }
@@ -355,7 +358,7 @@ impl Link {
             return;
         }
         for k in &c.list {
-            if k.edge(false) {
+            if k.edge(false, FencePoint::default()) {
                 ch.deliver(k);
             }
         }
@@ -428,6 +431,8 @@ pub(crate) struct Connector {
     delivered: AtomicU64,
     /// Its runs deliver nothing more.
     stopped: AtomicBool,
+    /// The fence points its recorded edges trail, until each is reached.
+    trails: parking_lot::Mutex<Vec<FencePoint>>,
 }
 
 impl Connector {
@@ -438,6 +443,7 @@ impl Connector {
             edges: AtomicU64::new(0),
             delivered: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
+            trails: parking_lot::Mutex::default(),
         }
     }
 
@@ -447,11 +453,15 @@ impl Connector {
         self.edges.store(2 | u64::from(up), Ordering::Release);
     }
 
-    /// Records the edge to `up`: false if the last one left it there.
-    fn edge(&self, up: bool) -> bool {
+    /// Records the edge to `up`, delivered once `after` is reached: false if
+    /// the last one left it there.
+    fn edge(&self, up: bool, after: FencePoint) -> bool {
         let e = self.edges.load(Ordering::Relaxed);
         if (e & 1 == 1) == up {
             return false;
+        }
+        if !after.is_reached() {
+            self.trails.lock().push(after);
         }
         self.edges
             .store((((e >> 1) + 1) << 1) | u64::from(up), Ordering::Release);
@@ -464,8 +474,27 @@ impl Connector {
 }
 
 impl Connector {
+    /// The first point its recorded edges trail that is not reached yet;
+    /// those reached are let go, and with them their circuit's fence.
+    fn trailing(&self) -> Option<FencePoint> {
+        let mut trails = self.trails.lock();
+        trails.retain(|p| !p.is_reached());
+        trails.first().cloned()
+    }
+
+    /// Once every point its recorded edges trail is reached.
+    async fn trailed(&self) {
+        while let Some(pending) = self.trailing() {
+            pending.reached().await;
+        }
+    }
+
     fn run(&self) {
         let e = self.edges.load(Ordering::Acquire);
+        // The delivery of the edge that trails it runs it.
+        if self.trailing().is_some() {
+            return;
+        }
         let (recorded, last_up) = (e >> 1, e & 1 == 1);
         let mut done = self.delivered.load(Ordering::Relaxed);
         while done < recorded && !self.stopped.load(Ordering::Acquire) {
@@ -738,8 +767,8 @@ impl Drop for ClientThread {
 /// `addr` serialized on a dead gate.
 type DialGate = Arc<Mutex<Option<PvaError>>>;
 
-/// `e` again, for each caller that waited on the dial that failed with it.
-fn copy_of(e: &PvaError) -> PvaError {
+/// `e` again, for each caller that waits on the one failure.
+pub(crate) fn copy_of(e: &PvaError) -> PvaError {
     match e {
         PvaError::Io(io) => PvaError::Io(std::io::Error::new(io.kind(), io.to_string())),
         PvaError::Timeout => PvaError::Timeout,
@@ -774,23 +803,31 @@ impl Drop for RemoveSlotOnDrop<'_> {
     }
 }
 
+/// What a closed client refuses every new operation with, as pvxs throws
+/// "Context close()d" (`client.cpp:349-352`).
+pub(crate) fn context_closed() -> PvaError {
+    PvaError::Protocol("context closed".into())
+}
+
 /// The thread in `slot`, started now if it is not yet. A start that fails
-/// leaves `slot` unstarted for the next caller; a released one starts no more.
+/// leaves `slot` unstarted for the next caller; a released one starts no more,
+/// its client having closed.
 fn start_once(
     slot: &parking_lot::Mutex<ClientThreadSlot>,
     name: &str,
-) -> std::io::Result<Arc<ClientThread>> {
+) -> PvaResult<Arc<ClientThread>> {
     let mut slot = slot.lock();
     match &*slot {
         ClientThreadSlot::Running(thread) => return Ok(Arc::clone(thread)),
-        ClientThreadSlot::Released => return Err(std::io::Error::other("client closed")),
+        ClientThreadSlot::Released => return Err(context_closed()),
         ClientThreadSlot::Unstarted => {}
     }
     let exec = epics_base_rs::runtime::background::DedicatedExecutor::new(
         name,
         super::server_conn::PVA_CLIENT_PRIORITY,
         1,
-    )?;
+    )
+    .map_err(|e| PvaError::ResourceExhausted(format!("cannot start thread {name}: {e}")))?;
     let worker = Arc::new(std::sync::OnceLock::new());
     // Queued before the thread is published, so nothing runs on it first.
     drop(epics_base_rs::runtime::background::spawn_future(
@@ -819,7 +856,7 @@ impl ConnectionPool {
     /// The client's callback thread, which [`Self::bind`] starts before the
     /// client builds a channel. A pool a channel was built on without `bind`
     /// starts it here, failing the caller that needed it.
-    fn callbacks(&self) -> std::io::Result<Arc<ClientThread>> {
+    pub(crate) fn callbacks(&self) -> PvaResult<Arc<ClientThread>> {
         start_once(&self.callbacks, "PVAC-cb")
     }
 
@@ -869,14 +906,14 @@ impl ConnectionPool {
     /// Starts the client's threads, if they are not yet, and returns
     /// `reactor` spawning onto its task thread.
     #[cfg(exec_backend)]
-    pub(crate) fn bind(&self, reactor: Reactor) -> std::io::Result<Reactor> {
+    pub(crate) fn bind(&self, reactor: Reactor) -> PvaResult<Reactor> {
         start_once(&self.callbacks, "PVAC-cb")?;
         Ok(reactor.with_executor(start_once(&self.tasks, "PVACTASK")?.exec()))
     }
 
     /// See the `exec_backend` twin: the runtime is the executor here.
     #[cfg(tokio_backend)]
-    pub(crate) fn bind(&self, reactor: Reactor) -> std::io::Result<Reactor> {
+    pub(crate) fn bind(&self, reactor: Reactor) -> PvaResult<Reactor> {
         start_once(&self.callbacks, "PVAC-cb")?;
         Ok(reactor)
     }
@@ -945,7 +982,7 @@ impl ConnectionPool {
         // still open a fresh socket after the context was closed, and
         // the channel-factory gate alone would be a false invariant.
         if self.is_shutdown() {
-            return Err(PvaError::Protocol("context closed".into()));
+            return Err(context_closed());
         }
         // Fast path: existing alive conn.
         if let Some(conn) = self.live(addr) {
@@ -1336,7 +1373,7 @@ impl Channel {
     }
 
     /// The executor this channel's client runs its monitor drains on.
-    pub(crate) fn callbacks(&self) -> std::io::Result<Arc<ClientThread>> {
+    pub(crate) fn callbacks(&self) -> PvaResult<Arc<ClientThread>> {
         self.pool.callbacks()
     }
 
@@ -2135,7 +2172,7 @@ impl Channel {
     pub(crate) fn add_connector(
         self: &Arc<Self>,
         connector: &Arc<Connector>,
-    ) -> std::io::Result<Arc<ClientThread>> {
+    ) -> PvaResult<Arc<ClientThread>> {
         let callbacks = self.callbacks()?;
         let mut c = self.link.connectors.lock();
         self.pool
@@ -2175,7 +2212,10 @@ impl Channel {
             return;
         };
         let connector = Arc::clone(connector);
-        drop(callbacks.spawn(&self.reactor, async move { connector.run() }));
+        drop(callbacks.spawn(&self.reactor, async move {
+            connector.trailed().await;
+            connector.run();
+        }));
     }
 
     /// Wait until the channel transitions out of its current `Active` state
@@ -2983,6 +3023,7 @@ mod tests {
             BlockingPvaServer::bind((Ipv4Addr::LOCALHOST, 0), Arc::new(source), config).unwrap(),
         );
         let reactor = Reactor::current().unwrap();
+        let searching = reactor.clone();
         let serving = server.clone();
         std::thread::spawn(move || serving.serve(&reactor, || true));
         // A second search destination, to see when the channel searches.
@@ -3032,7 +3073,7 @@ mod tests {
         let _ = first.await;
         assert!(!ch.is_active(), "connected with nothing answering");
         let answering = server.clone();
-        std::thread::spawn(move || answering.serve_udp_search(search));
+        std::thread::spawn(move || answering.serve_udp_search(search, &searching));
         let start = std::time::Instant::now();
         while !ch.is_active() {
             assert!(
@@ -3748,7 +3789,7 @@ mod tests {
             let (_, created, binding) = Channel::create_channel(&Arc::downgrade(&ch), &server)
                 .await
                 .unwrap();
-            binding.end(|| ());
+            binding.end(&DeliveryFence::new(), || ());
             let handed = ch
                 .activate(created, binding, &server, Some(hit.guid))
                 .unwrap();
@@ -3823,7 +3864,7 @@ mod tests {
         bind_on(&ch, hit).await;
         let second = ch.held().unwrap();
 
-        replaced.end(|| ());
+        replaced.end(&DeliveryFence::new(), || ());
         assert!(ch.is_active(), "the late end ended the new SID");
         ch.ensure_active().await.unwrap();
         assert!(
@@ -3844,7 +3885,7 @@ mod tests {
         let ch = client.channel(NAME).await.unwrap();
         bind_on(&ch, hit.clone()).await;
         let observed = ch.held().unwrap();
-        observed.end(|| ());
+        observed.end(&DeliveryFence::new(), || ());
         assert!(!ch.is_active(), "an ended SID read as active");
         bind_on(&ch, hit).await;
         let next = ch.held().unwrap();
@@ -4171,16 +4212,63 @@ mod tests {
         );
         k.first(false);
         k.run();
-        assert!(k.edge(true));
-        assert!(!k.edge(true), "an edge to the state it is in");
-        assert!(k.edge(false));
-        assert!(k.edge(true));
+        let now = FencePoint::default;
+        assert!(k.edge(true, now()));
+        assert!(!k.edge(true, now()), "an edge to the state it is in");
+        assert!(k.edge(false, now()));
+        assert!(k.edge(true, now()));
         k.run();
         assert_eq!(*seen.lock(), [false, true, false, true]);
-        assert!(k.edge(false));
+        assert!(k.edge(false, now()));
         k.stop();
         k.run();
         assert_eq!(seen.lock().len(), 4, "a stopped connector delivered");
+    }
+
+    /// An edge recorded behind its circuit's fence point is delivered once
+    /// the updates routed before it are handed on, never ahead of them, as
+    /// pvxs runs both on one loop in wire order.
+    #[test]
+    fn a_connector_edge_trails_the_updates_routed_before_it() {
+        use crate::client_native::monitor_queue::{Deliver, MonitorSink};
+        use crate::decode::Frame;
+        use crate::proto::{ByteOrder, Command, PvaHeader, WriteExt};
+        struct Update(Arc<parking_lot::Mutex<Vec<&'static str>>>);
+        impl Deliver for Update {
+            fn deliver(&mut self, _: &Frame) -> bool {
+                self.0.lock().push("update");
+                true
+            }
+            fn closed(&mut self) {}
+            fn cancelled(&mut self) {}
+        }
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let fence = DeliveryFence::new();
+        let (sink, monitor) = MonitorSink::new(4, false, &fence);
+        monitor.attach_unrun(Box::new(Update(seen.clone())));
+        let order = ByteOrder::Little;
+        let mut payload = Vec::new();
+        payload.put_u32(1, order);
+        payload.put_u8(0x00);
+        let header =
+            PvaHeader::application(true, order, Command::Monitor.code(), payload.len() as u32);
+        sink.push(Frame {
+            header,
+            payload: payload.into(),
+        });
+        let down = seen.clone();
+        let k = Connector::new(None, Some(Box::new(move || down.lock().push("down"))));
+        k.first(true);
+        assert!(k.edge(false, fence.point()));
+        k.run();
+        assert!(
+            seen.lock().is_empty(),
+            "the edge ran ahead of the update routed before it"
+        );
+        fence.hand_on_ready();
+        k.run();
+        assert_eq!(*seen.lock(), ["update", "down"]);
+        assert!(k.trailing().is_none(), "a reached point is let go");
     }
 
     /// Once a connect's channel is bound, nothing runs for the connect: the

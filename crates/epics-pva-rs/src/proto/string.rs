@@ -6,7 +6,8 @@
 //! The null marker (`0xFF`) is reserved for nullable strings; we surface it
 //! as `Ok(None)` from the decoders.
 //!
-//! Two decode flavours over one byte primitive ([`decode_string_bytes`]):
+//! Two decode flavours over one primitive that borrows the string's bytes
+//! from the frame, so each copies them exactly once:
 //! - [`decode_string`] → [`String`], **lossy** (`from_utf8_lossy`). For
 //!   internal ASCII-grammar labels (protocol/auth tags, field & struct
 //!   names) that are stored as Rust `String`. Lossy — never rejecting — so a
@@ -44,17 +45,39 @@ pub fn encode_string_into(value: &str, order: ByteOrder, out: &mut Vec<u8>) {
     encode_string_bytes_into(value.as_bytes(), order, out);
 }
 
+/// The string's bytes, borrowed from the frame, with the cursor moved past
+/// them. `Ok(None)` is the null marker.
+fn decode_string_slice<'a>(
+    cur: &mut Cursor<&'a [u8]>,
+    order: ByteOrder,
+) -> Result<Option<&'a [u8]>, DecodeError> {
+    let n = match decode_size(cur, order)? {
+        Some(n) => n as usize,
+        None => return Ok(None),
+    };
+    // `get_bytes`'s guard: the size is wire-supplied.
+    let remaining = cur.remaining();
+    if n > remaining {
+        return Err(crate::decode_err!(
+            "short read {n} bytes ({remaining} remaining)"
+        ));
+    }
+    if n == 0 {
+        return Ok(Some(&[]));
+    }
+    let frame: &'a [u8] = cur.get_ref();
+    let start = cur.position() as usize;
+    cur.set_position((start + n) as u64);
+    Ok(Some(&frame[start..start + n]))
+}
+
 /// Decode raw bytes. `Ok(None)` indicates the null marker (`0xFF` size byte).
 /// No UTF-8 validation — bytes are returned verbatim.
 pub fn decode_string_bytes(
     cur: &mut Cursor<&[u8]>,
     order: ByteOrder,
 ) -> Result<Option<Vec<u8>>, DecodeError> {
-    let len = match decode_size(cur, order)? {
-        Some(n) => n as usize,
-        None => return Ok(None),
-    };
-    Ok(Some(cur.get_bytes(len)?))
+    Ok(decode_string_slice(cur, order)?.map(<[u8]>::to_vec))
 }
 
 /// Decode a label string as lossy UTF-8. `Ok(None)` is the null marker.
@@ -63,7 +86,7 @@ pub fn decode_string(
     cur: &mut Cursor<&[u8]>,
     order: ByteOrder,
 ) -> Result<Option<String>, DecodeError> {
-    Ok(decode_string_bytes(cur, order)?.map(|b| String::from_utf8_lossy(&b).into_owned()))
+    Ok(decode_string_slice(cur, order)?.map(|b| String::from_utf8_lossy(b).into_owned()))
 }
 
 /// Decode a wire *value* string, preserving the raw bytes in a [`PvString`].
@@ -167,5 +190,43 @@ mod tests {
         let mut cur = Cursor::new(out.as_slice());
         let label = decode_string(&mut cur, ByteOrder::Little).unwrap().unwrap();
         assert!(label.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn label_path_matches_from_utf8_lossy_and_advances() {
+        let raw: &[u8] = &[b'a', 0xff, 0xe2, 0x82, b'b', 0xf0, 0x9f, 0x8e, 0x89, 0xc0];
+        let mut out = Vec::new();
+        encode_string_bytes_into(raw, ByteOrder::Little, &mut out);
+        out.push(0x00);
+        let mut cur = Cursor::new(out.as_slice());
+        let label = decode_string(&mut cur, ByteOrder::Little).unwrap().unwrap();
+        assert_eq!(label, String::from_utf8_lossy(raw));
+        assert_eq!(cur.position() as usize, 1 + raw.len());
+        assert_eq!(
+            decode_string(&mut cur, ByteOrder::Little)
+                .unwrap()
+                .as_deref(),
+            Some("")
+        );
+        assert_eq!(cur.position() as usize, out.len());
+    }
+
+    #[test]
+    fn short_string_is_rejected_without_moving_past_the_frame() {
+        let buf = [0x05, b'a', b'b'];
+        for decode in [
+            |c: &mut Cursor<&[u8]>| decode_string(c, ByteOrder::Little).map(|_| ()),
+            |c: &mut Cursor<&[u8]>| decode_string_bytes(c, ByteOrder::Little).map(|_| ()),
+            |c: &mut Cursor<&[u8]>| decode_string_value(c, ByteOrder::Little).map(|_| ()),
+        ] {
+            let mut cur = Cursor::new(&buf[..]);
+            let err = decode(&mut cur).unwrap_err();
+            assert!(
+                err.0.ends_with("short read 5 bytes (2 remaining)"),
+                "{}",
+                err.0
+            );
+            assert_eq!(cur.position(), 1);
+        }
     }
 }

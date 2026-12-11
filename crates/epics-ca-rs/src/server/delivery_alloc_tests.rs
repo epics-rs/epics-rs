@@ -87,3 +87,78 @@ fn a_gr_update_allocates_nothing_beyond_the_read_body() {
     assert_eq!(allocs, 0);
     assert_eq!(&dst[..4], &[0, 3, 0, 1], "the log's status and severity");
 }
+
+/// C's event task frames every update of a pass into the one `client->send`
+/// buffer; a send's worth of frames staged before the writer takes them
+/// allocates nothing once the buffers have their size.
+#[test]
+fn frames_staged_between_sends_allocate_nothing() {
+    epics_base_rs::runtime::task::test_ioc_thread(
+        frames_staged_between_sends_allocate_nothing_body,
+    );
+}
+
+fn frames_staged_between_sends_allocate_nothing_body() {
+    use super::outbox::{Credit, FrameSink, MONITOR_CREDIT, Outbox, OutboxDrain};
+    use crate::protocol::{CA_MINOR_VERSION, CA_PROTO_EVENT_ADD, CaHeader};
+
+    fn send(outbox: &Outbox, drain: &mut OutboxDrain) {
+        for _ in 0..MONITOR_CREDIT {
+            outbox.frame_with(16, 24, Credit::none(), |frame| {
+                frame.dst().extend_from_slice(&2.5f64.to_be_bytes());
+                let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
+                hdr.set_payload_size(frame.payload_len(), 1, CA_MINOR_VERSION)
+                    .ok()?;
+                Some(hdr)
+            });
+        }
+        let batch = drain.take();
+        assert_eq!(
+            batch.pieces().map(<[u8]>::len).sum::<usize>(),
+            MONITOR_CREDIT * 24
+        );
+        batch.written();
+    }
+
+    let (outbox, mut drain) = super::outbox::channel();
+    send(&outbox, &mut drain);
+    let before = allocs();
+    send(&outbox, &mut drain);
+    assert_eq!(allocs() - before, 0);
+}
+
+/// A frame larger than a send is sent from the buffer it was built in, which
+/// keeps its size, as C's send buffer keeps the size `casExpandSendBuffer`
+/// gave it: a waveform's next update allocates nothing.
+#[test]
+fn a_large_frame_allocates_nothing_once_the_buffers_have_their_size() {
+    epics_base_rs::runtime::task::test_ioc_thread(
+        a_large_frame_allocates_nothing_once_the_buffers_have_their_size_body,
+    );
+}
+
+fn a_large_frame_allocates_nothing_once_the_buffers_have_their_size_body() {
+    use super::outbox::{Credit, FrameSink, Outbox, OutboxDrain};
+    use crate::protocol::{CA_MINOR_VERSION, CA_PROTO_EVENT_ADD, CaHeader};
+    const PAYLOAD: usize = 4 << 20;
+
+    fn send(outbox: &Outbox, drain: &mut OutboxDrain) {
+        outbox.frame_with(24, 24 + PAYLOAD, Credit::none(), |frame| {
+            frame.dst().extend(std::iter::repeat_n(7u8, PAYLOAD));
+            let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
+            hdr.set_payload_size(frame.payload_len(), (PAYLOAD / 8) as u32, CA_MINOR_VERSION)
+                .ok()?;
+            Some(hdr)
+        });
+        let batch = drain.take();
+        assert_eq!(batch.pieces().map(<[u8]>::len).sum::<usize>(), 24 + PAYLOAD);
+        batch.written();
+    }
+
+    let (outbox, mut drain) = super::outbox::channel();
+    send(&outbox, &mut drain);
+    send(&outbox, &mut drain);
+    let before = allocs();
+    send(&outbox, &mut drain);
+    assert_eq!(allocs() - before, 0);
+}

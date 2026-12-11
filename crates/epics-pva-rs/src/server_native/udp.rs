@@ -4,18 +4,13 @@
 //! SEARCH_RESPONSE messages naming our TCP endpoint. Beacons are emitted
 //! periodically to advertise our presence.
 
-// RTEMS-EXEC-MODEL-ALLOW(12): this file does not build on the exec backend -
+// RTEMS-EXEC-MODEL-ALLOW(14): this file does not build on the exec backend -
 // server_native/mod.rs declares it under #[cfg(tokio_backend)] pub mod udp;.
 use std::io::Cursor;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(not(any(unix, windows)))]
-use epics_base_rs::net::recv_from_with_drop_count_socket;
-use epics_base_rs::net::{
-    IfaceMap, PortOrigin, PortUse, bind_loopback_mcast, enable_so_rxq_ovfl_for_socket,
-};
 use tracing::debug;
 
 use crate::config::Endpoint;
@@ -34,7 +29,7 @@ use super::source::DynSource;
 // protocol item resolves only on `tokio_backend`, so every caller must name
 // `super::search` directly — see the cfg-out this re-export produced in
 // `client_native::search_engine`'s tests.
-use super::search::{SearchRequest, parse_search_request};
+use super::search::{Claims, SearchRequest, parse_search_request};
 // The socket-free datagram half — chained-message drain, ORIGIN_TAG forward
 // decision, reply-destination resolution, source filter, and the server GUID —
 // moved to [`super::search_engine`] for the same reason and by the same move:
@@ -43,9 +38,9 @@ use super::search::{SearchRequest, parse_search_request};
 // resolving, including this module's own tests.
 pub use super::search_engine::random_guid;
 pub(crate) use super::search_engine::{
-    Origin, SearchListeners, SearchOutput, SearchReplier, ServerInterfaces, V6Listen,
-    filter_inbound, local_v4_addrs, process_search_datagram,
+    SearchListeners, SearchReplier, ServerInterfaces, answer_search,
 };
+use crate::udp_collector::{SearchListener, UdpManager};
 
 /// pvxs `beaconSender4` (`server.cpp:389,399`): beacons leave from their own
 /// unbound socket, so the interface list that limits the SEARCH listeners never
@@ -70,214 +65,6 @@ fn bind_beacon_send_v6() -> Option<Arc<tokio::net::UdpSocket>> {
             None
         }
     }
-}
-
-/// Bind the search sockets, returning them **and the port they actually
-/// got**.
-///
-/// `port == 0` means "kernel, choose one", and the caller then has no other
-/// way to learn the number — so it is read back from the bind here rather
-/// than predicted. The socket that reports the port is the socket the
-/// responder serves on, so nothing can take it in between. (The search
-/// socket sets `SO_REUSEPORT` on every port, 0 included, as pvxs
-/// `UDPCollector` does (`udp_collector.cpp:136`), so on a given number a
-/// *collision does not fail* — a second server binds the same port silently
-/// and the two answer searches at random. There is no error to detect after
-/// the fact, which is why the number must never be guessed.)
-///
-/// The families follow `interfaces` as pvxs opens one collector per family
-/// with an entry (`server.cpp:411-426`): the v4 wildcard collector for a v4
-/// entry or the default, the `[::]` socket for a v6 one. pvxs
-/// binds no per-interface socket: a listed interface is a listener on the
-/// collector (`server.cpp:427-438`), which [`SearchListeners`] is.
-///
-/// The v6 socket binds on the v4 number, so a start either holds both
-/// families or fails — pvxs binds its `[::]` listener on the number the v4
-/// one read back and throws out of the `Server` constructor when it cannot
-/// (`server.cpp:421-426`, `udp_collector.cpp:151`). v4 goes first: its
-/// ephemeral pick must come from the kernel, since a guessed number under
-/// the reuse flags would co-bind silently. The v6 socket then sets its
-/// fanout flags before the bind, as pvxs does, since dual-stack without them
-/// it would collide with this server's own v4 socket: a v6 holder of the
-/// number without fanout is `EADDRINUSE` (`WSAEACCES` on Windows), one with
-/// fanout co-binds as on any configured number. A held number, read as
-/// [`epics_base_rs::net::port_held`] from either companion, drops the set
-/// and asks the kernel again. pvxs does not do this: the retry is rs's own
-/// deviation, and pvxs reading `SOCK_EACCES` in its TCP fallback
-/// (`serverconn.cpp:437`) is only an analogy for the Windows case.
-///
-/// The v4 collector is also the ORIGIN_TAG socket (see [`Collector`]).
-pub(crate) fn bind_udp(port: u16, interfaces: &ServerInterfaces) -> PvaResult<UdpBind> {
-    const EPHEMERAL_TRIES: usize = 32;
-    let origin = if port == 0 {
-        PortOrigin::Chosen
-    } else {
-        PortOrigin::Configured
-    };
-    let v6_listen = interfaces.v6();
-    if !interfaces.has_v4() {
-        let listen =
-            v6_listen.ok_or_else(|| PvaError::Protocol("no search interface to bind".into()))?;
-        let sock = bind_search_v6(port, origin, interfaces)?;
-        let port = sock.local_addr()?.port();
-        return Ok(UdpBind {
-            v4: None,
-            v6: Some(V6Bind { sock, listen }),
-            port,
-        });
-    }
-    let map = IfaceMap::new()?;
-    let mut tries = 1;
-    let (port, collector, v6) = loop {
-        let companions = || -> std::io::Result<_> {
-            let collector = bind_loopback_mcast(port)?;
-            let bound = collector.local_addr()?.port();
-            let v6 = match &v6_listen {
-                Some(listen) => {
-                    #[cfg(test)]
-                    tests::BEFORE_V6_BIND.with_borrow_mut(|hook| hook.as_mut().map(|h| h(bound)));
-                    Some(V6Bind {
-                        sock: bind_search_v6(bound, PortOrigin::Configured, interfaces)?,
-                        listen: listen.clone(),
-                    })
-                }
-                None => None,
-            };
-            Ok((collector, bound, v6))
-        };
-        match companions() {
-            Ok((collector, bound, v6)) => break (bound, collector, v6),
-            Err(e) if port == 0 && epics_base_rs::net::port_held(&e) && tries < EPHEMERAL_TRIES => {
-                debug!("a v6 companion's UDP port is held; choosing another search port");
-                tries += 1;
-            }
-            Err(e) => return Err(PvaError::Io(e)),
-        }
-    };
-    // pvxs `UDPCollector::UDPCollector` (commit a064677e3625) enables
-    // SO_RXQ_OVFL on the collector socket. No-op on non-Linux.
-    if let Err(e) = enable_so_rxq_ovfl_for_socket(&collector) {
-        debug!("loopback SO_RXQ_OVFL enable failed (non-fatal): {e}");
-    }
-    let collector = Collector::new(collector, interfaces, &map)?;
-    Ok(UdpBind {
-        v4: Some(V4Bind { collector }),
-        v6,
-        port,
-    })
-}
-
-/// A server start's search sockets, all on [`Self::port`]; at least one
-/// family is bound.
-pub(crate) struct UdpBind {
-    pub v4: Option<V4Bind>,
-    pub v6: Option<V6Bind>,
-    pub port: u16,
-}
-
-/// The v4 side: pvxs's one wildcard collector.
-pub(crate) struct V4Bind {
-    pub collector: Collector,
-}
-
-/// pvxs's v6 collector and its listeners.
-pub(crate) struct V6Bind {
-    pub sock: std::net::UdpSocket,
-    pub listen: V6Listen,
-}
-
-/// The wildcard socket on the search port, pvxs's `UDPCollector`
-/// (`udp_collector.cpp:124-167`). It is the ORIGIN_TAG
-/// channel (`224.0.0.128` on loopback), it joins every beacon group on its
-/// interface (`addListener` → `mcast_join`, `:186-196`), and it reads each
-/// datagram's destination and arrival interface ([`epics_base_rs::net::udp_rx`], `:137`,
-/// `:254-318`) for [`SearchListeners`] to route.
-pub(crate) struct Collector {
-    pub sock: Arc<tokio::net::UdpSocket>,
-    listeners: SearchListeners,
-}
-
-impl Collector {
-    fn new(
-        sock: tokio::net::UdpSocket,
-        interfaces: &ServerInterfaces,
-        map: &IfaceMap,
-    ) -> std::io::Result<Self> {
-        join_beacon_groups(socket2::SockRef::from(&sock), &interfaces.groups);
-        #[cfg(any(unix, windows))]
-        epics_base_rs::net::udp_rx::enable(&sock, false)?;
-        Ok(Self {
-            sock: Arc::new(sock),
-            listeners: SearchListeners::new(interfaces, &map.all()),
-        })
-    }
-}
-
-/// Join each `(group, interface)` on `sock`, pvxs `mcast_join`; a failed
-/// join is logged and leaves that group unheard on that interface.
-pub(crate) fn join_beacon_groups(sock: socket2::SockRef<'_>, joins: &[(Ipv4Addr, Ipv4Addr)]) {
-    for &(group, iface) in joins {
-        match sock.join_multicast_v4(&group, &iface) {
-            Ok(()) => debug!("joined beacon multicast group {group} on interface {iface}"),
-            Err(e) => debug!("join {group}@{iface} failed: {e}"),
-        }
-    }
-}
-
-/// One datagram off a collector: length, source, the `(destination,
-/// interface index)` it was sent to, and the `SO_RXQ_OVFL` drop count.
-#[cfg(any(unix, windows))]
-async fn recv_collector(
-    sock: &tokio::net::UdpSocket,
-    buf: &mut [u8],
-) -> std::io::Result<(usize, SocketAddr, Option<(IpAddr, u32)>, u32)> {
-    loop {
-        sock.readable().await?;
-        match sock.try_io(tokio::io::Interest::READABLE, || {
-            epics_base_rs::net::udp_rx::recv(sock, buf)
-        }) {
-            Ok(d) => return Ok((d.len, d.src, d.dest.map(|dest| (dest, d.ifindex)), d.drops)),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-async fn recv_collector(
-    sock: &tokio::net::UdpSocket,
-    buf: &mut [u8],
-) -> std::io::Result<(usize, SocketAddr, Option<(IpAddr, u32)>, u32)> {
-    let (n, src, drops) = recv_from_with_drop_count_socket(sock, buf).await?;
-    Ok((n, src, None, drops))
-}
-
-/// pvxs's v6 collector on `port`: `[::]` with `IPV6_V6ONLY` at the OS
-/// default, which pvxs never sets (`udp_collector.cpp:124-151`): dual-stack
-/// on Linux and Darwin, v6-only on Windows. Fanout on every port and
-/// `IPV6_RECVPKTINFO`, joined to the v6 groups of `interfaces`.
-/// `origin` is [`PortOrigin::Chosen`] only for a v6 collector without a v4
-/// one, which picks the number itself.
-fn bind_search_v6(
-    port: u16,
-    origin: PortOrigin,
-    interfaces: &ServerInterfaces,
-) -> std::io::Result<std::net::UdpSocket> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-    sock.set_nonblocking(true)?;
-    let bind_addr = SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), port);
-    PortUse::Shared.bind(&sock, bind_addr, origin)?;
-    for &(group, index) in &interfaces.groups_v6 {
-        match sock.join_multicast_v6(&group, index) {
-            Ok(()) => debug!("joined v6 multicast group {group} on interface {index}"),
-            Err(e) => debug!("join {group}%{index} failed: {e}"),
-        }
-    }
-    let sock: std::net::UdpSocket = sock.into();
-    #[cfg(any(unix, windows))]
-    epics_base_rs::net::udp_rx::enable(&sock, true)?;
-    Ok(sock)
 }
 
 /// Run the UDP search responder + beacon emitter until the runtime is dropped.
@@ -331,7 +118,7 @@ pub async fn run_udp_responder_with_config(
     interfaces: Vec<Endpoint>,
 ) -> PvaResult<()> {
     let interfaces = ServerInterfaces::resolve(&interfaces, &destinations, auto_beacon)?;
-    let bound = bind_udp(udp_port, &interfaces)?;
+    let bound = interfaces.listen(&UdpManager::instance(true), udp_port)?;
     let beacons = super::beacon::beacon_destinations(
         destinations,
         auto_beacon,
@@ -341,7 +128,9 @@ pub async fn run_udp_responder_with_config(
     let (_, v4_alive) = Liveness::guarded();
     let (_, v6_alive) = Liveness::guarded();
     let (_, started) = tokio::sync::watch::channel(Some(SearchReplier {
-        source,
+        claims: Arc::new(Claims::new(source)),
+        reactor: epics_base_rs::runtime::task::Reactor::current()
+            .expect("the UDP responder is awaited on the server's reactor"),
         tcp_port,
         guid,
         protocol,
@@ -362,21 +151,19 @@ pub async fn run_udp_responder_with_config(
 /// the bind, the replier from `start` on.
 pub(crate) type SearchStarted = tokio::sync::watch::Receiver<Option<SearchReplier>>;
 
-/// Serve an already-bound [`UdpBind`] from the bind on: the responder of
-/// each bound family, which answers only once `started` holds the replier,
-/// and from then the beacons, until one of them ends — or, never started,
-/// until `started`'s sender is dropped. Each responder holds its family's
-/// guard, so a family never bound reads down at once.
+/// Serve already-bound [`SearchListeners`] from the bind on: the responder
+/// of each bound family, which answers only once `started` holds the
+/// replier, and from then the beacons, until one of them ends — or, never
+/// started, until `started`'s sender is dropped. Each responder holds its
+/// family's guard, so a family never bound reads down at once.
 ///
 /// Splitting the bind out is what lets [`crate::server_native::runtime`]
 /// support `udp_port = 0`: the responders are spawned as a task, so a bind
 /// performed inside it would publish the kernel-assigned port nowhere and
-/// `report()`/SEARCH replies would advertise 0. The binder learns the port
-/// and hands it here, so `bound.port` is always the real one — it is
-/// embedded in beacons, the loopback-multicast retransmit, and the
-/// origin-tag group, none of which tolerate a placeholder.
+/// `report()` and the beacons would advertise 0. The binder learns the port
+/// and hands it here, so `bound.port` is always the real one.
 pub(crate) async fn serve_udp(
-    bound: UdpBind,
+    bound: SearchListeners,
     ignore_addrs: Vec<(IpAddr, u16)>,
     mut started: SearchStarted,
     beacons: Vec<Endpoint>,
@@ -384,7 +171,7 @@ pub(crate) async fn serve_udp(
     v4_alive: LivenessGuard,
     v6_alive: LivenessGuard,
 ) -> PvaResult<()> {
-    let UdpBind { v4, v6, port } = bound;
+    let SearchListeners { v4, v6, port } = bound;
     debug!(
         ?port,
         v4 = v4.is_some(),
@@ -396,14 +183,14 @@ pub(crate) async fn serve_udp(
         let (ignore_addrs, started) = (ignore_addrs.clone(), started.clone());
         set.spawn(async move {
             let _alive = v4_alive;
-            run_udp_responder_v4(v4, port, ignore_addrs, started).await
+            answer_searches(v4, ignore_addrs, started).await
         });
     }
     if let Some(v6) = v6 {
         let started = started.clone();
         set.spawn(async move {
             let _alive = v6_alive;
-            run_udp_responder_v6(v6, port, ignore_addrs, started).await
+            answer_searches(v6, ignore_addrs, started).await
         });
     }
     // Dropping the set, on a return or an abort of this future, aborts
@@ -442,7 +229,7 @@ async fn run_beacons(
     debug!(?dests, v6 = v6.is_some(), "beacon emitter config");
     loop {
         let beacon = cycle.frame(
-            serve.source.beacon_change(),
+            serve.claims.source().beacon_change(),
             serve.guid,
             serve.tcp_port,
             serve.protocol,
@@ -468,157 +255,17 @@ async fn run_beacons(
     }
 }
 
-/// The v4 responder on the collector, routed by [`SearchListeners::route`]
-/// as the blocking responder's collector is.
-async fn run_udp_responder_v4(
-    bind: V4Bind,
-    udp_port: u16,
+/// Answer what `listener` is sent, once `started` holds the replier.
+async fn answer_searches(
+    mut listener: SearchListener,
     ignore_addrs: Vec<(IpAddr, u16)>,
     started: SearchStarted,
 ) -> PvaResult<()> {
-    let V4Bind { collector } = bind;
-    let mut prev_drops: u32 = 0;
-    // 64 KB receive buffer — IPv4 maximum: pvxs clients pack many SEARCH
-    // messages into one datagram, and a 1500-byte buffer truncated them.
-    let mut buf = vec![0u8; 64 * 1024];
-    // Local IPv4 interface addresses for the ORIGIN_TAG origin-locality
-    // check (pvxs `ifinfo.byAddr`).
-    let local_v4 = local_v4_addrs();
-    loop {
-        let (n, src, pktinfo, drops) = match recv_collector(&collector.sock, &mut buf).await {
-            Ok(v) => v,
-            Err(e) => {
-                debug!("udp recv error: {e}");
-                continue;
-            }
-        };
-        // pvxs `udp_collector.cpp:55-67` logs on `prev != current && current != 0`.
-        if drops != 0 && drops != prev_drops {
-            debug!(
-                prev = prev_drops,
-                drops, "PVA UDP collector socket buffer overflow"
-            );
-        }
-        prev_drops = drops;
-        if !filter_inbound(src, &ignore_addrs) {
-            continue;
-        }
-        let pktinfo = pktinfo.and_then(|(dest, index)| match dest {
-            IpAddr::V4(dest) => Some((dest, index)),
-            IpAddr::V6(_) => None,
-        });
-        let Some((frame, reply_iface_ip, origin, forward)) =
-            collector.listeners.route(&buf[..n], &local_v4, pktinfo)
-        else {
-            continue;
-        };
+    while let Some(search) = listener.recv().await {
         let replier = started.borrow().clone();
-        let outputs = process_search_datagram(
-            replier.as_ref(),
-            forward,
-            udp_port,
-            frame,
-            src,
-            reply_iface_ip,
-            origin,
-        )
-        .await;
-        dispatch_search_outputs(&collector.sock, outputs).await;
+        answer_search(&listener, &search, &ignore_addrs, replier.as_ref());
     }
-}
-
-/// Send what [`process_search_datagram`] decided from the collector: a
-/// reply pinned as [`super::search_engine::reply_pin`] says, a forward to
-/// the ORIGIN_TAG group the collector is a member of.
-async fn dispatch_search_outputs(sock: &tokio::net::UdpSocket, outputs: Vec<SearchOutput>) {
-    for out in outputs {
-        match out {
-            SearchOutput::Reply {
-                dest,
-                iface_hint,
-                bytes,
-            } => {
-                #[cfg(target_os = "linux")]
-                let send = match super::search_engine::reply_pin(dest, iface_hint) {
-                    Some((dest, src)) => {
-                        sock.async_io(tokio::io::Interest::WRITABLE, || {
-                            super::search_engine::send_from_v4(sock, &bytes, dest, src)
-                        })
-                        .await
-                    }
-                    None => sock.send_to(&bytes, dest).await,
-                };
-                #[cfg(not(target_os = "linux"))]
-                let send = sock.send_to(&bytes, dest).await;
-                if let Err(e) = send {
-                    let via = iface_hint.unwrap_or(Ipv4Addr::UNSPECIFIED);
-                    debug!("udp send to {dest} via {via}: {e}");
-                }
-            }
-            SearchOutput::OriginTagForward { dest, bytes } => {
-                if let Err(e) = sock.send_to(&bytes, dest).await {
-                    debug!("ORIGIN_TAG forward to {dest}: {e}");
-                }
-            }
-        }
-    }
-}
-
-/// The v6 responder on pvxs's `[::]` collector: what its
-/// listeners take ([`V6Listen::takes`]) is answered from the socket, and
-/// nothing is forwarded — pvxs forwards only a v4 destination
-/// (`udp_collector.cpp:385`).
-async fn run_udp_responder_v6(
-    bind: V6Bind,
-    udp_port: u16,
-    ignore_addrs: Vec<(IpAddr, u16)>,
-    started: SearchStarted,
-) -> PvaResult<()> {
-    let V6Bind { sock, listen } = bind;
-    let socket = tokio::net::UdpSocket::from_std(sock).map_err(PvaError::Io)?;
-    if let Err(e) = enable_so_rxq_ovfl_for_socket(&socket) {
-        debug!("v6 SO_RXQ_OVFL enable failed (non-fatal): {e}");
-    }
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut prev_drops_v6: u32 = 0;
-    loop {
-        let (n, src, pktinfo, drops) = match recv_collector(&socket, &mut buf).await {
-            Ok(v) => v,
-            Err(e) => {
-                debug!("v6 udp recv error: {e}");
-                continue;
-            }
-        };
-        if drops != 0 && drops != prev_drops_v6 {
-            debug!(
-                prev = prev_drops_v6,
-                drops, "PVA UDP collector socket buffer overflow on v6 socket"
-            );
-        }
-        prev_drops_v6 = drops;
-        if !filter_inbound(src, &ignore_addrs) || !listen.takes(src, pktinfo.map(|(dest, _)| dest))
-        {
-            continue;
-        }
-        let replier = started.borrow().clone();
-        let outputs = process_search_datagram(
-            replier.as_ref(),
-            false,
-            udp_port,
-            &buf[..n],
-            src,
-            Ipv4Addr::UNSPECIFIED,
-            Origin::Direct,
-        )
-        .await;
-        for out in outputs {
-            if let SearchOutput::Reply { dest, bytes, .. } = out
-                && let Err(e) = socket.send_to(&bytes, dest).await
-            {
-                debug!("v6 udp send to {dest}: {e}");
-            }
-        }
-    }
+    Ok(())
 }
 
 /// Backwards-compat wrapper: protocol = "tcp".
@@ -881,12 +528,6 @@ fn rebuild_beacon_forward(b: &BeaconForward, source: SocketAddr) -> Vec<u8> {
 mod tests {
     use crate::codec::PvaCodec;
     use crate::server_native::beacon::build_beacon;
-    thread_local! {
-        /// Called with each number `bind_udp` is about to bind on v6.
-        pub(super) static BEFORE_V6_BIND: std::cell::RefCell<Option<Box<dyn FnMut(u16)>>> =
-            const { std::cell::RefCell::new(None) };
-    }
-
     /// Loopback only.
     fn lo_mcast_server() -> crate::server_native::PvaServerConfig {
         crate::server_native::PvaServerConfig {
@@ -1216,14 +857,14 @@ mod tests {
         }
     }
 
-    /// Holds each number `bind_udp` tries on v6, as a stranger with no reuse
+    /// Holds each number `listen` tries on v6, as a stranger with no reuse
     /// flag would, for the first `n` tries; returns the tries seen. A number
     /// some other process already holds there counts as held.
     fn hold_v6_for(n: usize) -> std::rc::Rc<std::cell::RefCell<Vec<u16>>> {
         let tried = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let mut held = Vec::new();
         let seen = tried.clone();
-        BEFORE_V6_BIND.set(Some(Box::new(move |port| {
+        crate::server_native::search_engine::BEFORE_V6_BIND.set(Some(Box::new(move |port| {
             seen.borrow_mut().push(port);
             if seen.borrow().len() <= n {
                 held.extend(try_v6_holder(port));
@@ -1258,25 +899,28 @@ mod tests {
     #[epics_macros_rs::epics_test]
     async fn an_ephemeral_number_held_on_v6_is_chosen_again() {
         let tried = hold_v6_for(3);
-        let bound = super::bind_udp(0, &localhost_and_v6()).expect("bind");
-        BEFORE_V6_BIND.take();
+        let bound = localhost_and_v6()
+            .listen(&UdpManager::instance(false), 0)
+            .expect("bind");
+        crate::server_native::search_engine::BEFORE_V6_BIND.take();
         let tried = tried.borrow();
         // More than four when a stranger already held a later pick.
         assert!(tried.len() >= 4, "{tried:?}");
         assert_eq!(*tried.last().unwrap(), bound.port);
         assert!(!tried[..tried.len() - 1].contains(&bound.port), "{tried:?}");
-        let v6 = bound.v6.expect("the v6 socket");
-        assert_eq!(v6.sock.local_addr().unwrap().port(), bound.port);
+        assert_eq!(bound.v6.expect("the v6 listener").port(), bound.port);
     }
 
     /// The re-choice is bounded: a number held on every try fails the start.
     #[epics_macros_rs::epics_test]
     async fn an_ephemeral_number_held_on_every_try_fails_the_bind() {
         let tried = hold_v6_for(usize::MAX);
-        let err = super::bind_udp(0, &localhost_and_v6()).err();
-        BEFORE_V6_BIND.take();
+        let err = localhost_and_v6()
+            .listen(&UdpManager::instance(false), 0)
+            .err();
+        crate::server_native::search_engine::BEFORE_V6_BIND.take();
         assert!(
-            matches!(&err, Some(PvaError::Io(e)) if epics_base_rs::net::port_held(e)),
+            matches!(&err, Some(e) if epics_base_rs::net::port_held(e)),
             "{err:?}"
         );
         assert_eq!(tried.borrow().len(), 32);
@@ -1294,15 +938,17 @@ mod tests {
             let holder = try_v6_holder(0).unwrap();
             let port = holder.local_addr().unwrap().as_socket().unwrap().port();
             let tried = hold_v6_for(0);
-            let err = super::bind_udp(port, &localhost_and_v6()).err();
-            BEFORE_V6_BIND.take();
+            let err = localhost_and_v6()
+                .listen(&UdpManager::instance(false), port)
+                .err();
+            crate::server_native::search_engine::BEFORE_V6_BIND.take();
             if !tried.borrow().is_empty() {
                 break (port, tried, err);
             }
             assert!(tries < 5, "v4 bind of {port} failed {tries} times: {err:?}");
         };
         assert!(
-            matches!(&err, Some(PvaError::Io(e)) if epics_base_rs::net::port_held(e)),
+            matches!(&err, Some(e) if epics_base_rs::net::port_held(e)),
             "{err:?}"
         );
         assert_eq!(*tried.borrow(), [port]);
@@ -1322,7 +968,9 @@ mod tests {
             ],
             ..Default::default()
         };
-        let bound = super::bind_udp(0, &interfaces).expect("bind");
+        let bound = interfaces
+            .listen(&UdpManager::instance(false), 0)
+            .expect("bind");
         assert!(bound.v6.is_some());
         let wildcard = [
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), bound.port),
@@ -1338,8 +986,8 @@ mod tests {
             if addr.is_ipv6() {
                 s.set_only_v6(true).unwrap();
             }
-            PortUse::Shared
-                .bind(&s, addr, PortOrigin::Configured)
+            epics_base_rs::net::PortUse::Shared
+                .bind(&s, addr, epics_base_rs::net::PortOrigin::Configured)
                 .unwrap_or_else(|e| panic!("fanout listener on {addr}: {e}"));
             held.push(s);
         }
@@ -1349,6 +997,10 @@ mod tests {
     use crate::server_native::MonitorStream;
     use crate::server_native::search::build_search_response_proto;
     use crate::server_native::search_engine::search_matched_cids;
+    use crate::server_native::search_engine::{
+        Origin, SearchReply, filter_inbound, process_search_datagram,
+    };
+    use std::net::Ipv4Addr;
     // Named from its new home rather than re-exported through the module
     // under test: production `udp` has no forward-frame call of its own
     // any more, so a `pub(crate) use` at module scope would be an unused
@@ -1363,73 +1015,32 @@ mod tests {
         frame[PvaHeader::SIZE + 4]
     }
 
-    /// Decode + dispatch in one call, with the argument list
-    /// `process_search_datagram` had before stage B split the sends out of
-    /// it. These cases are end-to-end by design — they assert on datagrams
-    /// a real sniffer socket receives, which is what makes them wire-golden
-    /// — so they keep driving both halves rather than inspecting the
-    /// returned [`SearchOutput`] list.
-    #[allow(clippy::too_many_arguments)]
-    async fn process_and_dispatch(
+    /// Decode, then send each reply from `socket`. These cases are
+    /// end-to-end by design — they assert on datagrams a real sniffer socket
+    /// receives, which is what makes them wire-golden.
+    async fn process_and_reply(
         source: &DynSource,
         socket: &tokio::net::UdpSocket,
-        lo_mcast: Option<&Arc<tokio::net::UdpSocket>>,
-        udp_port: u16,
         frame: &[u8],
         udp_src: SocketAddr,
         reply_iface_ip: Ipv4Addr,
         origin: Origin,
-        tcp_port: u16,
-        guid: [u8; 12],
-        protocol: &'static str,
     ) {
         let replier = SearchReplier {
-            source: source.clone(),
-            tcp_port,
-            guid,
-            protocol,
+            claims: Arc::new(Claims::new(source.clone())),
+            reactor: crate::test_reactor(),
+            tcp_port: 5076,
+            guid: [0u8; 12],
+            protocol: "tcp",
         };
-        let outputs = process_search_datagram(
-            Some(&replier),
-            lo_mcast.is_some(),
-            udp_port,
-            frame,
-            udp_src,
-            reply_iface_ip,
-            origin,
-        )
-        .await;
-        dispatch_search_outputs(lo_mcast.map_or(socket, |lo| &**lo), outputs).await;
-    }
-
-    /// A reply carrying an `iface_hint` leaves the wildcard collector with
-    /// that source address, one without it with the route's. 127.0.0.2 is
-    /// not what the route to 127.0.0.1 picks.
-    #[cfg(all(tokio_backend, target_os = "linux"))]
-    #[epics_macros_rs::epics_test]
-    async fn a_reply_with_an_iface_hint_leaves_with_that_source() {
-        let pinned = Ipv4Addr::new(127, 0, 0, 2);
-        let sock = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-            .await
-            .expect("collector bind");
-        let requester = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("requester bind");
-        let dest = requester.local_addr().unwrap();
-        let reply = |iface_hint| SearchOutput::Reply {
-            dest,
-            iface_hint,
-            bytes: vec![1, 2, 3],
-        };
-        let mut buf = [0u8; 8];
-
-        dispatch_search_outputs(&sock, vec![reply(Some(pinned))]).await;
-        let (_, from) = requester.recv_from(&mut buf).await.unwrap();
-        assert_eq!(from.ip(), IpAddr::V4(pinned));
-
-        dispatch_search_outputs(&sock, vec![reply(None)]).await;
-        let (_, from) = requester.recv_from(&mut buf).await.unwrap();
-        assert_eq!(from.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let replies =
+            process_search_datagram(Some(&replier), &[], frame, udp_src, reply_iface_ip, origin);
+        for reply in replies {
+            socket
+                .send_to(&reply.bytes, reply.dest)
+                .await
+                .expect("send a reply");
+        }
     }
 
     /// Stage B's point, stated as a test: the decode half runs with **no
@@ -1496,7 +1107,8 @@ mod tests {
         let udp_src = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 9, 5), 30000));
         let guid = [3u8; 12];
         let replier = SearchReplier {
-            source,
+            claims: Arc::new(Claims::new(source)),
+            reactor: crate::server_native::blocking::tests::harness_reactor(),
             tcp_port: 5075,
             guid,
             protocol: "tcp",
@@ -1504,19 +1116,17 @@ mod tests {
 
         let outputs = process_search_datagram(
             Some(&replier),
-            false, // no ORIGIN_TAG forwarding
-            5076,
+            &[],
             &frame,
             udp_src,
             Ipv4Addr::new(192, 168, 9, 10), // NIC the SEARCH arrived on
             Origin::Direct,
-        )
-        .await;
+        );
 
         let golden = build_search_response_proto(guid, 7, 5075, &[42], ByteOrder::Little, "tcp");
         assert_eq!(
             outputs,
-            vec![SearchOutput::Reply {
+            vec![SearchReply {
                 dest: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9999)),
                 iface_hint: Some(Ipv4Addr::new(192, 168, 9, 10)),
                 bytes: golden,
@@ -1530,248 +1140,45 @@ mod tests {
         // "no NIC pin" rather than travel on as an address.
         let outputs = process_search_datagram(
             Some(&replier),
-            false,
-            5076,
+            &[],
             &frame,
             udp_src,
             Ipv4Addr::UNSPECIFIED,
             Origin::Direct,
-        )
-        .await;
+        );
         assert!(
             matches!(
                 outputs.as_slice(),
-                [SearchOutput::Reply {
+                [SearchReply {
                     iface_hint: None,
                     ..
                 }]
             ),
             "the UNSPECIFIED sentinel must resolve to `iface_hint: None`, got {outputs:?}"
         );
-    }
 
-    /// End-to-end forward path: `process_search_datagram` invoked
-    /// with `Origin::Direct` and a unicast-flagged SEARCH MUST emit
-    /// a CMD_ORIGIN_TAG-prefixed packet on `224.0.0.128:port` (the
-    /// loopback ORIGIN_TAG channel). The sending `lo_mcast` socket is
-    /// itself joined to the group with IP_MULTICAST_LOOP=1, so it
-    /// receives its own emission; peeling the prefix should yield the
-    /// inner SEARCH with the Unicast flag cleared and the reply addr
-    /// rewritten to the resolved destination — pvxs
-    /// `udp_collector.cpp:387-396` end-to-end parity.
-    #[tokio::test]
-    async fn forward_path_emits_origin_tag_on_unicast_search() {
-        use crate::pvdata::{FieldDesc, PvField};
-        use crate::server_native::source::ChannelSource;
-        use std::sync::Arc;
-        use std::time::Duration;
-
-        // Minimal source: has_pv returns false for every name. The
-        // forward path triggers BEFORE local processing, so the
-        // source is only consulted on the FromOriginTag (loop-back)
-        // path which is out of scope for this test.
-        struct EmptySource;
-        #[allow(clippy::manual_async_fn)]
-        impl ChannelSource for EmptySource {
-            fn list_pvs(&self) -> Vec<epics_base_rs::types::RecordName> {
-                Vec::new()
-            }
-            fn has_pv(&self, _name: &[u8]) -> impl std::future::Future<Output = bool> + Send {
-                async { false }
-            }
-            fn get_introspection(
-                &self,
-                _name: &[u8],
-            ) -> impl std::future::Future<Output = Option<FieldDesc>> + Send {
-                async { None }
-            }
-            fn get_value(
-                &self,
-                _name: &[u8],
-            ) -> impl std::future::Future<Output = Option<PvField>> + Send {
-                async { None }
-            }
-            fn put_value(
-                &self,
-                _name: &[u8],
-                _value: PvField,
-            ) -> impl std::future::Future<Output = Result<(), OpError>> + Send {
-                async { Err("read-only test source".into()) }
-            }
-            fn is_writable(&self, _name: &[u8]) -> impl std::future::Future<Output = bool> + Send {
-                async { false }
-            }
-            fn subscribe(
-                &self,
-                _name: &[u8],
-            ) -> impl std::future::Future<Output = Option<MonitorStream<PvField>>> + Send
-            {
-                async { None }
-            }
-        }
-
-        let source: DynSource = Arc::new(EmptySource);
-        let socket = Arc::new(
-            tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-                .await
-                .expect("bind"),
-        );
-
-        // Bind the lo_mcast send/receive socket on an ephemeral port. It
-        // joins 224.0.0.128 with IP_MULTICAST_LOOP=1, so it receives its
-        // own forwarded packet — no second co-bound observer needed (a
-        // co-bind would require SO_REUSEPORT, which Windows lacks).
-        let lo_mcast = Arc::new(bind_loopback_mcast(0).expect("lo_mcast bind"));
-        let port = lo_mcast.local_addr().unwrap().port();
-
-        // Build a unicast SEARCH for "MY:PV" with reply 127.0.0.1:9999.
-        let codec = PvaCodec { big_endian: false };
-        let frame = codec.build_search(7, 42, "MY:PV", [127, 0, 0, 1], 9999, true);
-
-        let udp_src = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 99, 5), 30000));
-        // Simulated NIC unicast IP — embedded into the ORIGIN_TAG
-        // prefix as the orig destination.
-        let reply_iface_ip = Ipv4Addr::new(192, 168, 99, 10);
-
-        process_and_dispatch(
-            &source,
-            &socket,
-            Some(&lo_mcast),
-            port,
-            &frame,
-            udp_src,
-            reply_iface_ip,
-            Origin::Direct,
-            5076,
-            [0u8; 12],
-            "tcp",
-        )
-        .await;
-
-        let mut buf = [0u8; 4096];
-        let (n, _src) = tokio::time::timeout(Duration::from_secs(2), lo_mcast.recv_from(&mut buf))
-            .await
-            .expect("lo_mcast recv timeout — forward not emitted")
-            .expect("lo_mcast recv ok");
-        let raw = &buf[..n];
-
-        let (peeled, inner) = PvaCodec::try_peel_origin_tag(raw).expect("peel ok");
-        assert_eq!(
-            peeled,
-            Some(reply_iface_ip),
-            "ORIGIN_TAG prefix must carry the iface IP"
-        );
-
-        let req = parse_search_request(inner).expect("inner SEARCH parses");
-        assert_eq!(
-            search_flags(inner) & 0x80,
-            0,
-            "forwarded SEARCH must have Unicast flag cleared"
-        );
-        assert_eq!(
-            req.reply_addr,
-            Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
-            "reply addr preserved from original SEARCH"
-        );
-        assert_eq!(req.reply_port, 9999);
-        assert_eq!(req.queries.len(), 1);
-        assert_eq!(req.queries[0].1, "MY:PV");
-    }
-
-    /// `process_search_datagram` with `Origin::FromOriginTag` MUST
-    /// NOT re-forward — anti-loop guard (pvxs `udp_collector.cpp`
-    /// only enters the Forwarding branch when origin is the
-    /// non-loopback direct path). Verify by sending a unicast SEARCH
-    /// with `FromOriginTag` origin and asserting the group-joined
-    /// `lo_mcast` socket never sees a forwarded packet.
-    #[tokio::test]
-    async fn forward_path_skipped_when_origin_is_from_origin_tag() {
-        use crate::pvdata::{FieldDesc, PvField};
-        use crate::server_native::source::ChannelSource;
-        use std::sync::Arc;
-        use std::time::Duration;
-
-        // Same EmptySource as above; duplicated to keep the tests
-        // independent of test-ordering.
-        struct EmptySource;
-        #[allow(clippy::manual_async_fn)]
-        impl ChannelSource for EmptySource {
-            fn list_pvs(&self) -> Vec<epics_base_rs::types::RecordName> {
-                Vec::new()
-            }
-            fn has_pv(&self, _name: &[u8]) -> impl std::future::Future<Output = bool> + Send {
-                async { false }
-            }
-            fn get_introspection(
-                &self,
-                _name: &[u8],
-            ) -> impl std::future::Future<Output = Option<FieldDesc>> + Send {
-                async { None }
-            }
-            fn get_value(
-                &self,
-                _name: &[u8],
-            ) -> impl std::future::Future<Output = Option<PvField>> + Send {
-                async { None }
-            }
-            fn put_value(
-                &self,
-                _name: &[u8],
-                _value: PvField,
-            ) -> impl std::future::Future<Output = Result<(), OpError>> + Send {
-                async { Err("read-only test source".into()) }
-            }
-            fn is_writable(&self, _name: &[u8]) -> impl std::future::Future<Output = bool> + Send {
-                async { false }
-            }
-            fn subscribe(
-                &self,
-                _name: &[u8],
-            ) -> impl std::future::Future<Output = Option<MonitorStream<PvField>>> + Send
-            {
-                async { None }
-            }
-        }
-
-        let source: DynSource = Arc::new(EmptySource);
-        let socket = Arc::new(
-            tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-                .await
-                .expect("bind"),
-        );
-        // lo_mcast is joined to the forward group with IP_MULTICAST_LOOP=1,
-        // so it would see any re-forward itself — no co-bound observer (and
-        // no Windows-absent SO_REUSEPORT) required.
-        let lo_mcast = Arc::new(bind_loopback_mcast(0).expect("lo_mcast bind"));
-        let port = lo_mcast.local_addr().unwrap().port();
-
-        let codec = PvaCodec { big_endian: false };
-        let frame = codec.build_search(7, 42, "MY:PV", [127, 0, 0, 1], 9999, true);
-
-        process_and_dispatch(
-            &source,
-            &socket,
-            Some(&lo_mcast),
-            port,
-            &frame,
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30000)),
-            Ipv4Addr::LOCALHOST,
-            Origin::FromOriginTag,
-            5076,
-            [0u8; 12],
-            "tcp",
-        )
-        .await;
-
-        // lo_mcast must NOT receive anything — short timeout proves
-        // the absence of forward emission.
-        let mut buf = [0u8; 4096];
-        let r =
-            tokio::time::timeout(Duration::from_millis(150), lo_mcast.recv_from(&mut buf)).await;
-        assert!(
-            r.is_err(),
-            "FromOriginTag origin must NOT trigger re-forward, but lo_mcast got {r:?}"
-        );
+        // `ignore_addrs` reads the sender: a direct SEARCH's UDP source, a
+        // forwarded one's body address, never the forwarder.
+        let forwarder = SocketAddr::from((Ipv4Addr::LOCALHOST, 5076));
+        let body = (IpAddr::V4(Ipv4Addr::LOCALHOST), 9999);
+        let answered = |origin, src: SocketAddr, ignored: (IpAddr, u16)| {
+            !process_search_datagram(
+                Some(&replier),
+                &[ignored],
+                &frame,
+                src,
+                Ipv4Addr::UNSPECIFIED,
+                origin,
+            )
+            .is_empty()
+        };
+        assert!(!answered(Origin::Direct, udp_src, (udp_src.ip(), 0)));
+        assert!(!answered(Origin::Forwarded, forwarder, body));
+        assert!(answered(
+            Origin::Forwarded,
+            forwarder,
+            (forwarder.ip(), forwarder.port())
+        ));
     }
 
     /// `FromOriginTag` origin + isAny() reply addr in the SEARCH
@@ -1847,18 +1254,13 @@ mod tests {
         let codec = PvaCodec { big_endian: false };
         let frame = codec.build_search(7, 42, "MY:PV", [0, 0, 0, 0], sniffer_addr.port(), false);
 
-        process_and_dispatch(
+        process_and_reply(
             &source,
             &socket,
-            None, // no lo_mcast — irrelevant for this code path
-            5076,
             &frame,
             sniffer_addr, // simulated requester
             Ipv4Addr::LOCALHOST,
             Origin::FromOriginTag,
-            5076,
-            [0u8; 12],
-            "tcp",
         )
         .await;
 
@@ -1877,10 +1279,9 @@ mod tests {
     /// peers that forward without CMD_ORIGIN_TAG
     /// (`udp_collector.cpp:401-404`) and parses/matches the SEARCH
     /// (`:385-407`). With a concrete (non-isAny) reply address a hosted
-    /// PV gets a SEARCH_RESPONSE, and the packet is NOT re-forwarded
-    /// (anti-loop: only `Origin::Direct` re-forwards).
+    /// PV gets a SEARCH_RESPONSE.
     #[tokio::test]
-    async fn forwarded_origin_unprefixed_search_is_answered_without_reforward() {
+    async fn forwarded_origin_unprefixed_search_is_answered() {
         use crate::pvdata::{FieldDesc, PvField, ScalarType};
         use crate::server_native::source::ChannelSource;
         use std::sync::Arc;
@@ -1933,11 +1334,6 @@ mod tests {
                 .await
                 .expect("bind"),
         );
-        // lo_mcast joins the forward group with IP_MULTICAST_LOOP=1, so it
-        // catches any re-forward itself — no co-bound observer (and no
-        // Windows-absent SO_REUSEPORT) required.
-        let lo_mcast = Arc::new(bind_loopback_mcast(0).expect("lo_mcast bind"));
-        let port = lo_mcast.local_addr().unwrap().port();
         // Requester socket — the concrete reply destination.
         let requester = tokio::net::UdpSocket::bind("127.0.0.1:0")
             .await
@@ -1949,19 +1345,14 @@ mod tests {
         let frame =
             codec.build_search(7, 42, "MY:PV", [127, 0, 0, 1], requester_addr.port(), false);
 
-        process_and_dispatch(
+        process_and_reply(
             &source,
             &socket,
-            Some(&lo_mcast),
-            port,
             &frame,
             // simulated forwarder as the UDP source (not the requester)
             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30000)),
             Ipv4Addr::UNSPECIFIED,
             Origin::Forwarded,
-            5076,
-            [0u8; 12],
-            "tcp",
         )
         .await;
 
@@ -1976,15 +1367,6 @@ mod tests {
             resp.command,
             Command::SearchResponse.code(),
             "reply to a forwarded SEARCH must be a SEARCH_RESPONSE"
-        );
-
-        // lo_mcast MUST NOT see a re-forward (anti-loop).
-        let mut obuf = [0u8; 4096];
-        let reforward =
-            tokio::time::timeout(Duration::from_millis(150), lo_mcast.recv_from(&mut obuf)).await;
-        assert!(
-            reforward.is_err(),
-            "Forwarded origin must NOT re-forward, but lo_mcast got {reforward:?}"
         );
     }
 
@@ -2049,18 +1431,13 @@ mod tests {
             false,
         );
 
-        process_and_dispatch(
+        process_and_reply(
             &source,
             &socket,
-            None,
-            5076,
             &frame,
             sniffer_addr,
             Ipv4Addr::LOCALHOST,
             Origin::Direct,
-            5076,
-            [0u8; 12],
-            "tcp",
         )
         .await;
 
@@ -2077,8 +1454,8 @@ mod tests {
     /// for some requesters (pvxs `Search::source()`). Because the v4
     /// UDP, v6 UDP, and TCP-circuit responders all call this one rule,
     /// the endpoint scope governs every search path.
-    #[epics_macros_rs::epics_test]
-    async fn search_matched_cids_honors_requester_endpoint() {
+    #[test]
+    fn search_matched_cids_honors_requester_endpoint() {
         use crate::pvdata::{FieldDesc, PvField};
         use crate::server_native::source::ChannelSource;
         use std::sync::Arc;
@@ -2135,6 +1512,8 @@ mod tests {
         }
 
         let source: DynSource = Arc::new(ScopedSource);
+        let claims = Claims::new(source);
+        let reactor = crate::server_native::blocking::tests::harness_reactor();
         let req = SearchRequest {
             seq: 1,
             byte_order: ByteOrder::Little,
@@ -2151,14 +1530,12 @@ mod tests {
         let denied: SocketAddr = "192.168.1.1:5076".parse().unwrap();
 
         assert_eq!(
-            search_matched_cids(&source, &req, "tcp", allowed).await,
+            search_matched_cids(&claims, &req, "tcp", allowed, &reactor),
             vec![7],
             "the scoped source must claim the PV for the allowed requester"
         );
         assert!(
-            search_matched_cids(&source, &req, "tcp", denied)
-                .await
-                .is_empty(),
+            search_matched_cids(&claims, &req, "tcp", denied, &reactor).is_empty(),
             "the scoped source must NOT claim the PV for a different requester"
         );
     }
@@ -2169,8 +1546,8 @@ mod tests {
     /// v4 UDP, v6 UDP, and TCP-circuit responders all call — the v6 path
     /// previously skipped it and would answer a TLS-only client off a
     /// tcp-only server.
-    #[epics_macros_rs::epics_test]
-    async fn search_matched_cids_gates_on_protocol() {
+    #[test]
+    fn search_matched_cids_gates_on_protocol() {
         use crate::pvdata::{FieldDesc, PvField, ScalarType};
         use crate::server_native::source::ChannelSource;
         use std::sync::Arc;
@@ -2218,6 +1595,8 @@ mod tests {
 
         let source: DynSource = Arc::new(PresentSource);
         let requester: SocketAddr = "127.0.0.1:5076".parse().unwrap();
+        let claims = Claims::new(source);
+        let reactor = crate::server_native::blocking::tests::harness_reactor();
         let req = |protocols: Vec<Vec<u8>>| SearchRequest {
             seq: 1,
             byte_order: ByteOrder::Little,
@@ -2231,14 +1610,25 @@ mod tests {
 
         // Server speaks "tcp". Matching protocol → searchable CID returned.
         assert_eq!(
-            search_matched_cids(&source, &req(vec![b"tcp".to_vec()]), "tcp", requester).await,
+            search_matched_cids(
+                &claims,
+                &req(vec![b"tcp".to_vec()]),
+                "tcp",
+                requester,
+                &reactor
+            ),
             vec![7]
         );
         // Client asks for "tls" only → no match off a tcp server.
         assert!(
-            search_matched_cids(&source, &req(vec![b"tls".to_vec()]), "tcp", requester)
-                .await
-                .is_empty()
+            search_matched_cids(
+                &claims,
+                &req(vec![b"tls".to_vec()]),
+                "tcp",
+                requester,
+                &reactor
+            )
+            .is_empty()
         );
         // Empty protocol list (`nproto==0`) → never raises pvxs
         // `protoTCP`, so no names are queued and nothing matches. The
@@ -2247,9 +1637,7 @@ mod tests {
         // empty list was treated as a "tcp" wildcard, letting malformed
         // zero-protocol UDP SEARCHes pull a `found=1` off the server.
         assert!(
-            search_matched_cids(&source, &req(vec![]), "tcp", requester)
-                .await
-                .is_empty(),
+            search_matched_cids(&claims, &req(vec![]), "tcp", requester, &reactor).is_empty(),
             "empty protocol list must not be treated as a wildcard match"
         );
         // A protocol entry that is not valid UTF-8 must compare as raw
@@ -2259,9 +1647,14 @@ mod tests {
         // where a non-UTF-8 protocol downgraded to an empty list and
         // matched every tcp server.
         assert!(
-            search_matched_cids(&source, &req(vec![vec![0xff, 0xfe]]), "tcp", requester)
-                .await
-                .is_empty(),
+            search_matched_cids(
+                &claims,
+                &req(vec![vec![0xff, 0xfe]]),
+                "tcp",
+                requester,
+                &reactor
+            )
+            .is_empty(),
             "non-UTF-8 protocol must not be treated as a wildcard match"
         );
     }
@@ -2504,7 +1897,7 @@ mod tests {
         // Short beacon period so the first burst fires quickly.
         let task = tokio::spawn(run_udp_responder_with_config(
             Arc::new(SharedSource::new()) as DynSource,
-            0,    // ephemeral search port; `bind_udp` picks and owns it
+            0,    // ephemeral search port; `listen` picks and owns it
             5075, // advertised TCP port (any non-zero value)
             [0xAB; 12],
             "tcp",
@@ -2948,5 +2341,151 @@ mod tests {
                 (Ipv4Addr::new(224, 0, 3, 3), Ipv4Addr::new(10, 0, 1, 1)),
             ],
         );
+    }
+
+    /// A responder answers only what it can answer while handling a SEARCH:
+    /// a name found later is answered by the requester's next SEARCH.
+    #[cfg(target_os = "linux")]
+    mod answered_on_the_spot {
+        use super::*;
+        use crate::server_native::search::held::HeldSource;
+        use std::collections::HashSet;
+
+        /// The quiet that ends a burst's replies.
+        const QUIET: Duration = Duration::from_millis(300);
+
+        /// A loopback server of a [`HeldSource`], its search port, and a
+        /// requester.
+        async fn held_server() -> (
+            Arc<HeldSource>,
+            crate::server_native::PvaServer,
+            u16,
+            Arc<tokio::net::UdpSocket>,
+        ) {
+            let source = Arc::new(HeldSource::default());
+            let server =
+                crate::server_native::PvaServer::start(source.clone(), lo_mcast_server()).unwrap();
+            let port = server.report().udp_port;
+            let client = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            socket2::SockRef::from(&client)
+                .set_multicast_if_v4(&Ipv4Addr::LOCALHOST)
+                .unwrap();
+            (source, server, port, Arc::new(client))
+        }
+
+        fn search_frame(client: &tokio::net::UdpSocket, entries: &[(u32, &str)]) -> Vec<u8> {
+            let reply_port = client.local_addr().unwrap().port();
+            PvaCodec { big_endian: false }.build_search_batch(
+                1,
+                entries,
+                [127, 0, 0, 1],
+                reply_port,
+                true,
+            )
+        }
+
+        async fn send(client: &tokio::net::UdpSocket, port: u16, frame: &[u8]) {
+            client
+                .send_to(frame, (Ipv4Addr::LOCALHOST, port))
+                .await
+                .unwrap();
+        }
+
+        async fn search(client: &tokio::net::UdpSocket, port: u16, entries: &[(u32, &str)]) {
+            send(client, port, &search_frame(client, entries)).await;
+        }
+
+        /// The CIDs of the next SEARCH_RESPONSE within `within`.
+        async fn reply_within(
+            client: &tokio::net::UdpSocket,
+            within: Duration,
+        ) -> Option<Vec<u32>> {
+            let mut buf = vec![0u8; 64 * 1024];
+            let (n, _) = tokio::time::timeout(within, client.recv_from(&mut buf))
+                .await
+                .ok()?
+                .unwrap();
+            let (frame, _) = crate::decode::try_parse_frame(&buf[..n]).unwrap().unwrap();
+            Some(crate::decode::decode_search_response(&frame).unwrap().cids)
+        }
+
+        async fn next_reply(client: &tokio::net::UdpSocket) -> Option<Vec<u32>> {
+            reply_within(client, Duration::from_secs(2)).await
+        }
+
+        /// The names of a SEARCH found at once are answered in one reply, in
+        /// request order. A name not found yet sends nothing when found, and
+        /// is answered by the next SEARCH of it, which asks the source again.
+        #[tokio::test]
+        async fn a_name_found_later_is_answered_by_its_next_search() {
+            let (source, _server, port, client) = held_server().await;
+            search(&client, port, &[(1, "A"), (2, "HOLD:X"), (3, "B")]).await;
+            assert_eq!(next_reply(&client).await, Some(vec![1, 3]));
+            assert_eq!(source.waiting(), 0);
+            source.release.send_replace(true);
+            search(&client, port, &[(2, "HOLD:X")]).await;
+            assert_eq!(next_reply(&client).await, Some(vec![2]));
+            assert_eq!(source.asks(b"HOLD:X"), 2);
+        }
+
+        /// A burst of SEARCHes behind a name not found yet is answered in
+        /// full, one reply per SEARCH: the responder does not wait for it.
+        #[tokio::test]
+        async fn a_burst_behind_a_name_not_found_yet_is_answered_in_full() {
+            const BURST: u32 = 1000;
+            let (_source, _server, port, client) = held_server().await;
+            let answered = tokio::spawn({
+                let client = client.clone();
+                async move {
+                    let mut replies = Vec::new();
+                    while let Some(cids) = reply_within(&client, QUIET).await {
+                        replies.push(cids);
+                    }
+                    replies
+                }
+            });
+            search(&client, port, &[(0, "HOLD:X")]).await;
+            for cid in 1..=BURST {
+                search(&client, port, &[(cid, &format!("N:{cid}"))]).await;
+                if cid % 25 == 0 {
+                    // not-a-wait: pacing the burst within the socket's receive buffer.
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            let replies = answered.await.unwrap();
+            assert_eq!(replies.len(), BURST as usize);
+            let cids: HashSet<u32> = replies.into_iter().flatten().collect();
+            assert_eq!(cids, (1..=BURST).collect());
+        }
+
+        /// A MustReply SEARCH of a name not found yet is answered at once, with
+        /// nothing found, and its next one with the name.
+        #[tokio::test]
+        async fn a_must_reply_search_is_answered_before_its_name_is_found() {
+            let (source, _server, port, client) = held_server().await;
+            let mut frame = search_frame(&client, &[(1, "HOLD:X")]);
+            frame[PvaHeader::SIZE + 4] |= 0x01;
+            send(&client, port, &frame).await;
+            assert_eq!(next_reply(&client).await, Some(vec![]));
+            source.release.send_replace(true);
+            send(&client, port, &frame).await;
+            assert_eq!(next_reply(&client).await, Some(vec![1]));
+        }
+
+        /// Each SEARCH of a name not found yet asks the source again and
+        /// leaves nothing waiting.
+        #[tokio::test]
+        async fn a_search_repeated_before_its_name_is_found_asks_each_time() {
+            let (source, _server, port, client) = held_server().await;
+            for _ in 0..3 {
+                search(&client, port, &[(1, "HOLD:X")]).await;
+            }
+            search(&client, port, &[(2, "A")]).await;
+            assert_eq!(next_reply(&client).await, Some(vec![2]));
+            assert_eq!(source.asks(b"HOLD:X"), 3);
+            assert_eq!(source.waiting(), 0);
+        }
     }
 }

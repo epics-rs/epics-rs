@@ -71,11 +71,11 @@ async fn a_client_close_disconnects_its_monitors() {
                 .await
         }
     });
+    // A handle monitor is up once its INIT is answered, the events monitor
+    // once it announces Connected.
+    let up = [(&cached, 2), (&forced, 2), (&events, 1)];
     tokio::time::timeout(FACT_BUDGET, async {
-        while [&cached, &forced, &events]
-            .iter()
-            .any(|log| log.lock().unwrap().is_empty())
-        {
+        while up.iter().any(|(log, len)| log.lock().unwrap().len() < *len) {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
@@ -83,14 +83,10 @@ async fn a_client_close_disconnects_its_monitors() {
     .expect("a monitor never connected");
 
     client.close();
-    for (kind, log) in [
-        ("cached", &cached),
-        ("forced", &forced),
-        ("events", &events),
-    ] {
+    for (kind, (log, len)) in ["cached", "forced", "events"].into_iter().zip(up) {
         let log = log.lock().unwrap().clone();
         assert!(
-            log.len() == 2 && log[1] == "Disconnected",
+            log.len() == len + 1 && log[len] == "Disconnected",
             "{kind} monitor: the close's Disconnect must be delivered before close() returns, got {log:?}"
         );
     }

@@ -282,6 +282,9 @@ impl ReplayingReceiver {
 /// After installation, the server is moved out and run.
 pub struct DownstreamServer {
     server: Mutex<Option<CaServer>>,
+    /// The installed server's UDP and TCP ports, kept apart from it because
+    /// [`Self::run`] moves it out.
+    ports: parking_lot::Mutex<(u16, u16)>,
     /// Cached shadow DB pointer for `database()` accessor.
     shadow_db: Arc<PvDatabase>,
     /// B11: connection-event replay infrastructure. Lazily set up by
@@ -317,6 +320,7 @@ impl DownstreamServer {
     pub async fn new(shadow_db: Arc<PvDatabase>, port: u16) -> CaResult<Self> {
         let server = CaServer::from_parts(shadow_db.clone(), port, None, None, None).await?;
         Ok(Self {
+            ports: parking_lot::Mutex::new(Self::ports_of(&server)),
             server: Mutex::new(Some(server)),
             shadow_db,
             replay_state: Mutex::new(None),
@@ -338,6 +342,7 @@ impl DownstreamServer {
         let mut server = CaServer::from_parts(shadow_db.clone(), port, None, None, None).await?;
         server.set_tls(tls);
         Ok(Self {
+            ports: parking_lot::Mutex::new(Self::ports_of(&server)),
             server: Mutex::new(Some(server)),
             shadow_db,
             replay_state: Mutex::new(None),
@@ -347,6 +352,22 @@ impl DownstreamServer {
     /// Get the underlying shadow database.
     pub fn database(&self) -> &Arc<PvDatabase> {
         &self.shadow_db
+    }
+
+    fn ports_of(server: &CaServer) -> (u16, u16) {
+        (server.udp_port(), server.tcp_port())
+    }
+
+    /// The UDP port the search responders are bound to: the real one when
+    /// the server was asked for port 0.
+    pub fn udp_port(&self) -> u16 {
+        self.ports.lock().0
+    }
+
+    /// The TCP port the listener is bound to: the real one when the server
+    /// was asked for port 0.
+    pub fn tcp_port(&self) -> u16 {
+        self.ports.lock().1
     }
 
     /// Subscribe to connection lifecycle events with replay-on-lag
@@ -481,6 +502,7 @@ impl DownstreamServer {
     pub async fn reinstall(&self, server: CaServer) -> Option<CaServer> {
         let mut guard = self.server.lock().await;
         let prev = guard.take();
+        *self.ports.lock() = Self::ports_of(&server);
         *guard = Some(server);
         prev
     }

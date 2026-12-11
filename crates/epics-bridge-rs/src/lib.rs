@@ -135,10 +135,14 @@ pub mod acf_inp;
 #[cfg(feature = "ca-gateway")]
 pub mod ca_gateway;
 
+#[cfg(any(all(feature = "ca-gateway", tokio_backend), feature = "pva-gateway"))]
+pub(crate) mod match_lane;
 #[cfg(any(feature = "ca-gateway", feature = "pva-gateway"))]
 pub mod putlog;
 #[cfg(any(feature = "ca-gateway", feature = "pva-gateway"))]
 pub mod pvlist;
+#[cfg(any(feature = "ca-gateway", feature = "pva-gateway"))]
+pub mod runtime_workers;
 
 #[cfg(feature = "pvalink")]
 pub mod pvalink;
@@ -189,4 +193,28 @@ pub use qsrv::{
 pub(crate) fn test_reactor() -> epics_base_rs::runtime::task::Reactor {
     epics_base_rs::runtime::task::Reactor::current()
         .expect("this test body runs inside an executor")
+}
+
+/// The log lines `run` writes on this thread.
+#[cfg(all(test, any(feature = "pva-gateway", feature = "ca-gateway")))]
+pub(crate) fn logged(run: impl FnOnce()) -> String {
+    #[derive(Clone, Default)]
+    struct Lines(std::sync::Arc<parking_lot::Mutex<Vec<u8>>>);
+    impl std::io::Write for Lines {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let lines = Lines::default();
+    let sink = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || sink.clone())
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::with_default(subscriber, run);
+    String::from_utf8(lines.0.lock().clone()).unwrap()
 }

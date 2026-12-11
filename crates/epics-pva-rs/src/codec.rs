@@ -98,8 +98,7 @@ impl PvaCodec {
     /// same packet up to `maxSearchPayload`; this is the multi-name
     /// primitive that path requires. Callers are responsible for
     /// splitting `entries` so the resulting datagram stays under the MTU
-    /// guard (see the client search engine's `pack_search_frames`); this
-    /// builder emits exactly the entries handed to it.
+    /// guard; this builder emits exactly the entries handed to it.
     pub fn build_search_batch(
         &self,
         sequence_id: u32,
@@ -442,6 +441,107 @@ impl PvaCodec {
     }
 }
 
+/// One SEARCH datagram, pvxs `searchMsg` (`src/client.cpp:1038-1240`):
+/// names are packed into it once, and every destination gets the same bytes
+/// with only the flags octet and the response port written for it (pvxs
+/// `pflags`, `pport`). The buffer is kept from one datagram to the next.
+#[cfg(feature = "client")]
+pub(crate) struct SearchFrame {
+    order: ByteOrder,
+    buf: Vec<u8>,
+    count_at: usize,
+    count: u16,
+}
+
+#[cfg(feature = "client")]
+impl SearchFrame {
+    const FLAGS: usize = PvaHeader::SIZE + 4;
+    const PORT: usize = Self::FLAGS + 1 + 3 + 16;
+    const UNICAST: u8 = 0x80;
+
+    pub(crate) fn new(codec: &PvaCodec) -> Self {
+        Self {
+            order: codec.order(),
+            buf: Vec::new(),
+            count_at: 0,
+            count: 0,
+        }
+    }
+
+    /// Starts a datagram of names over TCP.
+    pub(crate) fn begin(&mut self, sequence_id: u32) {
+        self.start(sequence_id, 0x00);
+        encode_size_into(1, self.order, &mut self.buf);
+        encode_string_into("tcp", self.order, &mut self.buf);
+        self.start_names();
+    }
+
+    /// Starts a discover datagram: `MustReply`, no protocols, no names
+    /// (pvxs `SearchKind::discover`).
+    pub(crate) fn begin_discover(&mut self, sequence_id: u32) {
+        self.start(sequence_id, 0x01);
+        encode_size_into(0, self.order, &mut self.buf);
+        self.start_names();
+    }
+
+    fn start(&mut self, sequence_id: u32, flags: u8) {
+        self.buf.clear();
+        PvaHeader::application(false, self.order, CMD_SEARCH, 0).write_into(&mut self.buf);
+        self.buf.put_u32(sequence_id, self.order);
+        self.buf.put_u8(flags);
+        self.buf.extend_from_slice(&[0u8; 3 + 16]);
+        self.buf.put_u16(0, self.order);
+    }
+
+    fn start_names(&mut self) {
+        self.count_at = self.buf.len();
+        self.count = 0;
+        self.buf.put_u16(0, self.order);
+    }
+
+    /// Adds `(cid, name)` unless the datagram holds a name already and would
+    /// then pass `max` bytes; returns whether it did. A name that alone
+    /// passes `max` still goes, in a datagram of its own.
+    pub(crate) fn push(&mut self, cid: u32, name: &str, max: usize) -> bool {
+        let mark = self.buf.len();
+        self.buf.put_u32(cid, self.order);
+        encode_string_into(name, self.order, &mut self.buf);
+        if self.buf.len() > max && self.count > 0 {
+            self.buf.truncate(mark);
+            return false;
+        }
+        self.count += 1;
+        true
+    }
+
+    /// Writes the payload length and the channel count, once the names are in.
+    pub(crate) fn finish(&mut self) {
+        let len = (self.buf.len() - PvaHeader::SIZE) as u32;
+        let (len, count) = match self.order {
+            ByteOrder::Big => (len.to_be_bytes(), self.count.to_be_bytes()),
+            ByteOrder::Little => (len.to_le_bytes(), self.count.to_le_bytes()),
+        };
+        self.buf[4..PvaHeader::SIZE].copy_from_slice(&len);
+        self.buf[self.count_at..self.count_at + 2].copy_from_slice(&count);
+    }
+
+    /// The datagram for one destination: its Unicast bit and the port its
+    /// reply goes to written in.
+    pub(crate) fn addressed(&mut self, unicast: bool, response_port: u16) -> &[u8] {
+        if unicast {
+            self.buf[Self::FLAGS] |= Self::UNICAST;
+        } else {
+            self.buf[Self::FLAGS] &= !Self::UNICAST;
+        }
+        let port = match self.order {
+            ByteOrder::Big => response_port.to_be_bytes(),
+            ByteOrder::Little => response_port.to_le_bytes(),
+        };
+        self.buf[Self::PORT..Self::PORT + 2].copy_from_slice(&port);
+        &self.buf
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,6 +637,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A `SearchFrame` addressed for a destination is the datagram the
+    /// builders make for it, for names and for discover, in both byte
+    /// orders, and it packs into the buffer it had.
+    #[cfg(feature = "client")]
+    #[test]
+    fn search_frame_is_the_builders_datagram() {
+        for big_endian in [false, true] {
+            let c = codec(big_endian);
+            let names = [(7, "MY:PV"), (8, "MY:OTHER:PV")];
+            let mut frame = SearchFrame::new(&c);
+            frame.begin(0x6669_6e64);
+            for (cid, name) in names {
+                assert!(frame.push(cid, name, 1400));
+            }
+            frame.finish();
+            let kept = frame.buf.as_ptr();
+            for (unicast, port) in [(false, 5076), (true, 5076), (true, 0), (false, 6000)] {
+                assert_eq!(
+                    frame.addressed(unicast, port),
+                    c.build_search_batch(0x6669_6e64, &names, [0; 4], port, unicast),
+                    "big_endian={big_endian} unicast={unicast} port={port}"
+                );
+            }
+            frame.begin_discover(0x6669_6e64);
+            frame.finish();
+            assert_eq!(
+                frame.addressed(false, 5076),
+                c.build_discover_search(0x6669_6e64, 5076)
+            );
+            assert_eq!(frame.buf.as_ptr(), kept, "the buffer was replaced");
+        }
+    }
+
+    /// A name that would carry a datagram holding names past the limit
+    /// is left for the next; one alone goes however long it is.
+    #[cfg(feature = "client")]
+    #[test]
+    fn search_frame_defers_the_name_that_passes_the_limit() {
+        let c = codec(false);
+        let mut frame = SearchFrame::new(&c);
+        frame.begin(1);
+        let limit = frame.buf.len() + 2 * (4 + 1 + 10);
+        assert!(frame.push(1, "ABCDEFGHIJ", limit));
+        assert!(frame.push(2, "ABCDEFGHIJ", limit));
+        assert!(!frame.push(3, "A", limit));
+        frame.finish();
+        let full =
+            c.build_search_batch(1, &[(1, "ABCDEFGHIJ"), (2, "ABCDEFGHIJ")], [0; 4], 0, false);
+        assert_eq!(frame.addressed(false, 0), full);
+        frame.begin(1);
+        assert!(frame.push(3, &"X".repeat(2000), limit));
     }
 
     #[test]

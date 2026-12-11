@@ -163,16 +163,67 @@ reads `INP` channels through its PVA upstream client. In code these are
 `PvaGatewayConfig::policy` (`GatewayPolicy::load`), `putlog` and
 `inp_client`.
 
-The pvlist goes through the CA gateway's parser
-(`epics_bridge_rs::pvlist`), so C ca-gateway rules apply where p4p
-differs: both `EVALUATION ORDER`s work, a malformed line is skipped
-rather than fatal, and a line without an ASL gets 1 where p4p gives 0,
-so a `RULE(0, …)` grants nothing to its names. Search and channel
+The pvlist is read in p4p's syntax (`PvListSyntax::P4P`): patterns
+are Python `re`, matched against the whole name read as UTF-8, and an
+`ALIAS` target expands as p4p's does, `\N` being the rule's group N,
+`\g<0>` the name and `\g<name>` the group of that name, empty when
+another grant's pattern defines it.
+p4p numbers group N after every group of the grants
+below the rule, and Python reads at most two digits of that number as a
+group, so once 99 groups lie below, `\N` reads as p4p reads it: as an
+octal escape, as another rule's group, which is empty, or as the whole
+name, with the remaining digits after it. A number whose octal escape is
+past `\377`, which fails every p4p lookup, refuses the file. A line
+without an ASL gets 0, and a malformed line refuses the file, as in
+p4p. So does a pattern the `regex` crate cannot match as Python does:
+lookaround, backreferences, conditional and atomic
+groups, possessive repeats, `\N{...}`, `\b`/`\B` outside `(?a:...)`,
+`(?a:...)` ignoring case, a global `(?flags)` (p4p's joined pattern
+refuses those on Python 3.11 and later) and, ignoring case, a range past
+U+FFFF. So does a group name two patterns p4p joins into one define:
+every `ALLOW` and `ALIAS` pattern, or the `DENY` patterns of one address
+with those of every host. So does an `ALIAS` target p4p cannot expand, one naming a
+group of p4p's joined pattern (`\g<N>`, or `\N` after a backslash), or
+one naming a group inside a repeat that can run more than once, or any
+group or the whole match of a pattern that repeats more than once
+something that can match nothing: there Python and the `regex` crate can
+capture different text.
+A pattern or `ALIAS` target spelling `\(` `\)` `\|` `\{` `\}` `\+` or `\?`
+loads, as in p4p, with a warning naming the line: ca-gateway groups and
+alternates with the first three, and in p4p syntax each matches the
+character itself (a target keeps the backslash), so a `DENY` copied from
+a ca-gateway pvlist stops denying what it meant to. A name an `ALIAS`
+target expands to nothing for is refused, as p4p refuses an empty
+upstream name.
+As in p4p, only a `#` first on a line starts a comment, and an ASL
+Python's `int` cannot read refuses the file (one past 32 bits takes the
+bound). `EVALUATION ORDER DENY, ALLOW` logs p4p's warning and changes
+nothing, so a matching `DENY` always refuses; `EVALUATION ORDER` takes
+p4p's spelling only, capitals with `, ` between the two. p4p reads the
+file bottom up and skips a line whose pattern text an `ALLOW` or `ALIAS`
+line below it has, so a `DENY` above such a line denies nothing.
+`PATTERN` and `PV`, ca-gateway's synonyms of `ALLOW`, are unknown
+commands, as in p4p. Lines and words break as Python's `str` breaks
+them: any Unicode line break ends a line, Unicode whitespace separates
+words, and a comma stays in its word, so `DENY FROM h1,h2` names one
+host; a command is read in `str.upper`'s capitals, so `alıas` is
+`ALIAS`. A file with no bytes in it serves every name, as p4p reads it
+as `.* ALLOW`. A `DENY FROM` host resolves as p4p's
+`socket.gethostbyname` resolves it, so `010.0.0.1` is `8.0.0.1`, and one
+that does not resolve, `1.2.3.4:5` among them, refuses the file, as in
+p4p. A `$` matches before a name's final newline as Python's does; one
+that something able to read a character follows refuses the file, where
+p4p loads it, as the `regex` crate cannot match it as Python does. Search
+and channel
 creation match against the client's address, so `DENY FROM host`
 withholds a name from that host only; host names resolve when the file
 loads. `ALIAS` maps the downstream name to the upstream name for every
 operation, and the upstream cache is keyed by the upstream name. A
-refused name never opens an upstream channel.
+refused name never opens an upstream channel. Before any pvlist reads a
+name, with a pvlist or without, the gateway refuses an empty name and one
+holding a newline, a deliberate deviation: no EPICS name carries either,
+and p4p's answers for them turn on its regex quirks (the pattern it joins
+from no `DENY`, a single grant's empty match, `$` before a final newline).
 
 A PUT granted by an ACF `TRAPWRITE` rule writes one line in p4p's
 format (`pvxs_gw.cpp`) before it is forwarded, with `-> value` when the

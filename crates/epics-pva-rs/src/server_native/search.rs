@@ -8,8 +8,7 @@
 //!
 //! It lives beside the sources rather than inside `super::udp` because
 //! the TCP-circuit SEARCH handler needs exactly these three entry points
-//! (`parse_search_request`, `matched_cids_for_requester`,
-//! `build_search_response_proto`) while `udp` itself is host-only —
+//! (`parse_search_request`, `Claims`, `build_search_response_proto`) while `udp` itself is host-only —
 //! `tokio::net::UdpSocket`, `socket2`. Keeping the protocol
 //! here is what lets `tcp` compile for `armv7-rtems-eabihf`; `udp`
 //! re-exports every item so its own call sites are unchanged.
@@ -18,9 +17,9 @@
 //! SEARCH must be filtered by the requested protocol list, an established
 //! circuit must not be (pvxs `serverchan.cpp:184-244`). That policy
 //! differs per transport, so `udp::search_matched_cids` wraps
-//! `matched_cids_for_requester` with it and `tcp` calls the core
-//! directly.
+//! `Claims::of` with it and `tcp` calls it directly.
 
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -29,13 +28,15 @@ use crate::proto::{
     encode_string_into, ip_from_bytes, ip_to_bytes,
 };
 
+use super::SearchContext;
 use super::source::DynSource;
+use epics_base_rs::runtime::task::Reactor;
 use epics_base_rs::types::RecordName;
 
 // exposed pub(crate) so the TCP-circuit SEARCH handler in
 // tcp.rs can reuse this struct + the parser below. The fields are
 // read-only after parse. The TCP-circuit handler consults `queries` (through
-// `matched_cids_for_requester`), `must_reply`, `seq` and `byte_order`.
+// [`Claims::of`]), `must_reply`, `seq` and `byte_order`.
 //
 // It does NOT consult `protocols`, and that is upstream parity rather than an
 // omission: pvxs `serverchan.cpp:185-192` decodes the TCP circuit's protocol
@@ -183,37 +184,48 @@ pub(crate) fn parse_search_request(frame: &[u8]) -> Option<SearchRequest> {
     })
 }
 
-/// Name-match core: the CIDs in `req` whose names this server will answer
-/// for `requester`, WITHOUT the transport-protocol gate. This is the rule
-/// pvxs applies on an established TCP circuit — `handle_SEARCH` parses the
-/// protocol strings into `foundtcp` but never consults it before calling
-/// every source's `onSearch` (serverchan.cpp:184-244). The transport was
-/// already negotiated when the circuit opened, so a SEARCH payload's
-/// protocol list does not re-gate matches on that circuit.
-///
-/// The UDP responders need the protocol gate (a broadcast SEARCH must not
-/// pull a `found=1` from a server that does not speak the requested
-/// transport), so `udp::search_matched_cids` wraps this with that gate. The
-/// TCP-circuit handler calls this directly. Splitting the gate out keeps
-/// the per-query `searchable_from` rule (endpoint-scoped advertisement,
-/// pvxs `Search::source()`) shared across all three responders while the
-/// protocol policy differs by transport.
-pub(crate) async fn matched_cids_for_requester(
-    source: &DynSource,
-    req: &SearchRequest,
-    requester: SocketAddr,
-) -> Vec<u32> {
-    let mut matched = Vec::with_capacity(req.queries.len());
-    for (cid, name) in &req.queries {
-        // Endpoint-scoped advertisement: a source may claim a name only
-        // for some requesters (pvxs `Search::source()`). The `requester`
-        // is the SEARCH's resolved reply destination for UDP and the
-        // established peer for TCP-circuit search.
-        if source.searchable_from(name, requester).await {
-            matched.push(*cid);
-        }
+/// What a server claims in answer to a SEARCH, decided while handling the
+/// SEARCH, as pvxs decides it (`server.cpp:654-748`, `serverchan.cpp:184-244`):
+/// the source's [`ChannelSource::claims`](super::ChannelSource::claims) is
+/// asked once for each requester and name, on the reactor the server serves
+/// on, and the server keeps nothing of it: the requester's next SEARCH asks
+/// again, as p4p's gateway claims a name only once its upstream channel is
+/// connected (`pvxs_gw.cpp:849-881`).
+pub(crate) struct Claims {
+    source: DynSource,
+}
+
+impl Claims {
+    pub(crate) fn new(source: DynSource) -> Self {
+        Self { source }
     }
-    matched
+
+    #[cfg(tokio_backend)]
+    pub(crate) fn source(&self) -> &DynSource {
+        &self.source
+    }
+
+    /// The CIDs of `req` claimed for `requester` now, in request order, with
+    /// what the answers leave behind spawned on `reactor`. A name listed
+    /// under several CIDs is asked once, for all of them.
+    pub(crate) fn of(
+        &self,
+        req: &SearchRequest,
+        requester: SocketAddr,
+        reactor: &Reactor,
+    ) -> Vec<u32> {
+        let search = SearchContext::new(requester, reactor);
+        let mut decided: HashMap<&RecordName, bool> = HashMap::new();
+        req.queries
+            .iter()
+            .filter(|(_, name)| {
+                *decided
+                    .entry(name)
+                    .or_insert_with(|| self.source.claims(name, &search))
+            })
+            .map(|(cid, _)| *cid)
+            .collect()
+    }
 }
 
 /// Build a SEARCH_RESPONSE frame with explicit protocol name.
@@ -256,4 +268,149 @@ pub(crate) fn build_search_response_proto(
     header.write_into(&mut out);
     out.extend_from_slice(&payload);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::held::HeldSource;
+    use super::*;
+    use std::sync::Arc;
+
+    fn request(names: &[&str]) -> SearchRequest {
+        SearchRequest {
+            seq: 1,
+            byte_order: ByteOrder::Little,
+            queries: (1..).zip(names.iter().map(|&name| name.into())).collect(),
+            reply_addr: None,
+            reply_port: 0,
+            must_reply: false,
+            protocols: vec![b"tcp".to_vec()],
+            consumed: 0,
+        }
+    }
+
+    /// A name listed under two CIDs is asked of the source once, and both
+    /// get its answer.
+    #[test]
+    fn a_name_under_two_cids_is_decided_once() {
+        let source = Arc::new(HeldSource::default());
+        let claims = Claims::new(source.clone());
+        let req = request(&["HOLD:a", "HOLD:a"]);
+        let requester = SocketAddr::from((Ipv4Addr::LOCALHOST, 5075));
+        let reactor = super::super::blocking::tests::harness_reactor();
+
+        assert_eq!(claims.of(&req, requester, &reactor), Vec::<u32>::new());
+        assert_eq!(source.asks(b"HOLD:a"), 1);
+        source.release.send_replace(true);
+        assert_eq!(claims.of(&req, requester, &reactor), [1, 2]);
+        assert_eq!(source.asks(b"HOLD:a"), 2);
+    }
+
+    /// An answer still to come is not claimed, and the server keeps nothing
+    /// of it: the asking is dropped at once, and the next SEARCH asks anew.
+    #[test]
+    fn an_answer_still_to_come_is_dropped_and_asked_again() {
+        let source = Arc::new(HeldSource::default());
+        let claims = Claims::new(source.clone());
+        let requester = SocketAddr::from((Ipv4Addr::LOCALHOST, 5075));
+        let reactor = super::super::blocking::tests::harness_reactor();
+
+        for asked in 1..=2 {
+            assert_eq!(
+                claims.of(&request(&["HOLD:a"]), requester, &reactor),
+                Vec::<u32>::new()
+            );
+            assert_eq!(source.asks(b"HOLD:a"), asked);
+            assert_eq!(source.waiting(), 0);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod held {
+    use super::*;
+    use crate::server_native::source::{ChannelSource, MonitorStream, OpError};
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Claims every name: one starting "HOLD:" once `release` holds true, any
+    /// other at once. Counts each name's asks, and the asks still waiting.
+    #[derive(Default)]
+    pub(crate) struct HeldSource {
+        pub(crate) release: tokio::sync::watch::Sender<bool>,
+        asks: Mutex<HashMap<Vec<u8>, usize>>,
+        waiting: Arc<AtomicUsize>,
+    }
+
+    impl HeldSource {
+        pub(crate) fn asks(&self, prefix: &[u8]) -> usize {
+            let asks = self.asks.lock();
+            asks.iter()
+                .filter(|(name, _)| name.starts_with(prefix))
+                .map(|(_, n)| n)
+                .sum()
+        }
+
+        pub(crate) fn waiting(&self) -> usize {
+            self.waiting.load(Ordering::Relaxed)
+        }
+    }
+
+    /// One ask waiting on `release`, counted until it is dropped.
+    struct Waiting(Arc<AtomicUsize>);
+
+    impl Waiting {
+        fn new(waiting: &Arc<AtomicUsize>) -> Self {
+            waiting.fetch_add(1, Ordering::Relaxed);
+            Self(waiting.clone())
+        }
+    }
+
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    impl ChannelSource for HeldSource {
+        fn list_pvs(&self) -> Vec<RecordName> {
+            Vec::new()
+        }
+        async fn has_pv(&self, _name: &[u8]) -> bool {
+            false
+        }
+        async fn searchable(&self, name: &[u8]) -> bool {
+            <Self as ChannelSource>::searchable_from(self, name, SocketAddr::from(([0; 4], 0)))
+                .await
+        }
+        async fn searchable_from(&self, name: &[u8], _requester: SocketAddr) -> bool {
+            *self.asks.lock().entry(name.to_vec()).or_default() += 1;
+            if name.starts_with(b"HOLD:") {
+                let _waiting = Waiting::new(&self.waiting);
+                let mut release = self.release.subscribe();
+                let _ = release.wait_for(|released| *released).await;
+            }
+            true
+        }
+        async fn get_introspection(&self, _name: &[u8]) -> Option<crate::pvdata::FieldDesc> {
+            None
+        }
+        async fn get_value(&self, _name: &[u8]) -> Option<crate::pvdata::PvField> {
+            None
+        }
+        async fn put_value(
+            &self,
+            _name: &[u8],
+            _value: crate::pvdata::PvField,
+        ) -> Result<(), OpError> {
+            Err("read-only".into())
+        }
+        async fn is_writable(&self, _name: &[u8]) -> bool {
+            false
+        }
+        async fn subscribe(&self, _name: &[u8]) -> Option<MonitorStream<crate::pvdata::PvField>> {
+            None
+        }
+    }
 }

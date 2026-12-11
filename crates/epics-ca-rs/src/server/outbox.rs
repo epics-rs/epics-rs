@@ -15,40 +15,32 @@
 //! The structural fix (this module) removes the second owner *by
 //! construction*: the raw socket writer becomes private to ONE owner, the
 //! circuit's writer. Every emit site — request→reply handlers, the monitor
-//! producers, put-notify completion — instead PUSHES one fully-framed
-//! message into the `Outbox`. The writer is the sole draining owner: it
-//! pulls framed bytes in arrival order and is the only code that ever
-//! touches the socket.
-//!
-//! This mirrors what the PVA server already does
-//! (`crates/epics-pva-rs/src/server_native/tcp.rs`: emit sites push framed
-//! bytes to an mpsc channel that a single writer drains in arrival order).
+//! producers, put-notify completion — instead APPENDS one fully-framed
+//! message to the circuit's send buffer under its lock, as C's producers
+//! append to `client->send` under `SEND_LOCK`. The writer is the sole
+//! draining owner: it takes everything appended in one swap and is the only
+//! code that ever touches the socket.
 //!
 //! # Invariant
 //!
 //! - MUST: the socket writer is owned by exactly one task (the circuit's
 //!   writer) and no other code writes the socket directly.
 //! - Every producer holds only an `Outbox` handle and can do nothing but
-//!   `push` a complete frame; it cannot observe or mutate the socket.
+//!   append a complete frame; it cannot observe or mutate the socket.
 //!
-//! A frame handed to `Outbox::push` MUST be a complete, independently
-//! valid CA wire message (header + padded payload). The drain concatenates
-//! frames back-to-back into the socket buffer, so a partial frame would
-//! mis-align every following message. All server senders already build one
-//! contiguous buffer per message for the pre-existing abort-safety
-//! invariant, so this is the shape they already produce.
-//!
-//! Frames travel as `PooledFrame`, so the drain owner's drop of a written
-//! frame is also what returns the connection's send buffer to its
-//! `FramePool` for the next delivery — see `crate::server::frame`, which is
-//! crate-private and so cannot be linked from this module's public docs.
+//! A frame appended to the `Outbox` MUST be a complete, independently valid
+//! CA wire message (header + padded payload). Frames sit back-to-back in the
+//! buffer, so a partial frame would mis-align every following message. A
+//! frame is appended in one synchronous step under the lock, so an aborted
+//! producer is cut at a frame boundary.
 //!
 //! # Invariant: an asynchronous producer runs on credit
 //!
 //! - MUST: a producer that is not the connection loop MUST hold a `Credit`
-//!   for every frame it enqueues, and only the drain owner may release one —
-//!   once the frame's bytes are flushed to the socket, not merely copied into
-//!   its buffer, whose capacity would otherwise be backlog no ring coalesces.
+//!   for every frame it appends, and only the drain owner may release one —
+//!   once the batch the frame left in is written to the socket, not merely
+//!   taken from the buffer, which would otherwise be backlog no ring
+//!   coalesces.
 //!
 //! Request→reply handlers are exempt and pass `Credit::none()`: they run *in*
 //! the connection loop, which waits for the writer's flush after every read
@@ -75,7 +67,7 @@
 //!
 //! - MUST: a producer that is not the connection loop calls
 //!   `Outbox::flush` before it waits for more work, and the drain owner puts
-//!   every frame queued ahead of a flush request on the wire.
+//!   every frame appended ahead of a flush request on the wire.
 //!
 //! The connection loop flushes once per read batch, so a frame left for it
 //! would wait behind every request still in the batch, however long one of
@@ -84,36 +76,47 @@
 //! `eventsRemaining`, `camessage.c:520-589,1471-1477`), so a completed
 //! put-callback goes out while the receive task is still busy.
 
-use crate::protocol::CaHeader;
+use crate::protocol::{CaHeader, MAX_TCP};
 use crate::server::frame::{FrameBuf, FramePool, PooledFrame};
-use epics_base_rs::runtime::sync::mpsc;
 use std::sync::Arc;
+use std::task::Waker;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Frames one connection's asynchronous producers may hold un-written.
 ///
 /// Deep enough that a client keeping up never waits — the drain empties the
-/// queue on every loop iteration — and small enough to bound a client that
+/// buffer on every send — and small enough to bound a client that
 /// does not. The worst case is this many frames of the largest DBR reply the
-/// client subscribed to, on top of the connection's 64 KiB `BufWriter`.
+/// client subscribed to.
 pub(crate) const MONITOR_CREDIT: usize = 64;
+
+/// Staged bytes past which the writer sends without waiting to be asked: C's
+/// `cas_copy_in_header` sends a full buffer before it stages more.
+const SEND_AT: usize = MAX_TCP;
+
+const RETAIN: usize = 4 * MAX_TCP;
 
 /// Permission to occupy one slot in a connection's outbox.
 ///
-/// Released by dropping — which the drain owner does once the frame it rode
-/// in on has been written. A producer aborted while holding one releases it
-/// the same way, so a cancelled subscription cannot strand credit.
+/// Released by dropping, or, once spent on a staged frame, by the drain owner
+/// when the batch that frame left in has been written. A producer aborted
+/// while holding one releases it, so a cancelled subscription cannot strand
+/// credit.
 pub(crate) struct Credit {
-    /// Never read: the permit exists to be *held*, and releasing it is its
-    /// `Drop`. Naming it `_permit` is what says so to the dead-code lint.
-    _permit: Option<OwnedSemaphorePermit>,
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Credit {
     /// For producers that run inside the connection loop and are therefore
     /// already bounded by it. See the module invariant.
     pub(crate) fn none() -> Self {
-        Credit { _permit: None }
+        Credit { permit: None }
+    }
+
+    /// Hand this credit to the staged frame: from here only the drain owner
+    /// gives it back. `false` for [`Credit::none`].
+    fn spend(self) -> bool {
+        self.permit.map(OwnedSemaphorePermit::forget).is_some()
     }
 }
 
@@ -183,110 +186,247 @@ impl MonitorGate {
 
 /// Cloneable producer handle. Handed to every emit site (in-loop handlers
 /// and spawned monitor / put-notify tasks). Its only capabilities are
-/// [`push`](Outbox::push) — enqueue one complete frame — and [`pool`](Outbox::pool),
-/// the connection's send buffer to build that frame in.
+/// appending one complete frame to the connection's send buffer
+/// ([`push`](Outbox::push), [`FrameSink::frame_with`]) and asking for it to
+/// be sent ([`flush`](Outbox::flush)).
 #[derive(Clone)]
 pub(crate) struct Outbox {
-    tx: mpsc::UnboundedSender<Drained>,
-    pool: Arc<FramePool>,
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    staged: parking_lot::Mutex<Staged>,
     credit: Arc<Semaphore>,
+    pool: Arc<FramePool>,
 }
 
-/// One queued frame, plus the [`Credit`] its producer spent to enqueue it.
-///
-/// Dereferences to the frame, so the drain owner writes it exactly as before;
-/// dropping it is what both returns the send buffer to the [`FramePool`] and
-/// releases the producer to build its next frame.
-pub(crate) struct QueuedFrame {
-    frame: PooledFrame,
-    _credit: Credit,
+/// C `client->send` under `SEND_LOCK`: the circuit's one send buffer, which
+/// every producer appends complete frames to, so the wire order is the order
+/// they were appended in.
+struct Staged {
+    /// Complete frames, back to back, not yet taken by the drain owner.
+    buf: Vec<u8>,
+    /// The frames larger than a send, each with the length of `buf` it
+    /// follows: they go out of the buffer they were built in, which keeps its
+    /// size for the next, as C's send buffer keeps the size
+    /// `casExpandSendBuffer` gave it.
+    apart: Vec<(usize, PooledFrame)>,
+    /// Frames in `buf` that spent a [`Credit`].
+    credited: usize,
+    /// A flush was asked for the frames in `buf`, which is never empty
+    /// while this is set.
+    flush: bool,
+    #[cfg(tokio_backend)]
+    acks: Vec<tokio::sync::oneshot::Sender<()>>,
+    /// The drain owner, waiting for a send to be due.
+    writer: Option<Waker>,
+    /// The drain owner is gone: appends are discarded.
+    closed: bool,
 }
 
-impl std::ops::Deref for QueuedFrame {
-    type Target = PooledFrame;
+impl Staged {
+    /// Something is waiting to go out: a flush asked for what is staged, a
+    /// send's worth is staged, or a flush waits to be answered.
+    fn due(&self) -> bool {
+        #[cfg(tokio_backend)]
+        if !self.acks.is_empty() {
+            return true;
+        }
+        self.flush || self.buf.len() >= SEND_AT || !self.apart.is_empty()
+    }
 
-    fn deref(&self) -> &PooledFrame {
-        &self.frame
+    fn is_empty(&self) -> bool {
+        self.buf.is_empty() && self.apart.is_empty()
+    }
+
+    /// Ask for what is staged to be sent. A frame appended later waits for
+    /// its own flush or a send's worth: asked of nothing, this asks nothing.
+    fn ask_flush(&mut self) {
+        self.flush = !self.is_empty();
+    }
+
+    fn wake_if_due(&mut self) -> Option<Waker> {
+        if self.due() { self.writer.take() } else { None }
     }
 }
 
-/// What the drain owner takes from the queue, in push order.
-pub(crate) enum Drained {
-    Frame(QueuedFrame),
-    /// Put every frame before this on the wire. In the queue rather than
-    /// beside it, so the frames a flush covers are exactly the ones pushed
-    /// before it.
-    Flush,
-    /// [`Flush`](Drained::Flush), then answer.
+/// What the drain owner takes from the send buffer in one go: every frame
+/// appended since it last took, in append order.
+///
+/// Dropping it releases the credit its frames spent and returns the buffers
+/// for the next batch; [`written`](Batch::written) first answers the flushes
+/// it covers, so call that only once the bytes are on the wire.
+pub(crate) struct Batch<'a> {
+    drain: &'a mut OutboxDrain,
+    bytes: Vec<u8>,
+    apart: Vec<(usize, PooledFrame)>,
+    credited: usize,
     #[cfg(tokio_backend)]
-    FlushAck(tokio::sync::oneshot::Sender<()>),
+    acks: Vec<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Batch<'_> {
+    /// Its bytes, in wire order.
+    pub(crate) fn pieces(&self) -> impl Iterator<Item = &[u8]> {
+        let mut apart = self.apart.iter();
+        let mut from = Some(0);
+        let mut held: Option<&PooledFrame> = None;
+        std::iter::from_fn(move || {
+            if let Some(frame) = held.take() {
+                return Some(&frame[..]);
+            }
+            let start = from?;
+            match apart.next() {
+                Some((at, frame)) => {
+                    held = Some(frame);
+                    from = Some(*at);
+                    Some(&self.bytes[start..*at])
+                }
+                None => {
+                    from = None;
+                    Some(&self.bytes[start..])
+                }
+            }
+        })
+        .filter(|piece| !piece.is_empty())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn to_vec(&self) -> Vec<u8> {
+        self.pieces().collect::<Vec<_>>().concat()
+    }
+
+    pub(crate) fn written(self) {
+        #[cfg(tokio_backend)]
+        self.answer_flushes();
+    }
+
+    #[cfg(tokio_backend)]
+    fn answer_flushes(mut self) {
+        for ack in self.acks.drain(..) {
+            let _ = ack.send(());
+        }
+    }
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        self.drain.shared.credit.add_permits(self.credited);
+        let mut bytes = std::mem::take(&mut self.bytes);
+        bytes.clear();
+        if bytes.capacity() > RETAIN {
+            bytes.shrink_to(MAX_TCP);
+        }
+        self.drain.spare = bytes;
+        self.apart.clear();
+        self.drain.spare_apart = std::mem::take(&mut self.apart);
+        #[cfg(tokio_backend)]
+        {
+            self.acks.clear();
+            self.drain.spare_acks = std::mem::take(&mut self.acks);
+        }
+    }
 }
 
 /// The draining end, owned solely by the circuit's writer alongside the
-/// socket `BufWriter`. Not `Clone`: there is exactly one drain owner.
+/// socket. Not `Clone`: there is exactly one drain owner.
 pub(crate) struct OutboxDrain {
-    rx: mpsc::UnboundedReceiver<Drained>,
+    shared: Arc<Shared>,
+    /// The buffers the next take leaves staged: the last batch's, emptied.
+    spare: Vec<u8>,
+    spare_apart: Vec<(usize, PooledFrame)>,
+    #[cfg(tokio_backend)]
+    spare_acks: Vec<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// Create a linked [`Outbox`] / [`OutboxDrain`] pair for one connection.
 ///
-/// The channel itself is unbounded: the sole draining owner pulls frames as
-/// they arrive, and once it stalls the in-loop producers that feed it stop at
-/// the loop's next flush. What bounds the queue is [`Credit`], which the
-/// out-of-loop producers must hold — see the module invariant. Bounding the channel instead would deadlock the
-/// connection loop, which is both a producer and the only consumer.
+/// The buffer itself is unbounded: the drain owner takes everything staged
+/// at once, and once it stalls the in-loop producers that feed it stop at the
+/// loop's next flush. What bounds it is [`Credit`], which the out-of-loop
+/// producers must hold — see the module invariant. Bounding the buffer instead
+/// would deadlock the connection loop, which is both a producer and the one
+/// that waits for the drain.
 pub(crate) fn channel() -> (Outbox, OutboxDrain) {
-    let (tx, rx) = mpsc::unbounded_channel();
+    let shared = Arc::new(Shared {
+        staged: parking_lot::Mutex::new(Staged {
+            buf: Vec::with_capacity(MAX_TCP),
+            apart: Vec::new(),
+            credited: 0,
+            flush: false,
+            #[cfg(tokio_backend)]
+            acks: Vec::new(),
+            writer: None,
+            closed: false,
+        }),
+        credit: Arc::new(Semaphore::new(MONITOR_CREDIT)),
+        pool: Arc::new(FramePool::new()),
+    });
     (
         Outbox {
-            tx,
-            pool: Arc::new(FramePool::new()),
-            credit: Arc::new(Semaphore::new(MONITOR_CREDIT)),
+            shared: shared.clone(),
         },
-        OutboxDrain { rx },
+        OutboxDrain {
+            shared,
+            spare: Vec::with_capacity(MAX_TCP),
+            spare_apart: Vec::new(),
+            #[cfg(tokio_backend)]
+            spare_acks: Vec::new(),
+        },
     )
 }
 
 impl Outbox {
-    /// This connection's send buffer, for [`FrameBuf::acquire`](crate::server::frame::FrameBuf::acquire).
-    ///
-    /// Shared by every clone of the handle, so all of a connection's producers
-    /// draw on the one buffer and the drain owner's `Drop` of the written frame
-    /// hands it back to whichever of them asks next.
+    /// This connection's frame buffer, for [`FrameBuf::acquire`](crate::server::frame::FrameBuf::acquire),
+    /// for a frame built before it is pushed.
     pub(crate) fn pool(&self) -> &Arc<FramePool> {
-        &self.pool
+        &self.shared.pool
     }
 
-    /// Enqueue one complete frame for the connection loop to write.
+    /// Run `f` holding the send buffer: what `f` decides and the frames it
+    /// appends through the [`SendLocked`] sink are one step for every other
+    /// producer, as C's `read_reply` checks access and builds its frame under
+    /// `SEND_LOCK` (`camessage.c:493-530`). `f` MUST NOT reach this outbox
+    /// any other way.
+    pub(crate) fn with_send_lock<R>(&self, f: impl FnOnce(&SendLocked<'_>) -> R) -> R {
+        let locked = SendLocked {
+            staged: std::cell::RefCell::new(self.shared.staged.lock()),
+            pool: &self.shared.pool,
+        };
+        let result = f(&locked);
+        let writer = locked.staged.borrow_mut().wake_if_due();
+        drop(locked);
+        if let Some(writer) = writer {
+            writer.wake();
+        }
+        result
+    }
+
+    /// Append one complete frame. Synchronous, so a producer aborted at an
+    /// await is cut at a frame boundary.
     ///
-    /// Best-effort by design: once the connection loop has exited it drops
-    /// the [`OutboxDrain`], and a push then silently discards the frame —
-    /// exactly as a write to the already-torn-down socket was previously
-    /// discarded. Producers never observe send failures because there is
-    /// nothing actionable to do with a dead circuit. A discarded frame still
-    /// returns its buffer to the pool on drop; the pool dies with the
-    /// connection either way.
+    /// Best-effort by design: once the drain owner is gone the frame is
+    /// discarded, as a write to the torn-down socket was. Producers never
+    /// observe send failures because there is nothing actionable to do with a
+    /// dead circuit.
     pub(crate) fn push(&self, frame: impl Into<PooledFrame>) {
         self.push_with(frame, Credit::none());
     }
 
-    /// Enqueue one complete frame, spending `credit`.
-    ///
-    /// Same best-effort contract as [`push`](Outbox::push). Kept synchronous
-    /// on purpose: the whole frame is handed over in one `send` with no await
-    /// between sealing it and enqueuing it, so a producer aborted mid-flight
-    /// can only be cut at a frame boundary.
     pub(crate) fn push_with(&self, frame: impl Into<PooledFrame>, credit: Credit) {
-        let _ = self.tx.send(Drained::Frame(QueuedFrame {
-            frame: frame.into(),
-            _credit: credit,
-        }));
+        self.with_send_lock(|locked| locked.push_with(frame, credit));
     }
 
-    /// Ask the drain owner to put every frame pushed so far on the wire,
+    /// Ask the drain owner to put every frame appended so far on the wire,
     /// without waiting for it. See the module invariant for who must.
     pub(crate) fn flush(&self) {
-        let _ = self.tx.send(Drained::Flush);
+        let mut staged = self.shared.staged.lock();
+        staged.ask_flush();
+        let writer = staged.wake_if_due();
+        drop(staged);
+        if let Some(writer) = writer {
+            writer.wake();
+        }
     }
 
     /// [`flush`](Outbox::flush), resolving once the frames are on the wire.
@@ -294,23 +434,46 @@ impl Outbox {
     #[cfg(tokio_backend)]
     pub(crate) fn flushed(&self) -> tokio::sync::oneshot::Receiver<()> {
         let (ack, acked) = tokio::sync::oneshot::channel();
-        let _ = self.tx.send(Drained::FlushAck(ack));
+        let mut staged = self.shared.staged.lock();
+        if staged.closed {
+            return acked;
+        }
+        staged.acks.push(ack);
+        staged.ask_flush();
+        let writer = staged.wake_if_due();
+        drop(staged);
+        if let Some(writer) = writer {
+            writer.wake();
+        }
         acked
     }
 
     /// Await `next`, first asking for a flush if `next` has to wait and
     /// `owed` says frames were pushed since the last one. `owed` is cleared
     /// once the flush is asked for.
+    ///
+    /// `next` has to wait only once the tasks already scheduled have run: the
+    /// first pending poll yields to them instead of flushing. C starts the
+    /// event task a priority level below the CA server's
+    /// (`caservertask.c:1508-1515`), so the posts a scan makes reach it
+    /// together and leave in one send; a consumer polled straight after each
+    /// post would send each alone.
     pub(crate) async fn flush_before_waiting<F: std::future::Future>(
         &self,
         owed: &mut bool,
         next: F,
     ) -> F::Output {
         let mut next = std::pin::pin!(next);
+        let mut yielded = false;
         std::future::poll_fn(|cx| {
             let polled = std::future::Future::poll(next.as_mut(), cx);
-            if polled.is_pending() && std::mem::take(owed) {
-                self.flush();
+            if polled.is_pending() && *owed {
+                if std::mem::replace(&mut yielded, true) {
+                    *owed = false;
+                    self.flush();
+                } else {
+                    cx.waker().wake_by_ref();
+                }
             }
             polled
         })
@@ -326,20 +489,17 @@ impl Outbox {
     /// stays pending until the drain owner releases one. Before it waits it
     /// asks for a flush, which is what releases credit.
     pub(crate) async fn reserve(&self) -> Credit {
-        let permit = match Arc::clone(&self.credit).try_acquire_owned() {
+        let permit = match Arc::clone(&self.shared.credit).try_acquire_owned() {
             Ok(permit) => Ok(permit),
             Err(_) => {
                 self.flush();
-                Arc::clone(&self.credit).acquire_owned().await
+                Arc::clone(&self.shared.credit).acquire_owned().await
             }
         };
-        match permit {
-            Ok(permit) => Credit {
-                _permit: Some(permit),
-            },
-            // Unreachable: nothing closes this semaphore. Degrade to unbounded
-            // rather than dropping a client's update if that ever changes.
-            Err(_) => Credit::none(),
+        // An error is unreachable: nothing closes this semaphore. Degrade to
+        // unbounded rather than dropping a client's update if that changes.
+        Credit {
+            permit: permit.ok(),
         }
     }
 }
@@ -370,17 +530,12 @@ pub(crate) trait FrameSink {
 impl FrameSink for Outbox {
     fn frame_with(
         &self,
-        _hdr_len: usize,
+        hdr_len: usize,
         len_hint: usize,
         credit: Credit,
         build: impl FnOnce(&mut FrameBuf) -> Option<CaHeader>,
     ) {
-        let mut frame = FrameBuf::acquire(&self.pool, len_hint);
-        // Abort-safety: the sealed frame goes over in one synchronous push,
-        // so a producer aborted at an await point is cut at a frame boundary.
-        if let Some(hdr) = build(&mut frame) {
-            self.push_with(frame.seal(&hdr), credit);
-        }
+        self.with_send_lock(|locked| locked.frame_with(hdr_len, len_hint, credit, build));
     }
 
     fn push_with(&self, frame: impl Into<PooledFrame>, credit: Credit) {
@@ -388,54 +543,224 @@ impl FrameSink for Outbox {
     }
 }
 
-impl OutboxDrain {
-    /// Pull the next already-queued frame without waiting. Returns `None`
-    /// when the queue is momentarily empty. For a drain owner that flushes
-    /// whatever it drains, so a flush request on the way is dropped: the
-    /// blocking driver calls this in a tight loop to drain a whole burst
-    /// before a single send.
-    pub(crate) fn try_next(&mut self) -> Option<QueuedFrame> {
-        loop {
-            match self.rx.try_recv().ok()? {
-                Drained::Frame(frame) => return Some(frame),
-                _ => continue,
-            }
+/// The send buffer held by [`Outbox::with_send_lock`], as a [`FrameSink`].
+pub(crate) struct SendLocked<'a> {
+    staged: std::cell::RefCell<parking_lot::MutexGuard<'a, Staged>>,
+    pool: &'a Arc<FramePool>,
+}
+
+impl SendLocked<'_> {
+    /// Append to the held buffer, spending `credit` if `append` added a
+    /// frame. A frame for a circuit whose drain owner is gone is discarded.
+    fn append(&self, credit: Credit, append: impl FnOnce(&mut Vec<u8>)) {
+        let mut staged = self.staged.borrow_mut();
+        if staged.closed {
+            return;
+        }
+        let before = staged.buf.len();
+        append(&mut staged.buf);
+        if staged.buf.len() > before && credit.spend() {
+            staged.credited += 1;
         }
     }
 
-    /// Await the next frame or flush request. Resolves to `None` only if
-    /// every [`Outbox`] handle has been dropped.
-    ///
-    /// Used only by the async driver's writer (`tcp::run_circuit_writer`);
-    /// the blocking driver drains synchronously via
-    /// [`OutboxDrain::try_next`]. Reactor-only (`tokio_backend`).
-    #[cfg(tokio_backend)]
-    pub(crate) async fn recv(&mut self) -> Option<Drained> {
-        self.rx.recv().await
+    fn append_apart(&self, frame: PooledFrame, credit: Credit) {
+        let mut staged = self.staged.borrow_mut();
+        if staged.closed {
+            return;
+        }
+        let at = staged.buf.len();
+        staged.apart.push((at, frame));
+        if credit.spend() {
+            staged.credited += 1;
+        }
     }
+}
+
+impl FrameSink for SendLocked<'_> {
+    /// Built straight into the send buffer, C `cas_copy_in_header` reserving
+    /// the header and payload in `client->send` under `SEND_LOCK`; a frame
+    /// larger than a send in the connection's [`FramePool`] buffer instead.
+    fn frame_with(
+        &self,
+        hdr_len: usize,
+        len_hint: usize,
+        credit: Credit,
+        build: impl FnOnce(&mut FrameBuf) -> Option<CaHeader>,
+    ) {
+        if len_hint <= MAX_TCP {
+            self.append(credit, |buf| {
+                buf.reserve(len_hint);
+                FrameBuf::build_at_end(buf, hdr_len, build)
+            });
+            return;
+        }
+        if self.staged.borrow().closed {
+            return;
+        }
+        let mut frame = FrameBuf::acquire(self.pool, len_hint);
+        if let Some(hdr) = build(&mut frame) {
+            self.push_with(frame.seal(&hdr), credit);
+        }
+    }
+
+    fn push_with(&self, frame: impl Into<PooledFrame>, credit: Credit) {
+        let frame = frame.into();
+        if frame.len() > MAX_TCP {
+            self.append_apart(frame, credit);
+        } else {
+            self.append(credit, |buf| buf.extend_from_slice(&frame));
+        }
+    }
+}
+
+impl OutboxDrain {
+    /// Take everything staged, due or not. For a drain owner that sends
+    /// whatever it takes: the blocking driver, once per request batch.
+    pub(crate) fn take(&mut self) -> Batch<'_> {
+        let mut staged = self.shared.staged.lock();
+        staged.flush = false;
+        let bytes = std::mem::replace(&mut staged.buf, std::mem::take(&mut self.spare));
+        let apart = std::mem::replace(&mut staged.apart, std::mem::take(&mut self.spare_apart));
+        let credited = std::mem::take(&mut staged.credited);
+        #[cfg(tokio_backend)]
+        let acks = std::mem::replace(&mut staged.acks, std::mem::take(&mut self.spare_acks));
+        drop(staged);
+        Batch {
+            drain: self,
+            bytes,
+            apart,
+            credited,
+            #[cfg(tokio_backend)]
+            acks,
+        }
+    }
+
+    /// Wait until a send is due — a flush was asked for, or the staged bytes
+    /// fill a send — and take what is staged.
+    ///
+    /// Used only by the async driver's writer (`tcp::run_circuit_writer`).
+    #[cfg(tokio_backend)]
+    pub(crate) async fn next(&mut self) -> Batch<'_> {
+        std::future::poll_fn(|cx| {
+            let mut staged = self.shared.staged.lock();
+            if staged.due() {
+                return std::task::Poll::Ready(());
+            }
+            if !staged
+                .writer
+                .as_ref()
+                .is_some_and(|writer| writer.will_wake(cx.waker()))
+            {
+                staged.writer = Some(cx.waker().clone());
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+        self.take()
+    }
+
+    /// The next staged frame, for tests that read frames one at a time.
+    /// Taking the last one releases the credit the frames spent, as writing
+    /// their batch would.
+    #[cfg(test)]
+    pub(crate) fn try_next(&mut self) -> Option<Vec<u8>> {
+        let mut staged = self.shared.staged.lock();
+        let frame = match staged.apart.first() {
+            Some((0, _)) => staged.apart.remove(0).1.to_vec(),
+            _ => {
+                let len = frame_len(&staged.buf)?;
+                let frame = staged.buf.drain(..len).collect();
+                for (at, _) in &mut staged.apart {
+                    *at -= len;
+                }
+                frame
+            }
+        };
+        if staged.is_empty() {
+            staged.flush = false;
+            let credited = std::mem::take(&mut staged.credited);
+            drop(staged);
+            self.shared.credit.add_permits(credited);
+        }
+        Some(frame)
+    }
+}
+
+impl Drop for OutboxDrain {
+    fn drop(&mut self) {
+        let mut staged = self.shared.staged.lock();
+        staged.closed = true;
+        staged.buf = Vec::new();
+        staged.apart = Vec::new();
+        staged.writer = None;
+        #[cfg(tokio_backend)]
+        staged.acks.clear();
+        let credited = std::mem::take(&mut staged.credited);
+        drop(staged);
+        self.shared.credit.add_permits(credited);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn frame_len(bytes: &[u8]) -> Option<usize> {
+    let (hdr, hdr_len) = CaHeader::from_bytes_extended(bytes).ok()?;
+    Some(hdr_len + hdr.actual_postsize())
+}
+
+#[cfg(test)]
+pub(crate) fn frames(mut bytes: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    while let Some(len) = frame_len(bytes) {
+        let (frame, rest) = bytes.split_at(len);
+        out.push(frame);
+        bytes = rest;
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The next frame's bytes, for assertions.
-    fn next(drain: &mut OutboxDrain) -> Option<Vec<u8>> {
-        drain.try_next().map(|f| f.to_vec())
-    }
-
     #[epics_macros_rs::epics_test]
     async fn push_then_drain_preserves_frame_order() {
         let (outbox, mut drain) = channel();
-        outbox.push(vec![1, 2, 3]);
-        outbox.push(vec![4, 5]);
+        let frame = |n: u16| CaHeader::new(n).to_bytes().to_vec();
+        outbox.push(frame(1));
+        outbox.push(frame(2));
         // A clone is an equal producer; its frames interleave in push order.
-        outbox.clone().push(vec![6]);
+        outbox.clone().push(frame(3));
 
-        assert_eq!(next(&mut drain).as_deref(), Some(&[1, 2, 3][..]));
-        assert_eq!(next(&mut drain).as_deref(), Some(&[4, 5][..]));
-        assert_eq!(next(&mut drain).as_deref(), Some(&[6][..]));
-        assert!(next(&mut drain).is_none());
+        assert_eq!(drain.try_next(), Some(frame(1)));
+        assert_eq!(drain.try_next(), Some(frame(2)));
+        assert_eq!(drain.try_next(), Some(frame(3)));
+        assert_eq!(drain.try_next(), None);
+    }
+
+    /// A frame whose build unwinds takes no other producer's frame with it:
+    /// the send buffer it was built in goes out as it was.
+    #[epics_macros_rs::epics_test]
+    async fn a_build_that_unwinds_loses_no_other_frame() {
+        let (outbox, mut drain) = channel();
+        let frame = |n: u16| CaHeader::new(n).to_bytes().to_vec();
+        outbox.push(frame(1));
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            outbox.frame_with(16, 64, Credit::none(), |f| {
+                f.dst().extend([7u8; 40]);
+                panic!("the payload encoder failed");
+            })
+        }));
+        assert!(unwound.is_err());
+        outbox.push(frame(2));
+
+        assert_eq!(drain.try_next(), Some(frame(1)));
+        assert_eq!(drain.try_next(), Some(frame(2)));
+        assert_eq!(drain.try_next(), None);
+    }
+
+    fn credited_frame(outbox: &Outbox, credit: Credit) {
+        outbox.push_with(CaHeader::new(1).to_bytes().to_vec(), credit);
     }
 
     // The invariant boundary is "credit remaining": 0 vs > 0, crossed in both
@@ -444,19 +769,19 @@ mod tests {
     #[epics_macros_rs::epics_test]
     async fn a_reserve_below_the_bound_does_not_wait() {
         let (outbox, _drain) = channel();
-        for i in 0..MONITOR_CREDIT {
+        for _ in 0..MONITOR_CREDIT {
             let credit = outbox.reserve().await;
-            outbox.push_with(vec![i as u8], credit);
+            credited_frame(&outbox, credit);
         }
         // Exactly MONITOR_CREDIT frames fit without the drain running at all.
     }
 
     #[epics_macros_rs::epics_test]
-    async fn a_reserve_at_the_bound_waits_for_the_drain() {
+    async fn a_reserve_at_the_bound_waits_for_the_written_batch() {
         let (outbox, mut drain) = channel();
-        for i in 0..MONITOR_CREDIT {
+        for _ in 0..MONITOR_CREDIT {
             let credit = outbox.reserve().await;
-            outbox.push_with(vec![i as u8], credit);
+            credited_frame(&outbox, credit);
         }
 
         // Credit is exhausted: the next producer must park, not queue.
@@ -466,69 +791,96 @@ mod tests {
             "reserve must park once MONITOR_CREDIT frames are un-written"
         );
 
-        // Only the drain owner releases credit, and only by dropping a frame
-        // it has taken — draining one admits exactly one more producer.
-        drop(drain.try_next().expect("a queued frame"));
+        // Taken but not yet written: the drain owner still holds the bytes,
+        // so credit tracks what the socket accepted, not what was taken.
+        let batch = drain.take();
+        assert_eq!(frames(&batch.to_vec()).len(), MONITOR_CREDIT);
+        assert!(futures_util::poll!(blocked.as_mut()).is_pending());
+        batch.written();
         assert!(
             futures_util::poll!(blocked.as_mut()).is_ready(),
-            "dropping one written frame must release exactly one credit"
+            "writing the batch must release the credit its frames spent"
         );
-    }
-
-    #[epics_macros_rs::epics_test]
-    async fn holding_a_queued_frame_does_not_release_its_credit() {
-        let (outbox, mut drain) = channel();
-        for i in 0..MONITOR_CREDIT {
-            let credit = outbox.reserve().await;
-            outbox.push_with(vec![i as u8], credit);
-        }
-        // Taken from the queue but NOT yet written: the drain owner still
-        // holds it, so the producer stays parked. This is the boundary that
-        // makes credit track bytes the socket has accepted rather than
-        // bytes dequeued.
-        let in_flight = drain.try_next().expect("a queued frame");
-        let mut blocked = Box::pin(outbox.reserve());
-        assert!(futures_util::poll!(blocked.as_mut()).is_pending());
-        drop(in_flight);
-        assert!(futures_util::poll!(blocked.as_mut()).is_ready());
     }
 
     #[epics_macros_rs::epics_test]
     async fn an_in_loop_push_never_consumes_credit() {
         let (outbox, _drain) = channel();
         // Request→reply handlers are self-limiting and exempt; however many
-        // they enqueue, a monitor producer still gets its full allowance.
-        for i in 0..(MONITOR_CREDIT * 4) {
-            outbox.push(vec![i as u8]);
+        // they append, a monitor producer still gets its full allowance.
+        for _ in 0..(MONITOR_CREDIT * 4) {
+            outbox.push(CaHeader::new(1).to_bytes().to_vec());
         }
-        for i in 0..MONITOR_CREDIT {
+        for _ in 0..MONITOR_CREDIT {
             let credit = outbox.reserve().await;
-            outbox.push_with(vec![i as u8], credit);
+            credited_frame(&outbox, credit);
         }
     }
 
     #[epics_macros_rs::epics_test]
     async fn an_aborted_producer_releases_the_credit_it_never_spent() {
         let (outbox, _drain) = channel();
-        for i in 0..(MONITOR_CREDIT - 1) {
+        for _ in 0..(MONITOR_CREDIT - 1) {
             let credit = outbox.reserve().await;
-            outbox.push_with(vec![i as u8], credit);
+            credited_frame(&outbox, credit);
         }
         // Reserved, then the task dies before building its frame.
         drop(outbox.reserve().await);
         // The allowance is intact: credit follows frames, not reservations.
         let credit = outbox.reserve().await;
-        outbox.push_with(vec![0xff], credit);
+        credited_frame(&outbox, credit);
         let mut blocked = Box::pin(outbox.reserve());
         assert!(futures_util::poll!(blocked.as_mut()).is_pending());
     }
 
     #[epics_macros_rs::epics_test]
-    async fn push_after_drain_dropped_is_silently_discarded() {
+    async fn a_frame_the_builder_drops_spends_no_credit() {
+        let (outbox, mut drain) = channel();
+        for _ in 0..MONITOR_CREDIT {
+            let credit = outbox.reserve().await;
+            outbox.frame_with(16, 16, credit, |_| None);
+        }
+        assert_eq!(drain.try_next(), None, "nothing was appended");
+        let mut reserve = Box::pin(outbox.reserve());
+        assert!(futures_util::poll!(reserve.as_mut()).is_ready());
+    }
+
+    /// A flush asked of an empty buffer leaves the next frame to wait for
+    /// its own flush, with whatever is appended before it.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn a_flush_of_nothing_does_not_send_the_next_frame_alone() {
+        let (outbox, mut drain) = channel();
+        let frame = |n: u16| CaHeader::new(n).to_bytes().to_vec();
+        let mut next = Box::pin(drain.next());
+        assert!(futures_util::poll!(next.as_mut()).is_pending());
+        outbox.flush();
+        outbox.push(frame(1));
+        assert!(
+            futures_util::poll!(next.as_mut()).is_pending(),
+            "the flush came before the frame"
+        );
+        outbox.push(frame(2));
+        outbox.flush();
+        let std::task::Poll::Ready(batch) = futures_util::poll!(next.as_mut()) else {
+            panic!("the frames' own flush sends them");
+        };
+        assert_eq!(batch.to_vec(), [frame(1), frame(2)].concat());
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn dropping_the_drain_releases_the_credit_it_held() {
         let (outbox, drain) = channel();
+        for _ in 0..MONITOR_CREDIT {
+            let credit = outbox.reserve().await;
+            credited_frame(&outbox, credit);
+        }
         drop(drain);
         // No panic, no observable failure — matches best-effort socket write
-        // to a torn-down circuit.
+        // to a torn-down circuit — and a producer that was owed credit is
+        // not left parked.
         outbox.push(vec![9, 9, 9]);
+        let mut reserve = Box::pin(outbox.reserve());
+        assert!(futures_util::poll!(reserve.as_mut()).is_ready());
     }
 }

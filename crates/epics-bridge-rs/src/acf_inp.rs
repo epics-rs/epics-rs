@@ -97,6 +97,12 @@ impl PolicyPublisher {
         self.first_readings(generation).await;
     }
 
+    /// Whether [`Self::served`] would return at once.
+    #[cfg(feature = "pva-gateway")]
+    pub fn is_served(&self) -> bool {
+        *self.ready.borrow() >= self.feed.borrow().generation || self.feed.is_closed()
+    }
+
     async fn first_readings(&self, generation: u64) {
         let mut ready = self.ready.subscribe();
         tokio::select! {
@@ -369,10 +375,10 @@ impl InpClient for PvaInpClient {
         let on_conn = {
             let sink = sink.clone();
             move |event| match event {
-                MonitorConnEvent::Connected { .. } => {}
                 MonitorConnEvent::Disconnected | MonitorConnEvent::Finished => {
                     sink.post(InpEvent::Disconnected)
                 }
+                _ => {}
             }
         };
         let subscribed = self

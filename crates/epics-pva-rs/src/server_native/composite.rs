@@ -427,6 +427,13 @@ impl ChannelSource for CompositeSource {
         }
     }
 
+    /// The server's SEARCH answer: the OR of every source's own, each asked
+    /// once on the spot, so one still answering claims nothing and keeps no
+    /// later source from claiming.
+    fn claims(&self, name: &[u8], search: &super::SearchContext<'_>) -> bool {
+        self.snapshot().iter().any(|src| src.claims(name, search))
+    }
+
     fn get_introspection(
         &self,
         name: &[u8],
@@ -658,6 +665,38 @@ impl ChannelSource for CompositeSource {
         }
     }
 
+    /// [`Self::read_checked`]'s owner-resolving forward, for the GET reply.
+    fn read_flat_checked(
+        &self,
+        checked: AccessChecked,
+        ctx: crate::server_native::source::ChannelContext,
+    ) -> impl std::future::Future<Output = Option<crate::server_native::source::FlatRead>> + Send
+    {
+        let name = checked.pv_name().clone();
+        let this = self.snapshot();
+        async move {
+            let (src, inner_checked) = Self::resolve_checked(this, &name, &ctx).await?;
+            src.read_flat_checked(inner_checked, ctx).await
+        }
+    }
+
+    /// [`Self::read_flat_checked`] with the owning source's error.
+    fn try_read_flat_checked(
+        &self,
+        checked: AccessChecked,
+        ctx: crate::server_native::source::ChannelContext,
+    ) -> impl std::future::Future<Output = Result<crate::server_native::source::FlatRead, OpError>> + Send
+    {
+        let name = checked.pv_name().clone();
+        let this = self.snapshot();
+        async move {
+            let (src, inner_checked) = Self::resolve_checked(this, &name, &ctx)
+                .await
+                .ok_or_else(OpError::not_found)?;
+            src.try_read_flat_checked(inner_checked, ctx).await
+        }
+    }
+
     fn put_value_checked(
         &self,
         checked: AccessChecked,
@@ -806,7 +845,7 @@ impl ChannelSource for CompositeSource {
         }
     }
 
-    /// Single-seed MONITOR (the server's monitor START dispatch path):
+    /// Single-seed MONITOR (the server's monitor INIT path):
     /// resolve the owning inner source and forward to ITS
     /// `subscribe_seeded`, so a self-seeding inner (the PVA gateway's
     /// cached snapshot, a `SharedPV`'s atomic seed) supplies the
@@ -819,16 +858,16 @@ impl ChannelSource for CompositeSource {
         ctx: crate::server_native::source::ChannelContext,
         opts: crate::server_native::source::MonitorOptions,
     ) -> impl std::future::Future<
-        Output = Option<
-            crate::server_native::source::SubscriptionSeed<
-                crate::server_native::source::MonitorUpdate,
-            >,
+        Output = crate::server_native::source::MonitorOpen<
+            crate::server_native::source::MonitorUpdate,
         >,
     > + Send {
         let name = checked.pv_name().clone();
         let this = self.snapshot();
         async move {
-            let (src, inner_checked) = Self::resolve_checked(this, &name, &ctx).await?;
+            let Some((src, inner_checked)) = Self::resolve_checked(this, &name, &ctx).await else {
+                return Ok(None);
+            };
             src.subscribe_seeded(inner_checked, ctx, opts).await
         }
     }
@@ -840,16 +879,16 @@ impl ChannelSource for CompositeSource {
         ctx: crate::server_native::source::ChannelContext,
         opts: crate::server_native::source::MonitorOptions,
     ) -> impl std::future::Future<
-        Output = Option<
-            crate::server_native::source::SubscriptionSeed<
-                crate::server_native::source::RawMonitorEvent,
-            >,
+        Output = crate::server_native::source::MonitorOpen<
+            crate::server_native::source::RawMonitorEvent,
         >,
     > + Send {
         let name = checked.pv_name().clone();
         let this = self.snapshot();
         async move {
-            let (src, inner_checked) = Self::resolve_checked(this, &name, &ctx).await?;
+            let Some((src, inner_checked)) = Self::resolve_checked(this, &name, &ctx).await else {
+                return Ok(None);
+            };
             src.subscribe_raw_seeded(inner_checked, ctx, opts).await
         }
     }
@@ -1886,6 +1925,56 @@ mod tests {
         );
     }
 
+    /// A source whose SEARCH answer is still to come keeps no later source
+    /// from claiming the name.
+    #[epics_macros_rs::epics_test]
+    async fn a_source_still_answering_leaves_a_later_one_to_claim() {
+        use crate::server_native::search::held::HeldSource;
+        let comp = CompositeSource::new();
+        comp.add_source("held", Arc::new(HeldSource::default()), 0)
+            .unwrap();
+        comp.add_source(
+            "user",
+            Arc::new(PvSrc {
+                name: "HOLD:x",
+                value: 7,
+            }),
+            1,
+        )
+        .unwrap();
+        let requester: std::net::SocketAddr = "10.0.0.5:5076".parse().unwrap();
+        let reactor = crate::test_reactor();
+        let search = super::super::SearchContext::new(requester, &reactor);
+        assert!(<CompositeSource as ChannelSource>::claims(
+            &comp, b"HOLD:x", &search
+        ));
+    }
+
+    /// Awaited, every source's answer is awaited: one still answering is
+    /// waited for, not passed over.
+    #[epics_macros_rs::epics_test]
+    async fn an_awaited_answer_waits_for_a_source_still_answering() {
+        use crate::server_native::search::held::HeldSource;
+        let held = Arc::new(HeldSource::default());
+        let comp = CompositeSource::new();
+        comp.add_source("held", held.clone(), 0).unwrap();
+        let requester: std::net::SocketAddr = "10.0.0.5:5076".parse().unwrap();
+        let release = async {
+            epics_base_rs::runtime::task::yield_now().await;
+            held.release.send_replace(true);
+        };
+        let (from, ()) =
+            futures_util::future::join(comp.searchable_from(b"HOLD:y", requester), release).await;
+        assert!(from);
+        held.release.send_replace(false);
+        let release = async {
+            epics_base_rs::runtime::task::yield_now().await;
+            held.release.send_replace(true);
+        };
+        let (any, ()) = futures_util::future::join(comp.searchable(b"HOLD:y"), release).await;
+        assert!(any);
+    }
+
     /// A front-ordered, non-searchable source that *hosts* a name must
     /// not veto a later source's SEARCH claim for that same name. pvxs
     /// runs `onSearch` on every source and ORs the claims
@@ -2095,5 +2184,129 @@ mod tests {
             !comp.has_pv(b"REC.NOACCESS").await,
             "the CREATE gate must still refuse the advertised name"
         );
+    }
+
+    /// The GET reply's read carries the owning source's error through the
+    /// composite and a `DynSource`, a read the owner does not make is not
+    /// found, and so is a name no source serves.
+    #[epics_macros_rs::epics_test]
+    async fn a_get_carries_its_owners_error() {
+        use crate::proto::Status;
+        use crate::server_native::source::ChannelContext;
+        use epics_base_rs::server::access_security::AccessGate;
+
+        /// Serves `name`, reading it as `read` says.
+        struct ReadSrc {
+            name: &'static str,
+            read: Option<OpError>,
+        }
+        impl ChannelSource for ReadSrc {
+            fn list_pvs(&self) -> Vec<RecordName> {
+                vec![RecordName::from(self.name)]
+            }
+            fn has_pv(&self, name: &[u8]) -> impl std::future::Future<Output = bool> + Send {
+                let served = name == self.name.as_bytes();
+                async move { served }
+            }
+            fn get_introspection(
+                &self,
+                _: &[u8],
+            ) -> impl std::future::Future<Output = Option<FieldDesc>> + Send {
+                async { None }
+            }
+            fn get_value(
+                &self,
+                _: &[u8],
+            ) -> impl std::future::Future<Output = Option<PvField>> + Send {
+                async { None }
+            }
+            fn put_value(
+                &self,
+                _: &[u8],
+                _: PvField,
+            ) -> impl std::future::Future<Output = Result<(), OpError>> + Send {
+                async { Ok(()) }
+            }
+            fn is_writable(&self, _: &[u8]) -> impl std::future::Future<Output = bool> + Send {
+                async { false }
+            }
+            fn subscribe(
+                &self,
+                _: &[u8],
+            ) -> impl std::future::Future<Output = Option<MonitorStream<PvField>>> + Send
+            {
+                async { None }
+            }
+            fn try_read_flat_checked(
+                &self,
+                checked: AccessChecked,
+                ctx: ChannelContext,
+            ) -> impl std::future::Future<
+                Output = Result<crate::server_native::source::FlatRead, OpError>,
+            > + Send {
+                let failure = self.read.clone();
+                async move {
+                    match failure {
+                        Some(e) => Err(e),
+                        None => self
+                            .read_flat_checked(checked, ctx)
+                            .await
+                            .ok_or_else(OpError::not_found),
+                    }
+                }
+            }
+        }
+
+        let refused = OpError::remote(Status::error("upstream refused".to_string()));
+        let comp = CompositeSource::new();
+        for (label, src) in [
+            (
+                "value",
+                Arc::new(PvSrc {
+                    name: "VAL",
+                    value: 7,
+                }) as DynSource,
+            ),
+            (
+                "failing",
+                Arc::new(ReadSrc {
+                    name: "FAIL",
+                    read: Some(refused.clone()),
+                }),
+            ),
+            (
+                "missing",
+                Arc::new(ReadSrc {
+                    name: "MISS",
+                    read: None,
+                }),
+            ),
+        ] {
+            comp.add_source(label, src, 0).unwrap();
+        }
+        let ctx = ChannelContext {
+            peer: "127.0.0.1:5075".parse().unwrap(),
+            creds: Arc::new(crate::server_native::config::ClientCredentials {
+                account: "alice".into(),
+                method: "ca".into(),
+                host: "h".into(),
+                authority: String::new(),
+                roles: Vec::new(),
+            }),
+            pv_request: None,
+            log: Default::default(),
+        };
+        let get = |name: &'static str| {
+            let (comp, ctx) = (&comp, ctx.clone());
+            async move {
+                let checked = AccessGate::open().check(name, "h", "alice", "ca", "").await;
+                comp.try_read_flat_checked(checked, ctx).await.err()
+            }
+        };
+
+        assert_eq!(get("VAL").await, None);
+        assert_eq!(get("FAIL").await, Some(refused));
+        assert_eq!(get("MISS").await, Some(OpError::not_found()));
+        assert_eq!(get("NONE").await, Some(OpError::not_found()));
     }
 }

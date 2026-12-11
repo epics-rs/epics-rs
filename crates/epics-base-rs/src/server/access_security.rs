@@ -36,6 +36,7 @@ pub struct AccessChecked {
     /// (`asLibRoutines.c:1048`); put-logging listeners consult it
     /// to honour `TRAPWRITE` / `NOTRAPWRITE`.
     rule_was_trap: bool,
+    acl_version: u64,
     // Private nominal type; external crates cannot construct
     // `AccessSeal` and therefore cannot fabricate `AccessChecked`
     // via struct literal.
@@ -74,6 +75,12 @@ impl AccessChecked {
     /// [`TrapWriteMessage::rule_was_trap`] from this value.
     pub fn rule_was_trap(&self) -> bool {
         self.rule_was_trap
+    }
+
+    /// The gate's [`AccessGate::acl_version`] as the check began: a gate
+    /// standing at another version now may have changed the policy since.
+    pub fn acl_version(&self) -> u64 {
+        self.acl_version
     }
 }
 
@@ -1137,6 +1144,7 @@ impl AccessGate {
         authority: &str,
     ) -> AccessChecked {
         let pv_name = pv_name.into();
+        let acl_version = self.acl_version();
         // An `Open` gate and an unattached ACF cell both grant
         // `ReadWrite`; neither resolved through an ACF rule, so the
         // trap mask is `false` (no `TRAPWRITE` rule applied).
@@ -1149,7 +1157,6 @@ impl AccessGate {
                         // See the [`Self::check_cache`] field doc: snapshot
                         // every stamp BEFORE the compute so a change racing
                         // it invalidates the entry instead of being lost.
-                        let acl_version = self.acl_version();
                         let asg_generation = asg_change_generation();
                         let cfg_ident = std::sync::Arc::as_ptr(&cfg) as usize;
                         let key = CheckKey {
@@ -1169,6 +1176,7 @@ impl AccessGate {
                                 pv_name,
                                 level: hit.level,
                                 rule_was_trap: hit.rule_was_trap,
+                                acl_version,
                                 _seal: AccessSeal,
                             };
                         }
@@ -1205,6 +1213,7 @@ impl AccessGate {
             pv_name,
             level,
             rule_was_trap,
+            acl_version,
             _seal: AccessSeal,
         }
     }

@@ -43,7 +43,7 @@ use super::decode::{
     decode_op_response,
 };
 use super::monitor_queue::DeliveryTask;
-use super::server_conn::{Reply, ServerConn};
+use super::server_conn::{CircuitId, Reply, ServerConn};
 
 /// Decode a one-shot GET/PUT/RPC op-response frame, closing the virtual
 /// circuit on a wire-decode fault.
@@ -473,6 +473,17 @@ pub async fn op_get(
     op_get_inner(channel, fields, None, op_timeout)
         .await
         .map(|r| (Arc::unwrap_or_clone(r.desc), r.value))
+}
+
+/// [`op_get`] for a caller that keeps only the value, which leaves the op's
+/// shared descriptor uncopied.
+pub(crate) async fn op_get_value(
+    channel: &Arc<Channel>,
+    op_timeout: Duration,
+) -> PvaResult<PvField> {
+    op_get_inner(channel, &[], None, op_timeout)
+        .await
+        .map(|r| r.value)
 }
 
 /// [`op_get`] keeping the reply's marked leaves — for a caller that
@@ -2301,13 +2312,24 @@ impl Default for MonitorEventMask {
 /// pvxs shape: `pvaLinkChannel` drives its connected/disconnected state from
 /// the monitor's event stream and its `catch(client::Disconnect&)` branch
 /// (`pvxs/ioc/pvalink_channel.cpp:335-373`), never from a subscription call returning.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MonitorConnEvent {
     /// The subscription's channel reached Active and its INIT is going out,
     /// unanswered, as in pvxs (`clientmon.cpp:362-377`). Fires once per
     /// connect cycle, carrying the server endpoint (pvxs
-    /// `tools/monitor.cpp:152`).
-    Connected { peer: std::net::SocketAddr },
+    /// `tools/monitor.cpp:152`) and the circuit to it, which pvxs does not
+    /// report: a reconnect on the circuit it had keeps it.
+    Connected {
+        peer: std::net::SocketAddr,
+        circuit: CircuitId,
+    },
+    /// The server answered this cycle's INIT with success: its updates, or
+    /// its end, follow, every update of the cycle under `introspection`, the
+    /// type the INIT carried. pvxs calls `onInit` here with that type, before
+    /// it starts the subscription (`clientmon.cpp:634-650`). A refused INIT,
+    /// or one ending the stream with no type, ends the subscription without it.
+    Initialized { introspection: Arc<FieldDesc> },
     /// The subscription left Active without a clean end-of-stream: the
     /// circuit died (an invalid MONITOR frame resets it), the channel
     /// closed, or the loop hit a remote error. The loop re-subscribes
@@ -2357,6 +2379,8 @@ impl MonitorTermination {
 ///
 /// * `Connected` is emitted only from the disconnected state, so a
 ///   reconnect cycle cannot double-announce;
+/// * `Initialized` is emitted only while connected, so it falls between a
+///   `Connected` and its departure;
 /// * exactly one of `Disconnected` / `Finished` is emitted per `Connected`,
 ///   so a consumer that treats either as "the upstream is gone" can neither
 ///   miss an outage nor see a phantom one.
@@ -2376,13 +2400,24 @@ impl<C: FnMut(MonitorConnEvent)> ConnEventOwner<C> {
         }
     }
 
-    /// The subscription became active on `peer`.
-    fn enter_connected(&mut self, peer: std::net::SocketAddr) {
+    /// The server accepted the INIT of the active subscription, which
+    /// carried `introspection`.
+    fn initialized(&mut self, introspection: Arc<FieldDesc>) {
+        if self.connected {
+            (self.callback)(MonitorConnEvent::Initialized { introspection });
+        }
+    }
+
+    /// The subscription became active on `server`.
+    fn enter_connected(&mut self, server: &ServerConn) {
         if self.connected {
             return;
         }
         self.connected = true;
-        (self.callback)(MonitorConnEvent::Connected { peer });
+        (self.callback)(MonitorConnEvent::Connected {
+            peer: server.addr,
+            circuit: server.id(),
+        });
     }
 
     /// The subscription left Active for any reason other than a clean
@@ -3045,31 +3080,22 @@ trait MonitorCycle {
     /// Names the subscription kind in the session's debug lines.
     const LABEL: &'static str;
 
-    /// One INIT / START / frames cycle on `server`.
+    /// One INIT / START / frames cycle on `server`, whose fence tells `end`
+    /// an end it hands on.
     fn run<'a>(
         &'a mut self,
         server: Arc<ServerConn>,
         sid: u32,
         on: &'a DeliveryTask,
         state: Option<Arc<SubscriptionState>>,
+        end: &CycleEnd,
     ) -> impl std::future::Future<Output = Result<Finish, MonitorEnd>> + Send + 'a;
 
-    /// The cycle about to run is active on `peer`.
-    fn connected(&mut self, peer: std::net::SocketAddr);
+    /// The cycle about to run is active on `server`.
+    fn connected(&mut self, server: &ServerConn);
 
-    /// The server ended the stream cleanly, on the reply `at`; the session
-    /// ends `Ok`.
-    fn finished(&mut self, at: Finish);
-
-    /// The subscription left Active: cancelled, or the circuit was lost.
-    fn disconnected(&mut self);
-
-    /// The subscription ended with the error the session returns. A handle
-    /// consumer is forbidden to read the termination as a connection state
-    /// (`MonitorTermination`), so a handle kind announces the departure from
-    /// Active here or it is announced nowhere; an `op_monitor_events` caller
-    /// receives the error in-band, as the future itself resolves `Err`.
-    fn failed(&mut self);
+    /// What the subscriber is told of the cycle about to run's end.
+    fn end(&self) -> CycleEnd;
 }
 
 /// Drives one monitor subscription across connections: resubscribe after a
@@ -3110,19 +3136,14 @@ where
         {
             return Ok(());
         }
-        cycle.connected(server.addr);
-        match cycle.run(server, sid, &on, state.clone()).await {
-            Ok(at) => {
-                cycle.finished(at);
-                return Ok(());
-            }
-            Err(MonitorEnd::ChannelClosed) => {
-                cycle.disconnected();
-                return Ok(());
-            }
+        cycle.connected(&server);
+        let end = cycle.end();
+        let ended = cycle.run(server, sid, &on, state.clone(), &end).await;
+        end.tell(&ended);
+        match ended {
+            Ok(_) | Err(MonitorEnd::ChannelClosed) => return Ok(()),
             Err(MonitorEnd::ConnectionLost) => {
                 debug!(pv = %channel.pv_name, "{} lost connection; will retry", M::LABEL);
-                cycle.disconnected();
                 let pause = epics_base_rs::runtime::task::sleep(Duration::from_millis(200));
                 if until_cancelled(&channel, &state, pause).await.is_none() {
                     return Ok(());
@@ -3131,12 +3152,56 @@ where
             // The only error that ends the subscription: pvxs `RemoteError`
             // sets it Done (`clientmon.cpp:612-614`); an invalid frame took the
             // lost-circuit arm above.
-            Err(MonitorEnd::Remote(e)) => {
-                cycle.failed();
-                return Err(e);
-            }
+            Err(MonitorEnd::Remote(e)) => return Err(e),
         }
     }
+}
+
+/// A subscriber's callback, shared by its session, which runs it with the
+/// subscription's transitions, and each cycle's [`Running`] step, which runs
+/// it with the updates; both run on the client's callback thread.
+type Shared<F> = Arc<parking_lot::Mutex<F>>;
+
+fn shared<F>(callback: F) -> Shared<F> {
+    Arc::new(parking_lot::Mutex::new(callback))
+}
+
+type TellEnd = Box<dyn FnOnce(&Result<Finish, MonitorEnd>) + Send>;
+
+/// A cycle's end, told its subscriber once: by the fence for an end it hands
+/// on, in wire order with the updates and replies around it, as pvxs queues
+/// `Finished()` or the disconnect on its loop; by the session otherwise.
+#[derive(Clone)]
+struct CycleEnd(Shared<Option<TellEnd>>);
+
+impl CycleEnd {
+    fn new(tell: impl FnOnce(&Result<Finish, MonitorEnd>) + Send + 'static) -> Self {
+        Self(shared(Some(Box::new(tell))))
+    }
+
+    fn tell(&self, end: &Result<Finish, MonitorEnd>) {
+        let tell = self.0.lock().take();
+        if let Some(tell) = tell {
+            tell(end);
+        }
+    }
+}
+
+/// A handle kind's end: Finished for a clean one, else Disconnected, a remote
+/// error included, since a handle consumer reads no connection state from
+/// its `MonitorTermination`.
+fn conn_end<C>(conn: &Shared<ConnEventOwner<C>>) -> CycleEnd
+where
+    C: FnMut(MonitorConnEvent) + Send + 'static,
+{
+    let conn = Arc::clone(conn);
+    CycleEnd::new(move |end| {
+        let mut conn = conn.lock();
+        match end {
+            Ok(_) => conn.leave_finished(),
+            Err(_) => conn.leave_disconnected(),
+        }
+    })
 }
 
 /// A raw-frames subscription: each update's body is relayed undecoded.
@@ -3144,14 +3209,14 @@ struct RawCycle<F, C> {
     fields: Vec<String>,
     pv_request: Option<PvField>,
     flow: MonitorFlow,
-    callback: F,
-    conn: ConnEventOwner<C>,
+    callback: Shared<F>,
+    conn: Shared<ConnEventOwner<C>>,
 }
 
 impl<F, C> MonitorCycle for RawCycle<F, C>
 where
-    F: FnMut(&Arc<FieldDesc>, bytes::Bytes, ByteOrder) + Send,
-    C: FnMut(MonitorConnEvent) + Send,
+    F: FnMut(&Arc<FieldDesc>, bytes::Bytes, ByteOrder) + Send + 'static,
+    C: FnMut(MonitorConnEvent) + Send + 'static,
 {
     const LABEL: &'static str = "raw monitor";
 
@@ -3161,7 +3226,13 @@ where
         sid: u32,
         on: &'a DeliveryTask,
         state: Option<Arc<SubscriptionState>>,
+        end: &CycleEnd,
     ) -> impl std::future::Future<Output = Result<Finish, MonitorEnd>> + Send + 'a {
+        let callback = Arc::clone(&self.callback);
+        let relay = move |intro: &Arc<FieldDesc>, body: bytes::Bytes, order: ByteOrder| {
+            (callback.lock())(intro, body, order)
+        };
+        let conn = Arc::clone(&self.conn);
         run_raw_monitor_loop(
             server,
             sid,
@@ -3169,27 +3240,21 @@ where
             self.pv_request.as_ref(),
             self.flow,
             Deliver {
-                callback: &mut self.callback,
+                callback: relay,
+                initialized: move |introspection| conn.lock().initialized(introspection),
+                end: end.clone(),
                 on,
             },
             state,
         )
     }
 
-    fn connected(&mut self, peer: std::net::SocketAddr) {
-        self.conn.enter_connected(peer);
+    fn connected(&mut self, server: &ServerConn) {
+        self.conn.lock().enter_connected(server);
     }
 
-    fn finished(&mut self, _: Finish) {
-        self.conn.leave_finished();
-    }
-
-    fn disconnected(&mut self) {
-        self.conn.leave_disconnected();
-    }
-
-    fn failed(&mut self) {
-        self.conn.leave_disconnected();
+    fn end(&self) -> CycleEnd {
+        conn_end(&self.conn)
     }
 }
 
@@ -3198,14 +3263,14 @@ struct TypedCycle<F, C> {
     fields: Vec<String>,
     request: Option<Box<dyn EncodePvRequest>>,
     flow: MonitorFlow,
-    callback: F,
-    conn: ConnEventOwner<C>,
+    callback: Shared<F>,
+    conn: Shared<ConnEventOwner<C>>,
 }
 
 impl<F, C> MonitorCycle for TypedCycle<F, C>
 where
-    F: FnMut(&FieldDesc, &PvField) + Send,
-    C: FnMut(MonitorConnEvent) + Send,
+    F: FnMut(&FieldDesc, &PvField) + Send + 'static,
+    C: FnMut(MonitorConnEvent) + Send + 'static,
 {
     const LABEL: &'static str = "monitor";
 
@@ -3215,18 +3280,17 @@ where
         sid: u32,
         on: &'a DeliveryTask,
         state: Option<Arc<SubscriptionState>>,
+        end: &CycleEnd,
     ) -> impl std::future::Future<Output = Result<Finish, MonitorEnd>> + Send + 'a {
-        let callback = &mut self.callback;
+        let callback = Arc::clone(&self.callback);
         // Adapt the public `FnMut(&FieldDesc, &PvField)` callback to the inner
         // loop's marked-set-carrying signature; these whole-PV / raw / handle
         // monitor APIs deliver the merged value and do not surface the
         // changed set.
-        let adapter =
-            move |intro: &Arc<FieldDesc>,
-                  value: PvField,
-                  _marked: Option<std::collections::HashSet<String>>| {
-                callback(intro, &value)
-            };
+        let adapter = move |intro: &Arc<FieldDesc>, value: &PvField, _: UpdateMarks<'_>| {
+            (callback.lock())(intro, value)
+        };
+        let conn = Arc::clone(&self.conn);
         run_monitor_loop(
             server,
             sid,
@@ -3235,26 +3299,20 @@ where
             self.flow,
             Deliver {
                 callback: adapter,
+                initialized: move |introspection| conn.lock().initialized(introspection),
+                end: end.clone(),
                 on,
             },
             state,
         )
     }
 
-    fn connected(&mut self, peer: std::net::SocketAddr) {
-        self.conn.enter_connected(peer);
+    fn connected(&mut self, server: &ServerConn) {
+        self.conn.lock().enter_connected(server);
     }
 
-    fn finished(&mut self, _: Finish) {
-        self.conn.leave_finished();
-    }
-
-    fn disconnected(&mut self) {
-        self.conn.leave_disconnected();
-    }
-
-    fn failed(&mut self) {
-        self.conn.leave_disconnected();
+    fn end(&self) -> CycleEnd {
+        conn_end(&self.conn)
     }
 }
 
@@ -3265,12 +3323,12 @@ struct EventsCycle<F> {
     request: Option<Box<dyn EncodePvRequest>>,
     flow: MonitorFlow,
     mask: MonitorEventMask,
-    callback: F,
+    callback: Shared<F>,
 }
 
 impl<F> MonitorCycle for EventsCycle<F>
 where
-    F: FnMut(MonitorEvent) + Send,
+    F: FnMut(MonitorEvent) + Send + 'static,
 {
     const LABEL: &'static str = "monitor";
 
@@ -3280,15 +3338,14 @@ where
         sid: u32,
         on: &'a DeliveryTask,
         state: Option<Arc<SubscriptionState>>,
+        end: &CycleEnd,
     ) -> impl std::future::Future<Output = Result<Finish, MonitorEnd>> + Send + 'a {
-        let callback = &mut self.callback;
-        let data = move |intro: &Arc<FieldDesc>,
-                         value: PvField,
-                         marked: Option<std::collections::HashSet<String>>| {
-            callback(MonitorEvent::Data {
+        let callback = Arc::clone(&self.callback);
+        let data = move |intro: &Arc<FieldDesc>, value: &PvField, marks: UpdateMarks<'_>| {
+            (callback.lock())(MonitorEvent::Data {
                 intro: Arc::clone(intro),
-                value,
-                marked,
+                value: value.clone(),
+                marked: marks.paths(),
             });
         };
         run_monitor_loop(
@@ -3297,33 +3354,39 @@ where
             &[],
             self.request.as_deref(),
             self.flow,
-            Deliver { callback: data, on },
+            Deliver {
+                callback: data,
+                initialized: |_| {},
+                end: end.clone(),
+                on,
+            },
             state,
         )
     }
 
-    fn connected(&mut self, peer: std::net::SocketAddr) {
+    fn connected(&mut self, server: &ServerConn) {
         if !self.mask.mask_connected {
-            (self.callback)(MonitorEvent::Connected { peer });
+            (self.callback.lock())(MonitorEvent::Connected { peer: server.addr });
         }
     }
 
-    fn finished(&mut self, at: Finish) {
-        // pvxs pushes `Finished()` on a clean end-of-stream past INIT whatever
-        // `maskDiscon` says (clientmon.cpp:409, :719-724), and none for a
-        // FINISH on the INIT reply (:677-681).
-        if let Finish::InStream = at {
-            (self.callback)(MonitorEvent::Finished);
-        }
+    fn end(&self) -> CycleEnd {
+        let (callback, mask) = (Arc::clone(&self.callback), self.mask);
+        CycleEnd::new(move |end| match end {
+            // pvxs pushes `Finished()` on a clean end-of-stream past INIT
+            // whatever `maskDiscon` says (clientmon.cpp:409, :719-724), and
+            // none for a FINISH on the INIT reply (:677-681).
+            Ok(Finish::InStream) => (callback.lock())(MonitorEvent::Finished),
+            Err(MonitorEnd::ChannelClosed | MonitorEnd::ConnectionLost)
+                if !mask.mask_disconnected =>
+            {
+                (callback.lock())(MonitorEvent::Disconnected)
+            }
+            // A remote error reaches the caller in-band, as the future
+            // resolves `Err`.
+            _ => {}
+        })
     }
-
-    fn disconnected(&mut self) {
-        if !self.mask.mask_disconnected {
-            (self.callback)(MonitorEvent::Disconnected);
-        }
-    }
-
-    fn failed(&mut self) {}
 }
 
 /// Raw-frame monitor entry: like [`op_monitor`] but the
@@ -3375,8 +3438,8 @@ where
                 fields: fields_owned,
                 pv_request: None,
                 flow: MonitorFlow::window(pipeline_size),
-                callback,
-                conn: ConnEventOwner::unobserved(),
+                callback: shared(callback),
+                conn: shared(ConnEventOwner::unobserved()),
             },
         )
     })
@@ -3495,9 +3558,9 @@ where
                 fields: fields_owned,
                 pv_request,
                 flow,
-                callback,
+                callback: shared(callback),
                 // Single owner of this subscription's connection-state transitions.
-                conn: ConnEventOwner::new(on_conn),
+                conn: shared(ConnEventOwner::new(on_conn)),
             },
         )
     })?;
@@ -3508,26 +3571,36 @@ where
     })
 }
 
-/// A drain loop's callback, with the proof that it runs on a client-owned
-/// task, where a frame may hold its delivery turn through the callback.
-struct Deliver<'a, F> {
+/// A cycle's update callback, with the client's callback thread its
+/// circuit's fence runs it on.
+struct Deliver<'a, F, I> {
     callback: F,
+    /// Called once the server accepts the cycle's INIT, before its START,
+    /// with the type it carried.
+    initialized: I,
+    end: CycleEnd,
     on: &'a DeliveryTask,
 }
 
-fn run_raw_monitor_loop<F>(
+fn run_raw_monitor_loop<F, I>(
     server: Arc<super::server_conn::ServerConn>,
     sid: u32,
     fields: &[String],
     pv_request: Option<&PvField>,
     flow: MonitorFlow,
-    deliver: Deliver<'_, F>,
+    deliver: Deliver<'_, F, I>,
     state: Option<Arc<SubscriptionState>>,
 ) -> impl std::future::Future<Output = Result<Finish, MonitorEnd>>
 where
-    F: FnMut(&Arc<FieldDesc>, bytes::Bytes, ByteOrder) + Send,
+    F: FnMut(&Arc<FieldDesc>, bytes::Bytes, ByteOrder) + Send + 'static,
+    I: FnOnce(Arc<FieldDesc>) + Send,
 {
-    let Deliver { callback, on } = deliver;
+    let Deliver {
+        callback,
+        initialized,
+        end,
+        on,
+    } = deliver;
     let order = server.byte_order();
     let big_endian = matches!(order, ByteOrder::Big);
     // Flow control and the wire request share one origin. A caller-
@@ -3575,7 +3648,11 @@ where
         flow,
         on,
         state,
-        RawFrameSink { callback },
+        MonitorSinks {
+            frames: RawFrameSink { callback },
+            initialized,
+            end,
+        },
     )
 }
 
@@ -3587,6 +3664,15 @@ enum FrameStep {
     Delivered { srv_squash: bool, last: bool },
     /// The subscription ended, already routed through the teardown owner.
     End(Result<Finish, MonitorEnd>),
+}
+
+/// What [`run_monitor_engine`] hands a cycle's answers to: `initialized` once
+/// the server accepts the INIT, on the cycle's own task; `frames` from START
+/// on, and `end` an end there, on the circuit's fence.
+struct MonitorSinks<S, I> {
+    frames: S,
+    initialized: I,
+    end: CycleEnd,
 }
 
 /// The per-frame classify-and-deliver step: the only part of a MONITOR cycle
@@ -3668,21 +3754,19 @@ where
     }
 }
 
-/// Decodes each update and merges it over the previous one.
+/// Decodes each update into the subscription's complete value.
 struct TypedFrameSink<F> {
     callback: F,
-    // pvxs cc5d382: track the most-recently-delivered "complete"
-    // value so partial updates (bitset with only some fields marked)
-    // can be merged with prior state before the user callback runs.
-    // Without this, unmarked leaves would land at the consumer as
-    // zero-filled defaults — sparse delta semantics — which loses
-    // the cumulative state pvxs guarantees.
-    prior: Option<PvField>,
+    /// The value every update of this cycle decodes into, so unmarked leaves
+    /// keep what earlier updates set (pvxs cc5d382 "complete" updates, kept
+    /// by `cache_sync` into the subscription's prototype). `None` until the
+    /// cycle's first update.
+    value: Option<PvField>,
 }
 
 impl<F> FrameSink for TypedFrameSink<F>
 where
-    F: FnMut(&Arc<FieldDesc>, PvField, Option<std::collections::HashSet<String>>) + Send,
+    F: FnMut(&Arc<FieldDesc>, &PvField, UpdateMarks<'_>) + Send,
 {
     #[inline]
     fn on_frame(
@@ -3693,63 +3777,59 @@ where
         td: &MonitorTeardown<'_>,
     ) -> Result<FrameStep, PvaError> {
         let intro: &FieldDesc = shared;
-        // Decode DATA with no shared cache. The reader side
+        let first = self.value.is_none();
+        let value = self
+            .value
+            .get_or_insert_with(|| crate::pvdata::encode::default_value_for(intro));
+        // Decode with no shared cache. The reader side
         // (`flatten_type_cache_markers`) has already flattened every
         // `0xFD`/`0xFE` type-cache marker — both the INIT descriptor and
         // any `any`/`variant` value markers — into a single self-contained
         // frame in wire order, so this DATA frame embeds its own inline types
         // and needs no connection-level registry to resolve.
-        match decode_op_response(frame, Some(intro)) {
-            Ok(OpResponse::Data(d)) => {
-                // a non-empty overrun bitset means the server
-                // coalesced updates because we fell behind. Capture it
-                // before `d.value` is moved below.
-                let srv_squash = !d.overrun.is_empty();
-                // A FINISH frame that carried a trailing update decodes as
-                // DATA with the final bit still set. pvxs queues that update
-                // and then appends the `Finished()` marker
-                // (`clientmon.cpp:557-566,715-724`): the subscriber sees the
-                // last value, then end-of-stream.
-                let last = d.subcmd & 0x10 != 0;
+        match crate::decode::decode_monitor_frame_into(frame, intro, value) {
+            Ok(crate::decode::MonitorFrame::Update {
+                changed,
+                overrun,
+                last,
+            }) => {
                 // pvxs renders a monitor delta from the update's own changed
                 // set (`Value::imarked()`, datafmt.cpp:112-120). The first
                 // post of a connect cycle is a complete snapshot with no
-                // prior to delta against, so surface marked=None (every leaf
+                // prior to delta against, so it marks nothing (every leaf
                 // shown); later posts carry only the server-marked changed
                 // leaves. A non-structure top has no addressable leaves —
-                // the value itself is the datum, always shown — so leave it
-                // None too (the delta formatter hides a struct-less top when
-                // a marked subset is supplied). Resolve before `d.value`
-                // moves; `d.changed` is still borrowable afterwards.
-                let marked = if self.prior.is_some() && matches!(intro, FieldDesc::Structure { .. })
-                {
-                    Some(changed_bitset_to_marked_paths(intro, &d.changed))
-                } else {
-                    None
+                // the value itself is the datum, always shown — so it marks
+                // nothing either (the delta formatter hides a struct-less top
+                // when a marked subset is supplied).
+                let delta = !first && matches!(intro, FieldDesc::Structure { .. });
+                let marks = UpdateMarks {
+                    intro,
+                    changed: delta.then_some(&changed),
                 };
-                let value = if let Some(prev) = self.prior.as_ref() {
-                    crate::pvdata::encode::fill_unmarked_from_prior(
-                        intro, &d.changed, 0, d.value, prev,
-                    )
-                } else {
-                    d.value
-                };
-                self.prior = Some(value.clone());
-                (self.callback)(shared, value, marked);
-                Ok(FrameStep::Delivered { srv_squash, last })
+                (self.callback)(shared, value, marks);
+                // A non-empty overrun bitset means the server coalesced
+                // updates because we fell behind. An update riding on a
+                // FINISH is queued ahead of the `Finished()` marker
+                // (`clientmon.cpp:557-566,715-724`): the subscriber sees the
+                // last value, then end-of-stream.
+                Ok(FrameStep::Delivered {
+                    srv_squash: !overrun.is_empty(),
+                    last,
+                })
             }
-            Ok(OpResponse::Status(s)) => {
-                if s.status.is_success() {
+            Ok(crate::decode::MonitorFrame::Finish(status)) => {
+                if status.is_success() {
                     return Ok(FrameStep::End(td.finished(Finish::InStream)));
                 }
                 // A non-success Status on a well-formed frame is data, not a
                 // wire fault: pvxs delivers it as a per-subscription
                 // `RemoteError` and keeps the circuit (clientmon.cpp:612-614).
-                Ok(FrameStep::End(Err(
-                    td.remote(PvaError::RemoteError(s.status))
-                )))
+                Ok(FrameStep::End(
+                    Err(td.remote(PvaError::RemoteError(status))),
+                ))
             }
-            Ok(OpResponse::Init(_)) => {
+            Ok(crate::decode::MonitorFrame::Init) => {
                 // A second INIT while the monitor is already Running is a
                 // state-machine violation. pvxs accepts only Creating+INIT,
                 // Idle+non-INIT, or Running+non-INIT, and resets the
@@ -3784,18 +3864,24 @@ where
 /// One MONITOR subscription cycle on one connection: INIT, START, then the
 /// frame loop, with the per-frame step supplied by `sink`. The typed and raw
 /// paths share it, so a lifecycle rule lands on both at once.
-async fn run_monitor_engine<S>(
+async fn run_monitor_engine<S, I>(
     server: Arc<super::server_conn::ServerConn>,
     sid: u32,
     pv_req: std::borrow::Cow<'_, [u8]>,
     flow: MonitorFlow,
     on: &DeliveryTask,
     state: Option<Arc<SubscriptionState>>,
-    mut sink: S,
+    sinks: MonitorSinks<S, I>,
 ) -> Result<Finish, MonitorEnd>
 where
-    S: FrameSink + Send,
+    S: FrameSink + Send + 'static,
+    I: FnOnce(Arc<FieldDesc>) + Send,
 {
+    let MonitorSinks {
+        frames: sink,
+        initialized,
+        end,
+    } = sinks;
     let order = server.byte_order();
     let codec = PvaCodec {
         big_endian: matches!(order, ByteOrder::Big),
@@ -3873,10 +3959,16 @@ where
         let e = PvaError::RemoteError(init.status);
         return Err(if last { td.remote(e) } else { td.refused(e) });
     }
+    let intro = reply_type(init.introspection, "MONITOR");
     if last {
+        // pvxs hands `onInit` an empty prototype for a NULL type; there is
+        // no type to tell here.
+        if let Ok(d) = intro {
+            initialized(Arc::new(d));
+        }
         return td.finished(Finish::AtInit);
     }
-    let intro = match reply_type(init.introspection, "MONITOR") {
+    let intro = match intro {
         Ok(d) => Arc::new(d),
         Err(e) => return Err(td.refused(e)),
     };
@@ -3889,6 +3981,31 @@ where
         .as_ref()
         .map_or_else(Arc::default, |s| s.counters.clone());
     stream.arm(intro.clone(), counters);
+    initialized(intro.clone());
+    // From START on, the circuit's fence hands each update to this step on
+    // the client's callback thread; attached first, so none can arrive
+    // before it.
+    let (landed, mut ended) = tokio::sync::oneshot::channel();
+    stream.attach(
+        Box::new(Running {
+            sink,
+            intro,
+            order,
+            codec,
+            op: Arc::clone(&op),
+            state: state.clone(),
+            ack_at: flow.ack_at,
+            // A failed ACK means the channel or circuit is ending, which
+            // closes the stream: the updates already read are still
+            // delivered, ahead of the end read after them
+            // (`clientmon.cpp:409-421`, `:743-747`).
+            acking: flow.pipeline,
+            events_since_ack: 0,
+            end,
+            landed: Some(landed),
+        }),
+        on,
+    );
     // START with pipeline ack window — unless the handle was paused
     // before this cycle, which leaves the op Idle for resume() to start.
     // The op is published to pause()/resume() and teardown() in one step.
@@ -3912,82 +4029,176 @@ where
         Ok(false) => return Err(td.cancelled()),
         Err(_) => return Err(td.lost()),
     }
-    let mut events_since_ack: u32 = 0;
-    // A failed ACK means the channel or circuit is ending, which closes the
-    // stream: the updates already read are still delivered, ahead of the
-    // end read after them (`clientmon.cpp:409-421`, `:743-747`).
-    let mut acking = flow.pipeline;
-    loop {
-        // Honour stop() — caller dropped the handle or called
-        // stop_sync().
-        let (frame, delivered) = match &state {
-            // Handle present: race the next frame against an explicit
-            // cancel so a stop issued while no server data is arriving
-            // wakes the loop immediately instead of parking forever on an
-            // idle monitor. pvxs wakes the worker the same way — `_cancel`
-            // runs through `loop.tryInvoke` (clientmon.cpp:810-824).
-            Some(s) => {
-                if s.stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Err(td.cancelled());
-                }
-                tokio::select! {
-                    biased;
-                    _ = s.cancel.notified() => {
-                        // The handle's teardown may already have ended the
-                        // op; `MonitorOp::cancel` ends it once, so both
-                        // orders send the one DESTROY.
-                        return Err(td.cancelled());
-                    }
-                    f = stream.recv_in_turn(on) => match f {
-                        Some(f) => f,
-                        None => return Err(td.lost()),
-                    },
-                }
-            }
-            // No handle: nothing can cancel this loop, so just await the
-            // next frame.
-            None => match stream.recv_in_turn(on).await {
-                Some(f) => f,
-                None => return Err(td.lost()),
-            },
+    // Handle present: race the cycle's end against an explicit cancel so
+    // a stop issued while no server data is arriving ends the cycle
+    // immediately instead of parking forever on an idle monitor. pvxs
+    // wakes the worker the same way — `_cancel` runs through
+    // `loop.tryInvoke` (clientmon.cpp:810-824). The handle's teardown may
+    // already have ended the op; `MonitorOp::cancel` ends it once, so both
+    // orders send the one DESTROY.
+    let stopped = async {
+        match &state {
+            Some(s) if !s.stop.load(Ordering::Relaxed) => s.cancel.notified().await,
+            Some(_) => {}
+            None => std::future::pending().await,
+        }
+    };
+    let landed = tokio::select! {
+        biased;
+        () = stopped => None,
+        landed = &mut ended => Some(landed),
+    };
+    let ended = match landed {
+        Some(landed) => landed,
+        None => {
+            stream.cancel();
+            ended.await
+        }
+    };
+    match ended {
+        Ok(Ended::Cycle(end)) => end,
+        // The callback panicked on the fence's task; raise it in this
+        // cycle's, where it surfaced when the cycle ran its callbacks.
+        Ok(Ended::Panicked(panic)) => epics_base_rs::runtime::background::facility::resume(panic),
+        Err(_) => Err(td.lost()),
+    }
+}
+
+/// How a [`Running`] step ended its cycle.
+enum Ended {
+    Cycle(Result<Finish, MonitorEnd>),
+    Panicked(Box<dyn std::any::Any + Send>),
+}
+
+/// One cycle's post-START step, which its circuit's fence runs for each
+/// update on the client's callback thread.
+struct Running<S> {
+    sink: S,
+    intro: Arc<FieldDesc>,
+    order: ByteOrder,
+    codec: PvaCodec,
+    op: Arc<MonitorOp>,
+    state: Option<Arc<SubscriptionState>>,
+    ack_at: u32,
+    acking: bool,
+    events_since_ack: u32,
+    end: CycleEnd,
+    landed: Option<tokio::sync::oneshot::Sender<Ended>>,
+}
+
+impl<S: FrameSink> Running<S> {
+    /// The cycle's end, if `frame` ended it.
+    fn step(&mut self, frame: &Frame) -> Option<Result<Finish, MonitorEnd>> {
+        let td = MonitorTeardown {
+            op: &self.op,
+            state: self.state.as_ref(),
         };
-        let step = match sink.on_frame(&frame, &intro, order, &td) {
+        // Honour stop() — caller dropped the handle or called stop_sync().
+        if self
+            .state
+            .as_ref()
+            .is_some_and(|s| s.stop.load(Ordering::Relaxed))
+        {
+            return Some(Err(td.cancelled()));
+        }
+        let step = match self.sink.on_frame(frame, &self.intro, self.order, &td) {
             Ok(step) => step,
-            Err(e) => return Err(td.invalid(e)),
+            Err(e) => return Some(Err(td.invalid(e))),
         };
-        server.count_chan_rx(sid, &frame);
+        let MonitorOp {
+            server, sid, ioid, ..
+        } = &*self.op;
+        server.count_chan_rx(*sid, frame);
         let (srv_squash, last) = match step {
             FrameStep::Delivered { srv_squash, last } => (srv_squash, last),
-            FrameStep::End(end) => return end,
+            FrameStep::End(end) => return Some(end),
         };
-        drop(delivered);
-        events_since_ack += 1;
-        if let Some(s) = &state {
+        self.events_since_ack += 1;
+        if let Some(s) = &self.state {
             let mut st = s.stats.lock();
             st.n_delivered += 1;
             if srv_squash {
                 st.n_srv_squash += 1;
             }
-            if events_since_ack > st.max_events_per_ack {
-                st.max_events_per_ack = events_since_ack;
+            if self.events_since_ack > st.max_events_per_ack {
+                st.max_events_per_ack = self.events_since_ack;
             }
         }
         if last {
             // The update was this stream's last; finish exactly as a
             // status-only FINISH does (no ACK — the op is over).
-            return td.finished(Finish::InStream);
+            return Some(td.finished(Finish::InStream));
         }
-        if acking && events_since_ack >= flow.ack_at {
-            let ack = codec.build_monitor_ack(sid, ioid, events_since_ack);
-            if server.send_for_channel(sid, ack).await.is_ok() {
-                if let Some(s) = &state {
+        if self.acking && self.events_since_ack >= self.ack_at {
+            let ack = self
+                .codec
+                .build_monitor_ack(*sid, *ioid, self.events_since_ack);
+            if server.send_for_channel_sync(*sid, ack).is_ok() {
+                if let Some(s) = &self.state {
                     s.stats.lock().n_acks += 1;
                 }
-                events_since_ack = 0;
+                self.events_since_ack = 0;
             } else {
-                acking = false;
+                self.acking = false;
             }
         }
+        None
+    }
+
+    fn land(&mut self, ended: Ended) {
+        let ended = match ended {
+            Ended::Cycle(end) => match epics_base_rs::runtime::background::facility::contain(
+                std::panic::AssertUnwindSafe(|| self.end.tell(&end)),
+            ) {
+                Ok(()) => Ended::Cycle(end),
+                Err(panic) => Ended::Panicked(panic),
+            },
+            // The cycle raises the panic and never reaches the session's
+            // tell: the subscriber hears of the end as of a lost circuit.
+            Ended::Panicked(panic) => {
+                let _ = epics_base_rs::runtime::background::facility::contain(
+                    std::panic::AssertUnwindSafe(|| {
+                        self.end.tell(&Err(MonitorEnd::ConnectionLost))
+                    }),
+                );
+                Ended::Panicked(panic)
+            }
+        };
+        if let Some(landed) = self.landed.take() {
+            let _ = landed.send(ended);
+        }
+    }
+}
+
+impl<S: FrameSink + Send> super::monitor_queue::Deliver for Running<S> {
+    fn deliver(&mut self, frame: &Frame) -> bool {
+        let ended = match epics_base_rs::runtime::background::facility::contain(
+            std::panic::AssertUnwindSafe(|| self.step(frame)),
+        ) {
+            Ok(None) => return true,
+            Ok(Some(end)) => Ended::Cycle(end),
+            Err(panic) => Ended::Panicked(panic),
+        };
+        self.land(ended);
+        false
+    }
+
+    fn closed(&mut self) {
+        let td = MonitorTeardown {
+            op: &self.op,
+            state: self.state.as_ref(),
+        };
+        let end = Err(td.lost());
+        self.land(Ended::Cycle(end));
+    }
+
+    fn cancelled(&mut self) {
+        let td = MonitorTeardown {
+            op: &self.op,
+            state: self.state.as_ref(),
+        };
+        let end = Err(td.cancelled());
+        self.land(Ended::Cycle(end));
     }
 }
 
@@ -4056,8 +4267,8 @@ where
                 fields,
                 request,
                 flow,
-                callback,
-                conn: ConnEventOwner::unobserved(),
+                callback: shared(callback),
+                conn: shared(ConnEventOwner::unobserved()),
             },
         )
     })
@@ -4100,9 +4311,9 @@ where
                 fields: fields_owned,
                 request: None,
                 flow,
-                callback,
+                callback: shared(callback),
                 // Single owner of this subscription's connection-state transitions.
-                conn: ConnEventOwner::new(on_conn),
+                conn: shared(ConnEventOwner::new(on_conn)),
             },
         )
     })?;
@@ -4145,7 +4356,7 @@ where
                 request,
                 flow,
                 mask,
-                callback,
+                callback: shared(callback),
             },
         )
     })
@@ -4262,6 +4473,21 @@ impl MonitorTeardown<'_> {
     }
 }
 
+/// The leaves one update marked, resolved to paths only for a consumer
+/// that asks.
+struct UpdateMarks<'a> {
+    intro: &'a FieldDesc,
+    /// `None` for an update delivered as a complete snapshot.
+    changed: Option<&'a BitSet>,
+}
+
+impl UpdateMarks<'_> {
+    fn paths(&self) -> Option<std::collections::HashSet<String>> {
+        self.changed
+            .map(|changed| changed_bitset_to_marked_paths(self.intro, changed))
+    }
+}
+
 /// Resolve a decoded monitor changed `BitSet` to the set of dotted leaf
 /// paths it marks — the shape `format::format_value`'s `marked` argument
 /// expects (a `Structure` is a container; every other field is a leaf, so
@@ -4320,19 +4546,25 @@ fn changed_bitset_to_marked_paths(
     out
 }
 
-fn run_monitor_loop<F>(
+fn run_monitor_loop<F, I>(
     server: Arc<super::server_conn::ServerConn>,
     sid: u32,
     fields: &[String],
     request: Option<&dyn EncodePvRequest>,
     flow: MonitorFlow,
-    deliver: Deliver<'_, F>,
+    deliver: Deliver<'_, F, I>,
     state: Option<Arc<SubscriptionState>>,
 ) -> impl std::future::Future<Output = Result<Finish, MonitorEnd>>
 where
-    F: FnMut(&Arc<FieldDesc>, PvField, Option<std::collections::HashSet<String>>) + Send,
+    F: FnMut(&Arc<FieldDesc>, &PvField, UpdateMarks<'_>) + Send + 'static,
+    I: FnOnce(Arc<FieldDesc>) + Send,
 {
-    let Deliver { callback, on } = deliver;
+    let Deliver {
+        callback,
+        initialized,
+        end,
+        on,
+    } = deliver;
     let order = server.byte_order();
     let big_endian = matches!(order, ByteOrder::Big);
 
@@ -4361,11 +4593,16 @@ where
             std::borrow::Cow::Owned(build_pv_request_fields(&refs, big_endian))
         }
     };
-    let sink = TypedFrameSink {
+    let frames = TypedFrameSink {
         callback,
-        prior: None,
+        value: None,
     };
-    run_monitor_engine(server, sid, pv_req, flow, on, state, sink)
+    let sinks = MonitorSinks {
+        frames,
+        initialized,
+        end,
+    };
+    run_monitor_engine(server, sid, pv_req, flow, on, state, sinks)
 }
 
 // ── RPC ────────────────────────────────────────────────────────────────
@@ -4584,13 +4821,13 @@ async fn recv_monitor_init(
                 biased;
                 _ = s.cancel.notified() => MonitorInit::Cancelled,
                 f = stream.recv() => match f {
-                    Some((f, _)) => MonitorInit::Reply(f),
+                    Some(f) => MonitorInit::Reply(f),
                     None => MonitorInit::Lost,
                 },
             }
         }
         None => match stream.recv().await {
-            Some((f, _)) => MonitorInit::Reply(f),
+            Some(f) => MonitorInit::Reply(f),
             None => MonitorInit::Lost,
         },
     }
@@ -9681,7 +9918,11 @@ mod tests {
     async fn recv_monitor_init_cancels_on_teardown_during_wait() {
         let state = idle_sub_state();
         let task_state = Some(state.clone());
-        let (tx, rx) = super::super::monitor_queue::MonitorSink::new(4, false);
+        let (tx, rx) = super::super::monitor_queue::MonitorSink::new(
+            4,
+            false,
+            &super::super::monitor_queue::DeliveryFence::new(),
+        );
         let task =
             crate::test_reactor().spawn(async move { recv_monitor_init(&task_state, &rx).await });
         // Let the task reach its `select!` (silent-but-open server).
@@ -9708,11 +9949,12 @@ mod tests {
         let state = idle_sub_state();
         state.stop.store(true, Ordering::Relaxed);
         let opt = Some(state.clone());
-        let (tx, rx) = super::super::monitor_queue::MonitorSink::new(4, false);
-        tx.push(
-            dummy_monitor_frame(),
-            super::super::monitor_queue::DeliveryFence::new().issue(),
-        ); // a reply is even available
+        let (tx, rx) = super::super::monitor_queue::MonitorSink::new(
+            4,
+            false,
+            &super::super::monitor_queue::DeliveryFence::new(),
+        );
+        tx.push(dummy_monitor_frame()); // a reply is even available
         match recv_monitor_init(&opt, &rx).await {
             MonitorInit::Cancelled => {}
             _ => panic!("a preset stop must short-circuit to Cancelled"),
@@ -9728,11 +9970,12 @@ mod tests {
     #[epics_macros_rs::epics_test]
     async fn recv_monitor_init_returns_reply_when_frame_arrives() {
         let state = Some(idle_sub_state());
-        let (tx, rx) = super::super::monitor_queue::MonitorSink::new(4, false);
-        tx.push(
-            dummy_monitor_frame(),
-            super::super::monitor_queue::DeliveryFence::new().issue(),
+        let (tx, rx) = super::super::monitor_queue::MonitorSink::new(
+            4,
+            false,
+            &super::super::monitor_queue::DeliveryFence::new(),
         );
+        tx.push(dummy_monitor_frame());
         match recv_monitor_init(&state, &rx).await {
             MonitorInit::Reply(_) => {}
             _ => panic!("a queued INIT reply must yield Reply"),
@@ -9745,7 +9988,11 @@ mod tests {
     #[epics_macros_rs::epics_test]
     async fn recv_monitor_init_lost_when_stream_closed() {
         let state = Some(idle_sub_state());
-        let (tx, rx) = super::super::monitor_queue::MonitorSink::new(4, false);
+        let (tx, rx) = super::super::monitor_queue::MonitorSink::new(
+            4,
+            false,
+            &super::super::monitor_queue::DeliveryFence::new(),
+        );
         drop(tx); // server connection gone, no reply will arrive
         match recv_monitor_init(&state, &rx).await {
             MonitorInit::Lost => {}
@@ -9758,11 +10005,12 @@ mod tests {
     #[epics_macros_rs::epics_test]
     async fn recv_monitor_init_no_handle_awaits_reply() {
         let state: Option<Arc<SubscriptionState>> = None;
-        let (tx, rx) = super::super::monitor_queue::MonitorSink::new(4, false);
-        tx.push(
-            dummy_monitor_frame(),
-            super::super::monitor_queue::DeliveryFence::new().issue(),
+        let (tx, rx) = super::super::monitor_queue::MonitorSink::new(
+            4,
+            false,
+            &super::super::monitor_queue::DeliveryFence::new(),
         );
+        tx.push(dummy_monitor_frame());
         match recv_monitor_init(&state, &rx).await {
             MonitorInit::Reply(_) => {}
             _ => panic!("the no-handle path must still deliver the reply"),

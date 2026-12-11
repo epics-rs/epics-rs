@@ -1316,13 +1316,17 @@ impl StreamInner {
         }
     }
 
+    fn try_write(&self, src: &[u8]) -> io::Result<usize> {
+        use std::io::Write;
+        (&*self.stream).write(src)
+    }
+
     fn poll_write(
         &self,
         cx: &mut std::task::Context<'_>,
         src: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
-        use std::io::Write;
-        match (&*self.stream).write(src) {
+        match self.try_write(src) {
             Ok(n) => std::task::Poll::Ready(Ok(n)),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 match self.arm(Interest::Write, cx.waker()) {
@@ -1444,6 +1448,14 @@ pub struct ReadHalf {
 /// The write half of a split [`ReadyStream`].
 pub struct WriteHalf {
     inner: Arc<StreamInner>,
+}
+
+impl WriteHalf {
+    /// What the socket takes of `src` now, or `WouldBlock`, without arming
+    /// the poller: a caller that polls this half afterwards arms it then.
+    pub fn try_write(&self, src: &[u8]) -> io::Result<usize> {
+        self.inner.try_write(src)
+    }
 }
 
 impl tokio::io::AsyncRead for ReadyStream {

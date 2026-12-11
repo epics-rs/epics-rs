@@ -98,10 +98,9 @@ mpsc of `resolve_monitor_queue_size(EPICS_CA_MONITOR_QUEUE)` entries
 (default 256, floor `MIN_MONITOR_QUEUE_SIZE` = 10) and pairs it with a
 `CoalesceSlot` in a `Consumer::Handle`.
 
-When a `MonitorData` arrives, the coordinator calls
-`SubscriptionRegistry::on_monitor_data`, which decodes the payload to
-a `Snapshot` and hands it to `Consumer::value`
-(`client/subscription.rs`). A paused subscription's value goes to the
+When an EVENT_ADD arrives, the circuit's read loop calls
+`SubscriptionSink::data`, which decodes the payload to a `Snapshot` and
+hands it to `Consumer::value` (`client/subscription.rs`). A paused subscription's value goes to the
 slot (`CoalesceSlot::route_value`); otherwise it is `try_send` to the
 channel: `Delivered` on success, `Slotted` when the channel is full,
 `ConsumerGone` when it is closed.
@@ -109,7 +108,9 @@ channel: `Delivered` on success, `Slotted` when the channel is full,
 A full queue puts the newest value in the coalesce slot, replacing the
 one there, as C `db_queue_event_log` replaces its last entry. A closed
 one means the application dropped its `MonitorHandle`, and the
-coordinator cancels the subscription.
+coordinator cancels the subscription. The read loop never waits on a
+consumer, so a slow application slows no circuit; the pressure reaches
+the server as `EVENTS_OFF` and server-side merging, as in C libca.
 
 If your application needs lossless delivery, increase
 `EPICS_CA_MONITOR_QUEUE` and ensure `MonitorHandle::recv` is called

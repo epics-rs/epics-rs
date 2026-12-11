@@ -13,7 +13,7 @@
 // lints this file in full.
 #![cfg_attr(exec_backend, allow(dead_code, unused_imports))]
 
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -126,6 +126,13 @@ struct Args {
     #[arg(long)]
     mask: Option<String>,
 
+    /// Archive mode (C `-archive`). A downstream monitor selecting DBE_LOG
+    /// gets the IOC's DBE_LOG events from an upstream DBE_LOG monitor of
+    /// its own, so the record's archive deadband (ADEL) applies, instead
+    /// of every value change.
+    #[arg(long)]
+    archive: bool,
+
     /// Disable statistics PV publication.
     #[arg(long)]
     no_stats: bool,
@@ -194,6 +201,12 @@ struct Args {
     /// Restart delay in seconds (default 10).
     #[arg(long, default_value_t = 10)]
     restart_delay: u64,
+
+    /// Tokio worker threads [default: TOKIO_WORKER_THREADS if set, else 2].
+    /// Over 10,000 PVs two forwarded 240k events/s where one lost events
+    /// above 160k, for 20 % more CPU per event; four went no further.
+    #[arg(long)]
+    workers: Option<NonZeroUsize>,
 
     /// Server certificate chain (PEM). Required for TLS termination.
     /// Pair with --tls-key. Available with `--features ca-gateway-tls`.
@@ -312,7 +325,14 @@ fn build_upstream_tls(args: &Args) -> Result<Option<epics_ca_rs::tls::TlsConfig>
 
 #[cfg(tokio_backend)]
 async fn run_once(config: GatewayConfig) -> Result<(), String> {
-    tracing::info!("ca-gateway-rs: starting");
+    tracing::info!(
+        archive_monitor = if config.archive {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        "ca-gateway-rs: starting"
+    );
     let server = GatewayServer::build(config)
         .await
         .map_err(|e| format!("build failed: {e}"))?;
@@ -352,13 +372,17 @@ fn main() -> ExitCode {
         }
     }
 
-    // One worker, reactor-style — see qsrv_rs.rs: the default per-CPU
-    // pool migrates the mostly-serial serving work across idle workers,
-    // costing ~35 µs of extra CPU per op on a 96-core host. Multi-thread
-    // flavor is kept so `block_on_sync` works from runtime tasks.
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
+    let workers = match epics_bridge_rs::runtime_workers::gateway_workers(args.workers) {
+        Ok(n) => n,
+        Err(e) => {
+            epics_base_rs::stderr_println!("ca-gateway-rs: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Multi-thread flavor even at one worker, so `block_on_sync` works from
+    // runtime tasks.
+    let runtime = match epics_base_rs::runtime::task::ioc_runtime_builder()
+        .worker_threads(workers.get())
         .build()
     {
         Ok(rt) => rt,
@@ -367,11 +391,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(async_main(args))
+    runtime.block_on(async_main(args, workers))
 }
 
 #[cfg(tokio_backend)]
-async fn async_main(args: Args) -> ExitCode {
+async fn async_main(args: Args, workers: NonZeroUsize) -> ExitCode {
     // Initialize structured logging — RUST_LOG controls verbosity. The
     // gateway's hot paths (cache eviction, command processing, signal
     // handler, conn-event dispatch) all emit via `tracing` so a
@@ -382,6 +406,10 @@ async fn async_main(args: Args) -> ExitCode {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .try_init();
+    tracing::info!(
+        workers = workers.get(),
+        "ca-gateway-rs: tokio worker threads"
+    );
 
     let config = GatewayConfig {
         pvlist_path: args.pvlist.clone(),
@@ -428,6 +456,7 @@ async fn async_main(args: Args) -> ExitCode {
         // DBE_VALUE|DBE_ALARM default rather than the DBE_LOG-bearing
         // CaChannel subscribe() default.
         event_mask: epics_bridge_rs::ca_gateway::resolve_event_mask(args.mask.as_deref()),
+        archive: args.archive,
         #[cfg(feature = "ca-gateway-tls")]
         tls: build_tls(&args).unwrap_or_else(|e| {
             tracing::error!(error = %e, "ca-gateway-rs: TLS init failed");

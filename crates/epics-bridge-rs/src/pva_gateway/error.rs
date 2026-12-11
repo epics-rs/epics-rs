@@ -4,11 +4,15 @@ use epics_pva_rs::server_native::source::OpError;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum GwError {
-    #[error(
-        "upstream PV {0:?} did not deliver an initial monitor event before the connect timeout"
-    )]
+    #[error("upstream PV {0:?} did not answer before the connect timeout")]
     UpstreamTimeout(String),
+    /// The upstream monitor ended before its INIT was accepted, with this
+    /// error: at once when the upstream refused it for good, else once the
+    /// downstream monitor's wait through its retries ended.
+    #[error("upstream monitor failed to start: {0}")]
+    UpstreamSetup(OpError),
     // No `#[from]`: a `PvaError` comes from either side, and only its call
     // site knows which.
     #[error("upstream PVA error: {0}")]

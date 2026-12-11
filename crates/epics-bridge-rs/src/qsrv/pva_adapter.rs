@@ -312,6 +312,7 @@ fn spawn_db_monitor_updates(
                         value: PvField::Structure(poll.value).into(),
                         marked: poll.marked.map(Into::into),
                         type_changed: false,
+                        rights_changed: false,
                         // direct DB poll loop — no lag/loss accounting here, so no overrun
                         overrun: Vec::new(),
                     };
@@ -637,16 +638,18 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
         ctx: epics_pva_rs::server_native::source::ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
     ) -> impl std::future::Future<
-        Output = Option<
-            epics_pva_rs::server_native::source::SubscriptionSeed<
-                epics_pva_rs::server_native::MonitorUpdate,
-            >,
+        Output = epics_pva_rs::server_native::source::MonitorOpen<
+            epics_pva_rs::server_native::MonitorUpdate,
         >,
     > + Send {
         let provider = self.provider.clone();
         let provider_seed = self.provider.clone();
         async move {
-            let mut monitor = open_monitor(provider, checked.clone(), ctx.clone(), opts).await?;
+            let Some(mut monitor) =
+                open_monitor(provider, checked.clone(), ctx.clone(), opts).await
+            else {
+                return Ok(None);
+            };
             // START is pvxs `onStartSubscription`: an `enable()` per
             // member subscription, whose posts the drain holds until
             // each has delivered once (`groupsource.cpp:256-297`), so
@@ -680,7 +683,9 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
             // the gate) cancels its subscriptions — pvxs's
             // subscription context owns both its `dbChannel`s and
             // its `onStart`.
-            let updates = monitor.take_updates()?;
+            let Some(updates) = monitor.take_updates() else {
+                return Ok(None);
+            };
             let db = provider_seed.database().clone();
             let gate = epics_pva_rs::server_native::source::MonitorGate::new(move |active| {
                 let _owner = &monitor;
@@ -696,11 +701,14 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
                     }
                 }
             });
-            Some(epics_pva_rs::server_native::source::SubscriptionSeed {
-                initial,
-                updates: epics_pva_rs::server_native::source::MonitorStream::Ring(updates),
-                on_start: Some(gate),
-            })
+            Ok(Some(
+                epics_pva_rs::server_native::source::SubscriptionSeed {
+                    initial,
+                    updates: epics_pva_rs::server_native::source::MonitorStream::Ring(updates),
+                    on_start: Some(gate),
+                    rights: epics_pva_rs::server_native::source::RightsChanges::Polled,
+                },
+            ))
         }
     }
 

@@ -123,7 +123,8 @@ async fn cleaner_runs(gw: &PvaGateway, n: u64) {
 
 fn pvlist(text: &str) -> Option<Arc<epics_bridge_rs::pvlist::PvList>> {
     Some(Arc::new(
-        epics_bridge_rs::pvlist::parse_pvlist(text).expect("pvlist parses"),
+        epics_bridge_rs::pvlist::parse_pvlist(text, epics_bridge_rs::pvlist::PvListSyntax::P4P)
+            .expect("pvlist parses"),
     ))
 }
 
@@ -227,7 +228,7 @@ async fn an_operator_drop_closes_a_channel_opened_under_an_alias() {
     let (_us, us_addr) = upstream("US:ALIASED");
     let (gw, ds) = gateway(Arc::new(client(us_addr)), Duration::from_secs(60));
     gw.source()
-        .set_pvlist(pvlist(".* ALLOW\nGW:\\(.*\\) ALIAS US:\\1\n"));
+        .set_pvlist(pvlist(".* ALLOW\nGW:(.*) ALIAS US:\\1\n"));
     let (_h, mut rx) = watch(&ds, "GW:ALIASED").await;
     assert!(wait_for(&mut rx, "up").await, "the alias never connected");
     assert!(

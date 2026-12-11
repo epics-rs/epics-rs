@@ -95,6 +95,12 @@ async fn raw_frames_handle_reports_upstream_loss_without_terminating() {
         matches!(first, MonitorConnEvent::Connected { .. }),
         "a live subscription announces Connected first, got {first:?}"
     );
+    assert_eq!(
+        next_event(&mut rx, "the INIT reply").await,
+        MonitorConnEvent::Initialized {
+            introspection: Arc::new(nt_double_desc())
+        }
+    );
 
     drop(server);
 
@@ -140,6 +146,12 @@ async fn typed_handle_reports_upstream_loss_without_terminating() {
         matches!(first, MonitorConnEvent::Connected { .. }),
         "a live subscription announces Connected first, got {first:?}"
     );
+    assert_eq!(
+        next_event(&mut rx, "the INIT reply").await,
+        MonitorConnEvent::Initialized {
+            introspection: Arc::new(nt_double_desc())
+        }
+    );
 
     drop(server);
 
@@ -180,6 +192,12 @@ async fn one_departure_per_connect_no_disconnect_storm() {
 
     let first = next_event(&mut rx, "the initial Connected").await;
     assert!(matches!(first, MonitorConnEvent::Connected { .. }));
+    assert_eq!(
+        next_event(&mut rx, "the INIT reply").await,
+        MonitorConnEvent::Initialized {
+            introspection: Arc::new(nt_double_desc())
+        }
+    );
 
     drop(server);
     assert_eq!(
@@ -194,5 +212,46 @@ async fn one_departure_per_connect_no_disconnect_storm() {
         extra.is_err(),
         "one outage must announce exactly one departure; got a second \
          transition {extra:?} from failed dial retries"
+    );
+}
+
+/// A server that refuses the INIT does not answer it as `Initialized`: the
+/// subscription ends with its departure alone, as pvxs calls `onInit` only
+/// for a successful INIT reply (`clientmon.cpp:627-650`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_init_is_not_initialized() {
+    let (_server, client) = fixture("CONN:REFUSED:PV");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let refused = epics_pva_rs::pv_request::PvRequestExpr::parse("record[_filter=notjson]")
+        .expect("the request parses")
+        .to_pv_field();
+
+    let handle = client
+        .pvmonitor_raw_frames_handle_with_request(
+            "CONN:REFUSED:PV",
+            refused,
+            |_desc, _body, _order| {},
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        )
+        .await
+        .expect("raw monitor must start");
+
+    let first = next_event(&mut rx, "the initial Connected").await;
+    assert!(matches!(first, MonitorConnEvent::Connected { .. }));
+    assert_eq!(
+        next_event(&mut rx, "the departure of the refused monitor").await,
+        MonitorConnEvent::Disconnected
+    );
+    let end = tokio::time::timeout(fact_budget::FACT_BUDGET, handle.wait_terminal())
+        .await
+        .expect("the refused monitor ends");
+    assert!(
+        matches!(
+            end,
+            epics_pva_rs::client_native::ops_v2::MonitorTermination::Failed(_)
+        ),
+        "{end:?}"
     );
 }

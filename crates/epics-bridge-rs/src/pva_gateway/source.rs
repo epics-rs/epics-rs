@@ -436,16 +436,11 @@ impl LaneHold {
 
 impl LaneSearch for LaneHold {
     fn search(&self, name: &[u8], host: &PolicyHost) {
-        if let Some(list) = self.policy.pvlist.load_full() {
-            list.match_name_for_host(name, host);
-        }
-        if let Searched::Upstream(_) = self.policy.searched(name, host) {
-            let (policy, cache) = (Arc::clone(&self.policy), Arc::clone(&self.cache));
-            let (name, host) = (name.to_vec(), host.clone());
+        let upstream = self.policy.upstream_for(name, Some(host));
+        if let Some(upstream) = upstream.filter(|_| self.policy.publisher.is_served()) {
+            let (cache, upstream) = (Arc::clone(&self.cache), upstream.into_owned());
             self.cache.reactor().spawn(async move {
-                if let Searched::Upstream(upstream) = policy.searched(&name, &host) {
-                    cache.searched(&upstream);
-                }
+                cache.searched(&upstream);
             });
         }
     }
@@ -636,6 +631,11 @@ impl SourcePolicy {
     /// the pvlist refuses it to `peer`. Paths that carry no peer match
     /// host-less, so only global `DENY` rules apply there.
     fn upstream_of<'a>(&self, name: &'a [u8], peer: Option<SocketAddr>) -> Option<Cow<'a, str>> {
+        self.upstream_for(name, peer.map(PolicyHost::from_peer).as_ref())
+    }
+
+    /// [`Self::upstream_of`] for `host`, matched on one load of the pvlist.
+    fn upstream_for<'a>(&self, name: &'a [u8], host: Option<&PolicyHost>) -> Option<Cow<'a, str>> {
         if !answerable(name) {
             return None;
         }
@@ -643,8 +643,8 @@ impl SourcePolicy {
         let Some(list) = pvlist.as_deref() else {
             return self.unlisted(name);
         };
-        let m = match peer.map(PolicyHost::from_peer) {
-            Some(host) => list.match_name_for_host(name, &host),
+        let m = match host {
+            Some(host) => list.match_name_for_host(name, host),
             None => list.match_name(name),
         }?;
         self.forwarded(&m)
@@ -3500,6 +3500,47 @@ ASG(LOCKED) {
         })
         .await
         .expect("the lane's matches left their holds");
+    }
+
+    /// A pvlist reload between the lane's match of a name and its hold does
+    /// not cost the hold.
+    #[epics_base_rs::epics_test]
+    async fn a_reload_after_the_lanes_match_leaves_its_hold() {
+        let unserved = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let client = PvaClient::builder()
+            .server_addr(unserved)
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        let src = GatewayChannelSource::new(ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(client),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        ));
+        let list = pvlist("US:.* ALLOW\n").unwrap();
+        src.set_pvlist(Some(list.clone()));
+        let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
+        let host = PolicyHost::from_peer(peer);
+        {
+            let _locked = src.cache.lock_for_test();
+            assert!(!claimed(&src, b"US:A", peer));
+            let deadline =
+                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while list.decided(b"US:A", Some(&host)).is_none() {
+                assert!(Instant::now() < deadline, "the lane never matched");
+                std::thread::yield_now();
+            }
+            src.set_pvlist(pvlist("US:.* ALLOW\n"));
+        }
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while src.cache.held_up("US:A").is_none() {
+                epics_base_rs::runtime::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the lane's match left its hold");
     }
 
     /// A flood of SEARCHes for names the pvlist has not decided, filling

@@ -1188,17 +1188,14 @@ impl<T> Drop for Returns<'_, T> {
 ///
 /// Given its own cache-line block, for the same reason [`Root`] has one:
 /// `sleepers` is written by a worker on every park and unpark, while the band's
-/// ring counter is written by every requester. Measured in C with the two in one
-/// 64-byte line, a band loses 46% of its throughput at one worker, 33% at four
-/// and 9% at eight.
+/// ring counter is written by every requester, and the two in one line cost a
+/// band throughput at every worker count.
 ///
 /// The slots themselves are *not* blocked off, where C aligns each `cbWorker`
 /// to 128 bytes (`callback.c:155-170`). What C separates there is its `busy`
 /// flag, written twice per callback; the only traffic on a slot here is one
 /// store per park and one per wake, and four slots in one line is what lets
-/// [`Parking::wake_one`]'s scan fetch them together. Measured in one binary
-/// with only the stride switched, one slot per 128-byte block costs a drain
-/// 5.6% at two workers and 6.1% at four, and nothing measurable at one.
+/// [`Parking::wake_one`]'s scan fetch them together.
 #[repr(align(128))]
 pub(super) struct Parking {
     /// Workers inside [`ParkSlot::park_until`] — the pusher's test for whether
@@ -2174,14 +2171,12 @@ mod tests {
         assert_eq!(pop1(&q), None);
     }
 
-    /// The layout the 46%/33%/9% loss above was measured against. The
-    /// guarantee is that no field of the enclosing band can be placed in
-    /// `Parking`'s extent, which is what the 128-byte alignment buys — where
-    /// `sleepers` sits inside that extent does not matter, since the whole
-    /// block is the park state's, and the ring counter the loss was measured
-    /// against cannot land there wherever it is declared. Asserted rather
-    /// than commented, because an attribute is easy to drop and nothing else
-    /// makes alignment visible.
+    /// No field of the enclosing band can be placed in `Parking`'s extent,
+    /// which is what the 128-byte alignment buys — where `sleepers` sits
+    /// inside that extent does not matter, since the whole block is the park
+    /// state's, and the band's ring counter cannot land there wherever it is
+    /// declared. Asserted rather than commented, because an attribute is easy
+    /// to drop and nothing else makes alignment visible.
     #[test]
     fn the_park_counter_keeps_a_cache_line_to_itself() {
         assert!(

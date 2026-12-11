@@ -1283,7 +1283,9 @@ impl ChannelSource for GatewayChannelSource {
         self.connects(name, None).await
     }
 
-    /// [`Self::claims`]'s answer, holding, poking and matching nothing.
+    /// [`Self::claims`]'s answer, holding, poking and matching nothing. Like
+    /// a SEARCH, it keeps the pvlist's decision on `name` among its recent
+    /// ones.
     async fn searchable_from(&self, name: &[u8], requester: SocketAddr) -> bool {
         match self
             .policy

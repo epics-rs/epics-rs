@@ -1461,19 +1461,22 @@ impl ChannelSource for PvDatabaseSource {
     }
 
     /// Whether `name` is SEARCH-advertised — deliberately the looser,
-    /// record-level [`PvDatabase::has_name`] rather than [`Self::has_pv`].
+    /// record-level [`PvDatabase::has_name_or_resolve`] rather than
+    /// [`Self::has_pv`].
     ///
     /// pvxs claims at search everything `dbChannelTest` resolves and only
     /// refuses at create (see [`Self::has_pv`]), so a channel that cannot be
     /// served must still be ANSWERED — otherwise the client never sends
     /// CREATE_CHANNEL and a prompt "Refused to create Channel" degrades into a
     /// silent search timeout, which is a different divergence, not a fix.
-    /// Keeping `has_name` here also keeps the search reply cheap: no snapshot
-    /// is built for a broadcast that may match nothing.
+    /// Keeping the record-level lookup here also keeps the search reply
+    /// cheap: no snapshot is built for a broadcast that may match nothing.
+    /// A name the database's search resolver must look up is left to it and
+    /// found by a later search.
     fn searchable(&self, name: &[u8]) -> impl std::future::Future<Output = bool> + Send {
         let db = self.db.clone();
         let name = RecordName::from(name);
-        async move { db.has_name(&name).await }
+        async move { db.has_name_or_resolve(&name, None).await }
     }
 
     fn get_introspection(
@@ -4259,6 +4262,71 @@ mod tests {
     /// `pvxget ORACLE:AI.MLOK` → `Refused to create Channel`, i.e. the search
     /// WAS answered (a refusal can only follow a CREATE_CHANNEL, which only
     /// follows a successful search) and the create was refused.
+    /// A database whose search resolver makes a name a simple PV after a
+    /// yield, as a lookup upstream would, served over PVA: the SEARCH that
+    /// hands the name to the resolver is answered
+    /// "not found" and dropped, the resolver runs anyway, and the next
+    /// SEARCH claims the name.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resolved_name_is_claimed_by_the_next_search() {
+        use crate::decode::{decode_search_response, try_parse_frame};
+        use crate::server_native::{PvaServer, PvaServerConfig};
+        use epics_base_rs::server::database::SearchResolver;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let db = Arc::new(PvDatabase::new());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let resolver: SearchResolver = {
+            let (db, asked) = (db.clone(), asked.clone());
+            Arc::new(move |name, _peer| {
+                let db = db.clone();
+                asked.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    tokio::task::yield_now().await;
+                    db.add_pv(name, EpicsValue::Double(1.0)).await.is_ok()
+                })
+            })
+        };
+        db.set_search_resolver(resolver).await;
+        let server = PvaServer::start(
+            Arc::new(PvDatabaseSource::new(db.clone())),
+            PvaServerConfig::isolated(),
+        )
+        .unwrap();
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let search_claims = async |seq: u32| {
+            let reply_port = sock.local_addr().unwrap().port();
+            let mut search = crate::codec::PvaCodec { big_endian: false }
+                .build_search(seq, 7, "LAZY:PV", [0; 4], reply_port, true);
+            search[12] |= 0x01;
+            sock.send_to(&search, ("127.0.0.1", server.config().udp_port))
+                .await
+                .unwrap();
+            let mut buf = [0u8; 1500];
+            let n = tokio::time::timeout(fact_budget::FACT_BUDGET, sock.recv(&mut buf))
+                .await
+                .expect("the SEARCH went unanswered")
+                .unwrap();
+            let (frame, _) = try_parse_frame(&buf[..n]).unwrap().unwrap();
+            decode_search_response(&frame).unwrap().cids == [7]
+        };
+
+        assert!(
+            !search_claims(1).await,
+            "the first SEARCH waited on the resolver"
+        );
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            while !db.has_name_no_resolve(b"LAZY:PV") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the resolver ran after the SEARCH was dropped");
+        assert!(search_claims(2).await);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
     #[epics_macros_rs::epics_test]
     async fn search_claims_every_dbd_name_but_create_gates_on_a_servable_field() {
         use epics_base_rs::server::records::ai::AiRecord;

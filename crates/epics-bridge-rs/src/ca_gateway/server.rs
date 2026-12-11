@@ -2294,6 +2294,45 @@ mod tests {
         until_serving(&gw, "GW:alias", 2.0, false).await;
     }
 
+    /// A put through an alias is refused by a `DENY FROM` on the name the
+    /// client opened, as its search and create are, and not by one on the
+    /// upstream name the alias maps to.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_put_through_an_alias_is_judged_on_the_name_served() {
+        use epics_base_rs::error::DbStatus;
+        use epics_base_rs::server::pv::WriteContext;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (gw, _upstream) = gateway_over(
+            &[("UP:a", 1.0), ("UP:b", 2.0)],
+            "GW:a ALIAS UP:a\nGW:b ALIAS UP:b\n\
+             UP:.* DENY FROM 127.0.0.1\nGW:b DENY FROM 127.0.0.1\n",
+            Duration::MAX,
+        )
+        .await;
+        gw.access.store(AccessConfig::allow_all()).await;
+        until_served(&gw, "GW:a", 1.0).await;
+        until_served(&gw, "GW:b", 2.0).await;
+        let from_denied_host = WriteContext {
+            user: b"op".to_vec(),
+            host: b"127.0.0.1".to_vec(),
+            peer: "127.0.0.1:40000".to_string(),
+        };
+        let refused = async |name: &str| {
+            let pv = gw.shadow_db.find_pv(name).expect("the alias is served");
+            let write = pv.write_hook().expect("the shadow PV forwards puts");
+            let put = write(
+                epics_base_rs::types::EpicsValue::Double(5.0).into(),
+                from_denied_host.clone(),
+            );
+            put.await.err() == Some(DbStatus::CAS_NO_WRITE)
+        };
+        assert!(!refused("GW:a").await, "a deny on the upstream name");
+        assert!(refused("GW:b").await, "a deny on the name served");
+    }
+
     /// A search whose upstream subscribe is still running when a reload
     /// moves its alias serves the new target.
     #[cfg(tokio_backend)]

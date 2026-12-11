@@ -3075,7 +3075,7 @@ fn build_write_hook(
                 log_denial(&env, &ctx, &pv_name, &value_str, &old_str).await;
                 return Err(DbStatus::CAS_NO_WRITE);
             };
-            if pvlist.is_host_denied(&pv_name, &policy_host) {
+            if pvlist.is_host_denied(&served_name, &policy_host) {
                 env.stats.record_readonly_reject();
                 log_denial(&env, &ctx, &pv_name, &value_str, &old_str).await;
                 return Err(DbStatus::CAS_NO_WRITE);

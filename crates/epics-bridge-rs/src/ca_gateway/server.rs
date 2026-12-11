@@ -2215,7 +2215,7 @@ mod tests {
             .expect("the subscribe reached its commit")
             .expect("the hold is kept");
         let out = reload(&gw, "GW:.* ALLOW\nGW:present DENY\n").await;
-        assert!(out.contains("(1 PVs pruned)"), "{out}");
+        assert!(out.contains("(0 PVs pruned)"), "{out}");
         release.send(()).unwrap();
 
         assert!(!search.await.unwrap(), "answered a name the reload pruned");
@@ -2456,6 +2456,27 @@ mod tests {
         let evicted = reaper.await.expect("the pass ends");
         assert_eq!(evicted, ["GW:x"]);
         until_served(&gw, "GW:x", 1.0).await;
+    }
+
+    /// A reload counts as pruned only the names whose subscriptions it
+    /// ended, not one a client searched for whose connect missed.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_counts_only_served_names_as_pruned() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (gw, _upstream) = gateway_over(
+            &[("GW:a", 1.0)],
+            "GW:.* ALLOW\n",
+            Duration::from_millis(300),
+        )
+        .await;
+        until_served(&gw, "GW:a", 1.0).await;
+        assert!(!gw.shadow_db.has_name_from("GW:absent", None).await);
+        assert!(gw.cache.read().await.get("GW:absent").is_some());
+        let out = reload(&gw, "GW:other ALLOW\n").await;
+        assert!(out.contains("(1 PVs pruned)"), "{out}");
     }
 
     /// A preload name whose upstream does not connect is skipped: the names

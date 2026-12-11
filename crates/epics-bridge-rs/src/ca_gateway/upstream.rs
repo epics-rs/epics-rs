@@ -825,15 +825,17 @@ impl Drop for AccessChange {
 #[cfg(tokio_backend)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Reloaded {
-    /// The names the new list no longer admits.
+    /// The names the new list no longer admits whose subscriptions it
+    /// ended: a name whose connect missed was never served.
     pub(crate) pruned: usize,
 }
 
 /// What [`UpstreamManager::conform`] did to a served name.
 #[cfg(tokio_backend)]
 pub(crate) enum Conformed {
-    /// The pvlist no longer admits it: it is no longer served.
-    Pruned,
+    /// The pvlist no longer admits it: it is no longer served, and `ended`
+    /// says whether a subscription served it.
+    Pruned { ended: bool },
     /// The pvlist admits it as `admitted`, `access` the change to its
     /// ASG/ASL if they moved.
     Kept {
@@ -2701,17 +2703,17 @@ impl UpstreamManager {
     /// keyed by the *served* name — both the name's slot and the
     /// shadow PV are registered under the downstream-facing name (alias
     /// or real), so the `.pvlist` reload prune passes the served name it
-    /// reads from the cache.
-    pub async fn unsubscribe(&self, served_name: &[u8]) {
+    /// reads from the cache. Whether it ended a subscription.
+    pub async fn unsubscribe(&self, served_name: &[u8]) -> bool {
         loop {
             let retired = self.retire(&mut *self.cache.write().await, served_name);
             match retired {
                 Retired::Ending(end) => {
                     let _ = end.await;
-                    return;
+                    return true;
                 }
                 Retired::Busy(Some(running)) => over(running).await,
-                Retired::Gone | Retired::Busy(None) => return,
+                Retired::Gone | Retired::Busy(None) => return false,
             }
         }
     }
@@ -2843,8 +2845,8 @@ impl UpstreamManager {
     /// one it admits as it is takes the list's ASG/ASL ([`Self::update_acl`]).
     async fn conform(&self, served_name: &[u8], admitted: Option<PvListMatch>) -> Conformed {
         let Some(m) = admitted else {
-            self.unsubscribe(served_name).await;
-            return Conformed::Pruned;
+            let ended = self.unsubscribe(served_name).await;
+            return Conformed::Pruned { ended };
         };
         if self.release_other_than(served_name, &m.resolved_name).await {
             return Conformed::Retargeted(m);
@@ -2883,7 +2885,7 @@ impl UpstreamManager {
             let cached = self.cache.read().await.names();
             for name in cached {
                 match self.conform(&name, pvlist.match_name(&name)).await {
-                    Conformed::Pruned => reloaded.pruned += 1,
+                    Conformed::Pruned { ended } => reloaded.pruned += usize::from(ended),
                     Conformed::Kept { access: change, .. } => {
                         access = AccessChange::fold(access, change);
                     }
@@ -2924,7 +2926,7 @@ impl UpstreamManager {
             let subscribed = created.map(|_| ());
             let (served, conformed) = self.conform_to_served(&admitted_on, name, elsewhere).await;
             match conformed {
-                Some(Conformed::Pruned) => return subscribed.map(|()| None),
+                Some(Conformed::Pruned { .. }) => return subscribed.map(|()| None),
                 Some(Conformed::Retargeted(m)) => (admitted_on, admitted) = (served, m),
                 Some(Conformed::Kept { admitted: now, .. }) if elsewhere => {
                     (admitted_on, admitted) = (served, now);

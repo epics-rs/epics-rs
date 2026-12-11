@@ -203,7 +203,8 @@ p4p's spelling only, capitals with `, ` between the two. p4p reads the
 file bottom up and skips a line whose pattern text an `ALLOW` or `ALIAS`
 line below it has, so a `DENY` above such a line denies nothing.
 `PATTERN` and `PV`, ca-gateway's synonyms of `ALLOW`, are unknown
-commands, as in p4p. Lines and words break as Python's `str` breaks
+commands, as in p4p. The file is read as UTF-8, as p4p reads it, so
+one that is not refuses to load. Lines and words break as Python's `str` breaks
 them: any Unicode line break ends a line, Unicode whitespace separates
 words, and a comma stays in its word, so `DENY FROM h1,h2` names one
 host; a command is read in `str.upper`'s capitals, so `alıas` is

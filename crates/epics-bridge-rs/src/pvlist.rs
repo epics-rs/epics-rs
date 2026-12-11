@@ -240,8 +240,9 @@ pub enum Text {
     /// `\n`, words lie between ASCII whitespace, a DENY's hosts between
     /// commas too, and a command is read ignoring the case of ASCII letters.
     Ascii,
-    /// p4p's `str.splitlines`, `strip`, `split` and `upper`: a line ends at
-    /// any Unicode line break, `\r\n` being one, words lie between Unicode
+    /// p4p's `open(.., 'r')`, `str.splitlines`, `strip`, `split` and
+    /// `upper`: the file is UTF-8 or refused, a line ends at any Unicode
+    /// line break, `\r\n` being one, words lie between Unicode
     /// whitespace, `\x1c`-`\x1f` included, a comma is part of a word, and a
     /// command is read in Unicode capitals, `alıas` and `aliaſ` being
     /// `ALIAS`.
@@ -249,7 +250,13 @@ pub enum Text {
 }
 
 impl Text {
-    fn lines(self, content: &[u8]) -> Vec<&[u8]> {
+    fn lines(self, content: &[u8]) -> BridgeResult<Vec<&[u8]>> {
+        if let (Self::Python, Err(e)) = (self, std::str::from_utf8(content)) {
+            return Err(BridgeError::GroupConfigError(format!(
+                "not UTF-8 from byte {}, as p4p reads the file",
+                e.valid_up_to()
+            )));
+        }
         let mut lines = Vec::new();
         let mut start = 0;
         for (at, c) in chars(content) {
@@ -264,7 +271,7 @@ impl Text {
             start = at + c.len_utf8();
         }
         lines.push(&content[start..]);
-        lines
+        Ok(lines)
     }
 
     fn ends_line(self, c: char) -> bool {
@@ -321,19 +328,6 @@ impl Text {
     fn hosts(self, word: &[u8]) -> impl Iterator<Item = &[u8]> {
         word.split(move |b| self == Self::Ascii && *b == b',')
             .filter(|host| !host.is_empty())
-    }
-
-    /// A word the gateway keeps, a `DENY FROM` host or an access security
-    /// group: the bytes ca-gateway reads, or the text p4p decodes the file
-    /// into, so under p4p one that is not UTF-8 is an error.
-    fn kept<'a>(self, word: &'a [u8], what: &str, lineno: usize) -> BridgeResult<&'a [u8]> {
-        match (self, std::str::from_utf8(word)) {
-            (Self::Python, Err(_)) => Err(BridgeError::GroupConfigError(format!(
-                "line {lineno}: {what} '{}' is not UTF-8",
-                String::from_utf8_lossy(word)
-            ))),
-            _ => Ok(word),
-        }
     }
 
     fn upper(self, word: &[u8]) -> Vec<u8> {
@@ -1469,7 +1463,7 @@ pub fn parse_pvlist(content: impl AsRef<[u8]>, syntax: PvListSyntax) -> BridgeRe
     // line is bytes.
     let mut lines: Vec<(usize, &[u8])> = syntax
         .text
-        .lines(syntax.empty_file.text(content.as_ref()))
+        .lines(syntax.empty_file.text(content.as_ref()))?
         .into_iter()
         .enumerate()
         .collect();
@@ -1668,7 +1662,6 @@ fn parse_rule(
             }
             let mut from_hosts = Vec::new();
             for host in hosts {
-                let host = syntax.text.kept(host, "DENY FROM host", lineno)?;
                 from_hosts.extend(syntax.host_lookup.name(host)?);
             }
             PvListEntry::Deny {
@@ -1791,15 +1784,7 @@ fn parse_asg_asl<'a>(
     lineno: usize,
     syntax: PvListSyntax,
 ) -> BridgeResult<(Option<Vec<u8>>, i32)> {
-    let asg = tokens
-        .next()
-        .map(|t| {
-            syntax
-                .text
-                .kept(t, "access security group", lineno)
-                .map(<[u8]>::to_vec)
-        })
-        .transpose()?;
+    let asg = tokens.next().map(<[u8]>::to_vec);
     let asl = match asg.is_some().then(|| tokens.next()).flatten() {
         Some(word) => syntax.asl_word.read(word, lineno, syntax.default_asl)?,
         None => syntax.default_asl,
@@ -3505,8 +3490,22 @@ mod tests {
         assert!(
             p4p.unwrap_err()
                 .to_string()
-                .contains("line 2: DENY FROM host 'caf\u{fffd}host' is not UTF-8")
+                .contains("not UTF-8 from byte 32")
         );
+    }
+
+    /// p4p reads the file as UTF-8, so a byte that is not refuses it, a
+    /// comment's too; ca-gateway reads bytes and skips the comment.
+    #[test]
+    fn p4p_refuses_a_file_that_is_not_utf8() {
+        let text = b"# caf\xe9\n.* ALLOW\n";
+        let p4p = parse_pvlist(text, PvListSyntax::P4P);
+        assert!(
+            p4p.unwrap_err()
+                .to_string()
+                .contains("not UTF-8 from byte 5")
+        );
+        assert_eq!(served(&parse_ca(text).unwrap(), "X"), Some(b"X".to_vec()));
     }
 
     /// ca-gateway keeps an access security group's bytes, so a group that is
@@ -3536,7 +3535,7 @@ mod tests {
         assert!(
             p4p.unwrap_err()
                 .to_string()
-                .contains("line 1: access security group 'Ger\u{fffd}t' is not UTF-8")
+                .contains("not UTF-8 from byte 11")
         );
     }
 

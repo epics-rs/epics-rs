@@ -1467,6 +1467,15 @@ impl Downstream {
         }
     }
 
+    /// Whether `upstream`'s live hold is connected.
+    fn connected(&self, upstream: &str) -> bool {
+        self.0
+            .lock()
+            .links
+            .get(upstream)
+            .is_some_and(|link| matches!(link.get(), Link::Up))
+    }
+
     fn register(&self, upstream: &str, link: &Arc<HoldLink>) {
         self.0
             .lock()
@@ -2441,6 +2450,12 @@ impl ChannelCache {
         let mut map = self.entries.lock();
         self.hold(&mut map, upstream)
             .is_ok_and(|link| matches!(link.get(), Link::Up))
+    }
+
+    /// Whether `upstream`'s channel is held and connected now, holding and
+    /// poking nothing.
+    pub(crate) fn connected(&self, upstream: &str) -> bool {
+        self.downstream.connected(upstream)
     }
 
     /// Admit a channel by upstream CONNECTION only (no monitor): hold it,

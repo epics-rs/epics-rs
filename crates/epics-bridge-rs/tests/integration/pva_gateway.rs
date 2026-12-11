@@ -52,7 +52,7 @@ use epics_pva_rs::pvdata::{
 };
 use epics_pva_rs::server_native::source::{AccessChecked, ChannelContext, OpError, SourceRead};
 use epics_pva_rs::server_native::{
-    ChannelSource, PvaServer, PvaServerConfig, SharedPV, SharedSource,
+    ChannelSource, PvaServer, PvaServerConfig, SearchContext, SharedPV, SharedSource,
 };
 use fact_budget::FACT_BUDGET;
 
@@ -3277,14 +3277,12 @@ async fn a_pvlist_deny_from_refuses_the_named_peer() {
     ds.pvget_full("US:HOSTED")
         .await
         .expect_err("DENY FROM 127.0.0.1 must refuse the loopback peer");
-    // The first search opens the upstream channel; a repeat, as a client
-    // retries, is answered once it connects.
+    // The first search decides the name and a repeat, as a client retries,
+    // opens the upstream channel; one after it is answered once it connects.
+    let reactor = epics_base_rs::runtime::task::Reactor::current().unwrap();
+    let search = SearchContext::new("10.1.1.1:40000".parse().unwrap(), &reactor);
     tokio::time::timeout(FACT_BUDGET, async {
-        while !gw
-            .source()
-            .searchable_from(b"US:HOSTED", "10.1.1.1:40000".parse().unwrap())
-            .await
-        {
+        while !gw.source().claims(b"US:HOSTED", &search) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })

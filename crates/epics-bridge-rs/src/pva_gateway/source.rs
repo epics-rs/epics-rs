@@ -396,6 +396,16 @@ pub struct GatewayChannelSource {
     policy: Arc<SourcePolicy>,
 }
 
+/// What a SEARCH finds of the pvlist's decision on a name.
+enum Searched<'a> {
+    /// Forwarded to this upstream name.
+    Upstream(Cow<'a, str>),
+    /// Refused, or not served yet.
+    Refused,
+    /// Not decided: only a match on this list decides it.
+    Undecided(Arc<PvList>),
+}
+
 /// The one place an upstream client-side failure becomes a downstream
 /// [`OpError`] — the gateway's whole error-forwarding contract (R18-27).
 ///
@@ -585,6 +595,25 @@ impl SourcePolicy {
             None => list.match_name(name),
         }?;
         forwarded(&m)
+    }
+
+    /// What a SEARCH of `name` from `host` finds of the pvlist's decision.
+    fn searched<'a>(&self, name: &'a [u8], host: &PolicyHost) -> Searched<'a> {
+        if !self.publisher.is_served() || !answerable(name) {
+            return Searched::Refused;
+        }
+        let Some(list) = self.pvlist.load_full() else {
+            return upstream_name(name).map_or(Searched::Refused, |name| {
+                Searched::Upstream(Cow::Borrowed(name))
+            });
+        };
+        match list.decided(name, Some(host)) {
+            None => Searched::Undecided(list),
+            Some(decided) => decided
+                .as_ref()
+                .and_then(forwarded)
+                .map_or(Searched::Refused, Searched::Upstream),
+        }
     }
 
     /// [`Self::upstream_of`], matched on [`SearchLane`].
@@ -1210,10 +1239,15 @@ impl ChannelSource for GatewayChannelSource {
         self.connects(name, None).await
     }
 
-    /// Awaited, found when the pvlist admits `name` to `requester` and its
-    /// upstream connects, as a CREATE_CHANNEL from it is.
+    /// [`Self::claims`]'s answer, holding, poking and matching nothing.
     async fn searchable_from(&self, name: &[u8], requester: SocketAddr) -> bool {
-        self.connects(name, Some(requester)).await
+        match self
+            .policy
+            .searched(name, &PolicyHost::from_peer(requester))
+        {
+            Searched::Upstream(upstream) => self.cache.connected(&upstream),
+            Searched::Refused | Searched::Undecided(_) => false,
+        }
     }
 
     /// Answered at once, as p4p's `GWSource::test` answers
@@ -1223,21 +1257,15 @@ impl ChannelSource for GatewayChannelSource {
     /// [`SearchLane`], whatever becomes of this search, for the requester's
     /// next SEARCH.
     fn claims(&self, name: &[u8], search: &SearchContext<'_>) -> bool {
-        if !self.policy.publisher.is_served() || !answerable(name) {
-            return false;
-        }
         let host = PolicyHost::from_peer(search.requester());
-        let upstream = match self.policy.pvlist.load().as_ref() {
-            None => upstream_name(name).map(Cow::Borrowed),
-            Some(l) => match l.decided(name, Some(&host)) {
-                Some(decided) => decided.as_ref().and_then(forwarded),
-                None => {
-                    self.policy.matching.search(l, name, host);
-                    return false;
-                }
-            },
-        };
-        upstream.is_some_and(|upstream| self.cache.searched(&upstream))
+        match self.policy.searched(name, &host) {
+            Searched::Upstream(upstream) => self.cache.searched(&upstream),
+            Searched::Refused => false,
+            Searched::Undecided(list) => {
+                self.policy.matching.search(&list, name, host);
+                false
+            }
+        }
     }
 
     async fn get_introspection(&self, name: &[u8]) -> Option<FieldDesc> {
@@ -3170,6 +3198,36 @@ ASG(LOCKED) {
             assert_eq!(SearchLane::pva_gateway().waiting(), 1);
             assert_eq!(lane.waiting(), 1, "the SEARCH's match takes its turn");
         }
+    }
+
+    /// `searchable_from` answers as the SEARCH does and leaves nothing: no
+    /// match of a name the pvlist has not decided, no hold of one it has,
+    /// and found once a SEARCH's hold connected.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn searchable_from_answers_as_a_search_and_leaves_nothing() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (upstream, _pv) = writable_upstream("US:A");
+        let src = source_pinned_at(upstream.tcp_addr());
+        let list = pvlist(".* ALLOW\n").unwrap();
+        src.set_pvlist(Some(list.clone()));
+        let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
+        let lane = MatchLane::pva_gateway().hold();
+        assert!(!src.searchable_from(b"US:A", peer).await);
+        assert_eq!(SearchLane::pva_gateway().waiting(), 0, "a match was left");
+        drop(lane);
+        assert!(!claimed(&src, b"US:A", peer));
+        decided_by(&list, b"US:A").await;
+        assert!(!src.searchable_from(b"US:A", peer).await);
+        assert_eq!(
+            src.cache.entry_count().await,
+            0,
+            "the decided name was held"
+        );
+        assert!(found_by_searching(&src, b"US:A", peer).await);
+        assert!(src.searchable_from(b"US:A", peer).await);
     }
 
     /// Until `done`, yielding to the work searches left.

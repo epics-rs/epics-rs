@@ -392,7 +392,7 @@ impl BoundPva {
         starting.threads.push(beacon);
         starting.open(SearchReplier {
             claims: self.claims.clone(),
-            reactor: reactor.clone(),
+            reactor: self.server.bound_reactor(reactor),
             tcp_port: self.server.tcp_port(),
             guid: self.server.guid(),
             protocol: "tcp",
@@ -1391,6 +1391,81 @@ mod tests {
 
     /// Each fixed thread states its class and carries its charge inside the
     /// body, as the entry points' own guards require of theirs.
+    /// What a UDP SEARCH leaves runs in the band of the server's connection
+    /// work, where a TCP SEARCH's runs, not on the reactor `serve` was
+    /// handed.
+    #[cfg(exec_backend)]
+    #[test]
+    fn a_udp_searchs_work_runs_in_the_servers_band() {
+        use crate::pvdata::{FieldDesc, PvField};
+        use crate::server_native::source::{MonitorStream, OpError};
+        use crate::server_native::{ChannelSource, SearchContext, SearchWork};
+        use std::sync::mpsc;
+
+        struct Leaving {
+            work: SearchWork<()>,
+            ran: mpsc::Sender<String>,
+        }
+        impl ChannelSource for Leaving {
+            fn list_pvs(&self) -> Vec<epics_base_rs::types::RecordName> {
+                Vec::new()
+            }
+            async fn has_pv(&self, _: &[u8]) -> bool {
+                false
+            }
+            fn claims(&self, _: &[u8], search: &SearchContext<'_>) -> bool {
+                let ran = self.ran.clone();
+                self.work.start(search, (), async move {
+                    let thread = std::thread::current().name().unwrap_or_default().to_owned();
+                    let _ = ran.send(thread);
+                });
+                false
+            }
+            async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
+                None
+            }
+            async fn get_value(&self, _: &[u8]) -> Option<PvField> {
+                None
+            }
+            async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
+                Err(OpError::denied("no PVs"))
+            }
+            async fn is_writable(&self, _: &[u8]) -> bool {
+                false
+            }
+            async fn subscribe(&self, _: &[u8]) -> Option<MonitorStream<PvField>> {
+                None
+            }
+        }
+
+        let (ran, thread) = mpsc::channel();
+        let source = Leaving {
+            work: SearchWork::new(1),
+            ran,
+        };
+        let serving = BoundPva::bind(Arc::new(source), isolated_config())
+            .expect("bind ephemeral")
+            .serve(&harness_reactor())
+            .expect("serve");
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let search = crate::codec::PvaCodec { big_endian: false }.build_search(
+            1,
+            7,
+            "LEFT",
+            [0; 4],
+            client.local_addr().unwrap().port(),
+            false,
+        );
+        let port = serving.report_handle().report().udp_port;
+        client
+            .send_to(&search, (Ipv4Addr::LOCALHOST, port))
+            .unwrap();
+        let thread = thread
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the SEARCH's work ran");
+        assert_eq!(thread, crate::server_native::blocking::PVA_TASK_EXECUTOR);
+    }
+
     #[test]
     fn every_serving_thread_is_classed_and_charged() {
         let prod = production(include_str!("serving.rs"), Comments::Strip);

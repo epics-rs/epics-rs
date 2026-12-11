@@ -104,6 +104,10 @@ pub trait PvaServerDriver: Send + Sync {
     /// could not be created, and then no listener has accepted.
     fn serve(&self, reactor: &Reactor, started: Box<dyn FnOnce() -> bool + '_>) -> io::Result<()>;
 
+    /// `reactor` bound to this server's own executor, where its connection
+    /// work runs and what its SEARCHes leave runs with it.
+    fn bound_reactor(&self, reactor: &Reactor) -> Reactor;
+
     /// Stop the accept loop and end every live connection.
     fn shutdown(&self);
 
@@ -141,6 +145,10 @@ impl PvaServerDriver for BlockingPvaServer {
 
     fn serve(&self, reactor: &Reactor, started: Box<dyn FnOnce() -> bool + '_>) -> io::Result<()> {
         BlockingPvaServer::serve(self, reactor, started)
+    }
+
+    fn bound_reactor(&self, reactor: &Reactor) -> Reactor {
+        BlockingPvaServer::conn_reactor(self, reactor)
     }
 
     fn shutdown(&self) {
@@ -184,6 +192,10 @@ impl PvaServerDriver for ReactorPvaServer {
 
     fn serve(&self, reactor: &Reactor, started: Box<dyn FnOnce() -> bool + '_>) -> io::Result<()> {
         ReactorPvaServer::serve(self, reactor, started)
+    }
+
+    fn bound_reactor(&self, reactor: &Reactor) -> Reactor {
+        ReactorPvaServer::conn_reactor(self, reactor)
     }
 
     fn shutdown(&self) {

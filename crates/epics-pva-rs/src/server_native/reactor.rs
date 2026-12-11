@@ -376,7 +376,7 @@ impl ReactorPvaServer {
     /// Called once per `serve`, at the top, so nothing below it can reach the
     /// caller's reactor by accident: the band is a property of the server, not
     /// of the call site that happens to spawn.
-    fn conn_reactor(&self, reactor: &Reactor) -> Reactor {
+    pub(super) fn conn_reactor(&self, reactor: &Reactor) -> Reactor {
         match &self.task_exec {
             Some(exec) => reactor.with_executor(exec),
             None => reactor.clone(),

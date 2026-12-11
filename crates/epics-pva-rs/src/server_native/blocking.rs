@@ -891,7 +891,7 @@ impl BlockingPvaServer {
     /// Called once per `serve`, at the top, so nothing below it can reach the
     /// caller's reactor by accident: the band is a property of the server, not
     /// of the call site that happens to spawn.
-    fn conn_reactor(
+    pub(super) fn conn_reactor(
         &self,
         reactor: &epics_base_rs::runtime::task::Reactor,
     ) -> epics_base_rs::runtime::task::Reactor {

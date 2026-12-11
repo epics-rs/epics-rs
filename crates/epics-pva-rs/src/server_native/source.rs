@@ -1099,7 +1099,9 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// so simple sources keep answering every requester the same way.
     /// A source that wants endpoint-scoped advertisement overrides this.
     ///
-    /// The server's SEARCH asks [`Self::claims`] instead.
+    /// The server's SEARCH never awaits this future: it asks
+    /// [`Self::claims`], whose default polls it once per SEARCH and drops
+    /// it, so an answer not ready on that poll is "not found".
     fn searchable_from(
         &self,
         name: &[u8],
@@ -1111,12 +1113,17 @@ pub trait ChannelSource: Send + Sync + 'static {
 
     /// Whether `name` is claimed for `search`, answered on the spot: the
     /// server asks once per requester and name while it handles the SEARCH,
-    /// as pvxs asks `onSearch` (`server.cpp:654-748`). Work the answer needs
-    /// runs after it through a [`SearchWork`](crate::server_native::SearchWork)
-    /// on `search`'s reactor, and a later SEARCH finds what it left.
+    /// as pvxs asks `onSearch` (`server.cpp:654-748`), and does not wait.
     ///
-    /// The default is what [`Self::searchable_from`] answers on its first
-    /// poll. A source that wraps another forwards this to it.
+    /// The default polls [`Self::searchable_from`] once and drops it, so
+    /// only an answer ready on that poll claims the name. A source whose
+    /// answer needs async work (an upstream lookup, a round trip to another
+    /// task) must override this: answer from what it already knows, and
+    /// start the work itself through a
+    /// [`SearchWork`](crate::server_native::SearchWork) on `search`'s
+    /// reactor, keeping its result for a later SEARCH to find. Otherwise the
+    /// name is never found by SEARCH. A source that wraps another forwards
+    /// this to it.
     fn claims(&self, name: &[u8], search: &crate::server_native::SearchContext<'_>) -> bool {
         let mut answer = std::pin::pin!(self.searchable_from(name, search.requester()));
         crate::server_native::search_work::poll_now(&mut answer) == std::task::Poll::Ready(true)

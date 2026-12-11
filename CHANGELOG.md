@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Breaking
+
+- PVA server: a SEARCH asks `ChannelSource::claims` once and does not wait, where it awaited `searchable_from`; the default `claims` takes what `searchable_from` (by default `searchable`, then `has_pv`) answers on its first poll. A source whose answer needs async work is never found by SEARCH unless it overrides `claims` to answer from what it already knows and start that work through `SearchWork`.
+
 ## v0.37.0 — 2026-12-07
 
 Minor release; the pinned toolchain stays at 1.99.1. The CA and PVA

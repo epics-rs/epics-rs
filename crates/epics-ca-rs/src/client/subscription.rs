@@ -117,6 +117,9 @@ struct QueueInner {
     /// The [`QueueRx`] was dropped.
     rx_gone: bool,
     reader: Reader,
+    /// The reader may be waiting with the channel lane for the send of an
+    /// edge ([`ChannelLane::wake_when_sent`]).
+    on_lane: bool,
 }
 
 /// The consumer's side of the wait.
@@ -149,6 +152,7 @@ impl QueueInner {
             tx_gone: false,
             rx_gone: false,
             reader: Reader::Running(None),
+            on_lane: false,
         }
     }
 
@@ -165,6 +169,14 @@ impl QueueInner {
                 self.reader = running;
                 None
             }
+        }
+    }
+
+    /// The reader stopped waiting: no write wakes it. It keeps its waker
+    /// for its next wait.
+    fn unpark(&mut self) {
+        if let Reader::Parked(waker) = std::mem::replace(&mut self.reader, Reader::Running(None)) {
+            self.reader = Reader::Running(Some(waker));
         }
     }
 
@@ -446,10 +458,12 @@ impl QueueRx {
         let mut g = self.0.lock();
         let taken = g.take(sent);
         if taken.is_ready() {
+            self.stopped(g);
             return taken;
         }
         g.park(cx.waker());
         let held = g.items.front().map(|entry| entry.generation);
+        g.on_lane |= held.is_some();
         drop(g);
         if let Some(generation) = held
             && !self
@@ -462,12 +476,53 @@ impl QueueRx {
         Poll::Pending
     }
 
-    pub(super) async fn recv(&self) -> Option<CaResult<Snapshot>> {
-        std::future::poll_fn(|cx| self.poll_recv(cx)).await
+    /// [`Self::poll_recv`] until it is ready. Dropped while it waits, it
+    /// stops waiting.
+    pub(super) fn recv(&self) -> Recv<'_> {
+        Recv {
+            rx: self,
+            waiting: false,
+        }
+    }
+
+    /// The reader stopped waiting, `g` held: no write wakes it, and the lane
+    /// forgets it.
+    fn stopped(&self, mut g: MutexGuard<'_, QueueInner>) {
+        g.unpark();
+        let on_lane = std::mem::take(&mut g.on_lane);
+        drop(g);
+        if on_lane {
+            self.0.channel.forget_reader(self.reader_id());
+        }
     }
 
     fn reader_id(&self) -> usize {
         Arc::as_ptr(&self.0) as usize
+    }
+}
+
+/// [`QueueRx::recv`]'s future.
+pub(super) struct Recv<'a> {
+    rx: &'a QueueRx,
+    /// Its last poll parked the reader.
+    waiting: bool,
+}
+
+impl std::future::Future for Recv<'_> {
+    type Output = Option<CaResult<Snapshot>>;
+
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let polled = self.rx.poll_recv(cx);
+        self.waiting = polled.is_pending();
+        polled
+    }
+}
+
+impl Drop for Recv<'_> {
+    fn drop(&mut self) {
+        if self.waiting {
+            self.rx.stopped(self.rx.0.lock());
+        }
     }
 }
 
@@ -2853,6 +2908,113 @@ mod tests {
         drop(rx);
         assert_eq!(Arc::strong_count(&task), 1, "a waker outlives its reader");
         open.send(()).unwrap();
+    }
+
+    /// A waker that counts its wakes and signals each.
+    struct Wakes {
+        count: std::sync::atomic::AtomicUsize,
+        woken: tokio::sync::Notify,
+    }
+
+    impl std::task::Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            self.woken.notify_one();
+        }
+    }
+
+    impl Wakes {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                count: std::sync::atomic::AtomicUsize::new(0),
+                woken: tokio::sync::Notify::new(),
+            })
+        }
+
+        fn count(&self) -> usize {
+            self.count.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A queue whose channel's connect is announced and held on its lane
+    /// until `open` is sent, so a value written now waits for it (I4).
+    async fn behind_a_held_connect() -> (
+        crate::client::callbacks::CallbackThread,
+        crate::client::state::ConnEvents,
+        QueueTx,
+        QueueRx,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        use crate::channel::AccessRights;
+        use crate::client::callbacks::CallbackThread;
+        use crate::client::state::ConnEvents;
+        use fact_budget::FACT_BUDGET;
+
+        let reactor = epics_base_rs::runtime::task::Reactor::current().expect("reactor");
+        let thread = CallbackThread::start(&reactor).expect("lane");
+        let lane = thread.lane().clone();
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        lane.run(move || {
+            let _ = entered_tx.send(());
+            let _ = gate.recv_timeout(FACT_BUDGET);
+        });
+        entered.await.unwrap();
+        let (conn, _events) = ConnEvents::new(16, 256, lane);
+        let view = conn.view();
+        let (tx, rx) = MonitorQueue::on(&view, 4);
+        let all = AccessRights {
+            read: true,
+            write: true,
+        };
+        view.lane()
+            .announce(|s| s.connected(all, Some(DbFieldType::Long), 1));
+        (thread, conn, tx, rx, open)
+    }
+
+    /// A reader the send of its connect woke, and that took the value it
+    /// waited for, is not woken again by the next write: it is no longer
+    /// waiting.
+    #[epics_macros_rs::epics_test]
+    async fn a_reader_that_took_its_value_is_not_woken_by_the_next() {
+        use fact_budget::FACT_BUDGET;
+        let (_thread, _conn, tx, rx, open) = behind_a_held_connect().await;
+        tx.value(long_snap(1));
+        let wakes = Wakes::new();
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        let woken = wakes.woken.notified();
+        assert!(rx.poll_recv(&mut cx).is_pending());
+        open.send(()).unwrap();
+        epics_base_rs::runtime::task::timeout(FACT_BUDGET, woken)
+            .await
+            .expect("woken by the connect's send");
+        assert!(matches!(rx.poll_recv(&mut cx), Poll::Ready(Some(Ok(_)))));
+        tx.value(long_snap(2));
+        assert_eq!(wakes.count(), 1, "woken while it was not waiting");
+    }
+
+    /// A `recv` dropped while it waits for its value's connect leaves its
+    /// task: neither the connect's send nor a later write wakes it.
+    #[epics_macros_rs::epics_test]
+    async fn a_cancelled_recv_is_not_woken() {
+        let (thread, _conn, tx, rx, open) = behind_a_held_connect().await;
+        tx.value(long_snap(1));
+        let wakes = Wakes::new();
+        let waker = Waker::from(wakes.clone());
+        {
+            let mut recv = std::pin::pin!(rx.recv());
+            assert!(
+                std::future::Future::poll(recv.as_mut(), &mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+        }
+        open.send(()).unwrap();
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, thread.lane().drained())
+            .await
+            .expect("the lane drained");
+        tx.value(long_snap(2));
+        assert_eq!(wakes.count(), 0, "a cancelled recv's task was woken");
     }
 
     /// A handle's value read after a rights change is handed over while the

@@ -1108,9 +1108,9 @@ struct PvTask {
     /// ignore because getCB seeds before propMonitor() is enabled
     /// (gatePv.cc:1702-1705). When the connect-time get missed, the event
     /// seeds the metadata instead, but it still never readies the PV: the
-    /// value event does, as in C. A revival's initial event refreshes,
-    /// posts and may ready, since C sets `prop_get_state` in the
-    /// constructor alone.
+    /// value event does, as in C. A revival's initial event, and the first
+    /// event of a property monitor opened anew, refresh, post and may
+    /// ready, since C sets `prop_get_state` in the constructor alone.
     initial_property: bool,
     /// Whether the connect-time control get seeded the metadata.
     seed_succeeded: bool,
@@ -1511,9 +1511,6 @@ impl PvTask {
                 continue;
             }
             follower.wanted = true;
-            if monitor == Monitor::Property {
-                self.initial_property = true;
-            }
             self.subscribe(monitor).await;
         }
     }
@@ -5543,6 +5540,99 @@ ASG(NewGroup) {
             return;
         }
         property_monitor_follows_the_life(CacheMode::NoCache, false).await;
+    }
+
+    /// No-cache, a property monitor opened after the last one closed takes
+    /// the metadata the upstream changed while none was open: only the very
+    /// first property event the PV sees is skipped as already seeded, as C
+    /// sets `prop_get_state` in the constructor alone (gatePv.cc:203,
+    /// 1558-1567).
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reopened_no_cache_property_monitor_takes_the_metadata_changed_meanwhile() {
+        use epics_base_rs::server::snapshot::{DisplayInfo, Snapshot};
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let name = "PROP:reopen";
+        let units_of = |units: &str| {
+            let mut ctrl = Snapshot::new(
+                EpicsValue::Double(1.0),
+                0,
+                0,
+                std::time::SystemTime::UNIX_EPOCH,
+            );
+            ctrl.display = Some(DisplayInfo {
+                units: units.into(),
+                ..Default::default()
+            });
+            ctrl
+        };
+        let server = CaServer::builder()
+            .port(0)
+            .pv(name, EpicsValue::Double(1.0))
+            .build()
+            .await
+            .expect("CA server");
+        pin_env(server.udp_port());
+        let upstream_db = server.database().clone();
+        tokio::spawn(async move { server.run().await });
+        upstream_db
+            .set_pv_metadata(name, &units_of("mm"))
+            .await
+            .expect("upstream metadata");
+        let db = Arc::new(PvDatabase::new());
+        let mut mgr = pinned_manager_full(
+            db.clone(),
+            Arc::new(RwLock::new(PvCache::new())),
+            CacheMode::NoCache,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+        mgr.metadata_seed_timeout = fact_budget::FACT_BUDGET;
+        mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+            .await
+            .expect("upstream connects");
+        let units = || {
+            db.find_pv(name)
+                .and_then(|pv| pv.snapshot().display)
+                .map(|d| d.units.to_string())
+        };
+        until("the connect seeds the units", || {
+            units().as_deref() == Some("mm")
+        })
+        .await;
+        let upstream = upstream_db.find_pv(name).expect("upstream PV");
+
+        let property = open_monitor(&db, name, DBE_PROPERTY);
+        until("the property monitor is armed", || {
+            upstream.subscriber_count() == 2
+        })
+        .await;
+        upstream_db
+            .post_pv_property(name, units_of("cm"))
+            .await
+            .expect("upstream property event");
+        until("a property event past the first refreshes", || {
+            units().as_deref() == Some("cm")
+        })
+        .await;
+        drop(property);
+        until("the last property monitor lets go", || {
+            upstream.subscriber_count() == 0
+        })
+        .await;
+
+        upstream_db
+            .set_pv_metadata(name, &units_of("m"))
+            .await
+            .expect("upstream metadata");
+        let _property = open_monitor(&db, name, DBE_PROPERTY);
+        until("the re-opened property monitor refreshes", || {
+            units().as_deref() == Some("m")
+        })
+        .await;
+        mgr.shutdown().await;
     }
 
     #[cfg(tokio_backend)]

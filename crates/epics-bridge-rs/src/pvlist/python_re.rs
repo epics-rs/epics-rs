@@ -161,8 +161,8 @@ const IOTA_CLASS: &str = r"[\x{345}\x{399}\x{3B9}\x{1FBE}]";
 
 const FLAGS: &str = "iLmsxatu";
 
-const DOLLAR_FOLLOWED: &str = "a `$` that something able to read a character follows (Python's `$` \
-     also matches before a final newline)";
+const DOLLAR_FOLLOWED: &str = "a `$` that something able to read a newline follows (Python's `$` \
+     matches before the final newline only, the regex crate's before any)";
 
 /// Python's `MAXREPEAT`; a count at or above it overflows.
 const MAX_REPEAT: u64 = u32::MAX as u64;
@@ -634,6 +634,7 @@ struct Flags {
     ascii: bool,
     verbose: bool,
     multiline: bool,
+    dotall: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -645,14 +646,16 @@ enum Kind {
 
 /// One item of a sequence, emitted as a single regex crate atom so a
 /// repeat can follow it, whether it can match nothing, the capture groups
-/// it holds, as indices of [`Parser::groups`], and whether it holds a
-/// [`Item::dollar`], which nothing that reads a character may follow.
+/// it holds, as indices of [`Parser::groups`], whether it holds a
+/// [`Item::dollar`], and whether it can read a newline, which nothing after
+/// such a `$` may.
 struct Item {
     rust: String,
     kind: Kind,
     nullable: bool,
     groups: Range<usize>,
     last: bool,
+    newline: bool,
 }
 
 impl Item {
@@ -663,6 +666,7 @@ impl Item {
             nullable: false,
             groups: 0..0,
             last: false,
+            newline: false,
         }
     }
 
@@ -673,13 +677,14 @@ impl Item {
             nullable: true,
             groups: 0..0,
             last: false,
+            newline: false,
         }
     }
 
     /// Python's `$`: at the end of the name or before its final newline,
     /// or under `m` before any newline. The regex crate's multiline `$`
     /// matches before every newline, which is Python's own only where
-    /// nothing after it reads a character, as the name must then end.
+    /// nothing after it can read that newline.
     fn dollar(flags: Flags) -> Self {
         Self {
             last: !flags.multiline,
@@ -691,7 +696,17 @@ impl Item {
         if flags.ignore_case && DOTTED_I.contains(&code) {
             return Self::other(class_source(false, vec![(code, code)], &[], flags));
         }
-        Self::other(char_source(code).unwrap_or_else(|| NOTHING.into()))
+        Self {
+            newline: code == u32::from(b'\n'),
+            ..Self::other(char_source(code).unwrap_or_else(|| NOTHING.into()))
+        }
+    }
+
+    fn dot(flags: Flags) -> Self {
+        Self {
+            newline: flags.dotall,
+            ..Self::other(".")
+        }
     }
 }
 
@@ -721,6 +736,11 @@ fn category(c: char, ascii: bool) -> String {
     format!("[{negate}{set}]")
 }
 
+/// Whether the category `\c` holds a newline.
+fn category_has_newline(c: char) -> bool {
+    matches!(c, 's' | 'D' | 'W')
+}
+
 enum Member {
     Char(u32),
     Category(char),
@@ -735,11 +755,13 @@ struct CaptureGroup {
 }
 
 /// Regex crate source for branches of a pattern, whether they can match
-/// nothing, and whether one holds a [`Item::dollar`].
+/// nothing, whether one holds a [`Item::dollar`], and whether one can read
+/// a newline.
 struct Branches {
     rust: String,
     nullable: bool,
     last: bool,
+    newline: bool,
 }
 
 struct Parser<'a> {
@@ -762,6 +784,7 @@ impl Parser<'_> {
             out.rust.push_str(&branch.rust);
             out.nullable |= branch.nullable;
             out.last |= branch.last;
+            out.newline |= branch.newline;
         }
         Ok(out)
     }
@@ -789,7 +812,7 @@ impl Parser<'_> {
                     Some((min, max)) => self.repeat(&mut items, min, max)?,
                     None => Item::literal('{'.into(), flags),
                 },
-                Tok::Char('.') => Item::other("."),
+                Tok::Char('.') => Item::dot(flags),
                 Tok::Char('(') => match self.group(flags)? {
                     Some(item) => item,
                     None => continue,
@@ -801,12 +824,13 @@ impl Parser<'_> {
             items.push(item);
         }
         let mut after = items.iter().skip_while(|item| !item.last).skip(1);
-        if after.any(|item| item.kind != Kind::Assertion) {
+        if after.any(|item| item.newline) {
             return Err(unsupported(DOLLAR_FOLLOWED));
         }
         Ok(Branches {
             nullable: items.iter().all(|item| item.nullable),
             last: items.iter().any(|item| item.last),
+            newline: items.iter().any(|item| item.newline),
             rust: items.into_iter().map(|item| item.rust).collect(),
         })
     }
@@ -872,7 +896,7 @@ impl Parser<'_> {
             ""
         };
         if max.is_none_or(|max| max > 1) {
-            if item.last {
+            if item.last && item.newline {
                 return Err(unsupported(DOLLAR_FOLLOWED));
             }
             for group in &mut self.groups[item.groups.clone()] {
@@ -887,6 +911,7 @@ impl Parser<'_> {
             nullable: min == 0 || item.nullable,
             groups: item.groups,
             last: item.last,
+            newline: item.newline,
         })
     }
 
@@ -901,9 +926,10 @@ impl Parser<'_> {
                     "\\{c} with Python's Unicode word characters ((?a:\\{c}) takes ASCII ones)"
                 )));
             }
-            'd' | 'D' | 's' | 'S' | 'w' | 'W' => {
-                Item::other(format!("(?-i:{})", category(c, flags.ascii)))
-            }
+            'd' | 'D' | 's' | 'S' | 'w' | 'W' => Item {
+                newline: category_has_newline(c),
+                ..Item::other(format!("(?-i:{})", category(c, flags.ascii)))
+            },
             '0' => {
                 let digits = self.src.take_while(2, |d| d.is_digit(8))?;
                 let digits: Vec<char> = digits.chars().collect();
@@ -1023,12 +1049,14 @@ impl Parser<'_> {
             }
             ranges.push((lo, hi));
         }
-        Ok(Item::other(class_source(
-            negate,
-            ranges,
-            &categories,
-            flags,
-        )))
+        let has_newline = ranges
+            .iter()
+            .any(|&(lo, hi)| (lo..=hi).contains(&u32::from(b'\n')))
+            || categories.iter().copied().any(category_has_newline);
+        Ok(Item {
+            newline: has_newline != negate,
+            ..Item::other(class_source(negate, ranges, &categories, flags))
+        })
     }
 
     fn member(&mut self, tok: Tok) -> Result<Member, String> {
@@ -1121,6 +1149,7 @@ impl Parser<'_> {
             nullable: body.nullable,
             groups: first..self.groups.len(),
             last: body.last,
+            newline: body.newline,
             ..Item::other(format!("{open}{})", body.rust))
         }))
     }
@@ -1205,6 +1234,7 @@ impl Parser<'_> {
         inner.ignore_case = (outer.ignore_case || add.contains('i')) && !del.contains('i');
         inner.verbose = (outer.verbose || add.contains('x')) && !del.contains('x');
         inner.multiline = (outer.multiline || add.contains('m')) && !del.contains('m');
+        inner.dotall = (outer.dotall || add.contains('s')) && !del.contains('s');
         if add.contains('a') {
             inner.ascii = true;
         } else if add.contains('u') {

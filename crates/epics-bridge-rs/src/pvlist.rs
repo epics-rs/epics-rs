@@ -4600,9 +4600,10 @@ mod tests {
 
     /// Python's `$` also matches before a name's final newline, so p4p's
     /// `abc$` denies "abc\n", and under `m` before any newline. A `$` that
-    /// something able to read a character follows, which p4p loads, refuses
-    /// the file: the regex crate can say "before the final newline" only
-    /// where the name must end after it.
+    /// something able to read a newline follows, which p4p loads, refuses
+    /// the file: the regex crate's `$` matches before any newline, which
+    /// only such a follower can tell from Python's; what can read no
+    /// newline after a `$` loads.
     #[test]
     fn p4p_dollar_matches_before_a_final_newline() {
         let list =
@@ -4622,11 +4623,38 @@ mod tests {
         ] {
             assert_eq!(served(&list, name).is_none(), denied, "{name:?}");
         }
-        for pattern in [r"a$\s*", "(?:a$|b)c", "(a$)+", "a$b"] {
+        for pattern in [
+            r"a$\s*",
+            r"a$\nb",
+            "(?s:a$.)",
+            "a$[^x]",
+            r"(?:a$|\n)+",
+            r"(a$)?\W",
+        ] {
             let err = refusal(&format!("(?s:.*) ALLOW\n{pattern} DENY"));
             assert!(
-                err.contains("line 2") && err.contains("a `$` that something able to read"),
+                err.contains("line 2")
+                    && err.contains("a `$` that something able to read a newline"),
                 "{pattern}: {err}"
+            );
+        }
+        for (pattern, name, denied) in [
+            ("(?:a$|b)c", "bc", true),
+            ("(?:a$|b)c", "ac", false),
+            ("(?:a$|b)c", "a\nc", false),
+            ("(a$)+", "a", true),
+            ("(a$)+", "a\n", true),
+            ("(a$)+", "aa", false),
+            ("a$b", "ab", false),
+            ("a$b", "a\nb", false),
+            (r"a$\S", "a\nx", false),
+            (r"a$[^\n]", "ax", false),
+        ] {
+            let list = parse_p4p(&format!("(?s:.*) ALLOW\n{pattern} DENY")).unwrap();
+            assert_eq!(
+                served(&list, name).is_none(),
+                denied,
+                "{pattern} on {name:?}"
             );
         }
     }

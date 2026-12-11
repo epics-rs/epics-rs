@@ -217,7 +217,7 @@ as `.* ALLOW`. A `DENY FROM` host resolves as p4p's
 `socket.gethostbyname` resolves it, so `010.0.0.1` is `8.0.0.1`, and one
 that does not resolve, `1.2.3.4:5` among them, refuses the file, as in
 p4p. A `$` matches before a name's final newline as Python's does; one
-that something able to read a character follows refuses the file, where
+that something able to read a newline follows refuses the file, where
 p4p loads it, as the `regex` crate cannot match it as Python does. Search
 and channel
 creation match against the client's address, so `DENY FROM host`

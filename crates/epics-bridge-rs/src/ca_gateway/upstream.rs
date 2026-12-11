@@ -843,8 +843,8 @@ pub(crate) enum Conformed {
         admitted: PvListMatch,
     },
     /// The pvlist maps the subscribed name to another upstream PV, its
-    /// match: its subscription to the old one is gone, and it is to be
-    /// subscribed anew.
+    /// match: its subscription to the old one is gone, and a request for it
+    /// subscribes the new one.
     Retargeted(PvListMatch),
 }
 
@@ -2872,12 +2872,12 @@ impl UpstreamManager {
     /// so it leaks no shadow PV or upstream channel; one it admits takes its
     /// ASG/ASL at once, as `newAs` reinstalls the freshly-resolved
     /// `gateAsEntry` (gateServer.cc:603-630). The match is host-less, so a
-    /// `DENY FROM` rule removes nothing other hosts may still use. A
-    /// subscribed name it maps to another upstream PV is subscribed to that
-    /// one anew.
-    pub(crate) async fn reload(self: &Arc<Self>, pvlist: Arc<PvList>) -> Reloaded {
+    /// `DENY FROM` rule removes nothing other hosts may still use. A name
+    /// it maps to another upstream PV loses what it held of the old one, and
+    /// its next search subscribes the new one: like `newAs`, a reload
+    /// subscribes nothing.
+    pub(crate) async fn reload(&self, pvlist: Arc<PvList>) -> Reloaded {
         let mut reloaded = Reloaded::default();
-        let mut retargeted = Vec::new();
         let mut access = None;
         {
             let _order = self.conforming.lock().await;
@@ -2889,17 +2889,11 @@ impl UpstreamManager {
                     Conformed::Kept { access: change, .. } => {
                         access = AccessChange::fold(access, change);
                     }
-                    Conformed::Retargeted(m) => retargeted.push((name, m)),
+                    Conformed::Retargeted(_) => {}
                 }
             }
         }
         drop(access);
-        for (name, m) in retargeted {
-            let (upstream, pvlist) = (self.clone(), pvlist.clone());
-            self.reactor.spawn(async move {
-                let _ = upstream.subscribe_admitted(&pvlist, &name, m).await;
-            });
-        }
         reloaded
     }
 
@@ -7171,8 +7165,9 @@ ASG(NewGroup) {
     }
 
     /// No-cache, a reload that moves an alias whose downstream monitor stays
-    /// counted across it arms the new target's value monitor: the count is
-    /// the cache entry's, so the new task sees no change to wake on.
+    /// counted across it, then the name's next request, arm the new target's
+    /// value monitor: the count is the cache entry's, so the new task sees
+    /// no change to wake on.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_reload_moving_a_monitored_alias_arms_the_new_targets_monitor() {
@@ -7217,6 +7212,9 @@ ASG(NewGroup) {
         )
         .expect("a pvlist");
         mgr.reload(Arc::new(moved)).await;
+        mgr.ensure_subscribed(b"GW:alias", b"GW:new", None, 0)
+            .await
+            .expect("the next request subscribes the new target");
         until("the monitor held across arms the new target's", || {
             new.subscriber_count() == 1
         })
@@ -7232,6 +7230,43 @@ ASG(NewGroup) {
         })
         .await;
 
+        mgr.shutdown().await;
+    }
+
+    /// A reload that moves a subscribed alias subscribes nothing for it:
+    /// like C `newAs`, it leaves the new target to the name's next search,
+    /// so an edit to a rule matching many cached names starts no connects.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reload_moving_an_alias_subscribes_nothing_for_it() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let server = CaServer::builder()
+            .port(0)
+            .pv("GW:old", EpicsValue::Double(1.0))
+            .pv("GW:new", EpicsValue::Double(2.0))
+            .build()
+            .await
+            .expect("CA server");
+        pin_env(server.udp_port());
+        tokio::spawn(async move { server.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let mgr = Arc::new(pinned_manager(db.clone()).await);
+        mgr.ensure_subscribed(b"GW:alias", b"GW:old", None, 0)
+            .await
+            .expect("the alias subscribes its old target");
+        let moved = crate::pvlist::parse_pvlist(
+            "GW:.* ALLOW\nGW:alias ALIAS GW:new\n",
+            crate::ca_gateway::PVLIST_SYNTAX,
+        )
+        .expect("a pvlist");
+        mgr.reload(Arc::new(moved)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !mgr.slots.map.lock().contains_key(b"GW:alias".as_slice()),
+            "the reload subscribed the new target"
+        );
         mgr.shutdown().await;
     }
 

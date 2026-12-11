@@ -2276,8 +2276,8 @@ mod tests {
         until_served(&gw, "GW:alias", 2.0).await;
     }
 
-    /// A reload that moves a subscribed alias re-subscribes it to the new
-    /// target.
+    /// A reload that moves a subscribed alias ends its old subscription, and
+    /// the name's next search serves the new target.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reload_moving_a_subscribed_alias_serves_its_new_target() {
@@ -2293,7 +2293,7 @@ mod tests {
         until_served(&gw, "GW:alias", 1.0).await;
 
         reload(&gw, "GW:.* ALLOW\nGW:alias ALIAS GW:new\n").await;
-        until_serving(&gw, "GW:alias", 2.0, false).await;
+        until_serving(&gw, "GW:alias", 2.0, true).await;
     }
 
     /// A connect completing while the reaper is busy with another entry is

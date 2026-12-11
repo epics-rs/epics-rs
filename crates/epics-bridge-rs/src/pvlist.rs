@@ -715,20 +715,21 @@ impl PatternSyntax {
     }
 }
 
-/// `\0`–`\9` are the match and its groups; any other byte, a backslash
-/// included, is itself.
+/// ca-gateway's `getRealName` (`gateAs.cc:127-167`): a backslash takes the
+/// byte after it, `\0`–`\9` being the match and its groups and any other
+/// byte itself, and a backslash ending the target ends it.
 fn gnu_bre_template(template: &[u8]) -> Vec<TemplatePart> {
     let mut parts = TemplateParts::default();
-    let mut i = 0;
-    while i < template.len() {
-        if template[i] == b'\\'
-            && let Some(d) = template.get(i + 1).filter(|d| d.is_ascii_digit())
-        {
-            parts.group(usize::from(d - b'0'));
-            i += 2;
-        } else {
-            parts.byte(template[i]);
-            i += 1;
+    let mut bytes = template.iter().copied();
+    while let Some(b) = bytes.next() {
+        if b != b'\\' {
+            parts.byte(b);
+            continue;
+        }
+        match bytes.next() {
+            Some(d @ b'0'..=b'9') => parts.group(usize::from(d - b'0')),
+            Some(escaped) => parts.byte(escaped),
+            None => break,
         }
     }
     parts.finish()
@@ -3131,6 +3132,23 @@ mod tests {
     }
 
     #[test]
+    fn ca_alias_backslash_takes_the_byte_after_it() {
+        for (line, name, upstream) in [
+            (r"ps\(.*\) ALIAS PS\.\1", "ps3", r"PS.3"),
+            (r"x\(.*\) ALIAS A\\1", "xQ", r"A\1"),
+            (r"x\(.*\) ALIAS A\1\", "xQ", "AQ"),
+            (r"x\(.*\) ALIAS A\\\1", "xQ", r"A\Q"),
+        ] {
+            let list = parse_ca(line).unwrap();
+            assert_eq!(
+                list.match_name(name).map(|m| m.resolved_name.to_vec()),
+                Some(upstream.as_bytes().to_vec()),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
     fn alias_zero_group_is_the_whole_name() {
         let list = parse_ca(r"\(h\)ello ALIAS prefix_\0_suffix").unwrap();
         let m = list.match_name("hello").expect("alias");
@@ -3949,7 +3967,7 @@ mod tests {
             ("A{2} ALLOW", "A{2}", Some("A{2}"), None),
             ("X. ALLOW", "X\u{e9}", None, Some("X\u{e9}")),
             (r"X:\d ALLOW", "X:\u{663}", None, Some("X:\u{663}")),
-            (r"X:.* ALIAS Y\g<0>", "X:a", Some(r"Y\g<0>"), Some("YX:a")),
+            (r"X:.* ALIAS Y\g<0>", "X:a", Some("Yg<0>"), Some("YX:a")),
         ] {
             let ca_list = parse_ca(line).unwrap();
             let p4p_list = parse_p4p(line).unwrap();

@@ -92,7 +92,9 @@ pub struct Open {
     pub monitors: usize,
     /// Monitors selecting `DBE_PROPERTY`.
     pub property: usize,
-    /// Monitors selecting `DBE_LOG`.
+    /// Monitors selecting `DBE_LOG` but not `DBE_PROPERTY`: C takes a mask
+    /// with both as property-only (gateVc.cc:1219-1223) and opens the log
+    /// monitor only for a log client (gatePv.cc:1707-1712).
     pub log: usize,
     /// When the last channel closed.
     pub idle_since: Option<Instant>,
@@ -162,7 +164,7 @@ impl Counted {
                 channel: false,
                 monitor: true,
                 property: mask & DBE_PROPERTY != 0,
-                log: mask & DBE_LOG != 0,
+                log: mask & DBE_LOG != 0 && mask & DBE_PROPERTY == 0,
             },
         }
     }
@@ -549,7 +551,8 @@ mod tests {
     }
 
     /// A monitor counts as a monitor, and as a property or log monitor by
-    /// the classes its mask selects; a channel is no monitor.
+    /// the classes its mask selects, one selecting both only as a property
+    /// monitor; a channel is no monitor.
     #[test]
     fn a_monitor_counts_by_the_classes_it_selects() {
         let a = Arc::new(Attachments::default());
@@ -562,11 +565,14 @@ mod tests {
             a.attach(Attach::Monitor {
                 mask: DBE_LOG | DBE_PROPERTY,
             }),
+            a.attach(Attach::Monitor {
+                mask: DBE_LOG | DBE_VALUE,
+            }),
         ];
         let open = a.open();
         assert_eq!(
             (open.channels, open.monitors, open.property, open.log),
-            (1, 3, 2, 1)
+            (1, 4, 2, 1)
         );
         drop(held);
         let open = a.open();

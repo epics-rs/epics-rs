@@ -1601,6 +1601,7 @@ impl PvTask {
             }
         };
         self.stats.record_event();
+        self.entry.write().await.event_count += 1;
         match self.life.shadow() {
             Some(pv) => {
                 let stored = pv.snapshot();
@@ -7978,6 +7979,21 @@ ASG(NewGroup) {
         );
         task.log_event(Some(Ok(stamped(1)))).await;
         assert_eq!(taken(&mut log), [] as [f64; 0], "the held value came twice");
+        mgr.shutdown().await;
+    }
+
+    /// An upstream log event counts in the PV's event count, as C
+    /// `logEventCB` counts it (gatePv.cc:1530), though it stores nothing.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_log_event_counts_in_the_pv_event_count() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (mut task, _log, _channel, _open, mgr) = archiving_task("LOG:count").await;
+        let before = task.entry.read().await.event_count;
+        task.log_event(Some(Ok(stamped(1)))).await;
+        assert_eq!(task.entry.read().await.event_count, before + 1);
         mgr.shutdown().await;
     }
 

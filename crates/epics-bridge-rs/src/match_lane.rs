@@ -106,22 +106,34 @@ impl MatchLane {
     }
 }
 
-/// A name a search left a pvlist to decide for a host: two lists' match of
-/// one name is two, and a list nothing else holds any more is not matched.
+/// What a search leaves on a [`SearchLane`], done there one at a time: the
+/// pvlist's match of a name for a host, and what follows from it.
+#[cfg(feature = "pva-gateway")]
+pub(crate) trait LaneSearch: Send + Sync + 'static {
+    fn search(&self, name: &[u8], host: &PolicyHost);
+}
+
+/// A name a search left its searcher to match for a host on the lane. A
+/// searcher nothing else holds any more is skipped.
 #[cfg(feature = "pva-gateway")]
 #[derive(Clone)]
 struct Undecided {
-    list: std::sync::Weak<PvList>,
+    searcher: std::sync::Weak<dyn LaneSearch>,
     name: Box<[u8]>,
     host: PolicyHost,
 }
 
 #[cfg(feature = "pva-gateway")]
+impl Undecided {
+    fn searcher(&self) -> *const () {
+        self.searcher.as_ptr() as *const ()
+    }
+}
+
+#[cfg(feature = "pva-gateway")]
 impl PartialEq for Undecided {
     fn eq(&self, other: &Self) -> bool {
-        std::sync::Weak::ptr_eq(&self.list, &other.list)
-            && self.name == other.name
-            && self.host == other.host
+        self.searcher() == other.searcher() && self.name == other.name && self.host == other.host
     }
 }
 
@@ -131,7 +143,7 @@ impl Eq for Undecided {}
 #[cfg(feature = "pva-gateway")]
 impl std::hash::Hash for Undecided {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.list.as_ptr().hash(state);
+        self.searcher().hash(state);
         self.name.hash(state);
         self.host.hash(state);
     }
@@ -178,12 +190,13 @@ impl SearchLane {
         self.lane.match_name(pvlist, name, peer).await
     }
 
-    /// Leave `pvlist`'s match of `name` for `host` to the lane, after the
-    /// matches waiting already, for `pvlist` to keep among its decided names.
-    /// Nothing is left while the same match waits, or [`SEARCH_BACKLOG`] do.
-    pub(crate) fn search(self, pvlist: &Arc<PvList>, name: &[u8], host: PolicyHost) {
+    /// Leave `searcher` to search `name` for `host` on the lane, after the
+    /// searches waiting already. Nothing is left while the same search
+    /// waits, or [`SEARCH_BACKLOG`] do.
+    pub(crate) fn search<S: LaneSearch>(self, searcher: &Arc<S>, name: &[u8], host: PolicyHost) {
+        let searcher: std::sync::Weak<dyn LaneSearch> = Arc::downgrade(searcher) as _;
         let undecided = Undecided {
-            list: Arc::downgrade(pvlist),
+            searcher,
             name: name.into(),
             host,
         };
@@ -198,7 +211,7 @@ impl SearchLane {
         }
     }
 
-    /// Queue a turn at the lane's tail that runs the next waiting match.
+    /// Queue a turn at the lane's tail that runs the next waiting search.
     fn queue_turn(self) {
         if let Err(e) = self.lane.0.spawn(move || Turn(self).run()) {
             tracing::error!(error = %e, "pvlist match thread did not start");
@@ -209,7 +222,7 @@ impl SearchLane {
         }
     }
 
-    /// The matches waiting their turn.
+    /// The searches waiting their turn.
     #[cfg(all(test, tokio_backend))]
     pub(crate) fn waiting(&self) -> usize {
         self.backlog.lock().waiting.len()
@@ -217,7 +230,7 @@ impl SearchLane {
 }
 
 /// A [`SearchLane`]'s turn on the lane. However it ends, it queues the next
-/// turn or, finding no match waiting, leaves the lane.
+/// turn or, finding no search waiting, leaves the lane.
 #[cfg(feature = "pva-gateway")]
 struct Turn(SearchLane);
 
@@ -232,10 +245,14 @@ impl Turn {
             }
             next
         };
-        if let Some(Undecided { list, name, host }) = next
-            && let Some(list) = list.upgrade()
+        if let Some(Undecided {
+            searcher,
+            name,
+            host,
+        }) = next
+            && let Some(searcher) = searcher.upgrade()
         {
-            list.match_name_for_host(&name, &host);
+            searcher.search(&name, &host);
         }
     }
 }
@@ -312,70 +329,66 @@ mod tests {
     #[cfg(feature = "pva-gateway")]
     mod searches {
         use super::*;
+        use std::sync::mpsc;
 
-        fn list() -> Arc<PvList> {
-            Arc::new(parse_pvlist(".* ALLOW\n", PvListSyntax::P4P).unwrap())
+        /// A searcher telling `ran` each name it searched.
+        struct Recorder(mpsc::Sender<String>);
+
+        impl LaneSearch for Recorder {
+            fn search(&self, name: &[u8], _: &PolicyHost) {
+                let _ = self.0.send(String::from_utf8_lossy(name).into_owned());
+            }
+        }
+
+        fn recorder() -> (Arc<Recorder>, mpsc::Receiver<String>) {
+            let (tx, ran) = mpsc::channel();
+            (Arc::new(Recorder(tx)), ran)
         }
 
         fn host(n: u8) -> PolicyHost {
             PolicyHost::from_peer(SocketAddr::from(([10, 0, 0, n], 5076)))
         }
 
-        /// Until `done`, which the lane's thread makes so.
-        fn until(what: &str, done: impl Fn() -> bool) {
-            let deadline =
-                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-            while !done() {
-                assert!(std::time::Instant::now() < deadline, "{what}");
-                std::thread::yield_now();
-            }
+        fn next(ran: &mpsc::Receiver<String>) -> String {
+            ran.recv_timeout(fact_budget::FACT_BUDGET)
+                .expect("the lane ran the next search")
         }
 
-        /// Three matches waiting and an admission queued after them: the
-        /// admission's match runs after the first search's only.
+        /// Three searches waiting and an admission queued after them: the
+        /// admission's match runs after the first search only.
         #[test]
         fn an_admission_waits_behind_one_search() {
             if own_process::rerun_with_env::<&str>(&[]) {
                 return;
             }
             let lane = SearchLane::pva_gateway();
-            let list = list();
+            let (searcher, ran) = recorder();
             let held = lane.lane.hold();
             for i in 0..3 {
-                lane.search(&list, format!("WAIT:{i}").as_bytes(), host(1));
+                lane.search(&searcher, format!("WAIT:{i}").as_bytes(), host(1));
             }
             assert_eq!(held.waiting(), 1, "one turn on the lane");
-            let admitted = {
-                let list = Arc::clone(&list);
-                lane.lane
-                    .0
-                    .run(move || {
-                        (0..3)
-                            .map(|i| list.decided(format!("WAIT:{i}").as_bytes(), None).is_some())
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap()
-            };
+            let tx = searcher.0.clone();
+            let _admitted = lane
+                .lane
+                .0
+                .run(move || tx.send("admission".into()).unwrap())
+                .unwrap();
             assert_eq!(held.waiting(), 2);
             drop(held);
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .build()
-                .unwrap();
-            assert_eq!(rt.block_on(admitted), [true, false, false]);
-            until("the searches' matches ran", || {
-                list.decided(b"WAIT:2", None).is_some()
-            });
+            let order: Vec<String> = (0..4).map(|_| next(&ran)).collect();
+            assert_eq!(order, ["WAIT:0", "admission", "WAIT:1", "WAIT:2"]);
         }
 
-        /// A match waiting already is left once, a host or a list of its own
-        /// is not the same match.
+        /// A search waiting already is left once; a host or a searcher of
+        /// its own is not the same search.
         #[test]
-        fn a_match_waiting_already_is_not_left_again() {
+        fn a_search_waiting_already_is_not_left_again() {
             if own_process::rerun_with_env::<&str>(&[]) {
                 return;
             }
             let lane = SearchLane::pva_gateway();
-            let (first, second) = (list(), list());
+            let ((first, ran), (second, _)) = (recorder(), recorder());
             let held = lane.lane.hold();
             lane.search(&first, b"TWICE", host(1));
             lane.search(&first, b"TWICE", host(1));
@@ -384,13 +397,11 @@ mod tests {
             lane.search(&second, b"TWICE", host(1));
             assert_eq!(lane.waiting(), 3);
             drop(held);
-            until("the matches ran", || {
-                second.decided(b"TWICE", None).is_some()
-            });
+            assert_eq!([next(&ran), next(&ran)], ["TWICE", "TWICE"]);
         }
 
-        /// A flood of searches leaves [`SEARCH_BACKLOG`] matches and no more:
-        /// the name past it is never matched, and searched again once the
+        /// A flood of searches leaves [`SEARCH_BACKLOG`] and no more: the
+        /// name past it is never searched, and searched again once the
         /// backlog drained, it is.
         #[test]
         fn a_search_past_the_backlog_leaves_nothing() {
@@ -398,47 +409,42 @@ mod tests {
                 return;
             }
             let lane = SearchLane::pva_gateway();
-            let list = list();
+            let (searcher, ran) = recorder();
             let held = lane.lane.hold();
             for i in 0..SEARCH_BACKLOG {
-                lane.search(&list, format!("FLOOD:{i}").as_bytes(), host(1));
+                lane.search(&searcher, format!("FLOOD:{i}").as_bytes(), host(1));
             }
-            lane.search(&list, b"PAST", host(1));
+            lane.search(&searcher, b"PAST", host(1));
             assert_eq!(lane.waiting(), SEARCH_BACKLOG);
             drop(held);
-            let last = format!("FLOOD:{}", SEARCH_BACKLOG - 1);
-            until("the backlog drained", || {
-                list.decided(last.as_bytes(), None).is_some()
-            });
-            assert!(
-                list.decided(b"PAST", None).is_none(),
-                "the name past the backlog was matched"
-            );
-            lane.search(&list, b"PAST", host(1));
-            until("the name searched again was matched", || {
-                list.decided(b"PAST", None).is_some()
-            });
+            for i in 0..SEARCH_BACKLOG {
+                assert_eq!(next(&ran), format!("FLOOD:{i}"));
+            }
+            lane.search(&searcher, b"PAST", host(1));
+            assert_eq!(next(&ran), "PAST", "the name past the backlog was searched");
         }
 
-        /// A match waiting keeps no list alive: a list replaced while its
-        /// match waits is dropped then, and its match is skipped.
+        /// A search waiting keeps no searcher alive: one dropped while its
+        /// search waits is gone then, and its search is skipped.
         #[test]
-        fn a_waiting_match_keeps_no_list_alive() {
+        fn a_waiting_search_keeps_no_searcher_alive() {
             if own_process::rerun_with_env::<&str>(&[]) {
                 return;
             }
             let lane = SearchLane::pva_gateway();
-            let (replaced, standing) = (list(), list());
+            let ((gone, gone_ran), (standing, ran)) = (recorder(), recorder());
             let held = lane.lane.hold();
-            lane.search(&replaced, b"GONE", host(1));
-            lane.search(&standing, b"GONE", host(1));
-            let dropped = Arc::downgrade(&replaced);
-            drop(replaced);
+            lane.search(&gone, b"GONE", host(1));
+            lane.search(&standing, b"STANDING", host(1));
+            let dropped = Arc::downgrade(&gone);
+            drop(gone);
             assert!(dropped.upgrade().is_none());
             drop(held);
-            until("the standing list's match ran", || {
-                standing.decided(b"GONE", None).is_some()
-            });
+            assert_eq!(next(&ran), "STANDING");
+            assert!(
+                gone_ran.try_recv().is_err(),
+                "the dropped searcher's search ran"
+            );
         }
     }
 }

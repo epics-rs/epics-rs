@@ -52,6 +52,12 @@ impl RateSpan {
 /// Rows each bandwidth table keeps, highest rate first (`LIMIT 10`).
 const TABLE_ROWS: usize = 10;
 
+/// The status PVs answering an RPC, after the prefix.
+const RPC_PVS: [&str; 2] = ["asTest", "asDebug"];
+
+/// The status PV a PUT to which runs an update, after the prefix.
+const POKE_PV: &str = "poke";
+
 type Poke = oneshot::Sender<()>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -722,6 +728,16 @@ impl GatewayStatus {
         }
     }
 
+    /// The name of every PV [`Self::sources`] serves under `prefix`.
+    pub(crate) fn pv_names(&self, prefix: &str) -> Vec<String> {
+        let suffixes = self.pvs.entries().into_iter().map(|(suffix, _)| suffix);
+        suffixes
+            .chain(RPC_PVS.map(str::to_owned))
+            .chain([POKE_PV.to_owned()])
+            .map(|suffix| format!("{prefix}{suffix}"))
+            .collect()
+    }
+
     /// The status PVs under `prefix`, each source with the name a server
     /// registers it under: a [`SharedSource`] for the snapshot PVs, the
     /// [`StatusRpcSource`] for those that read the caller or `policy`'s
@@ -861,7 +877,7 @@ pub(crate) struct StatusRpcSource {
 impl StatusRpcSource {
     fn new(prefix: &str, policy: ServerPolicy, reactor: &Reactor) -> Self {
         let pvs = SharedSource::new();
-        for suffix in ["asTest", "asDebug"] {
+        for suffix in RPC_PVS {
             pvs.add(
                 format!("{prefix}{suffix}"),
                 opened(nt_string("Only RPC supported.")),
@@ -975,7 +991,7 @@ pub(crate) struct PokeSource {
 
 impl PokeSource {
     fn new(prefix: &str, policy: ServerPolicy, poke: mpsc::Sender<Poke>) -> Self {
-        let name = format!("{prefix}poke");
+        let name = format!("{prefix}{POKE_PV}");
         let pv = SharedSource::new();
         pv.add(
             name.clone(),

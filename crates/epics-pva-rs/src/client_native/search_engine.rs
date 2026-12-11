@@ -206,12 +206,6 @@ pub enum SearchCommand {
     /// that no requester awaits any more. pvxs `Context::cacheClear` keeps
     /// every channel still in use searching likewise.
     CacheClear { pv_name: String },
-    /// Replace the GUID blocklist. Search responses (including discovery
-    /// pongs) whose server GUID matches an entry are silently dropped;
-    /// BEACONs are NOT filtered. Mirrors pvxs `Context::ignoreServerGUIDs`,
-    /// which is consulted only in procSearchReply (src/client.cpp:880), never
-    /// in onBeacon (src/client.cpp:773-847).
-    IgnoreServerGuids { guids: Vec<[u8; 12]> },
     /// Send a "discover" SEARCH (no PV names; flags bit
     /// SEARCH_DISCOVER set) to broadcast targets so any reachable
     /// server replies with a SEARCH_RESPONSE we can convert into
@@ -851,6 +845,7 @@ pub struct SearchEngine {
     watch_tx: mpsc::UnboundedSender<Watch>,
     pub beacons: Arc<BeaconTracker>,
     closed: tokio_util::sync::CancellationToken,
+    ignore_guids: IgnoreGuids,
 }
 
 /// Takes a channel's search answer on the reply, as pvxs `procSearchReply`
@@ -898,6 +893,7 @@ impl SearchEngine {
             Default::default(),
             Default::default(),
             heartbeat_timeout(),
+            IgnoreGuids::default(),
         )
         .await
     }
@@ -932,6 +928,30 @@ impl SearchEngine {
             ns_user,
             ns_host,
             ns_tcp_timeout,
+            IgnoreGuids::default(),
+        )
+        .await
+    }
+
+    /// [`Self::spawn_with_config`] for a client, dropping the replies of the
+    /// servers its `ignore_guids` names.
+    pub(crate) async fn spawn_for_client(
+        reactor: &epics_base_rs::runtime::task::Reactor,
+        config: ClientSearchConfig,
+        name_servers: Vec<SocketAddr>,
+        ns_user: epics_base_rs::types::PvString,
+        ns_host: epics_base_rs::types::PvString,
+        ns_tcp_timeout: Duration,
+        ignore_guids: IgnoreGuids,
+    ) -> PvaResult<Self> {
+        Self::spawn_inner(
+            reactor,
+            Self::config_transport(config, Vec::new()).await?,
+            name_servers,
+            ns_user,
+            ns_host,
+            ns_tcp_timeout,
+            ignore_guids,
         )
         .await
     }
@@ -967,6 +987,7 @@ impl SearchEngine {
             ns_user,
             ns_host,
             ns_tcp_timeout,
+            IgnoreGuids::default(),
         )
         .await
     }
@@ -998,6 +1019,7 @@ impl SearchEngine {
             ns_user,
             ns_host,
             ns_tcp_timeout,
+            IgnoreGuids::default(),
         )
         .await
     }
@@ -1009,6 +1031,7 @@ impl SearchEngine {
         ns_user: epics_base_rs::types::PvString,
         ns_host: epics_base_rs::types::PvString,
         ns_tcp_timeout: Duration,
+        ignore_guids: IgnoreGuids,
     ) -> PvaResult<Self> {
         let beacons = BeaconTracker::new();
         let (cmd_tx, cmd_rx) = mpsc::channel::<SearchCommand>(256);
@@ -1030,20 +1053,22 @@ impl SearchEngine {
             );
         }
 
-        let beacons_clone = beacons.clone();
         reactor.spawn(run_engine(
             reactor.clone(),
             cmd_rx,
             watch_rx,
             transport,
-            beacons_clone,
             NameServerConfig {
                 addrs: name_servers,
                 user: ns_user,
                 host: ns_host,
                 tcp_timeout: ns_tcp_timeout,
             },
-            closed.clone(),
+            Shared {
+                beacons: beacons.clone(),
+                ignore_guids: ignore_guids.clone(),
+                closed: closed.clone(),
+            },
         ));
 
         Ok(Self {
@@ -1051,6 +1076,7 @@ impl SearchEngine {
             watch_tx,
             beacons,
             closed,
+            ignore_guids,
         })
     }
 
@@ -1167,11 +1193,10 @@ impl SearchEngine {
     /// tracker and `discover()` stream. Mirrors pvxs
     /// `Context::ignoreServerGUIDs` — "Ignore any search replies with
     /// these GUIDs" (client.h:593-595), consulted only in procSearchReply.
-    pub async fn ignore_server_guids(&self, guids: Vec<[u8; 12]>) {
-        let _ = self
-            .cmd_tx
-            .send(SearchCommand::IgnoreServerGuids { guids })
-            .await;
+    /// Every reply read after this returns is judged by the new list, as
+    /// pvxs's `loop().call` returns once the list is stored (src/client.cpp:454-462).
+    pub fn ignore_server_guids(&self, guids: Vec<[u8; 12]>) {
+        *self.ignore_guids.write() = guids.into_iter().collect();
     }
 
     /// Send a discover ping to broadcast targets — actively solicit
@@ -1762,10 +1787,14 @@ async fn run_engine(
     // `NameServersOnly` — in which case every UDP arm below parks forever
     // and SEARCH leaves only over the TCP name-server connections.
     mut transport: SearchTransport,
-    beacons: Arc<BeaconTracker>,
     name_servers: NameServerConfig,
-    closed: tokio_util::sync::CancellationToken,
+    shared: Shared,
 ) {
+    let Shared {
+        beacons,
+        ignore_guids,
+        closed,
+    } = shared;
     // pvxs has no separate search counter: it reuses each channel's CID as
     // its searchID (`clientimpl.h:184`). The port keeps searchInstanceID a
     // distinct namespace, so — in the spirit of pvxs 3b641bed — seed it from
@@ -1797,12 +1826,6 @@ async fn run_engine(
     // places it.
     let mut initial_pending: Vec<u32> = Vec::new();
     let mut initial_deadline: Option<Instant> = None;
-    // Server-GUID blocklist (pvxs `ignoreServerGUIDs`). Only SEARCH_RESPONSE
-    // frames (incl. discovery pongs) with a matching GUID are dropped;
-    // BEACONs are not filtered (pvxs onBeacon has no ignore check).
-    // HashSet lookup keeps the steady-state cost negligible. The engine is its
-    // only writer; name-server circuits read it to judge their own replies.
-    let ignore_guids: IgnoreGuids = Arc::default();
     // After a `poke()` (fresh server identity discovered) we run one
     // 30-bucket revolution at fast 200 ms cadence so all pending
     // searches retry within 6 s instead of up to 30 s. Counter
@@ -2012,15 +2035,6 @@ async fn run_engine(
                     // `name.empty()` rule (src/client.cpp:1341-1348).
                     let name = (!pv_name.is_empty()).then_some(pv_name.as_str());
                     drop_abandoned(&mut pending, &mut search_buckets, name);
-                }
-                Some(SearchCommand::IgnoreServerGuids { guids }) => {
-                    // Replace (not merge) so callers can also CLEAR
-                    // the list with an empty Vec. pvxs `ignoreServerGUIDs`
-                    // (src/client.cpp:454-462) only stores the vector; it has
-                    // no side effect on beacon tracking, because beacons
-                    // from ignored GUIDs are still reported through
-                    // discover(). So we do NOT touch the BeaconTracker here.
-                    *ignore_guids.write() = guids.into_iter().collect();
                 }
                 Some(SearchCommand::DiscoverPing) => {
                     // Every reachable PVA server replies regardless of
@@ -3226,9 +3240,18 @@ fn ns_forward(handles: &[NsHandle], frame: &mut SearchFrame) {
     }
 }
 
-/// pvxs `ignoreServerGUIDs`, shared so a name-server circuit can judge a
-/// reply the way `procSearchReply` does before the engine sees it.
-type IgnoreGuids = Arc<parking_lot::RwLock<HashSet<[u8; 12]>>>;
+/// pvxs `ignoreServerGUIDs`: the servers whose SEARCH_RESPONSEs (discovery
+/// pongs included) are dropped, their BEACONs still tracked, as pvxs
+/// `onBeacon` checks no list. Shared so a name-server circuit judges a reply
+/// the way `procSearchReply` does before the engine sees it.
+pub(crate) type IgnoreGuids = Arc<parking_lot::RwLock<HashSet<[u8; 12]>>>;
+
+/// What a [`SearchEngine`] handle shares with its task.
+struct Shared {
+    beacons: Arc<BeaconTracker>,
+    ignore_guids: IgnoreGuids,
+    closed: tokio_util::sync::CancellationToken,
+}
 
 /// Client identity and TCP timeout for one name-server connection,
 /// grouped so the long-lived connect/handshake task signatures stay readable.
@@ -3821,6 +3844,7 @@ mod tests {
             Default::default(),
             Default::default(),
             heartbeat_timeout(),
+            IgnoreGuids::default(),
         )
         .await
         .expect("engine");
@@ -8587,14 +8611,17 @@ mod tests {
                 cmd_rx,
                 mpsc::unbounded_channel().1,
                 SearchTransport::NameServersOnly,
-                BeaconTracker::new(),
                 NameServerConfig {
                     addrs: Vec::new(),
                     user: Default::default(),
                     host: Default::default(),
                     tcp_timeout: heartbeat_timeout(),
                 },
-                Default::default(),
+                Shared {
+                    beacons: BeaconTracker::new(),
+                    ignore_guids: IgnoreGuids::default(),
+                    closed: Default::default(),
+                },
             ))
             .expect("a plain thread parks")
         });

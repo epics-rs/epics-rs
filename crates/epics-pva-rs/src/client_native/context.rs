@@ -35,7 +35,7 @@ use super::ops_v2::{
     op_monitor_handle, op_monitor_raw_frames_handle, op_monitor_raw_frames_handle_with_request,
     op_put, op_rpc, sentinel_all_fields, take_cached_get,
 };
-use super::search_engine::{ClientSearchConfig, SearchEngine};
+use super::search_engine::{ClientSearchConfig, IgnoreGuids, SearchEngine};
 
 /// The empty pvRequest pvxs sends by default for a parameterless RPC
 /// (`pvRequest()` — an empty top-level structure). Used as the RPC
@@ -319,7 +319,11 @@ impl PvaClientBuilder {
         self
     }
 
-    pub fn build(mut self) -> PvaClient {
+    pub fn build(self) -> PvaClient {
+        self.build_ignoring(Default::default())
+    }
+
+    fn build_ignoring(mut self, ignore_guids: IgnoreGuids) -> PvaClient {
         self.tcp_timeout = crate::config::env::enforced_timeout(self.tcp_timeout.as_secs_f64());
         // pvxs `ContextImpl`'s `SockAttach` (`clientimpl.h:234`).
         crate::sock_attach::can_ipv6();
@@ -343,6 +347,7 @@ impl PvaClientBuilder {
                 pool,
                 channels: RwLock::new(HashMap::new()),
                 search: tokio::sync::OnceCell::new(),
+                ignore_guids,
                 cache_cleaner: std::sync::Once::new(),
                 closing: std::sync::Once::new(),
                 config: self,
@@ -369,6 +374,9 @@ struct ClientInner {
     channels: RwLock<HashMap<String, CacheEntry>>,
     /// Lazy: only spawn the search engine when we actually need to resolve.
     search: tokio::sync::OnceCell<SearchEngine>,
+    /// [`PvaClient::ignore_server_guids`]'s list, which `search` reads from
+    /// its start and every client derived from this one shares.
+    ignore_guids: IgnoreGuids,
     /// Spawns the periodic [`cache_clean_loop`] exactly once, on the first
     /// channel cached. Deferred to the first cache insert (rather than
     /// `build()`) so the sync builder never requires a Tokio runtime, mirroring
@@ -634,7 +642,8 @@ impl PvaClient {
     /// `server_addr` (and timeout / TLS / name-server config), so the
     /// derived client would fall back to UDP search and never reach a
     /// pinned or discovery-isolated upstream. This one starts from the
-    /// builder `self` was built from, so every setting carries across.
+    /// builder `self` was built from, so every setting carries across, and
+    /// shares `self`'s [`Self::ignore_server_guids`] list.
     pub fn with_asserted_identity(
         &self,
         user: impl Into<epics_base_rs::types::PvString>,
@@ -647,7 +656,7 @@ impl PvaClient {
             .user(user)
             .host(host)
             .asserted_identity(asserted)
-            .build()
+            .build_ignoring(self.inner.ignore_guids.clone())
     }
 
     /// Backwards-compatible: targets a specific TCP port (UDP ignored —
@@ -710,14 +719,14 @@ impl PvaClient {
             .inner
             .search
             .get_or_try_init(|| {
-                SearchEngine::spawn_with_config(
+                SearchEngine::spawn_for_client(
                     &reactor,
                     self.inner.config.search_config.clone(),
-                    Vec::new(),
                     self.inner.config.name_servers.clone(),
                     self.inner.user.clone(),
                     self.inner.host.clone(),
                     self.inner.config.tcp_timeout,
+                    self.inner.ignore_guids.clone(),
                 )
             })
             .await?;
@@ -1232,10 +1241,13 @@ impl PvaClient {
     /// Mirrors pvxs `Context::ignoreServerGUIDs` — "Ignore any search
     /// replies with these GUIDs" (client.h:593-595, src/client.cpp:880).
     /// Pass an empty `Vec` to clear the list.
-    pub async fn ignore_server_guids(&self, guids: Vec<[u8; 12]>) {
-        if let Ok(Some(engine)) = self.search_engine().await {
-            engine.ignore_server_guids(guids).await;
-        }
+    ///
+    /// Every reply read after this returns is judged by the new list, as
+    /// pvxs's returns once the list is stored (src/client.cpp:454-462),
+    /// whether or not this client has searched yet. A client derived from
+    /// this one ([`Self::with_asserted_identity`]) shares the list.
+    pub fn ignore_server_guids(&self, guids: Vec<[u8; 12]>) {
+        *self.inner.ignore_guids.write() = guids.into_iter().collect();
     }
 
     /// Subscribe to server-discovery events: every beacon (or active
@@ -2769,7 +2781,7 @@ mod tests {
             .build();
         client.hurry_up().await;
         client.cache_clear("").await;
-        client.ignore_server_guids(Vec::new()).await;
+        client.ignore_server_guids(Vec::new());
         client.pvget_many_full(&[], None).await;
         client.pvinfo_many_full_streaming(&[], |_, _| ()).await;
         assert!(

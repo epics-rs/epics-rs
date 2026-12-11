@@ -44,6 +44,19 @@ pub(super) fn load_acf_file(path: &str) -> GwResult<AccessSecurityConfig> {
     parse_acf(&content).map_err(|e| GwError::Other(format!("control ACF '{path}': {e}")))
 }
 
+/// p4p's `ignoreByGUID` (`gw.py:703-708`): the upstream client of every one
+/// of `caches` drops the search replies of `servers`, the gateway's own, so
+/// no upstream search resolves to the gateway itself.
+pub(super) fn ignore_own_servers<'a>(
+    caches: impl IntoIterator<Item = &'a Arc<ChannelCache>>,
+    servers: impl IntoIterator<Item = &'a PvaServer>,
+) {
+    let guids: Vec<[u8; 12]> = servers.into_iter().map(|s| s.config().guid).collect();
+    for cache in caches {
+        cache.client().ignore_server_guids(guids.clone());
+    }
+}
+
 /// Configuration for [`PvaGateway::start`]. All fields have sensible
 /// defaults that mirror pvxs gateway behaviour; override only what
 /// you need.
@@ -369,6 +382,7 @@ impl PvaGateway {
                 config.server_config,
             )?
         };
+        ignore_own_servers([&cache], [&server]);
         Ok(Self {
             cache,
             server,
@@ -427,6 +441,7 @@ impl PvaGateway {
         let cache = ChannelCache::new(reactor.clone(), client, DEFAULT_CLEANUP_INTERVAL);
         let source = GatewayChannelSource::new(cache.clone());
         let server = PvaServer::isolated(Arc::new(source.clone())).map_err(GwError::Downstream)?;
+        ignore_own_servers([&cache], [&server]);
         Ok(Self {
             cache,
             server,

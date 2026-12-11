@@ -15,7 +15,7 @@
 // `pva-gateway`, so re-run that combo when touching this module.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -500,6 +500,9 @@ struct SourcePolicy {
     pvlist: Arc<ArcSwapOption<PvList>>,
     /// Where SEARCH and CREATE_CHANNEL admission match `pvlist`.
     matching: SearchLane,
+    /// Upstream names never forwarded: the gateway's own status PVs, which
+    /// p4p bans on its clients so they never search for them (`gw.py:674-676`).
+    banned: BannedNames,
     /// Type-state-enforced access gate over `acf`, resolving ASG/ASL
     /// through `pvlist` on every check.
     gate: epics_base_rs::server::access_security::AccessGate,
@@ -552,6 +555,9 @@ impl PolicyRights {
     }
 }
 
+/// The upstream names a server's policy never forwards.
+pub(crate) type BannedNames = Arc<HashSet<Box<str>>>;
+
 impl SourcePolicy {
     /// With `inputs`, the policy's one `INP*` watcher reads them through
     /// it until the policy drops; without, every input stays bad. Each
@@ -561,6 +567,7 @@ impl SourcePolicy {
         acf: Option<Arc<AccessSecurityConfig>>,
         pvlist: Option<Arc<PvList>>,
         inputs: Option<Arc<dyn InpClient>>,
+        banned: BannedNames,
     ) -> Self {
         let cell: AcfCell = epics_base_rs::server::access_security::new_acf_cell(None);
         cell.store(acf.clone());
@@ -581,6 +588,7 @@ impl SourcePolicy {
             acf: cell,
             pvlist,
             matching: SearchLane::pva_gateway(),
+            banned,
             gate,
             publisher,
             rights,
@@ -633,13 +641,13 @@ impl SourcePolicy {
         }
         let pvlist = self.pvlist.load();
         let Some(list) = pvlist.as_deref() else {
-            return upstream_name(name).map(Cow::Borrowed);
+            return self.unlisted(name);
         };
         let m = match peer.map(PolicyHost::from_peer) {
             Some(host) => list.match_name_for_host(name, &host),
             None => list.match_name(name),
         }?;
-        forwarded(&m)
+        self.forwarded(&m)
     }
 
     /// What a SEARCH of `name` from `host` finds of the pvlist's decision.
@@ -648,15 +656,15 @@ impl SourcePolicy {
             return Searched::Refused;
         }
         let Some(list) = self.pvlist.load_full() else {
-            return upstream_name(name).map_or(Searched::Refused, |name| {
-                Searched::Upstream(Cow::Borrowed(name))
-            });
+            return self
+                .unlisted(name)
+                .map_or(Searched::Refused, Searched::Upstream);
         };
         match list.decided(name, Some(host)) {
             None => Searched::Undecided,
             Some(decided) => decided
                 .as_ref()
-                .and_then(forwarded)
+                .and_then(|m| self.forwarded(m))
                 .map_or(Searched::Refused, Searched::Upstream),
         }
     }
@@ -667,9 +675,23 @@ impl SourcePolicy {
             return None;
         }
         let Some(list) = self.pvlist.load_full() else {
-            return upstream_name(name).map(Cow::Borrowed);
+            return self.unlisted(name);
         };
-        forwarded(&self.matching.match_name(list, name, peer).await?)
+        self.forwarded(&self.matching.match_name(list, name, peer).await?)
+    }
+
+    /// The upstream name `name` forwards to with no pvlist: itself.
+    fn unlisted<'a>(&self, name: &'a [u8]) -> Option<Cow<'a, str>> {
+        self.unbanned(Cow::Borrowed(upstream_name(name)?))
+    }
+
+    /// The upstream name a pvlist match forwards to.
+    fn forwarded(&self, m: &PvListMatch) -> Option<Cow<'static, str>> {
+        self.unbanned(Cow::Owned(upstream_name(&m.resolved_name)?.to_owned()))
+    }
+
+    fn unbanned<'a>(&self, upstream: Cow<'a, str>) -> Option<Cow<'a, str>> {
+        (!self.banned.contains(upstream.as_ref())).then_some(upstream)
     }
 
     fn upstream_of_op<'a>(
@@ -700,7 +722,7 @@ impl GatewayChannelSource {
         pvlist: Option<Arc<PvList>>,
         inputs: Option<Arc<dyn InpClient>>,
     ) -> Self {
-        let policy = ServerPolicy::new(cache.reactor(), acf, pvlist, inputs);
+        let policy = ServerPolicy::new(cache.reactor(), acf, pvlist, inputs, Default::default());
         Self::under(cache, &policy)
     }
 
@@ -1228,11 +1250,6 @@ fn answerable(name: &[u8]) -> bool {
 
 fn upstream_name(name: &[u8]) -> Option<&str> {
     std::str::from_utf8(name).ok()
-}
-
-/// The upstream name a pvlist match forwards to.
-fn forwarded(m: &PvListMatch) -> Option<Cow<'static, str>> {
-    upstream_name(&m.resolved_name).map(|n| Cow::Owned(n.to_owned()))
 }
 
 fn upstream_name_op(name: &[u8]) -> Result<&str, OpError> {
@@ -2014,15 +2031,17 @@ impl ServerPolicy {
     }
 
     /// A server's policy enforcing `acf` and `pvlist` from its first check,
-    /// its `INP*` inputs read through `inputs` on `reactor`.
+    /// its `INP*` inputs read through `inputs` on `reactor`, forwarding no
+    /// `banned` name upstream.
     pub(crate) fn new(
         reactor: &Reactor,
         acf: Option<Arc<AccessSecurityConfig>>,
         pvlist: Option<Arc<PvList>>,
         inputs: Option<Arc<dyn InpClient>>,
+        banned: BannedNames,
     ) -> Self {
         Self {
-            policy: Arc::new(SourcePolicy::new(reactor, acf, pvlist, inputs)),
+            policy: Arc::new(SourcePolicy::new(reactor, acf, pvlist, inputs, banned)),
         }
     }
 

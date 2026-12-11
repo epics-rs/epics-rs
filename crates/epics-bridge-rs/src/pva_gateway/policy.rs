@@ -78,12 +78,14 @@ impl GatewayPolicy {
     /// The policy one server enforces, whether or not it proxies an
     /// upstream, the ACF's `INP*` inputs read through `inputs`. Without
     /// `inputs` they stay disconnected, as p4p's ACF engine without a
-    /// client context leaves them, which is worth a warning.
+    /// client context leaves them, which is worth a warning. It forwards no
+    /// `banned` name upstream.
     #[cfg(tokio_backend)]
     pub(crate) fn server_policy(
         &self,
         reactor: &epics_base_rs::runtime::task::Reactor,
         inputs: Option<Arc<dyn InpClient>>,
+        banned: super::source::BannedNames,
     ) -> ServerPolicy {
         let reads_inputs = self
             .acf
@@ -96,7 +98,13 @@ impl GatewayPolicy {
                 path.display()
             );
         }
-        ServerPolicy::new(reactor, self.acf.clone(), self.pvlist.clone(), inputs)
+        ServerPolicy::new(
+            reactor,
+            self.acf.clone(),
+            self.pvlist.clone(),
+            inputs,
+            banned,
+        )
     }
 
     /// Warn, for a server proxying an upstream, that with no ACF the upstream
@@ -198,7 +206,7 @@ mod tests {
                        RULE(1, WRITE) { CALC(\"A=1\") }\n}\n";
         let reactor = crate::test_reactor();
         let unread = logged(|| {
-            with_acf(reading).server_policy(&reactor, None);
+            with_acf(reading).server_policy(&reactor, None, Default::default());
         });
         assert!(
             unread.contains("WARN") && unread.contains("ACF 'gw.acf' reads INP* inputs"),
@@ -206,11 +214,15 @@ mod tests {
         );
         let client: Arc<dyn InpClient> = crate::acf_inp::recording::Recording::new();
         let read = logged(|| {
-            with_acf(reading).server_policy(&reactor, Some(client));
+            with_acf(reading).server_policy(&reactor, Some(client), Default::default());
         });
         assert!(!read.contains("INP*"), "{read}");
         let none = logged(|| {
-            with_acf("ASG(DEFAULT) { RULE(1, READ) }").server_policy(&reactor, None);
+            with_acf("ASG(DEFAULT) { RULE(1, READ) }").server_policy(
+                &reactor,
+                None,
+                Default::default(),
+            );
         });
         assert!(!none.contains("INP*"), "{none}");
     }

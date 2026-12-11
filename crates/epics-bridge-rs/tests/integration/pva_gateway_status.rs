@@ -3,6 +3,7 @@
 
 #![cfg(all(feature = "pva-gateway", tokio_backend))]
 
+use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -11,6 +12,7 @@ use epics_bridge_rs::pva_gateway::{
     GatewayPolicy, MultiTenantPvaGateway, MultiTenantPvaGatewayBuilder, PolicyFiles,
 };
 use epics_pva_rs::client::PvaClient;
+use epics_pva_rs::codec::PvaCodec;
 use epics_pva_rs::nt::NTURI;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
@@ -543,6 +545,149 @@ async fn a_status_only_server_serves_its_control_pvs() {
     let (desc, value) = as_test_args(&[]);
     c.pvrpc("CTL:reload", &desc, &value).await.expect("reload");
     poke(&c, "GW:").await;
+}
+
+/// What a test of a gateway whose client reaches the gateway sees, in order.
+#[derive(Debug)]
+enum Seen {
+    /// The nth SEARCH datagram from the gateway's client naming the watched
+    /// PV.
+    Searched(usize),
+    /// A downstream GET through `theserver` returned a value.
+    Served,
+}
+
+/// p4p's `example.conf` on one host: `theserver` (control prefix `thectl`)
+/// proxies `theclient`, whose SEARCH reaches the status-only `stserver`
+/// (status prefix `stsc:`, control prefix `stctl`) of the same gateway
+/// through a relay telling the receiver of each datagram naming `watched`.
+async fn self_reaching_gateway(
+    watched: &'static str,
+) -> (
+    MultiTenantPvaGateway,
+    tokio::sync::mpsc::UnboundedSender<Seen>,
+    tokio::sync::mpsc::UnboundedReceiver<Seen>,
+) {
+    let relay = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("relay binds");
+    let theclient = PvaClient::builder()
+        .addr_list(vec![relay.local_addr().expect("relay address").into()])
+        .auto_addr_list(false)
+        .timeout(FACT_BUDGET)
+        .build();
+    let gw = MultiTenantPvaGatewayBuilder::new()
+        .add_upstream("theclient", Arc::new(theclient))
+        .connect_timeout(FACT_BUDGET)
+        .add_downstream(
+            "theserver",
+            PvaServerConfig::isolated(),
+            &["theclient"],
+            Some("thectl".into()),
+        )
+        .add_downstream(
+            "stserver",
+            PvaServerConfig::isolated(),
+            &[],
+            Some("stctl".into()),
+        )
+        .downstream_status_prefix("stsc:")
+        .start(&reactor())
+        .expect("gateway starts");
+    let stserver = gw.downstream("stserver").expect("stserver");
+    let stserver = SocketAddr::from((Ipv4Addr::LOCALHOST, stserver.config().udp_port));
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let seen = tx.clone();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 65536];
+        let mut count = 0;
+        while let Ok((n, _)) = relay.recv_from(&mut buf).await {
+            let datagram = &buf[..n];
+            let _ = relay.send_to(datagram, stserver).await;
+            if datagram
+                .windows(watched.len())
+                .any(|w| w == watched.as_bytes())
+            {
+                count += 1;
+                let _ = seen.send(Seen::Searched(count));
+            }
+        }
+    });
+    (gw, tx, rx)
+}
+
+/// The gateway's clients drop the search replies of its own servers, as
+/// p4p's `ignoreByGUID` has them (`gw.py:703-708`): `theserver` serves none
+/// of `stserver`'s PVs through itself, and `theclient` searches on past
+/// `stserver`'s answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_whose_client_reaches_its_own_server_serves_none_of_it() {
+    const OWN: &str = "stctl:upstreamCount";
+    let (gw, served, mut seen) = self_reaching_gateway(OWN).await;
+    let down = client(&gw, "theserver", "alice");
+    tokio::spawn(async move {
+        if down.pvget(OWN).await.is_ok() {
+            let _ = served.send(Seen::Served);
+        }
+    });
+    fact_budget::barrier::until_async(
+        "theclient searched for the gateway's own PV a third time",
+        |e: &Seen| matches!(e, Seen::Served),
+        |e: &Seen| matches!(e, Seen::Searched(3)),
+        async |remaining| {
+            tokio::time::timeout(remaining, seen.recv())
+                .await
+                .ok()
+                .flatten()
+        },
+    )
+    .await;
+}
+
+/// No client of the gateway holds a channel for the gateway's own status
+/// PVs, as p4p bans them on its clients (`gw.py:674-676`): `theserver`,
+/// answering SEARCHes in order, answers a later one with nothing held for
+/// the status PV searched first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_holds_no_upstream_channel_for_its_own_status_pv() {
+    const PROBE_ID: u32 = 0x5052_4f42;
+    let (gw, _, _) = self_reaching_gateway("stsc:").await;
+    let theserver = gw.downstream("theserver").expect("theserver");
+    let theserver = SocketAddr::from((Ipv4Addr::LOCALHOST, theserver.config().udp_port));
+    let searcher = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("searcher binds");
+    let port = searcher.local_addr().expect("searcher address").port();
+    let codec = PvaCodec { big_endian: false };
+    let searches = [
+        (1, 0x5354_5343, "stsc:clients"),
+        (2, PROBE_ID, "thectl:upstreamCount"),
+    ];
+    for (sequence, id, name) in searches {
+        let search = codec.build_search(sequence, id, name, [0; 4], port, true);
+        searcher
+            .send_to(&search, theserver)
+            .await
+            .expect("SEARCH sent");
+    }
+    let mut reply = vec![0u8; 65536];
+    let probe = PROBE_ID.to_le_bytes();
+    tokio::time::timeout(FACT_BUDGET, async {
+        loop {
+            let n = searcher.recv(&mut reply).await.expect("reply read");
+            if reply[..n].windows(probe.len()).any(|w| w == probe) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("theserver answered the later SEARCH");
+    let held = gw
+        .upstream_cache("theclient")
+        .expect("theclient's cache")
+        .names()
+        .await;
+    assert!(!held.iter().any(|n| n.starts_with("stsc:")), "{held:?}");
 }
 
 /// `poke`, which runs a full update, is checked as the server's proxied

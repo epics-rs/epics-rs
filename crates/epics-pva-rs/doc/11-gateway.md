@@ -172,9 +172,12 @@ p4p numbers group N after every group of the grants
 below the rule, and Python reads at most two digits of that number as a
 group, so once 99 groups lie below, `\N` reads as p4p reads it: as an
 octal escape, as another rule's group, which is empty, or as the whole
-name, with the remaining digits after it. A number whose octal escape is
-past `\377`, which fails every p4p lookup, refuses the file. A line
-without an ASL gets 0, and a malformed line refuses the file, as in
+name, with the remaining digits after it. A target Python's template
+parser refuses (a bad escape, an octal escape past `\377`, a group name
+no grant defines) loads, as in p4p, which raises expanding it: a name its
+rule wins is refused, with a warning naming the line when the file loads.
+p4p then also bans the client's host for a while; this gateway bans
+nothing. A line without an ASL gets 0, and a malformed line refuses the file, as in
 p4p. So does a pattern the `regex` crate cannot match as Python does:
 lookaround, backreferences, conditional and atomic
 groups, possessive repeats, `\N{...}`, `\b`/`\B` outside `(?a:...)`,
@@ -182,8 +185,9 @@ groups, possessive repeats, `\N{...}`, `\b`/`\B` outside `(?a:...)`,
 refuses those on Python 3.11 and later) and, ignoring case, a range past
 U+FFFF. So does a group name two patterns p4p joins into one define:
 every `ALLOW` and `ALIAS` pattern, or the `DENY` patterns of one address
-with those of every host. So does an `ALIAS` target p4p cannot expand, one naming a
-group of p4p's joined pattern (`\g<N>`, or `\N` after a backslash), or
+with those of every host. So does an `ALIAS` target the `regex` crate
+cannot expand as p4p does, unless Python's template parser refuses it
+too: one naming a group of p4p's joined pattern (`\g<N>`, or `\N` after a backslash), or
 one naming a group inside a repeat that can run more than once, or any
 group or the whole match of a pattern that repeats more than once
 something that can match nothing: there Python and the `regex` crate can

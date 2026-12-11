@@ -326,6 +326,11 @@ pub(super) fn join_denies(
 /// rewrites `\N` to `\{wrapper + N}` unless the backslash follows another,
 /// and Python reads the result as a template, taking at most two digits as
 /// a group number, or three octal ones as a character.
+///
+/// The error is p4p's at load, where `_sub_add` refuses a `\N` past the
+/// rule's groups. What Python's template parser refuses p4p meets only
+/// expanding the target, for a name the rule wins, so it is
+/// [`Alias::parts`]' error.
 pub(super) fn alias(
     template: &str,
     groups: usize,
@@ -334,7 +339,10 @@ pub(super) fn alias(
     wrapper: usize,
     escapes: &mut CaGatewayEscapes,
 ) -> Result<Alias, String> {
+    let t: Vec<char> = template.chars().collect();
+    sub_add(&t, groups)?;
     let mut borrowed = Vec::new();
+    let mut unreadable = None;
     let mut first_unnamable = None;
     let mut group_part = |reference: String, group: usize| {
         if let Some((_, why)) = unnamable.iter().find(|(g, _)| *g == group) {
@@ -342,7 +350,6 @@ pub(super) fn alias(
         }
         group + 1
     };
-    let t: Vec<char> = template.chars().collect();
     let mut parts = TemplateParts::default();
     let mut i = 0;
     while i < t.len() {
@@ -351,27 +358,23 @@ pub(super) fn alias(
             i += 1;
             continue;
         }
-        let c = *t.get(i + 1).ok_or("bad escape (end of pattern)")?;
+        let Some(&c) = t.get(i + 1) else {
+            return Ok(Alias::raising("bad escape (end of pattern)"));
+        };
         let digits = t[i + 1..].iter().take_while(|d| d.is_ascii_digit()).count();
         if digits > 0 && (i == 0 || t[i - 1] != '\\') {
             let n: String = t[i + 1..i + 1 + digits].iter().collect();
-            let group = n
-                .parse::<usize>()
-                .ok()
-                .filter(|g| (1..=groups).contains(g))
-                .ok_or_else(|| {
-                    format!("Out of range substitution {n}.  Must be in [1, {groups}]")
-                })?;
+            let group = n.parse::<usize>().unwrap_or_default();
             let joined: Vec<char> = (wrapper + group).to_string().chars().collect();
             let read = if joined.len() >= 3 && joined[..3].iter().all(|d| d.is_digit(8)) {
                 let value = octal(joined[0], &joined[1..3]);
                 if value > 0o377 {
                     let escape: String = joined[..3].iter().collect();
-                    return Err(format!(
+                    return Ok(Alias::raising(format!(
                         "p4p rewrites \\{n} to \\{}: octal escape value \\{escape} outside of \
                          range 0-0o377",
                         wrapper + group
-                    ));
+                    )));
                 }
                 parts.char(char::from(value as u8));
                 3
@@ -408,16 +411,16 @@ pub(super) fn alias(
                 if c.is_digit(8) && octal_at(i) && octal_at(i + 1) {
                     let value = octal(c, &t[i..i + 2]);
                     if value > 0o377 {
-                        return Err(format!(
+                        return Ok(Alias::raising(format!(
                             "octal escape value \\{c}{}{} outside of range 0-0o377",
                             t[i],
                             t[i + 1]
-                        ));
+                        )));
                     }
                     i += 2;
                     parts.char(char::from(value as u8));
                 } else {
-                    return Err(format!(
+                    unreadable.get_or_insert(format!(
                         "\\{c} after a backslash is not rewritten by p4p, so it names a \
                          group of p4p's joined pattern, not of this rule"
                     ));
@@ -425,26 +428,29 @@ pub(super) fn alias(
             }
             'g' => {
                 if t.get(i) != Some(&'<') {
-                    return Err("missing <".into());
+                    return Ok(Alias::raising("missing <"));
                 }
                 let rest = &t[i + 1..];
                 let end = rest.iter().position(|&ch| ch == '>');
                 let name: String = rest[..end.unwrap_or(rest.len())].iter().collect();
                 match end {
-                    _ if name.is_empty() => return Err("missing group name".into()),
-                    None => return Err("missing >, unterminated name".into()),
+                    _ if name.is_empty() => return Ok(Alias::raising("missing group name")),
+                    None => return Ok(Alias::raising("missing >, unterminated name")),
                     Some(end) => i += end + 2,
                 }
                 if name.bytes().all(|b| b.is_ascii_digit()) {
                     if name.bytes().any(|b| b != b'0') {
-                        return Err(format!(
+                        unreadable.get_or_insert(format!(
                             "\\g<{name}> numbers the groups of p4p's joined pattern; \
                              write \\N for this rule's group N"
                         ));
+                        continue;
                     }
                     parts.group(group_part(format!("\\g<{name}>"), 0));
                 } else {
-                    check_group_name(&name)?;
+                    if let Err(raised) = check_group_name(&name) {
+                        return Ok(Alias::raising(raised));
+                    }
                     match names.iter().find(|(n, _)| *n == name) {
                         Some((_, group)) => {
                             parts.group(group_part(format!("\\g<{name}>"), *group));
@@ -461,7 +467,9 @@ pub(super) fn alias(
             't' => parts.char('\t'),
             'v' => parts.char('\x0b'),
             '\\' => parts.char('\\'),
-            c if c.is_ascii_alphabetic() => return Err(format!("bad escape \\{c}")),
+            c if c.is_ascii_alphabetic() => {
+                return Ok(Alias::raising(format!("bad escape \\{c}")));
+            }
             c => {
                 CaGatewayEscapes::note(&mut escapes.target, c);
                 parts.char('\\');
@@ -470,20 +478,53 @@ pub(super) fn alias(
         }
     }
     if let Some((reference, group, why)) = first_unnamable {
-        return Err(format!("{reference} names group {group}, {}", why.reason()));
+        unreadable.get_or_insert(format!("{reference} names group {group}, {}", why.reason()));
     }
     Ok(Alias {
-        parts: parts.finish(),
+        parts: Ok(parts.finish()),
         borrowed,
+        unreadable,
     })
 }
 
-/// An ALIAS target as p4p expands it, and the group names it takes from
-/// other grants: a match never sets those, so each expands to nothing, but
-/// one p4p's joined pattern lacks fails every p4p lookup.
+/// p4p's `_sub_add`, run at load: each `\N` no backslash precedes must name
+/// one of the rule's `groups`.
+fn sub_add(t: &[char], groups: usize) -> Result<(), String> {
+    let unescaped = |&(i, &c): &(usize, &char)| c == '\\' && (i == 0 || t[i - 1] != '\\');
+    for (i, _) in t.iter().enumerate().filter(unescaped) {
+        let n: String = t[i + 1..]
+            .iter()
+            .take_while(|d| d.is_ascii_digit())
+            .collect();
+        let named = n.parse::<usize>().is_ok_and(|g| (1..=groups).contains(&g));
+        if !n.is_empty() && !named {
+            return Err(format!(
+                "Out of range substitution {n}.  Must be in [1, {groups}]"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// An ALIAS target as p4p expands it: its parts, or what Python's template
+/// parser raises on it; the group names it takes from other grants, which a
+/// match never sets, so each expands to nothing, and which raise unless a
+/// grant defines them; and the first construct the regex crate cannot
+/// expand as p4p does.
 pub(super) struct Alias {
-    pub(super) parts: Vec<TemplatePart>,
+    pub(super) parts: Result<Vec<TemplatePart>, String>,
     pub(super) borrowed: Vec<String>,
+    pub(super) unreadable: Option<String>,
+}
+
+impl Alias {
+    fn raising(raised: impl Into<String>) -> Self {
+        Self {
+            parts: Err(raised.into()),
+            borrowed: Vec::new(),
+            unreadable: None,
+        }
+    }
 }
 
 fn octal(first: char, rest: &[char]) -> u32 {

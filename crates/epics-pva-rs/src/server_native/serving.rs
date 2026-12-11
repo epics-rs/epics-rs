@@ -1389,8 +1389,6 @@ mod tests {
         }
     }
 
-    /// Each fixed thread states its class and carries its charge inside the
-    /// body, as the entry points' own guards require of theirs.
     /// What a UDP SEARCH leaves runs in the band of the server's connection
     /// work, where a TCP SEARCH's runs, not on the reactor `serve` was
     /// handed.
@@ -1466,6 +1464,8 @@ mod tests {
         assert_eq!(thread, crate::server_native::blocking::PVA_TASK_EXECUTOR);
     }
 
+    /// Each fixed thread states its class and carries its charge inside the
+    /// body, as the entry points' own guards require of theirs.
     #[test]
     fn every_serving_thread_is_classed_and_charged() {
         let prod = production(include_str!("serving.rs"), Comments::Strip);

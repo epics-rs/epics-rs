@@ -12,9 +12,10 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use epics_base_rs::server::database::PvDatabase;
+use epics_bridge_rs::ca_gateway::pvlist::{PvListSyntax, parse_pvlist};
 use epics_bridge_rs::ca_gateway::upstream::{UpstreamManager, UpstreamManagerConfig};
 use epics_bridge_rs::ca_gateway::{
-    AccessConfig, AccessSlot, BeaconAnomaly, CacheMode, PutLogScope, PvCache, PvList, Stats,
+    AccessConfig, AccessSlot, BeaconAnomaly, CacheMode, PutLogScope, PvCache, Stats,
     resolve_event_mask,
 };
 use epics_oracle_rs::ioc::{
@@ -28,13 +29,15 @@ async fn manager(db: Arc<PvDatabase>) -> UpstreamManager {
         cache: Arc::new(RwLock::new(PvCache::new())),
         shadow_db: db,
         access: Arc::new(AccessSlot::new(AccessConfig::allow_all())),
-        pvlist: Arc::new(ArcSwap::from_pointee(PvList::new())),
+        pvlist: Arc::new(ArcSwap::from_pointee(
+            parse_pvlist("GW:.* ALLOW\n", PvListSyntax::CA_GATEWAY).expect("a pvlist"),
+        )),
         putlog: None,
         putlog_scope: PutLogScope::default(),
         stats: Arc::new(Stats::new("gw:".into())),
         read_only: false,
         cache_mode: CacheMode::Cached,
-        // No deadline: the IOC answers, so `ensure_subscribed` waits on the
+        // No deadline: the IOC answers, so `subscribe` waits on the
         // connect itself rather than racing the 1 s policy clock on a loaded
         // host. `bound` below is the hang guard.
         connect_timeout: Duration::MAX,
@@ -363,13 +366,11 @@ async fn after_an_unresponsive_window(
     .await;
     let db = Arc::new(PvDatabase::new());
     let mgr = manager(db.clone()).await;
-    tokio::time::timeout(
-        bound,
-        mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0),
-    )
-    .await
-    .expect("ensure_subscribed returns")
-    .unwrap_or_else(|e| panic!("subscribe through the proxy: {e}\n{}", rig.console()));
+    tokio::time::timeout(bound, mgr.subscribe(name.as_bytes()))
+        .await
+        .expect("subscribe returns")
+        .map(|served| assert!(served, "the pvlist admits {name}"))
+        .unwrap_or_else(|e| panic!("subscribe through the proxy: {e}\n{}", rig.console()));
     let rights = |hook: &epics_base_rs::server::pv::AccessHook| {
         let r = hook(b"alice", b"host1");
         (r.read, r.write)

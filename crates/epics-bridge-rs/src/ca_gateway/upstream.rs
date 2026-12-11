@@ -2338,7 +2338,8 @@ impl UpstreamManager {
     /// `gateVcData` (`gateServer.cc:1747`). A name another upstream serves
     /// is an `Err`: which one it maps to is the pvlist's to say
     /// (`subscribe_admitted`).
-    pub async fn ensure_subscribed(
+    #[cfg(test)]
+    pub(crate) async fn ensure_subscribed(
         &self,
         served_name: &[u8],
         upstream_name: &[u8],
@@ -2354,7 +2355,7 @@ impl UpstreamManager {
         }
     }
 
-    /// [`Self::ensure_subscribed`], telling a name another upstream serves.
+    /// `ensure_subscribed`, telling a name another upstream serves.
     async fn create(
         &self,
         served_name: &[u8],
@@ -2704,7 +2705,7 @@ impl UpstreamManager {
     /// shadow PV are registered under the downstream-facing name (alias
     /// or real), so the `.pvlist` reload prune passes the served name it
     /// reads from the cache. Whether it ended a subscription.
-    pub async fn unsubscribe(&self, served_name: &[u8]) -> bool {
+    async fn unsubscribe(&self, served_name: &[u8]) -> bool {
         self.release(served_name, None).await
     }
 
@@ -2792,7 +2793,7 @@ impl UpstreamManager {
 
     /// Live `.pvlist` ASG/ASL currently enforced for the shadow PV keyed
     /// by `served_name` (the subscription key). Reflects the latest
-    /// [`update_acl`](Self::update_acl) from an `AS`/`PVL` reload, not
+    /// `update_acl` from an `AS`/`PVL` reload, not
     /// just the value resolved at first subscription. Used by tests +
     /// diagnostics.
     pub fn asg_for(&self, served_name: &[u8]) -> Option<(Option<String>, i32)> {
@@ -2815,7 +2816,7 @@ impl UpstreamManager {
     /// still-allowed PV (gateServer.cc:603-630). A reload folds the changes
     /// of its walk into one, one `asComputeAllAsg`-style recompute pass per
     /// reload rather than one broadcast per mutated PV.
-    pub fn update_acl(
+    fn update_acl(
         &self,
         served_name: &[u8],
         asg: Option<String>,
@@ -2893,6 +2894,23 @@ impl UpstreamManager {
         }
         drop(access);
         reloaded
+    }
+
+    /// Subscribe `name` as the pvlist served admits it, the one way in from
+    /// outside the gateway, so no subscription takes the group, level or
+    /// alias target of a list it is not served under: whether it is served.
+    pub async fn subscribe(&self, name: &[u8]) -> BridgeResult<bool> {
+        let served = self.pvlist();
+        let admitted = MatchLane::ca_gateway()
+            .match_name(served.clone(), name, None)
+            .await;
+        let Some(admitted) = admitted else {
+            return Ok(false);
+        };
+        Ok(self
+            .subscribe_admitted(&served, name, admitted)
+            .await?
+            .is_some())
     }
 
     /// Subscribe `name` upstream as `admitted`, its match on `admitted_on`,

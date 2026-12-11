@@ -1033,19 +1033,9 @@ impl GatewayServer {
                 continue;
             }
 
-            // Resolve through pvlist (alias or allow check)
-            let admitted_on = self.pvlist.load_full();
-            let admitted = self.matching.match_name(admitted_on.clone(), name, None);
-            let Some(m) = admitted.await else {
-                continue; // Denied or not in list
-            };
-
-            // serve under the preload-file name (which may be
-            // an alias) while connecting to the resolved real PV.
-            let subscribed = self.upstream.subscribe_admitted(&admitted_on, name, m);
-            match subscribed.await {
-                Ok(Some(_)) => count += 1,
-                Ok(None) => {}
+            match self.upstream.subscribe(name).await {
+                Ok(true) => count += 1,
+                Ok(false) => {}
                 Err(e) => tracing::warn!(
                     pv = %String::from_utf8_lossy(name),
                     error = %e,

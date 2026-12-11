@@ -1575,12 +1575,15 @@ impl PvTask {
     }
 
     /// Store `snapshot` in the life's PV, posting it to the monitors that
-    /// select `post`: one leaving out `DBE_LOG` passes by the open `DBE_LOG`
-    /// monitors, which a monitor opened after it does not, as it takes the
-    /// stored snapshot.
+    /// select `post`: one leaving out `DBE_LOG` and moving the stored value
+    /// or time passes by the open `DBE_LOG` monitors, which a monitor opened
+    /// after it does not, as it takes the stored snapshot.
     fn store(&mut self, pv: &ProcessVariable, snapshot: Snapshot, post: EventMask) {
+        let stored = pv.snapshot();
+        let unmoved = snapshot.value == stored.value && snapshot.timestamp == stored.timestamp;
         pv.set_snapshot_as(snapshot, post);
         self.log_in_step = post.contains(EventMask::LOG)
+            || (self.log_in_step && unmoved)
             || self
                 .wants
                 .as_ref()
@@ -8025,6 +8028,23 @@ ASG(NewGroup) {
         task.log_event(Some(Ok(stamped(1))), false).await;
         task.log_event(Some(Ok(stamped(1))), false).await;
         assert_eq!(taken(&mut log), [1.0, 1.0], "a repeat was dropped");
+        mgr.shutdown().await;
+    }
+
+    /// A value event re-storing the value and time the DBE_LOG monitors hold,
+    /// as a value resubscription's first event does, leaves them in step, so
+    /// the log resubscription's first event, that value, is not posted to
+    /// them again.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_value_event_storing_the_held_value_keeps_the_log_monitors_in_step() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (mut task, mut log, _channel, _open, mgr) = archiving_task("LOG:restore").await;
+        task.post_value(stamped(0), false);
+        task.log_event(Some(Ok(stamped(0))), true).await;
+        assert_eq!(taken(&mut log), [] as [f64; 0], "the held value came twice");
         mgr.shutdown().await;
     }
 

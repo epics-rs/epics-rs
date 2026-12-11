@@ -164,55 +164,86 @@ impl<H> std::hash::Hash for Installed<H> {
     }
 }
 
-/// A name a SEARCH left to the database hook installed when it asked.
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum Lookup {
-    /// The search resolver making the name resolvable.
-    Resolve(Installed<SearchResolver>, RecordName),
-    /// The existence gate deciding a cached simple PV's record path.
-    Gate(Installed<ExistenceGate>, RecordName),
-}
+/// How many existence-gate answers a database's SEARCHes keep.
+const GATE_ANSWERS: usize = SEARCH_WORK_LIMIT;
 
-/// What SEARCHes leave the database's search resolver and existence gate,
-/// as [`SearchWork`] jobs, and the gate's answers each kept for the next
-/// SEARCH of its name.
+/// What SEARCHes leave the database's search resolver, as [`SearchWork`]
+/// jobs keyed by the resolver installed when they asked, and its existence
+/// gate, as [`GateAnswers`].
 struct DatabaseSearches {
-    work: SearchWork<Lookup>,
-    answers: Arc<parking_lot::Mutex<HashMap<Lookup, bool>>>,
+    resolving: SearchWork<(Installed<SearchResolver>, RecordName)>,
+    gate: GateAnswers,
 }
 
 impl DatabaseSearches {
-    fn new(db: &Arc<PvDatabase>) -> Self {
-        let db = Arc::clone(db);
-        let work = SearchWork::new(SEARCH_WORK_LIMIT, move |lookup: &Lookup| match lookup {
-            Lookup::Resolve(resolver, _) => db
-                .search_resolver()
-                .is_some_and(|now| Arc::ptr_eq(&now, &resolver.0)),
-            Lookup::Gate(gate, path) => db
-                .existence_gate_for(path.as_bytes())
-                .is_some_and(|(now, _)| Arc::ptr_eq(&now, &gate.0)),
-        });
+    fn new() -> Self {
         Self {
-            work,
-            answers: Arc::default(),
+            resolving: SearchWork::new(SEARCH_WORK_LIMIT),
+            gate: GateAnswers::default(),
         }
     }
 
     /// Leave `name` to `resolver`, for a later SEARCH to find.
     fn resolve(&self, search: &SearchContext<'_>, resolver: Arc<SearchResolver>, name: &[u8]) {
         let name = RecordName::from(name);
-        let lookup = Lookup::Resolve(Installed(Arc::clone(&resolver)), name.clone());
-        let resolved = async move {
+        let key = (Installed(Arc::clone(&resolver)), name.clone());
+        self.resolving.start(search, key, async move {
             resolver(name, None).await;
-            None
-        };
-        self.work
-            .start(search, lookup, resolved, |()| std::future::ready(|| {}));
+        });
+    }
+}
+
+/// The existence gate's latest answer for each record path it did not
+/// answer a SEARCH about at once, of the gate installed then: read by every
+/// SEARCH of the path the gate does not answer at once, and refreshed by one
+/// ask at a time.
+#[derive(Default)]
+struct GateAnswers(Arc<parking_lot::Mutex<Answers>>);
+
+#[derive(Default)]
+struct Answers {
+    /// The gate every answer and ask here is of.
+    gate: Option<Installed<ExistenceGate>>,
+    latest: HashMap<RecordName, bool>,
+    /// `latest`'s paths, oldest first.
+    order: std::collections::VecDeque<RecordName>,
+    /// The paths the gate is being asked about.
+    asking: std::collections::HashSet<RecordName>,
+}
+
+impl Answers {
+    /// These answers, of `gate`: a replaced gate's are dropped.
+    fn of(&mut self, gate: &Installed<ExistenceGate>) -> &mut Self {
+        if self.gate.as_ref() != Some(gate) {
+            *self = Self {
+                gate: Some(gate.clone()),
+                ..Self::default()
+            };
+        }
+        self
     }
 
-    /// `gate`'s answer for `path` when it comes at once; otherwise the answer
-    /// a SEARCH before this one left, and this one's left to finish for the
-    /// next.
+    /// `exists` is `path`'s latest answer, the oldest path's dropped when
+    /// [`GATE_ANSWERS`] are kept already.
+    fn keep(&mut self, path: RecordName, exists: bool) {
+        if let Some(latest) = self.latest.get_mut(&path) {
+            *latest = exists;
+            return;
+        }
+        if self.latest.len() >= GATE_ANSWERS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.latest.remove(&oldest);
+        }
+        self.order.push_back(path.clone());
+        self.latest.insert(path, exists);
+    }
+}
+
+impl GateAnswers {
+    /// `gate`'s answer for `path` when it comes at once; otherwise the latest
+    /// it gave, and an ask of it, unless one is under way, for the next
+    /// SEARCH.
     fn admits(
         &self,
         search: &SearchContext<'_>,
@@ -220,22 +251,61 @@ impl DatabaseSearches {
         path: RecordName,
     ) -> bool {
         let mut answer = gate(path.clone(), None);
-        if let std::task::Poll::Ready(exists) = poll_now(&mut answer) {
+        let ready = poll_now(&mut answer);
+        let gate = Installed(gate);
+        let mut held = self.0.lock();
+        let answers = held.of(&gate);
+        if let std::task::Poll::Ready(exists) = ready {
+            if let Some(latest) = answers.latest.get_mut(&path) {
+                *latest = exists;
+            }
             return exists;
         }
-        let lookup = Lookup::Gate(Installed(gate), path);
-        let earlier = self.answers.lock().remove(&lookup);
-        let (answers, kept) = (Arc::clone(&self.answers), lookup.clone());
-        let answered = async move { Some(answer.await) };
-        self.work.start(search, lookup, answered, move |exists| {
-            std::future::ready(move || {
-                let mut answers = answers.lock();
-                if answers.len() < SEARCH_WORK_LIMIT {
-                    answers.insert(kept, exists);
-                }
-            })
-        });
-        earlier.unwrap_or(false)
+        let latest = answers.latest.get(&path).copied();
+        if answers.asking.len() < GATE_ANSWERS && answers.asking.insert(path.clone()) {
+            let asking = Asking {
+                answers: Arc::clone(&self.0),
+                gate,
+                path,
+            };
+            search.spawn(async move {
+                let exists = answer.await;
+                asking.answered(exists);
+            });
+        }
+        latest.unwrap_or(false)
+    }
+
+    /// The paths the gate is being asked about.
+    #[cfg(test)]
+    fn asking(&self) -> usize {
+        self.0.lock().asking.len()
+    }
+}
+
+/// An ask of the gate about a path, listed in its [`Answers`] until it is
+/// dropped.
+struct Asking {
+    answers: Arc<parking_lot::Mutex<Answers>>,
+    gate: Installed<ExistenceGate>,
+    path: RecordName,
+}
+
+impl Asking {
+    fn answered(self, exists: bool) {
+        let mut answers = self.answers.lock();
+        if answers.gate.as_ref() == Some(&self.gate) {
+            answers.keep(self.path.clone(), exists);
+        }
+    }
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        let mut answers = self.answers.lock();
+        if answers.gate.as_ref() == Some(&self.gate) {
+            answers.asking.remove(&self.path);
+        }
     }
 }
 
@@ -371,7 +441,7 @@ impl PvDatabaseSource {
     pub fn new(db: Arc<PvDatabase>) -> Self {
         let gate = Self::build_gate(db.clone(), None);
         Self {
-            searches: DatabaseSearches::new(&db),
+            searches: DatabaseSearches::new(),
             db,
             gate,
             channels: Default::default(),
@@ -390,7 +460,7 @@ impl PvDatabaseSource {
     ) -> Self {
         let gate = Self::build_gate(db.clone(), Some(acl_version));
         Self {
-            searches: DatabaseSearches::new(&db),
+            searches: DatabaseSearches::new(),
             db,
             gate,
             channels: Default::default(),
@@ -1592,7 +1662,7 @@ impl ChannelSource for PvDatabaseSource {
         }
         match self.db.existence_gate_for(name) {
             None => true,
-            Some((gate, path)) => self.searches.admits(search, gate, path),
+            Some((gate, path)) => self.searches.gate.admits(search, gate, path),
         }
     }
 
@@ -4437,7 +4507,7 @@ mod tests {
     /// Until the work `src`'s SEARCHes left has ended.
     async fn settled(src: &PvDatabaseSource) {
         epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
-            while src.searches.work.running() > 0 {
+            while src.searches.resolving.running() > 0 || src.searches.gate.asking() > 0 {
                 epics_base_rs::runtime::task::yield_now().await;
             }
         })
@@ -4454,24 +4524,93 @@ mod tests {
     /// answer the gate gave meanwhile.
     #[epics_macros_rs::epics_test]
     async fn a_gate_still_deciding_is_answered_for_the_next_search() {
-        use epics_base_rs::server::database::ExistenceGate;
         let db = Arc::new(PvDatabase::new());
         db.add_pv("GATED:PV", EpicsValue::Double(1.0))
             .await
             .unwrap();
-        let gate: ExistenceGate = Arc::new(|_, _| {
-            Box::pin(async {
-                epics_base_rs::runtime::task::yield_now().await;
-                true
-            })
-        });
-        db.set_existence_gate(gate).await;
+        db.set_existence_gate(yielding_gate()).await;
         let src = PvDatabaseSource::new(db);
         let reactor = crate::test_reactor();
         let search = SearchContext::new(requester(), &reactor);
         assert!(!src.claims(b"GATED:PV", &search));
         settled(&src).await;
         assert!(src.claims(b"GATED:PV", &search));
+    }
+
+    /// An existence gate that answers after a yield.
+    fn yielding_gate() -> epics_base_rs::server::database::ExistenceGate {
+        Arc::new(|_, _| {
+            Box::pin(async {
+                epics_base_rs::runtime::task::yield_now().await;
+                true
+            })
+        })
+    }
+
+    /// The gate's answer, once given, is read by every SEARCH after it, not
+    /// only by the first.
+    #[epics_macros_rs::epics_test]
+    async fn every_search_after_a_gate_answered_reads_its_answer() {
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("GATED:PV", EpicsValue::Double(1.0))
+            .await
+            .unwrap();
+        db.set_existence_gate(yielding_gate()).await;
+        let src = PvDatabaseSource::new(db);
+        let reactor = crate::test_reactor();
+        let search = SearchContext::new(requester(), &reactor);
+        assert!(!src.claims(b"GATED:PV", &search));
+        settled(&src).await;
+        for _ in 0..3 {
+            assert!(src.claims(b"GATED:PV", &search));
+        }
+    }
+
+    /// Past [`GATE_ANSWERS`] paths, the gate's oldest answer gives way to
+    /// the newest, and a path whose answer was dropped is kept again once
+    /// asked again.
+    #[epics_macros_rs::epics_test]
+    async fn a_gate_answer_past_the_limit_drops_the_oldest() {
+        let db = Arc::new(PvDatabase::new());
+        for i in 0..=GATE_ANSWERS {
+            db.add_pv(&format!("G:{i}"), EpicsValue::Double(1.0))
+                .await
+                .unwrap();
+        }
+        db.set_existence_gate(yielding_gate()).await;
+        let src = PvDatabaseSource::new(db);
+        let reactor = crate::test_reactor();
+        let search = SearchContext::new(requester(), &reactor);
+        assert!(!src.claims(b"G:0", &search));
+        settled(&src).await;
+        for i in 1..=GATE_ANSWERS {
+            assert!(!src.claims(format!("G:{i}").as_bytes(), &search));
+        }
+        settled(&src).await;
+        assert!(src.claims(format!("G:{GATE_ANSWERS}").as_bytes(), &search));
+        assert!(!src.claims(b"G:0", &search), "the oldest answer was kept");
+        settled(&src).await;
+        assert!(src.claims(b"G:0", &search));
+    }
+
+    /// A gate installed in place of another answers alone: the replaced
+    /// gate's answers are dropped, not read for the new gate's SEARCHes.
+    #[epics_macros_rs::epics_test]
+    async fn a_replaced_gates_answers_are_dropped() {
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("GATED:PV", EpicsValue::Double(1.0))
+            .await
+            .unwrap();
+        db.set_existence_gate(yielding_gate()).await;
+        let src = PvDatabaseSource::new(db.clone());
+        let reactor = crate::test_reactor();
+        let search = SearchContext::new(requester(), &reactor);
+        assert!(!src.claims(b"GATED:PV", &search));
+        settled(&src).await;
+        assert!(src.claims(b"GATED:PV", &search));
+        db.set_existence_gate(Arc::new(|_, _| Box::pin(std::future::pending())))
+            .await;
+        assert!(!src.claims(b"GATED:PV", &search));
     }
 
     /// A search resolver that never answers holds its name for
@@ -4509,7 +4648,11 @@ mod tests {
         for _ in 0..64 {
             tokio::task::yield_now().await;
         }
-        assert_eq!(src.searches.work.running(), 0, "the lookup held its name");
+        assert_eq!(
+            src.searches.resolving.running(),
+            0,
+            "the lookup held its name"
+        );
         assert_eq!(asked_after(1).await, 2);
     }
 

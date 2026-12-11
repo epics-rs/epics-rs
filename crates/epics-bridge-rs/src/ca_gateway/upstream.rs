@@ -405,16 +405,22 @@ impl Follower {
         self.retry_at = None;
     }
 
-    fn poll_event(&mut self, due: &mut Due, wait: Wait) -> Poll<Option<CaResult<Snapshot>>> {
+    /// The monitor's next delivery, and whether it is its subscription's
+    /// first.
+    fn poll_event(
+        &mut self,
+        due: &mut Due,
+        wait: Wait,
+    ) -> Poll<(Option<CaResult<Snapshot>>, bool)> {
         if let Some(event) = flood_event(&self.flood) {
-            return Poll::Ready(Some(Ok(event.clone())));
+            return Poll::Ready((Some(Ok(event.clone())), false));
         }
         let Some(listening) = &mut self.monitor else {
             return Poll::Pending;
         };
-        let (monitor, event) = std::task::ready!(listening.poll(due, wait));
-        listening.set(next_of(monitor));
-        Poll::Ready(event)
+        let (monitor, event, first) = std::task::ready!(listening.poll(due, wait));
+        listening.set(next_of(monitor, false));
+        Poll::Ready((event, first))
     }
 }
 
@@ -576,19 +582,23 @@ impl<T> Armed<T> {
     }
 }
 
-/// A monitor's subscription, its next event awaited.
+/// A monitor's subscription, its next delivery awaited, which says whether
+/// it is the subscription's first.
 #[cfg(tokio_backend)]
-type Listening = Armed<(MonitorHandle, Option<CaResult<Snapshot>>)>;
+type Listening = Armed<(MonitorHandle, Option<CaResult<Snapshot>>, bool)>;
 
 #[cfg(tokio_backend)]
 fn listen(monitor: MonitorHandle) -> Listening {
-    Armed::new(next_of(monitor))
+    Armed::new(next_of(monitor, true))
 }
 
 #[cfg(tokio_backend)]
-async fn next_of(mut monitor: MonitorHandle) -> (MonitorHandle, Option<CaResult<Snapshot>>) {
+async fn next_of(
+    mut monitor: MonitorHandle,
+    first: bool,
+) -> (MonitorHandle, Option<CaResult<Snapshot>>, bool) {
     let event = monitor.recv().await;
-    (monitor, event)
+    (monitor, event, first)
 }
 
 #[cfg(tokio_backend)]
@@ -653,7 +663,8 @@ enum Input {
     Connection(Result<ConnectionEvent, broadcast::error::RecvError>),
     Value(Option<CaResult<Snapshot>>),
     Property(Option<CaResult<Snapshot>>),
-    Log(Option<CaResult<Snapshot>>),
+    /// A log delivery, and whether it is its subscription's first.
+    Log(Option<CaResult<Snapshot>>, bool),
     Refreshed(CaResult<Snapshot>, bool),
     Retry,
     WantsChanged,
@@ -1183,7 +1194,7 @@ impl PvTask {
                     self.value.back_off();
                 }
                 Input::Property(result) => self.property_event(result),
-                Input::Log(result) => self.log_event(result).await,
+                Input::Log(result, first) => self.log_event(result, first).await,
                 Input::Refreshed(result, initial) => {
                     self.refresh = None;
                     Box::pin(self.property_refreshed((result, initial))).await;
@@ -1220,7 +1231,7 @@ impl PvTask {
             }
             if self.value.reading()
                 && !round.value
-                && let Poll::Ready(event) = self.value.poll_event(due, Wait::Value)
+                && let Poll::Ready((event, _)) = self.value.poll_event(due, Wait::Value)
             {
                 round.value = true;
                 return Poll::Ready(Input::Value(event));
@@ -1228,17 +1239,17 @@ impl PvTask {
             if self.property.reading()
                 && self.refresh.is_none()
                 && !round.property
-                && let Poll::Ready(event) = self.property.poll_event(due, Wait::Property)
+                && let Poll::Ready((event, _)) = self.property.poll_event(due, Wait::Property)
             {
                 round.property = true;
                 return Poll::Ready(Input::Property(event));
             }
             if self.log.reading()
                 && !round.log
-                && let Poll::Ready(event) = self.log.poll_event(due, Wait::Log)
+                && let Poll::Ready((event, first)) = self.log.poll_event(due, Wait::Log)
             {
                 round.log = true;
-                return Poll::Ready(Input::Log(event));
+                return Poll::Ready(Input::Log(event, first));
             }
             if let Some((get, initial)) = &mut self.refresh
                 && let Poll::Ready(result) = get.poll(due, Wait::Refresh)
@@ -1586,10 +1597,11 @@ impl PvTask {
     /// downstream `DBE_LOG` monitors alone. Unlike C it does not replace the
     /// stored value: the value monitor owns that, and the two queues are
     /// read in no common order, so an older log event could overwrite a
-    /// newer value. Nor is an event posted that every one of those monitors
-    /// holds: the stored value and time while they are in step, as a
-    /// subscription's first event, the current value, usually is.
-    async fn log_event(&mut self, result: Option<CaResult<Snapshot>>) {
+    /// newer value. Nor is a subscription's `first` event posted when every
+    /// one of those monitors holds it: the stored value and time while they
+    /// are in step, as that event, the current value, usually is. Every
+    /// later event is posted, as C posts each one.
+    async fn log_event(&mut self, result: Option<CaResult<Snapshot>>, first: bool) {
         let snapshot = match result {
             Some(Ok(snapshot)) => snapshot,
             // A disconnect is the death the connection events report.
@@ -1606,7 +1618,7 @@ impl PvTask {
             Some(pv) => {
                 let stored = pv.snapshot();
                 let held = snapshot.value == stored.value && snapshot.timestamp == stored.timestamp;
-                if !(held && self.log_in_step) {
+                if !(first && held && self.log_in_step) {
                     pv.post_snapshot(snapshot, EventMask::LOG);
                     self.stats.record_post_event();
                     self.log_in_step = held;
@@ -6180,7 +6192,7 @@ ASG(NewGroup) {
         db.remove_simple_pv(name).await.expect("removed");
         let successor = db.add_simple_pv(fresh()).await.expect("re-registered");
         task.post_value(event(2.0), false);
-        task.log_event(Some(Ok(event(3.0)))).await;
+        task.log_event(Some(Ok(event(3.0))), false).await;
         assert_eq!(
             successor.snapshot().value,
             EpicsValue::Double(0.0),
@@ -7922,7 +7934,7 @@ ASG(NewGroup) {
             return;
         }
         let (mut task, mut log, _channel, _open, mgr) = archiving_task("LOG:held").await;
-        task.log_event(Some(Ok(stamped(0)))).await;
+        task.log_event(Some(Ok(stamped(0))), true).await;
         assert_eq!(taken(&mut log), [] as [f64; 0], "the held value came twice");
         mgr.shutdown().await;
     }
@@ -7937,13 +7949,13 @@ ASG(NewGroup) {
             return;
         }
         let (mut task, mut log, _channel, _open, mgr) = archiving_task("LOG:gap").await;
-        task.log_event(Some(Ok(stamped(0)))).await;
-        task.log_event(None).await;
+        task.log_event(Some(Ok(stamped(0))), true).await;
+        task.log_event(None, false).await;
         task.post_value(stamped(1), false);
         task.log.retry_at = None;
         task.subscribe(Monitor::Log).await;
         assert!(task.log.monitor.is_some(), "the log monitor resubscribes");
-        task.log_event(Some(Ok(stamped(1)))).await;
+        task.log_event(Some(Ok(stamped(1))), true).await;
         assert_eq!(
             taken(&mut log),
             [1.0],
@@ -7977,7 +7989,7 @@ ASG(NewGroup) {
             task.log.monitor.is_some(),
             "the log monitor subscribes anew"
         );
-        task.log_event(Some(Ok(stamped(1)))).await;
+        task.log_event(Some(Ok(stamped(1))), true).await;
         assert_eq!(taken(&mut log), [] as [f64; 0], "the held value came twice");
         mgr.shutdown().await;
     }
@@ -7992,8 +8004,27 @@ ASG(NewGroup) {
         }
         let (mut task, _log, _channel, _open, mgr) = archiving_task("LOG:count").await;
         let before = task.entry.read().await.event_count;
-        task.log_event(Some(Ok(stamped(1)))).await;
+        task.log_event(Some(Ok(stamped(1))), false).await;
         assert_eq!(task.entry.read().await.event_count, before + 1);
+        mgr.shutdown().await;
+    }
+
+    /// A real upstream log event repeating the value and time the DBE_LOG
+    /// monitors were last posted is posted again, as C `logEventCB` posts
+    /// every log event (gatePv.cc:1467-1530): only a subscription's first
+    /// event, the current value, is held back.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repeated_log_event_reaches_the_log_monitors_each_time() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (mut task, mut log, _channel, _open, mgr) = archiving_task("LOG:repeat").await;
+        task.log_event(Some(Ok(stamped(0))), true).await;
+        task.post_value(stamped(1), false);
+        task.log_event(Some(Ok(stamped(1))), false).await;
+        task.log_event(Some(Ok(stamped(1))), false).await;
+        assert_eq!(taken(&mut log), [1.0, 1.0], "a repeat was dropped");
         mgr.shutdown().await;
     }
 
@@ -8006,8 +8037,8 @@ ASG(NewGroup) {
             return;
         }
         let (mut task, mut log, _channel, _open, mgr) = archiving_task("LOG:err").await;
-        task.log_event(Some(Err(CaError::Disconnected))).await;
-        task.log_event(Some(Ok(stamped(1)))).await;
+        task.log_event(Some(Err(CaError::Disconnected)), true).await;
+        task.log_event(Some(Ok(stamped(1))), false).await;
         assert_eq!(
             taken(&mut log),
             [1.0],

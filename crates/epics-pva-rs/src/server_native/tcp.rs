@@ -22085,8 +22085,7 @@ mod tests {
     /// destroy, so the reply to a re-INIT of the ioid is not followed by an
     /// update the client would decode against the new op, and nothing
     /// follows DESTROY_CHANNEL. pvxs's `doReply` deferred to the backlog
-    /// finds the op Dead (`servermon.cpp:115-127`). Revert-verify: hand the
-    /// waiting frame on at the end and it follows the next frame.
+    /// finds the op Dead (`servermon.cpp:115-127`).
     #[epics_macros_rs::epics_test]
     async fn an_end_drops_the_update_waiting_for_budget() {
         assert_eq!(starved_end(true).await, [Starved::Next]);
@@ -22702,7 +22701,6 @@ mod tests {
     /// A client's end that lands after the subscriber chose to send stops
     /// the frame: the reply's step, and a FINISH's push, find the op Dead
     /// (`servermon.cpp:117`), so nothing follows the destroy for the ioid.
-    /// Revert-verify: push regardless of the turn and both frames go out.
     #[epics_macros_rs::epics_test]
     async fn a_dead_turn_sends_neither_a_reply_nor_a_finish() {
         let (srv_tx, mut wire_rx, _budget, _subscribers) = SrvTx::channel(4, 1 << 20);

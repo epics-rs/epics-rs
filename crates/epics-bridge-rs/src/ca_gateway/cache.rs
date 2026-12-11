@@ -317,6 +317,21 @@ impl GwPvEntry {
         self.cached = None;
     }
 
+    /// C `gatePvData::life` on the entry: connected, its event count the new
+    /// life's (gatePv.cc:467).
+    pub(crate) fn life(&mut self) {
+        self.set_upstream(UpstreamState::Connected);
+        self.event_count = 0;
+    }
+
+    /// C `gatePvData::death` on the entry: disconnected, with neither the
+    /// dead life's event data nor its event count (gatePv.cc:577, 599-601).
+    pub(crate) fn death(&mut self) {
+        self.set_upstream(UpstreamState::Disconnect);
+        self.clear_event_data();
+        self.event_count = 0;
+    }
+
     /// Time elapsed in the current state: an `Inactive` PV's from the later
     /// of its connect and its last channel closing, as C `setInactiveTime`
     /// runs at both (gatePv.cc:446).

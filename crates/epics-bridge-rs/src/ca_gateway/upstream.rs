@@ -1311,11 +1311,7 @@ impl PvTask {
         if let ShadowLife::Dead(_) = self.life {
             return;
         }
-        {
-            let mut entry = self.entry.write().await;
-            entry.set_upstream(UpstreamState::Disconnect);
-            entry.clear_event_data();
-        }
+        self.entry.write().await.death();
         self.shadow.withdraw(&self.db).await;
         self.retired = self.life.die();
         for monitor in Monitor::ALL {
@@ -1343,7 +1339,7 @@ impl PvTask {
         {
             let mut entry = self.entry.write().await;
             if entry.upstream() == UpstreamState::Disconnect {
-                entry.set_upstream(UpstreamState::Connected);
+                entry.life();
             }
         }
         let shadow = dead
@@ -2559,7 +2555,7 @@ impl UpstreamManager {
         };
         // `life()`'s state change (gatePv.cc:536): the name exists from the
         // connect, in both modes; the connect-timeout reaper then leaves it.
-        entry.write().await.set_upstream(UpstreamState::Connected);
+        entry.write().await.life();
 
         // When the IOC's access changes (e.g. ASG protection lockout), the
         // C gateway's accessCB (gatePv.cc:1851-1852) calls setWriteAccess +
@@ -7735,6 +7731,62 @@ ASG(NewGroup) {
             task.value.monitor.is_some(),
             "the revival arms its value monitor"
         );
+        mgr.shutdown().await;
+    }
+
+    /// The per-PV event count is the current life's: a death and a revival
+    /// each start it over, as C `death` and `life` zero `event_count`
+    /// (gatePv.cc:467, 577).
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_death_and_a_revival_each_start_the_event_count_over() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let name = "COUNT:pv";
+        let server = CaServer::builder()
+            .port(0)
+            .pv(name, EpicsValue::Double(1.0))
+            .build()
+            .await
+            .expect("CA server");
+        pin_env(server.udp_port());
+        tokio::spawn(async move { server.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mgr = pinned_manager_full(
+            db.clone(),
+            cache.clone(),
+            CacheMode::Cached,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+        let channel = Arc::new(mgr.client.create_channel(name));
+        channel
+            .wait_connected(fact_budget::FACT_BUDGET)
+            .await
+            .expect("upstream connects");
+        let pv = db
+            .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
+            .await
+            .expect("shadow PV");
+        let mut task = played_task(
+            Arc::downgrade(&channel),
+            name,
+            cache,
+            db.clone(),
+            ShadowLife::Alive(0, pv),
+            Follower::new(true, None, None),
+            Follower::new(true, None, None),
+        )
+        .await;
+        task.entry.write().await.event_count = 5;
+        task.death().await;
+        assert_eq!(task.entry.read().await.event_count, 0, "after the death");
+        task.entry.write().await.event_count = 3;
+        task.revive(&channel).await;
+        assert!(db.find_pv(name).is_some(), "the revival registers its PV");
+        assert_eq!(task.entry.read().await.event_count, 0, "after the revival");
         mgr.shutdown().await;
     }
 

@@ -7883,7 +7883,7 @@ pub(crate) async fn run_circuit_monitors(
     use epics_base_rs::server::event_queue::CircuitEvent;
     // The connection loop aborts this task when the circuit ends.
     let _closed = CloseReplies(&events);
-    let mut owed = false;
+    let mut owed = crate::server::outbox::Owed::Nothing;
     loop {
         let next = std::future::poll_fn(|cx| events.poll_next(cx));
         let (context, event) = match outbox.flush_before_waiting(&mut owed, next).await {
@@ -7891,7 +7891,7 @@ pub(crate) async fn run_circuit_monitors(
             CircuitEvent::Reply { frame, hold } => {
                 if !frame.is_empty() {
                     outbox.push(frame);
-                    owed = true;
+                    owed.pushed();
                 }
                 drop(hold);
                 continue;
@@ -7914,7 +7914,7 @@ pub(crate) async fn run_circuit_monitors(
                 deliver_record_field_event(m, event, &outbox, minor.get()).await
             }
         }
-        owed = true;
+        owed.pushed();
     }
 }
 
@@ -9089,9 +9089,11 @@ async fn run_write_notify_queue(
     events: Arc<epics_base_rs::server::event_queue::EventUser>,
     minor: CircuitMinor,
 ) {
-    let mut owed = false;
+    let mut owed = crate::server::outbox::Owed::Nothing;
     while let Some(write) = outbox.flush_before_waiting(&mut owed, ended.next()).await {
-        owed |= write.settle(&outbox, &events, minor.get());
+        if write.settle(&outbox, &events, minor.get()) {
+            owed.pushed();
+        }
     }
 }
 

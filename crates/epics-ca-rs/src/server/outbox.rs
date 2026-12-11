@@ -402,6 +402,13 @@ impl Outbox {
         result
     }
 
+    /// Hold the send buffer until the result drops, as a writer taking it
+    /// would.
+    #[cfg(test)]
+    pub(crate) fn hold_send_buffer(&self) -> impl Sized + '_ {
+        self.shared.staged.lock()
+    }
+
     /// Append one complete frame. Synchronous, so a producer aborted at an
     /// await is cut at a frame boundary.
     ///
@@ -528,6 +535,9 @@ pub(crate) trait FrameSink {
 }
 
 impl FrameSink for Outbox {
+    /// A frame larger than a send is built in the connection's [`FramePool`]
+    /// buffer before the send buffer is taken, so its encode holds up no
+    /// other producer nor the writer.
     fn frame_with(
         &self,
         hdr_len: usize,
@@ -535,7 +545,14 @@ impl FrameSink for Outbox {
         credit: Credit,
         build: impl FnOnce(&mut FrameBuf) -> Option<CaHeader>,
     ) {
-        self.with_send_lock(|locked| locked.frame_with(hdr_len, len_hint, credit, build));
+        if len_hint <= MAX_TCP {
+            self.with_send_lock(|locked| locked.frame_with(hdr_len, len_hint, credit, build));
+            return;
+        }
+        let mut frame = FrameBuf::acquire(self.pool(), len_hint);
+        if let Some(hdr) = build(&mut frame) {
+            self.push_with(frame.seal(&hdr), credit);
+        }
     }
 
     fn push_with(&self, frame: impl Into<PooledFrame>, credit: Credit) {
@@ -757,6 +774,30 @@ mod tests {
         assert_eq!(drain.try_next(), Some(frame(1)));
         assert_eq!(drain.try_next(), Some(frame(2)));
         assert_eq!(drain.try_next(), None);
+    }
+
+    /// A frame larger than a send is encoded with the send buffer free: a
+    /// reply appended meanwhile goes out ahead of it.
+    #[epics_macros_rs::epics_test]
+    async fn a_large_frame_is_encoded_with_the_send_buffer_free() {
+        use crate::protocol::{CA_MINOR_VERSION, CA_PROTO_EVENT_ADD};
+        const PAYLOAD: usize = 8 * MAX_TCP;
+        let (outbox, mut drain) = channel();
+        let reply = CaHeader::new(1).to_bytes().to_vec();
+        let other = outbox.clone();
+        outbox.frame_with(24, 24 + PAYLOAD, Credit::none(), |frame| {
+            let free = other.shared.staged.try_lock().is_some();
+            assert!(free, "the send buffer is held while the frame is encoded");
+            other.push(reply.clone());
+            frame.dst().extend(std::iter::repeat_n(7u8, PAYLOAD));
+            let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
+            hdr.set_payload_size(frame.payload_len(), (PAYLOAD / 8) as u32, CA_MINOR_VERSION)
+                .ok()?;
+            Some(hdr)
+        });
+        let sent = drain.take().to_vec();
+        assert_eq!(&sent[..reply.len()], &reply[..]);
+        assert_eq!(sent.len(), reply.len() + 24 + PAYLOAD);
     }
 
     fn credited_frame(outbox: &Outbox, credit: Credit) {

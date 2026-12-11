@@ -340,7 +340,7 @@ pub enum ServerConnectionEvent {
 
 use super::LongStringMode;
 use crate::protocol::*;
-use crate::server::outbox::{FrameSink, Outbox};
+use crate::server::outbox::{Credit, FrameSink, Outbox};
 pub(crate) use epics_base_rs::server::database::dbr_delivery::prepare_read;
 // The accumulator is shared with the blocking driver, but this file's only
 // user of it is the async `handle_client`; same gate as that fn, which is
@@ -7985,11 +7985,11 @@ async fn deliver_record_field_event(
         &mut read,
         || m.live_options(),
     ) {
-        Some(update) => match RecordFieldFrame::encode(m, update, outbox, minor) {
+        Some(update) => match EventFrame::encode(m, update, outbox, minor) {
             Some(prepared) => prepared,
             None => return,
         },
-        None => Err(RecordFieldUnsent::GetFail),
+        None => Err(EventUnsent::GetFail),
     };
 
     // Back-pressure, taken once this event is known to become a
@@ -8002,42 +8002,9 @@ async fn deliver_record_field_event(
     // before SEND_LOCK); and the read check shares the send lock with it, as
     // `read_reply`'s `asCheckGet` does (`camessage.c:493-530`), so no value
     // follows a no-read `CA_PROTO_ACCESS_RIGHTS`.
-    let delivered = m.gate.deliver(|| {
-        outbox.with_send_lock(|sink| {
-            if m.read_denied() {
-                send_denied_event(m, sink, minor);
-                return false;
-            }
-            match prepared {
-                Ok(RecordFieldFrame { frame, hdr }) => {
-                    sink.push_with(frame.seal(&hdr), credit);
-                    true
-                }
-                Err(RecordFieldUnsent::GetFail) => {
-                    send_get_fail_event(
-                        sink,
-                        m.refusal_channel(),
-                        m.data_type,
-                        m.data_count,
-                        m.sub_id,
-                        m.reply(minor),
-                    );
-                    false
-                }
-                Err(RecordFieldUnsent::TooLarge(element_count)) => {
-                    let _ = send_16k_array_client_err(
-                        sink,
-                        &m.req_hdr,
-                        m.refusal_channel(),
-                        UnloadedReply::ReadReply,
-                        element_count,
-                        minor,
-                    );
-                    false
-                }
-            }
-        })
-    });
+    let delivered = m
+        .gate
+        .deliver(|| append_event(m, outbox, prepared, credit, minor));
     if delivered == Some(true) {
         // Frame handed to the outbox — PCAS
         // `subscriptionEventsProcessed` parity (gateway
@@ -8049,14 +8016,62 @@ async fn deliver_record_field_event(
     }
 }
 
-/// A record-field update encoded ahead of its delivery decision.
-struct RecordFieldFrame {
+/// Append a monitor's encoded update, or the error event it goes out as,
+/// under the send lock; `false` when no value went out. The read check
+/// shares the lock with the append, as `read_reply`'s `asCheckGet` does
+/// (`camessage.c:493-530`), so no value follows a no-read
+/// `CA_PROTO_ACCESS_RIGHTS`; the encode stays outside it.
+pub(crate) fn append_event(
+    m: &CircuitMonitor,
+    outbox: &Outbox,
+    prepared: Result<EventFrame, EventUnsent>,
+    credit: Credit,
+    minor: u16,
+) -> bool {
+    outbox.with_send_lock(|sink| {
+        if m.read_denied() {
+            send_denied_event(m, sink, minor);
+            return false;
+        }
+        match prepared {
+            Ok(EventFrame { frame, hdr }) => {
+                sink.push_with(frame.seal(&hdr), credit);
+                true
+            }
+            Err(EventUnsent::GetFail) => {
+                send_get_fail_event(
+                    sink,
+                    m.refusal_channel(),
+                    m.data_type,
+                    m.data_count,
+                    m.sub_id,
+                    m.reply(minor),
+                );
+                false
+            }
+            Err(EventUnsent::TooLarge(element_count)) => {
+                let _ = send_16k_array_client_err(
+                    sink,
+                    &m.req_hdr,
+                    m.refusal_channel(),
+                    UnloadedReply::ReadReply,
+                    element_count,
+                    minor,
+                );
+                false
+            }
+        }
+    })
+}
+
+/// A monitor update encoded ahead of its delivery decision.
+pub(crate) struct EventFrame {
     frame: FrameBuf,
     hdr: CaHeader,
 }
 
-/// Why a record-field update goes out as an error event instead.
-enum RecordFieldUnsent {
+/// Why a monitor update goes out as an error event instead.
+pub(crate) enum EventUnsent {
     /// C `read_reply`'s `dbChannel_get` failed (`camessage.c:540-557`).
     GetFail,
     /// A pre-V49 client cannot take the update's size
@@ -8064,14 +8079,14 @@ enum RecordFieldUnsent {
     TooLarge(u32),
 }
 
-impl RecordFieldFrame {
+impl EventFrame {
     /// Encode `update` for `m`; `None` when the channel's post chain drops it.
-    fn encode(
+    pub(crate) fn encode(
         m: &CircuitMonitor,
         update: super::monitor::Update<'_>,
         outbox: &Outbox,
         minor: u16,
-    ) -> Option<Result<Self, RecordFieldUnsent>> {
+    ) -> Option<Result<Self, EventUnsent>> {
         // The post chain and the long-string conversion, a per-subscription
         // rewrite of a snapshot every other subscriber shares, so it takes the
         // copy-on-write path — and only when it has something to write, so an
@@ -8081,9 +8096,13 @@ impl RecordFieldFrame {
         // Header space reserved up front, payload encoded straight into
         // it — see `server::frame` for the C `cas_copy_in_header` shape
         // this ports.
-        let mut frame = FrameBuf::acquire(outbox.pool(), 0);
+        let count = super::frame::reply_count(m.data_type, delivery.count(), m.data_count);
+        let mut frame = FrameBuf::acquire(
+            outbox.pool(),
+            super::frame::payload_size(m.data_type, count),
+        );
         if delivery.encode_dbr_into(frame.dst(), m.data_type).is_err() {
-            return Some(Err(RecordFieldUnsent::GetFail));
+            return Some(Err(EventUnsent::GetFail));
         }
         // CA-268: an EVENT_ADD with explicit `count=1` on a waveform
         // gets one element, not the live N; `size_dbr_reply` owns the
@@ -8097,7 +8116,7 @@ impl RecordFieldFrame {
             .set_payload_size(frame.payload_len(), element_count, minor)
             .is_err()
         {
-            return Some(Err(RecordFieldUnsent::TooLarge(element_count)));
+            return Some(Err(EventUnsent::TooLarge(element_count)));
         }
         hdr.data_type = m.data_type;
         hdr.cid = 1; // ECA_NORMAL
@@ -8314,6 +8333,56 @@ mod delivery_reads_options {
                 ECA_NORDACCESS
             );
         }
+    }
+
+    /// A `SimplePv` update larger than a send is encoded with the send buffer
+    /// free, so the writer and the circuit's other replies do not wait for
+    /// its encode: the delivery starts its frame while the send buffer is
+    /// held.
+    #[epics_macros_rs::epics_test]
+    async fn a_large_simple_pv_update_is_encoded_with_the_send_buffer_free() {
+        use futures_util::FutureExt;
+        const ELEMENTS: usize = crate::protocol::MAX_TCP;
+        let db = ai_db().await;
+        let pv = Arc::new(epics_base_rs::server::pv::ProcessVariable::new(
+            "W",
+            EpicsValue::DoubleArray(vec![1.0; ELEMENTS].into()),
+        ));
+        let m = Arc::new(monitor(
+            &db,
+            ChannelTarget::SimplePv(pv.clone()),
+            DBR_DOUBLE,
+        ));
+        let (outbox, mut drain) = crate::server::outbox::channel();
+        let deliver = {
+            let outbox = outbox.clone();
+            move || {
+                let event = MonitorEvent::read_log(&mut pv.snapshot(), EventMask::VALUE);
+                crate::server::monitor::deliver_monitor_event(
+                    &m,
+                    event,
+                    &outbox,
+                    crate::protocol::CA_MINOR_VERSION,
+                )
+                .now_or_never()
+                .expect("credit is free");
+            }
+        };
+        let idle = Arc::strong_count(outbox.pool());
+
+        let held = outbox.hold_send_buffer();
+        let delivering = std::thread::spawn(deliver);
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while Arc::strong_count(outbox.pool()) == idle {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the update waits for the send buffer before it is encoded"
+            );
+            std::thread::yield_now();
+        }
+        drop(held);
+        delivering.join().expect("the delivery");
+        assert!(drain.take().to_vec().len() > ELEMENTS * 8);
     }
 
     /// The record-field delivery decides read access under the send lock

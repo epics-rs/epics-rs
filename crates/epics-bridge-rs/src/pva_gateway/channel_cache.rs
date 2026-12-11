@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 use parking_lot::RwLock;
 use tokio::sync::Notify;
 
-use epics_base_rs::runtime::task::{Period, Reactor};
+use epics_base_rs::runtime::task::{Period, Reactor, TaskHandle};
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::client_native::context::ConnectHandle;
 use epics_pva_rs::client_native::ops_v2::{
@@ -85,8 +85,9 @@ pub struct UpstreamEntry {
     /// The cached value and both fan-out streams, shared with the monitor
     /// task so it can publish without a reference to the entry.
     fanout: Arc<Fanout>,
-    /// Background upstream monitor task. Aborted on entry drop.
-    _monitor_task: AbortOnDrop,
+    /// Background upstream monitor task, set once it starts after the lock
+    /// is released ([`MonitorStart`]). Aborted on entry drop.
+    monitor_task: OnceLock<AbortOnDrop>,
     /// Sticky "recently used" bit, lowered by the cleanup tick.
     drop_poke: parking_lot::Mutex<bool>,
 }
@@ -657,7 +658,8 @@ impl Fanout {
 
     /// A lookup starts waiting for the answer, from `since` until `deadline`:
     /// it is owed a subscription opened by the middle of its wait
-    /// ([`Fanout::resubscribe`]).
+    /// ([`Fanout::resubscribe`]), and the monitor task a wake
+    /// ([`Self::wake`]).
     fn start_waiting(&self, since: Instant, deadline: Instant) -> Waiter {
         let middle = epics_base_rs::runtime::time::deadline_after(
             since,
@@ -671,22 +673,21 @@ impl Fanout {
             id: waiters.started,
         };
         waiters.owed.insert(waiter);
-        drop(waiters);
-        self.waiter.notify_waiters();
         waiter
     }
 
-    /// `waiter` stops waiting; how many lookups still wait.
-    fn stop_waiting(&self, waiter: Waiter) -> usize {
+    /// `waiter` stops waiting: how many lookups still wait, and whether the
+    /// monitor task is owed a wake ([`Self::wake`]), as it is when `waiter`
+    /// was owed a subscription.
+    fn stop_waiting(&self, waiter: Waiter) -> (usize, bool) {
         let mut waiters = self.waiters.lock();
         waiters.count -= 1;
-        let owed = waiters.owed.remove(&waiter);
-        let still = waiters.count;
-        drop(waiters);
-        if owed {
-            self.waiter.notify_waiters();
-        }
-        still
+        (waiters.count, waiters.owed.remove(&waiter))
+    }
+
+    /// The monitor task weighs its delay anew ([`Self::resubscribe`]).
+    fn wake(&self) {
+        self.waiter.notify_waiters();
     }
 
     /// How many lookups wait for the answer.
@@ -1327,13 +1328,15 @@ struct UpstreamHold {
     downstream: Arc<Downstream>,
     upstream: String,
     /// Set by the cache's task that opens the connect, so the hold is stored
-    /// before anything awaits; unset while that task lives ([`Opening`]).
+    /// before anything awaits; unset while that task is to start or lives
+    /// ([`Opening`]).
     connect: Arc<OnceLock<HoldConnect>>,
 }
 
-/// The task opening a hold's connect. However the task ends — the connect
-/// opened or failed, or the task cancelled, even unrun — it leaves the
-/// hold's `connect` set.
+/// The task opening a hold's connect, started once the cache's lock is
+/// released ([`Deferred`]). However it ends — the connect opened or failed,
+/// or the task cancelled, unrun or never started — it leaves the hold's
+/// `connect` set.
 struct Opening {
     connect: Arc<OnceLock<HoldConnect>>,
     link: Arc<HoldLink>,
@@ -1342,6 +1345,30 @@ struct Opening {
 }
 
 impl Opening {
+    fn start(self, reactor: &Reactor, client: &Arc<PvaClient>) {
+        let client = client.clone();
+        spawn_unlocked(reactor, async move {
+            let (up, down) = (self.link.clone(), self.link.clone());
+            let (lost, lost_name) = (self.downstream.clone(), self.upstream.clone());
+            let opened = client
+                .connect(&self.upstream)
+                .on_connect(move || {
+                    up.update(|_| Some(Link::Up));
+                })
+                .on_disconnect(move || lost.lose(&lost_name, &down))
+                .exec()
+                .await;
+            match opened {
+                Ok(connect) => self.opened(connect),
+                Err(e) => tracing::debug!(
+                    pv = %self.upstream,
+                    error = %e,
+                    "pva-gateway: upstream hold failed to open"
+                ),
+            }
+        });
+    }
+
     fn opened(self, connect: ConnectHandle) {
         let _ = self.connect.set(HoldConnect::Open(connect));
     }
@@ -1556,14 +1583,9 @@ impl Downstream {
 }
 
 impl UpstreamHold {
-    /// A hold of `pv_name`, registered at once; its connect opens on a task
-    /// on `reactor`, whose end without it ends the link ([`Opening`]).
-    fn open(
-        reactor: &Reactor,
-        client: &Arc<PvaClient>,
-        pv_name: &str,
-        downstream: &Arc<Downstream>,
-    ) -> Self {
+    /// A hold of `pv_name`, registered at once, and the [`Opening`] that opens
+    /// its connect, whose end without it ends the link.
+    fn open(pv_name: &str, downstream: &Arc<Downstream>) -> (Self, Opening) {
         let link = HoldLink::new(Link::Opening(Instant::now()));
         downstream.register(pv_name, &link);
         let connect = Arc::new(OnceLock::new());
@@ -1573,33 +1595,13 @@ impl UpstreamHold {
             downstream: Arc::clone(downstream),
             upstream: pv_name.to_owned(),
         };
-        let client = client.clone();
-        reactor.spawn(async move {
-            let (up, down) = (opening.link.clone(), opening.link.clone());
-            let (lost, lost_name) = (opening.downstream.clone(), opening.upstream.clone());
-            let opened = client
-                .connect(&opening.upstream)
-                .on_connect(move || {
-                    up.update(|_| Some(Link::Up));
-                })
-                .on_disconnect(move || lost.lose(&lost_name, &down))
-                .exec()
-                .await;
-            match opened {
-                Ok(connect) => opening.opened(connect),
-                Err(e) => tracing::debug!(
-                    pv = %opening.upstream,
-                    error = %e,
-                    "pva-gateway: upstream hold failed to open"
-                ),
-            }
-        });
-        Self {
+        let hold = Self {
             link,
             downstream: Arc::clone(downstream),
             upstream: pv_name.to_owned(),
             connect,
-        }
+        };
+        (hold, opening)
     }
 
     /// Test-only: a hold of `upstream` on `link` with no connect behind it,
@@ -1684,15 +1686,15 @@ impl Entries {
         }
     }
 
-    /// Evict into `removed` the channel of the oldest offered hold still
+    /// Evict into `deferred` the channel of the oldest offered hold still
     /// opening alone on it, with no downstream channel open on it.
-    fn evict_opening(&mut self, downstream: &Downstream, removed: &mut Removed) -> bool {
+    fn evict_opening(&mut self, downstream: &Downstream, deferred: &mut Deferred) -> bool {
         while let Some((name, offered)) = self.opening.pop_front() {
             if still_offered(&self.channels, &name, &offered)
                 && !downstream.in_use(&name)
                 && let Some(channel) = self.channels.remove(&name)
             {
-                removed.channel(channel);
+                deferred.channel(channel);
                 return true;
             }
         }
@@ -1700,21 +1702,99 @@ impl Entries {
     }
 }
 
-/// What a step under the cache's lock took out of the cache, for its caller
-/// to drop once the lock is released: nothing but an emptied map slot is
-/// dropped under it, as p4p's sweep disposes of its trash after unlock
-/// (`pvxs_gw.cpp:905-936`).
+/// What a pass under the cache's lock leaves for once it is released
+/// ([`ChannelCache::locked`]): what it took out of the cache, to drop; the
+/// hold connects and upstream monitors it added, to start; and the monitor
+/// tasks owed a wake. Nothing under the lock wakes another thread, which
+/// could preempt the holder while every admission and attach waits on the
+/// lock. p4p likewise builds an upstream outside its lock and disposes of
+/// its sweep's trash after unlock (`pvxs_gw.cpp:860-863`, `:905-936`).
 #[derive(Default)]
-struct Removed {
+struct Deferred {
     monitors: Vec<Arc<UpstreamEntry>>,
     holds: Vec<UpstreamHold>,
+    opens: Vec<Opening>,
+    starts: Vec<MonitorStart>,
+    wakes: Vec<Arc<Fanout>>,
 }
 
-impl Removed {
+impl Deferred {
     fn channel(&mut self, channel: ChannelEntry) {
         self.monitors.extend(channel.monitors.into_values());
         self.holds.extend(channel.upstream);
     }
+
+    fn run(self, reactor: &Reactor, client: &Arc<PvaClient>) {
+        let Self {
+            monitors,
+            holds,
+            opens,
+            starts,
+            wakes,
+        } = self;
+        drop((monitors, holds));
+        for opening in opens {
+            opening.start(reactor, client);
+        }
+        for start in starts {
+            start.run(reactor, client);
+        }
+        for fanout in wakes {
+            fanout.wake();
+        }
+    }
+}
+
+/// A new upstream monitor's task, started once the cache's lock is released
+/// ([`Deferred`]). It feeds the entry's fan-out and opens the next
+/// subscription after each ends ([`run_upstream_monitor`]) until the
+/// upstream refuses one, and lives no longer than the entry, whose drop
+/// aborts it (`AbortOnDrop`) when the cleanup tick evicts it.
+struct MonitorStart {
+    entry: Arc<UpstreamEntry>,
+    pv_request: Option<PvField>,
+}
+
+impl MonitorStart {
+    fn run(self, reactor: &Reactor, client: &Arc<PvaClient>) {
+        let Self { entry, pv_request } = self;
+        let client = client.clone();
+        // The downstream-forwarded pvRequest (if any) is re-cloned per
+        // reconnect because each `pvmonitor_raw_frames_handle_with_request`
+        // call consumes it; the client re-encodes it per upstream
+        // connection.
+        let start = move |subscription: UpstreamSubscription| {
+            subscription.open(client.clone(), pv_request.clone())
+        };
+        let task = spawn_unlocked(
+            reactor,
+            run_upstream_monitor(
+                entry.fanout.clone(),
+                entry.pv_name.clone(),
+                RESUBSCRIBE,
+                start,
+            ),
+        );
+        let _ = entry.monitor_task.set(AbortOnDrop(task.abort_handle()));
+    }
+}
+
+/// Spawns `task` on `reactor`, never in a pass under the cache's lock
+/// ([`Deferred`]).
+fn spawn_unlocked<F>(reactor: &Reactor, task: F) -> TaskHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    #[cfg(test)]
+    assert!(!LOCKED.get(), "a task spawned under the cache's lock");
+    reactor.spawn(task)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether this thread is in a pass under a cache's lock.
+    static LOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether `offered` is still the hold opening alone on `name`'s channel.
@@ -1796,7 +1876,7 @@ fn remove_variant(
     pv_name: &str,
     req_key: &[u8],
     entry: &Arc<UpstreamEntry>,
-    removed: &mut Removed,
+    deferred: &mut Deferred,
 ) {
     if let Some(channel) = entries.channels.get_mut(pv_name)
         && channel
@@ -1804,7 +1884,7 @@ fn remove_variant(
             .get(req_key)
             .is_some_and(|cached| Arc::ptr_eq(cached, entry))
     {
-        removed.monitors.extend(channel.monitors.remove(req_key));
+        deferred.monitors.extend(channel.monitors.remove(req_key));
         if channel.monitors.is_empty() && channel.upstream.is_none() {
             entries.channels.remove(pv_name);
         } else {
@@ -2221,7 +2301,7 @@ impl ChannelCache {
             rights: Arc::default(),
         });
         let weak = Arc::downgrade(&cache);
-        let task = cache.reactor.spawn(async move {
+        let task = spawn_unlocked(&cache.reactor, async move {
             let mut tick = epics_base_rs::runtime::task::interval(cleanup_interval);
             tick.tick().await; // skip first immediate tick
             loop {
@@ -2389,9 +2469,7 @@ impl ChannelCache {
     ) -> GwResult<T> {
         let pv_request = canonical_request(pv_request);
         let req_key = pv_request_key(pv_request);
-        let mut removed = Removed::default();
-        let waiting = {
-            let mut entries = self.entries.lock();
+        let waiting = self.locked(|entries, deferred| {
             // Existing variant for this (channel, request)? `.cloned()` ends
             // the immutable borrow so the else-branch can mutate `entries`.
             let existing = entries
@@ -2403,8 +2481,7 @@ impl ChannelCache {
             let entry = if let Some(existing) = existing {
                 existing.poke();
                 Ok(existing)
-            } else if !entries.channels.contains_key(pv_name)
-                && !self.make_room(&mut entries, &mut removed)
+            } else if !entries.channels.contains_key(pv_name) && !self.make_room(entries, deferred)
             {
                 // The admission cap counts CHANNELS (pva2pva
                 // `ChannelCacheEntry` count), so only a brand-new channel
@@ -2412,8 +2489,8 @@ impl ChannelCache {
                 // already-cached channel never trips it.
                 Err(GwError::CacheFull(self.max_entries))
             } else {
-                let fresh = self.spawn_upstream_monitor(pv_name, pv_request.cloned());
-                removed.monitors.extend(
+                let fresh = self.upstream_monitor(pv_name, pv_request.cloned(), deferred);
+                deferred.monitors.extend(
                     entries
                         .channels
                         .entry(pv_name.to_string())
@@ -2430,11 +2507,11 @@ impl ChannelCache {
                     &req_key,
                     entry,
                     connect_timeout,
-                    &mut entries,
+                    entries,
+                    deferred,
                 )
             })
-        };
-        drop(removed);
+        });
         let mut waiting = waiting.inspect_err(|refused| {
             tracing::warn!(
                 pv = %pv_name,
@@ -2465,10 +2542,12 @@ impl ChannelCache {
                 entry: Arc<UpstreamEntry>,
                 connect_timeout: Duration,
                 _locked: &mut Entries,
+                deferred: &mut Deferred,
             ) -> Self {
                 let since = Instant::now();
                 let deadline = epics_base_rs::runtime::time::deadline_after(since, connect_timeout);
                 let waiter = entry.fanout.start_waiting(since, deadline);
+                deferred.wakes.push(Arc::clone(&entry.fanout));
                 Self {
                     cache,
                     pv_name,
@@ -2483,23 +2562,20 @@ impl ChannelCache {
         impl Drop for Waiting<'_> {
             fn drop(&mut self) {
                 if self.answered {
-                    self.entry.fanout.stop_waiting(self.waiter);
+                    if self.entry.fanout.stop_waiting(self.waiter).1 {
+                        self.entry.fanout.wake();
+                    }
                     return;
                 }
-                let mut removed = Removed::default();
-                let mut entries = self.cache.entries.lock();
-                if self.entry.fanout.stop_waiting(self.waiter) == 0
-                    && self.entry.subscriber_count() == 0
-                {
-                    remove_variant(
-                        &mut entries,
-                        self.pv_name,
-                        self.req_key,
-                        &self.entry,
-                        &mut removed,
-                    );
-                }
-                drop(entries);
+                self.cache.locked(|entries, deferred| {
+                    let (still, owed) = self.entry.fanout.stop_waiting(self.waiter);
+                    if owed {
+                        deferred.wakes.push(Arc::clone(&self.entry.fanout));
+                    }
+                    if still == 0 && self.entry.subscriber_count() == 0 {
+                        remove_variant(entries, self.pv_name, self.req_key, &self.entry, deferred);
+                    }
+                });
             }
         }
 
@@ -2540,24 +2616,26 @@ impl ChannelCache {
     /// so names nobody serves cannot lock out one that is served. Idle
     /// channels are the cleaner's to evict ([`Self::cleanup_tick`]), so a
     /// full cache does no work per new channel beyond the offers it looks at
-    /// once each ([`Entries::opening`]). What it evicts goes into `removed`.
-    fn make_room(&self, entries: &mut Entries, removed: &mut Removed) -> bool {
+    /// once each ([`Entries::opening`]). What it evicts goes into `deferred`.
+    fn make_room(&self, entries: &mut Entries, deferred: &mut Deferred) -> bool {
         entries.channels.len() < self.max_entries
-            || entries.evict_opening(&self.downstream, removed)
+            || entries.evict_opening(&self.downstream, deferred)
     }
 
     /// Hold `pv_name`'s upstream channel open — opening it on first ask —
     /// poke its recency, and return its connection state. Only a brand-new
     /// channel may be refused by the admission cap, when
     /// [`Self::make_room`] frees no slot. What it takes out of the cache —
-    /// an evicted channel, the hold it replaces — goes into `removed`.
+    /// an evicted channel, the hold it replaces — and the new hold's
+    /// [`Opening`] go into `deferred`, as p4p builds a new upstream outside
+    /// its lock and only emplaces it under it (`pvxs_gw.cpp:860-863`).
     fn hold(
         &self,
         entries: &mut Entries,
         pv_name: &str,
-        removed: &mut Removed,
+        deferred: &mut Deferred,
     ) -> GwResult<Arc<HoldLink>> {
-        if !entries.channels.contains_key(pv_name) && !self.make_room(entries, removed) {
+        if !entries.channels.contains_key(pv_name) && !self.make_room(entries, deferred) {
             return Err(GwError::CacheFull(self.max_entries));
         }
         let channel = entries
@@ -2567,14 +2645,10 @@ impl ChannelCache {
         let link = match &mut channel.upstream {
             Some(hold) if hold.is_driven() => Arc::clone(&hold.link),
             ended => {
-                removed.holds.extend(ended.take());
-                let opened = ended.insert(UpstreamHold::open(
-                    &self.reactor,
-                    &self.client,
-                    pv_name,
-                    &self.downstream,
-                ));
-                let link = Arc::clone(&opened.link);
+                deferred.holds.extend(ended.take());
+                let (hold, opening) = UpstreamHold::open(pv_name, &self.downstream);
+                deferred.opens.push(opening);
+                let link = Arc::clone(&ended.insert(hold).link);
                 entries.offer(pv_name);
                 link
             }
@@ -2588,10 +2662,7 @@ impl ChannelCache {
     /// upstream under its source's lock and answers its connection state
     /// (`pvxs_gw.cpp:849-881`).
     pub(crate) fn searched(&self, upstream: &str) -> bool {
-        let mut removed = Removed::default();
-        let held = self.hold(&mut self.entries.lock(), upstream, &mut removed);
-        drop(removed);
-        match held {
+        match self.locked(|entries, deferred| self.hold(entries, upstream, deferred)) {
             Ok(link) => matches!(link.get(), Link::Up),
             Err(refused) => {
                 tracing::debug!(
@@ -2619,9 +2690,7 @@ impl ChannelCache {
     /// against the admission cap, is surfaced in the operator status report
     /// and is reachable by `:drop`/`:flush`.
     pub async fn admit_connection(&self, pv_name: &str, connect_timeout: Duration) -> GwResult<()> {
-        let mut removed = Removed::default();
-        let held = self.hold(&mut self.entries.lock(), pv_name, &mut removed);
-        drop(removed);
+        let held = self.locked(|entries, deferred| self.hold(entries, pv_name, deferred));
         let link = held.inspect_err(|refused| {
             tracing::warn!(
                 pv = %pv_name,
@@ -2658,55 +2727,57 @@ impl ChannelCache {
         }
     }
 
-    /// Spawn the upstream monitor task of a new entry. It feeds the entry's
-    /// fan-out and opens the next subscription after each ends
-    /// ([`run_upstream_monitor`]) until the upstream refuses one, and lives
-    /// no longer than the entry, whose drop aborts it (`AbortOnDrop`) when
-    /// the cleanup tick evicts it.
-    fn spawn_upstream_monitor(
+    /// A new upstream monitor entry, whose task starts once the lock is
+    /// released ([`MonitorStart`]).
+    fn upstream_monitor(
         &self,
         pv_name: &str,
         pv_request: Option<PvField>,
+        deferred: &mut Deferred,
     ) -> Arc<UpstreamEntry> {
-        let fanout = self.rights.fanout();
-        let client = self.client.clone();
-        // The downstream-forwarded pvRequest (if any) is re-cloned per
-        // reconnect because each `pvmonitor_raw_frames_handle_with_request`
-        // call consumes it; the client re-encodes it per upstream
-        // connection.
-        let start = move |subscription: UpstreamSubscription| {
-            subscription.open(client.clone(), pv_request.clone())
-        };
-        let join = self.reactor.spawn(run_upstream_monitor(
-            fanout.clone(),
-            pv_name.to_string(),
-            RESUBSCRIBE,
-            start,
-        ));
-        Arc::new(UpstreamEntry {
+        let entry = Arc::new(UpstreamEntry {
             pv_name: pv_name.to_string(),
-            fanout,
-            _monitor_task: AbortOnDrop(join.abort_handle()),
+            fanout: self.rights.fanout(),
+            monitor_task: OnceLock::new(),
             drop_poke: parking_lot::Mutex::new(true),
-        })
+        });
+        deferred.starts.push(MonitorStart {
+            entry: Arc::clone(&entry),
+            pv_request,
+        });
+        entry
+    }
+
+    /// `pass` under the cache's lock, then what it deferred, once the lock is
+    /// released ([`Deferred`]).
+    fn locked<T>(&self, pass: impl FnOnce(&mut Entries, &mut Deferred) -> T) -> T {
+        let mut deferred = Deferred::default();
+        let passed = {
+            let mut entries = self.entries.lock();
+            #[cfg(test)]
+            LOCKED.set(true);
+            let passed = pass(&mut entries, &mut deferred);
+            #[cfg(test)]
+            LOCKED.set(false);
+            passed
+        };
+        deferred.run(&self.reactor, &self.client);
+        passed
     }
 
     /// Remove every entry that hasn't been touched since the previous
     /// cleanup tick AND has zero downstream subscribers and no downstream
     /// channel open on its upstream. Mirrors p2pApp `cacheClean::expire`.
     async fn cleanup_tick(&self) {
-        drop(self.sweep());
+        self.locked(|entries, deferred| self.sweep(entries, deferred));
     }
 
-    /// The cleaner's pass under the cache's lock. What it evicts is returned
-    /// for the caller to drop once the lock is released, as p4p's sweep
-    /// disposes of its trash after unlock (`pvxs_gw.cpp:905-936`).
-    fn sweep(&self) -> Removed {
-        let mut entries = self.entries.lock();
-        let entries = &mut *entries;
+    /// The cleaner's pass under the cache's lock. What it evicts goes into
+    /// `deferred`, as p4p's sweep disposes of its trash after unlock
+    /// (`pvxs_gw.cpp:905-936`).
+    fn sweep(&self, entries: &mut Entries, evicted: &mut Deferred) {
         let before = entries.channels.len();
         let mut emptied = Vec::new();
-        let mut evicted = Removed::default();
         entries.channels.retain(|name, channel| {
             let had_monitors = !channel.monitors.is_empty();
             // Evict idle monitor variants within the channel, then drop the
@@ -2765,7 +2836,6 @@ impl ChannelCache {
         self.cleaner_runs.fetch_add(1, Ordering::Relaxed);
         self.cleaner_removed
             .fetch_add((before - entries.channels.len()) as u64, Ordering::Relaxed);
-        evicted
     }
 
     /// Snapshot of cached PV names — used by `ChannelSource::list_pvs`.
@@ -2952,7 +3022,7 @@ impl ChannelCache {
         let entry = Arc::new(UpstreamEntry {
             pv_name: pv_name.to_string(),
             fanout: self.rights.fanout(),
-            _monitor_task: AbortOnDrop(task.abort_handle()),
+            monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
             drop_poke: parking_lot::Mutex::new(false),
         });
         self.entries
@@ -3012,12 +3082,14 @@ impl ChannelCache {
     /// Test-only: `pv_name`'s held upstream disconnects.
     #[cfg(all(test, tokio_backend))]
     pub(crate) async fn lose_test_connection(&self, pv_name: &str) {
-        let entries = self.entries.lock();
-        let hold = entries.channels[pv_name]
-            .upstream
-            .as_ref()
-            .expect("a held upstream");
-        self.downstream.lose(pv_name, &hold.link);
+        let link = Arc::clone(
+            &self.entries.lock().channels[pv_name]
+                .upstream
+                .as_ref()
+                .expect("a held upstream")
+                .link,
+        );
+        self.downstream.lose(pv_name, &link);
     }
 
     /// Test-only: run one cleanup sweep (the periodic cleaner's body) so a
@@ -3868,7 +3940,7 @@ mod tests {
         let entry = Arc::new(UpstreamEntry {
             pv_name: pv_name.into(),
             fanout,
-            _monitor_task: AbortOnDrop(task.abort_handle()),
+            monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
             drop_poke: parking_lot::Mutex::new(true),
         });
         cache
@@ -5358,12 +5430,12 @@ mod tests {
         let short = fanout.start_waiting(since, after(200));
         let shorter = fanout.start_waiting(since, after(100));
         assert_eq!(fanout.next_subscription(backed_off), Some(middle(100)));
-        assert_eq!(fanout.stop_waiting(shorter), 1);
+        assert_eq!(fanout.stop_waiting(shorter), (1, true));
         assert_eq!(fanout.next_subscription(backed_off), Some(middle(200)));
         fanout.open_subscription();
         assert_eq!(fanout.next_subscription(backed_off), Some(backed_off));
         assert_eq!(fanout.waiting(), 1);
-        assert_eq!(fanout.stop_waiting(short), 0);
+        assert_eq!(fanout.stop_waiting(short), (0, false));
     }
 
     /// A monitor waiting on an upstream monitor is answered by its accepted
@@ -5854,7 +5926,7 @@ mod tests {
         Arc::new(UpstreamEntry {
             pv_name: "X".into(),
             fanout: Arc::new(Fanout::new(Arc::default())),
-            _monitor_task: AbortOnDrop(task.abort_handle()),
+            monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
             drop_poke: parking_lot::Mutex::new(false),
         })
     }
@@ -5920,7 +5992,7 @@ mod tests {
         let entry = Arc::new(UpstreamEntry {
             pv_name: "X".into(),
             fanout: Arc::new(Fanout::new(Arc::default())),
-            _monitor_task: AbortOnDrop(task.abort_handle()),
+            monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
             drop_poke: parking_lot::Mutex::new(false),
         });
         assert_eq!(entry.subscriber_count(), 0);
@@ -5940,7 +6012,7 @@ mod tests {
             UpstreamEntry {
                 pv_name: "X".into(),
                 fanout: Arc::new(Fanout::new(Arc::default())),
-                _monitor_task: AbortOnDrop(task.abort_handle()),
+                monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
                 drop_poke: parking_lot::Mutex::new(drop_poke),
             }
         }
@@ -6380,6 +6452,64 @@ mod tests {
         );
     }
 
+    /// Nothing under the cache's lock spawns a task: a search's and an
+    /// admission's new hold start opening, and a lookup's new upstream
+    /// monitor starts, once the lock is released.
+    #[epics_base_rs::epics_test]
+    async fn nothing_spawns_under_the_cache_lock() {
+        use fact_budget::FACT_BUDGET;
+        let refused = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let client = PvaClient::builder()
+            .server_addr(refused)
+            .timeout(FACT_BUDGET)
+            .build();
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(client),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        assert!(!cache.searched("US:SEARCHED"));
+        assert!(
+            cache
+                .admit_connection("US:ADMITTED", Duration::ZERO)
+                .await
+                .is_err()
+        );
+        let mut lookup = std::pin::pin!(cache.lookup("US:MONITORED", FACT_BUDGET));
+        let first = std::future::poll_fn(|cx| std::task::Poll::Ready(lookup.as_mut().poll(cx)));
+        assert!(first.await.is_pending(), "a refused upstream answered");
+        assert!(
+            cache.entries.lock().channels["US:MONITORED"]
+                .monitors
+                .values()
+                .all(|entry| entry.monitor_task.get().is_some()),
+            "the lookup's upstream monitor did not start"
+        );
+        for name in ["US:SEARCHED", "US:ADMITTED"] {
+            let connect = Arc::clone(
+                &cache.entries.lock().channels[name]
+                    .upstream
+                    .as_ref()
+                    .expect("held")
+                    .connect,
+            );
+            epics_base_rs::runtime::task::timeout(FACT_BUDGET, async {
+                while connect.get().is_none() {
+                    epics_base_rs::runtime::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the hold's open started");
+            assert!(
+                matches!(connect.get(), Some(HoldConnect::Open(_))),
+                "{name}'s open did not run"
+            );
+        }
+    }
+
     /// A hold whose opening task ended without opening its connect — here,
     /// lost unrun — is not driven: its link fails with its connect set, and
     /// the next ask opens a hold in its place.
@@ -6391,10 +6521,9 @@ mod tests {
             Period::new(Duration::from_secs(60)).unwrap(),
         );
         let ask = || {
-            let mut removed = Removed::default();
-            let held = cache.hold(&mut cache.entries.lock(), "US:LOST", &mut removed);
-            drop(removed);
-            held.unwrap()
+            cache
+                .locked(|entries, deferred| cache.hold(entries, "US:LOST", deferred))
+                .unwrap()
         };
         let lost = ask();
         assert!(matches!(lost.get(), Link::Failed), "{:?}", lost.get());

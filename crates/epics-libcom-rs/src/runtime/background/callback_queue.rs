@@ -1280,13 +1280,13 @@ impl Parking {
 
     /// Every worker is parked and no wake is on its way to any of them, so
     /// the next wake goes to slot 0.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn every_slot_asleep(&self) -> bool {
         self.slots.iter().all(|s| s.announced_for_test())
     }
 
     /// Worker `slot` is parked and no wake is on its way to it.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn slot_asleep(&self, slot: usize) -> bool {
         self.slots[slot].announced_for_test()
     }

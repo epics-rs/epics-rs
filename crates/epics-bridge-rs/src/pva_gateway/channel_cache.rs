@@ -1352,7 +1352,10 @@ impl Opening {
 impl Drop for Opening {
     fn drop(&mut self) {
         if self.connect.set(HoldConnect::Failed).is_ok() {
-            self.link.update(|_| Some(Link::Ended));
+            self.link.update(|link| match link {
+                Link::Opening(_) => Some(Link::Failed),
+                _ => Some(Link::Ended),
+            });
             self.downstream.unregister(&self.upstream, &self.link);
         }
     }
@@ -1372,7 +1375,9 @@ enum Link {
     Up,
     /// Disconnected at this instant.
     Down(Instant),
-    /// The hold was dropped, or its connect failed to open.
+    /// Its connect failed to open before it ever connected.
+    Failed,
+    /// The hold was dropped, or its connect failed to open after it connected.
     Ended,
 }
 
@@ -1409,13 +1414,13 @@ impl HoldLink {
         self.poked.swap(false, Ordering::Relaxed)
     }
 
-    /// `to` applied to the link unless the hold has ended, which no later
-    /// callback leaves; whether it changed.
+    /// `to` applied to the link unless the hold has failed or ended, which no
+    /// later callback leaves; whether it changed.
     fn update(&self, to: impl FnOnce(Link) -> Option<Link>) -> bool {
         let changed = {
             let mut link = self.link.lock();
             match to(*link) {
-                Some(next) if !matches!(*link, Link::Ended) => {
+                Some(next) if !matches!(*link, Link::Failed | Link::Ended) => {
                     *link = next;
                     true
                 }
@@ -1623,12 +1628,9 @@ impl UpstreamHold {
         }
     }
 
-    /// When it was opened, while it has never connected.
-    fn opening_since(&self) -> Option<Instant> {
-        match self.link.get() {
-            Link::Opening(since) => Some(since),
-            Link::Up | Link::Down(_) | Link::Ended => None,
-        }
+    /// Whether it has never connected: still opening, or failed to open.
+    fn never_connected(&self) -> bool {
+        matches!(self.link.get(), Link::Opening(_) | Link::Failed)
     }
 }
 
@@ -1648,10 +1650,11 @@ impl ChannelEntry {
         }
     }
 
-    /// Its hold's link, while the hold opens on it with no monitor.
+    /// Its hold's link, while the hold is alone on it, with no monitor, and
+    /// has never connected.
     fn opening_alone(&self) -> Option<&Arc<HoldLink>> {
         let hold = self.upstream.as_ref()?;
-        (self.monitors.is_empty() && hold.opening_since().is_some()).then_some(&hold.link)
+        (self.monitors.is_empty() && hold.never_connected()).then_some(&hold.link)
     }
 }
 
@@ -1681,12 +1684,15 @@ impl Entries {
         }
     }
 
-    /// Evict the channel of the oldest offered hold still opening alone on
-    /// it, with no downstream channel open on it.
-    fn evict_opening(&mut self, downstream: &Downstream) -> bool {
+    /// Evict into `removed` the channel of the oldest offered hold still
+    /// opening alone on it, with no downstream channel open on it.
+    fn evict_opening(&mut self, downstream: &Downstream, removed: &mut Removed) -> bool {
         while let Some((name, offered)) = self.opening.pop_front() {
-            if still_offered(&self.channels, &name, &offered) && !downstream.in_use(&name) {
-                self.channels.remove(&name);
+            if still_offered(&self.channels, &name, &offered)
+                && !downstream.in_use(&name)
+                && let Some(channel) = self.channels.remove(&name)
+            {
+                removed.channel(channel);
                 return true;
             }
         }
@@ -1694,11 +1700,21 @@ impl Entries {
     }
 }
 
-/// What a cleaner pass evicted.
+/// What a step under the cache's lock took out of the cache, for its caller
+/// to drop once the lock is released: nothing but an emptied map slot is
+/// dropped under it, as p4p's sweep disposes of its trash after unlock
+/// (`pvxs_gw.cpp:905-936`).
 #[derive(Default)]
-struct Evicted {
+struct Removed {
     monitors: Vec<Arc<UpstreamEntry>>,
     holds: Vec<UpstreamHold>,
+}
+
+impl Removed {
+    fn channel(&mut self, channel: ChannelEntry) {
+        self.monitors.extend(channel.monitors.into_values());
+        self.holds.extend(channel.upstream);
+    }
 }
 
 /// Whether `offered` is still the hold opening alone on `name`'s channel.
@@ -1780,6 +1796,7 @@ fn remove_variant(
     pv_name: &str,
     req_key: &[u8],
     entry: &Arc<UpstreamEntry>,
+    removed: &mut Removed,
 ) {
     if let Some(channel) = entries.channels.get_mut(pv_name)
         && channel
@@ -1787,7 +1804,7 @@ fn remove_variant(
             .get(req_key)
             .is_some_and(|cached| Arc::ptr_eq(cached, entry))
     {
-        channel.monitors.remove(req_key);
+        removed.monitors.extend(channel.monitors.remove(req_key));
         if channel.monitors.is_empty() && channel.upstream.is_none() {
             entries.channels.remove(pv_name);
         } else {
@@ -2372,6 +2389,7 @@ impl ChannelCache {
     ) -> GwResult<T> {
         let pv_request = canonical_request(pv_request);
         let req_key = pv_request_key(pv_request);
+        let mut removed = Removed::default();
         let waiting = {
             let mut entries = self.entries.lock();
             // Existing variant for this (channel, request)? `.cloned()` ends
@@ -2385,7 +2403,9 @@ impl ChannelCache {
             let entry = if let Some(existing) = existing {
                 existing.poke();
                 Ok(existing)
-            } else if !entries.channels.contains_key(pv_name) && !self.make_room(&mut entries) {
+            } else if !entries.channels.contains_key(pv_name)
+                && !self.make_room(&mut entries, &mut removed)
+            {
                 // The admission cap counts CHANNELS (pva2pva
                 // `ChannelCacheEntry` count), so only a brand-new channel
                 // may be refused; adding another pvRequest variant to an
@@ -2393,12 +2413,14 @@ impl ChannelCache {
                 Err(GwError::CacheFull(self.max_entries))
             } else {
                 let fresh = self.spawn_upstream_monitor(pv_name, pv_request.cloned());
-                entries
-                    .channels
-                    .entry(pv_name.to_string())
-                    .or_insert_with(ChannelEntry::new)
-                    .monitors
-                    .insert(req_key.clone(), fresh.clone());
+                removed.monitors.extend(
+                    entries
+                        .channels
+                        .entry(pv_name.to_string())
+                        .or_insert_with(ChannelEntry::new)
+                        .monitors
+                        .insert(req_key.clone(), fresh.clone()),
+                );
                 Ok(fresh)
             };
             entry.map(|entry| {
@@ -2412,6 +2434,7 @@ impl ChannelCache {
                 )
             })
         };
+        drop(removed);
         let mut waiting = waiting.inspect_err(|refused| {
             tracing::warn!(
                 pv = %pv_name,
@@ -2463,12 +2486,20 @@ impl ChannelCache {
                     self.entry.fanout.stop_waiting(self.waiter);
                     return;
                 }
+                let mut removed = Removed::default();
                 let mut entries = self.cache.entries.lock();
                 if self.entry.fanout.stop_waiting(self.waiter) == 0
                     && self.entry.subscriber_count() == 0
                 {
-                    remove_variant(&mut entries, self.pv_name, self.req_key, &self.entry);
+                    remove_variant(
+                        &mut entries,
+                        self.pv_name,
+                        self.req_key,
+                        &self.entry,
+                        &mut removed,
+                    );
                 }
+                drop(entries);
             }
         }
 
@@ -2509,17 +2540,24 @@ impl ChannelCache {
     /// so names nobody serves cannot lock out one that is served. Idle
     /// channels are the cleaner's to evict ([`Self::cleanup_tick`]), so a
     /// full cache does no work per new channel beyond the offers it looks at
-    /// once each ([`Entries::opening`]).
-    fn make_room(&self, entries: &mut Entries) -> bool {
-        entries.channels.len() < self.max_entries || entries.evict_opening(&self.downstream)
+    /// once each ([`Entries::opening`]). What it evicts goes into `removed`.
+    fn make_room(&self, entries: &mut Entries, removed: &mut Removed) -> bool {
+        entries.channels.len() < self.max_entries
+            || entries.evict_opening(&self.downstream, removed)
     }
 
     /// Hold `pv_name`'s upstream channel open — opening it on first ask —
     /// poke its recency, and return its connection state. Only a brand-new
     /// channel may be refused by the admission cap, when
-    /// [`Self::make_room`] frees no slot.
-    fn hold(&self, entries: &mut Entries, pv_name: &str) -> GwResult<Arc<HoldLink>> {
-        if !entries.channels.contains_key(pv_name) && !self.make_room(entries) {
+    /// [`Self::make_room`] frees no slot. What it takes out of the cache —
+    /// an evicted channel, the hold it replaces — goes into `removed`.
+    fn hold(
+        &self,
+        entries: &mut Entries,
+        pv_name: &str,
+        removed: &mut Removed,
+    ) -> GwResult<Arc<HoldLink>> {
+        if !entries.channels.contains_key(pv_name) && !self.make_room(entries, removed) {
             return Err(GwError::CacheFull(self.max_entries));
         }
         let channel = entries
@@ -2529,6 +2567,7 @@ impl ChannelCache {
         let link = match &mut channel.upstream {
             Some(hold) if hold.is_driven() => Arc::clone(&hold.link),
             ended => {
+                removed.holds.extend(ended.take());
                 let opened = ended.insert(UpstreamHold::open(
                     &self.reactor,
                     &self.client,
@@ -2549,7 +2588,9 @@ impl ChannelCache {
     /// upstream under its source's lock and answers its connection state
     /// (`pvxs_gw.cpp:849-881`).
     pub(crate) fn searched(&self, upstream: &str) -> bool {
-        let held = self.hold(&mut self.entries.lock(), upstream);
+        let mut removed = Removed::default();
+        let held = self.hold(&mut self.entries.lock(), upstream, &mut removed);
+        drop(removed);
         match held {
             Ok(link) => matches!(link.get(), Link::Up),
             Err(refused) => {
@@ -2578,7 +2619,9 @@ impl ChannelCache {
     /// against the admission cap, is surfaced in the operator status report
     /// and is reachable by `:drop`/`:flush`.
     pub async fn admit_connection(&self, pv_name: &str, connect_timeout: Duration) -> GwResult<()> {
-        let held = self.hold(&mut self.entries.lock(), pv_name);
+        let mut removed = Removed::default();
+        let held = self.hold(&mut self.entries.lock(), pv_name, &mut removed);
+        drop(removed);
         let link = held.inspect_err(|refused| {
             tracing::warn!(
                 pv = %pv_name,
@@ -2594,7 +2637,7 @@ impl ChannelCache {
         let down_since = match link.get() {
             Link::Up => return Ok(()),
             Link::Opening(since) | Link::Down(since) => since,
-            Link::Ended => return closed(),
+            Link::Failed | Link::Ended => return closed(),
         };
         let window = epics_base_rs::runtime::time::deadline_after(down_since, connect_timeout)
             .saturating_duration_since(Instant::now());
@@ -2602,7 +2645,7 @@ impl ChannelCache {
         // keeps `link` until it is dropped.
         let connected = async {
             tokio::select! {
-                link = link.wait_for(|l| matches!(l, Link::Up | Link::Ended)) => {
+                link = link.wait_for(|l| matches!(l, Link::Up | Link::Failed | Link::Ended)) => {
                     matches!(link, Link::Up)
                 }
                 () = self.client.closed() => false,
@@ -2658,12 +2701,12 @@ impl ChannelCache {
     /// The cleaner's pass under the cache's lock. What it evicts is returned
     /// for the caller to drop once the lock is released, as p4p's sweep
     /// disposes of its trash after unlock (`pvxs_gw.cpp:905-936`).
-    fn sweep(&self) -> Evicted {
+    fn sweep(&self) -> Removed {
         let mut entries = self.entries.lock();
         let entries = &mut *entries;
         let before = entries.channels.len();
         let mut emptied = Vec::new();
-        let mut evicted = Evicted::default();
+        let mut evicted = Removed::default();
         entries.channels.retain(|name, channel| {
             let had_monitors = !channel.monitors.is_empty();
             // Evict idle monitor variants within the channel, then drop the
@@ -2844,11 +2887,13 @@ impl ChannelCache {
     /// On a removal, also closes the downstream channels open on it (same
     /// rationale as [`Self::flush`]).
     pub async fn drop_entry(&self, pv_name: &str) -> bool {
-        let removed = self.entries.lock().channels.remove(pv_name).is_some();
-        if removed {
+        let removed = self.entries.lock().channels.remove(pv_name);
+        let found = removed.is_some();
+        drop(removed);
+        if found {
             self.downstream.close_on(pv_name);
         }
-        removed
+        found
     }
 
     /// Test-only: insert a synthetic, parked entry under `pv_name` so
@@ -6330,7 +6375,7 @@ mod tests {
     }
 
     /// A hold whose opening task ended without opening its connect — here,
-    /// lost unrun — is not driven: its link ends with its connect set, and
+    /// lost unrun — is not driven: its link fails with its connect set, and
     /// the next ask opens a hold in its place.
     #[epics_base_rs::epics_test]
     async fn a_hold_whose_open_was_lost_is_replaced_by_the_next_ask() {
@@ -6339,9 +6384,14 @@ mod tests {
             Arc::new(PvaClient::builder().build()),
             Period::new(Duration::from_secs(60)).unwrap(),
         );
-        let ask = || cache.hold(&mut cache.entries.lock(), "US:LOST").unwrap();
+        let ask = || {
+            let mut removed = Removed::default();
+            let held = cache.hold(&mut cache.entries.lock(), "US:LOST", &mut removed);
+            drop(removed);
+            held.unwrap()
+        };
         let lost = ask();
-        assert!(matches!(lost.get(), Link::Ended), "{:?}", lost.get());
+        assert!(matches!(lost.get(), Link::Failed), "{:?}", lost.get());
         assert!(
             !cache.entries.lock().channels["US:LOST"]
                 .upstream
@@ -6356,8 +6406,9 @@ mod tests {
     /// as large as the default cap, full of connected holds, a flood of new
     /// names is refused looking at nothing. At one full of offered holds,
     /// half of them connected since, each new name looks at one connected
-    /// offer and takes the slot of the next, which never connected; a hold a
-    /// downstream channel was open on is offered again when it closes.
+    /// offer, takes the slot of the next, which never connected, and is
+    /// offered itself, its own open failed; a hold a downstream channel was
+    /// open on is passed over, and offered again when that channel closes.
     #[epics_base_rs::epics_test]
     async fn a_search_at_a_full_cache_looks_at_each_offered_hold_once() {
         let cache = ChannelCache::new(
@@ -6400,7 +6451,7 @@ mod tests {
         assert_eq!(offers(), CAP);
         for i in 0..CAP / 2 {
             assert!(!cache.searched(&format!("US:NEW{i}")));
-            assert_eq!(offers(), CAP - 2 * (i + 1));
+            assert_eq!(offers(), CAP - (i + 1));
             assert!(
                 !cache
                     .entries
@@ -6410,11 +6461,17 @@ mod tests {
             );
         }
         assert_eq!(cache.entry_count().await, CAP);
-        assert!(!cache.searched("US:REFUSED"));
-        assert!(!cache.entries.lock().channels.contains_key("US:REFUSED"));
+        assert!(!cache.searched("US:NEXT"));
+        assert!(!cache.entries.lock().channels.contains_key("US:NEW0"));
 
+        let cache = ChannelCache::with_max_entries(
+            reactor_losing_spawns(),
+            Arc::new(PvaClient::builder().build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+            1,
+        );
+        let offers = || cache.entries.lock().opening.len();
         let open = channel(1);
-        cache.drop_entry("US:NEW0").await;
         let link = HoldLink::new(Link::Opening(Instant::now()));
         cache.insert_test_hold(
             "US:USED",
@@ -6422,6 +6479,7 @@ mod tests {
         );
         cache.attach_downstream("US:USED", &open);
         assert!(!cache.searched("US:PASSED"));
+        assert!(!cache.entries.lock().channels.contains_key("US:PASSED"));
         assert_eq!(offers(), 0, "the hold in use kept its offer");
         cache.detach_downstream(&open);
         assert_eq!(offers(), 1);
@@ -6598,6 +6656,96 @@ mod tests {
             "a warning for the admission and the monitor alone"
         );
         assert_eq!(cache.entries.lock().channels.len(), CAP);
+    }
+
+    /// A hold whose connect failed to open never connected, so a full cache
+    /// of them still admits new names: holds that failed as they opened, and
+    /// holds that failed after they were offered, yield in the order offered.
+    #[epics_base_rs::epics_test]
+    async fn a_full_cache_of_failed_holds_still_admits_new_names() {
+        const CAP: usize = 16;
+        let cache = ChannelCache::with_max_entries(
+            reactor_losing_spawns(),
+            Arc::new(PvaClient::builder().build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+            CAP,
+        );
+        for i in 0..CAP / 2 {
+            assert!(!cache.searched(&format!("US:LOST{i}")));
+        }
+        for i in 0..CAP / 2 {
+            let name = format!("US:FAILED{i}");
+            let link = HoldLink::new(Link::Opening(Instant::now()));
+            cache.insert_test_hold(
+                &name,
+                UpstreamHold::standing(link.clone(), &name, &cache.downstream),
+            );
+            link.update(|_| Some(Link::Failed));
+        }
+        assert_eq!(cache.entry_count().await, CAP);
+        let new: Vec<String> = (0..CAP).map(|i| format!("US:NEW{i:02}")).collect();
+        for name in &new {
+            assert!(!cache.searched(name));
+        }
+        assert_eq!(cache.names().await, new);
+    }
+
+    /// What an operator's drop of a channel, or a search replacing a hold
+    /// that no longer drives its channel, takes out of the cache is dropped
+    /// once the cache's lock is released: while the old hold's drop waits on
+    /// its link, the lock is free and the hold already out of the cache.
+    #[epics_base_rs::epics_test]
+    async fn a_hold_taken_out_of_the_cache_is_dropped_outside_its_lock() {
+        fn dropped(cache: &ChannelCache) {
+            let dropping = std::pin::pin!(cache.drop_entry("US:A"));
+            assert!(matches!(
+                dropping.poll(&mut std::task::Context::from_waker(std::task::Waker::noop())),
+                std::task::Poll::Ready(true)
+            ));
+        }
+        fn replaced(cache: &ChannelCache) {
+            assert!(!cache.searched("US:A"));
+        }
+        let teardowns: [(&str, fn(&ChannelCache)); 2] =
+            [("drop_entry", dropped), ("replacement", replaced)];
+        for (teardown, take_out) in teardowns {
+            let cache = ChannelCache::new(
+                reactor_losing_spawns(),
+                Arc::new(PvaClient::builder().build()),
+                Period::new(Duration::from_secs(60)).unwrap(),
+            );
+            let link = HoldLink::new(Link::Up);
+            cache.insert_test_hold(
+                "US:A",
+                UpstreamHold::standing(link.clone(), "US:A", &cache.downstream),
+            );
+            let held = link.link.lock();
+            let taking = std::thread::spawn({
+                let cache = Arc::clone(&cache);
+                move || take_out(&cache)
+            });
+            let deadline =
+                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while cache
+                .entries
+                .try_lock_for(fact_budget::FACT_BUDGET)
+                .unwrap_or_else(|| panic!("{teardown} dropped the hold under the cache's lock"))
+                .channels
+                .get("US:A")
+                .and_then(|channel| channel.upstream.as_ref())
+                .is_some_and(|hold| Arc::ptr_eq(&hold.link, &link))
+            {
+                assert!(Instant::now() < deadline, "{teardown} took nothing out");
+                std::thread::yield_now();
+            }
+            drop(held);
+            taking.join().unwrap();
+            assert!(
+                matches!(link.get(), Link::Ended),
+                "{teardown}: {:?}",
+                link.get()
+            );
+        }
     }
 
     /// Holds a search storm opens for names the upstream does not serve fill

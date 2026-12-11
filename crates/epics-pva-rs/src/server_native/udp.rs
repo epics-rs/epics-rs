@@ -129,6 +129,8 @@ pub async fn run_udp_responder_with_config(
     let (_, v6_alive) = Liveness::guarded();
     let (_, started) = tokio::sync::watch::channel(Some(SearchReplier {
         claims: Arc::new(Claims::new(source)),
+        reactor: epics_base_rs::runtime::task::Reactor::current()
+            .expect("the UDP responder is awaited on the server's reactor"),
         tcp_port,
         guid,
         protocol,
@@ -1026,6 +1028,7 @@ mod tests {
     ) {
         let replier = SearchReplier {
             claims: Arc::new(Claims::new(source.clone())),
+            reactor: crate::test_reactor(),
             tcp_port: 5076,
             guid: [0u8; 12],
             protocol: "tcp",
@@ -1105,6 +1108,7 @@ mod tests {
         let guid = [3u8; 12];
         let replier = SearchReplier {
             claims: Arc::new(Claims::new(source)),
+            reactor: crate::server_native::blocking::tests::harness_reactor(),
             tcp_port: 5075,
             guid,
             protocol: "tcp",
@@ -1509,6 +1513,7 @@ mod tests {
 
         let source: DynSource = Arc::new(ScopedSource);
         let claims = Claims::new(source);
+        let reactor = crate::server_native::blocking::tests::harness_reactor();
         let req = SearchRequest {
             seq: 1,
             byte_order: ByteOrder::Little,
@@ -1525,12 +1530,12 @@ mod tests {
         let denied: SocketAddr = "192.168.1.1:5076".parse().unwrap();
 
         assert_eq!(
-            search_matched_cids(&claims, &req, "tcp", allowed),
+            search_matched_cids(&claims, &req, "tcp", allowed, &reactor),
             vec![7],
             "the scoped source must claim the PV for the allowed requester"
         );
         assert!(
-            search_matched_cids(&claims, &req, "tcp", denied).is_empty(),
+            search_matched_cids(&claims, &req, "tcp", denied, &reactor).is_empty(),
             "the scoped source must NOT claim the PV for a different requester"
         );
     }
@@ -1591,6 +1596,7 @@ mod tests {
         let source: DynSource = Arc::new(PresentSource);
         let requester: SocketAddr = "127.0.0.1:5076".parse().unwrap();
         let claims = Claims::new(source);
+        let reactor = crate::server_native::blocking::tests::harness_reactor();
         let req = |protocols: Vec<Vec<u8>>| SearchRequest {
             seq: 1,
             byte_order: ByteOrder::Little,
@@ -1604,12 +1610,25 @@ mod tests {
 
         // Server speaks "tcp". Matching protocol → searchable CID returned.
         assert_eq!(
-            search_matched_cids(&claims, &req(vec![b"tcp".to_vec()]), "tcp", requester),
+            search_matched_cids(
+                &claims,
+                &req(vec![b"tcp".to_vec()]),
+                "tcp",
+                requester,
+                &reactor
+            ),
             vec![7]
         );
         // Client asks for "tls" only → no match off a tcp server.
         assert!(
-            search_matched_cids(&claims, &req(vec![b"tls".to_vec()]), "tcp", requester).is_empty()
+            search_matched_cids(
+                &claims,
+                &req(vec![b"tls".to_vec()]),
+                "tcp",
+                requester,
+                &reactor
+            )
+            .is_empty()
         );
         // Empty protocol list (`nproto==0`) → never raises pvxs
         // `protoTCP`, so no names are queued and nothing matches. The
@@ -1618,7 +1637,7 @@ mod tests {
         // empty list was treated as a "tcp" wildcard, letting malformed
         // zero-protocol UDP SEARCHes pull a `found=1` off the server.
         assert!(
-            search_matched_cids(&claims, &req(vec![]), "tcp", requester).is_empty(),
+            search_matched_cids(&claims, &req(vec![]), "tcp", requester, &reactor).is_empty(),
             "empty protocol list must not be treated as a wildcard match"
         );
         // A protocol entry that is not valid UTF-8 must compare as raw
@@ -1628,7 +1647,14 @@ mod tests {
         // where a non-UTF-8 protocol downgraded to an empty list and
         // matched every tcp server.
         assert!(
-            search_matched_cids(&claims, &req(vec![vec![0xff, 0xfe]]), "tcp", requester).is_empty(),
+            search_matched_cids(
+                &claims,
+                &req(vec![vec![0xff, 0xfe]]),
+                "tcp",
+                requester,
+                &reactor
+            )
+            .is_empty(),
             "non-UTF-8 protocol must not be treated as a wildcard match"
         );
     }

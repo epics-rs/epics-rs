@@ -6816,7 +6816,8 @@ pub(super) async fn handle_connection_io(
                     // had no arm here and the frame fell through to
                     // the silent default — the redirector hung waiting
                     // for SEARCH_RESPONSE.
-                    handle_tcp_search(&claims, &frame, &tx, &config, peer, local_port).await?;
+                    handle_tcp_search(&claims, &frame, &tx, &config, peer, local_port, &reactor)
+                        .await?;
                 }
                 Some(Command::DestroyRequest) => {
                     handle_destroy_request(&frame, &mut channels).await?;
@@ -7721,6 +7722,7 @@ async fn handle_tcp_search(
     config: &PvaServerConfig,
     peer: SocketAddr,
     local_port: u16,
+    reactor: &epics_base_rs::runtime::task::Reactor,
 ) -> PvaResult<()> {
     // Rebuild the raw frame bytes so the UDP parser sees the same
     // shape (header + payload). `parse_search_request` reads from
@@ -7770,8 +7772,8 @@ async fn handle_tcp_search(
     // must not pull `found=1` from a server that does not speak the
     // requested transport). pvxs fills `Search::source` from the TCP peer
     // (serverchan.cpp:197-222), so a source can still scope advertisement
-    // by the established peer endpoint via `searchable_from`.
-    let matched = claims.of(&req, peer);
+    // by the established peer endpoint.
+    let matched = claims.of(&req, peer, reactor);
     // pvxs `serverchan.cpp:230-231`: emit the response only when
     // there's a match OR MustReply was set. Skip otherwise to
     // avoid leaking server presence on every probe.
@@ -16761,9 +16763,17 @@ mod tests {
         let body = build_search_body(order, 7, 0x00, &["tls"], &[(42, "MY:PV")]);
         let frame = synth_frame(Command::Search, order, body);
         let (tx, mut rx) = test_srv_tx(8);
-        handle_tcp_search(&claims, &frame, &tx, &config, peer, 5075)
-            .await
-            .expect("handle_tcp_search must succeed");
+        handle_tcp_search(
+            &claims,
+            &frame,
+            &tx,
+            &config,
+            peer,
+            5075,
+            &crate::test_reactor(),
+        )
+        .await
+        .expect("handle_tcp_search must succeed");
         let raw = rx
             .try_recv()
             .expect("a matching tcp SEARCH must emit a SEARCH_RESPONSE even with no MustReply");
@@ -16782,9 +16792,17 @@ mod tests {
         let body = build_search_body(order, 9, 0x01, &["tls"], &[(43, "MY:PV")]);
         let frame = synth_frame(Command::Search, order, body);
         let (tx, mut rx) = test_srv_tx(8);
-        handle_tcp_search(&claims, &frame, &tx, &config, peer, 5075)
-            .await
-            .expect("handle_tcp_search must succeed");
+        handle_tcp_search(
+            &claims,
+            &frame,
+            &tx,
+            &config,
+            peer,
+            5075,
+            &crate::test_reactor(),
+        )
+        .await
+        .expect("handle_tcp_search must succeed");
         let raw = rx
             .try_recv()
             .expect("MustReply must emit a SEARCH_RESPONSE");
@@ -16822,9 +16840,17 @@ mod tests {
         let body = build_search_body(order, 11, 0x00, &["tls"], &[(50, "OTHER:PV")]);
         let frame = synth_frame(Command::Search, order, body);
         let (tx, mut rx) = test_srv_tx(8);
-        handle_tcp_search(&claims, &frame, &tx, &config, peer, 5075)
-            .await
-            .expect("handle_tcp_search must succeed");
+        handle_tcp_search(
+            &claims,
+            &frame,
+            &tx,
+            &config,
+            peer,
+            5075,
+            &crate::test_reactor(),
+        )
+        .await
+        .expect("handle_tcp_search must succeed");
         assert!(
             rx.try_recv().is_err(),
             "an unmatched name with no MustReply must not emit a SEARCH_RESPONSE"
@@ -16858,16 +16884,32 @@ mod tests {
         };
 
         let frame = search(&[(50, "HOLD:X"), (51, "A")]);
-        handle_tcp_search(&claims, &frame, &tx, &config, peer, 5075)
-            .await
-            .unwrap();
+        handle_tcp_search(
+            &claims,
+            &frame,
+            &tx,
+            &config,
+            peer,
+            5075,
+            &crate::test_reactor(),
+        )
+        .await
+        .unwrap();
         assert_eq!(claimed(), Some(vec![51]));
         assert_eq!(source.waiting(), 0);
         source.release.send_replace(true);
         let frame = search(&[(50, "HOLD:X")]);
-        handle_tcp_search(&claims, &frame, &tx, &config, peer, 5075)
-            .await
-            .unwrap();
+        handle_tcp_search(
+            &claims,
+            &frame,
+            &tx,
+            &config,
+            peer,
+            5075,
+            &crate::test_reactor(),
+        )
+        .await
+        .unwrap();
         assert_eq!(claimed(), Some(vec![50]));
         assert_eq!(source.asks(b"HOLD:X"), 2);
     }

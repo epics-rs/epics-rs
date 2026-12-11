@@ -721,6 +721,8 @@ impl BoundPvaServer {
         let claims = Arc::new(Claims::new(dyn_source.clone()));
         let _ = udp_start.send(Some(SearchReplier {
             claims: claims.clone(),
+            reactor: epics_base_rs::runtime::task::Reactor::current()
+                .expect("PvaServer::start runs on the runtime it spawns its server on"),
             tcp_port: advertised_tcp_port,
             guid,
             protocol,

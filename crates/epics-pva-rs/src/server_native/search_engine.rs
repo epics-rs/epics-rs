@@ -37,6 +37,7 @@ use crate::proto::{ByteOrder, ip_to_bytes};
 
 use super::search::{Claims, SearchRequest, build_search_response_proto, parse_search_request};
 use crate::udp_collector::{Dests, Family, Group, SearchListener, UdpManager};
+use epics_base_rs::runtime::task::Reactor;
 /// Generate a 12-byte server GUID from the platform's entropy source.
 ///
 /// pvxs `Server::Pvt::randomGUID` parity (commit ca594f40 "server: randomize
@@ -339,6 +340,8 @@ pub(crate) fn send_from_v4<S: std::os::fd::AsFd>(
 #[derive(Clone)]
 pub(crate) struct SearchReplier {
     pub(crate) claims: Arc<Claims>,
+    /// Where what a SEARCH answer leaves behind runs.
+    pub(crate) reactor: Reactor,
     /// The port advertised for `protocol`.
     pub(crate) tcp_port: u16,
     pub(crate) guid: [u8; 12],
@@ -408,6 +411,7 @@ pub(crate) fn process_search_datagram(
     let mut out_dgs: Vec<SearchReply> = Vec::new();
     let Some(SearchReplier {
         claims,
+        reactor,
         tcp_port,
         guid,
         protocol,
@@ -468,7 +472,8 @@ pub(crate) fn process_search_datagram(
                     // The requester endpoint is the resolved reply
                     // destination (pvxs fills Search::source from
                     // msg.replyDest, src/server.cpp:674-704).
-                    let matched_cids = search_matched_cids(claims, &req, protocol, reply_dest);
+                    let matched_cids =
+                        search_matched_cids(claims, &req, protocol, reply_dest, reactor);
                     // pvxs `src/server.cpp:715-717`: when `nreply==0` AND the
                     // SEARCH header did not set `MustReply`, drop the
                     // SEARCH silently. Honouring `MustReply` even with
@@ -546,13 +551,14 @@ pub(crate) fn process_search_datagram(
 ///
 /// `requester` is the SEARCH's resolved reply destination (UDP) or the
 /// established peer (TCP circuit); it is forwarded to
-/// [`ChannelSource::searchable_from`](crate::server_native::ChannelSource::searchable_from) so a source can scope
+/// [`ChannelSource::claims`](crate::server_native::ChannelSource::claims) so a source can scope
 /// advertisement by client endpoint (pvxs `Search::source()`).
 pub(crate) fn search_matched_cids(
     claims: &Claims,
     req: &SearchRequest,
     protocol: &str,
     requester: SocketAddr,
+    reactor: &Reactor,
 ) -> Vec<u32> {
     // Byte-exact protocol gate (pvxs udp_collector.cpp:414-418 compares
     // the raw wire string to "tcp"). pvxs `protoTCP` starts false and is
@@ -568,7 +574,7 @@ pub(crate) fn search_matched_cids(
     if !protocol_ok {
         return Vec::new();
     }
-    claims.of(req, requester)
+    claims.of(req, requester, reactor)
 }
 
 /// How a SEARCH packet reached us. Mirrors pvxs `udp_collector.cpp`'s

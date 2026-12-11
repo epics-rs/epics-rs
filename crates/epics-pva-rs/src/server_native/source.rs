@@ -1099,12 +1099,7 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// so simple sources keep answering every requester the same way.
     /// A source that wants endpoint-scoped advertisement overrides this.
     ///
-    /// The server polls this once while it handles the SEARCH and drops it:
-    /// only `true` on that first poll claims the name, as pvxs's `onSearch`
-    /// answers synchronously. A source whose answer needs async work runs
-    /// that work itself, on a task it owns, and answers a later SEARCH from
-    /// what it found, as the gateway opens an upstream channel a later
-    /// search finds connected (p4p `GWSource::test`, `pvxs_gw.cpp:849-881`).
+    /// The server's SEARCH asks [`Self::claims`] instead.
     fn searchable_from(
         &self,
         name: &[u8],
@@ -1112,6 +1107,19 @@ pub trait ChannelSource: Send + Sync + 'static {
     ) -> impl std::future::Future<Output = bool> + Send {
         let _ = requester;
         self.searchable(name)
+    }
+
+    /// Whether `name` is claimed for `search`, answered on the spot: the
+    /// server asks once per requester and name while it handles the SEARCH,
+    /// as pvxs asks `onSearch` (`server.cpp:654-748`). Work the answer needs
+    /// runs after it through a [`SearchWork`](crate::server_native::SearchWork)
+    /// on `search`'s reactor, and a later SEARCH finds what it left.
+    ///
+    /// The default is what [`Self::searchable_from`] answers on its first
+    /// poll. A source that wraps another forwards this to it.
+    fn claims(&self, name: &[u8], search: &crate::server_native::SearchContext<'_>) -> bool {
+        let mut answer = std::pin::pin!(self.searchable_from(name, search.requester()));
+        crate::server_native::search_work::poll_now(&mut answer) == std::task::Poll::Ready(true)
     }
 
     /// Fetch the type descriptor for a PV (used by GET-INIT and GET_FIELD).
@@ -3061,6 +3069,8 @@ pub trait ChannelSourceObj: Send + Sync {
         name: &'a [u8],
         requester: SocketAddr,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
+    /// Dyn forwarder for [`ChannelSource::claims`].
+    fn claims(&self, name: &[u8], search: &crate::server_native::SearchContext<'_>) -> bool;
     fn get_introspection<'a>(
         &'a self,
         name: &'a [u8],
@@ -3306,6 +3316,9 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
         Box::pin(<Self as ChannelSource>::searchable_from(
             self, name, requester,
         ))
+    }
+    fn claims(&self, name: &[u8], search: &crate::server_native::SearchContext<'_>) -> bool {
+        <Self as ChannelSource>::claims(self, name, search)
     }
     fn get_introspection<'a>(
         &'a self,

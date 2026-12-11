@@ -47,9 +47,10 @@ async fn an_identity_client_finds_a_pv_only_its_parents_addr_list_reaches() {
     );
     let reactor = Reactor::current().expect("inside the test runtime");
     let serving = server.clone();
+    let searching = reactor.clone();
     std::thread::spawn(move || serving.serve(&reactor, || true));
     let answering = server.clone();
-    std::thread::spawn(move || answering.serve_udp_search(search));
+    std::thread::spawn(move || answering.serve_udp_search(search, &searching));
 
     // The server's own search port is the only route to it.
     let beacon_port = std::net::UdpSocket::bind("127.0.0.1:0")

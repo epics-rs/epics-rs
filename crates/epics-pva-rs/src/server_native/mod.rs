@@ -73,6 +73,7 @@ pub mod search;
 // holds no socket either — [`udp`] is the async caller, the blocking RTEMS
 // responder is the other.
 pub mod search_engine;
+pub mod search_work;
 // The native drivers bound and served on their own threads: the one exec
 // serving path, for `realtime-pva-ioc` and the IOC runners alike.
 pub mod serving;
@@ -94,6 +95,7 @@ pub use monitor_control::{MonitorControlOp, MonitorReceiver, PostError};
 pub use op_handle::{
     ClientCredentials, ExecOp, ExecResult, MessageLevel, OpBase, OpMessage, RemoteLogger,
 };
+pub use search_work::{SEARCH_WORK_LIMIT, SEARCH_WORK_TIME_LIMIT, SearchContext, SearchWork};
 // The config record lives in the ungated [`config`] module and compiles for
 // every target, so it is re-exported from there rather than from the host-only
 // [`runtime`] that also re-exports it. Routing it through `runtime` made

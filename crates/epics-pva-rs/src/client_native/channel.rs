@@ -3023,6 +3023,7 @@ mod tests {
             BlockingPvaServer::bind((Ipv4Addr::LOCALHOST, 0), Arc::new(source), config).unwrap(),
         );
         let reactor = Reactor::current().unwrap();
+        let searching = reactor.clone();
         let serving = server.clone();
         std::thread::spawn(move || serving.serve(&reactor, || true));
         // A second search destination, to see when the channel searches.
@@ -3072,7 +3073,7 @@ mod tests {
         let _ = first.await;
         assert!(!ch.is_active(), "connected with nothing answering");
         let answering = server.clone();
-        std::thread::spawn(move || answering.serve_udp_search(search));
+        std::thread::spawn(move || answering.serve_udp_search(search, &searching));
         let start = std::time::Instant::now();
         while !ch.is_active() {
             assert!(

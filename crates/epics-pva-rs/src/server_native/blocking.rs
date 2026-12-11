@@ -167,7 +167,7 @@ use epics_base_rs::runtime::blocking_io::{
     DEFAULT_READ_CHUNK, SendStallOwner, spawn_reader_pump, spawn_writer_pump,
 };
 use epics_base_rs::runtime::task::{
-    ParkToken, StackSizeClass, ThreadPriority, block_on_sync, enter_ioc_thread,
+    ParkToken, Reactor, StackSizeClass, ThreadPriority, block_on_sync, enter_ioc_thread,
 };
 use epics_base_rs::runtime::worker_pool::{AcquireError, Worker, WorkerPool, WorkerRole};
 use tracing::{debug, warn};
@@ -858,7 +858,10 @@ impl BlockingPvaServer {
     /// bind: the same reason [`bind`](Self::bind) binds the listener. The
     /// caller then knows the search port is owned before any thread exists,
     /// and for an ephemeral port can read the number back first.
-    pub fn serve_udp_search(&self, socket: SearchSocket) -> PvaResult<()> {
+    ///
+    /// What a SEARCH answer leaves behind runs on `reactor`, bound to this
+    /// server's executor as its connection work is.
+    pub fn serve_udp_search(&self, socket: SearchSocket, reactor: &Reactor) -> PvaResult<()> {
         let SearchSocket { listener, .. } = socket;
         search_stops(&self.search_stops).push(listener.stop());
         if self.shutdown.load(Ordering::Acquire) {
@@ -866,6 +869,7 @@ impl BlockingPvaServer {
         }
         let replier = SearchReplier {
             claims: self.claims.clone(),
+            reactor: self.conn_reactor(reactor),
             tcp_port: self.config.tcp_port,
             guid: self.config.guid,
             protocol: "tcp",
@@ -3457,7 +3461,9 @@ pub(super) mod tests {
             PVA_UDP_PRIORITY,
             StackSizeClass::Medium,
             move || {
-                responding.serve_udp_search(socket).expect("UDP responder");
+                responding
+                    .serve_udp_search(socket, &harness_reactor())
+                    .expect("UDP responder");
             },
         )
         .expect("UDP responder thread spawned");
@@ -3483,7 +3489,9 @@ pub(super) mod tests {
             PVA_UDP_PRIORITY,
             StackSizeClass::Medium,
             move || {
-                responding.serve_udp_search(socket).expect("UDP responder");
+                responding
+                    .serve_udp_search(socket, &harness_reactor())
+                    .expect("UDP responder");
             },
         )
         .expect("UDP responder thread spawned");
@@ -3835,6 +3843,7 @@ pub(super) mod tests {
         let source = Arc::new(HeldSource::default());
         let replier = SearchReplier {
             claims: Arc::new(Claims::new(source.clone())),
+            reactor: harness_reactor(),
             tcp_port: 5075,
             guid: [0; 12],
             protocol: "tcp",
@@ -3891,7 +3900,7 @@ pub(super) mod tests {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime");
-        let res = rt.block_on(async { server.serve_udp_search(socket) });
+        let res = rt.block_on(async { server.serve_udp_search(socket, &crate::test_reactor()) });
         assert!(matches!(res, Err(PvaError::Protocol(_))), "{res:?}");
     }
 
@@ -3938,7 +3947,7 @@ pub(super) mod tests {
     pub(crate) fn assert_a_search_queued_at_shutdown_is_not_answered<S: Send + Sync + 'static>(
         bind: impl FnOnce(DynSource) -> Arc<S>,
         shutdown: fn(&S),
-        serve_udp_search: fn(&S, SearchSocket) -> PvaResult<()>,
+        serve_udp_search: fn(&S, SearchSocket, &Reactor) -> PvaResult<()>,
     ) {
         let config = isolated_config();
         let socket = bind_udp_search(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), &config)
@@ -3966,7 +3975,8 @@ pub(super) mod tests {
         }
         eventually("both SEARCHes are queued", || socket.listener.queued() == 2);
         let responding = server.clone();
-        let responder = thread::spawn(move || serve_udp_search(&responding, socket));
+        let responder =
+            thread::spawn(move || serve_udp_search(&responding, socket, &harness_reactor()));
         eventually("shutdown ends the responder", || responder.is_finished());
         responder
             .join()

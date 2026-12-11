@@ -20,18 +20,17 @@
 //! `Claims::of` with it and `tcp` calls it directly.
 
 use std::collections::HashMap;
-use std::future::Future;
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
 
 use crate::proto::{
     ByteOrder, Command, PvaHeader, ReadExt, WriteExt, decode_size, decode_string_bytes,
     encode_string_into, ip_from_bytes, ip_to_bytes,
 };
 
+use super::SearchContext;
 use super::source::DynSource;
+use epics_base_rs::runtime::task::Reactor;
 use epics_base_rs::types::RecordName;
 
 // exposed pub(crate) so the TCP-circuit SEARCH handler in
@@ -187,16 +186,11 @@ pub(crate) fn parse_search_request(frame: &[u8]) -> Option<SearchRequest> {
 
 /// What a server claims in answer to a SEARCH, decided while handling the
 /// SEARCH, as pvxs decides it (`server.cpp:654-748`, `serverchan.cpp:184-244`):
-/// the source is asked once for each requester and name, and what it answers
-/// on the spot is claimed or not. An answer still to come is neither waited
-/// for nor kept: the requester's next SEARCH asks again, as p4p's gateway
-/// claims a name only once its upstream channel is connected
-/// (`pvxs_gw.cpp:849-881`).
-///
-/// The requester is the SEARCH's resolved reply destination for UDP and the
-/// established peer for a TCP circuit; pvxs fills `Search::source` with it
-/// (`server.cpp:674-704`, `serverchan.cpp:197-222`), and a source may scope
-/// its answer by it through `searchable_from`.
+/// the source's [`ChannelSource::claims`](super::ChannelSource::claims) is
+/// asked once for each requester and name, on the reactor the server serves
+/// on, and the server keeps nothing of it: the requester's next SEARCH asks
+/// again, as p4p's gateway claims a name only once its upstream channel is
+/// connected (`pvxs_gw.cpp:849-881`).
 pub(crate) struct Claims {
     source: DynSource,
 }
@@ -211,37 +205,27 @@ impl Claims {
         &self.source
     }
 
-    /// The CIDs of `req` claimed for `requester` now, in request order. A
-    /// name listed under several CIDs is asked once, for all of them.
-    pub(crate) fn of(&self, req: &SearchRequest, requester: SocketAddr) -> Vec<u32> {
+    /// The CIDs of `req` claimed for `requester` now, in request order, with
+    /// what the answers leave behind spawned on `reactor`. A name listed
+    /// under several CIDs is asked once, for all of them.
+    pub(crate) fn of(
+        &self,
+        req: &SearchRequest,
+        requester: SocketAddr,
+        reactor: &Reactor,
+    ) -> Vec<u32> {
+        let search = SearchContext::new(requester, reactor);
         let mut decided: HashMap<&RecordName, bool> = HashMap::new();
         req.queries
             .iter()
             .filter(|(_, name)| {
                 *decided
                     .entry(name)
-                    .or_insert_with(|| self.claims(name, requester))
+                    .or_insert_with(|| self.source.claims(name, &search))
             })
             .map(|(cid, _)| *cid)
             .collect()
     }
-
-    fn claims(&self, name: &RecordName, requester: SocketAddr) -> bool {
-        let answer = self.source.searchable_from(name, requester);
-        matches!(poll_now(std::pin::pin!(answer)), Poll::Ready(true))
-    }
-}
-
-/// Poll `answer` once, outside tokio's coop budget: a spent budget would make
-/// an answer that is ready read as one still to come.
-#[cfg(tokio_backend)]
-fn poll_now<F: Future<Output = bool> + ?Sized>(answer: Pin<&mut F>) -> Poll<bool> {
-    std::pin::pin!(tokio::task::unconstrained(answer)).poll(&mut Context::from_waker(Waker::noop()))
-}
-
-#[cfg(exec_backend)]
-fn poll_now<F: Future<Output = bool> + ?Sized>(answer: Pin<&mut F>) -> Poll<bool> {
-    answer.poll(&mut Context::from_waker(Waker::noop()))
 }
 
 /// Build a SEARCH_RESPONSE frame with explicit protocol name.
@@ -313,11 +297,12 @@ mod tests {
         let claims = Claims::new(source.clone());
         let req = request(&["HOLD:a", "HOLD:a"]);
         let requester = SocketAddr::from((Ipv4Addr::LOCALHOST, 5075));
+        let reactor = super::super::blocking::tests::harness_reactor();
 
-        assert_eq!(claims.of(&req, requester), Vec::<u32>::new());
+        assert_eq!(claims.of(&req, requester, &reactor), Vec::<u32>::new());
         assert_eq!(source.asks(b"HOLD:a"), 1);
         source.release.send_replace(true);
-        assert_eq!(claims.of(&req, requester), [1, 2]);
+        assert_eq!(claims.of(&req, requester, &reactor), [1, 2]);
         assert_eq!(source.asks(b"HOLD:a"), 2);
     }
 
@@ -328,10 +313,11 @@ mod tests {
         let source = Arc::new(HeldSource::default());
         let claims = Claims::new(source.clone());
         let requester = SocketAddr::from((Ipv4Addr::LOCALHOST, 5075));
+        let reactor = super::super::blocking::tests::harness_reactor();
 
         for asked in 1..=2 {
             assert_eq!(
-                claims.of(&request(&["HOLD:a"]), requester),
+                claims.of(&request(&["HOLD:a"]), requester, &reactor),
                 Vec::<u32>::new()
             );
             assert_eq!(source.asks(b"HOLD:a"), asked);

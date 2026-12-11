@@ -445,7 +445,10 @@ impl ReactorPvaServer {
     /// Blocks the calling thread and takes it to the UDP band, which is below
     /// the accept loop's — give it a *different* thread from
     /// [`serve`](Self::serve).
-    pub fn serve_udp_search(&self, socket: SearchSocket) -> PvaResult<()> {
+    ///
+    /// What a SEARCH answer leaves behind runs on `reactor`, bound to this
+    /// server's executor as its connection work is.
+    pub fn serve_udp_search(&self, socket: SearchSocket, reactor: &Reactor) -> PvaResult<()> {
         let SearchSocket { listener, .. } = socket;
         search_stops(&self.search_stops).push(listener.stop());
         if self.shutdown.load(Ordering::Acquire) {
@@ -453,6 +456,7 @@ impl ReactorPvaServer {
         }
         let replier = SearchReplier {
             claims: self.claims.clone(),
+            reactor: self.conn_reactor(reactor),
             tcp_port: self.config.tcp_port,
             guid: self.config.guid,
             protocol: "tcp",

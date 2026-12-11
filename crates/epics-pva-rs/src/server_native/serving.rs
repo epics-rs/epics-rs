@@ -392,6 +392,7 @@ impl BoundPva {
         starting.threads.push(beacon);
         starting.open(SearchReplier {
             claims: self.claims.clone(),
+            reactor: reactor.clone(),
             tcp_port: self.server.tcp_port(),
             guid: self.server.guid(),
             protocol: "tcp",

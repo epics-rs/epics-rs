@@ -4597,9 +4597,10 @@ pub(crate) struct ResolvedTarget {
 
 /// Where a DB link's local target comes from — `PvDatabase` in production.
 pub(crate) trait LinkTargetResolver {
-    /// The revision of the name maps (records and aliases). Loaded BEFORE
-    /// the maps are read, so a handle stamped with it can never be one a
-    /// later mutation produced under an earlier number.
+    /// The revision of the names a link resolves against: records, aliases,
+    /// simple PVs and record attributes. Loaded BEFORE the maps are read, so
+    /// a handle stamped with it is never older than its stamp; it may be
+    /// newer, which costs only a recompute.
     fn name_revision(&self) -> u64;
     /// The local record a `Db` link addresses, with its field resolved, or
     /// `None` for a link that is not a local record read (a constant, an

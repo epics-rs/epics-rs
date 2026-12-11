@@ -185,13 +185,18 @@ impl DatabaseSearches {
         }
     }
 
-    /// Leave `name` to `resolver`, for a later SEARCH to find.
+    /// Leave `name`'s record path to `resolver`, for a later SEARCH to
+    /// find: a resolved simple PV is found by its record path whatever
+    /// filter suffix a channel names
+    /// ([`PvDatabase::has_name_no_resolve`]), so one job serves them all.
     fn resolve(&self, search: &SearchContext<'_>, resolver: Arc<SearchResolver>, name: &[u8]) {
-        let name = RecordName::from(name);
+        let path = RecordName::from(
+            epics_base_rs::server::database::filters::split_channel_name(name).record_path,
+        );
         let requester = search.requester();
-        let key = (Installed(Arc::clone(&resolver)), name.clone(), requester);
+        let key = (Installed(Arc::clone(&resolver)), path.clone(), requester);
         self.resolving.start(search, key, async move {
-            resolver(name, Some(requester)).await;
+            resolver(path, Some(requester)).await;
         });
     }
 }
@@ -4744,6 +4749,42 @@ mod tests {
             "the lookup held its name"
         );
         assert_eq!(asked_after(1).await, 2);
+    }
+
+    /// Channels of one unknown record that differ only in their filter
+    /// suffix leave one resolver job, for the record path they share.
+    #[epics_macros_rs::epics_test]
+    async fn filtered_names_of_one_record_leave_one_resolver_job() {
+        use epics_base_rs::server::database::SearchResolver;
+        let db = Arc::new(PvDatabase::new());
+        let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let resolver: SearchResolver = {
+            let asked = asked.clone();
+            Arc::new(move |name, _| {
+                asked.lock().push(name);
+                Box::pin(std::future::pending())
+            })
+        };
+        db.set_search_resolver(resolver).await;
+        let src = PvDatabaseSource::new(db);
+        let reactor = crate::test_reactor();
+        let search = SearchContext::new(requester(), &reactor);
+        for name in [
+            &b"UP:PV"[..],
+            br#"UP:PV.{"dbnd":{"d":1}}"#,
+            br#"UP:PV.{"arr":{}}"#,
+        ] {
+            assert!(!src.claims(name, &search));
+        }
+        assert_eq!(src.searches.resolving.running(), 1);
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while asked.lock().is_empty() {
+                epics_base_rs::runtime::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the resolver job ran");
+        assert_eq!(*asked.lock(), [RecordName::from("UP:PV")]);
     }
 
     /// A database built off any runtime, so with no reactor of its own, has

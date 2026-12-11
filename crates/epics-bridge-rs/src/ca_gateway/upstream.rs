@@ -1798,8 +1798,6 @@ enum Event<'a> {
     Release(Option<&'a [u8]>),
     /// The running end is over.
     Ended,
-    /// The gateway stops holding the name's subscription or kept channel.
-    Shutdown,
 }
 
 /// What a create made of its name.
@@ -1957,8 +1955,7 @@ impl Slots {
                 (None, Step::Gone)
             }
             (None, Event::Release(_)) => (None, Step::Gone),
-            (Some(Slot::Ending { .. }), Event::Ended)
-            | (Some(Slot::Live(_) | Slot::Missed(_)), Event::Shutdown) => (None, Step::Idle),
+            (Some(Slot::Ending { .. }), Event::Ended) => (None, Step::Idle),
             (held, _) => (held, Step::Idle),
         };
         if let Some(next) = next {
@@ -3002,12 +2999,22 @@ impl UpstreamManager {
         evicted
     }
 
-    /// Abort all active subscriptions and shut down.
+    /// End every subscription as an eviction does, its shadow PV and cache
+    /// entry with it, and shut the upstream client down.
     pub async fn shutdown(&self) {
-        // Dropping a subscription aborts its task.
         let names: Vec<RecordName> = self.slots.map.lock().keys().cloned().collect();
-        for name in names {
-            self.slots.transition(&name, Event::Shutdown);
+        let ends: Vec<_> = {
+            let mut cache = self.cache.write().await;
+            names
+                .iter()
+                .filter_map(|name| match self.retire(&mut cache, name) {
+                    Retired::Ending(end) => Some(end),
+                    Retired::Gone | Retired::Busy(_) => None,
+                })
+                .collect()
+        };
+        for end in ends {
+            let _ = end.await;
         }
         self.client.shutdown().await;
     }
@@ -7341,6 +7348,35 @@ ASG(NewGroup) {
         let stored = entry.read().await.cached.clone().expect("event data");
         assert_eq!(stored.value, EpicsValue::Double(5.0));
         mgr.shutdown().await;
+    }
+
+    /// A shutdown withdraws every shadow PV its subscriptions registered, so
+    /// a server still running over the database serves none of them with a
+    /// write hook to a channel that is gone.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shutdown_withdraws_the_shadow_pvs() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let name = "SHUT:pv";
+        let server = CaServer::builder()
+            .port(0)
+            .pv(name, EpicsValue::Double(1.0))
+            .build()
+            .await
+            .expect("CA server");
+        pin_env(server.udp_port());
+        tokio::spawn(async move { server.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let mgr = pinned_manager(db.clone()).await;
+        mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+            .await
+            .expect("subscribes");
+        let pv = db.find_pv(name).expect("shadow PV");
+        mgr.shutdown().await;
+        assert!(db.find_pv(name).is_none(), "the shadow PV is still served");
+        assert!(pv.is_destroyed());
     }
 
     /// Cached mode regression: NO read hook is installed, so a GET serves

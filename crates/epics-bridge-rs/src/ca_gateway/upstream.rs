@@ -1818,8 +1818,9 @@ enum Step {
     Served,
     /// Another upstream serves the name.
     OtherUpstream,
-    /// The channel the name kept searches for the create's upstream and has
-    /// not connected.
+    /// The name's channel to the create's upstream is not connected: the
+    /// one it kept has not connected, or its subscription's has gone down
+    /// and its shadow PV with it.
     Unconnected,
     /// A create of the same upstream runs: its outcome is the asker's.
     Join(watch::Receiver<bool>),
@@ -1906,10 +1907,12 @@ impl Slots {
                 (Some(Slot::Creating { upstream, done }), step)
             }
             (Some(Slot::Live(sub)), Event::Create(asked)) => {
-                let step = if *sub.upstream == *asked {
+                let step = if *sub.upstream != *asked {
+                    Step::OtherUpstream
+                } else if sub.shadow.holds() {
                     Step::Served
                 } else {
-                    Step::OtherUpstream
+                    Step::Unconnected
                 };
                 (Some(Slot::Live(sub)), step)
             }
@@ -2371,11 +2374,12 @@ impl UpstreamManager {
             )));
         };
         let shown = String::from_utf8_lossy(served_name);
-        // A name whose connect missed answers from the channel it kept: a
-        // dead PV is does-not-exist until that channel connects, then lives
-        // again (C `pvExistTest` on `gatePvDead`, gateServer.cc:1618-1637;
-        // `life()` from dead, gatePv.cc:552-560). A fresh connect here would
-        // answer its search one upstream search later.
+        // A name whose connect missed answers from the channel it kept, and
+        // one whose upstream went down from its subscription's: a dead or
+        // disconnected PV is does-not-exist until that channel connects, then
+        // lives again (C `pvExistTest` on `gatePvDead` and `gatePvDisconnect`,
+        // gateServer.cc:1618-1637; `life()`, gatePv.cc:532-560). A fresh
+        // connect here would answer its search one upstream search later.
         let (turn, parked) = loop {
             match self
                 .slots
@@ -8656,12 +8660,13 @@ ASG(NewGroup) {
         const NAME: &str = "N";
         const UPSTREAMS: [&str; 2] = ["U1", "U2"];
 
-        /// The slot, by upstream index.
+        /// The slot, by upstream index; a live one says whether its shadow PV
+        /// is registered.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum Model {
             Absent,
             Creating(usize),
-            Live(usize),
+            Live(usize, bool),
             Missed(usize),
             Ending,
         }
@@ -8674,6 +8679,8 @@ ASG(NewGroup) {
             CreatedMissed,
             Release(Option<usize>),
             Ended,
+            Died,
+            Revived,
         }
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8696,17 +8703,20 @@ ASG(NewGroup) {
                 (Absent, Told::Create(u)) => (Creating(u), Next::Create),
                 (Creating(v), Told::Create(u)) if v == u => (model, Next::Join),
                 (Creating(_) | Ending, Told::Create(_)) => (model, Next::Wait),
-                (Live(v), Told::Create(u)) if v == u => (model, Next::Served),
-                (Live(_), Told::Create(_)) => (model, Next::OtherUpstream),
+                (Live(v, true), Told::Create(u)) if v == u => (model, Next::Served),
+                (Live(v, false), Told::Create(u)) if v == u => (model, Next::Unconnected),
+                (Live(..), Told::Create(_)) => (model, Next::OtherUpstream),
                 (Missed(v), Told::Create(u)) if v == u => (model, Next::Unconnected),
                 (Missed(_), Told::Create(u)) => (Creating(u), Next::Create),
-                (Creating(u), Told::CreatedLive) => (Live(u), Next::Idle),
+                (Creating(u), Told::CreatedLive) => (Live(u, true), Next::Idle),
                 (Creating(u), Told::CreatedMissed) => (Missed(u), Next::Idle),
-                (Live(v), Told::Release(keep)) if keep != Some(v) => (Ending, Next::End),
+                (Live(v, _), Told::Release(keep)) if keep != Some(v) => (Ending, Next::End),
                 (Missed(v), Told::Release(keep)) if keep != Some(v) => (Absent, Next::Gone),
                 (Absent, Told::Release(None)) => (Absent, Next::Gone),
                 (Ending, Told::Release(_)) => (model, Next::Wait),
                 (Ending, Told::Ended) => (Absent, Next::Idle),
+                (Live(v, true), Told::Died) => (Live(v, false), Next::Idle),
+                (Live(v, false), Told::Revived) => (Live(v, true), Next::Idle),
                 _ => (model, Next::Idle),
             }
         }
@@ -8722,7 +8732,9 @@ ASG(NewGroup) {
             match slots.map.lock().get(NAME.as_bytes()) {
                 None => Model::Absent,
                 Some(Slot::Creating { upstream, .. }) => Model::Creating(upstream_of(upstream)),
-                Some(Slot::Live(sub)) => Model::Live(upstream_of(&sub.upstream)),
+                Some(Slot::Live(sub)) => {
+                    Model::Live(upstream_of(&sub.upstream), sub.shadow.holds())
+                }
                 Some(Slot::Missed(kept)) => Model::Missed(upstream_of(&kept.upstream)),
                 Some(Slot::Ending { .. }) => Model::Ending,
             }
@@ -8964,14 +8976,25 @@ ASG(NewGroup) {
                 Ok(Some(Actor { role, at }))
             }
 
-            fn death(&mut self) {
+            /// The live task's death or revival `told`, the slot then as the
+            /// model has it.
+            fn lived(&mut self, told: Told) -> Result<(), TestCaseError> {
+                let (model, _) = rule(self.model, told);
+                prop_assert_eq!(seen(&self.slots), model, "{:?} told {:?}", self.model, told);
+                self.model = model;
+                Ok(())
+            }
+
+            fn death(&mut self) -> Result<(), TestCaseError> {
                 if let Some(task) = &mut self.task
                     && !task.stopped
                     && !task.dead
                 {
                     now(task.shadow.withdraw(&self.db));
                     task.dead = true;
+                    self.lived(Told::Died)?;
                 }
+                Ok(())
             }
 
             fn revive(&mut self) -> Result<(), TestCaseError> {
@@ -8983,6 +9006,7 @@ ASG(NewGroup) {
                     let revived = now(task.shadow.register(&self.db, fresh));
                     prop_assert!(revived.is_ok(), "a revival found the name registered");
                     task.dead = false;
+                    self.lived(Told::Revived)?;
                 }
                 Ok(())
             }
@@ -9007,7 +9031,7 @@ ASG(NewGroup) {
                     Model::Absent | Model::Missed(_) => {
                         prop_assert!(registered.is_none(), "a PV outlived its owner")
                     }
-                    Model::Live(_) => {
+                    Model::Live(..) => {
                         if let Some(task) = &self.task
                             && !task.stopped
                             && !task.dead
@@ -9060,7 +9084,7 @@ ASG(NewGroup) {
                         then: Some((upstream, connects)),
                     },
                     Op::Death => {
-                        world.death();
+                        world.death()?;
                         world.check()?;
                         continue;
                     }

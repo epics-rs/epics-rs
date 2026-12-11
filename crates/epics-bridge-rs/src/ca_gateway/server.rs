@@ -2571,6 +2571,43 @@ mod tests {
         until_serving(&gw, "GW:a", 1.0, false).await;
     }
 
+    /// A search for a name whose upstream went down is answered
+    /// does-not-exist, and, as C `pvExistTest` on a `gatePvDisconnect` PV
+    /// (gateServer.cc:1618-1637), neither counts as an exist test resolved
+    /// nor raises a beacon anomaly.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_for_a_disconnected_name_raises_no_beacon_anomaly() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (gw, upstream) = gateway_over(&[("GW:a", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+        until_served(&gw, "GW:a", 1.0).await;
+        upstream
+            .database()
+            .remove_simple_pv("GW:a")
+            .await
+            .expect("the upstream hosts it");
+        until("the death withdraws the shadow PV", async || {
+            gw.shadow_db.find_pv("GW:a").is_none()
+        })
+        .await;
+
+        gw.beacon_anomaly.reset();
+        let resolved = gw
+            .stats
+            .exist_count
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert!(!gw.shadow_db.has_name_from("GW:a", None).await);
+        assert_eq!(
+            gw.stats
+                .exist_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            resolved
+        );
+        assert!(gw.beacon_anomaly.elapsed().is_none(), "raised an anomaly");
+    }
+
     /// A preload matches its names on the pvlist's match lane.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

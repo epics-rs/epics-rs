@@ -1148,7 +1148,7 @@ impl std::fmt::Debug for DecisionCache {
 /// Making it a type rather than a convention is what stops the two points
 /// drifting apart again: a claimed name is not a `PolicyHost` and will not
 /// compile at either call site.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PolicyHost(String);
 
 impl PolicyHost {

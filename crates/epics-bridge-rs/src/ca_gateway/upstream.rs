@@ -392,6 +392,12 @@ impl Follower {
     fn release(&mut self) {
         self.wanted = false;
         self.stopped = false;
+        self.end_life();
+    }
+
+    /// The life it follows is over: its subscription goes, and so does the
+    /// backoff of that life's failures, so the next life subscribes at once.
+    fn end_life(&mut self) {
         self.monitor = None;
         self.backoff = MIN_BACKOFF;
         self.retry_at = None;
@@ -1310,9 +1316,9 @@ impl PvTask {
         }
         self.shadow.withdraw(&self.db).await;
         self.retired = self.life.die();
-        self.value.monitor = None;
-        self.property.monitor = None;
-        self.log.monitor = None;
+        for monitor in Monitor::ALL {
+            self.follower(monitor).end_life();
+        }
         self.refresh = None;
     }
 
@@ -7499,6 +7505,68 @@ ASG(NewGroup) {
                 other => panic!("a double, got {other:?}"),
             })
             .collect()
+    }
+
+    /// A revival arms its monitors at once, though one was backing off in
+    /// the life before: that backoff ended with its life, or the revived PV
+    /// would stay pending, its reads waiting, until the old deadline.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_revival_arms_a_monitor_the_dead_life_was_backing_off() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let name = "BACKOFF:pv";
+        let server = CaServer::builder()
+            .port(0)
+            .pv(name, EpicsValue::Double(1.0))
+            .build()
+            .await
+            .expect("CA server");
+        pin_env(server.udp_port());
+        tokio::spawn(async move { server.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mgr = pinned_manager_full(
+            db.clone(),
+            cache.clone(),
+            CacheMode::Cached,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+        let channel = Arc::new(mgr.client.create_channel(name));
+        channel
+            .wait_connected(fact_budget::FACT_BUDGET)
+            .await
+            .expect("upstream connects");
+        let pv = db
+            .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
+            .await
+            .expect("shadow PV");
+        let mut task = played_task(
+            Arc::downgrade(&channel),
+            name,
+            cache,
+            db.clone(),
+            ShadowLife::Alive(0, pv),
+            Follower::new(true, None, None),
+            Follower::new(true, None, None),
+        )
+        .await;
+        while task.value.backoff < MAX_BACKOFF {
+            task.value.back_off();
+        }
+        task.death().await;
+        task.revive(&channel).await;
+        assert!(
+            db.find_pv(name).is_some_and(|pv| pv.is_pending()),
+            "the revival registers its PV pending"
+        );
+        assert!(
+            task.value.monitor.is_some(),
+            "the revival arms its value monitor"
+        );
+        mgr.shutdown().await;
     }
 
     /// A cached, archiving PV's task over an upstream channel to `name`,

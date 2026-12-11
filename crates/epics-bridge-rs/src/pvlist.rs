@@ -186,6 +186,18 @@ impl HostLookup {
         }
     }
 
+    /// The name the resolver reads in `host`. No resolver here takes one
+    /// that is not UTF-8, so such a host is [`Self::unresolved`], as a name
+    /// `aToIPAddr` cannot resolve is in C, and `None`.
+    fn name(self, host: &[u8]) -> BridgeResult<Option<String>> {
+        match std::str::from_utf8(host) {
+            Ok(name) => Ok(Some(name.to_owned())),
+            Err(_) => self
+                .unresolved(&String::from_utf8_lossy(host))
+                .map(|()| None),
+        }
+    }
+
     fn unresolved(self, host: &str) -> BridgeResult<()> {
         match self {
             Self::AToIpAddr => {
@@ -309,6 +321,19 @@ impl Text {
     fn hosts(self, word: &[u8]) -> impl Iterator<Item = &[u8]> {
         word.split(move |b| self == Self::Ascii && *b == b',')
             .filter(|host| !host.is_empty())
+    }
+
+    /// A word the gateway keeps, a `DENY FROM` host or an access security
+    /// group: the bytes ca-gateway reads, or the text p4p decodes the file
+    /// into, so under p4p one that is not UTF-8 is an error.
+    fn kept<'a>(self, word: &'a [u8], what: &str, lineno: usize) -> BridgeResult<&'a [u8]> {
+        match (self, std::str::from_utf8(word)) {
+            (Self::Python, Err(_)) => Err(BridgeError::GroupConfigError(format!(
+                "line {lineno}: {what} '{}' is not UTF-8",
+                String::from_utf8_lossy(word)
+            ))),
+            _ => Ok(word),
+        }
     }
 
     fn upper(self, word: &[u8]) -> Vec<u8> {
@@ -742,7 +767,7 @@ pub enum PvListEntry {
     /// `pattern ALLOW [asg [asl]]`
     Allow {
         pattern: Regex,
-        asg: Option<String>,
+        asg: Option<Vec<u8>>,
         asl: i32,
     },
     /// `pattern DENY [FROM host ...]`
@@ -754,7 +779,7 @@ pub enum PvListEntry {
     Alias {
         pattern: Regex,
         target: AliasTarget,
-        asg: Option<String>,
+        asg: Option<Vec<u8>>,
         asl: i32,
     },
 }
@@ -997,7 +1022,7 @@ pub struct PvListMatch {
     /// Equal to the input name unless an `ALIAS` rule matched.
     pub resolved_name: RecordName,
     /// Access security group (from rule), if specified.
-    pub asg: Option<String>,
+    pub asg: Option<Vec<u8>>,
     /// Access security level of the rule.
     pub asl: i32,
     /// Whether this came from an Alias rule.
@@ -1047,7 +1072,7 @@ impl NameDecision {
 
     fn bytes(&self, name: &[u8]) -> usize {
         let admitted = self.admitted.as_ref().map_or(0, |m| {
-            m.resolved_name.len() + m.asg.as_ref().map_or(0, String::len)
+            m.resolved_name.len() + m.asg.as_ref().map_or(0, Vec::len)
         });
         let denied_from: usize = self.denied_from.iter().map(String::len).sum();
         std::mem::size_of::<(Box<[u8]>, Self)>() + name.len() + admitted + denied_from
@@ -1560,17 +1585,6 @@ pub fn parse_pvlist_file(path: &Path, syntax: PvListSyntax) -> BridgeResult<PvLi
     parse_pvlist(&content, syntax)
 }
 
-/// A token the gateway keeps as text (a host or an access-security group
-/// name); the line is skipped when it is not UTF-8.
-fn text_token(token: &[u8], what: &str, lineno: usize) -> BridgeResult<String> {
-    String::from_utf8(token.to_vec()).map_err(|_| {
-        BridgeError::GroupConfigError(format!(
-            "line {lineno}: {what} '{}' is not UTF-8",
-            String::from_utf8_lossy(token)
-        ))
-    })
-}
-
 fn parse_rule_line(
     line: &[u8],
     lineno: usize,
@@ -1642,8 +1656,9 @@ fn parse_rule(
             //   `h1,h2`, `h1, h2`, and `h1 ,h2` the same host set.
             //
             // A bare `DENY` (no hosts) stays a global deny. Hosts are stored
-            // verbatim here; PvList::resolve_hosts() converts hostnames to IP
-            // strings at load time, mirroring C aToIPAddr (gateAs.cc:488-506).
+            // verbatim here, less one `HostLookup::name` finds no name in;
+            // PvList::resolve_hosts() converts hostnames to IP strings at load
+            // time, mirroring C aToIPAddr (gateAs.cc:488-506).
             let mut hosts = tokens.flat_map(|t| syntax.text.hosts(t)).peekable();
             if hosts
                 .peek()
@@ -1651,9 +1666,11 @@ fn parse_rule(
             {
                 hosts.next();
             }
-            let from_hosts = hosts
-                .map(|h| text_token(h, "DENY FROM host", lineno))
-                .collect::<BridgeResult<Vec<String>>>()?;
+            let mut from_hosts = Vec::new();
+            for host in hosts {
+                let host = syntax.text.kept(host, "DENY FROM host", lineno)?;
+                from_hosts.extend(syntax.host_lookup.name(host)?);
+            }
             PvListEntry::Deny {
                 pattern: pattern.regex.clone(),
                 from_hosts,
@@ -1773,10 +1790,15 @@ fn parse_asg_asl<'a>(
     tokens: &mut impl Iterator<Item = &'a [u8]>,
     lineno: usize,
     syntax: PvListSyntax,
-) -> BridgeResult<(Option<String>, i32)> {
+) -> BridgeResult<(Option<Vec<u8>>, i32)> {
     let asg = tokens
         .next()
-        .map(|t| text_token(t, "access security group", lineno))
+        .map(|t| {
+            syntax
+                .text
+                .kept(t, "access security group", lineno)
+                .map(<[u8]>::to_vec)
+        })
         .transpose()?;
     let asl = match asg.is_some().then(|| tokens.next()).flatten() {
         Some(word) => syntax.asl_word.read(word, lineno, syntax.default_asl)?,
@@ -2118,7 +2140,7 @@ mod tests {
         assert_eq!(list.entries.len(), 2);
         assert!(matches!(
             &list.entries[0],
-            PvListEntry::Allow { asg: Some(asg), .. } if asg == "#G"
+            PvListEntry::Allow { asg: Some(asg), .. } if asg == b"#G"
         ));
         assert_eq!(served(&list, "A#"), Some(b"A#".to_vec()));
         assert_eq!(served(&list, "A"), None);
@@ -2246,7 +2268,7 @@ mod tests {
                     H ALLOW\u{1e}I ALLOW\u{85}J ALLOW\rK ALLOW\r\nL ALLOW\n";
         let list = parse_p4p(text).unwrap();
         let a = list.match_name("A").unwrap();
-        assert_eq!((a.asg.as_deref(), a.asl), (Some("G"), 2));
+        assert_eq!((a.asg.as_deref(), a.asl), (Some(b"G".as_slice()), 2));
         for name in ["C", "D", "E", "F", "G", "H", "I", "J", "K", "L"] {
             assert_eq!(
                 served(&list, name),
@@ -2367,7 +2389,7 @@ mod tests {
     fn parse_allow_with_asg_asl() {
         let list = parse_ca("Beam:.* ALLOW BeamGroup 2").unwrap();
         if let PvListEntry::Allow { asg, asl, .. } = &list.entries[0] {
-            assert_eq!(asg.as_deref(), Some("BeamGroup"));
+            assert_eq!(asg.as_deref(), Some(b"BeamGroup".as_slice()));
             assert_eq!(*asl, 2);
         } else {
             panic!("expected Allow");
@@ -2483,7 +2505,7 @@ mod tests {
         } = &list.entries[0]
         {
             assert_eq!(target.template(), br"PSCurrent\1.ai");
-            assert_eq!(asg.as_deref(), Some("PSGroup"));
+            assert_eq!(asg.as_deref(), Some(b"PSGroup".as_slice()));
             assert_eq!(*asl, 1);
         } else {
             panic!("expected Alias");
@@ -2554,7 +2576,7 @@ mod tests {
             assert_eq!(list.entries.len(), 1, "{kw}: one entry");
             match &list.entries[0] {
                 PvListEntry::Allow { asg, asl, .. } => {
-                    assert_eq!(asg.as_deref(), Some("BeamGroup"), "{kw}: ASG");
+                    assert_eq!(asg.as_deref(), Some(b"BeamGroup".as_slice()), "{kw}: ASG");
                     assert_eq!(*asl, 2, "{kw}: ASL");
                 }
                 other => panic!("{kw}: expected Allow, got {other:?}"),
@@ -2661,7 +2683,11 @@ mod tests {
         let list = parse_ca("PV.* ALLOW BeamGroup typo").unwrap();
         match &list.entries[0] {
             PvListEntry::Allow { asg, asl, .. } => {
-                assert_eq!(asg.as_deref(), Some("BeamGroup"), "ASG preserved");
+                assert_eq!(
+                    asg.as_deref(),
+                    Some(b"BeamGroup".as_slice()),
+                    "ASG preserved"
+                );
                 assert_eq!(*asl, 1, "unparseable ASL → level 1");
             }
             other => panic!("expected Allow, got {other:?}"),
@@ -2679,7 +2705,7 @@ mod tests {
         let list = parse_ca(r"ps([0-9]) ALIAS PSCurrent\1.ai PSGroup oops").unwrap();
         match &list.entries[0] {
             PvListEntry::Alias { asg, asl, .. } => {
-                assert_eq!(asg.as_deref(), Some("PSGroup"));
+                assert_eq!(asg.as_deref(), Some(b"PSGroup".as_slice()));
                 assert_eq!(*asl, 1, "ALIAS unparseable ASL → level 1");
             }
             other => panic!("expected Alias, got {other:?}"),
@@ -2934,12 +2960,16 @@ mod tests {
 
         // The specific rule sits below the general one and must win.
         let m = list.match_name("SEC:hv").expect("SEC:hv allowed");
-        assert_eq!(m.asg.as_deref(), Some("Secure"), "bottom-most rule's ASG");
+        assert_eq!(
+            m.asg.as_deref(),
+            Some(b"Secure".as_slice()),
+            "bottom-most rule's ASG"
+        );
         assert_eq!(m.asl, 0, "bottom-most rule's ASL");
 
         // A name only the general rule matches still resolves to it.
         let g = list.match_name("OTHER:x").expect("OTHER:x allowed");
-        assert_eq!(g.asg.as_deref(), Some("DEFAULT"));
+        assert_eq!(g.asg.as_deref(), Some(b"DEFAULT".as_slice()));
         assert_eq!(g.asl, 1);
     }
 
@@ -2959,7 +2989,7 @@ mod tests {
         let m = list.match_name("SEC:hv").expect("SEC:hv aliased");
         assert!(m.is_alias);
         assert_eq!(m.resolved_name, "secure_hv", "bottom-most alias target");
-        assert_eq!(m.asg.as_deref(), Some("SecGrp"));
+        assert_eq!(m.asg.as_deref(), Some(b"SecGrp".as_slice()));
         assert_eq!(m.asl, 0);
     }
 
@@ -2987,7 +3017,7 @@ mod tests {
         let m = list.match_name("ps3").unwrap();
         assert!(m.is_alias);
         assert_eq!(m.resolved_name, "PSCurrent3.ai");
-        assert_eq!(m.asg.as_deref(), Some("PSGroup"));
+        assert_eq!(m.asg.as_deref(), Some(b"PSGroup".as_slice()));
         assert_eq!(m.asl, 1);
     }
 
@@ -3286,6 +3316,70 @@ mod tests {
         assert!(
             list.match_name("PV:x").is_none(),
             "all-unresolvable DENY FROM must collapse to a global deny (fail-closed)"
+        );
+    }
+
+    /// A `DENY FROM` host that is not UTF-8 is one ca-gateway's `aToIPAddr`
+    /// cannot resolve: dropped, so alone it leaves its rule denying every
+    /// host and beside another it leaves that host's deny. p4p cannot read
+    /// the file.
+    #[tokio::test]
+    async fn ca_drops_a_deny_from_host_that_is_not_utf8() {
+        let resolved = |text: &'static [u8]| async move {
+            let mut list = parse_ca(text).unwrap();
+            list.resolve_hosts().await.unwrap();
+            list
+        };
+        let alone = resolved(b".* ALLOW\nSECRET:.* DENY FROM caf\xe9host\n").await;
+        let beside = resolved(b".* ALLOW\nSECRET:.* DENY FROM 192.0.2.1 caf\xe9host\n").await;
+        let (listed, other) = (
+            PolicyHost::for_test("192.0.2.1"),
+            PolicyHost::for_test("192.0.2.9"),
+        );
+        assert!(alone.match_name_for_host("SECRET:A", &listed).is_none());
+        assert!(alone.match_name_for_host("SECRET:A", &other).is_none());
+        assert!(alone.match_name_for_host("OTHER:A", &other).is_some());
+        assert!(beside.match_name_for_host("SECRET:A", &listed).is_none());
+        assert!(beside.match_name_for_host("SECRET:A", &other).is_some());
+        let p4p = parse_pvlist(
+            b".* ALLOW\nSECRET:.* DENY FROM caf\xe9host\n",
+            PvListSyntax::P4P,
+        );
+        assert!(
+            p4p.unwrap_err()
+                .to_string()
+                .contains("line 2: DENY FROM host 'caf\u{fffd}host' is not UTF-8")
+        );
+    }
+
+    /// ca-gateway keeps an access security group's bytes, so a group that is
+    /// not UTF-8 still decides its rule's names; p4p cannot read the file.
+    #[test]
+    fn ca_keeps_an_asg_that_is_not_utf8() {
+        let list =
+            parse_ca(b".* ALLOW RW 1\nSECRET:.* ALLOW Ger\xe4t 1\nPS:.* ALIAS U\\0 Ger\xe4t 0\n")
+                .unwrap();
+        let decided = |name: &str| {
+            list.match_name(name)
+                .map(|m| (m.resolved_name.to_vec(), m.asg, m.asl))
+        };
+        assert_eq!(
+            decided("SECRET:A"),
+            Some((b"SECRET:A".to_vec(), Some(b"Ger\xe4t".to_vec()), 1))
+        );
+        assert_eq!(
+            decided("PS:A"),
+            Some((b"UPS:A".to_vec(), Some(b"Ger\xe4t".to_vec()), 0))
+        );
+        assert_eq!(
+            decided("OTHER:A"),
+            Some((b"OTHER:A".to_vec(), Some(b"RW".to_vec()), 1))
+        );
+        let p4p = parse_pvlist(b"A ALLOW Ger\xe4t 1\n", PvListSyntax::P4P);
+        assert!(
+            p4p.unwrap_err()
+                .to_string()
+                .contains("line 1: access security group 'Ger\u{fffd}t' is not UTF-8")
         );
     }
 
@@ -3627,7 +3721,8 @@ mod tests {
             let m = parse_ca(text).unwrap().match_name(name)?;
             Some((m.resolved_name.to_vec(), m.asg))
         };
-        let grant = |name: &str, asg: &str| Some((name.as_bytes().to_vec(), Some(asg.to_string())));
+        let grant =
+            |name: &str, asg: &str| Some((name.as_bytes().to_vec(), Some(asg.as_bytes().to_vec())));
         assert_eq!(
             decided("ST:A.* ALIAS X:\\0 A\nST:.* ALLOW B\n", "ST:A1"),
             grant("ST:A1", "B")

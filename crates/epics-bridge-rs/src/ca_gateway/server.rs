@@ -2313,7 +2313,7 @@ mod tests {
         assert!(search.await.unwrap(), "a name the reload still allows");
         assert_eq!(
             gw.upstream.asg_for(b"GW:present"),
-            Some((Some("Moved".to_string()), 1))
+            Some((Some(b"Moved".to_vec()), 1))
         );
     }
 
@@ -2729,7 +2729,7 @@ mod tests {
         assert!(search.await.unwrap());
         assert_eq!(
             gw.upstream.asg_for(b"GW:present"),
-            Some((Some("Second".to_string()), 1))
+            Some((Some(b"Second".to_vec()), 1))
         );
     }
 

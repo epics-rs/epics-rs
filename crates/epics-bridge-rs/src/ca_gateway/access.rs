@@ -134,7 +134,7 @@ impl AccessConfig {
     /// as level 0 (most-restrictive).
     pub fn can_read(
         &self,
-        asg: &str,
+        asg: impl AsRef<[u8]>,
         asl: i32,
         user: impl AsRef<[u8]>,
         host: impl AsRef<[u8]>,
@@ -170,7 +170,7 @@ impl AccessConfig {
     /// the lines that raise `access`).
     pub fn can_write_trap(
         &self,
-        asg: &str,
+        asg: impl AsRef<[u8]>,
         asl: i32,
         user: impl AsRef<[u8]>,
         host: impl AsRef<[u8]>,
@@ -205,7 +205,7 @@ impl AccessConfig {
     /// emits a put-log line, so the trap mask is irrelevant there.
     pub fn can_write(
         &self,
-        asg: &str,
+        asg: impl AsRef<[u8]>,
         asl: i32,
         user: impl AsRef<[u8]>,
         host: impl AsRef<[u8]>,
@@ -381,6 +381,28 @@ mod tests {
         let denied = acc.can_write_trap("READONLY", 1, "u", "h");
         assert!(!denied.allowed, "READ-only ASG denies write");
         assert!(!denied.trap, "a denied write never carries a trap mask");
+    }
+
+    /// A pvlist group that is not UTF-8 names the ACF group of the same
+    /// bytes, as C's `strcmp` does, not `DEFAULT`.
+    #[test]
+    fn a_pvlist_asg_that_is_not_utf8_names_its_acf_group() {
+        let acc = AccessConfig::from_string(
+            b"ASG(DEFAULT) { RULE(1, WRITE) }\nASG(\"Ger\xe4t\") { RULE(1, READ) }\n",
+        )
+        .expect("ACF parses");
+        let list = crate::pvlist::parse_pvlist(
+            b".* ALLOW\nSECRET:.* ALLOW Ger\xe4t 1\n",
+            crate::pvlist::PvListSyntax::CA_GATEWAY,
+        )
+        .unwrap();
+        let asg = list
+            .match_name("SECRET:A")
+            .and_then(|m| m.asg)
+            .unwrap_or_default();
+        assert!(acc.can_read(&asg, 1, "u", "h"));
+        assert!(!acc.can_write(&asg, 1, "u", "h"));
+        assert!(acc.can_write("DEFAULT", 1, "u", "h"));
     }
 
     #[test]

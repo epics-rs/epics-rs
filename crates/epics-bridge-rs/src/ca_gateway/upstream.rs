@@ -239,7 +239,7 @@ fn ctrl_metadata(snap: &Snapshot) -> epics_base_rs::server::pv::PvMetadata {
 struct PvAcl {
     /// Resolved access security group from the matching `.pvlist` rule
     /// (`None` ⇒ the `DEFAULT` group, applied at the hook read site).
-    asg: Option<String>,
+    asg: Option<Vec<u8>>,
     /// Resolved access security level (paired with `asg`).
     asl: i32,
 }
@@ -2346,7 +2346,7 @@ impl UpstreamManager {
         &self,
         served_name: &[u8],
         upstream_name: &[u8],
-        asg: Option<String>,
+        asg: Option<Vec<u8>>,
         asl: i32,
     ) -> BridgeResult<()> {
         match self.create(served_name, upstream_name, asg, asl).await? {
@@ -2363,7 +2363,7 @@ impl UpstreamManager {
         &self,
         served_name: &[u8],
         upstream_name: &[u8],
-        asg: Option<String>,
+        asg: Option<Vec<u8>>,
         asl: i32,
     ) -> BridgeResult<Created> {
         // The upstream CA client names a channel in text.
@@ -2800,7 +2800,7 @@ impl UpstreamManager {
     /// `update_acl` from an `AS`/`PVL` reload, not
     /// just the value resolved at first subscription. Used by tests +
     /// diagnostics.
-    pub fn asg_for(&self, served_name: &[u8]) -> Option<(Option<String>, i32)> {
+    pub fn asg_for(&self, served_name: &[u8]) -> Option<(Option<Vec<u8>>, i32)> {
         self.slots.live(served_name, |s| {
             let acl = s.acl.load();
             (acl.asg.clone(), acl.asl)
@@ -2823,7 +2823,7 @@ impl UpstreamManager {
     fn update_acl(
         &self,
         served_name: &[u8],
-        asg: Option<String>,
+        asg: Option<Vec<u8>>,
         asl: i32,
     ) -> Option<AccessChange> {
         self.slots.live(served_name, |sub| {
@@ -3071,7 +3071,7 @@ fn build_access_hook(
         // Load the live `.pvlist` identity each call so a reloaded
         // ASG/ASL is enforced immediately.
         let pv_acl = acl.load();
-        let asg_ref = pv_acl.asg.as_deref().unwrap_or("DEFAULT");
+        let asg_ref = pv_acl.asg.as_deref().unwrap_or(b"DEFAULT");
         let asl = pv_acl.asl;
         let upstream = upstream();
         let local_read = cfg.can_read(asg_ref, asl, user, host);
@@ -3221,7 +3221,7 @@ fn build_write_hook(
             // Load the live `.pvlist` identity per put so a reloaded
             // ASG/ASL gates the write immediately.
             let pv_acl = acl.load();
-            let asg_ref = pv_acl.asg.as_deref().unwrap_or("DEFAULT");
+            let asg_ref = pv_acl.asg.as_deref().unwrap_or(b"DEFAULT");
             let asl = pv_acl.asl;
             // Keep the matched rule's TRAPWRITE mask alongside the
             // allow/deny so step 5 can reproduce C's trap-scoped put log
@@ -4077,7 +4077,7 @@ ASG(DEFAULT) {
         let upstream_write = Arc::new(AtomicBool::new(true));
         let upstream_read = Arc::new(AtomicBool::new(true));
         let acl = Arc::new(ArcSwap::from_pointee(PvAcl {
-            asg: Some("DEFAULT".to_string()),
+            asg: Some(b"DEFAULT".to_vec()),
             asl: 0,
         }));
         let hook = build_access_hook(acl, access, upstream_flags(&upstream_write, &upstream_read));
@@ -4190,7 +4190,7 @@ ASG(NewGroup) {
         let upstream_write = Arc::new(AtomicBool::new(true));
         let upstream_read = Arc::new(AtomicBool::new(true));
         let acl = Arc::new(ArcSwap::from_pointee(PvAcl {
-            asg: Some("OldGroup".to_string()),
+            asg: Some(b"OldGroup".to_vec()),
             asl: 1,
         }));
         let hook = build_access_hook(
@@ -4205,7 +4205,7 @@ ASG(NewGroup) {
 
         // Simulate the reload: swap the live ACL cell the hook holds.
         acl.store(Arc::new(PvAcl {
-            asg: Some("NewGroup".to_string()),
+            asg: Some(b"NewGroup".to_vec()),
             asl: 1,
         }));
 
@@ -4254,32 +4254,32 @@ ASG(NewGroup) {
         mgr.ensure_subscribed(
             name.as_bytes(),
             name.as_bytes(),
-            Some("OldGroup".to_string()),
+            Some(b"OldGroup".to_vec()),
             1,
         )
         .await
         .expect("ensure_subscribed connects to the hosted upstream");
         assert_eq!(
             mgr.asg_for(name.as_bytes()),
-            Some((Some("OldGroup".to_string()), 1)),
+            Some((Some(b"OldGroup".to_vec()), 1)),
             "initial ASG/ASL is the value resolved at subscribe"
         );
 
         // Reload moves the still-admitted PV to a new ASG/ASL.
         assert!(
-            mgr.update_acl(name.as_bytes(), Some("NewGroup".to_string()), 0)
+            mgr.update_acl(name.as_bytes(), Some(b"NewGroup".to_vec()), 0)
                 .is_some(),
             "a real ASG/ASL change is a change"
         );
         assert_eq!(
             mgr.asg_for(name.as_bytes()),
-            Some((Some("NewGroup".to_string()), 0)),
+            Some((Some(b"NewGroup".to_vec()), 0)),
             "asg_for follows the reload immediately"
         );
 
         // Idempotent: re-applying the identical identity is a no-op.
         assert!(
-            mgr.update_acl(name.as_bytes(), Some("NewGroup".to_string()), 0)
+            mgr.update_acl(name.as_bytes(), Some(b"NewGroup".to_vec()), 0)
                 .is_none(),
             "an unchanged ASG/ASL is no change"
         );
@@ -4711,7 +4711,7 @@ ASG(NewGroup) {
         assert!(served.is_some_and(|served| Arc::ptr_eq(&served, &l2)));
         assert_eq!(
             mgr.asg_for(b"GW:alias"),
-            Some((Some("RO".to_string()), admitted(&l2).asl))
+            Some((Some(b"RO".to_vec()), admitted(&l2).asl))
         );
         assert_eq!(
             next_rights(&mut events).await,

@@ -75,7 +75,8 @@ async fn get_upstream(client: &PvaClient, name: &str) -> Result<SourceRead, OpEr
 
 /// The ASG and ASL the gateway's ACF check uses for `name`. With no pvlist,
 /// and for a name the pvlist refuses, that is p4p's implicit `.* ALLOW`: the
-/// `DEFAULT` group at the pvlist's default level.
+/// `DEFAULT` group at the pvlist's default level. The group is text, as
+/// p4p's syntax keeps no word that is not UTF-8.
 fn asg_asl(pvlist: Option<&PvList>, name: &[u8]) -> (String, u8) {
     let m = pvlist
         .and_then(|list| list.match_name(name))
@@ -86,7 +87,11 @@ fn asg_asl(pvlist: Option<&PvList>, name: &[u8]) -> (String, u8) {
             is_alias: false,
         });
     let asl = m.asl.clamp(0, u8::MAX.into()) as u8;
-    (m.asg.unwrap_or_else(|| "DEFAULT".to_string()), asl)
+    let asg = m.asg.map_or_else(
+        || "DEFAULT".to_string(),
+        |g| String::from_utf8_lossy(&g).into_owned(),
+    );
+    (asg, asl)
 }
 
 /// identity key for the per-credential upstream `PvaClient` pool.

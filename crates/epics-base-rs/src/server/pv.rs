@@ -2235,8 +2235,8 @@ impl ProcessVariable {
         CaError::ChannelNotFound(self.name.to_string())
     }
 
-    /// `fresh`, LIVE, given this PV's identity: its write / access / read /
-    /// attach hooks and shadow metadata. `fresh` carries the same name.
+    /// `fresh`, LIVE, given this PV's identity: its name, its write / access /
+    /// read / attach hooks and shadow metadata.
     ///
     /// The replacement a proxy installs when what it fronts comes back —
     /// ca-gateway builds a new `gateVcData` on the next exist-test after
@@ -2245,7 +2245,8 @@ impl ProcessVariable {
     /// corpse, and the replacement is a different object that the retired
     /// channels never held, so no client can be handed the new PV without
     /// a fresh `CREATE_CHANNEL`.
-    pub fn respawn(&self, fresh: Self) -> Self {
+    pub fn respawn(&self, mut fresh: Self) -> Self {
+        fresh.name = self.name.clone();
         if let Some(h) = self.write_hook() {
             fresh.set_write_hook(h);
         }
@@ -3456,6 +3457,16 @@ mod destruction_tests {
             "shadow DBR_CTRL metadata carried, not zeroed"
         );
         assert_eq!(*fresh.value.read(), EpicsValue::Double(5.0));
+    }
+
+    /// The replacement takes the name of the PV it replaces, whatever name
+    /// it was built under, so it registers where that PV's hooks served.
+    #[epics_macros_rs::epics_test]
+    async fn a_respawned_pv_takes_the_name_of_the_pv_it_replaces() {
+        let pv = ProcessVariable::new("D:respawn", EpicsValue::Double(1.0));
+        pv.destroy();
+        let fresh = pv.respawn(ProcessVariable::new("D:other", EpicsValue::Double(5.0)));
+        assert_eq!(fresh.name, pv.name);
     }
 
     #[epics_macros_rs::epics_test]

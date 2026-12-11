@@ -54,6 +54,14 @@ pub struct SearchWork<K> {
     shared: Arc<Shared<K>>,
 }
 
+impl<K> Clone for SearchWork<K> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
 struct Shared<K> {
     running: parking_lot::Mutex<HashSet<K>>,
     limit: usize,
@@ -103,6 +111,12 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> SearchWork<K> {
         };
         search.reactor.spawn(job.run(decide, commit));
         true
+    }
+
+    /// Whether what `key` was decided on still stands, as its commit asks:
+    /// a job's decision can skip work no commit would apply.
+    pub fn stands(&self, key: &K) -> bool {
+        (self.shared.current)(key)
     }
 
     /// How many jobs run now.

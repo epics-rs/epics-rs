@@ -15,7 +15,8 @@
 // `pva-gateway`, so re-run that combo when touching this module.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -41,13 +42,15 @@ use epics_pva_rs::server_native::source::{
     PutSink, SourceRead,
 };
 
-use super::channel_cache::{ByName, ChannelCache, Subscribed};
+use super::channel_cache::{ChannelCache, Subscribed};
 use super::error::GwError;
 use crate::acf_inp::{InpClient, PolicyPublisher};
 use crate::match_lane::SearchLane;
 use crate::putlog::PutLog;
 use crate::pvlist::{PolicyHost, PvList, PvListMatch};
-use epics_pva_rs::server_native::{MonitorRing, SquashTail};
+use epics_pva_rs::server_native::{
+    MonitorRing, SEARCH_WORK_LIMIT, SearchContext, SearchWork, SquashTail,
+};
 
 /// An upstream GET as the downstream framing
 /// contract sees it: the value plus the leaves the UPSTREAM marked.
@@ -395,21 +398,28 @@ pub struct GatewayChannelSource {
     /// The ACF and pvlist this source enforces, shared with every source
     /// serving the same downstream ([`Self::share_policy`]).
     policy: Arc<SourcePolicy>,
-    /// The names a search left a pvlist to decide on its lane.
-    deciding: Arc<Mutex<HashSet<Undecided>>>,
+    /// What searches leave: a name's pvlist match, then its upstream's hold.
+    searching: SearchWork<Undecided>,
 }
 
-/// A name a search left `list` to decide: two lists' matches of one name are
-/// two, so a reload's list starts its own.
+/// A name a search left `list` to decide and hold: two lists' work on one
+/// name is two, so a reload's list starts its own, and the replaced list's
+/// holds nothing.
 #[derive(Clone)]
 struct Undecided {
-    list: Arc<PvList>,
+    list: Option<Arc<PvList>>,
     name: Box<[u8]>,
+}
+
+impl Undecided {
+    fn list(&self) -> Option<*const PvList> {
+        self.list.as_ref().map(Arc::as_ptr)
+    }
 }
 
 impl PartialEq for Undecided {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.list, &other.list) && self.name == other.name
+        self.list() == other.list() && self.name == other.name
     }
 }
 
@@ -417,9 +427,18 @@ impl Eq for Undecided {}
 
 impl Hash for Undecided {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        Arc::as_ptr(&self.list).hash(state);
+        self.list().hash(state);
         self.name.hash(state);
     }
+}
+
+/// The work searches leave under `policy`, a job committing only while the
+/// list it was decided on is the one `policy` enforces.
+fn searching(policy: &SourcePolicy) -> SearchWork<Undecided> {
+    let pvlist = Arc::clone(&policy.pvlist);
+    SearchWork::new(SEARCH_WORK_LIMIT, move |job: &Undecided| {
+        pvlist.load().as_ref().map(Arc::as_ptr) == job.list()
+    })
 }
 
 /// The one place an upstream client-side failure becomes a downstream
@@ -670,8 +689,8 @@ impl GatewayChannelSource {
             putlog: None,
             subscriber_count: Arc::new(AtomicUsize::new(0)),
             identities,
+            searching: searching(&policy),
             policy,
-            deciding: Arc::default(),
         }
     }
 
@@ -680,6 +699,7 @@ impl GatewayChannelSource {
     pub fn share_policy(mut self, other: &GatewayChannelSource) -> Self {
         self.policy = Arc::clone(&other.policy);
         self.policy.rights.serve(&self.cache);
+        self.searching = searching(&self.policy);
         self
     }
 
@@ -728,66 +748,18 @@ impl GatewayChannelSource {
         get_upstream(self.cache.client(), &name).await
     }
 
-    /// [`ChannelSource::searchable_from`]'s answer.
-    fn found(&self, name: &[u8], requester: SocketAddr) -> bool {
-        if !self.policy.publisher.is_served() || !answerable(name) {
-            return false;
-        }
-        let pvlist = self.policy.pvlist.load();
-        let upstream = match pvlist.as_ref() {
-            None => match upstream_name(name) {
-                Some(upstream) => Cow::Borrowed(upstream),
-                None => return false,
-            },
-            Some(list) => match list.decided(name, Some(&PolicyHost::from_peer(requester))) {
-                Some(decided) => match decided.as_ref().and_then(forwarded) {
-                    Some(upstream) => upstream,
-                    None => return false,
-                },
-                None => {
-                    self.decide(Arc::clone(list), name, requester);
-                    return false;
-                }
-            },
-        };
-        self.cache.searched(&upstream)
-    }
-
-    /// Match `name` for `requester` against `list` behind the lane's
-    /// admissions, once per list and name at a time unless
-    /// [`SearchLane::search`] refuses it, and hold its upstream channel when
-    /// `list` admits it to `requester`, as p4p applies the requester's pvlist
-    /// before `GWSource::test` creates the upstream channel. A reload makes
-    /// the match moot: it neither matches nor holds once `list` is replaced.
-    fn decide(&self, list: Arc<PvList>, name: &[u8], requester: SocketAddr) {
-        let undecided = Undecided {
-            list,
-            name: Box::from(name),
-        };
-        let Some(deciding) = ByName::start(&self.deciding, undecided) else {
-            return;
-        };
-        let (cache, pvlist) = (Arc::clone(&self.cache), Arc::clone(&self.policy.pvlist));
-        let host = PolicyHost::from_peer(requester);
-        self.policy.matching.search(move || {
-            let Undecided { list, name } = deciding.name();
-            let current = || {
-                pvlist
-                    .load()
-                    .as_ref()
-                    .is_some_and(|now| Arc::ptr_eq(now, list))
-            };
-            if !current() {
-                return;
-            }
-            if let Some(upstream) = list
-                .match_name_for_host(name, &host)
-                .as_ref()
-                .and_then(forwarded)
-                && current()
-            {
-                cache.searched(&upstream);
-            }
+    /// Leave `job`'s upstream channel to be held, under the cache's lock,
+    /// once `decide` names it, unless its list is replaced first: p4p's
+    /// `GWSource::test` creates the upstream channel under its source's lock.
+    fn leave(
+        &self,
+        search: &SearchContext<'_>,
+        job: Undecided,
+        decide: impl Future<Output = Option<String>> + Send + 'static,
+    ) {
+        let cache = Arc::clone(&self.cache);
+        self.searching.start(search, job, decide, move |upstream| {
+            cache.hold_searched(upstream)
         });
     }
 
@@ -1300,14 +1272,58 @@ impl ChannelSource for GatewayChannelSource {
         self.connects(name, None).await
     }
 
+    /// Awaited, found when the pvlist admits `name` to `requester` and its
+    /// upstream connects, as a CREATE_CHANNEL from it is.
+    async fn searchable_from(&self, name: &[u8], requester: SocketAddr) -> bool {
+        self.connects(name, Some(requester)).await
+    }
+
     /// Answered at once, as p4p's `GWSource::test` answers
     /// (`pvxs_gw.cpp:849-881`): found when the pvlist has decided `name` for
-    /// `requester` and its upstream channel is held and connected. What is
-    /// missing goes on in the background, once per name, whatever becomes of
-    /// this search: the pvlist's match on its lane, then the upstream
-    /// channel's hold in the cache. The requester's next SEARCH finds them.
-    async fn searchable_from(&self, name: &[u8], requester: SocketAddr) -> bool {
-        self.found(name, requester)
+    /// the requester and its upstream channel is held and connected. What is
+    /// missing is left to the search's [`SearchWork`], whatever becomes of
+    /// this search: the pvlist's match on its lane behind the lane's
+    /// admissions, then the upstream channel's hold. The requester's next
+    /// SEARCH finds them.
+    fn claims(&self, name: &[u8], search: &SearchContext<'_>) -> bool {
+        if !self.policy.publisher.is_served() || !answerable(name) {
+            return false;
+        }
+        let list = self.policy.pvlist.load_full();
+        let host = PolicyHost::from_peer(search.requester());
+        let upstream = match &list {
+            None => upstream_name(name).map(Cow::Borrowed),
+            Some(l) => match l.decided(name, Some(&host)) {
+                Some(decided) => decided.as_ref().and_then(forwarded),
+                None => {
+                    let job = Undecided {
+                        list: Some(Arc::clone(l)),
+                        name: Box::from(name),
+                    };
+                    let (lane, l, name) = (self.policy.matching, Arc::clone(l), job.name.clone());
+                    let (searching, standing) = (self.searching.clone(), job.clone());
+                    let decide = async move {
+                        let stands = move || searching.stands(&standing);
+                        let matched = lane.search_match(l, name, host, stands).await?;
+                        forwarded(&matched).map(Cow::into_owned)
+                    };
+                    self.leave(search, job, decide);
+                    return false;
+                }
+            },
+        };
+        let Some(upstream) = upstream else {
+            return false;
+        };
+        if let Some(connected) = self.cache.searched(&upstream) {
+            return connected;
+        }
+        let job = Undecided {
+            list,
+            name: Box::from(name),
+        };
+        self.leave(search, job, std::future::ready(Some(upstream.into_owned())));
+        false
     }
 
     async fn get_introspection(&self, name: &[u8]) -> Option<FieldDesc> {
@@ -2109,7 +2125,7 @@ impl GatewayChannelSource {
 mod tests {
     use super::*;
     #[cfg(tokio_backend)]
-    use crate::match_lane::{MatchLane, SEARCH_BACKLOG};
+    use crate::match_lane::MatchLane;
     use epics_base_rs::runtime::task::Period;
     use epics_base_rs::server::access_security::parse_acf;
     use epics_pva_rs::server_native::source::OpErrorKind;
@@ -2580,10 +2596,7 @@ ASG(LOCKED) {
         );
         client.live_until(&["gw:enable"]).await;
         let peer: SocketAddr = "127.0.0.1:5000".parse().unwrap();
-        assert_eq!(
-            on_the_spot(src.searchable_from(b"GW:PV", peer)),
-            Some(false)
-        );
+        assert!(!claimed(&src, b"GW:PV", peer));
         let mut create =
             std::pin::pin!(src.has_pv_checked(b"GW:PV", make_ctx("", "", "anonymous")));
         tokio::select! {
@@ -2991,7 +3004,7 @@ ASG(LOCKED) {
     #[cfg(tokio_backend)]
     async fn found_by_searching(src: &GatewayChannelSource, name: &[u8], peer: SocketAddr) -> bool {
         epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
-            while !src.searchable_from(name, peer).await {
+            while !claimed(src, name, peer) {
                 tokio::task::yield_now().await;
             }
         })
@@ -2999,19 +3012,18 @@ ASG(LOCKED) {
         .is_ok()
     }
 
-    /// The search answer for `name`, which must come on the first poll, as
-    /// the server answers on the spot what is ready.
+    /// The server's SEARCH answer for `name` from `requester`, the work it
+    /// leaves run on this test's reactor.
     #[cfg(tokio_backend)]
-    async fn answer_at_once(src: &GatewayChannelSource, name: &[u8]) -> bool {
-        let search = std::pin::pin!(src.searchable_from(name, "127.0.0.1:5000".parse().unwrap()));
-        tokio::select! {
-            biased;
-            found = search => found,
-            () = std::future::ready(()) => panic!(
-                "the search for {} waited on the upstream",
-                String::from_utf8_lossy(name)
-            ),
-        }
+    fn claimed(src: &GatewayChannelSource, name: &[u8], requester: SocketAddr) -> bool {
+        let reactor = crate::test_reactor();
+        src.claims(name, &SearchContext::new(requester, &reactor))
+    }
+
+    /// [`claimed`] from one requester.
+    #[cfg(tokio_backend)]
+    fn answer_at_once(src: &GatewayChannelSource, name: &[u8]) -> bool {
+        claimed(src, name, "127.0.0.1:5000".parse().unwrap())
     }
 
     /// An upstream that accepts the TCP connection and never validates it:
@@ -3023,7 +3035,7 @@ ASG(LOCKED) {
     async fn a_search_for_an_unheld_name_holds_it_without_waiting() {
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let src = source_pinned_at(silent.local_addr().unwrap());
-        assert!(!answer_at_once(&src, b"US:SILENT").await);
+        assert!(!answer_at_once(&src, b"US:SILENT"));
         epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
             while src.cache.entry_count().await == 0 {
                 tokio::task::yield_now().await;
@@ -3031,7 +3043,7 @@ ASG(LOCKED) {
         })
         .await
         .expect("the search's hold opened");
-        assert!(!answer_at_once(&src, b"US:SILENT").await);
+        assert!(!answer_at_once(&src, b"US:SILENT"));
         assert_eq!(src.cache.entry_count().await, 1, "the channel is held once");
     }
 
@@ -3088,7 +3100,7 @@ ASG(LOCKED) {
         for _ in 0..2 {
             src.cache.client().cache_clear("").await;
         }
-        assert!(answer_at_once(&src, b"US:HELD").await);
+        assert!(answer_at_once(&src, b"US:HELD"));
     }
 
     /// A search for a name whose upstream is not listening yet holds the
@@ -3107,7 +3119,7 @@ ASG(LOCKED) {
         let src = source_pinned_at(addr);
         let peer: SocketAddr = "127.0.0.1:5000".parse().unwrap();
         assert!(
-            !answer_at_once(&src, b"US:LATE").await,
+            !answer_at_once(&src, b"US:LATE"),
             "found before its upstream listened"
         );
 
@@ -3246,22 +3258,35 @@ ASG(LOCKED) {
         let lane = MatchLane::pva_gateway().hold();
         let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
         for _ in 0..2 {
-            assert_eq!(
-                on_the_spot(src.searchable_from(b"GW:PV", peer)),
-                Some(false)
-            );
-            assert_eq!(SearchLane::pva_gateway().waiting(), 1);
+            assert!(!claimed(&src, b"GW:PV", peer));
+            assert_eq!(src.searching.running(), 1);
+            until("the SEARCH's match waits on the lane", || {
+                SearchLane::pva_gateway().waiting() == 1
+            })
+            .await;
             assert_eq!(lane.waiting(), 1, "the SEARCH's match takes its turn");
         }
     }
 
+    /// Until `done`, yielding to the work searches left.
+    #[cfg(tokio_backend)]
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while !done() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    }
+
     /// A flood of SEARCHes for names the pvlist has not decided leaves
-    /// [`SEARCH_BACKLOG`] matches and no more: the name past it is answered
+    /// [`SEARCH_WORK_LIMIT`] matches and no more: the name past it is answered
     /// "not found" and leaves nothing behind, and a SEARCH of it after the
-    /// backlog drained leaves its match.
+    /// matches ended leaves its match.
     #[cfg(tokio_backend)]
     #[tokio::test]
-    async fn a_search_flood_leaves_at_most_the_backlog() {
+    async fn a_search_flood_leaves_at_most_the_work_limit() {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
@@ -3270,20 +3295,20 @@ ASG(LOCKED) {
         src.set_pvlist(Some(list.clone()));
         let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
         let lane = MatchLane::pva_gateway().hold();
-        for i in 0..=SEARCH_BACKLOG {
+        for i in 0..=SEARCH_WORK_LIMIT {
             let name = format!("FLOOD:{i}");
-            assert_eq!(
-                on_the_spot(src.searchable_from(name.as_bytes(), peer)),
-                Some(false)
-            );
+            assert!(!claimed(&src, name.as_bytes(), peer));
         }
-        assert_eq!(SearchLane::pva_gateway().waiting(), SEARCH_BACKLOG);
-        assert_eq!(src.deciding.lock().len(), SEARCH_BACKLOG);
+        assert_eq!(src.searching.running(), SEARCH_WORK_LIMIT);
+        until("every match waits on the lane", || {
+            SearchLane::pva_gateway().waiting() == SEARCH_WORK_LIMIT
+        })
+        .await;
         drop(lane);
 
-        let past = format!("FLOOD:{SEARCH_BACKLOG}");
+        let past = format!("FLOOD:{SEARCH_WORK_LIMIT}");
         epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
-            while !src.deciding.lock().is_empty() {
+            while src.searching.running() > 0 {
                 tokio::task::yield_now().await;
             }
         })
@@ -3294,10 +3319,7 @@ ASG(LOCKED) {
             list.decided(past.as_bytes(), None).is_none(),
             "the name past the backlog was matched"
         );
-        assert_eq!(
-            on_the_spot(src.searchable_from(past.as_bytes(), peer)),
-            Some(false)
-        );
+        assert!(!claimed(&src, past.as_bytes(), peer));
         decided_by(&list, past.as_bytes()).await;
     }
 
@@ -3316,20 +3338,19 @@ ASG(LOCKED) {
         let allowing = pvlist(".* ALLOW\n");
         src.set_pvlist(allowing.clone());
         let lane = MatchLane::pva_gateway().hold();
-        assert_eq!(on_the_spot(src.searchable_from(b"US:A", peer)), Some(false));
+        assert!(!claimed(&src, b"US:A", peer));
         let denying = pvlist(".* ALLOW\nUS:A DENY\n");
         src.set_pvlist(denying.clone());
-        assert_eq!(on_the_spot(src.searchable_from(b"US:A", peer)), Some(false));
-        assert_eq!(
-            SearchLane::pva_gateway().waiting(),
-            2,
-            "each list's match waits"
-        );
+        assert!(!claimed(&src, b"US:A", peer));
+        until("each list's match waits", || {
+            SearchLane::pva_gateway().waiting() == 2
+        })
+        .await;
         drop(lane);
 
         decided_by(&denying.unwrap(), b"US:A").await;
         epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
-            while !src.deciding.lock().is_empty() || src.cache.opening_count() > 0 {
+            while src.searching.running() > 0 {
                 tokio::task::yield_now().await;
             }
         })
@@ -3361,11 +3382,12 @@ ASG(LOCKED) {
         let lane = MatchLane::pva_gateway().hold();
         for i in 0..100 {
             let name = format!("FLOOD:{i}");
-            assert_eq!(
-                on_the_spot(src.searchable_from(name.as_bytes(), peer)),
-                Some(false)
-            );
+            assert!(!claimed(&src, name.as_bytes(), peer));
         }
+        until("the searches' matches wait", || {
+            SearchLane::pva_gateway().waiting() == 100
+        })
+        .await;
         let create = tokio::spawn({
             let (src, ctx) = (src.clone(), make_ctx("", "", "anonymous"));
             async move { src.has_pv_checked(b"US:A", ctx).await }
@@ -3381,6 +3403,70 @@ ASG(LOCKED) {
         assert_eq!(SearchLane::pva_gateway().waiting(), 100);
         drop(lane);
         assert!(create.await.unwrap(), "the CREATE is admitted");
+    }
+
+    /// A CREATE_CHANNEL waits for the cache behind one of the holds a flood
+    /// of SEARCHes left, not behind all of them: p4p's searches create their
+    /// upstream channels one at a time under the source's lock.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_create_waits_behind_one_search_hold() {
+        let (upstream, _pv) = writable_upstream("US:A");
+        let src = Arc::new(source_pinned_at(upstream.tcp_addr()));
+        let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
+        let locked = src.cache.locked().await;
+        for i in 0..100 {
+            assert!(!claimed(&src, format!("FLOOD:{i}").as_bytes(), peer));
+        }
+        let create = tokio::spawn({
+            let (src, ctx) = (src.clone(), make_ctx("", "", "anonymous"));
+            async move { src.has_pv_checked(b"US:A", ctx).await }
+        });
+        let held = tokio::spawn({
+            let cache = Arc::clone(&src.cache);
+            async move { cache.entry_count().await }
+        });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        drop(locked);
+        assert_eq!(
+            held.await.unwrap(),
+            2,
+            "held when the CREATE's hold was made: one SEARCH's and its own"
+        );
+        assert!(create.await.unwrap(), "the CREATE is admitted");
+    }
+
+    /// A SEARCH's hold waiting for the cache while a reload denies its name
+    /// is not made: the hold is decided on the list that stands when it
+    /// takes the cache's lock.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_hold_waiting_across_a_reload_denying_it_is_not_made() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (upstream, _pv) = writable_upstream("US:A");
+        let src = source_pinned_at(upstream.tcp_addr());
+        let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
+        let allowing = pvlist(
+            ".* ALLOW
+",
+        );
+        src.set_pvlist(allowing.clone());
+        let locked = src.cache.locked().await;
+        assert!(!claimed(&src, b"US:A", peer));
+        decided_by(&allowing.unwrap(), b"US:A").await;
+        src.set_pvlist(pvlist(
+            ".* ALLOW
+US:A DENY
+",
+        ));
+        drop(locked);
+        until("the SEARCH's work ended", || src.searching.running() == 0).await;
+        assert_eq!(src.cache.held_up("US:A"), None);
+        assert_eq!(src.cache.entry_count().await, 0);
     }
 
     /// A name the pvlist has decided, its upstream channel held and
@@ -3420,17 +3506,6 @@ ASG(LOCKED) {
         assert_eq!(reply.cids, [7]);
     }
 
-    /// What `lookup` answers on its first poll, the one poll the search
-    /// responder gives it.
-    #[cfg(tokio_backend)]
-    fn on_the_spot(lookup: impl std::future::Future<Output = bool>) -> Option<bool> {
-        let lookup = std::pin::pin!(tokio::task::unconstrained(lookup));
-        match lookup.poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
-            std::task::Poll::Ready(found) => Some(found),
-            std::task::Poll::Pending => None,
-        }
-    }
-
     /// Until `list` has decided `name`, which a search left to its lane.
     #[cfg(tokio_backend)]
     async fn decided_by(list: &PvList, name: &[u8]) {
@@ -3455,17 +3530,16 @@ ASG(LOCKED) {
         let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
         src.server_policy().store(None, pvlist(".* ALLOW\n")).await;
         assert!(found_by_searching(&src, b"US:A", peer).await);
-        assert_eq!(on_the_spot(src.searchable_from(b"US:A", peer)), Some(true));
+        assert!(claimed(&src, b"US:A", peer));
 
         let denying = pvlist(".* ALLOW\nUS:A DENY\n");
         src.server_policy().store(None, denying.clone()).await;
-        assert_eq!(
-            on_the_spot(src.searchable_from(b"US:A", peer)),
-            Some(false),
+        assert!(
+            !claimed(&src, b"US:A", peer),
             "answered from the list the reload replaced"
         );
         decided_by(&denying.unwrap(), b"US:A").await;
-        assert_eq!(on_the_spot(src.searchable_from(b"US:A", peer)), Some(false));
+        assert!(!claimed(&src, b"US:A", peer));
         assert!(!src.has_pv_checked(b"US:A", ctx).await);
     }
 
@@ -3553,7 +3627,10 @@ ASG(LOCKED) {
         let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let lane = MatchLane::pva_gateway().hold();
         assert!(!search_claims(&sock, gateway.config().udp_port, 1, name).await);
-        assert_eq!(lane.waiting(), 1, "the SEARCH's lookup waits on the lane");
+        until("the SEARCH's lookup waits on the lane", || {
+            lane.waiting() == 1
+        })
+        .await;
         (src, upstream, gateway, sock, lane)
     }
 
@@ -3628,9 +3705,9 @@ ASG(LOCKED) {
         let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
         let refusing = pvlist(".* ALLOW\nUS:B DENY\n");
         src.server_policy().store(None, refusing.clone()).await;
-        assert_eq!(on_the_spot(src.searchable_from(b"US:B", peer)), Some(false));
+        assert!(!claimed(&src, b"US:B", peer));
         decided_by(&refusing.unwrap(), b"US:B").await;
-        assert_eq!(on_the_spot(src.searchable_from(b"US:B", peer)), Some(false));
+        assert!(!claimed(&src, b"US:B", peer));
 
         src.server_policy().store(None, pvlist(".* ALLOW\n")).await;
         assert!(found_by_searching(&src, b"US:B", peer).await);
@@ -4366,14 +4443,8 @@ ASG(DEFAULT) {
             let names: Vec<&'static str> = searches.first.keys().copied().collect();
             for name in names {
                 for r in 0..2 {
-                    let answer = on_the_spot(src.searchable_from(name.as_bytes(), requester(r)));
-                    prop_assert!(answer.is_some(), "the SEARCH of {} waited", name);
-                    prop_assert!(
-                        answer == Some(false) || found(name, r),
-                        "{} found for {}",
-                        name,
-                        r
-                    );
+                    let answer = claimed(src, name.as_bytes(), requester(r));
+                    prop_assert!(!answer || found(name, r), "{} found for {}", name, r);
                     searches.note(name, r);
                 }
             }
@@ -4404,8 +4475,7 @@ ASG(DEFAULT) {
         /// held served name connected.
         async fn settle(src: &GatewayChannelSource, searches: &Searches) {
             let done = || {
-                src.deciding.lock().is_empty()
-                    && src.cache.opening_count() == 0
+                src.searching.running() == 0
                     && searches
                         .held_by_first()
                         .all(|name| src.cache.held_up(name).is_some())
@@ -4466,10 +4536,7 @@ ASG(DEFAULT) {
                 for (round, settled) in rounds {
                     for &(n, r) in round {
                         let name = NAMES[n];
-                        let answer =
-                            on_the_spot(src.searchable_from(name.as_bytes(), requester(r)));
-                        prop_assert!(answer.is_some(), "the SEARCH of {} waited", name);
-                        let answer = answer == Some(true);
+                        let answer = claimed(&src, name.as_bytes(), requester(r));
                         prop_assert!(!answer || found(name, r), "{} found for {}", name, r);
                         prop_assert!(
                             !answer || searches.first.contains_key(name),
@@ -4479,6 +4546,10 @@ ASG(DEFAULT) {
                         searches.note(name, r);
                     }
                     if let Some(held) = lane.take() {
+                        until("each name's match waits on the lane", || {
+                            SearchLane::pva_gateway().waiting() == searches.first.len()
+                        })
+                        .await;
                         prop_assert_eq!(held.waiting(), 1, "turns on the lane");
                         prop_assert_eq!(
                             SearchLane::pva_gateway().waiting(),
@@ -4490,9 +4561,8 @@ ASG(DEFAULT) {
                         settle_and_probe(&src, &mut searches).await?;
                         for &name in searches.first.keys() {
                             for r in 0..2 {
-                                let answer =
-                                    on_the_spot(src.searchable_from(name.as_bytes(), requester(r)));
-                                prop_assert_eq!(answer, Some(found(name, r)), "{} for {}", name, r);
+                                let answer = claimed(&src, name.as_bytes(), requester(r));
+                                prop_assert_eq!(answer, found(name, r), "{} for {}", name, r);
                             }
                         }
                     }
@@ -4543,10 +4613,7 @@ ASG(DEFAULT) {
         async fn a_refused_requester_holds_nothing_upstream() {
             let (src, upstream, _server) = gateway().await;
             let mut searches = Searches::default();
-            assert_eq!(
-                on_the_spot(src.searchable_from(b"US:1", requester(1))),
-                Some(false)
-            );
+            assert!(!claimed(&src, b"US:1", requester(1)));
             searches.note("US:1", 1);
             settle(&src, &searches).await;
             assert_eq!(src.cache.held_up("US:1"), None);

@@ -38,7 +38,7 @@ use epics_base_rs::runtime::sync::oneshot;
 use epics_base_rs::runtime::task::{Instant, Reactor};
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, RpcReply};
-use epics_pva_rs::server_native::ChannelContext;
+use epics_pva_rs::server_native::{ChannelContext, SearchContext};
 
 use super::source::GatewayChannelSource;
 use epics_pva_rs::server_native::source::{
@@ -314,6 +314,9 @@ impl<S: ChannelSource> ChannelSource for ReadOnly<S> {
     }
     async fn searchable_from(&self, name: &[u8], requester: SocketAddr) -> bool {
         self.inner.searchable_from(name, requester).await
+    }
+    fn claims(&self, name: &[u8], search: &SearchContext<'_>) -> bool {
+        self.inner.claims(name, search)
     }
     async fn channel_report_info(&self, name: &[u8], ctx: ChannelContext) -> Option<String> {
         self.inner.channel_report_info(name, ctx).await
@@ -906,6 +909,10 @@ impl<S: ChannelSource> ChannelSource for Acl<S> {
             return false;
         }
         self.inner.searchable_from(name, requester).await
+    }
+    /// The server's SEARCH answer behind the same allowlist gate.
+    fn claims(&self, name: &[u8], search: &SearchContext<'_>) -> bool {
+        self.config.allowed(name) && self.inner.claims(name, search)
     }
     // forward the per-PV watermark levels so the inner
     // gateway source's `monitor_watermarks` override is reachable
@@ -1807,6 +1814,9 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
     async fn searchable_from(&self, name: &[u8], requester: SocketAddr) -> bool {
         self.inner.searchable_from(name, requester).await
     }
+    fn claims(&self, name: &[u8], search: &SearchContext<'_>) -> bool {
+        self.inner.claims(name, search)
+    }
     async fn channel_report_info(&self, name: &[u8], ctx: ChannelContext) -> Option<String> {
         self.inner.channel_report_info(name, ctx).await
     }
@@ -2287,6 +2297,9 @@ impl<S: ChannelSource> ChannelSource for GetHoldoff<S> {
     async fn searchable_from(&self, name: &[u8], requester: SocketAddr) -> bool {
         self.inner.searchable_from(name, requester).await
     }
+    fn claims(&self, name: &[u8], search: &SearchContext<'_>) -> bool {
+        self.inner.claims(name, search)
+    }
     async fn monitor_watermarks(&self, name: &[u8]) -> Option<(usize, usize)> {
         self.inner.monitor_watermarks(name).await
     }
@@ -2681,6 +2694,12 @@ mod tests {
             !acl.searchable_from(b"SECRET:KEY", requester).await,
             "a denied PV must not be TCP-circuit search-advertised either"
         );
+        let reactor = crate::test_reactor();
+        let search = SearchContext::new(requester, &reactor);
+        assert!(
+            !acl.claims(b"SECRET:KEY", &search),
+            "a denied PV must not be claimed by the server's SEARCH"
+        );
         assert!(
             !acl.list_pvs().contains(&RecordName::from("SECRET:KEY")),
             "the sibling advertisement surface must stay filtered"
@@ -2690,6 +2709,7 @@ mod tests {
         // must deny, not blanket-suppress.
         assert!(acl.searchable(b"PUBLIC:PV").await);
         assert!(acl.searchable_from(b"PUBLIC:PV", requester).await);
+        assert!(acl.claims(b"PUBLIC:PV", &search));
     }
 
     /// Audit-event classifier tags ACL/read-only error messages
@@ -3155,6 +3175,10 @@ mod tests {
         async fn searchable_from(&self, _name: &[u8], _requester: SocketAddr) -> bool {
             false
         }
+        // Distinct from `searchable_from` (false), the default's first poll.
+        fn claims(&self, _name: &[u8], _search: &SearchContext<'_>) -> bool {
+            true
+        }
         fn beacon_change(&self) -> u64 {
             7
         }
@@ -3184,8 +3208,15 @@ mod tests {
             opened: opened.clone(),
             closed: closed.clone(),
         };
-        let stack = AuditLayer::new(NoopAudit)
-            .layer(ReadOnlyLayer.layer(AclLayer::new(AclConfig::default()).layer(inner)));
+        let stack = GetHoldoffLayer::new(
+            Duration::ZERO,
+            crate::test_reactor(),
+            Arc::new(CountingUpstream::new()),
+        )
+        .layer(
+            AuditLayer::new(NoopAudit)
+                .layer(ReadOnlyLayer.layer(AclLayer::new(AclConfig::default()).layer(inner))),
+        );
 
         // The named finding: per-channel report info captured at admission
         // must reach the inner through every wrapper, not collapse to None.
@@ -3205,6 +3236,11 @@ mod tests {
         assert!(
             !stack.searchable_from(b"X", requester).await,
             "searchable_from must forward the inner override, not collapse to searchable/has_pv"
+        );
+        let reactor = crate::test_reactor();
+        assert!(
+            stack.claims(b"X", &SearchContext::new(requester, &reactor)),
+            "claims must forward the inner override, not collapse to a poll of searchable_from"
         );
         assert_eq!(
             stack.beacon_change(),

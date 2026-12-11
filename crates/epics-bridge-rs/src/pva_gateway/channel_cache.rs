@@ -30,7 +30,6 @@
 // `pva-gateway`, so re-run that combo when touching this module.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::Hash;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -2025,37 +2024,9 @@ pub struct ChannelCache {
     /// entry through [`Self::drop_entry`] / [`Self::flush`], the single
     /// removal owner.
     downstream: Arc<Downstream>,
-    /// The upstream names [`Self::searched`] is holding on a task of its own.
-    opening: Arc<parking_lot::Mutex<HashSet<String>>>,
     /// Moved by [`Self::rights_changed`], which every live fan-out marks in
     /// its downstream monitors' queues.
     rights: Arc<Rights>,
-}
-
-/// A name's one background job, listed in its set until the job drops this.
-pub(super) struct ByName<K: Hash + Eq> {
-    running: Arc<parking_lot::Mutex<HashSet<K>>>,
-    name: K,
-}
-
-impl<K: Hash + Eq + Clone> ByName<K> {
-    /// The job for `name`, unless one is listed already.
-    pub(super) fn start(running: &Arc<parking_lot::Mutex<HashSet<K>>>, name: K) -> Option<Self> {
-        running.lock().insert(name.clone()).then(|| Self {
-            running: Arc::clone(running),
-            name,
-        })
-    }
-
-    pub(super) fn name(&self) -> &K {
-        &self.name
-    }
-}
-
-impl<K: Hash + Eq> Drop for ByName<K> {
-    fn drop(&mut self) {
-        self.running.lock().remove(&self.name);
-    }
 }
 
 /// One cached channel's status row for the control report.
@@ -2117,7 +2088,6 @@ impl ChannelCache {
             cleaner_runs: AtomicU64::new(0),
             cleaner_removed: AtomicU64::new(0),
             downstream: Arc::default(),
-            opening: Arc::default(),
             rights: Arc::default(),
         });
         let weak = Arc::downgrade(&cache);
@@ -2500,21 +2470,19 @@ impl ChannelCache {
     }
 
     /// Whether `upstream`'s held channel is connected now, poking its recency
-    /// as p4p's `GWSource::test` unmarks its upstream (`pvxs_gw.cpp:849-881`).
-    /// A name not held yet is held by a task of the cache's own, one per name
-    /// at a time, whatever becomes of the search that asked.
-    pub(crate) fn searched(self: &Arc<Self>, upstream: &str) -> bool {
-        if let Some(up) = self.downstream.searched(upstream) {
-            return up;
+    /// as p4p's `GWSource::test` unmarks its upstream (`pvxs_gw.cpp:849-881`);
+    /// `None` while it is not held.
+    pub(crate) fn searched(&self, upstream: &str) -> Option<bool> {
+        self.downstream.searched(upstream)
+    }
+
+    /// Take the cache's lock for a hold of `upstream` a search decided, and
+    /// return the hold, made under that lock when called.
+    pub(crate) async fn hold_searched(self: Arc<Self>, upstream: String) -> impl FnOnce() + Send {
+        let mut map = Arc::clone(&self.entries).lock_owned().await;
+        move || {
+            let _ = self.hold(&mut map, &upstream);
         }
-        if let Some(opening) = ByName::start(&self.opening, upstream.to_owned()) {
-            let cache = Arc::clone(self);
-            self.reactor.spawn(async move {
-                let mut map = cache.entries.lock().await;
-                let _ = cache.hold(&mut map, opening.name());
-            });
-        }
-        false
     }
 
     /// Admit a channel by upstream CONNECTION only (no monitor): hold it,
@@ -2861,6 +2829,12 @@ impl ChannelCache {
             .upstream = Some(hold);
     }
 
+    /// Test-only: the cache's lock, held until the guard drops.
+    #[cfg(all(test, tokio_backend))]
+    pub(crate) async fn locked(&self) -> impl Send + '_ {
+        self.entries.lock().await
+    }
+
     /// Test-only: whether `upstream`'s live hold is connected, without
     /// poking it; `None` while none is held.
     #[cfg(all(test, tokio_backend))]
@@ -2869,12 +2843,6 @@ impl ChannelCache {
         c.links
             .get(upstream)
             .map(|link| matches!(link.get(), Link::Up))
-    }
-
-    /// Test-only: the holds [`Self::searched`] is opening.
-    #[cfg(all(test, tokio_backend))]
-    pub(crate) fn opening_count(&self) -> usize {
-        self.opening.lock().len()
     }
 
     /// Test-only: `pv_name`'s held upstream disconnects.

@@ -5,6 +5,12 @@
 ### Breaking
 
 - PVA server: a SEARCH asks `ChannelSource::claims` once and does not wait, where it awaited `searchable_from`; the default `claims` takes what `searchable_from` (by default `searchable`, then `has_pv`) answers on its first poll. A source whose answer needs async work is never found by SEARCH unless it overrides `claims` to answer from what it already knows and start that work through `SearchWork`.
+- PVA client: `MonitorConnEvent` is `#[non_exhaustive]` and no longer `Copy`; it gains `Initialized { introspection }`, sent when the server accepts a cycle's INIT, and `Connected` carries `circuit: CircuitId` beside `peer`.
+- PVA client: the `client_native::udp` module (`UdpCollector`, `UdpManager`, `CollectedDatagram`) is removed; use `udp_collector::UdpManager`.
+- PVA client: `PvaClient::ignore_server_guids` and `SearchEngine::ignore_server_guids` are synchronous.
+- net: `search_udp::BeaconUdpSocket`, `SearchUdpSocketV6::bind_beacon` and `bind_beacon_on`, and `loopback_mcast::bind_loopback_mcast` are removed.
+- Database: `ProcessVariable::respawn` takes the fresh PV (`fresh: Self`) in place of an initial value, and `PvDatabase::add_simple_pv` returns the `Arc<ProcessVariable>` it registered.
+- CA gateway: `PvCache::cleanup` and `UpstreamManager::sweep_orphaned` are replaced by `UpstreamManager::cleanup`, and `PvCache::remove` is crate-private.
 
 ## v0.37.0 — 2026-12-07
 

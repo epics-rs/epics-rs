@@ -204,7 +204,9 @@ impl DatabaseSearches {
 /// The existence gate's latest answer for each record path and requester,
 /// of the gate installed then: read by every SEARCH of the path the gate
 /// does not answer at once, and refreshed by each answer, one given at once
-/// or one an ask, a [`SearchWork`] job, waited for.
+/// or one an ask, a [`SearchWork`] job, waited for. One ask of a path for a
+/// requester is under way at a time, its key reserved before the gate is
+/// called, so the answers are kept in the order they were asked.
 struct GateAnswers {
     answers: Arc<parking_lot::Mutex<Answers>>,
     asking: SearchWork<(Installed<ExistenceGate>, Asked)>,
@@ -260,8 +262,8 @@ impl GateAnswers {
     }
 
     /// `gate`'s answer for `path` when it comes at once; otherwise the latest
-    /// it gave, and an ask of it, unless one is under way, for the next
-    /// SEARCH.
+    /// it gave, and an ask of it for the next SEARCH. While an ask is under
+    /// way the gate is not called; the latest it gave is read.
     fn admits(
         &self,
         search: &SearchContext<'_>,
@@ -269,10 +271,20 @@ impl GateAnswers {
         path: RecordName,
     ) -> bool {
         let requester = search.requester();
-        let mut answer = gate(path.clone(), Some(requester));
-        let ready = poll_now(&mut answer);
-        let gate = Installed(gate);
+        let installed = Installed(Arc::clone(&gate));
         let asked = (path, requester);
+        let Some(asking) = self.asking.reserve((installed.clone(), asked.clone())) else {
+            let mut answers = self.answers.lock();
+            return answers
+                .of(&installed)
+                .latest
+                .get(&asked)
+                .copied()
+                .unwrap_or(false);
+        };
+        let mut answer = gate(asked.0.clone(), Some(requester));
+        let ready = poll_now(&mut answer);
+        let gate = installed;
         let latest = {
             let mut held = self.answers.lock();
             let answers = held.of(&gate);
@@ -283,8 +295,7 @@ impl GateAnswers {
             answers.latest.get(&asked).copied()
         };
         let answers = Arc::clone(&self.answers);
-        let key = (gate.clone(), asked.clone());
-        self.asking.start(search, key, async move {
+        asking.run(search, async move {
             let exists = answer.await;
             let mut answers = answers.lock();
             if answers.gate.as_ref() == Some(&gate) {
@@ -4627,6 +4638,51 @@ mod tests {
         assert!(src.claims(b"GATED:PV", &search));
         assert!(src.claims(b"GATED:PV", &search));
         assert_eq!(asks.load(Ordering::SeqCst), 2);
+    }
+
+    /// While the gate is asked about a path, a SEARCH of it asks nothing
+    /// more and reads the latest answer, so the ask's answer is not kept over
+    /// one the gate gave after it was asked.
+    #[epics_macros_rs::epics_test]
+    async fn a_path_being_asked_about_is_not_asked_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("GATED:PV", EpicsValue::Double(1.0))
+            .await
+            .unwrap();
+        let asks = Arc::new(AtomicUsize::new(0));
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let released = Arc::new(parking_lot::Mutex::new(Some(released)));
+        db.set_existence_gate({
+            let asks = asks.clone();
+            Arc::new(move |_, _| match asks.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    let released = released.lock().take().unwrap();
+                    Box::pin(async move { released.await.is_ok() })
+                }
+                1 => Box::pin(std::future::ready(false)),
+                _ => Box::pin(std::future::pending()),
+            })
+        })
+        .await;
+        let src = PvDatabaseSource::new(db);
+        let reactor = crate::test_reactor();
+        let search = SearchContext::new(requester(), &reactor);
+        assert!(!src.claims(b"GATED:PV", &search));
+        assert!(!src.claims(b"GATED:PV", &search));
+        assert_eq!(
+            asks.load(Ordering::SeqCst),
+            1,
+            "the gate was asked twice at once"
+        );
+        release.send(()).unwrap();
+        settled(&src).await;
+        assert!(!src.claims(b"GATED:PV", &search));
+        assert!(
+            !src.claims(b"GATED:PV", &search),
+            "an older ask's answer was kept over the gate's latest"
+        );
+        assert_eq!(asks.load(Ordering::SeqCst), 3);
     }
 
     /// Past [`GATE_ANSWERS`] paths, the gate's oldest answer gives way to

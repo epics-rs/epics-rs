@@ -167,9 +167,9 @@ impl<H> std::hash::Hash for Installed<H> {
 /// How many existence-gate answers a database's SEARCHes keep.
 const GATE_ANSWERS: usize = SEARCH_WORK_LIMIT;
 
-/// What SEARCHes leave the database's search resolver, as [`SearchWork`]
-/// jobs keyed by the resolver installed when they asked, and its existence
-/// gate, as [`GateAnswers`].
+/// What SEARCHes leave the database's search resolver and its existence
+/// gate, as [`SearchWork`] jobs keyed by the resolver or gate installed when
+/// they asked; the gate's answers are kept in [`GateAnswers`].
 struct DatabaseSearches {
     resolving: SearchWork<(Installed<SearchResolver>, RecordName)>,
     gate: GateAnswers,
@@ -179,7 +179,7 @@ impl DatabaseSearches {
     fn new() -> Self {
         Self {
             resolving: SearchWork::new(SEARCH_WORK_LIMIT),
-            gate: GateAnswers::default(),
+            gate: GateAnswers::new(),
         }
     }
 
@@ -196,19 +196,19 @@ impl DatabaseSearches {
 /// The existence gate's latest answer for each record path it did not
 /// answer a SEARCH about at once, of the gate installed then: read by every
 /// SEARCH of the path the gate does not answer at once, and refreshed by one
-/// ask at a time.
-#[derive(Default)]
-struct GateAnswers(Arc<parking_lot::Mutex<Answers>>);
+/// ask at a time, a [`SearchWork`] job.
+struct GateAnswers {
+    answers: Arc<parking_lot::Mutex<Answers>>,
+    asking: SearchWork<(Installed<ExistenceGate>, RecordName)>,
+}
 
 #[derive(Default)]
 struct Answers {
-    /// The gate every answer and ask here is of.
+    /// The gate every answer here is of.
     gate: Option<Installed<ExistenceGate>>,
     latest: HashMap<RecordName, bool>,
     /// `latest`'s paths, oldest first.
     order: std::collections::VecDeque<RecordName>,
-    /// The paths the gate is being asked about.
-    asking: std::collections::HashSet<RecordName>,
 }
 
 impl Answers {
@@ -241,6 +241,13 @@ impl Answers {
 }
 
 impl GateAnswers {
+    fn new() -> Self {
+        Self {
+            answers: Arc::default(),
+            asking: SearchWork::new(GATE_ANSWERS),
+        }
+    }
+
     /// `gate`'s answer for `path` when it comes at once; otherwise the latest
     /// it gave, and an ask of it, unless one is under way, for the next
     /// SEARCH.
@@ -253,59 +260,33 @@ impl GateAnswers {
         let mut answer = gate(path.clone(), None);
         let ready = poll_now(&mut answer);
         let gate = Installed(gate);
-        let mut held = self.0.lock();
-        let answers = held.of(&gate);
-        if let std::task::Poll::Ready(exists) = ready {
-            if let Some(latest) = answers.latest.get_mut(&path) {
-                *latest = exists;
+        let latest = {
+            let mut held = self.answers.lock();
+            let answers = held.of(&gate);
+            if let std::task::Poll::Ready(exists) = ready {
+                if let Some(latest) = answers.latest.get_mut(&path) {
+                    *latest = exists;
+                }
+                return exists;
             }
-            return exists;
-        }
-        let latest = answers.latest.get(&path).copied();
-        if answers.asking.len() < GATE_ANSWERS && answers.asking.insert(path.clone()) {
-            let asking = Asking {
-                answers: Arc::clone(&self.0),
-                gate,
-                path,
-            };
-            search.spawn(async move {
-                let exists = answer.await;
-                asking.answered(exists);
-            });
-        }
+            answers.latest.get(&path).copied()
+        };
+        let answers = Arc::clone(&self.answers);
+        let key = (gate.clone(), path.clone());
+        self.asking.start(search, key, async move {
+            let exists = answer.await;
+            let mut answers = answers.lock();
+            if answers.gate.as_ref() == Some(&gate) {
+                answers.keep(path, exists);
+            }
+        });
         latest.unwrap_or(false)
     }
 
     /// The paths the gate is being asked about.
     #[cfg(test)]
     fn asking(&self) -> usize {
-        self.0.lock().asking.len()
-    }
-}
-
-/// An ask of the gate about a path, listed in its [`Answers`] until it is
-/// dropped.
-struct Asking {
-    answers: Arc<parking_lot::Mutex<Answers>>,
-    gate: Installed<ExistenceGate>,
-    path: RecordName,
-}
-
-impl Asking {
-    fn answered(self, exists: bool) {
-        let mut answers = self.answers.lock();
-        if answers.gate.as_ref() == Some(&self.gate) {
-            answers.keep(self.path.clone(), exists);
-        }
-    }
-}
-
-impl Drop for Asking {
-    fn drop(&mut self) {
-        let mut answers = self.answers.lock();
-        if answers.gate.as_ref() == Some(&self.gate) {
-            answers.asking.remove(&self.path);
-        }
+        self.asking.running()
     }
 }
 
@@ -4608,9 +4589,68 @@ mod tests {
         assert!(!src.claims(b"GATED:PV", &search));
         settled(&src).await;
         assert!(src.claims(b"GATED:PV", &search));
-        db.set_existence_gate(Arc::new(|_, _| Box::pin(std::future::pending())))
-            .await;
+        db.set_existence_gate(silent_gate()).await;
         assert!(!src.claims(b"GATED:PV", &search));
+    }
+
+    /// An existence gate that never answers.
+    fn silent_gate() -> epics_base_rs::server::database::ExistenceGate {
+        Arc::new(|_, _| Box::pin(std::future::pending()))
+    }
+
+    /// A SEARCH whose ask of the gate is lost unrun, its future dropped
+    /// where it was spawned, is answered from what the gate gave, and leaves
+    /// nothing asking.
+    #[epics_macros_rs::epics_test]
+    async fn a_gate_ask_lost_unrun_leaves_the_search_its_answer() {
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("GATED:PV", EpicsValue::Double(1.0))
+            .await
+            .unwrap();
+        db.set_existence_gate(silent_gate()).await;
+        let src = PvDatabaseSource::new(db);
+        let (answered, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let reactor = reactor_losing_spawns();
+            let search = SearchContext::new(requester(), &reactor);
+            let claimed = src.claims(b"GATED:PV", &search);
+            let _ = answered.send((claimed, src.searches.gate.asking()));
+        });
+        let (claimed, asking) = answer
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the SEARCH waited on its own lost ask");
+        assert!(!claimed);
+        assert_eq!(asking, 0);
+    }
+
+    /// A gate that never answers is asked about a path for
+    /// [`SEARCH_WORK_TIME_LIMIT`] and no longer: a SEARCH then asks again.
+    #[cfg(tokio_backend)]
+    #[tokio::test(start_paused = true)]
+    async fn a_gate_never_answering_is_asked_again_after_the_time_limit() {
+        use crate::server_native::SEARCH_WORK_TIME_LIMIT;
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("GATED:PV", EpicsValue::Double(1.0))
+            .await
+            .unwrap();
+        db.set_existence_gate(silent_gate()).await;
+        let src = PvDatabaseSource::new(db);
+        let reactor = crate::test_reactor();
+        let search = SearchContext::new(requester(), &reactor);
+        let settle = async || {
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+            }
+        };
+        assert!(!src.claims(b"GATED:PV", &search));
+        settle().await;
+        assert!(!src.claims(b"GATED:PV", &search));
+        assert_eq!(src.searches.gate.asking(), 1);
+        tokio::time::advance(SEARCH_WORK_TIME_LIMIT).await;
+        settle().await;
+        assert_eq!(src.searches.gate.asking(), 0, "the ask held its path");
+        assert!(!src.claims(b"GATED:PV", &search));
+        assert_eq!(src.searches.gate.asking(), 1);
     }
 
     /// A search resolver that never answers holds its name for
@@ -9207,5 +9247,36 @@ record(ai, "linked") { field(INP, "ai.VAL CP") info(Q:form, "String") }
                 "{name}"
             );
         }
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): the tokio twin of the exec_backend
+    // `reactor_losing_spawns` below; the tests using them pass under
+    // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-pva-rs`.
+    /// A reactor that loses every spawn: each future is dropped unrun.
+    #[cfg(tokio_backend)]
+    fn reactor_losing_spawns() -> epics_base_rs::runtime::task::Reactor {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let reactor = {
+            let _entered = runtime.enter();
+            epics_base_rs::runtime::task::Reactor::current().unwrap()
+        };
+        runtime.shutdown_background();
+        reactor
+    }
+
+    /// A reactor that loses every spawn: each future is dropped unrun.
+    #[cfg(exec_backend)]
+    fn reactor_losing_spawns() -> epics_base_rs::runtime::task::Reactor {
+        let exec = epics_base_rs::runtime::background::DedicatedExecutor::new(
+            "PVALOST",
+            epics_base_rs::runtime::task::ThreadPriority::Medium,
+            1,
+        )
+        .unwrap();
+        let reactor = epics_base_rs::runtime::task::Reactor::default().with_executor(&exec);
+        drop(exec);
+        reactor
     }
 }

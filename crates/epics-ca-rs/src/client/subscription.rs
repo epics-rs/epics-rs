@@ -16,9 +16,9 @@ use super::callbacks::ChannelLane;
 use super::state::ConnEventsView;
 use super::types::{CircuitIo, Installation, TransportCommand};
 
-/// The delivery queue of one [`super::MonitorHandle`], shared between the
-/// coordinator (producer, through [`QueueTx`]) and the handle (consumer,
-/// through [`QueueRx`]).
+/// The delivery queue of one [`super::MonitorHandle`], shared between its
+/// producers through [`QueueTx`] (the circuit's read loop with each update,
+/// the coordinator with each disconnect) and the handle through [`QueueRx`].
 ///
 /// # State machine
 ///
@@ -368,8 +368,8 @@ impl MonitorQueue {
     }
 }
 
-/// The coordinator's end of a [`MonitorQueue`]. Dropping it ends the
-/// handle's `recv` once the queue is drained.
+/// The producers' end of a [`MonitorQueue`]. Dropping it ends the handle's
+/// `recv` once the queue is drained.
 pub(crate) struct QueueTx(Arc<MonitorQueue>);
 
 impl QueueTx {
@@ -547,8 +547,8 @@ impl Drop for QueueRx {
     }
 }
 
-/// Outcome of `on_monitor_data` — the single signal that drives the
-/// coordinator's delivery metrics.
+/// What a delivery to a subscription did: in `transport::deliver_update`,
+/// what counts a coalesced update and reports a consumer gone.
 ///
 /// None of these feed CA flow control (invariant I1) — that is decided
 /// from socket occupancy in `transport::read_loop`, never from how far

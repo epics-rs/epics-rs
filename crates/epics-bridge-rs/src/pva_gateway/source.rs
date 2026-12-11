@@ -2102,7 +2102,7 @@ impl GatewayChannelSource {
 mod tests {
     use super::*;
     #[cfg(tokio_backend)]
-    use crate::match_lane::{MatchLane, SEARCH_BACKLOG};
+    use crate::match_lane::MatchLane;
     use epics_base_rs::runtime::task::Period;
     use epics_base_rs::server::access_security::parse_acf;
     use epics_pva_rs::server_native::source::OpErrorKind;
@@ -3276,10 +3276,24 @@ ASG(LOCKED) {
         .unwrap_or_else(|_| panic!("{what}"));
     }
 
-    /// A flood of SEARCHes for names the pvlist has not decided leaves
-    /// [`SEARCH_BACKLOG`] matches and no more: the name past it is answered
-    /// "not found" and leaves nothing behind, and a SEARCH of it after the
-    /// matches ended leaves its match.
+    /// SEARCHes of `FLOOD:<i>` from `peer`, from `i = 0`, each answered "not
+    /// found", until one leaves nothing on the lane; how many did.
+    #[cfg(tokio_backend)]
+    fn flood_lane(src: &GatewayChannelSource, peer: SocketAddr) -> usize {
+        let mut left = 0;
+        loop {
+            assert!(!claimed(src, format!("FLOOD:{left}").as_bytes(), peer));
+            if SearchLane::pva_gateway().waiting() == left {
+                return left;
+            }
+            left += 1;
+        }
+    }
+
+    /// A flood of SEARCHes for names the pvlist has not decided fills the
+    /// lane's backlog and no more: the name past it is answered "not found"
+    /// and leaves nothing behind, and a SEARCH of it after the matches ended
+    /// leaves its match.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn a_search_flood_leaves_at_most_the_lane_backlog() {
@@ -3291,17 +3305,10 @@ ASG(LOCKED) {
         src.set_pvlist(Some(list.clone()));
         let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
         let lane = MatchLane::pva_gateway().hold();
-        for i in 0..=SEARCH_BACKLOG {
-            let name = format!("FLOOD:{i}");
-            assert!(!claimed(&src, name.as_bytes(), peer));
-        }
-        assert_eq!(SearchLane::pva_gateway().waiting(), SEARCH_BACKLOG);
+        let left = flood_lane(&src, peer);
         drop(lane);
 
-        let (last, past) = (
-            format!("FLOOD:{}", SEARCH_BACKLOG - 1),
-            format!("FLOOD:{SEARCH_BACKLOG}"),
-        );
+        let (last, past) = (format!("FLOOD:{}", left - 1), format!("FLOOD:{left}"));
         decided_by(&list, last.as_bytes()).await;
         assert!(
             list.decided(past.as_bytes(), None).is_none(),
@@ -3414,10 +3421,7 @@ ASG(LOCKED) {
         let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
         assert!(list.match_name(b"US:A").is_some());
         let lane = MatchLane::pva_gateway().hold();
-        for i in 0..SEARCH_BACKLOG {
-            assert!(!claimed(&src, format!("FLOOD:{i}").as_bytes(), peer));
-        }
-        assert_eq!(SearchLane::pva_gateway().waiting(), SEARCH_BACKLOG);
+        flood_lane(&src, peer);
         assert!(!claimed(&src, b"US:A", peer));
         assert!(
             src.cache.held_up("US:A").is_some(),

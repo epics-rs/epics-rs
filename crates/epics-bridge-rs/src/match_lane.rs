@@ -23,12 +23,12 @@ static PVA_GATEWAY: OffloadPool = OffloadPool::with_max_workers("pvaGwPvlist", B
 static PVA_SEARCHES: std::sync::LazyLock<parking_lot::Mutex<Backlog>> =
     std::sync::LazyLock::new(Default::default);
 
-/// How many matches the searches may leave waiting on a lane: past it, a
-/// search of a name the pvlist has not decided is answered "not found" and
-/// leaves no match behind, as p4p's search thread, matching as it reads,
-/// takes no more datagrams while it matches.
+/// How many bytes of searches may wait on a lane ([`Undecided::bytes`]):
+/// past it, a search of a name the pvlist has not decided is answered "not
+/// found" and leaves nothing behind, as p4p's search thread, matching as it
+/// reads, takes no more datagrams while it matches.
 #[cfg(feature = "pva-gateway")]
-pub(crate) const SEARCH_BACKLOG: usize = 16_384;
+pub(crate) const SEARCH_BACKLOG_BYTES: usize = 4 << 20;
 
 /// A gateway's pvlist matches, one at a time on a thread of their own, so a
 /// long pvlist never holds the threads that read search datagrams, and each
@@ -116,7 +116,6 @@ pub(crate) trait LaneSearch: Send + Sync + 'static {
 /// A name a search left its searcher to match for a host on the lane. A
 /// searcher nothing else holds any more is skipped.
 #[cfg(feature = "pva-gateway")]
-#[derive(Clone)]
 struct Undecided {
     searcher: std::sync::Weak<dyn LaneSearch>,
     name: Box<[u8]>,
@@ -127,6 +126,14 @@ struct Undecided {
 impl Undecided {
     fn searcher(&self) -> *const () {
         self.searcher.as_ptr() as *const ()
+    }
+
+    /// What it holds while it waits, shared by the backlog's queue and set.
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<(usize, usize, Self)>()
+            + 2 * std::mem::size_of::<Arc<Self>>()
+            + self.name.len()
+            + self.host.as_str().len()
     }
 }
 
@@ -149,16 +156,48 @@ impl std::hash::Hash for Undecided {
     }
 }
 
-/// The matches a lane's searches left, waiting their turn.
+/// The searches left on a lane, waiting their turn.
 #[cfg(feature = "pva-gateway")]
 #[derive(Default)]
 struct Backlog {
-    waiting: std::collections::VecDeque<Undecided>,
+    waiting: std::collections::VecDeque<Arc<Undecided>>,
     /// What `waiting` holds, each once.
-    queued: std::collections::HashSet<Undecided>,
+    queued: std::collections::HashSet<Arc<Undecided>>,
+    /// What `waiting` holds, in [`Undecided::bytes`].
+    bytes: usize,
     /// A turn is queued or running on the lane: set by the search that
     /// finds none, cleared only by the turn that finds `waiting` empty.
     on_lane: bool,
+}
+
+#[cfg(feature = "pva-gateway")]
+impl Backlog {
+    /// Leave `undecided` waiting; `false` while it waits already, or when
+    /// [`SEARCH_BACKLOG_BYTES`] leave no room for it.
+    fn push(&mut self, undecided: Undecided) -> bool {
+        let bytes = undecided.bytes();
+        if self.bytes + bytes > SEARCH_BACKLOG_BYTES || self.queued.contains(&undecided) {
+            return false;
+        }
+        let undecided = Arc::new(undecided);
+        self.queued.insert(Arc::clone(&undecided));
+        self.waiting.push_back(undecided);
+        self.bytes += bytes;
+        true
+    }
+
+    fn pop(&mut self) -> Option<Arc<Undecided>> {
+        let next = self.waiting.pop_front()?;
+        self.queued.remove(&*next);
+        self.bytes -= next.bytes();
+        Some(next)
+    }
+
+    fn clear(&mut self) {
+        self.waiting.clear();
+        self.queued.clear();
+        self.bytes = 0;
+    }
 }
 
 /// A [`MatchLane`] whose searches' matches wait in a backlog of their own and
@@ -192,7 +231,7 @@ impl SearchLane {
 
     /// Leave `searcher` to search `name` for `host` on the lane, after the
     /// searches waiting already. Nothing is left while the same search
-    /// waits, or [`SEARCH_BACKLOG`] do.
+    /// waits, or past [`SEARCH_BACKLOG_BYTES`].
     pub(crate) fn search<S: LaneSearch>(self, searcher: &Arc<S>, name: &[u8], host: PolicyHost) {
         let searcher: std::sync::Weak<dyn LaneSearch> = Arc::downgrade(searcher) as _;
         let undecided = Undecided {
@@ -201,10 +240,9 @@ impl SearchLane {
             host,
         };
         let mut backlog = self.backlog.lock();
-        if backlog.waiting.len() >= SEARCH_BACKLOG || !backlog.queued.insert(undecided.clone()) {
+        if !backlog.push(undecided) {
             return;
         }
-        backlog.waiting.push_back(undecided);
         if !std::mem::replace(&mut backlog.on_lane, true) {
             drop(backlog);
             self.queue_turn();
@@ -217,8 +255,7 @@ impl SearchLane {
             tracing::error!(error = %e, "pvlist match thread did not start");
             let mut backlog = self.backlog.lock();
             backlog.on_lane = false;
-            backlog.queued.clear();
-            backlog.waiting.clear();
+            backlog.clear();
         }
     }
 
@@ -226,6 +263,12 @@ impl SearchLane {
     #[cfg(all(test, tokio_backend))]
     pub(crate) fn waiting(&self) -> usize {
         self.backlog.lock().waiting.len()
+    }
+
+    /// The bytes the searches waiting hold.
+    #[cfg(all(test, tokio_backend))]
+    fn waiting_bytes(&self) -> usize {
+        self.backlog.lock().bytes
     }
 }
 
@@ -237,22 +280,11 @@ struct Turn(SearchLane);
 #[cfg(feature = "pva-gateway")]
 impl Turn {
     fn run(self) {
-        let next = {
-            let mut backlog = self.0.backlog.lock();
-            let next = backlog.waiting.pop_front();
-            if let Some(next) = &next {
-                backlog.queued.remove(next);
-            }
-            next
-        };
-        if let Some(Undecided {
-            searcher,
-            name,
-            host,
-        }) = next
-            && let Some(searcher) = searcher.upgrade()
+        let next = self.0.backlog.lock().pop();
+        if let Some(next) = next
+            && let Some(searcher) = next.searcher.upgrade()
         {
-            searcher.search(&name, &host);
+            searcher.search(&next.name, &next.host);
         }
     }
 }
@@ -400,9 +432,26 @@ mod tests {
             assert_eq!([next(&ran), next(&ran)], ["TWICE", "TWICE"]);
         }
 
-        /// A flood of searches leaves [`SEARCH_BACKLOG`] and no more: the
-        /// name past it is never searched, and searched again once the
-        /// backlog drained, it is.
+        /// Searches `searcher` leaves on `lane` for `name(i)`, from `i = 0`,
+        /// until one leaves nothing; how many did.
+        fn flood(
+            lane: SearchLane,
+            searcher: &Arc<Recorder>,
+            name: impl Fn(usize) -> String,
+        ) -> usize {
+            let mut left = 0;
+            loop {
+                lane.search(searcher, name(left).as_bytes(), host(1));
+                if lane.waiting() == left {
+                    return left;
+                }
+                left += 1;
+            }
+        }
+
+        /// A flood of searches leaves at most [`SEARCH_BACKLOG_BYTES`]
+        /// waiting: the name past it is never searched, and searched again
+        /// once the backlog drained, it is.
         #[test]
         fn a_search_past_the_backlog_leaves_nothing() {
             if own_process::rerun_with_env::<&str>(&[]) {
@@ -411,17 +460,45 @@ mod tests {
             let lane = SearchLane::pva_gateway();
             let (searcher, ran) = recorder();
             let held = lane.lane.hold();
-            for i in 0..SEARCH_BACKLOG {
-                lane.search(&searcher, format!("FLOOD:{i}").as_bytes(), host(1));
-            }
-            lane.search(&searcher, b"PAST", host(1));
-            assert_eq!(lane.waiting(), SEARCH_BACKLOG);
+            let left = flood(lane, &searcher, |i| format!("FLOOD:{i}"));
+            assert!(lane.waiting_bytes() <= SEARCH_BACKLOG_BYTES);
             drop(held);
-            for i in 0..SEARCH_BACKLOG {
+            for i in 0..left {
                 assert_eq!(next(&ran), format!("FLOOD:{i}"));
             }
-            lane.search(&searcher, b"PAST", host(1));
-            assert_eq!(next(&ran), "PAST", "the name past the backlog was searched");
+            lane.search(&searcher, format!("FLOOD:{left}").as_bytes(), host(1));
+            assert_eq!(
+                next(&ran),
+                format!("FLOOD:{left}"),
+                "the name past the backlog"
+            );
+        }
+
+        /// The backlog is bounded by what its searches hold, not by their
+        /// count: a flood of long names leaves as many as fit the bytes,
+        /// each name held once.
+        #[test]
+        fn a_flood_of_long_names_fills_the_backlog_by_bytes() {
+            if own_process::rerun_with_env::<&str>(&[]) {
+                return;
+            }
+            const LONG: usize = 4096;
+            let lane = SearchLane::pva_gateway();
+            let (searcher, _ran) = recorder();
+            let held = lane.lane.hold();
+            let left = flood(lane, &searcher, |i| format!("{i:0>LONG$}"));
+            assert!(
+                left * LONG <= SEARCH_BACKLOG_BYTES,
+                "{left} names of {LONG} bytes"
+            );
+            assert!(
+                left * 2 * LONG >= SEARCH_BACKLOG_BYTES,
+                "{left} names of {LONG} bytes"
+            );
+            let backlog = lane.backlog.lock();
+            assert!(backlog.waiting.iter().all(|w| Arc::strong_count(w) == 2));
+            drop(backlog);
+            drop(held);
         }
 
         /// A search waiting keeps no searcher alive: one dropped while its

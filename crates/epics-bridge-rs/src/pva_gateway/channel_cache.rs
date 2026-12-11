@@ -31,7 +31,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -1401,6 +1401,9 @@ struct HoldLink {
     /// Recency grace, set by each ask and lowered one cleaner tick at a time
     /// like [`UpstreamEntry::drop_poke`].
     poked: AtomicBool,
+    /// The admissions waiting on it, under which a full cache does not
+    /// evict it ([`Admitting`]).
+    admitting: AtomicUsize,
 }
 
 impl HoldLink {
@@ -1409,6 +1412,7 @@ impl HoldLink {
             link: parking_lot::Mutex::new(link),
             changed: Notify::new(),
             poked: AtomicBool::new(true),
+            admitting: AtomicUsize::new(0),
         })
     }
 
@@ -1423,6 +1427,19 @@ impl HoldLink {
     /// Lowers the grace; whether it was set.
     fn take_poke(&self) -> bool {
         self.poked.swap(false, Ordering::Relaxed)
+    }
+
+    fn admit(&self) {
+        self.admitting.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// An admission left; whether it was the last.
+    fn leave(&self) -> bool {
+        self.admitting.fetch_sub(1, Ordering::Relaxed) == 1
+    }
+
+    fn admitted(&self) -> bool {
+        self.admitting.load(Ordering::Relaxed) > 0
     }
 
     /// `to` applied to the link unless the hold has failed or ended, which no
@@ -1635,6 +1652,23 @@ impl UpstreamHold {
     }
 }
 
+/// An admission waiting on its hold ([`ChannelCache::admit_hold`]).
+struct Admitting<'a> {
+    cache: &'a ChannelCache,
+    pv_name: &'a str,
+    link: Arc<HoldLink>,
+}
+
+/// The last admission to leave a hold still opening alone offers it to a
+/// full cache again.
+impl Drop for Admitting<'_> {
+    fn drop(&mut self) {
+        if self.link.leave() {
+            self.cache.locked(|entries, _| entries.offer(self.pv_name));
+        }
+    }
+}
+
 /// An admission waiting on the link returns once the hold is gone.
 impl Drop for UpstreamHold {
     fn drop(&mut self) {
@@ -1667,8 +1701,9 @@ struct Entries {
     /// Holds offered at each turn that left them opening alone on their
     /// channel ([`ChannelEntry::opening_alone`]), oldest offer first. Each
     /// offer is looked at once: a hold it finds no longer so is offered again
-    /// when the monitor in its way leaves, and one a downstream channel is
-    /// open on when that channel closes.
+    /// when the monitor in its way leaves, one a downstream channel is open
+    /// on when that channel closes, and one an admission waits on when the
+    /// last admission leaves.
     opening: VecDeque<(String, Weak<HoldLink>)>,
 }
 
@@ -1686,11 +1721,14 @@ impl Entries {
     }
 
     /// Whether the oldest offer is a hold still opening alone on its
-    /// channel, with no downstream channel open on it, dropping the offers
-    /// before it that no longer are.
+    /// channel, with no downstream channel open on it and no admission
+    /// waiting on it, dropping the offers before it that no longer are.
     fn evictable(&mut self, downstream: &Downstream) -> bool {
         while let Some((name, offered)) = self.opening.front() {
-            if still_offered(&self.channels, name, offered) && !downstream.in_use(name) {
+            if still_offered(&self.channels, name, offered)
+                && !downstream.in_use(name)
+                && !offered.upgrade().is_some_and(|link| link.admitted())
+            {
                 return true;
             }
             self.opening.pop_front();
@@ -2675,6 +2713,24 @@ impl ChannelCache {
     /// asker finds in the cache is already opening. A closed client opens
     /// none.
     fn hold(&self, pv_name: &str) -> GwResult<Arc<HoldLink>> {
+        self.claim_hold(pv_name, |_| {})
+    }
+
+    /// [`Self::hold`] for an admission that waits on it, marked under the
+    /// lock that finds or places it, so no full cache evicts it before the
+    /// admission leaves.
+    fn admit_hold<'a>(&'a self, pv_name: &'a str) -> GwResult<Admitting<'a>> {
+        self.claim_hold(pv_name, HoldLink::admit)
+            .map(|link| Admitting {
+                cache: self,
+                pv_name,
+                link,
+            })
+    }
+
+    /// [`Self::hold`], `claim` applied to the hold under the lock that finds
+    /// or places it.
+    fn claim_hold(&self, pv_name: &str, claim: fn(&HoldLink)) -> GwResult<Arc<HoldLink>> {
         if self.client_closed() {
             return Err(GwError::Upstream(epics_pva_rs::PvaError::Protocol(
                 "context closed".into(),
@@ -2683,7 +2739,11 @@ impl ChannelCache {
         let mut fresh = None;
         loop {
             let placed = self.locked(|entries, deferred| {
-                self.place_hold(entries, pv_name, &mut fresh, deferred)
+                let placed = self.place_hold(entries, pv_name, &mut fresh, deferred);
+                if let Some(Ok(link)) = &placed {
+                    claim(link);
+                }
+                placed
             });
             #[cfg(test)]
             after_place();
@@ -2782,13 +2842,14 @@ impl ChannelCache {
     /// against the admission cap, is surfaced in the operator status report
     /// and is reachable by `:drop`/`:flush`.
     pub async fn admit_connection(&self, pv_name: &str, connect_timeout: Duration) -> GwResult<()> {
-        let link = self.hold(pv_name).inspect_err(|refused| {
+        let admitting = self.admit_hold(pv_name).inspect_err(|refused| {
             tracing::warn!(
                 pv = %pv_name,
                 error = %refused,
                 "pva-gateway: refusing connection admission"
             );
         })?;
+        let link = &admitting.link;
         let closed = || {
             Err(GwError::Other(format!(
                 "upstream channel {pv_name:?} closed before it connected"
@@ -6604,6 +6665,51 @@ mod tests {
                 "{name}'s open did not run"
             );
         }
+    }
+
+    /// At a full cache, a new name evicts no hold an admission waits on, from
+    /// the pass that placed it on: the admission waits its window out rather
+    /// than finding its hold gone. Once it leaves, the hold yields again.
+    #[epics_base_rs::epics_test]
+    async fn a_new_name_evicts_no_hold_an_admission_waits_on() {
+        let refused = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let cache = ChannelCache::with_max_entries(
+            crate::test_reactor(),
+            Arc::new(PvaClient::builder().server_addr(refused).build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+            1,
+        );
+        cache.insert_test_hold(
+            "US:OFFERED",
+            UpstreamHold::standing(
+                HoldLink::new(Link::Opening(Instant::now())),
+                "US:OFFERED",
+                &cache.downstream,
+            ),
+        );
+        AFTER_PLACE.set(Some(Box::new({
+            let cache = Arc::clone(&cache);
+            move || {
+                AFTER_PLACE.set(Some(Box::new(move || {
+                    assert!(!cache.searched("US:NEW"), "a full cache held a new name");
+                })));
+            }
+        })));
+        let admitted = cache.admit_connection("US:ADMITTED", Duration::ZERO).await;
+        assert!(
+            matches!(admitted, Err(GwError::UpstreamTimeout(_))),
+            "admitted {admitted:?}"
+        );
+        assert!(!cache.searched("US:NEXT"));
+        let entries = cache.entries.lock();
+        assert!(
+            entries.channels.contains_key("US:NEXT"),
+            "the hold did not yield"
+        );
+        assert!(!entries.channels.contains_key("US:ADMITTED"));
     }
 
     /// A search after the gateway's client closed holds nothing and offers

@@ -283,9 +283,9 @@ enum Setup {
     /// Accepted, then the subscription left the cycle's connection, and no
     /// INIT was accepted since: a downstream monitor waits for the next.
     Interrupted(Cycle),
-    /// Unanswered, the last subscription having ended with `error` before
-    /// its INIT was accepted, and the next is on its way: a downstream
-    /// monitor whose wait ends first is refused with `error`.
+    /// Unanswered, the last subscription having ended with `error` while it
+    /// was not serving, and the next is on its way: a downstream monitor whose
+    /// wait ends first is refused with `error`.
     Retrying { error: OpError, race: Race },
     /// The upstream declined the last subscription's INIT with this error,
     /// which no later one is taken to outlive: every downstream monitor
@@ -312,7 +312,8 @@ impl Setup {
     /// connection on another circuit than the one it was spent on renews it,
     /// as do every observed loss and accepted INIT. An end refuses when
     /// fatal, or when it declines an unanswered setup past the budget; an end
-    /// of an accepted cycle leaves the next subscription to answer.
+    /// of an accepted cycle leaves the next subscription to answer, and its
+    /// error to the monitors waiting since the cycle stopped serving.
     fn step(self, input: SetupInput) -> (Self, Stepped) {
         use SetupInput as In;
         use UpstreamEnd as End;
@@ -362,11 +363,9 @@ impl Setup {
                 )
             }
             (_, In::Ended(End::Fatal(error))) => ended(Self::Refused(error)),
-            (Self::Initialized(_), In::Ended(_))
-            | (Self::Interrupted(_), In::Ended(End::Refused(_))) => {
-                ended(Self::Pending { on: None })
-            }
-            (_, In::Ended(End::Lost(error))) => ended(Self::Retrying {
+            (Self::Initialized(_), In::Ended(_)) => ended(Self::Pending { on: None }),
+            (Self::Interrupted(_), In::Ended(End::Refused(error) | End::Lost(error)))
+            | (_, In::Ended(End::Lost(error))) => ended(Self::Retrying {
                 error,
                 race: Race::Unspent { on: None },
             }),
@@ -750,7 +749,7 @@ impl Fanout {
     }
 
     /// The error a downstream monitor whose wait ends unanswered is refused
-    /// with, if the last subscription ended before its INIT was accepted.
+    /// with, if the last subscription ended while it was not serving.
     fn refusal(&self) -> Option<OpError> {
         match &self.state.read().setup {
             Setup::Retrying { error, .. } => Some(error.clone()),
@@ -4834,10 +4833,10 @@ mod tests {
     /// [`Setup::step`], every state by every input: a departure stops the
     /// serving; a connection on another circuit than the one a race was
     /// spent on renews it; an accepted INIT starts a cycle; a fatal end
-    /// refuses; an accepted cycle's end leaves the next unanswered; a loss
-    /// is retried with the race budget renewed; the upstream's refusal of an
-    /// unanswered INIT refuses, but for a pvxs unanswered setup, retried once
-    /// per circuit.
+    /// refuses; an accepted cycle's end leaves the next unanswered, keeping
+    /// its error if it ended in an outage; a loss is retried with the race
+    /// budget renewed; the upstream's refusal of an unanswered INIT refuses,
+    /// but for a pvxs unanswered setup, retried once per circuit.
     #[test]
     fn every_input_moves_the_setup_by_the_table() {
         use epics_pva_rs::proto::Status;
@@ -4877,9 +4876,7 @@ mod tests {
             ),
             (
                 broken,
-                [
-                    broken, broken, broken, init, retry, pending, pending, refused,
-                ],
+                [broken, broken, broken, init, retry, retry, retry, refused],
             ),
             (
                 retry,
@@ -4946,6 +4943,31 @@ mod tests {
             let shown = error.to_string();
             assert_eq!(class(error), want, "{shown}");
         }
+    }
+
+    /// A lookup that waited through an outage is refused, once its wait
+    /// ends, with the upstream's refusal of the reconnect's INIT, not with a
+    /// timeout, and the next subscription is still opened.
+    #[test]
+    fn an_outage_ended_by_a_refusal_refuses_its_waiters_with_it() {
+        use epics_pva_rs::proto::Status;
+        let fanout = Fanout::new(Arc::default());
+        let sub = fanout.open_subscription();
+        let double = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        fanout.step(sub, SetupInput::Initialized(double));
+        fanout.step(sub, SetupInput::Disconnected);
+        fanout.step(
+            sub,
+            SetupInput::Ended(UpstreamEnd::Refused(OpError::remote(Status::error(
+                "denied",
+            )))),
+        );
+        let refusal = fanout.refusal().expect("the waiters are refused with it");
+        assert!(refusal.to_string().contains("denied"), "{refusal}");
+        assert!(
+            !fanout.refused(),
+            "the fan-out refused the next subscription"
+        );
     }
 
     /// An INIT of a subscription no longer live is not accepted, so it
@@ -7528,7 +7550,12 @@ mod tests {
                                     _ => Some(error),
                                 };
                             }
-                            Cause::Refused(_) if cycle.is_some() => self.error = None,
+                            Cause::Refused(error) if cycle.is_some() => {
+                                self.error = match cycle {
+                                    Some((_, true)) => None,
+                                    _ => Some(error),
+                                };
+                            }
                             Cause::Refused(error) if error == RACE && self.raced_on.is_none() => {
                                 self.raced_on = Some(circuit);
                                 self.error = Some(error);

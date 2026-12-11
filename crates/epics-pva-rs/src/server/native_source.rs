@@ -201,10 +201,10 @@ impl DatabaseSearches {
     }
 }
 
-/// The existence gate's latest answer for each record path and requester
-/// it did not answer a SEARCH about at once, of the gate installed then:
-/// read by every SEARCH of the path the gate does not answer at once, and
-/// refreshed by one ask at a time, a [`SearchWork`] job.
+/// The existence gate's latest answer for each record path and requester,
+/// of the gate installed then: read by every SEARCH of the path the gate
+/// does not answer at once, and refreshed by each answer, one given at once
+/// or one an ask, a [`SearchWork`] job, waited for.
 struct GateAnswers {
     answers: Arc<parking_lot::Mutex<Answers>>,
     asking: SearchWork<(Installed<ExistenceGate>, Asked)>,
@@ -277,9 +277,7 @@ impl GateAnswers {
             let mut held = self.answers.lock();
             let answers = held.of(&gate);
             if let std::task::Poll::Ready(exists) = ready {
-                if let Some(latest) = answers.latest.get_mut(&asked) {
-                    *latest = exists;
-                }
+                answers.keep(asked, exists);
                 return exists;
             }
             answers.latest.get(&asked).copied()
@@ -4600,6 +4598,35 @@ mod tests {
         for _ in 0..3 {
             assert!(src.claims(b"GATED:PV", &search));
         }
+    }
+
+    /// An answer the gate gives at once is kept: a SEARCH after it that the
+    /// gate does not answer at once reads it.
+    #[epics_macros_rs::epics_test]
+    async fn a_search_reads_the_answer_the_gate_gave_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("GATED:PV", EpicsValue::Double(1.0))
+            .await
+            .unwrap();
+        let asks = Arc::new(AtomicUsize::new(0));
+        db.set_existence_gate({
+            let asks = asks.clone();
+            Arc::new(move |_, _| {
+                if asks.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Box::pin(std::future::ready(true))
+                } else {
+                    Box::pin(std::future::pending())
+                }
+            })
+        })
+        .await;
+        let src = PvDatabaseSource::new(db);
+        let reactor = crate::test_reactor();
+        let search = SearchContext::new(requester(), &reactor);
+        assert!(src.claims(b"GATED:PV", &search));
+        assert!(src.claims(b"GATED:PV", &search));
+        assert_eq!(asks.load(Ordering::SeqCst), 2);
     }
 
     /// Past [`GATE_ANSWERS`] paths, the gate's oldest answer gives way to

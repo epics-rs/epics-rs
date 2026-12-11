@@ -2543,9 +2543,11 @@ impl PvDatabase {
                 _ => None,
             }
         };
-        self.inner
-            .simple_pvs_revision
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        if removed.is_some() {
+            self.inner
+                .simple_pvs_revision
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         removed
     }
 
@@ -4942,6 +4944,21 @@ mod tests {
         assert!(!db.remove_this_simple_pv(&first).await);
         let held = db.find_pv("S:pv").expect("the successor stays");
         assert!(Arc::ptr_eq(&held, &successor) && !successor.is_destroyed());
+    }
+
+    /// A removal that finds nothing to remove leaves the name revision, so
+    /// no lookup keyed on it is recomputed.
+    #[epics_macros_rs::epics_test]
+    async fn a_removal_of_nothing_leaves_the_name_revision() {
+        let db = PvDatabase::new();
+        let fresh = || ProcessVariable::new("S:pv", EpicsValue::Double(0.0));
+        let first = db.add_simple_pv(fresh()).await.unwrap();
+        assert!(db.remove_this_simple_pv(&first).await);
+        db.add_simple_pv(fresh()).await.unwrap();
+        let before = db.simple_pvs_revision();
+        assert!(!db.remove_this_simple_pv(&first).await);
+        assert!(db.remove_simple_pv("S:absent").await.is_none());
+        assert_eq!(db.simple_pvs_revision(), before);
     }
 
     // epics-base PR #336 — alias parsing + lookup integration tests.

@@ -168,9 +168,10 @@ are Python `re`, matched against the whole name read as UTF-8, and an
 `ALIAS` target expands as p4p's does, `\N` being the rule's group N,
 `\g<0>` the name and `\g<name>` the group of that name, empty when
 another grant's pattern defines it.
-p4p numbers group N after every group of the grants
-below the rule, and Python reads at most two digits of that number as a
-group, so once 99 groups lie below, `\N` reads as p4p reads it: as an
+p4p numbers the rule's group N as the groups of the
+grants below it, plus one for the group it wraps the rule in, plus N, and
+Python reads at most two digits of that number as a group, so once it
+passes 99, `\N` reads as p4p reads it: as an
 octal escape, as another rule's group, which is empty, or as the whole
 name, with the remaining digits after it. A target Python's template
 parser refuses (a bad escape, an octal escape past `\377`, a group name

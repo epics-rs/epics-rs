@@ -387,17 +387,12 @@ impl ChannelSource for CompositeSource {
     /// ANDing `has_pv` in here made that shape unrepresentable and forced the
     /// two questions to share one answer. Sources that do not distinguish them
     /// are unaffected: [`ChannelSource::searchable`]'s default IS `has_pv`.
-    ///
-    /// Each source is polled once, as the server polls a search answer: one
-    /// whose answer is still to come claims nothing and keeps no later source
-    /// from answering.
     fn searchable(&self, name: &[u8]) -> impl std::future::Future<Output = bool> + Send {
         let sources = self.snapshot();
         let name = RecordName::from(name);
         async move {
             for src in sources {
-                let answer = src.searchable(&name);
-                if futures_util::future::poll_immediate(answer).await == Some(true) {
+                if src.searchable(&name).await {
                     return true;
                 }
             }
@@ -413,8 +408,8 @@ impl ChannelSource for CompositeSource {
     /// Same "any source may claim" rule as [`Self::searchable`] — a
     /// non-searchable hosting source must not veto a later source's
     /// claim, matching pvxs's per-source independent `onSearch`, and
-    /// `searchable_from` is likewise asked alone and each source polled once
-    /// (see [`Self::searchable`]).
+    /// `searchable_from` is likewise asked alone (see [`Self::searchable`] for
+    /// why `has_pv` is not ANDed in).
     fn searchable_from(
         &self,
         name: &[u8],
@@ -424,13 +419,19 @@ impl ChannelSource for CompositeSource {
         let name = RecordName::from(name);
         async move {
             for src in sources {
-                let answer = src.searchable_from(&name, requester);
-                if futures_util::future::poll_immediate(answer).await == Some(true) {
+                if src.searchable_from(&name, requester).await {
                     return true;
                 }
             }
             false
         }
+    }
+
+    /// The server's SEARCH answer: the OR of every source's own, each asked
+    /// once on the spot, so one still answering claims nothing and keeps no
+    /// later source from claiming.
+    fn claims(&self, name: &[u8], search: &super::SearchContext<'_>) -> bool {
+        self.snapshot().iter().any(|src| src.claims(name, search))
     }
 
     fn get_introspection(
@@ -1924,13 +1925,11 @@ mod tests {
         );
     }
 
-    /// A source whose answer is still to come keeps no later source from
-    /// claiming the name, with or without a requester: each is polled once,
-    /// and the composite answers on its first poll.
-    #[test]
-    fn a_source_still_answering_leaves_a_later_one_to_claim() {
+    /// A source whose SEARCH answer is still to come keeps no later source
+    /// from claiming the name.
+    #[epics_macros_rs::epics_test]
+    async fn a_source_still_answering_leaves_a_later_one_to_claim() {
         use crate::server_native::search::held::HeldSource;
-        use std::future::Future;
         let comp = CompositeSource::new();
         comp.add_source("held", Arc::new(HeldSource::default()), 0)
             .unwrap();
@@ -1944,13 +1943,36 @@ mod tests {
         )
         .unwrap();
         let requester: std::net::SocketAddr = "10.0.0.5:5076".parse().unwrap();
-        let first_poll = |answer: std::pin::Pin<&mut dyn Future<Output = bool>>| {
-            answer.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        let reactor = crate::test_reactor();
+        let search = super::super::SearchContext::new(requester, &reactor);
+        assert!(<CompositeSource as ChannelSource>::claims(
+            &comp, b"HOLD:x", &search
+        ));
+    }
+
+    /// Awaited, every source's answer is awaited: one still answering is
+    /// waited for, not passed over.
+    #[epics_macros_rs::epics_test]
+    async fn an_awaited_answer_waits_for_a_source_still_answering() {
+        use crate::server_native::search::held::HeldSource;
+        let held = Arc::new(HeldSource::default());
+        let comp = CompositeSource::new();
+        comp.add_source("held", held.clone(), 0).unwrap();
+        let requester: std::net::SocketAddr = "10.0.0.5:5076".parse().unwrap();
+        let release = async {
+            epics_base_rs::runtime::task::yield_now().await;
+            held.release.send_replace(true);
         };
-        let answer = std::pin::pin!(comp.searchable_from(b"HOLD:x", requester));
-        assert_eq!(first_poll(answer), std::task::Poll::Ready(true));
-        let answer = std::pin::pin!(comp.searchable(b"HOLD:x"));
-        assert_eq!(first_poll(answer), std::task::Poll::Ready(true));
+        let (from, ()) =
+            futures_util::future::join(comp.searchable_from(b"HOLD:y", requester), release).await;
+        assert!(from);
+        held.release.send_replace(false);
+        let release = async {
+            epics_base_rs::runtime::task::yield_now().await;
+            held.release.send_replace(true);
+        };
+        let (any, ()) = futures_util::future::join(comp.searchable(b"HOLD:y"), release).await;
+        assert!(any);
     }
 
     /// A front-ordered, non-searchable source that *hosts* a name must

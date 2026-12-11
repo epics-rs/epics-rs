@@ -2552,10 +2552,17 @@ impl UpstreamManager {
         // read hook — GETs serve the monitor-fed shadow value. Mirrors
         // `gateVc.cc:1361-1369` forwarding the read to the IOC.
         if self.cache_mode.is_no_cache() {
-            let ch = channel.clone();
+            let (ch, entry) = (channel.clone(), entry.clone());
             pv.set_read_hook(Arc::new(move || {
-                let ch = ch.clone();
-                Box::pin(async move { class_get(&ch, DbFieldType::time_dbr_type).await?.await })
+                let (ch, entry) = (ch.clone(), entry.clone());
+                Box::pin(async move {
+                    let snapshot = class_get(&ch, DbFieldType::time_dbr_type).await?.await?;
+                    let mut entry = entry.write().await;
+                    if entry.upstream() == UpstreamState::Connected {
+                        entry.set_event_data(snapshot.clone());
+                    }
+                    Ok(snapshot)
+                })
             }));
         }
 
@@ -7288,6 +7295,51 @@ ASG(NewGroup) {
             "snapshot (monitor path) must still serve the stored shadow value"
         );
 
+        mgr.shutdown().await;
+    }
+
+    /// A no-cache read stores what it read as the PV's event data, as C
+    /// `getTimeCB` does (gatePv.cc:1789-1794): a put's `old=` and the next
+    /// alarm comparison start from the last value read, not the connect's.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_no_cache_read_stores_what_it_read() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let name = "NC:readback";
+        let server = CaServer::builder()
+            .port(0)
+            .pv(name, EpicsValue::Double(1.0))
+            .build()
+            .await
+            .expect("CA server");
+        let upstream_pv = server.database().find_pv(name).expect("upstream PV");
+        pin_env(server.udp_port());
+        tokio::spawn(async move { server.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mgr = pinned_manager_full(
+            db.clone(),
+            cache.clone(),
+            CacheMode::NoCache,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+        mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+            .await
+            .expect("subscribes");
+        let pv = db.find_pv(name).expect("shadow PV");
+        until("the connect read readies the shadow PV", || {
+            !pv.is_pending()
+        })
+        .await;
+        upstream_pv.set(EpicsValue::Double(5.0));
+        let read = pv.read_snapshot().await.expect("the read forwards");
+        assert_eq!(read.value, EpicsValue::Double(5.0));
+        let entry = cache.read().await.get(name).expect("its entry");
+        let stored = entry.read().await.cached.clone().expect("event data");
+        assert_eq!(stored.value, EpicsValue::Double(5.0));
         mgr.shutdown().await;
     }
 

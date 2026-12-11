@@ -1462,8 +1462,10 @@ impl EventUser {
     /// (`dbEvent.c:952`), before the loop reaches `nextque`; a post to an
     /// earlier queue is taken once the loop wraps past the last listed queue,
     /// so a busy `firstque` cannot starve the queues behind it. The pass
-    /// visits only the queues listed as holding something for
-    /// it, so its cost follows the posts, not the circuit's monitor count. The single consumer of a circuit whose monitors are
+    /// visits only the queues listed as holding something for it, so its
+    /// cost follows the posts, not the circuit's monitor count.
+    ///
+    /// The single consumer of a circuit whose monitors are
     /// delivered in the order they were posted; per-monitor
     /// [`EventReader::recv`] calls on the same queues would take entries out
     /// of that order.
@@ -3159,8 +3161,8 @@ mod tests {
     }
 
     /// The circuit consumer drops a cancelled monitor's last entry and frees
-    /// its slot, whose context held the last PV reference (`poll_oldest` ->
-    /// `pop` -> `release` -> `free_slot`).
+    /// its slot, whose context held the last PV reference (`circuit_take` ->
+    /// `take_oldest` -> `advance` -> `release` -> `free_slot`).
     #[test]
     fn a_slot_freed_by_the_circuit_drops_its_context_after_the_lock() {
         let user = EventUser::new();

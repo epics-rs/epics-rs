@@ -36,7 +36,7 @@ pub struct AccessChecked {
     /// (`asLibRoutines.c:1048`); put-logging listeners consult it
     /// to honour `TRAPWRITE` / `NOTRAPWRITE`.
     rule_was_trap: bool,
-    acl_version: u64,
+    stamp: PolicyStamp,
     // Private nominal type; external crates cannot construct
     // `AccessSeal` and therefore cannot fabricate `AccessChecked`
     // via struct literal.
@@ -77,11 +77,23 @@ impl AccessChecked {
         self.rule_was_trap
     }
 
-    /// The gate's [`AccessGate::acl_version`] as the check began: a gate
-    /// standing at another version now may have changed the policy since.
-    pub fn acl_version(&self) -> u64 {
-        self.acl_version
+    /// Whether `gate` still decides by the policy this check was made
+    /// under, as its own check cache judges an entry.
+    pub fn is_current(&self, gate: &AccessGate) -> bool {
+        self.stamp == gate.stamp(gate.config().as_ref())
     }
+}
+
+/// What a check's result depends on besides its key: the gate's
+/// `acl_version`, the ASG-field-change generation ([`asg_change_generation`]
+/// — the resolver reads `record.ASG`, and the `INP*` watcher bumps it after
+/// publishing a state), and the identity of the ACF config `Arc` (so a cell
+/// swap that forgot to bump the version still differs), 0 with none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PolicyStamp {
+    acl_version: u64,
+    asg_generation: u64,
+    cfg_ident: usize,
 }
 
 /// Per-source access policy holder. Wraps an optional
@@ -139,12 +151,7 @@ pub struct AccessGate {
     /// EXEC. The walk result is deterministic in (policy snapshot,
     /// pv name, credential identity, published [`AsgState`]), so checks
     /// are cached here, shared across gate clones.
-    /// An entry is valid only while all three of its stamps hold: the
-    /// `acl_version` generation, the ASG-field-change generation
-    /// ([`asg_change_generation`] — the resolver reads `record.ASG`, and the
-    /// `INP*` watcher bumps it after publishing a state),
-    /// and the identity of the ACF config `Arc` it was computed against
-    /// (so a cell swap that forgot to bump the version still misses).
+    /// An entry is valid only while its [`PolicyStamp`] holds.
     /// `Open` gates and unattached cells bypass the cache: their checks
     /// are already walk-free, and an unattached-cell result would
     /// otherwise survive the ACF being attached.
@@ -165,10 +172,7 @@ struct CheckKey {
 
 #[derive(Clone, Copy)]
 struct CachedCheck {
-    acl_version: u64,
-    asg_generation: u64,
-    /// `Arc::as_ptr` of the ACF config the entry was computed against.
-    cfg_ident: usize,
+    stamp: PolicyStamp,
     level: AccessLevel,
     rule_was_trap: bool,
 }
@@ -1116,6 +1120,23 @@ impl AccessGate {
         }
     }
 
+    /// The ACF config this gate decides by: `None` for an `Open` gate or an
+    /// unattached cell.
+    fn config(&self) -> Option<std::sync::Arc<AccessSecurityConfig>> {
+        match &self.inner {
+            AccessGateInner::Open => None,
+            AccessGateInner::Required { acf, .. } => acf.load_full(),
+        }
+    }
+
+    fn stamp(&self, cfg: Option<&std::sync::Arc<AccessSecurityConfig>>) -> PolicyStamp {
+        PolicyStamp {
+            acl_version: self.acl_version(),
+            asg_generation: asg_change_generation(),
+            cfg_ident: cfg.map_or(0, |cfg| std::sync::Arc::as_ptr(cfg) as usize),
+        }
+    }
+
     /// Perform the access check for `pv_name` under the connecting
     /// peer's `(host, user, method, authority)`. Returns the only
     /// kind of value the source's op methods will accept.
@@ -1144,76 +1165,58 @@ impl AccessGate {
         authority: &str,
     ) -> AccessChecked {
         let pv_name = pv_name.into();
-        let acl_version = self.acl_version();
-        // An `Open` gate and an unattached ACF cell both grant
-        // `ReadWrite`; neither resolved through an ACF rule, so the
-        // trap mask is `false` (no `TRAPWRITE` rule applied).
-        let (level, rule_was_trap) = match &self.inner {
-            AccessGateInner::Open => (AccessLevel::ReadWrite, false),
-            AccessGateInner::Required { acf, resolver } => {
-                match acf.load_full() {
-                    None => (AccessLevel::ReadWrite, false),
-                    Some(cfg) => {
-                        // See the [`Self::check_cache`] field doc: snapshot
-                        // every stamp BEFORE the compute so a change racing
-                        // it invalidates the entry instead of being lost.
-                        let asg_generation = asg_change_generation();
-                        let cfg_ident = std::sync::Arc::as_ptr(&cfg) as usize;
-                        let key = CheckKey {
-                            pv_name: pv_name.clone(),
-                            host: host.to_string(),
-                            user: user.as_ref().to_vec(),
-                            method: method.to_string(),
-                            authority: authority.to_string(),
-                            roles: roles.to_vec(),
-                        };
-                        if let Some(hit) = self.check_cache.read().get(&key)
-                            && hit.acl_version == acl_version
-                            && hit.asg_generation == asg_generation
-                            && hit.cfg_ident == cfg_ident
-                        {
-                            return AccessChecked {
-                                pv_name,
-                                level: hit.level,
-                                rule_was_trap: hit.rule_was_trap,
-                                acl_version,
-                                _seal: AccessSeal,
-                            };
-                        }
-                        let (asg, asl) = resolver(pv_name.clone()).await;
-                        let (level, rule_was_trap) = cfg.compute_for_name(
-                            &asg,
-                            host,
-                            user.as_ref(),
-                            roles,
-                            asl,
-                            method,
-                            authority,
-                        );
-                        let mut cache = self.check_cache.write();
-                        if cache.len() >= CHECK_CACHE_CAP {
-                            cache.clear();
-                        }
-                        cache.insert(
-                            key,
-                            CachedCheck {
-                                acl_version,
-                                asg_generation,
-                                cfg_ident,
-                                level,
-                                rule_was_trap,
-                            },
-                        );
-                        (level, rule_was_trap)
-                    }
+        let cfg = self.config();
+        // Stamped BEFORE the compute, so a change racing it invalidates the
+        // result instead of being lost.
+        let stamp = self.stamp(cfg.as_ref());
+        let (level, rule_was_trap) = match (&self.inner, cfg) {
+            (AccessGateInner::Required { resolver, .. }, Some(cfg)) => {
+                let key = CheckKey {
+                    pv_name: pv_name.clone(),
+                    host: host.to_string(),
+                    user: user.as_ref().to_vec(),
+                    method: method.to_string(),
+                    authority: authority.to_string(),
+                    roles: roles.to_vec(),
+                };
+                if let Some(hit) = self.check_cache.read().get(&key)
+                    && hit.stamp == stamp
+                {
+                    return AccessChecked {
+                        pv_name,
+                        level: hit.level,
+                        rule_was_trap: hit.rule_was_trap,
+                        stamp,
+                        _seal: AccessSeal,
+                    };
                 }
+                let (asg, asl) = resolver(pv_name.clone()).await;
+                let (level, rule_was_trap) =
+                    cfg.compute_for_name(&asg, host, user.as_ref(), roles, asl, method, authority);
+                let mut cache = self.check_cache.write();
+                if cache.len() >= CHECK_CACHE_CAP {
+                    cache.clear();
+                }
+                cache.insert(
+                    key,
+                    CachedCheck {
+                        stamp,
+                        level,
+                        rule_was_trap,
+                    },
+                );
+                (level, rule_was_trap)
             }
+            // An `Open` gate and an unattached ACF cell both grant
+            // `ReadWrite`; neither resolved through an ACF rule, so the
+            // trap mask is `false` (no `TRAPWRITE` rule applied).
+            _ => (AccessLevel::ReadWrite, false),
         };
         AccessChecked {
             pv_name,
             level,
             rule_was_trap,
-            acl_version,
+            stamp,
             _seal: AccessSeal,
         }
     }
@@ -1315,6 +1318,31 @@ ASG(DEFAULT) {
             gate.check("x", "h", "u", "anonymous", "")
                 .await
                 .allows_write()
+        );
+    }
+
+    /// A check made before an ACF swap is not current after it, even when
+    /// the swap forgot to bump the version: the holder of the check re-checks.
+    #[epics_macros_rs::epics_test]
+    async fn a_check_is_not_current_after_an_acf_swap_without_version_bump() {
+        let cell = crate::server::access_security::new_acf_cell(Some(
+            parse_acf("ASG(DEFAULT)\n").unwrap(),
+        ));
+        let resolver: AsgAslResolver =
+            Arc::new(|_pv| Box::pin(async { ("DEFAULT".to_string(), 0u8) }));
+        let gate = AccessGate::required(cell.clone(), resolver);
+        let checked = gate.check("x", "h", "u", "anonymous", "").await;
+        assert!(checked.is_current(&gate));
+
+        cell.store(Some(Arc::new(
+            parse_acf("ASG(DEFAULT) {\n    RULE(1, WRITE)\n}\n").unwrap(),
+        )));
+        assert_eq!(gate.acl_version(), 0);
+        assert!(!checked.is_current(&gate));
+        assert!(
+            gate.check("x", "h", "u", "anonymous", "")
+                .await
+                .is_current(&gate)
         );
     }
 }

@@ -2950,9 +2950,9 @@ pub enum RightsChanges {
     /// The stream carries a marker ([`MonitorUpdate::rights_change`],
     /// [`RawMonitorEvent::rights_change`]) in its place among the posts for
     /// every change made after the subscription registered.
-    /// `stale_check`: the source's gate moved between the [`AccessChecked`]
-    /// the source was handed ([`AccessChecked::acl_version`]) and the
-    /// registration, so read access is checked again before the seed.
+    /// `stale_check`: the [`AccessChecked`] the source was handed is no
+    /// longer current ([`AccessChecked::is_current`]) once the subscription
+    /// registered, so read access is checked again before the seed.
     InStream { stale_check: bool },
 }
 

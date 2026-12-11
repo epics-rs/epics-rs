@@ -857,21 +857,21 @@ impl Fanout {
     /// [`Subscribers::register`] among the answered monitors, whatever the
     /// live subscription's setup.
     #[cfg(test)]
-    fn subscribe(&self, rights_at: impl FnOnce() -> u64) -> Subscribed<MonitorUpdate> {
+    fn subscribe(&self) -> Subscribed<MonitorUpdate> {
         let mut monitors = self.publish.lock();
         monitors
             .answered
-            .register(&self.state.read(), rights_at, TEST_QUEUE_SIZE, Some)
+            .register(&self.state.read(), TEST_QUEUE_SIZE, Some)
     }
 
     /// [`Subscribers::register_raw`] among the answered monitors, whatever
     /// the live subscription's setup.
     #[cfg(test)]
-    fn subscribe_raw(&self, rights_at: impl FnOnce() -> u64) -> Subscribed<RawMonitorEvent> {
+    fn subscribe_raw(&self) -> Subscribed<RawMonitorEvent> {
         let mut monitors = self.publish.lock();
         monitors
             .answered
-            .register_raw(&self.state.read(), rights_at, TEST_QUEUE_SIZE)
+            .register_raw(&self.state.read(), TEST_QUEUE_SIZE)
     }
 }
 
@@ -897,9 +897,6 @@ pub struct Subscribed<T> {
     /// The monitor's own queue, into which the entry's fan-out posts each
     /// later event, rights-change marker and boundary as it publishes it.
     pub updates: MonitorRing<T>,
-    /// What the source's `rights_at` read as the monitor registered, ordered
-    /// with the rights-change markers `updates` carries.
-    pub rights_at: u64,
 }
 
 /// The downstream monitors of a [`Fanout`], under its `publish` lock. Only
@@ -945,12 +942,10 @@ struct Subscribers {
 
 impl Subscribers {
     /// A decoded downstream monitor with a queue of `queue_size` carrying
-    /// `item` of each update, its seed, and what `rights_at` reads as it
-    /// registers.
+    /// `item` of each update, and its seed.
     fn register<T: SquashTail + Send + 'static>(
         &mut self,
         state: &EntryState,
-        rights_at: impl FnOnce() -> u64,
         queue_size: usize,
         item: fn(MonitorUpdate) -> Option<T>,
     ) -> Subscribed<T> {
@@ -959,7 +954,6 @@ impl Subscribers {
         Subscribed {
             seed: monitor_seed(state),
             updates,
-            rights_at: rights_at(),
         }
     }
 
@@ -968,7 +962,6 @@ impl Subscribers {
     fn register_raw(
         &mut self,
         state: &EntryState,
-        rights_at: impl FnOnce() -> u64,
         queue_size: usize,
     ) -> Subscribed<RawMonitorEvent> {
         let (outbox, updates) = MonitorRing::bounded(queue_size);
@@ -976,7 +969,6 @@ impl Subscribers {
         Subscribed {
             seed: monitor_seed(state),
             updates,
-            rights_at: rights_at(),
         }
     }
 
@@ -1192,12 +1184,11 @@ impl UpstreamEntry {
         &self,
         subscribers: &mut Subscribers,
         state: &EntryState,
-        rights_at: impl FnOnce() -> u64,
         queue_size: usize,
         item: fn(MonitorUpdate) -> Option<T>,
     ) -> Subscribed<T> {
         self.poke();
-        subscribers.register(state, rights_at, queue_size, item)
+        subscribers.register(state, queue_size, item)
     }
 
     /// [`Subscribers::register_raw`], counted as a use of this entry.
@@ -1205,22 +1196,20 @@ impl UpstreamEntry {
         &self,
         subscribers: &mut Subscribers,
         state: &EntryState,
-        rights_at: impl FnOnce() -> u64,
         queue_size: usize,
     ) -> Subscribed<RawMonitorEvent> {
         self.poke();
-        subscribers.register_raw(state, rights_at, queue_size)
+        subscribers.register_raw(state, queue_size)
     }
 
     /// [`Self::register`] among the answered monitors, whatever the live
     /// subscription's setup.
     #[cfg(test)]
-    fn subscribe(&self, rights_at: impl FnOnce() -> u64) -> Subscribed<MonitorUpdate> {
+    fn subscribe(&self) -> Subscribed<MonitorUpdate> {
         let mut monitors = self.fanout.publish.lock();
         self.register(
             &mut monitors.answered,
             &self.fanout.state.read(),
-            rights_at,
             TEST_QUEUE_SIZE,
             Some,
         )
@@ -2426,7 +2415,6 @@ impl ChannelCache {
         pv_name: &str,
         pv_request: Option<&PvField>,
         connect_timeout: Duration,
-        rights_at: impl FnOnce() -> u64,
         queue_size: usize,
         item: fn(MonitorUpdate) -> Option<T>,
     ) -> GwResult<Subscribed<T>> {
@@ -2434,9 +2422,7 @@ impl ChannelCache {
             pv_name,
             pv_request,
             connect_timeout,
-            |entry, subscribers, state| {
-                entry.register(subscribers, state, rights_at, queue_size, item)
-            },
+            |entry, subscribers, state| entry.register(subscribers, state, queue_size, item),
         )
         .await
     }
@@ -2447,16 +2433,13 @@ impl ChannelCache {
         pv_name: &str,
         pv_request: Option<&PvField>,
         connect_timeout: Duration,
-        rights_at: impl FnOnce() -> u64,
         queue_size: usize,
     ) -> GwResult<Subscribed<RawMonitorEvent>> {
         self.attach(
             pv_name,
             pv_request,
             connect_timeout,
-            |entry, subscribers, state| {
-                entry.register_raw(subscribers, state, rights_at, queue_size)
-            },
+            |entry, subscribers, state| entry.register_raw(subscribers, state, queue_size),
         )
         .await
     }
@@ -3433,13 +3416,11 @@ mod tests {
                 let mut monitors = fanout.publish.lock();
                 monitors
                     .answered
-                    .register(&fanout.state.read(), || 0, N + 1, Some)
+                    .register(&fanout.state.read(), N + 1, Some)
             };
             let raw = {
                 let mut monitors = fanout.publish.lock();
-                monitors
-                    .answered
-                    .register_raw(&fanout.state.read(), || 0, N + 1)
+                monitors.answered.register_raw(&fanout.state.read(), N + 1)
             };
             subs.push((decoded, raw));
         }
@@ -3559,8 +3540,8 @@ mod tests {
                 .publish(sub, &desc, body.into(), ByteOrder::Little)
         };
         let seeds = || {
-            let seed = entry.fanout.subscribe(|| 0).seed;
-            let raw_seed = entry.fanout.subscribe_raw(|| 0).seed;
+            let seed = entry.fanout.subscribe().seed;
+            let raw_seed = entry.fanout.subscribe_raw().seed;
             (seed.map(|s| s.value), raw_seed.map(|s| s.value))
         };
         let sub = entry.fanout.open_subscription();
@@ -3569,7 +3550,7 @@ mod tests {
             .step(sub, SetupInput::Initialized(desc.clone()));
         let whole = encode_body(&desc, &value(1, "x", 3), &[0]);
         assert_eq!(publish(sub, whole), Published::Folded);
-        let mut before = entry.subscribe(|| 0).updates;
+        let mut before = entry.subscribe().updates;
 
         // `a` decodes, then the body ends inside `b`'s characters.
         let mut torn = encode_body(&desc, &value(9, "a long message", 8), &[1, 2, 3]);
@@ -3583,9 +3564,7 @@ mod tests {
 
         let waiter = entry
             .fanout
-            .attach(|subscribers, state| {
-                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
-            })
+            .attach(|subscribers, state| entry.register(subscribers, state, TEST_QUEUE_SIZE, Some))
             .expect("the entry takes monitors");
         let since = waiter.waiting.expect("the monitor waits for the next INIT");
 
@@ -3637,8 +3616,8 @@ mod tests {
         entry
             .fanout
             .step(sub, SetupInput::Initialized(desc.clone()));
-        let mut decoded = entry.subscribe(|| 0).updates;
-        let mut raw = entry.fanout.subscribe_raw(|| 0).updates;
+        let mut decoded = entry.subscribe().updates;
+        let mut raw = entry.fanout.subscribe_raw().updates;
 
         let mut torn = encode_body(&desc, &PvField::Scalar(ScalarValue::Double(1.0)), &[0]);
         torn.truncate(torn.len() - 5);
@@ -3682,7 +3661,7 @@ mod tests {
         let fanout = rights.fanout();
         let sub = fanout.open_subscription();
         fanout.step(sub, SetupInput::Initialized(desc.clone()));
-        let mut raw = fanout.subscribe_raw(|| 0).updates;
+        let mut raw = fanout.subscribe_raw().updates;
         let mut changed = BitSet::new();
         changed.set(0);
         let mut frame = Vec::new();
@@ -3793,7 +3772,7 @@ mod tests {
         let fanout = Fanout::new(Arc::default());
         let sub = fanout.open_subscription();
         fanout.step(sub, SetupInput::Initialized(desc.clone()));
-        let mut rx = fanout.subscribe(|| 0).updates;
+        let mut rx = fanout.subscribe().updates;
         let mut publish = |value: PvField, bits: &[usize]| {
             let body = encode_body(&desc, &value, bits);
             fanout.publish(sub, &desc, body.into(), ByteOrder::Little);
@@ -3908,8 +3887,8 @@ mod tests {
             fanout.publish(sub, desc, body.into(), ByteOrder::Little);
         };
         let assert_seeds = |want: PvField, why: &str| {
-            let seed = fanout.subscribe(|| 0).seed;
-            let raw_seed = fanout.subscribe_raw(|| 0).seed;
+            let seed = fanout.subscribe().seed;
+            let raw_seed = fanout.subscribe_raw().seed;
             assert_eq!(seed.map(|s| s.value).as_ref(), Some(&want), "{why}");
             assert_eq!(
                 raw_seed.map(|s| s.value).as_ref(),
@@ -3926,7 +3905,7 @@ mod tests {
         publish(&cycle, a(0.0, 9, "minor", "zz"), &[4]);
         assert_seeds(a(2.0, 0, "minor", "t1"), "a nested-leaf frame");
 
-        let mut rx = fanout.subscribe(|| 0).updates;
+        let mut rx = fanout.subscribe().updates;
         publish(&cycle, a(0.0, 2, "major", "zz"), &[2]);
         assert_eq!(
             rx.try_recv().map(|u| u.value.into_owned()).ok(),
@@ -4157,10 +4136,9 @@ mod tests {
         )
         .await;
 
-        let rights_at = || 0;
         let mut waiting = [
-            Box::pin(cache.subscribe_raw("US:LATE", None, FACT_BUDGET, rights_at, TEST_QUEUE_SIZE)),
-            Box::pin(cache.subscribe_raw("US:LATE", None, FACT_BUDGET, rights_at, TEST_QUEUE_SIZE)),
+            Box::pin(cache.subscribe_raw("US:LATE", None, FACT_BUDGET, TEST_QUEUE_SIZE)),
+            Box::pin(cache.subscribe_raw("US:LATE", None, FACT_BUDGET, TEST_QUEUE_SIZE)),
         ];
         for monitor in &mut waiting {
             assert!(
@@ -4187,7 +4165,7 @@ mod tests {
             ..
         } = tokio::time::timeout(
             FACT_BUDGET,
-            cache.subscribe_raw("US:LATE", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE),
+            cache.subscribe_raw("US:LATE", None, FACT_BUDGET, TEST_QUEUE_SIZE),
         )
         .await
         .expect("a later monitor is answered")
@@ -4253,7 +4231,7 @@ mod tests {
         // not-a-wait: the monitor's own wait, which no accepted INIT ends
         let window = Duration::from_millis(20);
         match cache
-            .subscribe_raw("US:REFUSING", None, window, || 0, TEST_QUEUE_SIZE)
+            .subscribe_raw("US:REFUSING", None, window, TEST_QUEUE_SIZE)
             .await
         {
             Err(GwError::UpstreamSetup(error)) => {
@@ -4393,9 +4371,7 @@ mod tests {
         let entry = scripted_entry_delayed(&cache, "US:DECLINED", delays, start).await;
         let waiting = entry
             .fanout
-            .attach(|subscribers, state| {
-                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
-            })
+            .attach(|subscribers, state| entry.register(subscribers, state, TEST_QUEUE_SIZE, Some))
             .expect("the entry takes monitors");
         release.notify_one();
         assert_eq!(
@@ -4499,7 +4475,7 @@ mod tests {
             assert!(Instant::now() < deadline, "the first subscription ends");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let monitor = cache.subscribe_raw("US:FINISHED", None, SHORT_WAIT, || 0, TEST_QUEUE_SIZE);
+        let monitor = cache.subscribe_raw("US:FINISHED", None, SHORT_WAIT, TEST_QUEUE_SIZE);
         let monitor = started_waiting(&entry, Box::pin(monitor)).await;
         opened(&opens, 2).await;
         monitor.await.expect("by the next subscription's INIT");
@@ -4593,7 +4569,7 @@ mod tests {
     async fn a_monitor_arriving_on_a_grown_retry_delay_gets_the_recovered_upstream() {
         let cache = scripted_cache();
         let (entry, opens) = retrying_on_a_grown_delay(&cache, "US:RECOVERING").await;
-        let monitor = cache.subscribe_raw("US:RECOVERING", None, SHORT_WAIT, || 0, TEST_QUEUE_SIZE);
+        let monitor = cache.subscribe_raw("US:RECOVERING", None, SHORT_WAIT, TEST_QUEUE_SIZE);
         let monitor = started_waiting(&entry, Box::pin(monitor)).await;
         opened(&opens, 2).await;
         monitor.await.expect("by the recovered upstream");
@@ -4655,7 +4631,7 @@ mod tests {
         };
         let entry = scripted_entry_delayed(&cache, "US:LOOPING", delays, start).await;
         retrying(&entry).await;
-        let first = cache.subscribe_raw("US:LOOPING", None, SHORT_WAIT, || 0, TEST_QUEUE_SIZE);
+        let first = cache.subscribe_raw("US:LOOPING", None, SHORT_WAIT, TEST_QUEUE_SIZE);
         let first = started_waiting(&entry, Box::pin(first)).await;
         let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while opened_rx.len() < 3
@@ -4670,7 +4646,7 @@ mod tests {
             assert!(Instant::now() < deadline, "the pulled subscription is lost");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let second = cache.subscribe_raw("US:LOOPING", None, SHORT_WAIT, || 0, TEST_QUEUE_SIZE);
+        let second = cache.subscribe_raw("US:LOOPING", None, SHORT_WAIT, TEST_QUEUE_SIZE);
         let second = started_waiting(&entry, Box::pin(second)).await;
         fact_budget::barrier::until_async(
             "a subscription opened with no lookup started waiting since the last",
@@ -4731,7 +4707,7 @@ mod tests {
         let entry = scripted_entry_delayed(&cache, "US:DENIED", delays, start).await;
         tokio::time::timeout(
             FACT_BUDGET,
-            cache.subscribe_raw("US:DENIED", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE),
+            cache.subscribe_raw("US:DENIED", None, FACT_BUDGET, TEST_QUEUE_SIZE),
         )
         .await
         .expect("the first subscription answers")
@@ -4740,9 +4716,7 @@ mod tests {
         opened(&opens, 2).await;
         let waiting = entry
             .fanout
-            .attach(|subscribers, state| {
-                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
-            })
+            .attach(|subscribers, state| entry.register(subscribers, state, TEST_QUEUE_SIZE, Some))
             .expect("the entry takes monitors");
         refuse.notify_one();
         let answer = tokio::time::timeout(FACT_BUDGET, async {
@@ -4810,9 +4784,7 @@ mod tests {
         reconnected.notified().await;
         let waiting = entry
             .fanout
-            .attach(|subscribers, state| {
-                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
-            })
+            .attach(|subscribers, state| entry.register(subscribers, state, TEST_QUEUE_SIZE, Some))
             .expect("the entry takes monitors");
         refuse.notify_one();
         assert_eq!(
@@ -5072,9 +5044,7 @@ mod tests {
         let entry = scripted_entry_delayed(&cache, "US:CLOSED", delays, start).await;
         let waiting = entry
             .fanout
-            .attach(|subscribers, state| {
-                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
-            })
+            .attach(|subscribers, state| entry.register(subscribers, state, TEST_QUEUE_SIZE, Some))
             .expect("the entry takes monitors");
         release.notify_one();
         let refusal = answer_of(&entry, waiting.waiting.unwrap())
@@ -5124,9 +5094,7 @@ mod tests {
         let entry = scripted_entry_delayed(&cache, "US:RESTARTED", delays, start).await;
         let waiting = entry
             .fanout
-            .attach(|subscribers, state| {
-                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
-            })
+            .attach(|subscribers, state| entry.register(subscribers, state, TEST_QUEUE_SIZE, Some))
             .expect("the entry takes monitors");
         release.notify_one();
         assert!(
@@ -5222,8 +5190,8 @@ mod tests {
 
         let next = fanout.open_subscription();
         fanout.step(next, SetupInput::Initialized(int.clone()));
-        let mut raw = fanout.subscribe_raw(|| 0).updates;
-        let mut decoded = fanout.subscribe(|| 0).updates;
+        let mut raw = fanout.subscribe_raw().updates;
+        let mut decoded = fanout.subscribe().updates;
         let frame = encode_body(&int, &PvField::Scalar(ScalarValue::Int(7)), &[0]);
         assert_eq!(
             fanout.publish(next, &int, frame.into(), ByteOrder::Little),
@@ -5249,7 +5217,7 @@ mod tests {
         let int = Arc::new(FieldDesc::Scalar(ScalarType::Int));
         let sub = fanout.open_subscription();
         fanout.step(sub, SetupInput::Initialized(double.clone()));
-        let mut earlier = fanout.subscribe_raw(|| 0).updates;
+        let mut earlier = fanout.subscribe_raw().updates;
         let mut frame = Vec::new();
         let mut changed = BitSet::new();
         changed.set(0);
@@ -5271,7 +5239,7 @@ mod tests {
         fanout.step(sub, SetupInput::Disconnected);
         fanout.step(sub, SetupInput::Connected(CircuitId(0)));
         fanout.step(sub, SetupInput::Initialized(int.clone()));
-        let mut later = fanout.subscribe_raw(|| 0).updates;
+        let mut later = fanout.subscribe_raw().updates;
         let frame = encode_body(&int, &PvField::Scalar(ScalarValue::Int(7)), &[0]);
         assert_eq!(
             fanout.publish(sub, &int, frame.into(), ByteOrder::Little),
@@ -5303,7 +5271,7 @@ mod tests {
             let fanout = Fanout::new(Arc::default());
             let sub = fanout.open_subscription();
             fanout.step(sub, SetupInput::Initialized(double.clone()));
-            let mut answered = fanout.subscribe_raw(|| 0).updates;
+            let mut answered = fanout.subscribe_raw().updates;
             fanout.step(sub, SetupInput::Disconnected);
             fanout.step(sub, SetupInput::Connected(CircuitId(0)));
             fanout.step(sub, SetupInput::Initialized(retype.clone()));
@@ -5366,9 +5334,7 @@ mod tests {
         interrupted(&entry).await;
         let waiting = entry
             .fanout
-            .attach(|subscribers, state| {
-                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
-            })
+            .attach(|subscribers, state| entry.register(subscribers, state, TEST_QUEUE_SIZE, Some))
             .expect("the entry takes monitors");
         fail.notify_one();
         assert!(
@@ -5473,9 +5439,7 @@ mod tests {
         interrupted(&entry).await;
         let waiting = entry
             .fanout
-            .attach(|subscribers, state| {
-                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
-            })
+            .attach(|subscribers, state| entry.register(subscribers, state, TEST_QUEUE_SIZE, Some))
             .expect("the entry takes monitors");
         end.notify_one();
         assert!(
@@ -5515,9 +5479,7 @@ mod tests {
         let entry = scripted_entry(&cache, "US:UNSERVED", start).await;
         let waiting = entry
             .fanout
-            .attach(|subscribers, state| {
-                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
-            })
+            .attach(|subscribers, state| entry.register(subscribers, state, TEST_QUEUE_SIZE, Some))
             .expect("the entry takes monitors");
         refuse.notify_one();
         assert_eq!(
@@ -5594,7 +5556,7 @@ mod tests {
         .await;
 
         let mut waiting =
-            Box::pin(cache.subscribe_raw("US:QUICK", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE));
+            Box::pin(cache.subscribe_raw("US:QUICK", None, FACT_BUDGET, TEST_QUEUE_SIZE));
         assert!(still_pending(&mut waiting).await);
         release.notify_one();
         let Subscribed {
@@ -5658,7 +5620,7 @@ mod tests {
         .await;
 
         let mut waiting =
-            Box::pin(cache.subscribe_raw("US:LOST", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE));
+            Box::pin(cache.subscribe_raw("US:LOST", None, FACT_BUDGET, TEST_QUEUE_SIZE));
         assert!(still_pending(&mut waiting).await);
         release.notify_one();
         let Subscribed {
@@ -5799,14 +5761,8 @@ mod tests {
         use fact_budget::FACT_BUDGET;
         let opens = Arc::new(AtomicUsize::new(0));
         let (cache, _server) = counted_cache(UpstreamOpen::RefuseFirst, opens.clone());
-        let rights_at = || 0;
-        let mut refused = Box::pin(cache.subscribe_raw(
-            "US:COUNTED",
-            None,
-            FACT_BUDGET,
-            rights_at,
-            TEST_QUEUE_SIZE,
-        ));
+        let mut refused =
+            Box::pin(cache.subscribe_raw("US:COUNTED", None, FACT_BUDGET, TEST_QUEUE_SIZE));
         assert!(still_pending(&mut refused).await);
         let first = cache
             .peek("US:COUNTED")
@@ -5821,7 +5777,7 @@ mod tests {
         .expect("the upstream refuses the first monitor");
 
         let _replacing = cache
-            .subscribe_raw("US:COUNTED", None, FACT_BUDGET, rights_at, TEST_QUEUE_SIZE)
+            .subscribe_raw("US:COUNTED", None, FACT_BUDGET, TEST_QUEUE_SIZE)
             .await
             .expect("the next monitor opens an upstream monitor of its own");
         let replacing = cache.peek("US:COUNTED").await.expect("its entry");
@@ -5834,7 +5790,7 @@ mod tests {
         assert!(Arc::ptr_eq(&cached, &replacing));
 
         let _sharing = cache
-            .subscribe_raw("US:COUNTED", None, FACT_BUDGET, rights_at, TEST_QUEUE_SIZE)
+            .subscribe_raw("US:COUNTED", None, FACT_BUDGET, TEST_QUEUE_SIZE)
             .await
             .expect("a third monitor is answered");
         assert_eq!(replacing.subscriber_count(), 2, "the third shares it");
@@ -5859,7 +5815,7 @@ mod tests {
             ..
         } = tokio::time::timeout(
             FACT_BUDGET,
-            cache.subscribe_raw("US:COUNTED", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE),
+            cache.subscribe_raw("US:COUNTED", None, FACT_BUDGET, TEST_QUEUE_SIZE),
         )
         .await
         .expect("the waiting monitor is answered")
@@ -5874,7 +5830,7 @@ mod tests {
 
         let entry = cache.peek("US:COUNTED").await.expect("its entry");
         let _sharing = cache
-            .subscribe_raw("US:COUNTED", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE)
+            .subscribe_raw("US:COUNTED", None, FACT_BUDGET, TEST_QUEUE_SIZE)
             .await
             .expect("the next monitor is answered");
         assert_eq!(entry.subscriber_count(), 2, "the next monitor shares it");
@@ -5896,7 +5852,6 @@ mod tests {
             "US:COUNTED",
             None,
             Duration::from_millis(50),
-            || 0,
             TEST_QUEUE_SIZE,
         );
         let mut impatient = Box::pin(impatient);
@@ -5916,7 +5871,7 @@ mod tests {
             .expect("on the entry it waited on");
         assert!(Arc::ptr_eq(&answered, &entry));
         let _sharing = cache
-            .subscribe_raw("US:COUNTED", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE)
+            .subscribe_raw("US:COUNTED", None, FACT_BUDGET, TEST_QUEUE_SIZE)
             .await
             .expect("the next monitor is answered");
         assert_eq!(entry.subscriber_count(), 1, "the next monitor shares it");
@@ -6083,7 +6038,7 @@ mod tests {
             let mut monitors = entry.fanout.publish.lock();
             monitors
                 .answered
-                .register(&entry.fanout.state.read(), || 0, 2, Some)
+                .register(&entry.fanout.state.read(), 2, Some)
                 .updates
         };
         for i in 1..=10 {
@@ -6118,8 +6073,8 @@ mod tests {
             drop_poke: parking_lot::Mutex::new(false),
         });
         assert_eq!(entry.subscriber_count(), 0);
-        let _r1 = entry.subscribe(|| 0);
-        let _r2 = entry.subscribe(|| 0);
+        let _r1 = entry.subscribe();
+        let _r2 = entry.subscribe();
         assert_eq!(entry.subscriber_count(), 2);
         assert!(*entry.drop_poke.lock(), "subscribe must poke");
     }
@@ -6153,7 +6108,7 @@ mod tests {
         // Subscribed, poke cleared to isolate: retained because a downstream
         // is listening.
         let subbed = Arc::new(make(false));
-        let _rx = subbed.subscribe(|| 0); // subscribe() also pokes…
+        let _rx = subbed.subscribe(); // subscribe() also pokes…
         *subbed.drop_poke.lock() = false; // …clear it to prove subscriber-only retention.
         assert_eq!(subbed.subscriber_count(), 1);
         assert!(
@@ -6189,14 +6144,14 @@ mod tests {
             ))
         };
         fanout.publish(sub, &desc, frame(1.0), ByteOrder::Little);
-        let mut rx = fanout.subscribe(|| 0).updates;
-        let mut rx_raw = fanout.subscribe_raw(|| 0).updates;
+        let mut rx = fanout.subscribe().updates;
+        let mut rx_raw = fanout.subscribe_raw().updates;
 
         fanout.step(sub, SetupInput::Disconnected);
         assert!(rx.try_recv().is_err(), "no decoded boundary on a loss");
         assert!(rx_raw.try_recv().is_err(), "no raw boundary on a loss");
         assert!(
-            fanout.subscribe(|| 0).seed.is_none(),
+            fanout.subscribe().seed.is_none(),
             "nothing is served as live after the loss"
         );
         fanout.step(sub, SetupInput::Connected(CircuitId(0)));
@@ -6249,8 +6204,8 @@ mod tests {
             seed,
             updates: mut rx,
             ..
-        } = fanout.subscribe(|| 0);
-        let mut rx_raw = fanout.subscribe_raw(|| 0).updates;
+        } = fanout.subscribe();
+        let mut rx_raw = fanout.subscribe_raw().updates;
         assert_eq!(
             seed.map(|s| s.value),
             Some(PvField::Scalar(ScalarValue::Byte(2))),
@@ -6266,7 +6221,7 @@ mod tests {
         assert!(raw.type_changed && raw.body_bytes.is_empty());
         assert_eq!(raw.byte_order, ByteOrder::Big);
         assert!(
-            fanout.subscribe(|| 0).seed.is_none(),
+            fanout.subscribe().seed.is_none(),
             "nothing is served as live after the end"
         );
     }
@@ -6278,8 +6233,8 @@ mod tests {
     fn a_subscription_ends_once() {
         let fanout = Fanout::new(Arc::default());
         let sub = fanout.open_subscription();
-        let mut rx = fanout.subscribe(|| 0).updates;
-        let mut rx_raw = fanout.subscribe_raw(|| 0).updates;
+        let mut rx = fanout.subscribe().updates;
+        let mut rx_raw = fanout.subscribe_raw().updates;
 
         fanout.step(sub, SetupInput::Disconnected);
         fanout.step(

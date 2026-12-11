@@ -1855,165 +1855,259 @@ fn compile_rule(source: &str) -> Result<Regex, regex::Error> {
     regex::bytes::RegexBuilder::new(source).build()
 }
 
-/// Translate a GNU basic-regular-expression (`re_syntax_options == 0`) pattern
-/// — ca-gateway's default `.pvlist` dialect — into the equivalent Rust `regex`
-/// (ERE/RE2) source.
+/// Translate a pattern in ca-gateway's dialect, GNU `re_compile_pattern`
+/// under the default `re_syntax_options` of 0, into regex crate source.
 ///
-/// Only the metacharacters whose meaning is INVERTED between the two dialects
-/// are rewritten; `*`, `+`, `?`, `.`, `^`, `$`, `\.`, `\*` and other escapes
-/// already mean the same thing in both and pass through verbatim:
-///
-/// - `\(` → `(`, `\)` → `)` (BRE group → RE2 group)
-/// - bare `(` → `\(`, `)` → `\)` (BRE literal paren → RE2 literal)
-/// - `\|` → `|` (BRE alternation → RE2 alternation)
-/// - bare `|` → `\|` (BRE literal bar → RE2 literal)
-/// - `{`, `}`, `\{`, `\}` → `\{`, `\}` (GNU syntax-0 has RE_INTERVALS off, so
-///   every brace form is literal; RE2 treats bare `{` as an interval, so it
-///   must be escaped to stay literal)
-///
-/// Inside a `[...]` bracket expression none of those inversions apply (parens,
-/// braces and bars are literal in both dialects), but GNU treats a backslash as
-/// an ordinary character there (RE_BACKSLASH_ESCAPE_IN_LISTS is off) while RE2
-/// treats it as an escape — so a literal `\` inside a list is emitted as `\\`.
-/// POSIX classes `[[:alpha:]]` are recognized so their inner `]` does not close
-/// the list early.
-///
-/// A `\1`..`\9` back-reference inside the *pattern* (a GNU feature RE2 cannot
-/// represent) is rejected with a clear diagnostic rather than silently
-/// mis-compiled. Alias-target backreferences are unaffected — those are
-/// expanded by [`AliasTarget`], not by the regex engine.
+/// There `\(` `\)` group and `\|` alternates, while `(` `)` `|` `{` `}`,
+/// `\{` `\}`, `\+` and `\?` are the characters themselves. `*`, `+` and `?`
+/// repeat, except first in the pattern, a group or an alternative, or after
+/// an anchor, where each is the character. `^` anchors only first there and
+/// `$` only last, each also at a newline, as `re_compile_pattern` sets
+/// `newline_anchor`. GNU's escapes are `\w` `\W` `\s` `\S` and the anchors
+/// `\b` `\B` `\<` `\>` `` \` `` `\'`; any other escaped character is the
+/// character, so `\d` is `d`. A bracket is a set of bytes
+/// ([`translate_bracket_expr`]), and a repeat of a repeat repeats it whole.
+/// A `\)` closing no group is refused, and so is a `\1`–`\9`
+/// back-reference, which has no regex crate equivalent.
 fn translate_gnu_bre_to_rust(pat: &[u8]) -> Result<String, String> {
-    let bytes = pat;
     let mut out = String::with_capacity(pat.len() + 8);
+    let mut open = Vec::new();
+    let mut prev = BreToken::Start;
     let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        match c {
-            b'\\' => {
-                if i + 1 >= bytes.len() {
-                    // Trailing backslash: GNU errors; emit a literal backslash
-                    // so RE2 does not choke on a dangling escape.
-                    out.push_str("\\\\");
-                    i += 1;
-                    continue;
-                }
-                let n = bytes[i + 1];
-                match n {
-                    b'(' => out.push('('),
-                    b')' => out.push(')'),
-                    b'|' => out.push('|'),
-                    b'{' => out.push_str("\\{"),
-                    b'}' => out.push_str("\\}"),
+    while i < pat.len() {
+        let (c, at) = (pat[i], out.len());
+        i += 1;
+        prev = match (c, prev) {
+            (b'\\', _) => {
+                let escaped = *pat.get(i).ok_or("trailing backslash")?;
+                i += 1;
+                match escaped {
+                    b'(' => {
+                        open.push(at);
+                        out.push('(');
+                        BreToken::Start
+                    }
+                    b'|' => {
+                        out.push('|');
+                        BreToken::Start
+                    }
+                    b')' => {
+                        let group = open.pop().ok_or("unmatched \\)")?;
+                        out.push(')');
+                        BreToken::Atom(group)
+                    }
                     b'1'..=b'9' => {
                         return Err(format!(
                             "GNU back-reference '\\{}' in a pattern is unsupported by the Rust \
                              regex engine; rewrite the rule without an in-pattern backreference \
                              (alias-target backreferences in the ALIAS target are still supported)",
-                            n as char
+                            char::from(escaped)
                         ));
                     }
-                    // Every other escape (\., \*, \\, \w, \s, …) means the same
-                    // in both dialects — copy it through unchanged.
-                    // An escaped non-ASCII byte is that byte.
-                    other if !other.is_ascii() => push_byte(&mut out, other),
-                    other => {
+                    b'w' | b'W' | b's' | b'S' => {
                         out.push('\\');
-                        out.push(other as char);
+                        out.push(char::from(escaped));
+                        BreToken::Atom(at)
+                    }
+                    b'`' => {
+                        out.push_str(r"\A");
+                        BreToken::Anchor
+                    }
+                    b'\'' => {
+                        out.push_str(r"\z");
+                        BreToken::Anchor
+                    }
+                    b'b' | b'B' | b'<' | b'>' => {
+                        out.push('\\');
+                        out.push(char::from(escaped));
+                        BreToken::Anchor
+                    }
+                    other => {
+                        push_literal(&mut out, other);
+                        BreToken::Atom(at)
                     }
                 }
-                i += 2;
             }
-            b'(' => {
-                out.push_str("\\(");
-                i += 1;
+            (b'*' | b'+' | b'?', BreToken::Start | BreToken::Anchor) => {
+                push_literal(&mut out, c);
+                BreToken::Atom(at)
             }
-            b')' => {
-                out.push_str("\\)");
-                i += 1;
+            (b'*' | b'+' | b'?', BreToken::Atom(atom)) => {
+                out.push(char::from(c));
+                BreToken::Repeated(atom)
             }
-            b'|' => {
-                out.push_str("\\|");
-                i += 1;
+            (b'*' | b'+' | b'?', BreToken::Repeated(atom)) => {
+                out.insert_str(atom, "(?:");
+                out.push(')');
+                out.push(char::from(c));
+                BreToken::Repeated(atom)
             }
-            b'{' => {
-                out.push_str("\\{");
-                i += 1;
+            (b'^', BreToken::Start) => {
+                out.push_str("(?m:^)");
+                BreToken::Anchor
             }
-            b'}' => {
-                out.push_str("\\}");
-                i += 1;
+            (b'$', _) if ends_expression(&pat[i..]) => {
+                out.push_str("(?m:$)");
+                BreToken::Anchor
             }
-            b'[' => {
-                i = translate_bracket_expr(bytes, i, &mut out);
+            (b'.', _) => {
+                out.push('.');
+                BreToken::Atom(at)
             }
-            _ => {
-                push_byte(&mut out, c);
-                i += 1;
+            (b'[', _) => {
+                i = translate_bracket_expr(pat, i, &mut out)?;
+                BreToken::Atom(at)
             }
-        }
+            (other, _) => {
+                push_literal(&mut out, other);
+                BreToken::Atom(at)
+            }
+        };
+    }
+    if !open.is_empty() {
+        return Err("unmatched \\(".into());
     }
     Ok(out)
 }
 
-/// Copy a `[...]` bracket expression starting at `bytes[start] == b'['`,
-/// applying the GNU→RE2 list rules (literal `\` → `\\`, POSIX-class passthrough,
-/// leading `^`/`]` handling). Returns the index just past the closing `]`, or
-/// past the unterminated tail (so the surrounding `Regex::new` reports the
-/// missing-bracket error, matching GNU's own compile failure).
-fn translate_bracket_expr(bytes: &[u8], start: usize, out: &mut String) -> usize {
-    out.push('[');
-    let mut i = start + 1;
-    // Optional negation.
-    if i < bytes.len() && bytes[i] == b'^' {
-        out.push('^');
-        i += 1;
-    }
-    // A `]` immediately here is a literal member, not the terminator.
-    if i < bytes.len() && bytes[i] == b']' {
-        out.push(']');
-        i += 1;
-    }
-    while i < bytes.len() {
-        match bytes[i] {
-            b']' => {
-                out.push(']');
-                return i + 1;
-            }
-            b'[' if i + 1 < bytes.len() && bytes[i + 1] == b':' => {
-                // POSIX class [:name:] — copy through to the closing ":]".
-                out.push_str("[:");
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b':' && bytes[i + 1] == b']') {
-                    push_byte(out, bytes[i]);
-                    i += 1;
-                }
-                if i + 1 < bytes.len() {
-                    out.push_str(":]");
-                    i += 2;
-                }
-            }
-            b'\\' => {
-                // GNU: backslash is an ordinary list member. RE2: it escapes,
-                // so emit a literal backslash as `\\`.
-                out.push_str("\\\\");
-                i += 1;
-            }
-            other => {
-                push_byte(out, other);
-                i += 1;
-            }
-        }
-    }
-    i
+/// The last token [`translate_gnu_bre_to_rust`] read, which decides what a
+/// repeat operator or `^` after it is.
+#[derive(Clone, Copy)]
+enum BreToken {
+    /// The start of the pattern, a group or an alternative.
+    Start,
+    Anchor,
+    /// An atom, at this offset of the regex source.
+    Atom(usize),
+    /// A repeat of the atom at this offset, which a further repeat repeats
+    /// whole, as the regex crate would read `+?` as a lazy `+`.
+    Repeated(usize),
 }
 
-/// A pattern byte in the regex source: a non-ASCII byte is spelled `\xHH`,
-/// which the non-Unicode engine matches as that one byte.
-fn push_byte(out: &mut String, b: u8) {
-    if b.is_ascii() {
-        out.push(b as char);
+/// Whether `rest` follows the last character of the pattern, a group or an
+/// alternative.
+fn ends_expression(rest: &[u8]) -> bool {
+    rest.is_empty() || rest.starts_with(br"\)") || rest.starts_with(br"\|")
+}
+
+/// A GNU bracket expression, `bytes[start]` just past its `[`, as a class of
+/// the bytes it matches; the index past its `]`. Its members are bytes,
+/// ranges of them in byte order (empty when reversed), and `[.c.]` or
+/// `[=c=]` naming the byte `c` ([`BracketMember`]); a backslash is a member, and `[:` is no
+/// class, as `RE_CHAR_CLASSES` is off. `^` first negates it, newline
+/// included, a `]` first is a member, and a `-` is one only first, last or
+/// ending a range.
+fn translate_bracket_expr(bytes: &[u8], start: usize, out: &mut String) -> Result<usize, String> {
+    let mut i = start;
+    let negate = bytes.get(i) == Some(&b'^');
+    if negate {
+        i += 1;
+    }
+    let mut members = [negate; 256];
+    let mut first = true;
+    loop {
+        match (bytes.get(i), bytes.get(i + 1)) {
+            (None, _) => return Err("unmatched [".into()),
+            (Some(b']'), _) if !first => break,
+            (Some(b'-'), Some(next)) if !first && *next != b']' => {
+                return Err("invalid range end".into());
+            }
+            _ => first = false,
+        }
+        let (lo, next) = bracket_member(bytes, i)?;
+        i = next;
+        let hi = match bytes.get(i..i + 2) {
+            Some([b'-', end]) if *end != b']' => {
+                let (hi, next) = bracket_member(bytes, i + 1)?;
+                if lo.equivalence || hi.equivalence {
+                    return Err("invalid range end".into());
+                }
+                i = next;
+                hi
+            }
+            _ => lo,
+        };
+        let (lo, hi) = (lo.byte, hi.byte);
+        for b in lo..=hi {
+            members[usize::from(b)] = !negate;
+        }
+    }
+    let mut class = String::new();
+    let mut b = 0;
+    while b < members.len() {
+        if !members[b] {
+            b += 1;
+            continue;
+        }
+        let lo = b;
+        while b < members.len() && members[b] {
+            b += 1;
+        }
+        push_class_byte(&mut class, lo);
+        if b - 1 > lo {
+            class.push('-');
+            push_class_byte(&mut class, b - 1);
+        }
+    }
+    if class.is_empty() {
+        out.push_str(r"[^\x00-\xFF]");
     } else {
-        out.push_str(&format!("\\x{b:02X}"));
+        out.push('[');
+        out.push_str(&class);
+        out.push(']');
+    }
+    Ok(i + 1)
+}
+
+/// A bracket member: a byte, which `[.c.]` names too, or an equivalence
+/// class `[=c=]`, which holds the one byte `c` but ends no range.
+#[derive(Clone, Copy)]
+struct BracketMember {
+    byte: u8,
+    equivalence: bool,
+}
+
+/// The bracket member at `bytes[i]`, and the index past it.
+fn bracket_member(bytes: &[u8], i: usize) -> Result<(BracketMember, usize), String> {
+    match (bytes.get(i..i + 2), bytes.get(i + 2..i + 5)) {
+        (Some([b'[', open @ (b'.' | b'=')]), named) => match named {
+            Some([c, close, b']']) if close == open => {
+                let member = BracketMember {
+                    byte: *c,
+                    equivalence: *open == b'=',
+                };
+                Ok((member, i + 5))
+            }
+            _ => Err("invalid collation character".into()),
+        },
+        _ => {
+            let member = BracketMember {
+                byte: bytes[i],
+                equivalence: false,
+            };
+            Ok((member, i + 1))
+        }
+    }
+}
+
+fn push_class_byte(class: &mut String, b: usize) {
+    match u8::try_from(b) {
+        Ok(b) if b.is_ascii_alphanumeric() => class.push(char::from(b)),
+        _ => class.push_str(&format!("\\x{b:02X}")),
+    }
+}
+
+/// A pattern byte matched as itself: a regex crate metacharacter escaped,
+/// and a byte that is not printable ASCII spelled `\xHH`, which the
+/// non-Unicode engine matches as that one byte.
+fn push_literal(out: &mut String, b: u8) {
+    match char::from(b) {
+        c if c.is_ascii_graphic() && regex_syntax::is_meta_character(c) => {
+            out.push('\\');
+            out.push(c);
+        }
+        c if c.is_ascii_graphic() => out.push(c),
+        _ => out.push_str(&format!("\\x{b:02X}")),
     }
 }
 
@@ -3159,6 +3253,69 @@ mod tests {
         assert!(list.match_name("foo").is_some());
         assert!(list.match_name("foobar").is_none());
         assert!(list.match_name("xfoo").is_none());
+    }
+
+    /// ca-gateway's patterns as glibc's `re_compile_pattern` reads them under
+    /// `re_syntax_options` 0, each answer probed against glibc.
+    #[test]
+    fn ca_patterns_read_as_gnu_regcomp_syntax_0() {
+        let served: [(&str, &[u8], bool); 33] = [
+            ("*SECRET", b"*SECRET", true),
+            ("*SECRET", b"SECRET", false),
+            (r"\(*a\)", b"*a", true),
+            (r"a\|*b", b"*b", true),
+            ("^*a", b"*a", true),
+            ("+a", b"+a", true),
+            ("+a", b"a", false),
+            (r"\`?\w", b"?a", true),
+            (r"\`?\w", b"a", false),
+            ("A^B", b"A^B", true),
+            ("A^B", b"AB", false),
+            ("a$b", b"a$b", true),
+            (r"x\(^a\)", b"x^a", false),
+            ("a$$", b"a$", true),
+            ("^^a", b"^a", true),
+            (r"\(a$\)[^x]b", b"a\nb", true),
+            (r"S:\d", b"S:d", true),
+            (r"S:\d", b"S:5", false),
+            (r"\n", b"n", true),
+            ("[[:digit:]]", b"d]", true),
+            ("[[:digit:]]", b"5]", false),
+            ("[a&&b]", b"&", true),
+            ("[a[b]", b"[", true),
+            (r"[a\]", b"\\", true),
+            ("[[.a.]]", b"a", true),
+            ("[[.a.]]", b".", false),
+            (r"x.*\|a+?", b"a", true),
+            (r"x.*\|a+?", b"a+", false),
+            ("a**", b"aaa", true),
+            ("caf.", b"caf\xe9", true),
+            (r"a\{2\}", b"a{2}", true),
+            ("a|b", b"a|b", true),
+            ("a|b", b"a", false),
+        ];
+        for (pattern, name, want) in served {
+            let list = parse_ca(format!("{pattern} ALLOW")).unwrap();
+            assert_eq!(list.entries.len(), 1, "{pattern} loads");
+            assert_eq!(
+                list.match_name(name).is_some(),
+                want,
+                "{pattern} on {name:?}"
+            );
+        }
+        for refused in [
+            r"abc\",
+            r"\)\|\(",
+            r"a\(b",
+            "[[=b=]-c]",
+            "[a-c-e]",
+            "[[.space.]]",
+        ] {
+            assert!(
+                ca_rule(format!("{refused} ALLOW").as_bytes()).is_err(),
+                "{refused}"
+            );
+        }
     }
 
     #[test]

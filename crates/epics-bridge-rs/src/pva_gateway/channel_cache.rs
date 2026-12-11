@@ -2654,6 +2654,12 @@ impl ChannelCache {
             || entries.evict_opening(&self.downstream, deferred)
     }
 
+    fn client_closed(&self) -> bool {
+        std::pin::pin!(self.client.closed())
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .is_ready()
+    }
+
     /// Whether [`Self::make_room`] would free a slot, evicting nothing: a pass
     /// that has no new channel to place yet leaves the eviction to the pass
     /// that places one, by when the cache may have room of its own.
@@ -2666,8 +2672,14 @@ impl ChannelCache {
     /// opened outside the lock, its open started, and only then placed
     /// ([`Self::place_hold`]), as p4p builds a new upstream outside its lock
     /// and only emplaces it under it (`pvxs_gw.cpp:855-870`): every hold an
-    /// asker finds in the cache is already opening.
+    /// asker finds in the cache is already opening. A closed client opens
+    /// none.
     fn hold(&self, pv_name: &str) -> GwResult<Arc<HoldLink>> {
+        if self.client_closed() {
+            return Err(GwError::Upstream(epics_pva_rs::PvaError::Protocol(
+                "context closed".into(),
+            )));
+        }
         let mut fresh = None;
         loop {
             let placed = self.locked(|entries, deferred| {
@@ -6390,9 +6402,9 @@ mod tests {
     }
 
     /// Closing the upstream client ends a hold, whether it is connected or
-    /// still retrying a refused upstream: its channel stops, the next ask
-    /// replaces it, and an admission waiting on it returns at once instead of
-    /// waiting out its window.
+    /// still retrying a refused upstream: its channel stops, the next ask is
+    /// refused without opening another, and an admission waiting on it
+    /// returns at once instead of waiting out its window.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "current_thread")]
     async fn a_hold_ends_once_its_client_is_closed() {
@@ -6427,7 +6439,7 @@ mod tests {
             );
             link
         }
-        async fn replaced(cache: &ChannelCache, pv_name: &str, ended: &Arc<HoldLink>) {
+        async fn opens_no_other(cache: &ChannelCache, pv_name: &str, ended: &Arc<HoldLink>) {
             assert!(
                 cache
                     .admit_connection(pv_name, Duration::ZERO)
@@ -6436,7 +6448,10 @@ mod tests {
             );
             let entries = cache.entries.lock();
             let hold = entries.channels[pv_name].upstream.as_ref().expect("held");
-            assert!(!Arc::ptr_eq(&hold.link, ended), "the ended hold was kept");
+            assert!(
+                Arc::ptr_eq(&hold.link, ended),
+                "a closed client opened a hold"
+            );
         }
 
         let pv = SharedPV::new();
@@ -6477,7 +6492,7 @@ mod tests {
             !matches!(down, Link::Ended),
             "its link stays open while it is held"
         );
-        replaced(&cache, "US:HELD", &link).await;
+        opens_no_other(&cache, "US:HELD", &link).await;
         drop((cache, server));
 
         let refused = std::net::TcpListener::bind("127.0.0.1:0")
@@ -6505,7 +6520,7 @@ mod tests {
             "admitted {admitted:?}"
         );
         let link = ends(&cache, "US:REFUSED").await;
-        replaced(&cache, "US:REFUSED", &link).await;
+        opens_no_other(&cache, "US:REFUSED", &link).await;
     }
 
     /// An admission waiting on a hold returns once the hold is dropped, rather
@@ -6589,6 +6604,29 @@ mod tests {
                 "{name}'s open did not run"
             );
         }
+    }
+
+    /// A search after the gateway's client closed holds nothing and offers
+    /// nothing, however often the name is searched.
+    #[epics_base_rs::epics_test]
+    async fn a_closed_client_opens_no_hold() {
+        let client = Arc::new(PvaClient::builder().build());
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::clone(&client),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        client.close();
+        for _ in 0..3 {
+            assert!(!cache.searched("US:CLOSED"));
+        }
+        let entries = cache.entries.lock();
+        assert!(!entries.channels.contains_key("US:CLOSED"));
+        assert!(
+            entries.opening.is_empty(),
+            "{} offers",
+            entries.opening.len()
+        );
     }
 
     /// A hold an asker finds stays poked from the moment it is found: a sweep

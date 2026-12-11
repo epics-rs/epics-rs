@@ -1035,7 +1035,8 @@ impl GatewayServer {
 
             // Resolve through pvlist (alias or allow check)
             let admitted_on = self.pvlist.load_full();
-            let Some(m) = admitted_on.match_name(name) else {
+            let admitted = self.matching.match_name(admitted_on.clone(), name, None);
+            let Some(m) = admitted.await else {
                 continue; // Denied or not in list
             };
 
@@ -1843,6 +1844,68 @@ mod tests {
         .unwrap()
     }
 
+    /// Run `work` with `lane` held until a match of its waits there behind
+    /// the `behind` waiting already, so it ends only if it matches on the
+    /// lane and not on the runtime thread running it.
+    #[cfg(tokio_backend)]
+    async fn past_the_lane<T>(
+        lane: crate::match_lane::Held,
+        behind: usize,
+        work: impl std::future::Future<Output = T>,
+    ) -> T {
+        let release = async move {
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+                while lane.waiting() <= behind {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the work's match reached the lane");
+        };
+        tokio::join!(work, release).0
+    }
+
+    /// A reload matches the cached names on the pvlist's match lane, as a
+    /// search does, so a long walk holds no runtime thread.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_reload_matches_the_cached_names_on_the_match_lane() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let server = gateway_caching("PV.* ALLOW\n", &["PV:x"]).await;
+        let lane = MatchLane::ca_gateway().hold();
+        let out = past_the_lane(lane, 0, reload(&server, "PV.* ALLOW\n")).await;
+        assert!(out.contains("(0 PVs pruned)"), "{out}");
+    }
+
+    /// The PV report matches the cached names on the pvlist's match lane.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn the_pv_report_matches_the_cached_names_on_the_match_lane() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let server = gateway_caching("PV.* ALLOW Group 1\n", &["PV:x"]).await;
+        let handler = CommandHandler::new(
+            server.cache.clone(),
+            server.pvlist.clone(),
+            server.access.clone(),
+            None,
+            None,
+        )
+        .with_upstream(server.upstream.clone());
+        let lane = MatchLane::ca_gateway().hold();
+        let report = past_the_lane(
+            lane,
+            0,
+            handler.dispatch(crate::ca_gateway::command::GatewayCommand::ReportSummary),
+        )
+        .await
+        .unwrap();
+        assert!(report.contains("PV:x asg=Group level=1"), "{report}");
+    }
+
     /// A reloaded list decides every name afresh: names the old list had
     /// decided to admit are refused once a reload denies them, a cached PV
     /// the reload keeps for other hosts as well as a name not yet cached.
@@ -1895,9 +1958,8 @@ mod tests {
         })
         .await
         .expect("the match reached the lane");
-        let out = reload(&server, "PV.* ALLOW\nPV:x DENY\n").await;
+        let out = past_the_lane(lane, 1, reload(&server, "PV.* ALLOW\nPV:x DENY\n")).await;
         assert!(out.contains("(1 PVs pruned)"), "{out}");
-        drop(lane);
         assert!(
             create.await.unwrap().is_none(),
             "handed out a PV the reload pruned"
@@ -1911,8 +1973,9 @@ mod tests {
         );
     }
 
-    /// A request made after a reload matches on the new list, though a
-    /// request for the same name and host still matches on the old one.
+    /// A request made once a reload stored its list matches on the new one,
+    /// though a request for the same name and host still matches on the
+    /// old one.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn a_request_after_a_reload_never_joins_a_match_on_the_old_list() {
@@ -1935,17 +1998,30 @@ mod tests {
         })
         .await
         .expect("the first match reached the lane");
-        reload(&server, "PV.* ALLOW\nPV:x DENY FROM 192.0.2.5\n").await;
-        let after = asking();
-        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
-            while !after.is_finished() && lane.waiting() < 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the request made after the reload waits on the old list's match");
-        drop(lane);
-        assert!(!after.await.unwrap(), "answered from the old list");
+        let asked = async {
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+                while lane.waiting() < 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the reload's match reached the lane");
+            let after = asking();
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+                while !after.is_finished() && lane.waiting() < 3 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the request made after the reload waits on the old list's match");
+            drop(lane);
+            after.await.unwrap()
+        };
+        let (_, answered) = tokio::join!(
+            reload(&server, "PV.* ALLOW\nPV:x DENY FROM 192.0.2.5\n"),
+            asked
+        );
+        assert!(!answered, "answered from the old list");
         before.await.unwrap();
     }
 
@@ -2505,6 +2581,24 @@ mod tests {
         until_serving(&gw, "GW:a", 1.0, false).await;
     }
 
+    /// A preload matches its names on the pvlist's match lane.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_preload_matches_its_names_on_the_match_lane() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (mut gw, _upstream) =
+            gateway_over(&[("GW:a", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+        let dir = tempfile::tempdir().expect("temp");
+        let preload = dir.path().join("preload");
+        std::fs::write(&preload, "GW:a\n").expect("preload file");
+        gw.config.preload_path = Some(preload);
+        let lane = MatchLane::ca_gateway().hold();
+        let preloaded = past_the_lane(lane, 0, gw.preload_pvs()).await;
+        assert_eq!(preloaded.ok(), Some(1));
+    }
+
     /// A put through an alias is refused by a `DENY FROM` on the name the
     /// client opened, as its search and create are, and not by one on the
     /// upstream name the alias maps to.
@@ -2602,8 +2696,8 @@ mod tests {
         drop(admitting);
         let conforming = MatchLane::ca_gateway().hold();
         until_waiting(&conforming, "the subscribed search's re-match").await;
-        reload(&gw, "GW:.* ALLOW\nGW:present ALLOW Second 1\n").await;
-        drop(conforming);
+        let second = reload(&gw, "GW:.* ALLOW\nGW:present ALLOW Second 1\n");
+        past_the_lane(conforming, 1, second).await;
 
         assert!(search.await.unwrap());
         assert_eq!(

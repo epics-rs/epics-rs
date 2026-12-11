@@ -21,6 +21,8 @@ use arc_swap::ArcSwap;
 use tokio::sync::RwLock;
 
 use crate::error::BridgeResult;
+#[cfg(tokio_backend)]
+use crate::match_lane::MatchLane;
 
 use super::access::{AccessConfig, AccessSlot};
 use super::cache::PvCache;
@@ -312,18 +314,17 @@ impl CommandHandler {
     /// matched rule, re-derived here as the report is built).
     async fn collect_pv_report(&self) -> Vec<PvReportEntry> {
         let pvlist = self.pvlist.load();
-        let cache = self.cache.read().await;
-        let mut out = Vec::with_capacity(cache.len());
-        for name in cache.names() {
-            let entry_arc = match cache.get(&name) {
-                Some(e) => e,
-                None => continue,
-            };
-            let entry = entry_arc.read().await;
-            let (asg, asl, resolved_name) = match pvlist.match_name(&name) {
-                Some(m) => (m.asg.clone(), m.asl, Some(m.resolved_name.to_string())),
+        let entries = self.cache.read().await.entries();
+        let mut out = Vec::with_capacity(entries.len());
+        for (name, entry) in entries {
+            let admitted = MatchLane::ca_gateway()
+                .match_name(pvlist.clone(), &name, None)
+                .await;
+            let (asg, asl, resolved_name) = match admitted {
+                Some(m) => (m.asg, m.asl, Some(m.resolved_name.to_string())),
                 None => (None, super::PVLIST_SYNTAX.default_asl, None),
             };
+            let entry = entry.read().await;
             out.push(PvReportEntry {
                 name: entry.name.to_string(),
                 state: entry.state(),

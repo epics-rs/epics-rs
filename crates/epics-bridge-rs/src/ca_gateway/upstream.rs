@@ -2879,7 +2879,10 @@ impl UpstreamManager {
             self.write_env.pvlist.store(pvlist.clone());
             let cached = self.cache.read().await.names();
             for name in cached {
-                match self.conform(&name, pvlist.match_name(&name)).await {
+                let admitted = MatchLane::ca_gateway()
+                    .match_name(pvlist.clone(), &name, None)
+                    .await;
+                match self.conform(&name, admitted).await {
                     Conformed::Pruned { ended } => reloaded.pruned += usize::from(ended),
                     Conformed::Kept { access: change, .. } => {
                         access = AccessChange::fold(access, change);

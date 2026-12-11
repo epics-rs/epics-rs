@@ -1334,6 +1334,12 @@ impl PvTask {
         let Some(dead) = self.retired.clone() else {
             return;
         };
+        let shadow = dead
+            .respawn(shadow_pv(self.name.clone(), None, channel))
+            .pending();
+        let Some(pv) = self.register(shadow).await else {
+            return;
+        };
         // `life()`'s state change (gatePv.cc:536), ahead of the get and the
         // monitors.
         {
@@ -1342,12 +1348,6 @@ impl PvTask {
                 entry.life();
             }
         }
-        let shadow = dead
-            .respawn(shadow_pv(self.name.clone(), None, channel))
-            .pending();
-        let Some(pv) = self.register(shadow).await else {
-            return;
-        };
         self.life.register(pv);
         self.activate(channel).await;
     }
@@ -7787,6 +7787,64 @@ ASG(NewGroup) {
         task.revive(&channel).await;
         assert!(db.find_pv(name).is_some(), "the revival registers its PV");
         assert_eq!(task.entry.read().await.event_count, 0, "after the revival");
+        mgr.shutdown().await;
+    }
+
+    /// A revival whose PV cannot be registered, its name taken, leaves the
+    /// entry disconnected: the name is not served, so neither the reports
+    /// nor the reaper may take it for a connected one.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_revival_that_registers_no_pv_stays_disconnected() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let name = "TAKEN:pv";
+        let server = CaServer::builder()
+            .port(0)
+            .pv(name, EpicsValue::Double(1.0))
+            .build()
+            .await
+            .expect("CA server");
+        pin_env(server.udp_port());
+        tokio::spawn(async move { server.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mgr = pinned_manager_full(
+            db.clone(),
+            cache.clone(),
+            CacheMode::Cached,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+        let channel = Arc::new(mgr.client.create_channel(name));
+        channel
+            .wait_connected(fact_budget::FACT_BUDGET)
+            .await
+            .expect("upstream connects");
+        let pv = db
+            .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
+            .await
+            .expect("shadow PV");
+        let mut task = played_task(
+            Arc::downgrade(&channel),
+            name,
+            cache,
+            db.clone(),
+            ShadowLife::Alive(0, pv),
+            Follower::new(true, None, None),
+            Follower::new(true, None, None),
+        )
+        .await;
+        task.death().await;
+        db.add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(9.0)))
+            .await
+            .expect("another PV takes the name");
+        task.revive(&channel).await;
+        assert_eq!(
+            task.entry.read().await.upstream(),
+            UpstreamState::Disconnect
+        );
         mgr.shutdown().await;
     }
 

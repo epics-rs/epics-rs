@@ -411,7 +411,10 @@ enum Searched<'a> {
 /// A source's searches on its [`SearchLane`]: the pvlist's match of the
 /// name, then the hold of the upstream channel the match admits, as the
 /// requester's next SEARCH would make it, in the order p4p's `testChannel`
-/// matches and then tests (`p4p/gw.py:370-380`).
+/// matches and then tests (`p4p/gw.py:370-380`). The hold is made by a task
+/// on the cache's reactor, never on the lane's thread: a thread the busy
+/// workers can keep off the CPU must not hold the lock every admission and
+/// monitor attach waits on.
 struct LaneHold {
     policy: Arc<SourcePolicy>,
     cache: Arc<ChannelCache>,
@@ -431,8 +434,14 @@ impl LaneSearch for LaneHold {
         if let Some(list) = self.policy.pvlist.load_full() {
             list.match_name_for_host(name, host);
         }
-        if let Searched::Upstream(upstream) = self.policy.searched(name, host) {
-            self.cache.searched(&upstream);
+        if let Searched::Upstream(_) = self.policy.searched(name, host) {
+            let (policy, cache) = (Arc::clone(&self.policy), Arc::clone(&self.cache));
+            let (name, host) = (name.to_vec(), host.clone());
+            self.cache.reactor().spawn(async move {
+                if let Searched::Upstream(upstream) = policy.searched(&name, &host) {
+                    cache.searched(&upstream);
+                }
+            });
         }
     }
 }
@@ -2991,7 +3000,6 @@ ASG(LOCKED) {
 
     /// The server's SEARCH answer for `name` from `requester`, the work it
     /// leaves run on this test's reactor.
-    #[cfg(tokio_backend)]
     fn claimed(src: &GatewayChannelSource, name: &[u8], requester: SocketAddr) -> bool {
         let reactor = crate::test_reactor();
         src.claims(name, &SearchContext::new(requester, &reactor))
@@ -3403,6 +3411,56 @@ ASG(LOCKED) {
             second.has_pv_checked(b"US:A", ctx).await,
             "the CREATE is admitted"
         );
+    }
+
+    /// The lane never takes the cache's lock: with the lock held elsewhere it
+    /// matches a name its pvlist admits and then the next one, and each
+    /// name's hold is made once the lock is free.
+    #[epics_base_rs::epics_test]
+    async fn the_lane_matches_while_the_cache_lock_is_held_elsewhere() {
+        let unserved = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let client = PvaClient::builder()
+            .server_addr(unserved)
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        let src = GatewayChannelSource::new(ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(client),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        ));
+        let list = pvlist("US:.* ALLOW\n").unwrap();
+        src.set_pvlist(Some(list.clone()));
+        let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
+        let host = PolicyHost::from_peer(peer);
+        let names = [&b"US:A"[..], b"US:B"];
+        {
+            let _locked = src.cache.lock_for_test();
+            let deadline =
+                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            for name in names {
+                assert!(!claimed(&src, name, peer));
+                while list.decided(name, Some(&host)).is_none() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the lane waited on the cache's lock"
+                    );
+                    std::thread::yield_now();
+                }
+            }
+        }
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while ["US:A", "US:B"]
+                .iter()
+                .any(|name| src.cache.held_up(name).is_none())
+            {
+                epics_base_rs::runtime::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the lane's matches left their holds");
     }
 
     /// A flood of SEARCHes for names the pvlist has not decided, filling

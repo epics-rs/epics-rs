@@ -2995,12 +2995,18 @@ impl ChannelCache {
 
     /// Test-only: whether `upstream`'s live hold is connected, without
     /// poking it; `None` while none is held.
-    #[cfg(all(test, tokio_backend))]
+    #[cfg(test)]
     pub(crate) fn held_up(&self, upstream: &str) -> Option<bool> {
         let c = self.downstream.0.lock();
         c.links
             .get(upstream)
             .map(|link| matches!(link.get(), Link::Up))
+    }
+
+    /// Test-only: the cache's lock, held until the guard drops.
+    #[cfg(test)]
+    pub(crate) fn lock_for_test(&self) -> impl Sized + '_ {
+        self.entries.lock()
     }
 
     /// Test-only: `pv_name`'s held upstream disconnects.

@@ -85,8 +85,9 @@ pub struct UpstreamEntry {
     /// The cached value and both fan-out streams, shared with the monitor
     /// task so it can publish without a reference to the entry.
     fanout: Arc<Fanout>,
-    /// Background upstream monitor task. Aborted on entry drop.
-    _monitor_task: AbortOnDrop,
+    /// Background upstream monitor task, spawned once the entry is placed
+    /// ([`Unplaced`]). Aborted on entry drop.
+    monitor_task: OnceLock<AbortOnDrop>,
     /// Sticky "recently used" bit, lowered by the cleanup tick.
     drop_poke: parking_lot::Mutex<bool>,
 }
@@ -1752,14 +1753,17 @@ impl Entries {
 
 /// What a pass under the cache's lock leaves for once it is released
 /// ([`ChannelCache::locked`]): what it took out of the cache, or did not
-/// place, to drop, and the monitor tasks owed a wake. Nothing under the lock
-/// wakes another thread, which could preempt the holder while every
-/// admission and attach waits on the lock, as p4p disposes of its sweep's
-/// trash and of an upstream that lost the race to be placed after unlock
+/// place, to drop, the monitor tasks of the variants it placed, to spawn,
+/// and the monitor tasks owed a wake. Nothing under the lock wakes another
+/// thread, which could preempt the holder while every admission and attach
+/// waits on the lock, as p4p disposes of its sweep's trash and of an
+/// upstream that lost the race to be placed after unlock
 /// (`pvxs_gw.cpp:855-870`, `:905-936`).
 #[derive(Default)]
 struct Deferred {
     monitors: Vec<Arc<UpstreamEntry>>,
+    spares: Vec<Unplaced>,
+    starts: Vec<Unplaced>,
     holds: Vec<UpstreamHold>,
     wakes: Vec<Arc<Fanout>>,
 }
@@ -1770,17 +1774,32 @@ impl Deferred {
         self.holds.extend(channel.upstream);
     }
 
-    fn run(self) {
+    fn run(self, reactor: &Reactor) {
         let Self {
             monitors,
+            spares,
+            starts,
             holds,
             wakes,
         } = self;
-        drop((monitors, holds));
+        drop((monitors, spares, holds));
+        for Unplaced { entry, task } in starts {
+            let task = spawn_unlocked(reactor, task);
+            let _ = entry.monitor_task.set(AbortOnDrop(task.abort_handle()));
+        }
         for fanout in wakes {
             fanout.wake();
         }
     }
+}
+
+/// A new monitor variant whose upstream monitor task is not spawned yet:
+/// only the one a pass places starts ([`Deferred::run`]), so lookups racing
+/// to place it open one upstream subscription between them, as p4p opens
+/// one per upstream (`pvxs_gw.cpp:671-700`).
+struct Unplaced {
+    entry: Arc<UpstreamEntry>,
+    task: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
 /// A new upstream monitor task until it first runs. Lost unrun, its spawn
@@ -2493,9 +2512,9 @@ impl ChannelCache {
     /// the answer, through every subscription a [`Setup::Retrying`] fan-out
     /// opens meanwhile, and errs with the last refusal if its wait ends first.
     ///
-    /// Concurrency: spawn-and-insert happens under the same lock, so
-    /// two concurrent lookups for the same key cannot each spawn an
-    /// upstream monitor task. The wait for the upstream INIT's answer
+    /// Concurrency: lookups racing for a new key may each build a variant
+    /// outside the lock, but only the one a pass places starts its upstream
+    /// monitor task ([`Unplaced`]). The wait for the upstream INIT's answer
     /// happens AFTER the lock is released so the lock is never held
     /// across the network round-trip.
     ///
@@ -2521,9 +2540,9 @@ impl ChannelCache {
     ) -> GwResult<T> {
         let pv_request = canonical_request(pv_request);
         let req_key = pv_request_key(pv_request);
-        // A new variant's monitor task starts outside the lock before the
-        // variant is placed, and one that lost the race to place it is
-        // dropped after unlock, as a hold is ([`Self::place_hold`]).
+        // A new variant is built outside the lock and its monitor task
+        // spawned once a pass places it; one that lost the race to place it
+        // is dropped unstarted after unlock ([`Unplaced`]).
         let mut fresh = None;
         let waiting = loop {
             let placed = self.locked(|entries, deferred| {
@@ -2542,7 +2561,7 @@ impl ChannelCache {
                 // already-cached channel never trips it.
                 let new_channel = !entries.channels.contains_key(pv_name);
                 let entry = if let Some(existing) = existing {
-                    deferred.monitors.extend(fresh.take());
+                    deferred.spares.extend(fresh.take());
                     existing.poke();
                     existing
                 } else {
@@ -2551,19 +2570,21 @@ impl ChannelCache {
                             .then_some(Err(GwError::CacheFull(self.max_entries)));
                     };
                     if new_channel && !self.make_room(entries, deferred) {
-                        deferred.monitors.push(fresh);
+                        deferred.spares.push(fresh);
                         return Some(Err(GwError::CacheFull(self.max_entries)));
                     }
-                    fresh.poke();
+                    let entry = Arc::clone(&fresh.entry);
+                    entry.poke();
                     deferred.monitors.extend(
                         entries
                             .channels
                             .entry(pv_name.to_string())
                             .or_insert_with(ChannelEntry::new)
                             .monitors
-                            .insert(req_key.clone(), fresh.clone()),
+                            .insert(req_key.clone(), Arc::clone(&entry)),
                     );
-                    fresh
+                    deferred.starts.push(fresh);
+                    entry
                 };
                 Some(Ok(Waiting::enter(
                     self,
@@ -2879,13 +2900,13 @@ impl ChannelCache {
         }
     }
 
-    /// A new entry, its upstream monitor task started. The task feeds the
-    /// entry's fan-out and opens the next subscription after each ends
-    /// ([`run_upstream_monitor`]) until the upstream refuses one, and lives
-    /// no longer than the entry, whose drop aborts it (`AbortOnDrop`) when
-    /// the cleanup tick evicts it. Lost unrun, it refuses the fan-out
-    /// ([`Unrun`]).
-    fn upstream_monitor(&self, pv_name: &str, pv_request: Option<PvField>) -> Arc<UpstreamEntry> {
+    /// A new entry and its upstream monitor task, which starts once the
+    /// entry is placed ([`Unplaced`]). The task feeds the entry's fan-out and
+    /// opens the next subscription after each ends ([`run_upstream_monitor`])
+    /// until the upstream refuses one, and lives no longer than the entry,
+    /// whose drop aborts it (`AbortOnDrop`) when the cleanup tick evicts it.
+    /// Lost unrun, it refuses the fan-out ([`Unrun`]).
+    fn upstream_monitor(&self, pv_name: &str, pv_request: Option<PvField>) -> Unplaced {
         let fanout = self.rights.fanout();
         let client = self.client.clone();
         // The downstream-forwarded pvRequest (if any) is re-cloned per
@@ -2897,16 +2918,18 @@ impl ChannelCache {
         };
         let unrun = Unrun(Some(fanout.clone()));
         let run = run_upstream_monitor(fanout.clone(), pv_name.to_string(), RESUBSCRIBE, start);
-        let task = spawn_unlocked(&self.reactor, async move {
-            unrun.ran();
-            run.await;
-        });
-        Arc::new(UpstreamEntry {
-            pv_name: pv_name.to_string(),
-            fanout,
-            _monitor_task: AbortOnDrop(task.abort_handle()),
-            drop_poke: parking_lot::Mutex::new(true),
-        })
+        Unplaced {
+            entry: Arc::new(UpstreamEntry {
+                pv_name: pv_name.to_string(),
+                fanout,
+                monitor_task: OnceLock::new(),
+                drop_poke: parking_lot::Mutex::new(true),
+            }),
+            task: Box::pin(async move {
+                unrun.ran();
+                run.await;
+            }),
+        }
     }
 
     /// `pass` under the cache's lock, then what it deferred, once the lock is
@@ -2922,7 +2945,7 @@ impl ChannelCache {
             LOCKED.set(false);
             passed
         };
-        deferred.run();
+        deferred.run(&self.reactor);
         passed
     }
 
@@ -3154,7 +3177,7 @@ impl ChannelCache {
     /// several pvRequest variants without a live upstream IOC.
     #[cfg(test)]
     pub(crate) async fn insert_test_variant(&self, pv_name: &str, req_key: Vec<u8>) {
-        let entry = self.insert_parked(pv_name, req_key).await;
+        let entry = self.insert_parked(pv_name, req_key);
         // The parked variant's INIT is accepted, so a lookup resolves it at
         // once without a live upstream IOC.
         let nt_double = Arc::new(FieldDesc::Structure {
@@ -3175,7 +3198,7 @@ impl ChannelCache {
     /// `pv_name` whose INIT is never answered, so a lookup waits on it.
     #[cfg(test)]
     pub(crate) async fn insert_unanswered_test_entry(&self, pv_name: &str) {
-        self.insert_parked(pv_name, Vec::new()).await;
+        self.insert_parked(pv_name, Vec::new());
     }
 
     /// Test-only: the lookups waiting on `pv_name`'s default-fanout INIT.
@@ -3190,12 +3213,12 @@ impl ChannelCache {
     }
 
     #[cfg(test)]
-    async fn insert_parked(&self, pv_name: &str, req_key: Vec<u8>) -> Arc<UpstreamEntry> {
+    fn insert_parked(&self, pv_name: &str, req_key: Vec<u8>) -> Arc<UpstreamEntry> {
         let task = self.reactor.spawn(std::future::pending::<()>());
         let entry = Arc::new(UpstreamEntry {
             pv_name: pv_name.to_string(),
             fanout: self.rights.fanout(),
-            _monitor_task: AbortOnDrop(task.abort_handle()),
+            monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
             drop_poke: parking_lot::Mutex::new(false),
         });
         self.entries
@@ -4102,7 +4125,7 @@ mod tests {
         let entry = Arc::new(UpstreamEntry {
             pv_name: pv_name.into(),
             fanout,
-            _monitor_task: AbortOnDrop(task.abort_handle()),
+            monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
             drop_poke: parking_lot::Mutex::new(true),
         });
         cache
@@ -6087,7 +6110,7 @@ mod tests {
         Arc::new(UpstreamEntry {
             pv_name: "X".into(),
             fanout: Arc::new(Fanout::new(Arc::default())),
-            _monitor_task: AbortOnDrop(task.abort_handle()),
+            monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
             drop_poke: parking_lot::Mutex::new(false),
         })
     }
@@ -6153,7 +6176,7 @@ mod tests {
         let entry = Arc::new(UpstreamEntry {
             pv_name: "X".into(),
             fanout: Arc::new(Fanout::new(Arc::default())),
-            _monitor_task: AbortOnDrop(task.abort_handle()),
+            monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
             drop_poke: parking_lot::Mutex::new(false),
         });
         assert_eq!(entry.subscriber_count(), 0);
@@ -6173,7 +6196,7 @@ mod tests {
             UpstreamEntry {
                 pv_name: "X".into(),
                 fanout: Arc::new(Fanout::new(Arc::default())),
-                _monitor_task: AbortOnDrop(task.abort_handle()),
+                monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
                 drop_poke: parking_lot::Mutex::new(drop_poke),
             }
         }
@@ -6665,6 +6688,33 @@ mod tests {
                 "{name}'s open did not run"
             );
         }
+    }
+
+    /// Of the lookups racing to place a new monitor variant, one that finds
+    /// another's placed first starts no upstream monitor of its own.
+    #[epics_base_rs::epics_test]
+    async fn a_variant_that_loses_the_race_to_be_placed_starts_no_monitor() {
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(PvaClient::builder().build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        let (arrived, spawned) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        release.send(()).unwrap();
+        AFTER_PLACE.set(Some(Box::new({
+            let cache = Arc::clone(&cache);
+            move || {
+                cache.insert_parked("US:RACED", Vec::new());
+                SPAWN_GATE.set(Some((arrived, released)));
+            }
+        })));
+        assert!(cache.lookup("US:RACED", Duration::ZERO).await.is_err());
+        SPAWN_GATE.take();
+        assert!(
+            spawned.try_recv().is_err(),
+            "the variant that lost the race started its monitor"
+        );
     }
 
     /// At a full cache, a new name evicts no hold an admission waits on, from

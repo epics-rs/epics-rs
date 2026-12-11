@@ -19,7 +19,7 @@
 //! - `pattern ALLOW [asg [asl]]` — allow access, optional access security group/level
 //! - `pattern DENY [FROM host1 host2 ...]` — deny access (optional host list)
 //! - `pattern ALIAS target [asg [asl]]` — alias to a different upstream PV.
-//!   Target may contain backreferences `\0`–`\9` to capture groups.
+//!   Target may name the pattern's groups, as its [`PatternSyntax`] spells them.
 //!
 //! ## Notes
 //!
@@ -408,19 +408,9 @@ impl OrderLine {
     /// The order `line` sets, or `None` when it is not an ORDER line.
     fn read(self, line: &[u8], lineno: usize, text: Text) -> Option<BridgeResult<EvaluationOrder>> {
         match self {
-            // C ca-gateway does not special-case an "EVALUATION ORDER"
-            // prefix: it tokenizes every line uniformly into a pattern token
-            // + a command token, then matches the command with
-            // `strcasecmp(cmd,"ORDER")` (gateAs.cc:530-536,579). So the
-            // leading word ("EVALUATION") is just an ignored pattern token,
-            // the command and operands are matched case-insensitively, and
-            // the two operands are tokenized with `strtok(NULL,", \t\n")`
-            // (gateAs.cc:581-582) — comma and whitespace are interchangeable
-            // separators. Detecting the directive by "second token == ORDER"
-            // (rather than a literal uppercase prefix) reproduces that and
-            // keeps the requirement that a leading word precede ORDER, so
-            // `ORDER ALLOW DENY` is still a normal rule line (pattern
-            // "ORDER", keyword "ALLOW") exactly as in C.
+            // C reads every line as pattern then command, so ORDER is the
+            // second word, matched ignoring case (gateAs.cc:530-536, 579), and
+            // `ORDER ALLOW DENY` is a rule.
             Self::Either => {
                 let mut head = text.words(line);
                 head.next();
@@ -1628,31 +1618,12 @@ fn parse_rule(
             PvListEntry::Allow { pattern, asg, asl }
         }
         b"DENY" => {
-            // `pattern DENY [FROM] [host ...]`. C ca-gateway (gateAs.cc:539-552,
-            // USE_DENYFROM branch):
-            //
-            //   if((hname=strtok(NULL,", \t\n")) && strcasecmp(hname,"FROM")==0)
-            //       hname=strtok(NULL,", \t\n");
-            //   if(hname) { do { ... } while((hname=strtok(NULL,", \t\n"))); }
-            //   else { /* global deny */ }
-            //
-            // Two C behaviors this reproduces:
-            //
-            // - `FROM` is OPTIONAL. The first token after DENY is consumed as
-            //   the `FROM` keyword ONLY when it matches case-insensitively;
-            //   otherwise it is the first host. So `PV.* DENY h1 h2` is a
-            //   host-scoped deny exactly like `PV.* DENY FROM h1 h2`. The old
-            //   code rejected the whole pvlist when `FROM` was omitted.
-            // - Hosts are tokenized with `strtok(NULL,", \t\n")`, so comma is a
-            //   delimiter just like whitespace; `h1,h2` is two hosts.
-            //   `split_whitespace` only split on whitespace, so each remaining
-            //   token is further split on commas with empties dropped, giving
-            //   `h1,h2`, `h1, h2`, and `h1 ,h2` the same host set.
-            //
-            // A bare `DENY` (no hosts) stays a global deny. Hosts are stored
-            // verbatim here, less one `HostLookup::name` finds no name in;
-            // PvList::resolve_hosts() converts hostnames to IP strings at load
-            // time, mirroring C aToIPAddr (gateAs.cc:488-506).
+            // `pattern DENY [FROM] [host ...]`: in both gateways the word after
+            // DENY is `FROM` only when it reads so ignoring case
+            // (gateAs.cc:539-552, p4p's `parts[0].upper()`), else the first
+            // host, and `Text::hosts` splits hosts. No host is a global deny. A
+            // host is kept as written, less one `HostLookup::name` finds no
+            // name in, until `PvList::resolve_hosts` resolves it.
             let mut hosts = tokens.flat_map(|t| syntax.text.hosts(t)).peekable();
             if hosts
                 .peek()

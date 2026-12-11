@@ -2372,7 +2372,7 @@ impl ChannelCache {
     ) -> GwResult<T> {
         let pv_request = canonical_request(pv_request);
         let req_key = pv_request_key(pv_request);
-        let mut waiting = {
+        let waiting = {
             let mut entries = self.entries.lock();
             // Existing variant for this (channel, request)? `.cloned()` ends
             // the immutable borrow so the else-branch can mutate `entries`.
@@ -2384,21 +2384,14 @@ impl ChannelCache {
                 .cloned();
             let entry = if let Some(existing) = existing {
                 existing.poke();
-                existing
-            } else {
+                Ok(existing)
+            } else if !entries.channels.contains_key(pv_name) && !self.make_room(&mut entries) {
                 // The admission cap counts CHANNELS (pva2pva
                 // `ChannelCacheEntry` count), so only a brand-new channel
                 // may be refused; adding another pvRequest variant to an
                 // already-cached channel never trips it.
-                if !entries.channels.contains_key(pv_name) && !self.make_room(&mut entries) {
-                    tracing::warn!(
-                        pv = %pv_name,
-                        len = entries.channels.len(),
-                        cap = self.max_entries,
-                        "pva-gateway: channel cache full, refusing new channel"
-                    );
-                    return Err(GwError::CacheFull(self.max_entries));
-                }
+                Err(GwError::CacheFull(self.max_entries))
+            } else {
                 let fresh = self.spawn_upstream_monitor(pv_name, pv_request.cloned());
                 entries
                     .channels
@@ -2406,17 +2399,26 @@ impl ChannelCache {
                     .or_insert_with(ChannelEntry::new)
                     .monitors
                     .insert(req_key.clone(), fresh.clone());
-                fresh
+                Ok(fresh)
             };
-            Waiting::enter(
-                self,
-                pv_name,
-                &req_key,
-                entry,
-                connect_timeout,
-                &mut entries,
-            )
+            entry.map(|entry| {
+                Waiting::enter(
+                    self,
+                    pv_name,
+                    &req_key,
+                    entry,
+                    connect_timeout,
+                    &mut entries,
+                )
+            })
         };
+        let mut waiting = waiting.inspect_err(|refused| {
+            tracing::warn!(
+                pv = %pv_name,
+                error = %refused,
+                "pva-gateway: refusing new channel"
+            );
+        })?;
         let entry = waiting.entry.clone();
 
         // This lookup's place among the ones waiting on `entry`, counted in
@@ -2518,12 +2520,6 @@ impl ChannelCache {
     /// [`Self::make_room`] frees no slot.
     fn hold(&self, entries: &mut Entries, pv_name: &str) -> GwResult<Arc<HoldLink>> {
         if !entries.channels.contains_key(pv_name) && !self.make_room(entries) {
-            tracing::warn!(
-                pv = %pv_name,
-                len = entries.channels.len(),
-                cap = self.max_entries,
-                "pva-gateway: channel cache full, refusing connection admission"
-            );
             return Err(GwError::CacheFull(self.max_entries));
         }
         let channel = entries
@@ -2553,8 +2549,18 @@ impl ChannelCache {
     /// upstream under its source's lock and answers its connection state
     /// (`pvxs_gw.cpp:849-881`).
     pub(crate) fn searched(&self, upstream: &str) -> bool {
-        self.hold(&mut self.entries.lock(), upstream)
-            .is_ok_and(|link| matches!(link.get(), Link::Up))
+        let held = self.hold(&mut self.entries.lock(), upstream);
+        match held {
+            Ok(link) => matches!(link.get(), Link::Up),
+            Err(refused) => {
+                tracing::debug!(
+                    pv = %upstream,
+                    error = %refused,
+                    "pva-gateway: not holding a searched name"
+                );
+                false
+            }
+        }
     }
 
     /// Whether `upstream`'s channel is held and connected now, holding and
@@ -2572,7 +2578,14 @@ impl ChannelCache {
     /// against the admission cap, is surfaced in the operator status report
     /// and is reachable by `:drop`/`:flush`.
     pub async fn admit_connection(&self, pv_name: &str, connect_timeout: Duration) -> GwResult<()> {
-        let link = { self.hold(&mut self.entries.lock(), pv_name)? };
+        let held = self.hold(&mut self.entries.lock(), pv_name);
+        let link = held.inspect_err(|refused| {
+            tracing::warn!(
+                pv = %pv_name,
+                error = %refused,
+                "pva-gateway: refusing connection admission"
+            );
+        })?;
         let closed = || {
             Err(GwError::Other(format!(
                 "upstream channel {pv_name:?} closed before it connected"
@@ -6509,6 +6522,82 @@ mod tests {
         drop(held);
         cleaner.join().unwrap();
         assert!(matches!(link.get(), Link::Ended), "{:?}", link.get());
+    }
+
+    /// A full cache with nothing to evict refuses a flood of searched names
+    /// with no warning per name, and logs every refusal — of a searched
+    /// name, a connection admission or a monitor — with its lock released.
+    #[epics_base_rs::epics_test]
+    async fn a_full_cache_refuses_a_search_flood_warning_nothing_under_its_lock() {
+        use tracing_subscriber::layer::SubscriberExt;
+        type Logged = Arc<parking_lot::Mutex<Vec<(tracing::Level, bool)>>>;
+        struct Recorder {
+            cache: Arc<ChannelCache>,
+            logged: Logged,
+        }
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Recorder {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                let locked = self.cache.entries.is_locked();
+                self.logged.lock().push((*event.metadata().level(), locked));
+            }
+        }
+        fn refused<T>(ask: impl std::future::Future<Output = GwResult<T>>) -> bool {
+            let ask = std::pin::pin!(ask);
+            matches!(
+                ask.poll(&mut std::task::Context::from_waker(std::task::Waker::noop())),
+                std::task::Poll::Ready(Err(GwError::CacheFull(CAP)))
+            )
+        }
+        const CAP: usize = 16;
+        const FLOOD: usize = 256;
+        let cache = ChannelCache::with_max_entries(
+            reactor_losing_spawns(),
+            Arc::new(PvaClient::builder().build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+            CAP,
+        );
+        for i in 0..CAP {
+            cache.insert_test_connection(&format!("US:UP{i}")).await;
+        }
+        let logged = Logged::default();
+        let recorder = Recorder {
+            cache: Arc::clone(&cache),
+            logged: Arc::clone(&logged),
+        };
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(recorder), || {
+            for i in 0..FLOOD {
+                assert!(!cache.searched(&format!("US:NEW{i}")));
+            }
+            assert!(refused(
+                cache.admit_connection("US:ADMIT", fact_budget::FACT_BUDGET)
+            ));
+            assert!(refused(
+                cache.lookup("US:MONITOR", fact_budget::FACT_BUDGET)
+            ));
+        });
+        let logged = logged.lock();
+        let at = |level| logged.iter().filter(|&&(at, _)| at == level).count();
+        let locked = logged.iter().filter(|&&(_, locked)| locked).count();
+        assert_eq!(
+            locked,
+            0,
+            "{locked} of {} logged under the lock",
+            logged.len()
+        );
+        assert_eq!(
+            (
+                at(tracing::Level::WARN),
+                at(tracing::Level::DEBUG),
+                logged.len()
+            ),
+            (2, FLOOD, FLOOD + 2),
+            "a warning for the admission and the monitor alone"
+        );
+        assert_eq!(cache.entries.lock().channels.len(), CAP);
     }
 
     /// Holds a search storm opens for names the upstream does not serve fill

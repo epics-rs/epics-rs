@@ -3076,7 +3076,6 @@ pub trait ChannelSourceObj: Send + Sync {
         name: &'a [u8],
         requester: SocketAddr,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
-    /// Dyn forwarder for [`ChannelSource::claims`].
     fn claims(&self, name: &[u8], search: &crate::server_native::SearchContext<'_>) -> bool;
     fn get_introspection<'a>(
         &'a self,
@@ -3128,7 +3127,6 @@ pub trait ChannelSourceObj: Send + Sync {
         checked: AccessChecked,
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<SourceRead>> + Send + 'a>>;
-    /// The GET reply's read. Dyn forwarder; the default is the tree read.
     fn read_flat_checked<'a>(
         &'a self,
         checked: AccessChecked,
@@ -3136,7 +3134,6 @@ pub trait ChannelSourceObj: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<FlatRead>> + Send + 'a>> {
         Box::pin(async move { self.read_checked(checked, ctx).await.map(FlatRead::Tree) })
     }
-    /// The GET reply's read with its error. Dyn forwarder.
     fn try_read_flat_checked<'a>(
         &'a self,
         checked: AccessChecked,

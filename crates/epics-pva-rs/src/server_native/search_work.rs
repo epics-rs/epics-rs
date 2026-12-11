@@ -93,7 +93,6 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> SearchWork<K> {
         Job::start(&self.shared, key)
     }
 
-    /// How many jobs run now.
     pub fn running(&self) -> usize {
         self.shared.running.lock().len()
     }

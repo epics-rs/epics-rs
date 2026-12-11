@@ -119,6 +119,11 @@ impl Attachments {
         Arc::new(move |what| attachments.attach(what))
     }
 
+    /// `f` of the counts, with no attach or close landing until it returns.
+    pub(crate) fn hold<T>(&self, f: impl FnOnce(&Open) -> T) -> T {
+        f(&self.open.lock())
+    }
+
     /// Resolves at the next change of whether monitors, property monitors or
     /// log monitors are open, or at once for one since the last wait.
     pub async fn interest_changed(&self) {
@@ -244,11 +249,15 @@ impl GwPvEntry {
     /// The lifecycle state: the upstream's, with a connected PV `Active`
     /// while a downstream channel is open on it.
     pub fn state(&self) -> PvState {
+        self.state_with(&self.attachments.open())
+    }
+
+    fn state_with(&self, open: &Open) -> PvState {
         match self.upstream {
             UpstreamState::Dead => PvState::Dead,
             UpstreamState::Connecting => PvState::Connecting,
             UpstreamState::Disconnect => PvState::Disconnect,
-            UpstreamState::Connected if self.subscriber_count() > 0 => PvState::Active,
+            UpstreamState::Connected if open.channels > 0 => PvState::Active,
             UpstreamState::Connected => PvState::Inactive,
         }
     }
@@ -310,10 +319,12 @@ impl GwPvEntry {
     /// of its connect and its last channel closing, as C `setInactiveTime`
     /// runs at both (gatePv.cc:446).
     pub fn time_in_state(&self) -> Duration {
-        let since = match self.state() {
-            PvState::Inactive => self
-                .attachments
-                .open()
+        self.time_in_state_with(&self.attachments.open())
+    }
+
+    fn time_in_state_with(&self, open: &Open) -> Duration {
+        let since = match self.state_with(open) {
+            PvState::Inactive => open
                 .idle_since
                 .map_or(self.state_since, |idle| idle.max(self.state_since)),
             _ => self.state_since,
@@ -326,10 +337,11 @@ impl GwPvEntry {
     /// demoted to `Dead`, so a later search can reuse the channel it kept
     /// once the IOC appears, and evicted only after `dead_timeout`; an
     /// `Inactive`, `Dead` or `Disconnect` one is evicted past its timeout.
-    /// An `Active` PV is never evicted.
-    pub(crate) fn expiry(&self, timeouts: &CacheTimeouts) -> Option<Expiry> {
-        let elapsed = self.time_in_state();
-        let (timeout, expiry) = match self.state() {
+    /// An `Active` PV is never evicted. Decided on `open`, the counts
+    /// held ([`Attachments::hold`]) while what it decides is done.
+    pub(crate) fn expiry(&self, open: &Open, timeouts: &CacheTimeouts) -> Option<Expiry> {
+        let elapsed = self.time_in_state_with(open);
+        let (timeout, expiry) = match self.state_with(open) {
             PvState::Connecting => (timeouts.connect_timeout, Expiry::ConnectTimedOut),
             PvState::Inactive => (timeouts.inactive_timeout, Expiry::Evict),
             PvState::Dead => (timeouts.dead_timeout, Expiry::Evict),
@@ -670,8 +682,9 @@ mod tests {
             inactive_timeout: Duration::ZERO,
             ..CacheTimeouts::default()
         };
-        assert_eq!(dead.expiry(&timeouts), Some(Expiry::Evict));
-        assert_eq!(active.expiry(&timeouts), None);
+        let expiry = |e: &GwPvEntry| e.attachments.hold(|open| e.expiry(open, &timeouts));
+        assert_eq!(expiry(&dead), Some(Expiry::Evict));
+        assert_eq!(expiry(&active), None);
     }
 
     /// A `Connecting` entry past `connect_timeout` is demoted, not evicted.
@@ -682,7 +695,8 @@ mod tests {
             connect_timeout: Duration::ZERO,
             ..CacheTimeouts::default()
         };
-        assert_eq!(stuck.expiry(&demote), Some(Expiry::ConnectTimedOut));
-        assert_eq!(stuck.expiry(&CacheTimeouts::default()), None);
+        let open = stuck.attachments.open();
+        assert_eq!(stuck.expiry(&open, &demote), Some(Expiry::ConnectTimedOut));
+        assert_eq!(stuck.expiry(&open, &CacheTimeouts::default()), None);
     }
 }

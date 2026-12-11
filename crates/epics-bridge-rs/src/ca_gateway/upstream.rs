@@ -2649,6 +2649,18 @@ impl UpstreamManager {
         (held, release)
     }
 
+    /// Hold the next subscription end once its task has stopped and before
+    /// its shadow PV is removed: its arrival, and its release.
+    #[cfg(test)]
+    pub(crate) fn hold_next_end(
+        &self,
+    ) -> (
+        epics_base_rs::runtime::sync::oneshot::Receiver<()>,
+        epics_base_rs::runtime::sync::oneshot::Sender<()>,
+    ) {
+        Pause::arm(&self.slots.end_gate)
+    }
+
     /// The test holds on the next PV's value and property monitors.
     #[cfg(test)]
     fn holds(&self) -> (Hold, Hold) {
@@ -2930,12 +2942,14 @@ impl UpstreamManager {
     }
 
     /// C `connectCleanup` + `inactiveDeadCleanup` (gateServer.cc): each
-    /// cache entry's expiry decided and applied under its own lock, so no
-    /// transition lands on a state it was not decided from. A `Connecting`
-    /// entry past `connect_timeout` is demoted to `Dead`, so the channel it
-    /// kept goes on searching until `dead_timeout`; an expired `Inactive`,
-    /// `Dead` or `Disconnect` one is retired with its subscription. The
-    /// names evicted.
+    /// cache entry's expiry decided and applied under its own lock and its
+    /// attachments', so no transition lands on a state it was not decided
+    /// from and no channel opens between an idle PV's judgment and its
+    /// retirement, as C reaps on the thread that creates channels. A
+    /// `Connecting` entry past `connect_timeout` is demoted to `Dead`, so
+    /// the channel it kept goes on searching until `dead_timeout`; an
+    /// expired `Inactive`, `Dead` or `Disconnect` one is retired with its
+    /// subscription. The names evicted.
     pub async fn cleanup(&self, timeouts: &CacheTimeouts) -> Vec<RecordName> {
         let mut evicted = Vec::new();
         let mut ends = Vec::new();
@@ -2943,17 +2957,21 @@ impl UpstreamManager {
             let mut cache = self.cache.write().await;
             for (name, entry) in cache.entries() {
                 let mut entry = entry.write().await;
-                match entry.expiry(timeouts) {
-                    Some(Expiry::ConnectTimedOut) => entry.set_upstream(UpstreamState::Dead),
-                    Some(Expiry::Evict) => match self.retire(&mut cache, &name) {
-                        Retired::Ending(end) => {
-                            ends.push(end);
-                            evicted.push(name);
-                        }
-                        Retired::Gone => evicted.push(name),
-                        Retired::Busy(_) => {}
-                    },
-                    None => {}
+                let attachments = entry.attachments.clone();
+                let retired = attachments.hold(|open| match entry.expiry(open, timeouts)? {
+                    Expiry::ConnectTimedOut => {
+                        entry.set_upstream(UpstreamState::Dead);
+                        None
+                    }
+                    Expiry::Evict => Some(self.retire(&mut cache, &name)),
+                });
+                match retired {
+                    Some(Retired::Ending(end)) => {
+                        ends.push(end);
+                        evicted.push(name);
+                    }
+                    Some(Retired::Gone) => evicted.push(name),
+                    Some(Retired::Busy(_)) | None => {}
                 }
             }
         }

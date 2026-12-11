@@ -864,18 +864,15 @@ impl GatewayServer {
                     //    expects. A `None` peer (host-less internal
                     //    lookup) falls back to the global rule decision.
                     //
-                    // 2. Subscribe upstream — this also adds the PV to the
-                    //    shadow database via UpstreamManager::ensure_subscribed.
-                    //    ensure_subscribed must only succeed when the
-                    //    upstream actually connects, else this positive reply
-                    //    black-holes a non-existent PV (C answers does-not-exist
-                    //    via gatePvData::death(), gatePv.cc:622).
-                    //    Pass the matched ASG/ASL through so the per-PV
-                    //    WriteHook can do the right ACL check.
-                    //    serve under the searched name (`name`,
-                    //    the alias) while connecting upstream to the resolved
-                    //    real PV (`m.resolved_name`), so an alias search
-                    //    yields a downstream entry under the alias.
+                    // 2. Subscribe upstream through `subscribe_admitted`,
+                    //    joined by the name's requesters admitted on the same
+                    //    list. It answers a list only when the upstream
+                    //    connects, else this positive reply black-holes a
+                    //    non-existent PV (C answers does-not-exist via
+                    //    gatePvData::death(), gatePv.cc:622). The PV is
+                    //    served under the searched name (the alias) from the
+                    //    resolved real PV, and the requester's host is
+                    //    matched again on the list it is served under.
                     #[cfg(test)]
                     super::upstream::pause(&gates.admission).await;
                     let key = Admission::now(&pvlist, name, peer);
@@ -2734,8 +2731,8 @@ mod tests {
         }
     }
 
-    /// Archive mode through the gateway's own downstream server and its
-    /// connection-event owner: the first downstream monitor selecting
+    /// Archive mode through the gateway's own downstream server and the
+    /// shadow PV's attach hook: the first downstream monitor selecting
     /// DBE_LOG opens the upstream DBE_LOG monitor, one that leaves while
     /// others remain leaves it open, and the last one — gone by
     /// EVENT_CANCEL — closes it, while a DBE_VALUE monitor open throughout
@@ -2818,10 +2815,8 @@ mod tests {
             log_holders().await == 1
         })
         .await;
-        // The owner takes connection events in order: once it has counted
-        // this one, it has made every upstream call the leaving drew.
         let (mut late_log, late_sid) = monitor(DBE_LOG);
-        until("the owner counts the next DBE_LOG monitor", async || {
+        until("the next DBE_LOG monitor is counted", async || {
             log_holders().await == 2
         })
         .await;

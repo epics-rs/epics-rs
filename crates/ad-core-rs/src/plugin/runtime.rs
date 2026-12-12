@@ -1461,9 +1461,18 @@ pub trait NDPluginProcess: Send + Sync + 'static {
     /// As `WRITE_INT32_EPILOGUE`, for writeFloat64.
     const WRITE_FLOAT64_EPILOGUE: WriteEpilogue = WriteEpilogue::Addr;
 
+    /// C's `processCallbacks` keeps the port lock for the whole frame, as
+    /// NDPluginAttribute's does (NDPluginAttribute.cpp:41-112), so no write
+    /// lands between the frame reading the plugin's state and storing what
+    /// it computed. Such a plugin runs each frame on the data loop, in turn
+    /// with the writes its `on_param_change` applies, not on a callback
+    /// thread.
+    const HOLDS_PORT_LOCK: bool = false;
+
     /// Process one array. Return output arrays and param updates.
     ///
-    /// May run concurrently with itself on `NumThreads` worker threads.
+    /// May run concurrently with itself on `NumThreads` worker threads,
+    /// unless [`Self::HOLDS_PORT_LOCK`].
     fn process_array(&self, array: &Arc<NDArray>, pool: &NDArrayPool) -> ProcessResult;
 
     /// Plugin type name for PLUGIN_TYPE param.
@@ -4954,10 +4963,34 @@ fn plugin_data_loop<P: NDPluginProcess>(
                             } else {
                                 None
                             };
-                            pool.dispatch(msg);
-                            in_flight += 1;
-                            if let Some(qb) = queue_batch {
-                                qb.flush(&mut callbacks_gate);
+                            if P::HOLDS_PORT_LOCK {
+                                if let Some(qb) = queue_batch {
+                                    qb.flush(&mut callbacks_gate);
+                                }
+                                let output = {
+                                    let _in = msg.scope.enter();
+                                    shared.lock().process_and_publish(
+                                        ParamBatch::new(&callbacks_gate),
+                                        &*processor,
+                                        &msg.array,
+                                    )
+                                };
+                                output
+                                    .complete(
+                                        &shared,
+                                        &mut callbacks_gate,
+                                        &delivery,
+                                        &mut scatter_cursor,
+                                        msg.scope,
+                                    )
+                                    .await;
+                                // msg dropped here → completion signaled
+                            } else {
+                                pool.dispatch(msg);
+                                in_flight += 1;
+                                if let Some(qb) = queue_batch {
+                                    qb.flush(&mut callbacks_gate);
+                                }
                             }
                         }
                         None => break,

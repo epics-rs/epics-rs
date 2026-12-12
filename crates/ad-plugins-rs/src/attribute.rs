@@ -130,6 +130,9 @@ impl NDPluginProcess for AttributeProcessor {
     // NDPluginAttribute.cpp:136; no writeFloat64 override.
     const WRITE_INT32_EPILOGUE: ad_core_rs::plugin::runtime::WriteEpilogue =
         ad_core_rs::plugin::runtime::WriteEpilogue::Zero;
+    /// NDPluginAttribute.cpp:41-112 never unlocks: a Reset cannot land
+    /// between a frame adding to ValSum and storing it.
+    const HOLDS_PORT_LOCK: bool = true;
     /// `std::max<int>(maxAttributes, 2)` (NDPluginAttribute.cpp:175).
     fn max_addr(&self) -> usize {
         self.channels.lock().len().max(2)
@@ -202,8 +205,6 @@ impl NDPluginProcess for AttributeProcessor {
 
     /// C `NDPluginAttribute::writeInt32` drops the base refusal (NDPluginAttribute.cpp:136); not copied.
     /// A kept refusal carries the errorMessage C's `if (status)` sets (:138-141).
-    /// Reset zeros Val/ValSum on every channel inside the write, whatever the
-    /// value (:122-128).
     fn validate_int32(
         &self,
         reason: usize,
@@ -213,7 +214,7 @@ impl NDPluginProcess for AttributeProcessor {
         _params: &mut ad_core_rs::plugin::runtime::WritePort<'_>,
     ) -> ad_core_rs::plugin::runtime::WriteOutcome<i32> {
         use ad_core_rs::plugin::runtime::{WriteOutcome, WriteVerdict};
-        let out = WriteOutcome::from(match verdict {
+        WriteOutcome::from(match verdict {
             WriteVerdict::Refuse { keep, .. } => WriteVerdict::Refuse {
                 keep,
                 message: format!(
@@ -221,24 +222,32 @@ impl NDPluginProcess for AttributeProcessor {
                 ),
             },
             accepted => accepted,
-        });
-        if reason != self.params.reset {
-            return out;
-        }
-        let mut channels = self.channels.lock();
-        let mut out = out;
-        for (i, ch) in channels.iter_mut().enumerate() {
-            ch.value = 0.0;
-            ch.value_sum = 0.0;
-            out = out
-                .set_float64(self.params.value, i as i32, 0.0)
-                .set_float64(self.params.value_sum, i as i32, 0.0);
-        }
-        out.settled()
+        })
     }
 
     fn on_param_change(&self, reason: usize, params: &PluginParamSnapshot) -> ParamChangeResult {
         let addr = params.addr as usize;
+
+        // Reset zeros Val/ValSum on every channel, whatever the value
+        // (NDPluginAttribute.cpp:122-128), here on the data loop where the
+        // frames add to them. C then posts list 0 only (`:136`), so channels
+        // 1.. show their old sums until a frame finds their attribute; every
+        // channel posts here.
+        if reason == self.params.reset {
+            let mut channels = self.channels.lock();
+            let mut updates = Vec::with_capacity(2 * channels.len());
+            for (i, ch) in channels.iter_mut().enumerate() {
+                ch.value = 0.0;
+                ch.value_sum = 0.0;
+                updates.push(ParamUpdate::float64_addr(self.params.value, i as i32, 0.0));
+                updates.push(ParamUpdate::float64_addr(
+                    self.params.value_sum,
+                    i as i32,
+                    0.0,
+                ));
+            }
+            return ParamChangeResult::updates(updates);
+        }
 
         if reason == self.params.attr_name {
             let mut channels = self.channels.lock();
@@ -415,49 +424,137 @@ mod tests {
         assert!((proc.value_sum() - 30.0).abs() < 1e-10);
     }
 
-    /// NDPluginAttribute.cpp:122-128: a Reset write of any value zeros every
-    /// channel's Val/ValSum inside the write.
-    #[test]
-    fn reset_zeros_every_channel_inside_the_write_as_c_write_int32_does() {
-        use ad_core_rs::plugin::runtime::{SideParam, WriteVerdict};
-        use asyn_rs::port::InterfaceMask;
-        let mut proc = AttributeProcessor::new(2);
-        proc.set_attr_name("Count");
-        let mut base = PortDriverBase::new(
-            "T",
-            2,
-            Default::default(),
-            InterfaceMask::NONE,
-            InterfaceMask::NONE,
-        );
-        proc.register_params(&mut base).unwrap();
-        let pool = NDArrayPool::new(1_000_000);
-        proc.process_array(&Arc::new(make_array_with_attr("Count", 100.0, 1)), &pool);
+    /// Holds an [`AttributeProcessor`] and, after the frame `reset_after`
+    /// has added to the sums, writes Reset through the port while that frame
+    /// is still unstored: the window C's port lock closes.
+    struct ResetMidFrame {
+        inner: AttributeProcessor,
+        reset_after: i32,
+        port: Arc<std::sync::OnceLock<(asyn_rs::port_handle::PortHandle, usize)>>,
+    }
 
-        let p = proc.params;
-        let out = proc.validate_int32(
-            p.reset,
+    impl NDPluginProcess for ResetMidFrame {
+        const ASYN_FLAGS: asyn_rs::port::PortFlags = AttributeProcessor::ASYN_FLAGS;
+        const INTERFACE_MASK: InterfaceMask = AttributeProcessor::INTERFACE_MASK;
+        const INTERRUPT_MASK: InterfaceMask = AttributeProcessor::INTERRUPT_MASK;
+        const WRITE_INT32_EPILOGUE: ad_core_rs::plugin::runtime::WriteEpilogue =
+            AttributeProcessor::WRITE_INT32_EPILOGUE;
+        const HOLDS_PORT_LOCK: bool = AttributeProcessor::HOLDS_PORT_LOCK;
+        fn max_addr(&self) -> usize {
+            self.inner.max_addr()
+        }
+        fn process_array(&self, array: &Arc<NDArray>, pool: &NDArrayPool) -> ProcessResult {
+            let out = self.inner.process_array(array, pool);
+            if array.unique_id == self.reset_after {
+                let (port, reset) = self.port.get().unwrap();
+                port.write_int32_blocking(*reset, 0, 1).unwrap();
+            }
+            out
+        }
+        fn plugin_type(&self) -> &str {
+            self.inner.plugin_type()
+        }
+        fn array_callbacks_seed(&self) -> Option<bool> {
+            self.inner.array_callbacks_seed()
+        }
+        fn register_params(&mut self, base: &mut PortDriverBase) -> Result<(), AsynError> {
+            self.inner.register_params(base)
+        }
+        fn validate_int32(
+            &self,
+            reason: usize,
+            addr: i32,
+            value: i32,
+            verdict: ad_core_rs::plugin::runtime::WriteVerdict<i32>,
+            params: &mut ad_core_rs::plugin::runtime::WritePort<'_>,
+        ) -> ad_core_rs::plugin::runtime::WriteOutcome<i32> {
+            self.inner
+                .validate_int32(reason, addr, value, verdict, params)
+        }
+        fn on_param_change(
+            &self,
+            reason: usize,
+            params: &PluginParamSnapshot,
+        ) -> ParamChangeResult {
+            self.inner.on_param_change(reason, params)
+        }
+    }
+
+    /// C's frame adds to ValSum and stores it under the port lock, and
+    /// Reset zeros it under the same lock (NDPluginAttribute.cpp:83-86,
+    /// :122-128), so with 10 a frame ValSum reads 0 or 10 after a Reset that
+    /// meets frame 2, never 20; and every channel's sum is zeroed and posted.
+    #[test]
+    fn a_reset_meeting_a_frame_leaves_a_sum_c_can_show() {
+        let inner = AttributeProcessor::new(2);
+        inner.set_attr_name("Count");
+        let port = Arc::new(std::sync::OnceLock::new());
+        let claim = asyn_rs::asyn_record::claim_port("ATTR_MIDRESET").unwrap();
+        let (handle, _jh) = ad_core_rs::plugin::runtime::create_plugin_runtime(
+            &claim,
+            ResetMidFrame {
+                inner,
+                reset_after: 2,
+                port: port.clone(),
+            },
+            1_000_000,
+            10,
             0,
-            0,
-            WriteVerdict::Accept(0),
-            &mut ad_core_rs::plugin::runtime::WritePort::new(&mut base),
+            "",
+            Arc::new(ad_core_rs::plugin::wiring::WiringRegistry::new()),
+            ad_core_rs::plugin::runtime::DEFAULT_PLUGIN_THREADS,
         );
-        assert!(out.settled);
-        let zero = |reason, addr| SideParam::Float64 {
-            reason,
-            addr,
-            value: 0.0,
+        let h = handle.port_runtime().port_handle();
+        let reason = |name| {
+            h.drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new(name, 0))
+                .unwrap()
+                .reason
         };
-        assert_eq!(
-            out.side,
-            [
-                zero(p.value, 0),
-                zero(p.value_sum, 0),
-                zero(p.value, 1),
-                zero(p.value_sum, 1)
-            ]
+        let (reset, sum) = (reason("ATTR_RESET"), reason("ATTR_VAL_SUM"));
+        port.set((h.clone(), reset)).ok().unwrap();
+        claim
+            .publish(
+                h.clone(),
+                &epics_libcom_rs::runtime::interrupt_accept::InterruptGate::opened(),
+            )
+            .unwrap();
+        let posts_at_1 = Arc::new(Mutex::new(Vec::new()));
+        let seen = posts_at_1.clone();
+        let _sync = h
+            .interrupts()
+            .register_sync_callback(
+                asyn_rs::interrupt::InterruptFilter {
+                    reason: Some(sum),
+                    addr: Some(1),
+                    ..Default::default()
+                },
+                move |iv| {
+                    if let asyn_rs::param::ParamValue::Float64(v) = iv.value {
+                        seen.lock().push(v);
+                    }
+                },
+            )
+            .unwrap();
+        h.write_int32_blocking(handle.plugin_params.enable_callbacks, 0, 1)
+            .unwrap();
+        h.write_float64_blocking(sum, 1, 7.0).unwrap();
+        for uid in 1..=2 {
+            crate::test_util::publish(&handle, &make_array_with_attr("Count", 10.0, uid));
+        }
+        // The second fence follows the Reset frame 2's write queued.
+        assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+        assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+        assert_eq!(h.read_float64_blocking(sum, 0).unwrap(), 0.0);
+        assert_eq!(h.read_float64_blocking(sum, 1).unwrap(), 0.0);
+        assert!(
+            posts_at_1.lock().ends_with(&[7.0, 0.0]),
+            "the 7 written there, then the Reset's 0: {:?}",
+            posts_at_1.lock()
         );
-        assert_eq!(proc.value_sum(), 0.0);
+
+        crate::test_util::publish(&handle, &make_array_with_attr("Count", 10.0, 3));
+        assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+        assert_eq!(h.read_float64_blocking(sum, 0).unwrap(), 10.0);
     }
 
     #[test]

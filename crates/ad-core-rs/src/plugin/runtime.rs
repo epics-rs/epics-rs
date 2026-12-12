@@ -2657,7 +2657,7 @@ impl PluginPortDriver {
     fn read_served<T: StdArrayElement>(&self, buf: &mut [T]) -> usize {
         self.array_data
             .as_ref()
-            .and_then(|handle| handle.lock().as_ref().map(|a| T::convert(a.data(), buf)))
+            .and_then(|handle| handle.lock().as_ref().map(|a| T::from_frame(a, buf)))
             .unwrap_or(0)
     }
 
@@ -3187,11 +3187,40 @@ impl CastFromF64 for f64 {
 /// The element of one asyn array interface, and C `NDArrayPool::convert` of
 /// a frame into it. The polled `readXxxArray` and the StdArrays post both
 /// convert through it, so a waveform reads one value either way.
-trait StdArrayElement: Copy + Default {
+trait StdArrayElement: bytemuck::Pod + Default {
     const IFACE: asyn_rs::interfaces::InterfaceType;
     /// Converts `data` into `buf`, returning the elements copied.
     fn convert(data: &crate::ndarray::NDDataBuffer, buf: &mut [Self]) -> usize;
     fn param(elements: Vec<Self>) -> ParamValue;
+
+    /// The elements `array` fills on this interface.
+    fn len_of(array: &NDArray) -> usize {
+        match array.codec {
+            None => array.data().len(),
+            Some(_) => array
+                .compressed_size()
+                .div_ceil(std::mem::size_of::<Self>()),
+        }
+    }
+
+    /// `array` into `buf`, returning the elements filled. A compressed frame
+    /// goes in as its encoded stream, byte for byte, for the client to
+    /// decode (NDPluginStdArrays.cpp:53-56, :115-119). C counts that stream
+    /// in the frame's element size plus one (`:55`), half of it for a UInt16
+    /// frame on an Int8 waveform, and never sets `nIn` on a polled read
+    /// (`:115-119`); neither is copied.
+    fn from_frame(array: &NDArray, buf: &mut [Self]) -> usize {
+        if array.codec.is_none() {
+            return Self::convert(array.data(), buf);
+        }
+        let stream = array.data().as_u8_slice();
+        let out: &mut [u8] = bytemuck::cast_slice_mut(buf);
+        let n = stream.len().min(out.len());
+        out[..n].copy_from_slice(&stream[..n]);
+        let elements = n.div_ceil(std::mem::size_of::<Self>());
+        out[n..elements * std::mem::size_of::<Self>()].fill(0);
+        elements
+    }
 }
 
 macro_rules! impl_std_array_element {
@@ -3276,7 +3305,7 @@ struct StdArrayPosts {
 fn std_array_waveforms(
     interrupts: &asyn_rs::interrupt::InterruptManager,
     param: usize,
-    data: &crate::ndarray::NDDataBuffer,
+    data: &NDArray,
 ) -> Vec<StdArrayPost> {
     [
         std_array_post::<i8>(interrupts, param, data),
@@ -3297,13 +3326,13 @@ fn std_array_waveforms(
 fn std_array_post<T: StdArrayElement>(
     interrupts: &asyn_rs::interrupt::InterruptManager,
     param: usize,
-    data: &crate::ndarray::NDDataBuffer,
+    data: &NDArray,
 ) -> Option<StdArrayPost> {
     if !interrupts.has_subscriber(param, 0, T::IFACE) {
         return None;
     }
-    let mut elements = vec![T::default(); data.len()];
-    T::convert(data, &mut elements);
+    let mut elements = vec![T::default(); T::len_of(data)];
+    T::from_frame(data, &mut elements);
     Some(StdArrayPost {
         iface: T::IFACE,
         bytes: std::mem::size_of_val(elements.as_slice()),
@@ -5335,13 +5364,19 @@ mod tests {
 
     impl NDPluginProcess for ServingProcessor {
         const ASYN_FLAGS: PortFlags = ASYN_CANBLOCK;
-        const INTERFACE_MASK: InterfaceMask = InterfaceMask::FLOAT64_ARRAY;
+        const INTERFACE_MASK: InterfaceMask = InterfaceMask::FLOAT64_ARRAY
+            .or(InterfaceMask::INT8_ARRAY)
+            .or(InterfaceMask::INT16_ARRAY);
         const INTERRUPT_MASK: InterfaceMask = Self::INTERFACE_MASK;
         fn process_array(&self, array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
             ProcessResult::forward(array, vec![])
         }
         fn plugin_type(&self) -> &str {
             "Serving"
+        }
+        /// As NDPluginStdArrays (NDPluginStdArrays.cpp:331).
+        fn compression_aware(&self) -> bool {
+            true
         }
         fn array_data_handle(&self) -> Option<Arc<parking_lot::Mutex<Option<Arc<NDArray>>>>> {
             Some(Arc::clone(&self.served))
@@ -5804,6 +5839,17 @@ mod tests {
         bound: &[asyn_rs::interfaces::InterfaceType],
         sweep: Sweep,
     ) -> StdArrayPosts {
+        let array = NDArray::with_data(vec![NDDimension::new(data.len())], data);
+        std_array_frame_posts(port, array, bound, sweep)
+    }
+
+    /// [`std_array_posts`] of a frame built by the caller.
+    fn std_array_frame_posts(
+        port: &str,
+        array: NDArray,
+        bound: &[asyn_rs::interfaces::InterfaceType],
+        sweep: Sweep,
+    ) -> StdArrayPosts {
         use epics_libcom_rs::runtime::interrupt_accept::{EdgeDone, InterruptGate};
         fn shown(v: &ParamValue) -> String {
             match v {
@@ -5878,7 +5924,6 @@ mod tests {
             })
             .collect();
         let mut observer = port.interrupts().subscribe_async(256, 4096);
-        let array = NDArray::with_data(vec![NDDimension::new(data.len())], data);
         send_array(handle.array_sender(), published(Arc::new(array)));
         let counter = handle.ndarray_params.array_counter;
         wait_until("the frame to be counted", || {
@@ -5909,6 +5954,54 @@ mod tests {
         }
         let posts = seen.lock().clone();
         (posts, observed)
+    }
+
+    /// A compressed frame reaches each waveform as its encoded stream, byte
+    /// for byte (NDPluginStdArrays.cpp:53-56), so a client can decode it: 12
+    /// stream bytes are 12 Int8, 6 Int16, and 2 Float64 elements whose last
+    /// is padded with zeros. A polled read serves the same (`:115-119`).
+    #[test]
+    fn a_compressed_frame_posts_its_stream_bytes() {
+        use crate::ndarray::NDDataBuffer;
+        use asyn_rs::interfaces::InterfaceType::{Float64Array, Int8Array, Int16Array};
+        let stream: Vec<u8> = vec![31, 0, 1, 0, 102, 96, 0, 0, 7, 128, 255, 1];
+        let mut array = NDArray::with_data(
+            vec![NDDimension::new(stream.len())],
+            NDDataBuffer::from_vec::<u8>(stream.clone()),
+        );
+        array.codec = Some(crate::codec::Codec {
+            original_data_type: NDDataType::UInt16,
+            ..level_five_lz4()
+        });
+        let int8: Vec<i8> = stream.iter().map(|&b| b as i8).collect();
+        let int16: Vec<i16> = stream
+            .chunks(2)
+            .map(|c| i16::from_ne_bytes([c[0], c[1]]))
+            .collect();
+        let mut padded = stream.clone();
+        padded.resize(16, 0);
+        let float64: Vec<f64> = padded
+            .chunks(8)
+            .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        let (posts, _) = std_array_frame_posts(
+            "STDCODEC",
+            array.clone(),
+            &[Int8Array, Int16Array, Float64Array],
+            Sweep::First,
+        );
+        assert_eq!(
+            posts,
+            [
+                (Some(Int8Array), format!("Int8 {int8:?}")),
+                (Some(Int16Array), format!("Int16 {int16:?}")),
+                (Some(Float64Array), format!("Float64 {float64:?}")),
+            ]
+        );
+
+        let mut buf = [7i16; 8];
+        assert_eq!(i16::from_frame(&array, &mut buf), 6);
+        assert_eq!(&buf[..6], int16.as_slice());
     }
 
     /// NDPluginStdArrays converts the frame from its own type into each

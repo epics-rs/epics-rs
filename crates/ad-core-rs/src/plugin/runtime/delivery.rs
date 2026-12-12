@@ -193,7 +193,7 @@ impl Delivery {
         // Read off the registry before the leaf lock is taken.
         let waveforms = match (self.std_array_data, arrays.first()) {
             (Some(param), Some(first)) => {
-                super::std_array_waveforms(self.port_handle.interrupts(), param, first.data())
+                super::std_array_waveforms(self.port_handle.interrupts(), param, first)
             }
             _ => Vec::new(),
         };

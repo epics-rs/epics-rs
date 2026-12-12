@@ -11718,14 +11718,8 @@ mod tests {
     }
 
     /// Every compressed array offered to a non-compression-aware plugin is
-    /// counted, one per array (NDPluginDriver.cpp:383-394). The overflow
-    /// episode cannot silence them: `auxStatus` is only read inside the
-    /// `minCallbackTime` branch at `:405`, which the compression gate returns
-    /// before ever reaching.
-    ///
-    /// Letting them into the queue instead collapses the count to the number
-    /// of overflow episodes — here 3 rather than 12 — because they then reach
-    /// `trySend` and arm the episode cell.
+    /// counted, one per array (NDPluginDriver.cpp:383-394), and none takes a
+    /// queue slot: the compression gate returns before `trySend`.
     #[test]
     fn every_compressed_array_counts_against_dropped_arrays() {
         const COMPRESSED: usize = 12;
@@ -11756,8 +11750,7 @@ mod tests {
         enable_callbacks(&handle);
 
         // One raw frame parks the single callback thread, so the queue is the
-        // only thing that could absorb what follows — the pressure that makes
-        // the episode collapse visible.
+        // only thing that could absorb what follows.
         send_array(handle.array_sender(), make_test_array(0));
         wait_until("frame 0 reached the callback thread", || {
             entered.load(Ordering::Acquire) == 1
@@ -11772,7 +11765,7 @@ mod tests {
             port.read_int32_blocking(handle.plugin_params.dropped_arrays, 0)
                 .unwrap(),
             COMPRESSED as i32,
-            "one count per compressed array, not one per overflow episode"
+            "one count per compressed array"
         );
         assert_eq!(gated.processed(), vec![0], "and none of them was processed");
     }

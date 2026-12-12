@@ -242,15 +242,23 @@ pub fn convert_rgb_layout(
     dst_mode: NDColorMode,
 ) -> ADResult<NDArray> {
     let (x, y) = rgb_xy(src, src_mode)?;
-    let (Some(out_dims), Some(dst_strides)) =
-        (rgb_dims(dst_mode, x, y), rgb_strides(dst_mode, x, y))
+    let (Some(dst_axes), Some(dst_strides)) = (rgb_axes(dst_mode), rgb_strides(dst_mode, x, y))
     else {
         return Err(ADError::UnsupportedConversion(format!(
             "convert_rgb_layout: target mode {:?} not RGB",
             dst_mode
         )));
     };
+    let src_axes = rgb_axes(src_mode).expect("rgb_xy checked the mode");
     let src_strides = rgb_strides(src_mode, x, y).expect("rgb_xy checked the mode");
+    // C copies the input's dimension records, offset, binning and reverse
+    // included, each axis to its place in the new layout
+    // (NDPluginColorConvert.cpp:372-374, 389-391, 439-441, 460-462, 506-508,
+    // 527-529).
+    let mut out_dims = src.dims.clone();
+    for (&to, &from) in dst_axes.iter().zip(&src_axes) {
+        out_dims[to] = src.dims[from].clone();
+    }
     let mut arr = output(pool, src, out_dims, src.data().data_type())?;
     same_type!(src.data(), arr.data_mut(), |v, out| {
         rgb_layout_rows(v, out, x, y, src_strides, dst_strides)
@@ -281,18 +289,13 @@ fn rgb_xy(src: &NDArray, mode: NDColorMode) -> ADResult<(usize, usize)> {
             "RGB conversion requires 3D input".into(),
         ));
     }
-    let d = |i: usize| src.dims[i].size;
-    let (color, x, y) = match mode {
-        NDColorMode::RGB1 => (d(0), d(1), d(2)),
-        NDColorMode::RGB2 => (d(1), d(0), d(2)),
-        NDColorMode::RGB3 => (d(2), d(0), d(1)),
-        _ => {
-            return Err(ADError::UnsupportedConversion(format!(
-                "source mode {mode:?} not RGB"
-            )));
-        }
+    let Some([xa, ya, ca]) = rgb_axes(mode) else {
+        return Err(ADError::UnsupportedConversion(format!(
+            "source mode {mode:?} not RGB"
+        )));
     };
-    if color != 3 {
+    let (x, y) = (src.dims[xa].size, src.dims[ya].size);
+    if src.dims[ca].size != 3 {
         return Err(ADError::InvalidDimensions(
             "RGB conversion requires color dimension = 3".into(),
         ));
@@ -300,15 +303,24 @@ fn rgb_xy(src: &NDArray, mode: NDColorMode) -> ADResult<(usize, usize)> {
     Ok((x, y))
 }
 
+/// The dimension index of the x, y and colour axes of the RGB layout `mode`;
+/// `None` for a mode that is not RGB.
+fn rgb_axes(mode: NDColorMode) -> Option<[usize; 3]> {
+    match mode {
+        NDColorMode::RGB1 => Some([1, 2, 0]),
+        NDColorMode::RGB2 => Some([0, 2, 1]),
+        NDColorMode::RGB3 => Some([0, 1, 2]),
+        _ => None,
+    }
+}
+
 /// The dimensions of an `x` by `y` frame in the RGB layout `mode`, as C
 /// allocates them fresh; `None` for a mode that is not RGB.
 pub fn rgb_dims(mode: NDColorMode, x: usize, y: usize) -> Option<Vec<NDDimension>> {
-    let sizes = match mode {
-        NDColorMode::RGB1 => [3, x, y],
-        NDColorMode::RGB2 => [x, 3, y],
-        NDColorMode::RGB3 => [x, y, 3],
-        _ => return None,
-    };
+    let mut sizes = [0; 3];
+    for (axis, size) in rgb_axes(mode)?.into_iter().zip([x, y, 3]) {
+        sizes[axis] = size;
+    }
     Some(sizes.into_iter().map(NDDimension::new).collect())
 }
 

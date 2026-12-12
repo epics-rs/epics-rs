@@ -6,7 +6,7 @@ use parking_lot::Mutex;
 
 use ad_core_rs::color::{self, NDBayerPattern, NDColorMode};
 use ad_core_rs::error::{ADError, ADResult};
-use ad_core_rs::ndarray::{NDArray, NDDataView, NDDataViewMut, NDDimension};
+use ad_core_rs::ndarray::{NDArray, NDDataView, NDDataViewMut};
 use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::runtime::{NDPluginProcess, ProcessResult};
 #[cfg(feature = "simd")]
@@ -67,7 +67,8 @@ pub fn convert_bayer(
         return Ok(None);
     }
     let dims = match target {
-        NDColorMode::Mono => vec![NDDimension::new(w), NDDimension::new(h)],
+        // C's Mono output is a copy of the input, its dims included (:195).
+        NDColorMode::Mono => src.dims.clone(),
         _ => match color::rgb_dims(target, w, h) {
             Some(dims) => dims,
             None => return Ok(None),
@@ -1328,7 +1329,7 @@ impl NDPluginProcess for ColorConvertProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ad_core_rs::ndarray::{NDDataBuffer, NDDataType};
+    use ad_core_rs::ndarray::{NDDataBuffer, NDDataType, NDDimension};
 
     fn pool() -> Arc<NDArrayPool> {
         NDArrayPool::new(0)
@@ -1868,6 +1869,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// C carries the input's dimension records, permuted, on an RGB layout
+    /// change and keeps them on Bayer -> Mono (NDPluginColorConvert.cpp:195,
+    /// 372-374, 389-391, 439-441, 460-462, 506-508, 527-529).
+    #[test]
+    fn layout_changes_carry_the_input_dims() {
+        use NDColorMode::{Bayer, Mono, RGB1, RGB2, RGB3};
+        let pool = NDArrayPool::new(0);
+        let marked = |mode| {
+            let mut arr = frame_in(mode, 4, 2, 0);
+            for (i, d) in arr.dims.iter_mut().enumerate() {
+                d.offset = 10 + i;
+                d.binning = 2 + i;
+                d.reverse = i == 1;
+            }
+            arr
+        };
+        let records = |arr: &NDArray| -> Vec<(usize, usize, usize, bool)> {
+            arr.dims
+                .iter()
+                .map(|d| (d.size, d.offset, d.binning, d.reverse))
+                .collect()
+        };
+        // Each layout's (x, y, colour) dimension index.
+        let axes = |mode| match mode {
+            RGB1 => [1, 2, 0],
+            RGB2 => [0, 2, 1],
+            _ => [0, 1, 2],
+        };
+        for input in [RGB1, RGB2, RGB3] {
+            for target in [RGB1, RGB2, RGB3] {
+                if input == target {
+                    continue;
+                }
+                let src = marked(input);
+                let r = convert_with(&pool, &src, target);
+                let mut want = records(&src);
+                for (to, from) in axes(target).into_iter().zip(axes(input)) {
+                    want[to] = records(&src)[from];
+                }
+                assert_eq!(
+                    records(&r.output_arrays[0]),
+                    want,
+                    "{input:?} -> {target:?}"
+                );
+            }
+        }
+        let src = marked(Bayer);
+        let r = convert_with(&pool, &src, Mono);
+        assert_eq!(records(&r.output_arrays[0]), records(&src));
     }
 
     #[test]

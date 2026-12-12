@@ -295,14 +295,17 @@ impl OpenFile {
         let dims = &array.dims;
         let ndims = dims.len();
         let data_type = array.data().data_type();
-        let file = H5File::create(path).map_err(map_h5)?;
+        // netcdf-c numbers dimensions, variables and attributes in creation
+        // order, and opens for write only a file that records it.
+        let file = H5File::options()
+            .track_order(true)
+            .create(path)
+            .map_err(map_h5)?;
 
         // --- Global attributes (C :92-101, :108-110, :140-151) --------------
         // The same set and values C writes, as root-group attributes: that is
         // where a netCDF-4 file keeps its global attributes. `_NCProperties`
-        // is the one addition the container asks for. HDF5 stores attributes
-        // in a name-indexed header, so unlike a netCDF-3 header this order is
-        // not file format.
+        // is the one addition the container asks for.
         file.set_attr_string("_NCProperties", NC_PROPERTIES)
             .map_err(map_h5)?;
         file.set_attr_numeric(DTYPE_ATTR, &(data_type as i32))
@@ -1353,6 +1356,59 @@ mod tests {
         let text = file.dataset("Attr_Str").unwrap().read_raw_bytes().unwrap();
         assert_eq!(text.len(), ATTR_STRING_SIZE);
         assert_eq!(&text[..6], b"hello\0", "NUL-terminated in a fixed field");
+        drop(file);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// netcdf-c lists dimensions, variables and global attributes in
+    /// creation order, which is C's define order (NDFileNetCDF.cpp:92-321).
+    #[test]
+    fn the_file_keeps_c_s_define_order() {
+        let mut arr = make_u8(&[4, 2], |_| 0);
+        for name in ["zeta", "alpha"] {
+            arr.attributes.add(NDAttribute::new_static(
+                name,
+                "",
+                NDAttrSource::Driver,
+                NDAttrValue::Int32(1),
+            ));
+        }
+        let path = write_frames("nc_order", NDFileMode::Single, &[arr]);
+        let file = H5File::open(&path).unwrap();
+        let root = file.root_group();
+        assert!(root.link_creation_order().unwrap().is_tracked());
+        assert!(root.attr_creation_order().unwrap().is_tracked());
+        assert_eq!(
+            root.link_names().unwrap(),
+            [
+                "numArrays",
+                "dim0",
+                "dim1",
+                "uniqueId",
+                "timeStamp",
+                "epicsTSSec",
+                "epicsTSNsec",
+                "array_data",
+                "Attr_zeta",
+                "Attr_alpha",
+            ]
+        );
+        let globals = file.attr_names().unwrap();
+        assert_eq!(
+            globals[..8],
+            [
+                "_NCProperties",
+                "dataType",
+                "NDNetCDFFileVersion",
+                "numArrayDims",
+                "dimSize",
+                "dimOffset",
+                "dimBinning",
+                "dimReverse",
+            ]
+        );
+        assert_eq!(globals[8], "Attr_zeta_DataType");
+        assert_eq!(globals[12], "Attr_alpha_DataType");
         drop(file);
         std::fs::remove_file(&path).ok();
     }

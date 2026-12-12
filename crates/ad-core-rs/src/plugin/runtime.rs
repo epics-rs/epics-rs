@@ -2155,26 +2155,14 @@ impl SharedProcessorInner {
     }
 
     fn push_sort_params(&self, sets: &mut Vec<asyn_rs::request::ParamSetValue>) {
-        use asyn_rs::request::ParamSetValue;
-        let counters = self.delivery.sort_counters();
-        sets.extend([
-            ParamSetValue::new(
-                self.plugin_params.disordered_arrays,
-                0,
-                ParamValue::Int32(counters.disordered_arrays),
-            ),
-            ParamSetValue::new(
-                self.plugin_params.dropped_output_arrays,
-                0,
-                ParamValue::Int32(counters.dropped_output_arrays),
-            ),
-        ]);
-        if let Some(free) = counters.sort_free {
-            sets.push(ParamSetValue::new(
-                self.plugin_params.sort_free,
-                0,
-                ParamValue::Int32(free),
-            ));
+        self.sort_params().sets(self.delivery.sort_counters(), sets);
+    }
+
+    fn sort_params(&self) -> SortParams {
+        SortParams {
+            disordered_arrays: self.plugin_params.disordered_arrays,
+            dropped_output_arrays: self.plugin_params.dropped_output_arrays,
+            sort_free: self.plugin_params.sort_free,
         }
     }
 
@@ -2249,7 +2237,7 @@ impl SharedProcessorInner {
     fn build_publish_batch(
         &mut self,
         mut batch: ParamBatch,
-        routed: Routed,
+        mut routed: Routed,
         param_updates: &[ParamUpdate],
         begin: Option<(&NDArray, &[PendingParam])>,
         started: Option<std::time::Instant>,
@@ -2281,13 +2269,17 @@ impl SharedProcessorInner {
             // StdArrays' default.
             if !routed.waveforms.is_empty() {
                 std_arrays = Some(StdArrayPosts {
-                    posts: routed.waveforms,
+                    posts: std::mem::take(&mut routed.waveforms),
                     time_stamp,
                     array_counter: (counter, self.array_counter),
-                    dropped_output_arrays: self.plugin_params.dropped_output_arrays,
+                    sort_params: self.sort_params(),
+                    deferred: std::mem::take(&mut routed.deferred),
                 });
             }
         }
+        // Waveforms with no frame to post them (none such today) leave
+        // nothing deferred behind.
+        routed.ready.extend(self.delivery.route(routed.deferred));
 
         // ArrayRate_RBV is computed by a calc record in the DB template
         // (SCAN "1 second", reading ArrayCounter_RBV delta), not in Rust.
@@ -2351,9 +2343,9 @@ impl ProcessOutput {
     ) {
         let callbacks = self.batch.store(callbacks_gate, scope);
         let scope = callbacks.as_ref().map_or(scope, CallbacksAfter::scope);
-        let throttled = match self.std_arrays {
+        let (throttled, after_posts) = match self.std_arrays {
             Some(posts) => delivery.post_std_arrays(posts, scope).await,
-            None => false,
+            None => (false, Frame::new()),
         };
         for (addr, arr) in &self.addressed {
             if let Some(subscribers) = delivery.senders(*addr) {
@@ -2361,7 +2353,7 @@ impl ProcessOutput {
             }
         }
         if let Some(main) = delivery.senders(0) {
-            for arr in &self.arrays {
+            for arr in self.arrays.iter().chain(&after_posts) {
                 if self.scatter {
                     Self::scatter_publish(arr, &main, scatter_cursor, scope).await;
                 } else {
@@ -3297,7 +3289,42 @@ struct StdArrayPosts {
     time_stamp: std::time::SystemTime,
     /// ArrayCounter, and the value the frame's batch sets it to.
     array_counter: (usize, i32),
+    sort_params: SortParams,
+    /// [`delivery::Routed::deferred`].
+    deferred: Frame<PublishedArray>,
+}
+
+/// The reasons of the counters C's sort path sets.
+#[derive(Clone, Copy)]
+struct SortParams {
+    disordered_arrays: usize,
     dropped_output_arrays: usize,
+    sort_free: usize,
+}
+
+impl SortParams {
+    fn sets(&self, counters: SortCounters, sets: &mut Vec<asyn_rs::request::ParamSetValue>) {
+        use asyn_rs::request::ParamSetValue;
+        sets.extend([
+            ParamSetValue::new(
+                self.disordered_arrays,
+                0,
+                ParamValue::Int32(counters.disordered_arrays),
+            ),
+            ParamSetValue::new(
+                self.dropped_output_arrays,
+                0,
+                ParamValue::Int32(counters.dropped_output_arrays),
+            ),
+        ]);
+        if let Some(free) = counters.sort_free {
+            sets.push(ParamSetValue::new(
+                self.sort_free,
+                0,
+                ParamValue::Int32(free),
+            ));
+        }
+    }
 }
 
 /// NDPluginStdArrays' `arrayInterruptCallback`s, in its order
@@ -5954,6 +5981,72 @@ mod tests {
         }
         let posts = seen.lock().clone();
         (posts, observed)
+    }
+
+    /// The waveform pays MaxByteRate before the downstream copy: C's
+    /// StdArrays posts (NDPluginStdArrays.cpp:59) ahead of its
+    /// `endProcessCallbacks` (`:202`, NDPluginDriver.cpp:303). A bucket that
+    /// holds one 4-byte frame serves the waveform and drops the copy.
+    #[test]
+    fn a_std_arrays_waveform_pays_max_byte_rate_before_the_downstream_copy() {
+        use asyn_rs::interfaces::InterfaceType::Int8Array;
+        let claim = asyn_rs::asyn_record::claim_port("STDBUCKET").unwrap();
+        let (handle, _jh) = create_plugin_runtime_with_output(
+            &claim,
+            ServingProcessor {
+                served: Arc::default(),
+            },
+            1_000_000,
+            10,
+            0,
+            NDArrayOutput::new(),
+            "",
+            test_wiring(),
+            DEFAULT_PLUGIN_THREADS,
+        );
+        let port = handle.port_runtime().port_handle().clone();
+        claim
+            .publish(
+                port.clone(),
+                &epics_libcom_rs::runtime::interrupt_accept::InterruptGate::opened(),
+            )
+            .unwrap();
+        enable_callbacks(&handle);
+        port.write_int32_blocking(handle.ndarray_params.array_callbacks, 0, 1)
+            .unwrap();
+        port.write_float64_blocking(handle.plugin_params.max_byte_rate, 0, 4.0)
+            .unwrap();
+        params_applied(&handle);
+        let std = port
+            .drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new("STD_ARRAY_DATA", 0))
+            .unwrap()
+            .reason;
+        let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = posts.clone();
+        let _binding = port
+            .interrupts()
+            .register_sync_callback(
+                asyn_rs::interrupt::InterruptFilter {
+                    reason: Some(std),
+                    addr: Some(0),
+                    iface: Some(Int8Array),
+                    ..Default::default()
+                },
+                move |_| {
+                    seen.fetch_add(1, Ordering::AcqRel);
+                },
+            )
+            .unwrap();
+        let frame = NDArray::with_data(
+            vec![NDDimension::new(4)],
+            crate::ndarray::NDDataBuffer::from_vec::<u8>(vec![1, 2, 3, 4]),
+        );
+        send_array(handle.array_sender(), published(Arc::new(frame)));
+        params_applied(&handle);
+        let read = |reason| port.read_int32_blocking(reason, 0).unwrap();
+        assert_eq!(posts.load(Ordering::Acquire), 1, "the waveform is served");
+        assert_eq!(read(handle.ndarray_params.array_counter), 1);
+        assert_eq!(read(handle.plugin_params.dropped_output_arrays), 1);
     }
 
     /// A compressed frame reaches each waveform as its encoded stream, byte

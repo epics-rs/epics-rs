@@ -2645,12 +2645,31 @@ pub struct PluginPortDriver {
 }
 
 impl PluginPortDriver {
-    /// The served frame converted into `buf`, or 0 elements with none.
-    fn read_served<T: StdArrayElement>(&self, buf: &mut [T]) -> usize {
-        self.array_data
-            .as_ref()
-            .and_then(|handle| handle.lock().as_ref().map(|a| T::from_frame(a, buf)))
-            .unwrap_or(0)
+    /// C `NDPluginStdArrays::readArray` (NDPluginStdArrays.cpp:84-133): the
+    /// served frame into `buf`, refused for any reason but STD_ARRAY_DATA and
+    /// before the first frame. A plugin that serves no frame has only
+    /// asynPortDriver's `readXxxArray`, which refuses. C's Int32/Int64 reads
+    /// fall back to `NDPluginDriver::readInt32Array` on a refusal (`:250-253`,
+    /// `:266-269`), which succeeds with `nIn` unset; not copied.
+    fn read_served<T: StdArrayElement>(&self, user: &AsynUser, buf: &mut [T]) -> AsynResult<usize> {
+        let refused = |message: String| AsynError::Status {
+            status: AsynStatus::Error,
+            message,
+        };
+        let (Some(served), Some(param)) = (&self.array_data, self.std_array_data_param) else {
+            return Err(refused("asynPortDriver:readArray not implemented".into()));
+        };
+        if user.reason != param {
+            return Err(refused(format!(
+                "NDPluginStdArrays::readArray, unknown command {}",
+                user.reason
+            )));
+        }
+        match served.lock().as_ref() {
+            Some(frame) => Ok(T::from_frame(frame, buf)),
+            // C sets no errorMessage for this one (`:93-96`).
+            None => Err(refused(String::new())),
+        }
     }
 
     fn new<P: NDPluginProcess>(
@@ -3595,12 +3614,12 @@ impl PortDriver for PluginPortDriver {
         verdict.into_result().and(ruled).map(|()| data.len())
     }
 
-    fn read_int8_array(&mut self, _user: &AsynUser, buf: &mut [i8]) -> AsynResult<usize> {
-        Ok(self.read_served(buf))
+    fn read_int8_array(&mut self, user: &AsynUser, buf: &mut [i8]) -> AsynResult<usize> {
+        self.read_served(user, buf)
     }
 
-    fn read_int16_array(&mut self, _user: &AsynUser, buf: &mut [i16]) -> AsynResult<usize> {
-        Ok(self.read_served(buf))
+    fn read_int16_array(&mut self, user: &AsynUser, buf: &mut [i16]) -> AsynResult<usize> {
+        self.read_served(user, buf)
     }
 
     fn read_int32_array(&mut self, user: &AsynUser, buf: &mut [i32]) -> AsynResult<usize> {
@@ -3611,19 +3630,19 @@ impl PortDriver for PluginPortDriver {
             buf[..n].copy_from_slice(&dims[..n]);
             return Ok(n);
         }
-        Ok(self.read_served(buf))
+        self.read_served(user, buf)
     }
 
-    fn read_int64_array(&mut self, _user: &AsynUser, buf: &mut [i64]) -> AsynResult<usize> {
-        Ok(self.read_served(buf))
+    fn read_int64_array(&mut self, user: &AsynUser, buf: &mut [i64]) -> AsynResult<usize> {
+        self.read_served(user, buf)
     }
 
-    fn read_float32_array(&mut self, _user: &AsynUser, buf: &mut [f32]) -> AsynResult<usize> {
-        Ok(self.read_served(buf))
+    fn read_float32_array(&mut self, user: &AsynUser, buf: &mut [f32]) -> AsynResult<usize> {
+        self.read_served(user, buf)
     }
 
-    fn read_float64_array(&mut self, _user: &AsynUser, buf: &mut [f64]) -> AsynResult<usize> {
-        Ok(self.read_served(buf))
+    fn read_float64_array(&mut self, user: &AsynUser, buf: &mut [f64]) -> AsynResult<usize> {
+        self.read_served(user, buf)
     }
 }
 
@@ -6047,6 +6066,53 @@ mod tests {
         assert_eq!(posts.load(Ordering::Acquire), 1, "the waveform is served");
         assert_eq!(read(handle.ndarray_params.array_counter), 1);
         assert_eq!(read(handle.plugin_params.dropped_output_arrays), 1);
+    }
+
+    /// C `NDPluginStdArrays::readArray` (NDPluginStdArrays.cpp:84-133)
+    /// refuses a polled read before the first frame and for any reason but
+    /// STD_ARRAY_DATA; a plugin serving no frame refuses as asynPortDriver.
+    #[test]
+    fn a_polled_array_read_refuses_what_c_refuses() {
+        let served: Arc<parking_lot::Mutex<Option<Arc<NDArray>>>> = Arc::default();
+        let driver = |name: &str, array_data| {
+            let wiring = test_wiring();
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            PluginPortDriver::new(
+                name,
+                "Serving",
+                10,
+                0,
+                &"".into(),
+                tx,
+                ServingProcessor {
+                    served: Arc::default(),
+                },
+                array_data,
+                1_000_000,
+                wiring,
+                PLUGIN_MAX_THREADS,
+            )
+            .unwrap()
+            .0
+        };
+        let mut drv = driver("POLLREAD", Some(served.clone()));
+        let std = drv.std_array_data_param.unwrap();
+        let mut buf = [0i16; 4];
+        let at = |reason| AsynUser::new(reason);
+        assert!(
+            drv.read_int16_array(&at(std), &mut buf).is_err(),
+            "no frame yet"
+        );
+        *served.lock() = Some(Arc::new(NDArray::with_data(
+            vec![NDDimension::new(2)],
+            crate::ndarray::NDDataBuffer::from_vec::<u16>(vec![5, 6]),
+        )));
+        assert_eq!(drv.read_int16_array(&at(std), &mut buf).unwrap(), 2);
+        let other = drv.plugin_params.execution_time;
+        assert!(drv.read_float64_array(&at(other), &mut [0.0; 2]).is_err());
+
+        let mut plain = driver("POLLPLAIN", None);
+        assert!(plain.read_int8_array(&at(0), &mut [0; 2]).is_err());
     }
 
     /// A compressed frame reaches each waveform as its encoded stream, byte

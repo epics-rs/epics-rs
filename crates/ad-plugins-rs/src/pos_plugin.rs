@@ -377,6 +377,15 @@ fn stream_double(value: &str) -> Option<f64> {
         })
 }
 
+/// A line C's processCallbacks prints with `"%s::%s ..."`, driverName and
+/// functionName.
+fn trace_line(mask: TraceMask, text: std::fmt::Arguments) -> (TraceMask, String) {
+    (
+        mask,
+        format!("NDPosPlugin::NDPosPlugin::processCallbacks {text}\n"),
+    )
+}
+
 /// C `NDAttribute::getValue(NDAttrInt32, ...)` (NDAttribute.cpp:349-387):
 /// the C cast of a number, an error for a string or undefined value.
 fn attribute_int32(value: &NDAttrValue) -> Option<i32> {
@@ -597,15 +606,19 @@ impl NDPluginProcess for PosPluginProcessor {
             let mut skip = false;
             match s.frame_id(array) {
                 Err(e) => {
-                    trace.push((
-                        TraceMask::ERROR,
-                        format!("NDPosPlugin::NDPosPlugin::processCallbacks ERROR: {e}\n"),
-                    ));
+                    trace.push(trace_line(TraceMask::ERROR, format_args!("ERROR: {e}")));
                     s.set_idle(&mut updates);
                 }
                 // :91-126: drop a position per missing frame, stepping
                 // ExpectedID by IDDifference, until caught up or out.
                 Ok(id) if s.expected_id < id => {
+                    trace.push(trace_line(
+                        TraceMask::WARNING,
+                        format_args!(
+                            "WARNING: possible frame drop detected: expected ID [{}] received ID [{id}]",
+                            s.expected_id
+                        ),
+                    ));
                     while s.expected_id < id && s.has_position() {
                         s.advance();
                         s.expected_id = s.expected_id.wrapping_add(s.id_difference);
@@ -620,6 +633,13 @@ impl NDPluginProcess for PosPluginProcessor {
                 }
                 // :127-135
                 Ok(id) if s.expected_id > id => {
+                    trace.push(trace_line(
+                        TraceMask::ERROR,
+                        format_args!(
+                            "ERROR: dropping frame! possible duplicate detected: expected ID [{}] received ID [{id}]",
+                            s.expected_id
+                        ),
+                    ));
                     s.duplicate_frames = s.duplicate_frames.wrapping_add(1);
                     push_int(&mut updates, p.duplicate_frames, s.duplicate_frames);
                     skip = true;
@@ -642,9 +662,11 @@ impl NDPluginProcess for PosPluginProcessor {
                     // :168-179; C dereferences the NULL copy at :143 before
                     // this check, not copied. The frame still takes its
                     // position below.
-                    Err(_) => trace.push((
+                    Err(_) => trace.push(trace_line(
                         TraceMask::ERROR,
-                        "NDPosPlugin::NDPosPlugin::processCallbacks ERROR: dropped frame! Could not allocate the required buffer\n".into(),
+                        format_args!(
+                            "ERROR: dropped frame! Could not allocate the required buffer"
+                        ),
                     )),
                 }
                 // :181-194
@@ -1091,6 +1113,38 @@ mod tests {
         let x = r.output_arrays[0].attributes.get("X").unwrap();
         assert_eq!(x.value, NDAttrValue::Float64(1.0));
         assert_eq!(proc.missing_frames(), 0);
+    }
+
+    /// NDPosPlugin.cpp:92-94, :128-130: a gap prints a warning and a
+    /// duplicate an error.
+    #[test]
+    fn missing_and_duplicate_frames_print_c_s_lines() {
+        let proc = PosPluginProcessor::new(PosMode::Keep);
+        proc.load_positions(x_positions(3));
+        proc.start();
+        let pool = NDArrayPool::new(1_000_000);
+        let line = |mask, text: &str| {
+            vec![(
+                mask,
+                format!("NDPosPlugin::NDPosPlugin::processCallbacks {text}\n"),
+            )]
+        };
+        let r = proc.process_array(&Arc::new(make_array(2)), &pool);
+        assert_eq!(
+            r.trace,
+            line(
+                TraceMask::WARNING,
+                "WARNING: possible frame drop detected: expected ID [1] received ID [2]"
+            )
+        );
+        let r = proc.process_array(&Arc::new(make_array(1)), &pool);
+        assert_eq!(
+            r.trace,
+            line(
+                TraceMask::ERROR,
+                "ERROR: dropping frame! possible duplicate detected: expected ID [3] received ID [1]"
+            )
+        );
     }
 
     #[test]

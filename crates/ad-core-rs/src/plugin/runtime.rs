@@ -1,17 +1,10 @@
 //! Plugin runtime: control plane (PortActor) + data plane (processing thread).
 //!
-//! # Single-threaded data plane (intentional, G4)
-//!
-//! C++ `NDPluginDriver` runs `numThreads` worker threads sharing one input
-//! queue (`createCallbackThreads`). The Rust port deliberately runs **exactly
-//! one** per-plugin data thread driving a `tokio::select!` loop. This is an
-//! intentional design choice: a single owner of the processing state removes
-//! the C++ worker-pool races (shared `prevUniqueId_`, sort-buffer contention)
-//! and keeps array ordering trivially correct. The `NUM_THREADS` / `MAX_THREADS`
-//! PVs are therefore not backed by a real worker pool — instead `NumThreads`
-//! is validated and clamped to `[1, MaxThreads]` on write and the clamped
-//! value is written back, so the PV is honest about the accepted value rather
-//! than silently inert.
+//! As C++ `NDPluginDriver::createCallbackThreads`, `NumThreads` callback
+//! threads take frames from the input queue and run `process_array`
+//! (`WorkerPool`). Everything else a frame does — the counters, the sort
+//! buffer, the output delivery, the param posts — runs on one data loop
+//! per plugin, which owns that state alone where C takes the port lock.
 
 // RTEMS-EXEC-MODEL-ALLOW(14): checked, not waived — all 14 ran and passed
 // on the exec backend (measured on this tree:

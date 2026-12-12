@@ -1454,7 +1454,11 @@ pub fn compress_jpeg(src: &NDArray, quality: u8) -> Result<NDArray, JpegCompress
         .map_or_else(|| src.data().as_u8_slice(), |a| a.data().as_u8_slice());
 
     let mut jpeg_buf = Vec::new();
-    let encoder = jpeg_encoder::Encoder::new(&mut jpeg_buf, quality);
+    let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg_buf, quality);
+    // `jpeg_set_defaults` (NDPluginCodec.cpp:171) subsamples chroma 4:2:0 at
+    // every quality (jcparam.c:484-486); the encoder's own default turns
+    // it off from quality 90.
+    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);
     if encoder.encode(pixels, width, height, color_type).is_err() {
         return Err(JpegCompressError::EncodeFailed);
     }
@@ -3945,6 +3949,26 @@ mod tests {
             high_size,
             low_size,
         );
+    }
+
+    /// libjpeg's `jpeg_set_defaults` gives luma 2x2 and each chroma 1x1,
+    /// 4:2:0, whatever the quality (NDPluginCodec.cpp:171, jcparam.c:484-486).
+    #[test]
+    fn jpeg_subsamples_chroma_at_every_quality() {
+        let arr = make_rgb_array(64, 48);
+        for quality in [10, 89, 90, 100] {
+            let out = compress_jpeg(&arr, quality).unwrap();
+            let bytes = out.data().as_u8_slice();
+            let sof = bytes
+                .windows(2)
+                .position(|m| m == [0xFF, 0xC0])
+                .expect("a baseline SOF");
+            // Marker, length, precision, height, width, component count,
+            // then (id, sampling, table) per component.
+            assert_eq!(bytes[sof + 9], 3, "q{quality}: three components");
+            let sampling: Vec<u8> = (0..3).map(|c| bytes[sof + 11 + 3 * c]).collect();
+            assert_eq!(sampling, [0x22, 0x11, 0x11], "q{quality}");
+        }
     }
 
     // ---- Zlib tests ----

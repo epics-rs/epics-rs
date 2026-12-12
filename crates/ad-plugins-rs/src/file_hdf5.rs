@@ -1573,16 +1573,11 @@ pub struct Hdf5Writer {
     hostname: String,
     /// Attribute names created in the open file.
     created_attrs: CreatedAttrs,
-    /// Live NDAttribute values for the names referenced by layout
-    /// `<attribute source="ndattribute">` element-attrs (ADP-79). `first` is
-    /// the open-time frame (C `storeOnOpenAttributes` → OnFileOpen/OnFrame),
-    /// `last` the most recent frame (C `storeOnCloseAttributes` → OnFileClose).
-    /// Empty for the default layout, which declares no such element-attrs.
+    /// The open's values of the NDAttributes layout
+    /// `<attribute source="ndattribute">` element-attrs name (ADP-79), for C
+    /// `storeOnOpenAttributes` → OnFileOpen/OnFrame. Empty for the default
+    /// layout, which declares no such element-attrs.
     ndattr_first_values: std::collections::HashMap<String, NDAttrValue>,
-    ndattr_last_values: std::collections::HashMap<String, NDAttrValue>,
-    /// Distinct NDAttribute names referenced by element-attrs, captured at
-    /// open so per-frame updates need not re-walk the layout.
-    ndattr_element_names: Vec<String>,
 }
 
 impl Hdf5Writer {
@@ -1618,8 +1613,6 @@ impl Hdf5Writer {
                 .unwrap_or_default(),
             created_attrs: CreatedAttrs::default(),
             ndattr_first_values: std::collections::HashMap::new(),
-            ndattr_last_values: std::collections::HashMap::new(),
-            ndattr_element_names: Vec::new(),
         }
     }
 
@@ -3371,57 +3364,22 @@ impl Hdf5Writer {
         }
     }
 
-    /// Reset and seed the NDAttribute element-attr value caches (ADP-79) from
-    /// the open-time frame. The distinct referenced names are cached so the
-    /// per-frame update (`update_ndattr_element_values`) need not re-walk the
-    /// layout. No-op unless the layout declares `<attribute source="ndattribute">`
-    /// on a group or dataset (the default NeXus layout declares none).
+    /// Reset and seed [`Self::ndattr_first_values`] (ADP-79) from the
+    /// open's `pFileAttributes`. No-op unless the layout declares
+    /// `<attribute source="ndattribute">` on a group or dataset (the default
+    /// NeXus layout declares none).
     ///
-    /// C stores these only when StoreAttr is 1 (NDFileHDF5.cpp:297-309,
-    /// :1661-1664); with it 0 the caches stay empty, so no element-attr has a
-    /// value to write.
+    /// C stores these only when StoreAttr is 1 (NDFileHDF5.cpp:297-309); with
+    /// it 0 the cache stays empty, so no element-attr has a value to write.
     fn seed_ndattr_element_values(&mut self) {
         self.ndattr_first_values.clear();
-        self.ndattr_last_values.clear();
-        self.ndattr_element_names.clear();
         let Some(layout) = self.layout.as_ref().filter(|_| self.cfg.store_attributes) else {
             return;
         };
-        let mut names: Vec<String> = Vec::new();
         for e in layout.ndattribute_element_attrs() {
-            if !names.contains(&e.ndattribute) {
-                names.push(e.ndattribute);
-            }
-        }
-        for name in &names {
-            if let Some(attr) = self.file_attributes.get(name) {
+            if let Some(attr) = self.file_attributes.get(&e.ndattribute) {
                 self.ndattr_first_values
-                    .insert(name.clone(), attr.value.clone());
-                self.ndattr_last_values
-                    .insert(name.clone(), attr.value.clone());
-            }
-        }
-        self.ndattr_element_names = names;
-    }
-
-    /// Update the last-frame value cache for every referenced element-attr
-    /// NDAttribute name (C `pFileAttributes` tracks the most recent frame, so a
-    /// `when="OnFileClose"` attribute records the final value). First-frame
-    /// values are left untouched — an attribute absent at open stays unwritten
-    /// for `OnFileOpen`/`OnFrame`, matching C's open-time `find` miss.
-    fn update_ndattr_element_values(&mut self) {
-        if self.ndattr_element_names.is_empty() {
-            return;
-        }
-        let Self {
-            ndattr_element_names,
-            ndattr_last_values,
-            file_attributes,
-            ..
-        } = self;
-        for name in ndattr_element_names.iter() {
-            if let Some(attr) = file_attributes.get(name) {
-                ndattr_last_values.insert(name.clone(), attr.value.clone());
+                    .insert(e.ndattribute, attr.value.clone());
             }
         }
     }
@@ -3508,13 +3466,19 @@ impl Hdf5Writer {
     }
 
     /// The value a layout `<attribute source="ndattribute">` is written with:
-    /// `OnFileOpen`/`OnFrame` the first-frame value, `OnFileClose` the last.
+    /// `OnFileOpen`/`OnFrame` the open's, `OnFileClose` what `pFileAttributes`
+    /// holds at the close, as the OnFileClose datasets read it
+    /// (NDFileHDF5.cpp:1661-1663), under StoreAttr.
     fn ndattr_element_value(&self, e: &NdAttrElementAttr) -> Option<&NDAttrValue> {
         match e.when {
             LayoutWhen::OnFileOpen | LayoutWhen::OnFrame => {
                 self.ndattr_first_values.get(&e.ndattribute)
             }
-            LayoutWhen::OnFileClose => self.ndattr_last_values.get(&e.ndattribute),
+            LayoutWhen::OnFileClose => self
+                .file_attributes
+                .get(&e.ndattribute)
+                .filter(|_| self.cfg.store_attributes)
+                .map(|a| &a.value),
         }
     }
 
@@ -5279,9 +5243,6 @@ impl NDFileWriter for Hdf5Writer {
                 return Err(self.close_failed(e.lines().to_vec(), e.to_string()));
             }
         }
-        // Track the latest NDAttribute values for `when="OnFileClose"`
-        // element-attrs (ADP-79); no-op unless the layout declares any.
-        self.update_ndattr_element_values();
         self.frame_count += 1;
 
         let elapsed = start.elapsed().as_secs_f64();
@@ -8777,6 +8738,63 @@ mod tests {
                 "swmr={swmr}"
             );
         }
+    }
+
+    /// A frame refused before its write (a non-string destination, C
+    /// NDFileHDF5.cpp:1467-1473) has merged its values into `pFileAttributes`
+    /// already (:1437); C's OnFileClose element attribute and OnFileClose
+    /// dataset both read them at the close (:1661-1663).
+    fn assert_on_file_close_agrees_after_a_refused_frame(swmr: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let xml = dir.path().join("layout.xml");
+        std::fs::write(
+            &xml,
+            r#"<hdf5_layout>
+              <global name="detector_data_destination" ndattribute="dest"/>
+              <group name="entry">
+                <attribute name="GainAtClose" source="ndattribute" ndattribute="Gain" when="OnFileClose"/>
+                <dataset name="data" source="detector" det_default="true"/>
+                <group name="NDAttributes" ndattr_default="true">
+                  <dataset name="GainEnd" source="ndattribute" ndattribute="Gain" when="OnFileClose"/>
+                </group>
+              </group>
+            </hdf5_layout>"#,
+        )
+        .unwrap();
+        let path = dir.path().join(format!("refused_{swmr}.h5"));
+        let mut w = Hdf5Writer::new();
+        w.set_num_capture(0);
+        w.set_swmr_mode(swmr);
+        w.set_store_attributes(true);
+        w.set_layout_filename(xml.to_str().unwrap());
+        let ok = attrs_frame(&[("Gain", NDAttrValue::Int32(1))]);
+        let bad = attrs_frame(&[
+            ("Gain", NDAttrValue::Int32(2)),
+            ("dest", NDAttrValue::Int32(0)),
+        ]);
+        w.open_file(&path, NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE, &ok)
+            .unwrap();
+        w.write_file(&Arc::new(ok)).unwrap();
+        assert!(w.write_file(&Arc::new(bad)).is_err(), "swmr={swmr}");
+        w.close_file().unwrap();
+        let h5 = H5File::open(&path).unwrap();
+        let entry = h5.root_group().group("entry").unwrap();
+        let attr = entry
+            .attr("GainAtClose")
+            .unwrap()
+            .read_numeric::<i32>()
+            .unwrap();
+        let ds: Vec<i32> = h5
+            .dataset("entry/NDAttributes/GainEnd")
+            .unwrap()
+            .read_raw()
+            .unwrap();
+        assert_eq!((attr, ds), (2, vec![2]), "swmr={swmr}");
+    }
+
+    #[test]
+    fn on_file_close_attributes_agree_after_a_refused_frame() {
+        assert_on_file_close_agrees_after_a_refused_frame(false);
     }
 
     /// An attribute dataset C's H5Dcreate2 refuses leaves only itself out

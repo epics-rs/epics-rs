@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use ad_core_rs::color::NDColorMode;
 use ad_core_rs::error::ADResult;
-use ad_core_rs::ndarray::{NDArray, NDDataView, NDDataViewMut, NDDimension};
+use ad_core_rs::ndarray::{NDArray, NDDataView, NDDataViewMut};
 use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::runtime::{NDPluginProcess, ParamUpdate, ProcessResult};
 use parking_lot::Mutex;
@@ -91,37 +91,6 @@ fn strides_for(color_mode: NDColorMode, xs: usize, ys: usize, cs: usize) -> (usi
     }
 }
 
-/// Build the destination dimension vector for `color_mode` with the given
-/// X/Y/color sizes, matching the C++ dimension order per color mode.
-fn dims_for(
-    color_mode: NDColorMode,
-    xs: usize,
-    ys: usize,
-    cs: usize,
-    ndims: usize,
-) -> Vec<NDDimension> {
-    if ndims < 3 {
-        return vec![NDDimension::new(xs), NDDimension::new(ys)];
-    }
-    match color_mode {
-        NDColorMode::RGB1 => vec![
-            NDDimension::new(cs),
-            NDDimension::new(xs),
-            NDDimension::new(ys),
-        ],
-        NDColorMode::RGB2 => vec![
-            NDDimension::new(xs),
-            NDDimension::new(cs),
-            NDDimension::new(ys),
-        ],
-        _ => vec![
-            NDDimension::new(xs),
-            NDDimension::new(ys),
-            NDDimension::new(cs),
-        ],
-    }
-}
-
 /// Apply a transform to an NDArray, allocating the output from `pool` as
 /// C's `NDPluginTransform` does with `pNDArrayPool->copy(pArray, NULL, 0)`
 /// (NDPluginTransform.cpp:497).
@@ -166,7 +135,14 @@ pub fn apply_transform(
         transform,
     };
 
-    let dims = dims_for(info.color_mode, dst_w, dst_h, color, src.dims.len());
+    // Offset, binning and reverse belong to their axis, so they move with
+    // the size. C swaps only `.size` (NDPluginTransform.cpp:71-72 and the
+    // other swapping cases), which hands X's offset to the dimension that
+    // now holds Y.
+    let mut dims = src.dims.clone();
+    if transform.swaps_dims() {
+        dims.swap(info.x_dim, info.y_dim);
+    }
     let mut arr = pool.alloc(dims, src.data().data_type())?;
     macro_rules! same_type {
         ($($variant:ident),*) => {
@@ -612,7 +588,7 @@ mod tests {
             clamp
         );
     }
-    use ad_core_rs::ndarray::{NDDataBuffer, NDDataType};
+    use ad_core_rs::ndarray::{NDDataBuffer, NDDataType, NDDimension};
 
     #[test]
     fn test_register_params_seeds_the_processor_transform() {
@@ -681,7 +657,13 @@ mod tests {
             let data: Vec<u16> = (0..w * h * color)
                 .map(|i| (i * 7919 % 65521) as u16)
                 .collect();
-            let dims = dims_for(mode, w, h, color, if color == 1 { 2 } else { 3 });
+            let sizes = match mode {
+                NDColorMode::Mono => vec![w, h],
+                NDColorMode::RGB1 => vec![color, w, h],
+                NDColorMode::RGB2 => vec![w, color, h],
+                _ => vec![w, h, color],
+            };
+            let dims = sizes.into_iter().map(NDDimension::new).collect();
             let mut arr = NDArray::with_data(dims, NDDataBuffer::from_vec::<u16>(data.clone()));
             arr.attributes.add(NDAttribute::new_static(
                 "ColorMode",
@@ -992,6 +974,42 @@ mod tests {
             assert_eq!(&v[0..3], &[100, 101, 102]);
         } else {
             panic!("not u8");
+        }
+    }
+
+    /// A dimension's offset, binning and reverse stay with its axis: in
+    /// place for the flips that keep X and Y, swapped with the sizes for
+    /// the four that exchange them, on a 2-D and on an RGB1 frame.
+    fn fields(dims: &[NDDimension]) -> Vec<(usize, usize, usize, bool)> {
+        dims.iter()
+            .map(|d| (d.size, d.offset, d.binning, d.reverse))
+            .collect()
+    }
+
+    #[test]
+    fn dimension_metadata_travels_with_its_axis() {
+        let axis = |size, offset, binning, reverse| NDDimension {
+            size,
+            offset,
+            binning,
+            reverse,
+        };
+        let mono = make_3x2();
+        let rgb1 = make_rgb1_2x2();
+        for (mut arr, x_dim, y_dim) in [(mono, 0, 1), (rgb1, 1, 2)] {
+            let x = axis(arr.dims[x_dim].size, 10, 2, true);
+            let y = axis(arr.dims[y_dim].size, 20, 4, false);
+            arr.dims[x_dim] = x;
+            arr.dims[y_dim] = y;
+            for v in 0..8 {
+                let transform = TransformType::from_u8(v);
+                let out = apply_transform(&pool(), &arr, transform).unwrap();
+                let mut want = fields(&arr.dims);
+                if transform.swaps_dims() {
+                    want.swap(x_dim, y_dim);
+                }
+                assert_eq!(fields(&out.dims), want, "{transform:?}");
+            }
         }
     }
 

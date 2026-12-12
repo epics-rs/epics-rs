@@ -177,8 +177,10 @@ pub struct CircularBuffer {
     post_done: usize,
     /// True once the pre-buffer has been flushed for the current trigger.
     pre_flushed: bool,
-    /// Maximum number of triggers before stopping (0 = unlimited).
-    preset_trigger_count: usize,
+    /// C `NDCircBuffPresetTriggerCount`, held raw: 0 is unlimited, and a
+    /// negative count ends acquisition after one sequence, as C's test
+    /// does (NDPluginCircularBuff.cpp:181-195).
+    preset_trigger_count: i32,
     /// C `actualTriggerCount`: capture sequences *completed* so far — bumped
     /// when the post-trigger count is reached (NDPluginCircularBuff.cpp:179),
     /// not when the trigger fires.
@@ -215,7 +217,7 @@ impl CircularBuffer {
     }
 
     /// Set the preset trigger count (0 = unlimited).
-    pub fn set_preset_trigger_count(&mut self, count: usize) {
+    pub fn set_preset_trigger_count(&mut self, count: i32) {
         self.preset_trigger_count = count;
     }
 
@@ -426,8 +428,10 @@ impl CircularBuffer {
         // count still reads the number of *completed* sequences.
         self.trigger_count += 1;
         result.params.actual_trigger_count = Some(self.trigger_count as i32);
-        if self.preset_trigger_count > 0 && self.trigger_count >= self.preset_trigger_count {
-            // C `:193-195`: preset reached — clear the trigger and turn
+        let preset = i64::from(self.preset_trigger_count);
+        let rearms = preset == 0 || (preset > 0 && (self.trigger_count as i64) < preset);
+        if !rearms {
+            // C `:193-195`: preset reached, or negative — clear the trigger and turn
             // acquisition off (NDCircBuffControl = 0). Turning it off here is
             // what stops the NEXT frame: the gate at the top of `push` is the
             // same one a user stop clears, so completion needs no separate
@@ -840,7 +844,7 @@ impl NDPluginProcess for CircularBuffProcessor {
             (p.control, b.control as i32),
             (p.pre_trigger, b.pre_count as i32),
             (p.post_trigger, b.post_count as i32),
-            (p.preset_trigger_count, b.preset_trigger_count as i32),
+            (p.preset_trigger_count, b.preset_trigger_count),
             (p.actual_trigger_count, b.trigger_count as i32),
             (p.flush_on_soft_trigger, b.flush_on_soft_trigger),
         ] {
@@ -874,9 +878,7 @@ impl NDPluginProcess for CircularBuffProcessor {
         } else if Some(reason) == self.params.post_trigger {
             state.buffer.post_count = params.value.as_i32().max(0) as usize;
         } else if Some(reason) == self.params.preset_trigger_count {
-            state
-                .buffer
-                .set_preset_trigger_count(params.value.as_i32().max(0) as usize);
+            state.buffer.set_preset_trigger_count(params.value.as_i32());
         } else if Some(reason) == self.params.flush_on_soft_trigger {
             state
                 .buffer
@@ -1170,6 +1172,21 @@ mod tests {
             push(&mut cb, id);
         }
         assert_eq!(forwarded, vec![1, 2, 3, 4, 5]);
+    }
+
+    /// C re-arms only for a preset of 0 or above the completed count
+    /// (NDPluginCircularBuff.cpp:181-182); a negative one ends acquisition
+    /// after the first sequence (:192-195).
+    #[test]
+    fn a_negative_preset_trigger_count_stops_after_one_sequence() {
+        let mut cb = CircularBuffer::new(1, 1, TriggerCondition::default());
+        cb.start();
+        cb.set_preset_trigger_count(-1);
+        cb.trigger();
+        let done = cb.push(make_array(1));
+        assert!(done.sequence_done);
+        assert_eq!(done.params.control, Some(0));
+        assert!(!cb.is_running());
     }
 
     #[test]

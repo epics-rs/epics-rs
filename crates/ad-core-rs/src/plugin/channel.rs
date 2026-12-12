@@ -130,6 +130,9 @@ pub struct ArrayMessage {
     /// The sender's scope, for a blocking delivery: C runs that consumer on
     /// the sender's thread, inside its lock (NDPluginDriver.cpp:332, :436).
     pub(crate) scope: SectionScope,
+    /// The last param change the plugin's port had queued when this array
+    /// was queued: every change up to it is applied before the array starts.
+    pub(crate) params: u64,
 }
 
 impl Drop for ArrayMessage {
@@ -202,6 +205,11 @@ pub struct ArrayAdmission {
     /// republish QueueFree as C's `driverCallback` does after each one
     /// (`:447-448`).
     depth_moved: tokio::sync::Notify,
+    /// The sequence number of the last param change the plugin's port has
+    /// put in its data loop's channel; an array is stamped with it as it is
+    /// queued. C's frame reads the param library when it starts, so a write
+    /// that returned before the array was queued applies to it.
+    params_sent: AtomicU64,
 }
 
 /// The three ways C++ `driverCallback` can dispose of an array before the
@@ -224,6 +232,7 @@ impl Default for ArrayAdmission {
             last_process: parking_lot::Mutex::new(None),
             counted_drop: tokio::sync::Notify::new(),
             depth_moved: tokio::sync::Notify::new(),
+            params_sent: AtomicU64::new(0),
         }
     }
 }
@@ -277,6 +286,16 @@ impl ArrayAdmission {
     /// nothing: the loop reads the live depth.
     pub(crate) async fn depth_moved(&self) {
         self.depth_moved.notified().await;
+    }
+
+    /// The stamp for an array being queued now.
+    pub(crate) fn params_stamp(&self) -> u64 {
+        self.params_sent.load(Ordering::Acquire)
+    }
+
+    /// Param change `seq` is in the data loop's channel.
+    pub(crate) fn param_sent(&self, seq: u64) {
+        self.params_sent.store(seq, Ordering::Release);
     }
 }
 
@@ -353,6 +372,7 @@ fn try_send_arm(
                 counter: Some(counter),
                 done_tx: None,
                 scope: SectionScope::default(),
+                params: admission.params_stamp(),
             });
             admission.depth_moved.notify_one();
             PublishOutcome::Delivered
@@ -505,6 +525,7 @@ impl NDArraySender {
             counter: None,
             done_tx: Some(done_tx),
             scope,
+            params: self.admission.params_stamp(),
         };
         let tx = self.tx.read().clone();
         if tx.send(msg).await.is_err() {
@@ -1184,6 +1205,7 @@ mod tests {
             counter: Some(counter.clone()),
             done_tx: None,
             scope: SectionScope::default(),
+            params: 0,
         };
         assert_eq!(counter.get(), 1);
         drop(msg);

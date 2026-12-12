@@ -68,8 +68,8 @@ use delivery::{Delivery, Routed, SortCounters};
 /// processor param updates).
 #[derive(Debug)]
 enum PluginParamMsg {
-    /// A param write to apply.
-    Change(usize, i32, ParamChangeValue),
+    /// A param write to apply: its sequence number, reason, address, value.
+    Change(u64, usize, i32, ParamChangeValue),
     /// Arrays a write handed to `endProcessCallbacks`, then the arrays it
     /// posted at an address (`doCallbacksGenericPointer`).
     Publish(Published, Vec<(usize, Arc<NDArray>)>),
@@ -84,6 +84,53 @@ enum PluginParamMsg {
     /// applied but the array queue may still hold work.
     #[cfg(test)]
     Fence(std::sync::mpsc::SyncSender<()>),
+}
+
+/// The port's end of the param channel, the one place a change is numbered.
+/// A number is published to the plugin's producers only once its change is in
+/// the channel, so an array stamped with it waits only on changes the data
+/// loop can already receive.
+struct ParamChanges {
+    tx: tokio::sync::mpsc::UnboundedSender<PluginParamMsg>,
+    admission: Arc<crate::plugin::channel::ArrayAdmission>,
+    seq: u64,
+}
+
+impl ParamChanges {
+    fn new(
+        tx: tokio::sync::mpsc::UnboundedSender<PluginParamMsg>,
+        admission: Arc<crate::plugin::channel::ArrayAdmission>,
+    ) -> Self {
+        Self {
+            tx,
+            admission,
+            seq: 0,
+        }
+    }
+
+    /// B14: reliable send on an unbounded channel — never drop param changes.
+    fn change(&mut self, reason: usize, addr: i32, value: ParamChangeValue) {
+        let seq = self.seq + 1;
+        if self
+            .tx
+            .send(PluginParamMsg::Change(seq, reason, addr, value))
+            .is_ok()
+        {
+            self.seq = seq;
+            self.admission.param_sent(seq);
+        }
+    }
+
+    fn publish(&self, published: Published, addressed: Vec<(usize, Arc<NDArray>)>) {
+        let _ = self.tx.send(PluginParamMsg::Publish(published, addressed));
+    }
+}
+
+/// A port no producer stamps arrays from.
+impl From<tokio::sync::mpsc::UnboundedSender<PluginParamMsg>> for ParamChanges {
+    fn from(tx: tokio::sync::mpsc::UnboundedSender<PluginParamMsg>) -> Self {
+        Self::new(tx, Arc::default())
+    }
 }
 
 /// Value sent through the param change channel from control plane to data plane.
@@ -2569,7 +2616,7 @@ pub struct PluginPortDriver {
     /// `NDPluginProcess::WRITE_INT32_EPILOGUE` / `WRITE_FLOAT64_EPILOGUE`.
     int32_epilogue: WriteEpilogue,
     float64_epilogue: WriteEpilogue,
-    param_change_tx: tokio::sync::mpsc::UnboundedSender<PluginParamMsg>,
+    param_changes: ParamChanges,
     /// Optional handle to the latest NDArray for array read methods (used by StdArrays).
     array_data: Option<Arc<parking_lot::Mutex<Option<Arc<NDArray>>>>>,
     /// Param index for STD_ARRAY_DATA (triggers I/O Intr on ArrayData waveform).
@@ -2608,7 +2655,7 @@ impl PluginPortDriver {
         queue_size: i32,
         blocking_callbacks: i32,
         source: &ArraySource,
-        param_change_tx: tokio::sync::mpsc::UnboundedSender<PluginParamMsg>,
+        param_changes: impl Into<ParamChanges>,
         mut processor: P,
         array_data: Option<Arc<parking_lot::Mutex<Option<Arc<NDArray>>>>>,
         max_memory: usize,
@@ -2705,7 +2752,7 @@ impl PluginPortDriver {
             first_processor_param,
             int32_epilogue: P::WRITE_INT32_EPILOGUE,
             float64_epilogue: P::WRITE_FLOAT64_EPILOGUE,
-            param_change_tx,
+            param_changes: param_changes.into(),
             array_data,
             std_array_data_param,
             wiring,
@@ -2874,9 +2921,7 @@ impl PluginPortDriver {
             hand_on.delivery.cache_written(array);
         }
         if !matches!(publish, Published::Nothing) || !addressed.0.is_empty() {
-            let _ = self
-                .param_change_tx
-                .send(PluginParamMsg::Publish(publish, addressed.0));
+            self.param_changes.publish(publish, addressed.0);
         }
     }
 
@@ -3330,11 +3375,8 @@ impl PortDriver for PluginPortDriver {
                 if !starts {
                     // A write that clamped the other field: the data plane
                     // runs that one too.
-                    let _ = self.param_change_tx.send(PluginParamMsg::Change(
-                        other,
-                        0,
-                        ParamChangeValue::Int32(settled),
-                    ));
+                    self.param_changes
+                        .change(other, 0, ParamChangeValue::Int32(settled));
                 }
             }
             // QueueFree = QueueSize (:1024), success or not.
@@ -3352,12 +3394,8 @@ impl PortDriver for PluginPortDriver {
         self.store_side(posts, side, trace)?;
         self.send_published(publish, addressed);
         if !settled {
-            // B14: reliable send on an unbounded channel — never drop param changes.
-            let _ = self.param_change_tx.send(PluginParamMsg::Change(
-                reason,
-                addr,
-                ParamChangeValue::Int32(runs.unwrap_or(value)),
-            ));
+            self.param_changes
+                .change(reason, addr, ParamChangeValue::Int32(runs.unwrap_or(value)));
         }
         verdict.into_result()
     }
@@ -3386,11 +3424,8 @@ impl PortDriver for PluginPortDriver {
         self.store_side(posts, side, trace)?;
         self.send_published(publish, addressed);
         if !settled {
-            let _ = self.param_change_tx.send(PluginParamMsg::Change(
-                reason,
-                addr,
-                ParamChangeValue::Float64(value),
-            ));
+            self.param_changes
+                .change(reason, addr, ParamChangeValue::Float64(value));
         }
         verdict.into_result()
     }
@@ -3447,14 +3482,14 @@ impl PortDriver for PluginPortDriver {
         self.store_side(WriteEpilogue::Addr.posts(addr, true), side, trace)?;
         self.send_published(publish, addressed);
         if !settled {
-            let _ = self.param_change_tx.send(PluginParamMsg::Change(
+            self.param_changes.change(
                 reason,
                 addr,
                 ParamChangeValue::Octet(
                     String::from_utf8(value)
                         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
                 ),
-            ));
+            );
         }
         verdict.into_result().and(ruled).map(|()| data.len())
     }
@@ -3727,6 +3762,10 @@ pub fn create_plugin_runtime_with_output<P: NDPluginProcess>(
     // data plane sees them.
     let (param_tx, param_rx) = tokio::sync::mpsc::unbounded_channel::<PluginParamMsg>();
     let handle_param_tx = param_tx.clone();
+    // Array channel (data plane). Made first: the port numbers its changes
+    // through the same admission the producers stamp arrays from.
+    let (array_sender, array_rx) = ndarray_channel(port_name, queue_size.max(1) as usize);
+    let param_changes = ParamChanges::new(param_tx, Arc::clone(array_sender.admission()));
 
     // Capture plugin type and array data handle before mutable borrow
     let plugin_type_name = processor.plugin_type().to_string();
@@ -3745,7 +3784,7 @@ pub fn create_plugin_runtime_with_output<P: NDPluginProcess>(
         queue_size,
         blocking_callbacks,
         &source,
-        param_tx,
+        param_changes,
         processor,
         array_data,
         max_memory,
@@ -3777,9 +3816,6 @@ pub fn create_plugin_runtime_with_output<P: NDPluginProcess>(
 
     // Clone port handle for the data thread to write params back
     let port_handle = port_runtime.port_handle().clone();
-
-    // Array channel (data plane)
-    let (array_sender, array_rx) = ndarray_channel(port_name, queue_size.max(1) as usize);
 
     // Shared mode flags
     let enabled = Arc::new(AtomicBool::new(false));
@@ -4144,6 +4180,25 @@ async fn complete_frame(
     // msg dropped here → completion signaled (if tracked)
 }
 
+/// The next array to start: the oldest one taken, once every param change
+/// queued before it (`ArrayMessage::params`) is applied, as C's frame reads
+/// the param library when it starts. Until then it is held, with every array
+/// behind it, and the loop goes on applying changes, so neither waits on the
+/// other's arm. `None` once the queue is closed and nothing is held.
+async fn next_frame(
+    held: &mut std::collections::VecDeque<ArrayMessage>,
+    rx: &mut NDArrayReceiver,
+    applied: u64,
+) -> Option<ArrayMessage> {
+    if held.is_empty() {
+        held.push_back(rx.recv_msg().await?);
+    }
+    match held.front() {
+        Some(msg) if msg.params <= applied => held.pop_front(),
+        _ => std::future::pending().await,
+    }
+}
+
 /// Move one array-source slot from its `(port, addr)` to another: what
 /// `NDPluginDriver::connectToArrayPort` does for its one source
 /// (NDPluginDriver.cpp:581-640) and `NDPluginGather::connectToArrayPort` for
@@ -4262,6 +4317,10 @@ fn plugin_data_loop<P: NDPluginProcess>(
             initial_threads,
         );
         let mut in_flight: usize = 0;
+        // The sequence number of the last param change applied, and the
+        // arrays taken from the queue that wait for later ones, oldest first.
+        let mut applied: u64 = 0;
+        let mut held: std::collections::VecDeque<ArrayMessage> = std::collections::VecDeque::new();
         // The plugin's admission gate. Held across queue replacements: it
         // belongs to the plugin, not to the queue in front of it, so a
         // QueueSize write must not reset the MinCallbackTime clock.
@@ -4272,106 +4331,16 @@ fn plugin_data_loop<P: NDPluginProcess>(
             // dispatched frame has come back — a barrier acks at quiescence,
             // and with N workers running an empty input queue no longer implies
             // the last array is finished.
-            if !held_barriers.is_empty() && array_rx.pending() == 0 && in_flight == 0 {
+            if !held_barriers.is_empty()
+                && array_rx.pending() == 0
+                && held.is_empty()
+                && in_flight == 0
+            {
                 for ack in held_barriers.drain(..) {
                     let _ = ack.try_send(());
                 }
             }
             tokio::select! {
-                // Stop receiving once every callback thread is busy: the array
-                // then stays queued, which is what C's blocking
-                // `pToThreadMsgQ_->receive()` does on each of its N threads.
-                msg = array_rx.recv_msg(), if in_flight < pool.size() => {
-                    match msg {
-                        Some(msg) => {
-                            // Note there is no `enabled` check here. In C
-                            // `EnableCallbacks=0` cancels the array interrupt
-                            // (`:711-720` -> `setArrayInterrupt(0)`) and
-                            // touches nothing else, so the callback threads go
-                            // on emptying `pToThreadMsgQ_` — which is exactly
-                            // what `deleteCallbackThreads` relies on when it
-                            // disables the interrupt and then waits for
-                            // `pending()` to reach zero (`:1026-1034`). The
-                            // flag means "is the interrupt registered", and
-                            // the producer is the only place that can answer.
-                            //
-                            // Every array that reaches here already passed both
-                            // halves of C's `driverCallback`
-                            // (NDPluginDriver.cpp:383-418): the producer ran
-                            // them before `trySend`, which is where C runs
-                            // them. Nothing is left to classify.
-                            // G2: update QueueSize/QueueFree from the channel
-                            // depth (C++ NDPluginDriver.cpp:512-513). QueueFree
-                            // = max_capacity - pending. Only flush when the
-                            // value changed to avoid no-op param callbacks.
-                            let max_cap = array_rx.max_capacity();
-                            let free = max_cap.saturating_sub(array_rx.pending()) as i32;
-                            let queue_batch = if last_queue_free != Some(free) {
-                                last_queue_free = Some(free);
-                                Some(queue_status_batch(
-                                    ParamBatch::new(&callbacks_gate),
-                                    &plugin_params,
-                                    max_cap,
-                                    free,
-                                ))
-                            } else {
-                                None
-                            };
-                            pool.dispatch(msg);
-                            in_flight += 1;
-                            if let Some(qb) = queue_batch {
-                                qb.flush(&mut callbacks_gate);
-                            }
-                        }
-                        None => break,
-                    }
-                }
-                done = done_rx.recv(), if in_flight > 0 => {
-                    match done {
-                        Some(item) => {
-                            in_flight -= 1;
-                            complete_frame(&shared, &delivery, item, &mut callbacks_gate, &mut scatter_cursor)
-                                .await;
-                        }
-                        // Every worker is gone without a reply: nothing can
-                        // come back, so stop waiting on frames that are lost.
-                        None => in_flight = 0,
-                    }
-                }
-                // A drop the producer counted. C publishes DroppedArrays from
-                // `driverCallback` itself (`callParamCallbacks()` at `:449`),
-                // on the producer's thread and whether or not the frame was
-                // ever processed; here only the data loop may touch the port,
-                // so the producer wakes it instead. Without this a run that
-                // drops every array — every array compressed on a non-aware
-                // plugin, say — would leave the readback reading 0 forever.
-                _ = admission.counted_drop() => {
-                    let out = shared
-                        .lock()
-                        .dropped_arrays_only_batch(ParamBatch::new(&callbacks_gate));
-                    out.flush(&mut callbacks_gate);
-                }
-                // C `driverCallback` republishes QueueFree after each
-                // `trySend` (`:447-448`). With a callback thread idle, C's
-                // queue hands the array straight to it and the depth does not
-                // move; the recv arm above then publishes. Only a backlog
-                // behind busy threads shows here.
-                _ = admission.depth_moved() => {
-                    if in_flight >= pool.size() {
-                        let max_cap = array_rx.max_capacity();
-                        let free = max_cap.saturating_sub(array_rx.pending()) as i32;
-                        if last_queue_free != Some(free) {
-                            last_queue_free = Some(free);
-                            queue_status_batch(
-                                ParamBatch::new(&callbacks_gate),
-                                &plugin_params,
-                                max_cap,
-                                free,
-                            )
-                            .flush(&mut callbacks_gate);
-                        }
-                    }
-                }
                 param = param_rx.recv() => {
                     match param {
                         // Barrier: every Change enqueued before it has been
@@ -4403,7 +4372,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                             )
                                 .await;
                         }
-                        Some(PluginParamMsg::Change(reason, addr, value)) => {
+                        Some(PluginParamMsg::Change(seq, reason, addr, value)) => {
                             if reason == enable_callbacks_reason {
                                 let on = value.as_i32() != 0;
                                 enabled.store(on, Ordering::Release);
@@ -4473,9 +4442,16 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                             // empty with the interrupt already
                                             // off (`:1026-1034`) — so neither
                                             // the gate nor the enable flag is
-                                            // consulted again here.
-                                            pool.dispatch(msg);
-                                            in_flight += 1;
+                                            // consulted again here. One
+                                            // stamped past the changes applied
+                                            // so far waits, with every array
+                                            // behind it, for the loop.
+                                            if held.is_empty() && msg.params <= applied {
+                                                pool.dispatch(msg);
+                                                in_flight += 1;
+                                            } else {
+                                                held.push_back(msg);
+                                            }
                                             continue;
                                         }
                                     }
@@ -4770,8 +4746,103 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                 )
                                     .await;
                             }
+                            applied = seq;
                         }
                         None => break,
+                    }
+                }
+                // Stop receiving once every callback thread is busy: the array
+                // then stays queued, which is what C's blocking
+                // `pToThreadMsgQ_->receive()` does on each of its N threads.
+                msg = next_frame(&mut held, &mut array_rx, applied), if in_flight < pool.size() => {
+                    match msg {
+                        Some(msg) => {
+                            // Note there is no `enabled` check here. In C
+                            // `EnableCallbacks=0` cancels the array interrupt
+                            // (`:711-720` -> `setArrayInterrupt(0)`) and
+                            // touches nothing else, so the callback threads go
+                            // on emptying `pToThreadMsgQ_` — which is exactly
+                            // what `deleteCallbackThreads` relies on when it
+                            // disables the interrupt and then waits for
+                            // `pending()` to reach zero (`:1026-1034`). The
+                            // flag means "is the interrupt registered", and
+                            // the producer is the only place that can answer.
+                            //
+                            // Every array that reaches here already passed both
+                            // halves of C's `driverCallback`
+                            // (NDPluginDriver.cpp:383-418): the producer ran
+                            // them before `trySend`, which is where C runs
+                            // them. Nothing is left to classify.
+                            // G2: update QueueSize/QueueFree from the channel
+                            // depth (C++ NDPluginDriver.cpp:512-513). QueueFree
+                            // = max_capacity - pending. Only flush when the
+                            // value changed to avoid no-op param callbacks.
+                            let max_cap = array_rx.max_capacity();
+                            let free = max_cap.saturating_sub(array_rx.pending()) as i32;
+                            let queue_batch = if last_queue_free != Some(free) {
+                                last_queue_free = Some(free);
+                                Some(queue_status_batch(
+                                    ParamBatch::new(&callbacks_gate),
+                                    &plugin_params,
+                                    max_cap,
+                                    free,
+                                ))
+                            } else {
+                                None
+                            };
+                            pool.dispatch(msg);
+                            in_flight += 1;
+                            if let Some(qb) = queue_batch {
+                                qb.flush(&mut callbacks_gate);
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                done = done_rx.recv(), if in_flight > 0 => {
+                    match done {
+                        Some(item) => {
+                            in_flight -= 1;
+                            complete_frame(&shared, &delivery, item, &mut callbacks_gate, &mut scatter_cursor)
+                                .await;
+                        }
+                        // Every worker is gone without a reply: nothing can
+                        // come back, so stop waiting on frames that are lost.
+                        None => in_flight = 0,
+                    }
+                }
+                // A drop the producer counted. C publishes DroppedArrays from
+                // `driverCallback` itself (`callParamCallbacks()` at `:449`),
+                // on the producer's thread and whether or not the frame was
+                // ever processed; here only the data loop may touch the port,
+                // so the producer wakes it instead. Without this a run that
+                // drops every array — every array compressed on a non-aware
+                // plugin, say — would leave the readback reading 0 forever.
+                _ = admission.counted_drop() => {
+                    let out = shared
+                        .lock()
+                        .dropped_arrays_only_batch(ParamBatch::new(&callbacks_gate));
+                    out.flush(&mut callbacks_gate);
+                }
+                // C `driverCallback` republishes QueueFree after each
+                // `trySend` (`:447-448`). With a callback thread idle, C's
+                // queue hands the array straight to it and the depth does not
+                // move; the recv arm above then publishes. Only a backlog
+                // behind busy threads, or behind a held array, shows here.
+                _ = admission.depth_moved() => {
+                    if !held.is_empty() || in_flight >= pool.size() {
+                        let max_cap = array_rx.max_capacity();
+                        let free = max_cap.saturating_sub(array_rx.pending()) as i32;
+                        if last_queue_free != Some(free) {
+                            last_queue_free = Some(free);
+                            queue_status_batch(
+                                ParamBatch::new(&callbacks_gate),
+                                &plugin_params,
+                                max_cap,
+                                free,
+                            )
+                            .flush(&mut callbacks_gate);
+                        }
                     }
                 }
                 _ = sort_flush_interval.tick(), if sort_flush_active => {
@@ -8160,7 +8231,7 @@ mod tests {
         assert_eq!(write(&mut drv), (None, checked.clone(), 1));
         assert!(std::path::Path::new(&path).is_dir());
         let mut last = None;
-        while let Ok(PluginParamMsg::Change(r, _, v)) = rx.try_recv() {
+        while let Ok(PluginParamMsg::Change(_, r, _, v)) = rx.try_recv() {
             last = Some((r, v.as_string().map(str::to_string)));
         }
         assert_eq!(last, Some((nd.file_path, Some(checked))));
@@ -8757,9 +8828,13 @@ mod tests {
 
         let port_reason = handle.plugin_params.nd_array_port;
         let write_port = |addr: i32, port: &str| {
+            // Past the port's checks: numbered as the last change it sent,
+            // so no array waits on it.
+            let seq = handle.array_sender().admission().params_stamp();
             handle
                 .param_tx
                 .send(PluginParamMsg::Change(
+                    seq,
                     port_reason,
                     addr,
                     ParamChangeValue::Octet(port.to_string()),
@@ -11732,5 +11807,239 @@ mod tests {
         wait_until("every frame drained", || gated.processed().len() == 2);
         params_applied(&handle);
         assert_eq!(gated.processed(), vec![1, 2]);
+    }
+
+    /// Records the PROBE value each frame starts with; a HOLD write parks
+    /// the data loop in `on_param_change` until the test lets it go.
+    struct OrderProbe {
+        probe: usize,
+        hold: usize,
+        current: std::sync::atomic::AtomicI32,
+        parked: std::sync::mpsc::SyncSender<()>,
+        release: parking_lot::Mutex<std::sync::mpsc::Receiver<()>>,
+        seen: std::sync::mpsc::SyncSender<(i32, i32)>,
+        ids: Arc<parking_lot::Mutex<(usize, usize)>>,
+    }
+
+    impl NDPluginProcess for OrderProbe {
+        const ASYN_FLAGS: PortFlags = ASYN_CANBLOCK;
+        const INTERFACE_MASK: InterfaceMask = InterfaceMask::NONE;
+        const INTERRUPT_MASK: InterfaceMask = InterfaceMask::NONE;
+        fn process_array(&self, array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
+            let probe = self.current.load(Ordering::Acquire);
+            let _ = self.seen.send((array.unique_id, probe));
+            ProcessResult::empty()
+        }
+        fn plugin_type(&self) -> &str {
+            "OrderProbe"
+        }
+        fn register_params(&mut self, base: &mut PortDriverBase) -> Result<(), AsynError> {
+            self.probe = base.create_param("PROBE", asyn_rs::param::ParamType::Int32)?;
+            self.hold = base.create_param("HOLD", asyn_rs::param::ParamType::Int32)?;
+            *self.ids.lock() = (self.probe, self.hold);
+            Ok(())
+        }
+        fn on_param_change(
+            &self,
+            reason: usize,
+            params: &PluginParamSnapshot,
+        ) -> ParamChangeResult {
+            if reason == self.hold {
+                let _ = self.parked.send(());
+                let _ = self.release.lock().recv();
+            } else if reason == self.probe {
+                self.current.store(params.value.as_i32(), Ordering::Release);
+            }
+            ParamChangeResult::empty()
+        }
+    }
+
+    /// A write that returned before a frame was queued is applied before that
+    /// frame starts, as C's frame reads the param library when it starts.
+    /// The data loop is parked while both wait, so it finds the write and
+    /// the frame ready at once. A frame dispatched first loses only when its
+    /// callback thread reads ahead of the data loop's next step, so the
+    /// round is repeated.
+    #[test]
+    fn a_write_before_a_frame_is_queued_applies_to_that_frame() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (parked_tx, parked_rx) = std::sync::mpsc::sync_channel(1);
+        let (seen_tx, seen_rx) = std::sync::mpsc::sync_channel(1);
+        let ids = Arc::new(parking_lot::Mutex::new((0, 0)));
+        let probe = OrderProbe {
+            probe: 0,
+            hold: 0,
+            current: std::sync::atomic::AtomicI32::new(0),
+            parked: parked_tx,
+            release: parking_lot::Mutex::new(release_rx),
+            seen: seen_tx,
+            ids: Arc::clone(&ids),
+        };
+        let (handle, _jh) = create_plugin_runtime(
+            &asyn_rs::asyn_record::claim_port("ORDER_PROBE").unwrap(),
+            probe,
+            1_000_000,
+            10,
+            0,
+            "",
+            test_wiring(),
+            DEFAULT_PLUGIN_THREADS,
+        );
+        let port = handle.port_runtime().port_handle();
+        enable_callbacks(&handle);
+        let (probe_reason, hold_reason) = *ids.lock();
+        let wait = std::time::Duration::from_secs(10);
+
+        for id in 1..=1000 {
+            port.write_int32_blocking(hold_reason, 0, 1).unwrap();
+            parked_rx.recv_timeout(wait).expect("the data loop parked");
+            port.write_int32_blocking(probe_reason, 0, id).unwrap();
+            send_array(handle.array_sender(), make_test_array(id));
+            release_tx.send(()).unwrap();
+            assert_eq!(
+                seen_rx.recv_timeout(wait).expect("the frame processed"),
+                (id, id),
+                "frame {id} started before the write queued ahead of it applied"
+            );
+        }
+    }
+
+    /// Counts the frames it processes; a STORM write costs the data loop 10 us
+    /// of `on_param_change`, more than four unpaced writers leave it, so its
+    /// param channel never runs empty.
+    struct StormProbe {
+        storm: Arc<std::sync::atomic::AtomicUsize>,
+        processed: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl NDPluginProcess for StormProbe {
+        const ASYN_FLAGS: PortFlags = ASYN_CANBLOCK;
+        const INTERFACE_MASK: InterfaceMask = InterfaceMask::NONE;
+        const INTERRUPT_MASK: InterfaceMask = InterfaceMask::NONE;
+        fn process_array(&self, _array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
+            self.processed.fetch_add(1, Ordering::AcqRel);
+            ProcessResult::empty()
+        }
+        fn plugin_type(&self) -> &str {
+            "StormProbe"
+        }
+        fn register_params(&mut self, base: &mut PortDriverBase) -> Result<(), AsynError> {
+            let storm = base.create_param("STORM", asyn_rs::param::ParamType::Int32)?;
+            self.storm.store(storm, Ordering::Release);
+            Ok(())
+        }
+        fn on_param_change(
+            &self,
+            reason: usize,
+            _params: &PluginParamSnapshot,
+        ) -> ParamChangeResult {
+            if reason == self.storm.load(Ordering::Acquire) {
+                let start = std::time::Instant::now();
+                // not-a-wait: the cost of applying the write.
+                while start.elapsed() < std::time::Duration::from_micros(10) {
+                    std::hint::spin_loop();
+                }
+            }
+            ParamChangeResult::empty()
+        }
+    }
+
+    /// Four threads writing STORM back to back until it is dropped.
+    struct WriteStorm {
+        stop: Arc<AtomicBool>,
+        writers: Vec<std::thread::JoinHandle<()>>,
+    }
+
+    impl WriteStorm {
+        fn start(handle: &PluginRuntimeHandle, reason: usize) -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let writers = (0..4)
+                .map(|_| {
+                    let port = handle.port_runtime().port_handle().clone();
+                    let stop = Arc::clone(&stop);
+                    std::thread::spawn(move || {
+                        let mut value = 0;
+                        while !stop.load(Ordering::Acquire) {
+                            value += 1;
+                            port.write_int32_blocking(reason, 0, value).unwrap();
+                        }
+                    })
+                })
+                .collect();
+            Self { stop, writers }
+        }
+    }
+
+    impl Drop for WriteStorm {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            for writer in self.writers.drain(..) {
+                let _ = writer.join();
+            }
+        }
+    }
+
+    fn storm_runtime(
+        name: &str,
+        queue_size: i32,
+    ) -> (PluginRuntimeHandle, thread::JoinHandle<()>, StormProbe) {
+        let probe = StormProbe {
+            storm: Arc::default(),
+            processed: Arc::default(),
+        };
+        let counters = StormProbe {
+            storm: Arc::clone(&probe.storm),
+            processed: Arc::clone(&probe.processed),
+        };
+        let (handle, jh) = create_plugin_runtime(
+            &asyn_rs::asyn_record::claim_port(name).unwrap(),
+            probe,
+            1_000_000,
+            queue_size,
+            0,
+            "",
+            test_wiring(),
+            DEFAULT_PLUGIN_THREADS,
+        );
+        (handle, jh, counters)
+    }
+
+    /// Wait, with the storm going on, until `count` reaches `want`.
+    fn storm_until(count: &std::sync::atomic::AtomicUsize, want: usize) {
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while count.load(Ordering::Acquire) < want {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} of {want} under the storm",
+                count.load(Ordering::Acquire)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// A frame waits only for the writes queued before it, so writes that
+    /// keep coming do not hold it: every frame queued at 1 kHz into an
+    /// unpaced write storm is processed while the storm goes on.
+    #[test]
+    fn a_write_storm_starves_no_frame() {
+        const FRAMES: i32 = 2000;
+        let (handle, _jh, probe) = storm_runtime("STORM_FRAMES", FRAMES);
+        enable_callbacks(&handle);
+        let storm = WriteStorm::start(&handle, probe.storm.load(Ordering::Acquire));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let start = std::time::Instant::now();
+        for id in 1..=FRAMES {
+            let due = start + std::time::Duration::from_millis(id.unsigned_abs().into());
+            if let Some(gap) = due.checked_duration_since(std::time::Instant::now()) {
+                // not-a-wait: frames at 1 kHz.
+                std::thread::sleep(gap);
+            }
+            rt.block_on(handle.array_sender().publish(make_test_array(id)));
+        }
+        storm_until(&probe.processed, FRAMES.unsigned_abs() as usize);
+        drop(storm);
     }
 }

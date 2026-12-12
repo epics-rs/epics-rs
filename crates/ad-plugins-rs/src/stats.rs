@@ -2290,6 +2290,9 @@ impl NDPluginProcess for StatsProcessor {
         } else if reason == p.centroid_threshold {
             cfg.centroid_threshold = snapshot.value.as_f64();
         } else if reason == p.cursor_x {
+            // C stores the cursor in a size_t (NDPluginStats.cpp:457-458), so
+            // its MAX(ix, 0) is a no-op and -1 reads the last column/row
+            // (:357-362); a negative cursor clamps to 0 here (C bug not copied).
             cfg.cursor_x = snapshot.value.as_i32().max(0) as usize;
         } else if reason == p.cursor_y {
             cfg.cursor_y = snapshot.value.as_i32().max(0) as usize;

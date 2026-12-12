@@ -276,7 +276,8 @@ impl ROIStatProcessor {
 }
 
 /// One ROI reduced over the typed frame. Each row of the rectangle goes
-/// through [`StatsElem::range`], the kernel `compute_stats` runs, so the
+/// through [`StatsElem::range`], the kernel `compute_stats` runs, seeded from
+/// the ROI's first pixel as C's `initial` (NDPluginROIStat.cpp:82-95), so the
 /// extremes are taken in the element type under C's strict compare and the
 /// total in its exact accumulator; a background strip only needs the total.
 /// A rectangle that does not fit the buffer yields the zero result.
@@ -299,13 +300,14 @@ fn roi_stats_of<T: StatsElem>(
         }
         n_elements = size_x;
         let strip = &v[offset_x..offset_x + size_x];
+        let seed = strip[0];
         if bgd_width > 0 {
             let bw_x = bgd_width.min(size_x);
             n_bgd += 2 * bw_x;
-            bgd += T::range(&strip[..bw_x]).total;
-            bgd += T::range(&strip[size_x - bw_x..]).total;
+            bgd += T::range(&strip[..bw_x], seed).total;
+            bgd += T::range(&strip[size_x - bw_x..], seed).total;
         }
-        T::range(strip)
+        T::range(strip, seed)
     } else if ndims == 2 {
         let (offset_y, size_y) = (offset[1], size[1]);
         if size_x == 0 || size_y == 0 {
@@ -322,24 +324,25 @@ fn roi_stats_of<T: StatsElem>(
             return ROIStatResult::default();
         };
         n_elements = size_x * size_y;
+        let seed = rows[0][0];
         if bgd_width > 0 {
             let bw_x = bgd_width.min(size_x);
             let bw_y = bgd_width.min(size_y);
             // Top and bottom bw_y rows (full ROI width).
             for &r in rows[..bw_y].iter().chain(&rows[size_y - bw_y..]) {
                 n_bgd += size_x;
-                bgd += T::range(r).total;
+                bgd += T::range(r, seed).total;
             }
             // Left and right bw_x columns of the middle rows: none when the
             // top and bottom borders already overlap (C's loop bounds cross).
             for &r in rows.get(bw_y..size_y - bw_y).unwrap_or(&[]) {
                 n_bgd += 2 * bw_x;
-                bgd += T::range(&r[..bw_x]).total;
-                bgd += T::range(&r[size_x - bw_x..]).total;
+                bgd += T::range(&r[..bw_x], seed).total;
+                bgd += T::range(&r[size_x - bw_x..], seed).total;
             }
         }
         rows.iter()
-            .map(|&r| T::range(r))
+            .map(|&r| T::range(r, seed))
             .reduce(merge_range)
             .expect("size_y > 0")
     } else {
@@ -1793,5 +1796,18 @@ mod tests {
         assert_eq!(r.max, 0.0);
         let r = ROIStatProcessor::compute_roi_stats(&data, 1, 4, [10, 0], [3, 1], 0);
         assert_eq!(r.total, 0.0);
+    }
+
+    /// C seeds min/max from the ROI's first pixel only, and every later
+    /// non-NaN pixel can move them (NDPluginROIStat.cpp:82-95), so a row
+    /// opening with a NaN still counts.
+    #[test]
+    fn nan_opening_a_later_row_keeps_its_extremes() {
+        let data = NDDataBuffer::from_vec::<f64>(vec![5.0, 5.0, f64::NAN, 1.0, f64::NAN, 9.0]);
+        let r = ROIStatProcessor::compute_roi_stats(&data, 2, 2, [0, 0], [2, 3], 0);
+        assert_eq!((r.min, r.max), (1.0, 9.0));
+        let data = NDDataBuffer::from_vec::<f32>(vec![5.0, 5.0, f32::NAN, 1.0]);
+        let r = ROIStatProcessor::compute_roi_stats(&data, 2, 2, [0, 0], [2, 2], 0);
+        assert_eq!((r.min, r.max), (1.0, 5.0));
     }
 }

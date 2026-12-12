@@ -118,7 +118,7 @@ fn find_peak_2d(data: &NDDataBuffer, x_size: usize, y_size: usize) -> (usize, us
     ad_core_rs::with_buffer!(data, |v| {
         let v = &v[..(x_size * y_size).min(v.len())];
         for (iy, row) in v.chunks(x_size).enumerate() {
-            let row_max = StatsElem::to_f64(StatsElem::range(row).max);
+            let row_max = StatsElem::to_f64(StatsElem::range(row, row[0]).max);
             if row_max.is_nan() {
                 for (ix, &e) in row.iter().enumerate() {
                     let val = StatsElem::to_f64(e);

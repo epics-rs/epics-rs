@@ -193,9 +193,12 @@ pub(crate) trait StatsElem: Copy + PartialOrd + 'static {
     fn lower(cur: Self, e: Self) -> Self;
     fn upper(cur: Self, e: Self) -> Self;
     /// The two reductions, as this type runs them: the lane loops below, or,
-    /// with the `simd` feature, `simd_kernels`.
-    fn range(v: &[Self]) -> Range<Self> {
-        range_pass(v)
+    /// with the `simd` feature, `simd_kernels`. `seed` is the first element
+    /// of the region `v` is part of, where C starts its extremes: a slice
+    /// cut from the middle of a frame or ROI starts from it too, so a NaN
+    /// opening the slice does not hide the slice's other values.
+    fn range(v: &[Self], seed: Self) -> Range<Self> {
+        range_pass(v, seed)
     }
     fn variance(v: &[Self], mean: f64) -> f64 {
         variance_pass(v, mean)
@@ -248,8 +251,8 @@ macro_rules! stats_elem {
                 (index as i64 + <$t>::MIN as i64) as f64
             }
             #[cfg(feature = "simd")]
-            fn range(v: &[Self]) -> Range<Self> {
-                fearless_simd::dispatch!(ad_core_rs::simd::level(), s => simd_kernels::$range(s, v))
+            fn range(v: &[Self], seed: Self) -> Range<Self> {
+                fearless_simd::dispatch!(ad_core_rs::simd::level(), s => simd_kernels::$range(s, v, seed))
             }
             #[cfg(feature = "simd")]
             fn variance(v: &[Self], mean: f64) -> f64 {
@@ -300,8 +303,8 @@ macro_rules! stats_elem {
             type Acc = $acc;
             type Lane = $lane;
             #[cfg(feature = "simd")]
-            fn range(v: &[Self]) -> Range<Self> {
-                fearless_simd::dispatch!(ad_core_rs::simd::level(), s => simd_kernels::$range(s, v))
+            fn range(v: &[Self], seed: Self) -> Range<Self> {
+                fearless_simd::dispatch!(ad_core_rs::simd::level(), s => simd_kernels::$range(s, v, seed))
             }
             #[cfg(feature = "simd")]
             fn variance(v: &[Self], mean: f64) -> f64 {
@@ -346,8 +349,8 @@ macro_rules! stats_elem {
             type Acc = f64;
             type Lane = f64;
             #[cfg(feature = "simd")]
-            fn range(v: &[Self]) -> Range<Self> {
-                fearless_simd::dispatch!(ad_core_rs::simd::level(), s => simd_kernels::$range(s, v))
+            fn range(v: &[Self], seed: Self) -> Range<Self> {
+                fearless_simd::dispatch!(ad_core_rs::simd::level(), s => simd_kernels::$range(s, v, seed))
             }
             #[cfg(feature = "simd")]
             fn variance(v: &[Self], mean: f64) -> f64 {
@@ -428,12 +431,12 @@ pub(crate) struct Range<T> {
 }
 
 /// One pass: per-lane min, max and sum, then a lane fold. Strict `<`/`>`
-/// against the first element, as C `doComputeStatisticsT`
-/// (NDPluginStats.cpp:121-136): a NaN never becomes an extreme, and a NaN in
-/// the first slot is never displaced.
-fn range_pass<T: StatsElem>(v: &[T]) -> Range<T> {
-    let mut mins = [v[0]; LANES];
-    let mut maxs = [v[0]; LANES];
+/// against `seed`, as C `doComputeStatisticsT` (NDPluginStats.cpp:121-136)
+/// against the frame's first element: a NaN never becomes an extreme, and a
+/// NaN seed is never displaced.
+fn range_pass<T: StatsElem>(v: &[T], seed: T) -> Range<T> {
+    let mut mins = [seed; LANES];
+    let mut maxs = [seed; LANES];
     let mut sums = [T::Acc::default(); LANES];
     // A fixed-size view: with the length known, no bounds check sits in the
     // loop, which is what keeps it vectorizable.
@@ -458,8 +461,8 @@ fn range_pass<T: StatsElem>(v: &[T]) -> Range<T> {
             break;
         }
     }
-    let mut min = v[0];
-    let mut max = v[0];
+    let mut min = seed;
+    let mut max = seed;
     let mut total = T::Acc::default();
     for l in 0..LANES {
         min = T::lower(min, mins[l]);
@@ -656,10 +659,10 @@ mod simd_kernels {
             project_kernel!($t, $vec, $project, |$y| $to_f64);
 
             #[simd]
-            pub(super) fn $range<S: Simd>(simd: S, v: &[$t]) -> Range<$t> {
+            pub(super) fn $range<S: Simd>(simd: S, v: &[$t], seed: $t) -> Range<$t> {
                 let mut chunks = v.chunks_exact(S::$vec::LEN);
-                let mut mins = S::$vec::splat(simd, v[0]);
-                let mut maxs = S::$vec::splat(simd, v[0]);
+                let mut mins = S::$vec::splat(simd, seed);
+                let mut maxs = S::$vec::splat(simd, seed);
                 let mut total: $acc = 0;
                 loop {
                     let mut lanes = S::$lanes::splat(simd, 0);
@@ -888,10 +891,10 @@ mod simd_kernels {
     macro_rules! wide_range_kernel {
         ($t:ty, $vec:ident, $name:ident) => {
             #[simd]
-            pub(super) fn $name<S: Simd>(simd: S, v: &[$t]) -> Range<$t> {
+            pub(super) fn $name<S: Simd>(simd: S, v: &[$t], seed: $t) -> Range<$t> {
                 let mut chunks = v.chunks_exact(S::$vec::LEN);
-                let mut mins = S::$vec::splat(simd, v[0]);
-                let mut maxs = S::$vec::splat(simd, v[0]);
+                let mut mins = S::$vec::splat(simd, seed);
+                let mut maxs = S::$vec::splat(simd, seed);
                 let mut sums = S::f64s::splat(simd, 0.0);
                 for c in &mut chunks {
                     let x = S::$vec::from_slice(simd, c);
@@ -917,16 +920,16 @@ mod simd_kernels {
 
     /// [`super::range_pass`] for a float type: strict `<`/`>` compares with a
     /// select, so a NaN never wins a lane and the NaN a lane holds from
-    /// `v[0]` is never displaced; the lane fold and the tail keep the same
+    /// `seed` is never displaced; the lane fold and the tail keep the same
     /// rule through [`StatsElem::lower`]/[`StatsElem::upper`]. `$to_f64` splits a chunk
     /// into its `f64` vectors for the sum.
     macro_rules! float_range_kernel {
         ($t:ty, $vec:ident, $name:ident, |$y:ident| $to_f64:expr) => {
             #[simd]
-            pub(super) fn $name<S: Simd>(simd: S, v: &[$t]) -> Range<$t> {
+            pub(super) fn $name<S: Simd>(simd: S, v: &[$t], seed: $t) -> Range<$t> {
                 let mut chunks = v.chunks_exact(S::$vec::LEN);
-                let mut mins = S::$vec::splat(simd, v[0]);
-                let mut maxs = S::$vec::splat(simd, v[0]);
+                let mut mins = S::$vec::splat(simd, seed);
+                let mut maxs = S::$vec::splat(simd, seed);
                 let mut sums = S::f64s::splat(simd, 0.0);
                 for c in &mut chunks {
                     let $y = S::$vec::from_slice(simd, c);
@@ -936,8 +939,8 @@ mod simd_kernels {
                         sums += f;
                     }
                 }
-                let mut min = v[0];
-                let mut max = v[0];
+                let mut min = seed;
+                let mut max = seed;
                 for (&lo, &hi) in mins.as_slice().iter().zip(maxs.as_slice()) {
                     min = <$t as StatsElem>::lower(min, lo);
                     max = <$t as StatsElem>::upper(max, hi);
@@ -994,7 +997,8 @@ mod simd_kernels {
     variance_kernel!(f64, f64s, variance_f64, |y| [y]);
 }
 
-/// Merge two partial ranges; ties keep `a`, the earlier slice.
+/// Merge two partial ranges, each seeded from the region's first element;
+/// ties keep `a`, the earlier slice.
 pub(crate) fn merge_range<T: StatsElem>(a: Range<T>, b: Range<T>) -> Range<T> {
     Range {
         min: T::lower(a.min, b.min),
@@ -1021,19 +1025,19 @@ fn stats_of<T: StatsElem + Send + Sync>(
     // sizes; the split measured faster from 80 us (u16 600x600 0.85x serial,
     // f64 512x512 0.83x, u8 724x724 0.55x).
     if par_util::pool_wins(v.len(), 190 + 25 * size_of::<T>(), 80, split.chunks()) {
-        range = (par_util::map_chunks(v, split, T::range).into_iter())
+        range = (par_util::map_chunks(v, split, |c| T::range(c, v[0])).into_iter())
             .reduce(merge_range)
             .expect("a non-empty slice has at least one chunk");
         let mean = range.total / n;
         variance =
             (par_util::map_chunks(v, split, |c| T::variance(c, mean)).into_iter()).sum::<f64>();
     } else {
-        range = T::range(v);
+        range = T::range(v, v[0]);
         variance = T::variance(v, range.total / n);
     }
     #[cfg(not(feature = "parallel"))]
     {
-        range = T::range(v);
+        range = T::range(v, v[0]);
         variance = T::variance(v, range.total / n);
     }
 
@@ -2594,13 +2598,13 @@ mod tests {
                 let what = format!("{level:?} n={n}");
                 same(
                     &format!("{what} i64"),
-                    dispatch!(level, s => simd_kernels::range_i64(s, &ints)),
-                    range_pass(&ints),
+                    dispatch!(level, s => simd_kernels::range_i64(s, &ints, ints[0])),
+                    range_pass(&ints, ints[0]),
                 );
                 same(
                     &format!("{what} u64"),
-                    dispatch!(level, s => simd_kernels::range_u64(s, &uints)),
-                    range_pass(&uints),
+                    dispatch!(level, s => simd_kernels::range_u64(s, &uints, uints[0])),
+                    range_pass(&uints, uints[0]),
                 );
                 // A sum of squares near 1e16 over 1e5 elements: the lane
                 // association differs, so the two round apart by up to
@@ -2634,14 +2638,14 @@ mod tests {
                     );
                     same(
                         &format!("{what} f64 case {k}"),
-                        dispatch!(level, s => simd_kernels::range_f64(s, v)),
-                        range_pass(v),
+                        dispatch!(level, s => simd_kernels::range_f64(s, v, v[0])),
+                        range_pass(v, v[0]),
                     );
                     let v32: Vec<f32> = v.iter().map(|&x| x as f32).collect();
                     same(
                         &format!("{what} f32 case {k}"),
-                        dispatch!(level, s => simd_kernels::range_f32(s, &v32)),
-                        range_pass(&v32),
+                        dispatch!(level, s => simd_kernels::range_f32(s, &v32, v32[0])),
+                        range_pass(&v32, v32[0]),
                     );
                 }
             }
@@ -2777,6 +2781,20 @@ mod tests {
         );
         assert!(s.min.is_nan() && s.max.is_nan());
         assert_eq!((s.min_x, s.max_x), (0, 0));
+    }
+
+    /// A NaN opening a later parallel chunk does not hide that chunk's
+    /// extremes: C starts min/max once, from the frame's first element.
+    #[test]
+    fn nan_opening_a_later_chunk_keeps_its_extremes() {
+        let n = 2 * PAR_CHUNK_OR_LARGE + 11;
+        let mut v = vec![f64::NAN; n];
+        v[0] = 5.0;
+        v[n - 2] = -1.0;
+        v[n - 1] = 9.0;
+        let dims = vec![NDDimension::new(n)];
+        let s = compute_stats(&NDDataBuffer::from_vec::<f64>(v), &dims, 0);
+        assert_eq!((s.min, s.min_x, s.max, s.max_x), (-1.0, n - 2, 9.0, n - 1));
     }
 
     #[test]

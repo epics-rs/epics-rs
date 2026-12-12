@@ -547,6 +547,9 @@ impl NDPluginProcess for ROIProcessor {
         let p = &self.params;
         let mut config = self.config.lock();
         for i in 0..3 {
+            // C copies Min and Size into a size_t (NDPluginROI.cpp:87-95), so
+            // its MAX(.., 0) is a no-op: -1 becomes the last pixel or the rest
+            // of the frame. They clamp to 0 here (C bug not copied).
             if reason == p.dims[i].min {
                 config.dims[i].min = snapshot.value.as_i32().max(0) as usize;
                 return ad_core_rs::plugin::runtime::ParamChangeResult::empty();

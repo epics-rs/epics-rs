@@ -185,6 +185,10 @@ impl PosPluginState {
 
     /// Load positions from a JSON object, this port's format, or from
     /// `pos_layout` XML, which C reads from every file.
+    ///
+    /// C refuses a JSON file: libxml cannot read it, so `validateXML` fails,
+    /// FileValid goes 0 and the write fails (NDPosPluginFileReader.cpp:45-55,
+    /// NDPosPlugin.cpp:312-314). JSON stays an extension of this port.
     fn load_positions_auto(&mut self, content: &[u8]) -> Result<usize, String> {
         if !content.trim_ascii_start().starts_with(b"{") {
             return self.load_positions_xml(content);

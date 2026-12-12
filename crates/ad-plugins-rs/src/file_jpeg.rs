@@ -23,6 +23,9 @@ pub struct JpegWriter {
     pub(crate) quality: WriterSettings<u8>,
 }
 
+/// libjpeg's largest image width or height (jmorecfg.h).
+const JPEG_MAX_DIMENSION: usize = 65500;
+
 /// The image C's `openFile` structure chain sets up (NDFileJPEG.cpp:55-84).
 #[derive(Clone, Copy)]
 struct JpegLayout {
@@ -106,6 +109,17 @@ impl NDFileWriter for JpegWriter {
             ));
         }
         let layout = JpegLayout::of(array)?;
+        // libjpeg's jpeg_start_compress refuses these (jcmaster.c:250-258)
+        // through the error manager C installs, jpeg_std_error's, whose
+        // error_exit ends the IOC (NDFileJPEG.cpp:311); not copied.
+        if !(1..=JPEG_MAX_DIMENSION).contains(&layout.width)
+            || !(1..=JPEG_MAX_DIMENSION).contains(&layout.height)
+        {
+            return Err(ADError::InvalidDimensions(format!(
+                "JPEG image {}x{} is empty or past {JPEG_MAX_DIMENSION} pixels",
+                layout.width, layout.height
+            )));
+        }
         // C reads past a frame shorter than its dimensions; refused before
         // the file is made, so it leaves no file and is not handed on.
         layout.check(array.data().as_u8_slice())?;
@@ -367,6 +381,26 @@ mod tests {
         wait_saved(&handle, 2);
         assert_eq!(rx.blocking_recv().unwrap().unique_id, 4);
         std::fs::remove_file(&path).ok();
+    }
+
+    /// libjpeg takes an image of 1 to 65500 pixels each way.
+    #[test]
+    fn an_image_libjpeg_cannot_take_fails_the_open() {
+        let opens = |width: usize, height: usize| {
+            let path = temp_path("jpeg_size");
+            let arr = NDArray::new(
+                vec![NDDimension::new(width), NDDimension::new(height)],
+                NDDataType::UInt8,
+            );
+            let mut writer = JpegWriter::new(50);
+            let opened = writer.open_file(&path, NDFileOpenMode::WRITE, &arr).is_ok();
+            writer.close_file().unwrap();
+            std::fs::remove_file(&path).ok();
+            opened
+        };
+        assert!(opens(65500, 1) && opens(1, 65500));
+        assert!(!opens(65501, 1) && !opens(1, 65501));
+        assert!(!opens(0, 4) && !opens(4, 0));
     }
 
     /// C's fopen is in openFile (NDFileJPEG.cpp:87-91).

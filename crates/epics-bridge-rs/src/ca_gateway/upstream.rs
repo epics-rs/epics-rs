@@ -64,6 +64,8 @@ use epics_base_rs::server::snapshot::{DbrClass, Snapshot};
 use epics_base_rs::types::{
     DBR_PUT_ACKS, DBR_PUT_ACKT, DbFieldType, EpicsValue, PvString, RecordName,
 };
+#[cfg(tokio_backend)]
+use epics_ca_rs::client::Arrival;
 use epics_ca_rs::client::{AccessRights, CaChannel, CaClient, ConnectionEvent, MonitorHandle};
 use epics_ca_rs::protocol::{DBE_LOG, DBE_PROPERTY, ECA_DISCONN, ECA_DISCONNCHID};
 #[cfg(tokio_backend)]
@@ -405,6 +407,42 @@ impl Follower {
         self.retry_at = None;
     }
 
+    /// The arrival of the monitor's next delivery, taken off its queue
+    /// unless one was: polled when due, or at once when `now`. A delivery
+    /// that ends the subscription, and a flood's, have none.
+    fn peek(&mut self, due: &mut Due, wait: Wait, now: bool) -> Option<Option<Arrival>> {
+        if flood_event(&self.flood).is_some() {
+            return Some(None);
+        }
+        let listening = self.monitor.as_mut()?;
+        if listening.taken.is_none() {
+            let polled = if now {
+                listening.next.poll_now(due, wait)
+            } else {
+                listening.next.poll(due, wait)
+            };
+            let Poll::Ready((monitor, event, first)) = polled else {
+                return None;
+            };
+            listening.next.set(next_of(monitor, false));
+            listening.taken = Some(match event {
+                Some((arrival, event)) => (Some(arrival), Some(event), first),
+                None => (None, None, first),
+            });
+        }
+        listening.taken.as_ref().map(|(arrival, ..)| *arrival)
+    }
+
+    /// The delivery [`Self::peek`] took, and whether it is its
+    /// subscription's first.
+    fn next(&mut self) -> Option<(Option<CaResult<Snapshot>>, bool)> {
+        if let Some(event) = flood_event(&self.flood) {
+            return Some((Some(Ok(event.clone())), false));
+        }
+        let (_, event, first) = self.monitor.as_mut()?.taken.take()?;
+        Some((event, first))
+    }
+
     /// The monitor's next delivery, and whether it is its subscription's
     /// first.
     fn poll_event(
@@ -412,15 +450,10 @@ impl Follower {
         due: &mut Due,
         wait: Wait,
     ) -> Poll<(Option<CaResult<Snapshot>>, bool)> {
-        if let Some(event) = flood_event(&self.flood) {
-            return Poll::Ready((Some(Ok(event.clone())), false));
-        }
-        let Some(listening) = &mut self.monitor else {
+        if self.peek(due, wait, false).is_none() {
             return Poll::Pending;
-        };
-        let (monitor, event, first) = std::task::ready!(listening.poll(due, wait));
-        listening.set(next_of(monitor, false));
-        Poll::Ready((event, first))
+        }
+        self.next().map_or(Poll::Pending, Poll::Ready)
     }
 }
 
@@ -580,24 +613,41 @@ impl<T> Armed<T> {
         let fresh = !std::mem::replace(&mut self.polled, true);
         due.poll(wait, fresh, |cx| self.future.poll(cx))
     }
+
+    /// [`Self::poll`], due or not.
+    fn poll_now(&mut self, due: &mut Due, wait: Wait) -> Poll<T> {
+        self.polled = true;
+        due.poll(wait, true, |cx| self.future.poll(cx))
+    }
 }
 
-/// A monitor's subscription, its next delivery awaited, which says whether
-/// it is the subscription's first.
+/// A monitor's delivery: where it arrived among its channel's updates, the
+/// event, and whether it is its subscription's first.
 #[cfg(tokio_backend)]
-type Listening = Armed<(MonitorHandle, Option<CaResult<Snapshot>>, bool)>;
+type Delivery = (Option<Arrival>, Option<CaResult<Snapshot>>, bool);
+
+/// A monitor's subscription: its next delivery awaited, and the one taken
+/// off its queue that waits for the other monitor's earlier arrivals.
+#[cfg(tokio_backend)]
+struct Listening {
+    next: Armed<(MonitorHandle, Option<(Arrival, CaResult<Snapshot>)>, bool)>,
+    taken: Option<Delivery>,
+}
 
 #[cfg(tokio_backend)]
 fn listen(monitor: MonitorHandle) -> Listening {
-    Armed::new(next_of(monitor, true))
+    Listening {
+        next: Armed::new(next_of(monitor, true)),
+        taken: None,
+    }
 }
 
 #[cfg(tokio_backend)]
 async fn next_of(
     mut monitor: MonitorHandle,
     first: bool,
-) -> (MonitorHandle, Option<CaResult<Snapshot>>, bool) {
-    let event = monitor.recv().await;
+) -> (MonitorHandle, Option<(Arrival, CaResult<Snapshot>)>, bool) {
+    let event = monitor.recv_arrival().await;
     (monitor, event, first)
 }
 
@@ -1036,15 +1086,15 @@ pub struct UpstreamManagerConfig {
 #[cfg(tokio_backend)]
 #[derive(Default)]
 struct Round {
-    value: bool,
+    /// The value or the log monitor's event.
+    arrived: bool,
     property: bool,
-    log: bool,
 }
 
 #[cfg(tokio_backend)]
 impl Round {
     fn any(&self) -> bool {
-        self.value || self.property || self.log
+        self.arrived || self.property
     }
 }
 
@@ -1231,12 +1281,11 @@ impl PvTask {
                 connection.set(next_connection(events));
                 return Poll::Ready(Input::Connection(event));
             }
-            if self.value.reading()
-                && !round.value
-                && let Poll::Ready((event, _)) = self.value.poll_event(due, Wait::Value)
+            if !round.arrived
+                && let Some(input) = self.next_arrived(due)
             {
-                round.value = true;
-                return Poll::Ready(Input::Value(event));
+                round.arrived = true;
+                return Poll::Ready(input);
             }
             if self.property.reading()
                 && self.refresh.is_none()
@@ -1245,13 +1294,6 @@ impl PvTask {
             {
                 round.property = true;
                 return Poll::Ready(Input::Property(event));
-            }
-            if self.log.reading()
-                && !round.log
-                && let Poll::Ready((event, first)) = self.log.poll_event(due, Wait::Log)
-            {
-                round.log = true;
-                return Poll::Ready(Input::Log(event, first));
             }
             if let Some((get, initial)) = &mut self.refresh
                 && let Poll::Ready(result) = get.poll(due, Wait::Refresh)
@@ -1280,6 +1322,36 @@ impl PvTask {
                 return Poll::Pending;
             }
             *round = Round::default();
+        }
+    }
+
+    /// Of the value and the log monitor's next deliveries, the one that
+    /// arrived first, as libca runs C's `eventCB` and `logEventCB`: one
+    /// taken alone waits until the other monitor was read after it, which
+    /// then holds every delivery that arrived before it.
+    fn next_arrived(&mut self, due: &mut Due) -> Option<Input> {
+        let (value, log) = (self.value.reading(), self.log.reading());
+        let mut value_at = value
+            .then(|| self.value.peek(due, Wait::Value, false))
+            .flatten();
+        let mut log_at = log.then(|| self.log.peek(due, Wait::Log, false)).flatten();
+        if value_at.is_some() && log_at.is_none() && log {
+            log_at = self.log.peek(due, Wait::Log, true);
+        } else if log_at.is_some() && value_at.is_none() && value {
+            value_at = self.value.peek(due, Wait::Value, true);
+        }
+        let from_log = match (value_at, log_at) {
+            (Some(value), Some(log)) => log < value,
+            (None, Some(_)) => true,
+            (Some(_), None) => false,
+            (None, None) => return None,
+        };
+        if from_log {
+            let (event, first) = self.log.next()?;
+            Some(Input::Log(event, first))
+        } else {
+            let (event, _) = self.value.next()?;
+            Some(Input::Value(event))
         }
     }
 
@@ -1526,8 +1598,9 @@ impl PvTask {
         }
     }
 
-    /// The gateway cache's half of C `eventCB` (gatePv.cc:1432-1459):
-    /// whether the event changed the alarm. It borrows the snapshot, so the
+    /// The gateway cache's half of C `eventCB` and `logEventCB`
+    /// (gatePv.cc:1432-1459, 1513): the event stored as the event data, and
+    /// whether it changed the alarm. It borrows the snapshot, so the
     /// task's future holds the event once while this waits on the cache.
     async fn cache_value(&self, snapshot: &Snapshot) -> bool {
         self.stats.record_event();
@@ -1598,14 +1671,14 @@ impl PvTask {
         self.log_in_step = true;
     }
 
-    /// C `logEventCB` (gatePv.cc:1467-1530): a `DBE_LOG` event goes to the
-    /// downstream `DBE_LOG` monitors alone. Unlike C it does not replace the
-    /// stored value: the value monitor owns that, and the two queues are
-    /// read in no common order, so an older log event could overwrite a
-    /// newer value. Nor is a subscription's `first` event posted when every
-    /// one of those monitors holds it: the stored value and time while they
-    /// are in step, as that event, the current value, usually is. Every
-    /// later event is posted, as C posts each one.
+    /// C `logEventCB` (gatePv.cc:1467-1530): a `DBE_LOG` event is stored as
+    /// the event data, readying a pending PV, and posted to the downstream
+    /// `DBE_LOG` monitors alone, in its arrival order with the value
+    /// monitor's events ([`Self::next_arrived`]). A subscription's `first`
+    /// event is not posted when every one of those monitors holds it: the
+    /// stored value and time while they are in step, as that event, the
+    /// current value, usually is. Every later event is posted, as C posts
+    /// each one.
     async fn log_event(&mut self, result: Option<CaResult<Snapshot>>, first: bool) {
         let snapshot = match result {
             Some(Ok(snapshot)) => snapshot,
@@ -1617,16 +1690,17 @@ impl PvTask {
                 return;
             }
         };
-        self.stats.record_event();
-        self.entry.write().await.event_count += 1;
-        match self.life.shadow() {
+        self.cache_value(&snapshot).await;
+        let Some(snapshot) = self.offer(snapshot, false) else {
+            return;
+        };
+        match self.life.shadow().cloned() {
             Some(pv) => {
                 let stored = pv.snapshot();
                 let held = snapshot.value == stored.value && snapshot.timestamp == stored.timestamp;
                 if !(first && held && self.log_in_step) {
-                    pv.post_snapshot(snapshot, EventMask::LOG);
+                    self.store(&pv, snapshot, EventMask::LOG);
                     self.stats.record_post_event();
-                    self.log_in_step = held;
                 }
             }
             None => tracing::debug!(
@@ -7880,6 +7954,154 @@ ASG(NewGroup) {
         assert_eq!(log, every);
     }
 
+    /// An upstream `ai` named `name` whose value monitor takes a move of
+    /// more than 2 (MDEL) and whose log monitor every move (ADEL 0), its
+    /// port, and its database.
+    #[cfg(tokio_backend)]
+    async fn filtering_upstream(name: &str) -> (u16, Arc<PvDatabase>) {
+        let server = CaServer::builder()
+            .port(0)
+            .db_string(
+                &format!("record(ai, \"{name}\") {{ field(MDEL, \"2\") field(ADEL, \"0\") }}"),
+                &HashMap::new(),
+            )
+            .expect("db")
+            .build()
+            .await
+            .expect("CA server");
+        let port = server.udp_port();
+        let db = server.database().clone();
+        tokio::spawn(async move { server.run().await });
+        (port, db)
+    }
+
+    /// Archive mode: a monitor opened after log events the value monitor
+    /// filtered out takes the last of them, the PV's current value, as C
+    /// `logEventCB` stores each one (gatePv.cc:1513); so does a read.
+    // Same in-process `CaServer` gate as the tests above.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_monitor_opened_after_log_events_takes_the_last() {
+        use epics_ca_rs::protocol::{DBE_LOG, DBE_VALUE};
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let name = "AR:late";
+        let (port, upstream_db) = filtering_upstream(name).await;
+        pin_env(port);
+        let db = Arc::new(PvDatabase::new());
+        let mut mgr = pinned_manager(db.clone()).await;
+        mgr.archive = true;
+        mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+            .await
+            .expect("upstream connects");
+        let pv = db.find_pv(name).expect("shadow PV");
+        until("the first value readies the shadow PV", || !pv.is_pending()).await;
+        let mut log = shadow_monitor(&db, name, 1, DBE_LOG);
+        let log_monitor = open_monitor(&db, name, DBE_LOG);
+        until("a DBE_LOG monitor opens the upstream log monitor", || {
+            upstream_db
+                .get_record(name)
+                .expect("upstream record")
+                .read()
+                .subscriber_count("VAL")
+                == 3
+        })
+        .await;
+
+        for v in 1..=11 {
+            mgr.put(name, &EpicsValue::Double(f64::from(v)))
+                .await
+                .expect("upstream put");
+        }
+        values_through(&mut log, 11.0).await;
+        let mut late = shadow_monitor(&db, name, 2, DBE_VALUE | DBE_LOG);
+        assert_eq!(taken(&mut late), [11.0], "the value monitor's 9 came first");
+        assert_eq!(pv.snapshot().value, EpicsValue::Double(11.0));
+        drop(log_monitor);
+        mgr.shutdown().await;
+    }
+
+    /// A backlog of value and log events is handled in the order the
+    /// upstream sent it, as libca runs C's callbacks: a downstream
+    /// DBE_VALUE|DBE_LOG monitor takes it in write order, and the shadow
+    /// ends storing the last write.
+    // Same in-process `CaServer` gate as the tests above.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn value_and_log_events_are_handled_in_arrival_order() {
+        use epics_ca_rs::protocol::{DBE_ALARM, DBE_LOG, DBE_VALUE};
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let name = "AR:order";
+        let (port, _upstream_db) = filtering_upstream(name).await;
+        pin_env(port);
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mgr = pinned_manager_full(
+            db.clone(),
+            cache.clone(),
+            CacheMode::Cached,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+        let channel = Arc::new(mgr.client.create_channel(name));
+        channel
+            .wait_connected(fact_budget::FACT_BUDGET)
+            .await
+            .expect("upstream connects");
+        let pv = db
+            .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(0.0)))
+            .await
+            .expect("shadow PV");
+        let subscribe = |mask| channel.subscribe_with_mask_autosize(0.0, mask);
+        let value = subscribe(DBE_VALUE | DBE_ALARM)
+            .await
+            .expect("value monitor");
+        let log = subscribe(DBE_LOG).await.expect("log monitor");
+        // Subscribed last, it takes each write after the other two.
+        let mut probe = subscribe(DBE_LOG).await.expect("probe");
+        let mut task = played_task(
+            Arc::downgrade(&channel),
+            name,
+            cache,
+            db.clone(),
+            ShadowLife::Alive(0, pv.clone()),
+            Follower::new(true, Some(value), None),
+            Follower::new(false, None, None),
+        )
+        .await;
+        task.archive = true;
+        task.log = Follower::new(true, Some(log), None);
+        let mut both = shadow_monitor(&db, name, 1, DBE_VALUE | DBE_LOG);
+        assert_eq!(taken(&mut both), [0.0]);
+
+        for v in 1..=11 {
+            channel
+                .put_with_timeout(&EpicsValue::Double(f64::from(v)), fact_budget::FACT_BUDGET)
+                .await
+                .expect("upstream put");
+        }
+        fact_budget::barrier::until_async(
+            "the probe takes the last write",
+            |_| false,
+            |v: &EpicsValue| *v == EpicsValue::Double(11.0),
+            async |remaining| {
+                let event = tokio::time::timeout(remaining, probe.recv()).await.ok()??;
+                Some(event.expect("a probe event").value)
+            },
+        )
+        .await;
+        let (_events, events_rx) = broadcast::channel(8);
+        let run = tokio::spawn(async move { task.run(events_rx).await });
+        let took = values_through(&mut both, 11.0).await;
+        assert!(took.is_sorted(), "taken out of write order: {took:?}");
+        assert_eq!(pv.snapshot().value, EpicsValue::Double(11.0));
+        run.abort();
+        mgr.shutdown().await;
+    }
+
     /// The upstream's value `v` as an event stamped at `1 + v` seconds.
     #[cfg(tokio_backend)]
     fn stamped(v: u32) -> Snapshot {
@@ -8212,7 +8434,7 @@ ASG(NewGroup) {
     }
 
     /// An upstream log event counts in the PV's event count, as C
-    /// `logEventCB` counts it (gatePv.cc:1530), though it stores nothing.
+    /// `logEventCB` counts it (gatePv.cc:1530).
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_log_event_counts_in_the_pv_event_count() {

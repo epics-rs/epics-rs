@@ -46,7 +46,9 @@ use super::types::{CircuitIo, Installation, TransportCommand};
 /// - **I2 — arrival order, drained before queueing resumes.** The consumer
 ///   takes `items` front to back through [`QueueInner::pop`], and
 ///   [`QueueInner::push`] is their only writer. Outside coalescing an
-///   arrival is appended. While coalescing, the newest entry is the merge
+///   arrival is appended. Each entry carries its [`super::Arrival`] among
+///   every queue of its channel, a merged one the arrival merged into it.
+///   While coalescing, the newest entry is the merge
 ///   slot: a value or an error takes its place, so the latest state wins
 ///   whichever kind it is; a disconnect, the client's or a server's, is
 ///   appended and closes the slot, and the arrival after it is appended
@@ -95,10 +97,11 @@ pub(crate) struct MonitorQueue {
     channel: Arc<ChannelLane>,
 }
 
-/// A queued value or error, and the channel's edge generation when it was
-/// read.
+/// A queued value or error, the channel's edge generation when it was
+/// read, and its place among the channel's arrivals.
 struct Queued {
     generation: u64,
+    arrival: u64,
     msg: Box<CaResult<Snapshot>>,
 }
 
@@ -192,7 +195,7 @@ impl QueueInner {
 
     /// The front entry once its channel's events were sent (I4); `None`
     /// once the [`QueueTx`] is gone and nothing is queued.
-    fn take(&mut self, sent: u64) -> Poll<Option<CaResult<Snapshot>>> {
+    fn take(&mut self, sent: u64) -> Poll<Option<(super::Arrival, CaResult<Snapshot>)>> {
         match self.pop(sent) {
             Some(item) => Poll::Ready(Some(item)),
             None if self.tx_gone && self.items.is_empty() => Poll::Ready(None),
@@ -207,27 +210,33 @@ impl QueueInner {
     /// A value or an error (I2). `Delivered` outside coalescing, `Slotted`
     /// while coalescing. A disconnect, the client's or a server's, is never
     /// merged.
-    fn push(&mut self, generation: u64, entry: CaResult<Snapshot>) -> MonitorDeliveryOutcome {
+    fn push(
+        &mut self,
+        generation: u64,
+        arrival: u64,
+        entry: CaResult<Snapshot>,
+    ) -> MonitorDeliveryOutcome {
         if matches!(entry, Err(CaError::Disconnected)) {
-            return self.push_disconnect(generation);
+            return self.push_disconnect(generation, arrival);
         }
         if self.has_room() {
-            self.append(generation, entry);
+            self.append(generation, arrival, entry);
             return MonitorDeliveryOutcome::Delivered;
         }
         match self.items.back_mut() {
             Some(newest) if self.merge == Merge::Open => {
                 newest.generation = generation;
+                newest.arrival = arrival;
                 *newest.msg = entry;
             }
-            _ => self.append(generation, entry),
+            _ => self.append(generation, arrival, entry),
         }
         self.merge = Merge::Open;
         MonitorDeliveryOutcome::Slotted
     }
 
     /// Queue `msg` last, in the spare box if there is one.
-    fn append(&mut self, generation: u64, msg: CaResult<Snapshot>) {
+    fn append(&mut self, generation: u64, arrival: u64, msg: CaResult<Snapshot>) {
         let msg = match self.spare.take() {
             Some(mut spare) => {
                 *spare = msg;
@@ -235,12 +244,16 @@ impl QueueInner {
             }
             None => Box::new(msg),
         };
-        self.items.push_back(Queued { generation, msg });
+        self.items.push_back(Queued {
+            generation,
+            arrival,
+            msg,
+        });
     }
 
     /// The disconnect error (I2), never replaced; one not yet taken stands
     /// for the outages after it.
-    fn push_disconnect(&mut self, generation: u64) -> MonitorDeliveryOutcome {
+    fn push_disconnect(&mut self, generation: u64, arrival: u64) -> MonitorDeliveryOutcome {
         if self.disconnect_at(0) {
             return MonitorDeliveryOutcome::Slotted;
         }
@@ -255,7 +268,7 @@ impl QueueInner {
             self.merge = Merge::Closed;
             MonitorDeliveryOutcome::Slotted
         };
-        self.append(generation, Err(CaError::Disconnected));
+        self.append(generation, arrival, Err(CaError::Disconnected));
         outcome
     }
 
@@ -271,17 +284,19 @@ impl QueueInner {
 
     /// The SOLE taker from `items` (I2), of an entry whose edge was sent by
     /// `sent` (I4); the take that empties it ends coalescing.
-    fn pop(&mut self, sent: u64) -> Option<CaResult<Snapshot>> {
+    fn pop(&mut self, sent: u64) -> Option<(super::Arrival, CaResult<Snapshot>)> {
         if self.items.front()?.generation > sent {
             return None;
         }
-        let Queued { mut msg, .. } = self.items.pop_front()?;
+        let Queued {
+            arrival, mut msg, ..
+        } = self.items.pop_front()?;
         if self.items.is_empty() {
             self.merge = Merge::Off;
         }
         let taken = std::mem::replace(&mut *msg, Err(CaError::Disconnected));
         self.spare = Some(msg);
-        Some(taken)
+        Some((super::Arrival(arrival), taken))
     }
 }
 
@@ -340,7 +355,8 @@ impl MonitorQueue {
         g.paused = paused;
         if prev && !paused {
             if let Some((generation, value)) = g.gated.take() {
-                g.push(generation, Ok(*value));
+                let arrival = self.channel.next_arrival();
+                g.push(generation, arrival, Ok(*value));
             }
             Self::unlock_waking(g);
         }
@@ -354,7 +370,7 @@ impl MonitorQueue {
     /// Test-only: what the reader would take next, without waiting.
     #[cfg(test)]
     pub(super) fn take_deliverable(&self) -> Option<CaResult<Snapshot>> {
-        self.lock().pop(self.sent())
+        self.lock().pop(self.sent()).map(|(_, msg)| msg)
     }
 
     /// Test-only: [`Self::take_deliverable`], then the `gated` value,
@@ -398,7 +414,8 @@ impl QueueTx {
             }
             return MonitorDeliveryOutcome::Slotted;
         }
-        let outcome = g.push(generation, Ok(snapshot));
+        let arrival = self.0.channel.next_arrival();
+        let outcome = g.push(generation, arrival, Ok(snapshot));
         MonitorQueue::unlock_waking(g);
         outcome
     }
@@ -413,7 +430,8 @@ impl QueueTx {
             return MonitorDeliveryOutcome::ConsumerGone;
         }
         g.gated = None;
-        let outcome = g.push(generation, Err(err));
+        let arrival = self.0.channel.next_arrival();
+        let outcome = g.push(generation, arrival, Err(err));
         MonitorQueue::unlock_waking(g);
         outcome
     }
@@ -446,14 +464,20 @@ impl QueueRx {
     #[cfg(test)]
     fn take(&self) -> Poll<Option<CaResult<Snapshot>>> {
         let sent = self.0.sent();
-        self.0.lock().take(sent)
+        self.0
+            .lock()
+            .take(sent)
+            .map(|taken| taken.map(|(_, msg)| msg))
     }
 
     /// The next update, or the task parked in the same critical section
     /// that found none: woken by the next entry, the resume, the producer's
     /// drop, or the send of the connection events the front entry waits
     /// for (I4). A value written while paused wakes nobody.
-    pub(super) fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Option<CaResult<Snapshot>>> {
+    pub(super) fn poll_arrival(
+        &self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<(super::Arrival, CaResult<Snapshot>)>> {
         let sent = self.0.sent();
         let mut g = self.0.lock();
         let taken = g.take(sent);
@@ -476,13 +500,24 @@ impl QueueRx {
         Poll::Pending
     }
 
-    /// [`Self::poll_recv`] until it is ready. Dropped while it waits, it
+    /// [`Self::poll_arrival`] without the arrival.
+    #[cfg(test)]
+    pub(super) fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Option<CaResult<Snapshot>>> {
+        self.poll_arrival(cx).map(|taken| taken.map(|(_, msg)| msg))
+    }
+
+    /// [`Self::poll_arrival`] until it is ready. Dropped while it waits, it
     /// stops waiting.
-    pub(super) fn recv(&self) -> Recv<'_> {
+    pub(super) fn recv_arrival(&self) -> Recv<'_> {
         Recv {
             rx: self,
             waiting: false,
         }
+    }
+
+    /// [`Self::recv_arrival`] without the arrival.
+    pub(super) async fn recv(&self) -> Option<CaResult<Snapshot>> {
+        self.recv_arrival().await.map(|(_, msg)| msg)
     }
 
     /// The reader stopped waiting, `g` held: no write wakes it, and the lane
@@ -501,7 +536,7 @@ impl QueueRx {
     }
 }
 
-/// [`QueueRx::recv`]'s future.
+/// [`QueueRx::recv_arrival`]'s future.
 pub(super) struct Recv<'a> {
     rx: &'a QueueRx,
     /// Its last poll parked the reader.
@@ -509,10 +544,10 @@ pub(super) struct Recv<'a> {
 }
 
 impl std::future::Future for Recv<'_> {
-    type Output = Option<CaResult<Snapshot>>;
+    type Output = Option<(super::Arrival, CaResult<Snapshot>)>;
 
     fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let polled = self.rx.poll_recv(cx);
+        let polled = self.rx.poll_arrival(cx);
         self.waiting = polled.is_pending();
         polled
     }
@@ -2934,6 +2969,35 @@ mod tests {
         fn count(&self) -> usize {
             self.count.load(Ordering::SeqCst)
         }
+    }
+
+    /// The queues of one channel order their updates by arrival, an update
+    /// merged under flow control standing where it arrived.
+    #[test]
+    fn arrivals_order_the_updates_of_a_channels_queues() {
+        let channel = super::super::state::ConnEvents::new(
+            1,
+            256,
+            super::super::callbacks::CallbackLane::inline(),
+        )
+        .0;
+        let (a_tx, a_rx) = MonitorQueue::on(&channel.view(), 1);
+        let (b_tx, b_rx) = MonitorQueue::on(&channel.view(), 4);
+        for (tx, v) in [(&a_tx, 1), (&b_tx, 2), (&a_tx, 3), (&b_tx, 4), (&a_tx, 5)] {
+            tx.value(long_snap(v));
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut take = |rx: &QueueRx| match rx.poll_arrival(&mut cx) {
+            Poll::Ready(Some((arrival, Ok(snap)))) => (arrival, snap.value),
+            _ => panic!("an update"),
+        };
+        let mut taken = [take(&a_rx), take(&a_rx), take(&b_rx), take(&b_rx)];
+        taken.sort_by_key(|(arrival, _)| *arrival);
+        assert_eq!(
+            taken.map(|(_, value)| value),
+            [1, 2, 4, 5].map(EpicsValue::Long),
+            "5 merged into 3's place"
+        );
     }
 
     /// A queue whose channel's connect is announced and held on its lane

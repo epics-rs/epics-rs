@@ -3601,6 +3601,13 @@ impl CaChannel {
 /// (`"4.13"`); a caller comparing against it gets that, not a library banner.
 pub use crate::protocol::ca_version;
 
+/// Where a monitor update stands among the updates of every subscription of
+/// its channel: of two, the one read off the circuit first compares less, as
+/// libca runs their callbacks in that order. An update merged into a queued
+/// one under flow control stands where it arrived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Arrival(pub(crate) u64);
+
 /// Handle for a monitor subscription. Dropping it cancels the subscription.
 pub struct MonitorHandle {
     subid: u32,
@@ -3649,6 +3656,14 @@ impl MonitorHandle {
     /// value is withheld until [`Self::resume`].
     pub async fn recv(&mut self) -> Option<CaResult<Snapshot>> {
         self.queue.recv().await
+    }
+
+    /// [`Self::recv`], with the update's [`Arrival`], so the updates of two
+    /// subscriptions of one channel can be taken in the order they arrived.
+    /// Every update of the other subscription that arrived before this one
+    /// is already queued there.
+    pub async fn recv_arrival(&mut self) -> Option<(Arrival, CaResult<Snapshot>)> {
+        self.queue.recv_arrival().await
     }
 
     /// Pause value-monitor delivery — client-side only, **no CA wire

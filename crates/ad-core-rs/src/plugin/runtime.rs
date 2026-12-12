@@ -1721,9 +1721,11 @@ impl SortBuffer {
     /// Insert an out-of-order array into the sort buffer.
     ///
     /// Returns `false` if the buffer was full and the array was dropped
-    /// (C++ NDPluginDriver.cpp:307-316), `true` if buffered.
+    /// (C++ NDPluginDriver.cpp:307-316), `true` if buffered. Full is C's
+    /// `listSize >= sortSize` over the arrays its multiset holds, so a
+    /// SortSize of 0 or below drops every out-of-order array.
     fn insert(&mut self, unique_id: i32, arrays: Vec<PublishedArray>, sort_size: i32) -> bool {
-        if sort_size > 0 && self.entries.len() as i32 >= sort_size {
+        if self.len() >= sort_size {
             self.dropped_output_arrays += 1;
             return false;
         }
@@ -1773,9 +1775,10 @@ impl SortBuffer {
         out
     }
 
-    /// Number of uniqueId entries currently buffered.
+    /// Number of arrays buffered: C's multiset holds one element per array,
+    /// two of one uniqueId included (NDPluginDriver.h:25-30).
     fn len(&self) -> i32 {
-        self.entries.len() as i32
+        self.entries.values().map(|e| e.arrays.len() as i32).sum()
     }
 }
 
@@ -9831,6 +9834,23 @@ mod tests {
 
         assert_eq!(buf.len(), 2);
         assert_eq!(buf.dropped_output_arrays, 1);
+    }
+
+    /// C's sort list is a multiset of arrays, so two of one uniqueId (two
+    /// Gather sources) take two places, and `listSize >= sortSize` drops
+    /// every out-of-order array at SortSize 0 (NDPluginDriver.cpp:303-316).
+    #[test]
+    fn the_sort_buffer_counts_arrays_not_unique_ids() {
+        let mut buf = SortBuffer::new();
+        assert!(buf.insert(5, vec![make_test_array(5)], 2));
+        assert!(buf.insert(5, vec![make_test_array(5)], 2));
+        assert!(!buf.insert(5, vec![make_test_array(5)], 2));
+        assert_eq!((buf.len(), buf.dropped_output_arrays), (2, 1));
+
+        let mut buf = SortBuffer::new();
+        assert!(!buf.insert(7, vec![make_test_array(7)], 0));
+        assert!(!buf.insert(8, vec![make_test_array(8)], -1));
+        assert_eq!((buf.len(), buf.dropped_output_arrays), (0, 2));
     }
 
     #[test]

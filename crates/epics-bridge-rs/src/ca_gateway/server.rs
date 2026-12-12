@@ -573,6 +573,8 @@ pub struct GatewayServer {
 struct LookupGates {
     admission: parking_lot::Mutex<Option<super::upstream::Pause>>,
     served: parking_lot::Mutex<Option<super::upstream::Pause>>,
+    /// A cached PV's lookup once the pvlist admitted it.
+    admitted: parking_lot::Mutex<Option<super::upstream::Pause>>,
 }
 
 #[cfg(tokio_backend)]
@@ -956,6 +958,9 @@ impl GatewayServer {
         let pvlist = self.pvlist.clone();
         let matching = self.matching;
         let cache = self.cache.clone();
+        let upstream = self.upstream.clone();
+        #[cfg(test)]
+        let gates = self.lookup_gates.clone();
         let stat_prefix: Arc<[u8]> = self.stats.prefix().as_bytes().into();
         let reactor = Reactor::current().expect("the CA gateway is built on its reactor");
         let admitting = Arc::new(Admitting::new(matching, reactor));
@@ -966,8 +971,11 @@ impl GatewayServer {
                   -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
                 let pvlist = pvlist.clone();
                 let cache = cache.clone();
+                let upstream = upstream.clone();
                 let admitting = admitting.clone();
                 let stat_prefix = stat_prefix.clone();
+                #[cfg(test)]
+                let gates = gates.clone();
                 Box::pin(async move {
                     // Host-scoped `.pvlist` admission runs FIRST on every
                     // name — gateway-managed shadow PVs AND the gateway's
@@ -983,12 +991,16 @@ impl GatewayServer {
                     // everything, so a pass-through gateway still serves its
                     // stats.
                     let key = Admission::now(&pvlist, name.clone(), peer);
+                    let admitted_on = key.listed.pvlist.clone();
                     if !admitting
                         .admit(key, peer, |_| std::future::ready(true))
                         .await
                     {
                         return false;
                     }
+                    #[cfg(test)]
+                    super::upstream::pause(&gates.admitted).await;
+                    upstream.conformed_after(&admitted_on).await;
                     // Stat / heartbeat / control PVs are published straight
                     // into the shadow DB under the stat prefix and never
                     // enter the upstream cache. They carry no upstream
@@ -1960,6 +1972,59 @@ mod tests {
                 .find_entry_from("PV:x", peer)
                 .await
                 .is_none()
+        );
+    }
+
+    /// A lookup of a cached PV admitted on the list a reload replaces judges
+    /// the cache only once that reload has pruned what its list denies.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lookup_admitted_before_a_reload_judges_the_cache_after_its_prune() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (server, _upstream) = gateway_subscribed("PV.* ALLOW\n", &["PV:x"]).await;
+        let peer = "192.0.2.5:5064".parse().ok();
+        let (admitted, resume) = super::super::upstream::Pause::arm(&server.lookup_gates.admitted);
+        let mut create = tokio::spawn({
+            let db = server.shadow_db.clone();
+            async move { db.find_entry_from("PV:x", peer).await }
+        });
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, admitted)
+            .await
+            .expect("the lookup was admitted")
+            .expect("the hold is kept");
+
+        let lane = MatchLane::ca_gateway().hold();
+        let (waiting, conform) = server.upstream.hold_next_conform_wait();
+        let judged = async {
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+                while lane.waiting() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the reload stored its list and matches on the lane");
+            resume.send(()).unwrap();
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+                tokio::select! {
+                    handed = &mut create => panic!(
+                        "the lookup was answered before the reload pruned: {}",
+                        if handed.unwrap().is_some() { "a PV" } else { "none" }
+                    ),
+                    reached = waiting => reached.expect("the hold is kept"),
+                }
+            })
+            .await
+            .expect("the lookup waited for the reload");
+            conform.send(()).unwrap();
+            drop(lane);
+        };
+        let (out, ()) = tokio::join!(reload(&server, "PV.* ALLOW\nPV:x DENY\n"), judged);
+        assert!(out.contains("(1 PVs pruned)"), "{out}");
+        assert!(
+            create.await.unwrap().is_none(),
+            "handed out a PV the reload pruned"
         );
     }
 

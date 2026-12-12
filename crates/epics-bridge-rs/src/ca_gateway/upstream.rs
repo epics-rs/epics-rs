@@ -2173,6 +2173,9 @@ pub struct UpstreamManager {
     /// Test-only hold on the next PV's value monitor, likewise.
     #[cfg(test)]
     value_gate: parking_lot::Mutex<Option<epics_base_rs::runtime::sync::oneshot::Receiver<()>>>,
+    /// Test-only hold on the next lookup that waits for a reload to conform.
+    #[cfg(test)]
+    conform_gate: parking_lot::Mutex<Option<Pause>>,
     /// Detachable handle that re-pushes `CA_PROTO_ACCESS_RIGHTS` to
     /// already-connected downstream clients. Installed via
     /// [`Self::install_access_notifier`] once the downstream `CaServer`
@@ -2270,6 +2273,8 @@ impl UpstreamManager {
             prop_gate: parking_lot::Mutex::new(None),
             #[cfg(test)]
             value_gate: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            conform_gate: parking_lot::Mutex::new(None),
             access_notifier,
         })
     }
@@ -2674,6 +2679,18 @@ impl UpstreamManager {
         (held, release)
     }
 
+    /// Hold the next lookup that waits for a reload to conform, before it
+    /// waits: its arrival, and its release.
+    #[cfg(test)]
+    pub(crate) fn hold_next_conform_wait(
+        &self,
+    ) -> (
+        epics_base_rs::runtime::sync::oneshot::Receiver<()>,
+        epics_base_rs::runtime::sync::oneshot::Sender<()>,
+    ) {
+        Pause::arm(&self.conform_gate)
+    }
+
     /// Hold the next subscription end once its task has stopped and before
     /// its shadow PV is removed: its arrival, and its release.
     #[cfg(test)]
@@ -2973,6 +2990,18 @@ impl UpstreamManager {
                 return (served, Some(self.conform(name, now).await));
             }
         }
+    }
+
+    /// Wait out the reload that replaced `admitted_on`, if one did: it
+    /// stores its list and prunes under [`Self::conforming`], so a lookup
+    /// admitted on the replaced list judges the cache after the prune.
+    pub(crate) async fn conformed_after(&self, admitted_on: &Arc<PvList>) {
+        if Arc::ptr_eq(&self.write_env.pvlist.load(), admitted_on) {
+            return;
+        }
+        #[cfg(test)]
+        pause(&self.conform_gate).await;
+        drop(self.conforming.lock().await);
     }
 
     /// C `connectCleanup` + `inactiveDeadCleanup` (gateServer.cc): each

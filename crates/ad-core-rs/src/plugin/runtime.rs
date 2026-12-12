@@ -2015,12 +2015,11 @@ impl SharedProcessorInner {
         processor: &P,
         array: &PublishedArray,
     ) -> ProcessOutput {
-        let t0 = std::time::Instant::now();
+        let started = std::time::Instant::now();
         if !processor.processing_required(array) {
-            return self.unprocessed(batch, t0.elapsed().as_secs_f64() * 1000.0);
+            return self.unprocessed(batch, started);
         }
         let (pool, begin) = self.cache_input_array(array);
-        let t0 = std::time::Instant::now();
         let hand_on = self.hand_on();
         let updates = self.spare_updates();
         let result = run_processor(
@@ -2031,15 +2030,14 @@ impl SharedProcessorInner {
             Some(&hand_on),
             updates,
         );
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        self.post_process(batch, array, result, &begin, elapsed_ms)
+        self.post_process(batch, array, result, &begin, started)
     }
 
     /// A frame [`NDPluginProcess::processing_required`] refused: only the
     /// ExecutionTime C sets after `processCallbacks` (NDPluginDriver.cpp:
     /// 438, :537).
-    fn unprocessed(&mut self, batch: ParamBatch, elapsed_ms: f64) -> ProcessOutput {
-        self.build_publish_batch(batch, Routed::default(), &[], None, Some(elapsed_ms), false)
+    fn unprocessed(&mut self, batch: ParamBatch, started: std::time::Instant) -> ProcessOutput {
+        self.build_publish_batch(batch, Routed::default(), &[], None, Some(started), false)
     }
 
     /// The completion half: route the produced arrays and build the param
@@ -2052,7 +2050,7 @@ impl SharedProcessorInner {
         array: &NDArray,
         result: ProcessResult,
         begin: &[PendingParam],
-        elapsed_ms: f64,
+        started: std::time::Instant,
     ) -> ProcessOutput {
         let port = &self.port_handle;
         for (mask, line) in &result.trace {
@@ -2095,7 +2093,7 @@ impl SharedProcessorInner {
             routed,
             &result.param_updates,
             Some((array, begin)),
-            Some(elapsed_ms),
+            Some(started),
             self.array_callbacks.get(),
         );
         output.scatter = result.scatter;
@@ -2159,6 +2157,7 @@ impl SharedProcessorInner {
             batch,
             addressed: Frame::new(),
             std_arrays: None,
+            execution_time: None,
         }
     }
 
@@ -2247,7 +2246,7 @@ impl SharedProcessorInner {
     /// `ProcessOutput.arrays` are suppressed, while the `begin` params and
     /// `routed.waveforms` are still posted.
     ///
-    /// `elapsed_ms` is `None` off the input-array path: C sets ExecutionTime
+    /// `started` is `None` off the input-array path: C sets ExecutionTime
     /// only around `processCallbacks` (NDPluginDriver.cpp:422, :521).
     ///
     /// `begin` is the array a `beginProcessCallbacks` ran on, with its sets
@@ -2260,7 +2259,7 @@ impl SharedProcessorInner {
         routed: Routed,
         param_updates: &[ParamUpdate],
         begin: Option<(&NDArray, &[PendingParam])>,
-        elapsed_ms: Option<f64>,
+        started: Option<std::time::Instant>,
         deliver: bool,
     ) -> ProcessOutput {
         use asyn_rs::request::ParamSetValue;
@@ -2302,15 +2301,6 @@ impl SharedProcessorInner {
 
         sets.extend(param_updates.iter().map(ParamUpdate::param_set));
 
-        // Set once processCallbacks has returned (NDPluginDriver.cpp:537).
-        if let Some(ms) = elapsed_ms {
-            sets.push(ParamSetValue::new(
-                self.plugin_params.execution_time,
-                0,
-                ParamValue::Float64(ms),
-            ));
-        }
-
         ProcessOutput {
             // NDArrayCallbacks==0 suppresses downstream delivery (C++
             // endProcessCallbacks early-return); the metadata params above are
@@ -2320,6 +2310,7 @@ impl SharedProcessorInner {
             batch,
             addressed: Frame::new(),
             std_arrays,
+            execution_time: started.map(|at| (self.plugin_params.execution_time, at)),
         }
     }
 }
@@ -2333,6 +2324,11 @@ struct ProcessOutput {
     addressed: Frame<(usize, PublishedArray)>,
     /// NDPluginStdArrays' posts, fired once the batch is stored.
     std_arrays: Option<StdArrayPosts>,
+    /// ExecutionTime's reason and when the frame's processing began. C sets
+    /// it once `processCallbacks` has returned, a blocking downstream run
+    /// inside it included, and posts it with a callParamCallbacks of its own
+    /// (NDPluginDriver.cpp:436-437, :534-539).
+    execution_time: Option<(usize, std::time::Instant)>,
 }
 
 impl ProcessOutput {
@@ -2380,11 +2376,20 @@ impl ProcessOutput {
                 }
             }
         }
-        if let Some(callbacks) = callbacks {
-            flush_failed(callbacks.end());
+        if let Some(sent) = callbacks.map(CallbacksAfter::end) {
+            flush_failed(sent);
         }
         if throttled {
             shared.lock().array_counter -= 1;
+        }
+        if let Some((reason, started)) = self.execution_time {
+            let mut batch = ParamBatch::new(callbacks_gate);
+            batch.sets.push(asyn_rs::request::ParamSetValue::new(
+                reason,
+                0,
+                ParamValue::Float64(started.elapsed().as_secs_f64() * 1000.0),
+            ));
+            batch.flush(callbacks_gate);
         }
     }
 
@@ -4010,7 +4015,8 @@ struct DoneItem {
     msg: ArrayMessage,
     /// The result and begin sets, `None` for a frame the plugin refused.
     processed: Option<(ProcessResult, BeginSets)>,
-    elapsed_ms: f64,
+    /// When the callback thread took the frame, C's `tStart` (:521).
+    started: std::time::Instant,
 }
 
 /// The port of C's `pToThreadMsgQ_` (NDPluginDriver.cpp:985): one queue, N
@@ -4149,7 +4155,7 @@ fn spawn_worker_pool<P: NDPluginProcess>(
                 // thread at the top of `processCallbacks` — so the cached
                 // input names the frame being worked on, not the newest one
                 // queued behind it.
-                let t0 = std::time::Instant::now();
+                let started = std::time::Instant::now();
                 let processed = processor.processing_required(&item.msg.array).then(|| {
                     let (array_pool, begin, hand_on, updates) = {
                         let mut guard = shared.lock();
@@ -4166,12 +4172,11 @@ fn spawn_worker_pool<P: NDPluginProcess>(
                     );
                     (result, begin)
                 });
-                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 if done_tx
                     .send(DoneItem {
                         msg: item.msg,
                         processed,
-                        elapsed_ms,
+                        started,
                     })
                     .is_err()
                 {
@@ -4209,16 +4214,14 @@ async fn complete_frame(
     let DoneItem {
         msg,
         processed,
-        elapsed_ms,
+        started,
     } = item;
     let batch = ParamBatch::new(callbacks_gate);
     let output = {
         let mut guard = shared.lock();
         match processed {
-            Some((result, begin)) => {
-                guard.post_process(batch, &msg.array, result, &begin, elapsed_ms)
-            }
-            None => guard.unprocessed(batch, elapsed_ms),
+            Some((result, begin)) => guard.post_process(batch, &msg.array, result, &begin, started),
+            None => guard.unprocessed(batch, started),
         }
     };
     output
@@ -4351,6 +4354,10 @@ fn plugin_data_loop<P: NDPluginProcess>(
         // The port's only `CallbacksGate`: every frame's sets and callbacks
         // go through it, one section at a time.
         let mut callbacks_gate = shared.lock().port_handle.callbacks_gate();
+        // A frame posts twice, its sets and then ExecutionTime
+        // (NDPluginDriver.cpp:537-539): with the previous frame's
+        // ExecutionTime not yet run, three are out while the port keeps pace.
+        callbacks_gate.keep_spares(3);
         let delivery = Arc::clone(&shared.lock().delivery);
         // Barriers held until the array queue drains. A barrier acks only at
         // full quiescence — params applied AND no queued arrays — because a
@@ -11794,6 +11801,99 @@ mod tests {
 
     /// Holds every frame in `process_array` until released, so the input queue
     /// is the only thing absorbing the backlog.
+    /// Holds each frame until released and records how long it held it.
+    struct HeldProcessor {
+        entered: std::sync::mpsc::SyncSender<()>,
+        release: parking_lot::Mutex<std::sync::mpsc::Receiver<()>>,
+        held: Arc<parking_lot::Mutex<std::time::Duration>>,
+    }
+
+    impl NDPluginProcess for HeldProcessor {
+        const ASYN_FLAGS: PortFlags = ASYN_CANBLOCK;
+        const INTERFACE_MASK: InterfaceMask = InterfaceMask::NONE;
+        const INTERRUPT_MASK: InterfaceMask = InterfaceMask::NONE;
+        fn process_array(&self, _array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
+            let at = std::time::Instant::now();
+            self.entered.send(()).unwrap();
+            self.release.lock().recv().unwrap();
+            *self.held.lock() = at.elapsed();
+            ProcessResult::empty()
+        }
+        fn plugin_type(&self) -> &str {
+            "Held"
+        }
+    }
+
+    /// C times all of `processCallbacks`, and a blocking downstream runs
+    /// inside it (NDPluginDriver.cpp:332 -> :436, timed at :521-537), so
+    /// ExecutionTime covers the downstream's processing.
+    #[test]
+    fn execution_time_covers_a_blocking_downstream() {
+        let wiring = test_wiring();
+        let (up, _up_jh) = create_plugin_runtime(
+            &asyn_rs::asyn_record::claim_port("ET_UP").unwrap(),
+            PassthroughProcessor,
+            1_000_000,
+            10,
+            0,
+            "",
+            wiring.clone(),
+            DEFAULT_PLUGIN_THREADS,
+        );
+        let (entered_tx, entered) = std::sync::mpsc::sync_channel(1);
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let held = Arc::new(parking_lot::Mutex::new(std::time::Duration::ZERO));
+        let (down, _down_jh) = create_plugin_runtime(
+            &asyn_rs::asyn_record::claim_port("ET_DOWN").unwrap(),
+            HeldProcessor {
+                entered: entered_tx,
+                release: parking_lot::Mutex::new(release_rx),
+                held: held.clone(),
+            },
+            1_000_000,
+            10,
+            1,
+            "ET_UP",
+            wiring.clone(),
+            DEFAULT_PLUGIN_THREADS,
+        );
+        wiring.subscribe(down.array_sender(), "ET_UP", 0).unwrap();
+        enable_callbacks(&down);
+        enable_callbacks(&up);
+
+        send_array(up.array_sender(), make_test_array(1));
+        entered
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the downstream took the frame");
+        // Hold it for a few thousand thread hand-offs.
+        let (ping, pinged) = std::sync::mpsc::channel::<()>();
+        let (pong, ponged) = std::sync::mpsc::channel::<()>();
+        let echo = std::thread::spawn(move || {
+            while pinged.recv().is_ok() {
+                pong.send(()).unwrap();
+            }
+        });
+        for _ in 0..2000 {
+            ping.send(()).unwrap();
+            ponged.recv().unwrap();
+        }
+        drop(ping);
+        echo.join().unwrap();
+        release.send(()).unwrap();
+        params_applied(&up);
+
+        let held_ms = held.lock().as_secs_f64() * 1000.0;
+        let execution_ms = up
+            .port_runtime()
+            .port_handle()
+            .read_float64_blocking(up.plugin_params.execution_time, 0)
+            .unwrap();
+        assert!(
+            execution_ms >= held_ms,
+            "ExecutionTime {execution_ms} ms, downstream held {held_ms} ms"
+        );
+    }
+
     struct GatedProcessor {
         open: Arc<parking_lot::Mutex<bool>>,
         gate: Arc<parking_lot::Condvar>,

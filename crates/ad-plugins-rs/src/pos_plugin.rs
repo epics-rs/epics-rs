@@ -639,10 +639,13 @@ impl NDPluginProcess for PosPluginProcessor {
                         push_str(&mut updates, p.current_pos, current_pos);
                         out = Some(copy);
                     }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "position output allocation failed; dropping frame");
-                        return ProcessResult::sink(updates);
-                    }
+                    // :168-179; C dereferences the NULL copy at :143 before
+                    // this check, not copied. The frame still takes its
+                    // position below.
+                    Err(_) => trace.push((
+                        TraceMask::ERROR,
+                        "NDPosPlugin::NDPosPlugin::processCallbacks ERROR: dropped frame! Could not allocate the required buffer\n".into(),
+                    )),
                 }
                 // :181-194
                 s.advance();
@@ -1063,6 +1066,31 @@ mod tests {
         assert_eq!(proc.missing_frames(), i32::MIN);
         proc.process_array(&Arc::new(make_array(0)), &pool);
         assert_eq!(proc.duplicate_frames(), i32::MIN);
+    }
+
+    /// NDPosPlugin.cpp:168-194: a frame whose copy cannot be allocated is
+    /// dropped but still takes its position and ExpectedID step, so the
+    /// next frame is not counted missing.
+    #[test]
+    fn a_frame_without_a_buffer_still_takes_its_position() {
+        let proc = PosPluginProcessor::new(PosMode::Discard);
+        proc.state.lock().params.expected_id = Some(7);
+        proc.load_positions(x_positions(2));
+        proc.start();
+        let r = proc.process_array(&Arc::new(make_array(1)), &NDArrayPool::new(1));
+        assert!(r.output_arrays.is_empty());
+        assert_eq!(posted(&r, 7), [2]);
+        assert_eq!(
+            r.trace,
+            [(
+                TraceMask::ERROR,
+                "NDPosPlugin::NDPosPlugin::processCallbacks ERROR: dropped frame! Could not allocate the required buffer\n".to_string()
+            )]
+        );
+        let r = proc.process_array(&Arc::new(make_array(2)), &NDArrayPool::new(1_000_000));
+        let x = r.output_arrays[0].attributes.get("X").unwrap();
+        assert_eq!(x.value, NDAttrValue::Float64(1.0));
+        assert_eq!(proc.missing_frames(), 0);
     }
 
     #[test]

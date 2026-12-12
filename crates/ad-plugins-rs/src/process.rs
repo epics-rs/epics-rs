@@ -538,8 +538,9 @@ const PAR_CHUNK: usize = 1 << 16;
 struct ElementOps<'a> {
     /// Stage 1: background subtraction, `value -= bg[i]`.
     bg: Option<&'a [f64]>,
-    /// Stage 2: flat-field normalization, `value = value * scale / ff[i]`
-    /// wherever `ff[i] != 0`.
+    /// Stage 2: flat-field normalization, `value *= scale / ff[i]` wherever
+    /// `ff[i] != 0`: C's order (NDPluginProcess.cpp:172), which rounds
+    /// differently from `value * scale / ff[i]`.
     ff: Option<(&'a [f64], f64)>,
     /// Stage 3: `value = (value + offset) * scale`.
     offset_scale: Option<(f64, f64)>,
@@ -579,7 +580,7 @@ impl ElementOps<'_> {
             }
             if let Some((ff, scale)) = self.ff {
                 if ff[i] != 0.0 {
-                    *v = *v * scale / ff[i];
+                    *v *= scale / ff[i];
                 }
             }
             if let Some((offset, scale)) = self.offset_scale {
@@ -693,7 +694,7 @@ mod simd_kernels {
             }
             if let Some((ff, _)) = ops.ff {
                 let f = S::f64s::from_slice(simd, &ff[base..base + n]);
-                v = f.simd_eq(zero).select(v, v * ff_scale / f);
+                v = f.simd_eq(zero).select(v, v * (ff_scale / f));
             }
             if ops.offset_scale.is_some() {
                 v = (v + offset) * scale;
@@ -1580,7 +1581,9 @@ mod tests {
         let n = 2 * PAR_CHUNK + 5;
         let at = |i: usize, m: usize| ((i * 7919) % m) as f64;
         let bg: Vec<f64> = (0..n).map(|i| at(i, 13)).collect();
-        let ff: Vec<f64> = (0..n).map(|i| at(i, 5)).collect();
+        // 3 / 5 is inexact, so C's `v * (scale / ff)` and `v * scale / ff`
+        // part on some elements.
+        let ff: Vec<f64> = (0..n).map(|i| at(i, 7)).collect();
         let input: Vec<f64> = (0..n).map(|i| 50.0 + at(i, 211)).collect();
         let mut state = ProcessState::new(ProcessConfig {
             enable_background: true,
@@ -1608,7 +1611,7 @@ mod tests {
         for i in 0..n {
             let mut v = input[i] - bg[i];
             if ff[i] != 0.0 {
-                v = v * 3.0 / ff[i];
+                v *= 3.0 / ff[i];
             }
             v = (v + 2.0) * 1.5;
             v = if v > 300.0 { 300.0 } else { v };
@@ -1727,6 +1730,24 @@ mod tests {
         let mut pixel = NDArray::new(vec![NDDimension::new(1)], NDDataType::UInt16);
         pixel.data_mut().fill_from_f64(&[100.0]);
         assert_eq!(out_u16(dark, &pixel), [65531]);
+    }
+
+    /// C multiplies by `scaleFlatField / flatField[i]` (NDPluginProcess.cpp:
+    /// 172): pixel = flat = 25 with scale 255 is 254.99999999999997 there,
+    /// so a UInt8 output is 254.
+    #[test]
+    fn flat_field_divides_the_scale_first() {
+        let mut state = ProcessState::new(ProcessConfig {
+            enable_flat_field: true,
+            scale_flat_field: 255.0,
+            ..ProcessConfig::default()
+        });
+        seed_flat_field(&mut state, &make_f64_array(&[25.0; 20]));
+        let out = state
+            .process(&pool(), &make_array(&[25; 20]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.data().as_slice::<u8>().unwrap(), &[254; 20]);
     }
 
     // --- ProcessProcessor tests ---

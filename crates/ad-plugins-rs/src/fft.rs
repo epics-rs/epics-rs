@@ -968,28 +968,22 @@ impl FFTFrame<'_> {
     }
 
     /// Frequency-axis values for `n_freq` bins (C++ `createAxisArrays`):
-    /// `freqStep = 0.5 / timePerPoint / (nFreqX - 1)`.
+    /// `freqStep = 0.5 / timePerPoint / (nFreqX - 1)` (NDPluginFFT.cpp:249).
+    /// C divides by zero there for a TimePerPoint of 0 or an nFreqX of 1,
+    /// posting NaN and inf; that C bug is not copied: those axes are zeros.
     fn freq_axis(&self, n_freq: usize) -> Vec<f64> {
-        if n_freq <= 1 {
+        if n_freq <= 1 || self.time_per_point == 0.0 {
             return vec![0.0; n_freq];
         }
-        let tpp = if self.time_per_point > 0.0 {
-            self.time_per_point
-        } else {
-            1.0
-        };
-        let step = 0.5 / tpp / (n_freq - 1) as f64;
+        let step = 0.5 / self.time_per_point / (n_freq - 1) as f64;
         (0..n_freq).map(|i| i as f64 * step).collect()
     }
 
-    /// Time-axis values for `n_time` points: `i * timePerPoint`.
+    /// Time-axis values for `n_time` points: `i * timePerPoint` (:246).
     fn time_axis(&self, n_time: usize) -> Vec<f64> {
-        let tpp = if self.time_per_point > 0.0 {
-            self.time_per_point
-        } else {
-            1.0
-        };
-        (0..n_time).map(|i| i as f64 * tpp).collect()
+        (0..n_time)
+            .map(|i| i as f64 * self.time_per_point)
+            .collect()
     }
 }
 
@@ -1186,11 +1180,9 @@ impl NDPluginProcess for FFTProcessor {
         } else if Some(reason) == self.params.reset_average {
             state.reset_average = params.value.as_i32() != 0;
         } else if Some(reason) == self.params.time_per_point {
-            // Scales the FFTTimeAxis / FFTFreqAxis waveforms.
-            let v = params.value.as_f64();
-            if v > 0.0 {
-                state.time_per_point = v;
-            }
+            // Scales the FFTTimeAxis / FFTFreqAxis waveforms, whatever its
+            // sign (:327-331).
+            state.time_per_point = params.value.as_f64();
         }
         ad_core_rs::plugin::runtime::ParamChangeResult::updates(vec![])
     }
@@ -2495,6 +2487,44 @@ mod tests {
         let step = 0.5 / 0.5 / 3.0;
         assert!((freq_axis[1] - step).abs() < 1e-12);
         assert!((freq_axis[3] - 3.0 * step).abs() < 1e-12);
+    }
+
+    /// C applies any TimePerPoint (NDPluginFFT.cpp:327-331): a negative one
+    /// gives negative axes, and 0 a zero time axis. Its frequency axis
+    /// divides by that 0 (:249); rs posts zeros.
+    #[test]
+    fn every_time_per_point_scales_the_axes() {
+        use ad_core_rs::plugin::runtime::{ParamChangeValue, PluginParamSnapshot};
+        let proc = fft_proc_with_params(FFTConfig::default());
+        let p = &proc.params;
+        let (time_axis, freq_axis, tpp) = (
+            p.time_axis.unwrap(),
+            p.freq_axis.unwrap(),
+            p.time_per_point.unwrap(),
+        );
+        let pool = NDArrayPool::new(0);
+        let axes = |v: f64| {
+            proc.on_param_change(
+                tpp,
+                &PluginParamSnapshot {
+                    enable_callbacks: true,
+                    reason: tpp,
+                    addr: 0,
+                    value: ParamChangeValue::Float64(v),
+                },
+            );
+            let u = proc.process_array(&ones(8), &pool).param_updates;
+            (
+                find_array_update(&u, time_axis).map(<[f64]>::to_vec),
+                find_array_update(&u, freq_axis).map(<[f64]>::to_vec),
+            )
+        };
+        let (t, f) = axes(-0.5);
+        assert_eq!(t.unwrap()[1], -0.5);
+        assert_eq!(f.unwrap()[3], -1.0);
+        let (t, f) = axes(0.0);
+        assert_eq!(t, Some(vec![0.0; 8]));
+        assert_eq!(f, Some(vec![0.0; 4]));
     }
 
     /// C posts the axes from `createAxisArrays` ahead of the spectrum

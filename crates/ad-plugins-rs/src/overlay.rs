@@ -129,7 +129,7 @@ fn format_epics_time(ts: ad_core_rs::timestamp::EpicsTimestamp, fmt: &[u8]) -> V
 // ---------------------------------------------------------------------------
 
 macro_rules! draw_on_typed_buffer {
-    ($data:expr, $T:ty, $overlays:expr, $info:expr, $ts:expr) => {{
+    ($data:expr, $T:ty, $overlays:expr, $info:expr, $ts:expr, $ellipse:expr) => {{
         let data: &mut [$T] = $data;
         let info: &ad_core_rs::ndarray::NDArrayInfo = $info;
         let array_ts: ad_core_rs::timestamp::EpicsTimestamp = $ts;
@@ -272,42 +272,17 @@ macro_rules! draw_on_typed_buffer {
                     size_x,
                     size_y,
                 } => {
-                    // C++ doOverlayT Ellipse: parametric over the first
-                    // quadrant, mirrored to the other three; for each of
-                    // `xwide` thickness layers shrink the radii by jj. C++
-                    // sorts+uniques the resulting pixel list before drawing
-                    // "or the XOR draw mode won't work because the pixel will
-                    // be set and then unset". We dedup pixels here for the
-                    // same reason.
-                    let xsize = (*size_x / 2) as i64;
-                    let ysize = (*size_y / 2) as i64;
-                    let cx = *x as i64 + xsize;
-                    let cy = *y as i64 + ysize;
-                    let xwide = (overlay.width_x as i64).min(*size_x as i64 - 1);
-                    let n_steps = 2 * (xsize + ysize);
-                    let theta_step = std::f64::consts::FRAC_PI_2 / n_steps as f64;
-                    let mut pixels: Vec<(i64, i64)> = Vec::new();
-                    // theta accumulates as C's loop does: n_steps == 0 still
-                    // runs once at theta 0 with an infinite theta_step.
-                    let mut theta = 0.0f64;
-                    for _ in 0..=n_steps {
-                        for jj in 0..xwide {
-                            let ix = (((xsize - jj) as f64) * theta.cos() + 0.5) as i64;
-                            let iy = (((ysize - jj) as f64) * theta.sin() + 0.5) as i64;
-                            pixels.push((cx + ix, cy + iy));
-                            pixels.push((cx + ix, cy - iy));
-                            pixels.push((cx - ix, cy + iy));
-                            pixels.push((cx - ix, cy - iy));
-                        }
-                        theta += theta_step;
-                    }
-                    // Remove duplicates so XOR mode does not self-cancel.
-                    pixels.sort_unstable();
-                    pixels.dedup();
-                    for (px, py) in pixels {
-                        if px >= 0 && py >= 0 {
-                            set_pixel(px as usize, py as usize);
-                        }
+                    let pixels = $ellipse(&EllipseKey {
+                        x: *x,
+                        y: *y,
+                        size_x: *size_x,
+                        size_y: *size_y,
+                        width_x: overlay.width_x,
+                        x_size: info.x_size,
+                        y_size: info.y_size,
+                    });
+                    for &(px, py) in pixels.iter() {
+                        set_pixel(px, py);
                     }
                 }
                 OverlayShape::Text {
@@ -373,6 +348,58 @@ macro_rules! draw_on_typed_buffer {
     }};
 }
 
+/// What an ellipse's pixels depend on; C rebuilds its list only when one of
+/// them changes (NDPluginOverlay.cpp:89, :347-349).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EllipseKey {
+    x: i32,
+    y: i32,
+    size_x: i32,
+    size_y: i32,
+    width_x: i32,
+    x_size: usize,
+    y_size: usize,
+}
+
+/// The pixels of an ellipse inside an `x_size` x `y_size` frame, each once.
+fn ellipse_pixels(k: &EllipseKey) -> Vec<(usize, usize)> {
+    // C++ doOverlayT Ellipse: parametric over the first quadrant, mirrored to
+    // the other three; for each of `xwide` thickness layers shrink the radii
+    // by jj. addPixel keeps only in-frame pixels (NDPluginOverlay.cpp:29-33),
+    // and the list is sorted and uniqued "or the XOR draw mode won't work
+    // because the pixel will be set and then unset".
+    let xsize = (k.size_x / 2) as i64;
+    let ysize = (k.size_y / 2) as i64;
+    let cx = k.x as i64 + xsize;
+    let cy = k.y as i64 + ysize;
+    let xwide = (k.width_x as i64).min(k.size_x as i64 - 1);
+    let n_steps = 2 * (xsize + ysize);
+    let theta_step = std::f64::consts::FRAC_PI_2 / n_steps as f64;
+    let mut pixels: Vec<(usize, usize)> = Vec::new();
+    let mut add = |x: i64, y: i64| {
+        if (0..k.x_size as i64).contains(&x) && (0..k.y_size as i64).contains(&y) {
+            pixels.push((x as usize, y as usize));
+        }
+    };
+    // theta accumulates as C's loop does: n_steps == 0 still runs once at
+    // theta 0 with an infinite theta_step.
+    let mut theta = 0.0f64;
+    for _ in 0..=n_steps {
+        for jj in 0..xwide {
+            let ix = (((xsize - jj) as f64) * theta.cos() + 0.5) as i64;
+            let iy = (((ysize - jj) as f64) * theta.sin() + 0.5) as i64;
+            add(cx + ix, cy + iy);
+            add(cx + ix, cy - iy);
+            add(cx - ix, cy + iy);
+            add(cx - ix, cy - iy);
+        }
+        theta += theta_step;
+    }
+    pixels.sort_unstable_by_key(|&(x, y)| (y, x));
+    pixels.dedup();
+    pixels
+}
+
 /// Draw overlays on an array. Supports I8, U8, I16, U16, I32, U32, I64, U64, F32, F64.
 ///
 /// The pixel geometry comes from [`NDArray::info`] (C++ `NDArray::getInfo`), so
@@ -388,40 +415,50 @@ pub fn draw_overlays(
     src: &NDArray,
     overlays: &[OverlayDef],
 ) -> ADResult<NDArray> {
+    draw_overlays_with(pool, src, overlays, &mut |k| ellipse_pixels(k).into())
+}
+
+/// [`draw_overlays`] taking each ellipse's pixels from `ellipse`.
+fn draw_overlays_with(
+    pool: &NDArrayPool,
+    src: &NDArray,
+    overlays: &[OverlayDef],
+    ellipse: &mut dyn FnMut(&EllipseKey) -> Arc<[(usize, usize)]>,
+) -> ADResult<NDArray> {
     let mut arr = pool.alloc_copy(src)?;
     let info = arr.info();
     let ts = arr.timestamp;
 
     match arr.data_mut().view_mut() {
         NDDataViewMut::U8(data) => {
-            draw_on_typed_buffer!(data, u8, overlays, &info, ts);
+            draw_on_typed_buffer!(data, u8, overlays, &info, ts, ellipse);
         }
         NDDataViewMut::U16(data) => {
-            draw_on_typed_buffer!(data, u16, overlays, &info, ts);
+            draw_on_typed_buffer!(data, u16, overlays, &info, ts, ellipse);
         }
         NDDataViewMut::I16(data) => {
-            draw_on_typed_buffer!(data, i16, overlays, &info, ts);
+            draw_on_typed_buffer!(data, i16, overlays, &info, ts, ellipse);
         }
         NDDataViewMut::I32(data) => {
-            draw_on_typed_buffer!(data, i32, overlays, &info, ts);
+            draw_on_typed_buffer!(data, i32, overlays, &info, ts, ellipse);
         }
         NDDataViewMut::U32(data) => {
-            draw_on_typed_buffer!(data, u32, overlays, &info, ts);
+            draw_on_typed_buffer!(data, u32, overlays, &info, ts, ellipse);
         }
         NDDataViewMut::F32(data) => {
-            draw_on_typed_buffer!(data, f32, overlays, &info, ts);
+            draw_on_typed_buffer!(data, f32, overlays, &info, ts, ellipse);
         }
         NDDataViewMut::F64(data) => {
-            draw_on_typed_buffer!(data, f64, overlays, &info, ts);
+            draw_on_typed_buffer!(data, f64, overlays, &info, ts, ellipse);
         }
         NDDataViewMut::I8(data) => {
-            draw_on_typed_buffer!(data, i8, overlays, &info, ts);
+            draw_on_typed_buffer!(data, i8, overlays, &info, ts, ellipse);
         }
         NDDataViewMut::I64(data) => {
-            draw_on_typed_buffer!(data, i64, overlays, &info, ts);
+            draw_on_typed_buffer!(data, i64, overlays, &info, ts, ellipse);
         }
         NDDataViewMut::U64(data) => {
-            draw_on_typed_buffer!(data, u64, overlays, &info, ts);
+            draw_on_typed_buffer!(data, u64, overlays, &info, ts, ellipse);
         }
     }
 
@@ -574,6 +611,9 @@ pub struct OverlayProcessor {
     /// (NDPluginOverlay.cpp:325-345), set by each write in the write path, so
     /// a frame sees every write that returned before it in the order made.
     slots: Mutex<Vec<OverlaySlot>>,
+    /// The ellipses the last frame drew, kept while their settings and the
+    /// frame size hold, as C keeps `pvt.addressOffset`.
+    ellipses: Mutex<Vec<(EllipseKey, Arc<[(usize, usize)]>)>>,
     params: OverlayParamIndices,
 }
 
@@ -651,6 +691,7 @@ impl OverlayProcessor {
         }
         Self {
             slots: Mutex::new(slots),
+            ellipses: Mutex::new(Vec::new()),
             params: OverlayParamIndices::default(),
         }
     }
@@ -790,7 +831,20 @@ impl NDPluginProcess for OverlayProcessor {
     }
     fn process_array(&self, array: &Arc<NDArray>, pool: &NDArrayPool) -> ProcessResult {
         let active = self.build_active_overlays();
-        let mut result = match draw_overlays(pool, array, &active) {
+        let mut drawn = Vec::new();
+        let output = draw_overlays_with(pool, array, &active, &mut |k| {
+            let kept = self
+                .ellipses
+                .lock()
+                .iter()
+                .find(|(c, _)| c == k)
+                .map(|(_, p)| p.clone());
+            let pixels = kept.unwrap_or_else(|| ellipse_pixels(k).into());
+            drawn.push((*k, pixels.clone()));
+            pixels
+        });
+        *self.ellipses.lock() = drawn;
+        let mut result = match output {
             Ok(out) => ProcessResult::arrays(vec![Arc::new(out)]),
             Err(e) => {
                 tracing::warn!(error = %e, "overlay output allocation failed; dropping frame");
@@ -1294,6 +1348,43 @@ mod tests {
             (slot.display_text.len(), slot.timestamp_format.len()),
             (255, 63)
         );
+    }
+
+    /// C builds an ellipse's in-frame pixel list once per change of its
+    /// settings or the frame size (NDPluginOverlay.cpp:89, :347-349): a
+    /// SizeX=20000 ellipse over an 8x8 frame keeps at most its 64 pixels,
+    /// and the next frame reuses the list until a setting changes.
+    #[test]
+    fn an_ellipse_is_built_once_per_change_and_only_in_frame() {
+        let (p, mut base, idx) = setup_processor();
+        for (reason, value) in [
+            (p.params.use_overlay, 1),
+            (p.params.shape, 3),
+            (p.params.green, 255),
+            (p.params.width_x, 200),
+        ] {
+            set_param(&p, reason.unwrap(), 0, value);
+        }
+        for (reason, value) in [
+            (idx.size_x, 20000),
+            (idx.size_y, 20000),
+            (idx.position_x, -9996),
+            (idx.position_y, -19900),
+        ] {
+            drive(&p, &mut base, reason.unwrap(), value);
+        }
+        let first = drawn(&p);
+        assert!(!first.is_empty());
+        let built = p.ellipses.lock()[0].1.clone();
+        assert!(built.len() <= 64);
+        assert_eq!(drawn(&p), first);
+        assert!(Arc::ptr_eq(&p.ellipses.lock()[0].1, &built));
+
+        drive(&p, &mut base, idx.position_x.unwrap(), -9997);
+        drawn(&p);
+        let ellipses = p.ellipses.lock();
+        assert_eq!(ellipses.len(), 1);
+        assert!(!Arc::ptr_eq(&ellipses[0].1, &built));
     }
 
     /// C reads every field of an overlay under one lock at frame start

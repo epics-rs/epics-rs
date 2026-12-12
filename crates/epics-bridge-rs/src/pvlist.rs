@@ -54,8 +54,8 @@
 //!   gateway, whose pvlist files are p4p's. ca-gateway also gives it to an
 //!   ASL without an integer prefix, where p4p refuses the file.
 
-// RTEMS-EXEC-MODEL-ALLOW(11): checked - these run and pass in the exec-backend
-// suite.
+// RTEMS-EXEC-MODEL-ALLOW(12): checked - these run and pass in the exec-backend
+// suite, ca_drops_a_deny_from_host_that_is_not_utf8 among them.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;

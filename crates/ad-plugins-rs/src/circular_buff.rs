@@ -169,7 +169,10 @@ pub struct CircularBuffer {
     /// defaults to 0, so nothing is recorded before a `Control = 1` write.
     control: bool,
     pub(crate) pre_count: usize,
-    pub(crate) post_count: usize,
+    /// C `NDCircBuffPostTrigger`, held raw: the calc's D reads it as set
+    /// (NDPluginCircularBuff.cpp:46), and a negative count completes a
+    /// sequence on every recorded frame, as 0 does (:178).
+    pub(crate) post_count: i32,
     buffer: VecDeque<Arc<NDArray>>,
     pub(crate) trigger_condition: TriggerCondition,
     triggered: bool,
@@ -196,7 +199,7 @@ pub struct CircularBuffer {
 }
 
 impl CircularBuffer {
-    pub fn new(pre_count: usize, post_count: usize, condition: TriggerCondition) -> Self {
+    pub fn new(pre_count: usize, post_count: i32, condition: TriggerCondition) -> Self {
         Self {
             // C's NDCircBuffControl param defaults to 0 — the plugin records
             // nothing until a `Control = 1` write. Call `start()`.
@@ -361,7 +364,7 @@ impl CircularBuffer {
         // sequence (bumping ActualTriggerCount and re-arming) once per *running*
         // frame, triggered or not. Evaluating it only after a post-trigger push
         // is the R8-71 divergence.
-        if self.post_done >= self.post_count {
+        if self.post_done as i64 >= i64::from(self.post_count) {
             self.complete_sequence(&mut result);
         }
 
@@ -388,7 +391,11 @@ impl CircularBuffer {
         vars[0] = a;
         vars[1] = b;
         vars[2] = self.pre_count as f64;
-        vars[3] = self.post_count as f64;
+        vars[3] = f64::from(self.post_count);
+        // C reads the CurrentImage param (:40), which only a pre-trigger
+        // frame sets (:151): after a flush or a re-arm it still holds the
+        // emptied ring's old size. That C bug is not copied; E is the ring
+        // size now.
         vars[4] = self.buffer.len() as f64;
         vars[5] = if self.triggered { 1.0 } else { 0.0 };
         let calc = t.calc.as_ref().and_then(|e| e.evaluate_vars(&vars));
@@ -537,7 +544,7 @@ pub struct CircularBuffProcessor {
 impl CircularBuffProcessor {
     pub fn new(
         pre_count: usize,
-        post_count: usize,
+        post_count: i32,
         condition: TriggerCondition,
         max_buffers: i32,
     ) -> Self {
@@ -843,7 +850,7 @@ impl NDPluginProcess for CircularBuffProcessor {
             (p.post_count, b.post_done as i32),
             (p.control, b.control as i32),
             (p.pre_trigger, b.pre_count as i32),
-            (p.post_trigger, b.post_count as i32),
+            (p.post_trigger, b.post_count),
             (p.preset_trigger_count, b.preset_trigger_count),
             (p.actual_trigger_count, b.trigger_count as i32),
             (p.flush_on_soft_trigger, b.flush_on_soft_trigger),
@@ -876,7 +883,7 @@ impl NDPluginProcess for CircularBuffProcessor {
             // Only a pre-count `validate_int32` accepted reaches the ring.
             state.buffer.pre_count = params.value.as_i32() as usize;
         } else if Some(reason) == self.params.post_trigger {
-            state.buffer.post_count = params.value.as_i32().max(0) as usize;
+            state.buffer.post_count = params.value.as_i32();
         } else if Some(reason) == self.params.preset_trigger_count {
             state.buffer.set_preset_trigger_count(params.value.as_i32());
         } else if Some(reason) == self.params.flush_on_soft_trigger {
@@ -1187,6 +1194,31 @@ mod tests {
         assert!(done.sequence_done);
         assert_eq!(done.params.control, Some(0));
         assert!(!cb.is_running());
+    }
+
+    /// C hands the calc the PostTrigger param as set (NDPluginCircularBuff.cpp:
+    /// 39, :46), a negative one included.
+    #[test]
+    fn the_calc_s_d_is_the_post_count_as_written() {
+        use ad_core_rs::plugin::runtime::{ParamChangeValue, PluginParamSnapshot};
+        let condition = TriggerCondition {
+            calc: CalcExpression::parse("D"),
+            ..TriggerCondition::default()
+        };
+        let mut p = CircularBuffProcessor::new(2, 1, condition, 100);
+        p.params.post_trigger = Some(30);
+        p.on_param_change(
+            30,
+            &PluginParamSnapshot {
+                enable_callbacks: true,
+                reason: 30,
+                addr: 0,
+                value: ParamChangeValue::Int32(-1),
+            },
+        );
+        p.buffer().start();
+        let r = p.buffer().push(make_array(1));
+        assert_eq!(r.trigger_values.unwrap().calc, Some(-1.0));
     }
 
     #[test]

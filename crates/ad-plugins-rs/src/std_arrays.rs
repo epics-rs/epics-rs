@@ -330,8 +330,9 @@ mod tests {
     #[test]
     fn test_compression_aware_plugins_match_c() {
         // The ADCore plugins constructed with compressionAware=true are
-        // NDPluginCodec (`:870`), NDFileHDF5 (`:2268`), NDPluginPva (`:157`)
-        // and NDPluginStdArrays (`:332`); NDPluginPvxs also does but postdates
+        // NDPluginCodec (`:870`), NDFileHDF5 (`:2268`), NDPluginPva (`:157`),
+        // NDPluginStdArrays (`:332`) and NDPluginAttribute (`:178`, HEAD
+        // only); NDPluginPvxs also does but postdates
         // R3-14 and has no Rust counterpart. Every other plugin passes false,
         // which is the trait default, so this is the whole family — the flag is
         // a defaulted trait method here where C++ makes it a constructor
@@ -348,6 +349,7 @@ mod tests {
         );
         assert!(CodecProcessor::new(CodecMode::Decompress).compression_aware());
         assert!(Hdf5FileProcessor::new().compression_aware());
+        assert!(crate::attribute::AttributeProcessor::new(1).compression_aware());
 
         // A plugin that works on raw pixels keeps the default.
         assert!(!PassthroughProcessor::new("NDPluginProcess").compression_aware());

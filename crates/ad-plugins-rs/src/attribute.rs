@@ -173,6 +173,12 @@ impl NDPluginProcess for AttributeProcessor {
         "NDPluginAttribute"
     }
 
+    /// NDPluginAttribute.cpp:178: it reads only attributes, which a
+    /// compressed frame carries too.
+    fn compression_aware(&self) -> bool {
+        true
+    }
+
     /// C `NDPluginAttribute.cpp:203` sets `NDArrayCallbacks = 0`: this plugin
     /// extracts attribute time series and does not deliver arrays downstream.
     fn array_callbacks_seed(&self) -> Option<bool> {

@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ad_core_rs::attributes::{
     NDAttrDataType, NDAttrSource, NDAttrValue, NDAttribute, NDAttributeList,
@@ -861,9 +862,40 @@ impl<F: Closes> Drop for OpenFile<F> {
     }
 }
 
+/// C's `this->file != 0`, against which `writeInt32` refuses the settings
+/// that shape a file (NDFileHDF5.cpp:1764-2076). The port reads it without
+/// the writer's lock; only a [`FileClaim`] holds it.
+#[derive(Clone, Default)]
+struct FileOpen(Arc<AtomicUsize>);
+
+impl FileOpen {
+    fn is_held(&self) -> bool {
+        self.0.load(Ordering::SeqCst) > 0
+    }
+
+    /// A count, not a flag: a file opened over an open one must not be
+    /// released by the old file's claim.
+    fn claim(&self) -> FileClaim {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        FileClaim(self.clone())
+    }
+}
+
+/// The writer's hold on [`FileOpen`], taken where an open reads its settings
+/// and carried by the [`Hdf5Handle`] it builds, so a failed open, the end of
+/// a close and an abort all release it by dropping the file.
+struct FileClaim(FileOpen);
+
+impl Drop for FileClaim {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Internal handle: either a standard H5File or a SWMR streaming writer.
 enum Hdf5Handle {
     Standard {
+        _claim: FileClaim,
         file: OpenFile<H5File>,
         /// Detector image datasets keyed by C full name (leading slash) — the
         /// C `detDataMap`. Created at open; one entry for the
@@ -876,6 +908,7 @@ enum Hdf5Handle {
         shape: OpenShape,
     },
     Swmr {
+        _claim: FileClaim,
         // Boxed: `SwmrFileWriter` is much larger than the `Standard` variant.
         writer: OpenFile<Box<SwmrFileWriter>>,
         ds_index: usize,
@@ -1434,6 +1467,7 @@ pub struct Hdf5Writer {
     /// What `configure_compression` left for the port to post and print;
     /// shared so the port drains it without the writer's lock.
     open_posts: Arc<Mutex<OpenPosts>>,
+    file_open: FileOpen,
     /// The settings store the port writes into, and the copy of it this
     /// writer last read (C reads its params at open, per frame and at close).
     cfg: WriterSettings<Hdf5Settings>,
@@ -1503,6 +1537,7 @@ impl Hdf5Writer {
             frame_count: 0,
             dataset_name: "data".to_string(),
             open_posts: Arc::default(),
+            file_open: FileOpen::default(),
             cfg: WriterSettings::new(Hdf5Settings::default()),
             multi_frame: false,
             num_capture: 1,
@@ -2323,6 +2358,7 @@ impl Hdf5Writer {
     /// owner — nothing re-parents it afterwards.
     fn open_swmr(
         &mut self,
+        claim: FileClaim,
         path: &Path,
         array: &NDArray,
         extra_dims: OpenExtraDims,
@@ -2465,6 +2501,7 @@ impl Hdf5Writer {
             None
         };
         self.handle = Some(Hdf5Handle::Swmr {
+            _claim: claim,
             writer: swmr,
             ds_index,
             compression_dropped,
@@ -4890,6 +4927,7 @@ impl NDFileWriter for Hdf5Writer {
     fn open_file(&mut self, path: &Path, mode: NDFileOpenMode, array: &NDArray) -> ADResult<()> {
         // C resets the flush counter and verifies the layout before it
         // returns for any refusal (:185-217); a refused layout creates no file.
+        let claim = self.file_open.claim();
         self.read_settings();
         self.swmr_cb_counter = 0;
         let layout = verify_layout(&self.cfg.layout_spec);
@@ -4969,12 +5007,13 @@ impl NDFileWriter for Hdf5Writer {
         self.seed_ndattr_element_values();
 
         if self.cfg.swmr_mode {
-            self.open_swmr(path, array, extra_dims, attr_chunk)
+            self.open_swmr(claim, path, array, extra_dims, attr_chunk)
         } else {
             let h5file = H5File::create(path).map_err(|e| Self::create_failed(path, e))?;
             let h5file = OpenFile::new(h5file, self.fsync_on_close);
             let (shape, dims, leading) = self.shape_at_open(array, extra_dims, attr_chunk);
             self.handle = Some(Hdf5Handle::Standard {
+                _claim: claim,
                 file: h5file,
                 detectors: std::collections::HashMap::new(),
                 leading,
@@ -5326,6 +5365,8 @@ pub struct Hdf5FileProcessor {
     settings: SettingsStore<Hdf5Settings>,
     /// The writer's `open_posts`, drained without the writer's lock.
     open_posts: Arc<Mutex<OpenPosts>>,
+    /// The writer's [`FileOpen`], read without the writer's lock.
+    file_open: FileOpen,
     hdf5_params: Hdf5ParamIndices,
     attributes: Option<PluginAttributes>,
 }
@@ -5379,6 +5420,7 @@ impl Hdf5FileProcessor {
         Self {
             settings: writer.settings(),
             open_posts: writer.open_posts(),
+            file_open: writer.file_open.clone(),
             ctrl: Mutex::new(FilePluginController::new(writer)),
             hdf5_params: Hdf5ParamIndices::default(),
             attributes: None,
@@ -5417,8 +5459,7 @@ impl Hdf5FileProcessor {
         // C hands every write it has no branch for to NDPluginFile::writeInt32
         // (NDFileHDF5.cpp:2059): `None`.
         let name = params.params.param_name(reason)?;
-        // C's `this->file != 0`.
-        let open = self.ctrl.lock().file_base.is_open();
+        let open = self.file_open.is_held();
         let int = |n: &str| {
             params
                 .find_param(n)
@@ -7602,6 +7643,267 @@ mod tests {
             u,
             ParamUpdate::Int32 { reason, value: 0, .. } if *reason == flush
         )));
+    }
+
+    /// A 4x4 UInt16 frame with uniqueId `i` and the NDAttribute `A` = `i`.
+    fn attr_frame(i: i32) -> NDArray {
+        let mut arr = NDArray::with_data(
+            vec![NDDimension::new(4), NDDimension::new(4)],
+            NDDataBuffer::from_vec::<u16>(vec![i as u16; 16]),
+        );
+        arr.unique_id = i;
+        arr.attributes.add(NDAttribute::new_static(
+            "A",
+            "frame index",
+            NDAttrSource::Driver,
+            NDAttrValue::Int32(i),
+        ));
+        arr
+    }
+
+    fn int_write(
+        proc: &Hdf5FileProcessor,
+        base: &mut asyn_rs::port::PortDriverBase,
+        name: &str,
+        v: i32,
+    ) -> WriteVerdict<i32> {
+        proc.validate_int32(
+            idx(base, name),
+            0,
+            v,
+            WriteVerdict::Accept(v),
+            &mut ad_core_rs::plugin::runtime::WritePort::new(base),
+        )
+        .verdict
+    }
+
+    fn refused(v: WriteVerdict<i32>) -> bool {
+        matches!(v, WriteVerdict::Refuse { .. })
+    }
+
+    /// The processor's writer, opened as a Capture flush or a Single write
+    /// opens it: the file base holds no Stream and the port lock is free.
+    fn open_capture_file(proc: &Hdf5FileProcessor, path: &Path, num_capture: i32) {
+        let writer = Arc::clone(&proc.ctrl.lock().writer);
+        let mut w = writer.lock();
+        w.set_num_capture(num_capture);
+        w.open_file(
+            path,
+            NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+            &attr_frame(0),
+        )
+        .unwrap();
+        assert!(!proc.ctrl.lock().file_base.is_open());
+    }
+
+    fn capture_write(proc: &Hdf5FileProcessor, frames: std::ops::Range<i32>) {
+        let writer = Arc::clone(&proc.ctrl.lock().writer);
+        for i in frames {
+            writer.lock().write_file(&Arc::new(attr_frame(i))).unwrap();
+        }
+    }
+
+    fn capture_close(proc: &Hdf5FileProcessor) {
+        let writer = Arc::clone(&proc.ctrl.lock().writer);
+        writer.lock().close_file().unwrap();
+    }
+
+    /// C refuses StoreAttr while `this->file != 0` (NDFileHDF5.cpp:1909-1914),
+    /// which holds for a Capture flush's file: every frame keeps its row.
+    #[test]
+    fn store_attributes_is_refused_while_a_capture_file_is_open() {
+        let (proc, mut base) = hdf5_port();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store_attr.h5");
+        open_capture_file(&proc, &path, 6);
+        capture_write(&proc, 0..2);
+        assert!(refused(int_write(
+            &proc,
+            &mut base,
+            "HDF5_storeAttributes",
+            0
+        )));
+        capture_write(&proc, 2..4);
+        assert!(refused(int_write(
+            &proc,
+            &mut base,
+            "HDF5_storeAttributes",
+            1
+        )));
+        capture_write(&proc, 4..6);
+        capture_close(&proc);
+        let h5 = H5File::open(&path).unwrap();
+        let rows = |name: &str| -> Vec<i32> {
+            h5.dataset(&format!("entry/instrument/NDAttributes/{name}"))
+                .unwrap()
+                .read_raw()
+                .unwrap()
+        };
+        assert_eq!(rows("A"), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(rows("NDArrayUniqueId"), [0, 1, 2, 3, 4, 5]);
+    }
+
+    /// StorePerform cleared while a Capture file is written: C refuses it
+    /// and writes every timing row at close (NDFileHDF5.cpp:1666).
+    #[test]
+    fn store_performance_is_refused_while_a_capture_file_is_open() {
+        let (proc, mut base) = hdf5_port();
+        assert_eq!(
+            int_write(&proc, &mut base, "HDF5_storePerformance", 1),
+            WriteVerdict::Accept(1)
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store_perf.h5");
+        open_capture_file(&proc, &path, 4);
+        capture_write(&proc, 0..3);
+        assert!(refused(int_write(
+            &proc,
+            &mut base,
+            "HDF5_storePerformance",
+            0
+        )));
+        capture_write(&proc, 3..4);
+        capture_close(&proc);
+        let h5 = H5File::open(&path).unwrap();
+        let ts = h5
+            .dataset("entry/instrument/performance/timestamp")
+            .unwrap();
+        assert_eq!(ts.shape().unwrap(), [4, 5]);
+    }
+
+    /// C takes SWMRFlushNow for any open file (`this->file != 0`,
+    /// NDFileHDF5.cpp:2039-2045), a Capture-mode SWMR file included.
+    #[test]
+    fn swmr_flush_now_is_taken_while_a_capture_swmr_file_is_open() {
+        let (proc, mut base) = hdf5_port();
+        int_write(&proc, &mut base, "HDF5_SWMRMode", 1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swmr_flush.h5");
+        open_capture_file(&proc, &path, 4);
+        capture_write(&proc, 0..1);
+        assert_eq!(
+            int_write(&proc, &mut base, "HDF5_SWMRFlushNow", 1),
+            WriteVerdict::Accept(1)
+        );
+        capture_close(&proc);
+        assert!(refused(int_write(&proc, &mut base, "HDF5_SWMRFlushNow", 1)));
+    }
+
+    /// Every other setting C refuses on `this->file != 0` (NDFileHDF5.cpp:
+    /// 1764-2076), refused while a Capture file is open and taken once the
+    /// writer has closed it.
+    #[test]
+    fn every_file_shaping_write_waits_for_the_capture_file_to_close() {
+        let (proc, mut base) = hdf5_port();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shaping.h5");
+        let writes = [
+            ("HDF5_nExtraDims", 1),
+            ("HDF5_nColChunks", 2),
+            ("HDF5_nRowChunks", 2),
+            ("HDF5_nFramesChunks", 2),
+            ("HDF5_chunkSize2", 2),
+            ("HDF5_extraDimSizeN", 2),
+            ("HDF5_extraDimChunkN", 2),
+            ("HDF5_compressionType", COMPRESS_ZLIB),
+            ("HDF5_nbitsPrecision", 4),
+            ("HDF5_nbitsOffset", 2),
+            ("HDF5_szipNumPixels", 8),
+            ("HDF5_zCompressLevel", 3),
+            ("HDF5_zstdLevel", 5),
+        ];
+        open_capture_file(&proc, &path, 2);
+        capture_write(&proc, 0..1);
+        for (name, v) in writes {
+            assert!(refused(int_write(&proc, &mut base, name, v)), "{name}");
+        }
+        capture_close(&proc);
+        for (name, v) in writes {
+            assert_eq!(
+                int_write(&proc, &mut base, name, v),
+                WriteVerdict::Accept(v),
+                "{name}"
+            );
+        }
+    }
+
+    /// A Stream's close clears the file base's open state before the writer
+    /// closes (file_base.rs `close_stream_io`); the writer's file is open, and
+    /// the write refused, until that close has finished.
+    #[test]
+    fn a_stream_refuses_until_the_writer_has_closed_its_file() {
+        let (proc, mut base) = hdf5_port();
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = [dir.path().as_os_str().as_encoded_bytes(), b"/"].concat();
+        for (name, value) in [
+            ("FILE_PATH", &file_path[..]),
+            ("FILE_NAME", b"stream"),
+            ("FILE_TEMPLATE", b"%s%s.h5"),
+        ] {
+            proc.validate_octet(
+                idx(&base, name),
+                0,
+                value,
+                WriteVerdict::Accept(value.to_vec()),
+                &base,
+            );
+            base.set_string_param(idx(&base, name), 0, value).unwrap();
+        }
+        int_write(&proc, &mut base, "WRITE_MODE", 2);
+        int_write(&proc, &mut base, "NUM_CAPTURE", 2);
+        proc.ctrl.lock().latest_array = Some(Arc::new(attr_frame(0)));
+        assert_eq!(
+            int_write(&proc, &mut base, "CAPTURE", 1),
+            WriteVerdict::Accept(1)
+        );
+        assert!(proc.ctrl.lock().file_base.is_open());
+        // Where `close_stream_io` leaves the base while the writer's close runs.
+        proc.ctrl.lock().file_base.writer_aborted();
+        assert!(refused(int_write(
+            &proc,
+            &mut base,
+            "HDF5_storeAttributes",
+            0
+        )));
+        capture_close(&proc);
+        assert_eq!(
+            int_write(&proc, &mut base, "HDF5_storeAttributes", 0),
+            WriteVerdict::Accept(0)
+        );
+    }
+
+    /// The writer's open state ends with the file however the file ends: a
+    /// refused open, a close that fails partway, and an abort on a frame.
+    #[test]
+    fn a_failed_open_a_failed_close_and_an_abort_end_the_open_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let multi = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+
+        let mut w = Hdf5Writer::new();
+        let open = w.file_open.clone();
+        w.set_layout_filename(dir.path().join("missing.xml").to_str().unwrap());
+        assert!(
+            w.open_file(&dir.path().join("refused.h5"), multi, &attr_frame(0))
+                .is_err()
+        );
+        assert!(!open.is_held(), "refused open");
+
+        let (mut w, layout) = writer_whose_close_fails(&dir.path().join("close.h5"));
+        let open = w.file_open.clone();
+        assert!(open.is_held());
+        assert!(w.close_file().is_err());
+        assert!(!open.is_held(), "failed close");
+        std::fs::remove_file(&layout).ok();
+
+        let mut w = Hdf5Writer::new();
+        let open = w.file_open.clone();
+        w.set_pos_running(true);
+        w.open_file(&dir.path().join("abort.h5"), multi, &attr_frame(0))
+            .unwrap();
+        assert!(open.is_held());
+        let aborted = w.write_file(&Arc::new(attr_frame(1)));
+        assert!(matches!(aborted, Err(ADError::Aborted(_))), "{aborted:?}");
+        assert!(!open.is_held(), "abort");
     }
 
     #[test]

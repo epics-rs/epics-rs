@@ -69,9 +69,11 @@ pub fn next_pow2(n: usize) -> usize {
 }
 
 /// The output array for `values`, as C's gated block (NDPluginFFT.cpp:212-218):
-/// a pool `alloc`, the averaged values copied in, and `src`'s attributes. C
-/// computes into its own buffers and allocates the output only inside
-/// `if (arrayCallbacks)` (:209-212), and stamps it with `getTimeStamp(&epicsTS)`,
+/// a pool `alloc` and the averaged values copied in. Its attributes are the
+/// plugin's own set alone, which the runtime's `getAttributes` adds (:215);
+/// none of `src`'s reach it. C computes into its own buffers and allocates
+/// the output only inside `if (arrayCallbacks)` (:209-212), and stamps it
+/// with `getTimeStamp(&epicsTS)`,
 /// the port timestamp `beginProcessCallbacks` set from the input's epicsTS
 /// (:216, :295; NDPluginDriver.cpp:232), and `timeStamp` with the wall clock
 /// (:217-218), so the pair disagrees by design. `unique_id` stays at the pool
@@ -90,7 +92,6 @@ fn pool_output(
     to_f64_into(out, values, jobs);
     arr.timestamp = src.timestamp;
     arr.time_stamp = ad_core_rs::timestamp::EpicsTimestamp::now().as_f64();
-    arr.attributes = src.attributes.clone();
     Ok(arr)
 }
 
@@ -2173,11 +2174,12 @@ mod tests {
         }
     }
 
-    /// C `NDPluginFFT::doArrayCallbacks` (NDPluginFFT.cpp:212-220) allocates a
-    /// bare array, copies the attribute list, takes epicsTS from the port (the
+    /// C `NDPluginFFT::doArrayCallbacks` (NDPluginFFT.cpp:212-220) allocates
+    /// from its own pool, copies only the plugin's own attribute set into it
+    /// (:215, asynNDArrayDriver.cpp:494-501), takes epicsTS from the port (the
     /// input's, :295) and timeStamp from the wall clock, and numbers it
-    /// `uniqueId_++` — so a spectrum carries the input's attributes and
-    /// epicsTS but neither its id nor its timeStamp.
+    /// `uniqueId_++` — so a spectrum carries the input's epicsTS but none of
+    /// its attributes, its id or its timeStamp.
     #[test]
     fn test_fft_output_identity_is_the_plugins_not_the_inputs() {
         let mut arr = NDArray::new(vec![NDDimension::new(4)], NDDataType::Float64);
@@ -2203,7 +2205,7 @@ mod tests {
         assert_ne!(result.unique_id, 42, "the input's id was inherited");
         assert_eq!(result.timestamp, arr.timestamp);
         assert_ne!(result.time_stamp, arr.time_stamp);
-        assert!(result.attributes.get("ColorMode").is_some());
+        assert!(result.attributes.get("ColorMode").is_none());
     }
 
     /// C `getAttributes(pArrayOut->pAttributeList)` (NDPluginFFT.cpp:215)

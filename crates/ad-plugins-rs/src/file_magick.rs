@@ -241,7 +241,17 @@ impl NDFileWriter for MagickWriter {
         // Determine format from extension, default to PNG
         let format = ImageFormat::from_path(path).unwrap_or(ImageFormat::Png);
         let depth = Self::sample_depth(format, self.cfg.bit_depth, array);
-        let img = Self::array_to_image(array, depth)?;
+        let mut img = Self::array_to_image(array, depth)?;
+        if format == ImageFormat::Gif {
+            // The GIF encoder takes RGB only. A mono frame goes out as its
+            // 8-bit steps, which is C's gray palette up to 256 levels. Above
+            // that, and for every RGB frame, C reduces the image to at most
+            // 256 octree colors with dithering on (gif.c:1330-1338,
+            // quantize.c:2437-2473), which is not ported: rs writes the
+            // steps undithered, and an RGB frame gets the gif crate's exact
+            // palette up to 256 colors and NeuQuant above.
+            img = DynamicImage::ImageRgb8(img.to_rgb8());
+        }
 
         match format {
             ImageFormat::Jpeg => {
@@ -770,6 +780,54 @@ mod tests {
             assert_eq!(read, want, "{data_type:?}");
             std::fs::remove_file(&path).ok();
         }
+    }
+
+    /// A mono GIF holds 8-bit samples, `quantum / 16843009`, at every
+    /// BitDepth; up to 256 levels that is GraphicsMagick's gray palette.
+    #[test]
+    fn mono_frames_write_a_gif() {
+        use ad_core_rs::ndarray::NDDataBuffer;
+        let cases = [
+            (
+                NDDataBuffer::from_vec::<u8>(vec![0, 50, 100, 255]),
+                [0, 50, 100, 255],
+            ),
+            (
+                NDDataBuffer::from_vec::<u16>(vec![0, 1000, 65535, 25700]),
+                [0, 3, 255, 100],
+            ),
+        ];
+        for (data, want) in cases {
+            for bit_depth in [0, 1, 8, 16] {
+                let arr = NDArray::with_data(
+                    vec![NDDimension::new(2), NDDimension::new(2)],
+                    data.clone(),
+                );
+                let (path, written) = write_as(arr, "gif", bit_depth);
+                written.unwrap_or_else(|e| panic!("{:?} depth {bit_depth}: {e}", data.data_type()));
+                let read = image::open(&path).unwrap().into_luma8().into_raw();
+                assert_eq!(read, want, "{:?} depth {bit_depth}", data.data_type());
+                std::fs::remove_file(&path).ok();
+            }
+        }
+    }
+
+    /// Above 256 gray levels C dithers to 256 octree colors
+    /// (quantize.c:2440-2473), which is not ported: this pins rs's
+    /// undithered 8-bit steps, not C's bytes.
+    #[test]
+    fn a_mono_gif_of_more_than_256_levels_keeps_its_8_bit_steps() {
+        let data: Vec<u16> = (0..512).map(|i| i * 128).collect();
+        let want: Vec<u8> = data.iter().map(|&v| (v / 257) as u8).collect();
+        let arr = NDArray::with_data(
+            vec![NDDimension::new(32), NDDimension::new(16)],
+            ad_core_rs::ndarray::NDDataBuffer::from_vec::<u16>(data),
+        );
+        let (path, written) = write_as(arr, "gif", 16);
+        written.unwrap();
+        let read = image::open(&path).unwrap().into_luma8().into_raw();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(read, want);
     }
 
     #[test]

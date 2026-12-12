@@ -109,6 +109,11 @@ pub trait NDFileWriter: Send + Sync {
     /// A writer that answers `false` only materialises the file in
     /// `close_file`; see [`NDPluginFileBase::open_stream`] for what that rules
     /// out. The default is `true`.
+    ///
+    /// Read once, not per file: by
+    /// [`FilePluginController::new`](super::file_controller::FilePluginController::new),
+    /// and by each in-place call of [`NDPluginFileBase`] from the writer it
+    /// is given.
     fn writes_incrementally(&self) -> bool {
         true
     }
@@ -207,6 +212,24 @@ fn open_file_base<W: NDFileWriter + ?Sized>(
             failure
         }
     })
+}
+
+/// The writer's open of a Stream file [`NDPluginFileBase::claim_stream`]
+/// named.
+fn open_stream_file(
+    w: &mut dyn NDFileWriter,
+    num_capture: i32,
+    path: &Path,
+    layout: &NDArray,
+) -> ADResult<()> {
+    w.set_num_capture(num_capture);
+    open_file_base(
+        w,
+        "openFileBase",
+        path,
+        NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+        layout,
+    )
 }
 
 /// The writer's `writeFile` as C `writeFileBase` reports it
@@ -324,6 +347,10 @@ pub(crate) fn read_file_base<W: NDFileWriter + ?Sized>(
 /// prints when its DeleteDriverFile `remove` fails (NDPluginFile.cpp:376-391).
 pub(crate) type Deleted = Result<(), Option<String>>;
 
+/// An implementation states its writer's
+/// [`NDFileWriter::writes_incrementally`] to the base with
+/// [`NDPluginFileBase::set_writes_incrementally`]; a base never told refuses
+/// to stream.
 pub trait FileIo {
     fn base(&mut self) -> &mut NDPluginFileBase;
     fn io<R>(&mut self, f: impl FnOnce(&mut dyn NDFileWriter) -> R) -> R;
@@ -333,6 +360,13 @@ pub trait FileIo {
 struct InPlace<'a> {
     base: &'a mut NDPluginFileBase,
     writer: &'a mut dyn NDFileWriter,
+}
+
+impl<'a> InPlace<'a> {
+    fn new(base: &'a mut NDPluginFileBase, writer: &'a mut dyn NDFileWriter) -> Self {
+        base.set_writes_incrementally(writer.writes_incrementally());
+        Self { base, writer }
+    }
 }
 
 impl FileIo for InPlace<'_> {
@@ -445,6 +479,14 @@ pub struct NDPluginFileBase {
     capture_buffer: Vec<Arc<NDArray>>,
     num_capture: i32,
     num_captured: usize,
+    /// Which capture the count, the buffer and `init_frame` belong to: each
+    /// start makes a new one, and a step that ran with the port lock let go
+    /// changes them only if it is unchanged.
+    capture_id: u64,
+    /// The writer's [`NDFileWriter::writes_incrementally`], as whoever built
+    /// the base stated it, rather than asked through `FileIo::io`, which
+    /// lets the port lock go; `None` until stated.
+    incremental: Option<bool>,
     is_open: bool,
     mode: NDFileMode,
     full_file_name: Vec<u8>,
@@ -491,6 +533,8 @@ impl NDPluginFileBase {
             capture_buffer: Vec::new(),
             num_capture: 1,
             num_captured: 0,
+            capture_id: 0,
+            incremental: None,
             is_open: false,
             mode: NDFileMode::Single,
             full_file_name: Vec::new(),
@@ -734,28 +778,28 @@ impl NDPluginFileBase {
         array: Arc<NDArray>,
         writer: &mut dyn NDFileWriter,
     ) -> ADResult<()> {
-        Self::process_array_io(&mut InPlace { base: self, writer }, array, &mut |_| {})
+        Self::process_array_io(&mut InPlace::new(self, writer), array, &mut |_| {})
     }
 
     /// [`flush_capture_io`](Self::flush_capture_io) with the writer in place
     /// and no port to post or print to.
     pub fn flush_capture(&mut self, writer: &mut dyn NDFileWriter, out: &NDArray) -> ADResult<()> {
-        Self::flush_capture_io(&mut InPlace { base: self, writer }, out, &mut |_| {})
+        Self::flush_capture_io(&mut InPlace::new(self, writer), out, &mut |_| {})
     }
 
     /// [`open_stream_io`](Self::open_stream_io) with the writer in place.
     pub fn open_stream(&mut self, writer: &mut dyn NDFileWriter, array: &NDArray) -> ADResult<()> {
-        Self::open_stream_io(&mut InPlace { base: self, writer }, array)
+        Self::open_stream_io(&mut InPlace::new(self, writer), array)
     }
 
     /// [`force_close_io`](Self::force_close_io) with the writer in place.
     pub fn force_close(&mut self, writer: &mut dyn NDFileWriter) -> ADResult<()> {
-        Self::force_close_io(&mut InPlace { base: self, writer })
+        Self::force_close_io(&mut InPlace::new(self, writer))
     }
 
     /// [`close_stream_io`](Self::close_stream_io) with the writer in place.
     pub fn close_stream(&mut self, writer: &mut dyn NDFileWriter) -> ADResult<()> {
-        Self::close_stream_io(&mut InPlace { base: self, writer })
+        Self::close_stream_io(&mut InPlace::new(self, writer))
     }
 
     /// Process an incoming array according to the current file mode,
@@ -836,19 +880,41 @@ impl NDPluginFileBase {
                 Ok(Ok(()))
             }
             NDFileMode::Stream => {
-                Self::open_stream_io(lock, &array)?;
+                // The open and the write share one I/O window, so a close
+                // claimed after this frame lands after its write. C opens and
+                // writes in two (NDPluginFile.cpp:335, :344-348), and a stop
+                // between them closes the file the write then fails on; not
+                // copied.
+                let capture = lock.base().capture_id;
+                let opening = Self::claim_stream(lock, &array)?;
                 // C checks the frame after the open, then neither writes it
                 // nor hands it on (NDPluginFile.cpp:333-342).
-                if let Err(lines) = lock.base().frame_valid(&array) {
+                let valid = lock.base().frame_valid(&array);
+                let written = lock.io(|w| {
+                    if let Some(path) = &opening {
+                        open_stream_file(w, num_capture, path, &array)?;
+                    }
+                    Ok(valid.is_ok().then(|| {
+                        w.set_num_capture(num_capture);
+                        write_file_base(w, &array)
+                    }))
+                });
+                let current = lock.base().capture_id == capture;
+                let written = match written {
+                    Ok(written) => written,
+                    Err(e) => {
+                        if current {
+                            lock.base().is_open = false;
+                        }
+                        return Err(e);
+                    }
+                };
+                let Some(written) = written else {
                     return Err(ADError::Reported {
-                        lines,
+                        lines: valid.err().unwrap_or_default(),
                         message: "Invalid frame. Ignoring.".into(),
                     });
-                }
-                let written = lock.io(|w| {
-                    w.set_num_capture(num_capture);
-                    write_file_base(w, &array)
-                });
+                };
                 handed_on(&array);
                 written?;
                 let base = lock.base();
@@ -856,7 +922,9 @@ impl NDPluginFileBase {
                 // C counts the frame only if writeFileBase's status is clean
                 // (NDPluginFile.cpp:775-777), so a driver file it cannot delete
                 // leaves a written frame uncounted; not copied.
-                base.num_captured += 1;
+                if current {
+                    base.num_captured += 1;
+                }
                 Ok(deleted)
             }
         }
@@ -926,9 +994,13 @@ impl NDPluginFileBase {
         if let Err(err) = lock.base().refuse_beside_stream("writeFileBase") {
             return (Err(err), false);
         }
+        let capture = lock.base().capture_id;
         let flushed = Self::write_frames(lock, out, posted);
-        // NDPluginFile.cpp:328.
-        lock.base().register_init_frame(None);
+        // NDPluginFile.cpp:328, unless a new capture has registered its own.
+        let base = lock.base();
+        if base.capture_id == capture {
+            base.register_init_frame(None);
+        }
         flushed
     }
 
@@ -1054,34 +1126,42 @@ impl NDPluginFileBase {
     /// so a frame arriving while the open runs queues behind it on the writer
     /// instead of opening a second file.
     pub fn open_stream_io(lock: &mut impl FileIo, array: &NDArray) -> ADResult<()> {
-        if lock.base().is_open {
+        let Some(path) = Self::claim_stream(lock, array)? else {
             return Ok(());
-        }
-        if !lock.io(|w| w.writes_incrementally()) {
-            return Err(ADError::UnsupportedConversion(
-                "this file format writes the whole file when it is closed and \
-                 cannot stream; use FileWriteMode=Capture"
-                    .into(),
-            ));
-        }
-        let base = lock.base();
-        let num_capture = base.num_capture;
-        let (write_path, _) = base.write_path(array);
-        base.is_open = true;
-        let opened = lock.io(|w| {
-            w.set_num_capture(num_capture);
-            open_file_base(
-                w,
-                "openFileBase",
-                &write_path,
-                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
-                array,
-            )
-        });
+        };
+        let num_capture = lock.base().num_capture;
+        let opened = lock.io(|w| open_stream_file(w, num_capture, &path, array));
         if opened.is_err() {
             lock.base().is_open = false;
         }
         opened
+    }
+
+    /// The decision half of [`Self::open_stream_io`], under the port lock:
+    /// the path to open, with `is_open` claimed for it, or `None` when a file
+    /// is already open.
+    fn claim_stream(lock: &mut impl FileIo, array: &NDArray) -> ADResult<Option<PathBuf>> {
+        if lock.base().is_open {
+            return Ok(None);
+        }
+        let cannot_stream = match lock.base().incremental {
+            Some(true) => None,
+            Some(false) => Some(
+                "this file format writes the whole file when it is closed and \
+                 cannot stream; use FileWriteMode=Capture",
+            ),
+            None => Some(
+                "the file base was not told whether its writer writes \
+                 incrementally (NDPluginFileBase::set_writes_incrementally)",
+            ),
+        };
+        if let Some(why) = cannot_stream {
+            return Err(ADError::UnsupportedConversion(why.into()));
+        }
+        let base = lock.base();
+        let (write_path, _) = base.write_path(array);
+        base.is_open = true;
+        Ok(Some(write_path))
     }
 
     /// Force a file close (used by the FilePluginClose attribute, G9).
@@ -1176,6 +1256,25 @@ impl NDPluginFileBase {
     pub fn clear_capture(&mut self) {
         self.capture_buffer.clear();
         self.num_captured = 0;
+    }
+
+    /// A capture starting: a new [`Self::capture_id`], with the buffer and
+    /// count cleared.
+    pub(crate) fn begin_capture(&mut self) {
+        self.capture_id = self.capture_id.wrapping_add(1);
+        self.clear_capture();
+    }
+
+    /// State the answer of the writer this base writes through to
+    /// [`NDFileWriter::writes_incrementally`]; a stream is refused until it
+    /// is stated.
+    pub fn set_writes_incrementally(&mut self, incremental: bool) {
+        self.incremental = Some(incremental);
+    }
+
+    /// The capture the last [`Self::begin_capture`] started.
+    pub(crate) fn capture_id(&self) -> u64 {
+        self.capture_id
     }
 
     /// C `isFrameValid` (NDPluginFile.cpp:665-705): the frame's bytes per
@@ -1779,5 +1878,41 @@ mod tests {
             0,
             "NumCaptured must not count a frame that is not on disk"
         );
+    }
+
+    /// A `FileIo` whose base was never told its writer's
+    /// `writes_incrementally` is refused a stream, not taken for one that
+    /// writes as it goes.
+    #[test]
+    fn a_base_never_told_how_its_writer_writes_refuses_a_stream() {
+        struct Unstated<'a> {
+            base: &'a mut NDPluginFileBase,
+            writer: &'a mut MockWriter,
+        }
+        impl FileIo for Unstated<'_> {
+            fn base(&mut self) -> &mut NDPluginFileBase {
+                self.base
+            }
+            fn io<R>(&mut self, f: impl FnOnce(&mut dyn NDFileWriter) -> R) -> R {
+                f(self.writer)
+            }
+        }
+        let mut fb = NDPluginFileBase::new();
+        fb.file_path = "/tmp/".into();
+        fb.file_name = "stream_".into();
+        fb.set_mode(NDFileMode::Stream);
+        let mut writer = MockWriter::new(true);
+
+        let mut io = Unstated {
+            base: &mut fb,
+            writer: &mut writer,
+        };
+        let err = NDPluginFileBase::open_stream_io(&mut io, &make_array(1)).unwrap_err();
+        assert!(
+            err.to_string().contains("set_writes_incrementally"),
+            "{err}"
+        );
+        assert!(writer.opens.is_empty());
+        assert!(!fb.is_open());
     }
 }

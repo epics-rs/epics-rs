@@ -635,10 +635,13 @@ impl NDPluginProcess for TimeSeriesProcessor {
         let p = &state.p;
         let mut posts = Vec::new();
         let updates = if reason == p.ts_num_points {
-            // C sizes the buffers from any value; 0 overruns them on the next
-            // point and a negative one fails the calloc. That C bug is not
-            // copied (the template's DRVL is 1).
-            state.num_time_points = value.max(1) as usize;
+            // allocateArrays sizes from the address-0 value whatever address
+            // was written (:121). C sizes the buffers from any value; 0
+            // overruns them on the next point and a negative one fails the
+            // calloc. That C bug is not copied (the template's DRVL is 1).
+            if addr == 0 {
+                state.num_time_points = value.max(1) as usize;
+            }
             state.allocate_arrays()
         } else if reason == p.ts_acquire_mode {
             state.acquire_mode = if value == 0 {
@@ -1222,6 +1225,32 @@ mod tests {
             &mut ad_core_rs::plugin::runtime::WritePort::new(&mut base),
         );
         assert!(proc.state.lock().acquiring);
+    }
+
+    /// allocateArrays reads TS_NUM_POINTS at address 0 (:121): a write at
+    /// another address reallocates at the address-0 size.
+    #[test]
+    fn a_num_points_write_off_address_0_keeps_the_address_0_size() {
+        let proc = make_proc(2, "TST_TS_NPTS_ADDR");
+        let mut base = PortDriverBase::new(
+            "TST_TS_NPTS_ADDR_B",
+            3,
+            PortFlags::default(),
+            InterfaceMask::NONE,
+            InterfaceMask::NONE,
+        );
+        let p = proc.state.lock().p.clone();
+        proc.state.lock().averaging_time_actual = 1.0;
+        for (addr, value) in [(0, 3), (1, 5)] {
+            proc.validate_int32(
+                p.ts_num_points,
+                addr,
+                value,
+                WriteVerdict::Accept(value),
+                &mut ad_core_rs::plugin::runtime::WritePort::new(&mut base),
+            );
+        }
+        assert_eq!(proc.state.lock().num_time_points, 3);
     }
 
     /// C writeInt32 :457 and :459: NumPoints reallocates and AcquireMode

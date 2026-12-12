@@ -990,9 +990,17 @@ pub struct ColorConvertConfig {
     pub false_color: i32,
 }
 
+/// What a frame reads under the lock: ColorModeOut as C's
+/// `getIntegerParam` gives it, any value, and the rest of the config.
+struct Settings {
+    color_mode_out: i32,
+    bayer_pattern: NDBayerPattern,
+    false_color: i32,
+}
+
 /// Pure color conversion processing logic.
 pub struct ColorConvertProcessor {
-    config: Mutex<ColorConvertConfig>,
+    settings: Mutex<Settings>,
     color_mode_out_idx: Option<usize>,
     false_color_idx: Option<usize>,
     attributes: Option<ad_core_rs::plugin::runtime::PluginAttributes>,
@@ -1001,7 +1009,11 @@ pub struct ColorConvertProcessor {
 impl ColorConvertProcessor {
     pub fn new(config: ColorConvertConfig) -> Self {
         Self {
-            config: Mutex::new(config),
+            settings: Mutex::new(Settings {
+                color_mode_out: config.target_mode as i32,
+                bayer_pattern: config.bayer_pattern,
+                false_color: config.false_color,
+            }),
             color_mode_out_idx: None,
             false_color_idx: None,
             attributes: None,
@@ -1035,8 +1047,8 @@ impl NDPluginProcess for ColorConvertProcessor {
         base.create_param("FALSE_COLOR", ParamType::Int32)?;
         // The param reads the mode the processor converts to; the IOC builds
         // Mono, as NDPluginColorConvert.cpp:661 seeds it.
-        let target = self.config.lock().target_mode;
-        base.set_int32_param(color_mode_out, 0, target as i32)?;
+        let target = self.settings.lock().color_mode_out;
+        base.set_int32_param(color_mode_out, 0, target)?;
         self.color_mode_out_idx = Some(color_mode_out);
         self.false_color_idx = base.find_param("FALSE_COLOR");
         Ok(())
@@ -1048,9 +1060,9 @@ impl NDPluginProcess for ColorConvertProcessor {
         params: &ad_core_rs::plugin::runtime::PluginParamSnapshot,
     ) -> ad_core_rs::plugin::runtime::ParamChangeResult {
         if Some(reason) == self.color_mode_out_idx {
-            self.config.lock().target_mode = NDColorMode::from_i32(params.value.as_i32());
+            self.settings.lock().color_mode_out = params.value.as_i32();
         } else if Some(reason) == self.false_color_idx {
-            self.config.lock().false_color = params.value.as_i32();
+            self.settings.lock().false_color = params.value.as_i32();
         }
         ad_core_rs::plugin::runtime::ParamChangeResult::updates(vec![])
     }
@@ -1059,11 +1071,16 @@ impl NDPluginProcess for ColorConvertProcessor {
         // C `convertColor` (NDPluginColorConvert.cpp:44,54-55) starts from
         // `int colorMode = NDColorModeMono` and overwrites it only from the
         // `ColorMode` attribute; it never infers a layout from the dimensions.
-        // `NDArray::info()` owns that rule for the whole workspace.
-        let src_mode = array.info().color_mode;
+        // It reads the attribute itself, so a value outside the modes reaches
+        // its `switch` and matches no case, as does such a ColorModeOut.
+        let src_mode = array
+            .attributes
+            .get("ColorMode")
+            .and_then(|a| a.value.as_i64())
+            .map_or(0, |v| v as i32);
         let (target, false_color, bayer_pattern) = {
-            let config = self.config.lock();
-            (config.target_mode, config.false_color, config.bayer_pattern)
+            let s = self.settings.lock();
+            (s.color_mode_out, s.false_color, s.bayer_pattern)
         };
 
         // C:540 — `if (!pArrayOut) pArrayOut = this->pNDArrayPool->copy(pArray, NULL, 1);`
@@ -1090,6 +1107,12 @@ impl NDPluginProcess for ColorConvertProcessor {
                 m,
                 NDColorMode::YUV444 | NDColorMode::YUV422 | NDColorMode::YUV411
             )
+        };
+        let (Ok(src_mode), Ok(target)) = (
+            NDColorMode::try_from(src_mode),
+            NDColorMode::try_from(target),
+        ) else {
+            return passthrough();
         };
         if src_mode == target || yuv(src_mode) || yuv(target) {
             return passthrough();
@@ -2022,6 +2045,58 @@ mod tests {
                 ad_core_rs::attributes::NDAttrValue::Int32(input as i32),
                 "{input:?} -> {target:?}"
             );
+        }
+    }
+
+    /// A ColorModeOut or a ColorMode attribute outside 0-7 matches no C
+    /// `switch` case: the input goes on (NDPluginColorConvert.cpp:536-540).
+    #[test]
+    fn out_of_range_color_modes_pass_through() {
+        use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute};
+        let pool = NDArrayPool::new(1_000_000);
+        let frame = |mode: i32, dims: &[usize]| {
+            let mut arr = NDArray::with_data(
+                dims.iter().map(|&n| NDDimension::new(n)).collect(),
+                NDDataBuffer::from_vec::<u8>((0..12).collect()),
+            );
+            arr.attributes.add(NDAttribute::new_static(
+                "ColorMode",
+                String::new(),
+                NDAttrSource::Driver,
+                NDAttrValue::Int32(mode),
+            ));
+            arr
+        };
+        for (input, dims, target) in [(2, &[3, 2, 2][..], 8), (8, &[4, 3][..], 2)] {
+            use ad_core_rs::plugin::runtime::{ParamChangeValue, PluginParamSnapshot};
+            let mut proc = ColorConvertProcessor::new(ColorConvertConfig {
+                target_mode: NDColorMode::Mono,
+                bayer_pattern: NDBayerPattern::RGGB,
+                false_color: 0,
+            });
+            let mut base = asyn_rs::port::PortDriverBase::new(
+                "CC_RANGE",
+                1,
+                Default::default(),
+                InterfaceMask::NONE,
+                InterfaceMask::NONE,
+            );
+            proc.register_params(&mut base).unwrap();
+            let reason = proc.color_mode_out_idx.unwrap();
+            proc.on_param_change(
+                reason,
+                &PluginParamSnapshot {
+                    enable_callbacks: true,
+                    reason,
+                    addr: 0,
+                    value: ParamChangeValue::Int32(target),
+                },
+            );
+            let src = frame(input, dims);
+            let r = proc.process_array(&Arc::new(src.clone()), &pool);
+            let out = &r.output_arrays[0];
+            assert_eq!(out.dims.len(), dims.len(), "{input} -> {target}");
+            assert_eq!(out.data().as_slice::<u8>(), src.data().as_slice::<u8>());
         }
     }
 

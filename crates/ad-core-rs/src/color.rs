@@ -16,6 +16,19 @@ pub enum NDColorMode {
     YUV411 = 7,
 }
 
+impl TryFrom<i32> for NDColorMode {
+    type Error = i32;
+
+    /// The mode a value names; a value outside 0-7 names none, as no C
+    /// `switch (colorMode)` arm matches it.
+    fn try_from(v: i32) -> Result<Self, i32> {
+        match v {
+            0..=7 => Ok(Self::from_i32(v)),
+            _ => Err(v),
+        }
+    }
+}
+
 impl NDColorMode {
     pub fn from_i32(v: i32) -> Self {
         match v {

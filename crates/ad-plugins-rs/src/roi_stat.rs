@@ -391,7 +391,7 @@ impl NDPluginProcess for ROIStatProcessor {
     fn validate_int32(
         &self,
         reason: usize,
-        _addr: i32,
+        addr: i32,
         value: i32,
         verdict: ad_core_rs::plugin::runtime::WriteVerdict<i32>,
         _params: &mut ad_core_rs::plugin::runtime::WritePort<'_>,
@@ -408,13 +408,31 @@ impl NDPluginProcess for ROIStatProcessor {
             accepted => accepted,
         };
         let p = &self.params;
-        if reason != p.ts_control && reason != p.ts_num_points {
+        if ![p.ts_control, p.ts_num_points, p.reset, p.reset_all].contains(&reason) {
             return verdict.into();
         }
         let value = verdict.kept();
         let mut state = self.state.lock();
         let mut updates = Vec::new();
-        if reason == p.ts_num_points {
+        if reason == p.reset || reason == p.reset_all {
+            // NDPluginROIStat.cpp:351-356 calls clear (:420-426) per ROI,
+            // inside the write.
+            let rois = if reason == p.reset {
+                addr as usize..addr as usize + 1
+            } else {
+                0..state.rois.len()
+            };
+            for roi in rois {
+                if let Some(r) = state.results.get_mut(roi) {
+                    *r = ROIStatResult::default();
+                }
+                let addr = roi as i32;
+                for stat in [p.min_value, p.max_value, p.mean_value, p.total, p.net] {
+                    updates.push(ParamUpdate::float64_addr(stat, addr, 0.0));
+                }
+                updates.push(ParamUpdate::callbacks(addr));
+            }
+        } else if reason == p.ts_num_points {
             // C reallocates the series zeroed and keeps currentTSPoint_.
             state.ts_num_points = value.max(0) as usize;
             state.size_time_series();
@@ -745,12 +763,6 @@ impl NDPluginProcess for ROIStatProcessor {
             state.rois[addr].size[1] = snapshot.value.as_i32().max(0) as usize;
         } else if reason == p.bgd_width && addr < state.rois.len() {
             state.rois[addr].bgd_width = snapshot.value.as_i32().max(0) as usize;
-        } else if reason == p.reset && addr < state.rois.len() {
-            state.results[addr] = ROIStatResult::default();
-        } else if reason == p.reset_all {
-            for r in &mut state.results {
-                *r = ROIStatResult::default();
-            }
         }
         ad_core_rs::plugin::runtime::ParamChangeResult::empty()
     }
@@ -1147,6 +1159,71 @@ mod tests {
             }
         }
         arr
+    }
+
+    fn two_roi_runtime(
+        name: &str,
+    ) -> (
+        PluginRuntimeHandle,
+        ROIStatParams,
+        std::thread::JoinHandle<()>,
+    ) {
+        create_roi_stat_runtime(
+            &asyn_rs::asyn_record::claim_port(name).unwrap(),
+            10_000_000,
+            4,
+            0,
+            "",
+            Arc::new(WiringRegistry::new()),
+            2,
+            ad_core_rs::plugin::runtime::DEFAULT_PLUGIN_THREADS,
+        )
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked, not waived — its two tests ran and
+    // passed on the exec backend (`EPICS_RS_BUILD_EXEC_BACKEND=thread cargo
+    // nextest run -p ad-plugins-rs --all-features -E 'test(/roi_stat/)'`,
+    // 31/31).
+    fn publish_and_wait(handle: &PluginRuntimeHandle, frame: &NDArray) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(
+            handle.array_sender().publish(
+                ad_core_rs::ndarray_pool::DriverPool::standalone(0)
+                    .alloc_copy(frame)
+                    .unwrap(),
+            ),
+        );
+        assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+    }
+
+    /// C's clear() zeroes and posts the five stats of the ROI, or of every
+    /// ROI for ResetAll, inside the write (NDPluginROIStat.cpp:351-356,
+    /// 420-426).
+    #[test]
+    fn reset_and_reset_all_zero_the_stat_readbacks() {
+        let (handle, p, _jh) = two_roi_runtime("RS_RESET");
+        let port = handle.port_runtime().port_handle();
+        for addr in 0..2 {
+            for (reason, value) in [(p.use_, 1), (p.dim0_size, 2), (p.dim1_size, 2)] {
+                port.write_int32_blocking(reason, addr, value).unwrap();
+            }
+        }
+        port.write_int32_blocking(handle.plugin_params.enable_callbacks, 0, 1)
+            .unwrap();
+        assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+        publish_and_wait(&handle, &make_2d_array(4, 4, |_, _| 1.0));
+        let stats = |addr| {
+            [p.min_value, p.max_value, p.mean_value, p.total, p.net]
+                .map(|r| port.read_float64_blocking(r, addr).unwrap())
+        };
+        assert_eq!(stats(0), [1.0, 1.0, 1.0, 4.0, 4.0]);
+        port.write_int32_blocking(p.reset, 0, 1).unwrap();
+        assert_eq!((stats(0), stats(1)[3]), ([0.0; 5], 4.0), "Reset ROI 0");
+        port.write_int32_blocking(p.reset_all, 0, 1).unwrap();
+        assert_eq!(stats(1), [0.0; 5], "ResetAll");
     }
 
     /// C hands every frame on, whatever its rank (NDPluginROIStat.cpp:323).

@@ -14,6 +14,8 @@ use asyn_rs::error::AsynError;
 use asyn_rs::param::ParamType;
 use asyn_rs::port::InterfaceMask;
 use asyn_rs::port::PortDriverBase;
+use asyn_rs::trace::TraceMask;
+use epics_libcom_rs::cfmt::CFloat;
 use parking_lot::Mutex;
 use std::sync::Arc;
 
@@ -45,10 +47,38 @@ impl Default for AttrChannel {
 }
 
 impl AttrChannel {
-    fn extract_value(&self, array: &NDArray) -> Option<f64> {
-        if self.name.is_empty() {
-            return None;
+    /// The channel's value in `array`, C `processCallbacks`' lookup with the
+    /// lines it prints (NDPluginAttribute.cpp:56-80); `None` where C
+    /// `continue`s. An empty name is looked up like any other, as in C.
+    fn extract_value(&self, array: &NDArray, trace: &mut Vec<(TraceMask, String)>) -> Option<f64> {
+        const WHERE: &str = "NDPluginAttribute::processCallbacks";
+        let name = &self.name;
+        trace.push((TraceMask::FLOW, format!("Finding the attribute {name}\n")));
+        if let Some(value) = self.special_value(array) {
+            return Some(value);
         }
+        let Some(attr) = array.attributes.get(name) else {
+            trace.push((
+                TraceMask::FLOW,
+                format!("{WHERE}: Error finding NDAttribute {name}. \n"),
+            ));
+            return None;
+        };
+        let Some(value) = attr.value.as_f64() else {
+            trace.push((
+                TraceMask::FLOW,
+                format!("{WHERE}: Error reading value for NDAttribute {name}. \n"),
+            ));
+            return None;
+        };
+        trace.push((
+            TraceMask::FLOW,
+            format!("Attribute {name} value is {}\n", CFloat(value)),
+        ));
+        Some(value)
+    }
+
+    fn special_value(&self, array: &NDArray) -> Option<f64> {
         match self.name.as_str() {
             "NDArrayUniqueId" => Some(array.unique_id as f64),
             // C `attrValue = pArray->timeStamp` (NDPluginAttribute.cpp:63) — the
@@ -59,10 +89,7 @@ impl AttrChannel {
             "NDArrayTimeStamp" => Some(array.time_stamp),
             "NDArrayEpicsTSSec" => Some(array.timestamp.sec as f64),
             "NDArrayEpicsTSnSec" => Some(array.timestamp.nsec as f64),
-            _ => array
-                .attributes
-                .get(&self.name)
-                .and_then(|attr| attr.value.as_f64()),
+            _ => None,
         }
     }
 }
@@ -139,17 +166,15 @@ impl NDPluginProcess for AttributeProcessor {
     }
     fn process_array(&self, array: &Arc<NDArray>, pool: &NDArrayPool) -> ProcessResult {
         let mut updates = Vec::new();
+        let mut trace = Vec::new();
         let mut channels = self.channels.lock();
 
         for (i, ch) in channels.iter_mut().enumerate() {
-            if ch.name.is_empty() {
-                continue;
-            }
             // C `continue`s on a missing or non-numeric attribute: no
             // setDoubleParam, no ValSum accumulation, no callParamCallbacks(i)
             // for that channel (NDPluginAttribute.cpp:72-80). Only post when the
             // value was actually refreshed this frame.
-            if let Some(val) = ch.extract_value(array) {
+            if let Some(val) = ch.extract_value(array, &mut trace) {
                 ch.value = val;
                 ch.value_sum += val;
                 let addr = i as i32;
@@ -166,6 +191,7 @@ impl NDPluginProcess for AttributeProcessor {
         // (NDPluginAttribute.cpp:89, :94-110).
         let values: Vec<f64> = channels.iter().map(|ch| ch.value).collect();
         let mut out = ProcessResult::sink(updates);
+        out.trace = trace;
         out.addressed.extend(
             crate::time_series_plugin::time_series_point(pool, array, &values).map(|a| (1, a)),
         );
@@ -555,6 +581,48 @@ mod tests {
         crate::test_util::publish(&handle, &make_array_with_attr("Count", 10.0, 3));
         assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
         assert_eq!(h.read_float64_blocking(sum, 0).unwrap(), 10.0);
+    }
+
+    /// The ASYN_TRACE_FLOW lines C prints per channel
+    /// (NDPluginAttribute.cpp:58, :73, :76, :78), an empty name included.
+    #[test]
+    fn a_frame_prints_c_s_flow_lines_per_channel() {
+        let proc = AttributeProcessor::new(5);
+        {
+            let mut channels = proc.channels.lock();
+            for (ch, name) in
+                channels
+                    .iter_mut()
+                    .zip(["NDArrayUniqueId", "Count", "Label", "Absent", ""])
+            {
+                ch.name = name.to_string();
+            }
+        }
+        let mut arr = make_array_with_attr("Count", 2.5, 7);
+        arr.attributes.add(NDAttribute::new_static(
+            "Label",
+            String::new(),
+            NDAttrSource::Driver,
+            NDAttrValue::String("x".into()),
+        ));
+        let out = proc.process_array(&Arc::new(arr), &NDArrayPool::new(1_000_000));
+        let lines: Vec<&str> = out.trace.iter().map(|(_, l)| l.as_str()).collect();
+        let w = "NDPluginAttribute::processCallbacks";
+        assert_eq!(
+            lines,
+            [
+                "Finding the attribute NDArrayUniqueId\n".to_string(),
+                "Finding the attribute Count\n".to_string(),
+                "Attribute Count value is 2.500000\n".to_string(),
+                "Finding the attribute Label\n".to_string(),
+                format!("{w}: Error reading value for NDAttribute Label. \n"),
+                "Finding the attribute Absent\n".to_string(),
+                format!("{w}: Error finding NDAttribute Absent. \n"),
+                "Finding the attribute \n".to_string(),
+                format!("{w}: Error finding NDAttribute . \n"),
+            ]
+        );
+        assert!(out.trace.iter().all(|(mask, _)| *mask == TraceMask::FLOW));
     }
 
     #[test]

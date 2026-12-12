@@ -494,8 +494,14 @@ impl NDArraySender {
             scope,
             params: self.admission.params_stamp(),
         };
-        let tx = self.tx.read().clone();
-        if tx.send(msg).await.is_err() {
+        // The clone goes once the frame is in: a QueueSize swap drains the old
+        // queue until it closes, so it must not wait on this frame's
+        // completion.
+        let sent = {
+            let tx = self.tx.read().clone();
+            tx.send(msg).await
+        };
+        if sent.is_err() {
             // Channel closed — counter was decremented by ArrayMessage::drop
             return PublishOutcome::ChannelClosed;
         }
@@ -623,9 +629,8 @@ impl NDArrayReceiver {
         self.rx.recv().await
     }
 
-    /// Take a buffered message without waiting. Used to drain a queue that has
-    /// just been replaced: the sender no longer points here, so `None` means
-    /// empty rather than "not yet".
+    /// Take a buffered message without waiting.
+    #[cfg(test)]
     pub(crate) fn try_recv_msg(&mut self) -> Option<ArrayMessage> {
         self.rx.try_recv().ok()
     }
@@ -699,8 +704,9 @@ impl SelfQueueHandle {
     /// left to redirect, and the caller is already shutting down.
     ///
     /// Publishes racing this land in one queue or the other and none is
-    /// refused; the caller owns draining whatever the old receiver still
-    /// holds. C instead switches its array interrupt off and waits for the old
+    /// refused; the caller owns draining the old receiver until it closes,
+    /// which it does once every blocking publish that took its sender before
+    /// the swap has sent. C instead switches its array interrupt off and waits for the old
     /// queue to empty, losing whatever arrives in that window.
     pub(crate) fn replace_queue(&self, capacity: usize) -> Option<NDArrayReceiver> {
         let cell = self.tx.upgrade()?;
@@ -1270,5 +1276,35 @@ mod tests {
             handle.try_enqueue(make_test_array(6));
             assert_eq!(dropped(&sender), 3);
         }
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked, not waived — ran and passed on the
+    // exec backend (`EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p
+    // ad-core-rs --all-features`, 708/708), as the 17 above.
+    /// A blocking publish waiting for room in a queue a QueueSize write
+    /// swaps out still lands there, and the old queue then closes while its
+    /// frame is unfinished, so draining it to closed takes every frame.
+    #[tokio::test]
+    async fn a_swapped_queue_closes_once_its_blocking_publish_has_sent() {
+        let (sender, mut old) = ndarray_channel("TEST", 1);
+        sender.publish(make_test_array(1)).await; // fills
+        sender.blocking_mode.store(true, Ordering::Release);
+        let publisher = tokio::spawn({
+            let sender = sender.clone();
+            async move { sender.publish(make_test_array(2)).await }
+        });
+        tokio::task::yield_now().await; // it now waits for room
+        let _new = sender.self_queue_handle().replace_queue(4).unwrap();
+
+        assert_eq!(old.recv_msg().await.unwrap().array.unique_id, 1);
+        let second = old.recv_msg().await.unwrap();
+        assert_eq!(second.array.unique_id, 2);
+        assert_eq!(
+            old.rx.try_recv().err(),
+            Some(tokio::sync::mpsc::error::TryRecvError::Disconnected),
+            "the old queue closes while frame 2 is still held"
+        );
+        drop(second);
+        assert_eq!(publisher.await.unwrap(), PublishOutcome::Delivered);
     }
 }

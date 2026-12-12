@@ -4494,49 +4494,48 @@ fn plugin_data_loop<P: NDPluginProcess>(
                             // (`deleteCallbackThreads`).
                             if reason == queue_size_reason {
                                 let want = value.as_i32().max(1) as usize;
-                                let mut old_rx = queue_handle
+                                let old_rx = queue_handle
                                     .replace_queue(want)
                                     .map(|new_rx| std::mem::replace(&mut array_rx, new_rx));
-                                while let Some(old) = old_rx.as_mut() {
-                                    if in_flight < pool.size() {
-                                        if let Some(msg) = old.try_recv_msg() {
-                                            // Already through the gate when it
-                                            // was queued, and C's resize
-                                            // processes the old queue to
-                                            // empty with the interrupt already
-                                            // off (`:1026-1034`) — so neither
-                                            // the gate nor the enable flag is
-                                            // consulted again here. One
-                                            // stamped past the changes applied
-                                            // so far waits, with every array
-                                            // behind it, for the loop.
-                                            if held.is_empty() && msg.params <= applied {
-                                                pool.dispatch(msg);
-                                                in_flight += 1;
-                                            } else {
-                                                held.push_back(msg);
-                                            }
-                                            continue;
-                                        }
-                                    }
-                                    if in_flight == 0 {
-                                        break;
-                                    }
-                                    match done_rx.recv().await {
-                                        Some(item) => {
-                                            in_flight -= 1;
-                                            complete_frame(
-                                                &shared,
-                                                &delivery,
-                                                item,
-                                                &mut callbacks_gate,
-                                                &mut scatter_cursor,
-                                            )
-                                            .await;
-                                        }
-                                        None => {
-                                            in_flight = 0;
-                                            break;
+                                // Until the old queue closes, not until it is
+                                // empty: a blocking publish that took its
+                                // sender before the swap still lands there.
+                                // Its frames were through the gate when they
+                                // were queued, and C's resize processes the
+                                // old queue to empty with the interrupt
+                                // already off (`:1026-1034`) — so neither the
+                                // gate nor the enable flag is consulted again.
+                                if let Some(mut old) = old_rx {
+                                    let mut open = true;
+                                    while open || in_flight > 0 {
+                                        tokio::select! {
+                                            biased;
+                                            msg = old.recv_msg(), if open && in_flight < pool.size() => match msg {
+                                                // One stamped past the
+                                                // changes applied so far
+                                                // waits, with every array
+                                                // behind it, for the loop.
+                                                Some(msg) if held.is_empty() && msg.params <= applied => {
+                                                    pool.dispatch(msg);
+                                                    in_flight += 1;
+                                                }
+                                                Some(msg) => held.push_back(msg),
+                                                None => open = false,
+                                            },
+                                            item = done_rx.recv(), if in_flight > 0 => match item {
+                                                Some(item) => {
+                                                    in_flight -= 1;
+                                                    complete_frame(
+                                                        &shared,
+                                                        &delivery,
+                                                        item,
+                                                        &mut callbacks_gate,
+                                                        &mut scatter_cursor,
+                                                    )
+                                                    .await;
+                                                }
+                                                None => in_flight = 0,
+                                            },
                                         }
                                     }
                                 }

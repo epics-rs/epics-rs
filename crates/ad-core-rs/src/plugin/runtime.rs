@@ -2392,8 +2392,11 @@ impl ProcessOutput {
     /// `cursor` is the persistent `nextClient_`: it advances by one per
     /// *attempt*, so a frame that reroutes past a full consumer leaves the
     /// cursor pointing just past the consumer it actually delivered to (not
-    /// merely one past the starting point). Walking begins at `cursor % n` and
-    /// makes at most `n` attempts. A full (or disabled/closed) consumer is
+    /// merely one past the starting point). It is a position in the client
+    /// list, wrapped to the first client once past the last
+    /// (NDPluginScatter.cpp:72-74), so a client added at the end or removed
+    /// leaves the next one in turn where it was. It makes at most `n`
+    /// attempts. A full (or disabled/closed) consumer is
     /// rerouted past unless this is the last attempt; only the last node is
     /// allowed to drop the array (C++ sets `auxStatus=asynSuccess` for the last
     /// node so its full queue drops rather than reroutes). Earlier full
@@ -2416,8 +2419,11 @@ impl ProcessOutput {
             return;
         }
         for attempt in 0..n {
-            let target = *cursor % n;
-            *cursor = cursor.wrapping_add(1);
+            if *cursor >= n {
+                *cursor = 0;
+            }
+            let target = *cursor;
+            *cursor += 1;
             let is_last = attempt == n - 1;
             let outcome = match active().nth(target) {
                 Some(node) => node.publish_scatter_in(arr.clone(), is_last, scope).await,
@@ -4378,6 +4384,9 @@ fn plugin_data_loop<P: NDPluginProcess>(
                         Some(PluginParamMsg::Change(seq, reason, addr, value)) => {
                             if reason == enable_callbacks_reason {
                                 let on = value.as_i32() != 0;
+                                if on && !enabled.load(Ordering::Acquire) {
+                                    wiring.reregister(&sender_port_name);
+                                }
                                 enabled.store(on, Ordering::Release);
                                 // B6: disabling releases the cached input array
                                 // (C++ writeInt32 NDPluginDriver.cpp:712-722).
@@ -4514,6 +4523,12 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                     // C republishes QueueFree after
                                     // createCallbackThreads (`:1006`).
                                     last_queue_free = None;
+                                }
+                                // deleteCallbackThreads unregisters the
+                                // plugin and createCallbackThreads registers
+                                // it again (`:1044`, `:1025`).
+                                if enabled.load(Ordering::Acquire) {
+                                    wiring.reregister(&sender_port_name);
                                 }
                             }
                             // G6: NDArrayAddr selects a source address of a
@@ -11410,6 +11425,129 @@ mod tests {
                 "the non-aware node still counts its drop"
             );
         });
+    }
+
+    /// `nextClient_` is a position in the client list (NDPluginScatter.cpp:
+    /// 72-74), and asyn appends a new client and unlinks a removed one in
+    /// place: after A0 B1 C2 A3 B4, a client D added at the end leaves C next,
+    /// and removing B from A,B,C,D leaves A,C,D.
+    #[test]
+    fn test_scatter_keeps_its_turn_across_a_client_change() {
+        let channels: Vec<_> = ["A", "B", "C", "D"]
+            .iter()
+            .map(|name| ndarray_channel(name, 10))
+            .collect();
+        let senders: Vec<_> = channels.iter().map(|(s, _)| s.clone()).collect();
+        let mut receivers: Vec<_> = channels.into_iter().map(|(_, r)| r).collect();
+        block(async {
+            let mut cursor = 0usize;
+            for id in 0..5 {
+                ProcessOutput::scatter_publish(
+                    &make_test_array(id),
+                    &senders[..3],
+                    &mut cursor,
+                    SectionScope::default(),
+                )
+                .await;
+            }
+            ProcessOutput::scatter_publish(
+                &make_test_array(5),
+                &senders,
+                &mut cursor,
+                SectionScope::default(),
+            )
+            .await;
+        });
+        let got: Vec<Vec<i32>> = receivers
+            .iter_mut()
+            .map(|rx| std::iter::from_fn(|| rx.try_recv_msg().map(|m| m.array.unique_id)).collect())
+            .collect();
+        assert_eq!(got, vec![vec![0, 3], vec![1, 4], vec![2, 5], vec![]]);
+
+        let mut output = NDArrayOutput::new();
+        for sender in &senders {
+            output.add(sender.clone());
+        }
+        output.take("B");
+        let order: Vec<String> = output
+            .senders()
+            .iter()
+            .map(|s| s.port_name().to_string())
+            .collect();
+        assert_eq!(order, ["A", "C", "D"]);
+    }
+
+    /// asyn appends a client it registers (asynManager.c:2588), and C
+    /// registers a plugin again when EnableCallbacks goes 0 -> 1
+    /// (NDPluginDriver.cpp:554) and on a QueueSize write, which unregisters
+    /// and registers it (`:1044`, `:1025`). A0 B1 C2; B off: A3 C4; B on
+    /// (A C B): B5; A's QueueSize (C B A): C6.
+    #[test]
+    fn a_client_registered_again_scatters_last() {
+        let wiring = test_wiring();
+        let (scat, _scat_jh) = create_plugin_runtime(
+            &asyn_rs::asyn_record::claim_port("SCAT_REG").unwrap(),
+            ScatterProbe,
+            1_000_000,
+            10,
+            0,
+            "",
+            wiring.clone(),
+            DEFAULT_PLUGIN_THREADS,
+        );
+        enable_callbacks(&scat);
+        let clients: Vec<_> = ["SREG_A", "SREG_B", "SREG_C"]
+            .into_iter()
+            .map(|name| {
+                let (handle, jh) = create_plugin_runtime(
+                    &asyn_rs::asyn_record::claim_port(name).unwrap(),
+                    PassthroughProcessor,
+                    1_000_000,
+                    10,
+                    0,
+                    "SCAT_REG",
+                    wiring.clone(),
+                    DEFAULT_PLUGIN_THREADS,
+                );
+                handle.connect_to_array_port(&wiring).unwrap();
+                let (probe, probe_rx) = ndarray_channel(&format!("{name}_OUT"), 10);
+                wiring.subscribe(&probe, name, 0).unwrap();
+                enable_callbacks(&handle);
+                (handle, jh, probe, probe_rx)
+            })
+            .collect();
+        let scatter = |id| {
+            send_array(scat.array_sender(), make_test_array(id));
+            params_applied(&scat);
+        };
+        let write = |client: usize, reason: usize, value: i32| {
+            let handle = &clients[client].0;
+            handle
+                .port_runtime()
+                .port_handle()
+                .write_int32_blocking(reason, 0, value)
+                .unwrap();
+            params_applied(handle);
+        };
+        let enable = scat.plugin_params.enable_callbacks;
+        for id in 0..3 {
+            scatter(id);
+        }
+        write(1, enable, 0);
+        scatter(3);
+        scatter(4);
+        write(1, enable, 1);
+        scatter(5);
+        write(0, scat.plugin_params.queue_size, 10);
+        scatter(6);
+        let got: Vec<Vec<i32>> = clients
+            .into_iter()
+            .map(|(handle, _jh, _probe, mut probe_rx)| {
+                params_applied(&handle);
+                std::iter::from_fn(|| probe_rx.try_recv_msg().map(|m| m.array.unique_id)).collect()
+            })
+            .collect();
+        assert_eq!(got, vec![vec![0, 3], vec![1, 5], vec![2, 4, 6]]);
     }
 
     #[test]

@@ -811,7 +811,15 @@ impl NDArrayOutput {
     /// Remove a sender by port name and return it (if found).
     pub fn take(&mut self, port_name: &str) -> Option<NDArraySender> {
         let idx = self.senders.iter().position(|s| s.port_name == port_name)?;
-        Some(Arc::make_mut(&mut self.senders).swap_remove(idx))
+        Some(Arc::make_mut(&mut self.senders).remove(idx))
+    }
+
+    /// Unlink a client and append it again, as asyn re-registers one
+    /// (`ellAdd`, asynManager.c:2588).
+    pub(crate) fn move_to_end(&mut self, port_name: &str) {
+        if let Some(sender) = self.take(port_name) {
+            self.add(sender);
+        }
     }
 
     /// Publish an array to every downstream receiver in turn.

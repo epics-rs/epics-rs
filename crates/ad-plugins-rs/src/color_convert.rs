@@ -1083,7 +1083,15 @@ impl NDPluginProcess for ColorConvertProcessor {
             Err(_) => ProcessResult::forward(array, vec![]),
         };
 
-        if src_mode == target {
+        // C has no YUV conversion: a YUV input or target matches no case and
+        // the frame goes on unchanged (NDPluginColorConvert.cpp:536-540).
+        let yuv = |m| {
+            matches!(
+                m,
+                NDColorMode::YUV444 | NDColorMode::YUV422 | NDColorMode::YUV411
+            )
+        };
+        if src_mode == target || yuv(src_mode) || yuv(target) {
             return passthrough();
         }
 
@@ -1121,15 +1129,7 @@ impl NDPluginProcess for ColorConvertProcessor {
                 NDColorMode::RGB1,
             ))
             .map(|r| r.map(Cow::Owned)),
-            NDColorMode::YUV444 => {
-                converted(color::yuv444_to_rgb1(pool, array)).map(|r| r.map(Cow::Owned))
-            }
-            NDColorMode::YUV422 => {
-                converted(color::yuv422_to_rgb1(pool, array)).map(|r| r.map(Cow::Owned))
-            }
-            NDColorMode::YUV411 => {
-                converted(color::yuv411_to_rgb1(pool, array)).map(|r| r.map(Cow::Owned))
-            }
+            NDColorMode::YUV444 | NDColorMode::YUV422 | NDColorMode::YUV411 => Ok(None),
         };
 
         let rgb1 = match rgb1 {
@@ -1153,9 +1153,7 @@ impl NDPluginProcess for ColorConvertProcessor {
                 NDColorMode::RGB1,
                 target,
             )),
-            NDColorMode::YUV444 => converted(color::rgb1_to_yuv444(pool, &rgb1)),
-            NDColorMode::YUV422 => converted(color::rgb1_to_yuv422(pool, &rgb1)),
-            NDColorMode::YUV411 => converted(color::rgb1_to_yuv411(pool, &rgb1)),
+            NDColorMode::YUV444 | NDColorMode::YUV422 | NDColorMode::YUV411 => Ok(None),
         };
 
         match result {
@@ -1983,137 +1981,48 @@ mod tests {
         assert_eq!(result.output_arrays[0].dims.len(), 2);
     }
 
+    /// C converts nothing to or from YUV: the input goes on unchanged with
+    /// its own ColorMode (NDPluginColorConvert.cpp:536-540).
     #[test]
-    fn test_rgb1_to_yuv444_conversion() {
-        let config = ColorConvertConfig {
-            target_mode: NDColorMode::YUV444,
-            bayer_pattern: NDBayerPattern::RGGB,
-            false_color: 0,
-        };
-        let proc = ColorConvertProcessor::new(config);
+    fn yuv_targets_and_inputs_pass_through() {
         let pool = NDArrayPool::new(1_000_000);
-
-        let mut arr = NDArray::new(
-            vec![
-                NDDimension::new(3),
-                NDDimension::new(4),
-                NDDimension::new(4),
-            ],
-            NDDataType::UInt8,
-        );
-        set_color_mode_attr(&mut arr, NDColorMode::RGB1);
-        if let NDDataViewMut::U8(v) = arr.data_mut().view_mut() {
-            for i in 0..v.len() {
-                v[i] = (i % 256) as u8;
-            }
-        }
-
-        let arr = Arc::new(arr);
-        let result = proc.process_array(&arr, &pool);
-        assert!(
-            !Arc::ptr_eq(&result.output_arrays[0], &arr),
-            "RGB1 -> YUV444 converts"
-        );
-        assert_eq!(result.output_arrays.len(), 1);
-        let out = &result.output_arrays[0];
-        assert_eq!(out.dims.len(), 3);
-        assert_eq!(out.dims[0].size, 3);
-        assert_eq!(
-            out.attributes.get("ColorMode").unwrap().value,
-            ad_core_rs::attributes::NDAttrValue::Int32(NDColorMode::YUV444 as i32)
-        );
-    }
-
-    #[test]
-    fn test_yuv422_to_rgb1_conversion() {
-        let config = ColorConvertConfig {
-            target_mode: NDColorMode::RGB1,
-            bayer_pattern: NDBayerPattern::RGGB,
-            false_color: 0,
+        let rgb1 = |mode| {
+            let mut arr = NDArray::with_data(
+                vec![
+                    NDDimension::new(3),
+                    NDDimension::new(2),
+                    NDDimension::new(2),
+                ],
+                NDDataBuffer::from_vec::<u8>((0..12).collect()),
+            );
+            set_color_mode_attr(&mut arr, mode);
+            arr
         };
-        let proc = ColorConvertProcessor::new(config);
-        let pool = NDArrayPool::new(1_000_000);
-
-        // packed_x=8 means 4 pixels wide, 2 rows
-        let mut arr = NDArray::new(
-            vec![NDDimension::new(8), NDDimension::new(2)],
-            NDDataType::UInt8,
-        );
-        set_color_mode_attr(&mut arr, NDColorMode::YUV422);
-        if let NDDataViewMut::U8(v) = arr.data_mut().view_mut() {
-            // UYVY pattern: U Y0 V Y1
-            let uyvy: [u8; 16] = [
-                128, 100, 128, 150, 128, 200, 128, 50, 128, 128, 128, 128, 128, 64, 128, 192,
-            ];
-            v[..16].copy_from_slice(&uyvy);
+        let cases = [
+            (NDColorMode::RGB1, NDColorMode::YUV444),
+            (NDColorMode::RGB1, NDColorMode::YUV422),
+            (NDColorMode::RGB1, NDColorMode::YUV411),
+            (NDColorMode::YUV444, NDColorMode::RGB1),
+            (NDColorMode::YUV422, NDColorMode::Mono),
+            (NDColorMode::YUV411, NDColorMode::RGB2),
+        ];
+        for (input, target) in cases {
+            let proc = ColorConvertProcessor::new(ColorConvertConfig {
+                target_mode: target,
+                bayer_pattern: NDBayerPattern::RGGB,
+                false_color: 0,
+            });
+            let src = rgb1(input);
+            let r = proc.process_array(&Arc::new(src.clone()), &pool);
+            let out = &r.output_arrays[0];
+            assert_eq!(out.data().as_slice::<u8>(), src.data().as_slice::<u8>());
+            assert_eq!(out.dims.len(), 3, "{input:?} -> {target:?}");
+            assert_eq!(
+                out.attributes.get("ColorMode").unwrap().value,
+                ad_core_rs::attributes::NDAttrValue::Int32(input as i32),
+                "{input:?} -> {target:?}"
+            );
         }
-
-        let result = proc.process_array(&Arc::new(arr), &pool);
-        assert_eq!(result.output_arrays.len(), 1);
-        let out = &result.output_arrays[0];
-        assert_eq!(out.dims[0].size, 3);
-        assert_eq!(out.dims[1].size, 4);
-        assert_eq!(out.dims[2].size, 2);
-    }
-
-    #[test]
-    fn test_mono_to_yuv422_conversion() {
-        let config = ColorConvertConfig {
-            target_mode: NDColorMode::YUV422,
-            bayer_pattern: NDBayerPattern::RGGB,
-            false_color: 0,
-        };
-        let proc = ColorConvertProcessor::new(config);
-        let pool = NDArrayPool::new(1_000_000);
-
-        let mut arr = NDArray::new(
-            vec![NDDimension::new(4), NDDimension::new(2)],
-            NDDataType::UInt8,
-        );
-        if let NDDataViewMut::U8(v) = arr.data_mut().view_mut() {
-            for i in 0..8 {
-                v[i] = (i * 30) as u8;
-            }
-        }
-
-        let result = proc.process_array(&Arc::new(arr), &pool);
-        assert_eq!(result.output_arrays.len(), 1);
-        let out = &result.output_arrays[0];
-        assert_eq!(out.dims.len(), 2);
-        assert_eq!(out.dims[0].size, 8); // packed_x = 4*2
-    }
-
-    #[test]
-    fn test_yuv444_to_mono_conversion() {
-        let config = ColorConvertConfig {
-            target_mode: NDColorMode::Mono,
-            bayer_pattern: NDBayerPattern::RGGB,
-            false_color: 0,
-        };
-        let proc = ColorConvertProcessor::new(config);
-        let pool = NDArrayPool::new(1_000_000);
-
-        let mut arr = NDArray::new(
-            vec![
-                NDDimension::new(3),
-                NDDimension::new(4),
-                NDDimension::new(4),
-            ],
-            NDDataType::UInt8,
-        );
-        set_color_mode_attr(&mut arr, NDColorMode::YUV444);
-        if let NDDataViewMut::U8(v) = arr.data_mut().view_mut() {
-            for i in 0..v.len() {
-                v[i] = 128;
-            }
-        }
-
-        let result = proc.process_array(&Arc::new(arr), &pool);
-        assert_eq!(result.output_arrays.len(), 1);
-        let out = &result.output_arrays[0];
-        assert_eq!(out.dims.len(), 2);
-        assert_eq!(out.dims[0].size, 4);
-        assert_eq!(out.dims[1].size, 4);
     }
 
     #[test]

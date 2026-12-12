@@ -2077,11 +2077,13 @@ impl SharedProcessorInner {
                 begin,
                 &result.param_updates,
             );
-        let routed = self.delivery.end_process(
-            result.output_arrays,
-            evaluated.then_some(&self.attribute_set),
-            CopyArray::IfInput(array),
-        );
+        let attributes = evaluated.then_some(&self.attribute_set);
+        let routed = if result.scatter {
+            Routed::ready(self.delivery.scatter(result.output_arrays, attributes))
+        } else {
+            self.delivery
+                .end_process(result.output_arrays, attributes, CopyArray::IfInput(array))
+        };
         if !result.counted {
             self.array_counter -= 1;
         }
@@ -11382,6 +11384,78 @@ mod tests {
             assert_eq!(ra.recv().await.unwrap().unique_id, 0);
             assert_eq!(rc.recv().await.unwrap().unique_id, 1);
         });
+    }
+
+    /// Scatters every frame, as NDPluginScatter does.
+    struct ScatterProbe;
+
+    impl NDPluginProcess for ScatterProbe {
+        const ASYN_FLAGS: PortFlags = ASYN_CANBLOCK;
+        const INTERFACE_MASK: InterfaceMask = InterfaceMask::NONE;
+        const INTERRUPT_MASK: InterfaceMask = InterfaceMask::NONE;
+        fn process_array(&self, array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
+            ProcessResult::scatter(array)
+        }
+        fn plugin_type(&self) -> &str {
+            "ScatterProbe"
+        }
+    }
+
+    /// NDPluginScatter never calls `endProcessCallbacks`
+    /// (NDPluginScatter.cpp:23-53): SortMode, MaxByteRate and
+    /// DisorderedArrays do not apply, and each frame reaches one client.
+    #[test]
+    fn a_scattered_frame_skips_the_sort_buffer_and_the_throttle() {
+        let (sa, mut ra) = ndarray_channel("SCAT_A", 10);
+        let (sb, mut rb) = ndarray_channel("SCAT_B", 10);
+        let mut output = NDArrayOutput::new();
+        output.add(sa);
+        output.add(sb);
+        let (handle, _jh) = create_plugin_runtime_with_output(
+            &asyn_rs::asyn_record::claim_port("SCAT_ROUTE").unwrap(),
+            ScatterProbe,
+            1_000_000,
+            10,
+            0,
+            output,
+            "",
+            test_wiring(),
+            DEFAULT_PLUGIN_THREADS,
+        );
+        let port = handle.port_runtime().port_handle();
+        let p = handle.plugin_params;
+        enable_callbacks(&handle);
+        port.write_float64_blocking(p.sort_time, 0, 1000.0).unwrap();
+        port.write_int32_blocking(p.sort_mode, 0, 1).unwrap();
+        params_applied(&handle);
+        for id in 1..=3 {
+            send_array(handle.array_sender(), make_test_array(id));
+        }
+        params_applied(&handle);
+        // A sort flush would hand anything buffered to every client.
+        port.write_int32_blocking(p.sort_mode, 0, 0).unwrap();
+        port.write_float64_blocking(p.max_byte_rate, 0, 1.0)
+            .unwrap();
+        params_applied(&handle);
+        for id in [10, 11] {
+            send_array(handle.array_sender(), make_test_array(id));
+        }
+        params_applied(&handle);
+
+        let drain = |rx: &mut NDArrayReceiver| {
+            std::iter::from_fn(|| rx.try_recv_msg().map(|m| m.array.unique_id)).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            (drain(&mut ra), drain(&mut rb)),
+            (vec![1, 3, 11], vec![2, 10]),
+            "each frame goes to one client, none waits in the sort buffer or is throttled"
+        );
+        for (counter, what) in [
+            (p.disordered_arrays, "DisorderedArrays"),
+            (p.dropped_output_arrays, "DroppedOutputArrays"),
+        ] {
+            assert_eq!(port.read_int32_blocking(counter, 0).unwrap(), 0, "{what}");
+        }
     }
 
     /// Holds every frame in `process_array` until released, so the input queue

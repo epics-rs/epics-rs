@@ -143,6 +143,26 @@ impl Delivery {
         self.end(arrays, attributes, copy, true)
     }
 
+    /// NDPluginScatter's output (NDPluginScatter.cpp:35-50): with
+    /// NDArrayCallbacks on, a pool copy of the frame becomes `pArrays[0]` and
+    /// goes to one client. It never reaches `endProcessCallbacks`, so neither
+    /// the MaxByteRate throttle nor the sort buffer nor DisorderedArrays sees
+    /// it, and with NDArrayCallbacks off nothing is cached.
+    pub(super) fn scatter(
+        &self,
+        arrays: Frame<Arc<NDArray>>,
+        attributes: Option<&NDAttributeList>,
+    ) -> Frame<PublishedArray> {
+        if !self.array_callbacks.get() {
+            return Frame::new();
+        }
+        let ready = self.publishable(arrays, attributes, CopyArray::Always);
+        if let Some(last) = ready.last() {
+            self.state.lock().last_output_array = Some(Arc::clone(last.array()));
+        }
+        ready
+    }
+
     /// `pArrays[0] = pArray` of the `endProcessCallbacks(pArray, false, ..)`
     /// a ReadFile write runs inside `writeInt32` (NDPluginFile.cpp:190-193),
     /// so the write's next one, a PoolPreAllocBuffers say, finds it. Set on

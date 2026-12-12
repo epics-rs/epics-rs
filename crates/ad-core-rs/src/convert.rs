@@ -421,6 +421,14 @@ pub(crate) fn convert_buffer_into(src: &NDDataBuffer, out: &mut NDDataBuffer) {
     crate::with_buffer!(src, |v| cast_into!(&v[..n], out));
 }
 
+/// [`convert_buffer_into`] from `f64` values: C's convert of a Float64
+/// scratch frame into `out`'s element type, every element through `CCast`.
+pub(crate) fn convert_f64_into(values: &[f64], out: &mut NDDataBuffer) {
+    out.resize(values.len());
+    let n = out.len();
+    crate::with_buffer_mut_typed!(out, |o: T| CCast::<T>::cast_into(&values[..n], o));
+}
+
 /// The C cast `(D)value` of one `f64` to the element type of `data_type`,
 /// in little-endian bytes: the `CCast`
 /// [`NDArrayPool::convert_type`](crate::ndarray_pool::NDArrayPool::convert_type)

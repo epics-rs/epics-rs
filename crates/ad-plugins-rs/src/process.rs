@@ -880,18 +880,12 @@ impl ProcessFrame {
     /// released; C likewise converts to the output data type with the lock
     /// down and only re-takes it at NDPluginProcess.cpp:254.
     ///
-    /// The output buffer comes from `pool`, as C's
+    /// The output comes from `pool` through C's cast, as C's
     /// `pNDArrayPool->convert(pScratch, &pArrayOut, dataType)`
-    /// (NDPluginProcess.cpp:235).
+    /// (NDPluginProcess.cpp:235) and as the pass-through path converts.
     fn build_output(&self, pool: &NDArrayPool, src: &NDArray, values: &[f64]) -> ADResult<NDArray> {
         let out_type = self.config.output_type.unwrap_or(src.data().data_type());
-        let mut arr = pool.alloc(src.dims.clone(), out_type)?;
-        arr.data_mut().fill_from_f64(values);
-        arr.unique_id = src.unique_id;
-        arr.copy_time_stamps_from(src);
-        arr.attributes = src.attributes.clone();
-
-        Ok(arr)
+        pool.convert_f64(src, values, out_type)
     }
 }
 
@@ -1703,6 +1697,36 @@ mod tests {
 
         let result = state.process(&pool(), &input).unwrap().unwrap();
         assert_eq!(result.data().data_type(), NDDataType::Float64);
+    }
+
+    /// A processed frame converts to the output type by C's cast, as
+    /// C's `convert(pScratch, &pArrayOut, dataType)` (NDPluginProcess.cpp:235)
+    /// and the pass-through path do: it wraps, it does not saturate.
+    #[test]
+    fn processed_output_converts_by_c_cast() {
+        let out_u16 = |config: ProcessConfig, src: &NDArray| {
+            let mut state = ProcessState::new(ProcessConfig {
+                output_type: Some(NDDataType::UInt16),
+                ..config
+            });
+            seed_background(&mut state, &make_f64_array(&[105.0]));
+            let out = state.process(&pool(), src).unwrap().unwrap();
+            out.data().as_slice::<u16>().unwrap().to_vec()
+        };
+        let wide = make_f64_array(&[-5.0, 70000.0]);
+        assert_eq!(out_u16(ProcessConfig::default(), &wide), [65531, 4464]);
+        let identity = ProcessConfig {
+            enable_offset_scale: true,
+            ..ProcessConfig::default()
+        };
+        assert_eq!(out_u16(identity, &wide), [65531, 4464]);
+        let dark = ProcessConfig {
+            enable_background: true,
+            ..ProcessConfig::default()
+        };
+        let mut pixel = NDArray::new(vec![NDDimension::new(1)], NDDataType::UInt16);
+        pixel.data_mut().fill_from_f64(&[100.0]);
+        assert_eq!(out_u16(dark, &pixel), [65531]);
     }
 
     // --- ProcessProcessor tests ---

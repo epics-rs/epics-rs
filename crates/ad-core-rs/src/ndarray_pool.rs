@@ -516,6 +516,25 @@ impl NDArrayPool {
         Ok(out)
     }
 
+    /// [`convert_type`](Self::convert_type) of a Float64 scratch frame whose
+    /// elements are `values` and whose dims, ids, timestamps and attributes
+    /// are `src`'s: C's `convert(pScratch, &pOut, dataType)` after a plugin
+    /// worked in doubles (e.g. NDPluginProcess.cpp:235). Every element goes
+    /// through the C cast, never a clamp.
+    pub fn convert_f64(
+        &self,
+        src: &NDArray,
+        values: &[f64],
+        target_type: NDDataType,
+    ) -> ADResult<NDArray> {
+        let mut out = self.alloc_like(&src.dims, target_type)?;
+        crate::convert::convert_f64_into(values, out.buffer_mut(PoolOnly(())));
+        out.unique_id = src.unique_id;
+        out.copy_time_stamps_from(src);
+        out.attributes.copy_from(&src.attributes);
+        Ok(out)
+    }
+
     /// Full convert with dimension changes: extract sub-region, bin, reverse.
     ///
     /// The conversion kernel itself lives in [`crate::convert::convert_dims_into`]

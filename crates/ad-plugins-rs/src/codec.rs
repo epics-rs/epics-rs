@@ -2302,6 +2302,8 @@ impl NDPluginProcess for CodecProcessor {
         let r = Some(reason);
         let kept = if r == p.jpeg_quality {
             value.clamp(1, 100)
+        } else if r == p.zlib_clevel {
+            value.clamp(0, 9)
         } else if r == p.blosc_compressor {
             // NDCODEC_BLOSC_BLOSCLZ..=NDCODEC_BLOSC_ZSTD (NDCodec.h:21-28)
             value.clamp(0, 5)
@@ -2344,11 +2346,7 @@ impl NDPluginProcess for CodecProcessor {
         } else if Some(reason) == self.params.jpeg_quality {
             state.jpeg_quality = params.value.as_i32().clamp(1, 100) as u8;
         } else if Some(reason) == self.params.zlib_clevel {
-            // C stores the clamped level, so the readback shows it (:1007-1011).
-            state.zlib_clevel = params.value.as_i32().clamp(0, 9);
-            return ad_core_rs::plugin::runtime::ParamChangeResult::updates(vec![
-                ParamUpdate::int32(reason, state.zlib_clevel),
-            ]);
+            state.zlib_clevel = params.value.as_i32();
         } else if Some(reason) == self.params.lz4hdf5_block_size {
             state.lz4hdf5_block_size = params.value.as_i32().max(0) as usize;
         } else if Some(reason) == self.params.blosc_compressor {
@@ -3892,6 +3890,8 @@ mod tests {
         };
         assert_eq!(v(p.jpeg_quality, 0), Accept(1));
         assert_eq!(v(p.jpeg_quality, 101), Accept(100));
+        assert_eq!(v(p.zlib_clevel, -1), Accept(0));
+        assert_eq!(v(p.zlib_clevel, 12), Accept(9));
         assert_eq!(v(p.blosc_compressor, -1), Accept(0));
         assert_eq!(v(p.blosc_compressor, 6), Accept(5));
         assert_eq!(v(p.blosc_clevel, -3), Accept(0));
@@ -4261,7 +4261,7 @@ mod tests {
     }
 
     #[test]
-    fn zlib_clevel_is_clamped_stored_and_used() {
+    fn zlib_clevel_is_stored_and_used() {
         use ad_core_rs::plugin::runtime::{ParamChangeValue, PluginParamSnapshot};
         let proc = {
             let mut p = CodecProcessor::new(CodecMode::Compress {
@@ -4271,15 +4271,15 @@ mod tests {
             p.params.zlib_clevel = Some(3);
             p
         };
-        for (write, stored) in [(-4, 0), (12, 9), (1, 1)] {
+        for stored in [0, 9, 1] {
             let snapshot = PluginParamSnapshot {
                 enable_callbacks: true,
                 reason: 3,
                 addr: 0,
-                value: ParamChangeValue::Int32(write),
+                value: ParamChangeValue::Int32(stored),
             };
             let result = proc.on_param_change(3, &snapshot);
-            assert_eq!(int32_update(&result.param_updates, 3), Some(stored));
+            assert!(result.param_updates.is_empty());
             assert_eq!(proc.state.lock().zlib_clevel, stored);
         }
         let mut arr = NDArray::new(vec![NDDimension::new(65536)], NDDataType::UInt8);

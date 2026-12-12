@@ -1292,6 +1292,9 @@ impl NDPluginProcess for ProcessProcessor {
         } else if Some(reason) == p.filter_callbacks {
             s.config.filter.filter_callbacks = params.value.as_i32().max(0) as usize;
         } else if Some(reason) == p.num_filter {
+            // C divides the filter coefficients by numFiltered, which stays 0
+            // when NumFilter <= 0 (NDPluginProcess.cpp:212-218), and outputs
+            // NaN or inf; NumFilter counts as 1 here (C bug not copied).
             s.config.filter.num_filter = params.value.as_i32().max(1) as usize;
         } else if Some(reason) == p.o_offset {
             s.config.filter.o_offset = params.value.as_f64();

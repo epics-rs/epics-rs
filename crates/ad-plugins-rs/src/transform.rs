@@ -92,8 +92,9 @@ fn strides_for(color_mode: NDColorMode, xs: usize, ys: usize, cs: usize) -> (usi
 }
 
 /// Apply a transform to an NDArray, allocating the output from `pool` as
-/// C's `NDPluginTransform` does with `pNDArrayPool->copy(pArray, NULL, 0)`
-/// (NDPluginTransform.cpp:497).
+/// C's `NDPluginTransform` does with `pNDArrayPool->copy(pArray, NULL, 1)`
+/// (NDPluginTransform.cpp:497), which copies the data: a frame left
+/// untransformed goes out as that copy.
 ///
 /// Handles 2-D mono images and 3-D RGB1/RGB2/RGB3 color images. The per-color
 /// reindexing mirrors C++ `transformNDArray`: source `(x, y)` is geometrically
@@ -105,6 +106,10 @@ pub fn apply_transform(
     transform: TransformType,
 ) -> ADResult<NDArray> {
     if transform == TransformType::None || src.dims.len() < 2 {
+        return pool.alloc_copy(src);
+    }
+    if src.dims.len() > 3 {
+        // NDPluginTransform.cpp:501-506: the copy goes out untransformed.
         return pool.alloc_copy(src);
     }
 
@@ -479,7 +484,7 @@ impl NDPluginProcess for TransformProcessor {
         // straight into the call would live to the end of the statement and
         // hold across the whole rotation.
         let transform = *self.transform.lock();
-        match apply_transform(pool, array, transform) {
+        let mut result = match apply_transform(pool, array, transform) {
             Ok(out) => {
                 // NDPluginTransform.cpp:509-513: X/Y index the output by the
                 // input's xDim/yDim, and Z is 3 for any 3-D output.
@@ -501,7 +506,16 @@ impl NDPluginProcess for TransformProcessor {
                 tracing::warn!(error = %e, "transform output allocation failed; dropping frame");
                 ProcessResult::empty()
             }
+        };
+        // :501-506, whatever the Type.
+        if array.dims.len() > 3 {
+            result.trace.push((
+                asyn_rs::trace::TraceMask::ERROR,
+                "NDPluginTransform::processCallbacks, this method is meant to transform 2Dimages when the number of dimensions is <= 3\n"
+                    .into(),
+            ));
         }
+        result
     }
 
     fn plugin_type(&self) -> &str {
@@ -1013,6 +1027,18 @@ mod tests {
         }
     }
 
+    /// NDPluginTransform.cpp:501-506: a frame of more than 3 dimensions
+    /// goes out whole and untransformed.
+    #[test]
+    fn a_4d_frame_passes_through_whole() {
+        let data: Vec<u16> = (0..48).collect();
+        let dims = [4, 3, 2, 2].map(NDDimension::new).to_vec();
+        let arr = NDArray::with_data(dims.clone(), NDDataBuffer::from_vec::<u16>(data.clone()));
+        let out = apply_transform(&pool(), &arr, TransformType::Rot90CW).unwrap();
+        assert_eq!(fields(&out.dims), fields(&dims));
+        assert!(matches!(out.data().view(), NDDataView::U16(v) if v == data.as_slice()));
+    }
+
     // --- New TransformProcessor tests ---
 
     #[test]
@@ -1026,5 +1052,28 @@ mod tests {
         assert_eq!(result.output_arrays[0].dims[0].size, 2); // swapped
         assert_eq!(result.output_arrays[0].dims[1].size, 3);
         assert_eq!(get_u8(&result.output_arrays[0]), &[4, 1, 5, 2, 6, 3]);
+    }
+
+    /// NDPluginTransform.cpp:501-506 prints its error for every frame of
+    /// more than 3 dims, at any Type, and for no other frame.
+    #[test]
+    fn a_4d_frame_prints_c_s_error_at_any_type() {
+        let pool = NDArrayPool::new(1_000_000);
+        let line = (
+            asyn_rs::trace::TraceMask::ERROR,
+            "NDPluginTransform::processCallbacks, this method is meant to transform 2Dimages when the number of dimensions is <= 3\n".to_string(),
+        );
+        let frame_4d = Arc::new(NDArray::with_data(
+            [4, 3, 2, 2].map(NDDimension::new).to_vec(),
+            NDDataBuffer::from_vec::<u16>((0..48).collect()),
+        ));
+        for transform in [TransformType::None, TransformType::Rot90CW] {
+            let proc = TransformProcessor::new(transform);
+            let result = proc.process_array(&frame_4d, &pool);
+            assert_eq!(result.output_arrays.len(), 1, "{transform:?}");
+            assert_eq!(result.trace, std::slice::from_ref(&line), "{transform:?}");
+            let result = proc.process_array(&Arc::new(make_3x2()), &pool);
+            assert!(result.trace.is_empty(), "{transform:?}");
+        }
     }
 }

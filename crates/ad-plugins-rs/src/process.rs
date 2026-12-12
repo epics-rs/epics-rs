@@ -130,6 +130,15 @@ fn elements_as_f64(array: &NDArray) -> Vec<f64> {
     array.data().to_f64_vec()
 }
 
+/// The values auto offset/scale arms; C sets them with LowClipThresh 0 and
+/// the three Enable flags 1 (NDPluginProcess.cpp:243-249).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AutoArmed {
+    pub scale: f64,
+    pub offset: f64,
+    pub high_clip_thresh: f64,
+}
+
 /// State for the process plugin (holds background, flat field, and filter state).
 ///
 /// Matches the C++ NDPluginProcess which uses a single `pFilter` array.
@@ -248,14 +257,19 @@ impl ProcessState {
         self.flat_field = saved;
     }
 
-    /// Auto-calculate offset and scale matching C++ NDPluginProcess.
-    ///
-    /// C++: scale = maxScale / (maxValue - minValue); offset = -minValue;
-    /// Also enables offset/scale processing and clipping (matching C++ lines 238-249).
-    pub fn auto_offset_scale(&mut self, array: &NDArray) {
+    /// Auto-calculate offset and scale from `array`, the frame's input, for
+    /// an output of `out_type` (NDPluginProcess.cpp:238-249): scale =
+    /// maxScale / (maxValue - minValue), offset = -minValue, with maxScale
+    /// from the output array's element width; offset/scale and both clips are
+    /// switched on. Returns what it armed, for the frame to post as C does.
+    pub fn auto_offset_scale(
+        &mut self,
+        array: &NDArray,
+        out_type: NDDataType,
+    ) -> Option<AutoArmed> {
         let n = array.data().len();
         if n == 0 {
-            return;
+            return None;
         }
         let mut min_val = f64::MAX;
         let mut max_val = f64::MIN;
@@ -272,25 +286,21 @@ impl ProcessState {
         });
         let range = max_val - min_val;
         if range > 0.0 {
-            // C++: maxScale = pow(2, bytesPerElement*8) - 1
-            let bytes_per_elem = match self.config.output_type.unwrap_or(array.data().data_type()) {
-                NDDataType::Int8 | NDDataType::UInt8 => 1,
-                NDDataType::Int16 | NDDataType::UInt16 => 2,
-                NDDataType::Int32 | NDDataType::UInt32 => 4,
-                NDDataType::Int64 | NDDataType::UInt64 => 8,
-                NDDataType::Float32 => 4,
-                NDDataType::Float64 => 8,
-            };
-            let max_scale = 2.0f64.powi(bytes_per_elem * 8) - 1.0;
-            // C++: scale = maxScale/(maxValue-minValue); offset = -minValue;
+            let max_scale = 2.0f64.powi(out_type.element_size() as i32 * 8) - 1.0;
             self.config.scale = max_scale / range;
             self.config.offset = -min_val;
-            // C++ also enables offset/scale and clipping
             self.config.enable_offset_scale = true;
             self.config.enable_low_clip = true;
             self.config.low_clip_thresh = 0.0;
             self.config.enable_high_clip = true;
             self.config.high_clip_thresh = max_scale;
+            Some(AutoArmed {
+                scale: self.config.scale,
+                offset: self.config.offset,
+                high_clip_thresh: max_scale,
+            })
+        } else {
+            None
         }
     }
 
@@ -446,15 +456,21 @@ impl ProcessState {
 
     /// Close a frame: arm auto offset/scale from it and cache the emitted
     /// array as C's `pArrays[0]`. Runs under the lock, on the emitting path
-    /// only.
-    fn end_frame(&mut self, frame: &ProcessFrame, src: &NDArray, arr: &Arc<NDArray>) {
+    /// only. Returns what auto offset/scale armed.
+    fn end_frame(
+        &mut self,
+        frame: &ProcessFrame,
+        src: &NDArray,
+        arr: &Arc<NDArray>,
+    ) -> Option<AutoArmed> {
         // Arm auto offset/scale from THIS frame's data for the NEXT frame
         // (C NDPluginProcess.cpp:238-250 runs after the output array is built).
         // Only on the emitted-output path: a suppressed frame produces no output
         // array, so C (pArrayOut == NULL) does not arm either.
-        if frame.auto_offset_scale_now {
-            self.auto_offset_scale(src);
-        }
+        let armed = frame
+            .auto_offset_scale_now
+            .then(|| self.auto_offset_scale(src, arr.data().data_type()))
+            .flatten();
 
         // C `endProcessCallbacks` caches the emitted array in pArrays[0]
         // (NDPluginDriver.cpp:262-277). It runs only on this path — a
@@ -463,6 +479,7 @@ impl ProcessState {
         // array is shared, not copied: it is immutable once built, and C
         // likewise keeps a reference (`pArray->reserve()`), not a copy.
         self.last_output = Some(Arc::clone(arr));
+        armed
     }
 
     /// C clears AutoOffsetScale after a frame that read it once an output
@@ -1013,12 +1030,13 @@ impl NDPluginProcess for ProcessProcessor {
         // No stage is on: convert the INPUT to the output type and emit, as C
         // does at NDPluginProcess.cpp:140-144. The f64 round-trip below is the
         // whole cost of a pass-through frame, and none of it is observable.
+        let mut armed = None;
         let (out, num_filtered) = if !frame.any_process() {
             match frame.pass_through(pool, array) {
                 Ok(arr) => {
                     let arr = Arc::new(arr);
                     let mut state = self.state.lock();
-                    state.end_frame(&frame, array, &arr);
+                    armed = state.end_frame(&frame, array, &arr);
                     (Some(arr), state.num_filtered)
                 }
                 Err(e) => {
@@ -1042,7 +1060,7 @@ impl NDPluginProcess for ProcessProcessor {
             let out = match built {
                 Some(Ok(arr)) => {
                     let arr = Arc::new(arr);
-                    self.state.lock().end_frame(&frame, array, &arr);
+                    armed = self.state.lock().end_frame(&frame, array, &arr);
                     Some(arr)
                 }
                 Some(Err(e)) => {
@@ -1089,6 +1107,26 @@ impl NDPluginProcess for ProcessProcessor {
         // the parameter write.
         if let Some(idx) = self.params.reset_filter {
             result.param_updates.push(ParamUpdate::int32(idx, 0));
+        }
+        // NDPluginProcess.cpp:243-249: the params auto offset/scale armed.
+        if let Some(a) = armed {
+            let p = &self.params;
+            for (idx, value) in [
+                (p.scale, a.scale),
+                (p.offset, a.offset),
+                (p.low_clip_thresh, 0.0),
+                (p.high_clip_thresh, a.high_clip_thresh),
+            ] {
+                if let Some(idx) = idx {
+                    result.param_updates.push(ParamUpdate::float64(idx, value));
+                }
+            }
+            for idx in [p.enable_offset_scale, p.enable_low_clip, p.enable_high_clip]
+                .into_iter()
+                .flatten()
+            {
+                result.param_updates.push(ParamUpdate::int32(idx, 1));
+            }
         }
         if frame.auto_offset_scale_now && self.state.lock().finish_auto_offset_scale(&frame) {
             if let Some(idx) = self.params.auto_offset_scale {
@@ -2054,6 +2092,56 @@ mod tests {
         let r = proc.process_array(&Arc::new(make_array(&[1, 9])), &pool);
         assert!(cleared(&r));
         assert!(proc.state.lock().config.enable_offset_scale);
+    }
+
+    /// C sets and posts the seven params auto offset/scale arms, maxScale
+    /// from the output array's width (NDPluginProcess.cpp:238-249, 266).
+    #[test]
+    fn auto_offset_scale_posts_what_it_arms() {
+        use ad_core_rs::plugin::runtime::{ParamUpdate, WriteVerdict};
+        let mut proc = ProcessProcessor::new(ProcessConfig {
+            output_type: Some(NDDataType::UInt8),
+            ..ProcessConfig::default()
+        });
+        let mut base = asyn_rs::port::PortDriverBase::new(
+            "T",
+            1,
+            Default::default(),
+            asyn_rs::port::InterfaceMask::NONE,
+            asyn_rs::port::InterfaceMask::NONE,
+        );
+        proc.register_params(&mut base).unwrap();
+        let p = &proc.params;
+        proc.validate_int32(
+            p.auto_offset_scale.unwrap(),
+            0,
+            1,
+            WriteVerdict::Accept(1),
+            &mut ad_core_rs::plugin::runtime::WritePort::new(&mut base),
+        );
+        let mut input = NDArray::new(vec![NDDimension::new(3)], NDDataType::UInt16);
+        input.data_mut().fill_from_f64(&[10.0, 20.0, 30.0]);
+        let r = proc.process_array(&Arc::new(input), &NDArrayPool::new(1_000_000));
+        let f64_of = |idx: Option<usize>| {
+            r.param_updates.iter().find_map(|u| match u {
+                ParamUpdate::Float64 { reason, value, .. } if Some(*reason) == idx => Some(*value),
+                _ => None,
+            })
+        };
+        let i32_of = |idx: Option<usize>| {
+            r.param_updates.iter().find_map(|u| match u {
+                ParamUpdate::Int32 { reason, value, .. } if Some(*reason) == idx => Some(*value),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            [p.scale, p.offset, p.low_clip_thresh, p.high_clip_thresh].map(f64_of),
+            [Some(12.75), Some(-10.0), Some(0.0), Some(255.0)]
+        );
+        assert_eq!(
+            [p.enable_offset_scale, p.enable_low_clip, p.enable_high_clip].map(i32_of),
+            [Some(1); 3]
+        );
     }
 
     #[test]

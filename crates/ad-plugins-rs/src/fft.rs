@@ -46,6 +46,14 @@ impl Default for FFTConfig {
     }
 }
 
+/// The transform C runs, unscaled: `fft_1D`/`fft_ND` are Numerical Recipes'
+/// `four1`/`fourn` with `isign = 1` (NDPluginFFT.cpp:130, :156; fft.c:40,
+/// :106), the exp(+2πi·jk/n) sum rustfft plans as its inverse. Its bins are
+/// the conjugates of rustfft's forward ones, which FFTImaginary shows.
+fn c_transform(planner: &mut FftPlanner<f64>, n: usize) -> Arc<dyn Fft<f64>> {
+    planner.plan_fft_inverse(n)
+}
+
 /// Smallest power of two greater than or equal to `n` (C++ `nextPow2`).
 ///
 /// `next_pow2(0)` and `next_pow2(1)` return 1.
@@ -541,7 +549,7 @@ pub fn fft_1d_rows(src: &NDArray, suppress_dc: bool) -> Option<NDArray> {
     let jobs = frame_jobs(&src.dims, FFTDirection::Forward);
     load_f64(src.data(), jobs, &mut s.vals);
     let dims = fft_1d_rows_with(
-        |n| planner.plan_fft_forward(n),
+        |n| c_transform(&mut planner, n),
         jobs,
         src,
         &s.vals,
@@ -656,7 +664,7 @@ pub fn fft_2d(src: &NDArray, suppress_dc: bool) -> Option<NDArray> {
     let jobs = frame_jobs(&src.dims, FFTDirection::Forward);
     load_f64(src.data(), jobs, &mut s.vals);
     let dims = fft_2d_with(
-        |n| planner.plan_fft_forward(n),
+        |n| c_transform(&mut planner, n),
         jobs,
         src,
         &s.vals,
@@ -1054,10 +1062,10 @@ struct FFTFrame<'a> {
 }
 
 impl FFTFrame<'_> {
-    /// Look a forward plan up in the shared cache. The lock spans the lookup
-    /// only -- never `Fft::process`.
+    /// Look C's transform ([`c_transform`]) up in the shared cache. The
+    /// lock spans the lookup only -- never `Fft::process`.
     fn plan_forward(&self, len: usize) -> Arc<dyn Fft<f64>> {
-        self.planner.lock().plan_fft_forward(len)
+        c_transform(&mut self.planner.lock(), len)
     }
 
     /// Inverse counterpart of [`FFTFrame::plan_forward`].
@@ -2597,6 +2605,77 @@ mod tests {
         assert_eq!(abs, &spectrum[..8]);
     }
 
+    /// C's transform is exp(+i) (fft.c:40, NDPluginFFT.cpp:130): an impulse
+    /// at sample 1 of 4 has FFTImaginary [0, 1], C's own fft.c output.
+    #[test]
+    fn imaginary_of_an_impulse_at_1_is_c_s() {
+        let proc = fft_proc_with_params(FFTConfig::default());
+        let arr = NDArray::with_data(
+            vec![NDDimension::new(4)],
+            NDDataBuffer::from_vec::<f64>(vec![0.0, 1.0, 0.0, 0.0]),
+        );
+        let u = proc
+            .process_array(&Arc::new(arr), &NDArrayPool::new(0))
+            .param_updates;
+        let imag = find_array_update(&u, proc.params.imaginary.unwrap()).unwrap();
+        assert_eq!(imag, vec![0.0, 1.0]);
+    }
+
+    /// The 2-D transform is exp(+i) too (fft.c:106, NDPluginFFT.cpp:156):
+    /// FFTReal, FFTImaginary and the spectrum of this 8x8 frame are C's own
+    /// fft.c output through computeFFT_2D.
+    #[test]
+    fn an_8x8_frame_has_c_s_2d_spectrum() {
+        const REAL: [f64; 4] = [452.0, 28.48380207782337, 353.0, -326.48380207782344];
+        const IMAG: [f64; 4] = [
+            0.0,
+            68.76598128423223,
+            352.9999999999999,
+            -135.23401871576783,
+        ];
+        const SPECTRUM: [f64; 16] = [
+            7.0625,
+            1.1629962779297762,
+            7.800271679964101,
+            5.521617513919404,
+            3.0322280144212668,
+            3.001673172613674,
+            2.297381185068018,
+            7.246680083135405,
+            4.1542523394709665,
+            3.0016731726136703,
+            5.546368814931981,
+            1.243333737908058,
+            9.524789178431133,
+            3.001673172613672,
+            13.390118814931979,
+            7.2466800831354,
+        ];
+        let proc = fft_proc_with_params(FFTConfig::default());
+        let arr = NDArray::with_data(
+            vec![NDDimension::new(8), NDDimension::new(8)],
+            NDDataBuffer::from_vec::<f64>(
+                (0..64).map(|i| ((i * 7919) % 251) as f64 - 120.0).collect(),
+            ),
+        );
+        let r = proc.process_array(&Arc::new(arr), &NDArrayPool::new(0));
+        let real = find_array_update(&r.param_updates, proc.params.real.unwrap()).unwrap();
+        let imag = find_array_update(&r.param_updates, proc.params.imaginary.unwrap()).unwrap();
+        let NDDataView::F64(spectrum) = r.output_arrays[0].data().view() else {
+            panic!("expected F64 output");
+        };
+        for (got, want) in [
+            (real, &REAL[..]),
+            (imag, &IMAG[..]),
+            (spectrum, &SPECTRUM[..]),
+        ] {
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() <= 1e-9 * w.abs().max(1.0), "{g} vs {w}");
+            }
+        }
+    }
+
     /// C takes FFTReal and FFTImaginary of a 2-D frame from the first row of
     /// the 2-D transform (NDPluginFFT.cpp:158-161, :225-226), not from a
     /// transform of the first input row.
@@ -2611,9 +2690,9 @@ mod tests {
         let mut data = vec![Complex::new(0.0, 0.0); pw * ph];
         for (r, row) in data.chunks_exact_mut(pw).take(h).enumerate() {
             load_row(row, &vals, r, w);
-            planner.plan_fft_forward(pw).process(row);
+            c_transform(&mut planner, pw).process(row);
         }
-        let col = planner.plan_fft_forward(ph);
+        let col = c_transform(&mut planner, ph);
         let want: Vec<Complex<f64>> = (0..pw / 2)
             .map(|fx| {
                 let mut column: Vec<_> = (0..ph).map(|r| data[r * pw + fx]).collect();

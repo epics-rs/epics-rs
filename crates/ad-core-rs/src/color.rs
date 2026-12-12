@@ -199,15 +199,18 @@ pub fn rgb_to_mono(pool: &NDArrayPool, src: &NDArray, src_mode: NDColorMode) -> 
 /// C's `(R + G + B) / 3.` cast to the pixel type.
 #[inline(always)]
 fn mean3<T: LaneElem>(r: T, g: T, b: T) -> T {
-    T::from_f64(((r.to_f64() + g.to_f64()) + b.to_f64()) / 3.0)
+    T::from_f64(T::sum3(r, g, b) / 3.0)
 }
 
 /// The mean of [`rgb_to_mono`] over the RGB1 pixels `v` into `out`: on
 /// lanes as far as whole vectors of pixels reach, then scalar.
 fn rgb1_mean<T: LaneElem>(v: &[T], out: &mut [T]) {
     #[cfg(feature = "simd")]
-    let done =
-        fearless_simd::dispatch!(crate::simd::level(), s => simd_kernels::rgb1_mean(s, v, out));
+    let done = if T::SUM3_ON_LANES {
+        fearless_simd::dispatch!(crate::simd::level(), s => simd_kernels::rgb1_mean(s, v, out))
+    } else {
+        0
+    };
     #[cfg(not(feature = "simd"))]
     let done = 0;
     rgb1_mean_scalar(&v[3 * done..], &mut out[done..]);
@@ -222,7 +225,11 @@ fn rgb1_mean_scalar<T: LaneElem>(v: &[T], out: &mut [T]) {
 /// C's mean of the channel runs `planes` into `out`, pixel by pixel.
 fn planes_mean<T: LaneElem>(planes: [&[T]; 3], out: &mut [T]) {
     #[cfg(feature = "simd")]
-    let done = fearless_simd::dispatch!(crate::simd::level(), s => simd_kernels::planes_mean(s, planes, &mut *out));
+    let done = if T::SUM3_ON_LANES {
+        fearless_simd::dispatch!(crate::simd::level(), s => simd_kernels::planes_mean(s, planes, &mut *out))
+    } else {
+        0
+    };
     #[cfg(not(feature = "simd"))]
     let done = 0;
     let [r, g, b] = planes.map(|p| &p[done..]);
@@ -467,6 +474,34 @@ impl<T: Copy> LaneVec for T {}
 trait LaneElem: LaneVec {
     fn to_f64(self) -> f64;
     fn from_f64(v: f64) -> Self;
+    /// C's `R + G + B` in the pixel's own type, as a double
+    /// (NDPluginColorConvert.cpp:392, :462, :533). A sum in `f64` is that
+    /// value for every type up to 32 bits and for `f64`; a 32-bit sum C
+    /// would wrap is kept whole, a C bug not copied.
+    #[inline(always)]
+    fn sum3(r: Self, g: Self, b: Self) -> f64 {
+        (r.to_f64() + g.to_f64()) + b.to_f64()
+    }
+    /// Whether the lane kernels take [`sum3`](Self::sum3), through
+    /// [`sum3_vec`](Self::sum3_vec).
+    #[cfg(feature = "simd")]
+    const SUM3_ON_LANES: bool = true;
+    /// [`sum3`](Self::sum3) of a vector of each channel, as its `f64`
+    /// vectors into the head of `out`.
+    #[cfg(feature = "simd")]
+    #[inline(always)]
+    fn sum3_vec<S: fearless_simd::Simd>(simd: S, planes: [Self::Vec<S>; 3], out: &mut [S::f64s]) {
+        use fearless_simd::SimdBase;
+        let zero = S::f64s::splat(simd, 0.0);
+        let mut wide = [[zero; simd_kernels::WIDE]; 3];
+        for (c, p) in planes.into_iter().enumerate() {
+            Self::widen_vec(simd, p, &mut wide[c]);
+        }
+        let [r, g, b] = wide;
+        for j in 0..Self::Vec::<S>::LEN / S::f64s::LEN {
+            out[j] = (r[j] + g[j]) + b[j];
+        }
+    }
     /// One vector as its `f64` vectors in element order, into the head
     /// of `out`.
     #[cfg(feature = "simd")]
@@ -479,7 +514,11 @@ trait LaneElem: LaneVec {
 
 macro_rules! lane_elem {
     ($t:ty, $widen_vec:ident, $narrow_vec:ident) => {
+        lane_elem!($t, $widen_vec, $narrow_vec, {});
+    };
+    ($t:ty, $widen_vec:ident, $narrow_vec:ident, { $($sum3:tt)* }) => {
         impl LaneElem for $t {
+            $($sum3)*
             #[inline(always)]
             fn to_f64(self) -> f64 {
                 self as f64
@@ -509,9 +548,35 @@ lane_elem!(i16, to_f64s_i16, from_f64s_i16);
 lane_elem!(u16, to_f64s_u16, from_f64s_u16);
 lane_elem!(i32, to_f64s_i32, from_f64s_i32);
 lane_elem!(u32, to_f64s_u32, from_f64s_u32);
-lane_elem!(i64, to_f64s_i64, from_f64s_i64);
-lane_elem!(u64, to_f64s_u64, from_f64s_u64);
-lane_elem!(f32, to_f64s_f32, from_f64s_f32);
+// A 64-bit sum rounds once, as C's conversion of it does; a sum C would
+// wrap is kept whole, a C bug not copied.
+lane_elem!(i64, to_f64s_i64, from_f64s_i64, {
+    #[cfg(feature = "simd")]
+    const SUM3_ON_LANES: bool = false;
+    #[inline(always)]
+    fn sum3(r: Self, g: Self, b: Self) -> f64 {
+        (r as i128 + g as i128 + b as i128) as f64
+    }
+});
+lane_elem!(u64, to_f64s_u64, from_f64s_u64, {
+    #[cfg(feature = "simd")]
+    const SUM3_ON_LANES: bool = false;
+    #[inline(always)]
+    fn sum3(r: Self, g: Self, b: Self) -> f64 {
+        (r as u128 + g as u128 + b as u128) as f64
+    }
+});
+lane_elem!(f32, to_f64s_f32, from_f64s_f32, {
+    #[inline(always)]
+    fn sum3(r: Self, g: Self, b: Self) -> f64 {
+        ((r + g) + b) as f64
+    }
+    #[cfg(feature = "simd")]
+    #[inline(always)]
+    fn sum3_vec<S: fearless_simd::Simd>(simd: S, [r, g, b]: [S::f32s; 3], out: &mut [S::f64s]) {
+        Self::widen_vec(simd, (r + g) + b, out);
+    }
+});
 
 impl LaneElem for f64 {
     #[inline(always)]
@@ -1016,7 +1081,7 @@ mod simd_kernels {
     }
 
     /// `f64` vectors per vector of the narrowest element, on every level.
-    const WIDE: usize = 8;
+    pub(super) const WIDE: usize = 8;
 
     /// A vector of `T` as its `f64` vectors, into the head of `w`.
     #[inline(always)]
@@ -1072,21 +1137,16 @@ mod simd_kernels {
         n / per * per
     }
 
-    /// [`super::mean3`] of a vector of each channel: each widens, and the
-    /// mean narrows back.
+    /// [`super::mean3`] of a vector of each channel: the sum widens, and
+    /// the mean narrows back.
     #[inline(always)]
     fn mean3_vecs<S: Simd, T: LaneElem>(simd: S, planes: [T::Vec<S>; 3]) -> T::Vec<S> {
         let k = T::Vec::<S>::LEN / S::f64s::LEN;
-        let zero = S::f64s::splat(simd, 0.0);
         let three = S::f64s::splat(simd, 3.0);
-        let mut wide = [[zero; WIDE]; 3];
-        for (c, p) in planes.into_iter().enumerate() {
-            T::widen_vec(simd, p, &mut wide[c]);
-        }
-        let [r, g, b] = wide;
-        let mut mean = [zero; WIDE];
-        for j in 0..k {
-            mean[j] = ((r[j] + g[j]) + b[j]) / three;
+        let mut mean = [S::f64s::splat(simd, 0.0); WIDE];
+        T::sum3_vec(simd, planes, &mut mean);
+        for m in &mut mean[..k] {
+            *m /= three;
         }
         T::narrow_vec(simd, &mean[..k])
     }
@@ -1518,7 +1578,9 @@ mod simd_tests {
                 let v: Vec<$t> = (0..pixels * 3).map(|i| f(next(), i)).collect();
                 let mut want = vec![<$t>::default(); pixels];
                 rgb1_mean_scalar(&v, &mut want);
-                for level in levels() {
+                // The kernels run only where they take `sum3`.
+                let levels = if <$t as LaneElem>::SUM3_ON_LANES { levels() } else { vec![] };
+                for level in levels {
                     let mut got = vec![<$t>::default(); pixels];
                     let done = dispatch!(level, s => simd_kernels::rgb1_mean(s, &v, &mut got));
                     assert!(done > 0 && done <= pixels, "{level:?} {}", stringify!($t));
@@ -1732,6 +1794,7 @@ mod simd_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ndarray::NDDataBuffer;
 
     fn pool() -> std::sync::Arc<NDArrayPool> {
         NDArrayPool::new(0)
@@ -1795,6 +1858,38 @@ mod tests {
             assert_eq!(v[1], 85); // (0+255+0)/3 = 85
         } else {
             panic!("wrong type");
+        }
+    }
+
+    /// C sums R + G + B in the pixel's own type before `/ 3.`
+    /// (NDPluginColorConvert.cpp:392, :533): Float32 [2^24, 1, 1] sums to
+    /// 2^24 and UInt64 [2^53, 1, 1] to 2^53 + 2, on every path.
+    #[test]
+    fn rgb_to_mono_sums_in_the_pixel_type() {
+        let n = 64;
+        fn layout<T: Copy>(mode: NDColorMode, n: usize, [r, g, b]: [T; 3]) -> Vec<T> {
+            match mode {
+                NDColorMode::RGB1 => (0..n).flat_map(|_| [r, g, b]).collect(),
+                _ => [r, g, b].iter().flat_map(|&c| vec![c; n]).collect(),
+            }
+        }
+        for mode in [NDColorMode::RGB1, NDColorMode::RGB3] {
+            for (data, want) in [
+                (
+                    NDDataBuffer::from_vec(layout(mode, n, [16_777_216.0f32, 1.0, 1.0])),
+                    5_592_405.5,
+                ),
+                (
+                    NDDataBuffer::from_vec(layout(mode, n, [1u64 << 53, 1, 1])),
+                    3_002_399_751_580_331.0,
+                ),
+            ] {
+                let arr = NDArray::with_data(rgb_dims(mode, n, 1).unwrap(), data);
+                let mono = rgb_to_mono(&pool(), &arr, mode).unwrap();
+                for i in 0..n {
+                    assert_eq!(mono.data().get_as_f64(i), Some(want), "{mode:?} {i}");
+                }
+            }
         }
     }
 

@@ -985,6 +985,8 @@ fn false_color_mono_to_rgb1(
 #[derive(Debug, Clone)]
 pub struct ColorConvertConfig {
     pub target_mode: NDColorMode,
+    /// The pattern of a Bayer frame without a `BayerPattern` attribute;
+    /// C's is RGGB (NDPluginColorConvert.cpp:43).
     pub bayer_pattern: NDBayerPattern,
     /// False color mode: 0=off, 1=Rainbow, 2=Iron. Nonzero is treated as enabled.
     pub false_color: i32,
@@ -1082,6 +1084,13 @@ impl NDPluginProcess for ColorConvertProcessor {
             let s = self.settings.lock();
             (s.color_mode_out, s.false_color, s.bayer_pattern)
         };
+        // C takes the pattern from the frame (:55-56) and uses only its two
+        // low bits (:245-246).
+        let bayer_pattern = array
+            .attributes
+            .get("BayerPattern")
+            .and_then(|a| a.value.as_i64())
+            .map_or(bayer_pattern, |v| NDBayerPattern::from_i32(v as i32 & 3));
 
         // C:540 — `if (!pArrayOut) pArrayOut = this->pNDArrayPool->copy(pArray, NULL, 1);`
         // Every arm that does not convert (same mode, unsupported pair, or a shape the
@@ -1583,6 +1592,42 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// C demosaics with the frame's BayerPattern attribute
+    /// (NDPluginColorConvert.cpp:55-56, :245-246).
+    #[test]
+    fn the_bayer_pattern_comes_from_the_frame() {
+        use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute};
+        let proc = ColorConvertProcessor::new(ColorConvertConfig {
+            target_mode: NDColorMode::RGB1,
+            bayer_pattern: NDBayerPattern::RGGB,
+            false_color: 0,
+        });
+        for pattern in [
+            NDBayerPattern::GBRG,
+            NDBayerPattern::GRBG,
+            NDBayerPattern::BGGR,
+        ] {
+            let mut arr = NDArray::with_data(
+                vec![NDDimension::new(4), NDDimension::new(4)],
+                NDDataBuffer::from_vec::<u8>((0..16).map(|i| i * 10).collect()),
+            );
+            set_color_mode_attr(&mut arr, NDColorMode::Bayer);
+            arr.attributes.add(NDAttribute::new_static(
+                "BayerPattern",
+                String::new(),
+                NDAttrSource::Driver,
+                NDAttrValue::Int32(pattern as i32),
+            ));
+            let want = bayer_to_rgb1(&pool(), &arr, pattern).unwrap().unwrap();
+            let r = proc.process_array(&Arc::new(arr), &pool());
+            assert_eq!(
+                r.output_arrays[0].data().as_slice::<u8>(),
+                want.data().as_slice::<u8>(),
+                "{pattern:?}"
+            );
         }
     }
 

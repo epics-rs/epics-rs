@@ -201,6 +201,28 @@ fn magick_format(path: &Path) -> Option<ImageFormat> {
     })
 }
 
+/// GraphicsMagick's PNG deflate level and row filter, both from the
+/// quality; CompressType plays no part (png.c:6919-6977). Below quality 10
+/// C deflates Huffman-only at level 2, which the encoder does not offer:
+/// plain level 2 there, the same pixels in a different size.
+fn png_settings(quality: u8, color: image::ColorType) -> (PngCompression, PngFilter) {
+    let compression = PngCompression::Level(if quality > 9 {
+        (quality / 10).min(9)
+    } else {
+        2
+    });
+    let filter = match quality % 10 {
+        0 => PngFilter::NoFilter,
+        1 => PngFilter::Sub,
+        2 => PngFilter::Up,
+        3 => PngFilter::Avg,
+        4 => PngFilter::Paeth,
+        5 if !color.has_color() || quality < 50 => PngFilter::NoFilter,
+        _ => PngFilter::Adaptive,
+    };
+    (compression, filter)
+}
+
 /// GraphicsMagick's quantum of each element: `ConstituteImage` scales the
 /// storage type NDFileMagick picks (NDFileMagick.cpp:47-67) onto
 /// 0..=MaxRGB (constitute.c:466-509), MaxRGB being `u32::MAX` at the
@@ -292,18 +314,11 @@ impl NDFileWriter for MagickWriter {
                 image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, self.cfg.quality),
             ),
             ImageFormat::Png => {
-                // PNG: map the GraphicsMagick compression type onto the PNG
-                // deflate compression level. Zip/BZip → best, None → uncompressed,
-                // everything else → the encoder default.
-                let compression = match self.cfg.compress_type {
-                    MagickCompression::None => PngCompression::Uncompressed,
-                    MagickCompression::Zip | MagickCompression::BZip => PngCompression::Best,
-                    _ => PngCompression::default(),
-                };
+                let (compression, filter) = png_settings(self.cfg.quality, img.color());
                 img.write_with_encoder(image::codecs::png::PngEncoder::new_with_quality(
                     &mut buf,
                     compression,
-                    PngFilter::Adaptive,
+                    filter,
                 ))
             }
             // GraphicsMagick's CompressionType does not map onto these
@@ -893,46 +908,66 @@ mod tests {
         }
     }
 
+    /// The zlib stream of a PNG and the filter type of each of its rows.
+    fn png_stream(bytes: &[u8], row_bytes: usize) -> (u8, Vec<u8>) {
+        let mut idat = Vec::new();
+        let mut at = 8;
+        while at + 8 <= bytes.len() {
+            let len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            if &bytes[at + 4..at + 8] == b"IDAT" {
+                idat.extend_from_slice(&bytes[at + 8..at + 8 + len]);
+            }
+            at += 12 + len;
+        }
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(&idat[..]), &mut raw)
+            .unwrap();
+        // FLEVEL, the top two bits of the zlib FLG byte: 3 for level 7-9.
+        let flevel = idat[1] >> 6;
+        (flevel, raw.chunks(row_bytes + 1).map(|r| r[0]).collect())
+    }
+
+    /// GraphicsMagick's PNG takes its deflate level and row filter from
+    /// Quality, `min(quality / 10, 9)` and `quality % 10`, and ignores
+    /// CompressType (png.c:6919-6977). The template's Quality 100 and
+    /// CompressType None give level 9 and unfiltered rows.
     #[test]
-    fn test_compress_type_applied_to_png() {
-        // None vs Best compression must produce different PNG file sizes for
-        // compressible data — proving the param is not discarded.
+    fn png_compression_follows_quality_not_compress_type() {
+        let (w, h) = (64, 64);
         let mut arr = NDArray::new(
-            vec![NDDimension::new(64), NDDimension::new(64)],
+            vec![NDDimension::new(w), NDDimension::new(h)],
             NDDataType::UInt8,
         );
         if let NDDataViewMut::U8(v) = arr.data_mut().view_mut() {
-            for x in v.iter_mut() {
-                *x = 128; // uniform → highly compressible
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = (i % w + i / w) as u8;
             }
         }
-
-        let path_none = temp_path("png");
-        let mut w_none = MagickWriter::new();
-        w_none.set_compress_type(0); // None
-        w_none
-            .open_file(&path_none, NDFileOpenMode::WRITE, &arr)
-            .unwrap();
-        w_none.write_file(&Arc::new(arr.clone())).unwrap();
-        w_none.close_file().unwrap();
-
-        let path_zip = temp_path("png");
-        let mut w_zip = MagickWriter::new();
-        w_zip.set_compress_type(7); // Zip
-        w_zip
-            .open_file(&path_zip, NDFileOpenMode::WRITE, &arr)
-            .unwrap();
-        w_zip.write_file(&Arc::new(arr)).unwrap();
-        w_zip.close_file().unwrap();
-
-        let size_none = std::fs::metadata(&path_none).unwrap().len();
-        let size_zip = std::fs::metadata(&path_zip).unwrap().len();
-        assert!(
-            size_zip < size_none,
-            "Zip ({size_zip}) should be smaller than None ({size_none})"
-        );
-
-        std::fs::remove_file(&path_none).ok();
-        std::fs::remove_file(&path_zip).ok();
+        let write = |quality: u8, compress_type: i32| {
+            let path = temp_path("png");
+            let mut writer = MagickWriter::new();
+            writer.set_quality(quality);
+            writer.set_compress_type(compress_type);
+            writer
+                .open_file(&path, NDFileOpenMode::WRITE, &arr)
+                .unwrap();
+            writer.write_file(&Arc::new(arr.clone())).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).ok();
+            bytes
+        };
+        let none = write(100, 0);
+        assert_eq!(none, write(100, 7), "CompressType changes nothing");
+        assert!(none.len() < w * h / 2, "compressed: {} bytes", none.len());
+        let (flevel, filters) = png_stream(&none, w);
+        assert_eq!(flevel, 3);
+        assert!(filters.iter().all(|&f| f == 0), "{filters:?}");
+        for (quality, filter) in [(91, 1), (92, 2), (93, 3), (94, 4), (95, 0)] {
+            let (_, filters) = png_stream(&write(quality, 0), w);
+            assert!(
+                filters.iter().all(|&f| f == filter),
+                "q{quality}: {filters:?}"
+            );
+        }
     }
 }

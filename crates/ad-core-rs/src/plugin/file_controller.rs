@@ -3930,6 +3930,26 @@ mod tests {
         std::thread::spawn(move || capture_write(&port, 0))
     }
 
+    /// Wait, while a held writer call has the port lock let go, until the
+    /// other thread's lock section has run: it holds the lock, or `ran`
+    /// shows its effect, in which case the lock comes back held.
+    fn until_its_section<'a>(
+        port: &'a SharedPort,
+        what: &str,
+        ran: impl Fn(&FilePluginController<HeldWriter>) -> bool,
+    ) -> Option<MutexGuard<'a, FilePluginController<HeldWriter>>> {
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        loop {
+            match port.try_lock() {
+                None => return None,
+                Some(c) if ran(&c) => return Some(c),
+                Some(_) => {}
+            }
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// A frame that comes in while a stop's close has the port lock released
     /// finds the capture ended: it opens no second file and writes nothing.
     #[test]
@@ -3940,9 +3960,11 @@ mod tests {
         let stop = spawn_stop(&port);
         gate.meet();
         let frame = spawn_frame(&port, 1);
-        // Give a frame that wrongly opens a file time to start waiting on the
-        // writer the close holds.
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        // A frame that wrongly opens a file waits on the writer the close
+        // holds, with the port lock.
+        drop(until_its_section(&port, "the frame never ran", |c| {
+            c.latest_array.as_ref().is_some_and(|a| a.unique_id == 1)
+        }));
         gate.meet();
         stop.join().unwrap();
         let r = frame.join().unwrap();
@@ -3964,12 +3986,22 @@ mod tests {
         let frame = spawn_frame(&port, 1);
         gate.meet();
         let stop = spawn_stop(&port);
-        std::thread::sleep(std::time::Duration::from_millis(200));
         // Held if free, so a frame that retakes the port lock between its open
         // and its write does so behind the stop's close.
-        let held = port.try_lock_for(std::time::Duration::from_millis(100));
+        let held = until_its_section(&port, "the stop never ran", |c| !c.capture_active);
         gate.meet();
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        if held.is_some() {
+            let deadline =
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while log.lock().len() < 2 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "neither the write nor the close followed the open: {:?}",
+                    *log.lock()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
         drop(held);
         let r = frame.join().unwrap();
         let out = stop.join().unwrap();
@@ -4196,11 +4228,14 @@ mod tests {
         port.lock().writer.lock().hold_close = Some(gate.clone());
         let frame = spawn_close_attr(&port);
         gate.meet();
+        let ended = port.lock().file_base.capture_id();
         let start = {
             let port = Arc::clone(&port);
             std::thread::spawn(move || capture_write(&port, 1))
         };
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(until_its_section(&port, "the start never ran", |c| {
+            c.file_base.capture_id() != ended
+        }));
         gate.meet();
         start.join().unwrap();
         frame.join().unwrap();
@@ -4265,7 +4300,9 @@ mod tests {
         let frame = spawn_frame(&port, 1);
         gate.meet();
         let stop = spawn_stop(&port);
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(until_its_section(&port, "the stop never ran", |c| {
+            !c.capture_active
+        }));
         gate.meet();
         stop.join().unwrap();
         frame.join().unwrap();
@@ -4432,7 +4469,9 @@ mod tests {
         };
         gate.meet();
         let stop = spawn_stop(&port);
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(until_its_section(&port, "the stop never ran", |c| {
+            !c.capture_active
+        }));
         gate.meet();
         stop.join().unwrap();
         frame.join().unwrap();

@@ -492,26 +492,31 @@ impl NDPluginProcess for ROIStatProcessor {
         let array_size_x = dims[0];
         let supported = ndims == 1 || ndims == 2;
 
-        // C clamps the geometry under the port lock, releases it
-        // (NDPluginROIStat.cpp:267) and only then runs the per-ROI statistics.
-        // Those per-pixel loops are the whole reason the callback pool exists,
-        // so the guard covers reading `rois` and writing the results back, and
-        // nothing in between.
-        let rois: Vec<ROIStatROI> = self.state.lock().rois.clone();
-
-        // Clamp each enabled ROI's geometry to the array bounds (C clamp
-        // loop). `None` for disabled ROIs or unsupported ranks — those keep
-        // zero stats and skip the geometry write-back.
-        let clamped: Vec<Option<([usize; 2], [usize; 2])>> = rois
-            .iter()
-            .map(|roi| {
-                if roi.enabled && supported {
-                    Self::clamp_roi_geometry(roi, ndims, dims)
-                } else {
-                    None
-                }
-            })
-            .collect();
+        // C reads each used ROI's geometry from the parameter library, clamps
+        // it and stores the clamp back before it unlocks (NDPluginROIStat.cpp:
+        // 228-261). `state.rois` is this plugin's copy of those params, so the
+        // clamp lands there and the next frame starts from it. The per-ROI
+        // statistics then run without the lock, on this frame's copy.
+        // `None` for disabled ROIs or unsupported ranks: those keep zero
+        // stats and skip the geometry write-back.
+        let (rois, clamped): (Vec<ROIStatROI>, Vec<Option<([usize; 2], [usize; 2])>>) = {
+            let mut state = self.state.lock();
+            state
+                .rois
+                .iter_mut()
+                .map(|roi| {
+                    let clamp = if roi.enabled && supported {
+                        Self::clamp_roi_geometry(roi, ndims, dims)
+                    } else {
+                        None
+                    };
+                    if let Some((offset, size)) = clamp {
+                        (roi.offset, roi.size) = (offset, size);
+                    }
+                    (roi.clone(), clamp)
+                })
+                .unzip()
+        };
 
         let serial_results = || -> Vec<ROIStatResult> {
             rois.iter()
@@ -610,7 +615,10 @@ impl NDPluginProcess for ROIStatProcessor {
                 addr,
                 if ndims >= 2 { dims[1] as i32 } else { 0 },
             ));
-            if let Some((offset, size)) = clamped[i] {
+            // The geometry posted is the params' as they stand now: the clamp,
+            // or a write that landed during the frame, which C keeps too.
+            if clamped[i].is_some() {
+                let ROIStatROI { offset, size, .. } = state.rois[i];
                 if ndims >= 1 {
                     updates.push(ParamUpdate::int32_addr(p.dim0_min, addr, offset[0] as i32));
                     updates.push(ParamUpdate::int32_addr(p.dim0_size, addr, size[0] as i32));
@@ -1224,6 +1232,37 @@ mod tests {
         assert_eq!((stats(0), stats(1)[3]), ([0.0; 5], 4.0), "Reset ROI 0");
         port.write_int32_blocking(p.reset_all, 0, 1).unwrap();
         assert_eq!(stats(1), [0.0; 5], "ResetAll");
+    }
+
+    /// C reads the geometry back from the params it clamped on the previous
+    /// frame (NDPluginROIStat.cpp:235-261), so a clamp persists when the
+    /// frame grows again.
+    #[test]
+    fn clamped_geometry_persists_into_a_larger_frame() {
+        let (handle, p, _jh) = two_roi_runtime("RS_STICKY");
+        let port = handle.port_runtime().port_handle();
+        for (reason, value) in [
+            (p.use_, 1),
+            (p.dim0_min, 10),
+            (p.dim0_size, 2),
+            (p.dim1_size, 1),
+        ] {
+            port.write_int32_blocking(reason, 0, value).unwrap();
+        }
+        port.write_int32_blocking(handle.plugin_params.enable_callbacks, 0, 1)
+            .unwrap();
+        assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+        let readback = || {
+            (
+                port.read_int32_blocking(p.dim0_min, 0).unwrap(),
+                port.read_int32_blocking(p.dim0_size, 0).unwrap(),
+                port.read_float64_blocking(p.total, 0).unwrap(),
+            )
+        };
+        publish_and_wait(&handle, &make_2d_array(4, 4, |x, _| x as f64));
+        assert_eq!(readback(), (3, 1, 3.0), "4x4 frame");
+        publish_and_wait(&handle, &make_2d_array(16, 4, |x, _| x as f64));
+        assert_eq!(readback(), (3, 1, 3.0), "16x4 frame keeps the clamp");
     }
 
     /// C hands every frame on, whatever its rank (NDPluginROIStat.cpp:323).

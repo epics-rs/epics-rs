@@ -525,6 +525,13 @@ impl OpenFile {
 
     /// C `writeFile` (NDFileNetCDF.cpp:335-487): one record per frame.
     fn append(&mut self, array: &NDArray, attrs: &FileAttributes) -> ADResult<()> {
+        // The base passes a frame whose x and y size and element width match
+        // (NDPluginFile.cpp:665-705). C then writes it as a hyperslab of its
+        // own extent (NDFileNetCDF.cpp:364-369): a smaller frame leaves fill
+        // values in its record, one of another rank sets count[] for its own
+        // rank, not the variable's, and one of another type the same width
+        // (UInt16 after Int16) goes through the same nc_put_vara_short
+        // (:391-395). Here the frame is refused instead.
         if array.data().data_type() != self.data_type
             || !array
                 .dims
@@ -1289,6 +1296,38 @@ mod tests {
                 .read_raw::<i32>()
                 .unwrap(),
             vec![42, 0, 43]
+        );
+        drop(file);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A frame of another shape or type than the open one is refused, where
+    /// C writes it as a hyperslab of its own extent.
+    #[test]
+    fn a_frame_unlike_the_open_one_is_refused() {
+        let path = temp_path("nc_reshaped");
+        let mut writer = NetcdfWriter::new();
+        let first = Arc::new(make_u8(&[2, 2, 2], |i| i as u8));
+        writer
+            .open_file(
+                &path,
+                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                &first,
+            )
+            .unwrap();
+        writer.write_file(&first).unwrap();
+        let int8 = NDArray::new(
+            (0..3).map(|_| NDDimension::new(2)).collect(),
+            NDDataType::Int8,
+        );
+        for refused in [make_u8(&[2, 2, 1], |_| 9), make_u8(&[2, 2], |_| 9), int8] {
+            assert!(writer.write_file(&Arc::new(refused)).is_err());
+        }
+        writer.close_file().unwrap();
+        let file = H5File::open(&path).unwrap();
+        assert_eq!(
+            file.dataset(VAR_NAME).unwrap().shape().unwrap(),
+            [1, 2, 2, 2]
         );
         drop(file);
         std::fs::remove_file(&path).ok();

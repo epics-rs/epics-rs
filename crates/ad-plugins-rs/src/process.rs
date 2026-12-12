@@ -267,12 +267,12 @@ impl ProcessState {
         array: &NDArray,
         out_type: NDDataType,
     ) -> Option<AutoArmed> {
-        let n = array.data().len();
-        if n == 0 {
-            return None;
-        }
-        let mut min_val = f64::MAX;
-        let mut max_val = f64::MIN;
+        // An empty frame arms from C's 0 and 1 (NDPluginProcess.cpp:157-163).
+        let (mut min_val, mut max_val) = if array.data().is_empty() {
+            (0.0, 1.0)
+        } else {
+            (f64::MAX, f64::MIN)
+        };
         ad_core_rs::with_buffer!(array.data(), |v| {
             for &e in v.iter() {
                 let v = ad_core_rs::pixel_cast::PixelCast::to_f64(e);
@@ -285,6 +285,8 @@ impl ProcessState {
             }
         });
         let range = max_val - min_val;
+        // A constant frame makes C divide by zero and arm scale = inf
+        // (NDPluginProcess.cpp:241); it arms nothing here (C bug not copied).
         if range > 0.0 {
             let max_scale = 2.0f64.powi(out_type.element_size() as i32 * 8) - 1.0;
             self.config.scale = max_scale / range;
@@ -1748,6 +1750,29 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(out.data().as_slice::<u8>().unwrap(), &[254; 20]);
+    }
+
+    /// An empty frame arms auto offset/scale from C's min 0 and max 1
+    /// (NDPluginProcess.cpp:157-163, 238-249); a constant one, where C
+    /// divides by zero, arms nothing.
+    #[test]
+    fn auto_offset_scale_of_an_empty_and_a_constant_frame() {
+        let mut state = ProcessState::new(ProcessConfig::default());
+        let empty = NDArray::new(vec![NDDimension::new(0)], NDDataType::UInt8);
+        assert_eq!(
+            state.auto_offset_scale(&empty, NDDataType::UInt8),
+            Some(AutoArmed {
+                scale: 255.0,
+                offset: -0.0,
+                high_clip_thresh: 255.0
+            })
+        );
+        let mut state = ProcessState::new(ProcessConfig::default());
+        assert_eq!(
+            state.auto_offset_scale(&make_array(&[7, 7]), NDDataType::UInt8),
+            None
+        );
+        assert!(!state.config.enable_offset_scale);
     }
 
     // --- ProcessProcessor tests ---

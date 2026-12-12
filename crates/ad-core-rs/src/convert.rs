@@ -518,8 +518,14 @@ pub fn output_dims(src: &NDArray, dims_out: &[NDDimension]) -> ADResult<Vec<NDDi
                 i, d.size, bin,
             )));
         }
-        // Validate that offset + size fits within source dimension
-        if d.offset + d.size > src.dims[i].size {
+        // Validate that offset + size fits within source dimension. C has no
+        // such check and reads past the input (NDArrayPool.cpp:632-645); the
+        // sum is checked so a wrapped offset (a driver's -1 as size_t) fails
+        // here too.
+        if d.offset
+            .checked_add(d.size)
+            .is_none_or(|end| end > src.dims[i].size)
+        {
             return Err(ADError::InvalidDimensions(format!(
                 "convert: dims_out[{}] offset {} + size {} > src dim size {}",
                 i, d.offset, d.size, src.dims[i].size,
@@ -540,8 +546,8 @@ pub fn output_dims(src: &NDArray, dims_out: &[NDDimension]) -> ADResult<Vec<NDDi
         let bin = dims_out[i].binning.max(1);
         out_dims.push(NDDimension {
             size: out_sizes[i],
-            offset: src.dims[i].offset + dims_out[i].offset,
-            binning: src.dims[i].binning * bin,
+            offset: src.dims[i].offset.wrapping_add(dims_out[i].offset),
+            binning: src.dims[i].binning.wrapping_mul(bin),
             reverse: dims_out[i].reverse ^ src.dims[i].reverse,
         });
     }
@@ -682,6 +688,27 @@ pub fn convert_dims_into(
 #[cfg(test)]
 mod tests {
     use super::CCast;
+
+    /// An offset near `usize::MAX`, a driver's -1 cast to size_t, is out of
+    /// the source and fails the convert; `offset + size` must not wrap past
+    /// the bounds check into the row loop.
+    #[test]
+    fn a_wrapped_offset_fails_the_convert() {
+        use crate::ndarray::{NDArray, NDDataBuffer, NDDataType, NDDimension};
+        for sizes in [[0, 0], [4, 4]] {
+            let n = sizes[0] * sizes[1];
+            let src = NDArray::with_data(
+                sizes.iter().map(|&s| NDDimension::new(s)).collect(),
+                NDDataBuffer::from_vec(vec![0u16; n]),
+            );
+            let mut dims_out = vec![NDDimension::new(1), NDDimension::new(1)];
+            for d in &mut dims_out {
+                d.offset = usize::MAX;
+            }
+            let mut out = NDDataBuffer::zeros(NDDataType::UInt16, 0);
+            assert!(super::convert_dims_into(&src, &dims_out, &mut out).is_err());
+        }
+    }
 
     #[test]
     fn a_frame_with_no_dimensions_fails_the_convert() {

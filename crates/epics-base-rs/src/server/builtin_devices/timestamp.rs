@@ -28,7 +28,6 @@
 //! narrow divergence for an uncommon edit.
 
 use crate::types::WallTime;
-use std::time::SystemTime;
 
 use crate::error::{CaError, CaResult};
 use crate::server::device_support::{
@@ -37,8 +36,6 @@ use crate::server::device_support::{
 use crate::server::recgbl::get_time_stamp;
 use crate::server::record::{ProcessContext, Record};
 use crate::types::EpicsValue;
-
-use chrono::{DateTime, Local};
 
 /// Seconds from the Unix epoch (1970-01-01) to the EPICS epoch
 /// (1990-01-01), matching C `epicsTimeStamp::secPastEpoch`.
@@ -144,22 +141,406 @@ fn frac_format_find(fmt: &str) -> (&str, Option<u32>, Option<&str>) {
     (fmt, None, None)
 }
 
-/// Format the ANSI-strftime `prefix` against `dt` in local time.
-///
-/// C `epicsTimeToStrftime` feeds the prefix to the OS `strftime`
-/// (`epicsTime_localtime` → `localtime_r`, i.e. LOCAL wall-clock). chrono's
-/// `format` covers the common conversion specifiers; on one it cannot parse
-/// (a locale-dependent `%c`/`%x`/`%X` or an unsupported specifier) chrono
-/// yields an error item whose `to_string()` would panic, so this emits the
-/// prefix verbatim instead — a narrow, panic-free divergence from C's
-/// locale/platform-defined `strftime` for those exotic specifiers.
-fn format_strftime_prefix(prefix: &str, dt: &DateTime<Local>) -> String {
-    use chrono::format::{Item, StrftimeItems};
-    let items: Vec<Item> = StrftimeItems::new(prefix).collect();
-    if items.iter().any(|it| matches!(it, Item::Error)) {
-        return prefix.to_string();
+/// The `<time.h>` calls `epicsTimeToStrftime` makes: C formats the prefix
+/// with the platform's own `strftime` on `epicsTime_localtime`'s `tm`
+/// (epicsTime.cpp:200-203, osdTime.cpp), so every conversion, `%Z`'s zone
+/// name included, is the platform's; on Windows only `%c`, `%x`, `%X` and
+/// `%Z` are (see `strftime_into`).
+mod ctime {
+    use std::ffi::{CStr, c_char};
+
+    #[cfg(unix)]
+    pub type Tm = libc::tm;
+
+    /// The Windows CRTs' `struct tm`.
+    #[cfg(windows)]
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct Tm {
+        tm_sec: std::ffi::c_int,
+        tm_min: std::ffi::c_int,
+        tm_hour: std::ffi::c_int,
+        tm_mday: std::ffi::c_int,
+        tm_mon: std::ffi::c_int,
+        tm_year: std::ffi::c_int,
+        tm_wday: std::ffi::c_int,
+        tm_yday: std::ffi::c_int,
+        tm_isdst: std::ffi::c_int,
     }
-    dt.format_with_items(items.into_iter()).to_string()
+
+    // Declared here: the libc crate has no `strftime` for newlib (RTEMS),
+    // and this crate links no libc crate on Windows.
+    unsafe extern "C" {
+        fn strftime(s: *mut c_char, max: usize, format: *const c_char, tm: *const Tm) -> usize;
+    }
+
+    #[cfg(windows)]
+    unsafe extern "C" {
+        #[link_name = "_localtime64_s"]
+        fn localtime_s(tm: *mut Tm, time: *const i64) -> i32;
+    }
+
+    /// `localtime_r` (`localtime_s` on Windows); all fields 0 where it
+    /// fails, which C leaves uninitialised.
+    pub fn localtime(t: i64) -> Tm {
+        #[cfg(unix)]
+        {
+            let t = t as libc::time_t;
+            // SAFETY: `tm` is integers plus, on some systems, a `tm_zone`
+            // pointer, for which null is valid.
+            let mut tm: Tm = unsafe { std::mem::zeroed() };
+            // SAFETY: both pointers are to live locals.
+            unsafe { libc::localtime_r(&t, &mut tm) };
+            tm
+        }
+        #[cfg(windows)]
+        {
+            let mut tm = Tm::default();
+            // SAFETY: both pointers are to live locals.
+            unsafe { localtime_s(&mut tm, &t) };
+            tm
+        }
+    }
+
+    /// `strftime` of `tm`, the local time of `t`, into `max` bytes appended
+    /// to `out`: nothing when the result and its NUL do not fit. Returns the
+    /// bytes appended.
+    pub fn strftime_into(out: &mut Vec<u8>, max: usize, format: &CStr, tm: &Tm, t: i64) -> usize {
+        // C bug not copied: UCRT's strftime calls the invalid parameter
+        // handler on a conversion it does not know, and C's
+        // epicsTimeToStrftime (epicsTime.cpp:203) leaves the default one,
+        // which ends the IOC; msvcrt.dll, which windows-gnu links, knows no
+        // C99 conversion. Windows reads the format by glibc's rules instead.
+        #[cfg(windows)]
+        {
+            let Some(text) = glibc::strftime(format.to_bytes(), max, tm, t, &|conversion| {
+                crt_text(conversion, tm)
+            }) else {
+                return 0;
+            };
+            out.extend_from_slice(&text);
+            text.len()
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = t;
+            let start = out.len();
+            out.resize(start + max, 0);
+            // SAFETY: `format` is NUL-terminated and `out` holds the `max`
+            // bytes strftime may write from `start`.
+            let n = unsafe { strftime(out[start..].as_mut_ptr().cast(), max, format.as_ptr(), tm) };
+            out.truncate(start + n);
+            n
+        }
+    }
+
+    /// The CRT's own `%c`, `%x`, `%X` or `%Z`, which is the platform's text.
+    #[cfg(windows)]
+    fn crt_text(conversion: u8, tm: &Tm) -> Vec<u8> {
+        let format = [b'%', conversion, 0];
+        let mut text = vec![0u8; 256];
+        // SAFETY: `format` is NUL-terminated and `text` holds the bytes
+        // strftime may write.
+        let n = unsafe {
+            strftime(
+                text.as_mut_ptr().cast(),
+                text.len(),
+                format.as_ptr().cast(),
+                tm,
+            )
+        };
+        text.truncate(n);
+        text
+    }
+
+    /// The Linux tests hold it against glibc's own strftime.
+    #[cfg(any(windows, all(test, target_os = "linux", target_env = "gnu")))]
+    pub(super) mod glibc {
+        use super::Tm;
+
+        const WEEKDAYS: [&str; 7] = [
+            "Sunday",
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+        ];
+        const MONTHS: [&str; 12] = [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ];
+
+        /// The conversions glibc takes after an E or after an O modifier; in
+        /// the C locale they print as without it.
+        const E_MODIFIED: &[u8] = b"%CPRTXYZcnprstuxyz";
+        const O_MODIFIED: &[u8] = b"%BCGHIMPRSTUVWZbdeghjklmnprstuwyz";
+
+        /// glibc's strftime (strftime_l.c) in the C locale, with `%c`, `%x`,
+        /// `%X` and `%Z` from `platform`: `None` when the result and its NUL
+        /// do not fit `max`, or for a conversion glibc does not define, which
+        /// it prints as written.
+        pub(crate) fn strftime(
+            format: &[u8],
+            max: usize,
+            tm: &Tm,
+            t: i64,
+            platform: &dyn Fn(u8) -> Vec<u8>,
+        ) -> Option<Vec<u8>> {
+            let mut out = Out {
+                text: Vec::new(),
+                max,
+            };
+            let mut rest = format;
+            while let Some(at) = rest.iter().position(|&b| b == b'%') {
+                out.push(&rest[..at])?;
+                let (spec, tail) = Spec::parse(&rest[at + 1..])?;
+                spec.write(&mut out, tm, t, platform)?;
+                rest = tail;
+            }
+            out.push(rest)?;
+            Some(out.text)
+        }
+
+        struct Out {
+            text: Vec<u8>,
+            max: usize,
+        }
+
+        impl Out {
+            fn push(&mut self, bytes: &[u8]) -> Option<()> {
+                self.room(bytes.len())?;
+                self.text.extend_from_slice(bytes);
+                Some(())
+            }
+
+            fn fill(&mut self, n: usize, byte: u8) -> Option<()> {
+                self.room(n)?;
+                self.text.resize(self.text.len() + n, byte);
+                Some(())
+            }
+
+            fn room(&self, n: usize) -> Option<()> {
+                (self.text.len().checked_add(n)? < self.max).then_some(())
+            }
+        }
+
+        /// One conversion: glibc's flags (`pad` is `_`, `-`, `0` or 0), field
+        /// width and conversion character.
+        #[derive(Clone, Copy)]
+        struct Spec {
+            pad: u8,
+            upcase: bool,
+            change_case: bool,
+            width: Option<usize>,
+            conversion: u8,
+        }
+
+        impl Spec {
+            fn parse(spec: &[u8]) -> Option<(Spec, &[u8])> {
+                let mut parsed = Spec {
+                    pad: 0,
+                    upcase: false,
+                    change_case: false,
+                    width: None,
+                    conversion: 0,
+                };
+                let mut rest = spec;
+                loop {
+                    match rest.first()? {
+                        b'_' | b'-' | b'0' => parsed.pad = rest[0],
+                        b'^' => parsed.upcase = true,
+                        b'#' => parsed.change_case = true,
+                        _ => break,
+                    }
+                    rest = &rest[1..];
+                }
+                while let [digit @ b'0'..=b'9', tail @ ..] = rest {
+                    let width = parsed.width.unwrap_or(0).saturating_mul(10);
+                    parsed.width = Some(width.saturating_add(usize::from(digit - b'0')));
+                    rest = tail;
+                }
+                let modified: Option<&[u8]> = match rest.first()? {
+                    b'E' => Some(E_MODIFIED),
+                    b'O' => Some(O_MODIFIED),
+                    _ => None,
+                };
+                if modified.is_some() {
+                    rest = &rest[1..];
+                }
+                let (&conversion, tail) = rest.split_first()?;
+                if modified.is_some_and(|takes| !takes.contains(&conversion)) {
+                    return None;
+                }
+                parsed.conversion = conversion;
+                Some((parsed, tail))
+            }
+
+            fn write(
+                &self,
+                out: &mut Out,
+                tm: &Tm,
+                t: i64,
+                platform: &dyn Fn(u8) -> Vec<u8>,
+            ) -> Option<()> {
+                let year = i64::from(tm.tm_year) + 1900;
+                let hour12 = i64::from((tm.tm_hour + 11) % 12 + 1);
+                let wday = i64::from(tm.tm_wday);
+                let yday = i64::from(tm.tm_yday);
+                let weekday = WEEKDAYS[tm.tm_wday as usize].as_bytes();
+                let month = MONTHS[tm.tm_mon as usize].as_bytes();
+                let named = self.upcase || self.change_case;
+                let subformat = |format: &[u8]| strftime(format, usize::MAX, tm, t, platform);
+                match self.conversion {
+                    b'%' => self.text(out, b"%", false, false),
+                    b'n' => self.text(out, b"\n", false, false),
+                    b't' => self.text(out, b"\t", false, false),
+                    b'a' => self.text(out, &weekday[..3], false, named),
+                    b'A' => self.text(out, weekday, false, named),
+                    b'b' | b'h' => self.text(out, &month[..3], false, named),
+                    b'B' => self.text(out, month, false, named),
+                    b'p' | b'P' => {
+                        let ampm: &[u8] = if tm.tm_hour < 12 { b"AM" } else { b"PM" };
+                        let lower = self.change_case || self.conversion == b'P';
+                        self.text(out, ampm, lower, self.upcase)
+                    }
+                    b'Z' => self.text(out, &platform(b'Z'), self.change_case, self.upcase),
+                    b'c' | b'x' | b'X' => {
+                        self.text(out, &platform(self.conversion), false, self.upcase)
+                    }
+                    b'D' => self.text(out, &subformat(b"%m/%d/%y")?, false, self.upcase),
+                    b'F' => self.text(out, &subformat(b"%Y-%m-%d")?, false, self.upcase),
+                    b'r' => self.text(out, &subformat(b"%I:%M:%S %p")?, false, self.upcase),
+                    b'R' => self.text(out, &subformat(b"%H:%M")?, false, self.upcase),
+                    b'T' => self.text(out, &subformat(b"%H:%M:%S")?, false, self.upcase),
+                    b'C' => self.number(out, 2, year / 100, false),
+                    b'd' => self.number(out, 2, i64::from(tm.tm_mday), false),
+                    b'e' => self.number(out, 2, i64::from(tm.tm_mday), true),
+                    b'H' => self.number(out, 2, i64::from(tm.tm_hour), false),
+                    b'I' => self.number(out, 2, hour12, false),
+                    b'j' => self.number(out, 3, yday + 1, false),
+                    b'k' => self.number(out, 2, i64::from(tm.tm_hour), true),
+                    b'l' => self.number(out, 2, hour12, true),
+                    b'm' => self.number(out, 2, i64::from(tm.tm_mon) + 1, false),
+                    b'M' => self.number(out, 2, i64::from(tm.tm_min), false),
+                    b'S' => self.number(out, 2, i64::from(tm.tm_sec), false),
+                    // glibc pads %s to the width as text, not as a number.
+                    b's' => self.text(out, t.to_string().as_bytes(), false, false),
+                    b'u' => self.number(out, 1, (wday + 6) % 7 + 1, false),
+                    b'U' => self.number(out, 2, (yday - wday + 7) / 7, false),
+                    b'w' => self.number(out, 1, wday, false),
+                    b'W' => self.number(out, 2, (yday - (wday + 6) % 7 + 7) / 7, false),
+                    b'y' => self.number(out, 2, year % 100, false),
+                    b'Y' => self.number(out, 1, year, false),
+                    b'g' | b'G' | b'V' => {
+                        let (iso_year, days) = iso_week(year, yday, wday);
+                        match self.conversion {
+                            b'g' => self.number(out, 2, iso_year % 100, false),
+                            b'G' => self.number(out, 1, iso_year, false),
+                            _ => self.number(out, 2, days / 7 + 1, false),
+                        }
+                    }
+                    b'z' if tm.tm_isdst < 0 => Some(()),
+                    b'z' => {
+                        let offset = local_seconds(tm) - t;
+                        let sign: &[u8] = if offset < 0 { b"-" } else { b"+" };
+                        self.text(out, sign, false, false)?;
+                        let minutes = offset.abs() / 60;
+                        self.number(out, 4, minutes / 60 * 100 + minutes % 60, false)
+                    }
+                    _ => None,
+                }
+            }
+
+            /// glibc's `cpy`: `bytes` padded to the width, then cased.
+            fn text(&self, out: &mut Out, bytes: &[u8], lower: bool, upper: bool) -> Option<()> {
+                if let Some(padding) = self.width.and_then(|w| w.checked_sub(bytes.len())) {
+                    out.fill(padding, if self.pad == b'0' { b'0' } else { b' ' })?;
+                }
+                let start = out.text.len();
+                out.push(bytes)?;
+                if lower {
+                    out.text[start..].make_ascii_lowercase();
+                } else if upper {
+                    out.text[start..].make_ascii_uppercase();
+                }
+                Some(())
+            }
+
+            /// glibc's `DO_NUMBER` (`DO_NUMBER_SPACEPAD` when `spacepad`) of a
+            /// value that is never negative here.
+            fn number(
+                &self,
+                out: &mut Out,
+                digits: usize,
+                value: i64,
+                spacepad: bool,
+            ) -> Option<()> {
+                let mut spec = *self;
+                if spacepad && spec.pad != b'0' && spec.pad != b'-' {
+                    spec.pad = b'_';
+                }
+                let digits = digits.max(self.width.unwrap_or(0));
+                let text = value.to_string();
+                if spec.pad != b'-' {
+                    let padding = digits.saturating_sub(text.len());
+                    if padding > 0 && spec.pad == b'_' {
+                        out.fill(padding, b' ')?;
+                        spec.width = Some(spec.width.map_or(0, |w| w.saturating_sub(padding)));
+                    } else if padding > 0 {
+                        out.fill(padding, b'0')?;
+                        spec.width = Some(0);
+                    }
+                }
+                spec.text(out, text.as_bytes(), false, false)
+            }
+        }
+
+        /// glibc's `iso_week_days` and the ISO 8601 year it counts in.
+        fn iso_week(year: i64, yday: i64, wday: i64) -> (i64, i64) {
+            let days = |yday: i64| yday - (yday - wday + 382) % 7 + 3;
+            let length =
+                |year: i64| 365 + i64::from(year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
+            let this = days(yday);
+            if this < 0 {
+                (year - 1, days(yday + length(year - 1)))
+            } else {
+                let next = days(yday - length(year));
+                if next >= 0 {
+                    (year + 1, next)
+                } else {
+                    (year, this)
+                }
+            }
+        }
+
+        /// Days from 1970-01-01 to 1 January of `year`.
+        pub(crate) fn days_since_1970(year: i64) -> i64 {
+            let before = year - 1;
+            365 * (year - 1970) + before / 4 - before / 100 + before / 400 - 477
+        }
+
+        /// `tm` read as UTC, in seconds since 1970: minus the time it is of,
+        /// glibc's `tm_gmtoff`.
+        fn local_seconds(tm: &Tm) -> i64 {
+            let days = days_since_1970(i64::from(tm.tm_year) + 1900) + i64::from(tm.tm_yday);
+            days * 86_400
+                + i64::from(tm.tm_hour) * 3_600
+                + i64::from(tm.tm_min) * 60
+                + i64::from(tm.tm_sec)
+        }
+    }
 }
 
 /// Append `s` to `out` truncated so it occupies at most `buf_len_left - 1`
@@ -169,9 +550,9 @@ fn format_strftime_prefix(prefix: &str, dt: &DateTime<Local>) -> String {
 /// digit string), so a byte cut is also a char boundary. (The
 /// `<invalid format>` sentinel does NOT go through here — like C, it flows
 /// through the strftime step, which omits it whole rather than cutting it.)
-fn push_truncated(out: &mut String, s: &str, buf_len_left: usize) -> usize {
+fn push_truncated(out: &mut Vec<u8>, s: &str, buf_len_left: usize) -> usize {
     let n = s.len().min(buf_len_left.saturating_sub(1));
-    out.push_str(&s[..n]);
+    out.extend_from_slice(&s.as_bytes()[..n]);
     n
 }
 
@@ -202,10 +583,10 @@ pub fn epics_time_to_strftime(format: &str, ts: WallTime) -> String {
 /// at most `buf_length - 1` bytes.
 pub fn epics_time_to_strftime_in(buf_length: usize, format: &str, ts: WallTime) -> String {
     let (sec_past_epoch, nsec) = epics_time_parts(ts);
-    let mut out = String::new();
+    let mut out = Vec::new();
     // C `epicsTime.cpp:171`.
     if buf_length == 0 {
-        return out;
+        return String::new();
     }
     // `bufLenLeft` counts the NUL slot.
     let mut buf_len_left = buf_length;
@@ -214,11 +595,15 @@ pub fn epics_time_to_strftime_in(buf_length: usize, format: &str, ts: WallTime) 
     // literal sentinel.
     if sec_past_epoch == 0 && nsec == 0 {
         push_truncated(&mut out, "<undefined>", buf_len_left);
-        return out;
+        return String::from_utf8_lossy(&out).into_owned();
     }
 
-    let dt: DateTime<Local> = SystemTime::from(ts).into();
-    let mut rest = format;
+    // C `epicsTimeToTM` (epicsTime.cpp:295-312): the time_t of
+    // `secPastEpoch`, wrapped or not.
+    let t = i64::from(sec_past_epoch) + EPICS_EPOCH_OFFSET_SECS as i64;
+    let tm = ctime::localtime(t);
+    // C's format ends at its NUL.
+    let mut rest = format.split('\0').next().unwrap_or_default();
     // C `epicsTime.cpp:185`: `while (*pFmt != '\0' && bufLenLeft > 1)`.
     while !rest.is_empty() && buf_len_left > 1 {
         let (raw_prefix, mut frac, after) = frac_format_find(rest);
@@ -252,11 +637,11 @@ pub fn epics_time_to_strftime_in(buf_length: usize, format: &str, ts: WallTime) 
         // returns 0 and writes nothing — the whole field is omitted, never
         // cut mid-field.
         if !prefix.is_empty() {
-            let formatted = format_strftime_prefix(prefix, &dt);
-            if formatted.len() < buf_len_left {
-                out.push_str(&formatted);
-                buf_len_left -= formatted.len();
-            }
+            let mut c_prefix = [0u8; STRFTIME_PREFIX_BUF];
+            c_prefix[..prefix.len()].copy_from_slice(prefix.as_bytes());
+            let c_prefix = std::ffi::CStr::from_bytes_until_nul(&c_prefix)
+                .expect("a prefix is shorter than its buffer");
+            buf_len_left -= ctime::strftime_into(&mut out, buf_len_left, c_prefix, &tm, t);
         }
 
         // C `epicsTime.cpp:210-277`: fractional seconds.
@@ -296,7 +681,7 @@ pub fn epics_time_to_strftime_in(buf_length: usize, format: &str, ts: WallTime) 
         }
         rest = after.unwrap_or("");
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `Soft Timestamp` device support (`devTimestamp.c`), serving `ai` and
@@ -456,6 +841,146 @@ mod tests {
         WallTime::UNIX_EPOCH
             + Duration::from_secs(1_000_000_000)
             + Duration::from_nanos(250_000_000)
+    }
+
+    /// C formats the prefix with the platform's strftime
+    /// (epicsTime.cpp:202-203): `%Z` is the zone's name.
+    #[cfg(unix)]
+    #[test]
+    fn percent_z_is_the_zone_name() {
+        if own_process::rerun_with_env(&[("TZ", "KST-9")]) {
+            return;
+        }
+        assert_eq!(
+            epics_time_to_strftime("%H %Z", fixed_device_time()),
+            "10 KST"
+        );
+    }
+
+    /// glibc's modifiers, flags and widths, and the conversions it does not
+    /// know, which it prints as written; `%0f` is no fractional token.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn conversions_format_as_glibc_strftime_does() {
+        if own_process::rerun_with_env(&[("TZ", "KST-9")]) {
+            return;
+        }
+        let t = fixed_device_time();
+        assert_eq!(
+            epics_time_to_strftime_in(63, "%Ey %EY %Od %OH %^a %#Z %10Y", t),
+            "01 2001 09 10 SUN kst 0000002001"
+        );
+        assert_eq!(epics_time_to_strftime("%+ %q %v %0f", t), "%+ %q %v %0f");
+    }
+
+    /// Windows reads the format by glibc's rules, its CRT giving `%c`; a
+    /// conversion glibc does not define writes nothing, where C's CRT ends
+    /// the process.
+    #[cfg(windows)]
+    #[test]
+    fn windows_reads_the_format_by_glibc_s_rules() {
+        let t = fixed_device_time();
+        assert_eq!(
+            epics_time_to_strftime("%Y %#Y %% %3f", t),
+            "2001 2001 % 250"
+        );
+        assert_eq!(
+            epics_time_to_strftime("%Ey %C %-y %_5Y", t),
+            "01 20 1  2001"
+        );
+        assert_eq!(epics_time_to_strftime("%Y %q%3f", t), "250");
+        assert_eq!(epics_time_to_strftime("%Y %", t), "");
+        assert!(!epics_time_to_strftime("%c", t).is_empty());
+    }
+
+    /// The seq banner's format, every conversion glibc defines, and each
+    /// with glibc's flags, widths and modifiers print through Windows'
+    /// reading what glibc's strftime prints; one glibc prints as written
+    /// writes nothing.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn windows_strftime_prints_what_glibc_prints() {
+        let glibc = |format: &[u8], tm: &ctime::Tm| {
+            let format = std::ffi::CString::new(format).unwrap();
+            let mut text = Vec::new();
+            ctime::strftime_into(&mut text, 256, &format, tm, 0);
+            text
+        };
+        let first = EPICS_EPOCH_OFFSET_SECS as i64;
+        let mut times: Vec<i64> = (first..=first + i64::from(u32::MAX))
+            .step_by(3 * 86_400 + 3_607)
+            .collect();
+        // Around each 1 January, where %G, %g and %V turn.
+        for year in 1990..=2126 {
+            let new_year = ctime::glibc::days_since_1970(year) * 86_400;
+            times.extend((-7..=7).map(|day| new_year + day * 86_400 + 43_200));
+        }
+        let conversions = b"%ABCDFGHIMPRSTUVWXYZabcdeghjklmnprstuwxyz";
+        for (n, &t) in times.iter().enumerate() {
+            let tm = ctime::localtime(t);
+            let platform = |conversion| glibc(&[b'%', conversion], &tm);
+            let windows = |format: &[u8]| ctime::glibc::strftime(format, 256, &tm, t, &platform);
+            let banner = b"%a %b %e %H:%M:%S %Y";
+            assert_eq!(windows(banner), Some(glibc(banner, &tm)), "t {t}");
+            for &conversion in conversions {
+                let format = [b'%', conversion];
+                assert_eq!(
+                    windows(&format),
+                    Some(glibc(&format, &tm)),
+                    "t {t} %{}",
+                    conversion as char
+                );
+            }
+            if n % 400 != 0 {
+                continue;
+            }
+            for flags in ["", "_", "-", "0", "^", "#", "^#", "_^", "0-"] {
+                for width in ["", "1", "3", "12"] {
+                    for modifier in ["", "E", "O"] {
+                        for conversion in b'!'..=b'~' {
+                            let mut spec = format!("%{flags}{width}{modifier}").into_bytes();
+                            spec.push(conversion);
+                            let want = glibc(&spec, &tm);
+                            let shown = String::from_utf8_lossy(&spec).into_owned();
+                            match windows(&spec) {
+                                Some(got) => assert_eq!(got, want, "t {t} {shown}"),
+                                // As written, padded and cased.
+                                None => assert!(
+                                    want.to_ascii_lowercase()
+                                        .ends_with(&spec.to_ascii_lowercase()),
+                                    "t {t} {shown}"
+                                ),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let tm = ctime::localtime(first);
+        let platform = |conversion| glibc(&[b'%', conversion], &tm);
+        let text = glibc(b"%A %B", &tm);
+        let fits = |max| ctime::glibc::strftime(b"%A %B", max, &tm, first, &platform);
+        assert_eq!(fits(text.len()), None);
+        assert_eq!(fits(text.len() + 1), Some(text));
+    }
+
+    /// West of UTC by a half hour, with summer time.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn windows_strftime_prints_what_glibc_prints_west() {
+        if own_process::rerun_with_env(&[("TZ", "NST3:30NDT,M3.2.0,M11.1.0")]) {
+            return;
+        }
+        windows_strftime_prints_what_glibc_prints();
+    }
+
+    /// East of UTC by a half hour.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn windows_strftime_prints_what_glibc_prints_east() {
+        if own_process::rerun_with_env(&[("TZ", "IST-5:30")]) {
+            return;
+        }
+        windows_strftime_prints_what_glibc_prints();
     }
 
     /// C `read_ai`: `val = secPastEpoch + nsec*1e-9`. For Unix 1e9 + 0.25 s

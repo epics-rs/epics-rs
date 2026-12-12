@@ -403,7 +403,7 @@ impl NDPluginProcess for MagickFileProcessor {
         let out = ctrl.write_int32(reason, value, verdict, params);
         let kept = out.verdict.kept();
         if Some(reason) == self.quality_idx {
-            let q = kept.clamp(1, 100) as u8;
+            let q = kept.clamp(0, 100) as u8;
             self.settings.update(|s| s.quality = q);
         } else if Some(reason) == self.bit_depth_idx {
             self.settings.update(|s| s.bit_depth = kept as u32);
@@ -969,5 +969,50 @@ mod tests {
                 "q{quality}: {filters:?}"
             );
         }
+    }
+
+    /// The Quality record's range is 0 to 100 (NDFileMagick.template) and
+    /// C hands the value to GraphicsMagick as it is: Quality 0 writes PNG
+    /// rows unfiltered (png.c:6953-6965), where 1 would filter them Sub.
+    #[test]
+    fn quality_zero_reaches_the_writer() {
+        use ad_core_rs::plugin::runtime::{WritePort, WriteVerdict};
+        use asyn_rs::port::{PortDriverBase, PortFlags};
+        let mut base = PortDriverBase::new(
+            "magick_quality_zero",
+            1,
+            PortFlags::default(),
+            InterfaceMask::NONE,
+            InterfaceMask::NONE,
+        );
+        let mut proc = MagickFileProcessor::new();
+        proc.register_params(&mut base).unwrap();
+        proc.validate_int32(
+            proc.quality_idx.unwrap(),
+            0,
+            0,
+            WriteVerdict::Accept(0),
+            &mut WritePort::new(&mut base),
+        );
+        let w = 16;
+        let mut arr = NDArray::new(
+            vec![NDDimension::new(w), NDDimension::new(w)],
+            NDDataType::UInt8,
+        );
+        if let NDDataViewMut::U8(v) = arr.data_mut().view_mut() {
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = i as u8;
+            }
+        }
+        let writer = Arc::clone(&proc.ctrl.lock().writer);
+        let mut writer = writer.lock();
+        let path = temp_path("png");
+        writer
+            .open_file(&path, NDFileOpenMode::WRITE, &arr)
+            .unwrap();
+        writer.write_file(&Arc::new(arr)).unwrap();
+        let (_, filters) = png_stream(&std::fs::read(&path).unwrap(), w);
+        std::fs::remove_file(&path).ok();
+        assert!(filters.iter().all(|&f| f == 0), "{filters:?}");
     }
 }

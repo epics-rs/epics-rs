@@ -290,13 +290,9 @@ fn ndarray_to_pv_field(array: &Arc<NDArray>, layout: NtNdArrayLayout) -> PvField
         unique_id: array.unique_id,
         data_time_stamp,
         attribute,
-        alarm: NdAlarm {
-            severity: 0,
-            status: 0,
-            message: "NO_ALARM".into(),
-        },
         time_stamp,
         // `fromArray` never writes these (ntndArrayConverter.cpp:221-233).
+        alarm: NdAlarm::default(),
         descriptor: String::new(),
         display: NdDisplay::default(),
     };
@@ -843,6 +839,27 @@ mod tests {
         let arr = NDArray::new(vec![NDDimension::new(8)], NDDataType::Float64);
         proc.process_array(&Arc::new(arr), &NDArrayPool::new(1_000_000));
         assert_eq!(served_marks(proc.pv()), None);
+    }
+
+    /// `fromArray` never writes `alarm` (ntndArrayConverter.cpp:221-233), so
+    /// a frame leaves it at the empty default the record opened with.
+    #[test]
+    fn a_frame_leaves_the_alarm_at_its_default() {
+        for plugin_type in ["NDPluginPva", "NDPluginPvxs"] {
+            let proc = PvaProcessor::with_plugin_type("M".into(), plugin_type);
+            let arr = NDArray::new(vec![NDDimension::new(8)], NDDataType::Float64);
+            proc.process_array(&Arc::new(arr), &NDArrayPool::new(1_000_000));
+            let Some(PvField::Structure(s)) = proc.pv().current() else {
+                panic!("an open PV");
+            };
+            let Some(PvField::Structure(alarm)) = s.get_field("alarm") else {
+                panic!("an alarm structure");
+            };
+            assert!(
+                matches!(alarm.get_field("message"), Some(PvField::Scalar(ScalarValue::String(m))) if m.is_empty()),
+                "{plugin_type}: {alarm:?}"
+            );
+        }
     }
 
     /// A real NDArray frame must fit the NTNDArray descriptor the PV is

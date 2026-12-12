@@ -500,7 +500,10 @@ pub fn output_dims(src: &NDArray, dims_out: &[NDDimension]) -> ADResult<Vec<NDDi
         out_sizes.push(out_size);
     }
 
-    // Build output dimension metadata.
+    // Build output dimension metadata, on every path. C returns early for a
+    // full-frame convert to the same type (NDArrayPool.cpp:667-672) and skips
+    // :720-724, so its output loses the input's offset, binning and reverse
+    // (C bug not copied).
     // C++ NDArrayPool.cpp:719-724 makes `reverse` cumulative:
     //   if (pIn->dims[i].reverse) pOut->dims[i].reverse = !pOut->dims[i].reverse;
     // i.e. out.reverse = dims_out[i].reverse XOR src.dims[i].reverse.

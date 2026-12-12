@@ -3096,13 +3096,10 @@ impl Hdf5Writer {
     /// dataset (C `detector_data_destination`) and extending that dataset's
     /// leading dimension. Each detector dataset keeps its own frame counter and
     /// band; the file-wide `frame_count` is the total across all of them.
-    fn write_standard(&mut self, array: &NDArray) -> Result<(), FrameError> {
+    fn write_standard(&mut self, array: &NDArray, dest_key: String) -> Result<(), FrameError> {
         let Some(Hdf5Handle::Standard { shape, .. }) = &self.handle else {
             return Err(ADError::UnsupportedConversion("dataset not initialised".into()).into());
         };
-        // C resolves the destination first; its error returns without the
-        // abort (NDFileHDF5.cpp:1467-1473).
-        let dest_key = self.resolve_destination_key(array)?;
         let elsewhere = dest_key != format!("/{}", self.resolved_dataset_path);
         // Every frame needs its positions; only the default dataset's go
         // there (NDFileHDF5.cpp:1480-1517).
@@ -5229,11 +5226,14 @@ impl NDFileWriter for Hdf5Writer {
         set.copy_from(&default_attributes(array));
         self.file_attributes.frame(&set, array);
 
-        let is_swmr = matches!(self.handle, Some(Hdf5Handle::Swmr { .. }));
-        let written = if is_swmr {
-            self.write_swmr(array)
-        } else {
-            self.write_standard(array)
+        // C resolves every frame's destination before it writes; one it
+        // cannot read refuses the frame without the abort
+        // (NDFileHDF5.cpp:1449-1474).
+        let dest_key = self.resolve_destination_key(array)?;
+        let written = match self.handle {
+            // The SWMR file holds the default dataset alone.
+            Some(Hdf5Handle::Swmr { .. }) => self.write_swmr(array),
+            _ => self.write_standard(array, dest_key),
         };
         match written {
             Ok(()) => {}
@@ -8778,6 +8778,11 @@ mod tests {
         assert!(w.write_file(&Arc::new(bad)).is_err(), "swmr={swmr}");
         w.close_file().unwrap();
         let h5 = H5File::open(&path).unwrap();
+        assert_eq!(
+            h5.dataset("entry/data").unwrap().shape().unwrap(),
+            [1, 4],
+            "swmr={swmr}"
+        );
         let entry = h5.root_group().group("entry").unwrap();
         let attr = entry
             .attr("GainAtClose")
@@ -8795,6 +8800,13 @@ mod tests {
     #[test]
     fn on_file_close_attributes_agree_after_a_refused_frame() {
         assert_on_file_close_agrees_after_a_refused_frame(false);
+    }
+
+    /// C checks every frame's destination, SWMR or not (NDFileHDF5.cpp:
+    /// 1449-1474).
+    #[test]
+    fn swmr_refuses_a_frame_whose_destination_is_not_a_string() {
+        assert_on_file_close_agrees_after_a_refused_frame(true);
     }
 
     /// An attribute dataset C's H5Dcreate2 refuses leaves only itself out

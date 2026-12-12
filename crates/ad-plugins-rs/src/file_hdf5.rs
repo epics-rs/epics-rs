@@ -16,13 +16,14 @@ use ad_core_rs::plugin::file_controller::{
     FileControl, FilePluginController, SettingsStore, WriterSettings,
 };
 use ad_core_rs::plugin::runtime::{
-    NDPluginProcess, ParamChangeResult, ParamChangeValue, ParamUpdate, PluginAttributes,
+    NDPluginProcess, ParamChangeResult, ParamChangeValue, ParamPost, ParamUpdate, PluginAttributes,
     PluginParamSnapshot, PluginPool, PortPost, ProcessResult, WriteOutcome, WritePort,
     WriteVerdict,
 };
 use asyn_rs::port::InterfaceMask;
 use asyn_rs::port::PortDriverBase;
 use asyn_rs::trace::TraceMask;
+use epics_libcom_rs::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority};
 use parking_lot::Mutex;
 
 use rust_hdf5::H5File;
@@ -5392,6 +5393,11 @@ pub struct Hdf5FileProcessor {
     open_posts: Arc<Mutex<OpenPosts>>,
     /// The writer's [`FileOpen`], read without the writer's lock.
     file_open: FileOpen,
+    /// The controller's writer, for the flush thread; the controller alone
+    /// owns it, so it drops with the processor.
+    writer: std::sync::Weak<Mutex<Hdf5Writer>>,
+    /// Wakes the flush thread, started by the first SWMRFlushNow.
+    flush_wake: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>>,
     hdf5_params: Hdf5ParamIndices,
     attributes: Option<PluginAttributes>,
 }
@@ -5442,14 +5448,59 @@ impl Hdf5FileProcessor {
 
     pub fn new() -> Self {
         let writer = Hdf5Writer::new();
+        let settings = writer.settings();
+        let open_posts = writer.open_posts();
+        let file_open = writer.file_open.clone();
+        let ctrl = FilePluginController::new(writer);
         Self {
-            settings: writer.settings(),
-            open_posts: writer.open_posts(),
-            file_open: writer.file_open.clone(),
-            ctrl: Mutex::new(FilePluginController::new(writer)),
+            settings,
+            open_posts,
+            file_open,
+            writer: Arc::downgrade(&ctrl.writer),
+            flush_wake: std::sync::OnceLock::new(),
+            ctrl: Mutex::new(ctrl),
             hdf5_params: Hdf5ParamIndices::default(),
             attributes: None,
         }
+    }
+
+    /// C `writeInt32` signals its flush thread and returns (NDFileHDF5.cpp:
+    /// 2039-2045); the thread waits for the writer, flushes, and clears
+    /// SWMRFlushNow (:344-399). A request made while another is queued is
+    /// served by that one.
+    fn request_flush(&self) {
+        let wake = self.flush_wake.get_or_init(|| {
+            let (wake, woken) = std::sync::mpsc::sync_channel::<()>(1);
+            let writer = self.writer.clone();
+            let attributes = self.attributes.clone();
+            let p = &self.hdf5_params;
+            let (counter, request) = (p.swmr_cb_counter, p.swmr_flush_now);
+            MandatoryThread::new(
+                "HDF5FlushTask",
+                ThreadPriority::Medium,
+                StackSizeClass::Medium,
+            )
+            .spawn(move || {
+                while woken.recv().is_ok() {
+                    let Some(writer) = writer.upgrade() else {
+                        continue;
+                    };
+                    let count = {
+                        let mut w = writer.lock();
+                        w.flush_swmr();
+                        w.swmr_cb_counter as i32
+                    };
+                    drop(writer);
+                    let updates = [(counter, count), (request, 0)]
+                        .into_iter()
+                        .filter_map(|(reason, v)| Some(ParamUpdate::int32(reason?, v)))
+                        .collect();
+                    PortPost::of(attributes.as_ref()).post(updates);
+                }
+            });
+            wake
+        });
+        let _ = wake.try_send(());
     }
 
     pub fn set_dataset_name(&mut self, name: &str) {
@@ -6285,21 +6336,8 @@ impl NDPluginProcess for Hdf5FileProcessor {
     }
 
     fn on_param_change(&self, reason: usize, params: &PluginParamSnapshot) -> ParamChangeResult {
-        let ctrl = self.ctrl.lock();
-        if Some(reason) == self.hdf5_params.swmr_flush_now {
-            if params.value.as_i32() != 0 {
-                ctrl.writer.lock().flush_swmr();
-                let mut updates = vec![];
-                if let Some(idx) = self.hdf5_params.swmr_cb_counter {
-                    updates.push(ParamUpdate::int32(
-                        idx,
-                        ctrl.writer.lock().swmr_cb_counter as i32,
-                    ));
-                }
-                // C flushTask clears the request once flushed (:398).
-                updates.push(ParamUpdate::int32(reason, 0));
-                return ParamChangeResult::updates(updates);
-            }
+        if Some(reason) == self.hdf5_params.swmr_flush_now && params.value.as_i32() != 0 {
+            self.request_flush();
         }
         ParamChangeResult::empty()
     }
@@ -7654,26 +7692,139 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// C flushTask clears SWMRFlushNow once it has flushed (:398).
+    /// SWMRFlushNow only wakes the flush thread (NDFileHDF5.cpp:2039-2045):
+    /// the request returns while a frame write holds the writer, and the
+    /// flush runs once the writer is free.
     #[test]
-    fn a_swmr_flush_clears_the_request_as_c_flush_task_does() {
-        let (proc, base) = hdf5_port();
+    fn a_flush_request_does_not_wait_for_the_writer() {
+        let (proc, mut base) = hdf5_port();
+        int_write(&proc, &mut base, "HDF5_SWMRMode", 1);
+        let dir = tempfile::tempdir().unwrap();
+        open_capture_file(&proc, &dir.path().join("flush.h5"), 0);
+        capture_write(&proc, 0..1);
         let flush = idx(&base, "HDF5_SWMRFlushNow");
-        let updates = proc
-            .on_param_change(
-                flush,
-                &PluginParamSnapshot {
-                    enable_callbacks: true,
-                    reason: flush,
-                    addr: 0,
-                    value: ad_core_rs::plugin::runtime::ParamChangeValue::Int32(1),
-                },
+        let writer = Arc::clone(&proc.ctrl.lock().writer);
+        assert!(
+            crate::test_util::returns_while_busy(&writer, || {
+                proc.on_param_change(
+                    flush,
+                    &PluginParamSnapshot {
+                        enable_callbacks: true,
+                        reason: flush,
+                        addr: 0,
+                        value: ParamChangeValue::Int32(1),
+                    },
+                );
+            }),
+            "the flush request waited for the frame write"
+        );
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while writer.lock().swmr_cb_counter == 0 {
+            assert!(std::time::Instant::now() < deadline, "never flushed");
+            std::thread::yield_now();
+        }
+        capture_close(&proc);
+    }
+
+    /// The flush thread holds the writer only while it flushes, so dropping
+    /// the processor drops the writer, and finalizes its open file, before
+    /// the drop returns.
+    #[test]
+    fn dropping_the_processor_after_a_flush_drops_the_writer() {
+        let proc = Hdf5FileProcessor::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drop.h5");
+        {
+            let c = proc.ctrl.lock();
+            let mut w = c.writer.lock();
+            w.set_swmr_mode(true);
+            w.set_num_capture(0);
+            w.open_file(
+                &path,
+                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                &attr_frame(0),
             )
-            .param_updates;
-        assert!(updates.iter().any(|u| matches!(
-            u,
-            ParamUpdate::Int32 { reason, value: 0, .. } if *reason == flush
-        )));
+            .unwrap();
+            w.write_file(&Arc::new(attr_frame(0))).unwrap();
+        }
+        proc.request_flush();
+        let writer = proc.writer.clone();
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        loop {
+            let flushed = writer
+                .upgrade()
+                .is_some_and(|w| w.lock().swmr_cb_counter > 0);
+            if flushed && writer.strong_count() == 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the flush thread kept the writer"
+            );
+            std::thread::yield_now();
+        }
+        drop(proc);
+        assert_eq!(writer.strong_count(), 0);
+        let h5 = H5File::open(&path).unwrap();
+        assert_eq!(
+            h5.dataset("entry/instrument/detector/data")
+                .unwrap()
+                .shape()
+                .unwrap(),
+            [1, 4, 4]
+        );
+    }
+
+    /// C's flush thread clears SWMRFlushNow once it has flushed (:398); the
+    /// port's later writes and the plugin's param changes go on meanwhile.
+    #[test]
+    fn the_flush_thread_clears_swmr_flush_now_after_the_flush() {
+        use crate::test_util::{auto_save_to, publish, running, wait_saved};
+        let proc = Hdf5FileProcessor::new();
+        let writer = Arc::clone(&proc.ctrl.lock().writer);
+        let (handle, _rx, _jh) = running("HDF5_FLUSH_THREAD", proc);
+        let port = handle.port_runtime().port_handle();
+        let reason = |name: &str| {
+            port.drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new(name, 0))
+                .unwrap()
+                .reason
+        };
+        let read = |name: &str| port.read_int32_blocking(reason(name), 0).unwrap();
+        let path = temp_path("hdf5_flush_thread");
+        auto_save_to(&handle, &path);
+        // A Single save leaves the frame a Stream capture opens on.
+        publish(&handle, &attr_frame(0));
+        wait_saved(&handle, 1);
+        for (name, value) in [
+            ("HDF5_SWMRMode", 1),
+            ("WRITE_MODE", 2),
+            ("NUM_CAPTURE", 0),
+            ("CAPTURE", 1),
+        ] {
+            port.write_int32_blocking(reason(name), 0, value).unwrap();
+        }
+        publish(&handle, &attr_frame(1));
+        wait_saved(&handle, 2);
+        assert!(writer.lock().is_swmr_active());
+        let counted = read("HDF5_SWMRCbCounter");
+
+        let busy = writer.lock();
+        port.write_int32_blocking(reason("HDF5_SWMRFlushNow"), 0, 1)
+            .unwrap();
+        assert!(
+            handle.wait_params_applied(fact_budget::FACT_BUDGET),
+            "the param change waited for the writer"
+        );
+        assert_eq!(read("HDF5_SWMRFlushNow"), 1, "cleared before the flush");
+        drop(busy);
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while read("HDF5_SWMRFlushNow") != 0 {
+            assert!(std::time::Instant::now() < deadline, "never cleared");
+            std::thread::yield_now();
+        }
+        assert_eq!(read("HDF5_SWMRCbCounter"), counted + 1);
+        port.write_int32_blocking(reason("CAPTURE"), 0, 0).unwrap();
+        std::fs::remove_file(&path).ok();
     }
 
     /// A 4x4 UInt16 frame with uniqueId `i` and the NDAttribute `A` = `i`.

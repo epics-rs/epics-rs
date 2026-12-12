@@ -37,11 +37,11 @@ use ad_core_rs::ndarray::{
 };
 use ad_core_rs::ndarray_pool::{DriverPool, NDArrayPool};
 use ad_core_rs::plugin::runtime::{
-    ArrayCallbacks, NDPluginProcess, ParamUpdate, PluginAttributes, PluginPool, ProcessResult,
-    WriteOutcome, WritePort, WriteVerdict,
+    ArrayCallbacks, NDPluginProcess, ParamPost, ParamUpdate, PluginAttributes, PluginPool,
+    ProcessResult, WriteOutcome, WritePort, WriteVerdict,
 };
 use ad_core_rs::timestamp::EpicsTimestamp;
-use asyn_rs::param::ParamType;
+use asyn_rs::param::{ParamType, ParamValue};
 use asyn_rs::port::InterfaceMask;
 use asyn_rs::port::PortDriverBase;
 use parking_lot::Mutex;
@@ -507,23 +507,24 @@ impl TimeSeriesState {
     /// input time point into `averageStore_`; every `numAverage_` points, write
     /// the integer-truncated average into the circular buffer and advance. In
     /// Fixed mode a full buffer stops acquisition and fires the per-signal
-    /// callbacks; in Circular mode the write position wraps.
+    /// callbacks; in Circular mode the write position wraps. Returns how many
+    /// of `updates` C has set when the posts' `getAttributes` reads them
+    /// (:363), when this frame posted.
     fn add_to_time_series(
         &mut self,
         array: &NDArray,
         array_callbacks: &ArrayCallbacks,
         posts: &mut Vec<(usize, Arc<NDArray>)>,
-    ) -> Vec<ParamUpdate> {
+        updates: &mut Vec<ParamUpdate>,
+    ) -> Option<usize> {
         // C takes `pTimeCircular_->pData` first (:173); a refused buffer
         // takes no point.
-        let Some(circular) = self.circular.as_mut() else {
-            return Vec::new();
-        };
-        let mut updates = Vec::new();
+        let circular = self.circular.as_mut()?;
         let num_signals_in = self.num_signals_in.max(0) as usize;
         if num_signals_in == 0 {
-            return updates;
+            return None;
         }
+        let mut set_at_post = None;
         let data = array.data();
         // C reads `numTimes` time points; 1-D arrays are a single time point.
         let mut num_times = if array.dims.len() == 2 {
@@ -566,6 +567,7 @@ impl TimeSeriesState {
                         self.acquiring = false;
                         updates.push(ParamUpdate::int32(self.p.ts_acquire, 0));
                         updates.extend(self.do_time_series_callbacks(array_callbacks, posts));
+                        set_at_post = Some(updates.len());
                         break;
                     }
                     AcquireMode::Circular => {
@@ -581,7 +583,7 @@ impl TimeSeriesState {
         ));
         let elapsed = self.start_time.elapsed().as_secs_f64();
         updates.push(ParamUpdate::float64(self.p.ts_elapsed_time, elapsed));
-        updates
+        set_at_post
     }
 }
 
@@ -662,13 +664,12 @@ impl NDPluginProcess for TimeSeriesProcessor {
         } else {
             return verdict.into();
         };
-        if let Some(fresh) = self
-            .attributes
-            .as_ref()
-            .filter(|_| !posts.is_empty())
-            .and_then(|a| a.evaluate_on(params))
+        // C stores the written value (:455) before the posts read it.
+        if !posts.is_empty()
+            && let Some(view) = params.attribute_view()
         {
-            with_attributes(&mut posts, &fresh);
+            view.record([(reason, addr, ParamValue::Int32(value))]);
+            view.with_evaluated(|fresh| with_attributes(&mut posts, fresh));
         }
         WriteOutcome::from(verdict)
             .set_updates(updates)
@@ -731,18 +732,19 @@ impl NDPluginProcess for TimeSeriesProcessor {
         }
 
         // C: only accumulate while P_TSAcquire is set.
-        if state.acquiring {
-            updates.extend(state.add_to_time_series(array, &self.array_callbacks, &mut posts));
-        }
+        let set_at_post = if state.acquiring {
+            state.add_to_time_series(array, &self.array_callbacks, &mut posts, &mut updates)
+        } else {
+            None
+        };
 
         // Off the state lock: the evaluation waits on the actor, whose
         // writes take it.
         drop(state);
-        if let Some(fresh) = self
-            .attributes
-            .as_ref()
+        if let Some(fresh) = set_at_post
             .filter(|_| !posts.is_empty())
-            .and_then(|a| a.evaluate(&[]))
+            .zip(self.attributes.as_ref())
+            .and_then(|(set, a)| a.evaluate(&updates[..set]))
         {
             with_attributes(&mut posts, &fresh);
         }
@@ -1788,5 +1790,103 @@ mod tests {
         proc.state.lock().compute_num_average();
         assert_eq!(proc.state.lock().num_average, 1);
         assert_eq!(proc.state.lock().averaging_time_actual, 7.0);
+    }
+
+    /// The port of a running TimeSeries plugin with `xml` as its attribute
+    /// file, and a blocking int32 write by param name.
+    fn attribute_port(
+        name: &str,
+        max_signals: usize,
+        xml: &str,
+    ) -> (
+        ad_core_rs::plugin::runtime::PluginRuntimeHandle,
+        ad_core_rs::plugin::channel::NDArrayReceiver,
+        impl Sized,
+        impl Fn(&str, i32),
+    ) {
+        let (handle, rx, jh) = crate::test_util::with_attributes_file(
+            name,
+            TimeSeriesProcessor::new(max_signals),
+            xml,
+        );
+        let port = handle.port_runtime().port_handle().clone();
+        let applied = handle.clone();
+        let write = move |param: &str, v: i32| {
+            let reason = port
+                .drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new(param, 0))
+                .unwrap()
+                .reason;
+            port.write_int32_blocking(reason, 0, v).unwrap();
+            assert!(applied.wait_params_applied(fact_budget::FACT_BUDGET));
+        };
+        (handle, rx, jh, write)
+    }
+
+    /// A frame that fills a Fixed series: C sets TS_ACQUIRE 0 (:199), and a
+    /// reallocating frame TS_CURRENT_POINT 0 (:143), before the posts'
+    /// getAttributes (:363); the frame-end TS_CURRENT_POINT comes after (:208).
+    #[test]
+    fn a_filling_frame_s_posts_read_the_sets_made_before_them() {
+        use crate::test_util::publish;
+        use ad_core_rs::attributes::NDAttrValue;
+        let xml = r#"<Attributes>
+            <Attribute name="Acq" type="PARAM" source="TS_ACQUIRE" datatype="INT"/>
+            <Attribute name="Cur" type="PARAM" source="TS_CURRENT_POINT" datatype="INT"/>
+        </Attributes>"#;
+        let (handle, mut rx, _jh, write) = attribute_port("TS_FILL_ATTRS", 2, xml);
+        write("TS_NUM_POINTS", 3);
+        write("TS_ACQUIRE", 1);
+        publish(
+            &handle,
+            &NDArray::with_data(
+                vec![NDDimension::new(1)],
+                NDDataBuffer::from_vec::<f64>(vec![1.0]),
+            ),
+        );
+        assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+        // Two signals now: the series is reallocated, then filled.
+        publish(
+            &handle,
+            &NDArray::with_data(
+                vec![NDDimension::new(2), NDDimension::new(3)],
+                NDDataBuffer::from_vec::<f64>(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+            ),
+        );
+        let post = rx.blocking_recv().unwrap();
+        let get = |n: &str| post.attributes.get(n).map(|a| a.value.clone());
+        assert_eq!(get("Acq"), Some(NDAttrValue::Int32(0)));
+        assert_eq!(get("Cur"), Some(NDAttrValue::Int32(0)));
+    }
+
+    /// C writeInt32 stores the written value (:455) before the Stop's and
+    /// the Read's posts read it (:468, :471 -> :363).
+    #[test]
+    fn a_write_s_posts_read_the_written_value() {
+        use crate::test_util::publish;
+        use ad_core_rs::attributes::NDAttrValue;
+        let xml = r#"<Attributes>
+            <Attribute name="Acq" type="PARAM" source="TS_ACQUIRE" datatype="INT"/>
+            <Attribute name="Read" type="PARAM" source="TS_READ" datatype="INT"/>
+        </Attributes>"#;
+        let (handle, mut rx, _jh, write) = attribute_port("TS_STOP_ATTRS", 1, xml);
+        write("TS_NUM_POINTS", 4);
+        write("TS_ACQUIRE", 1);
+        publish(
+            &handle,
+            &NDArray::with_data(
+                vec![NDDimension::new(1)],
+                NDDataBuffer::from_vec::<f64>(vec![1.0]),
+            ),
+        );
+        assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+        write("TS_READ", 5);
+        let post = rx.blocking_recv().unwrap();
+        let get = |n: &str| post.attributes.get(n).map(|a| a.value.clone());
+        assert_eq!(get("Read"), Some(NDAttrValue::Int32(5)));
+        assert_eq!(get("Acq"), Some(NDAttrValue::Int32(1)));
+        write("TS_ACQUIRE", 0);
+        let post = rx.blocking_recv().unwrap();
+        let get = |n: &str| post.attributes.get(n).map(|a| a.value.clone());
+        assert_eq!(get("Acq"), Some(NDAttrValue::Int32(0)));
     }
 }

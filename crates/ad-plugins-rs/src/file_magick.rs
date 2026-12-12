@@ -144,7 +144,8 @@ impl MagickWriter {
 
     /// The file's bytes, encoded whole before the file is created, so a
     /// failed encode leaves no file.
-    fn encode(coder: Coder, px: &Pixels, depth: u32, quality: u8) -> ADResult<Vec<u8>> {
+    fn encode(coder: Coder, px: &Pixels, depth: u32, s: &MagickSettings) -> ADResult<Vec<u8>> {
+        let quality = s.quality;
         let mut buf = Vec::new();
         let mut cursor = std::io::Cursor::new(&mut buf);
         let encoded = match coder {
@@ -171,10 +172,10 @@ impl MagickWriter {
             // palette up to 256 colors and NeuQuant above.
             Coder::Gif => DynamicImage::ImageRgb8(px.image(depth)?.to_rgb8())
                 .write_to(&mut cursor, ImageFormat::Gif),
-            // GraphicsMagick's CompressionType does not map onto these
-            // codecs' encoders, so the compress-type param has no effect.
+            // bmp.c takes CompressType only for an 8-bit palette image
+            // (bmp.c:1840-1841), which NDFileMagick never makes.
             Coder::Bmp => px.image(depth)?.write_to(&mut cursor, ImageFormat::Bmp),
-            Coder::Tiff => return tiff_bytes(px, depth),
+            Coder::Tiff => return tiff_bytes(px, depth, s.compress_type, quality),
         };
         encoded.map_err(|e| ADError::UnsupportedConversion(format!("Magick encode error: {e}")))?;
         Ok(buf)
@@ -348,9 +349,41 @@ fn bilevel_rows(gray: &[u32], width: usize, miniswhite: bool) -> Vec<u8> {
 /// `depth` bits, and a mono frame at BitDepth 1 gets 1-bit samples, which
 /// an RGB one does not (tiff.c:4259-4283). Strips hold libtiff's default
 /// 8 KiB of rows (tiff.c:4567-4582).
-fn tiff_bytes(px: &Pixels, depth: u32) -> ADResult<Vec<u8>> {
+///
+/// CompressType maps as tiff.c:3931-3990 maps it: LZW, RLE as PackBits,
+/// and Zip as Deflate at `quality / 10`, from 1 to 9, in strips of at
+/// least 32 KiB (tiff.c:4603-4635); LZW and Zip difference 8- and 16-bit
+/// samples horizontally first (tiff.c:4618-4623, :4785-4797).
+fn tiff_bytes(
+    px: &Pixels,
+    depth: u32,
+    compression: MagickCompression,
+    quality: u8,
+) -> ADResult<Vec<u8>> {
+    use std::io::Write;
+    use tiff::encoder::compression::{CompressionAlgorithm, Lzw, Packbits};
     use tiff::tags::{
-        CompressionMethod, PhotometricInterpretation, PlanarConfiguration, SampleFormat, Tag,
+        CompressionMethod, PhotometricInterpretation, PlanarConfiguration, Predictor, SampleFormat,
+        Tag,
+    };
+    let method = match compression {
+        // C writes JPEG-compressed strips (tiff.c:4586-4600), which no
+        // pure-Rust encoder writes.
+        MagickCompression::Jpeg => {
+            return Err(ADError::UnsupportedConversion(
+                "NDFileMagick: no encoder for JPEG-compressed TIFF".into(),
+            ));
+        }
+        MagickCompression::Lzw => CompressionMethod::LZW,
+        MagickCompression::Rle => CompressionMethod::PackBits,
+        MagickCompression::Zip => CompressionMethod::Deflate,
+        // C has no BZip TIFF codec (tiff.c:421-425, :3915-3923), and FAX and
+        // Group 4 need the MINISWHITE photometric the image type overrides
+        // (tiff.c:4218-4237): all three write uncompressed.
+        MagickCompression::None
+        | MagickCompression::BZip
+        | MagickCompression::Fax
+        | MagickCompression::Group4 => CompressionMethod::None,
     };
     let (w, h) = (px.width as usize, px.height as usize);
     let (channels, photometric) = if px.rgb {
@@ -359,12 +392,27 @@ fn tiff_bytes(px: &Pixels, depth: u32) -> ADResult<Vec<u8>> {
         (1, PhotometricInterpretation::BlackIsZero)
     };
     let bits = if px.rgb { depth.max(8) } else { depth };
+    let predictor = if matches!(method, CompressionMethod::LZW | CompressionMethod::Deflate)
+        && matches!(bits, 8 | 16)
+    {
+        Predictor::Horizontal
+    } else {
+        Predictor::None
+    };
     let (rows, row_bytes) = if bits == 1 {
         (bilevel_rows(&px.q, w, false), w.div_ceil(8))
     } else {
-        let mut rows = Vec::with_capacity(px.q.len() * bits as usize / 8);
-        for &q in &px.q {
-            let v = scale(q, bits);
+        let mut samples: Vec<u32> = px.q.iter().map(|&q| scale(q, bits)).collect();
+        if predictor == Predictor::Horizontal {
+            let mask = (1 << bits) - 1;
+            for row in samples.chunks_mut(w * channels) {
+                for i in (channels..row.len()).rev() {
+                    row[i] = row[i].wrapping_sub(row[i - channels]) & mask;
+                }
+            }
+        }
+        let mut rows = Vec::with_capacity(samples.len() * bits as usize / 8);
+        for v in samples {
             match bits {
                 8 => rows.push(v as u8),
                 16 => rows.extend((v as u16).to_ne_bytes()),
@@ -377,6 +425,32 @@ fn tiff_bytes(px: &Pixels, depth: u32) -> ADResult<Vec<u8>> {
     if h / rows_per_strip > 32767 {
         rows_per_strip = (h / 32768).max(1);
     }
+    if method == CompressionMethod::Deflate {
+        rows_per_strip = rows_per_strip.max(32 * 1024 / row_bytes);
+    }
+    let level = u32::from(quality / 10).clamp(1, 9);
+    let compress = |strip: &[u8]| -> std::io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        match method {
+            CompressionMethod::LZW => {
+                Lzw.write_to(&mut out, strip)?;
+            }
+            // PackBits runs never cross a row.
+            CompressionMethod::PackBits => {
+                for row in strip.chunks(row_bytes) {
+                    Packbits.write_to(&mut out, row)?;
+                }
+            }
+            CompressionMethod::Deflate => {
+                let mut z =
+                    flate2::write::ZlibEncoder::new(&mut out, flate2::Compression::new(level));
+                z.write_all(strip)?;
+                z.finish()?;
+            }
+            _ => out.extend_from_slice(strip),
+        }
+        Ok(out)
+    };
 
     let file = || -> tiff::TiffResult<Vec<u8>> {
         let mut buf = std::io::Cursor::new(Vec::new());
@@ -384,14 +458,18 @@ fn tiff_bytes(px: &Pixels, depth: u32) -> ADResult<Vec<u8>> {
         let mut dir = tiff.image_directory()?;
         let (mut offsets, mut counts) = (Vec::new(), Vec::new());
         for strip in rows.chunks(rows_per_strip * row_bytes) {
-            offsets.push(u32::try_from(dir.write_data(strip)?)?);
+            let strip = compress(strip)?;
+            offsets.push(u32::try_from(dir.write_data(&strip[..])?)?);
             counts.push(u32::try_from(strip.len())?);
         }
         dir.write_tag(Tag::ImageWidth, px.width)?;
         dir.write_tag(Tag::ImageLength, px.height)?;
         dir.write_tag(Tag::BitsPerSample, &[bits as u16; 3][..channels])?;
-        dir.write_tag(Tag::Compression, CompressionMethod::None)?;
+        dir.write_tag(Tag::Compression, method)?;
         dir.write_tag(Tag::PhotometricInterpretation, photometric)?;
+        if predictor == Predictor::Horizontal {
+            dir.write_tag(Tag::Predictor, predictor)?;
+        }
         dir.write_tag(Tag::StripOffsets, &offsets[..])?;
         dir.write_tag(Tag::SamplesPerPixel, channels as u16)?;
         dir.write_tag(Tag::RowsPerStrip, u32::try_from(rows_per_strip)?)?;
@@ -615,7 +693,7 @@ impl NDFileWriter for MagickWriter {
             ))
         })?;
         let depth = Self::sample_depth(coder, self.cfg.bit_depth, array);
-        let buf = Self::encode(coder, &Pixels::of(array)?, depth, self.cfg.quality)?;
+        let buf = Self::encode(coder, &Pixels::of(array)?, depth, &self.cfg)?;
         std::fs::write(path, &buf)?;
 
         Ok(())
@@ -1222,10 +1300,21 @@ mod tests {
     /// The bytes a write of `arr` to a new `ext` file puts on disk; a
     /// refused write leaves no file.
     fn written_bytes(arr: NDArray, ext: &str, bit_depth: u32, quality: u8) -> ADResult<Vec<u8>> {
+        written_with(arr, ext, |w| {
+            w.set_bit_depth(bit_depth);
+            w.set_quality(quality);
+        })
+    }
+
+    /// [`written_bytes`] by a writer `set` configures.
+    fn written_with(
+        arr: NDArray,
+        ext: &str,
+        set: impl FnOnce(&mut MagickWriter),
+    ) -> ADResult<Vec<u8>> {
         let path = temp_path(ext);
         let mut writer = MagickWriter::new();
-        writer.set_bit_depth(bit_depth);
-        writer.set_quality(quality);
+        set(&mut writer);
         writer
             .open_file(&path, NDFileOpenMode::WRITE, &arr)
             .unwrap();
@@ -1473,6 +1562,73 @@ mod tests {
         assert_eq!(tif(rgb(), 1), (vec![8; 3], 2, 1, rgb8.clone()));
         let rgb32 = rgb8.iter().map(|v| v * 16_843_009).collect();
         assert_eq!(tif(rgb(), 32), (vec![32; 3], 2, 1, rgb32));
+    }
+
+    /// CompressType for TIFF as tiff.c:3931-3990 maps it, every codec
+    /// keeping the pixels: LZW, RLE as PackBits and Zip as Deflate at
+    /// Quality / 10, the two with the horizontal predictor at 8 and 16
+    /// bits; BZip, FAX and Group 4 uncompressed; JPEG refused before any
+    /// file exists.
+    #[test]
+    fn tiff_compression_follows_compress_type() {
+        use ad_core_rs::ndarray::NDDataBuffer;
+        use tiff::tags::Tag;
+        let w = 64;
+        let mono = || {
+            let ramp = (0..w * w).map(|i| ((i % w + i / w) * 500) as u16).collect();
+            NDArray::with_data(
+                vec![NDDimension::new(w), NDDimension::new(w)],
+                NDDataBuffer::from_vec::<u16>(ramp),
+            )
+        };
+        let rgb = || {
+            rgb1_row(NDDataBuffer::from_vec::<u8>(
+                (0..3 * w).map(|i| (i * 7) as u8).collect(),
+            ))
+        };
+        let tif = |arr, compress_type, bit_depth, quality| {
+            written_with(arr, "tif", |wr| {
+                wr.set_compress_type(compress_type);
+                wr.set_bit_depth(bit_depth);
+                wr.set_quality(quality);
+            })
+        };
+        // The Predictor tag, and FLEVEL of a Deflate strip's zlib header.
+        let predictor_and_flevel = |bytes: &[u8]| {
+            let mut d = tiff::decoder::Decoder::new(std::io::Cursor::new(bytes)).unwrap();
+            let predictor = d.get_tag_u32(Tag::Predictor).ok();
+            let strip = d.get_tag_u32_vec(Tag::StripOffsets).unwrap()[0] as usize;
+            (predictor, bytes[strip + 1] >> 6)
+        };
+        for (frame, depths) in [
+            (&mono as &dyn Fn() -> NDArray, [1, 8, 16, 32]),
+            (&rgb, [1, 8, 16, 32]),
+        ] {
+            for bit_depth in depths {
+                let (bits, photometric, _, plain) =
+                    read_tiff(tif(frame(), 0, bit_depth, 100).unwrap());
+                for (compress_type, tag) in [(5, 5), (6, 32773), (7, 8), (1, 1), (2, 1), (3, 1)] {
+                    let bytes = tif(frame(), compress_type, bit_depth, 100).unwrap();
+                    let read = read_tiff(bytes.clone());
+                    let case = format!("CompressType {compress_type} at {bit_depth} bits");
+                    assert_eq!(
+                        read,
+                        (bits.clone(), photometric, tag, plain.clone()),
+                        "{case}"
+                    );
+                    let predicted = matches!(compress_type, 5 | 7) && matches!(bits[0], 8 | 16);
+                    let (predictor, _) = predictor_and_flevel(&bytes);
+                    assert_eq!(predictor, predicted.then_some(2), "{case}");
+                }
+            }
+        }
+        // FLEVEL 3 is zlib level 7 to 9, 2 is level 6, 0 is level 0 or 1;
+        // Quality 0 still deflates, at level 1.
+        let zip = |quality| tif(mono(), 7, 16, quality).unwrap();
+        let flevel = |quality| predictor_and_flevel(&zip(quality)).1;
+        assert_eq!((flevel(100), flevel(60), flevel(10)), (3, 2, 0));
+        assert!(zip(0).len() < tif(mono(), 0, 16, 0).unwrap().len());
+        assert!(tif(mono(), 4, 8, 100).is_err());
     }
 
     /// The zlib stream of a PNG and the filter type of each of its rows.

@@ -48,7 +48,7 @@ impl MagickCompression {
 /// NDFileMagick: file writer using the `image` crate.
 ///
 /// Format is determined by the file extension (PNG, BMP, GIF, TIFF, etc.).
-/// Supports UInt8 and UInt16 data in mono and RGB color modes.
+/// Writes every NDArray data type, in mono and RGB color modes.
 pub struct MagickWriter {
     current_path: Option<PathBuf>,
     cfg: WriterSettings<MagickSettings>,
@@ -142,7 +142,7 @@ impl MagickWriter {
         } else {
             array
         };
-        let quanta = quanta(src)?;
+        let quanta = quanta(src);
         let mismatch = || ADError::UnsupportedConversion("image buffer size mismatch".into());
         if depth == 8 {
             let samples = quanta.iter().map(|&q| (q / 16_843_009) as u8).collect();
@@ -184,22 +184,30 @@ impl MagickWriter {
 /// 0..=MaxRGB (constitute.c:466-509), MaxRGB being `u32::MAX` at the
 /// QuantumDepth 32 of ADSupport's Linux build (magick_config_Linux.h:538,
 /// image.h:87-96). Signed elements are read as unsigned, as C does.
-fn quanta(array: &NDArray) -> ADResult<Vec<u32>> {
+fn quanta(array: &NDArray) -> Vec<u32> {
     const CHAR: u32 = 16_843_009;
     const SHORT: u32 = 65_537;
-    Ok(match array.data().view() {
+    match array.data().view() {
         NDDataView::U8(v) => v.iter().map(|&x| u32::from(x) * CHAR).collect(),
         NDDataView::I8(v) => v.iter().map(|&x| u32::from(x as u8) * CHAR).collect(),
         NDDataView::U16(v) => v.iter().map(|&x| u32::from(x) * SHORT).collect(),
         NDDataView::I16(v) => v.iter().map(|&x| u32::from(x as u16) * SHORT).collect(),
+        NDDataView::U32(v) => v.to_vec(),
+        NDDataView::I32(v) => v.iter().map(|&x| x as u32).collect(),
+        // C's LongPixel is read as an LP64 `unsigned long`, whose quantum
+        // keeps the low 32 bits (constitute.c:487-492, image.h:91), so a
+        // value from 2^32 wraps. Clipped here instead, as floats are.
+        NDDataView::U64(v) => v
+            .iter()
+            .map(|&x| x.min(u64::from(u32::MAX)) as u32)
+            .collect(),
+        NDDataView::I64(v) => v
+            .iter()
+            .map(|&x| (x as u64).min(u64::from(u32::MAX)) as u32)
+            .collect(),
         NDDataView::F32(v) => v.iter().map(|&x| unit_quantum(f64::from(x))).collect(),
-        _ => {
-            return Err(ADError::UnsupportedConversion(format!(
-                "NDFileMagick: unsupported data type {:?}",
-                array.data().data_type()
-            )));
-        }
-    })
+        NDDataView::F64(v) => v.iter().map(|&x| unit_quantum(x)).collect(),
+    }
 }
 
 /// `RoundDoubleToQuantum(MaxRGB * v)` (constitute.c:494-509, image.h:132):
@@ -676,16 +684,6 @@ mod tests {
     }
 
     #[test]
-    fn test_rejects_unsupported_type() {
-        // F32 is now supported (normalized to U16). Use Float64 as unsupported.
-        let arr = NDArray::new(
-            vec![NDDimension::new(4), NDDimension::new(4)],
-            NDDataType::Float64,
-        );
-        assert!(MagickWriter::array_to_image(&arr, 8).is_err());
-    }
-
-    #[test]
     fn test_bit_depth_controls_output_depth() {
         // u16 input with bit_depth 8 → 8-bit output image.
         let mut arr = NDArray::new(
@@ -731,6 +729,47 @@ mod tests {
         let read = image::open(&path).unwrap().into_luma16().into_raw();
         assert_eq!(read, [13107, 26214, 39321, 52428, 65535, 0]);
         std::fs::remove_file(&path).ok();
+    }
+
+    /// NDFileMagick.cpp:55-67 hands the wide types to GraphicsMagick as
+    /// IntegerPixel (the quantum itself), LongPixel and DoublePixel.
+    #[test]
+    fn wide_types_are_written() {
+        use ad_core_rs::ndarray::NDDataBuffer;
+        let frame = |data: NDDataBuffer| {
+            let n = data.len();
+            NDArray::with_data(vec![NDDimension::new(n), NDDimension::new(1)], data)
+        };
+        let cases = [
+            (
+                NDDataBuffer::from_vec::<u32>(vec![0, 65_537_000, u32::MAX]),
+                vec![0, 1000, 65535],
+            ),
+            (
+                NDDataBuffer::from_vec::<i32>(vec![-1, 65_537]),
+                vec![65535, 1],
+            ),
+            (
+                NDDataBuffer::from_vec::<u64>(vec![65_537_000, 1 << 40]),
+                vec![1000, 65535],
+            ),
+            (
+                NDDataBuffer::from_vec::<i64>(vec![-1, 131_074]),
+                vec![65535, 2],
+            ),
+            (
+                NDDataBuffer::from_vec::<f64>(vec![0.5, 2.0]),
+                vec![32767, 65535],
+            ),
+        ];
+        for (data, want) in cases {
+            let data_type = data.data_type();
+            let (path, written) = write_as(frame(data), "png", 16);
+            written.unwrap_or_else(|e| panic!("{data_type:?}: {e}"));
+            let read = image::open(&path).unwrap().into_luma16().into_raw();
+            assert_eq!(read, want, "{data_type:?}");
+            std::fs::remove_file(&path).ok();
+        }
     }
 
     #[test]

@@ -335,12 +335,17 @@ pub fn extract_roi_with(
 
     let single_color = is_rgb(src) && geometry.slots[2].is_some_and(|c| arr.dims[c].size == 1);
     if single_color || config.collapse_dims {
-        let collapsed: Vec<NDDimension> = arr.dims.iter().filter(|d| d.size > 1).cloned().collect();
-        arr.dims = if collapsed.is_empty() {
-            vec![NDDimension::new(1)]
-        } else {
-            collapsed
-        };
+        // C's loop (NDPluginROI.cpp:203-214) drops size-1 dimensions while
+        // more than one is left, so an all-1 output keeps its last
+        // dimension, offset and binning included.
+        let mut i = 0;
+        while i < arr.dims.len() && arr.dims.len() > 1 {
+            if arr.dims[i].size == 1 {
+                arr.dims.remove(i);
+            } else {
+                i += 1;
+            }
+        }
     }
     if single_color {
         use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute};
@@ -1451,6 +1456,30 @@ mod tests {
             [Some(1), Some(2), Some(5)]
         );
         assert_eq!(sizes.map(|s| posted(&r, s)), [Some(2), Some(3), Some(2)]);
+    }
+
+    /// C collapses while more than one dimension is left
+    /// (NDPluginROI.cpp:203-214): a 1x1 output keeps its last dimension with
+    /// the ROI offset, not a fresh one.
+    #[test]
+    fn collapse_of_an_all_one_output_keeps_the_last_dimension() {
+        let mut config = ROIConfig::default();
+        config.dims[0] = ROIDimConfig {
+            min: 2,
+            size: 1,
+            ..Default::default()
+        };
+        config.dims[1] = ROIDimConfig {
+            min: 3,
+            size: 1,
+            ..Default::default()
+        };
+        config.collapse_dims = true;
+        let roi = extract_roi(&pool(), &make_4x4_u8(), &config).unwrap();
+        let dims: Vec<_> = (roi.dims.iter())
+            .map(|d| (d.size, d.offset, d.binning, d.reverse))
+            .collect();
+        assert_eq!(dims, [(1, 3, 1, false)]);
     }
 
     // --- Auto-size / dim-disable / autocenter tests ---

@@ -960,7 +960,8 @@ struct SwmrGridLayout {
 
 /// The HDF5 settings as C keeps them in the param library: the port's write
 /// stores here without waiting on a file write in progress, and the writer
-/// reads them where C reads its params (open, each frame, close).
+/// reads them once per open and, for what C reads again per frame, at each
+/// frame.
 #[derive(Clone)]
 pub struct Hdf5Settings {
     compression_type: i32,
@@ -1021,6 +1022,20 @@ impl Default for Hdf5Settings {
             store_performance: false,
             layout_spec: String::new(),
         }
+    }
+}
+
+/// The settings C reads again for each frame and takes while a file is
+/// open: flushNthFrame and the position names (NDFileHDF5.cpp:1392-1408).
+struct FrameSettings(WriterSettings<Hdf5Settings>);
+
+impl FrameSettings {
+    fn flush_nth_frame(&self) -> usize {
+        self.0.flush_nth_frame
+    }
+
+    fn pos_name(&self, axis: usize) -> &str {
+        &self.0.pos_names[axis]
     }
 }
 
@@ -1468,9 +1483,11 @@ pub struct Hdf5Writer {
     /// shared so the port drains it without the writer's lock.
     open_posts: Arc<Mutex<OpenPosts>>,
     file_open: FileOpen,
-    /// The settings store the port writes into, and the copy of it this
-    /// writer last read (C reads its params at open, per frame and at close).
-    cfg: WriterSettings<Hdf5Settings>,
+    /// The settings the open file was opened with, read once by
+    /// [`Self::claim`] and used by its open, frames and close: C reads each
+    /// group once at open and refuses a write to it while the file is open.
+    cfg: Hdf5Settings,
+    frame_cfg: FrameSettings,
     /// C `multiFrameFile`, the open's Multiple bit (NDFileHDF5.cpp:224-231),
     /// and the configured capture target (C `NDFileNumCapture`, pushed by the
     /// controller before `open_file`). Both feed `attribute_chunking`: C reads
@@ -1538,7 +1555,8 @@ impl Hdf5Writer {
             dataset_name: "data".to_string(),
             open_posts: Arc::default(),
             file_open: FileOpen::default(),
-            cfg: WriterSettings::new(Hdf5Settings::default()),
+            cfg: Hdf5Settings::default(),
+            frame_cfg: FrameSettings(WriterSettings::new(Hdf5Settings::default())),
             multi_frame: false,
             num_capture: 1,
             swmr_cb_counter: 0,
@@ -1585,7 +1603,16 @@ impl Hdf5Writer {
 
     /// The store this writer reads; the port writes settings through it.
     pub fn settings(&self) -> SettingsStore<Hdf5Settings> {
-        self.cfg.store()
+        self.frame_cfg.0.store()
+    }
+
+    /// Hold [`FileOpen`], then read the settings the file opens with, so a
+    /// write the port checks after the claim cannot land between the read
+    /// and the close.
+    fn claim(&mut self) -> FileClaim {
+        let claim = self.file_open.claim();
+        self.cfg = self.settings().get(Hdf5Settings::clone);
+        claim
     }
 
     /// The params C `configureCompression` sets, which `openFile` runs for
@@ -1600,8 +1627,8 @@ impl Hdf5Writer {
             .map_or(array.data().data_type(), |c| c.original_data_type);
         posts.extend(self.cfg.overridden(&posts).nbit_readback(data_type));
         if !posts.is_empty() {
-            self.cfg.store().update(|s| s.apply(&posts));
-            self.read_settings();
+            self.cfg.apply(&posts);
+            self.settings().update(|s| s.apply(&posts));
         }
         let mut configured = self.open_posts.lock();
         configured
@@ -1642,26 +1669,27 @@ impl Hdf5Writer {
             frames_chunks = frames_chunks.max(1);
             posts.push(OpenPost::NFramesChunks(frames_chunks as i32));
         }
-        let raise_flush = self.cfg.flush_nth_frame < frames_chunks;
-        if raise_flush {
-            posts.push(OpenPost::FlushNthFrame(frames_chunks as i32));
-        }
-        self.cfg.store().update(|s| {
+        let set = |s: &mut Hdf5Settings| {
             for (dim, &v) in sizes.iter().enumerate() {
                 s.set_chunk_size(dim, v as usize);
             }
             s.set_n_frames_chunks(frames_chunks);
-            if raise_flush {
+        };
+        set(&mut self.cfg);
+        // flushNthFrame is taken while the file is open, so the raise is
+        // decided against the store, as C reads, compares and sets it under
+        // one lock (NDFileHDF5.cpp:3278-3284).
+        let mut raised = None;
+        self.settings().update(|s| {
+            set(s);
+            if s.flush_nth_frame < frames_chunks {
                 s.set_flush_nth_frame(frames_chunks);
+                raised = Some(frames_chunks);
             }
+            self.cfg.flush_nth_frame = s.flush_nth_frame;
         });
-        self.read_settings();
+        posts.extend(raised.map(|v| OpenPost::FlushNthFrame(v as i32)));
         self.open_posts.lock().posts.extend(posts);
-    }
-
-    /// Read the settings where C reads its params: open, each frame, close.
-    fn read_settings(&mut self) {
-        self.cfg.refresh();
     }
 
     pub fn set_dataset_name(&mut self, name: &str) {
@@ -1669,117 +1697,116 @@ impl Hdf5Writer {
     }
 
     pub fn set_compression_type(&mut self, v: i32) {
-        self.cfg.store().update(|s| s.set_compression_type(v));
+        self.settings().update(|s| s.set_compression_type(v));
     }
 
     pub fn set_z_compress_level(&mut self, v: i32) {
-        self.cfg.store().update(|s| s.set_z_compress_level(v));
+        self.settings().update(|s| s.set_z_compress_level(v));
     }
 
     pub fn set_szip_num_pixels(&mut self, v: u32) {
-        self.cfg.store().update(|s| s.set_szip_num_pixels(v));
+        self.settings().update(|s| s.set_szip_num_pixels(v));
     }
 
     pub fn set_blosc_shuffle_type(&mut self, v: i32) {
-        self.cfg.store().update(|s| s.set_blosc_shuffle_type(v));
+        self.settings().update(|s| s.set_blosc_shuffle_type(v));
     }
 
     pub fn set_blosc_compressor(&mut self, v: i32) {
-        self.cfg.store().update(|s| s.set_blosc_compressor(v));
+        self.settings().update(|s| s.set_blosc_compressor(v));
     }
 
     pub fn set_blosc_compress_level(&mut self, v: i32) {
-        self.cfg.store().update(|s| s.set_blosc_compress_level(v));
+        self.settings().update(|s| s.set_blosc_compress_level(v));
     }
 
     pub fn set_zstd_level(&mut self, v: i32) {
-        self.cfg.store().update(|s| s.set_zstd_level(v));
+        self.settings().update(|s| s.set_zstd_level(v));
     }
 
     pub fn set_nbit_precision(&mut self, v: u32) {
-        self.cfg.store().update(|s| s.set_nbit_precision(v));
+        self.settings().update(|s| s.set_nbit_precision(v));
     }
 
     pub fn set_nbit_offset(&mut self, v: u32) {
-        self.cfg.store().update(|s| s.set_nbit_offset(v));
+        self.settings().update(|s| s.set_nbit_offset(v));
     }
 
     pub fn set_jpeg_quality(&mut self, v: u32) {
-        self.cfg.store().update(|s| s.set_jpeg_quality(v));
+        self.settings().update(|s| s.set_jpeg_quality(v));
     }
 
     pub fn set_store_attributes(&mut self, v: bool) {
-        self.cfg.store().update(|s| s.set_store_attributes(v));
+        self.settings().update(|s| s.set_store_attributes(v));
     }
 
     pub fn set_store_performance(&mut self, v: bool) {
-        self.cfg.store().update(|s| s.set_store_performance(v));
+        self.settings().update(|s| s.set_store_performance(v));
     }
 
     pub fn set_swmr_mode(&mut self, v: bool) {
-        self.cfg.store().update(|s| s.set_swmr_mode(v));
+        self.settings().update(|s| s.set_swmr_mode(v));
     }
 
     pub fn set_flush_nth_frame(&mut self, v: usize) {
-        self.cfg.store().update(|s| s.set_flush_nth_frame(v));
+        self.settings().update(|s| s.set_flush_nth_frame(v));
     }
 
     pub fn set_chunk_size_auto(&mut self, v: bool) {
-        self.cfg.store().update(|s| s.set_chunk_size_auto(v));
+        self.settings().update(|s| s.set_chunk_size_auto(v));
     }
 
     pub fn set_n_row_chunks(&mut self, v: usize) {
-        self.cfg.store().update(|s| s.set_n_row_chunks(v));
+        self.settings().update(|s| s.set_n_row_chunks(v));
     }
 
     pub fn set_n_col_chunks(&mut self, v: usize) {
-        self.cfg.store().update(|s| s.set_n_col_chunks(v));
+        self.settings().update(|s| s.set_n_col_chunks(v));
     }
 
     pub fn set_n_frames_chunks(&mut self, v: usize) {
-        self.cfg.store().update(|s| s.set_n_frames_chunks(v));
+        self.settings().update(|s| s.set_n_frames_chunks(v));
     }
 
     pub fn set_ndattr_chunk(&mut self, v: usize) {
-        self.cfg.store().update(|s| s.set_ndattr_chunk(v));
+        self.settings().update(|s| s.set_ndattr_chunk(v));
     }
 
     pub fn set_n_extra_dims(&mut self, v: usize) {
-        self.cfg.store().update(|s| s.set_n_extra_dims(v));
+        self.settings().update(|s| s.set_n_extra_dims(v));
     }
 
     pub fn set_extra_dim_size(&mut self, idx: usize, size: usize) {
-        self.cfg.store().update(|s| s.set_extra_dim_size(idx, size));
+        self.settings().update(|s| s.set_extra_dim_size(idx, size));
     }
 
     pub fn set_extra_dim_name(&mut self, idx: usize, name: &str) {
-        self.cfg.store().update(|s| s.set_extra_dim_name(idx, name));
+        self.settings().update(|s| s.set_extra_dim_name(idx, name));
     }
 
     pub fn set_extra_dim_chunk(&mut self, idx: usize, chunk: i32) {
-        self.cfg
-            .store()
+        self.settings()
             .update(|s| s.set_extra_dim_chunk(idx, chunk));
     }
 
     pub fn set_fill_value(&mut self, v: f64) {
-        self.cfg.store().update(|s| s.set_fill_value(v));
+        self.settings().update(|s| s.set_fill_value(v));
     }
 
     pub fn set_dim_att_datasets(&mut self, v: bool) {
-        self.cfg.store().update(|s| s.set_dim_att_datasets(v));
+        self.settings().update(|s| s.set_dim_att_datasets(v));
     }
 
     pub fn set_pos_running(&mut self, v: bool) {
-        self.cfg.store().update(|s| s.set_pos_running(v));
+        self.settings().update(|s| s.set_pos_running(v));
     }
 
     pub fn set_pos_name(&mut self, idx: usize, name: &str) {
-        self.cfg.store().update(|s| s.set_pos_name(idx, name));
+        self.settings().update(|s| s.set_pos_name(idx, name));
     }
 
     pub fn set_pos_index_name(&mut self, idx: usize, name: &str) {
-        self.cfg.store().update(|s| s.set_pos_index_name(idx, name));
+        self.settings().update(|s| s.set_pos_index_name(idx, name));
     }
 
     /// Parse the built-in [`DEFAULT_LAYOUT_XML`] into an `Hdf5Layout`. The
@@ -1790,14 +1817,13 @@ impl Hdf5Writer {
     }
 
     pub fn set_layout_filename(&mut self, spec: &str) {
-        self.cfg.store().update(|s| s.set_layout_filename(spec));
+        self.settings().update(|s| s.set_layout_filename(spec));
     }
 
     /// C `createFileLayout` (NDFileHDF5.cpp:3898-3939): the default layout
     /// for an empty XMLFileName, inline XML or an existing file parsed, and
     /// the open fails on a parse error or a missing file.
     fn load_layout(&mut self) -> ADResult<()> {
-        self.read_settings();
         let spec = self.cfg.layout_spec.as_str();
         // A parse error prints only under HDF5_LOGGING (NDFileHDF5LayoutXML.h:34-41).
         let mut lines = Vec::new();
@@ -1945,7 +1971,7 @@ impl Hdf5Writer {
         let n = extra.sizes.len() - 1;
         let mut offsets = vec![0; n + 1];
         for index in 0..=n {
-            let name = &self.cfg.pos_names[index];
+            let name = self.frame_cfg.pos_name(index);
             let Some(attr) = array.attributes.get(name) else {
                 return Err(ADError::Reported {
                     lines: vec![format!(
@@ -3999,7 +4025,8 @@ impl Hdf5Writer {
 
         // Periodic flush
         let count = self.frame_count + 1; // will be incremented after return
-        if self.cfg.flush_nth_frame > 0 && count % self.cfg.flush_nth_frame == 0 {
+        let flush = self.frame_cfg.flush_nth_frame();
+        if flush > 0 && count % flush == 0 {
             // C `NDFileHDF5Dataset::flushDataset` (NDFileHDF5Dataset.cpp:395-400).
             flush_swmr_writer(&mut self.attr_datasets, writer).map_err(|e| {
                 let name = self.resolved_dataset_path.rsplit('/').next();
@@ -4927,8 +4954,7 @@ impl NDFileWriter for Hdf5Writer {
     fn open_file(&mut self, path: &Path, mode: NDFileOpenMode, array: &NDArray) -> ADResult<()> {
         // C resets the flush counter and verifies the layout before it
         // returns for any refusal (:185-217); a refused layout creates no file.
-        let claim = self.file_open.claim();
-        self.read_settings();
+        let claim = self.claim();
         self.swmr_cb_counter = 0;
         let layout = verify_layout(&self.cfg.layout_spec);
         self.open_posts.lock().posts.extend([
@@ -5050,7 +5076,7 @@ impl NDFileWriter for Hdf5Writer {
     }
 
     fn write_file(&mut self, array: &Arc<NDArray>) -> ADResult<()> {
-        self.read_settings();
+        self.frame_cfg.0.refresh();
         let start = std::time::Instant::now();
 
         // C `writeFile` merges the plugin's set, the default attributes and
@@ -5105,7 +5131,6 @@ impl NDFileWriter for Hdf5Writer {
     /// failing flush leaked one file id per attempt and left the file
     /// unfinalised under its `.tmp` name.
     fn close_file(&mut self) -> ADResult<()> {
-        self.read_settings();
         let mut closing = Finalize::new(self, |w: &mut Self| {
             w.handle = None;
             w.current_path = None;
@@ -6590,6 +6615,12 @@ mod tests {
         base.find_param(name).unwrap()
     }
 
+    /// `load_layout` over the settings an open reads.
+    fn load_layout_at_open(w: &mut Hdf5Writer) -> ADResult<()> {
+        let _claim = w.claim();
+        w.load_layout()
+    }
+
     /// The template's PINI outputs read their param back at init and write
     /// it again, so every seeded default they carry must pass its own write
     /// rule (C seeds extraDimSize = 1; a 0 here is refused at boot).
@@ -7496,7 +7527,7 @@ mod tests {
         );
         let mut w = writer.lock();
         assert_eq!(w.cfg.compression_type, 0, "not read before the next open");
-        w.read_settings();
+        drop(w.claim());
         assert_eq!(w.cfg.compression_type, 3);
     }
 
@@ -7534,7 +7565,7 @@ mod tests {
         assert_eq!(side_valid(&out), Some(1));
         {
             let c = proc.ctrl.lock();
-            c.writer.lock().load_layout().unwrap();
+            load_layout_at_open(&mut c.writer.lock()).unwrap();
             assert_eq!(
                 c.writer.lock().layout.as_ref().unwrap().groups[0].name,
                 "inline"
@@ -7547,7 +7578,7 @@ mod tests {
         assert_eq!(side_valid(&out), Some(1));
         {
             let c = proc.ctrl.lock();
-            c.writer.lock().load_layout().unwrap();
+            load_layout_at_open(&mut c.writer.lock()).unwrap();
             assert_eq!(
                 c.writer.lock().layout.as_ref().unwrap().groups[0].name,
                 "fromfile"
@@ -7558,7 +7589,7 @@ mod tests {
         let out = write("");
         assert_eq!(side_valid(&out), Some(1));
         let c = proc.ctrl.lock();
-        c.writer.lock().load_layout().unwrap();
+        load_layout_at_open(&mut c.writer.lock()).unwrap();
         assert!(
             c.writer.lock().layout.is_some(),
             "the default layout is loaded"
@@ -7904,6 +7935,318 @@ mod tests {
         let aborted = w.write_file(&Arc::new(attr_frame(1)));
         assert!(matches!(aborted, Err(ADError::Aborted(_))), "{aborted:?}");
         assert!(!open.is_held(), "abort");
+    }
+
+    /// The settings store as a write the open did not see leaves it: what a
+    /// Stream close or a port write racing the claim would hand the writer.
+    fn store_write(w: &Hdf5Writer, f: impl FnOnce(&mut Hdf5Settings)) {
+        w.settings().update(f);
+    }
+
+    /// A SWMR file closed with no frame reads the fill its dataset was
+    /// created with; C uses FillValue only at open (NDFileHDF5.cpp:3491-3495).
+    #[test]
+    fn a_frameless_swmr_file_pads_with_the_fill_it_opened_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fill.h5");
+        let mut w = Hdf5Writer::new();
+        w.set_swmr_mode(true);
+        w.set_fill_value(5.0);
+        w.set_num_capture(0);
+        w.open_file(
+            &path,
+            NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+            &attr_frame(0),
+        )
+        .unwrap();
+        store_write(&w, |s| s.set_fill_value(9.0));
+        w.close_file().unwrap();
+        let h5 = H5File::open(&path).unwrap();
+        let data: Vec<u16> = h5
+            .dataset("entry/instrument/detector/data")
+            .unwrap()
+            .read_raw()
+            .unwrap();
+        assert_eq!(data, [5; 16]);
+    }
+
+    /// StoreAttr and StorePerform are the open's: a frame and the close use
+    /// them, not a value written since.
+    #[test]
+    fn frames_and_the_close_store_what_the_open_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("open_settings.h5");
+        let mut w = Hdf5Writer::new();
+        w.set_store_attributes(true);
+        w.set_store_performance(true);
+        w.set_num_capture(4);
+        w.open_file(
+            &path,
+            NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+            &attr_frame(0),
+        )
+        .unwrap();
+        for i in 0..2 {
+            w.write_file(&Arc::new(attr_frame(i))).unwrap();
+        }
+        store_write(&w, |s| {
+            s.set_store_attributes(false);
+            s.set_store_performance(false);
+        });
+        for i in 2..4 {
+            w.write_file(&Arc::new(attr_frame(i))).unwrap();
+        }
+        w.close_file().unwrap();
+        let h5 = H5File::open(&path).unwrap();
+        let a: Vec<i32> = h5
+            .dataset("entry/instrument/NDAttributes/A")
+            .unwrap()
+            .read_raw()
+            .unwrap();
+        assert_eq!(a, [0, 1, 2, 3]);
+        let ts = h5
+            .dataset("entry/instrument/performance/timestamp")
+            .unwrap();
+        assert_eq!(ts.shape().unwrap(), [4, 5]);
+    }
+
+    /// HDF5_dimAttDatasets is fixed at open, as nExtraDims and posRunning
+    /// are: the attribute rows follow the detector dataset the open chose.
+    /// C reads it again per frame (NDFileHDF5.cpp:1393) and misaligns rows;
+    /// not copied.
+    #[test]
+    fn dim_att_datasets_is_fixed_at_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let xml = dir.path().join("dest.xml");
+        std::fs::write(
+            &xml,
+            r#"<hdf5_layout>
+              <global name="detector_data_destination" ndattribute="dest"/>
+              <group name="entry">
+                <dataset name="data1" source="detector" det_default="true"/>
+                <dataset name="data2" source="detector"/>
+                <group name="NDAttributes" ndattr_default="true"/>
+              </group>
+            </hdf5_layout>"#,
+        )
+        .unwrap();
+        let mk = |v: f64, dest: &str| {
+            let mut arr = NDArray::new(vec![NDDimension::new(4)], NDDataType::UInt8);
+            for (name, value) in [
+                ("AcqT", NDAttrValue::Float64(v)),
+                ("dest", NDAttrValue::String(dest.into())),
+            ] {
+                arr.attributes.add(NDAttribute::new_static(
+                    name,
+                    "",
+                    NDAttrSource::Driver,
+                    value,
+                ));
+            }
+            arr
+        };
+        for (at_open, want) in [(true, vec![1.0, 3.0]), (false, vec![1.0, 2.0, 3.0])] {
+            let path = dir.path().join(format!("dimatt_{at_open}.h5"));
+            let mut w = Hdf5Writer::new();
+            w.set_num_capture(3);
+            w.set_dim_att_datasets(at_open);
+            w.set_layout_filename(xml.to_str().unwrap());
+            w.open_file(
+                &path,
+                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                &mk(0.5, ""),
+            )
+            .unwrap();
+            w.write_file(&Arc::new(mk(1.0, ""))).unwrap();
+            store_write(&w, |s| s.set_dim_att_datasets(!at_open));
+            w.write_file(&Arc::new(mk(2.0, "/entry/data2"))).unwrap();
+            w.write_file(&Arc::new(mk(3.0, ""))).unwrap();
+            w.close_file().unwrap();
+            let h5 = H5File::open(&path).unwrap();
+            let acq: Vec<f64> = h5
+                .dataset("entry/NDAttributes/AcqT")
+                .unwrap()
+                .read_raw()
+                .unwrap();
+            assert_eq!(acq, want, "dimAttDatasets {at_open} at open");
+        }
+    }
+
+    /// A multi-frame file takes at least one frame per chunk, as C's
+    /// configureDims clamps nFramesChunks (NDFileHDF5.cpp:3266-3274).
+    #[test]
+    fn n_frames_chunks_zero_chunks_one_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chunk0.h5");
+        let mut w = Hdf5Writer::new();
+        w.set_n_frames_chunks(0);
+        w.set_num_capture(2);
+        w.open_file(
+            &path,
+            NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+            &attr_frame(0),
+        )
+        .unwrap();
+        w.write_file(&Arc::new(attr_frame(0))).unwrap();
+        w.close_file().unwrap();
+        let h5 = H5File::open(&path).unwrap();
+        let ds = h5.dataset("entry/instrument/detector/data").unwrap();
+        assert_eq!(ds.chunk_dims(), Some(vec![1, 4, 4]));
+    }
+
+    /// A setting written while an open runs does not reach that file: C
+    /// reads the chunk and compression groups once each (NDFileHDF5.cpp:
+    /// 3246-3283, :3316-3346). The layout file is a FIFO, so the write lands
+    /// inside `load_layout`, ahead of the NBIT readback in
+    /// `configure_compression`; read there, nFramesChunks 0 made a 0 chunk
+    /// rust-hdf5 refuses, and the open failed.
+    #[cfg(unix)]
+    #[test]
+    fn a_setting_written_during_the_open_does_not_reach_its_file() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::AtomicUsize;
+        // verify_layout reads the file twice, load_layout once.
+        const READS: usize = 3;
+        let dir = tempfile::tempdir().unwrap();
+        // One FIFO per read, so a read's writer never meets an earlier read's
+        // reader; the layout name is a symlink moved on to the next FIFO once
+        // a reader has opened the current one.
+        let fifos: Vec<PathBuf> = (0..READS)
+            .map(|i| {
+                let fifo = dir.path().join(format!("layout{i}.xml"));
+                let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+                // SAFETY: a NUL-terminated path in a directory this test owns.
+                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+                fifo
+            })
+            .collect();
+        let spec = dir.path().join("layout.xml");
+        let point_at = |fifo: &Path| {
+            let next = dir.path().join("layout.next");
+            std::os::unix::fs::symlink(fifo, &next).unwrap();
+            std::fs::rename(&next, &spec).unwrap();
+        };
+        point_at(&fifos[0]);
+        let mut w = Hdf5Writer::new();
+        w.set_layout_filename(spec.to_str().unwrap());
+        w.set_compression_type(COMPRESS_NBIT);
+        w.set_nbit_precision(12);
+        w.set_n_frames_chunks(2);
+        w.set_num_capture(4);
+        let store = w.settings();
+        let xml = br#"<hdf5_layout><group name="entry"><dataset name="data" source="detector" det_default="true"/></group></hdf5_layout>"#;
+        let fed = AtomicUsize::new(0);
+        let path = dir.path().join("mid_open.h5");
+        let opened = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for (read, fifo) in fifos.iter().enumerate() {
+                    // Opening a FIFO to write waits for its reader.
+                    let mut f = std::fs::OpenOptions::new().write(true).open(fifo).unwrap();
+                    fed.fetch_add(1, Ordering::SeqCst);
+                    match fifos.get(read + 1) {
+                        Some(next) => point_at(next),
+                        None => store.update(|s| s.set_n_frames_chunks(0)),
+                    }
+                    f.write_all(xml).unwrap();
+                    drop(f);
+                }
+            });
+            let opened = w.open_file(
+                &path,
+                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                &attr_frame(0),
+            );
+            // An open that read fewer times leaves the feeder waiting.
+            while fed.load(Ordering::SeqCst) < READS {
+                std::fs::File::open(&spec)
+                    .unwrap()
+                    .read_to_end(&mut Vec::new())
+                    .unwrap();
+            }
+            opened
+        });
+        opened.unwrap();
+        w.write_file(&Arc::new(attr_frame(0))).unwrap();
+        w.close_file().unwrap();
+        let h5 = H5File::open(&path).unwrap();
+        let ds = h5.dataset("entry/data").unwrap();
+        assert_eq!(ds.chunk_dims(), Some(vec![2, 4, 4]));
+    }
+
+    /// C's configureDims reads flushNthFrame and raises it to nFramesChunks
+    /// under the port lock (NDFileHDF5.cpp:3278-3284), so a FlushNthFrame
+    /// written during the open stands. The write lands after the claim's
+    /// copy, in verify_layout's second read of a FIFO layout.
+    #[cfg(unix)]
+    #[test]
+    fn flush_nth_frame_written_during_the_open_is_kept() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const READS: usize = 3;
+        let dir = tempfile::tempdir().unwrap();
+        let fifos: Vec<PathBuf> = (0..READS)
+            .map(|i| {
+                let fifo = dir.path().join(format!("layout{i}.xml"));
+                let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+                // SAFETY: `c` is a NUL-terminated path live across the call.
+                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+                fifo
+            })
+            .collect();
+        let spec = dir.path().join("layout.xml");
+        let point_at = |fifo: &Path| {
+            let next = dir.path().join("layout.next");
+            std::os::unix::fs::symlink(fifo, &next).unwrap();
+            std::fs::rename(&next, &spec).unwrap();
+        };
+        point_at(&fifos[0]);
+        let mut w = Hdf5Writer::new();
+        w.set_layout_filename(spec.to_str().unwrap());
+        w.set_n_frames_chunks(2);
+        w.set_flush_nth_frame(0);
+        w.set_num_capture(4);
+        let store = w.settings();
+        let xml = br#"<hdf5_layout><group name="entry"><dataset name="data" source="detector" det_default="true"/></group></hdf5_layout>"#;
+        let fed = AtomicUsize::new(0);
+        let path = dir.path().join("flush_mid_open.h5");
+        let opened = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for (read, fifo) in fifos.iter().enumerate() {
+                    let mut f = std::fs::OpenOptions::new().write(true).open(fifo).unwrap();
+                    fed.fetch_add(1, Ordering::SeqCst);
+                    if read == 1 {
+                        store.update(|s| s.set_flush_nth_frame(10));
+                    }
+                    if let Some(next) = fifos.get(read + 1) {
+                        point_at(next);
+                    }
+                    f.write_all(xml).unwrap();
+                    drop(f);
+                }
+            });
+            let opened = w.open_file(
+                &path,
+                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                &attr_frame(0),
+            );
+            while fed.load(Ordering::SeqCst) < READS {
+                std::fs::File::open(&spec)
+                    .unwrap()
+                    .read_to_end(&mut Vec::new())
+                    .unwrap();
+            }
+            opened
+        });
+        opened.unwrap();
+        assert_eq!(w.settings().get(|s| s.flush_nth_frame), 10);
+        assert!(
+            !w.open_posts
+                .lock()
+                .posts
+                .iter()
+                .any(|p| matches!(p, OpenPost::FlushNthFrame(_)))
+        );
+        w.close_file().unwrap();
     }
 
     #[test]
@@ -12191,7 +12534,7 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         // must declare NN coding, and the data must round-trip.
         let mut writer = Hdf5Writer::new();
         writer.set_compression_type(COMPRESS_SZIP);
-        writer.read_settings(); // as open_file does
+        drop(writer.claim()); // as open_file reads them
         let pipeline = writer
             .cfg
             .build_pipeline(&mono_frame(), &[4, 5], 2)
@@ -12228,7 +12571,7 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         // BLOSC cd_values[5] carries the shuffle type.
         let mut writer = Hdf5Writer::new();
         writer.set_compression_type(COMPRESS_BLOSC);
-        writer.read_settings(); // as open_file does
+        drop(writer.claim()); // as open_file reads them
         let pipeline = writer
             .cfg
             .build_pipeline(&mono_frame(), &[4, 5], 2)
@@ -12251,7 +12594,7 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         writer.set_compression_type(COMPRESS_NBIT);
         writer.set_nbit_precision(10);
         writer.set_nbit_offset(0);
-        writer.read_settings(); // as open_file does
+        drop(writer.claim()); // as open_file reads them
         assert!(
             writer
                 .cfg
@@ -13314,21 +13657,21 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         )
         .unwrap();
         writer.set_layout_filename(good.to_str().unwrap());
-        writer.load_layout().unwrap();
+        load_layout_at_open(&mut writer).unwrap();
         assert_eq!(writer.layout.as_ref().unwrap().groups[0].name, "entry");
 
         writer.set_layout_filename("");
-        writer.load_layout().unwrap();
+        load_layout_at_open(&mut writer).unwrap();
         assert!(writer.layout.is_some(), "the default layout");
 
         let bad = dir.join(format!("adcore_layout_bad_{}.xml", std::process::id()));
         std::fs::write(&bad, r#"<not_a_layout/>"#).unwrap();
         writer.set_layout_filename(bad.to_str().unwrap());
-        assert!(writer.load_layout().is_err());
+        assert!(load_layout_at_open(&mut writer).is_err());
         assert!(writer.layout.is_none());
 
         writer.set_layout_filename(dir.join("adcore_layout_missing.xml").to_str().unwrap());
-        assert!(writer.load_layout().is_err());
+        assert!(load_layout_at_open(&mut writer).is_err());
 
         std::fs::remove_file(&good).ok();
         std::fs::remove_file(&bad).ok();

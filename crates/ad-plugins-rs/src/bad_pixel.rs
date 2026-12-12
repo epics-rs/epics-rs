@@ -18,7 +18,7 @@
 //!   (the `Median` values are half-extents, matching C++ `medianCoordinate`).
 
 use asyn_rs::port::InterfaceMask;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use ad_core_rs::ndarray::{NDArray, NDDataMut};
@@ -70,24 +70,31 @@ struct BadPixelFileJson {
     bad_pixels: Vec<BadPixelJson>,
 }
 
-/// The bad pixel list and its sensor-space lookup set, which are only ever
-/// replaced together.
+/// The bad pixel list, C's `std::set<badPixel>`: keyed and ordered by the
+/// sensor coordinate (y, x), the first entry for a coordinate kept
+/// (NDPluginBadPixel.h:25-30, .cpp:284).
 struct BadPixelList {
-    pixels: Vec<BadPixel>,
-    /// Set of sensor-space (x, y) for fast bad-pixel lookup, matching the C++
-    /// `badPixelList` which is keyed on the sensor `coordinate`.
-    bad_set: HashSet<(i64, i64)>,
+    ordered: BTreeMap<(i64, i64), BadPixel>,
+    /// The coordinates of `ordered`, for the per-neighbour lookups.
+    coordinates: HashSet<(i64, i64)>,
 }
 
 impl BadPixelList {
     fn new(pixels: Vec<BadPixel>) -> Self {
-        let bad_set: HashSet<(i64, i64)> = pixels.iter().map(|p| (p.x, p.y)).collect();
-        Self { pixels, bad_set }
+        let mut ordered = BTreeMap::new();
+        for p in pixels {
+            ordered.entry((p.y, p.x)).or_insert(p);
+        }
+        let coordinates = ordered.keys().copied().collect();
+        Self {
+            ordered,
+            coordinates,
+        }
     }
 
     /// Check if a sensor-space coordinate is a registered bad pixel.
     fn is_bad(&self, x: i64, y: i64) -> bool {
-        self.bad_set.contains(&(x, y))
+        self.coordinates.contains(&(y, x))
     }
 }
 
@@ -155,9 +162,9 @@ impl BadPixelProcessor {
         *self.list.lock() = Arc::new(BadPixelList::new(pixels));
     }
 
-    /// Get the current bad pixel list.
+    /// Get the current bad pixel list, in (y, x) order.
     pub fn pixels(&self) -> Vec<BadPixel> {
-        self.list.lock().pixels.clone()
+        self.list.lock().ordered.values().cloned().collect()
     }
 
     /// Apply corrections to a mutable data buffer.
@@ -167,7 +174,9 @@ impl BadPixelProcessor {
     /// an array offset via `pixel_offset` (C++ `computePixelOffset`).
     /// Replace/Median offsets are scaled by the array binning (`scaleX`,
     /// `scaleY`), and the "is the neighbor also bad" test queries the bad set
-    /// in sensor space.
+    /// in sensor space. Pixels are corrected in place in the list's order, so
+    /// on a binned frame a later entry reads and overwrites what an earlier
+    /// one wrote, as C's loop does (NDPluginBadPixel.cpp:113-131).
     #[allow(clippy::too_many_arguments)]
     fn apply_corrections(
         list: &BadPixelList,
@@ -201,10 +210,7 @@ impl BadPixelProcessor {
             }
         };
 
-        // Collect corrections, then apply (Replace reads the original buffer).
-        let mut corrections: Vec<(usize, f64)> = Vec::with_capacity(list.pixels.len());
-
-        for bp in &list.pixels {
+        for bp in list.ordered.values() {
             let Some(offset) = pixel_offset(bp.x, bp.y) else {
                 continue;
             };
@@ -266,12 +272,7 @@ impl BadPixelProcessor {
                 }
             };
 
-            corrections.push((offset, value));
-        }
-
-        // Apply all corrections
-        for (idx, value) in corrections {
-            data.set_from_f64(idx, value);
+            data.set_from_f64(offset, value);
         }
     }
 }
@@ -438,7 +439,7 @@ mod tests {
 
         let out = write(good.to_str().unwrap());
         assert!(matches!(out.verdict, WriteVerdict::Accept(_)) && out.settled);
-        assert_eq!(proc.list.lock().pixels.len(), 1);
+        assert_eq!(proc.pixels().len(), 1);
 
         let bad = dir.join("missing.json");
         let bad = bad.to_str().unwrap();
@@ -454,7 +455,7 @@ mod tests {
             }
         );
         assert_eq!(out.trace.len(), 1);
-        assert_eq!(proc.list.lock().pixels.len(), 1);
+        assert_eq!(proc.pixels().len(), 1);
     }
     use ad_core_rs::ndarray::{NDDataType, NDDataView, NDDataViewMut, NDDimension};
 
@@ -849,6 +850,33 @@ mod tests {
             .unwrap()
             .to_vec();
         assert_eq!(v, [0.0, 1.0, 99.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+    }
+
+    /// C keeps the first entry for a coordinate and corrects in (y, x)
+    /// order in place (NDPluginBadPixel.h:25-30, .cpp:113-131, :284).
+    #[test]
+    fn entries_follow_c_set_order_and_correct_in_place() {
+        let correct = |pixels: Vec<BadPixel>, bin_x: usize| {
+            let mut arr = NDArray::new(vec![NDDimension::new(4)], NDDataType::Float64);
+            arr.dims[0].binning = bin_x;
+            arr.data_mut().fill_from_f64(&[1.0, 2.0, 3.0, 4.0]);
+            let proc = BadPixelProcessor::new(pixels);
+            let out = proc.process_array(&Arc::new(arr), &NDArrayPool::new(1_000_000));
+            out.output_arrays[0]
+                .data()
+                .as_slice::<f64>()
+                .unwrap()
+                .to_vec()
+        };
+        let replace = BadPixel {
+            x: 2,
+            y: 0,
+            mode: BadPixelMode::Replace { dx: -1, dy: 0 },
+        };
+        let duplicate = correct(vec![set(1, 0, 5.0), set(1, 0, 9.0)], 1)[1];
+        let binned = correct(vec![set(1, 0, 7.0), set(0, 0, 5.0)], 2)[0];
+        let reread = correct(vec![replace, set(1, 0, 7.0)], 2)[1];
+        assert_eq!((duplicate, binned, reread), (5.0, 7.0, 7.0));
     }
 
     #[test]

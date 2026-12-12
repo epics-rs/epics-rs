@@ -458,6 +458,13 @@ pub fn output_dims(src: &NDArray, dims_out: &[NDDimension]) -> ADResult<Vec<NDDi
     }
 
     let ndims = src.dims.len();
+    // C converts a frame with no dimensions as one element
+    // (NDArrayPool.cpp:631-672); refused here, the kernel runs along dim 0.
+    if ndims == 0 {
+        return Err(ADError::InvalidDimensions(
+            "convert: the frame has no dimensions".into(),
+        ));
+    }
     if dims_out.len() != ndims {
         return Err(ADError::InvalidDimensions(format!(
             "convert: dims_out length {} != source ndims {}",
@@ -644,6 +651,14 @@ pub fn convert_dims_into(
 #[cfg(test)]
 mod tests {
     use super::CCast;
+
+    #[test]
+    fn a_frame_with_no_dimensions_fails_the_convert() {
+        use crate::ndarray::{NDArray, NDDataBuffer, NDDataType};
+        let src = NDArray::with_data(vec![], NDDataBuffer::from_vec(vec![7u16]));
+        let mut out = NDDataBuffer::zeros(NDDataType::UInt16, 0);
+        assert!(super::convert_dims_into(&src, &[], &mut out).is_err());
+    }
 
     #[test]
     fn float_to_int_casts_truncate_then_wrap_like_c() {

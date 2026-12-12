@@ -11,7 +11,7 @@
 //! the target's own selection for no reason.
 #![cfg(feature = "qsrv-core")]
 
-// RTEMS-EXEC-MODEL-ALLOW(37): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(39): checked - these run and pass in the exec-backend
 // suite.
 
 use std::sync::Arc;
@@ -669,7 +669,7 @@ async fn br_r10_33_group_monitor_stamps_the_servers_negotiated_queue_size() {
                 authority: String::new(),
                 roles: Vec::new(),
             }),
-            pv_request: Some(PvField::Structure(req)),
+            pv_request: Some(Arc::new(PvField::Structure(req))),
             log: Default::default(),
         }
     }
@@ -2512,4 +2512,131 @@ async fn a_dollar_arr_member_serves_what_softiocpvx_serves() {
     };
     assert_eq!(t.get_field("value"), Some(&want));
     assert_eq!(got.get_field("p"), Some(&want));
+}
+
+/// An NT scalar member on a link-backed field (`CALC.A`) serves the units
+/// and precision of its link's target, as the field's own channel does, in
+/// an atomic and a non-atomic group, beside meta and plain members of the
+/// same record, whose reads serve no link-backed metadata.
+#[tokio::test]
+async fn a_link_backed_member_serves_its_link_target_s_metadata() {
+    use epics_bridge_rs::qsrv::channel::BridgeChannel;
+
+    let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+        .db_string(
+            r#"
+            record(ai, "LB:src") { field(EGU, "mm") field(PREC, "3") }
+            record(calc, "LB:c") { field(INPA, "LB:src") field(CALC, "A") field(EGU, "V") }
+            "#,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let display = |s: &PvStructure, member: &str| match find_field(s, member) {
+        Some(PvField::Structure(m)) => match find_field(m, "display") {
+            Some(PvField::Structure(d)) => format!("{:?}", d),
+            other => panic!("{member} carries no display: {other:?}"),
+        },
+        other => panic!("no member {member}: {other:?}"),
+    };
+    let single = BridgeChannel::new(db.clone(), b"LB:c.A")
+        .await
+        .expect("LB:c.A")
+        .get(&empty_request())
+        .await
+        .expect("single get");
+    let Some(PvField::Structure(want)) = find_field(&single, "display").cloned() else {
+        panic!("LB:c.A carries no display");
+    };
+    assert!(format!("{want:?}").contains("\"mm\""), "{want:?}");
+
+    let provider = Arc::new(BridgeProvider::new(db.clone()));
+    provider
+        .load_group_config(
+            r#"{
+                "LB:G":  { "+atomic": true,
+                           "a": { "+channel": "LB:c.A" },
+                           "m": { "+channel": "LB:c", "+type": "meta" },
+                           "v": { "+channel": "LB:c.VAL", "+type": "plain" } },
+                "LB:GN": { "+atomic": false,
+                           "a": { "+channel": "LB:c.A" },
+                           "m": { "+channel": "LB:c", "+type": "meta" },
+                           "v": { "+channel": "LB:c.VAL", "+type": "plain" } }
+            }"#,
+        )
+        .expect("load");
+    assert_eq!(provider.process_groups().await, 2);
+    for name in ["LB:G", "LB:GN"] {
+        let def = provider.groups().get(name).cloned().expect("registered");
+        let got = GroupChannel::new(db.clone(), def)
+            .get(&empty_request())
+            .await
+            .expect("group get");
+        assert_eq!(display(&got, "a"), format!("{want:?}"), "{name}");
+    }
+}
+
+/// A link-backed member whose record is missing at the channel's first read
+/// serves its link target's metadata once the record is there, in an atomic
+/// and a non-atomic group.
+#[tokio::test]
+async fn a_link_backed_member_added_after_the_first_read_serves_its_metadata() {
+    use epics_base_rs::server::records::calc::CalcRecord;
+
+    let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+        .db_string(
+            r#"
+            record(ai, "LA:src") { field(EGU, "mm") field(PREC, "3") }
+            record(calc, "LA:c") { field(INPA, "LA:src") field(CALC, "A") }
+            "#,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let provider = Arc::new(BridgeProvider::new(db.clone()));
+    provider
+        .load_group_config(
+            r#"{
+                "LA:G":  { "+atomic": true,  "a": { "+channel": "LA:c.A" } },
+                "LA:GN": { "+atomic": false, "a": { "+channel": "LA:c.A" } }
+            }"#,
+        )
+        .expect("load");
+    assert_eq!(provider.process_groups().await, 2);
+    let groups: Vec<(&str, GroupChannel)> = ["LA:G", "LA:GN"]
+        .into_iter()
+        .map(|name| {
+            let def = provider.groups().get(name).cloned().expect("registered");
+            (name, GroupChannel::new(db.clone(), def))
+        })
+        .collect();
+
+    assert!(db.remove_record("LA:c").await);
+    for (_, group) in &groups {
+        let _ = group.get(&empty_request()).await;
+    }
+    db.add_record("LA:c", Box::new(CalcRecord::new("A")))
+        .await
+        .unwrap();
+    db.put_record_field_from_ca("LA:c", "INPA", EpicsValue::String("LA:src".into()))
+        .await
+        .unwrap();
+
+    for (name, group) in &groups {
+        let got = group.get(&empty_request()).await.expect("group get");
+        let Some(PvField::Structure(a)) = find_field(&got, "a") else {
+            panic!("{name}: no member a");
+        };
+        let Some(PvField::Structure(display)) = find_field(a, "display") else {
+            panic!("{name}: a carries no display");
+        };
+        assert!(
+            format!("{display:?}").contains("\"mm\""),
+            "{name}: {display:?}"
+        );
+    }
 }

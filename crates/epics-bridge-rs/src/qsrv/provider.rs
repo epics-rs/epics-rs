@@ -5,7 +5,7 @@
 //! The trait definitions here are temporary — they will move to `epics-pva-rs`
 //! once that crate's native PVA server exposes them directly.
 
-// RTEMS-EXEC-MODEL-ALLOW(20): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(21): checked - these run and pass in the exec-backend
 // suite.
 
 use std::collections::HashMap;
@@ -168,14 +168,47 @@ pub struct AcfAccessControl {
     /// snapshots. The rule walk here never evaluates CALC against live
     /// INP* values (`check_access_method_trap` fails those closed), so an
     /// entry cannot go stale through a DB value change.
-    grant_cache: parking_lot::RwLock<HashMap<GrantKey, CachedAccess>>,
+    grant_cache: parking_lot::RwLock<GrantCache>,
+}
+
+/// [`AcfAccessControl::grant_cache`]: by channel, then by credential
+/// identity, so a hit is found from the borrowed name and credentials.
+#[derive(Default)]
+struct GrantCache {
+    by_channel: HashMap<RecordName, Vec<(GrantIdentity, CachedAccess)>>,
+    entries: usize,
+}
+
+impl GrantCache {
+    fn get(&self, channel: &[u8], creds: &ClientCreds) -> Option<CachedAccess> {
+        self.by_channel
+            .get(channel)?
+            .iter()
+            .find(|(identity, _)| identity.is(creds))
+            .map(|(_, access)| *access)
+    }
+
+    fn insert(&mut self, channel: &[u8], creds: &ClientCreds, access: CachedAccess) {
+        if self.entries >= GRANT_CACHE_CAP {
+            *self = Self::default();
+        }
+        let slot = self
+            .by_channel
+            .entry(RecordName::from(channel))
+            .or_default();
+        match slot.iter_mut().find(|(identity, _)| identity.is(creds)) {
+            Some((_, cached)) => *cached = access,
+            None => {
+                slot.push((GrantIdentity::of(creds), access));
+                self.entries += 1;
+            }
+        }
+    }
 }
 
 /// Full identity a cached access computation depends on. `roles` is part
-/// of the key — a re-auth that only changes role claims must miss.
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct GrantKey {
-    channel: RecordName,
+/// of it — a re-auth that only changes role claims must miss.
+struct GrantIdentity {
     user: epics_base_rs::types::PvString,
     host: String,
     method: String,
@@ -183,16 +216,23 @@ struct GrantKey {
     roles: Vec<epics_base_rs::types::PvString>,
 }
 
-impl GrantKey {
-    fn new(channel: &[u8], creds: &ClientCreds) -> Self {
+impl GrantIdentity {
+    fn of(creds: &ClientCreds) -> Self {
         Self {
-            channel: RecordName::from(channel),
             user: creds.user.clone(),
             host: creds.host.clone(),
             method: creds.method.clone(),
             authority: creds.authority.clone(),
             roles: creds.roles.clone(),
         }
+    }
+
+    fn is(&self, creds: &ClientCreds) -> bool {
+        self.user == creds.user
+            && self.host == creds.host
+            && self.method == creds.method
+            && self.authority == creds.authority
+            && self.roles == creds.roles
     }
 }
 
@@ -222,7 +262,7 @@ impl AcfAccessControl {
     pub fn new(db: Arc<epics_base_rs::server::database::PvDatabase>) -> Self {
         Self {
             db,
-            grant_cache: parking_lot::RwLock::new(HashMap::new()),
+            grant_cache: parking_lot::RwLock::new(GrantCache::default()),
         }
     }
 
@@ -294,11 +334,10 @@ impl AcfAccessControl {
     async fn computed_access(&self, channel: &[u8], creds: &ClientCreds) -> CachedAccess {
         use epics_base_rs::server::access_security::AccessLevel;
         let generation = epics_base_rs::server::access_security::asg_change_generation();
-        let key = GrantKey::new(channel, creds);
-        if let Some(hit) = self.grant_cache.read().get(&key)
+        if let Some(hit) = self.grant_cache.read().get(channel, creds)
             && hit.asg_generation == generation
         {
-            return *hit;
+            return hit;
         }
         // No policy in the cell (never loaded, or cleared at runtime):
         // grant everything, matching [`AllowAllAccess`]. Not cached — a
@@ -368,11 +407,7 @@ impl AcfAccessControl {
             }
         }
         if record_known {
-            let mut cache = self.grant_cache.write();
-            if cache.len() >= GRANT_CACHE_CAP {
-                cache.clear();
-            }
-            cache.insert(key, entry);
+            self.grant_cache.write().insert(channel, creds, entry);
         }
         entry
     }
@@ -1018,12 +1053,34 @@ impl BridgeProvider {
 
     /// Load group definitions from a record's info(Q:group, ...) tag.
     pub fn load_info_group(&self, record_name: &[u8], json: &str) -> BridgeResult<()> {
-        let defs = super::group_config::parse_info_group(record_name, json)?;
-        // `info(Q:group)` tags are base sources (pvxs `loadConfigFromDb`);
-        // record the fragments and rebuild from all sources.
-        self.base_group_defs.write().extend(defs);
-        self.rebuild_groups();
-        Ok(())
+        match self.load_info_groups([(record_name, json)]).pop() {
+            Some((_, e)) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::load_info_group`] for many records' tags, merged in one
+    /// rebuild, or none when no tag parsed. Returns each record whose tag
+    /// does not parse, with why.
+    pub fn load_info_groups<'a>(
+        &self,
+        tags: impl IntoIterator<Item = (&'a [u8], &'a str)>,
+    ) -> Vec<(&'a [u8], BridgeError)> {
+        let mut defs = Vec::new();
+        let mut failed = Vec::new();
+        for (record_name, json) in tags {
+            match super::group_config::parse_info_group(record_name, json) {
+                Ok(parsed) => defs.extend(parsed),
+                Err(e) => failed.push((record_name, e)),
+            }
+        }
+        if !defs.is_empty() {
+            // `info(Q:group)` tags are base sources (pvxs `loadConfigFromDb`);
+            // record the fragments and rebuild from all sources.
+            self.base_group_defs.write().extend(defs);
+            self.rebuild_groups();
+        }
+        failed
     }
 
     /// Finalize loaded group definitions: validate trigger references
@@ -2012,6 +2069,47 @@ mod tests {
         assert_eq!(def.members.len(), 1, "re-load must not duplicate b");
     }
 
+    /// The info(Q:group) tags of a whole database merge in one rebuild, so
+    /// loading them costs the tags once rather than once per record. A tag
+    /// that does not parse is reported and the others still load; a load
+    /// in which none parses rebuilds nothing.
+    #[test]
+    fn info_group_tags_load_in_one_rebuild() {
+        use epics_base_rs::server::database::PvDatabase;
+
+        let provider = BridgeProvider::new(Arc::new(PvDatabase::new()));
+        let before = provider.group_generation();
+        let failed = provider.load_info_groups([
+            (
+                &b"A"[..],
+                r#"{ "GRP": { "a": { "+channel": "VAL", "+type": "plain" } } }"#,
+            ),
+            (&b"BAD"[..], r#"{ "GRP": "#),
+            (
+                &b"B"[..],
+                r#"{ "GRP": { "b": { "+channel": "VAL", "+type": "plain" } } }"#,
+            ),
+        ]);
+        assert_eq!(provider.group_generation(), before + 1);
+        assert_eq!(
+            failed.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            [&b"BAD"[..]]
+        );
+        let def = provider.groups().get("GRP").cloned().expect("GRP loads");
+        let names: Vec<&str> = def.members.iter().map(|m| m.field_name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+
+        let loaded = provider.group_generation();
+        assert_eq!(
+            provider
+                .load_info_groups([(&b"BAD"[..], r#"{ "GRP": "#)])
+                .len(),
+            1
+        );
+        assert!(provider.load_info_groups([]).is_empty());
+        assert_eq!(provider.group_generation(), loaded);
+    }
+
     /// `dbLoadGroup("-*")` clears file fragments but must preserve an
     /// `info(Q:group)` (base) fragment for the same group name — pvxs's
     /// `processGroups` rebuilds the DB-info groups after clearing files
@@ -2189,6 +2287,65 @@ ASG(LOCKED)
         rec.write().common.text.asg = "LOCKED".to_string();
         notify_asg_field_changed();
         assert!(!acl.can_write(b"AI:MOVE", b"guest", "anywhere").await);
+    }
+
+    /// Two identities on one channel that differ only in a role claim keep
+    /// their own cached decisions, in either order of first check, and the
+    /// cache never holds more than its cap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acf_grant_cache_keeps_each_identity_on_a_channel_apart() {
+        use epics_base_rs::server::access_security::parse_acf;
+        use epics_base_rs::server::database::PvDatabase;
+        use epics_base_rs::server::records::ai::AiRecord;
+
+        let cfg = parse_acf(
+            r#"
+UAG(ops_role) { "role/ops" }
+ASG(OPS) {
+    RULE(1, READ)
+    RULE(1, WRITE) { UAG(ops_role) }
+}
+"#,
+        )
+        .unwrap();
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("AI:OPS", Box::new(AiRecord::new(0.0)))
+            .await
+            .unwrap();
+        db.get_record("AI:OPS").unwrap().write().common.text.asg = "OPS".to_string();
+        db.acf().store(Some(Arc::new(cfg)));
+        let creds = |roles: &[&str]| ClientCreds {
+            user: "bob".to_string().into(),
+            host: "h".to_string(),
+            method: "ca".to_string(),
+            authority: String::new(),
+            roles: roles.iter().map(|r| r.to_string().into()).collect(),
+        };
+        let (ops, plain) = (creds(&["ops"]), creds(&[]));
+        for order in [[&ops, &plain], [&plain, &ops]] {
+            let acl = AcfAccessControl::new(db.clone());
+            for _ in 0..2 {
+                for c in order {
+                    assert_eq!(
+                        acl.can_write_creds(b"AI:OPS", c).await,
+                        c.roles.len() == 1,
+                        "roles {:?}",
+                        c.roles
+                    );
+                }
+            }
+        }
+
+        let acl = AcfAccessControl::new(db.clone());
+        for i in 0..=GRANT_CACHE_CAP {
+            let c = ClientCreds {
+                user: format!("u{i}").into(),
+                ..creds(&[])
+            };
+            assert!(!acl.can_write_creds(b"AI:OPS", &c).await);
+        }
+        assert_eq!(acl.grant_cache.read().entries, 1);
+        assert!(acl.can_write_creds(b"AI:OPS", &ops).await);
     }
 
     /// Regression: AcfAccessControl must honor method, authority,

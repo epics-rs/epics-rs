@@ -123,19 +123,23 @@ impl WireBatch {
         self.len
     }
 
-    /// Append a frame: `head`, then `body`.
-    pub(crate) fn push(&mut self, head: Vec<u8>, body: Bytes) {
+    /// Append a frame: `head`, then `body`. Returns `head` when the batch
+    /// copied its bytes and holds no part of it.
+    pub(crate) fn push(&mut self, head: Vec<u8>, body: Bytes) -> Option<Vec<u8>> {
         self.len += head.len() + body.len();
-        if head.len() > COPY_MAX {
+        let spent = if head.len() > COPY_MAX {
             self.parts.push(Part::Owned(head));
+            None
         } else if self.bytes.is_empty() {
             self.bytes = head;
             self.copied(0);
+            None
         } else {
             let start = self.bytes.len();
             self.bytes.extend_from_slice(&head);
             self.copied(start);
-        }
+            Some(head)
+        };
         if body.len() > COPY_MAX {
             self.parts.push(Part::Shared(body));
         } else {
@@ -143,6 +147,7 @@ impl WireBatch {
             self.bytes.extend_from_slice(&body);
             self.copied(start);
         }
+        spent
     }
 
     /// Account `bytes[start..]`, just appended, to the run it extends.
@@ -157,12 +162,11 @@ impl WireBatch {
         }
     }
 
-    /// Empty the batch. The contiguous run is released rather than kept, so
-    /// a connection holds no write buffer between writes.
-    pub(crate) fn clear(&mut self) {
-        self.bytes = Vec::new();
+    /// Empty the batch and hand back its contiguous run.
+    pub(crate) fn clear(&mut self) -> Vec<u8> {
         self.parts.clear();
         self.len = 0;
+        std::mem::take(&mut self.bytes)
     }
 
     /// Write the whole batch to `w`.

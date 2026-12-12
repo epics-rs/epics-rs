@@ -1996,7 +1996,7 @@ impl ChannelSource for PvDatabaseSource {
         // this hook returns Ok, before the INIT reply.
         let log = ctx.log.clone();
         async move {
-            let Some(PvField::Structure(req)) = pv_request else {
+            let Some(PvField::Structure(req)) = pv_request.as_deref() else {
                 return Ok(());
             };
             let Some((cn, _filters)) = resolve_channel(&db, &name) else {
@@ -2005,7 +2005,7 @@ impl ChannelSource for PvDatabaseSource {
             if !matches!(channel_entry(&db, &cn).await, Some(PvEntry::Record(_))) {
                 return Ok(());
             }
-            crate::server_native::source::dbe_mask_from_pv_request(&req, &log)?;
+            crate::server_native::source::dbe_mask_from_pv_request(req, &log)?;
             Ok(())
         }
     }
@@ -2804,7 +2804,7 @@ async fn put_record_field(
 /// `RemoteLog` by the shared parser, exactly as `setForceProcessingFlag`
 /// does (`ioc/iocsource.cpp:446-447`).
 fn put_options_from_ctx(ctx: &crate::server_native::ChannelContext) -> PutOptions {
-    match ctx.pv_request.as_ref() {
+    match ctx.pv_request.as_deref() {
         Some(PvField::Structure(s)) => PutOptions::from_pv_request(s, &ctx.log),
         _ => PutOptions::default(),
     }
@@ -7279,7 +7279,7 @@ ASG(PLAIN) {
 
     fn ctx_with_options(pairs: &[(&str, PvField)]) -> ChannelContext {
         let mut ctx = make_ctx("lab-pc1", "op", "ca");
-        ctx.pv_request = Some(options_request(pairs));
+        ctx.pv_request = Some(Arc::new(options_request(pairs)));
         ctx
     }
 
@@ -7718,7 +7718,7 @@ ASG(PLAIN) {
             )
             .await;
         let opts = MonitorOptions {
-            dbe: MonitorOptions::resolve_dbe(ctx.pv_request.as_ref()),
+            dbe: MonitorOptions::resolve_dbe(ctx.pv_request.as_deref()),
             ..Default::default()
         };
         source

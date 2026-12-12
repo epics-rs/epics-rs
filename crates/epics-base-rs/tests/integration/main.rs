@@ -630,6 +630,7 @@ mod hand_posts_drain_on_every_exit;
 mod hand_posts_past_one_table_drain_in_one_cycle;
 mod held_instance_puts_as_db_put_field;
 mod held_put_settles_after_its_gate;
+mod held_transaction_leaves_the_queue_running;
 mod histogram_clear_clears_udf;
 mod histogram_cmd_over_max_stores_raw;
 mod histogram_cmd_sgnl_load_store_only;

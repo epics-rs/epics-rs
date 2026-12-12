@@ -6,7 +6,7 @@
 //! All values flow through [`epics_pva_rs::pvdata::PvField`] end-to-end —
 //! only native types appear in this module.
 
-// RTEMS-EXEC-MODEL-ALLOW(13): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(16): checked - these run and pass in the exec-backend
 // suite.
 
 use epics_base_rs::types::RecordName;
@@ -219,15 +219,7 @@ async fn read_marks(
     value: &PvField,
 ) -> Option<Vec<String>> {
     let def = provider.servable_group(name)?;
-    let mut paths = vec!["record._options.atomic".to_string()];
-    for m in def.channels.iter() {
-        paths.extend(super::pvif::read_leaf_paths(
-            &m.def.field_name,
-            m.def.mapping,
-            m.is_value_field(),
-            super::provider::member_property_support(provider.database(), m).await,
-        ));
-    }
+    let paths = super::group::read_leaf_paths(provider.database(), &def).await;
     let PvField::Structure(root) = value else {
         return Some(paths);
     };
@@ -378,7 +370,7 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
             // whole group template and reads `atomic` alone from the request
             // (ioc/groupsource.cpp:479-485).
             let mut request = PvStructure::new("");
-            if let Some(PvField::Structure(s)) = &ctx.pv_request
+            if let Some(PvField::Structure(s)) = ctx.pv_request.as_deref()
                 && let Some(record) = s.get_field("record")
             {
                 request.set("record", record.clone());
@@ -421,6 +413,45 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
         }
     }
 
+    /// The GET read in the group's flat layout
+    /// (`GroupChannel::read_flat`), behind the gates
+    /// `get_value_checked` applies; the tree read answers a group without
+    /// one.
+    fn read_flat_checked(
+        &self,
+        checked: epics_pva_rs::server_native::source::AccessChecked,
+        ctx: epics_pva_rs::server_native::source::ChannelContext,
+    ) -> impl std::future::Future<Output = Option<epics_pva_rs::server_native::source::FlatRead>> + Send
+    {
+        use epics_pva_rs::server_native::source::FlatRead;
+        let provider = self.provider.clone();
+        let cache = self.channel_cache.clone();
+        async move {
+            if !checked.allows_read() {
+                return None;
+            }
+            let name = checked.pv_name().clone();
+            let channel = cached_channel(&provider, &cache, &name, &ctx).await.ok()?;
+            let atomic = match ctx.pv_request.as_deref() {
+                Some(PvField::Structure(req)) => crate::qsrv::channel::atomic_from_pv_request(req),
+                _ => None,
+            };
+            match channel.read_flat(atomic).await {
+                Ok(Some(value)) => Some(FlatRead::Flat(value)),
+                Ok(None) => self.read_checked(checked, ctx).await.map(FlatRead::Tree),
+                Err(e) => {
+                    tracing::debug!(
+                        "qsrv read_flat_checked({name}) {} from {}@{}: {e}",
+                        ctx.creds.account,
+                        ctx.creds.method,
+                        ctx.creds.host
+                    );
+                    None
+                }
+            }
+        }
+    }
+
     fn put_value_checked(
         &self,
         checked: epics_pva_rs::server_native::source::AccessChecked,
@@ -456,8 +487,8 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
             // Route the group through `put_with_options` with the same
             // INIT-pvRequest-derived options, matching pvxs
             // `groupsource.cpp:202-204`.
-            let init_req = match ctx.pv_request {
-                Some(PvField::Structure(ref req)) => Some(req),
+            let init_req = match ctx.pv_request.as_deref() {
+                Some(PvField::Structure(req)) => Some(req),
                 _ => None,
             };
             let opts = match init_req {
@@ -515,36 +546,46 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
                 return Err(put_not_permitted(&checked, &ctx));
             }
             let name = checked.pv_name().clone();
-            let init_req = match ctx.pv_request {
-                Some(PvField::Structure(ref req)) => Some(req),
+            let init_req = match ctx.pv_request.as_deref() {
+                Some(PvField::Structure(req)) => Some(req),
                 _ => None,
             };
             let channel = cached_channel(&provider, &cache, &name, &ctx)
                 .await
                 .map_err(|e| OpError::failed(e.to_string()))?;
-            // Prune to the client's marked members (presence ==
-            // marked). Nothing marked → empty apply, which the
-            // group's own "No fields changed" logic treats as a
-            // silent no-op (pvxs `value.isMarked` false).
-            let pv = match epics_pva_rs::pvdata::encode::prune_to_marked(&desc, &changed, 0, delta)
-            {
-                Some(PvField::Structure(s)) => s,
-                Some(other) => {
-                    return Err(OpError::failed(format!(
-                        "qsrv group PUT expects a structure value, got {other}"
-                    )));
+            // The group writes only what the client marked. Nothing
+            // marked → empty apply, which the group's own "No fields
+            // changed" logic treats as a silent no-op (pvxs
+            // `value.isMarked` false).
+            let PvField::Structure(value) = delta else {
+                return Err(OpError::failed(format!(
+                    "qsrv group PUT expects a structure value, got {delta}"
+                )));
+            };
+            let (opts, atomic_override) = match init_req {
+                Some(req) => (
+                    crate::qsrv::channel::PutOptions::from_pv_request(req, &ctx.log),
+                    crate::qsrv::channel::atomic_from_pv_request(req),
+                ),
+                None => {
+                    let pv = match epics_pva_rs::pvdata::encode::prune_to_marked(
+                        &desc, &changed, 0, delta,
+                    ) {
+                        Some(PvField::Structure(s)) => s,
+                        _ => PvStructure::new(""),
+                    };
+                    (
+                        crate::qsrv::channel::PutOptions::from_pv_request(&pv, &ctx.log),
+                        crate::qsrv::channel::atomic_from_pv_request(&pv),
+                    )
                 }
-                None => PvStructure::new(""),
             };
-            let opts = match init_req {
-                Some(req) => crate::qsrv::channel::PutOptions::from_pv_request(req, &ctx.log),
-                None => crate::qsrv::channel::PutOptions::from_pv_request(&pv, &ctx.log),
+            let value = crate::qsrv::group::PutValue::Marked {
+                desc: &desc,
+                changed: &changed,
+                value,
             };
-            let atomic_override = match init_req {
-                Some(req) => crate::qsrv::channel::atomic_from_pv_request(req),
-                None => crate::qsrv::channel::atomic_from_pv_request(&pv),
-            };
-            let put = channel.put_with_options(&pv, opts, atomic_override, &ctx.log);
+            let put = channel.put_value(value, opts, atomic_override, &ctx.log);
             let result = epics_pva_rs::server::current_op::attached(&ctx, put).await;
             provider.database().events_delivered().await;
             result.map_err(|e| OpError::failed(crate::qsrv::put_status::wire_message(&e)))
@@ -1211,16 +1252,24 @@ async fn load_qsrv_groups(
     use epics_base_rs::server::ioc_app::take_group_load_requests;
 
     // 1. DB info(Q:group) records (pvxs loadConfigFromDb).
-    for name in db.all_record_names() {
-        let json = match db.get_record(&name) {
-            Some(rec) => rec.read().get_info("Q:group").map(str::to_string),
-            None => None,
-        };
-        if let Some(json) = json {
-            if let Err(e) = provider.load_info_group(&name, &json) {
-                tracing::warn!(record = %name, "qsrv: info(Q:group) load failed: {e}");
-            }
-        }
+    let tags: Vec<(RecordName, String)> = db
+        .all_record_names()
+        .into_iter()
+        .filter_map(|name| {
+            let json = db
+                .get_record(&name)?
+                .read()
+                .get_info("Q:group")?
+                .to_string();
+            Some((name, json))
+        })
+        .collect();
+    let tags = tags
+        .iter()
+        .map(|(name, json)| (name.as_bytes(), json.as_str()));
+    for (name, e) in provider.load_info_groups(tags) {
+        let record = String::from_utf8_lossy(name);
+        tracing::warn!(%record, "qsrv: info(Q:group) load failed: {e}");
     }
 
     // 2. Queued dbLoadGroup files (pvxs loadConfigFiles), in st.cmd order,
@@ -1625,7 +1674,7 @@ mod tests {
                 authority: String::new(),
                 roles: Vec::new(),
             }),
-            pv_request: Some(PvField::Structure(req)),
+            pv_request: Some(Arc::new(PvField::Structure(req))),
             log: Default::default(),
         };
 
@@ -1764,6 +1813,239 @@ mod tests {
         );
     }
 
+    /// A flat GET answers what the tree GET answers — the same value and the
+    /// same framed leaves — for a member placed at each kind of node: an NT
+    /// scalar, an enum, a nested plain leaf, meta at the root and at a field
+    /// that also holds a plain value, an `any`, a constant, an empty
+    /// structure and a proc. A member
+    /// inside a structure array has no node, so that group reads as a tree.
+    #[tokio::test]
+    async fn read_flat_checked_answers_as_the_tree_read() {
+        use epics_base_rs::server::database::PvDatabase;
+        use epics_base_rs::server::records::{ai::AiRecord, bi::BiRecord, longin::LonginRecord};
+        use epics_pva_rs::server_native::ChannelSource;
+        use epics_pva_rs::server_native::source::{AccessGate, ChannelContext, FlatRead};
+
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("F:ai", Box::new(AiRecord::new(1.5)))
+            .await
+            .unwrap();
+        db.add_record("F:bi", Box::new(BiRecord::new(1)))
+            .await
+            .unwrap();
+        db.add_record("F:li", Box::new(LonginRecord::new(7)))
+            .await
+            .unwrap();
+        let provider = Arc::new(BridgeProvider::new(db.clone()));
+        provider
+            .load_group_config(
+                r#"{
+                "F:G": {
+                    "+id": "flat/G:1.0",
+                    "nt": {"+channel": "F:ai"},
+                    "en": {"+channel": "F:bi"},
+                    "x.v": {"+channel": "F:li.VAL", "+type": "plain", "+putorder": 1},
+                    "m": {"+channel": "F:li", "+type": "meta"},
+                    "m.value": {"+channel": "F:li.VAL", "+type": "plain", "+putorder": 2},
+                    "": {"+channel": "F:ai", "+type": "meta"},
+                    "any": {"+channel": "F:ai.VAL", "+type": "any"},
+                    "c": {"+type": "const", "+const": 5},
+                    "s": {"+type": "structure", "+id": "s/v1"},
+                    "p": {"+channel": "F:li.PROC", "+type": "proc"}
+                },
+                "F:A": {
+                    "a[0].x": {"+channel": "F:ai.VAL", "+type": "plain"}
+                }
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(provider.process_groups().await, 2);
+        let store = QsrvPvStore::new(crate::test_reactor(), provider);
+        let ctx = || ChannelContext {
+            peer: "127.0.0.1:5075".parse().unwrap(),
+            creds: std::sync::Arc::new(epics_pva_rs::server_native::config::ClientCredentials {
+                account: "anonymous".into(),
+                method: "anonymous".into(),
+                host: "127.0.0.1".into(),
+                authority: String::new(),
+                roles: Vec::new(),
+            }),
+            pv_request: None,
+            log: Default::default(),
+        };
+        // Twice: the first read lays the group out, the second reuses it.
+        let conn = ctx();
+        for _ in 0..2 {
+            assert_flat_reads_as_tree(&store, "F:G", &conn).await;
+        }
+
+        let checked = AccessGate::open()
+            .check("F:A", "127.0.0.1", "anonymous", "anonymous", "")
+            .await;
+        assert!(matches!(
+            store.read_flat_checked(checked, ctx()).await,
+            Some(FlatRead::Tree(_))
+        ));
+    }
+
+    /// `name`'s flat GET answers what its tree GET answers on the connection
+    /// `conn`: the same value and the same framed leaves.
+    async fn assert_flat_reads_as_tree(
+        store: &QsrvPvStore,
+        name: &'static str,
+        conn: &epics_pva_rs::server_native::source::ChannelContext,
+    ) {
+        use epics_pva_rs::proto::BitSet;
+        use epics_pva_rs::pvdata::encode::{changed_bitset_paths, marked_wire_changed_bitset};
+        use epics_pva_rs::server_native::ChannelSource;
+        use epics_pva_rs::server_native::ReadMarks;
+        use epics_pva_rs::server_native::source::{AccessGate, FlatRead};
+
+        let ctx = || conn.clone();
+        let checked = || async {
+            AccessGate::open()
+                .check(name, "127.0.0.1", "anonymous", "anonymous", "")
+                .await
+        };
+        let desc = store
+            .get_introspection(name.as_bytes())
+            .await
+            .expect("group type");
+        let mut all = BitSet::new();
+        for bit in 0..desc.total_bits() {
+            all.set(bit);
+        }
+        let tree = store
+            .read_checked(checked().await, ctx())
+            .await
+            .expect("tree read");
+        let Some(ReadMarks::Paths(tree_marks)) = tree.marked else {
+            panic!("a group read declares its leaves");
+        };
+        let Some(FlatRead::Flat(flat)) = store.read_flat_checked(checked().await, ctx()).await
+        else {
+            panic!("{name} reads flat");
+        };
+        // Debug form: the unset alarm limits are NaN, unequal to itself.
+        assert_eq!(format!("{:?}", flat.to_tree()), format!("{:?}", tree.value));
+        assert_eq!(
+            marked_wire_changed_bitset(&desc, &changed_bitset_paths(&desc, flat.marks()), &all),
+            marked_wire_changed_bitset(&desc, &tree_marks, &all)
+        );
+    }
+
+    /// A meta member placed after a plain value at its node assigns its
+    /// alarm and timeStamp beside that value, in the group's type and in
+    /// its value, as pvxs assigns both into the group's template; a flat
+    /// GET and a tree read answer alike.
+    #[tokio::test]
+    async fn a_meta_member_after_a_value_at_its_node_keeps_the_value() {
+        use epics_base_rs::server::database::PvDatabase;
+        use epics_base_rs::server::records::longin::LonginRecord;
+        use epics_pva_rs::pvdata::ScalarValue;
+        use epics_pva_rs::server_native::ChannelSource;
+        use epics_pva_rs::server_native::source::{AccessGate, ChannelContext};
+
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("MV:li", Box::new(LonginRecord::new(7)))
+            .await
+            .unwrap();
+        let provider = Arc::new(BridgeProvider::new(db.clone()));
+        provider
+            .load_group_config(
+                r#"{"MV:G": {
+                    "m.value": {"+channel": "MV:li.VAL", "+type": "plain"},
+                    "m": {"+channel": "MV:li", "+type": "meta", "+putorder": 0}
+                }}"#,
+            )
+            .unwrap();
+        assert_eq!(provider.process_groups().await, 1);
+        let store = QsrvPvStore::new(crate::test_reactor(), provider);
+        let conn = ChannelContext {
+            peer: "127.0.0.1:5075".parse().unwrap(),
+            creds: std::sync::Arc::new(epics_pva_rs::server_native::config::ClientCredentials {
+                account: "anonymous".into(),
+                method: "anonymous".into(),
+                host: "127.0.0.1".into(),
+                authority: String::new(),
+                roles: Vec::new(),
+            }),
+            pv_request: None,
+            log: Default::default(),
+        };
+
+        let desc = store.get_introspection(b"MV:G").await.expect("MV:G type");
+        let FieldDesc::Structure { fields, .. } = &desc else {
+            panic!("a group type is a structure");
+        };
+        let Some((_, FieldDesc::Structure { fields: m, .. })) =
+            fields.iter().find(|(name, _)| name == "m")
+        else {
+            panic!("m is a structure: {desc:?}");
+        };
+        let mut names: Vec<&str> = m.iter().map(|(name, _)| name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["alarm", "timeStamp", "value"]);
+
+        let checked = AccessGate::open()
+            .check("MV:G", "127.0.0.1", "anonymous", "anonymous", "")
+            .await;
+        let tree = store.read_checked(checked, conn.clone()).await.unwrap();
+        let PvField::Structure(value) = &tree.value else {
+            panic!("a group value is a structure");
+        };
+        let Some(PvField::Structure(m)) = value.get_field("m") else {
+            panic!("m is a structure: {value:?}");
+        };
+        assert_eq!(
+            m.get_field("value"),
+            Some(&PvField::Scalar(ScalarValue::Int(7)))
+        );
+        assert!(m.get_field("alarm").is_some() && m.get_field("timeStamp").is_some());
+
+        assert_flat_reads_as_tree(&store, "MV:G", &conn).await;
+    }
+
+    /// A member record removed and added again as another type is laid out
+    /// again: the flat GET answers what the tree GET answers for the new
+    /// type, as it did for the old.
+    #[tokio::test]
+    async fn a_flat_get_follows_a_member_record_added_again_as_another_type() {
+        use epics_base_rs::server::database::PvDatabase;
+        use epics_base_rs::server::records::{ai::AiRecord, longin::LonginRecord};
+        use epics_pva_rs::server_native::source::ChannelContext;
+
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("FR:r", Box::new(AiRecord::new(1.5)))
+            .await
+            .unwrap();
+        let provider = Arc::new(BridgeProvider::new(db.clone()));
+        provider
+            .load_group_config(r#"{"FR:G": {"nt": {"+channel": "FR:r"}}}"#)
+            .unwrap();
+        assert_eq!(provider.process_groups().await, 1);
+        let store = QsrvPvStore::new(crate::test_reactor(), provider);
+        let conn = ChannelContext {
+            peer: "127.0.0.1:5075".parse().unwrap(),
+            creds: std::sync::Arc::new(epics_pva_rs::server_native::config::ClientCredentials {
+                account: "anonymous".into(),
+                method: "anonymous".into(),
+                host: "127.0.0.1".into(),
+                authority: String::new(),
+                roles: Vec::new(),
+            }),
+            pv_request: None,
+            log: Default::default(),
+        };
+        assert_flat_reads_as_tree(&store, "FR:G", &conn).await;
+
+        assert!(db.remove_record("FR:r").await);
+        db.add_record("FR:r", Box::new(LonginRecord::new(7)))
+            .await
+            .unwrap();
+        assert_flat_reads_as_tree(&store, "FR:G", &conn).await;
+    }
+
     /// `get_value_checked` reads the INIT pvRequest's `record._options`
     /// and answers with the whole group: the wire, not the source, selects
     /// the leaves a `field` request names, against the op's whole type.
@@ -1814,7 +2096,7 @@ mod tests {
                 authority: String::new(),
                 roles: Vec::new(),
             }),
-            pv_request: Some(PvField::Structure(req)),
+            pv_request: Some(Arc::new(PvField::Structure(req))),
             log: Default::default(),
         };
 
@@ -1939,7 +2221,7 @@ mod tests {
                 authority: String::new(),
                 roles: Vec::new(),
             }),
-            pv_request: Some(PvField::Structure(req)),
+            pv_request: Some(Arc::new(PvField::Structure(req))),
             log: Default::default(),
         };
         let checked = AccessGate::open()
@@ -2045,7 +2327,7 @@ mod tests {
                 authority: String::new(),
                 roles: Vec::new(),
             }),
-            pv_request: Some(PvField::Structure(req)),
+            pv_request: Some(Arc::new(PvField::Structure(req))),
             log: Default::default(),
         };
 
@@ -2153,7 +2435,7 @@ mod tests {
                         roles: Vec::new(),
                     },
                 ),
-                pv_request: Some(PvField::Structure(req)),
+                pv_request: Some(Arc::new(PvField::Structure(req))),
                 log: Default::default(),
             };
             let checked = AccessGate::open()
@@ -2524,5 +2806,60 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - passes under EPICS_RS_BUILD_EXEC_BACKEND=thread.
+    /// A group no flat layout can hold, a structure member with a plain
+    /// member under it, is composed once per GET, as a tree, the first GET
+    /// under a new name revision included.
+    #[tokio::test]
+    async fn a_group_that_cannot_read_flat_is_composed_once_per_get() {
+        use crate::qsrv::group::COMPOSED;
+        use epics_base_rs::server::database::PvDatabase;
+        use epics_base_rs::server::records::ai::AiRecord;
+        use epics_pva_rs::server_native::ChannelSource;
+        use epics_pva_rs::server_native::source::{AccessGate, ChannelContext, FlatRead};
+
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("SX:ai", Box::new(AiRecord::new(1.5)))
+            .await
+            .unwrap();
+        let provider = Arc::new(BridgeProvider::new(db.clone()));
+        provider
+            .load_group_config(
+                r#"{"SX:G": {
+                    "s": {"+type": "structure"},
+                    "s.x": {"+channel": "SX:ai.VAL{\"dec\":{\"n\":2}}", "+type": "plain"}
+                }}"#,
+            )
+            .unwrap();
+        assert_eq!(provider.process_groups().await, 1);
+        let store = QsrvPvStore::new(crate::test_reactor(), provider);
+        let ctx = || ChannelContext {
+            peer: "127.0.0.1:5075".parse().unwrap(),
+            creds: std::sync::Arc::new(epics_pva_rs::server_native::config::ClientCredentials {
+                account: "anonymous".into(),
+                method: "anonymous".into(),
+                host: "127.0.0.1".into(),
+                authority: String::new(),
+                roles: Vec::new(),
+            }),
+            pv_request: None,
+            log: Default::default(),
+        };
+        for renamed in [false, false, true] {
+            if renamed {
+                db.add_record("SX:other", Box::new(AiRecord::new(0.0)))
+                    .await
+                    .unwrap();
+            }
+            let checked = AccessGate::open()
+                .check("SX:G", "127.0.0.1", "anonymous", "anonymous", "")
+                .await;
+            let composed = COMPOSED.get();
+            let read = store.read_flat_checked(checked, ctx()).await;
+            assert!(matches!(read, Some(FlatRead::Tree(_))));
+            assert_eq!(COMPOSED.get() - composed, 1, "renamed: {renamed}");
+        }
     }
 }

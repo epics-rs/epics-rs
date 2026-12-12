@@ -116,6 +116,38 @@ impl FlatType {
         equal
     }
 
+    /// The bit of the node at the dotted `path`; the empty path is the root.
+    pub fn bit_of(&self, path: &str) -> Option<usize> {
+        self.index(path)
+    }
+
+    /// Whether [`FlatValue::assign`] at `bit` takes a value of `desc`.
+    pub fn admits(&self, bit: usize, desc: &FieldDesc) -> bool {
+        let Some(node) = self.nodes.get(bit) else {
+            return false;
+        };
+        if node.leaf.is_some() {
+            return true;
+        }
+        let FieldDesc::Structure { struct_id, fields } = desc else {
+            return false;
+        };
+        let mut children = 0;
+        let mut child = bit + 1;
+        while child < bit + node.size {
+            let name = &self.nodes[child].name;
+            let Some((_, sub)) = fields.iter().find(|(n, _)| n == name) else {
+                return false;
+            };
+            if !self.admits(child, sub) {
+                return false;
+            }
+            children += 1;
+            child += self.nodes[child].size;
+        }
+        *struct_id == node.id && children == fields.len()
+    }
+
     /// The node at a dotted path; the empty path is the root.
     fn index(&self, path: &str) -> Option<usize> {
         if path.is_empty() {
@@ -235,6 +267,43 @@ impl FlatValue {
         true
     }
 
+    /// Assign the node at `bit` from a value of its shape, leaving the marks
+    /// as they are: a leaf takes `value` whole, a structure a structure of
+    /// its id with exactly its members, each assigned to the child of that
+    /// name. Returns `false`, the node partly assigned, when the server's
+    /// tree gate would refuse `value` at that node for its shape.
+    pub fn assign(&mut self, bit: usize, value: PvField) -> bool {
+        fn assign_at(ty: &FlatType, slots: &mut [PvField], bit: usize, value: PvField) -> bool {
+            let Some(node) = ty.nodes.get(bit) else {
+                return false;
+            };
+            if node.leaf.is_some() {
+                slots[bit] = value;
+                return true;
+            }
+            let PvField::Structure(mut s) = value else {
+                return false;
+            };
+            if s.struct_id != node.id {
+                return false;
+            }
+            let mut child = bit + 1;
+            while child < bit + node.size {
+                let name = &ty.nodes[child].name;
+                let Some(at) = s.fields.iter().position(|(n, _)| n == name) else {
+                    return false;
+                };
+                let (_, v) = s.fields.swap_remove(at);
+                if !assign_at(ty, slots, child, v) {
+                    return false;
+                }
+                child += ty.nodes[child].size;
+            }
+            s.fields.is_empty()
+        }
+        assign_at(&self.ty, &mut self.slots, bit, value)
+    }
+
     /// Mark the node at the dotted `path` as assigned: a marked structure
     /// carries every leaf below it, and the empty path is the whole value.
     /// Returns `false` when the type has no node there.
@@ -267,7 +336,7 @@ impl FlatValue {
         })
     }
 
-    pub(crate) fn marks(&self) -> &BitSet {
+    pub fn marks(&self) -> &BitSet {
         &self.marks
     }
 
@@ -357,6 +426,60 @@ mod tests {
         assert_eq!(ty.nodes.len(), d.total_bits());
         for path in ["value", "alarm", "alarm.severity", "alarm.message", "arr"] {
             assert_eq!(ty.index(path), d.bit_for_path(path), "{path}");
+        }
+    }
+
+    /// A structure lands member by member whatever its member order, and
+    /// only a structure the tree gate would admit at that node lands, as
+    /// [`FlatType::admits`] tells from its type.
+    #[test]
+    fn assign_takes_a_structure_of_the_node_s_shape() {
+        let alarm = |id: &str, fields: Vec<(&str, PvField)>| {
+            PvField::Structure(PvStructure {
+                struct_id: id.into(),
+                fields: fields.into_iter().map(|(n, v)| (n.into(), v)).collect(),
+            })
+        };
+        let sevr = || PvField::Scalar(ScalarValue::Int(2));
+        let msg = || PvField::Scalar(ScalarValue::String("hi".into()));
+        let ty = FlatType::new(desc());
+        let at = ty.bit_of("alarm").unwrap();
+
+        let mut v = FlatValue::new(ty.clone());
+        v.mark("value");
+        let marks = v.marks().clone();
+        let taken = alarm("alarm_t", vec![("message", msg()), ("severity", sevr())]);
+        assert!(ty.admits(at, &taken.wire_descriptor().unwrap()));
+        assert!(v.assign(at, taken));
+        let mut want = FlatValue::new(ty.clone());
+        want.set("alarm.severity", sevr());
+        want.set("alarm.message", msg());
+        assert_eq!(v.to_tree(), want.to_tree());
+        assert_eq!(v.marks(), &marks);
+
+        for refused in [
+            alarm("alarm_t", vec![("severity", sevr())]),
+            alarm(
+                "alarm_t",
+                vec![("severity", sevr()), ("message", msg()), ("x", sevr())],
+            ),
+            alarm("other_t", vec![("severity", sevr()), ("message", msg())]),
+            sevr(),
+        ] {
+            assert!(
+                !ty.admits(at, &refused.wire_descriptor().unwrap()),
+                "{refused}"
+            );
+            assert!(
+                !FlatValue::new(ty.clone()).assign(at, refused.clone()),
+                "{refused}"
+            );
+            let mut tree = FlatValue::new(ty.clone()).to_tree();
+            let PvField::Structure(root) = &mut tree else {
+                unreachable!()
+            };
+            root.fields[1].1 = refused;
+            assert!(value_matches_descriptor(&tree, &desc()).is_err());
         }
     }
 

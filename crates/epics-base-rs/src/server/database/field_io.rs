@@ -2773,7 +2773,9 @@ impl PvDatabase {
     /// atomic group PUT). `body` runs holding every record's gate and puts
     /// through [`HeldPuts`] to the records of `records` only; once it
     /// returns the gate drops and every put
-    /// settles, in the order made — on an unwind out of `body` too.
+    /// settles, in the order made — on an unwind out of `body` too. The
+    /// whole transaction is one `run_blocking`, so its puts hand the worker
+    /// off once, not once each.
     /// `capacity` is the put count expected, so the hold allocates nothing
     /// for the list.
     ///
@@ -2813,17 +2815,51 @@ impl PvDatabase {
     where
         S: AsRef<[u8]>,
     {
-        let mut held = SettleOnDrop {
-            gate: None,
-            puts: HeldPuts {
-                db: self,
-                records: records.iter().map(AsRef::as_ref).collect(),
-                owed: Vec::with_capacity(capacity),
-                _brand: std::marker::PhantomData,
-            },
-        };
-        held.gate = Some(self.lock_records(&held.puts.records));
-        body(&mut held.puts)
+        let records = records.iter().map(AsRef::as_ref).collect();
+        self.put_many_under(
+            records,
+            capacity,
+            |records| self.lock_records(records),
+            body,
+        )
+    }
+
+    /// [`Self::put_many_locked`] over `lock`'s records, held through
+    /// [`Self::lock_many`]: `records(index)` indexes [`super::ManyLock::records`].
+    pub fn put_many_locked_with<'a, R>(
+        &'a self,
+        lock: &'a super::ManyLock,
+        capacity: usize,
+        body: impl for<'h> FnOnce(&mut HeldPuts<'a, 'h>) -> R,
+    ) -> R {
+        let records = lock
+            .records()
+            .iter()
+            .map(|record| record.as_bytes())
+            .collect();
+        self.put_many_under(records, capacity, |_| self.lock_many(lock), body)
+    }
+
+    fn put_many_under<'a, R>(
+        &'a self,
+        records: Vec<&'a [u8]>,
+        capacity: usize,
+        gate: impl FnOnce(&[&'a [u8]]) -> super::ManyRecordWriteGuard,
+        body: impl for<'h> FnOnce(&mut HeldPuts<'a, 'h>) -> R,
+    ) -> R {
+        crate::runtime::task::run_blocking(|| {
+            let mut held = SettleOnDrop {
+                gate: None,
+                puts: HeldPuts {
+                    db: self,
+                    records,
+                    owed: Vec::with_capacity(capacity),
+                    _brand: std::marker::PhantomData,
+                },
+            };
+            held.gate = Some(gate(&held.puts.records));
+            body(&mut held.puts)
+        })
     }
 
     /// Take the L1 advisory write gate a put to `rec` needs.

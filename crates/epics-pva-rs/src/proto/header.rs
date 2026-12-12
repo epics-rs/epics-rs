@@ -98,6 +98,13 @@ impl FrameBuf {
         Self(vec![0; PvaHeader::SIZE])
     }
 
+    /// [`Self::new`] encoding into `buf`'s allocation.
+    pub(crate) fn reusing(mut buf: Vec<u8>) -> Self {
+        buf.clear();
+        buf.resize(PvaHeader::SIZE, 0);
+        Self(buf)
+    }
+
     pub(crate) fn seal(mut self, server: bool, order: ByteOrder, command: u8) -> Vec<u8> {
         let len = (self.0.len() - PvaHeader::SIZE) as u32;
         let header = PvaHeader::application(server, order, command, len);

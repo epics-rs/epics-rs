@@ -2922,7 +2922,7 @@ impl ChannelSource for ProjectingUpstream {
         ctx: ChannelContext,
     ) -> Result<Option<Box<dyn epics_pva_rs::server_native::PutSink>>, OpError> {
         let selects = matches!(
-            &ctx.pv_request,
+            ctx.pv_request.as_deref(),
             Some(PvField::Structure(req)) if matches!(
                 req.get_field("field"),
                 Some(PvField::Structure(field)) if !field.fields.is_empty()

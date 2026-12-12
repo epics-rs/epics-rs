@@ -813,7 +813,6 @@ impl OutLinkWrite {
         db: &PvDatabase,
         held: &super::SetGuard,
     ) -> Self {
-        use crate::server::record::record_instance::LinkTargetResolver;
         let target = match cache.out_target() {
             Some(target) if target.revision() == db.name_revision() => target,
             _ => match Self::refresh(cache, db, held) {
@@ -844,7 +843,7 @@ impl OutLinkWrite {
         db: &PvDatabase,
         held: &super::SetGuard,
     ) -> Option<crate::server::record::record_instance::OutTarget> {
-        use crate::server::record::record_instance::{LinkTargetResolver, OutTarget};
+        use crate::server::record::record_instance::OutTarget;
         let revision = db.name_revision();
         let target = match &**cache.shared() {
             crate::server::record::ParsedLink::Db(link) => link
@@ -1292,7 +1291,6 @@ impl PvDatabase {
         &self,
         db: &crate::server::record::DbLink,
     ) -> crate::server::record::DbLinkAnswer {
-        use crate::server::record::record_instance::LinkTargetResolver;
         db.answer(self.name_revision(), || self.resolve_db_link(db))
     }
 
@@ -1312,7 +1310,6 @@ impl PvDatabase {
         &'g crate::server::record::record_instance::ResolvedTarget,
         crate::server::record::record_instance::HeldReader<'g>,
     )> {
-        use crate::server::record::record_instance::LinkTargetResolver;
         instance.lend_inp_addr(self.name_revision(), |db| self.resolve_db_link(db))
     }
 
@@ -3802,7 +3799,6 @@ impl PvDatabase {
     ) -> DbLinkWrite {
         let held = frame.map(|f| f.set());
         use crate::server::record::DbLinkAnswer;
-        use crate::server::record::record_instance::LinkTargetResolver;
         let crate::server::record::ParsedLink::Db(db) = &*link else {
             unreachable!("write_db_link_value_in takes a DB link");
         };
@@ -7434,14 +7430,7 @@ mod no_reactor_gate_tests {
 
 impl crate::server::record::record_instance::LinkTargetResolver for PvDatabase {
     fn name_revision(&self) -> u64 {
-        // Monotonic counters, so their sum changes whenever any does.
-        self.inner.records.revision()
-            + self.inner.aliases.revision()
-            + self.simple_pvs_revision()
-            + self
-                .inner
-                .record_attribute_names_revision
-                .load(std::sync::atomic::Ordering::Acquire)
+        PvDatabase::name_revision(self)
     }
 
     fn local_target(
@@ -7532,7 +7521,6 @@ mod db_link_addr_tests {
     #[epics_macros_rs::epics_test]
     async fn a_target_added_after_an_external_answer_is_re_resolved() {
         use crate::server::record::DbLinkAnswer;
-        use crate::server::record::record_instance::LinkTargetResolver;
         let db = PvDatabase::new();
         let parsed = parse_link_v2("NEW");
         let ParsedLink::Db(link) = &parsed else {

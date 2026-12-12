@@ -4,7 +4,7 @@
 //! A group PV combines fields from multiple EPICS database records
 //! into a single PvStructure.
 
-// RTEMS-EXEC-MODEL-ALLOW(6): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(7): checked - these run and pass in the exec-backend
 // suite.
 
 use std::borrow::Cow;
@@ -18,6 +18,7 @@ use epics_base_rs::server::pv::{MonitorEvent, SubscribeRefused};
 use epics_base_rs::server::recgbl::EventMask as DbeMask;
 use epics_base_rs::server::snapshot::PropertySupport;
 use epics_base_rs::types::{DbFieldType, RecordName};
+use epics_pva_rs::pvdata::flat::{FlatType, FlatValue};
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, VariantValue};
 use epics_pva_rs::server_native::source::RemoteLog;
 use epics_pva_rs::server_native::{MonitorRing, MonitorUpdate};
@@ -110,7 +111,7 @@ pub(crate) fn parse_field_path_checked(path: &str) -> Result<Vec<FieldNameCompon
 /// group-build time. Delegates to the canonical [`parse_field_path_checked`];
 /// a name that somehow fails the grammar yields no components (navigation then
 /// reports not-found), never a silently-normalized different structure.
-fn parse_field_path(path: &str) -> Vec<FieldNameComponent> {
+pub(crate) fn parse_field_path(path: &str) -> Vec<FieldNameComponent> {
     parse_field_path_checked(path).unwrap_or_default()
 }
 
@@ -128,7 +129,13 @@ fn parse_field_path(path: &str) -> Vec<FieldNameComponent> {
 ///
 /// Corresponds to C++ QSRV `FieldName` + `Field::findIn`.
 pub fn get_nested_field<'a>(pv: &'a PvStructure, path: &str) -> Option<Cow<'a, PvField>> {
-    let components = parse_field_path(path);
+    nested_field_at(pv, &parse_field_path(path))
+}
+
+fn nested_field_at<'a>(
+    pv: &'a PvStructure,
+    components: &[FieldNameComponent],
+) -> Option<Cow<'a, PvField>> {
     if components.is_empty() {
         return None;
     }
@@ -182,6 +189,140 @@ pub fn get_nested_field<'a>(pv: &'a PvStructure, path: &str) -> Option<Cow<'a, P
         }
     }
     None
+}
+
+/// A group PUT value and the fields of it the client marked: pvxs's `Value`
+/// with its mark bits (`from_wire_valid`, serverget.cpp:443-452).
+#[derive(Clone, Copy)]
+pub(crate) enum PutValue<'a> {
+    /// A field present is a field marked.
+    Present(&'a PvStructure),
+    /// The server's decoded delta: `value` holds every field of `desc`, in
+    /// `desc`'s order, and `changed` marks the client's, numbered as on the
+    /// wire.
+    Marked {
+        desc: &'a FieldDesc,
+        changed: &'a epics_pva_rs::proto::BitSet,
+        value: &'a PvStructure,
+    },
+}
+
+/// A field of a [`PutValue::Marked`] the client marked: all of it, or a
+/// structure only some fields of which are.
+enum MarkedField<'a> {
+    Whole(Cow<'a, PvField>),
+    Part {
+        desc: &'a FieldDesc,
+        bit: usize,
+        value: &'a PvField,
+    },
+}
+
+impl<'a> PutValue<'a> {
+    fn any_marked(self) -> bool {
+        match self {
+            Self::Present(value) => !value.fields.is_empty(),
+            Self::Marked { desc, changed, .. } => changed.any_in(0..desc.total_bits()),
+        }
+    }
+
+    fn marked(self, path: &[FieldNameComponent]) -> bool {
+        match self {
+            Self::Present(value) => nested_field_at(value, path).is_some(),
+            Self::Marked {
+                desc,
+                changed,
+                value,
+            } => marked_field_at(desc, changed, 0, value, path).is_some(),
+        }
+    }
+
+    /// The field at `path` holding only what the client marked under it.
+    fn field(self, path: &[FieldNameComponent]) -> Option<Cow<'a, PvField>> {
+        match self {
+            Self::Present(value) => nested_field_at(value, path),
+            Self::Marked {
+                desc,
+                changed,
+                value,
+            } => match marked_field_at(desc, changed, 0, value, path)? {
+                MarkedField::Whole(field) => Some(field),
+                MarkedField::Part { desc, bit, value } => {
+                    epics_pva_rs::pvdata::encode::prune_to_marked(desc, changed, bit, value)
+                        .map(Cow::Owned)
+                }
+            },
+        }
+    }
+}
+
+/// [`nested_field_at`] on `value` pruned to its marks
+/// ([`epics_pva_rs::pvdata::encode::prune_to_marked`]), without the copy:
+/// below a marked field the value is the client's as it stands.
+fn marked_field_at<'a>(
+    desc: &'a FieldDesc,
+    changed: &epics_pva_rs::proto::BitSet,
+    bit: usize,
+    value: &'a PvStructure,
+    path: &[FieldNameComponent],
+) -> Option<MarkedField<'a>> {
+    let (head, rest) = path.split_first()?;
+    if changed.get(bit) {
+        return nested_field_at(value, path).map(MarkedField::Whole);
+    }
+    let FieldDesc::Structure { fields, .. } = desc else {
+        return None;
+    };
+    let mut child_bit = bit + 1;
+    let index = fields.iter().position(|(name, child)| {
+        let found = *name == head.name;
+        if !found {
+            child_bit += child.total_bits();
+        }
+        found
+    })?;
+    let child_desc = &fields[index].1;
+    if !changed.any_in(child_bit..child_bit + child_desc.total_bits()) {
+        return None;
+    }
+    let child = match value.fields.get(index) {
+        Some((name, child)) if *name == head.name => Some(child),
+        _ => value.get_field(&head.name),
+    };
+    let part = matches!(child_desc, FieldDesc::Structure { .. }) && !changed.get(child_bit);
+    match (child, part) {
+        (Some(child @ PvField::Structure(inner)), true) => match (head.index, rest.is_empty()) {
+            (Some(_), _) => None,
+            (None, true) => Some(MarkedField::Part {
+                desc: child_desc,
+                bit: child_bit,
+                value: child,
+            }),
+            (None, false) => marked_field_at(child_desc, changed, child_bit, inner, rest),
+        },
+        (None, _) | (Some(_), true) => default_field_at(child_desc, changed, child_bit, path),
+        (Some(child), false) if head.index.is_none() && rest.is_empty() => {
+            Some(MarkedField::Whole(Cow::Borrowed(child)))
+        }
+        (Some(_), false) => nested_field_at(value, path).map(MarkedField::Whole),
+    }
+}
+
+/// [`marked_field_at`] for a child the delta lacks, or holds as other than
+/// the structure `desc` has: read as its default value, as
+/// [`epics_pva_rs::pvdata::encode::prune_to_marked`] reads it.
+fn default_field_at<'a>(
+    desc: &FieldDesc,
+    changed: &epics_pva_rs::proto::BitSet,
+    bit: usize,
+    path: &[FieldNameComponent],
+) -> Option<MarkedField<'a>> {
+    let (head, _) = path.split_first()?;
+    let default = epics_pva_rs::pvdata::encode::default_value_for(desc);
+    let field = epics_pva_rs::pvdata::encode::prune_to_marked(desc, changed, bit, &default)?;
+    let mut holder = PvStructure::new("");
+    holder.fields.push((head.name.clone(), field));
+    nested_field_at(&holder, path).map(|field| MarkedField::Whole(Cow::Owned(field.into_owned())))
 }
 
 /// Which pvxs `record._options` stamping a composed group value carries.
@@ -258,14 +399,7 @@ fn hoist_record_member<T>(fields: &mut Vec<(String, T)>, empty: impl FnOnce() ->
 
 fn push_record_options(pv: &mut PvStructure, op_atomic: bool, stamp: OptionsStamp) {
     use epics_pva_rs::pvdata::ScalarValue;
-    let (atomic, queue_size) = match stamp {
-        OptionsStamp::Get => (op_atomic, 0),
-        // pvxs assigns the `size_t` `stats.limitQueue` into the int32
-        // `record._options.queueSize` member, a truncating cast — which
-        // `as` reproduces for the wrapped limits a client can negotiate
-        // (`queueSize = -1` converts to `op->limit = 0xFFFF_FFFF`).
-        OptionsStamp::Monitor { limit } => (true, limit as i32),
-    };
+    let (atomic, queue_size) = record_options(op_atomic, stamp);
     let mut options = PvStructure::new("");
     options.fields.push((
         "queueSize".into(),
@@ -279,7 +413,192 @@ fn push_record_options(pv: &mut PvStructure, op_atomic: bool, stamp: OptionsStam
     // an existing `record` structure and replacing only the `_options`
     // child — user `record.*` siblings are left intact.
     hoist_record_member(&mut pv.fields, || PvField::Structure(PvStructure::new("")));
-    set_nested_field(pv, "record._options", PvField::Structure(options));
+    static RECORD_OPTIONS: std::sync::LazyLock<Vec<FieldNameComponent>> =
+        std::sync::LazyLock::new(|| parse_field_path("record._options"));
+    set_nested_field_recursive(pv, &RECORD_OPTIONS, PvField::Structure(options));
+}
+
+/// The `record._options` `(atomic, queueSize)` a read stamps.
+fn record_options(op_atomic: bool, stamp: OptionsStamp) -> (bool, i32) {
+    match stamp {
+        OptionsStamp::Get => (op_atomic, 0),
+        // pvxs assigns the `size_t` `stats.limitQueue` into the int32
+        // `record._options.queueSize` member, a truncating cast — which
+        // `as` reproduces for the wrapped limits a client can negotiate
+        // (`queueSize = -1` converts to `op->limit = 0xFFFF_FFFF`).
+        OptionsStamp::Monitor { limit } => (true, limit as i32),
+    }
+}
+
+/// Where a group read places each member's value and its `record._options`.
+trait GroupSink {
+    fn member(&mut self, idx: usize, member: &MemberChannel, value: PvField);
+    fn options(&mut self, op_atomic: bool, stamp: OptionsStamp);
+}
+
+impl GroupSink for PvStructure {
+    fn member(&mut self, _idx: usize, member: &MemberChannel, value: PvField) {
+        place_member(self, &member.def, member.path(), value);
+    }
+
+    fn options(&mut self, op_atomic: bool, stamp: OptionsStamp) {
+        push_record_options(self, op_atomic, stamp);
+    }
+}
+
+/// A group read laid out flat, pvxs's `valueTemplate`: the group's type with
+/// the leaves a read assigns marked, and the node each member lands on.
+#[derive(Clone)]
+pub(crate) struct GroupLayout {
+    template: FlatValue,
+    members: Vec<MemberAt>,
+    queue_size: usize,
+    atomic: usize,
+}
+
+/// Where a member's value lands, as nodes of the group's type.
+#[derive(Clone, Copy)]
+enum MemberAt {
+    Nowhere,
+    /// A meta member: its `alarm` and `timeStamp` land on those members of
+    /// its node (the root for an empty field name), beside whatever other
+    /// members place there, as pvxs assigns them into the type's template.
+    Meta {
+        alarm: usize,
+        time_stamp: usize,
+    },
+    Node(usize),
+}
+
+impl GroupLayout {
+    /// `None` when a member lands inside a structure array, where `desc` has
+    /// no node, or on a node its own type (`own`, by channel) does not fill,
+    /// such as a structure member with another member under it: no flat
+    /// value of `desc` can hold such a read, so it is composed as a tree.
+    fn new(
+        desc: FieldDesc,
+        def: &GroupPvDef,
+        own: &[Option<FieldDesc>],
+        read_leaves: Vec<String>,
+    ) -> Option<Self> {
+        let ty = FlatType::new(Arc::new(desc));
+        let mut template = FlatValue::new(ty.clone());
+        let PvField::Structure(shape) = template.to_tree() else {
+            return None;
+        };
+        // An empty path marks nothing, as `marked_changed_bitset` reads it.
+        for path in pvif::narrow_enum_value_leaves(read_leaves, &shape) {
+            if !path.is_empty() {
+                template.mark(&path);
+            }
+        }
+        let members = def
+            .channels
+            .iter()
+            .zip(own)
+            .map(|(m, own)| {
+                let def = &m.def;
+                if def.mapping == FieldMapping::Proc {
+                    return Some(MemberAt::Nowhere);
+                }
+                let own = own.as_ref()?;
+                let path = m.path();
+                if path.iter().any(|c| c.index.is_some()) {
+                    return None;
+                }
+                let names: Vec<&str> = path.iter().map(|c| c.name.as_str()).collect();
+                let node = names.join(".");
+                if def.mapping == FieldMapping::Meta {
+                    let FieldDesc::Structure { fields, .. } = own else {
+                        return None;
+                    };
+                    let under = |leaf: &str| {
+                        let bit = match node.as_str() {
+                            "" => ty.bit_of(leaf),
+                            node => ty.bit_of(&format!("{node}.{leaf}")),
+                        }?;
+                        let (_, sub) = fields.iter().find(|(name, _)| name == leaf)?;
+                        ty.admits(bit, sub).then_some(bit)
+                    };
+                    return Some(MemberAt::Meta {
+                        alarm: under("alarm")?,
+                        time_stamp: under("timeStamp")?,
+                    });
+                }
+                if node.is_empty() {
+                    return Some(MemberAt::Nowhere);
+                }
+                let bit = ty.bit_of(&node)?;
+                ty.admits(bit, own).then_some(MemberAt::Node(bit))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            members,
+            queue_size: ty.bit_of("record._options.queueSize")?,
+            atomic: ty.bit_of("record._options.atomic")?,
+            template,
+        })
+    }
+}
+
+/// A group read into a [`GroupLayout`]; `fits` turns false at the first
+/// value that does not land on nodes of its shape, which is a value not of
+/// its member's own type.
+struct FlatSink<'a> {
+    layout: &'a GroupLayout,
+    value: FlatValue,
+    fits: bool,
+}
+
+impl GroupSink for FlatSink<'_> {
+    fn member(&mut self, idx: usize, _member: &MemberChannel, value: PvField) {
+        let fits = match self.layout.members.get(idx) {
+            Some(MemberAt::Node(bit)) => self.value.assign(*bit, value),
+            Some(MemberAt::Meta { alarm, time_stamp }) => match value {
+                PvField::Structure(meta) => meta.fields.into_iter().all(|(name, field)| match name
+                    .as_str()
+                {
+                    "alarm" => self.value.assign(*alarm, field),
+                    "timeStamp" => self.value.assign(*time_stamp, field),
+                    _ => false,
+                }),
+                _ => false,
+            },
+            Some(MemberAt::Nowhere) => true,
+            None => false,
+        };
+        self.fits &= fits;
+    }
+
+    fn options(&mut self, op_atomic: bool, stamp: OptionsStamp) {
+        use epics_pva_rs::pvdata::ScalarValue;
+        let (atomic, queue_size) = record_options(op_atomic, stamp);
+        self.value.assign(
+            self.layout.queue_size,
+            PvField::Scalar(ScalarValue::Int(queue_size)),
+        );
+        self.value.assign(
+            self.layout.atomic,
+            PvField::Scalar(ScalarValue::Boolean(atomic)),
+        );
+    }
+}
+
+/// The leaves a read of `def` assigns, before each enum `value` is narrowed
+/// to its index ([`pvif::narrow_enum_value_leaves`]): `record._options.atomic`,
+/// which pvxs `onGet` assigns before the field loop (`groupsource.cpp:484`),
+/// and each member's [`pvif::read_leaf_paths`].
+pub(crate) async fn read_leaf_paths(db: &PvDatabase, def: &GroupPvDef) -> Vec<String> {
+    let mut paths = vec!["record._options.atomic".to_string()];
+    for m in def.channels.iter() {
+        paths.extend(pvif::read_leaf_paths(
+            &m.def.field_name,
+            m.def.mapping,
+            m.is_value_field(),
+            super::provider::member_property_support(db, m).await,
+        ));
+    }
+    paths
 }
 
 /// Descriptor twin of [`push_record_options`]: the introspection shape
@@ -315,24 +634,37 @@ fn record_options_inner_field_desc() -> FieldDesc {
 /// the root `pv` before falling through to the normal nested-path
 /// setter for every other shape.
 pub fn set_member_field(pv: &mut PvStructure, member: &GroupMember, value: PvField) {
+    place_member(pv, member, &parse_field_path(&member.field_name), value);
+}
+
+fn place_member(
+    pv: &mut PvStructure,
+    member: &GroupMember,
+    path: &[FieldNameComponent],
+    value: PvField,
+) {
     use crate::qsrv::FieldMapping;
 
-    if member.field_name.is_empty() && member.mapping == FieldMapping::Meta {
-        // Meta builds `{alarm, timeStamp}` — merge each sub-leaf onto
-        // the root, overwriting if a previous member already placed
-        // a field of the same name.
+    if member.mapping == FieldMapping::Meta {
+        // pvxs assigns a meta member's `alarm` and `timeStamp` into its node
+        // of the template (the root for an empty field name), beside
+        // whatever else lands there.
         if let PvField::Structure(meta) = value {
+            let node = node_at(pv, path);
             for (name, sub) in meta.fields {
-                if let Some(pos) = pv.fields.iter().position(|(n, _)| n == &name) {
-                    pv.fields[pos].1 = sub;
-                } else {
-                    pv.fields.push((name, sub));
-                }
+                set_field(node, name, sub);
             }
         }
         return;
     }
-    set_nested_field(pv, &member.field_name, value);
+    set_nested_field_recursive(pv, path, value);
+}
+
+fn set_field(pv: &mut PvStructure, name: String, value: PvField) {
+    match pv.fields.iter_mut().find(|(n, _)| *n == name) {
+        Some((_, field)) => *field = value,
+        None => pv.fields.push((name, value)),
+    }
 }
 
 /// Set a value at a field path within a PvStructure.
@@ -351,52 +683,48 @@ fn set_nested_field_recursive(
     components: &[FieldNameComponent],
     value: PvField,
 ) {
-    if components.is_empty() {
+    let Some((last, parents)) = components.split_last() else {
         return;
-    }
-
-    let comp = &components[0];
-
-    if components.len() == 1 && comp.index.is_none() {
-        // Leaf: direct field set
-        if let Some(pos) = pv.fields.iter().position(|(n, _)| n == &comp.name) {
-            pv.fields[pos].1 = value;
-        } else {
-            pv.fields.push((comp.name.clone(), value));
-        }
-        return;
-    }
-
-    // An indexed component (`field[N]…`) addresses a StructureArray
-    // element, not a plain sub-structure. pvxs builds the group type
-    // leaf-to-root and wraps indexed components with `StructA(...)`
-    // (groupconfigprocessor.cpp:1005-1037); the runtime value then lands
-    // in element `[N]` of that structure array (groupsource.cpp:414-425).
-    if let Some(idx) = comp.index {
-        let arr = get_or_create_struct_array_field(pv, &comp.name);
-        let i = idx as usize;
-        if arr.len() <= i {
-            arr.resize_with(i + 1, || None);
-        }
-        if components.len() == 1 {
-            // Terminal indexed component: the element itself is the value.
-            // Only a Structure can inhabit a StructureArray element; group
-            // configs always recurse into a child field after the index,
-            // so a scalar terminal index has no representation and is
-            // dropped.
+    };
+    let node = node_at(pv, parents);
+    match last.index {
+        None => set_field(node, last.name.clone(), value),
+        // Terminal indexed component: the element itself is the value.
+        // Only a Structure can inhabit a StructureArray element; group
+        // configs always recurse into a child field after the index, so a
+        // scalar terminal index has no representation and is dropped.
+        Some(idx) => {
+            let element = struct_array_element(node, &last.name, idx as usize);
             if let PvField::Structure(s) = value {
-                arr[i] = Some(s);
+                *element = Some(s);
             }
-            return;
         }
-        let element = arr[i].get_or_insert_with(|| PvStructure::new(""));
-        set_nested_field_recursive(element, &components[1..], value);
-        return;
     }
+}
 
-    // Plain (non-indexed) intermediate: navigate/create a sub-structure.
-    let sub = get_or_create_struct_field(pv, &comp.name);
-    set_nested_field_recursive(sub, &components[1..], value);
+/// The structure at `path` within `pv`, created as needed. An indexed
+/// component (`field[N]`) addresses a StructureArray element, not a plain
+/// sub-structure: pvxs builds the group type leaf-to-root and wraps indexed
+/// components with `StructA(...)` (groupconfigprocessor.cpp:1005-1037), and
+/// the runtime value lands in element `[N]` (groupsource.cpp:414-425).
+fn node_at<'a>(pv: &'a mut PvStructure, path: &[FieldNameComponent]) -> &'a mut PvStructure {
+    path.iter().fold(pv, |node, comp| match comp.index {
+        None => get_or_create_struct_field(node, &comp.name),
+        Some(idx) => struct_array_element(node, &comp.name, idx as usize)
+            .get_or_insert_with(|| PvStructure::new("")),
+    })
+}
+
+fn struct_array_element<'a>(
+    pv: &'a mut PvStructure,
+    name: &str,
+    index: usize,
+) -> &'a mut Option<PvStructure> {
+    let arr = get_or_create_struct_array_field(pv, name);
+    if arr.len() <= index {
+        arr.resize_with(index + 1, || None);
+    }
+    &mut arr[index]
 }
 
 /// Find or create a named sub-structure within `pv`.
@@ -463,18 +791,19 @@ pub fn set_member_field_desc(
 ) {
     use crate::qsrv::FieldMapping;
 
-    if member.field_name.is_empty() && member.mapping == FieldMapping::Meta {
+    if member.mapping == FieldMapping::Meta {
+        // `alarm` and `timeStamp` join the node's other members, as pvxs
+        // merges the member types into one (`TypeDef::_append`).
         if let FieldDesc::Structure {
             fields: meta_fields,
             ..
         } = leaf
         {
+            let mut path = parse_field_path(&member.field_name);
             for (name, sub) in meta_fields {
-                if let Some(pos) = fields.iter().position(|(n, _)| n == &name) {
-                    fields[pos].1 = sub;
-                } else {
-                    fields.push((name, sub));
-                }
+                path.push(FieldNameComponent { name, index: None });
+                set_nested_field_desc_recursive(fields, &path, sub);
+                path.pop();
             }
         }
         return;
@@ -621,32 +950,6 @@ async fn lock_group_records_read(
     records
 }
 
-/// collect the **canonical** record names backing a group's
-/// writable members, for the `DBManyLock`-equivalent write gate.
-///
-/// pvxs builds `group.value.lock` (a `DBManyLock`) over every member
-/// record (`groupconfigprocessor.cpp:1165`) and takes a `DBManyLocker`
-/// across the whole atomic PUT loop (`groupsource.cpp:619-630`). The Rust
-/// equivalent is [`PvDatabase::lock_records`] over the same record
-/// set. Names are resolved through the alias map so the gate key
-/// matches the one a direct CA/PVA write would take in
-/// `put_record_field_from_ca` / `put_pv` / `process_record`.
-fn group_member_record_names(db: &PvDatabase, members: &[MemberChannel]) -> Vec<RecordName> {
-    let mut names: Vec<RecordName> = Vec::new();
-    for m in members {
-        if !m.has_channel() {
-            continue; // Structure / Const — no backing record
-        }
-        let canonical = db
-            .resolve_alias(&m.record)
-            .unwrap_or_else(|| m.record.clone());
-        names.push(canonical);
-    }
-    names.sort();
-    names.dedup();
-    names
-}
-
 // ---------------------------------------------------------------------------
 // Group PUT member classification
 // ---------------------------------------------------------------------------
@@ -687,11 +990,11 @@ enum MemberPutAction {
 /// which carries exactly the client's marked leaves. `findIn` returns the
 /// value itself for the root path `""` (field.cpp:55-56), so the root is
 /// marked when anything is — the same test as `value.isMarked(true, true)`.
-fn client_marked(value: &PvStructure, field_name: &str) -> bool {
-    if field_name.is_empty() {
-        !value.fields.is_empty()
+fn client_marked(value: PutValue<'_>, member: &MemberChannel) -> bool {
+    if member.def.field_name.is_empty() {
+        value.any_marked()
     } else {
-        get_nested_field(value, field_name).is_some()
+        value.marked(member.path())
     }
 }
 
@@ -748,7 +1051,7 @@ struct PutMarks {
     root: bool,
 }
 
-fn put_marks(channels: &[MemberChannel], value: &PvStructure, atomic: bool) -> PutMarks {
+fn put_marks(channels: &[MemberChannel], value: PutValue<'_>, atomic: bool) -> PutMarks {
     let mut walked: Vec<ValueSite> = Vec::new();
     let leaves = channels
         .iter()
@@ -758,13 +1061,13 @@ fn put_marks(channels: &[MemberChannel], value: &PvStructure, atomic: bool) -> P
             if !atomic && !m.has_channel() {
                 return LeafMark::Unmarked;
             }
-            let path = parse_field_path(&m.def.field_name);
+            let path = m.path();
             let mark = if !m.has_channel() {
                 LeafMark::Unmarked
-            } else if client_marked(value, &m.def.field_name) {
+            } else if client_marked(value, m) {
                 LeafMark::Client
             } else if !walked.is_empty() && {
-                let leaf = ValueSite::of(&path);
+                let leaf = ValueSite::of(path);
                 walked.iter().any(|mark| leaf.sees(mark))
             } {
                 LeafMark::FindIn
@@ -783,7 +1086,7 @@ fn put_marks(channels: &[MemberChannel], value: &PvStructure, atomic: bool) -> P
         .collect();
     PutMarks {
         leaves,
-        root: client_marked(value, "") || !walked.is_empty(),
+        root: value.any_marked() || !walked.is_empty(),
     }
 }
 
@@ -840,6 +1143,59 @@ pub struct GroupChannel {
     pump: Arc<super::group_pump::GroupPump>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`GroupChannel::compose_group`] calls on this thread.
+    pub(crate) static COMPOSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A group's flat layout for one database under one of its
+/// [`PvDatabase::name_revision`]s, which the layout's types and leaves
+/// follow, or none when [`GroupLayout::new`] found the group's reads cannot
+/// fit one. Every channel of a group, on any connection, reads through the
+/// one its [`GroupPvDef::read_layout`] holds.
+#[derive(Default)]
+pub(crate) struct LayoutCache(std::sync::Mutex<Option<Laid>>);
+
+struct Laid {
+    /// Held weak so no other database takes its address while this is kept.
+    db: std::sync::Weak<PvDatabase>,
+    revision: u64,
+    layout: Option<Arc<GroupLayout>>,
+}
+
+impl LayoutCache {
+    /// The layout kept for `db` under `revision`, `Some(None)` when the
+    /// group has none; `None` when nothing is kept for them.
+    fn at(&self, db: &Arc<PvDatabase>, revision: u64) -> Option<Option<Arc<GroupLayout>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|laid| {
+                laid.revision == revision && std::ptr::eq(laid.db.as_ptr(), Arc::as_ptr(db))
+            })
+            .map(|laid| laid.layout.clone())
+    }
+
+    fn keep(&self, db: &Arc<PvDatabase>, revision: u64, layout: Option<Arc<GroupLayout>>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Laid {
+            db: Arc::downgrade(db),
+            revision,
+            layout,
+        });
+    }
+}
+
+impl std::fmt::Debug for LayoutCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LayoutCache").finish_non_exhaustive()
+    }
+}
+
 impl GroupChannel {
     pub fn new(db: Arc<PvDatabase>, def: GroupPvDef) -> Self {
         Self {
@@ -849,6 +1205,22 @@ impl GroupChannel {
             stamp: OptionsStamp::Get,
             pump: super::group_pump::GroupPump::new(),
         }
+    }
+
+    /// Whether a read of `member` on `rec` serves metadata a link backs: an
+    /// NT scalar member on a field such as `CALC.A`, whose units and
+    /// precision come from the link's target. A meta member serves only the
+    /// record's own alarm and time, and a plain or `any` member no metadata.
+    fn reads_link_backing(
+        member: &MemberChannel,
+        rec: &epics_base_rs::server::record::RecordCell,
+    ) -> bool {
+        member.def.mapping == FieldMapping::Scalar
+            && rec
+                .read()
+                .record
+                .link_backed_metadata_field(&member.field)
+                .is_some()
     }
 
     /// Inject an access control context (for [`super::provider::BridgeProvider`]).
@@ -943,6 +1315,58 @@ impl GroupChannel {
         atomic: bool,
         log: Option<(usize, &MonitorEvent)>,
     ) -> BridgeResult<PvStructure> {
+        let mut pv = PvStructure::new(self.root_struct_id());
+        self.compose_group(atomic, log, &mut pv).await?;
+        Ok(pv)
+    }
+
+    /// The GET read `Channel::get` composes, `atomic` the request's
+    /// override, into this channel's [`GroupLayout`]; `None`, with nothing
+    /// read, when the group has none, which the tree read answers instead.
+    pub(crate) async fn read_flat(&self, atomic: Option<bool>) -> BridgeResult<Option<FlatValue>> {
+        let atomic = atomic.unwrap_or(self.def.atomic);
+        // Read before laying out, so a record added or removed meanwhile
+        // leaves the layout stale instead of tagging it current.
+        let revision = self.db.name_revision();
+        let layout = match self.def.read_layout.at(&self.db, revision) {
+            Some(layout) => layout,
+            None => {
+                let own = self.member_descs().await?;
+                let desc = self.group_desc(own.clone());
+                let leaves = read_leaf_paths(&self.db, &self.def).await;
+                let layout = GroupLayout::new(desc, &self.def, &own, leaves).map(Arc::new);
+                self.def
+                    .read_layout
+                    .keep(&self.db, revision, layout.clone());
+                layout
+            }
+        };
+        let Some(layout) = layout else {
+            return Ok(None);
+        };
+        let mut sink = FlatSink {
+            layout: &layout,
+            value: layout.template.clone(),
+            fits: true,
+        };
+        self.compose_group(atomic, None, &mut sink).await?;
+        if !sink.fits {
+            return Err(BridgeError::TypeMismatch {
+                expected: format!("group {} read as its type", self.def.name),
+                got: "a member value of another shape".into(),
+            });
+        }
+        Ok(Some(sink.value))
+    }
+
+    async fn compose_group<S: GroupSink>(
+        &self,
+        atomic: bool,
+        log: Option<(usize, &MonitorEvent)>,
+        pv: &mut S,
+    ) -> BridgeResult<()> {
+        #[cfg(test)]
+        COMPOSED.set(COMPOSED.get() + 1);
         let log_of = |idx: usize| log.filter(|(at, _)| *at == idx).map(|(_, ev)| ev);
         if !self.access.can_read(self.def.name.as_bytes()).await {
             return Err(BridgeError::PutRejected(format!(
@@ -950,9 +1374,6 @@ impl GroupChannel {
                 self.def.name, self.access.creds.user, self.access.creds.host
             )));
         }
-
-        let struct_id = self.root_struct_id();
-        let mut pv = PvStructure::new(struct_id);
 
         // For atomic groups, hold all record locks simultaneously to
         // prevent intermediate states from being observed (pvxs `onGet`'s
@@ -1006,8 +1427,7 @@ impl GroupChannel {
             // a later-sorted member between this GET's read of an earlier one,
             // yielding a torn snapshot (B updated, A stale) that defeats the
             // `atomic` flag — the GET-side twin of the PUT-side BR-R15 gap.
-            let member_records = group_member_record_names(&self.db, &self.def.channels);
-            let _many_guard = self.db.lock_records(&member_records);
+            let _many_guard = self.db.lock_many(self.def.record_locks.all());
 
             // Every member's link-backed metadata, resolved while the gate is
             // held (so it is as consistent with the values as the atomic read
@@ -1019,6 +1439,12 @@ impl GroupChannel {
                 std::collections::HashMap<String, epics_base_rs::server::database::LinkMetadata>,
             > = member_guards
                 .iter()
+                .filter(|(name, rec)| {
+                    self.def
+                        .channels
+                        .iter()
+                        .any(|m| m.names().0 == &name[..] && Self::reads_link_backing(m, rec))
+                })
                 .map(|(name, rec)| (&name[..], self.db.resolve_link_backed_metadata(rec)))
                 .collect();
 
@@ -1055,7 +1481,7 @@ impl GroupChannel {
                 }
                 let field =
                     self.read_member_locked(member, &guard_map, &member_backings, log_of(idx))?;
-                set_member_field(&mut pv, &member.def, field);
+                pv.member(idx, member, field);
             }
         } else {
             for (idx, member) in self.def.channels.iter().enumerate() {
@@ -1070,7 +1496,7 @@ impl GroupChannel {
                     continue;
                 }
                 let field = self.read_member(member, log_of(idx)).await?;
-                set_member_field(&mut pv, &member.def, field);
+                pv.member(idx, member, field);
             }
         }
 
@@ -1081,9 +1507,8 @@ impl GroupChannel {
         // wrong. See [`OptionsStamp`] and [`push_record_options`]. Locking
         // still uses the real `atomic` mode resolved above; only the
         // *stamped* atomicity is forced on the monitor path.
-        push_record_options(&mut pv, atomic, self.stamp);
-
-        Ok(pv)
+        pv.options(atomic, self.stamp);
+        Ok(())
     }
 
     /// Resolve the channel-less mappings (Const / Structure / Proc)
@@ -1133,8 +1558,12 @@ impl GroupChannel {
         // Resolved before the record's own guard: a link-backed member
         // (`CALC.A`) answers its units/precision from the LINK TARGET's
         // record, and that second lock cannot be taken from under this one.
-        let backing = self.db.resolve_link_backed_metadata(&rec);
-        let backing = epics_base_rs::server::database::LinkBacking::resolved(&backing);
+        let resolved = Self::reads_link_backing(member, &rec)
+            .then(|| self.db.resolve_link_backed_metadata(&rec));
+        let backing = match &resolved {
+            Some(resolved) => epics_base_rs::server::database::LinkBacking::resolved(resolved),
+            None => epics_base_rs::server::database::LinkBacking::none(),
+        };
 
         let addr = member.addr(&self.db, &rec);
         let instance = rec.read();
@@ -1723,6 +2152,17 @@ impl GroupChannel {
         atomic_override: Option<bool>,
         log: &RemoteLog,
     ) -> BridgeResult<()> {
+        self.put_value(PutValue::Present(value), opts, atomic_override, log)
+            .await
+    }
+
+    pub(crate) async fn put_value(
+        &self,
+        value: PutValue<'_>,
+        opts: super::channel::PutOptions,
+        atomic_override: Option<bool>,
+        log: &RemoteLog,
+    ) -> BridgeResult<()> {
         if !self.access.can_write(self.def.name.as_bytes()).await {
             // Group-level ACF gate (the per-member gate below mirrors pvxs's
             // per-field SecurityClient). Both are write-ACF denials, so both
@@ -1796,21 +2236,22 @@ impl GroupChannel {
         // position (first), matching the absent-putOrder ordering. Before
         // this fix the `filter_map` dropped them, so a proc-only save/apply
         // hook without `+putorder` silently never ran.
-        let mut ordered: Vec<(&MemberChannel, MemberPutAction, i64)> = self
+        let mut ordered: Vec<(&MemberChannel, MemberPutAction, Option<usize>, i64)> = self
             .def
             .channels
             .iter()
             .zip(&actions)
-            .filter_map(|(m, &action)| match m.def.put_order {
-                Some(po) => Some((m, action, po)),
-                None if m.def.mapping == FieldMapping::Proc => Some((m, action, i64::MIN)),
+            .zip(self.def.record_locks.slots())
+            .filter_map(|((m, &action), &slot)| match m.def.put_order {
+                Some(po) => Some((m, action, slot, po)),
+                None if m.def.mapping == FieldMapping::Proc => Some((m, action, slot, i64::MIN)),
                 None => None,
             })
             .collect();
-        ordered.sort_by_key(|&(_, _, po)| po);
-        let ordered: Vec<(&MemberChannel, MemberPutAction)> = ordered
+        ordered.sort_by_key(|&(_, _, _, po)| po);
+        let ordered: Vec<(&MemberChannel, MemberPutAction, Option<usize>)> = ordered
             .into_iter()
-            .map(|(m, action, _)| (m, action))
+            .map(|(m, action, slot, _)| (m, action, slot))
             .collect();
 
         // pvxs's group PUT preparation pass (groupsource.cpp:597-609)
@@ -1896,7 +2337,7 @@ impl GroupChannel {
         // proc member's DISP prep gate (`doPreProcessing`) still ran in the
         // precondition pass above.
         let mut member_grants: HashMap<String, super::provider::WriteGrant> = HashMap::new();
-        for &(m, action) in &ordered {
+        for &(m, action, _) in &ordered {
             let acf_checked = match action {
                 MemberPutAction::Write => true,
                 MemberPutAction::ProcessOnly { acf_checked } => acf_checked,
@@ -1958,16 +2399,15 @@ impl GroupChannel {
             // callees (`member_is_char_array`, `member_dbf_type`) do not
             // await anything, so this whole phase runs, and can fail,
             // before any member-record gate is even requested.
-            // A written member carries its record's index in `member_records`,
-            // resolved here because the alias lookup may not run under the hold.
-            let member_records = group_member_record_names(&self.db, &self.def.channels);
+            // A written member carries its record's index in the group's
+            // `record_locks`.
             let mut writes: Vec<(
                 &MemberChannel,
                 MemberPutAction,
                 Option<(usize, epics_base_rs::types::EpicsValue)>,
             )> = Vec::new();
 
-            for &(member, action) in &ordered {
+            for &(member, action, slot) in &ordered {
                 let epics_val = match action {
                     MemberPutAction::Skip => continue,
                     MemberPutAction::ProcessOnly { .. } => None,
@@ -1986,15 +2426,10 @@ impl GroupChannel {
                         // in the pre-write conversion phase, before any member
                         // record is touched — nothing has been applied yet, so
                         // the all-or-nothing guarantee holds.
-                        let pv_field = get_nested_field(value, &member.def.field_name)
+                        let pv_field = value
+                            .field(member.path())
                             .expect("classifier returned Write only for a supplied field");
-                        let canonical = self
-                            .db
-                            .resolve_alias(&member.record)
-                            .unwrap_or_else(|| member.record.clone());
-                        let slot = member_records
-                            .binary_search(&canonical)
-                            .expect("group_member_record_names lists every channel's record");
+                        let slot = slot.expect("a written member has a channel");
                         match self.convert_member_value(member, &pv_field) {
                             Some(v) => Some((slot, v)),
                             None => {
@@ -2040,8 +2475,8 @@ impl GroupChannel {
             // gates are held.
             // The database holds every member gate across the closure and
             // settles each member put once they drop.
-            let applied = self.db.put_many_locked(
-                &member_records,
+            let applied = self.db.put_many_locked_with(
+                self.def.record_locks.all(),
                 writes.len(),
                 |puts| -> BridgeResult<()> {
                     for (member, action, val) in writes {
@@ -2060,9 +2495,9 @@ impl GroupChannel {
                                 // gates `asTrapWrite` emission for this write.
                                 let (slot, epics_val) = val
                                     .expect("classifier returned Write, so a value was converted");
-                                let record = puts
-                                    .record(slot)
-                                    .expect("slot indexes member_records, the locked set");
+                                let record = puts.record(slot).expect(
+                                    "slot indexes the group's record_locks, the locked set",
+                                );
                                 self.apply_member_value_already_locked(
                                     record,
                                     member,
@@ -2094,7 +2529,7 @@ impl GroupChannel {
             // lookup because they have no value to read — process_record()
             // must run regardless of whether the request contains that field
             // (matches C++ pdbgroup.cpp:300+ allowProc semantics).
-            for (member, action) in ordered {
+            for (member, action, slot) in ordered {
                 // Same classifier as the atomic loop, same three outcomes.
                 match action {
                     MemberPutAction::Skip => continue,
@@ -2110,7 +2545,8 @@ impl GroupChannel {
                         // Nested-aware lookup (matches read-side
                         // set_nested_field); the classifier proved the field is
                         // present.
-                        let pv_field = get_nested_field(value, &member.def.field_name)
+                        let pv_field = value
+                            .field(member.path())
                             .expect("classifier returned Write only for a supplied field");
 
                         // The field WAS supplied by the client; failing to
@@ -2137,16 +2573,14 @@ impl GroupChannel {
                         // groupsource.cpp:640-649) around the same
                         // `putGroupField` the atomic loop runs, so the write
                         // and its post-processing share one hold here too.
-                        let record = self
-                            .db
-                            .resolve_alias(&member.record)
-                            .unwrap_or_else(|| member.record.clone());
                         let grant = member_grants
                             .get(member.def.field_name.as_str())
                             .copied()
                             .unwrap_or_default();
-                        self.db.put_many_locked(
-                            std::slice::from_ref(&record),
+                        self.db.put_many_locked_with(
+                            self.def
+                                .record_locks
+                                .one(slot.expect("a written member has a channel")),
                             1,
                             |puts| -> BridgeResult<()> {
                                 let locked =
@@ -2197,7 +2631,7 @@ impl super::provider::Channel for GroupChannel {
         // pvRequest can override the group default atomicity.
         let atomic = super::channel::atomic_from_pv_request(request).unwrap_or(self.def.atomic);
         let full = self.read_group_atomic(atomic).await?;
-        Ok(pvif::filter_by_request(&full, request))
+        Ok(pvif::filter_owned_by_request(full, request))
     }
 
     async fn put(&self, value: &PvStructure) -> BridgeResult<()> {
@@ -2215,70 +2649,93 @@ impl super::provider::Channel for GroupChannel {
     }
 
     async fn get_field(&self) -> BridgeResult<FieldDesc> {
+        Ok(self.group_desc(self.member_descs().await?))
+    }
+}
+
+impl GroupChannel {
+    /// Each member's own type, by channel.
+    async fn member_descs(&self) -> BridgeResult<Vec<Option<FieldDesc>>> {
+        let mut own = Vec::with_capacity(self.def.channels.len());
+        for member in self.def.channels.iter() {
+            own.push(self.member_desc(member).await?);
+        }
+        Ok(own)
+    }
+
+    /// `member`'s own type, `None` for a `proc` member, which places none.
+    async fn member_desc(&self, member: &MemberChannel) -> BridgeResult<Option<FieldDesc>> {
+        if member.def.mapping == FieldMapping::Proc {
+            return Ok(None);
+        }
+
+        // Structure and Const have no backing channel — skip introspection.
+        let mut desc = match member.def.mapping {
+            FieldMapping::Structure => {
+                let sid = member.def.struct_id.as_deref().unwrap_or("");
+                FieldDesc::Structure {
+                    struct_id: sid.into(),
+                    fields: Vec::new().into(),
+                }
+            }
+            FieldMapping::Const => {
+                // Derive descriptor from the constant value
+                match &member.def.const_value {
+                    Some(pv_field) => pv_field_to_field_desc(pv_field),
+                    None => FieldDesc::Scalar(ScalarType::Int),
+                }
+            }
+            _ => {
+                let (nt_type, scalar_type) = self.introspect_member(member).await?;
+                match member.def.mapping {
+                    FieldMapping::Scalar => pvif::build_field_desc_for_nt(nt_type, scalar_type),
+                    // A `+type:"plain"` leaf carries the bare value with no
+                    // NT wrapper. Its type is the channel's value type —
+                    // pvxs `addMembersForPlainType`
+                    // (groupconfigprocessor.cpp:886-895) builds the leaf
+                    // straight from `getChannelValueType`, which is
+                    // `valueType.arrayOf()` for an array field and
+                    // `TypeCode::String` for a long string. `BareLeaf` is
+                    // that one decision, and the read path renders its
+                    // value from the same variant, so the descriptor and
+                    // the wire bytes cannot disagree (R18-26).
+                    FieldMapping::Plain => pvif::BareLeaf::from_nt(nt_type, scalar_type).desc(),
+                    FieldMapping::Meta => meta_desc(),
+                    // pvxs advertises `+type:"any"` as `Member(TypeCode
+                    // ::Any, …)` (groupconfigprocessor.cpp:904-911), an
+                    // `any` slot whose concrete payload type is carried
+                    // by the value — not a fixed scalar fixed at
+                    // introspection time.
+                    FieldMapping::Any => FieldDesc::Variant,
+                    _ => return Ok(None),
+                }
+            }
+        };
+        // `+id` names the struct id of a `+type:"structure"` member and
+        // of nothing else: `groupField.id` is read at exactly one place
+        // upstream, `addMembersForStructureType`
+        // (`groupconfigprocessor.cpp:922-931`). The scalar, plain, any
+        // and meta builders never consult it, so an NT leaf keeps the id
+        // its own type definition gives it and a meta member stays
+        // unnamed.
+        if member.def.mapping == FieldMapping::Structure
+            && let Some(member_id) = &member.def.struct_id
+            && let FieldDesc::Structure { struct_id, .. } = &mut desc
+        {
+            *struct_id = member_id.clone();
+        }
+        Ok(Some(desc))
+    }
+
+    /// The group's type, each member's own (`members`, by channel) placed at
+    /// its path.
+    fn group_desc(&self, members: Vec<Option<FieldDesc>>) -> FieldDesc {
         let struct_id = self.root_struct_id();
         let mut fields: Vec<(String, FieldDesc)> = Vec::new();
-
-        for member in self.def.channels.iter() {
-            if member.def.mapping == FieldMapping::Proc {
+        for (member, desc) in self.def.channels.iter().zip(members) {
+            let Some(desc) = desc else {
                 continue;
-            }
-
-            // Structure and Const have no backing channel — skip introspection.
-            let mut desc = match member.def.mapping {
-                FieldMapping::Structure => {
-                    let sid = member.def.struct_id.as_deref().unwrap_or("");
-                    FieldDesc::Structure {
-                        struct_id: sid.into(),
-                        fields: Vec::new().into(),
-                    }
-                }
-                FieldMapping::Const => {
-                    // Derive descriptor from the constant value
-                    match &member.def.const_value {
-                        Some(pv_field) => pv_field_to_field_desc(pv_field),
-                        None => FieldDesc::Scalar(ScalarType::Int),
-                    }
-                }
-                _ => {
-                    let (nt_type, scalar_type) = self.introspect_member(member).await?;
-                    match member.def.mapping {
-                        FieldMapping::Scalar => pvif::build_field_desc_for_nt(nt_type, scalar_type),
-                        // A `+type:"plain"` leaf carries the bare value with no
-                        // NT wrapper. Its type is the channel's value type —
-                        // pvxs `addMembersForPlainType`
-                        // (groupconfigprocessor.cpp:886-895) builds the leaf
-                        // straight from `getChannelValueType`, which is
-                        // `valueType.arrayOf()` for an array field and
-                        // `TypeCode::String` for a long string. `BareLeaf` is
-                        // that one decision, and the read path renders its
-                        // value from the same variant, so the descriptor and
-                        // the wire bytes cannot disagree (R18-26).
-                        FieldMapping::Plain => pvif::BareLeaf::from_nt(nt_type, scalar_type).desc(),
-                        FieldMapping::Meta => meta_desc(),
-                        // pvxs advertises `+type:"any"` as `Member(TypeCode
-                        // ::Any, …)` (groupconfigprocessor.cpp:904-911), an
-                        // `any` slot whose concrete payload type is carried
-                        // by the value — not a fixed scalar fixed at
-                        // introspection time.
-                        FieldMapping::Any => FieldDesc::Variant,
-                        _ => continue,
-                    }
-                }
             };
-            // `+id` names the struct id of a `+type:"structure"` member and
-            // of nothing else: `groupField.id` is read at exactly one place
-            // upstream, `addMembersForStructureType`
-            // (`groupconfigprocessor.cpp:922-931`). The scalar, plain, any
-            // and meta builders never consult it, so an NT leaf keeps the id
-            // its own type definition gives it and a meta member stays
-            // unnamed.
-            if member.def.mapping == FieldMapping::Structure
-                && let Some(member_id) = &member.def.struct_id
-                && let FieldDesc::Structure { struct_id, .. } = &mut desc
-            {
-                *struct_id = member_id.clone();
-            }
-
             // Place the descriptor at its (possibly nested) path.
             // The read side uses set_member_field — introspection must
             // emit the same shape so clients see consistent type info.
@@ -2304,10 +2761,10 @@ impl super::provider::Channel for GroupChannel {
             record_options_inner_field_desc(),
         );
 
-        Ok(FieldDesc::Structure {
+        FieldDesc::Structure {
             struct_id: struct_id.into(),
             fields: fields.into(),
-        })
+        }
     }
 }
 
@@ -3025,6 +3482,241 @@ mod tests {
     use super::*;
     use crate::qsrv::provider::Channel;
     use std::time::Duration;
+
+    /// Boundary: every mark set over a type with a nested, a partly marked
+    /// and an array level. The marked view reads what `nested_field_at`
+    /// reads on the value pruned to the same marks, at every path a member
+    /// can name.
+    #[test]
+    fn the_marked_view_reads_what_the_pruned_value_holds() {
+        use epics_pva_rs::proto::BitSet;
+        use epics_pva_rs::pvdata::ScalarValue;
+        use epics_pva_rs::pvdata::encode::prune_to_marked;
+        let scalar = |t| FieldDesc::Scalar(t);
+        let structure = |fields: Vec<(&str, FieldDesc)>| FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: fields
+                .into_iter()
+                .map(|(name, d)| (name.to_string(), d))
+                .collect::<Vec<_>>()
+                .into(),
+        };
+        let elem = structure(vec![("p", scalar(ScalarType::Int))]);
+        let desc = structure(vec![
+            (
+                "a",
+                structure(vec![
+                    ("x", scalar(ScalarType::Double)),
+                    (
+                        "y",
+                        structure(vec![
+                            ("p", scalar(ScalarType::Int)),
+                            ("q", scalar(ScalarType::Int)),
+                        ]),
+                    ),
+                ]),
+            ),
+            ("b", FieldDesc::ScalarArray(ScalarType::Double)),
+            (
+                "c",
+                FieldDesc::StructureArray {
+                    struct_id: String::new(),
+                    fields: match elem {
+                        FieldDesc::Structure { fields, .. } => fields,
+                        _ => unreachable!(),
+                    },
+                },
+            ),
+            ("d", structure(vec![])),
+        ]);
+        let mut element = PvStructure::new("");
+        element
+            .fields
+            .push(("p".into(), PvField::Scalar(ScalarValue::Int(7))));
+        let mut y = PvStructure::new("");
+        y.fields
+            .push(("p".into(), PvField::Scalar(ScalarValue::Int(1))));
+        y.fields
+            .push(("q".into(), PvField::Scalar(ScalarValue::Int(2))));
+        let mut a = PvStructure::new("");
+        a.fields
+            .push(("x".into(), PvField::Scalar(ScalarValue::Double(0.5))));
+        a.fields.push(("y".into(), PvField::Structure(y)));
+        let mut value = PvStructure::new("");
+        value.fields.push(("a".into(), PvField::Structure(a)));
+        value.fields.push((
+            "b".into(),
+            PvField::ScalarArray(vec![ScalarValue::Double(1.0), ScalarValue::Double(2.0)]),
+        ));
+        value.fields.push((
+            "c".into(),
+            PvField::StructureArray(vec![Some(element), None]),
+        ));
+        value
+            .fields
+            .push(("d".into(), PvField::Structure(PvStructure::new(""))));
+        let paths = [
+            "a", "a.x", "a.y", "a.y.p", "a.y.q", "a.z", "b", "b[1]", "b[5]", "c", "c[0]", "c[0].p",
+            "c[1].p", "a[0]", "a[0].x", "d", "e",
+        ]
+        .map(|p| (p, parse_field_path(p)));
+        fn reversed(value: &PvStructure) -> PvStructure {
+            let mut out = PvStructure::new(&value.struct_id);
+            for (name, field) in value.fields.iter().rev() {
+                let field = match field {
+                    PvField::Structure(inner) => PvField::Structure(reversed(inner)),
+                    other => other.clone(),
+                };
+                out.fields.push((name.clone(), field));
+            }
+            out
+        }
+        let without = |value: &PvStructure, path: &[&str]| {
+            let mut out = value.clone();
+            let (last, parents) = path.split_last().unwrap();
+            let mut at = &mut out;
+            for name in parents {
+                let Some(PvField::Structure(inner)) = at.get_field_mut(name) else {
+                    unreachable!()
+                };
+                at = inner;
+            }
+            at.fields.retain(|(name, _)| name != last);
+            out
+        };
+        let mut a_scalar = value.clone();
+        *a_scalar.get_field_mut("a").unwrap() = PvField::Scalar(ScalarValue::Int(3));
+        let shapes = [
+            ("as desc", value.clone()),
+            ("reversed", reversed(&value)),
+            ("without a", without(&value, &["a"])),
+            ("without b", without(&value, &["b"])),
+            ("without c", without(&value, &["c"])),
+            ("without d", without(&value, &["d"])),
+            ("without a.x", without(&value, &["a", "x"])),
+            ("without a.y", without(&value, &["a", "y"])),
+            ("without a.y.p", without(&value, &["a", "y", "p"])),
+            ("a a scalar", a_scalar),
+        ];
+        let bits = desc.total_bits();
+        assert_eq!(bits, 9);
+        for (shape, value) in &shapes {
+            for marks in 0u32..1 << bits {
+                let mut changed = BitSet::new();
+                (0..bits)
+                    .filter(|b| marks >> b & 1 == 1)
+                    .for_each(|b| changed.set(b));
+                let pruned =
+                    match prune_to_marked(&desc, &changed, 0, &PvField::Structure(value.clone())) {
+                        Some(PvField::Structure(s)) => s,
+                        _ => PvStructure::new(""),
+                    };
+                let view = PutValue::Marked {
+                    desc: &desc,
+                    changed: &changed,
+                    value,
+                };
+                assert_eq!(
+                    view.any_marked(),
+                    !pruned.fields.is_empty(),
+                    "{shape}, marks {marks:#b}"
+                );
+                for (name, path) in &paths {
+                    let expect = nested_field_at(&pruned, path);
+                    assert_eq!(
+                        view.field(path).as_deref(),
+                        expect.as_deref(),
+                        "{name} in {shape} under marks {marks:#b}"
+                    );
+                    assert_eq!(
+                        view.marked(path),
+                        expect.is_some(),
+                        "{name} in {shape} under marks {marks:#b}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A delta laid out other than its type, as an in-process caller may
+    /// hand one, is read by field name: a field missing is not marked
+    /// unless its bit is, and then reads as its default.
+    #[test]
+    fn a_sparse_or_reordered_delta_is_read_by_field_name() {
+        use epics_pva_rs::proto::BitSet;
+        use epics_pva_rs::pvdata::{ScalarType, ScalarValue};
+        let desc = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![
+                ("a".into(), FieldDesc::Scalar(ScalarType::Double)),
+                ("b".into(), FieldDesc::Scalar(ScalarType::Double)),
+            ]
+            .into(),
+        };
+        let delta = |fields: &[(&str, f64)]| {
+            let mut value = PvStructure::new("");
+            for (name, v) in fields {
+                value
+                    .fields
+                    .push(((*name).into(), PvField::Scalar(ScalarValue::Double(*v))));
+            }
+            value
+        };
+        let read = |value: &PvStructure, marked: &[usize], name: &str| {
+            let mut changed = BitSet::new();
+            marked.iter().for_each(|&bit| changed.set(bit));
+            let view = PutValue::Marked {
+                desc: &desc,
+                changed: &changed,
+                value,
+            };
+            view.field(&parse_field_path(name)).map(Cow::into_owned)
+        };
+        let five = Some(PvField::Scalar(ScalarValue::Double(5.0)));
+        let sparse = delta(&[("b", 5.0)]);
+        assert_eq!(read(&sparse, &[2], "b"), five);
+        assert_eq!(read(&sparse, &[2], "a"), None);
+        assert_eq!(
+            read(&sparse, &[1, 2], "a"),
+            Some(PvField::Scalar(ScalarValue::Double(0.0)))
+        );
+        let reordered = delta(&[("b", 5.0), ("a", 0.0)]);
+        assert_eq!(read(&reordered, &[2], "b"), five);
+        assert_eq!(read(&reordered, &[2], "a"), None);
+    }
+
+    /// A value that does not land on the layout's nodes, one not of its
+    /// member's own type, fails the read rather than having it read again.
+    #[tokio::test]
+    async fn a_read_that_does_not_fit_the_layout_fails_composed_once() {
+        use epics_base_rs::server::records::{ai::AiRecord, stringin::StringinRecord};
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("NF:ai", Box::new(AiRecord::new(1.5)))
+            .await
+            .unwrap();
+        db.add_record("NF:si", Box::new(StringinRecord::default()))
+            .await
+            .unwrap();
+        let mut defs = super::super::group_config::parse_group_config(
+            r#"{"NF:A": {"nt": {"+channel": "NF:ai"}},
+                "NF:S": {"nt": {"+channel": "NF:si"}}}"#,
+        )
+        .unwrap();
+        defs.sort_by(|a, b| a.name.cmp(&b.name));
+        let strings = GroupChannel::new(db.clone(), defs.pop().unwrap());
+        let doubles = GroupChannel::new(db.clone(), defs.pop().unwrap());
+        assert!(strings.read_flat(None).await.unwrap().is_some());
+        let revision = db.name_revision();
+        doubles.def.read_layout.keep(
+            &db,
+            revision,
+            strings.def.read_layout.at(&db, revision).flatten(),
+        );
+
+        let composed = COMPOSED.get();
+        assert!(doubles.read_flat(None).await.is_err());
+        assert_eq!(COMPOSED.get() - composed, 1);
+    }
 
     /// Has the record processed since it was added to the database?
     ///
@@ -4511,6 +5203,68 @@ mod tests {
             !has_processed(&db, "META2:rec").await,
             "a member without +putorder is not putable, so it never post-processes"
         );
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(2): checked - these pass under EPICS_RS_BUILD_EXEC_BACKEND=thread.
+    /// A group channel made for another connection reads through the layout
+    /// the first one's read built, so a client connecting per GET does not
+    /// lay the group out on each.
+    #[tokio::test]
+    async fn a_group_s_channels_on_every_connection_share_one_layout() {
+        use super::super::provider::{BridgeProvider, ClientCreds};
+        use epics_base_rs::server::records::ai::AiRecord;
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("SL:ai", Box::new(AiRecord::new(1.5)))
+            .await
+            .unwrap();
+        let provider = BridgeProvider::new(db.clone());
+        provider
+            .load_group_config(r#"{"SL:G": {"v": {"+channel": "SL:ai.VAL", "+type": "plain"}}}"#)
+            .unwrap();
+        assert_eq!(provider.process_groups().await, 1);
+        let connect = |host: &str| {
+            provider.create_group_channel_with_creds(
+                b"SL:G",
+                ClientCreds {
+                    host: host.into(),
+                    ..ClientCreds::default()
+                },
+            )
+        };
+        let first = connect("one").await.unwrap();
+        assert!(first.read_flat(None).await.unwrap().is_some());
+        let second = connect("two").await.unwrap();
+        let revision = db.name_revision();
+        let laid = |ch: &GroupChannel| ch.def.read_layout.at(&db, revision).flatten();
+        assert!(Arc::ptr_eq(&laid(&first).unwrap(), &laid(&second).unwrap()));
+    }
+
+    /// One group definition read on two databases at the same name revision
+    /// lays out on each: a layout follows its own database's record types.
+    #[tokio::test]
+    async fn a_group_on_another_database_lays_out_its_own() {
+        use epics_base_rs::server::records::{ai::AiRecord, stringin::StringinRecord};
+        let doubles = Arc::new(PvDatabase::new());
+        doubles
+            .add_record("SD:x", Box::new(AiRecord::new(1.5)))
+            .await
+            .unwrap();
+        let strings = Arc::new(PvDatabase::new());
+        strings
+            .add_record("SD:x", Box::new(StringinRecord::default()))
+            .await
+            .unwrap();
+        assert_eq!(doubles.name_revision(), strings.name_revision());
+        let def = super::super::group_config::parse_group_config(
+            r#"{"SD:G": {"nt": {"+channel": "SD:x"}}}"#,
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        for db in [doubles, strings] {
+            let read = GroupChannel::new(db, def.clone()).read_flat(None).await;
+            assert!(read.unwrap().is_some());
+        }
     }
 
     // RTEMS-EXEC-MODEL-ALLOW(1): checked - passes under EPICS_RS_BUILD_EXEC_BACKEND=thread.

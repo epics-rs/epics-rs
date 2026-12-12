@@ -112,8 +112,8 @@ pub(crate) use record_lock::{
     owe_callback, owe_cvt, owe_read,
 };
 pub use record_lock::{
-    LockSetInfo, LockSetReport, ManyRecordWriteGuard, RecordWriteGuard, in_sync_driver_wait,
-    scan_lock_held, sync_driver_wait,
+    LockSetInfo, LockSetReport, ManyLock, ManyRecordWriteGuard, RecordWriteGuard,
+    in_sync_driver_wait, scan_lock_held, sync_driver_wait,
 };
 pub(crate) use record_table::RecordIdx;
 pub(crate) use subroutine_context::RecordDb;
@@ -4015,31 +4015,32 @@ impl PvDatabase {
         // Declared above the gate so the relink, which takes lock sets, runs
         // after L46 is released.
         let _relink = self.lock_set_membership_change(target);
-        let _gate = self.lock_registration("add_alias");
-        if !self.inner.records.read().contains_key(target) {
-            return Err(CaError::ChannelNotFound(format!(
-                "alias target '{}' is not a registered record",
-                String::from_utf8_lossy(target)
-            )));
-        }
-        self.check_name_free(alias)?;
-        // An alias is a node of the database, so it takes a sequence from the
-        // same counter the records draw from — C numbers it identically,
-        // `pnewnode->order = pdbentry->pdbbase->no_records++`
-        // (`dbStaticLib.c:1704`), which is what puts an alias at its own load
-        // position in the list `dbl` and `dbglob` walk.
-        let order = self
-            .inner
-            .load_order_counter
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.inner.aliases.write().insert(
-            RecordName::from(alias),
-            AliasNode {
+        loop {
+            let name = self.hold_name(alias);
+            let _gate = self.lock_registration("add_alias");
+            if !self.inner.records.read().contains_key(target) {
+                return Err(CaError::ChannelNotFound(format!(
+                    "alias target '{}' is not a registered record",
+                    String::from_utf8_lossy(target)
+                )));
+            }
+            self.check_name_free(alias)?;
+            // An alias is a node of the database, so it takes a sequence from
+            // the same counter the records draw from — C numbers it
+            // identically, `pnewnode->order = pdbentry->pdbbase->no_records++`
+            // (`dbStaticLib.c:1704`), which is what puts an alias at its own
+            // load position in the list `dbl` and `dbglob` walk.
+            let aliased = name.alias(|| AliasNode {
                 target: RecordName::from(target),
-                order,
-            },
-        );
-        Ok(())
+                order: self
+                    .inner
+                    .load_order_counter
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            });
+            if aliased {
+                return Ok(());
+            }
+        }
     }
 
     /// The current breakpoint-table registry snapshot. C reaches the same
@@ -4088,6 +4089,20 @@ impl PvDatabase {
     /// This database's `linkList`, as a lock-free snapshot.
     pub(crate) fn link_list(&self) -> arc_swap::Guard<Arc<crate::server::record::LinkList>> {
         self.inner.link_list.load()
+    }
+
+    /// The revision of the name maps: it moves whenever a record, alias or
+    /// simple PV is added or removed. Read it before reading what it covers,
+    /// so a result tagged with it is never newer than its tag.
+    pub fn name_revision(&self) -> u64 {
+        // Monotonic counters, so their sum changes whenever any does.
+        self.inner.records.revision()
+            + self.inner.aliases.revision()
+            + self.simple_pvs_revision()
+            + self
+                .inner
+                .record_attribute_names_revision
+                .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Resolve an alias to its target record name, or `None` when the

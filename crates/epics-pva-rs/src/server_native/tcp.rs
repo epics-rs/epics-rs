@@ -1866,8 +1866,8 @@ mod chan_table {
     use std::ops::{Deref, DerefMut};
 
     use super::{
-        Arc, ByteOrder, ChannelControl, ClientCredentials, DynSource, FieldDesc, OpEnded, OpState,
-        ParkedOp, PvField, RecordName,
+        Arc, ByteOrder, ChannelControl, ClientCredentials, DynSource, FieldDesc, InitRequestCache,
+        OpEnded, OpState, ParkedOp, PvField, RecordName,
     };
 
     // Not `Clone`: `parked` owns the end handles for the descriptor waits
@@ -1948,6 +1948,9 @@ mod chan_table {
         /// (`!emit_type_cache`) branch consults it — the 0xFD/0xFE
         /// TypeStore path already collapses repeats to 3-byte references.
         pub(super) intro_wire: Option<(Arc<FieldDesc>, ByteOrder, Vec<u8>)>,
+        /// The INIT pvRequest decode the channel's ops share, channel-level
+        /// for the same reason as `put_scratch`.
+        pub(super) init_request: InitRequestCache,
     }
 
     /// What CREATE_CHANNEL knows about a channel at admission. Everything
@@ -1987,6 +1990,7 @@ mod chan_table {
                 parked: ParkedOps::default(),
                 put_scratch: None,
                 intro_wire: None,
+                init_request: InitRequestCache::default(),
             }
         }
 
@@ -2359,7 +2363,7 @@ struct OpState {
     /// attach it to the [`ChannelContext`](crate::server_native::ChannelContext) forwarded to the source,
     /// letting sources like the QSRV bridge honor process/block
     /// without re-parsing the value (where they no longer live).
-    pv_request: Option<PvField>,
+    pv_request: Option<Arc<PvField>>,
     /// event-affecting MONITOR pvRequest options
     /// (`pipeline` / `queueSize` / `_filter`) decoded at INIT. Passed
     /// to the source's `subscribe_*_seeded` open so a
@@ -4681,7 +4685,91 @@ struct SrvTx {
     budget: TxBudget,
     host: Arc<HostQueue>,
     sink: TxSink,
+    bufs: Arc<FrameBufs>,
 }
+
+/// Frame buffers this connection's writer has written, for its next frames
+/// to be encoded into. A frame is built on the thread that ran its op and
+/// written from the writer's, so a buffer per frame was allocated on one
+/// thread and freed on another, which glibc serialises on the allocating
+/// thread's arena lock.
+#[derive(Default)]
+struct FrameBufs(parking_lot::Mutex<KeptBufs>);
+
+#[derive(Default)]
+struct KeptBufs {
+    bufs: Vec<Vec<u8>>,
+    /// The capacity of `bufs`, at most [`FRAME_BUFS_KEPT_BYTES`].
+    bytes: usize,
+    /// Buffers taken since the writer last handed its written ones back.
+    taken: usize,
+    /// The largest burst of replies between two writes in this period.
+    peak: usize,
+    /// The most buffers kept: the last period's peak, or this one's once
+    /// larger.
+    keep: usize,
+}
+
+impl KeptBufs {
+    fn pop(&mut self) -> Option<Vec<u8>> {
+        let buf = self.bufs.pop()?;
+        self.bytes -= buf.capacity();
+        Some(buf)
+    }
+
+    fn push(&mut self, buf: Vec<u8>) {
+        self.bytes += buf.capacity();
+        self.bufs.push(buf);
+    }
+}
+
+impl FrameBufs {
+    fn take(&self) -> Vec<u8> {
+        let mut kept = self.0.lock();
+        kept.taken += 1;
+        kept.pop().unwrap_or_default()
+    }
+
+    /// Keep the buffers of a write for the replies that follow, as many as
+    /// the largest burst of replies between two writes has needed lately and
+    /// at most [`FRAME_BUFS_KEPT_BYTES`] in all. A buffer over
+    /// [`FRAME_BUF_CAPACITY`] is not kept.
+    fn give(&self, written: impl IntoIterator<Item = Vec<u8>>) {
+        let mut kept = self.0.lock();
+        kept.peak = kept.peak.max(kept.taken).min(WRITER_PASS_FRAMES);
+        kept.keep = kept.keep.max(kept.peak);
+        kept.taken = 0;
+        let fit = written
+            .into_iter()
+            .filter(|buf| (1..=FRAME_BUF_CAPACITY).contains(&buf.capacity()));
+        for mut buf in fit {
+            if kept.bufs.len() >= kept.keep {
+                break;
+            }
+            if kept.bytes + buf.capacity() <= FRAME_BUFS_KEPT_BYTES {
+                buf.clear();
+                kept.push(buf);
+            }
+        }
+    }
+
+    /// End a period of the writer's inactivity deadline: keep only as many
+    /// buffers as its largest burst needed, so a connection that sent no
+    /// reply for a whole period keeps none.
+    fn end_period(&self) {
+        let mut kept = self.0.lock();
+        kept.keep = std::mem::take(&mut kept.peak);
+        while kept.bufs.len() > kept.keep {
+            kept.pop();
+        }
+    }
+}
+
+/// The largest buffer [`FrameBufs`] keeps.
+const FRAME_BUF_CAPACITY: usize = 4 * 1024;
+
+/// The most bytes [`FrameBufs`] keeps for one connection.
+const FRAME_BUFS_KEPT_BYTES: usize = 2 * FRAME_BUF_CAPACITY;
 
 /// Where a [`SrvTx`]'s frames go.
 #[derive(Clone, Copy)]
@@ -4741,6 +4829,7 @@ impl SrvTx {
                 budget: budget.clone(),
                 host: host.clone(),
                 sink: TxSink::Writer,
+                bufs: Arc::default(),
             },
             rx,
             budget,
@@ -4750,6 +4839,10 @@ impl SrvTx {
                 ready: VecDeque::new(),
             },
         )
+    }
+
+    fn frame(&self) -> FrameBuf {
+        FrameBuf::reusing(self.bufs.take())
     }
 
     /// Queue `frame`, a MONITOR INIT reply, and run the subscriber `make`
@@ -5138,17 +5231,38 @@ impl WriterQueues {
 }
 
 /// The frames of one write, each one's length, and the [`TxBudget`] bytes
-/// they hold until [`Self::write_to`] has written them.
-#[derive(Default)]
+/// they hold until [`Self::write_to`] has written them. The buffers it is
+/// done with go back to the connection's [`FrameBufs`].
 struct WriteBatch {
     wire: WireBatch,
     lens: Vec<usize>,
     held: Option<TxBytes>,
+    spent: Vec<Vec<u8>>,
+    bufs: Arc<FrameBufs>,
+}
+
+#[cfg(test)]
+impl Default for WriteBatch {
+    fn default() -> Self {
+        Self::new(Arc::default())
+    }
 }
 
 impl WriteBatch {
+    fn new(bufs: Arc<FrameBufs>) -> Self {
+        Self {
+            wire: WireBatch::default(),
+            lens: Vec::new(),
+            held: None,
+            spent: Vec::new(),
+            bufs,
+        }
+    }
+
     fn reset(&mut self) {
-        self.wire.clear();
+        let run = self.wire.clear();
+        self.bufs
+            .give(std::iter::once(run).chain(self.spent.drain(..)));
         self.lens.clear();
     }
 
@@ -5193,7 +5307,7 @@ impl WriteBatch {
             None => self.held = Some(bytes),
         }
         self.lens.push(frame.len());
-        self.wire.push(frame.head, frame.body);
+        self.spent.extend(self.wire.push(frame.head, frame.body));
     }
 
     #[cfg(test)]
@@ -5394,6 +5508,10 @@ impl ChannelTx {
             .await
     }
 
+    fn frame(&self) -> FrameBuf {
+        self.tx.frame()
+    }
+
     /// Register MONITOR `ioid` in this channel's report.
     fn monitor_stat(&self, ioid: u32) -> crate::server_native::peers::MonitorStatSlot {
         self.stat.monitor(ioid)
@@ -5592,6 +5710,12 @@ impl ArmWakers {
         self.due.task.register(cx.waker());
     }
 
+    /// Stop waking the loop task while it handles a wake: a wake reaching
+    /// the running task makes tokio requeue it for another worker to steal.
+    fn release(&self) {
+        self.due.task.take();
+    }
+
     /// `poll` `arm` with the arm's own waker if it is due, else `Pending`.
     fn poll<T>(
         &self,
@@ -5688,6 +5812,7 @@ pub(super) async fn handle_connection_io(
     let stall_after = writer_raw.writer_owns_stall().then_some(send_tmo);
     let (tx, rx, writer_budget, subscribers) =
         SrvTx::channel(config.write_queue_depth, tx_limit_bytes);
+    let frame_bufs = tx.bufs.clone();
     let mut queues = WriterQueues::new(rx, subscribers);
     let writer_peer = peer;
     let peer_entry_writer = peer_entry.clone();
@@ -5699,7 +5824,7 @@ pub(super) async fn handle_connection_io(
         // closes the byte budget so producers parked in `TxBudget::acquire`
         // fail instead of waiting on a writer that no longer exists.
         let _budget_guard = TxBudgetCloseGuard(writer_budget);
-        let mut batch = WriteBatch::default();
+        let mut batch = WriteBatch::new(frame_bufs);
         // The inactivity deadline, in pvxs's place rather than in the
         // protocol loop: libevent runs a bufferevent's read timeout
         // (`serverconn.cpp:84-85`, `tcpTimeout` = 40 s) from the I/O layer,
@@ -5733,6 +5858,7 @@ pub(super) async fn handle_connection_io(
                 },
                 _ = queues.subscribers.drive() => None,
                 _ = idle_deadline.as_mut() => {
+                    batch.bufs.end_period();
                     let silent = Duration::from_nanos(
                         writer_clock
                             .now_nanos()
@@ -6138,6 +6264,7 @@ pub(super) async fn handle_connection_io(
                 })
                 .await
             };
+            arms.release();
             let frame = match wake {
                 // The writer task is gone: it hit a write error, its
                 // `send_timeout`, or its inactivity deadline. Nothing produced
@@ -6983,6 +7110,71 @@ fn decode_init_pv_request(
     Ok((Some(req_desc), Some(req_value)))
 }
 
+/// The last INIT pvRequest a channel decoded that the connection's type
+/// cache took no part in, for the next INIT sending the same bytes: a pvput
+/// client opens an op per put, each with the same pvRequest.
+#[derive(Default)]
+struct InitRequestCache(Option<InitRequest>);
+
+/// The longest pvRequest [`InitRequestCache`] keeps.
+const INIT_REQUEST_KEPT_BYTES: usize = 256;
+
+struct InitRequest {
+    order: ByteOrder,
+    wire: Vec<u8>,
+    desc: Arc<FieldDesc>,
+    value: Arc<PvField>,
+}
+
+/// An INIT's pvRequest descriptor and value; both absent for a null
+/// descriptor.
+type InitPvRequest = (Option<Arc<FieldDesc>>, Option<Arc<PvField>>);
+
+impl InitRequestCache {
+    /// [`decode_init_pv_request`], answered from the cache when `cur` starts
+    /// with the bytes it holds. A pvRequest that decodes against an empty
+    /// type cache and defines nothing in it is fixed by its bytes alone, so
+    /// only such a one is kept, and only up to [`INIT_REQUEST_KEPT_BYTES`].
+    fn decode(
+        &mut self,
+        cur: &mut std::io::Cursor<&[u8]>,
+        order: ByteOrder,
+        decode_cache: &mut TypeCache,
+    ) -> Result<InitPvRequest, String> {
+        let start = cur.position() as usize;
+        let rest: &[u8] = cur.get_ref().get(start..).unwrap_or_default();
+        if let Some(kept) = &self.0
+            && kept.order == order
+            && rest.starts_with(&kept.wire)
+        {
+            cur.set_position((start + kept.wire.len()) as u64);
+            return Ok((Some(kept.desc.clone()), Some(kept.value.clone())));
+        }
+        let mut alone = TypeCache::new();
+        let mut trial = cur.clone();
+        if let Ok((desc, value)) = decode_init_pv_request(&mut trial, order, &mut alone)
+            && alone.is_empty()
+        {
+            let decoded = (desc.map(Arc::new), value.map(Arc::new));
+            let wire = &rest[..trial.position() as usize - start];
+            if let (Some(desc), Some(value)) = &decoded
+                && wire.len() <= INIT_REQUEST_KEPT_BYTES
+            {
+                self.0 = Some(InitRequest {
+                    order,
+                    wire: wire.to_vec(),
+                    desc: desc.clone(),
+                    value: value.clone(),
+                });
+            }
+            *cur = trial;
+            return Ok(decoded);
+        }
+        let (desc, value) = decode_init_pv_request(cur, order, decode_cache)?;
+        Ok((desc.map(Arc::new), value.map(Arc::new)))
+    }
+}
+
 /// Decode an RPC EXEC argument body (`type + full value`), keeping the
 /// "parameterless" case structurally distinct from the "malformed"
 /// case.
@@ -7799,8 +7991,8 @@ struct ReplyEncoding<'a> {
     types: &'a mut EncodeTypeCache,
 }
 
-/// An op's INIT reply: ioid, subcommand, status and introspection.
 fn init_reply_frame(
+    mut payload: FrameBuf,
     ch: &mut ChannelState,
     kind: OpKind,
     ioid: u32,
@@ -7835,7 +8027,6 @@ fn init_reply_frame(
         subcmd
     };
 
-    let mut payload = Vec::new();
     payload.put_u32(ioid, order);
     payload.put_u8(reply_subcmd);
     Status::ok().write_into(order, &mut payload);
@@ -7860,11 +8051,7 @@ fn init_reply_frame(
             }
         }
     }
-    let h = PvaHeader::application(true, order, cmd.code(), payload.len() as u32);
-    let mut buf = Vec::new();
-    h.write_into(&mut buf);
-    buf.extend_from_slice(&payload);
-    buf
+    payload.seal(true, order, cmd.code())
 }
 
 /// A PUT op's `open_put`, access check included, as the future the read
@@ -7877,7 +8064,7 @@ async fn put_open(
     source: DynSource,
     name: RecordName,
     intro: Arc<FieldDesc>,
-    req_desc: Option<FieldDesc>,
+    req_desc: Option<Arc<FieldDesc>>,
     ctx: crate::server_native::source::ChannelContext,
 ) -> PutOpen {
     let checked = source
@@ -7898,7 +8085,7 @@ async fn put_open(
         .and_then(|r| r)
         .and_then(|sink| {
             let intro = sink.as_ref().map_or(intro, |sink| sink.desc());
-            let mask = crate::pv_request::request_to_mask(&intro, req_desc.as_ref())
+            let mask = crate::pv_request::request_to_mask(&intro, req_desc.as_deref())
                 .map_err(|e| OpError::failed(e.to_string()))?;
             Ok(OpenedPut { sink, intro, mask })
         });
@@ -7936,7 +8123,15 @@ async fn answer_put_open(
             op.put_sink = sink.map(OpPutSink::new);
             let intro = op.intro.clone();
             ch.insert_op(ioid, op);
-            let buf = init_reply_frame(ch, OpKind::Put, ioid, subcmd, &intro, &mut enc);
+            let buf = init_reply_frame(
+                chan_tx.frame(),
+                ch,
+                OpKind::Put,
+                ioid,
+                subcmd,
+                &intro,
+                &mut enc,
+            );
             let _ = chan_tx.send(buf).await;
             Ok(())
         }
@@ -8042,7 +8237,15 @@ async fn answer_monitor_open(
     };
     let intro = op.intro.clone();
     ch.insert_op(ioid, op);
-    let buf = init_reply_frame(ch, OpKind::Monitor, ioid, subcmd, &intro, &mut enc);
+    let buf = init_reply_frame(
+        chan_tx.frame(),
+        ch,
+        OpKind::Monitor,
+        ioid,
+        subcmd,
+        &intro,
+        &mut enc,
+    );
     // The subscriber rides `rx` behind its INIT reply. Install the end guard
     // + start-control in the same synchronous step as the hand-off (teardown
     // invariant: task-hosted <=> end-installed), so a DESTROY-before-START
@@ -8226,7 +8429,10 @@ async fn handle_op(
         // A NULL (`0xFF`) descriptor is NOT a fault — see
         // `decode_init_pv_request`.
         let (req_desc, req_value) =
-            match decode_init_pv_request(&mut cur, inbound_order, decode_cache) {
+            match ch
+                .init_request
+                .decode(&mut cur, inbound_order, decode_cache)
+            {
                 Ok(v) => v,
                 Err(e) => {
                     return Err(PvaError::Decode(format!("INIT pvRequest: {e}")));
@@ -8250,7 +8456,7 @@ async fn handle_op(
         let mask = if matches!(kind, OpKind::Rpc | OpKind::Put) {
             crate::proto::BitSet::new()
         } else {
-            match crate::pv_request::request_to_mask(&intro, req_desc.as_ref()) {
+            match crate::pv_request::request_to_mask(&intro, req_desc.as_deref()) {
                 Ok(m) => m,
                 Err(e) => {
                     // The only variant today is `EmptyMask`: pvRequest
@@ -8327,7 +8533,7 @@ async fn handle_op(
         // monitor. A fatal `PvaError` out of this read loop IS that reset. The
         // port used to log a Crit CMD_MESSAGE and serve the monitor on with
         // `ackAt = 1` (R9-33).
-        let pipeline_req = match req_value.as_ref().filter(|_| kind == OpKind::Monitor) {
+        let pipeline_req = match req_value.as_deref().filter(|_| kind == OpKind::Monitor) {
             Some(v) => Some(
                 monitor_pipeline_options(v, config.monitor_queue_limit()).map_err(|e| {
                     PvaError::Decode(format!(
@@ -8383,7 +8589,8 @@ async fn handle_op(
             && let Some(MonitorPipelineRequest::Options(o)) = &pipeline_req
         {
             for diag in &o.diagnostics {
-                let frame = build_message_frame(ioid, diag.level, &diag.message, order);
+                let frame =
+                    build_message_frame(chan_tx.frame(), ioid, diag.level, &diag.message, order);
                 let _ = chan_tx.send(frame).await;
             }
         }
@@ -8443,7 +8650,7 @@ async fn handle_op(
         // chain spec, parse it via the shared filter framework.
         // MONITOR only — GET/PUT/RPC don't have a stream to filter.
         let monitor_filters = if kind == OpKind::Monitor {
-            let chain_json = req_value.as_ref().and_then(monitor_filter_chain_json);
+            let chain_json = req_value.as_deref().and_then(monitor_filter_chain_json);
             match chain_json {
                 Some(j) => {
                     // A `record._options._filter` that is syntactically
@@ -8485,7 +8692,6 @@ async fn handle_op(
         // stores the INIT pvRequest and hands it to the operation
         // controller) so a source — and a gateway forwarding
         // `createChannelRPC(..., pvRequest)` — can inspect it.
-        let stashed_pv_request = req_value.clone();
 
         // capture the event-affecting MONITOR pvRequest
         // options for the source's `subscribe_*_seeded` open.
@@ -8502,7 +8708,9 @@ async fn handle_op(
                 pipeline: pipeline_opt.is_some(),
                 queue_size: negotiated_limit,
                 server_filter: !monitor_filters.is_empty(),
-                dbe: crate::server_native::source::MonitorOptions::resolve_dbe(req_value.as_ref()),
+                dbe: crate::server_native::source::MonitorOptions::resolve_dbe(
+                    req_value.as_deref(),
+                ),
             }
         } else {
             crate::server_native::source::MonitorOptions::default()
@@ -8590,7 +8798,7 @@ async fn handle_op(
             monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             monitor_op_id: next_op_id(),
             monitor_filters,
-            pv_request: stashed_pv_request,
+            pv_request: req_value,
             monitor_options,
             data_task_end: None,
             monitor_start_ctl: None,
@@ -8608,14 +8816,14 @@ async fn handle_op(
             let ctx = crate::server_native::source::ChannelContext {
                 peer,
                 creds: cred.clone(),
-                pv_request: req_value.clone(),
+                pv_request: op.pv_request.clone(),
                 log: Default::default(),
             };
             let open = put_open(
                 source.clone(),
                 ch.name.clone(),
                 intro.clone(),
-                req_desc.clone(),
+                req_desc,
                 ctx,
             );
             let (ready_tx, op_id) = (park.ready_tx.clone(), op.monitor_op_id);
@@ -8715,6 +8923,7 @@ async fn handle_op(
 
         ch.insert_op(ioid, op);
         let buf = init_reply_frame(
+            chan_tx.frame(),
             &mut ch,
             kind,
             ioid,
@@ -8871,7 +9080,7 @@ async fn handle_op(
                         .await;
                     return;
                 }
-                let mut payload = FrameBuf::new();
+                let mut payload = tx_clone.frame();
                 payload.put_u32(ioid, order);
                 payload.put_u8(subcmd);
                 Status::ok().write_into(order, &mut payload);
@@ -8997,7 +9206,7 @@ async fn handle_op(
                             return;
                         }
                     };
-                    let mut payload = FrameBuf::new();
+                    let mut payload = tx_clone.frame();
                     payload.put_u32(ioid, order);
                     payload.put_u8(subcmd);
                     Status::ok().write_into(order, &mut payload);
@@ -9115,8 +9324,7 @@ async fn handle_op(
                     match put_sink {
                         Some(sink) => {
                             let mut sink = sink.0.lock_owned().await;
-                            catch_handler_panic(sink.put(checked, changed, &delta, ctx.clone()))
-                                .await
+                            catch_handler_panic(sink.put(checked, changed, &delta, ctx)).await
                         }
                         None => {
                             catch_handler_panic(src.put_delta_checked(
@@ -9124,7 +9332,7 @@ async fn handle_op(
                                 intro_t.clone(),
                                 changed,
                                 &delta,
-                                ctx.clone(),
+                                ctx,
                             ))
                             .await
                         }
@@ -9137,7 +9345,7 @@ async fn handle_op(
                 // the guard's Drop).
                 exec_fin_guard.set_scratch((intro_t.clone(), delta));
                 flush_remote_log(&op_log, ioid, order, &tx_clone).await;
-                let mut payload = Vec::new();
+                let mut payload = tx_clone.frame();
                 payload.put_u32(ioid, order);
                 payload.put_u8(subcmd);
                 // `replied_ok` mirrors the single status word written below:
@@ -9159,11 +9367,7 @@ async fn handle_op(
                         false
                     }
                 };
-                let h =
-                    PvaHeader::application(true, order, Command::Put.code(), payload.len() as u32);
-                let mut buf = Vec::new();
-                h.write_into(&mut buf);
-                buf.extend_from_slice(&payload);
+                let buf = payload.seal(true, order, Command::Put.code());
                 exec_fin_guard.reply(&tx_clone, buf, replied_ok).await;
             });
             finish_exec_data_task(&mut ch, ioid, subcmd, end);
@@ -9411,7 +9615,7 @@ async fn handle_op(
                 .and_then(|r| r);
                 flush_remote_log(&op_log, ioid, order, &tx_clone).await;
 
-                let mut payload = FrameBuf::new();
+                let mut payload = tx_clone.frame();
                 payload.put_u32(ioid, order);
                 // pvxs `serverget.cpp:83` echoes the request subcmd.
                 payload.put_u8(subcmd);
@@ -9693,16 +9897,17 @@ fn build_op_error_frame(
 /// (1) at `warn!` and `Fatal` (3) at `error!`. Used by the MONITOR INIT
 /// owner to surface [`MonitorOptionDiag`] negotiation diagnostics, and
 /// by [`flush_remote_log`] to surface source-layer ones.
-fn build_message_frame(ioid: u32, level: MessageType, msg: &str, order: ByteOrder) -> Vec<u8> {
-    let mut payload = Vec::new();
+fn build_message_frame(
+    mut payload: FrameBuf,
+    ioid: u32,
+    level: MessageType,
+    msg: &str,
+    order: ByteOrder,
+) -> Vec<u8> {
     payload.put_u32(ioid, order);
     payload.put_u8(level as u8);
     encode_string_into(msg, order, &mut payload);
-    let h = PvaHeader::application(true, order, Command::Message.code(), payload.len() as u32);
-    let mut buf = Vec::new();
-    h.write_into(&mut buf);
-    buf.extend_from_slice(&payload);
-    buf
+    payload.seal(true, order, Command::Message.code())
 }
 
 /// Drain a source's per-operation [`RemoteLog`](crate::server_native::source::RemoteLog) onto the wire as
@@ -9726,7 +9931,13 @@ async fn flush_remote_log(
 ) {
     for m in log.take() {
         if tx
-            .send(build_message_frame(ioid, m.level, &m.message, order))
+            .send(build_message_frame(
+                tx.frame(),
+                ioid,
+                m.level,
+                &m.message,
+                order,
+            ))
             .await
             .is_err()
         {
@@ -11568,6 +11779,102 @@ mod tests {
         let opts = parsed_opts(&req);
         assert!(!opts.enabled, "pipeline=false stays non-pipeline");
         assert_eq!(opts.queue_size, 4, "invalid queueSize → default 4");
+    }
+
+    /// INITs on one channel that send one pvRequest share its decode, and a
+    /// repeat allocates nothing. Other bytes, another byte order, or a
+    /// pvRequest that defines a type-cache slot are decoded afresh, the last
+    /// still defining its slot in the connection's cache each time.
+    #[test]
+    fn an_init_request_is_reused_only_for_the_same_self_contained_bytes() {
+        use crate::pv_request::{build_pv_request_fields, build_pv_request_pipeline};
+        let decode =
+            |cache: &mut InitRequestCache, wire: &[u8], order: ByteOrder, types: &mut TypeCache| {
+                let mut cur = std::io::Cursor::new(wire);
+                let (desc, value) = cache.decode(&mut cur, order, types).expect("a pvRequest");
+                (
+                    desc.expect("a descriptor"),
+                    value.expect("a value"),
+                    cur.position(),
+                )
+            };
+        let (le, be) = (ByteOrder::Little, ByteOrder::Big);
+        let mut cache = InitRequestCache::default();
+        let mut types = TypeCache::new();
+
+        let request = build_pv_request_pipeline(&["value"], 4, false);
+        let mut wire = request.clone();
+        wire.extend_from_slice(&[0xAA; 4]);
+        let (desc, value, at) = decode(&mut cache, &wire, le, &mut types);
+        assert_eq!(at as usize, request.len());
+        let before = crate::test_alloc::this_thread();
+        let (again_desc, again, again_at) = decode(&mut cache, &wire, le, &mut types);
+        assert_eq!(crate::test_alloc::this_thread() - before, 0);
+        assert_eq!(again_at, at, "the repeat stops where the first did");
+        assert!(Arc::ptr_eq(&again, &value) && Arc::ptr_eq(&again_desc, &desc));
+
+        let alarm = build_pv_request_fields(&["alarm"], false);
+        let (alarm_desc, _, _) = decode(&mut cache, &alarm, le, &mut types);
+        assert_ne!(
+            *alarm_desc, *desc,
+            "other bytes decode to their own request"
+        );
+
+        let alarm_be = build_pv_request_fields(&["alarm"], true);
+        let (_, be_value, _) = decode(&mut cache, &alarm_be, be, &mut types);
+        let (_, le_value, _) = decode(&mut cache, &alarm, le, &mut types);
+        assert!(
+            !Arc::ptr_eq(&be_value, &le_value),
+            "a byte order is its own key"
+        );
+
+        let mut defining = vec![0xFD];
+        defining.put_u16(7, le);
+        crate::pvdata::encode::encode_type_desc(
+            &FieldDesc::Structure {
+                struct_id: String::new(),
+                fields: Vec::new().into(),
+            },
+            le,
+            &mut defining,
+        );
+        let (_, first, _) = decode(&mut cache, &defining, le, &mut types);
+        types.clear();
+        let (_, second, _) = decode(&mut cache, &defining, le, &mut types);
+        assert!(types.contains_key(&7), "each decode defines the slot");
+        assert!(!Arc::ptr_eq(&first, &second));
+    }
+
+    /// A pvRequest up to `INIT_REQUEST_KEPT_BYTES` long is kept; a longer one
+    /// is decoded afresh at each INIT and leaves the kept one in place.
+    #[test]
+    fn an_init_request_is_kept_only_up_to_the_byte_limit() {
+        use crate::pv_request::build_pv_request_fields;
+        let decode = |cache: &mut InitRequestCache, wire: &[u8]| {
+            let mut cur = std::io::Cursor::new(wire);
+            let (_, value) = cache
+                .decode(&mut cur, ByteOrder::Little, &mut TypeCache::new())
+                .expect("a pvRequest");
+            value.expect("a value")
+        };
+        let names: Vec<String> = (0..64).map(|i| format!("member{i:02}")).collect();
+        let request = |n: usize| {
+            let names: Vec<&str> = names[..n].iter().map(String::as_str).collect();
+            build_pv_request_fields(&names, false)
+        };
+        let over = (1..names.len())
+            .find(|&n| request(n).len() > INIT_REQUEST_KEPT_BYTES)
+            .expect("a request over the limit");
+        let (at_most, longer) = (request(over - 1), request(over));
+        let mut cache = InitRequestCache::default();
+
+        let kept = decode(&mut cache, &at_most);
+        assert!(Arc::ptr_eq(&kept, &decode(&mut cache, &at_most)));
+        assert!(!Arc::ptr_eq(
+            &decode(&mut cache, &longer),
+            &decode(&mut cache, &longer)
+        ));
+        assert!(Arc::ptr_eq(&kept, &decode(&mut cache, &at_most)));
     }
 
     /// Finding (Medium): the INIT pvRequest VALUE decode must
@@ -25976,6 +26283,159 @@ mod tx_byte_budget_tests {
         assert_eq!(budget.sem.available_permits(), 1024 - 1 - 10);
     }
 
+    /// The replies of a burst are encoded into the buffers of the last burst
+    /// the writer wrote, so a steady stream of bursts allocates nothing where
+    /// the ops run for the writer's thread to free. Frames the writer hands
+    /// back that no reply took, as a MONITOR update's, are kept only up to the
+    /// largest burst, and a buffer past `FRAME_BUF_CAPACITY` not at all.
+    #[epics_macros_rs::epics_test]
+    async fn a_burst_of_replies_reuses_the_buffers_of_the_last() {
+        let (tx, rx, _budget, subscribers) = SrvTx::channel(256, 1 << 20);
+        let mut queues = WriterQueues::new(rx, subscribers);
+        let mut batch = WriteBatch::new(tx.bufs.clone());
+        let reply = |len: usize| {
+            let mut payload = tx.frame();
+            payload.resize(PvaHeader::SIZE + len, 7);
+            payload.seal(true, ByteOrder::Little, Command::Put.code())
+        };
+        let kept = || tx.bufs.0.lock().bufs.len();
+        let mut write = async |frames: Vec<Vec<u8>>| {
+            let n = frames.len();
+            for f in frames {
+                tx.send(f).await.expect("the writer queue is open");
+            }
+            let first = queues.rx.try_recv().ok();
+            queues.fill(first, &mut batch).await;
+            assert_eq!(batch.frames().len(), n, "one write takes the burst");
+            let written = batch.write_to(&mut tokio::io::sink(), None).await;
+            assert!(matches!(written, Ok(Ok(()))));
+            batch.reset();
+        };
+        const BURST: usize = 6;
+
+        write((0..BURST).map(|_| reply(40)).collect()).await;
+        let mut burst = Vec::with_capacity(BURST);
+        let before = crate::test_alloc::this_thread();
+        burst.extend((0..BURST).map(|_| reply(40)));
+        assert_eq!(crate::test_alloc::this_thread() - before, 0);
+        write(burst).await;
+        assert_eq!(kept(), BURST);
+
+        write((0..2 * BURST).map(|_| vec![0; 64]).collect()).await;
+        assert_eq!(kept(), BURST, "frames no reply took keep no more");
+
+        write(vec![reply(3000), reply(3000)]).await;
+        assert!(
+            tx.bufs
+                .0
+                .lock()
+                .bufs
+                .iter()
+                .all(|b| b.capacity() <= FRAME_BUF_CAPACITY),
+            "a run past the cap is not kept"
+        );
+    }
+
+    /// The buffers kept follow the bursts of the writer's last deadline
+    /// period: a spike is given back at the end of the period after it, and
+    /// a period with no reply leaves none.
+    #[epics_macros_rs::epics_test]
+    async fn the_kept_buffers_follow_the_last_period_s_bursts() {
+        let (tx, rx, _budget, subscribers) = SrvTx::channel(256, 1 << 20);
+        let mut queues = WriterQueues::new(rx, subscribers);
+        let mut batch = WriteBatch::new(tx.bufs.clone());
+        let replies = |n: usize| -> Vec<Vec<u8>> {
+            (0..n)
+                .map(|_| {
+                    let mut payload = tx.frame();
+                    payload.resize(PvaHeader::SIZE + 40, 7);
+                    payload.seal(true, ByteOrder::Little, Command::Put.code())
+                })
+                .collect()
+        };
+        let kept = || tx.bufs.0.lock().bufs.len();
+        let mut write = async |frames: Vec<Vec<u8>>| {
+            for f in frames {
+                tx.send(f).await.expect("the writer queue is open");
+            }
+            let first = queues.rx.try_recv().ok();
+            queues.fill(first, &mut batch).await;
+            let written = batch.write_to(&mut tokio::io::sink(), None).await;
+            assert!(matches!(written, Ok(Ok(()))));
+            batch.reset();
+        };
+        const SPIKE: usize = 24;
+        const BURST: usize = 4;
+
+        write(replies(SPIKE)).await;
+        tx.bufs.end_period();
+        assert_eq!(kept(), SPIKE, "the period of the spike keeps it");
+
+        write(replies(BURST)).await;
+        assert_eq!(kept(), SPIKE);
+        tx.bufs.end_period();
+        assert_eq!(kept(), BURST, "the next period keeps its own largest burst");
+
+        tx.bufs.end_period();
+        assert_eq!(kept(), 0, "a period with no reply keeps none");
+
+        write(replies(BURST)).await;
+        assert_eq!(kept(), BURST, "a burst is kept again at once");
+    }
+
+    /// A burst of replies too large to keep whole keeps buffers up to
+    /// `FRAME_BUFS_KEPT_BYTES`, and the bytes counted are the bytes held
+    /// after each write and each period's end.
+    #[epics_macros_rs::epics_test]
+    async fn the_kept_buffers_stay_within_the_byte_cap() {
+        let (tx, rx, _budget, subscribers) = SrvTx::channel(256, 1 << 20);
+        let mut queues = WriterQueues::new(rx, subscribers);
+        let mut batch = WriteBatch::new(tx.bufs.clone());
+        let replies = |n: usize, len: usize| -> Vec<Vec<u8>> {
+            (0..n)
+                .map(|_| {
+                    let mut payload = tx.frame();
+                    payload.resize(PvaHeader::SIZE + len, 7);
+                    payload.seal(true, ByteOrder::Little, Command::Put.code())
+                })
+                .collect()
+        };
+        let kept = || {
+            let kept = tx.bufs.0.lock();
+            assert_eq!(
+                kept.bytes,
+                kept.bufs.iter().map(Vec::capacity).sum::<usize>(),
+                "the bytes counted are the bytes held"
+            );
+            (kept.bufs.len(), kept.bytes)
+        };
+        let mut write = async |frames: Vec<Vec<u8>>| {
+            for f in frames {
+                tx.send(f).await.expect("the writer queue is open");
+            }
+            let first = queues.rx.try_recv().ok();
+            queues.fill(first, &mut batch).await;
+            let written = batch.write_to(&mut tokio::io::sink(), None).await;
+            assert!(matches!(written, Ok(Ok(()))));
+            batch.reset();
+        };
+        const BURST: usize = 6;
+        const LARGE: usize = 3000;
+        const { assert!(BURST * (PvaHeader::SIZE + LARGE) > FRAME_BUFS_KEPT_BYTES) };
+
+        write(replies(BURST, LARGE)).await;
+        let (count, bytes) = kept();
+        assert!(bytes <= FRAME_BUFS_KEPT_BYTES);
+        assert_eq!(count, FRAME_BUFS_KEPT_BYTES / (PvaHeader::SIZE + LARGE));
+
+        write(replies(BURST, 40)).await;
+        assert!(kept().1 <= FRAME_BUFS_KEPT_BYTES);
+        tx.bufs.end_period();
+        kept();
+        tx.bufs.end_period();
+        assert_eq!(kept(), (0, 0), "a period with no reply keeps none");
+    }
+
     /// A raw MONITOR forward of a 1 MiB body, queued between small frames,
     /// reaches the socket byte-exact: header, downstream ioid and subcmd,
     /// then the upstream body, written from the event's own allocation.
@@ -27118,6 +27578,55 @@ mod hosted_subscriber_tests {
         .write_into(&mut out);
         out.extend_from_slice(&p);
         out
+    }
+
+    /// An arm woken while the loop handles a wake leaves the loop task's
+    /// waker alone and is due on the next pass; one woken while the loop is
+    /// parked wakes it.
+    #[test]
+    fn an_arm_woken_between_passes_waits_for_the_next_pass() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Count(AtomicUsize);
+        impl std::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(count.clone());
+        let cx = std::task::Context::from_waker(&waker);
+        let arms = super::ArmWakers::new();
+        let drain = |arm| arms.poll(arm, |_| std::task::Poll::<()>::Pending);
+        let arm_list = [
+            super::Arm::WriterClosed,
+            super::Arm::Created,
+            super::Arm::MonitorFinished,
+            super::Arm::ExecFinished,
+            super::Arm::ParkReady,
+            super::Arm::Invalidated,
+            super::Arm::Closed,
+            super::Arm::Heartbeat,
+            super::Arm::Deadline,
+            super::Arm::Read,
+        ];
+        arms.register(&cx);
+        arm_list
+            .into_iter()
+            .for_each(|arm| assert!(drain(arm).is_pending()));
+        arms.release();
+
+        arms.wakers[super::Arm::ExecFinished as usize].wake_by_ref();
+        assert_eq!(count.0.load(Ordering::SeqCst), 0);
+        arms.register(&cx);
+        let mut polled = false;
+        let _ = arms.poll(super::Arm::ExecFinished, |_| {
+            polled = true;
+            std::task::Poll::<()>::Pending
+        });
+        assert!(polled, "the arm woken between passes is due");
+
+        arms.wakers[super::Arm::Read as usize].wake_by_ref();
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
     }
 
     /// The connection loop polls a wake source only after its waker fires,

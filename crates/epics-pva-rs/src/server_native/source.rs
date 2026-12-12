@@ -117,7 +117,7 @@ pub struct ChannelContext {
     /// where the request was consumed for masking) or when the wire
     /// decoder could not parse it. Sources that don't need per-op options
     /// can ignore the field.
-    pub pv_request: Option<PvField>,
+    pub pv_request: Option<Arc<PvField>>,
     /// pvxs `RemoteLogger` for this operation ([`RemoteLog`]). A source
     /// records "present but unusable option" diagnostics here; the wire
     /// layer drains them and emits IOID-tagged `CMD_MESSAGE` frames

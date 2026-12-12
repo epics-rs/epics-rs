@@ -334,7 +334,6 @@ impl NDPluginProcess for BadPixelProcessor {
     fn process_array(&self, array: &Arc<NDArray>, pool: &NDArrayPool) -> ProcessResult {
         let info = array.info();
         let width = info.x_size;
-        let height = info.y_size;
 
         let list = Arc::clone(&self.list.lock());
 
@@ -342,15 +341,16 @@ impl NDPluginProcess for BadPixelProcessor {
         // the axis the image info names — `pArray->dims[pArrayInfo->xDim]` and
         // `[pArrayInfo->yDim]` — not from the physical dims[0]/dims[1]. They
         // differ for every non-RGB3 color layout (RGB1 keeps X in dims[1]).
-        // Y falls back to offset 0 / binning 1 when `ndims <= 1` (`:105-108`).
+        // Y falls back to height 1, offset 0, binning 1 when `ndims <= 1`
+        // (`:105-108`).
         let [x_dim, y_dim, _] = info.user_dims();
         let offset_x = array.dims.get(x_dim).map_or(0, |d| d.offset as i64);
         let binning_x = array.dims.get(x_dim).map_or(1, |d| d.binning.max(1) as i64);
-        let (offset_y, binning_y) = if array.dims.len() > 1 {
+        let (height, offset_y, binning_y) = if array.dims.len() > 1 {
             let d = &array.dims[y_dim];
-            (d.offset as i64, d.binning.max(1) as i64)
+            (info.y_size, d.offset as i64, d.binning.max(1) as i64)
         } else {
-            (0, 1)
+            (1, 0, 1)
         };
 
         // C copies the input through the pool before correcting it, an empty
@@ -822,6 +822,33 @@ mod tests {
         let out = &result.output_arrays[0];
         assert!((get_pixel(out, 1, 1, 4) - 0.0).abs() < 1e-10);
         assert!((get_pixel(out, 0, 0, 4) - 100.0).abs() < 1e-10);
+    }
+
+    /// A 1-D frame is one row: C sizes Y as 1 (NDPluginBadPixel.cpp:105-108).
+    #[test]
+    fn a_1d_frame_is_corrected_as_one_row() {
+        let mut arr = NDArray::new(vec![NDDimension::new(8)], NDDataType::Float64);
+        arr.data_mut()
+            .fill_from_f64(&[0.0, 1.0, 1000.0, 3.0, 4.0, 5.0, 1000.0, 7.0]);
+        let pixels = vec![
+            set(2, 0, 99.0),
+            BadPixel {
+                x: 6,
+                y: 0,
+                mode: BadPixelMode::Median {
+                    half_x: 1,
+                    half_y: 1,
+                },
+            },
+        ];
+        let proc = BadPixelProcessor::new(pixels);
+        let out = proc.process_array(&Arc::new(arr), &NDArrayPool::new(1_000_000));
+        let v = out.output_arrays[0]
+            .data()
+            .as_slice::<f64>()
+            .unwrap()
+            .to_vec();
+        assert_eq!(v, [0.0, 1.0, 99.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
     }
 
     #[test]

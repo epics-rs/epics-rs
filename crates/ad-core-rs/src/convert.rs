@@ -429,6 +429,26 @@ pub(crate) fn convert_f64_into(values: &[f64], out: &mut NDDataBuffer) {
     crate::with_buffer_mut_typed!(out, |o: T| CCast::<T>::cast_into(&values[..n], o));
 }
 
+/// An element type C's cast `(T)value` takes an `f64` into, by the `CCast`
+/// [`NDArrayPool::convert_type`](crate::ndarray_pool::NDArrayPool::convert_type)
+/// applies to every element.
+pub trait CCastF64: Copy {
+    fn c_cast_f64(value: f64) -> Self;
+}
+
+macro_rules! c_cast_f64 {
+    ($($t:ty),*) => {$(
+        impl CCastF64 for $t {
+            #[inline]
+            fn c_cast_f64(value: f64) -> Self {
+                <f64 as CCast<$t>>::c_cast(value)
+            }
+        }
+    )*};
+}
+
+c_cast_f64!(i8, u8, i16, u16, i32, u32, i64, u64, f32, f64);
+
 /// The C cast `(D)value` of one `f64` to the element type of `data_type`,
 /// in little-endian bytes: the `CCast`
 /// [`NDArrayPool::convert_type`](crate::ndarray_pool::NDArrayPool::convert_type)

@@ -21,8 +21,10 @@ use asyn_rs::port::InterfaceMask;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use ad_core_rs::ndarray::{NDArray, NDDataMut};
+use ad_core_rs::convert::CCastF64;
+use ad_core_rs::ndarray::NDArray;
 use ad_core_rs::ndarray_pool::NDArrayPool;
+use ad_core_rs::pixel_cast::PixelCast;
 use ad_core_rs::plugin::runtime::{NDPluginProcess, ProcessResult};
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -176,11 +178,12 @@ impl BadPixelProcessor {
     /// `scaleY`), and the "is the neighbor also bad" test queries the bad set
     /// in sensor space. Pixels are corrected in place in the list's order, so
     /// on a binned frame a later entry reads and overwrites what an earlier
-    /// one wrote, as C's loop does (NDPluginBadPixel.cpp:113-131).
+    /// one wrote, as C's loop does (NDPluginBadPixel.cpp:113-131). Replace
+    /// copies the element; Set and Median go through `cast`.
     #[allow(clippy::too_many_arguments)]
-    fn apply_corrections(
+    fn apply_corrections<T: PixelCast + CCastF64>(
         list: &BadPixelList,
-        mut data: NDDataMut<'_>,
+        data: &mut [T],
         width: usize,
         height: usize,
         offset_x: i64,
@@ -216,7 +219,8 @@ impl BadPixelProcessor {
             };
 
             let value = match &bp.mode {
-                BadPixelMode::Set { value } => *value,
+                // C's `(epicsType)bp.setValue` (NDPluginBadPixel.cpp:118).
+                BadPixelMode::Set { value } => T::c_cast_f64(*value),
 
                 BadPixelMode::Replace { dx, dy } => {
                     // Neighbor coordinate in SENSOR space, scaled by binning.
@@ -229,8 +233,8 @@ impl BadPixelProcessor {
                     let Some(replace_offset) = pixel_offset(nx, ny) else {
                         continue;
                     };
-                    match data.get_as_f64(replace_offset) {
-                        Some(v) => v,
+                    match data.get(replace_offset) {
+                        Some(&v) => v,
                         None => continue,
                     }
                 }
@@ -252,8 +256,8 @@ impl BadPixelProcessor {
                             let Some(idx) = pixel_offset(cx, cy) else {
                                 continue;
                             };
-                            if let Some(v) = data.get_as_f64(idx) {
-                                neighbors.push(v);
+                            if let Some(&v) = data.get(idx) {
+                                neighbors.push(v.to_f64());
                             }
                         }
                     }
@@ -264,15 +268,18 @@ impl BadPixelProcessor {
 
                     neighbors.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                     let mid = neighbors.len() / 2;
-                    if neighbors.len() % 2 == 0 {
+                    // C's `(epicsType)replaceValue` (NDPluginBadPixel.cpp:163).
+                    T::c_cast_f64(if neighbors.len() % 2 == 0 {
                         (neighbors[mid - 1] + neighbors[mid]) / 2.0
                     } else {
                         neighbors[mid]
-                    }
+                    })
                 }
             };
 
-            data.set_from_f64(offset, value);
+            if let Some(e) = data.get_mut(offset) {
+                *e = value;
+            }
         }
     }
 }
@@ -363,16 +370,9 @@ impl NDPluginProcess for BadPixelProcessor {
                 return ProcessResult::empty();
             }
         };
-        Self::apply_corrections(
-            &list,
-            out.data_mut(),
-            width,
-            height,
-            offset_x,
-            offset_y,
-            binning_x,
-            binning_y,
-        );
+        ad_core_rs::with_buffer_mut_typed!(out.data_mut(), |v: T| Self::apply_corrections(
+            &list, v, width, height, offset_x, offset_y, binning_x, binning_y,
+        ));
         ProcessResult::arrays(vec![Arc::new(out)])
     }
 
@@ -877,6 +877,54 @@ mod tests {
         let binned = correct(vec![set(1, 0, 7.0), set(0, 0, 5.0)], 2)[0];
         let reread = correct(vec![replace, set(1, 0, 7.0)], 2)[1];
         assert_eq!((duplicate, binned, reread), (5.0, 7.0, 7.0));
+    }
+
+    /// Replace copies the element, `pData[offset] = pData[replaceOffset]`
+    /// (NDPluginBadPixel.cpp:131): a 64-bit value keeps every bit.
+    #[test]
+    fn replace_copies_a_64_bit_element_exactly() {
+        let big = (1i64 << 60) + 1;
+        let arr = NDArray::with_data(
+            vec![NDDimension::new(2)],
+            ad_core_rs::ndarray::NDDataBuffer::from_vec(vec![big, 0]),
+        );
+        let replace = BadPixel {
+            x: 1,
+            y: 0,
+            mode: BadPixelMode::Replace { dx: -1, dy: 0 },
+        };
+        let proc = BadPixelProcessor::new(vec![replace]);
+        let out = proc.process_array(&Arc::new(arr), &NDArrayPool::new(1_000_000));
+        assert_eq!(
+            out.output_arrays[0].data().as_slice::<i64>(),
+            Some(&[big, big][..])
+        );
+    }
+
+    /// C stores a Set value with a plain cast (NDPluginBadPixel.cpp:118):
+    /// 300 into UInt8 is 44 and -1 is 255, 70000 into Int16 is 4464.
+    #[test]
+    fn set_values_take_c_cast() {
+        let proc = BadPixelProcessor::new(vec![set(0, 0, 300.0), set(1, 0, -1.0)]);
+        let arr = NDArray::with_data(
+            vec![NDDimension::new(2)],
+            ad_core_rs::ndarray::NDDataBuffer::from_vec(vec![7u8, 7]),
+        );
+        let out = proc.process_array(&Arc::new(arr), &NDArrayPool::new(0));
+        assert_eq!(
+            out.output_arrays[0].data().as_slice::<u8>(),
+            Some(&[44, 255][..])
+        );
+        let proc = BadPixelProcessor::new(vec![set(0, 0, 70000.0)]);
+        let arr = NDArray::with_data(
+            vec![NDDimension::new(1)],
+            ad_core_rs::ndarray::NDDataBuffer::from_vec(vec![7i16]),
+        );
+        let out = proc.process_array(&Arc::new(arr), &NDArrayPool::new(0));
+        assert_eq!(
+            out.output_arrays[0].data().as_slice::<i16>(),
+            Some(&[4464][..])
+        );
     }
 
     #[test]

@@ -454,7 +454,9 @@ impl CircularBuffer {
         result.sequence_done = true;
     }
 
-    /// External trigger.
+    /// External trigger: latch `triggered`. A trigger during a capture
+    /// leaves its post count and flush alone; C resets them only on re-arm
+    /// and on `Control = 1` (NDPluginCircularBuff.cpp:184-189, :245-250).
     pub fn trigger(&mut self) {
         // The trigger only means anything while acquiring — C evaluates and
         // latches `triggered` inside `if (scopeControl)`, so a soft trigger
@@ -465,10 +467,6 @@ impl CircularBuffer {
         }
 
         self.triggered = true;
-        self.post_done = 0;
-        // The pre-buffer is flushed lazily on the first post-trigger push so
-        // the frames stream out in order with the post-trigger frames.
-        self.pre_flushed = false;
         self.status = BufferStatus::Flushing;
     }
 
@@ -1147,6 +1145,31 @@ mod tests {
         assert!(r2.sequence_done);
         let ids2: Vec<_> = r2.forward.iter().map(|a| a.unique_id).collect();
         assert_eq!(ids2, vec![5]);
+    }
+
+    /// A second soft trigger during a capture (NDPluginCircularBuff.cpp:266-278)
+    /// touches neither the post count nor the flush: the capture still ends
+    /// after PostCount frames.
+    #[test]
+    fn a_trigger_during_a_capture_keeps_its_post_count() {
+        let mut cb = CircularBuffer::new(2, 3, TriggerCondition::default());
+        cb.start();
+        let mut forwarded = Vec::new();
+        let mut push = |cb: &mut CircularBuffer, id| {
+            let r = cb.push(make_array(id));
+            forwarded.extend(r.forward.iter().map(|a| a.unique_id));
+            r.params.post_count
+        };
+        push(&mut cb, 1);
+        push(&mut cb, 2);
+        cb.trigger();
+        push(&mut cb, 3);
+        assert_eq!(push(&mut cb, 4), Some(2));
+        cb.trigger();
+        for id in 5..=7 {
+            push(&mut cb, id);
+        }
+        assert_eq!(forwarded, vec![1, 2, 3, 4, 5]);
     }
 
     #[test]

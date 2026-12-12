@@ -1028,19 +1028,23 @@ impl NDPluginProcess for ProcessProcessor {
         // does at NDPluginProcess.cpp:140-144. The f64 round-trip below is the
         // whole cost of a pass-through frame, and none of it is observable.
         let mut armed = None;
+        // A failed output allocation drops only the array: C still posts
+        // every readback below (NDPluginProcess.cpp:252-266).
         let (out, num_filtered) = if !frame.any_process() {
-            match frame.pass_through(pool, array) {
+            let built = frame.pass_through(pool, array);
+            let mut state = self.state.lock();
+            let out = match built {
                 Ok(arr) => {
                     let arr = Arc::new(arr);
-                    let mut state = self.state.lock();
                     armed = state.end_frame(&frame, array, &arr);
-                    (Some(arr), state.num_filtered)
+                    Some(arr)
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "process output allocation failed; dropping frame");
-                    return ProcessResult::empty();
+                    None
                 }
-            }
+            };
+            (out, state.num_filtered)
         } else {
             let mut values = self.scratch.lock().pop().unwrap_or_default();
             array.data().copy_to_f64(&mut values);
@@ -1062,15 +1066,15 @@ impl NDPluginProcess for ProcessProcessor {
                 }
                 Some(Err(e)) => {
                     tracing::warn!(error = %e, "process output allocation failed; dropping frame");
-                    return ProcessResult::empty();
+                    None
                 }
                 None => None,
             };
             (out, num_filtered)
         };
 
-        // A suppressed frame (filter_callbacks) produces no output array but
-        // still publishes readback params.
+        // A suppressed frame (filter_callbacks) or a failed allocation
+        // produces no output array but still publishes readback params.
         let mut result = match out {
             Some(arr) => ProcessResult::arrays(vec![arr]),
             None => ProcessResult::sink(vec![]),
@@ -1776,6 +1780,68 @@ mod tests {
             None
         );
         assert!(!state.config.enable_offset_scale);
+    }
+
+    /// A frame whose output allocation fails still posts ValidBackground,
+    /// ValidFlatField, NumFiltered, the ResetFilter clear and, with an
+    /// earlier output cached, the AutoOffsetScale clear
+    /// (NDPluginProcess.cpp:118-123, 90-92, 252-266), on both output paths.
+    #[test]
+    fn a_failed_output_allocation_still_posts_the_readbacks() {
+        use ad_core_rs::plugin::runtime::{ParamUpdate, WriteVerdict};
+        // Every stage off takes the pass-through branch; offset/scale on, or
+        // AutoOffsetScale armed, the processed one.
+        for (enable_offset_scale, arm_auto) in [(false, false), (false, true), (true, true)] {
+            let mut proc = ProcessProcessor::new(ProcessConfig {
+                enable_offset_scale,
+                ..ProcessConfig::default()
+            });
+            let mut base = asyn_rs::port::PortDriverBase::new(
+                "T",
+                1,
+                Default::default(),
+                asyn_rs::port::InterfaceMask::NONE,
+                asyn_rs::port::InterfaceMask::NONE,
+            );
+            proc.register_params(&mut base).unwrap();
+            let frame = Arc::new(make_array(&[1, 2, 3, 4]));
+            proc.process_array(&frame, &NDArrayPool::new(1_000_000));
+            let p = &proc.params;
+            if arm_auto {
+                proc.validate_int32(
+                    p.auto_offset_scale.unwrap(),
+                    0,
+                    1,
+                    WriteVerdict::Accept(1),
+                    &mut ad_core_rs::plugin::runtime::WritePort::new(&mut base),
+                );
+            }
+            let r = proc.process_array(&frame, &NDArrayPool::new(1));
+            assert!(r.output_arrays.is_empty());
+            let posted: Vec<usize> = r
+                .param_updates
+                .iter()
+                .filter_map(|u| match u {
+                    ParamUpdate::Int32 { reason, .. } => Some(*reason),
+                    _ => None,
+                })
+                .collect();
+            let auto = arm_auto.then_some(p.auto_offset_scale);
+            for idx in [
+                p.valid_background,
+                p.valid_flat_field,
+                p.num_filtered,
+                p.reset_filter,
+            ]
+            .into_iter()
+            .chain(auto)
+            {
+                assert!(
+                    posted.contains(&idx.unwrap()),
+                    "{enable_offset_scale} {arm_auto}"
+                );
+            }
+        }
     }
 
     // --- ProcessProcessor tests ---

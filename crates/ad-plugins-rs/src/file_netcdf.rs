@@ -284,6 +284,14 @@ impl OpenFile {
         array: &NDArray,
         attrs: &FileAttributes,
     ) -> ADResult<Self> {
+        // C defines array_data from the type a compressed frame was
+        // compressed from (NDFileNetCDF.cpp:154-180) and writes its codec
+        // bytes as that type's values, reading past them; not copied.
+        if array.codec.is_some() {
+            return Err(ADError::UnsupportedConversion(
+                "netCDF cannot write a compressed frame".into(),
+            ));
+        }
         let dims = &array.dims;
         let ndims = dims.len();
         let data_type = array.data().data_type();
@@ -718,6 +726,32 @@ mod tests {
         );
         assert!(writer.open.is_none());
         assert!(writer.write_file(&Arc::new(arr)).is_err());
+    }
+
+    /// A compressed frame's buffer is its codec stream, whatever type it was
+    /// compressed from.
+    #[test]
+    fn a_compressed_frame_fails_the_open() {
+        use ad_core_rs::codec::{Codec, CodecName};
+        for original_data_type in [NDDataType::UInt16, NDDataType::UInt8] {
+            let mut arr = make_u8(&[64, 64], |_| 0);
+            arr.codec = Some(Codec {
+                name: CodecName::LZ4,
+                level: Codec::UNSET,
+                shuffle: Codec::UNSET,
+                compressor: Codec::UNSET,
+                original_data_type,
+            });
+            let path = temp_path("nc_compressed");
+            let mut writer = NetcdfWriter::new();
+            assert!(
+                writer
+                    .open_file(&path, NDFileOpenMode::WRITE, &arr)
+                    .is_err(),
+                "{original_data_type:?}"
+            );
+            assert!(!path.exists());
+        }
     }
 
     /// Each record is written by `write_file`, so the writer keeps no

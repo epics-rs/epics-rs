@@ -570,6 +570,14 @@ impl NDFileWriter for TiffWriter {
             self.open = Some(OpenTiff::Read { bytes, directory });
             return Ok(());
         }
+        // C lays the file out from the type a compressed frame was compressed
+        // from (NDFileTIFF.cpp:138-179) and writes its codec bytes as pixels,
+        // reading past them; not copied.
+        if array.codec.is_some() {
+            return Err(ADError::UnsupportedConversion(
+                "TIFF cannot write a compressed frame".into(),
+            ));
+        }
         // Every refusal comes before the file is made. C's TIFFOpen creates it
         // ahead of the structure check (NDFileTIFF.cpp:120 vs :180-224), and an
         // empty image or a file past 4 GiB fails C's TIFFWriteEncodedStrip at
@@ -2264,6 +2272,35 @@ mod tests {
         writer.close_file().ok();
         assert!(path.exists());
         std::fs::remove_file(&path).ok();
+    }
+
+    /// A compressed frame's buffer is its codec stream, whatever type it was
+    /// compressed from.
+    #[test]
+    fn a_compressed_frame_fails_the_open() {
+        use ad_core_rs::codec::{Codec, CodecName};
+        for original_data_type in [NDDataType::UInt16, NDDataType::UInt8] {
+            let mut arr = NDArray::new(
+                vec![NDDimension::new(64), NDDimension::new(64)],
+                NDDataType::UInt8,
+            );
+            arr.codec = Some(Codec {
+                name: CodecName::LZ4,
+                level: Codec::UNSET,
+                shuffle: Codec::UNSET,
+                compressor: Codec::UNSET,
+                original_data_type,
+            });
+            let path = temp_path("tiff_compressed");
+            let mut writer = TiffWriter::new();
+            assert!(
+                writer
+                    .open_file(&path, NDFileOpenMode::WRITE, &arr)
+                    .is_err(),
+                "{original_data_type:?}"
+            );
+            assert!(!path.exists());
+        }
     }
 
     /// A classic TIFF's offsets are 32 bits, so the file, header to the

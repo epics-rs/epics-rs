@@ -102,6 +102,14 @@ impl NDFileWriter for JpegWriter {
         self.open = None;
         // NDFileJPEG.cpp:34-37
         mode.refuse_read_or_append("NDFileJPEG")?;
+        // C's 8-bit check reads the type a compressed frame was compressed
+        // from (NDFileJPEG.cpp:39-48), so it writes a compressed 8-bit
+        // frame's bytes as its pixels and reads past them; not copied.
+        if array.codec.is_some() {
+            return Err(ADError::UnsupportedConversion(
+                "JPEG cannot write a compressed frame".into(),
+            ));
+        }
         let dt = array.data().data_type();
         if dt != NDDataType::UInt8 && dt != NDDataType::Int8 {
             return Err(ADError::UnsupportedConversion(
@@ -381,6 +389,35 @@ mod tests {
         wait_saved(&handle, 2);
         assert_eq!(rx.blocking_recv().unwrap().unique_id, 4);
         std::fs::remove_file(&path).ok();
+    }
+
+    /// A compressed frame's buffer is its codec stream, whatever type it was
+    /// compressed from.
+    #[test]
+    fn a_compressed_frame_fails_the_open() {
+        use ad_core_rs::codec::{Codec, CodecName};
+        for original_data_type in [NDDataType::UInt16, NDDataType::UInt8] {
+            let mut arr = NDArray::new(
+                vec![NDDimension::new(64), NDDimension::new(64)],
+                NDDataType::UInt8,
+            );
+            arr.codec = Some(Codec {
+                name: CodecName::LZ4,
+                level: Codec::UNSET,
+                shuffle: Codec::UNSET,
+                compressor: Codec::UNSET,
+                original_data_type,
+            });
+            let path = temp_path("jpeg_compressed");
+            let mut writer = JpegWriter::new(50);
+            assert!(
+                writer
+                    .open_file(&path, NDFileOpenMode::WRITE, &arr)
+                    .is_err(),
+                "{original_data_type:?}"
+            );
+            assert!(!path.exists());
+        }
     }
 
     /// libjpeg takes an image of 1 to 65500 pixels each way.

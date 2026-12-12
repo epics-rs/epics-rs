@@ -164,7 +164,8 @@ impl IfdEntry {
 /// Format an NDAttribute value as the C++ `epicsSnprintf` "name:value" tag
 /// string (NDFileTIFF.cpp:303-327). Numeric values keep their type, not a
 /// generic stringification: signed `%lld`, unsigned `%llu`, float `%f`.
-fn attribute_tag_string(attr: &NDAttribute) -> String {
+/// An undefined attribute has no tag, and takes no tag number (:330-346).
+fn attribute_tag_string(attr: &NDAttribute) -> Option<String> {
     let value = match &attr.value {
         NDAttrValue::Int8(v) => format!("{}", v),
         NDAttrValue::Int16(v) => format!("{}", v),
@@ -178,9 +179,9 @@ fn attribute_tag_string(attr: &NDAttribute) -> String {
         NDAttrValue::Float32(v) => format!("{:.6}", CFloat(f64::from(*v))),
         NDAttrValue::Float64(v) => format!("{:.6}", CFloat(*v)),
         NDAttrValue::String(s) => s.clone(),
-        NDAttrValue::Undefined => String::new(),
+        NDAttrValue::Undefined => return None,
     };
-    format!("{}:{}", attr.name, value)
+    Some(format!("{}:{}", attr.name, value))
 }
 
 /// TIFF file writer using the `tiff` crate for proper encoding/decoding.
@@ -400,12 +401,11 @@ impl TiffWriter {
         entries.push(IfdEntry::long(TIFFTAG_EPICSTSSEC, &[array.timestamp.sec]));
         entries.push(IfdEntry::long(TIFFTAG_EPICSTSNSEC, &[array.timestamp.nsec]));
 
-        // NDArray attributes as ASCII tags from 65010 (:277-355).
-        for (i, attr) in attributes.iter().enumerate() {
-            let Some(tag) = TIFFTAG_FIRST_ATTRIBUTE.checked_add(i as u16) else {
-                break; // C stops at TIFFTAG_LAST_ATTRIBUTE (65535).
-            };
-            entries.push(IfdEntry::ascii(tag, &attribute_tag_string(attr)));
+        // NDArray attributes as ASCII tags from 65010 up to C's
+        // TIFFTAG_LAST_ATTRIBUTE, 65535 (:277-355).
+        let tags = TIFFTAG_FIRST_ATTRIBUTE..=u16::MAX;
+        for (tag, text) in tags.zip(attributes.iter().filter_map(attribute_tag_string)) {
+            entries.push(IfdEntry::ascii(tag, &text));
         }
 
         entries.sort_by_key(|e| e.tag); // TIFF requires ascending tag order
@@ -1089,10 +1089,41 @@ mod tests {
                 value,
             ))
         };
-        assert_eq!(tag(NDAttrValue::Float64(f64::NAN)), "A:nan");
-        assert_eq!(tag(NDAttrValue::Float64(-f64::NAN)), "A:-nan");
-        assert_eq!(tag(NDAttrValue::Float32(f32::NAN)), "A:nan");
-        assert_eq!(tag(NDAttrValue::Float32(-f32::NAN)), "A:-nan");
+        assert_eq!(tag(NDAttrValue::Float64(f64::NAN)).unwrap(), "A:nan");
+        assert_eq!(tag(NDAttrValue::Float64(-f64::NAN)).unwrap(), "A:-nan");
+        assert_eq!(tag(NDAttrValue::Float32(f32::NAN)).unwrap(), "A:nan");
+        assert_eq!(tag(NDAttrValue::Float32(-f32::NAN)).unwrap(), "A:-nan");
+    }
+
+    /// The attribute after an undefined one takes the tag the undefined one
+    /// would have, as C numbers only the tags it sets.
+    #[test]
+    fn an_undefined_attribute_takes_no_tag() {
+        let mut arr = mono_array(2, 2);
+        for (name, value) in [
+            ("A", NDAttrValue::Int32(1)),
+            ("B", NDAttrValue::Undefined),
+            ("C", NDAttrValue::Int32(3)),
+        ] {
+            arr.attributes.add(NDAttribute::new_static(
+                name,
+                "",
+                NDAttrSource::Driver,
+                value,
+            ));
+        }
+        let path = write_tiff("tiff_undef_attr", &arr);
+        let mut decoder = Decoder::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let tags: Vec<Option<String>> = (65010..=65012)
+            .map(|t| {
+                decoder
+                    .find_tag(Tag::Unknown(t))
+                    .unwrap()
+                    .map(|v| v.into_string().unwrap())
+            })
+            .collect();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(tags, [Some("A:1".into()), Some("C:3".into()), None]);
     }
     use tiff::tags::Tag;
 

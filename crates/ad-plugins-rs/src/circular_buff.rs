@@ -45,8 +45,12 @@ impl CalcExpression {
     /// `vars` is indexed 0=A, 1=B, 2=C, ... up to `CALC_NARGS - 1` = U.
     /// `None` is C `calcPerform` failing.
     pub fn evaluate_vars(&self, vars: &[f64; calc::CALC_NARGS]) -> Option<f64> {
-        let mut inputs = calc::NumericInputs::with_vars(*vars);
-        calc::eval(&self.compiled, &mut inputs).ok()
+        self.perform(&mut vars.clone())
+    }
+
+    /// C `calcPerform(args, ...)`: the expression's stores land in `args`.
+    pub fn perform(&self, args: &mut [f64; calc::CALC_NARGS]) -> Option<f64> {
+        calc::eval_in_place(&self.compiled, args, 0.0).ok()
     }
 }
 
@@ -175,6 +179,9 @@ pub struct CircularBuffer {
     pub(crate) post_count: i32,
     buffer: VecDeque<Arc<NDArray>>,
     pub(crate) trigger_condition: TriggerCondition,
+    /// C `triggerCalcArgs_`: each evaluation sets A..F, and what the
+    /// expression stores into G..U is there for the next one.
+    calc_args: [f64; calc::CALC_NARGS],
     triggered: bool,
     /// Number of post-trigger frames forwarded so far for the current trigger.
     post_done: usize,
@@ -208,6 +215,7 @@ impl CircularBuffer {
             post_count,
             buffer: VecDeque::with_capacity(pre_count + 1),
             trigger_condition: condition,
+            calc_args: [0.0; calc::CALC_NARGS],
             triggered: false,
             post_done: 0,
             pre_flushed: false,
@@ -375,7 +383,7 @@ impl CircularBuffer {
     /// Records the calc inputs and result in `result` as a side effect, exactly
     /// as C posts TriggerAVal/BVal/CalcVal on every evaluated frame
     /// (NDPluginCircularBuff.cpp:67-78), regardless of the outcome.
-    fn evaluate_trigger(&self, array: &NDArray, result: &mut PushResult) -> bool {
+    fn evaluate_trigger(&mut self, array: &NDArray, result: &mut PushResult) -> bool {
         let t = &self.trigger_condition;
         let attr = |name: &str| {
             array
@@ -387,7 +395,7 @@ impl CircularBuffer {
         let (a, b) = (attr(&t.attr_a), attr(&t.attr_b));
         // A=attrValueA, B=attrValueB, C=preTrigger, D=postTrigger,
         // E=currentImage, F=triggered (:43-48).
-        let mut vars = [0.0f64; calc::CALC_NARGS];
+        let vars = &mut self.calc_args;
         vars[0] = a;
         vars[1] = b;
         vars[2] = self.pre_count as f64;
@@ -398,7 +406,7 @@ impl CircularBuffer {
         // size now.
         vars[4] = self.buffer.len() as f64;
         vars[5] = if self.triggered { 1.0 } else { 0.0 };
-        let calc = t.calc.as_ref().and_then(|e| e.evaluate_vars(&vars));
+        let calc = t.calc.as_ref().and_then(|e| e.perform(vars));
         result.trigger_values = Some(TriggerValues { a, b, calc });
         // C fires only when the result is a finite non-zero (:77 `!isnan &&
         // !isinf && != 0`); a missing attribute is epicsNAN and never fires.
@@ -1219,6 +1227,22 @@ mod tests {
         p.buffer().start();
         let r = p.buffer().push(make_array(1));
         assert_eq!(r.trigger_values.unwrap().calc, Some(-1.0));
+    }
+
+    /// C keeps `triggerCalcArgs_` between frames and sets only A..F
+    /// (NDPluginCircularBuff.cpp:43-48), so a store into G counts frames.
+    #[test]
+    fn calc_stores_carry_over_to_the_next_frame() {
+        let condition = TriggerCondition {
+            calc: CalcExpression::parse("G:=G+1;G>=3"),
+            ..TriggerCondition::default()
+        };
+        let mut cb = CircularBuffer::new(2, 1, condition);
+        cb.start();
+        let results: Vec<_> = (1..=3)
+            .map(|id| cb.push(make_array(id)).trigger_values.unwrap().calc)
+            .collect();
+        assert_eq!(results, vec![Some(0.0), Some(0.0), Some(1.0)]);
     }
 
     #[test]

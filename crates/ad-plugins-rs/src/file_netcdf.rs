@@ -42,48 +42,45 @@ const NC_PROPERTIES: &str = concat!(
 /// right-aligned in ten columns (nc4hdf5.c `dimscale_wo_var`), and reads it
 /// back to tell a pure dimension from a coordinate variable.
 const DIM_WITHOUT_VARIABLE: &str = "This is a netCDF dimension but not a netCDF variable.";
-/// Fixed field width of a string-valued attribute dataset's element, C
-/// `MAX_ATTRIBUTE_STRING_SIZE` (netCDF-3 spelled the same limit as the
-/// `attrStringSize` dimension).
+/// C `MAX_ATTRIBUTE_STRING_SIZE`, the length of the `attrStringSize`
+/// dimension every string attribute's variable has after `numArrays`.
 const ATTR_STRING_SIZE: usize = 256;
 /// C's global attribute holding the `NDDataType` ordinal (NDFileNetCDF.cpp:92).
 const DTYPE_ATTR: &str = "dataType";
 
-/// A fixed-length, null-terminated ASCII string of `N` bytes — libhdf5's
-/// `H5Tcopy(H5T_C_S1)` + `H5Tset_size(N)` + `H5Tset_strpad(H5T_STR_NULLTERM)`,
-/// which is what `H5LT_set_attribute_string` builds (H5LT.c:3355-3363) and the
-/// only string shape the dimension-scale API accepts.
-///
-/// Both users need exactly this and not a variable-length string: a
-/// string-valued NDAttribute was a 2-D NC_CHAR variable `[numArrays,
-/// attrStringSize]` in netCDF-3, whose netCDF-4 equivalent is a rank-1 dataset
-/// of `H5T_C_S1` sized to `ATTR_STRING_SIZE`; and `H5DSis_scale` reads a
-/// scale's `CLASS` with a fixed-size expectation (see `create_dim_scale`).
+/// netCDF-4's NC_CHAR element: a one-byte null-terminated ASCII string, as
+/// netcdf-c writes a `char` variable.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-struct FixedStr<const N: usize>([u8; N]);
+struct NcChar(u8);
 
-impl<const N: usize> FixedStr<N> {
-    /// Truncate to the field width, keeping room for the terminator, as C's
-    /// `strncpy` into a `MAX_ATTRIBUTE_STRING_SIZE` field does.
-    fn new(s: &str) -> Self {
-        let mut bytes = [0u8; N];
-        let src = s.as_bytes();
-        let n = src.len().min(N - 1);
-        bytes[..n].copy_from_slice(&src[..n]);
-        Self(bytes)
-    }
-}
-
-// SAFETY: a byte array, every byte of it initialized and any bytes valid.
-unsafe impl<const N: usize> rust_hdf5::types::H5Type for FixedStr<N> {
+// SAFETY: one byte, initialized, any value valid.
+unsafe impl rust_hdf5::types::H5Type for NcChar {
     fn hdf5_type() -> DatatypeMessage {
-        DatatypeMessage::fixed_string(N as u32)
+        DatatypeMessage::fixed_string(1)
     }
 
     fn element_size() -> usize {
-        N
+        1
     }
+}
+
+/// C `nc_put_att_text` of a global attribute: netcdf-c writes a scalar
+/// fixed-length string as long as the text.
+fn put_att_text(file: &H5File, name: &str, text: &str) -> ADResult<()> {
+    // netcdf-c gives empty text the NULL dataspace, length 0; rust-hdf5
+    // writes no NULL-dataspace attribute, so here it is one NUL, length 1.
+    let bytes = if text.is_empty() {
+        vec![0]
+    } else {
+        text.as_bytes().to_vec()
+    };
+    file.set_attr_typed(
+        name,
+        DatatypeMessage::fixed_string(bytes.len() as u32),
+        bytes,
+    )
+    .map_err(map_h5)
 }
 
 /// Map an `NDAttrSource` to the C++ `sourceTypeString_` label
@@ -221,7 +218,8 @@ fn create_record_var<T: rust_hdf5::types::H5Type>(
 }
 
 /// Create the `Attr_<name>` variable for an attribute, typed as its value is
-/// (C NDFileNetCDF.cpp:312-321).
+/// (C NDFileNetCDF.cpp:312-321); text is a `char` variable over
+/// `attrStringSize`.
 fn create_attr_var(
     file: &H5File,
     name: &str,
@@ -239,7 +237,9 @@ fn create_attr_var(
         NDAttrValue::UInt64(_) => create_record_var::<u64>,
         NDAttrValue::Float32(_) => create_record_var::<f32>,
         NDAttrValue::Float64(_) => create_record_var::<f64>,
-        NDAttrValue::String(_) => create_record_var::<FixedStr<ATTR_STRING_SIZE>>,
+        NDAttrValue::String(_) => {
+            return create_record_var::<NcChar>(file, name, &[ATTR_STRING_SIZE as u64], multiple);
+        }
         // C defines an undefined attribute as NC_BYTE (:305-306).
         NDAttrValue::Undefined => create_record_var::<i8>,
     };
@@ -268,7 +268,18 @@ fn append_attr(ds: &H5Dataset, defined: &NDAttrValue, value: &NDAttrValue) -> AD
         NDAttrValue::Float32(_) => ds.append(&[f as f32]),
         NDAttrValue::Float64(_) => ds.append(&[f]),
         NDAttrValue::String(_) => {
-            ds.append(&[FixedStr::<ATTR_STRING_SIZE>::new(&value.as_string())])
+            // Cut to 255 bytes and a NUL. C strncpy's 256 (NDAttribute.cpp:355),
+            // so longer text has no NUL for its strlen (NDFileNetCDF.cpp:466);
+            // not copied. The rest of the row is the NUL fill C leaves.
+            let mut row = [NcChar(0); ATTR_STRING_SIZE];
+            let text = value.as_string();
+            for (cell, &byte) in row
+                .iter_mut()
+                .zip(&text.as_bytes()[..text.len().min(ATTR_STRING_SIZE - 1)])
+            {
+                *cell = NcChar(byte);
+            }
+            ds.append(&row)
         }
         // netCDF cannot store NaN; C writes a 0 byte (:470-473).
         NDAttrValue::Undefined => ds.append(&[0i8]),
@@ -306,8 +317,7 @@ impl OpenFile {
         // The same set and values C writes, as root-group attributes: that is
         // where a netCDF-4 file keeps its global attributes. `_NCProperties`
         // is the one addition the container asks for.
-        file.set_attr_string("_NCProperties", NC_PROPERTIES)
-            .map_err(map_h5)?;
+        put_att_text(&file, "_NCProperties", NC_PROPERTIES)?;
         file.set_attr_numeric(DTYPE_ATTR, &(data_type as i32))
             .map_err(map_h5)?;
         file.set_attr_numeric("NDNetCDFFileVersion", &ND_NETCDF_FILE_VERSION)
@@ -339,8 +349,7 @@ impl OpenFile {
                 ("Source", attr.source.source_string()),
                 ("SourceType", attr_source_type_string(&attr.source)),
             ] {
-                file.set_attr_string(&format!("Attr_{}_{suffix}", attr.name), value)
-                    .map_err(map_h5)?;
+                put_att_text(&file, &format!("Attr_{}_{suffix}", attr.name), value)?;
             }
         }
 
@@ -357,6 +366,8 @@ impl OpenFile {
         for (i, &len) in record_dims.iter().enumerate() {
             dim_scales.push(create_dim_scale(&file, &format!("dim{i}"), len)?);
         }
+        // Defined whether or not a string attribute uses it (C :134-137).
+        let string_scale = create_dim_scale(&file, "attrStringSize", ATTR_STRING_SIZE as u64)?;
 
         // --- Variables (C :183-204, :312-321) -------------------------------
         // Every variable's leading axis is the frame dimension, and
@@ -400,6 +411,9 @@ impl OpenFile {
         for attr in attrs.iter() {
             let ds = create_attr_var(&file, &format!("Attr_{}", attr.name), &attr.value, multiple)?;
             ds.attach_scale(0, &frame_scale).map_err(map_h5)?;
+            if let NDAttrValue::String(_) = attr.value {
+                ds.attach_scale(1, &string_scale).map_err(map_h5)?;
+            }
             attr_vars.push((ds, attr.value.clone()));
         }
 
@@ -1300,9 +1314,7 @@ mod tests {
         assert_eq!(NDDataType::Float64 as i32, 9);
     }
 
-    /// An attribute dataset's element is the attribute's own type, and a
-    /// string attribute's is the fixed 256-byte field C writes
-    /// (NDFileNetCDF.cpp:302-316 spelled it `[numArrays, attrStringSize]`).
+    /// An attribute dataset's element is the attribute's own type.
     #[test]
     fn attr_datasets_are_typed_like_the_attribute() {
         let mut arr = make_u8(&[2, 2], |_| 0);
@@ -1333,7 +1345,6 @@ mod tests {
             // netCDF-4 stores it as itself.
             ("Attr_I64", 8),
             ("Attr_F32", 4),
-            ("Attr_Str", ATTR_STRING_SIZE),
             // C defines an undefined attribute as NC_BYTE and writes 0
             // (NDFileNetCDF.cpp:305-306, :470-473).
             ("Attr_Undef", 1),
@@ -1353,9 +1364,59 @@ mod tests {
                 .unwrap(),
             vec![0]
         );
-        let text = file.dataset("Attr_Str").unwrap().read_raw_bytes().unwrap();
-        assert_eq!(text.len(), ATTR_STRING_SIZE);
-        assert_eq!(&text[..6], b"hello\0", "NUL-terminated in a fixed field");
+        drop(file);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Text is netCDF character data, as C writes it: each global text
+    /// attribute with `nc_put_att_text` (NDFileNetCDF.cpp:264-280) and a
+    /// string attribute's variable as `char Attr_x(numArrays,
+    /// attrStringSize)` (:134-137, :316-318). netcdf-c writes NC_CHAR as
+    /// fixed-length strings, and reads a variable-length one as `string`,
+    /// which its text calls refuse.
+    #[test]
+    fn text_is_netcdf_character_data() {
+        let mut arr = make_u8(&[2, 2], |_| 0);
+        arr.attributes.add(NDAttribute::new_static(
+            "model",
+            "Camera model",
+            NDAttrSource::Driver,
+            NDAttrValue::String("Zyla 5.5".into()),
+        ));
+        let path = write_frames("nc_text", NDFileMode::Single, &[arr]);
+
+        let file = H5File::open(&path).unwrap();
+        for (name, text) in [
+            ("Attr_model_DataType", "String"),
+            ("Attr_model_Description", "Camera model"),
+            ("_NCProperties", NC_PROPERTIES),
+        ] {
+            let attr = file.attr(name).unwrap();
+            assert_eq!(
+                attr.datatype().unwrap(),
+                DatatypeMessage::fixed_string(text.len() as u32),
+                "{name}"
+            );
+            assert_eq!(attr.read_string().unwrap(), text, "{name}");
+        }
+        let model = file.dataset("Attr_model").unwrap();
+        assert_eq!(model.datatype().unwrap(), DatatypeMessage::fixed_string(1));
+        assert_eq!(model.shape().unwrap(), vec![1, ATTR_STRING_SIZE as u64]);
+        let row = model.read_raw_bytes().unwrap();
+        assert_eq!(&row[..9], b"Zyla 5.5\0");
+        assert!(row[9..].iter().all(|&b| b == 0));
+        let scale = file.dataset("attrStringSize").unwrap();
+        assert_eq!(scale.shape().unwrap(), vec![ATTR_STRING_SIZE as u64]);
+        assert_eq!(
+            scale.attr("NAME").unwrap().read_string().unwrap(),
+            dim_scale_name(ATTR_STRING_SIZE as u64)
+        );
+        assert!(
+            model
+                .attr_names()
+                .unwrap()
+                .contains(&"DIMENSION_LIST".to_string())
+        );
         drop(file);
         std::fs::remove_file(&path).ok();
     }
@@ -1384,6 +1445,7 @@ mod tests {
                 "numArrays",
                 "dim0",
                 "dim1",
+                "attrStringSize",
                 "uniqueId",
                 "timeStamp",
                 "epicsTSSec",
@@ -1433,6 +1495,7 @@ mod tests {
             names,
             vec![
                 "array_data",
+                "attrStringSize",
                 "dim0",
                 "dim1",
                 "epicsTSNsec",

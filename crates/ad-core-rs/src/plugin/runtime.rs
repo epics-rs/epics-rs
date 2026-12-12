@@ -588,10 +588,15 @@ fn run_processor<P: NDPluginProcess + ?Sized>(
     begin: &[PendingParam],
     hand_on: Option<&HandOn>,
     updates: Vec<ParamUpdate>,
+    dropped_arrays: &std::sync::atomic::AtomicI32,
 ) -> ProcessResult {
-    let result = with_frame(begin, hand_on, updates, || {
-        processor.process_array(array, pool)
+    let (result, dropped) = with_frame(begin, hand_on, updates, || {
+        let result = processor.process_array(array, pool);
+        (result, DROPPED.with(std::cell::Cell::take))
     });
+    if dropped != 0 {
+        dropped_arrays.fetch_add(dropped, Ordering::AcqRel);
+    }
     if let Some(served) = processor.array_data_handle() {
         *served.lock() = result.output_arrays.first().cloned();
     }
@@ -622,6 +627,18 @@ thread_local! {
     /// [`ProcessResult::empty`] takes it.
     static UPDATES: std::cell::Cell<Vec<ParamUpdate>> =
         const { std::cell::Cell::new(Vec::new()) };
+    /// The arrays the running frame has counted with
+    /// [`count_dropped_array`].
+    static DROPPED: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// Count one array the running `process_array` dropped in the plugin's
+/// DroppedArrays, which posts with the frame's params: C's
+/// `setIntegerParam(NDPluginDriverDroppedArrays, dropped + 1)` inside
+/// `processCallbacks`, as NDPosPlugin does for a buffer it cannot allocate
+/// (NDPosPlugin.cpp:175-177). Outside a frame it counts nothing.
+pub fn count_dropped_array() {
+    DROPPED.with(|d| d.set(d.get() + 1));
 }
 
 /// `f` given the running frame's `beginProcessCallbacks` sets where
@@ -679,8 +696,8 @@ fn with_frame<R>(
     updates: Vec<ParamUpdate>,
     f: impl FnOnce() -> R,
 ) -> R {
-    /// The enclosing frame's `top`, hand-on and spare.
-    struct Restore(usize, Option<HandOn>, Vec<ParamUpdate>);
+    /// The enclosing frame's `top`, hand-on, spare and dropped count.
+    struct Restore(usize, Option<HandOn>, Vec<ParamUpdate>, i32);
     impl Drop for Restore {
         fn drop(&mut self) {
             BEGIN.with(|b| {
@@ -690,6 +707,7 @@ fn with_frame<R>(
             });
             HAND_ON.with(|h| *h.borrow_mut() = self.1.take());
             UPDATES.with(|u| u.set(std::mem::take(&mut self.2)));
+            DROPPED.with(|d| d.set(self.3));
         }
     }
     let enclosing = BEGIN.with(|b| {
@@ -702,6 +720,7 @@ fn with_frame<R>(
         enclosing,
         HAND_ON.with(|h| h.replace(hand_on.cloned())),
         UPDATES.with(|u| u.replace(updates)),
+        DROPPED.with(|d| d.replace(0)),
     );
     f()
 }
@@ -2022,6 +2041,7 @@ impl SharedProcessorInner {
             &begin,
             Some(&hand_on),
             updates,
+            &self.dropped_arrays,
         );
         self.post_process(batch, array, result, &begin, started)
     }
@@ -4225,10 +4245,16 @@ fn spawn_worker_pool<P: NDPluginProcess>(
                 // queued behind it.
                 let started = std::time::Instant::now();
                 let processed = processor.processing_required(&item.msg.array).then(|| {
-                    let (array_pool, begin, hand_on, updates) = {
+                    let (array_pool, begin, hand_on, updates, dropped_arrays) = {
                         let mut guard = shared.lock();
                         let (pool, begin) = guard.cache_input_array(&item.msg.array);
-                        (pool, begin, guard.hand_on(), guard.spare_updates())
+                        (
+                            pool,
+                            begin,
+                            guard.hand_on(),
+                            guard.spare_updates(),
+                            Arc::clone(&guard.dropped_arrays),
+                        )
                     };
                     let result = run_processor(
                         &*processor,
@@ -4237,6 +4263,7 @@ fn spawn_worker_pool<P: NDPluginProcess>(
                         &begin,
                         Some(&hand_on),
                         updates,
+                        &dropped_arrays,
                     );
                     (result, begin)
                 });
@@ -5438,7 +5465,15 @@ mod tests {
         let proc = ServingProcessor {
             served: Arc::new(parking_lot::Mutex::new(None)),
         };
-        let result = run_processor(&proc, input.array(), &pool, &[], None, Vec::new());
+        let result = run_processor(
+            &proc,
+            input.array(),
+            &pool,
+            &[],
+            None,
+            Vec::new(),
+            &std::sync::atomic::AtomicI32::new(0),
+        );
         assert_eq!(result.output_arrays.len(), 1);
         assert!(Arc::ptr_eq(&result.output_arrays[0], input.array()));
         assert!(Arc::ptr_eq(
@@ -12135,6 +12170,78 @@ mod tests {
         assert!(
             execution_ms >= held_ms,
             "ExecutionTime {execution_ms} ms, downstream held {held_ms} ms"
+        );
+    }
+
+    /// Drops one array per frame, as NDPosPlugin does for a buffer it
+    /// cannot allocate.
+    struct DroppingProcessor;
+
+    impl NDPluginProcess for DroppingProcessor {
+        const ASYN_FLAGS: PortFlags = ASYN_CANBLOCK;
+        const INTERFACE_MASK: InterfaceMask = InterfaceMask::NONE;
+        const INTERRUPT_MASK: InterfaceMask = InterfaceMask::NONE;
+        fn process_array(&self, _array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
+            count_dropped_array();
+            ProcessResult::empty()
+        }
+        fn plugin_type(&self) -> &str {
+            "Dropping"
+        }
+    }
+
+    /// An array `process_array` drops counts in DroppedArrays, posted with
+    /// the frame's params (NDPosPlugin.cpp:175-177): two frames, 2, and
+    /// one DroppedArrays post per frame.
+    #[test]
+    fn an_array_process_array_drops_counts_in_dropped_arrays() {
+        let claim = asyn_rs::asyn_record::claim_port("DROPPING").unwrap();
+        let (handle, _jh) = create_plugin_runtime(
+            &claim,
+            DroppingProcessor,
+            1_000_000,
+            10,
+            0,
+            "",
+            test_wiring(),
+            DEFAULT_PLUGIN_THREADS,
+        );
+        let port = handle.port_runtime().port_handle().clone();
+        claim
+            .publish(
+                port.clone(),
+                &epics_libcom_rs::runtime::interrupt_accept::InterruptGate::opened(),
+            )
+            .unwrap();
+        enable_callbacks(&handle);
+        let dropped = handle.plugin_params.dropped_arrays;
+        let posted = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = posted.clone();
+        let _sync = port
+            .interrupts()
+            .register_sync_callback(
+                asyn_rs::interrupt::InterruptFilter {
+                    reason: Some(dropped),
+                    ..Default::default()
+                },
+                move |iv| {
+                    if let ParamValue::Int32(v) = iv.value {
+                        log.lock().push(v)
+                    }
+                },
+            )
+            .unwrap();
+        send_array(handle.array_sender(), make_test_array(1));
+        send_array(handle.array_sender(), make_test_array(2));
+        params_applied(&handle);
+        assert_eq!(port.read_int32_blocking(dropped, 0).unwrap(), 2);
+        assert_eq!(*posted.lock(), [1, 2]);
+
+        // Outside a frame it counts nothing, and a frame starts from none.
+        count_dropped_array();
+        assert_eq!(
+            with_frame(&[], None, Vec::new(), || DROPPED.with(std::cell::Cell::get)),
+            0
         );
     }
 

@@ -2429,21 +2429,22 @@ impl ProcessOutput {
                 // so the loop breaks on the first attempt — matching C++ where
                 // a blocking scatter calls processCallbacks inline and breaks.)
                 PublishOutcome::Delivered => break,
-                // Full / disabled / closed: reroute to the next consumer unless
-                // this was the last attempt (then the array is dropped — already
-                // counted by publish_scatter when is_last).
+                // C reroutes unless the node left `auxStatus` at the
+                // `asynSuccess` it clears it to (NDPluginScatter.cpp:86-89),
+                // which only an admitted array does (NDPluginDriver.cpp:405-
+                // 406): a full queue, a compressed array on a non-aware node
+                // and one inside MinCallbackTime leave the pre-armed overflow
+                // and move on. The last node was given `asynSuccess`, so the
+                // round ends there whatever it did.
                 PublishOutcome::DroppedQueueFull
                 | PublishOutcome::Disabled
-                | PublishOutcome::ChannelClosed => {
+                | PublishOutcome::ChannelClosed
+                | PublishOutcome::DroppedCompressed
+                | PublishOutcome::Throttled => {
                     if is_last {
                         break;
                     }
                 }
-                // C reroutes on `auxStatus` alone (NDPluginScatter.cpp:86-90),
-                // which `driverCallback` sets on a refused `trySend` and on
-                // nothing else — a compressed or time-throttled array leaves
-                // it clear, so the scatter treats the node as served.
-                PublishOutcome::DroppedCompressed | PublishOutcome::Throttled => break,
             }
         }
     }
@@ -11349,6 +11350,65 @@ mod tests {
             .await;
             assert_eq!(cursor, 3); // C(deliver) on the first attempt
             assert_eq!(rc.recv().await.unwrap().unique_id, 1);
+        });
+    }
+
+    /// A node that refuses the array for MinCallbackTime, or as a
+    /// compressed array it cannot take, leaves the pre-armed overflow set, so
+    /// C moves on to the next node (NDPluginScatter.cpp:83-89,
+    /// NDPluginDriver.cpp:385-406).
+    #[test]
+    fn test_scatter_reroutes_past_a_throttled_or_compression_refusing_consumer() {
+        let (sa, _ra) = ndarray_channel("A", 10);
+        let (sb, mut rb) = ndarray_channel("B", 10);
+        sa.admission().set_min_callback_time(10.0);
+        block(async {
+            assert_eq!(
+                sa.publish(make_test_array(99)).await,
+                PublishOutcome::Delivered
+            );
+            let senders = vec![sa.clone(), sb.clone()];
+            let mut cursor = 0usize;
+            ProcessOutput::scatter_publish(
+                &make_test_array(1),
+                &senders,
+                &mut cursor,
+                SectionScope::default(),
+            )
+            .await;
+            assert_eq!(
+                rb.try_recv_msg().map(|m| m.array.unique_id),
+                Some(1),
+                "past MinCallbackTime"
+            );
+        });
+
+        let (sa, _ra) = ndarray_channel("A", 10);
+        let (sb, mut rb) = ndarray_channel("B", 10);
+        sb.admission().set_compression_aware(true);
+        let mut compressed = NDArray::new(vec![NDDimension::new(4)], NDDataType::UInt8);
+        compressed.unique_id = 2;
+        compressed.codec = Some(level_five_lz4());
+        block(async {
+            let senders = vec![sa.clone(), sb.clone()];
+            let mut cursor = 0usize;
+            ProcessOutput::scatter_publish(
+                &published(Arc::new(compressed)),
+                &senders,
+                &mut cursor,
+                SectionScope::default(),
+            )
+            .await;
+            assert_eq!(
+                rb.try_recv_msg().map(|m| m.array.unique_id),
+                Some(2),
+                "past a non-aware node"
+            );
+            assert_eq!(
+                sa.dropped_arrays_counter().load(Ordering::Acquire),
+                1,
+                "the non-aware node still counts its drop"
+            );
         });
     }
 

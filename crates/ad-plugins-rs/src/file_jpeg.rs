@@ -1,5 +1,6 @@
 use asyn_rs::port::InterfaceMask;
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
 
 use ad_core_rs::color::{NDColorMode, convert_rgb_layout};
@@ -17,14 +18,73 @@ use parking_lot::Mutex;
 
 /// JPEG file writer using `jpeg-encoder`.
 pub struct JpegWriter {
-    current_path: Option<PathBuf>,
+    /// The file C's `openFile` created, with the image geometry it set.
+    open: Option<(std::fs::File, JpegLayout)>,
     pub(crate) quality: WriterSettings<u8>,
+}
+
+/// The image C's `openFile` structure chain sets up (NDFileJPEG.cpp:55-84).
+#[derive(Clone, Copy)]
+struct JpegLayout {
+    width: usize,
+    height: usize,
+    color_mode: NDColorMode,
+}
+
+impl JpegLayout {
+    fn of(array: &NDArray) -> ADResult<Self> {
+        // The ColorMode *attribute* is the only source of truth, defaulting to
+        // Mono when it is absent — C `int colorMode = NDColorModeMono;`
+        // (NDFileJPEG.cpp:29) overwritten only by the attribute (:52-53).
+        // `info().color_mode` is that rule's single owner.
+        let color_mode = array.info().color_mode;
+        // Each 3-D branch requires the *attribute* to name the layout, so a
+        // 3-D array with no ColorMode attribute (colorMode stays Mono) matches
+        // nothing and C returns asynError (:79-84). C also takes
+        // `this->colorMode` from the branch it took, not from the attribute:
+        // the 2-D branch forces Mono (:60). And unlike NDFileTIFF.cpp:180
+        // there is no ndims == 1 branch here — a 1-D array is an error.
+        let (width, height, color_mode) = match array.dims.as_slice() {
+            [x, y] => (x, y, NDColorMode::Mono),
+            [c, x, y] if c.size == 3 && color_mode == NDColorMode::RGB1 => (x, y, color_mode),
+            [x, c, y] if c.size == 3 && color_mode == NDColorMode::RGB2 => (x, y, color_mode),
+            [x, y, c] if c.size == 3 && color_mode == NDColorMode::RGB3 => (x, y, color_mode),
+            _ => {
+                return Err(ADError::InvalidDimensions(
+                    "unsupported array structure".into(),
+                ));
+            }
+        };
+        Ok(Self {
+            width: width.size,
+            height: height.size,
+            color_mode,
+        })
+    }
+
+    /// Refuses `pixels` shorter than this image.
+    fn check(&self, pixels: &[u8]) -> ADResult<()> {
+        let components = if self.color_mode == NDColorMode::Mono {
+            1
+        } else {
+            3
+        };
+        let needed = self.width * self.height * components;
+        if pixels.len() < needed {
+            return Err(ADError::InvalidDimensions(format!(
+                "JPEG: array holds {} bytes, the {:?} layout needs {needed}",
+                pixels.len(),
+                self.color_mode
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl JpegWriter {
     pub fn new(quality: u8) -> Self {
         Self {
-            current_path: None,
+            open: None,
             quality: WriterSettings::new(quality),
         }
     }
@@ -36,6 +96,7 @@ impl JpegWriter {
 
 impl NDFileWriter for JpegWriter {
     fn open_file(&mut self, path: &Path, mode: NDFileOpenMode, array: &NDArray) -> ADResult<()> {
+        self.open = None;
         // NDFileJPEG.cpp:34-37
         mode.refuse_read_or_append("NDFileJPEG")?;
         let dt = array.data().data_type();
@@ -44,44 +105,29 @@ impl NDFileWriter for JpegWriter {
                 "JPEG only supports UInt8/Int8 data".into(),
             ));
         }
+        let layout = JpegLayout::of(array)?;
+        // C reads past a frame shorter than its dimensions; refused before
+        // the file is made, so it leaves no file and is not handed on.
+        layout.check(array.data().as_u8_slice())?;
         // C reads NDFileJPEGQuality here (NDFileJPEG.cpp:98).
         self.quality.refresh();
-        self.current_path = Some(path.to_path_buf());
+        // C's line for a file fopen fails on (NDFileJPEG.cpp:87-91).
+        let file = std::fs::File::create(path).map_err(|e| ADError::Reported {
+            lines: vec![format!(
+                "NDFileJPEG:openFile error opening file {}\n",
+                path.display()
+            )],
+            message: e.to_string(),
+        })?;
+        self.open = Some((file, layout));
         Ok(())
     }
 
     fn write_file(&mut self, array: &Arc<NDArray>) -> ADResult<()> {
-        let path = self
-            .current_path
-            .as_ref()
-            .ok_or_else(|| ADError::UnsupportedConversion("no file open".into()))?;
-
-        // The ColorMode *attribute* is the only source of truth, defaulting to
-        // Mono when it is absent — C `int colorMode = NDColorModeMono;`
-        // (NDFileJPEG.cpp:29) overwritten only by the attribute (:52-53).
-        // `info().color_mode` is that rule's single owner.
-        let color_mode = array.info().color_mode;
-
-        // C's `openFile` structure chain (NDFileJPEG.cpp:55-84). Each 3-D branch
-        // requires the *attribute* to name the layout, so a 3-D array with no
-        // ColorMode attribute (colorMode stays Mono) matches nothing and C returns
-        // asynError (:79-84). Inferring the layout from the dimensions instead
-        // made such an array look like RGB1 and write a file.
-        //
-        // C also takes `this->colorMode` from the branch it took, not from the
-        // attribute: the 2-D branch forces Mono (:60). And unlike
-        // NDFileTIFF.cpp:180 there is no ndims == 1 branch here — a 1-D array is an error.
-        let color_mode = match array.dims.as_slice() {
-            [_, _] => NDColorMode::Mono,
-            [c, _, _] if c.size == 3 && color_mode == NDColorMode::RGB1 => NDColorMode::RGB1,
-            [_, c, _] if c.size == 3 && color_mode == NDColorMode::RGB2 => NDColorMode::RGB2,
-            [_, _, c] if c.size == 3 && color_mode == NDColorMode::RGB3 => NDColorMode::RGB3,
-            _ => {
-                return Err(ADError::InvalidDimensions(
-                    "unsupported array structure".into(),
-                ));
-            }
+        let Some((file, layout)) = &mut self.open else {
+            return Err(ADError::UnsupportedConversion("no file open".into()));
         };
+        let color_mode = layout.color_mode;
 
         let is_rgb = matches!(
             color_mode,
@@ -96,9 +142,7 @@ impl NDFileWriter for JpegWriter {
             array
         };
 
-        let info = src.info();
-        let width = info.x_size;
-        let height = info.y_size;
+        let JpegLayout { width, height, .. } = *layout;
 
         let data: Vec<u8> = match src.data().view() {
             NDDataView::U8(v) => v.to_vec(),
@@ -110,7 +154,7 @@ impl NDFileWriter for JpegWriter {
             }
         };
 
-        let color_type = if info.color_size == 3 {
+        let color_type = if is_rgb {
             JpegColorType::Rgb
         } else {
             JpegColorType::Luma
@@ -122,7 +166,7 @@ impl NDFileWriter for JpegWriter {
             .encode(&data, width as u16, height as u16, color_type)
             .map_err(|e| ADError::UnsupportedConversion(format!("JPEG encode error: {}", e)))?;
 
-        std::fs::write(path, &buf)?;
+        file.write_all(&buf)?;
         Ok(())
     }
 
@@ -134,7 +178,7 @@ impl NDFileWriter for JpegWriter {
     }
 
     fn close_file(&mut self) -> ADResult<()> {
-        self.current_path = None;
+        self.open = None;
         Ok(())
     }
 
@@ -260,6 +304,7 @@ impl NDPluginProcess for JpegFileProcessor {
 mod tests {
     use super::*;
     use ad_core_rs::ndarray::{NDDataViewMut, NDDimension};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static TEST_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -299,6 +344,67 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// NDPluginFile hands nothing on after a failed open
+    /// (NDPluginFile.cpp:244-247), and C's openFile refuses a frame it has
+    /// no layout for.
+    #[test]
+    fn a_frame_refused_at_the_open_is_not_handed_on() {
+        use crate::test_util::{auto_save_to, publish, running, wait_saved};
+        let (handle, mut rx, _jh) = running("JPEG_OPEN_REFUSED", JpegFileProcessor::new(50));
+        let port = handle.port_runtime().port_handle();
+        port.write_int32_blocking(handle.ndarray_params.array_callbacks, 0, 1)
+            .unwrap();
+        let path = temp_path("open_refused");
+        auto_save_to(&handle, &path);
+        let dims = |sizes: &[usize]| sizes.iter().map(|&n| NDDimension::new(n)).collect();
+        // 3-D with no ColorMode attribute: C's colorMode stays Mono.
+        let mut refused = NDArray::new(dims(&[3, 4, 4]), NDDataType::UInt8);
+        refused.unique_id = 3;
+        publish(&handle, &refused);
+        let mut written = NDArray::new(dims(&[4, 4]), NDDataType::UInt8);
+        written.unique_id = 4;
+        publish(&handle, &written);
+        wait_saved(&handle, 2);
+        assert_eq!(rx.blocking_recv().unwrap().unique_id, 4);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// C's fopen is in openFile (NDFileJPEG.cpp:87-91).
+    #[test]
+    fn a_path_that_cannot_be_created_fails_the_open() {
+        let path = temp_path("no_dir").join("frame.jpg");
+        let arr = NDArray::new(
+            vec![NDDimension::new(4), NDDimension::new(4)],
+            NDDataType::UInt8,
+        );
+        let mut writer = JpegWriter::new(50);
+        let opened = writer.open_file(&path, NDFileOpenMode::WRITE, &arr);
+        let Err(ADError::Reported { lines, .. }) = opened else {
+            panic!("{opened:?}");
+        };
+        assert_eq!(
+            lines,
+            [format!(
+                "NDFileJPEG:openFile error opening file {}\n",
+                path.display()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_frame_shorter_than_its_dimensions_fails_the_open() {
+        use ad_core_rs::ndarray::NDDataBuffer;
+        let dims = vec![NDDimension::new(4), NDDimension::new(4)];
+        let arr = NDArray::with_data(dims, NDDataBuffer::from_vec(vec![0u8; 15]));
+        let path = temp_path("jpeg_short");
+        let opened = JpegWriter::new(50).open_file(&path, NDFileOpenMode::WRITE, &arr);
+        assert!(
+            matches!(&opened, Err(ADError::InvalidDimensions(m)) if m.contains("holds 15 bytes")),
+            "{opened:?}"
+        );
+        assert!(!path.exists());
+    }
+
     /// R8-75, JPEG writer: same defect as the cited TIFF site. C defaults
     /// `colorMode` to Mono (NDFileJPEG.cpp:29), overwrites it only from the
     /// attribute (:52-53), and each 3-D branch requires the attribute (:61, :67,
@@ -321,17 +427,14 @@ mod tests {
         let arr = NDArray::new(rgb1_dims(), NDDataType::UInt8);
         let path = temp_path("jpeg_3d_no_colormode");
         let mut writer = JpegWriter::new(90);
-        writer
+        let err = writer
             .open_file(&path, NDFileOpenMode::WRITE, &arr)
-            .expect("open");
-        let err = writer.write_file(&Arc::new(arr)).unwrap_err();
+            .unwrap_err();
         assert!(
             matches!(err, ADError::InvalidDimensions(_)),
             "3-D without ColorMode must be rejected, got {err:?}"
         );
-        // ADP-95(b): C rejects in `openFile` (NDFileJPEG.cpp:79-84), before any write, so no file
-        // exists. The port decides one call later but must leave the same
-        // absence — a caller branching on the error must not find a file.
+        // C rejects in `openFile` (NDFileJPEG.cpp:79-84), before its fopen.
         assert!(
             !path.exists(),
             "a rejected array must leave no file: {}",
@@ -343,11 +446,10 @@ mod tests {
         let arr = NDArray::new(vec![NDDimension::new(16)], NDDataType::UInt8);
         let path = temp_path("jpeg_1d");
         let mut writer = JpegWriter::new(90);
-        writer
-            .open_file(&path, NDFileOpenMode::WRITE, &arr)
-            .expect("open");
         assert!(matches!(
-            writer.write_file(&Arc::new(arr)).unwrap_err(),
+            writer
+                .open_file(&path, NDFileOpenMode::WRITE, &arr)
+                .unwrap_err(),
             ADError::InvalidDimensions(_)
         ));
         std::fs::remove_file(&path).ok();

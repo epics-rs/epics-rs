@@ -669,7 +669,16 @@ impl NDPluginProcess for ROIStatProcessor {
         }
 
         // C `endProcessCallbacks(pArray, true, true)` (NDPluginROIStat.cpp:323).
-        ProcessResult::forward(array, updates)
+        let mut result = ProcessResult::forward(array, updates);
+        if !supported {
+            // NDPluginROIStat.cpp:215-220, on every such frame.
+            result.trace.push((
+                asyn_rs::trace::TraceMask::ERROR,
+                "NDPluginROIStat::processCallbacks: error, number of array dimensions must be 1 or 2\n"
+                    .into(),
+            ));
+        }
+        result
     }
 
     fn plugin_type(&self) -> &str {
@@ -1291,6 +1300,25 @@ mod tests {
             assert_eq!(result.output_arrays.len(), 1);
             assert!(Arc::ptr_eq(&result.output_arrays[0], &arr));
         }
+    }
+
+    /// C prints its rank error on every frame that is not 1-D or 2-D
+    /// (NDPluginROIStat.cpp:215-220), and only on those.
+    #[test]
+    fn a_frame_of_another_rank_prints_c_error() {
+        let pool = NDArrayPool::new(1_000_000);
+        let proc = ROIStatProcessor::new(vec![ROIStatROI::default()], 0);
+        let three_d = NDArray::new(vec![NDDimension::new(2); 3], NDDataType::Float64);
+        for (arr, lines) in [(three_d, 1), (make_2d_array(2, 2, |_, _| 1.0), 0)] {
+            let result = proc.process_array(&Arc::new(arr), &pool);
+            assert_eq!(result.trace.len(), lines);
+        }
+        let result =
+            proc.process_array(&Arc::new(NDArray::new(vec![], NDDataType::Float64)), &pool);
+        assert_eq!(
+            result.trace[0].1,
+            "NDPluginROIStat::processCallbacks: error, number of array dimensions must be 1 or 2\n"
+        );
     }
 
     #[test]

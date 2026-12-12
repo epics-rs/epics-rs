@@ -120,184 +120,98 @@ impl MagickWriter {
         })
     }
 
-    /// Convert NDArray to DynamicImage for encoding.
-    ///
-    /// `bit_depth` selects the output sample depth (C++ `image.depth(depth)`):
-    /// `0` keeps the native NDArray depth, `<= 8` produces an 8-bit image,
-    /// anything larger a 16-bit image.
-    fn array_to_image(array: &NDArray, bit_depth: u32) -> ADResult<DynamicImage> {
-        let img = Self::array_to_image_native(array)?;
-        Ok(Self::apply_bit_depth(img, bit_depth))
-    }
-
-    /// Apply the requested output bit depth by converting the DynamicImage.
-    fn apply_bit_depth(img: DynamicImage, bit_depth: u32) -> DynamicImage {
-        if bit_depth == 0 {
-            // Keep native depth.
-            return img;
-        }
-        let is_rgb = matches!(
-            img,
-            DynamicImage::ImageRgb8(_) | DynamicImage::ImageRgb16(_)
-        );
-        if bit_depth <= 8 {
-            if is_rgb {
-                DynamicImage::ImageRgb8(img.to_rgb8())
-            } else {
-                DynamicImage::ImageLuma8(img.to_luma8())
-            }
-        } else {
-            if is_rgb {
-                DynamicImage::ImageRgb16(img.to_rgb16())
-            } else {
-                DynamicImage::ImageLuma16(img.to_luma16())
-            }
-        }
-    }
-
-    /// Convert NDArray to DynamicImage at the native depth of the data type.
-    fn array_to_image_native(array: &NDArray) -> ADResult<DynamicImage> {
+    /// The NDArray as an image of `depth`-bit samples (8 or 16), by
+    /// GraphicsMagick's two steps: `ConstituteImage` scales each element onto
+    /// its quantum (see [`quanta`]), and the coder writes the quantum at the
+    /// image depth, `ScaleQuantumToChar` or `ScaleQuantumToShort`
+    /// (image.h:93-95).
+    fn array_to_image(array: &NDArray, depth: u8) -> ADResult<DynamicImage> {
         let info = array.info();
-        let width = info.x_size as u32;
-        let height = info.y_size as u32;
+        let (width, height) = (info.x_size as u32, info.y_size as u32);
         let color = Self::color_mode(array)?;
-        let is_rgb = matches!(
-            color,
-            NDColorMode::RGB1 | NDColorMode::RGB2 | NDColorMode::RGB3
-        );
+        let is_rgb = color != NDColorMode::Mono;
 
         // Convert to RGB1 layout if needed (image crate expects interleaved RGB).
         // The scratch comes from the frame's own pool (C `pArray->pNDArrayPool`),
         // or a throwaway one for a frame that has none.
+        let rgb1;
         let src = if is_rgb && color != NDColorMode::RGB1 {
             let pool = array.pool().unwrap_or_else(|| NDArrayPool::new(0));
-            &convert_rgb_layout(&pool, array, color, NDColorMode::RGB1)?
+            rgb1 = convert_rgb_layout(&pool, array, color, NDColorMode::RGB1)?;
+            &rgb1
         } else {
             array
         };
-
-        match src.data().view() {
-            NDDataView::U8(v) => {
-                if is_rgb {
-                    image::RgbImage::from_raw(width, height, v.to_vec())
-                        .map(DynamicImage::ImageRgb8)
-                        .ok_or_else(|| {
-                            ADError::UnsupportedConversion("RGB8 buffer size mismatch".into())
-                        })
-                } else {
-                    image::GrayImage::from_raw(width, height, v.to_vec())
-                        .map(DynamicImage::ImageLuma8)
-                        .ok_or_else(|| {
-                            ADError::UnsupportedConversion("Gray8 buffer size mismatch".into())
-                        })
-                }
+        let quanta = quanta(src)?;
+        let mismatch = || ADError::UnsupportedConversion("image buffer size mismatch".into());
+        if depth == 8 {
+            let samples = quanta.iter().map(|&q| (q / 16_843_009) as u8).collect();
+            if is_rgb {
+                image::RgbImage::from_raw(width, height, samples).map(DynamicImage::ImageRgb8)
+            } else {
+                image::GrayImage::from_raw(width, height, samples).map(DynamicImage::ImageLuma8)
             }
-            NDDataView::I8(v) => {
-                let u8_data: Vec<u8> = v.iter().map(|&b| b as u8).collect();
-                if is_rgb {
-                    image::RgbImage::from_raw(width, height, u8_data)
-                        .map(DynamicImage::ImageRgb8)
-                        .ok_or_else(|| {
-                            ADError::UnsupportedConversion("RGB8 buffer size mismatch".into())
-                        })
-                } else {
-                    image::GrayImage::from_raw(width, height, u8_data)
-                        .map(DynamicImage::ImageLuma8)
-                        .ok_or_else(|| {
-                            ADError::UnsupportedConversion("Gray8 buffer size mismatch".into())
-                        })
-                }
+            .ok_or_else(mismatch)
+        } else {
+            let samples = quanta.iter().map(|&q| (q / 65_537) as u16).collect();
+            if is_rgb {
+                image::ImageBuffer::from_raw(width, height, samples).map(DynamicImage::ImageRgb16)
+            } else {
+                image::ImageBuffer::from_raw(width, height, samples).map(DynamicImage::ImageLuma16)
             }
-            NDDataView::U16(v) => {
-                if is_rgb {
-                    image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::from_raw(
-                        width,
-                        height,
-                        v.to_vec(),
-                    )
-                    .map(DynamicImage::ImageRgb16)
-                    .ok_or_else(|| {
-                        ADError::UnsupportedConversion("RGB16 buffer size mismatch".into())
-                    })
-                } else {
-                    image::ImageBuffer::<image::Luma<u16>, Vec<u16>>::from_raw(
-                        width,
-                        height,
-                        v.to_vec(),
-                    )
-                    .map(DynamicImage::ImageLuma16)
-                    .ok_or_else(|| {
-                        ADError::UnsupportedConversion("Gray16 buffer size mismatch".into())
-                    })
-                }
-            }
-            NDDataView::I16(v) => {
-                let u16_data: Vec<u16> = v.iter().map(|&b| b as u16).collect();
-                if is_rgb {
-                    image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::from_raw(
-                        width, height, u16_data,
-                    )
-                    .map(DynamicImage::ImageRgb16)
-                    .ok_or_else(|| {
-                        ADError::UnsupportedConversion("RGB16 buffer size mismatch".into())
-                    })
-                } else {
-                    image::ImageBuffer::<image::Luma<u16>, Vec<u16>>::from_raw(
-                        width, height, u16_data,
-                    )
-                    .map(DynamicImage::ImageLuma16)
-                    .ok_or_else(|| {
-                        ADError::UnsupportedConversion("Gray16 buffer size mismatch".into())
-                    })
-                }
-            }
-            NDDataView::F32(v) => {
-                // Scale by the actual data range, not a fixed [0,1] clamp
-                // (C++ NDFileMagick scales by the image's min/max range).
-                let mut min = f32::INFINITY;
-                let mut max = f32::NEG_INFINITY;
-                for &f in v {
-                    if f.is_finite() {
-                        min = min.min(f);
-                        max = max.max(f);
-                    }
-                }
-                let range = if min.is_finite() && max > min {
-                    max - min
-                } else {
-                    1.0
-                };
-                let offset = if min.is_finite() { min } else { 0.0 };
-                let u16_data: Vec<u16> = v
-                    .iter()
-                    .map(|&f| {
-                        let norm = ((f - offset) / range).clamp(0.0, 1.0);
-                        (norm * 65535.0).round() as u16
-                    })
-                    .collect();
-                if is_rgb {
-                    image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::from_raw(
-                        width, height, u16_data,
-                    )
-                    .map(DynamicImage::ImageRgb16)
-                    .ok_or_else(|| {
-                        ADError::UnsupportedConversion("RGB16 buffer size mismatch".into())
-                    })
-                } else {
-                    image::ImageBuffer::<image::Luma<u16>, Vec<u16>>::from_raw(
-                        width, height, u16_data,
-                    )
-                    .map(DynamicImage::ImageLuma16)
-                    .ok_or_else(|| {
-                        ADError::UnsupportedConversion("Gray16 buffer size mismatch".into())
-                    })
-                }
-            }
-            _ => Err(ADError::UnsupportedConversion(format!(
-                "NDFileMagick: unsupported data type {:?}, use UInt8, Int8, UInt16, Int16, or Float32",
-                src.data().data_type()
-            ))),
+            .ok_or_else(mismatch)
         }
+    }
+
+    /// The sample depth a file of `format` gets. JPEG, BMP and GIF write 8
+    /// bits whatever the depth. PNG writes 8 below 9 bits and 16 above
+    /// (png.c:6283-6290); TIFF the same here, as the encoder has no other
+    /// depth. A BitDepth of 0, which only an unset param has, keeps 8 for a
+    /// byte type and 16 for any wider one.
+    fn sample_depth(format: ImageFormat, bit_depth: u32, array: &NDArray) -> u8 {
+        match format {
+            ImageFormat::Jpeg | ImageFormat::Bmp | ImageFormat::Gif => 8,
+            _ if bit_depth == 0 && array.data().data_type().element_size() == 1 => 8,
+            _ if bit_depth == 0 => 16,
+            _ if bit_depth <= 8 => 8,
+            _ => 16,
+        }
+    }
+}
+
+/// GraphicsMagick's quantum of each element: `ConstituteImage` scales the
+/// storage type NDFileMagick picks (NDFileMagick.cpp:47-67) onto
+/// 0..=MaxRGB (constitute.c:466-509), MaxRGB being `u32::MAX` at the
+/// QuantumDepth 32 of ADSupport's Linux build (magick_config_Linux.h:538,
+/// image.h:87-96). Signed elements are read as unsigned, as C does.
+fn quanta(array: &NDArray) -> ADResult<Vec<u32>> {
+    const CHAR: u32 = 16_843_009;
+    const SHORT: u32 = 65_537;
+    Ok(match array.data().view() {
+        NDDataView::U8(v) => v.iter().map(|&x| u32::from(x) * CHAR).collect(),
+        NDDataView::I8(v) => v.iter().map(|&x| u32::from(x as u8) * CHAR).collect(),
+        NDDataView::U16(v) => v.iter().map(|&x| u32::from(x) * SHORT).collect(),
+        NDDataView::I16(v) => v.iter().map(|&x| u32::from(x as u16) * SHORT).collect(),
+        NDDataView::F32(v) => v.iter().map(|&x| unit_quantum(f64::from(x))).collect(),
+        _ => {
+            return Err(ADError::UnsupportedConversion(format!(
+                "NDFileMagick: unsupported data type {:?}",
+                array.data().data_type()
+            )));
+        }
+    })
+}
+
+/// `RoundDoubleToQuantum(MaxRGB * v)` (constitute.c:494-509, image.h:132):
+/// 0 to 1 spans the quantum, below is black and above is white.
+fn unit_quantum(v: f64) -> u32 {
+    let q = f64::from(u32::MAX) * v;
+    if q < 0.0 {
+        0
+    } else if q > f64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        (q + 0.5) as u32
     }
 }
 
@@ -316,10 +230,10 @@ impl NDFileWriter for MagickWriter {
             .ok_or_else(|| ADError::UnsupportedConversion("no file open".into()))?;
         self.cfg.refresh();
 
-        let img = Self::array_to_image(array, self.cfg.bit_depth)?;
-
         // Determine format from extension, default to PNG
         let format = ImageFormat::from_path(path).unwrap_or(ImageFormat::Png);
+        let depth = Self::sample_depth(format, self.cfg.bit_depth, array);
+        let img = Self::array_to_image(array, depth)?;
 
         match format {
             ImageFormat::Jpeg => {
@@ -789,29 +703,34 @@ mod tests {
         assert!(matches!(img16, DynamicImage::ImageLuma16(_)));
     }
 
+    /// Write `arr` to a new file of extension `ext` at `bit_depth`; the
+    /// path, and what the write returned.
+    fn write_as(arr: NDArray, ext: &str, bit_depth: u32) -> (PathBuf, ADResult<()>) {
+        let path = temp_path(ext);
+        let mut writer = MagickWriter::new();
+        writer.set_bit_depth(bit_depth);
+        writer
+            .open_file(&path, NDFileOpenMode::WRITE, &arr)
+            .unwrap();
+        let written = writer.write_file(&Arc::new(arr));
+        writer.close_file().unwrap();
+        (path, written)
+    }
+
+    /// GraphicsMagick stores a FloatPixel as `MaxRGB * v`, clipped to
+    /// 0..=MaxRGB (constitute.c:494-501): a fixed 0-1 scale, the same for
+    /// every frame, and a 16-bit file holds `quantum / 65537` (image.h:95).
     #[test]
-    fn test_f32_scales_by_actual_range() {
-        // Values well outside [0,1] must not all saturate to white.
-        let mut arr = NDArray::new(
-            vec![NDDimension::new(2), NDDimension::new(2)],
-            NDDataType::Float32,
+    fn float_frames_use_the_fixed_unit_scale() {
+        let arr = NDArray::with_data(
+            vec![NDDimension::new(3), NDDimension::new(2)],
+            ad_core_rs::ndarray::NDDataBuffer::from_vec::<f32>(vec![0.2, 0.4, 0.6, 0.8, 1.5, -0.1]),
         );
-        if let NDDataViewMut::F32(v) = arr.data_mut().view_mut() {
-            v[0] = 100.0;
-            v[1] = 200.0;
-            v[2] = 300.0;
-            v[3] = 400.0;
-        }
-        let img = MagickWriter::array_to_image(&arr, 16).unwrap();
-        if let DynamicImage::ImageLuma16(buf) = img {
-            let raw = buf.into_raw();
-            // min maps to 0, max maps to 65535, intermediate values spread out.
-            assert_eq!(raw[0], 0);
-            assert_eq!(raw[3], 65535);
-            assert!(raw[1] > 0 && raw[1] < raw[2]);
-        } else {
-            panic!("expected 16-bit luma image");
-        }
+        let (path, written) = write_as(arr, "png", 16);
+        written.unwrap();
+        let read = image::open(&path).unwrap().into_luma16().into_raw();
+        assert_eq!(read, [13107, 26214, 39321, 52428, 65535, 0]);
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

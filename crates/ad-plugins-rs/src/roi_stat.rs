@@ -631,12 +631,13 @@ impl NDPluginProcess for ROIStatProcessor {
             // NDPluginROIStat.cpp:311, ahead of the series posts.
             updates.push(ParamUpdate::callbacks(addr));
         }
-        // NDPluginROIStat.cpp:290-321: each used ROI stores this frame's
+        // NDPluginROIStat.cpp:290-321: each ROI used at the frame's start
+        // (:230, the same copy the posts above read) stores this frame's
         // point; a full series stops and posts.
         if state.ts_mode == TSMode::Acquiring {
             let n = state.ts_num_points;
             let k = state.ts_current;
-            for (i, roi) in state.rois.iter().enumerate() {
+            for (i, roi) in rois.iter().enumerate() {
                 if !roi.enabled {
                     continue;
                 }

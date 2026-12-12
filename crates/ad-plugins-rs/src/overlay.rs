@@ -41,12 +41,13 @@ pub enum OverlayShape {
         size_x: i32,
         /// Y extent (SizeY) — drawing stops at `min(y + size_y, y + font.height)`.
         size_y: i32,
-        text: String,
+        /// C's `char DisplayText[256]`: bytes, one cell each.
+        text: Vec<u8>,
         /// Bitmap font index (0..=3): C++ `NDPluginOverlayTextFontBitmaps`.
         font: usize,
         /// Optional strftime format. When non-empty, the formatted NDArray
         /// timestamp is appended to `text` (C++ `TimeStampFormat`).
-        timestamp_format: String,
+        timestamp_format: Vec<u8>,
     },
 }
 
@@ -107,12 +108,20 @@ fn font_pixel(font: &BitmapFont, ch: u8, row: usize, col: usize) -> bool {
 
 /// C `epicsTimeToStrftime(tstr, sizeof(tstr)-1, ...)` with `char tstr[64]`
 /// (NDPluginOverlay.cpp:189): local time, `%0nf` fractions, 62 bytes at most.
-fn format_epics_time(ts: ad_core_rs::timestamp::EpicsTimestamp, fmt: &str) -> String {
+fn format_epics_time(ts: ad_core_rs::timestamp::EpicsTimestamp, fmt: &[u8]) -> Vec<u8> {
+    // strftime copies a byte that is not UTF-8 as it is; the text loop draws
+    // it as a blank cell, as it draws a control byte, so one stands in.
+    let mut text = String::with_capacity(fmt.len());
+    for chunk in fmt.utf8_chunks() {
+        text.push_str(chunk.valid());
+        text.extend(std::iter::repeat_n('\x1a', chunk.invalid().len()));
+    }
     epics_base_rs::server::builtin_devices::timestamp::epics_time_to_strftime_in(
         63,
-        fmt,
+        &text,
         ts.to_system_time().into(),
     )
+    .into_bytes()
 }
 
 // ---------------------------------------------------------------------------
@@ -320,17 +329,16 @@ macro_rules! draw_on_typed_buffer {
                     };
                     // Append the formatted timestamp when a format is set
                     // (C++ epicsTimeToStrftime + DisplayText concatenation).
-                    let rendered = if timestamp_format.is_empty() {
-                        text.clone()
-                    } else {
-                        format!("{}{}", text, format_epics_time(array_ts, timestamp_format))
-                    };
+                    let mut rendered = text.clone();
+                    if !timestamp_format.is_empty() {
+                        rendered.extend(format_epics_time(array_ts, timestamp_format));
+                    }
                     let xmin = *x as i64;
                     let xmax = xmin + *size_x as i64;
                     let ymin = *y as i64;
                     let ymax = (ymin + *size_y as i64).min(ymin + bmp.height as i64);
-                    // C walks the string by `char`, so each UTF-8 byte is a cell.
-                    for (ci, ch) in rendered.bytes().enumerate() {
+                    // C walks the string by `char`, so each byte is a cell.
+                    for (ci, &ch) in rendered.iter().enumerate() {
                         // C tests `if (cp[ii] < 32) continue;` on a signed
                         // `char`, so bytes >= 128 are negative and skipped along
                         // with control codes: only printable ASCII 32..=127 is
@@ -439,8 +447,8 @@ struct OverlaySlot {
     red: i32,
     green: i32,
     blue: i32,
-    display_text: String,
-    timestamp_format: String,
+    display_text: Vec<u8>,
+    timestamp_format: Vec<u8>,
     font: i32,
     /// C++ `freezePositionX`: true once PositionX was written more recently
     /// than CenterX. A SizeX change then keeps PositionX fixed (moving the
@@ -467,8 +475,8 @@ impl Default for OverlaySlot {
             red: 0,
             green: 0,
             blue: 0,
-            display_text: String::new(),
-            timestamp_format: String::new(),
+            display_text: Vec::new(),
+            timestamp_format: Vec::new(),
             font: 0,
             freeze_position_x: false,
             freeze_position_y: false,
@@ -555,10 +563,16 @@ struct OverlayParamIndices {
     font: Option<usize>,
 }
 
+/// What C's `getStringParam` into `char DisplayText[256]` and
+/// `char TimeStampFormat[64]` keeps (NDPluginOverlay.cpp:342-345).
+const DISPLAY_TEXT_MAX: usize = 255;
+const TIMESTAMP_FORMAT_MAX: usize = 63;
+
 /// Pure overlay processing logic with runtime-configurable overlays.
 pub struct OverlayProcessor {
-    /// The overlay slots, rewritten by an addressed param write while the
-    /// frame path may be drawing from them.
+    /// The overlay slots: what C's frame reads from the param library
+    /// (NDPluginOverlay.cpp:325-345), set by each write in the write path, so
+    /// a frame sees every write that returned before it in the order made.
     slots: Mutex<Vec<OverlaySlot>>,
     params: OverlayParamIndices,
 }
@@ -674,6 +688,10 @@ impl NDPluginProcess for OverlayProcessor {
     ) -> ad_core_rs::plugin::runtime::WriteOutcome<i32> {
         let outcome = ad_core_rs::plugin::runtime::WriteOutcome::from(verdict);
         let p = &self.params;
+        let mut slots = self.slots.lock();
+        let Some(slot) = slots.get_mut(addr as usize) else {
+            return outcome;
+        };
         for (x, pos, center, size) in [
             (true, p.position_x, p.center_x, p.size_x),
             (false, p.position_y, p.center_y, p.size_y),
@@ -685,10 +703,6 @@ impl NDPluginProcess for OverlayProcessor {
                 continue;
             }
             let get = |r| params.get_int32_param(r, addr).unwrap_or(0);
-            let mut slots = self.slots.lock();
-            let Some(slot) = slots.get_mut(addr as usize) else {
-                return outcome;
-            };
             let (frozen, slot_pos, slot_size) = if x {
                 (
                     &mut slot.freeze_position_x,
@@ -722,7 +736,57 @@ impl NDPluginProcess for OverlayProcessor {
             *slot_pos = position;
             return outcome.set_int32(other, addr, other_value).settled();
         }
-        outcome
+        let field = if Some(reason) == p.shape {
+            &mut slot.shape
+        } else if Some(reason) == p.draw_mode {
+            &mut slot.draw_mode
+        } else if Some(reason) == p.width_x {
+            &mut slot.width_x
+        } else if Some(reason) == p.width_y {
+            &mut slot.width_y
+        } else if Some(reason) == p.red {
+            // Unclamped: C narrows only at the pixel write (:44).
+            &mut slot.red
+        } else if Some(reason) == p.green {
+            &mut slot.green
+        } else if Some(reason) == p.blue {
+            &mut slot.blue
+        } else if Some(reason) == p.font {
+            &mut slot.font
+        } else if Some(reason) == p.use_overlay {
+            slot.use_overlay = value != 0;
+            return outcome.settled();
+        } else {
+            return outcome;
+        };
+        *field = value;
+        outcome.settled()
+    }
+
+    /// DisplayText and TimeStampFormat reach the slot as the bytes C's
+    /// `char` arrays hold.
+    fn validate_octet(
+        &self,
+        reason: usize,
+        addr: i32,
+        value: &[u8],
+        verdict: ad_core_rs::plugin::runtime::WriteVerdict<Vec<u8>>,
+        _params: &asyn_rs::port::PortDriverBase,
+    ) -> ad_core_rs::plugin::runtime::WriteOutcome<Vec<u8>> {
+        let outcome = ad_core_rs::plugin::runtime::WriteOutcome::from(verdict);
+        let mut slots = self.slots.lock();
+        let Some(slot) = slots.get_mut(addr as usize) else {
+            return outcome;
+        };
+        let (field, max) = if Some(reason) == self.params.display_text {
+            (&mut slot.display_text, DISPLAY_TEXT_MAX)
+        } else if Some(reason) == self.params.timestamp_format {
+            (&mut slot.timestamp_format, TIMESTAMP_FORMAT_MAX)
+        } else {
+            return outcome;
+        };
+        *field = value[..value.len().min(max)].to_vec();
+        outcome.settled()
     }
     fn process_array(&self, array: &Arc<NDArray>, pool: &NDArrayPool) -> ProcessResult {
         let active = self.build_active_overlays();
@@ -806,54 +870,6 @@ impl NDPluginProcess for OverlayProcessor {
         self.params.timestamp_format = base.find_param("OVERLAY_TIMESTAMP_FORMAT");
         self.params.font = base.find_param("OVERLAY_FONT");
         Ok(())
-    }
-
-    fn on_param_change(
-        &self,
-        reason: usize,
-        params: &ad_core_rs::plugin::runtime::PluginParamSnapshot,
-    ) -> ad_core_rs::plugin::runtime::ParamChangeResult {
-        use ad_core_rs::plugin::runtime::{ParamChangeResult, ParamChangeValue};
-
-        let idx = params.addr as usize;
-        let mut slots = self.slots.lock();
-        let Some(slot) = slots.get_mut(idx) else {
-            return ParamChangeResult::updates(vec![]);
-        };
-        if Some(reason) == self.params.use_overlay {
-            slot.use_overlay = params.value.as_i32() != 0;
-        } else if Some(reason) == self.params.shape {
-            slot.shape = params.value.as_i32();
-        } else if Some(reason) == self.params.draw_mode {
-            slot.draw_mode = params.value.as_i32();
-        } else if Some(reason) == self.params.width_x {
-            slot.width_x = params.value.as_i32();
-        } else if Some(reason) == self.params.width_y {
-            slot.width_y = params.value.as_i32();
-        } else if Some(reason) == self.params.red {
-            // No clamp: C stores the raw epicsInt32 (setIntegerParam ->
-            // getIntegerParam into `int red`, NDPluginOverlay.cpp:339-341) and
-            // narrows only at the pixel write (`(epicsType)pOverlay->red`,
-            // :44). Clamping to 0..=255 here made every value above 255
-            // unreachable on 16-/32-bit images.
-            slot.red = params.value.as_i32();
-        } else if Some(reason) == self.params.green {
-            slot.green = params.value.as_i32();
-        } else if Some(reason) == self.params.blue {
-            slot.blue = params.value.as_i32();
-        } else if Some(reason) == self.params.display_text {
-            if let ParamChangeValue::Octet(s) = &params.value {
-                slot.display_text = s.clone();
-            }
-        } else if Some(reason) == self.params.timestamp_format {
-            if let ParamChangeValue::Octet(s) = &params.value {
-                slot.timestamp_format = s.clone();
-            }
-        } else if Some(reason) == self.params.font {
-            slot.font = params.value.as_i32();
-        }
-
-        ParamChangeResult::empty()
     }
 }
 
@@ -954,7 +970,6 @@ mod tests {
     // R6-72 boundary: 256 is the first value the old 0..=255 clamp destroyed.
     #[test]
     fn test_r6_72_param_write_above_255_is_not_clamped() {
-        use ad_core_rs::plugin::runtime::{ParamChangeValue, PluginParamSnapshot};
         use asyn_rs::port::InterfaceMask;
         use asyn_rs::port::{PortDriverBase, PortFlags};
 
@@ -971,26 +986,10 @@ mod tests {
         let red = proc.params.red.expect("OVERLAY_RED registered");
         let green = proc.params.green.expect("OVERLAY_GREEN registered");
         let blue = proc.params.blue.expect("OVERLAY_BLUE registered");
-        for (reason, value) in [(red, 256), (green, 65535), (blue, 4095)] {
-            proc.on_param_change(
-                reason,
-                &PluginParamSnapshot {
-                    enable_callbacks: true,
-                    reason,
-                    addr: 0,
-                    value: ParamChangeValue::Int32(value),
-                },
-            );
+        let use_overlay = proc.params.use_overlay.unwrap();
+        for (reason, value) in [(red, 256), (green, 65535), (blue, 4095), (use_overlay, 1)] {
+            set_param(&proc, reason, 0, value);
         }
-        proc.on_param_change(
-            proc.params.use_overlay.unwrap(),
-            &PluginParamSnapshot {
-                enable_callbacks: true,
-                reason: proc.params.use_overlay.unwrap(),
-                addr: 0,
-                value: ParamChangeValue::Int32(1),
-            },
-        );
 
         let def = proc.slots.lock()[0]
             .to_overlay_def()
@@ -1192,9 +1191,9 @@ mod tests {
                     y: 0,
                     size_x: 40,
                     size_y: 20,
-                    text: s.to_string(),
+                    text: s.into(),
                     font: 0,
-                    timestamp_format: String::new(),
+                    timestamp_format: Vec::new(),
                 },
                 draw_mode: DrawMode::Set,
                 color: [0, 255, 0],
@@ -1216,6 +1215,125 @@ mod tests {
         );
     }
 
+    /// A DisplayText or TimeStampFormat byte that is not UTF-8 is one blank
+    /// cell, as C's `char` arrays draw it (NDPluginOverlay.cpp:211): text
+    /// `A\xb0B` and format `\xb0C` put A, B and C in cells 0, 2 and 4 of
+    /// the 6-wide font 0.
+    #[test]
+    fn a_byte_that_is_not_utf8_is_one_cell() {
+        let (handle, mut rx, _jh) =
+            crate::test_util::running("OV_BYTES", OverlayProcessor::new(1, vec![]));
+        let h = handle.port_runtime().port_handle();
+        let reason = |name| {
+            h.drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new(name, 0))
+                .unwrap()
+                .reason
+        };
+        for (name, value) in [
+            ("OVERLAY_SHAPE", 2),
+            ("OVERLAY_SIZE_X", 60),
+            ("OVERLAY_SIZE_Y", 20),
+            ("OVERLAY_POSITION_X", 0),
+            ("OVERLAY_POSITION_Y", 0),
+            ("OVERLAY_GREEN", 255),
+            ("USE", 1),
+        ] {
+            h.write_int32_blocking(reason(name), 0, value).unwrap();
+        }
+        for (name, data) in [
+            ("OVERLAY_DISPLAY_TEXT", &b"A\xb0B"[..]),
+            ("OVERLAY_TIMESTAMP_FORMAT", &b"\xb0C"[..]),
+        ] {
+            h.submit_blocking(
+                asyn_rs::request::RequestOp::OctetWrite {
+                    data: data.to_vec(),
+                },
+                asyn_rs::user::AsynUser::new(reason(name)),
+            )
+            .unwrap();
+        }
+        let mut arr = NDArray::new(
+            vec![NDDimension::new(64), NDDimension::new(16)],
+            NDDataType::UInt8,
+        );
+        arr.timestamp = ad_core_rs::timestamp::EpicsTimestamp { sec: 1000, nsec: 0 };
+        crate::test_util::publish(&handle, &arr);
+        let out = rx.blocking_recv().unwrap();
+        let NDDataView::U8(v) = out.data().view() else {
+            panic!("u8 output")
+        };
+        let cells: Vec<bool> = (0..10)
+            .map(|cell| (0..16).any(|y| (cell * 6..cell * 6 + 6).any(|x| v[y * 64 + x] != 0)))
+            .collect();
+        assert_eq!(
+            cells,
+            [
+                true, false, true, false, true, false, false, false, false, false
+            ]
+        );
+    }
+
+    /// C's frame copies DisplayText into `char[256]` and TimeStampFormat into
+    /// `char[64]` (NDPluginOverlay.cpp:342-345): 255 and 63 bytes reach it.
+    #[test]
+    fn text_reaches_the_frame_as_c_s_char_arrays_hold_it() {
+        let (p, base, _) = setup_processor();
+        for reason in [p.params.display_text, p.params.timestamp_format] {
+            let long = vec![b'x'; 300];
+            let out = p.validate_octet(
+                reason.unwrap(),
+                0,
+                &long,
+                ad_core_rs::plugin::runtime::WriteVerdict::Accept(long.clone()),
+                &base,
+            );
+            assert!(out.settled);
+        }
+        let slot = &p.slots.lock()[0];
+        assert_eq!(
+            (slot.display_text.len(), slot.timestamp_format.len()),
+            (255, 63)
+        );
+    }
+
+    /// C reads every field of an overlay under one lock at frame start
+    /// (NDPluginOverlay.cpp:325-345), so a frame sees each write that
+    /// returned before it, Use and Shape as well as the geometry.
+    #[test]
+    fn a_frame_sees_every_field_a_returned_write_set() {
+        let (p, mut base, idx) = setup_processor();
+        for (reason, value) in [
+            (p.params.use_overlay, 1),
+            (p.params.shape, 1),
+            (p.params.green, 255),
+            (p.params.width_x, 1),
+            (p.params.width_y, 1),
+        ] {
+            set_param(&p, reason.unwrap(), 0, value);
+        }
+        for (reason, value) in [
+            (idx.size_x, 2),
+            (idx.size_y, 2),
+            (idx.position_x, 1),
+            (idx.position_y, 1),
+        ] {
+            drive(&p, &mut base, reason.unwrap(), value);
+        }
+        assert_eq!(
+            drawn(&p),
+            [
+                (1, 1),
+                (2, 1),
+                (3, 1),
+                (1, 2),
+                (3, 2),
+                (1, 3),
+                (2, 3),
+                (3, 3)
+            ]
+        );
+    }
+
     /// C renders `char` by `char`: a two-byte UTF-8 letter takes two skipped
     /// cells, so the following glyph lands two cells on, not one.
     #[test]
@@ -1231,9 +1349,9 @@ mod tests {
                     y: 0,
                     size_x: 40,
                     size_y: 20,
-                    text: text.to_string(),
+                    text: text.into(),
                     font: 0,
-                    timestamp_format: String::new(),
+                    timestamp_format: Vec::new(),
                 },
                 draw_mode: DrawMode::Set,
                 color: [0, 255, 0],
@@ -1265,9 +1383,9 @@ mod tests {
                 y: 0,
                 size_x: 40,
                 size_y: 20,
-                text: "Hi".to_string(),
+                text: "Hi".into(),
                 font: 0,
-                timestamp_format: String::new(),
+                timestamp_format: Vec::new(),
             },
             draw_mode: DrawMode::Set,
             color: [0, 255, 0],
@@ -1309,9 +1427,9 @@ mod tests {
                     y: 0,
                     size_x: 80,
                     size_y: 20,
-                    text: "W".to_string(),
+                    text: "W".into(),
                     font,
-                    timestamp_format: String::new(),
+                    timestamp_format: Vec::new(),
                 },
                 draw_mode: DrawMode::Set,
                 color: [0, 255, 0],
@@ -1342,9 +1460,9 @@ mod tests {
                 y: 0,
                 size_x: 6,
                 size_y: 20,
-                text: "WW".to_string(),
+                text: "WW".into(),
                 font: 0,
-                timestamp_format: String::new(),
+                timestamp_format: Vec::new(),
             },
             draw_mode: DrawMode::Set,
             color: [0, 255, 0],
@@ -1637,9 +1755,9 @@ mod tests {
                     y: 0,
                     size_x: 120,
                     size_y: 12,
-                    text: "T".to_string(),
+                    text: "T".into(),
                     font: 0,
-                    timestamp_format: fmt.to_string(),
+                    timestamp_format: fmt.into(),
                 },
                 draw_mode: DrawMode::Set,
                 color: [0, 255, 0],
@@ -1683,15 +1801,25 @@ mod tests {
         assert_eq!(posted, want);
     }
 
-    /// Store `value` at `reason`/`addr` as the port's param-change path does.
+    /// Write `value` at `reason`/`addr` through the port's write hook, for a
+    /// field whose write sets no other param.
     fn set_param(p: &OverlayProcessor, reason: usize, addr: i32, value: i32) {
-        let snap = PluginParamSnapshot {
-            enable_callbacks: true,
+        use ad_core_rs::plugin::runtime::WriteVerdict;
+        let mut base = asyn_rs::port::PortDriverBase::new(
+            "OV_SET",
+            1,
+            asyn_rs::port::PortFlags::default(),
+            asyn_rs::port::InterfaceMask::NONE,
+            asyn_rs::port::InterfaceMask::NONE,
+        );
+        let out = p.validate_int32(
             reason,
             addr,
-            value: ParamChangeValue::Int32(value),
-        };
-        p.on_param_change(reason, &snap);
+            value,
+            WriteVerdict::Accept(value),
+            &mut ad_core_rs::plugin::runtime::WritePort::new(&mut base),
+        );
+        assert!(out.settled && out.side.is_empty());
     }
 
     /// Pixels of an 8x8 mono frame the processor's overlays turn non-zero.
@@ -1829,7 +1957,7 @@ mod tests {
 
     // ---- Center/Position freeze semantics (C++ writeInt32) ----------------
 
-    use ad_core_rs::plugin::runtime::{ParamChangeValue, PluginParamSnapshot, SideParam};
+    use ad_core_rs::plugin::runtime::SideParam;
 
     /// Write one int32 to overlay 0 as the port does: validate, store the
     /// written value and the side params. Returns the side params.
@@ -1952,13 +2080,13 @@ mod tests {
         p.register_params(&mut base).unwrap();
         let use_overlay = p.params.use_overlay.unwrap();
         for (addr, want_slots) in [(2, 3), (3, 3)] {
-            let snap = PluginParamSnapshot {
-                enable_callbacks: true,
-                reason: use_overlay,
+            let _ = p.validate_int32(
+                use_overlay,
                 addr,
-                value: ParamChangeValue::Int32(1),
-            };
-            p.on_param_change(use_overlay, &snap);
+                1,
+                ad_core_rs::plugin::runtime::WriteVerdict::Accept(1),
+                &mut ad_core_rs::plugin::runtime::WritePort::new(&mut base),
+            );
             assert_eq!(p.slots.lock().len(), want_slots);
         }
         assert!(p.slots.lock()[2].use_overlay, "address 2 is the third slot");
@@ -2025,10 +2153,10 @@ mod tests {
             sec: 1000,
             nsec: 250_000_000,
         };
-        assert_eq!(format_epics_time(ts, "%03f"), "250");
-        assert_eq!(format_epics_time(ts, "100%%"), "100%");
+        assert_eq!(format_epics_time(ts, b"%03f"), b"250");
+        assert_eq!(format_epics_time(ts, b"100%%"), b"100%");
         let unset = ad_core_rs::timestamp::EpicsTimestamp::default();
-        assert_eq!(format_epics_time(unset, "%Y"), "<undefined>");
+        assert_eq!(format_epics_time(unset, b"%Y"), b"<undefined>");
     }
 
     #[test]

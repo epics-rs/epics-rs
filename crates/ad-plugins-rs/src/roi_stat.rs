@@ -769,6 +769,10 @@ impl NDPluginProcess for ROIStatProcessor {
         let mut guard = self.state.lock();
         let state = &mut *guard;
 
+        // C copies Min, Size and BgdWidth into size_t (NDPluginROIStat.cpp:
+        // 235-239, NDROI_t), so a negative one wraps: the last pixel, the rest
+        // of the frame, or an all-background ROI (:46-47). They clamp to 0
+        // here (C bug not copied).
         if reason == p.use_ && addr < state.rois.len() {
             state.rois[addr].enabled = snapshot.value.as_i32() != 0;
         } else if reason == p.dim0_min && addr < state.rois.len() {

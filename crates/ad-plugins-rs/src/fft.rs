@@ -685,6 +685,10 @@ fn fft_2d_with(
     // C++ zero-pads each dimension to the next power of two.
     let w = next_pow2(src_w);
     let h = next_pow2(src_h);
+    // C hands fourn nTimeX as nn[1], the axis it steps slowest
+    // (NDPluginFFT.cpp:154-156, fft.c:79-84), so a non-square frame is
+    // transformed as nTimeX rows of nTimeY. That C bug is not copied: this
+    // is the frame's 2-D transform, which C's matches only when w == h.
 
     // C++: nFreqX = paddedX/2, nFreqY = paddedY/2 but at least 1
     // (NDPluginFFT.cpp:102), so a one-row frame is that row's spectrum;
@@ -2385,7 +2389,9 @@ mod tests {
 
     /// C takes FFTReal and FFTImaginary of a 2-D frame from the first row of
     /// the 2-D transform (NDPluginFFT.cpp:158-161, :225-226), not from a
-    /// transform of the first input row.
+    /// transform of the first input row. For this non-square frame C's own
+    /// numbers differ: it transforms with the axes swapped (see
+    /// `fft_2d_with`).
     #[test]
     fn real_and_imaginary_are_the_first_row_of_the_2d_transform() {
         let (w, h) = (13, 6);

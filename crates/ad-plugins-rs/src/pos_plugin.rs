@@ -8,6 +8,8 @@ use ad_core_rs::ndarray::NDArray;
 use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::runtime::{NDPluginProcess, ParamUpdate, ProcessResult};
 use ad_core_rs::xml::{self, Front, Token};
+use asyn_rs::trace::TraceMask;
+use epics_base_rs::types::c_cast;
 use epics_libcom_rs::cfmt::CFloat;
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -72,6 +74,8 @@ struct PosPluginState {
     id_difference: i32,
     missing_frames: i32,
     duplicate_frames: i32,
+    /// C `NDPos_IDName`: empty reads the frame ID from uniqueId.
+    id_name: String,
     params: PosParamIndices,
 }
 
@@ -143,6 +147,7 @@ impl PosPluginState {
             id_difference: 1,
             missing_frames: 0,
             duplicate_frames: 0,
+            id_name: String::new(),
             params: PosParamIndices::default(),
         }
     }
@@ -267,6 +272,25 @@ impl PosPluginState {
         }
     }
 
+    /// The frame's ID: uniqueId, or the Int32 value of the attribute IDName
+    /// names (NDPosPlugin.cpp:62-86). The error is C's trace text.
+    fn frame_id(&self, array: &NDArray) -> Result<i32, String> {
+        if self.id_name.is_empty() {
+            return Ok(array.unique_id);
+        }
+        match array.attributes.get(&self.id_name) {
+            // C's `epicsInt32 IDValue` at :69 shadows the ID it compares,
+            // which stays 0 and drops every frame as a duplicate; not copied.
+            Some(attr) => attribute_int32(&attr.value).ok_or_else(|| {
+                format!(
+                    "could not retrieve expected ID from attribute [{}]",
+                    self.id_name
+                )
+            }),
+            None => Err(format!("could not find attribute [{}]", self.id_name)),
+        }
+    }
+
     /// C `setIntegerParam(NDPos_Running, NDPOS_IDLE)` from the frame path
     /// (NDPosPlugin.cpp:58, :108, :120, :199): the next frame finds the
     /// plugin idle.
@@ -351,6 +375,24 @@ fn stream_double(value: &str) -> Option<f64> {
             let value = value.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
             crate::file_hdf5::read_double(value).map(|(v, _)| v)
         })
+}
+
+/// C `NDAttribute::getValue(NDAttrInt32, ...)` (NDAttribute.cpp:349-387):
+/// the C cast of a number, an error for a string or undefined value.
+fn attribute_int32(value: &NDAttrValue) -> Option<i32> {
+    Some(match *value {
+        NDAttrValue::Int8(v) => v.into(),
+        NDAttrValue::UInt8(v) => v.into(),
+        NDAttrValue::Int16(v) => v.into(),
+        NDAttrValue::UInt16(v) => v.into(),
+        NDAttrValue::Int32(v) => v,
+        NDAttrValue::UInt32(v) => v as i32,
+        NDAttrValue::Int64(v) => v as i32,
+        NDAttrValue::UInt64(v) => v as i32,
+        NDAttrValue::Float32(v) => c_cast::f64_to_i32(v.into()),
+        NDAttrValue::Float64(v) => c_cast::f64_to_i32(v),
+        NDAttrValue::String(_) | NDAttrValue::Undefined => return None,
+    })
 }
 
 /// C's loop over the position's `std::map` (NDPosPlugin.cpp:149-166): one
@@ -493,6 +535,9 @@ impl NDPluginProcess for PosPluginProcessor {
         let refused =
             || format!("NDPosPlugin:writeOctet: status=3, function={reason}, value={value}");
         let mut state = self.state.lock();
+        if Some(reason) == state.params.id_name {
+            state.id_name = String::from_utf8_lossy(&verdict.kept()).into_owned();
+        }
         if Some(reason) != state.params.filename {
             return match verdict {
                 WriteVerdict::Refuse { keep, .. } => WriteVerdict::Refuse {
@@ -543,32 +588,43 @@ impl NDPluginProcess for PosPluginProcessor {
         }
         let p = s.params;
         let mut updates = Vec::new();
+        let mut trace = Vec::new();
         let mut out = None;
         if !s.has_position() {
             // :56-59
             s.set_idle(&mut updates);
         } else {
-            let id = array.unique_id;
             let mut skip = false;
-            if s.expected_id < id {
-                // :91-126: drop a position per missing frame, stepping
-                // ExpectedID by IDDifference, until caught up or out.
-                while s.expected_id < id && s.has_position() {
-                    s.advance();
-                    s.expected_id += s.id_difference;
-                    s.missing_frames += 1;
-                }
-                if !s.has_position() {
+            match s.frame_id(array) {
+                Err(e) => {
+                    trace.push((
+                        TraceMask::ERROR,
+                        format!("NDPosPlugin::NDPosPlugin::processCallbacks ERROR: {e}\n"),
+                    ));
                     s.set_idle(&mut updates);
                 }
-                s.push_cursor(&mut updates);
-                push_int(&mut updates, p.expected_id, s.expected_id);
-                push_int(&mut updates, p.missing_frames, s.missing_frames);
-            } else if s.expected_id > id {
+                // :91-126: drop a position per missing frame, stepping
+                // ExpectedID by IDDifference, until caught up or out.
+                Ok(id) if s.expected_id < id => {
+                    while s.expected_id < id && s.has_position() {
+                        s.advance();
+                        s.expected_id += s.id_difference;
+                        s.missing_frames += 1;
+                    }
+                    if !s.has_position() {
+                        s.set_idle(&mut updates);
+                    }
+                    s.push_cursor(&mut updates);
+                    push_int(&mut updates, p.expected_id, s.expected_id);
+                    push_int(&mut updates, p.missing_frames, s.missing_frames);
+                }
                 // :127-135
-                s.duplicate_frames += 1;
-                push_int(&mut updates, p.duplicate_frames, s.duplicate_frames);
-                skip = true;
+                Ok(id) if s.expected_id > id => {
+                    s.duplicate_frames += 1;
+                    push_int(&mut updates, p.duplicate_frames, s.duplicate_frames);
+                    skip = true;
+                }
+                Ok(_) => {}
             }
             if !skip && s.running {
                 let position = s.current_position().cloned().unwrap_or_default();
@@ -602,6 +658,7 @@ impl NDPluginProcess for PosPluginProcessor {
         }
         let mut result = ProcessResult::sink(updates);
         result.output_arrays.extend(out.map(Arc::new));
+        result.trace = trace;
         result
     }
 
@@ -1492,6 +1549,76 @@ mod tests {
         assert_eq!(proc.remaining_positions(), 0);
         pos_write(&proc, &mut base, "NDPos_MissingFrames", 0);
         assert_eq!(proc.missing_frames(), 0);
+    }
+
+    /// A Keep-mode port with `NDPos_IDName` written as `name`.
+    fn id_name_port(name: &str) -> (PosPluginProcessor, asyn_rs::port::PortDriverBase) {
+        use ad_core_rs::plugin::runtime::WriteVerdict;
+        let (proc, base) = pos_port();
+        let reason = base.find_param("NDPos_IDName").unwrap();
+        let raw = name.as_bytes();
+        proc.validate_octet(reason, 0, raw, WriteVerdict::Accept(raw.to_vec()), &base);
+        proc.load_positions(x_positions(3));
+        proc.start();
+        (proc, base)
+    }
+
+    fn frame_with(id: i32, attr: Option<NDAttrValue>) -> Arc<NDArray> {
+        let mut array = make_array(id);
+        if let Some(value) = attr {
+            array.attributes.add(NDAttribute::new_static(
+                "MyID",
+                "",
+                NDAttrSource::Driver,
+                value,
+            ));
+        }
+        Arc::new(array)
+    }
+
+    /// NDPosPlugin.cpp:62-70: a non-empty IDName takes the frame ID from
+    /// that attribute, cast to Int32, not from uniqueId.
+    #[test]
+    fn an_id_name_takes_the_frame_id_from_its_attribute() {
+        let (proc, _base) = id_name_port("MyID");
+        let pool = NDArrayPool::new(1_000_000);
+        for (n, value) in [NDAttrValue::Int32(1), NDAttrValue::Float64(2.7)]
+            .into_iter()
+            .enumerate()
+        {
+            let r = proc.process_array(&frame_with(100, Some(value)), &pool);
+            let x = r.output_arrays[0].attributes.get("X").unwrap();
+            assert_eq!(x.value, NDAttrValue::Float64(n as f64));
+        }
+        assert_eq!(proc.missing_frames(), 0);
+        assert_eq!(proc.duplicate_frames(), 0);
+    }
+
+    /// NDPosPlugin.cpp:70-85: an IDName attribute that is missing or not a
+    /// number prints an error, stops the plugin and drops the frame.
+    #[test]
+    fn an_id_name_without_a_number_stops_and_drops_the_frame() {
+        for (attr, error) in [
+            (None, "could not find attribute [MyID]"),
+            (
+                Some(NDAttrValue::String("1".into())),
+                "could not retrieve expected ID from attribute [MyID]",
+            ),
+        ] {
+            let (proc, base) = id_name_port("MyID");
+            let running = base.find_param("NDPos_Running").unwrap();
+            let pool = NDArrayPool::new(1_000_000);
+            let r = proc.process_array(&frame_with(1, attr), &pool);
+            assert!(r.output_arrays.is_empty());
+            assert_eq!(posted(&r, running), [0]);
+            assert_eq!(
+                r.trace,
+                [(
+                    TraceMask::ERROR,
+                    format!("NDPosPlugin::NDPosPlugin::processCallbacks ERROR: {error}\n")
+                )]
+            );
+        }
     }
 
     #[test]

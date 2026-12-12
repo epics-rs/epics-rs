@@ -22,12 +22,13 @@ impl<T: Copy> LaneVec for T {}
 /// into the one output of the layout `target` C allocates: Mono, RGB1, RGB2
 /// or RGB3 (NDPluginColorConvert.cpp:192-235). `None` for any other target.
 ///
-/// C runs `convertColor<epicsType>` on the pixels themselves and interpolates
-/// in `unsigned int` (NDPluginColorConvert.cpp:262-289): a neighbour sum
-/// divided by 4 or 2, truncating, which an 8- or 16-bit value never
-/// overflows. Only the pixels not touching a border are interpolated
-/// (`:267`); a border pixel keeps its native channel and zero in the other
-/// two. Mono is `(r + g + b) / 3` of those (`:291`).
+/// C runs `convertColor<epicsType>` on the pixels themselves, every data
+/// type (`:580-610`), and interpolates in `unsigned int`
+/// (NDPluginColorConvert.cpp:262-289): a neighbour sum in the pixel's type
+/// divided by 4 or 2, truncating. Only the pixels not touching a border are
+/// interpolated (`:267`); a border pixel keeps its native channel and zero
+/// in the other two. Mono is `(r + g + b) / 3` of those (`:291`). See
+/// [`BayerPixel`] for values `unsigned int` cannot hold.
 pub fn convert_bayer(
     pool: &NDArrayPool,
     src: &NDArray,
@@ -63,9 +64,6 @@ pub fn convert_bayer(
         r_col_even,
     };
 
-    if !matches!(src.data().view(), NDDataView::U8(_) | NDDataView::U16(_)) {
-        return Ok(None);
-    }
     let dims = match target {
         // C's Mono output is a copy of the input, its dims included (:195).
         NDColorMode::Mono => src.dims.clone(),
@@ -75,11 +73,17 @@ pub fn convert_bayer(
         },
     };
     let mut arr = pool.alloc(dims, src.data().data_type())?;
-    match (src.data().view(), arr.data_mut().view_mut()) {
-        (NDDataView::U8(v), NDDataViewMut::U8(out)) => demosaic(v, w, h, phase, target, out),
-        (NDDataView::U16(v), NDDataViewMut::U16(out)) => demosaic(v, w, h, phase, target, out),
-        _ => unreachable!("the output was allocated in the source type"),
+    macro_rules! each_type {
+        ($($v:ident),*) => {
+            match (src.data().view(), arr.data_mut().view_mut()) {
+                $((NDDataView::$v(v), NDDataViewMut::$v(out)) => {
+                    demosaic(v, w, h, phase, target, out)
+                })*
+                _ => unreachable!("the output was allocated in the source type"),
+            }
+        };
     }
+    each_type!(I8, U8, I16, U16, I32, U32, I64, U64, F32, F64);
     arr.unique_id = src.unique_id;
     arr.copy_time_stamps_from(src);
     arr.attributes = src.attributes.clone();
@@ -93,40 +97,89 @@ struct BayerPhase {
     r_col_even: bool,
 }
 
-/// A pixel type C's Bayer interpolation runs on: its values fit an
-/// `unsigned int`, and so does any mean of them.
+/// A pixel type C's Bayer interpolation runs on. C sums the neighbours in the
+/// pixel's own type, converts to `unsigned int` and divides there
+/// (NDPluginColorConvert.cpp:261-291): for values that fit, every channel is
+/// the floor of its sum over 1, 2, 4 or, for Mono, 3. That floor is what this
+/// computes for every value, the sum in an `Acc` wide enough to hold it; C's
+/// wrap of a negative or a too-large value through `unsigned int` is a C bug
+/// not copied.
 trait BayerPixel: Copy + Default + Send + Sync {
-    fn to_u32(self) -> u32;
-    fn from_u32(v: u32) -> Self;
-    /// C's Bayer Mono value, `(r + g + b) / 3` in `unsigned int` (`:291`).
-    #[inline(always)]
-    fn mono(r: Self, g: Self, b: Self) -> Self {
-        Self::from_u32((r.to_u32() + g.to_u32() + b.to_u32()) / 3)
-    }
+    /// The type the neighbour sums are taken in.
+    type Acc: Copy + std::ops::Add<Output = Self::Acc>;
+    fn acc(self) -> Self::Acc;
+    /// `floor(sum / k)` as the pixel type.
+    fn mean(sum: Self::Acc, k: u8) -> Self;
+    /// The pixel's own channel, `(unsigned int)*pIn` (`:261-263`).
+    fn own(self) -> Self;
+    /// C's Bayer Mono value, `(r + g + b) / 3` (`:291`).
+    fn mono(r: Self, g: Self, b: Self) -> Self;
     /// The interior pixels of an interior row on lanes, as many as fill
     /// whole vectors: see [`simd_kernels`]. Returns the pixels covered.
     #[cfg(feature = "simd")]
+    #[inline(always)]
     fn interior_lanes<S: fearless_simd::Simd>(
-        simd: S,
-        above: &[Self],
-        row: &[Self],
-        below: &[Self],
-        even_row: bool,
-        first_even: bool,
-        out: &mut [Self],
-    ) -> usize;
+        _simd: S,
+        _above: &[Self],
+        _row: &[Self],
+        _below: &[Self],
+        _even_row: bool,
+        _first_even: bool,
+        _out: &mut [Self],
+    ) -> usize {
+        0
+    }
 }
 
-macro_rules! bayer_pixel {
+macro_rules! bayer_int {
+    ($t:ty, $acc:ty) => {
+        impl BayerPixel for $t {
+            type Acc = $acc;
+            #[inline(always)]
+            fn acc(self) -> $acc {
+                self as $acc
+            }
+            #[inline(always)]
+            fn mean(sum: $acc, k: u8) -> Self {
+                sum.div_euclid(k as $acc) as $t
+            }
+            #[inline(always)]
+            fn own(self) -> Self {
+                self
+            }
+            #[inline(always)]
+            fn mono(r: Self, g: Self, b: Self) -> Self {
+                Self::mean(r.acc() + g.acc() + b.acc(), 3)
+            }
+        }
+    };
+}
+bayer_int!(i8, i32);
+bayer_int!(i16, i32);
+bayer_int!(i32, i64);
+bayer_int!(u32, u64);
+bayer_int!(i64, i128);
+bayer_int!(u64, u128);
+
+macro_rules! bayer_lanes {
     ($t:ty, $kernel:ident) => {
         impl BayerPixel for $t {
+            type Acc = u32;
             #[inline(always)]
-            fn to_u32(self) -> u32 {
+            fn acc(self) -> u32 {
                 self as u32
             }
             #[inline(always)]
-            fn from_u32(v: u32) -> Self {
-                v as $t
+            fn mean(sum: u32, k: u8) -> Self {
+                (sum / k as u32) as $t
+            }
+            #[inline(always)]
+            fn own(self) -> Self {
+                self
+            }
+            #[inline(always)]
+            fn mono(r: Self, g: Self, b: Self) -> Self {
+                Self::mean(r.acc() + g.acc() + b.acc(), 3)
             }
             #[cfg(feature = "simd")]
             #[inline(always)]
@@ -144,8 +197,34 @@ macro_rules! bayer_pixel {
         }
     };
 }
-bayer_pixel!(u8, demosaic_u8);
-bayer_pixel!(u16, demosaic_u16);
+bayer_lanes!(u8, demosaic_u8);
+bayer_lanes!(u16, demosaic_u16);
+
+macro_rules! bayer_float {
+    ($t:ty) => {
+        impl BayerPixel for $t {
+            type Acc = $t;
+            #[inline(always)]
+            fn acc(self) -> $t {
+                self
+            }
+            #[inline(always)]
+            fn mean(sum: $t, k: u8) -> Self {
+                (sum / k as $t).floor()
+            }
+            #[inline(always)]
+            fn own(self) -> Self {
+                self.floor()
+            }
+            #[inline(always)]
+            fn mono(r: Self, g: Self, b: Self) -> Self {
+                ((r as f64 + g as f64 + b as f64) / 3.0).floor() as $t
+            }
+        }
+    };
+}
+bayer_float!(f32);
+bayer_float!(f64);
 
 /// [`demosaic_row`]'s interior loop on explicit vectors. One vector holds
 /// one pixel per lane; its nine inputs are the loads of the three rows at
@@ -456,15 +535,15 @@ fn demosaic_row<T: BayerPixel>(
     for (i, px) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
         let i = i + done;
         let even_col = (i % 2 == 0) == first_even;
-        let val = c[i].to_u32();
-        let (l, r, a, b) = (l[i].to_u32(), r[i].to_u32(), a[i].to_u32(), b[i].to_u32());
+        let val = c[i].own();
+        let (l, r, a, b) = (l[i].acc(), r[i].acc(), a[i].acc(), b[i].acc());
         // The four orthogonal and four diagonal neighbours, each over 4
         // (`:269-270`, `:274-275`); the two horizontal and the two vertical
-        // ones, each over 2 (`:279-280`, `:284-285`).
-        let orthogonal = (l + r + a + b) / 4;
-        let diagonal = (al[i].to_u32() + ar[i].to_u32() + bl[i].to_u32() + br[i].to_u32()) / 4;
-        let horizontal = (l + r) / 2;
-        let vertical = (a + b) / 2;
+        // ones, each over 2 (`:279-280`, `:284-285`). Summed in C's order.
+        let orthogonal = T::mean(a + l + r + b, 4);
+        let diagonal = T::mean(al[i].acc() + ar[i].acc() + bl[i].acc() + br[i].acc(), 4);
+        let horizontal = T::mean(l + r, 2);
+        let vertical = T::mean(a + b, 2);
         let (r, g, b) = if even_row {
             if even_col {
                 (val, orthogonal, diagonal)
@@ -478,9 +557,9 @@ fn demosaic_row<T: BayerPixel>(
         } else {
             (diagonal, orthogonal, val)
         };
-        px[0] = T::from_u32(r);
-        px[1] = T::from_u32(g);
-        px[2] = T::from_u32(b);
+        px[0] = r;
+        px[1] = g;
+        px[2] = b;
     }
 }
 
@@ -488,7 +567,7 @@ fn demosaic_row<T: BayerPixel>(
 /// (NDPluginColorConvert.cpp:267 falls through with the zeroed output).
 #[inline(always)]
 fn demosaic_pixel<T: BayerPixel>(val: T, even_row: bool, even_col: bool, px: &mut [T]) {
-    let zero = T::from_u32(0);
+    let zero = T::default();
     let channel = match (even_row, even_col) {
         (true, true) => 0,
         (true, false) | (false, true) => 1,
@@ -497,7 +576,7 @@ fn demosaic_pixel<T: BayerPixel>(val: T, even_row: bool, even_col: bool, px: &mu
     px[0] = zero;
     px[1] = zero;
     px[2] = zero;
-    px[channel] = val;
+    px[channel] = val.own();
 }
 
 /// Rainbow false-color lookup table (`falseColor == 1`), 256 RGB entries.
@@ -1920,6 +1999,49 @@ mod tests {
         let src = marked(Bayer);
         let r = convert_with(&pool, &src, Mono);
         assert_eq!(records(&r.output_arrays[0]), records(&src));
+    }
+
+    /// C demosaics every data type (NDPluginColorConvert.cpp:580-610); for
+    /// non-negative whole values that fit `unsigned int` every type gives
+    /// the UInt16 result, and a fractional own channel truncates (`:261`).
+    #[test]
+    fn bayer_converts_every_data_type() {
+        let (w, h) = (6, 5);
+        let vals: Vec<u16> = (0..(w * h) as u16).map(|i| i * 37 % 100).collect();
+        let frame = |data: NDDataBuffer| {
+            let mut arr = NDArray::with_data(vec![NDDimension::new(w), NDDimension::new(h)], data);
+            set_color_mode_attr(&mut arr, NDColorMode::Bayer);
+            arr
+        };
+        let pool = NDArrayPool::new(0);
+        for target in [NDColorMode::RGB1, NDColorMode::Mono] {
+            let want: Vec<f64> = {
+                let r = convert_with(&pool, &frame(NDDataBuffer::from_vec(vals.clone())), target);
+                let NDDataView::U16(v) = r.output_arrays[0].data().view() else {
+                    panic!("u16 in, u16 out");
+                };
+                v.iter().map(|&x| x as f64).collect()
+            };
+            macro_rules! each {
+                ($($t:ty),*) => {$(
+                    let data = NDDataBuffer::from_vec::<$t>(vals.iter().map(|&v| v as $t).collect());
+                    let r = convert_with(&pool, &frame(data), target);
+                    let got: Vec<f64> = (0..want.len())
+                        .map(|i| r.output_arrays[0].data().get_as_f64(i).unwrap())
+                        .collect();
+                    assert_eq!(got, want, "{} {target:?}", stringify!($t));
+                )*};
+            }
+            each!(i8, i16, i32, u32, i64, u64, f32, f64);
+        }
+        let mut data: Vec<f32> = vec![0.0; w * h];
+        data[0] = 2.7;
+        let r = convert_with(
+            &pool,
+            &frame(NDDataBuffer::from_vec(data)),
+            NDColorMode::RGB1,
+        );
+        assert_eq!(r.output_arrays[0].data().get_as_f64(0), Some(2.0));
     }
 
     #[test]

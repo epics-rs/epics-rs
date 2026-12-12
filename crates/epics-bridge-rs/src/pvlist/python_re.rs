@@ -161,8 +161,8 @@ const IOTA_CLASS: &str = r"[\x{345}\x{399}\x{3B9}\x{1FBE}]";
 
 const FLAGS: &str = "iLmsxatu";
 
-const DOLLAR_FOLLOWED: &str = "a `$` that something able to read a character follows (Python's `$` \
-     also matches before a final newline)";
+const DOLLAR_FOLLOWED: &str = "a `$` that something able to read a newline follows (Python's `$` \
+     matches before the final newline only, the regex crate's before any)";
 
 /// Python's `MAXREPEAT`; a count at or above it overflows.
 const MAX_REPEAT: u64 = u32::MAX as u64;
@@ -326,6 +326,11 @@ pub(super) fn join_denies(
 /// rewrites `\N` to `\{wrapper + N}` unless the backslash follows another,
 /// and Python reads the result as a template, taking at most two digits as
 /// a group number, or three octal ones as a character.
+///
+/// The error is p4p's at load, where `_sub_add` refuses a `\N` past the
+/// rule's groups. What Python's template parser refuses p4p meets only
+/// expanding the target, for a name the rule wins, so it is
+/// [`Alias::parts`]' error.
 pub(super) fn alias(
     template: &str,
     groups: usize,
@@ -334,7 +339,10 @@ pub(super) fn alias(
     wrapper: usize,
     escapes: &mut CaGatewayEscapes,
 ) -> Result<Alias, String> {
+    let t: Vec<char> = template.chars().collect();
+    sub_add(&t, groups)?;
     let mut borrowed = Vec::new();
+    let mut unreadable = None;
     let mut first_unnamable = None;
     let mut group_part = |reference: String, group: usize| {
         if let Some((_, why)) = unnamable.iter().find(|(g, _)| *g == group) {
@@ -342,7 +350,6 @@ pub(super) fn alias(
         }
         group + 1
     };
-    let t: Vec<char> = template.chars().collect();
     let mut parts = TemplateParts::default();
     let mut i = 0;
     while i < t.len() {
@@ -351,27 +358,23 @@ pub(super) fn alias(
             i += 1;
             continue;
         }
-        let c = *t.get(i + 1).ok_or("bad escape (end of pattern)")?;
+        let Some(&c) = t.get(i + 1) else {
+            return Ok(Alias::raising("bad escape (end of pattern)"));
+        };
         let digits = t[i + 1..].iter().take_while(|d| d.is_ascii_digit()).count();
         if digits > 0 && (i == 0 || t[i - 1] != '\\') {
             let n: String = t[i + 1..i + 1 + digits].iter().collect();
-            let group = n
-                .parse::<usize>()
-                .ok()
-                .filter(|g| (1..=groups).contains(g))
-                .ok_or_else(|| {
-                    format!("Out of range substitution {n}.  Must be in [1, {groups}]")
-                })?;
+            let group = n.parse::<usize>().unwrap_or_default();
             let joined: Vec<char> = (wrapper + group).to_string().chars().collect();
             let read = if joined.len() >= 3 && joined[..3].iter().all(|d| d.is_digit(8)) {
                 let value = octal(joined[0], &joined[1..3]);
                 if value > 0o377 {
                     let escape: String = joined[..3].iter().collect();
-                    return Err(format!(
+                    return Ok(Alias::raising(format!(
                         "p4p rewrites \\{n} to \\{}: octal escape value \\{escape} outside of \
                          range 0-0o377",
                         wrapper + group
-                    ));
+                    )));
                 }
                 parts.char(char::from(value as u8));
                 3
@@ -408,16 +411,16 @@ pub(super) fn alias(
                 if c.is_digit(8) && octal_at(i) && octal_at(i + 1) {
                     let value = octal(c, &t[i..i + 2]);
                     if value > 0o377 {
-                        return Err(format!(
+                        return Ok(Alias::raising(format!(
                             "octal escape value \\{c}{}{} outside of range 0-0o377",
                             t[i],
                             t[i + 1]
-                        ));
+                        )));
                     }
                     i += 2;
                     parts.char(char::from(value as u8));
                 } else {
-                    return Err(format!(
+                    unreadable.get_or_insert(format!(
                         "\\{c} after a backslash is not rewritten by p4p, so it names a \
                          group of p4p's joined pattern, not of this rule"
                     ));
@@ -425,26 +428,29 @@ pub(super) fn alias(
             }
             'g' => {
                 if t.get(i) != Some(&'<') {
-                    return Err("missing <".into());
+                    return Ok(Alias::raising("missing <"));
                 }
                 let rest = &t[i + 1..];
                 let end = rest.iter().position(|&ch| ch == '>');
                 let name: String = rest[..end.unwrap_or(rest.len())].iter().collect();
                 match end {
-                    _ if name.is_empty() => return Err("missing group name".into()),
-                    None => return Err("missing >, unterminated name".into()),
+                    _ if name.is_empty() => return Ok(Alias::raising("missing group name")),
+                    None => return Ok(Alias::raising("missing >, unterminated name")),
                     Some(end) => i += end + 2,
                 }
                 if name.bytes().all(|b| b.is_ascii_digit()) {
                     if name.bytes().any(|b| b != b'0') {
-                        return Err(format!(
+                        unreadable.get_or_insert(format!(
                             "\\g<{name}> numbers the groups of p4p's joined pattern; \
                              write \\N for this rule's group N"
                         ));
+                        continue;
                     }
                     parts.group(group_part(format!("\\g<{name}>"), 0));
                 } else {
-                    check_group_name(&name)?;
+                    if let Err(raised) = check_group_name(&name) {
+                        return Ok(Alias::raising(raised));
+                    }
                     match names.iter().find(|(n, _)| *n == name) {
                         Some((_, group)) => {
                             parts.group(group_part(format!("\\g<{name}>"), *group));
@@ -461,7 +467,9 @@ pub(super) fn alias(
             't' => parts.char('\t'),
             'v' => parts.char('\x0b'),
             '\\' => parts.char('\\'),
-            c if c.is_ascii_alphabetic() => return Err(format!("bad escape \\{c}")),
+            c if c.is_ascii_alphabetic() => {
+                return Ok(Alias::raising(format!("bad escape \\{c}")));
+            }
             c => {
                 CaGatewayEscapes::note(&mut escapes.target, c);
                 parts.char('\\');
@@ -470,20 +478,53 @@ pub(super) fn alias(
         }
     }
     if let Some((reference, group, why)) = first_unnamable {
-        return Err(format!("{reference} names group {group}, {}", why.reason()));
+        unreadable.get_or_insert(format!("{reference} names group {group}, {}", why.reason()));
     }
     Ok(Alias {
-        parts: parts.finish(),
+        parts: Ok(parts.finish()),
         borrowed,
+        unreadable,
     })
 }
 
-/// An ALIAS target as p4p expands it, and the group names it takes from
-/// other grants: a match never sets those, so each expands to nothing, but
-/// one p4p's joined pattern lacks fails every p4p lookup.
+/// p4p's `_sub_add`, run at load: each `\N` no backslash precedes must name
+/// one of the rule's `groups`.
+fn sub_add(t: &[char], groups: usize) -> Result<(), String> {
+    let unescaped = |&(i, &c): &(usize, &char)| c == '\\' && (i == 0 || t[i - 1] != '\\');
+    for (i, _) in t.iter().enumerate().filter(unescaped) {
+        let n: String = t[i + 1..]
+            .iter()
+            .take_while(|d| d.is_ascii_digit())
+            .collect();
+        let named = n.parse::<usize>().is_ok_and(|g| (1..=groups).contains(&g));
+        if !n.is_empty() && !named {
+            return Err(format!(
+                "Out of range substitution {n}.  Must be in [1, {groups}]"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// An ALIAS target as p4p expands it: its parts, or what Python's template
+/// parser raises on it; the group names it takes from other grants, which a
+/// match never sets, so each expands to nothing, and which raise unless a
+/// grant defines them; and the first construct the regex crate cannot
+/// expand as p4p does.
 pub(super) struct Alias {
-    pub(super) parts: Vec<TemplatePart>,
+    pub(super) parts: Result<Vec<TemplatePart>, String>,
     pub(super) borrowed: Vec<String>,
+    pub(super) unreadable: Option<String>,
+}
+
+impl Alias {
+    fn raising(raised: impl Into<String>) -> Self {
+        Self {
+            parts: Err(raised.into()),
+            borrowed: Vec::new(),
+            unreadable: None,
+        }
+    }
 }
 
 fn octal(first: char, rest: &[char]) -> u32 {
@@ -593,6 +634,7 @@ struct Flags {
     ascii: bool,
     verbose: bool,
     multiline: bool,
+    dotall: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -604,14 +646,16 @@ enum Kind {
 
 /// One item of a sequence, emitted as a single regex crate atom so a
 /// repeat can follow it, whether it can match nothing, the capture groups
-/// it holds, as indices of [`Parser::groups`], and whether it holds a
-/// [`Item::dollar`], which nothing that reads a character may follow.
+/// it holds, as indices of [`Parser::groups`], whether it holds a
+/// [`Item::dollar`], and whether it can read a newline, which nothing after
+/// such a `$` may.
 struct Item {
     rust: String,
     kind: Kind,
     nullable: bool,
     groups: Range<usize>,
     last: bool,
+    newline: bool,
 }
 
 impl Item {
@@ -622,6 +666,7 @@ impl Item {
             nullable: false,
             groups: 0..0,
             last: false,
+            newline: false,
         }
     }
 
@@ -632,13 +677,14 @@ impl Item {
             nullable: true,
             groups: 0..0,
             last: false,
+            newline: false,
         }
     }
 
     /// Python's `$`: at the end of the name or before its final newline,
     /// or under `m` before any newline. The regex crate's multiline `$`
     /// matches before every newline, which is Python's own only where
-    /// nothing after it reads a character, as the name must then end.
+    /// nothing after it can read that newline.
     fn dollar(flags: Flags) -> Self {
         Self {
             last: !flags.multiline,
@@ -650,7 +696,17 @@ impl Item {
         if flags.ignore_case && DOTTED_I.contains(&code) {
             return Self::other(class_source(false, vec![(code, code)], &[], flags));
         }
-        Self::other(char_source(code).unwrap_or_else(|| NOTHING.into()))
+        Self {
+            newline: code == u32::from(b'\n'),
+            ..Self::other(char_source(code).unwrap_or_else(|| NOTHING.into()))
+        }
+    }
+
+    fn dot(flags: Flags) -> Self {
+        Self {
+            newline: flags.dotall,
+            ..Self::other(".")
+        }
     }
 }
 
@@ -680,6 +736,11 @@ fn category(c: char, ascii: bool) -> String {
     format!("[{negate}{set}]")
 }
 
+/// Whether the category `\c` holds a newline.
+fn category_has_newline(c: char) -> bool {
+    matches!(c, 's' | 'D' | 'W')
+}
+
 enum Member {
     Char(u32),
     Category(char),
@@ -694,11 +755,13 @@ struct CaptureGroup {
 }
 
 /// Regex crate source for branches of a pattern, whether they can match
-/// nothing, and whether one holds a [`Item::dollar`].
+/// nothing, whether one holds a [`Item::dollar`], and whether one can read
+/// a newline.
 struct Branches {
     rust: String,
     nullable: bool,
     last: bool,
+    newline: bool,
 }
 
 struct Parser<'a> {
@@ -721,6 +784,7 @@ impl Parser<'_> {
             out.rust.push_str(&branch.rust);
             out.nullable |= branch.nullable;
             out.last |= branch.last;
+            out.newline |= branch.newline;
         }
         Ok(out)
     }
@@ -748,7 +812,7 @@ impl Parser<'_> {
                     Some((min, max)) => self.repeat(&mut items, min, max)?,
                     None => Item::literal('{'.into(), flags),
                 },
-                Tok::Char('.') => Item::other("."),
+                Tok::Char('.') => Item::dot(flags),
                 Tok::Char('(') => match self.group(flags)? {
                     Some(item) => item,
                     None => continue,
@@ -760,12 +824,13 @@ impl Parser<'_> {
             items.push(item);
         }
         let mut after = items.iter().skip_while(|item| !item.last).skip(1);
-        if after.any(|item| item.kind != Kind::Assertion) {
+        if after.any(|item| item.newline) {
             return Err(unsupported(DOLLAR_FOLLOWED));
         }
         Ok(Branches {
             nullable: items.iter().all(|item| item.nullable),
             last: items.iter().any(|item| item.last),
+            newline: items.iter().any(|item| item.newline),
             rust: items.into_iter().map(|item| item.rust).collect(),
         })
     }
@@ -831,7 +896,7 @@ impl Parser<'_> {
             ""
         };
         if max.is_none_or(|max| max > 1) {
-            if item.last {
+            if item.last && item.newline {
                 return Err(unsupported(DOLLAR_FOLLOWED));
             }
             for group in &mut self.groups[item.groups.clone()] {
@@ -846,6 +911,7 @@ impl Parser<'_> {
             nullable: min == 0 || item.nullable,
             groups: item.groups,
             last: item.last,
+            newline: item.newline,
         })
     }
 
@@ -860,9 +926,10 @@ impl Parser<'_> {
                     "\\{c} with Python's Unicode word characters ((?a:\\{c}) takes ASCII ones)"
                 )));
             }
-            'd' | 'D' | 's' | 'S' | 'w' | 'W' => {
-                Item::other(format!("(?-i:{})", category(c, flags.ascii)))
-            }
+            'd' | 'D' | 's' | 'S' | 'w' | 'W' => Item {
+                newline: category_has_newline(c),
+                ..Item::other(format!("(?-i:{})", category(c, flags.ascii)))
+            },
             '0' => {
                 let digits = self.src.take_while(2, |d| d.is_digit(8))?;
                 let digits: Vec<char> = digits.chars().collect();
@@ -982,12 +1049,14 @@ impl Parser<'_> {
             }
             ranges.push((lo, hi));
         }
-        Ok(Item::other(class_source(
-            negate,
-            ranges,
-            &categories,
-            flags,
-        )))
+        let has_newline = ranges
+            .iter()
+            .any(|&(lo, hi)| (lo..=hi).contains(&u32::from(b'\n')))
+            || categories.iter().copied().any(category_has_newline);
+        Ok(Item {
+            newline: has_newline != negate,
+            ..Item::other(class_source(negate, ranges, &categories, flags))
+        })
     }
 
     fn member(&mut self, tok: Tok) -> Result<Member, String> {
@@ -1080,6 +1149,7 @@ impl Parser<'_> {
             nullable: body.nullable,
             groups: first..self.groups.len(),
             last: body.last,
+            newline: body.newline,
             ..Item::other(format!("{open}{})", body.rust))
         }))
     }
@@ -1164,6 +1234,7 @@ impl Parser<'_> {
         inner.ignore_case = (outer.ignore_case || add.contains('i')) && !del.contains('i');
         inner.verbose = (outer.verbose || add.contains('x')) && !del.contains('x');
         inner.multiline = (outer.multiline || add.contains('m')) && !del.contains('m');
+        inner.dotall = (outer.dotall || add.contains('s')) && !del.contains('s');
         if add.contains('a') {
             inner.ascii = true;
         } else if add.contains('u') {

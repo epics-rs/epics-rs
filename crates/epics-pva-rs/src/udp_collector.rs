@@ -1350,8 +1350,8 @@ mod tests {
 
     /// A v6 collector takes no part in its port's v4: it binds beside a v4
     /// holder that shares nothing, and the v4 collector is still refused
-    /// there. Revert-verify: a dual-stack one is refused beside the hold on
-    /// Linux, and on Darwin and the BSDs lets the v4 bind through.
+    /// there. A dual-stack one would be refused beside the hold on Linux,
+    /// and on Darwin and the BSDs would let the v4 bind through.
     #[test]
     fn a_v6_collector_leaves_a_held_v4_port_held() {
         let held = named_port::HeldPort::closed_udp();

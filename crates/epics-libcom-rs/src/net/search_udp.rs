@@ -1764,8 +1764,6 @@ mod tests {
 
     /// A woken collector's waiting receive returns `Ok(None)` at once rather
     /// than at its next wake tick, and so does every later receive.
-    /// Revert-verify: without the woken check, the shut socket's empty read
-    /// is the error "recvmsg returned unsupported address family 0".
     #[test]
     fn a_woken_collector_receive_returns_none_at_once() {
         let collector =
@@ -1797,7 +1795,7 @@ mod tests {
     /// socket is not read before the wake that follows it, and a wake stays
     /// to be read until drained. On unix the stray's connected sender learns
     /// of the refusal, which orders it before the wake; Windows drops it
-    /// without a word. Revert-verify: unconnected, the stray reaches it.
+    /// without a word.
     #[test]
     fn only_its_own_wake_reaches_a_wake_socket() {
         let waker = WakeSocket::bind().expect("wake socket");
@@ -1886,8 +1884,7 @@ mod tests {
 
     /// A Ready-arm send that finds the send buffer full waits for room, as
     /// the Pump arm's blocking socket does, on each send path, and the burst
-    /// arrives whole. Revert-verify: a raw `send_to` on the Ready arm's
-    /// socket fails each send that finds the buffer full.
+    /// arrives whole.
     #[cfg(all(exec_backend, unix))]
     #[epics_macros_rs::epics_test]
     async fn a_ready_arm_send_waits_for_room_in_the_send_buffer() {

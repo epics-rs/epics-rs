@@ -92,7 +92,7 @@
 // RTEMS-EXEC-MODEL-ALLOW(10): checked - these run and pass in the exec-backend
 // suite.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -162,8 +162,8 @@ pub struct Stats {
     /// per periodic maintenance tick (cleanup / stats / heartbeat
     /// timers each call `record_loop`). Mirrors `gateServer::loopCount`.
     pub loop_count: AtomicU64,
-    /// Per-host connection set, kept behind a mutex for distinct counting.
-    per_host: Mutex<HashSet<String>>,
+    /// The circuits open from each downstream client host.
+    per_host: Mutex<HashMap<String, usize>>,
     /// Cumulative `pvExistTest` count (downstream search resolutions).
     /// C ca-gateway tracks this separately as `exist_count` and exposes
     /// it as the `existTestRate` stat (`gateServer.cc:1497,1991`); it is
@@ -216,7 +216,7 @@ impl Stats {
             post_event_count: AtomicU64::new(0),
             loop_count: AtomicU64::new(0),
             exist_count: AtomicU64::new(0),
-            per_host: Mutex::new(HashSet::new()),
+            per_host: Mutex::new(HashMap::new()),
             last_refresh: Mutex::new(Instant::now()),
             last_total_events: AtomicU64::new(0),
             last_exist_count: AtomicU64::new(0),
@@ -283,17 +283,29 @@ impl Stats {
         self.read_only_rejects.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Track a downstream client host (for per-host connection count).
+    /// Count a circuit opened from downstream client `host`.
     pub async fn record_host(&self, host: &str) {
-        self.per_host.lock().await.insert(host.to_string());
+        *self
+            .per_host
+            .lock()
+            .await
+            .entry(host.to_string())
+            .or_default() += 1;
     }
 
-    /// Forget a downstream client host (on disconnect).
+    /// Count a circuit from `host` closed, forgetting the host with its
+    /// last one.
     pub async fn forget_host(&self, host: &str) {
-        self.per_host.lock().await.remove(host);
+        let mut per_host = self.per_host.lock().await;
+        if let Some(open) = per_host.get_mut(host) {
+            *open -= 1;
+            if *open == 0 {
+                per_host.remove(host);
+            }
+        }
     }
 
-    /// Distinct downstream client host count.
+    /// Downstream client hosts with a circuit open.
     pub async fn host_count(&self) -> usize {
         self.per_host.lock().await.len()
     }
@@ -849,16 +861,19 @@ mod tests {
         assert_eq!(stats.exist_count.load(Ordering::Relaxed), 3);
     }
 
+    /// A host stays counted until the last of its circuits closes.
     #[tokio::test]
-    async fn host_tracking() {
+    async fn a_host_is_counted_until_its_last_circuit_closes() {
         let stats = Stats::new("g:".into());
         assert_eq!(stats.host_count().await, 0);
 
         stats.record_host("host1").await;
         stats.record_host("host2").await;
-        stats.record_host("host1").await; // duplicate
+        stats.record_host("host1").await;
         assert_eq!(stats.host_count().await, 2);
 
+        stats.forget_host("host1").await;
+        assert_eq!(stats.host_count().await, 2, "host1 has a circuit open");
         stats.forget_host("host1").await;
         assert_eq!(stats.host_count().await, 1);
     }

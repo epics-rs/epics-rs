@@ -888,6 +888,8 @@ pub(crate) struct ChannelLane {
     /// The newest generation whose events were sent, written under
     /// `pending`, which wakes the readers waiting for it.
     sent_generation: AtomicU64,
+    /// The updates its subscriptions' queues took, counted as each takes one.
+    arrivals: AtomicU64,
     /// The items past which a rights change merges and a connect drops the
     /// epochs nothing of which has run.
     capacity: usize,
@@ -1208,6 +1210,7 @@ impl ChannelLane {
             generation: AtomicU64::new(0),
             edge: AtomicU64::new(0),
             sent_generation: AtomicU64::new(0),
+            arrivals: AtomicU64::new(0),
             capacity,
             lane,
         });
@@ -1428,6 +1431,13 @@ impl ChannelLane {
     /// update read now is not handed over before it is sent.
     pub(crate) fn edge(&self) -> u64 {
         self.edge.load(Ordering::Acquire)
+    }
+
+    /// The place of an update a subscription's queue takes now, under that
+    /// queue's lock: one taken by another queue of the channel before it is
+    /// readable there by the time this one is readable here.
+    pub(crate) fn next_arrival(&self) -> u64 {
+        self.arrivals.fetch_add(1, Ordering::Relaxed)
     }
 
     /// The newest generation whose events were sent.

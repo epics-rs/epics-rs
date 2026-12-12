@@ -19,7 +19,7 @@
 //! - `pattern ALLOW [asg [asl]]` — allow access, optional access security group/level
 //! - `pattern DENY [FROM host1 host2 ...]` — deny access (optional host list)
 //! - `pattern ALIAS target [asg [asl]]` — alias to a different upstream PV.
-//!   Target may contain backreferences `\0`–`\9` to capture groups.
+//!   Target may name the pattern's groups, as its [`PatternSyntax`] spells them.
 //!
 //! ## Notes
 //!
@@ -54,8 +54,8 @@
 //!   gateway, whose pvlist files are p4p's. ca-gateway also gives it to an
 //!   ASL without an integer prefix, where p4p refuses the file.
 
-// RTEMS-EXEC-MODEL-ALLOW(11): checked - these run and pass in the exec-backend
-// suite.
+// RTEMS-EXEC-MODEL-ALLOW(12): checked - these run and pass in the exec-backend
+// suite, ca_drops_a_deny_from_host_that_is_not_utf8 among them.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
@@ -186,6 +186,18 @@ impl HostLookup {
         }
     }
 
+    /// The name the resolver reads in `host`. No resolver here takes one
+    /// that is not UTF-8, so such a host is [`Self::unresolved`], as a name
+    /// `aToIPAddr` cannot resolve is in C, and `None`.
+    fn name(self, host: &[u8]) -> BridgeResult<Option<String>> {
+        match std::str::from_utf8(host) {
+            Ok(name) => Ok(Some(name.to_owned())),
+            Err(_) => self
+                .unresolved(&String::from_utf8_lossy(host))
+                .map(|()| None),
+        }
+    }
+
     fn unresolved(self, host: &str) -> BridgeResult<()> {
         match self {
             Self::AToIpAddr => {
@@ -228,8 +240,9 @@ pub enum Text {
     /// `\n`, words lie between ASCII whitespace, a DENY's hosts between
     /// commas too, and a command is read ignoring the case of ASCII letters.
     Ascii,
-    /// p4p's `str.splitlines`, `strip`, `split` and `upper`: a line ends at
-    /// any Unicode line break, `\r\n` being one, words lie between Unicode
+    /// p4p's `open(.., 'r')`, `str.splitlines`, `strip`, `split` and
+    /// `upper`: the file is UTF-8 or refused, a line ends at any Unicode
+    /// line break, `\r\n` being one, words lie between Unicode
     /// whitespace, `\x1c`-`\x1f` included, a comma is part of a word, and a
     /// command is read in Unicode capitals, `alıas` and `aliaſ` being
     /// `ALIAS`.
@@ -237,7 +250,13 @@ pub enum Text {
 }
 
 impl Text {
-    fn lines(self, content: &[u8]) -> Vec<&[u8]> {
+    fn lines(self, content: &[u8]) -> BridgeResult<Vec<&[u8]>> {
+        if let (Self::Python, Err(e)) = (self, std::str::from_utf8(content)) {
+            return Err(BridgeError::GroupConfigError(format!(
+                "not UTF-8 from byte {}, as p4p reads the file",
+                e.valid_up_to()
+            )));
+        }
         let mut lines = Vec::new();
         let mut start = 0;
         for (at, c) in chars(content) {
@@ -252,7 +271,7 @@ impl Text {
             start = at + c.len_utf8();
         }
         lines.push(&content[start..]);
-        lines
+        Ok(lines)
     }
 
     fn ends_line(self, c: char) -> bool {
@@ -389,19 +408,9 @@ impl OrderLine {
     /// The order `line` sets, or `None` when it is not an ORDER line.
     fn read(self, line: &[u8], lineno: usize, text: Text) -> Option<BridgeResult<EvaluationOrder>> {
         match self {
-            // C ca-gateway does not special-case an "EVALUATION ORDER"
-            // prefix: it tokenizes every line uniformly into a pattern token
-            // + a command token, then matches the command with
-            // `strcasecmp(cmd,"ORDER")` (gateAs.cc:530-536,579). So the
-            // leading word ("EVALUATION") is just an ignored pattern token,
-            // the command and operands are matched case-insensitively, and
-            // the two operands are tokenized with `strtok(NULL,", \t\n")`
-            // (gateAs.cc:581-582) — comma and whitespace are interchangeable
-            // separators. Detecting the directive by "second token == ORDER"
-            // (rather than a literal uppercase prefix) reproduces that and
-            // keeps the requirement that a leading word precede ORDER, so
-            // `ORDER ALLOW DENY` is still a normal rule line (pattern
-            // "ORDER", keyword "ALLOW") exactly as in C.
+            // C reads every line as pattern then command, so ORDER is the
+            // second word, matched ignoring case (gateAs.cc:530-536, 579), and
+            // `ORDER ALLOW DENY` is a rule.
             Self::Either => {
                 let mut head = text.words(line);
                 head.next();
@@ -548,11 +557,12 @@ impl MalformedLine {
     }
 }
 
-/// An ALIAS target: its text and the parts its expansion is built from.
+/// An ALIAS target: its text and the parts its expansion is built from, or
+/// what p4p raises expanding it.
 #[derive(Debug, Clone)]
 pub struct AliasTarget {
     template: Vec<u8>,
-    parts: Vec<TemplatePart>,
+    parts: Result<Vec<TemplatePart>, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -569,9 +579,9 @@ impl AliasTarget {
         &self.template
     }
 
-    fn expand(&self, captures: &regex::bytes::Captures<'_>) -> Vec<u8> {
+    fn expand(&self, captures: &regex::bytes::Captures<'_>) -> Option<Vec<u8>> {
         let mut out = Vec::new();
-        for part in &self.parts {
+        for part in self.parts.as_ref().ok()? {
             match part {
                 TemplatePart::Literal(bytes) => out.extend_from_slice(bytes),
                 TemplatePart::Group(g) => {
@@ -581,7 +591,19 @@ impl AliasTarget {
                 }
             }
         }
-        out
+        Some(out)
+    }
+
+    /// Make the target raise `raised`, as p4p does expanding it, warning
+    /// once that the names its rule wins are refused.
+    fn raise(&mut self, lineno: usize, raised: String) {
+        tracing::warn!(
+            line = lineno,
+            "pvlist: ALIAS target '{}': {raised}; p4p raises expanding it, so each name \
+             this rule wins is refused",
+            String::from_utf8_lossy(&self.template)
+        );
+        self.parts = Err(raised);
     }
 }
 
@@ -634,6 +656,7 @@ impl PatternSyntax {
         pat: &[u8],
         lineno: usize,
         escapes: &mut CaGatewayEscapes,
+        pcre: &mut PcreReadings,
     ) -> BridgeResult<RulePattern> {
         let fail = |e: &str| {
             BridgeError::GroupConfigError(format!(
@@ -643,7 +666,7 @@ impl PatternSyntax {
         };
         match self {
             Self::GnuBre => {
-                let regex = build_pattern(pat, lineno)?;
+                let regex = build_pattern(pat, lineno, pcre)?;
                 Ok(RulePattern {
                     groups: regex.captures_len() - 1,
                     names: Vec::new(),
@@ -684,18 +707,25 @@ impl PatternSyntax {
         wrapper: usize,
         lineno: usize,
         escapes: &mut CaGatewayEscapes,
-    ) -> BridgeResult<(AliasTarget, Vec<String>)> {
+    ) -> BridgeResult<(AliasTarget, Option<Unsettled>)> {
         let fail = |e: &str| {
             BridgeError::GroupConfigError(format!(
                 "line {lineno}: ALIAS target '{}': {e}",
                 String::from_utf8_lossy(template)
             ))
         };
-        let (parts, borrowed) = match self {
-            Self::GnuBre => (gnu_bre_template(template), Vec::new()),
+        let mut target = AliasTarget {
+            template: template.to_vec(),
+            parts: Ok(Vec::new()),
+        };
+        let alias = match self {
+            Self::GnuBre => {
+                target.parts = Ok(gnu_bre_template(template));
+                return Ok((target, None));
+            }
             Self::PythonRe => {
                 let text = std::str::from_utf8(template).map_err(|_| fail("not UTF-8"))?;
-                let alias = python_re::alias(
+                python_re::alias(
                     text,
                     rule.groups,
                     &rule.names,
@@ -703,32 +733,44 @@ impl PatternSyntax {
                     wrapper,
                     escapes,
                 )
-                .map_err(|e| fail(&e))?;
-                (alias.parts, alias.borrowed)
+                .map_err(|e| fail(&e))?
             }
         };
-        let target = AliasTarget {
-            template: template.to_vec(),
-            parts,
-        };
-        Ok((target, borrowed))
+        match alias.parts {
+            Err(raised) => {
+                target.raise(lineno, raised);
+                Ok((target, None))
+            }
+            Ok(parts) => {
+                target.parts = Ok(parts);
+                match (alias.borrowed.is_empty(), alias.unreadable) {
+                    (false, unreadable) => {
+                        let names = alias.borrowed;
+                        Ok((target, Some(Unsettled { names, unreadable })))
+                    }
+                    (true, Some(why)) => Err(fail(&why)),
+                    (true, None) => Ok((target, None)),
+                }
+            }
+        }
     }
 }
 
-/// `\0`–`\9` are the match and its groups; any other byte, a backslash
-/// included, is itself.
+/// ca-gateway's `getRealName` (`gateAs.cc:127-167`): a backslash takes the
+/// byte after it, `\0`–`\9` being the match and its groups and any other
+/// byte itself, and a backslash ending the target ends it.
 fn gnu_bre_template(template: &[u8]) -> Vec<TemplatePart> {
     let mut parts = TemplateParts::default();
-    let mut i = 0;
-    while i < template.len() {
-        if template[i] == b'\\'
-            && let Some(d) = template.get(i + 1).filter(|d| d.is_ascii_digit())
-        {
-            parts.group(usize::from(d - b'0'));
-            i += 2;
-        } else {
-            parts.byte(template[i]);
-            i += 1;
+    let mut bytes = template.iter().copied();
+    while let Some(b) = bytes.next() {
+        if b != b'\\' {
+            parts.byte(b);
+            continue;
+        }
+        match bytes.next() {
+            Some(d @ b'0'..=b'9') => parts.group(usize::from(d - b'0')),
+            Some(escaped) => parts.byte(escaped),
+            None => break,
         }
     }
     parts.finish()
@@ -741,7 +783,7 @@ pub enum PvListEntry {
     /// `pattern ALLOW [asg [asl]]`
     Allow {
         pattern: Regex,
-        asg: Option<String>,
+        asg: Option<Vec<u8>>,
         asl: i32,
     },
     /// `pattern DENY [FROM host ...]`
@@ -753,7 +795,7 @@ pub enum PvListEntry {
     Alias {
         pattern: Regex,
         target: AliasTarget,
-        asg: Option<String>,
+        asg: Option<Vec<u8>>,
         asl: i32,
     },
 }
@@ -791,6 +833,8 @@ impl PvListEntry {
         matches!(self, Self::Allow { .. } | Self::Alias { .. })
     }
 
+    /// What this rule grants `name`: `None` for a name its pattern does not
+    /// match, and for one whose ALIAS target p4p raises expanding.
     fn grant(&self, name: &[u8]) -> Option<PvListMatch> {
         match self {
             Self::Allow { pattern, asg, asl } => pattern.is_match(name).then(|| PvListMatch {
@@ -804,12 +848,15 @@ impl PvListEntry {
                 target,
                 asg,
                 asl,
-            } => pattern.captures(name).map(|captures| PvListMatch {
-                resolved_name: target.expand(&captures).into(),
-                asg: asg.clone(),
-                asl: *asl,
-                is_alias: true,
-            }),
+            } => {
+                let captures = pattern.captures(name)?;
+                Some(PvListMatch {
+                    resolved_name: target.expand(&captures)?.into(),
+                    asg: asg.clone(),
+                    asl: *asl,
+                    is_alias: true,
+                })
+            }
             Self::Deny { .. } => None,
         }
     }
@@ -996,7 +1043,7 @@ pub struct PvListMatch {
     /// Equal to the input name unless an `ALIAS` rule matched.
     pub resolved_name: RecordName,
     /// Access security group (from rule), if specified.
-    pub asg: Option<String>,
+    pub asg: Option<Vec<u8>>,
     /// Access security level of the rule.
     pub asl: i32,
     /// Whether this came from an Alias rule.
@@ -1046,7 +1093,7 @@ impl NameDecision {
 
     fn bytes(&self, name: &[u8]) -> usize {
         let admitted = self.admitted.as_ref().map_or(0, |m| {
-            m.resolved_name.len() + m.asg.as_ref().map_or(0, String::len)
+            m.resolved_name.len() + m.asg.as_ref().map_or(0, Vec::len)
         });
         let denied_from: usize = self.denied_from.iter().map(String::len).sum();
         std::mem::size_of::<(Box<[u8]>, Self)>() + name.len() + admitted + denied_from
@@ -1380,10 +1427,8 @@ impl PvList {
         {
             return None;
         }
-        let granted = self
-            .grants
-            .matching(&self.entries, name)
-            .find_map(|rule| self.entries[rule].grant(name))?;
+        let rule = self.grants.matching(&self.entries, name).next()?;
+        let granted = self.entries[rule].grant(name)?;
         self.syntax
             .empty_upstream
             .serves(&granted.resolved_name)
@@ -1443,7 +1488,7 @@ pub fn parse_pvlist(content: impl AsRef<[u8]>, syntax: PvListSyntax) -> BridgeRe
     // line is bytes.
     let mut lines: Vec<(usize, &[u8])> = syntax
         .text
-        .lines(syntax.empty_file.text(content.as_ref()))
+        .lines(syntax.empty_file.text(content.as_ref()))?
         .into_iter()
         .enumerate()
         .collect();
@@ -1495,10 +1540,10 @@ pub fn parse_pvlist(content: impl AsRef<[u8]>, syntax: PvListSyntax) -> BridgeRe
             )?,
         }
     }
+    joins.settle(&mut entries)?;
     if bottom_up {
         entries.reverse();
     }
-    joins.refusal()?;
 
     Ok(PvList::from_rules(order, entries, syntax, joins.denies))
 }
@@ -1511,31 +1556,56 @@ struct Joins {
     grants: Joined,
     denies: Vec<DenyPattern>,
     borrowed: Vec<Borrowed>,
+    /// The rules joined so far, so the index of the next in parse order.
+    rules: usize,
 }
 
+/// An ALIAS target taking group names from other grants: its rule's index
+/// in parse order, and what [`Joins::settle`] decides once every grant is
+/// read.
 struct Borrowed {
     lineno: usize,
-    template: Vec<u8>,
-    name: String,
+    rule: usize,
+    unsettled: Unsettled,
+}
+
+/// The group names a target takes from other grants, and a construct in it
+/// the regex crate cannot expand as p4p does, which refuses the file unless
+/// a name no grant defines makes the target raise.
+struct Unsettled {
+    names: Vec<String>,
+    unreadable: Option<String>,
 }
 
 impl Joins {
-    fn refusal(&self) -> BridgeResult<()> {
+    /// Refuse what p4p's joined patterns refuse, and settle each target
+    /// borrowing group names in `entries`, in parse order.
+    fn settle(&self, entries: &mut [PvListEntry]) -> BridgeResult<()> {
         python_re::join_denies(&self.denies, &HashMap::new())
             .and_then(|()| self.grants.refusal())
             .map_err(BridgeError::GroupConfigError)?;
-        match self.borrowed.iter().find(|b| !self.grants.defines(&b.name)) {
-            Some(b) => Err(BridgeError::GroupConfigError(format!(
-                "line {}: ALIAS target '{}': unknown group name '{}'",
-                b.lineno,
-                String::from_utf8_lossy(&b.template),
-                b.name
-            ))),
-            None => Ok(()),
+        for b in &self.borrowed {
+            let PvListEntry::Alias { target, .. } = &mut entries[b.rule] else {
+                continue;
+            };
+            let unknown = b.unsettled.names.iter().find(|n| !self.grants.defines(n));
+            match (unknown, &b.unsettled.unreadable) {
+                (Some(name), _) => target.raise(b.lineno, format!("unknown group name '{name}'")),
+                (None, Some(why)) => {
+                    return Err(BridgeError::GroupConfigError(format!(
+                        "line {}: ALIAS target '{}': {why}",
+                        b.lineno,
+                        String::from_utf8_lossy(&target.template),
+                    )));
+                }
+                (None, None) => {}
+            }
         }
+        Ok(())
     }
 
     fn join(&mut self, entry: &PvListEntry, text: &[u8], pattern: &RulePattern) {
+        self.rules += 1;
         match entry {
             PvListEntry::Deny { from_hosts, .. } if pattern.groups > 0 => {
                 self.denies.push(DenyPattern::new(
@@ -1559,17 +1629,6 @@ pub fn parse_pvlist_file(path: &Path, syntax: PvListSyntax) -> BridgeResult<PvLi
     parse_pvlist(&content, syntax)
 }
 
-/// A token the gateway keeps as text (a host or an access-security group
-/// name); the line is skipped when it is not UTF-8.
-fn text_token(token: &[u8], what: &str, lineno: usize) -> BridgeResult<String> {
-    String::from_utf8(token.to_vec()).map_err(|_| {
-        BridgeError::GroupConfigError(format!(
-            "line {lineno}: {what} '{}' is not UTF-8",
-            String::from_utf8_lossy(token)
-        ))
-    })
-}
-
 fn parse_rule_line(
     line: &[u8],
     lineno: usize,
@@ -1577,8 +1636,9 @@ fn parse_rule_line(
     joins: &mut Joins,
 ) -> BridgeResult<PvListEntry> {
     let mut escapes = CaGatewayEscapes::default();
-    let rule = parse_rule(line, lineno, syntax, &mut escapes, joins);
-    if let Some(warning) = escapes.warning() {
+    let mut pcre = PcreReadings::default();
+    let rule = parse_rule(line, lineno, syntax, &mut escapes, &mut pcre, joins);
+    for warning in [escapes.warning(), pcre.warning()].into_iter().flatten() {
         tracing::warn!(
             line = lineno,
             text = %String::from_utf8_lossy(line),
@@ -1593,6 +1653,7 @@ fn parse_rule(
     lineno: usize,
     syntax: PvListSyntax,
     escapes: &mut CaGatewayEscapes,
+    pcre: &mut PcreReadings,
     joins: &mut Joins,
 ) -> BridgeResult<PvListEntry> {
     let mut tokens = syntax.text.words(line);
@@ -1604,7 +1665,9 @@ fn parse_rule(
         .next()
         .ok_or_else(|| BridgeError::GroupConfigError(format!("line {lineno}: missing keyword")))?;
 
-    let pattern = syntax.patterns.compile(pattern_str, lineno, escapes)?;
+    let pattern = syntax
+        .patterns
+        .compile(pattern_str, lineno, escapes, pcre)?;
 
     let entry = match syntax.text.upper(keyword).as_slice() {
         // C ca-gateway (gateAs.cc:617-621) treats ALLOW, ALIAS, PATTERN and
@@ -1619,30 +1682,12 @@ fn parse_rule(
             PvListEntry::Allow { pattern, asg, asl }
         }
         b"DENY" => {
-            // `pattern DENY [FROM] [host ...]`. C ca-gateway (gateAs.cc:539-552,
-            // USE_DENYFROM branch):
-            //
-            //   if((hname=strtok(NULL,", \t\n")) && strcasecmp(hname,"FROM")==0)
-            //       hname=strtok(NULL,", \t\n");
-            //   if(hname) { do { ... } while((hname=strtok(NULL,", \t\n"))); }
-            //   else { /* global deny */ }
-            //
-            // Two C behaviors this reproduces:
-            //
-            // - `FROM` is OPTIONAL. The first token after DENY is consumed as
-            //   the `FROM` keyword ONLY when it matches case-insensitively;
-            //   otherwise it is the first host. So `PV.* DENY h1 h2` is a
-            //   host-scoped deny exactly like `PV.* DENY FROM h1 h2`. The old
-            //   code rejected the whole pvlist when `FROM` was omitted.
-            // - Hosts are tokenized with `strtok(NULL,", \t\n")`, so comma is a
-            //   delimiter just like whitespace; `h1,h2` is two hosts.
-            //   `split_whitespace` only split on whitespace, so each remaining
-            //   token is further split on commas with empties dropped, giving
-            //   `h1,h2`, `h1, h2`, and `h1 ,h2` the same host set.
-            //
-            // A bare `DENY` (no hosts) stays a global deny. Hosts are stored
-            // verbatim here; PvList::resolve_hosts() converts hostnames to IP
-            // strings at load time, mirroring C aToIPAddr (gateAs.cc:488-506).
+            // `pattern DENY [FROM] [host ...]`: in both gateways the word after
+            // DENY is `FROM` only when it reads so ignoring case
+            // (gateAs.cc:539-552, p4p's `parts[0].upper()`), else the first
+            // host, and `Text::hosts` splits hosts. No host is a global deny. A
+            // host is kept as written, less one `HostLookup::name` finds no
+            // name in, until `PvList::resolve_hosts` resolves it.
             let mut hosts = tokens.flat_map(|t| syntax.text.hosts(t)).peekable();
             if hosts
                 .peek()
@@ -1650,9 +1695,10 @@ fn parse_rule(
             {
                 hosts.next();
             }
-            let from_hosts = hosts
-                .map(|h| text_token(h, "DENY FROM host", lineno))
-                .collect::<BridgeResult<Vec<String>>>()?;
+            let mut from_hosts = Vec::new();
+            for host in hosts {
+                from_hosts.extend(syntax.host_lookup.name(host)?);
+            }
             PvListEntry::Deny {
                 pattern: pattern.regex.clone(),
                 from_hosts,
@@ -1665,17 +1711,15 @@ fn parse_rule(
                 ))
             })?;
             let wrapper = joins.grants.next_group();
-            let (target, borrowed) = syntax
+            let (target, unsettled) = syntax
                 .patterns
                 .alias_target(target, &pattern, wrapper, lineno, escapes)?;
             let (asg, asl) = parse_asg_asl(&mut tokens, lineno, syntax)?;
-            joins
-                .borrowed
-                .extend(borrowed.into_iter().map(|name| Borrowed {
-                    lineno,
-                    template: target.template().to_vec(),
-                    name,
-                }));
+            joins.borrowed.extend(unsettled.map(|unsettled| Borrowed {
+                lineno,
+                rule: joins.rules,
+                unsettled,
+            }));
             PvListEntry::Alias {
                 pattern: pattern.regex.clone(),
                 target,
@@ -1772,11 +1816,8 @@ fn parse_asg_asl<'a>(
     tokens: &mut impl Iterator<Item = &'a [u8]>,
     lineno: usize,
     syntax: PvListSyntax,
-) -> BridgeResult<(Option<String>, i32)> {
-    let asg = tokens
-        .next()
-        .map(|t| text_token(t, "access security group", lineno))
-        .transpose()?;
+) -> BridgeResult<(Option<Vec<u8>>, i32)> {
+    let asg = tokens.next().map(<[u8]>::to_vec);
     let asl = match asg.is_some().then(|| tokens.next()).flatten() {
         Some(word) => syntax.asl_word.read(word, lineno, syntax.default_asl)?,
         None => syntax.default_asl,
@@ -1784,7 +1825,7 @@ fn parse_asg_asl<'a>(
     Ok((asg, asl))
 }
 
-fn build_pattern(pat: &[u8], lineno: usize) -> BridgeResult<Regex> {
+fn build_pattern(pat: &[u8], lineno: usize, pcre: &mut PcreReadings) -> BridgeResult<Regex> {
     let shown = String::from_utf8_lossy(pat);
     // C ca-gateway's DEFAULT build compiles `.pvlist` patterns as GNU basic
     // regular expressions: configure/CONFIG_SITE leaves USE_PCRE commented out
@@ -1803,7 +1844,7 @@ fn build_pattern(pat: &[u8], lineno: usize) -> BridgeResult<Regex> {
     // Translate GNU/BRE → Rust at this single compile boundary (the one owner
     // of "pattern string -> Regex") so capture-group numbering lines up with
     // the `\1`..`\9` template expansion in `gnu_bre_template` by construction.
-    let translated = translate_gnu_bre_to_rust(pat).map_err(|e| {
+    let translated = translate_gnu_bre_to_rust(pat, pcre).map_err(|e| {
         BridgeError::GroupConfigError(format!("line {lineno}: pvlist pattern '{shown}': {e}"))
     })?;
     // Anchor the pattern to match the full PV name (C++ ca-gateway behavior:
@@ -1832,165 +1873,358 @@ fn compile_rule(source: &str) -> Result<Regex, regex::Error> {
     regex::bytes::RegexBuilder::new(source).build()
 }
 
-/// Translate a GNU basic-regular-expression (`re_syntax_options == 0`) pattern
-/// — ca-gateway's default `.pvlist` dialect — into the equivalent Rust `regex`
-/// (ERE/RE2) source.
+/// Translate a pattern in ca-gateway's dialect, GNU `re_compile_pattern`
+/// under the default `re_syntax_options` of 0, into regex crate source.
 ///
-/// Only the metacharacters whose meaning is INVERTED between the two dialects
-/// are rewritten; `*`, `+`, `?`, `.`, `^`, `$`, `\.`, `\*` and other escapes
-/// already mean the same thing in both and pass through verbatim:
-///
-/// - `\(` → `(`, `\)` → `)` (BRE group → RE2 group)
-/// - bare `(` → `\(`, `)` → `\)` (BRE literal paren → RE2 literal)
-/// - `\|` → `|` (BRE alternation → RE2 alternation)
-/// - bare `|` → `\|` (BRE literal bar → RE2 literal)
-/// - `{`, `}`, `\{`, `\}` → `\{`, `\}` (GNU syntax-0 has RE_INTERVALS off, so
-///   every brace form is literal; RE2 treats bare `{` as an interval, so it
-///   must be escaped to stay literal)
-///
-/// Inside a `[...]` bracket expression none of those inversions apply (parens,
-/// braces and bars are literal in both dialects), but GNU treats a backslash as
-/// an ordinary character there (RE_BACKSLASH_ESCAPE_IN_LISTS is off) while RE2
-/// treats it as an escape — so a literal `\` inside a list is emitted as `\\`.
-/// POSIX classes `[[:alpha:]]` are recognized so their inner `]` does not close
-/// the list early.
-///
-/// A `\1`..`\9` back-reference inside the *pattern* (a GNU feature RE2 cannot
-/// represent) is rejected with a clear diagnostic rather than silently
-/// mis-compiled. Alias-target backreferences are unaffected — those are
-/// expanded by [`AliasTarget`], not by the regex engine.
-fn translate_gnu_bre_to_rust(pat: &[u8]) -> Result<String, String> {
-    let bytes = pat;
+/// There `\(` `\)` group and `\|` alternates, while `(` `)` `|` `{` `}`,
+/// `\{` `\}`, `\+` and `\?` are the characters themselves. `*`, `+` and `?`
+/// repeat, except first in the pattern, a group or an alternative, or after
+/// an anchor, where each is the character. `^` anchors only first there and
+/// `$` only last, each also at a newline, as `re_compile_pattern` sets
+/// `newline_anchor`. GNU's escapes are `\w` `\W` `\s` `\S` and the anchors
+/// `\b` `\B` `\<` `\>` `` \` `` `\'`; any other escaped character is the
+/// character, so `\d` is `d`. A bracket is a set of bytes
+/// ([`translate_bracket_expr`]), and a repeat of a repeat repeats it whole.
+/// A `\)` closing no group is refused, and so is a `\1`–`\9`
+/// back-reference, which has no regex crate equivalent.
+fn translate_gnu_bre_to_rust(pat: &[u8], pcre: &mut PcreReadings) -> Result<String, String> {
     let mut out = String::with_capacity(pat.len() + 8);
+    let mut open = Vec::new();
+    let mut prev = BreToken::Start;
     let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        match c {
-            b'\\' => {
-                if i + 1 >= bytes.len() {
-                    // Trailing backslash: GNU errors; emit a literal backslash
-                    // so RE2 does not choke on a dangling escape.
-                    out.push_str("\\\\");
-                    i += 1;
-                    continue;
-                }
-                let n = bytes[i + 1];
-                match n {
-                    b'(' => out.push('('),
-                    b')' => out.push(')'),
-                    b'|' => out.push('|'),
-                    b'{' => out.push_str("\\{"),
-                    b'}' => out.push_str("\\}"),
+    while i < pat.len() {
+        let (c, at) = (pat[i], out.len());
+        i += 1;
+        prev = match (c, prev) {
+            (b'\\', _) => {
+                let escaped = *pat.get(i).ok_or("trailing backslash")?;
+                i += 1;
+                match escaped {
+                    b'(' => {
+                        open.push(at);
+                        out.push('(');
+                        BreToken::Start
+                    }
+                    b'|' => {
+                        out.push('|');
+                        BreToken::Start
+                    }
+                    b')' => {
+                        let group = open.pop().ok_or("unmatched \\)")?;
+                        out.push(')');
+                        BreToken::Atom(group)
+                    }
                     b'1'..=b'9' => {
                         return Err(format!(
                             "GNU back-reference '\\{}' in a pattern is unsupported by the Rust \
                              regex engine; rewrite the rule without an in-pattern backreference \
                              (alias-target backreferences in the ALIAS target are still supported)",
-                            n as char
+                            char::from(escaped)
                         ));
                     }
-                    // Every other escape (\., \*, \\, \w, \s, …) means the same
-                    // in both dialects — copy it through unchanged.
-                    // An escaped non-ASCII byte is that byte.
-                    other if !other.is_ascii() => push_byte(&mut out, other),
-                    other => {
+                    b'w' | b'W' | b's' | b'S' => {
                         out.push('\\');
-                        out.push(other as char);
+                        out.push(char::from(escaped));
+                        BreToken::Atom(at)
+                    }
+                    b'`' => {
+                        out.push_str(r"\A");
+                        BreToken::Anchor
+                    }
+                    b'\'' => {
+                        out.push_str(r"\z");
+                        BreToken::Anchor
+                    }
+                    b'b' | b'B' | b'<' | b'>' => {
+                        out.push('\\');
+                        out.push(char::from(escaped));
+                        BreToken::Anchor
+                    }
+                    other => {
+                        if PCRE_ESCAPES.contains(&other) {
+                            pcre.note(format!("\\{}", char::from(other)));
+                        }
+                        push_literal(&mut out, other);
+                        BreToken::Atom(at)
                     }
                 }
-                i += 2;
             }
-            b'(' => {
-                out.push_str("\\(");
-                i += 1;
+            (b'*' | b'+' | b'?', BreToken::Start | BreToken::Anchor) => {
+                pcre.note(format!("a leading {}", char::from(c)));
+                push_literal(&mut out, c);
+                BreToken::Atom(at)
             }
-            b')' => {
-                out.push_str("\\)");
-                i += 1;
+            (b'*' | b'+' | b'?', BreToken::Atom(atom)) => {
+                out.push(char::from(c));
+                BreToken::Repeated(atom)
             }
-            b'|' => {
-                out.push_str("\\|");
-                i += 1;
+            (b'*' | b'+' | b'?', BreToken::Repeated(atom)) => {
+                out.insert_str(atom, "(?:");
+                out.push(')');
+                out.push(char::from(c));
+                BreToken::Repeated(atom)
             }
-            b'{' => {
-                out.push_str("\\{");
-                i += 1;
+            (b'^', BreToken::Start) => {
+                out.push_str("(?m:^)");
+                BreToken::Anchor
             }
-            b'}' => {
-                out.push_str("\\}");
-                i += 1;
+            (b'$', _) if ends_expression(&pat[i..]) => {
+                out.push_str("(?m:$)");
+                BreToken::Anchor
             }
-            b'[' => {
-                i = translate_bracket_expr(bytes, i, &mut out);
+            (b'^' | b'$', _) => {
+                pcre.note(match c {
+                    b'^' => "^ past the start",
+                    _ => "$ before the end",
+                });
+                push_literal(&mut out, c);
+                BreToken::Atom(at)
             }
-            _ => {
-                push_byte(&mut out, c);
-                i += 1;
+            (b'.', _) => {
+                out.push('.');
+                BreToken::Atom(at)
             }
-        }
+            (b'[', _) => {
+                i = translate_bracket_expr(pat, i, &mut out, pcre)?;
+                BreToken::Atom(at)
+            }
+            (other, _) => {
+                match other {
+                    b'(' if pat.get(i) == Some(&b'?') => pcre.note("(?"),
+                    b'(' | b')' | b'|' => pcre.note(char::from(other)),
+                    b'{' => {
+                        if let Some(count) = pcre_count(&pat[i..]) {
+                            pcre.note(format!("{{{}", String::from_utf8_lossy(count)));
+                        }
+                    }
+                    _ => {}
+                }
+                push_literal(&mut out, other);
+                BreToken::Atom(at)
+            }
+        };
+    }
+    if !open.is_empty() {
+        return Err("unmatched \\(".into());
     }
     Ok(out)
 }
 
-/// Copy a `[...]` bracket expression starting at `bytes[start] == b'['`,
-/// applying the GNU→RE2 list rules (literal `\` → `\\`, POSIX-class passthrough,
-/// leading `^`/`]` handling). Returns the index just past the closing `]`, or
-/// past the unterminated tail (so the surrounding `Regex::new` reports the
-/// missing-bracket error, matching GNU's own compile failure).
-fn translate_bracket_expr(bytes: &[u8], start: usize, out: &mut String) -> usize {
-    out.push('[');
-    let mut i = start + 1;
-    // Optional negation.
-    if i < bytes.len() && bytes[i] == b'^' {
-        out.push('^');
-        i += 1;
-    }
-    // A `]` immediately here is a literal member, not the terminator.
-    if i < bytes.len() && bytes[i] == b']' {
-        out.push(']');
-        i += 1;
-    }
-    while i < bytes.len() {
-        match bytes[i] {
-            b']' => {
-                out.push(']');
-                return i + 1;
-            }
-            b'[' if i + 1 < bytes.len() && bytes[i + 1] == b':' => {
-                // POSIX class [:name:] — copy through to the closing ":]".
-                out.push_str("[:");
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b':' && bytes[i + 1] == b']') {
-                    push_byte(out, bytes[i]);
-                    i += 1;
-                }
-                if i + 1 < bytes.len() {
-                    out.push_str(":]");
-                    i += 2;
-                }
-            }
-            b'\\' => {
-                // GNU: backslash is an ordinary list member. RE2: it escapes,
-                // so emit a literal backslash as `\\`.
-                out.push_str("\\\\");
-                i += 1;
-            }
-            other => {
-                push_byte(out, other);
-                i += 1;
-            }
-        }
-    }
-    i
+/// The last token [`translate_gnu_bre_to_rust`] read, which decides what a
+/// repeat operator or `^` after it is.
+#[derive(Clone, Copy)]
+enum BreToken {
+    /// The start of the pattern, a group or an alternative.
+    Start,
+    Anchor,
+    /// An atom, at this offset of the regex source.
+    Atom(usize),
+    /// A repeat of the atom at this offset, which a further repeat repeats
+    /// whole, as the regex crate would read `+?` as a lazy `+`.
+    Repeated(usize),
 }
 
-/// A pattern byte in the regex source: a non-ASCII byte is spelled `\xHH`,
-/// which the non-Unicode engine matches as that one byte.
-fn push_byte(out: &mut String, b: u8) {
-    if b.is_ascii() {
-        out.push(b as char);
+/// The constructs a ca-gateway pattern spells that GNU regex, which the
+/// default build compiles it with (`gateAs.cc:236`), reads as characters,
+/// and a ca-gateway built with `USE_PCRE` reads as an operator, an escape
+/// or an error: each once, in the order written. GNU's own operators
+/// (`\(` `\)` `\|` `\<` `\>`), which every pvlist in that dialect spells,
+/// are left out, as are `\w` `\W` `\s` `\S` `\b` `\B`, which PCRE reads alike.
+#[derive(Default)]
+struct PcreReadings(Vec<String>);
+
+impl PcreReadings {
+    fn note(&mut self, spelled: impl Into<String>) {
+        let spelled = spelled.into();
+        if !self.0.contains(&spelled) {
+            self.0.push(spelled);
+        }
+    }
+
+    fn warning(&self) -> Option<String> {
+        (!self.0.is_empty()).then(|| {
+            format!(
+                "the pattern reads {} as ca-gateway's default build (GNU regex) does; a \
+                 ca-gateway built with USE_PCRE reads them differently",
+                self.0.join(", ")
+            )
+        })
+    }
+}
+
+/// The letters and digit PCRE gives an escaped meaning that GNU regex reads
+/// as the character itself.
+const PCRE_ESCAPES: &[u8] = b"aAcCdDeEfgGhHkKlLnNopPQrRtuUvVxXzZ0";
+
+/// A PCRE count after `{`, `rest` following it: `{n}`, `{n,}` or `{n,m}`.
+fn pcre_count(rest: &[u8]) -> Option<&[u8]> {
+    let digits = |from: usize| {
+        rest[from..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count()
+    };
+    let mut end = digits(0);
+    if end == 0 {
+        return None;
+    }
+    if rest.get(end) == Some(&b',') {
+        end += 1 + digits(end + 1);
+    }
+    (rest.get(end) == Some(&b'}')).then(|| &rest[..=end])
+}
+
+/// Note a bracket member at `member` that PCRE reads otherwise: a
+/// backslash, which escapes there, and `[:class:]`, `[.c.]` or `[=c=]`.
+fn note_bracket_pcre(member: &[u8], pcre: &mut PcreReadings) {
+    match member {
+        [b'\\', ..] => pcre.note("\\ in a bracket"),
+        [b'[', open @ (b':' | b'.' | b'='), rest @ ..] => {
+            let end = rest
+                .windows(2)
+                .position(|w| w == [*open, b']'])
+                .map_or(rest.len(), |at| at + 2);
+            pcre.note(format!(
+                "[{}{}",
+                char::from(*open),
+                String::from_utf8_lossy(&rest[..end])
+            ));
+        }
+        _ => {}
+    }
+}
+
+/// Whether `rest` follows the last character of the pattern, a group or an
+/// alternative.
+fn ends_expression(rest: &[u8]) -> bool {
+    rest.is_empty() || rest.starts_with(br"\)") || rest.starts_with(br"\|")
+}
+
+/// A GNU bracket expression, `bytes[start]` just past its `[`, as a class of
+/// the bytes it matches; the index past its `]`. Its members are bytes,
+/// ranges of them in byte order (empty when reversed), and `[.c.]` or
+/// `[=c=]` naming the byte `c` ([`BracketMember`]); a backslash is a member, and `[:` is no
+/// class, as `RE_CHAR_CLASSES` is off. `^` first negates it, newline
+/// included, a `]` first is a member, and a `-` is one only first, last or
+/// ending a range.
+fn translate_bracket_expr(
+    bytes: &[u8],
+    start: usize,
+    out: &mut String,
+    pcre: &mut PcreReadings,
+) -> Result<usize, String> {
+    let mut i = start;
+    let negate = bytes.get(i) == Some(&b'^');
+    if negate {
+        i += 1;
+    }
+    let mut members = [negate; 256];
+    let mut first = true;
+    loop {
+        match (bytes.get(i), bytes.get(i + 1)) {
+            (None, _) => return Err("unmatched [".into()),
+            (Some(b']'), _) if !first => break,
+            (Some(b'-'), Some(next)) if !first && *next != b']' => {
+                return Err("invalid range end".into());
+            }
+            _ => first = false,
+        }
+        note_bracket_pcre(&bytes[i..], pcre);
+        let (lo, next) = bracket_member(bytes, i)?;
+        i = next;
+        let hi = match bytes.get(i..i + 2) {
+            Some([b'-', end]) if *end != b']' => {
+                note_bracket_pcre(&bytes[i + 1..], pcre);
+                let (hi, next) = bracket_member(bytes, i + 1)?;
+                if lo.equivalence || hi.equivalence {
+                    return Err("invalid range end".into());
+                }
+                i = next;
+                hi
+            }
+            _ => lo,
+        };
+        let (lo, hi) = (lo.byte, hi.byte);
+        for b in lo..=hi {
+            members[usize::from(b)] = !negate;
+        }
+    }
+    let mut class = String::new();
+    let mut b = 0;
+    while b < members.len() {
+        if !members[b] {
+            b += 1;
+            continue;
+        }
+        let lo = b;
+        while b < members.len() && members[b] {
+            b += 1;
+        }
+        push_class_byte(&mut class, lo);
+        if b - 1 > lo {
+            class.push('-');
+            push_class_byte(&mut class, b - 1);
+        }
+    }
+    if class.is_empty() {
+        out.push_str(r"[^\x00-\xFF]");
     } else {
-        out.push_str(&format!("\\x{b:02X}"));
+        out.push('[');
+        out.push_str(&class);
+        out.push(']');
+    }
+    Ok(i + 1)
+}
+
+/// A bracket member: a byte, which `[.c.]` names too, or an equivalence
+/// class `[=c=]`, which holds the one byte `c` but ends no range.
+#[derive(Clone, Copy)]
+struct BracketMember {
+    byte: u8,
+    equivalence: bool,
+}
+
+/// The bracket member at `bytes[i]`, and the index past it.
+fn bracket_member(bytes: &[u8], i: usize) -> Result<(BracketMember, usize), String> {
+    match (bytes.get(i..i + 2), bytes.get(i + 2..i + 5)) {
+        (Some([b'[', open @ (b'.' | b'=')]), named) => match named {
+            Some([c, close, b']']) if close == open => {
+                let member = BracketMember {
+                    byte: *c,
+                    equivalence: *open == b'=',
+                };
+                Ok((member, i + 5))
+            }
+            _ => Err("invalid collation character".into()),
+        },
+        _ => {
+            let member = BracketMember {
+                byte: bytes[i],
+                equivalence: false,
+            };
+            Ok((member, i + 1))
+        }
+    }
+}
+
+fn push_class_byte(class: &mut String, b: usize) {
+    match u8::try_from(b) {
+        Ok(b) if b.is_ascii_alphanumeric() => class.push(char::from(b)),
+        _ => class.push_str(&format!("\\x{b:02X}")),
+    }
+}
+
+/// A pattern byte matched as itself: a regex crate metacharacter escaped,
+/// and a byte that is not printable ASCII spelled `\xHH`, which the
+/// non-Unicode engine matches as that one byte.
+fn push_literal(out: &mut String, b: u8) {
+    match char::from(b) {
+        c if c.is_ascii_graphic() && regex_syntax::is_meta_character(c) => {
+            out.push('\\');
+            out.push(c);
+        }
+        c if c.is_ascii_graphic() => out.push(c),
+        _ => out.push_str(&format!("\\x{b:02X}")),
     }
 }
 
@@ -2117,7 +2351,7 @@ mod tests {
         assert_eq!(list.entries.len(), 2);
         assert!(matches!(
             &list.entries[0],
-            PvListEntry::Allow { asg: Some(asg), .. } if asg == "#G"
+            PvListEntry::Allow { asg: Some(asg), .. } if asg == b"#G"
         ));
         assert_eq!(served(&list, "A#"), Some(b"A#".to_vec()));
         assert_eq!(served(&list, "A"), None);
@@ -2245,7 +2479,7 @@ mod tests {
                     H ALLOW\u{1e}I ALLOW\u{85}J ALLOW\rK ALLOW\r\nL ALLOW\n";
         let list = parse_p4p(text).unwrap();
         let a = list.match_name("A").unwrap();
-        assert_eq!((a.asg.as_deref(), a.asl), (Some("G"), 2));
+        assert_eq!((a.asg.as_deref(), a.asl), (Some(b"G".as_slice()), 2));
         for name in ["C", "D", "E", "F", "G", "H", "I", "J", "K", "L"] {
             assert_eq!(
                 served(&list, name),
@@ -2366,7 +2600,7 @@ mod tests {
     fn parse_allow_with_asg_asl() {
         let list = parse_ca("Beam:.* ALLOW BeamGroup 2").unwrap();
         if let PvListEntry::Allow { asg, asl, .. } = &list.entries[0] {
-            assert_eq!(asg.as_deref(), Some("BeamGroup"));
+            assert_eq!(asg.as_deref(), Some(b"BeamGroup".as_slice()));
             assert_eq!(*asl, 2);
         } else {
             panic!("expected Allow");
@@ -2482,7 +2716,7 @@ mod tests {
         } = &list.entries[0]
         {
             assert_eq!(target.template(), br"PSCurrent\1.ai");
-            assert_eq!(asg.as_deref(), Some("PSGroup"));
+            assert_eq!(asg.as_deref(), Some(b"PSGroup".as_slice()));
             assert_eq!(*asl, 1);
         } else {
             panic!("expected Alias");
@@ -2553,7 +2787,7 @@ mod tests {
             assert_eq!(list.entries.len(), 1, "{kw}: one entry");
             match &list.entries[0] {
                 PvListEntry::Allow { asg, asl, .. } => {
-                    assert_eq!(asg.as_deref(), Some("BeamGroup"), "{kw}: ASG");
+                    assert_eq!(asg.as_deref(), Some(b"BeamGroup".as_slice()), "{kw}: ASG");
                     assert_eq!(*asl, 2, "{kw}: ASL");
                 }
                 other => panic!("{kw}: expected Allow, got {other:?}"),
@@ -2660,7 +2894,11 @@ mod tests {
         let list = parse_ca("PV.* ALLOW BeamGroup typo").unwrap();
         match &list.entries[0] {
             PvListEntry::Allow { asg, asl, .. } => {
-                assert_eq!(asg.as_deref(), Some("BeamGroup"), "ASG preserved");
+                assert_eq!(
+                    asg.as_deref(),
+                    Some(b"BeamGroup".as_slice()),
+                    "ASG preserved"
+                );
                 assert_eq!(*asl, 1, "unparseable ASL → level 1");
             }
             other => panic!("expected Allow, got {other:?}"),
@@ -2678,7 +2916,7 @@ mod tests {
         let list = parse_ca(r"ps([0-9]) ALIAS PSCurrent\1.ai PSGroup oops").unwrap();
         match &list.entries[0] {
             PvListEntry::Alias { asg, asl, .. } => {
-                assert_eq!(asg.as_deref(), Some("PSGroup"));
+                assert_eq!(asg.as_deref(), Some(b"PSGroup".as_slice()));
                 assert_eq!(*asl, 1, "ALIAS unparseable ASL → level 1");
             }
             other => panic!("expected Alias, got {other:?}"),
@@ -2933,12 +3171,16 @@ mod tests {
 
         // The specific rule sits below the general one and must win.
         let m = list.match_name("SEC:hv").expect("SEC:hv allowed");
-        assert_eq!(m.asg.as_deref(), Some("Secure"), "bottom-most rule's ASG");
+        assert_eq!(
+            m.asg.as_deref(),
+            Some(b"Secure".as_slice()),
+            "bottom-most rule's ASG"
+        );
         assert_eq!(m.asl, 0, "bottom-most rule's ASL");
 
         // A name only the general rule matches still resolves to it.
         let g = list.match_name("OTHER:x").expect("OTHER:x allowed");
-        assert_eq!(g.asg.as_deref(), Some("DEFAULT"));
+        assert_eq!(g.asg.as_deref(), Some(b"DEFAULT".as_slice()));
         assert_eq!(g.asl, 1);
     }
 
@@ -2958,7 +3200,7 @@ mod tests {
         let m = list.match_name("SEC:hv").expect("SEC:hv aliased");
         assert!(m.is_alias);
         assert_eq!(m.resolved_name, "secure_hv", "bottom-most alias target");
-        assert_eq!(m.asg.as_deref(), Some("SecGrp"));
+        assert_eq!(m.asg.as_deref(), Some(b"SecGrp".as_slice()));
         assert_eq!(m.asl, 0);
     }
 
@@ -2986,7 +3228,7 @@ mod tests {
         let m = list.match_name("ps3").unwrap();
         assert!(m.is_alias);
         assert_eq!(m.resolved_name, "PSCurrent3.ai");
-        assert_eq!(m.asg.as_deref(), Some("PSGroup"));
+        assert_eq!(m.asg.as_deref(), Some(b"PSGroup".as_slice()));
         assert_eq!(m.asl, 1);
     }
 
@@ -3130,6 +3372,135 @@ mod tests {
         assert!(list.match_name("xfoo").is_none());
     }
 
+    /// ca-gateway's patterns as glibc's `re_compile_pattern` reads them under
+    /// `re_syntax_options` 0, each answer probed against glibc.
+    #[test]
+    fn ca_patterns_read_as_gnu_regcomp_syntax_0() {
+        let served: [(&str, &[u8], bool); 33] = [
+            ("*SECRET", b"*SECRET", true),
+            ("*SECRET", b"SECRET", false),
+            (r"\(*a\)", b"*a", true),
+            (r"a\|*b", b"*b", true),
+            ("^*a", b"*a", true),
+            ("+a", b"+a", true),
+            ("+a", b"a", false),
+            (r"\`?\w", b"?a", true),
+            (r"\`?\w", b"a", false),
+            ("A^B", b"A^B", true),
+            ("A^B", b"AB", false),
+            ("a$b", b"a$b", true),
+            (r"x\(^a\)", b"x^a", false),
+            ("a$$", b"a$", true),
+            ("^^a", b"^a", true),
+            (r"\(a$\)[^x]b", b"a\nb", true),
+            (r"S:\d", b"S:d", true),
+            (r"S:\d", b"S:5", false),
+            (r"\n", b"n", true),
+            ("[[:digit:]]", b"d]", true),
+            ("[[:digit:]]", b"5]", false),
+            ("[a&&b]", b"&", true),
+            ("[a[b]", b"[", true),
+            (r"[a\]", b"\\", true),
+            ("[[.a.]]", b"a", true),
+            ("[[.a.]]", b".", false),
+            (r"x.*\|a+?", b"a", true),
+            (r"x.*\|a+?", b"a+", false),
+            ("a**", b"aaa", true),
+            ("caf.", b"caf\xe9", true),
+            (r"a\{2\}", b"a{2}", true),
+            ("a|b", b"a|b", true),
+            ("a|b", b"a", false),
+        ];
+        for (pattern, name, want) in served {
+            let list = parse_ca(format!("{pattern} ALLOW")).unwrap();
+            assert_eq!(list.entries.len(), 1, "{pattern} loads");
+            assert_eq!(
+                list.match_name(name).is_some(),
+                want,
+                "{pattern} on {name:?}"
+            );
+        }
+        for refused in [
+            r"abc\",
+            r"\)\|\(",
+            r"a\(b",
+            "[[=b=]-c]",
+            "[a-c-e]",
+            "[[.space.]]",
+        ] {
+            assert!(
+                ca_rule(format!("{refused} ALLOW").as_bytes()).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    /// A pattern spelling what a ca-gateway built with `USE_PCRE` reads
+    /// otherwise warns once, naming the line, and still loads; GNU's own
+    /// operators and what PCRE reads alike stay quiet.
+    #[test]
+    fn ca_warns_of_a_pattern_a_pcre_build_reads_otherwise() {
+        let warnings = |text: &str| {
+            let mut list = None;
+            let log = crate::logged(|| list = Some(parse_ca(text)));
+            assert!(list.unwrap().is_ok(), "{text}");
+            log.lines()
+                .filter(|l| l.contains("USE_PCRE"))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let warned = warnings(".* ALLOW\nS:\\d DENY\n");
+        assert!(
+            matches!(warned.as_slice(), [w] if w.contains("line=2")
+                && w.contains(r"the pattern reads \d as ca-gateway's default build")
+                && w.contains("a ca-gateway built with USE_PCRE reads them differently")),
+            "{warned:?}"
+        );
+        let plain = "Beam:.* ALLOW\n\
+                     ps\\([0-9]*\\) ALIAS PS\\1\n\
+                     \\w\\s\\b\\<x\\>\\S\\W ALLOW\n\
+                     a\\{2\\}\\+\\?\\.\\* DENY\n\
+                     a\\|b DENY\n\
+                     [-a-z_:]*$ ALLOW\n";
+        assert_eq!(warnings(plain), Vec::<String>::new());
+        for (pattern, spelled) in [
+            (r"S:\D", r"\D"),
+            (r"S:\n\t\x41", r"\n, \t, \x"),
+            ("[[:digit:]]", "[:digit:]"),
+            ("[[.a.]]", "[.a.]"),
+            (r"[\w]", r"\ in a bracket"),
+            ("(?i)x", "(?, )"),
+            ("(a|b)", "(, |, )"),
+            ("a{2}", "{2}"),
+            ("*x", "a leading *"),
+            ("a^b", "^ past the start"),
+            ("a$b", "$ before the end"),
+        ] {
+            let warned = warnings(&format!("{pattern} ALLOW"));
+            assert!(
+                matches!(warned.as_slice(), [w] if w.contains(&format!("reads {spelled} as"))),
+                "{pattern}: {warned:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ca_alias_backslash_takes_the_byte_after_it() {
+        for (line, name, upstream) in [
+            (r"ps\(.*\) ALIAS PS\.\1", "ps3", r"PS.3"),
+            (r"x\(.*\) ALIAS A\\1", "xQ", r"A\1"),
+            (r"x\(.*\) ALIAS A\1\", "xQ", "AQ"),
+            (r"x\(.*\) ALIAS A\\\1", "xQ", r"A\Q"),
+        ] {
+            let list = parse_ca(line).unwrap();
+            assert_eq!(
+                list.match_name(name).map(|m| m.resolved_name.to_vec()),
+                Some(upstream.as_bytes().to_vec()),
+                "{line}"
+            );
+        }
+    }
+
     #[test]
     fn alias_zero_group_is_the_whole_name() {
         let list = parse_ca(r"\(h\)ello ALIAS prefix_\0_suffix").unwrap();
@@ -3268,6 +3639,84 @@ mod tests {
         assert!(
             list.match_name("PV:x").is_none(),
             "all-unresolvable DENY FROM must collapse to a global deny (fail-closed)"
+        );
+    }
+
+    /// A `DENY FROM` host that is not UTF-8 is one ca-gateway's `aToIPAddr`
+    /// cannot resolve: dropped, so alone it leaves its rule denying every
+    /// host and beside another it leaves that host's deny. p4p cannot read
+    /// the file.
+    #[tokio::test]
+    async fn ca_drops_a_deny_from_host_that_is_not_utf8() {
+        let resolved = |text: &'static [u8]| async move {
+            let mut list = parse_ca(text).unwrap();
+            list.resolve_hosts().await.unwrap();
+            list
+        };
+        let alone = resolved(b".* ALLOW\nSECRET:.* DENY FROM caf\xe9host\n").await;
+        let beside = resolved(b".* ALLOW\nSECRET:.* DENY FROM 192.0.2.1 caf\xe9host\n").await;
+        let (listed, other) = (
+            PolicyHost::for_test("192.0.2.1"),
+            PolicyHost::for_test("192.0.2.9"),
+        );
+        assert!(alone.match_name_for_host("SECRET:A", &listed).is_none());
+        assert!(alone.match_name_for_host("SECRET:A", &other).is_none());
+        assert!(alone.match_name_for_host("OTHER:A", &other).is_some());
+        assert!(beside.match_name_for_host("SECRET:A", &listed).is_none());
+        assert!(beside.match_name_for_host("SECRET:A", &other).is_some());
+        let p4p = parse_pvlist(
+            b".* ALLOW\nSECRET:.* DENY FROM caf\xe9host\n",
+            PvListSyntax::P4P,
+        );
+        assert!(
+            p4p.unwrap_err()
+                .to_string()
+                .contains("not UTF-8 from byte 32")
+        );
+    }
+
+    /// p4p reads the file as UTF-8, so a byte that is not refuses it, a
+    /// comment's too; ca-gateway reads bytes and skips the comment.
+    #[test]
+    fn p4p_refuses_a_file_that_is_not_utf8() {
+        let text = b"# caf\xe9\n.* ALLOW\n";
+        let p4p = parse_pvlist(text, PvListSyntax::P4P);
+        assert!(
+            p4p.unwrap_err()
+                .to_string()
+                .contains("not UTF-8 from byte 5")
+        );
+        assert_eq!(served(&parse_ca(text).unwrap(), "X"), Some(b"X".to_vec()));
+    }
+
+    /// ca-gateway keeps an access security group's bytes, so a group that is
+    /// not UTF-8 still decides its rule's names; p4p cannot read the file.
+    #[test]
+    fn ca_keeps_an_asg_that_is_not_utf8() {
+        let list =
+            parse_ca(b".* ALLOW RW 1\nSECRET:.* ALLOW Ger\xe4t 1\nPS:.* ALIAS U\\0 Ger\xe4t 0\n")
+                .unwrap();
+        let decided = |name: &str| {
+            list.match_name(name)
+                .map(|m| (m.resolved_name.to_vec(), m.asg, m.asl))
+        };
+        assert_eq!(
+            decided("SECRET:A"),
+            Some((b"SECRET:A".to_vec(), Some(b"Ger\xe4t".to_vec()), 1))
+        );
+        assert_eq!(
+            decided("PS:A"),
+            Some((b"UPS:A".to_vec(), Some(b"Ger\xe4t".to_vec()), 0))
+        );
+        assert_eq!(
+            decided("OTHER:A"),
+            Some((b"OTHER:A".to_vec(), Some(b"RW".to_vec()), 1))
+        );
+        let p4p = parse_pvlist(b"A ALLOW Ger\xe4t 1\n", PvListSyntax::P4P);
+        assert!(
+            p4p.unwrap_err()
+                .to_string()
+                .contains("not UTF-8 from byte 11")
         );
     }
 
@@ -3609,7 +4058,8 @@ mod tests {
             let m = parse_ca(text).unwrap().match_name(name)?;
             Some((m.resolved_name.to_vec(), m.asg))
         };
-        let grant = |name: &str, asg: &str| Some((name.as_bytes().to_vec(), Some(asg.to_string())));
+        let grant =
+            |name: &str, asg: &str| Some((name.as_bytes().to_vec(), Some(asg.as_bytes().to_vec())));
         assert_eq!(
             decided("ST:A.* ALIAS X:\\0 A\nST:.* ALLOW B\n", "ST:A1"),
             grant("ST:A1", "B")
@@ -3644,7 +4094,8 @@ mod tests {
             .entries
             .iter()
             .rev()
-            .find_map(|e| e.grant(name))
+            .find(|e| e.is_grant() && e.pattern().is_match(name))
+            .and_then(|e| e.grant(name))
             .filter(|m| list.syntax.empty_upstream.serves(&m.resolved_name));
         let denied = list
             .entries
@@ -3949,7 +4400,7 @@ mod tests {
             ("A{2} ALLOW", "A{2}", Some("A{2}"), None),
             ("X. ALLOW", "X\u{e9}", None, Some("X\u{e9}")),
             (r"X:\d ALLOW", "X:\u{663}", None, Some("X:\u{663}")),
-            (r"X:.* ALIAS Y\g<0>", "X:a", Some(r"Y\g<0>"), Some("YX:a")),
+            (r"X:.* ALIAS Y\g<0>", "X:a", Some("Yg<0>"), Some("YX:a")),
         ] {
             let ca_list = parse_ca(line).unwrap();
             let p4p_list = parse_p4p(line).unwrap();
@@ -3985,11 +4436,38 @@ mod tests {
             (r"(A) ALIAS \2", "Out of range substitution 2"),
             (r"(A) ALIAS \\\1", "joined pattern"),
             (r"(A) ALIAS \g<1>", "joined pattern"),
-            (r"(A) ALIAS \g<b>", "unknown group name 'b'"),
-            (r"(A) ALIAS \q", r"bad escape \q"),
         ] {
             let err = refusal(line);
             assert!(err.contains(why), "{line}: {err}");
+        }
+    }
+
+    /// What Python's template parser refuses p4p meets only expanding the
+    /// target, so the file loads and a name the rule wins is refused, even
+    /// when the target also holds what the regex crate cannot expand.
+    #[test]
+    fn p4p_refuses_the_names_an_alias_it_cannot_expand_wins() {
+        for (target, raised) in [
+            (r"\g<b>", "unknown group name 'b'"),
+            (r"\q", r"bad escape \q"),
+            (r"x\", "bad escape (end of pattern)"),
+            (r"\g", "missing <"),
+            (r"\g<>", "missing group name"),
+            (r"\g<a", "missing >, unterminated name"),
+            (r"\g<a-b>", "bad character in group name 'a-b'"),
+            (
+                r"\\\777",
+                r"octal escape value \777 outside of range 0-0o377",
+            ),
+            (r"\g<1>\q", r"bad escape \q"),
+        ] {
+            let text = format!(".* ALLOW\nA(.) ALIAS {target}\n");
+            let mut list = None;
+            let log = crate::logged(|| list = Some(parse_p4p(&text)));
+            let list = list.unwrap().unwrap();
+            assert_eq!(served(&list, "AQ"), None, "{target}");
+            assert_eq!(served(&list, "B"), Some(b"B".to_vec()), "{target}");
+            assert!(log.contains(raised), "{target}: {log}");
         }
     }
 
@@ -4033,10 +4511,14 @@ mod tests {
         let list = parse_p4p(&file(9, &format!("A{}", "(.)".repeat(98)), r"\98")).unwrap();
         assert_eq!(served(&list, &name), Some(format!("{name}8").into_bytes()));
 
-        let err = refusal(&file(398, "A(.)", r"\1"));
+        let mut list = None;
+        let log = crate::logged(|| list = Some(parse_p4p(&file(398, "A(.)", r"\1"))));
+        let list = list.unwrap().unwrap();
+        assert_eq!(served(&list, "AQ"), None);
+        assert_eq!(served(&list, "B7"), Some(b"B7".to_vec()));
         assert!(
-            err.contains(r"p4p rewrites \1 to \400: octal escape value \400 outside of range"),
-            "{err}"
+            log.contains(r"p4p rewrites \1 to \400: octal escape value \400 outside of range"),
+            "{log}"
         );
     }
 
@@ -4055,8 +4537,8 @@ mod tests {
 
     /// A `\g<name>` naming another grant's group, above or below, expands to
     /// nothing: p4p's joined pattern has the name, and a match never sets
-    /// it. A name no grant defines, a DENY's among them, refuses the file, as
-    /// it fails every p4p lookup.
+    /// it. A name no grant defines, a DENY's among them, makes p4p raise
+    /// expanding the target, so a name its rule wins is refused.
     #[test]
     fn p4p_alias_takes_a_group_name_from_another_grant() {
         for text in [
@@ -4071,12 +4553,15 @@ mod tests {
             ("A(?P<a>.) ALIAS X\\g<zz>Y\nB(?P<b>.) ALIAS Z\\g<b>", "zz"),
             ("A(?P<a>.) ALIAS X\\g<d>Y\nB(?P<d>.) DENY", "d"),
         ] {
-            let err = refusal(text);
+            let mut list = None;
+            let log = crate::logged(|| list = Some(parse_p4p(text)));
+            let list = list.unwrap().unwrap();
+            assert_eq!(served(&list, "AQ"), None, "{text:?}");
             assert!(
-                err.contains(&format!(
-                    "line 1: ALIAS target 'X\\g<{name}>Y': unknown group name '{name}'"
+                log.contains(&format!(
+                    "ALIAS target 'X\\g<{name}>Y': unknown group name '{name}'"
                 )),
-                "{text:?}: {err}"
+                "{text:?}: {log}"
             );
         }
     }
@@ -4266,11 +4751,10 @@ mod tests {
         }
     }
 
-    /// Python's `$` also matches before a name's final newline, so p4p's
-    /// `abc$` denies "abc\n", and under `m` before any newline. A `$` that
-    /// something able to read a character follows, which p4p loads, refuses
-    /// the file: the regex crate can say "before the final newline" only
-    /// where the name must end after it.
+    /// A `$` that something able to read a newline follows, which p4p
+    /// loads, refuses the file: the regex crate's `$` matches before any
+    /// newline, which only such a follower can tell from Python's; what can
+    /// read no newline after a `$` loads.
     #[test]
     fn p4p_dollar_matches_before_a_final_newline() {
         let list =
@@ -4290,11 +4774,38 @@ mod tests {
         ] {
             assert_eq!(served(&list, name).is_none(), denied, "{name:?}");
         }
-        for pattern in [r"a$\s*", "(?:a$|b)c", "(a$)+", "a$b"] {
+        for pattern in [
+            r"a$\s*",
+            r"a$\nb",
+            "(?s:a$.)",
+            "a$[^x]",
+            r"(?:a$|\n)+",
+            r"(a$)?\W",
+        ] {
             let err = refusal(&format!("(?s:.*) ALLOW\n{pattern} DENY"));
             assert!(
-                err.contains("line 2") && err.contains("a `$` that something able to read"),
+                err.contains("line 2")
+                    && err.contains("a `$` that something able to read a newline"),
                 "{pattern}: {err}"
+            );
+        }
+        for (pattern, name, denied) in [
+            ("(?:a$|b)c", "bc", true),
+            ("(?:a$|b)c", "ac", false),
+            ("(?:a$|b)c", "a\nc", false),
+            ("(a$)+", "a", true),
+            ("(a$)+", "a\n", true),
+            ("(a$)+", "aa", false),
+            ("a$b", "ab", false),
+            ("a$b", "a\nb", false),
+            (r"a$\S", "a\nx", false),
+            (r"a$[^\n]", "ax", false),
+        ] {
+            let list = parse_p4p(&format!("(?s:.*) ALLOW\n{pattern} DENY")).unwrap();
+            assert_eq!(
+                served(&list, name).is_none(),
+                denied,
+                "{pattern} on {name:?}"
             );
         }
     }

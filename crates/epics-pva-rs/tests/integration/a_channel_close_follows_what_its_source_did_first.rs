@@ -183,7 +183,7 @@ impl ChannelSource for Script {
             updates: rx.into(),
             on_start: None,
             rights: RightsChanges::InStream {
-                stale_check: self.gate.acl_version() != checked.acl_version(),
+                stale_check: !checked.is_current(&self.gate),
             },
         }))
     }

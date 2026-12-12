@@ -1074,8 +1074,7 @@ mod tests {
 
     /// A squash past the bound takes no place of its own: the merged tail is
     /// handed on once, at its own older place, and a reply routed after the
-    /// merge waits for it. Revert-verify: appending an entry per squash
-    /// hands the tail on twice.
+    /// merge waits for it.
     #[test]
     fn a_squash_adds_no_entry_and_the_merge_is_handed_on_at_the_tails_place() {
         let fence = DeliveryFence::new();
@@ -1163,8 +1162,7 @@ mod tests {
     }
 
     /// A stream dropped by its own step's callback cannot take the running
-    /// step; the fence drops it once the callback returns. Revert-verify:
-    /// skipping the re-check after `deliver` keeps the step attached.
+    /// step; the fence drops it once the callback returns.
     #[test]
     fn a_stream_dropped_while_its_step_runs_detaches_the_step_after() {
         struct DropsStream {
@@ -1258,8 +1256,7 @@ mod tests {
     }
 
     /// The reader wakes the fence's task once per read, not per frame, and
-    /// only while entries wait. Revert-verify: waking in `push` wakes it per
-    /// frame.
+    /// only while entries wait.
     #[test]
     fn the_fence_is_woken_once_per_flush_with_entries() {
         let fence = DeliveryFence::new();
@@ -1284,8 +1281,7 @@ mod tests {
     }
 
     /// A read routed while the fence's task waits is handed on whole: its
-    /// updates are behind no busy consumer. Revert-verify: bounding them at
-    /// queueSize hands on two, the second merging four.
+    /// updates are behind no busy consumer.
     #[test]
     fn a_read_routed_while_the_task_waits_is_handed_on_whole() {
         let fence = DeliveryFence::new();
@@ -1307,8 +1303,7 @@ mod tests {
 
     /// Updates routed while the task hands on earlier ones squash past
     /// queueSize, and a task that took entries before the read's wake is
-    /// busy. Revert-verify: leaving the task parked once `take` returns
-    /// entries lets its backlog grow past queueSize.
+    /// busy.
     #[test]
     fn updates_routed_while_the_task_hands_on_squash_past_queue_size() {
         let fence = DeliveryFence::new();
@@ -1331,8 +1326,7 @@ mod tests {
 
     /// A circuit whose updates never stop leaves its client's callback thread
     /// to the thread's other tasks: another circuit's update is handed on, and
-    /// the close's sync with the thread returns. Revert-verify: handing on
-    /// every batch in one poll never lets either run.
+    /// the close's sync with the thread returns.
     #[epics_macros_rs::epics_test]
     async fn a_saturated_circuit_leaves_the_callback_thread_to_the_others() {
         use fact_budget::FACT_BUDGET;

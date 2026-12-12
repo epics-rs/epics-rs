@@ -83,35 +83,47 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> SearchWork<K> {
         key: K,
         work: impl Future<Output = ()> + Send + 'static,
     ) -> bool {
-        let Some(job) = Job::start(&self.shared, key) else {
-            return false;
-        };
-        search.spawn(async move {
-            let _job = job;
-            let _ = epics_base_rs::runtime::task::timeout(SEARCH_WORK_TIME_LIMIT, work).await;
-        });
-        true
+        self.reserve(key).map(|job| job.run(search, work)).is_some()
     }
 
-    /// How many jobs run now.
+    /// Hold `key` as running ahead of its job, on the terms of
+    /// [`Self::start`], so that no other SEARCH starts one for it while this
+    /// one learns whether it needs one; dropped unrun, the job frees `key`.
+    pub(crate) fn reserve(&self, key: K) -> Option<Job<K>> {
+        Job::start(&self.shared, key)
+    }
+
     pub fn running(&self) -> usize {
         self.shared.running.lock().len()
     }
 }
 
 /// A started job, listed under its key until it is dropped.
-struct Job<K: Hash + Eq> {
+pub(crate) struct Job<K: Hash + Eq> {
     shared: Arc<Shared<K>>,
     key: K,
 }
 
-impl<K: Hash + Eq + Clone> Job<K> {
+impl<K: Hash + Eq + Clone + Send + Sync + 'static> Job<K> {
     fn start(shared: &Arc<Shared<K>>, key: K) -> Option<Self> {
         let mut running = shared.running.lock();
         (running.len() < shared.limit && running.insert(key.clone())).then(|| Self {
             shared: Arc::clone(shared),
             key,
         })
+    }
+
+    /// Run `work` as this job on `search`'s reactor, until it ends or
+    /// [`SEARCH_WORK_TIME_LIMIT`] passes.
+    pub(crate) fn run(
+        self,
+        search: &SearchContext<'_>,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) {
+        search.spawn(async move {
+            let _job = self;
+            let _ = epics_base_rs::runtime::task::timeout(SEARCH_WORK_TIME_LIMIT, work).await;
+        });
     }
 }
 

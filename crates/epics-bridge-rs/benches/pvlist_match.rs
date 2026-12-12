@@ -5,6 +5,7 @@
 //! connect storm does (search, create, client retry); and the time to load the
 //! list.
 
+use std::collections::HashSet;
 use std::hint::black_box;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -63,7 +64,8 @@ fn names() -> Vec<Vec<u8>> {
         state ^= state << 17;
         state as usize
     };
-    (0..NAMES)
+    let mut seen = HashSet::new();
+    (0..)
         .map(|j| {
             let r = next();
             let p = prefix(r % 840);
@@ -77,6 +79,8 @@ fn names() -> Vec<Vec<u8>> {
             }
             .into_bytes()
         })
+        .filter(|name| seen.insert(name.clone()))
+        .take(NAMES)
         .collect()
 }
 

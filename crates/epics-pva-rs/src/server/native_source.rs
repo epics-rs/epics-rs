@@ -169,9 +169,11 @@ const GATE_ANSWERS: usize = SEARCH_WORK_LIMIT;
 
 /// What SEARCHes leave the database's search resolver and its existence
 /// gate, as [`SearchWork`] jobs keyed by the resolver or gate installed when
-/// they asked; the gate's answers are kept in [`GateAnswers`].
+/// they asked and by the requester, whom either may answer differently, as
+/// the database's own lookups ask them ([`PvDatabase::has_name_from`]); the
+/// gate's answers are kept in [`GateAnswers`].
 struct DatabaseSearches {
-    resolving: SearchWork<(Installed<SearchResolver>, RecordName)>,
+    resolving: SearchWork<(Installed<SearchResolver>, RecordName, SocketAddr)>,
     gate: GateAnswers,
 }
 
@@ -183,32 +185,43 @@ impl DatabaseSearches {
         }
     }
 
-    /// Leave `name` to `resolver`, for a later SEARCH to find.
+    /// Leave `name`'s record path to `resolver`, for a later SEARCH to
+    /// find: a resolved simple PV is found by its record path whatever
+    /// filter suffix a channel names
+    /// ([`PvDatabase::has_name_no_resolve`]), so one job serves them all.
     fn resolve(&self, search: &SearchContext<'_>, resolver: Arc<SearchResolver>, name: &[u8]) {
-        let name = RecordName::from(name);
-        let key = (Installed(Arc::clone(&resolver)), name.clone());
+        let path = RecordName::from(
+            epics_base_rs::server::database::filters::split_channel_name(name).record_path,
+        );
+        let requester = search.requester();
+        let key = (Installed(Arc::clone(&resolver)), path.clone(), requester);
         self.resolving.start(search, key, async move {
-            resolver(name, None).await;
+            resolver(path, Some(requester)).await;
         });
     }
 }
 
-/// The existence gate's latest answer for each record path it did not
-/// answer a SEARCH about at once, of the gate installed then: read by every
-/// SEARCH of the path the gate does not answer at once, and refreshed by one
-/// ask at a time, a [`SearchWork`] job.
+/// The existence gate's latest answer for each record path and requester,
+/// of the gate installed then: read by every SEARCH of the path the gate
+/// does not answer at once, and refreshed by each answer, one given at once
+/// or one an ask, a [`SearchWork`] job, waited for. One ask of a path for a
+/// requester is under way at a time, its key reserved before the gate is
+/// called, so the answers are kept in the order they were asked.
 struct GateAnswers {
     answers: Arc<parking_lot::Mutex<Answers>>,
-    asking: SearchWork<(Installed<ExistenceGate>, RecordName)>,
+    asking: SearchWork<(Installed<ExistenceGate>, Asked)>,
 }
+
+/// A record path as one requester asks about it.
+type Asked = (RecordName, SocketAddr);
 
 #[derive(Default)]
 struct Answers {
     /// The gate every answer here is of.
     gate: Option<Installed<ExistenceGate>>,
-    latest: HashMap<RecordName, bool>,
-    /// `latest`'s paths, oldest first.
-    order: std::collections::VecDeque<RecordName>,
+    latest: HashMap<Asked, bool>,
+    /// `latest`'s keys, oldest first.
+    order: std::collections::VecDeque<Asked>,
 }
 
 impl Answers {
@@ -223,10 +236,10 @@ impl Answers {
         self
     }
 
-    /// `exists` is `path`'s latest answer, the oldest path's dropped when
+    /// `exists` is `asked`'s latest answer, the oldest dropped when
     /// [`GATE_ANSWERS`] are kept already.
-    fn keep(&mut self, path: RecordName, exists: bool) {
-        if let Some(latest) = self.latest.get_mut(&path) {
+    fn keep(&mut self, asked: Asked, exists: bool) {
+        if let Some(latest) = self.latest.get_mut(&asked) {
             *latest = exists;
             return;
         }
@@ -235,8 +248,8 @@ impl Answers {
         {
             self.latest.remove(&oldest);
         }
-        self.order.push_back(path.clone());
-        self.latest.insert(path, exists);
+        self.order.push_back(asked.clone());
+        self.latest.insert(asked, exists);
     }
 }
 
@@ -249,35 +262,44 @@ impl GateAnswers {
     }
 
     /// `gate`'s answer for `path` when it comes at once; otherwise the latest
-    /// it gave, and an ask of it, unless one is under way, for the next
-    /// SEARCH.
+    /// it gave, and an ask of it for the next SEARCH. While an ask is under
+    /// way the gate is not called; the latest it gave is read.
     fn admits(
         &self,
         search: &SearchContext<'_>,
         gate: Arc<ExistenceGate>,
         path: RecordName,
     ) -> bool {
-        let mut answer = gate(path.clone(), None);
+        let requester = search.requester();
+        let installed = Installed(Arc::clone(&gate));
+        let asked = (path, requester);
+        let Some(asking) = self.asking.reserve((installed.clone(), asked.clone())) else {
+            let mut answers = self.answers.lock();
+            return answers
+                .of(&installed)
+                .latest
+                .get(&asked)
+                .copied()
+                .unwrap_or(false);
+        };
+        let mut answer = gate(asked.0.clone(), Some(requester));
         let ready = poll_now(&mut answer);
-        let gate = Installed(gate);
+        let gate = installed;
         let latest = {
             let mut held = self.answers.lock();
             let answers = held.of(&gate);
             if let std::task::Poll::Ready(exists) = ready {
-                if let Some(latest) = answers.latest.get_mut(&path) {
-                    *latest = exists;
-                }
+                answers.keep(asked, exists);
                 return exists;
             }
-            answers.latest.get(&path).copied()
+            answers.latest.get(&asked).copied()
         };
         let answers = Arc::clone(&self.answers);
-        let key = (gate.clone(), path.clone());
-        self.asking.start(search, key, async move {
+        asking.run(search, async move {
             let exists = answer.await;
             let mut answers = answers.lock();
             if answers.gate.as_ref() == Some(&gate) {
-                answers.keep(path, exists);
+                answers.keep(asked, exists);
             }
         });
         latest.unwrap_or(false)
@@ -4518,6 +4540,48 @@ mod tests {
         assert!(src.claims(b"GATED:PV", &search));
     }
 
+    /// The gate and the search resolver are asked for the SEARCH's
+    /// requester, whom each may answer differently, and an answer kept for
+    /// one requester is not read for another.
+    #[epics_macros_rs::epics_test]
+    async fn the_gate_and_resolver_answer_each_requester_its_own() {
+        use epics_base_rs::server::database::SearchResolver;
+        let allowed: SocketAddr = "127.0.0.1:5076".parse().unwrap();
+        let denied: SocketAddr = "127.0.0.2:5076".parse().unwrap();
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("GATED:PV", EpicsValue::Double(1.0))
+            .await
+            .unwrap();
+        db.set_existence_gate(Arc::new(move |_, peer| {
+            Box::pin(async move {
+                epics_base_rs::runtime::task::yield_now().await;
+                peer == Some(allowed)
+            })
+        }))
+        .await;
+        let resolver: SearchResolver = {
+            let db = db.clone();
+            Arc::new(move |name, peer| {
+                let db = db.clone();
+                Box::pin(async move {
+                    peer == Some(allowed) && db.add_pv(name, EpicsValue::Double(1.0)).await.is_ok()
+                })
+            })
+        };
+        db.set_search_resolver(resolver).await;
+        let src = PvDatabaseSource::new(db.clone());
+        let reactor = crate::test_reactor();
+        let from = |requester| SearchContext::new(requester, &reactor);
+        for requester in [denied, allowed] {
+            assert!(!src.claims(b"GATED:PV", &from(requester)));
+            assert!(!src.claims(b"LAZY:PV", &from(requester)));
+            settled(&src).await;
+        }
+        assert!(src.claims(b"GATED:PV", &from(allowed)));
+        assert!(!src.claims(b"GATED:PV", &from(denied)));
+        assert!(db.has_name_no_resolve(b"LAZY:PV"));
+    }
+
     /// An existence gate that answers after a yield.
     fn yielding_gate() -> epics_base_rs::server::database::ExistenceGate {
         Arc::new(|_, _| {
@@ -4545,6 +4609,80 @@ mod tests {
         for _ in 0..3 {
             assert!(src.claims(b"GATED:PV", &search));
         }
+    }
+
+    /// An answer the gate gives at once is kept: a SEARCH after it that the
+    /// gate does not answer at once reads it.
+    #[epics_macros_rs::epics_test]
+    async fn a_search_reads_the_answer_the_gate_gave_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("GATED:PV", EpicsValue::Double(1.0))
+            .await
+            .unwrap();
+        let asks = Arc::new(AtomicUsize::new(0));
+        db.set_existence_gate({
+            let asks = asks.clone();
+            Arc::new(move |_, _| {
+                if asks.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Box::pin(std::future::ready(true))
+                } else {
+                    Box::pin(std::future::pending())
+                }
+            })
+        })
+        .await;
+        let src = PvDatabaseSource::new(db);
+        let reactor = crate::test_reactor();
+        let search = SearchContext::new(requester(), &reactor);
+        assert!(src.claims(b"GATED:PV", &search));
+        assert!(src.claims(b"GATED:PV", &search));
+        assert_eq!(asks.load(Ordering::SeqCst), 2);
+    }
+
+    /// While the gate is asked about a path, a SEARCH of it asks nothing
+    /// more and reads the latest answer, so the ask's answer is not kept over
+    /// one the gate gave after it was asked.
+    #[epics_macros_rs::epics_test]
+    async fn a_path_being_asked_about_is_not_asked_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("GATED:PV", EpicsValue::Double(1.0))
+            .await
+            .unwrap();
+        let asks = Arc::new(AtomicUsize::new(0));
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let released = Arc::new(parking_lot::Mutex::new(Some(released)));
+        db.set_existence_gate({
+            let asks = asks.clone();
+            Arc::new(move |_, _| match asks.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    let released = released.lock().take().unwrap();
+                    Box::pin(async move { released.await.is_ok() })
+                }
+                1 => Box::pin(std::future::ready(false)),
+                _ => Box::pin(std::future::pending()),
+            })
+        })
+        .await;
+        let src = PvDatabaseSource::new(db);
+        let reactor = crate::test_reactor();
+        let search = SearchContext::new(requester(), &reactor);
+        assert!(!src.claims(b"GATED:PV", &search));
+        assert!(!src.claims(b"GATED:PV", &search));
+        assert_eq!(
+            asks.load(Ordering::SeqCst),
+            1,
+            "the gate was asked twice at once"
+        );
+        release.send(()).unwrap();
+        settled(&src).await;
+        assert!(!src.claims(b"GATED:PV", &search));
+        assert!(
+            !src.claims(b"GATED:PV", &search),
+            "an older ask's answer was kept over the gate's latest"
+        );
+        assert_eq!(asks.load(Ordering::SeqCst), 3);
     }
 
     /// Past [`GATE_ANSWERS`] paths, the gate's oldest answer gives way to
@@ -4694,6 +4832,42 @@ mod tests {
             "the lookup held its name"
         );
         assert_eq!(asked_after(1).await, 2);
+    }
+
+    /// Channels of one unknown record that differ only in their filter
+    /// suffix leave one resolver job, for the record path they share.
+    #[epics_macros_rs::epics_test]
+    async fn filtered_names_of_one_record_leave_one_resolver_job() {
+        use epics_base_rs::server::database::SearchResolver;
+        let db = Arc::new(PvDatabase::new());
+        let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let resolver: SearchResolver = {
+            let asked = asked.clone();
+            Arc::new(move |name, _| {
+                asked.lock().push(name);
+                Box::pin(std::future::pending())
+            })
+        };
+        db.set_search_resolver(resolver).await;
+        let src = PvDatabaseSource::new(db);
+        let reactor = crate::test_reactor();
+        let search = SearchContext::new(requester(), &reactor);
+        for name in [
+            &b"UP:PV"[..],
+            br#"UP:PV.{"dbnd":{"d":1}}"#,
+            br#"UP:PV.{"arr":{}}"#,
+        ] {
+            assert!(!src.claims(name, &search));
+        }
+        assert_eq!(src.searches.resolving.running(), 1);
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while asked.lock().is_empty() {
+                epics_base_rs::runtime::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the resolver job ran");
+        assert_eq!(*asked.lock(), [RecordName::from("UP:PV")]);
     }
 
     /// A database built off any runtime, so with no reactor of its own, has

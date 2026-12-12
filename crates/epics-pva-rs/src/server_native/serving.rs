@@ -563,6 +563,7 @@ mod tests {
     use crate::server_native::blocking::tests::{harness_reactor, isolated_config, test_source};
     use source_guard::{Comments, production};
     use std::net::Ipv4Addr;
+    #[cfg(target_os = "linux")]
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 

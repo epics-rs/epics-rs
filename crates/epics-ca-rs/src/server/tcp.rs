@@ -340,7 +340,7 @@ pub enum ServerConnectionEvent {
 
 use super::LongStringMode;
 use crate::protocol::*;
-use crate::server::outbox::{FrameSink, Outbox};
+use crate::server::outbox::{Credit, FrameSink, Outbox};
 pub(crate) use epics_base_rs::server::database::dbr_delivery::prepare_read;
 // The accumulator is shared with the blocking driver, but this file's only
 // user of it is the async `handle_client`; same gate as that fn, which is
@@ -3800,9 +3800,6 @@ pub(crate) async fn dispatch_message(
             } = match created {
                 Ok(channel) => channel,
                 Err(refusal) => {
-                    let mut fail = CaHeader::new(CA_PROTO_CREATE_CH_FAIL);
-                    fail.cid = client_cid;
-                    writer.push(fail.to_bytes().to_vec());
                     let reason = match refusal {
                         CreateRefusal::NotFound
                         | CreateRefusal::Channel(ChannelCreateError::NotFound) => Some("not_found"),
@@ -3811,13 +3808,10 @@ pub(crate) async fn dispatch_message(
                         }
                         CreateRefusal::Refused => None,
                     };
-                    if let Some(reason) = reason {
-                        state.audit("create_chan", pv_name, "", reason);
-                    }
+                    refuse_create(writer, state, pv_name, client_cid, reason);
                     return Ok(Dispatched::Done);
                 }
             };
-            let sid = state.alloc_sid();
 
             // DoS guard: refuse new channels once an opt-in per-client
             // cap is hit, where C's `casCreateChannel` fails: after
@@ -3893,8 +3887,17 @@ pub(crate) async fn dispatch_message(
             let access_level = rights.access().level();
             let access = ChannelRights::wire_bits(access_level);
 
-            let shared_name: Arc<[u8]> = pv_name.into();
             let attached = attach(&target, epics_base_rs::server::pv::Attach::Channel);
+            // Asked once attached: the CA gateway retires an idle PV in the
+            // step that counts its channels, so a lookup before it can hand
+            // out a PV that no attach after it may keep.
+            if !still_served(db, &target, pv_name, peer).await {
+                drop(attached);
+                refuse_create(writer, state, pv_name, client_cid, Some("not_found"));
+                return Ok(Dispatched::Done);
+            }
+            let sid = state.alloc_sid();
+            let shared_name: Arc<[u8]> = pv_name.into();
             state.channels.insert(
                 sid,
                 ChannelEntry {
@@ -7883,7 +7886,7 @@ pub(crate) async fn run_circuit_monitors(
     use epics_base_rs::server::event_queue::CircuitEvent;
     // The connection loop aborts this task when the circuit ends.
     let _closed = CloseReplies(&events);
-    let mut owed = false;
+    let mut owed = crate::server::outbox::Owed::Nothing;
     loop {
         let next = std::future::poll_fn(|cx| events.poll_next(cx));
         let (context, event) = match outbox.flush_before_waiting(&mut owed, next).await {
@@ -7891,7 +7894,7 @@ pub(crate) async fn run_circuit_monitors(
             CircuitEvent::Reply { frame, hold } => {
                 if !frame.is_empty() {
                     outbox.push(frame);
-                    owed = true;
+                    owed.pushed();
                 }
                 drop(hold);
                 continue;
@@ -7914,7 +7917,7 @@ pub(crate) async fn run_circuit_monitors(
                 deliver_record_field_event(m, event, &outbox, minor.get()).await
             }
         }
-        owed = true;
+        owed.pushed();
     }
 }
 
@@ -7985,11 +7988,11 @@ async fn deliver_record_field_event(
         &mut read,
         || m.live_options(),
     ) {
-        Some(update) => match RecordFieldFrame::encode(m, update, outbox, minor) {
+        Some(update) => match EventFrame::encode(m, update, outbox, minor) {
             Some(prepared) => prepared,
             None => return,
         },
-        None => Err(RecordFieldUnsent::GetFail),
+        None => Err(EventUnsent::GetFail),
     };
 
     // Back-pressure, taken once this event is known to become a
@@ -8002,42 +8005,9 @@ async fn deliver_record_field_event(
     // before SEND_LOCK); and the read check shares the send lock with it, as
     // `read_reply`'s `asCheckGet` does (`camessage.c:493-530`), so no value
     // follows a no-read `CA_PROTO_ACCESS_RIGHTS`.
-    let delivered = m.gate.deliver(|| {
-        outbox.with_send_lock(|sink| {
-            if m.read_denied() {
-                send_denied_event(m, sink, minor);
-                return false;
-            }
-            match prepared {
-                Ok(RecordFieldFrame { frame, hdr }) => {
-                    sink.push_with(frame.seal(&hdr), credit);
-                    true
-                }
-                Err(RecordFieldUnsent::GetFail) => {
-                    send_get_fail_event(
-                        sink,
-                        m.refusal_channel(),
-                        m.data_type,
-                        m.data_count,
-                        m.sub_id,
-                        m.reply(minor),
-                    );
-                    false
-                }
-                Err(RecordFieldUnsent::TooLarge(element_count)) => {
-                    let _ = send_16k_array_client_err(
-                        sink,
-                        &m.req_hdr,
-                        m.refusal_channel(),
-                        UnloadedReply::ReadReply,
-                        element_count,
-                        minor,
-                    );
-                    false
-                }
-            }
-        })
-    });
+    let delivered = m
+        .gate
+        .deliver(|| append_event(m, outbox, prepared, credit, minor));
     if delivered == Some(true) {
         // Frame handed to the outbox — PCAS
         // `subscriptionEventsProcessed` parity (gateway
@@ -8049,14 +8019,62 @@ async fn deliver_record_field_event(
     }
 }
 
-/// A record-field update encoded ahead of its delivery decision.
-struct RecordFieldFrame {
+/// Append a monitor's encoded update, or the error event it goes out as,
+/// under the send lock; `false` when no value went out. The read check
+/// shares the lock with the append, as `read_reply`'s `asCheckGet` does
+/// (`camessage.c:493-530`), so no value follows a no-read
+/// `CA_PROTO_ACCESS_RIGHTS`; the encode stays outside it.
+pub(crate) fn append_event(
+    m: &CircuitMonitor,
+    outbox: &Outbox,
+    prepared: Result<EventFrame, EventUnsent>,
+    credit: Credit,
+    minor: u16,
+) -> bool {
+    outbox.with_send_lock(|sink| {
+        if m.read_denied() {
+            send_denied_event(m, sink, minor);
+            return false;
+        }
+        match prepared {
+            Ok(EventFrame { frame, hdr }) => {
+                sink.push_with(frame.seal(&hdr), credit);
+                true
+            }
+            Err(EventUnsent::GetFail) => {
+                send_get_fail_event(
+                    sink,
+                    m.refusal_channel(),
+                    m.data_type,
+                    m.data_count,
+                    m.sub_id,
+                    m.reply(minor),
+                );
+                false
+            }
+            Err(EventUnsent::TooLarge(element_count)) => {
+                let _ = send_16k_array_client_err(
+                    sink,
+                    &m.req_hdr,
+                    m.refusal_channel(),
+                    UnloadedReply::ReadReply,
+                    element_count,
+                    minor,
+                );
+                false
+            }
+        }
+    })
+}
+
+/// A monitor update encoded ahead of its delivery decision.
+pub(crate) struct EventFrame {
     frame: FrameBuf,
     hdr: CaHeader,
 }
 
-/// Why a record-field update goes out as an error event instead.
-enum RecordFieldUnsent {
+/// Why a monitor update goes out as an error event instead.
+pub(crate) enum EventUnsent {
     /// C `read_reply`'s `dbChannel_get` failed (`camessage.c:540-557`).
     GetFail,
     /// A pre-V49 client cannot take the update's size
@@ -8064,14 +8082,14 @@ enum RecordFieldUnsent {
     TooLarge(u32),
 }
 
-impl RecordFieldFrame {
+impl EventFrame {
     /// Encode `update` for `m`; `None` when the channel's post chain drops it.
-    fn encode(
+    pub(crate) fn encode(
         m: &CircuitMonitor,
         update: super::monitor::Update<'_>,
         outbox: &Outbox,
         minor: u16,
-    ) -> Option<Result<Self, RecordFieldUnsent>> {
+    ) -> Option<Result<Self, EventUnsent>> {
         // The post chain and the long-string conversion, a per-subscription
         // rewrite of a snapshot every other subscriber shares, so it takes the
         // copy-on-write path — and only when it has something to write, so an
@@ -8081,9 +8099,13 @@ impl RecordFieldFrame {
         // Header space reserved up front, payload encoded straight into
         // it — see `server::frame` for the C `cas_copy_in_header` shape
         // this ports.
-        let mut frame = FrameBuf::acquire(outbox.pool(), 0);
+        let count = super::frame::reply_count(m.data_type, delivery.count(), m.data_count);
+        let mut frame = FrameBuf::acquire(
+            outbox.pool(),
+            super::frame::payload_size(m.data_type, count),
+        );
         if delivery.encode_dbr_into(frame.dst(), m.data_type).is_err() {
-            return Some(Err(RecordFieldUnsent::GetFail));
+            return Some(Err(EventUnsent::GetFail));
         }
         // CA-268: an EVENT_ADD with explicit `count=1` on a waveform
         // gets one element, not the live N; `size_dbr_reply` owns the
@@ -8097,7 +8119,7 @@ impl RecordFieldFrame {
             .set_payload_size(frame.payload_len(), element_count, minor)
             .is_err()
         {
-            return Some(Err(RecordFieldUnsent::TooLarge(element_count)));
+            return Some(Err(EventUnsent::TooLarge(element_count)));
         }
         hdr.data_type = m.data_type;
         hdr.cid = 1; // ECA_NORMAL
@@ -8314,6 +8336,56 @@ mod delivery_reads_options {
                 ECA_NORDACCESS
             );
         }
+    }
+
+    /// A `SimplePv` update larger than a send is encoded with the send buffer
+    /// free, so the writer and the circuit's other replies do not wait for
+    /// its encode: the delivery starts its frame while the send buffer is
+    /// held.
+    #[epics_macros_rs::epics_test]
+    async fn a_large_simple_pv_update_is_encoded_with_the_send_buffer_free() {
+        use futures_util::FutureExt;
+        const ELEMENTS: usize = crate::protocol::MAX_TCP;
+        let db = ai_db().await;
+        let pv = Arc::new(epics_base_rs::server::pv::ProcessVariable::new(
+            "W",
+            EpicsValue::DoubleArray(vec![1.0; ELEMENTS].into()),
+        ));
+        let m = Arc::new(monitor(
+            &db,
+            ChannelTarget::SimplePv(pv.clone()),
+            DBR_DOUBLE,
+        ));
+        let (outbox, mut drain) = crate::server::outbox::channel();
+        let deliver = {
+            let outbox = outbox.clone();
+            move || {
+                let event = MonitorEvent::read_log(&mut pv.snapshot(), EventMask::VALUE);
+                crate::server::monitor::deliver_monitor_event(
+                    &m,
+                    event,
+                    &outbox,
+                    crate::protocol::CA_MINOR_VERSION,
+                )
+                .now_or_never()
+                .expect("credit is free");
+            }
+        };
+        let idle = Arc::strong_count(outbox.pool());
+
+        let held = outbox.hold_send_buffer();
+        let delivering = std::thread::spawn(deliver);
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while Arc::strong_count(outbox.pool()) == idle {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the update waits for the send buffer before it is encoded"
+            );
+            std::thread::yield_now();
+        }
+        drop(held);
+        delivering.join().expect("the delivery");
+        assert!(drain.take().to_vec().len() > ELEMENTS * 8);
     }
 
     /// The record-field delivery decides read access under the send lock
@@ -9020,9 +9092,49 @@ async fn run_write_notify_queue(
     events: Arc<epics_base_rs::server::event_queue::EventUser>,
     minor: CircuitMinor,
 ) {
-    let mut owed = false;
+    let mut owed = crate::server::outbox::Owed::Nothing;
     while let Some(write) = outbox.flush_before_waiting(&mut owed, ended.next()).await {
-        owed |= write.settle(&outbox, &events, minor.get());
+        if write.settle(&outbox, &events, minor.get()) {
+            owed.pushed();
+        }
+    }
+}
+
+/// C `claim_ciu_action`'s answer to a channel it cannot make
+/// (`camessage.c:1211-1220`); `reason` is what the audit log records.
+fn refuse_create(
+    writer: &Outbox,
+    state: &ClientState,
+    pv_name: &[u8],
+    cid: u32,
+    reason: Option<&str>,
+) {
+    let mut fail = CaHeader::new(CA_PROTO_CREATE_CH_FAIL);
+    fail.cid = cid;
+    writer.push(fail.to_bytes().to_vec());
+    if let Some(reason) = reason {
+        state.audit("create_chan", pv_name, "", reason);
+    }
+}
+
+/// Whether the database still serves `target` as `pv_name` to `peer`: a
+/// simple PV not destroyed that the existence gate, if one is installed,
+/// still admits. A record field is never withdrawn.
+async fn still_served(
+    db: &PvDatabase,
+    target: &ChannelTarget,
+    pv_name: &[u8],
+    peer: SocketAddr,
+) -> bool {
+    let ChannelTarget::SimplePv(pv) = target else {
+        return true;
+    };
+    if pv.is_destroyed() {
+        return false;
+    }
+    match db.existence_gate_for(pv_name) {
+        Some((gate, record_path)) => gate(record_path, Some(peer)).await,
+        None => true,
     }
 }
 
@@ -18936,6 +19048,68 @@ mod attach_hook_tests {
 
         drop(state);
         assert_eq!(counts(), (0, 0), "the circuit's");
+    }
+
+    /// A create whose PV stops being served between its lookup and its
+    /// attach is refused, as C `claim_ciu_action` refuses a channel
+    /// `dbChannel_create` cannot make (`camessage.c:1211-1220`): the CA
+    /// gateway retires an idle PV in the step that judges its channels, so
+    /// a channel attaching after the judgment finds its name withdrawn.
+    #[epics_macros_rs::epics_test]
+    async fn a_create_whose_pv_is_withdrawn_as_it_attaches_is_refused() {
+        use crate::protocol::CA_PROTO_CREATE_CH_FAIL;
+        let open = Arc::new(Open::default());
+        let withdrawn = Arc::new(AtomicBool::new(false));
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("AT:W", EpicsValue::Double(1.0)).await.unwrap();
+        let counting = counted(&open);
+        db.find_pv("AT:W").unwrap().set_attach_hook({
+            let withdrawn = withdrawn.clone();
+            Arc::new(move |what| {
+                withdrawn.store(true, Ordering::SeqCst);
+                counting(what)
+            })
+        });
+        db.set_existence_gate({
+            let withdrawn = withdrawn.clone();
+            Arc::new(move |_, _| {
+                let served = !withdrawn.load(Ordering::SeqCst);
+                Box::pin(async move { served })
+            })
+        })
+        .await;
+        let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
+        let mut version = CaHeader::new(CA_PROTO_VERSION);
+        version.count = CA_MINOR_VERSION;
+        send(&mut state, &db, version, Vec::new()).await;
+
+        let name = pad_string("AT:W");
+        let mut create = CaHeader::new(CA_PROTO_CREATE_CHAN);
+        create.cid = 7;
+        create.available = CA_MINOR_VERSION as u32;
+        create.postsize = name.len() as u16;
+        let (outbox, mut drain) = crate::server::outbox::channel();
+        dispatch_message(
+            &create,
+            &name,
+            &mut state,
+            &db,
+            &outbox,
+            "127.0.0.1:55993".parse().unwrap(),
+            None,
+            SubscriptionDelivery::HandOff(&ended_event_thread()),
+        )
+        .await
+        .unwrap();
+        let answers: Vec<(u16, u32)> = std::iter::from_fn(|| drain.try_next())
+            .map(|f| {
+                let hdr = CaHeader::from_bytes(&f).expect("a header");
+                (hdr.cmmd, hdr.cid)
+            })
+            .collect();
+        assert_eq!(answers, [(CA_PROTO_CREATE_CH_FAIL, 7)]);
+        assert!(state.channels.is_empty(), "a channel on the withdrawn PV");
+        assert_eq!(open.channels.load(Ordering::Relaxed), 0, "its attachment");
     }
 }
 

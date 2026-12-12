@@ -5,7 +5,8 @@
 //! `UpstreamManager` to:
 //!
 //! 1. Create a CA channel to the upstream IOC
-//! 2. Subscribe with a monitor + a one-shot GET to learn the native type
+//! 2. Register a shadow PV of the connected channel's native type, whose
+//!    task seeds its metadata with a control get and arms its monitors
 //! 3. Spawn a task that forwards events into the [`PvCache`] and a
 //!    shadow [`PvDatabase`] (which the downstream CaServer queries)
 //! 4. Install a [`WriteHook`] on the shadow PV so client-originated
@@ -18,7 +19,7 @@
 //!
 //! The gateway uses two stores in parallel:
 //!
-//! - [`PvCache`] — gateway's view (state machine, subscriber list, stats)
+//! - [`PvCache`] — gateway's view (state machine, attachment counts, stats)
 //! - [`PvDatabase`] — `epics-ca-rs::server::CaServer`'s view (the actual
 //!   PVs that downstream clients see)
 //!
@@ -34,8 +35,9 @@
 //! exponential-backoff retry loop so a transient upstream disconnect
 //! does not strand the cache entry forever (the entry's `cached`
 //! snapshot would otherwise be served indefinitely while no further
-//! events arrive). On terminal failure the entry transitions to the
-//! `Disconnect` state, which the cleanup tick eventually evicts.
+//! events arrive). A lost upstream connection is the PV's death: the entry
+//! goes to the `Disconnect` state and its shadow PV is withdrawn until the
+//! channel reconnects, or the cleanup tick evicts it.
 
 // RTEMS-EXEC-MODEL-ALLOW(2): checked - `cached_old_for_audit_boundaries` and
 // `connect_rights_resyncs_a_lagged_receiver` run and pass in the exec-backend
@@ -62,6 +64,8 @@ use epics_base_rs::server::snapshot::{DbrClass, Snapshot};
 use epics_base_rs::types::{
     DBR_PUT_ACKS, DBR_PUT_ACKT, DbFieldType, EpicsValue, PvString, RecordName,
 };
+#[cfg(tokio_backend)]
+use epics_ca_rs::client::Arrival;
 use epics_ca_rs::client::{AccessRights, CaChannel, CaClient, ConnectionEvent, MonitorHandle};
 use epics_ca_rs::protocol::{DBE_LOG, DBE_PROPERTY, ECA_DISCONN, ECA_DISCONNCHID};
 #[cfg(tokio_backend)]
@@ -73,7 +77,7 @@ use crate::error::{BridgeError, BridgeResult};
 use crate::match_lane::MatchLane;
 
 use super::access::AccessSlot;
-use super::cache::{Attachments, GwPvEntry, Open, PvCache, UpstreamState};
+use super::cache::{Attachments, CacheTimeouts, Expiry, GwPvEntry, Open, PvCache, UpstreamState};
 use super::putlog::{PutLog, PutLogLine, PutLogScope, PutOutcome};
 use super::pvlist::{PolicyHost, PvList, PvListMatch};
 use super::server::CacheMode;
@@ -237,7 +241,7 @@ fn ctrl_metadata(snap: &Snapshot) -> epics_base_rs::server::pv::PvMetadata {
 struct PvAcl {
     /// Resolved access security group from the matching `.pvlist` rule
     /// (`None` ⇒ the `DEFAULT` group, applied at the hook read site).
-    asg: Option<String>,
+    asg: Option<Vec<u8>>,
     /// Resolved access security level (paired with `asg`).
     asl: i32,
 }
@@ -392,21 +396,64 @@ impl Follower {
     fn release(&mut self) {
         self.wanted = false;
         self.stopped = false;
+        self.end_life();
+    }
+
+    /// The life it follows is over: its subscription goes, and so does the
+    /// backoff of that life's failures, so the next life subscribes at once.
+    fn end_life(&mut self) {
         self.monitor = None;
         self.backoff = MIN_BACKOFF;
         self.retry_at = None;
     }
 
-    fn poll_event(&mut self, due: &mut Due, wait: Wait) -> Poll<Option<CaResult<Snapshot>>> {
-        if let Some(event) = flood_event(&self.flood) {
-            return Poll::Ready(Some(Ok(event.clone())));
+    /// The arrival of the monitor's next delivery, taken off its queue
+    /// unless one was: polled when due, or at once when `now`. A delivery
+    /// that ends the subscription, and a flood's, have none.
+    fn peek(&mut self, due: &mut Due, wait: Wait, now: bool) -> Option<Option<Arrival>> {
+        if flood_event(&self.flood).is_some() {
+            return Some(None);
         }
-        let Some(listening) = &mut self.monitor else {
+        let listening = self.monitor.as_mut()?;
+        if listening.taken.is_none() {
+            let polled = if now {
+                listening.next.poll_now(due, wait)
+            } else {
+                listening.next.poll(due, wait)
+            };
+            let Poll::Ready((monitor, event, first)) = polled else {
+                return None;
+            };
+            listening.next.set(next_of(monitor, false));
+            listening.taken = Some(match event {
+                Some((arrival, event)) => (Some(arrival), Some(event), first),
+                None => (None, None, first),
+            });
+        }
+        listening.taken.as_ref().map(|(arrival, ..)| *arrival)
+    }
+
+    /// The delivery [`Self::peek`] took, and whether it is its
+    /// subscription's first.
+    fn next(&mut self) -> Option<(Option<CaResult<Snapshot>>, bool)> {
+        if let Some(event) = flood_event(&self.flood) {
+            return Some((Some(Ok(event.clone())), false));
+        }
+        let (_, event, first) = self.monitor.as_mut()?.taken.take()?;
+        Some((event, first))
+    }
+
+    /// The monitor's next delivery, and whether it is its subscription's
+    /// first.
+    fn poll_event(
+        &mut self,
+        due: &mut Due,
+        wait: Wait,
+    ) -> Poll<(Option<CaResult<Snapshot>>, bool)> {
+        if self.peek(due, wait, false).is_none() {
             return Poll::Pending;
-        };
-        let (monitor, event) = std::task::ready!(listening.poll(due, wait));
-        listening.set(next_of(monitor));
-        Poll::Ready(event)
+        }
+        self.next().map_or(Poll::Pending, Poll::Ready)
     }
 }
 
@@ -566,21 +613,42 @@ impl<T> Armed<T> {
         let fresh = !std::mem::replace(&mut self.polled, true);
         due.poll(wait, fresh, |cx| self.future.poll(cx))
     }
+
+    /// [`Self::poll`], due or not.
+    fn poll_now(&mut self, due: &mut Due, wait: Wait) -> Poll<T> {
+        self.polled = true;
+        due.poll(wait, true, |cx| self.future.poll(cx))
+    }
 }
 
-/// A monitor's subscription, its next event awaited.
+/// A monitor's delivery: where it arrived among its channel's updates, the
+/// event, and whether it is its subscription's first.
 #[cfg(tokio_backend)]
-type Listening = Armed<(MonitorHandle, Option<CaResult<Snapshot>>)>;
+type Delivery = (Option<Arrival>, Option<CaResult<Snapshot>>, bool);
+
+/// A monitor's subscription: its next delivery awaited, and the one taken
+/// off its queue that waits for the other monitor's earlier arrivals.
+#[cfg(tokio_backend)]
+struct Listening {
+    next: Armed<(MonitorHandle, Option<(Arrival, CaResult<Snapshot>)>, bool)>,
+    taken: Option<Delivery>,
+}
 
 #[cfg(tokio_backend)]
 fn listen(monitor: MonitorHandle) -> Listening {
-    Armed::new(next_of(monitor))
+    Listening {
+        next: Armed::new(next_of(monitor, true)),
+        taken: None,
+    }
 }
 
 #[cfg(tokio_backend)]
-async fn next_of(mut monitor: MonitorHandle) -> (MonitorHandle, Option<CaResult<Snapshot>>) {
-    let event = monitor.recv().await;
-    (monitor, event)
+async fn next_of(
+    mut monitor: MonitorHandle,
+    first: bool,
+) -> (MonitorHandle, Option<(Arrival, CaResult<Snapshot>)>, bool) {
+    let event = monitor.recv_arrival().await;
+    (monitor, event, first)
 }
 
 #[cfg(tokio_backend)]
@@ -645,7 +713,8 @@ enum Input {
     Connection(Result<ConnectionEvent, broadcast::error::RecvError>),
     Value(Option<CaResult<Snapshot>>),
     Property(Option<CaResult<Snapshot>>),
-    Log(Option<CaResult<Snapshot>>),
+    /// A log delivery, and whether it is its subscription's first.
+    Log(Option<CaResult<Snapshot>>, bool),
     Refreshed(CaResult<Snapshot>, bool),
     Retry,
     WantsChanged,
@@ -806,15 +875,17 @@ impl Drop for AccessChange {
 #[cfg(tokio_backend)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Reloaded {
-    /// The names the new list no longer admits.
+    /// The names the new list no longer admits whose subscriptions it
+    /// ended: a name whose connect missed was never served.
     pub(crate) pruned: usize,
 }
 
 /// What [`UpstreamManager::conform`] did to a served name.
 #[cfg(tokio_backend)]
 pub(crate) enum Conformed {
-    /// The pvlist no longer admits it: it is no longer served.
-    Pruned,
+    /// The pvlist no longer admits it: it is no longer served, and `ended`
+    /// says whether a subscription served it.
+    Pruned { ended: bool },
     /// The pvlist admits it as `admitted`, `access` the change to its
     /// ASG/ASL if they moved.
     Kept {
@@ -822,8 +893,8 @@ pub(crate) enum Conformed {
         admitted: PvListMatch,
     },
     /// The pvlist maps the subscribed name to another upstream PV, its
-    /// match: its subscription to the old one is gone, and it is to be
-    /// subscribed anew.
+    /// match: its subscription to the old one is gone, and a request for it
+    /// subscribes the new one.
     Retargeted(PvListMatch),
 }
 
@@ -1015,15 +1086,15 @@ pub struct UpstreamManagerConfig {
 #[cfg(tokio_backend)]
 #[derive(Default)]
 struct Round {
-    value: bool,
+    /// The value or the log monitor's event.
+    arrived: bool,
     property: bool,
-    log: bool,
 }
 
 #[cfg(tokio_backend)]
 impl Round {
     fn any(&self) -> bool {
-        self.value || self.property || self.log
+        self.arrived || self.property
     }
 }
 
@@ -1102,9 +1173,9 @@ struct PvTask {
     /// ignore because getCB seeds before propMonitor() is enabled
     /// (gatePv.cc:1702-1705). When the connect-time get missed, the event
     /// seeds the metadata instead, but it still never readies the PV: the
-    /// value event does, as in C. A revival's initial event refreshes,
-    /// posts and may ready, since C sets `prop_get_state` in the
-    /// constructor alone.
+    /// value event does, as in C. A revival's initial event, and the first
+    /// event of a property monitor opened anew, refresh, post and may
+    /// ready, since C sets `prop_get_state` in the constructor alone.
     initial_property: bool,
     /// Whether the connect-time control get seeded the metadata.
     seed_succeeded: bool,
@@ -1175,7 +1246,7 @@ impl PvTask {
                     self.value.back_off();
                 }
                 Input::Property(result) => self.property_event(result),
-                Input::Log(result) => self.log_event(result).await,
+                Input::Log(result, first) => self.log_event(result, first).await,
                 Input::Refreshed(result, initial) => {
                     self.refresh = None;
                     Box::pin(self.property_refreshed((result, initial))).await;
@@ -1210,27 +1281,19 @@ impl PvTask {
                 connection.set(next_connection(events));
                 return Poll::Ready(Input::Connection(event));
             }
-            if self.value.reading()
-                && !round.value
-                && let Poll::Ready(event) = self.value.poll_event(due, Wait::Value)
+            if !round.arrived
+                && let Some(input) = self.next_arrived(due)
             {
-                round.value = true;
-                return Poll::Ready(Input::Value(event));
+                round.arrived = true;
+                return Poll::Ready(input);
             }
             if self.property.reading()
                 && self.refresh.is_none()
                 && !round.property
-                && let Poll::Ready(event) = self.property.poll_event(due, Wait::Property)
+                && let Poll::Ready((event, _)) = self.property.poll_event(due, Wait::Property)
             {
                 round.property = true;
                 return Poll::Ready(Input::Property(event));
-            }
-            if self.log.reading()
-                && !round.log
-                && let Poll::Ready(event) = self.log.poll_event(due, Wait::Log)
-            {
-                round.log = true;
-                return Poll::Ready(Input::Log(event));
             }
             if let Some((get, initial)) = &mut self.refresh
                 && let Poll::Ready(result) = get.poll(due, Wait::Refresh)
@@ -1259,6 +1322,36 @@ impl PvTask {
                 return Poll::Pending;
             }
             *round = Round::default();
+        }
+    }
+
+    /// Of the value and the log monitor's next deliveries, the one that
+    /// arrived first, as libca runs C's `eventCB` and `logEventCB`: one
+    /// taken alone waits until the other monitor was read after it, which
+    /// then holds every delivery that arrived before it.
+    fn next_arrived(&mut self, due: &mut Due) -> Option<Input> {
+        let (value, log) = (self.value.reading(), self.log.reading());
+        let mut value_at = value
+            .then(|| self.value.peek(due, Wait::Value, false))
+            .flatten();
+        let mut log_at = log.then(|| self.log.peek(due, Wait::Log, false)).flatten();
+        if value_at.is_some() && log_at.is_none() && log {
+            log_at = self.log.peek(due, Wait::Log, true);
+        } else if log_at.is_some() && value_at.is_none() && value {
+            value_at = self.value.peek(due, Wait::Value, true);
+        }
+        let from_log = match (value_at, log_at) {
+            (Some(value), Some(log)) => log < value,
+            (None, Some(_)) => true,
+            (Some(_), None) => false,
+            (None, None) => return None,
+        };
+        if from_log {
+            let (event, first) = self.log.next()?;
+            Some(Input::Log(event, first))
+        } else {
+            let (event, _) = self.value.next()?;
+            Some(Input::Value(event))
         }
     }
 
@@ -1303,16 +1396,12 @@ impl PvTask {
         if let ShadowLife::Dead(_) = self.life {
             return;
         }
-        {
-            let mut entry = self.entry.write().await;
-            entry.set_upstream(UpstreamState::Disconnect);
-            entry.clear_event_data();
-        }
+        self.entry.write().await.death();
         self.shadow.withdraw(&self.db).await;
         self.retired = self.life.die();
-        self.value.monitor = None;
-        self.property.monitor = None;
-        self.log.monitor = None;
+        for monitor in Monitor::ALL {
+            self.follower(monitor).end_life();
+        }
         self.refresh = None;
     }
 
@@ -1330,20 +1419,20 @@ impl PvTask {
         let Some(dead) = self.retired.clone() else {
             return;
         };
-        // `life()`'s state change (gatePv.cc:536), ahead of the get and the
-        // monitors.
-        {
-            let mut entry = self.entry.write().await;
-            if entry.upstream() == UpstreamState::Disconnect {
-                entry.set_upstream(UpstreamState::Connected);
-            }
-        }
         let shadow = dead
             .respawn(shadow_pv(self.name.clone(), None, channel))
             .pending();
         let Some(pv) = self.register(shadow).await else {
             return;
         };
+        // `life()`'s state change (gatePv.cc:536), ahead of the get and the
+        // monitors.
+        {
+            let mut entry = self.entry.write().await;
+            if entry.upstream() == UpstreamState::Disconnect {
+                entry.life();
+            }
+        }
         self.life.register(pv);
         self.activate(channel).await;
     }
@@ -1505,15 +1594,13 @@ impl PvTask {
                 continue;
             }
             follower.wanted = true;
-            if monitor == Monitor::Property {
-                self.initial_property = true;
-            }
             self.subscribe(monitor).await;
         }
     }
 
-    /// The gateway cache's half of C `eventCB` (gatePv.cc:1432-1459):
-    /// whether the event changed the alarm. It borrows the snapshot, so the
+    /// The gateway cache's half of C `eventCB` and `logEventCB`
+    /// (gatePv.cc:1432-1459, 1513): the event stored as the event data, and
+    /// whether it changed the alarm. It borrows the snapshot, so the
     /// task's future holds the event once while this waits on the cache.
     async fn cache_value(&self, snapshot: &Snapshot) -> bool {
         self.stats.record_event();
@@ -1563,12 +1650,15 @@ impl PvTask {
     }
 
     /// Store `snapshot` in the life's PV, posting it to the monitors that
-    /// select `post`: one leaving out `DBE_LOG` passes by the open `DBE_LOG`
-    /// monitors, which a monitor opened after it does not, as it takes the
-    /// stored snapshot.
+    /// select `post`: one leaving out `DBE_LOG` and moving the stored value
+    /// or time passes by the open `DBE_LOG` monitors, which a monitor opened
+    /// after it does not, as it takes the stored snapshot.
     fn store(&mut self, pv: &ProcessVariable, snapshot: Snapshot, post: EventMask) {
+        let stored = pv.snapshot();
+        let unmoved = snapshot.value == stored.value && snapshot.timestamp == stored.timestamp;
         pv.set_snapshot_as(snapshot, post);
         self.log_in_step = post.contains(EventMask::LOG)
+            || (self.log_in_step && unmoved)
             || self
                 .wants
                 .as_ref()
@@ -1581,14 +1671,15 @@ impl PvTask {
         self.log_in_step = true;
     }
 
-    /// C `logEventCB` (gatePv.cc:1467-1530): a `DBE_LOG` event goes to the
-    /// downstream `DBE_LOG` monitors alone. Unlike C it does not replace the
-    /// stored value: the value monitor owns that, and the two queues are
-    /// read in no common order, so an older log event could overwrite a
-    /// newer value. Nor is an event posted that every one of those monitors
-    /// holds: the stored value and time while they are in step, as a
-    /// subscription's first event, the current value, usually is.
-    async fn log_event(&mut self, result: Option<CaResult<Snapshot>>) {
+    /// C `logEventCB` (gatePv.cc:1467-1530): a `DBE_LOG` event is stored as
+    /// the event data, readying a pending PV, and posted to the downstream
+    /// `DBE_LOG` monitors alone, in its arrival order with the value
+    /// monitor's events ([`Self::next_arrived`]). A subscription's `first`
+    /// event is not posted when every one of those monitors holds it: the
+    /// stored value and time while they are in step, as that event, the
+    /// current value, usually is. Every later event is posted, as C posts
+    /// each one.
+    async fn log_event(&mut self, result: Option<CaResult<Snapshot>>, first: bool) {
         let snapshot = match result {
             Some(Ok(snapshot)) => snapshot,
             // A disconnect is the death the connection events report.
@@ -1599,15 +1690,17 @@ impl PvTask {
                 return;
             }
         };
-        self.stats.record_event();
-        match self.life.shadow() {
+        self.cache_value(&snapshot).await;
+        let Some(snapshot) = self.offer(snapshot, false) else {
+            return;
+        };
+        match self.life.shadow().cloned() {
             Some(pv) => {
                 let stored = pv.snapshot();
                 let held = snapshot.value == stored.value && snapshot.timestamp == stored.timestamp;
-                if !(held && self.log_in_step) {
-                    pv.post_snapshot(snapshot, EventMask::LOG);
+                if !(first && held && self.log_in_step) {
+                    self.store(&pv, snapshot, EventMask::LOG);
                     self.stats.record_post_event();
-                    self.log_in_step = held;
                 }
             }
             None => tracing::debug!(
@@ -1781,8 +1874,6 @@ enum Event<'a> {
     Release(Option<&'a [u8]>),
     /// The running end is over.
     Ended,
-    /// The gateway stops holding the name's subscription or kept channel.
-    Shutdown,
 }
 
 /// What a create made of its name.
@@ -1801,8 +1892,9 @@ enum Step {
     Served,
     /// Another upstream serves the name.
     OtherUpstream,
-    /// The channel the name kept searches for the create's upstream and has
-    /// not connected.
+    /// The name's channel to the create's upstream is not connected: the
+    /// one it kept has not connected, or its subscription's has gone down
+    /// and its shadow PV with it.
     Unconnected,
     /// A create of the same upstream runs: its outcome is the asker's.
     Join(watch::Receiver<bool>),
@@ -1813,6 +1905,8 @@ enum Step {
     Create(CreateTurn, Option<Arc<CaChannel>>),
     /// The asker runs the name's end of `Leaving`.
     End(EndTurn, Leaving),
+    /// The name holds nothing now.
+    Gone,
     Idle,
 }
 
@@ -1887,10 +1981,12 @@ impl Slots {
                 (Some(Slot::Creating { upstream, done }), step)
             }
             (Some(Slot::Live(sub)), Event::Create(asked)) => {
-                let step = if *sub.upstream == *asked {
+                let step = if *sub.upstream != *asked {
+                    Step::OtherUpstream
+                } else if sub.shadow.holds() {
                     Step::Served
                 } else {
-                    Step::OtherUpstream
+                    Step::Unconnected
                 };
                 (Some(Slot::Live(sub)), step)
             }
@@ -1935,10 +2031,10 @@ impl Slots {
             (Some(Slot::Missed(kept)), Event::Release(keep))
                 if keep.is_none_or(|keep| *kept.upstream != *keep) =>
             {
-                (None, Step::Idle)
+                (None, Step::Gone)
             }
-            (Some(Slot::Ending { .. }), Event::Ended)
-            | (Some(Slot::Live(_) | Slot::Missed(_)), Event::Shutdown) => (None, Step::Idle),
+            (None, Event::Release(None)) => (None, Step::Gone),
+            (Some(Slot::Ending { .. }), Event::Ended) => (None, Step::Idle),
             (held, _) => (held, Step::Idle),
         };
         if let Some(next) = next {
@@ -2065,6 +2161,17 @@ async fn over(mut done: watch::Receiver<bool>) {
     while done.changed().await.is_ok() {}
 }
 
+/// What a retire left of a name.
+#[cfg(tokio_backend)]
+enum Retired {
+    /// Its subscription's end, which removes its shadow PV.
+    Ending(TaskHandle<()>),
+    /// It held nothing more.
+    Gone,
+    /// A create or an end of it runs: the end's to wait out, if any.
+    Busy(Option<watch::Receiver<bool>>),
+}
+
 /// What a create found its name served from.
 #[cfg(tokio_backend)]
 enum Created {
@@ -2140,6 +2247,9 @@ pub struct UpstreamManager {
     /// Test-only hold on the next PV's value monitor, likewise.
     #[cfg(test)]
     value_gate: parking_lot::Mutex<Option<epics_base_rs::runtime::sync::oneshot::Receiver<()>>>,
+    /// Test-only hold on the next lookup that waits for a reload to conform.
+    #[cfg(test)]
+    conform_gate: parking_lot::Mutex<Option<Pause>>,
     /// Detachable handle that re-pushes `CA_PROTO_ACCESS_RIGHTS` to
     /// already-connected downstream clients. Installed via
     /// [`Self::install_access_notifier`] once the downstream `CaServer`
@@ -2237,6 +2347,8 @@ impl UpstreamManager {
             prop_gate: parking_lot::Mutex::new(None),
             #[cfg(test)]
             value_gate: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            conform_gate: parking_lot::Mutex::new(None),
             access_notifier,
         })
     }
@@ -2308,11 +2420,12 @@ impl UpstreamManager {
     /// `gateVcData` (`gateServer.cc:1747`). A name another upstream serves
     /// is an `Err`: which one it maps to is the pvlist's to say
     /// (`subscribe_admitted`).
-    pub async fn ensure_subscribed(
+    #[cfg(test)]
+    pub(crate) async fn ensure_subscribed(
         &self,
         served_name: &[u8],
         upstream_name: &[u8],
-        asg: Option<String>,
+        asg: Option<Vec<u8>>,
         asl: i32,
     ) -> BridgeResult<()> {
         match self.create(served_name, upstream_name, asg, asl).await? {
@@ -2324,12 +2437,12 @@ impl UpstreamManager {
         }
     }
 
-    /// [`Self::ensure_subscribed`], telling a name another upstream serves.
+    /// `ensure_subscribed`, telling a name another upstream serves.
     async fn create(
         &self,
         served_name: &[u8],
         upstream_name: &[u8],
-        asg: Option<String>,
+        asg: Option<Vec<u8>>,
         asl: i32,
     ) -> BridgeResult<Created> {
         // The upstream CA client names a channel in text.
@@ -2340,11 +2453,12 @@ impl UpstreamManager {
             )));
         };
         let shown = String::from_utf8_lossy(served_name);
-        // A name whose connect missed answers from the channel it kept: a
-        // dead PV is does-not-exist until that channel connects, then lives
-        // again (C `pvExistTest` on `gatePvDead`, gateServer.cc:1618-1637;
-        // `life()` from dead, gatePv.cc:552-560). A fresh connect here would
-        // answer its search one upstream search later.
+        // A name whose connect missed answers from the channel it kept, and
+        // one whose upstream went down from its subscription's: a dead or
+        // disconnected PV is does-not-exist until that channel connects, then
+        // lives again (C `pvExistTest` on `gatePvDead` and `gatePvDisconnect`,
+        // gateServer.cc:1618-1637; `life()`, gatePv.cc:532-560). A fresh
+        // connect here would answer its search one upstream search later.
         let (turn, parked) = loop {
             match self
                 .slots
@@ -2367,7 +2481,9 @@ impl UpstreamManager {
                 }
                 Step::Wait(done) => over(done).await,
                 Step::Create(turn, parked) => break (turn, parked),
-                Step::End(..) | Step::Idle => unreachable!("a create is handed no end"),
+                Step::End(..) | Step::Gone | Step::Idle => {
+                    unreachable!("a create is handed no end")
+                }
             }
         };
 
@@ -2519,10 +2635,17 @@ impl UpstreamManager {
         // read hook — GETs serve the monitor-fed shadow value. Mirrors
         // `gateVc.cc:1361-1369` forwarding the read to the IOC.
         if self.cache_mode.is_no_cache() {
-            let ch = channel.clone();
+            let (ch, entry) = (channel.clone(), entry.clone());
             pv.set_read_hook(Arc::new(move || {
-                let ch = ch.clone();
-                Box::pin(async move { class_get(&ch, DbFieldType::time_dbr_type).await?.await })
+                let (ch, entry) = (ch.clone(), entry.clone());
+                Box::pin(async move {
+                    let snapshot = class_get(&ch, DbFieldType::time_dbr_type).await?.await?;
+                    let mut entry = entry.write().await;
+                    if entry.upstream() == UpstreamState::Connected {
+                        entry.set_event_data(snapshot.clone());
+                    }
+                    Ok(snapshot)
+                })
             }));
         }
 
@@ -2538,7 +2661,7 @@ impl UpstreamManager {
         };
         // `life()`'s state change (gatePv.cc:536): the name exists from the
         // connect, in both modes; the connect-timeout reaper then leaves it.
-        entry.write().await.set_upstream(UpstreamState::Connected);
+        entry.write().await.life();
 
         // When the IOC's access changes (e.g. ASG protection lockout), the
         // C gateway's accessCB (gatePv.cc:1851-1852) calls setWriteAccess +
@@ -2630,6 +2753,30 @@ impl UpstreamManager {
         (held, release)
     }
 
+    /// Hold the next lookup that waits for a reload to conform, before it
+    /// waits: its arrival, and its release.
+    #[cfg(test)]
+    pub(crate) fn hold_next_conform_wait(
+        &self,
+    ) -> (
+        epics_base_rs::runtime::sync::oneshot::Receiver<()>,
+        epics_base_rs::runtime::sync::oneshot::Sender<()>,
+    ) {
+        Pause::arm(&self.conform_gate)
+    }
+
+    /// Hold the next subscription end once its task has stopped and before
+    /// its shadow PV is removed: its arrival, and its release.
+    #[cfg(test)]
+    pub(crate) fn hold_next_end(
+        &self,
+    ) -> (
+        epics_base_rs::runtime::sync::oneshot::Receiver<()>,
+        epics_base_rs::runtime::sync::oneshot::Sender<()>,
+    ) {
+        Pause::arm(&self.slots.end_gate)
+    }
+
     /// The test holds on the next PV's value and property monitors.
     #[cfg(test)]
     fn holds(&self) -> (Hold, Hold) {
@@ -2645,28 +2792,53 @@ impl UpstreamManager {
     /// drops the corresponding shadow PV from the database so its
     /// (now-stale) `WriteHook` — which captures the soon-to-be-aborted
     /// upstream channel — cannot be invoked by a downstream client
-    /// that opened the channel before the eviction landed.
+    /// that opened the channel before the eviction landed, and the cache
+    /// entry with it ([`Self::retire`]).
     /// Mirrors C ca-gateway's `gatePvData::deactivate` cleanup.
     ///
     /// keyed by the *served* name — both the name's slot and the
     /// shadow PV are registered under the downstream-facing name (alias
-    /// or real), so callers (`.pvlist` reload prune, `sweep_orphaned`)
-    /// pass the served name they read from the cache / slots.
-    pub async fn unsubscribe(&self, served_name: &[u8]) {
-        self.release(served_name, None).await;
+    /// or real), so the `.pvlist` reload prune passes the served name it
+    /// reads from the cache. Whether it ended a subscription.
+    async fn unsubscribe(&self, served_name: &[u8]) -> bool {
+        self.release(served_name, None).await
     }
 
-    /// End what `served_name` holds of an upstream other than `keep`, or of
-    /// any, once a running end is over: whether it ended a subscription.
+    /// Take `served_name` out of `cache` with what its slot holds of an
+    /// upstream other than `keep`, or of any, in one step under the cache
+    /// lock: an entry leaves the cache only with the subscription it counts,
+    /// so no name is served without its entry, and none outlives the
+    /// subscription it counted into the next. A name whose create runs keeps
+    /// its entry, that create's own conform judging it, and one whose end
+    /// runs is left to it.
+    fn retire(&self, cache: &mut PvCache, served_name: &[u8], keep: Option<&[u8]>) -> Retired {
+        match self.slots.transition(served_name, Event::Release(keep)) {
+            Step::End(turn, leaving) => {
+                cache.remove(served_name);
+                Retired::Ending(self.slots.end(turn, leaving))
+            }
+            Step::Gone => {
+                cache.remove(served_name);
+                Retired::Gone
+            }
+            Step::Wait(running) => Retired::Busy(Some(running)),
+            _ => Retired::Busy(None),
+        }
+    }
+
+    /// Retire what `served_name` holds of an upstream other than `keep`, or
+    /// of any, with its cache entry, once a running end is over: whether it
+    /// ended a subscription.
     async fn release(&self, served_name: &[u8], keep: Option<&[u8]>) -> bool {
         loop {
-            match self.slots.transition(served_name, Event::Release(keep)) {
-                Step::End(turn, leaving) => {
-                    let _ = self.slots.end(turn, leaving).await;
+            let retired = self.retire(&mut *self.cache.write().await, served_name, keep);
+            match retired {
+                Retired::Ending(end) => {
+                    let _ = end.await;
                     return true;
                 }
-                Step::Wait(done) => over(done).await,
-                _ => return false,
+                Retired::Busy(Some(running)) => over(running).await,
+                Retired::Gone | Retired::Busy(None) => return false,
             }
         }
     }
@@ -2716,10 +2888,10 @@ impl UpstreamManager {
 
     /// Live `.pvlist` ASG/ASL currently enforced for the shadow PV keyed
     /// by `served_name` (the subscription key). Reflects the latest
-    /// [`update_acl`](Self::update_acl) from an `AS`/`PVL` reload, not
+    /// `update_acl` from an `AS`/`PVL` reload, not
     /// just the value resolved at first subscription. Used by tests +
     /// diagnostics.
-    pub fn asg_for(&self, served_name: &[u8]) -> Option<(Option<String>, i32)> {
+    pub fn asg_for(&self, served_name: &[u8]) -> Option<(Option<Vec<u8>>, i32)> {
         self.slots.live(served_name, |s| {
             let acl = s.acl.load();
             (acl.asg.clone(), acl.asl)
@@ -2739,10 +2911,10 @@ impl UpstreamManager {
     /// still-allowed PV (gateServer.cc:603-630). A reload folds the changes
     /// of its walk into one, one `asComputeAllAsg`-style recompute pass per
     /// reload rather than one broadcast per mutated PV.
-    pub fn update_acl(
+    fn update_acl(
         &self,
         served_name: &[u8],
-        asg: Option<String>,
+        asg: Option<Vec<u8>>,
         asl: i32,
     ) -> Option<AccessChange> {
         self.slots.live(served_name, |sub| {
@@ -2763,9 +2935,8 @@ impl UpstreamManager {
     /// one it admits as it is takes the list's ASG/ASL ([`Self::update_acl`]).
     async fn conform(&self, served_name: &[u8], admitted: Option<PvListMatch>) -> Conformed {
         let Some(m) = admitted else {
-            self.unsubscribe(served_name).await;
-            self.cache.write().await.remove(served_name);
-            return Conformed::Pruned;
+            let ended = self.unsubscribe(served_name).await;
+            return Conformed::Pruned { ended };
         };
         if self.release_other_than(served_name, &m.resolved_name).await {
             return Conformed::Retargeted(m);
@@ -2777,8 +2948,9 @@ impl UpstreamManager {
     }
 
     /// Drop what `served_name` holds of an upstream other than
-    /// `upstream_name`: its parked channel, or its subscription with the
-    /// task and shadow PV that serve it. Whether it held a subscription: a
+    /// `upstream_name`, with its cache entry: its parked channel, or its
+    /// subscription with the task and shadow PV that serve it. Whether it
+    /// held a subscription: a
     /// parked channel only searched, so the name's next search connects it
     /// anew, and a reload subscribes nothing for it, as C `newAs` does not.
     async fn release_other_than(&self, served_name: &[u8], upstream_name: &[u8]) -> bool {
@@ -2791,35 +2963,49 @@ impl UpstreamManager {
     /// so it leaks no shadow PV or upstream channel; one it admits takes its
     /// ASG/ASL at once, as `newAs` reinstalls the freshly-resolved
     /// `gateAsEntry` (gateServer.cc:603-630). The match is host-less, so a
-    /// `DENY FROM` rule removes nothing other hosts may still use. A
-    /// subscribed name it maps to another upstream PV is subscribed to that
-    /// one anew.
-    pub(crate) async fn reload(self: &Arc<Self>, pvlist: Arc<PvList>) -> Reloaded {
+    /// `DENY FROM` rule removes nothing other hosts may still use. A name
+    /// it maps to another upstream PV loses what it held of the old one, and
+    /// its next search subscribes the new one: like `newAs`, a reload
+    /// subscribes nothing.
+    pub(crate) async fn reload(&self, pvlist: Arc<PvList>) -> Reloaded {
         let mut reloaded = Reloaded::default();
-        let mut retargeted = Vec::new();
         let mut access = None;
         {
             let _order = self.conforming.lock().await;
             self.write_env.pvlist.store(pvlist.clone());
             let cached = self.cache.read().await.names();
             for name in cached {
-                match self.conform(&name, pvlist.match_name(&name)).await {
-                    Conformed::Pruned => reloaded.pruned += 1,
+                let admitted = MatchLane::ca_gateway()
+                    .match_name(pvlist.clone(), &name, None)
+                    .await;
+                match self.conform(&name, admitted).await {
+                    Conformed::Pruned { ended } => reloaded.pruned += usize::from(ended),
                     Conformed::Kept { access: change, .. } => {
                         access = AccessChange::fold(access, change);
                     }
-                    Conformed::Retargeted(m) => retargeted.push((name, m)),
+                    Conformed::Retargeted(_) => {}
                 }
             }
         }
         drop(access);
-        for (name, m) in retargeted {
-            let (upstream, pvlist) = (self.clone(), pvlist.clone());
-            self.reactor.spawn(async move {
-                let _ = upstream.subscribe_admitted(&pvlist, &name, m).await;
-            });
-        }
         reloaded
+    }
+
+    /// Subscribe `name` as the pvlist served admits it, the one way in from
+    /// outside the gateway, so no subscription takes the group, level or
+    /// alias target of a list it is not served under: whether it is served.
+    pub async fn subscribe(&self, name: &[u8]) -> BridgeResult<bool> {
+        let served = self.pvlist();
+        let admitted = MatchLane::ca_gateway()
+            .match_name(served.clone(), name, None)
+            .await;
+        let Some(admitted) = admitted else {
+            return Ok(false);
+        };
+        Ok(self
+            .subscribe_admitted(&served, name, admitted)
+            .await?
+            .is_some())
     }
 
     /// Subscribe `name` upstream as `admitted`, its match on `admitted_on`,
@@ -2845,7 +3031,7 @@ impl UpstreamManager {
             let subscribed = created.map(|_| ());
             let (served, conformed) = self.conform_to_served(&admitted_on, name, elsewhere).await;
             match conformed {
-                Some(Conformed::Pruned) => return subscribed.map(|()| None),
+                Some(Conformed::Pruned { .. }) => return subscribed.map(|()| None),
                 Some(Conformed::Retargeted(m)) => (admitted_on, admitted) = (served, m),
                 Some(Conformed::Kept { admitted: now, .. }) if elsewhere => {
                     (admitted_on, admitted) = (served, now);
@@ -2880,33 +3066,74 @@ impl UpstreamManager {
         }
     }
 
-    /// Sweep cache and remove upstream subscriptions for entries that
-    /// no longer exist in the cache (e.g., evicted by cleanup).
-    pub async fn sweep_orphaned(&self) {
-        let cache = self.cache.read().await;
-        let orphans: Vec<RecordName> = self
-            .slots
-            .map
-            .lock()
-            .iter()
-            .filter(|(name, slot)| {
-                matches!(slot, Slot::Live(_) | Slot::Missed(_)) && cache.get(name).is_none()
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
-        drop(cache);
-
-        for name in orphans {
-            self.unsubscribe(&name).await;
+    /// Wait out the reload that replaced `admitted_on`, if one did: it
+    /// stores its list and prunes under [`Self::conforming`], so a lookup
+    /// admitted on the replaced list judges the cache after the prune.
+    pub(crate) async fn conformed_after(&self, admitted_on: &Arc<PvList>) {
+        if Arc::ptr_eq(&self.write_env.pvlist.load(), admitted_on) {
+            return;
         }
+        #[cfg(test)]
+        pause(&self.conform_gate).await;
+        drop(self.conforming.lock().await);
     }
 
-    /// Abort all active subscriptions and shut down.
+    /// C `connectCleanup` + `inactiveDeadCleanup` (gateServer.cc): each
+    /// cache entry's expiry decided and applied under its own lock and its
+    /// attachments', so no transition lands on a state it was not decided
+    /// from and no channel opens between an idle PV's judgment and its
+    /// retirement, as C reaps on the thread that creates channels. A
+    /// `Connecting` entry past `connect_timeout` is demoted to `Dead`, so
+    /// the channel it kept goes on searching until `dead_timeout`; an
+    /// expired `Inactive`, `Dead` or `Disconnect` one is retired with its
+    /// subscription. The names evicted.
+    pub async fn cleanup(&self, timeouts: &CacheTimeouts) -> Vec<RecordName> {
+        let mut evicted = Vec::new();
+        let mut ends = Vec::new();
+        {
+            let mut cache = self.cache.write().await;
+            for (name, entry) in cache.entries() {
+                let mut entry = entry.write().await;
+                let attachments = entry.attachments.clone();
+                let retired = attachments.hold(|open| match entry.expiry(open, timeouts)? {
+                    Expiry::ConnectTimedOut => {
+                        entry.set_upstream(UpstreamState::Dead);
+                        None
+                    }
+                    Expiry::Evict => Some(self.retire(&mut cache, &name, None)),
+                });
+                match retired {
+                    Some(Retired::Ending(end)) => {
+                        ends.push(end);
+                        evicted.push(name);
+                    }
+                    Some(Retired::Gone) => evicted.push(name),
+                    Some(Retired::Busy(_)) | None => {}
+                }
+            }
+        }
+        for end in ends {
+            let _ = end.await;
+        }
+        evicted
+    }
+
+    /// End every subscription as an eviction does, its shadow PV and cache
+    /// entry with it, and shut the upstream client down.
     pub async fn shutdown(&self) {
-        // Dropping a subscription aborts its task.
         let names: Vec<RecordName> = self.slots.map.lock().keys().cloned().collect();
-        for name in names {
-            self.slots.transition(&name, Event::Shutdown);
+        let ends: Vec<_> = {
+            let mut cache = self.cache.write().await;
+            names
+                .iter()
+                .filter_map(|name| match self.retire(&mut cache, name, None) {
+                    Retired::Ending(end) => Some(end),
+                    Retired::Gone | Retired::Busy(_) => None,
+                })
+                .collect()
+        };
+        for end in ends {
+            let _ = end.await;
         }
         self.client.shutdown().await;
     }
@@ -2947,7 +3174,7 @@ fn build_access_hook(
         // Load the live `.pvlist` identity each call so a reloaded
         // ASG/ASL is enforced immediately.
         let pv_acl = acl.load();
-        let asg_ref = pv_acl.asg.as_deref().unwrap_or("DEFAULT");
+        let asg_ref = pv_acl.asg.as_deref().unwrap_or(b"DEFAULT");
         let asl = pv_acl.asl;
         let upstream = upstream();
         let local_read = cfg.can_read(asg_ref, asl, user, host);
@@ -3075,7 +3302,7 @@ fn build_write_hook(
                 log_denial(&env, &ctx, &pv_name, &value_str, &old_str).await;
                 return Err(DbStatus::CAS_NO_WRITE);
             };
-            if pvlist.is_host_denied(&pv_name, &policy_host) {
+            if pvlist.is_host_denied(&served_name, &policy_host) {
                 env.stats.record_readonly_reject();
                 log_denial(&env, &ctx, &pv_name, &value_str, &old_str).await;
                 return Err(DbStatus::CAS_NO_WRITE);
@@ -3097,7 +3324,7 @@ fn build_write_hook(
             // Load the live `.pvlist` identity per put so a reloaded
             // ASG/ASL gates the write immediately.
             let pv_acl = acl.load();
-            let asg_ref = pv_acl.asg.as_deref().unwrap_or("DEFAULT");
+            let asg_ref = pv_acl.asg.as_deref().unwrap_or(b"DEFAULT");
             let asl = pv_acl.asl;
             // Keep the matched rule's TRAPWRITE mask alongside the
             // allow/deny so step 5 can reproduce C's trap-scoped put log
@@ -3953,7 +4180,7 @@ ASG(DEFAULT) {
         let upstream_write = Arc::new(AtomicBool::new(true));
         let upstream_read = Arc::new(AtomicBool::new(true));
         let acl = Arc::new(ArcSwap::from_pointee(PvAcl {
-            asg: Some("DEFAULT".to_string()),
+            asg: Some(b"DEFAULT".to_vec()),
             asl: 0,
         }));
         let hook = build_access_hook(acl, access, upstream_flags(&upstream_write, &upstream_read));
@@ -4066,7 +4293,7 @@ ASG(NewGroup) {
         let upstream_write = Arc::new(AtomicBool::new(true));
         let upstream_read = Arc::new(AtomicBool::new(true));
         let acl = Arc::new(ArcSwap::from_pointee(PvAcl {
-            asg: Some("OldGroup".to_string()),
+            asg: Some(b"OldGroup".to_vec()),
             asl: 1,
         }));
         let hook = build_access_hook(
@@ -4081,7 +4308,7 @@ ASG(NewGroup) {
 
         // Simulate the reload: swap the live ACL cell the hook holds.
         acl.store(Arc::new(PvAcl {
-            asg: Some("NewGroup".to_string()),
+            asg: Some(b"NewGroup".to_vec()),
             asl: 1,
         }));
 
@@ -4130,32 +4357,32 @@ ASG(NewGroup) {
         mgr.ensure_subscribed(
             name.as_bytes(),
             name.as_bytes(),
-            Some("OldGroup".to_string()),
+            Some(b"OldGroup".to_vec()),
             1,
         )
         .await
         .expect("ensure_subscribed connects to the hosted upstream");
         assert_eq!(
             mgr.asg_for(name.as_bytes()),
-            Some((Some("OldGroup".to_string()), 1)),
+            Some((Some(b"OldGroup".to_vec()), 1)),
             "initial ASG/ASL is the value resolved at subscribe"
         );
 
         // Reload moves the still-admitted PV to a new ASG/ASL.
         assert!(
-            mgr.update_acl(name.as_bytes(), Some("NewGroup".to_string()), 0)
+            mgr.update_acl(name.as_bytes(), Some(b"NewGroup".to_vec()), 0)
                 .is_some(),
             "a real ASG/ASL change is a change"
         );
         assert_eq!(
             mgr.asg_for(name.as_bytes()),
-            Some((Some("NewGroup".to_string()), 0)),
+            Some((Some(b"NewGroup".to_vec()), 0)),
             "asg_for follows the reload immediately"
         );
 
         // Idempotent: re-applying the identical identity is a no-op.
         assert!(
-            mgr.update_acl(name.as_bytes(), Some("NewGroup".to_string()), 0)
+            mgr.update_acl(name.as_bytes(), Some(b"NewGroup".to_vec()), 0)
                 .is_none(),
             "an unchanged ASG/ASL is no change"
         );
@@ -4587,7 +4814,7 @@ ASG(NewGroup) {
         assert!(served.is_some_and(|served| Arc::ptr_eq(&served, &l2)));
         assert_eq!(
             mgr.asg_for(b"GW:alias"),
-            Some((Some("RO".to_string()), admitted(&l2).asl))
+            Some((Some(b"RO".to_vec()), admitted(&l2).asl))
         );
         assert_eq!(
             next_rights(&mut events).await,
@@ -5539,6 +5766,99 @@ ASG(NewGroup) {
         property_monitor_follows_the_life(CacheMode::NoCache, false).await;
     }
 
+    /// No-cache, a property monitor opened after the last one closed takes
+    /// the metadata the upstream changed while none was open: only the very
+    /// first property event the PV sees is skipped as already seeded, as C
+    /// sets `prop_get_state` in the constructor alone (gatePv.cc:203,
+    /// 1558-1567).
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reopened_no_cache_property_monitor_takes_the_metadata_changed_meanwhile() {
+        use epics_base_rs::server::snapshot::{DisplayInfo, Snapshot};
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let name = "PROP:reopen";
+        let units_of = |units: &str| {
+            let mut ctrl = Snapshot::new(
+                EpicsValue::Double(1.0),
+                0,
+                0,
+                std::time::SystemTime::UNIX_EPOCH,
+            );
+            ctrl.display = Some(DisplayInfo {
+                units: units.into(),
+                ..Default::default()
+            });
+            ctrl
+        };
+        let server = CaServer::builder()
+            .port(0)
+            .pv(name, EpicsValue::Double(1.0))
+            .build()
+            .await
+            .expect("CA server");
+        pin_env(server.udp_port());
+        let upstream_db = server.database().clone();
+        tokio::spawn(async move { server.run().await });
+        upstream_db
+            .set_pv_metadata(name, &units_of("mm"))
+            .await
+            .expect("upstream metadata");
+        let db = Arc::new(PvDatabase::new());
+        let mut mgr = pinned_manager_full(
+            db.clone(),
+            Arc::new(RwLock::new(PvCache::new())),
+            CacheMode::NoCache,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+        mgr.metadata_seed_timeout = fact_budget::FACT_BUDGET;
+        mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+            .await
+            .expect("upstream connects");
+        let units = || {
+            db.find_pv(name)
+                .and_then(|pv| pv.snapshot().display)
+                .map(|d| d.units.to_string())
+        };
+        until("the connect seeds the units", || {
+            units().as_deref() == Some("mm")
+        })
+        .await;
+        let upstream = upstream_db.find_pv(name).expect("upstream PV");
+
+        let property = open_monitor(&db, name, DBE_PROPERTY);
+        until("the property monitor is armed", || {
+            upstream.subscriber_count() == 2
+        })
+        .await;
+        upstream_db
+            .post_pv_property(name, units_of("cm"))
+            .await
+            .expect("upstream property event");
+        until("a property event past the first refreshes", || {
+            units().as_deref() == Some("cm")
+        })
+        .await;
+        drop(property);
+        until("the last property monitor lets go", || {
+            upstream.subscriber_count() == 0
+        })
+        .await;
+
+        upstream_db
+            .set_pv_metadata(name, &units_of("m"))
+            .await
+            .expect("upstream metadata");
+        let _property = open_monitor(&db, name, DBE_PROPERTY);
+        until("the re-opened property monitor refreshes", || {
+            units().as_deref() == Some("m")
+        })
+        .await;
+        mgr.shutdown().await;
+    }
+
     #[cfg(tokio_backend)]
     async fn property_monitor_follows_the_life(mode: CacheMode, start_late: bool) {
         use epics_base_rs::server::snapshot::{DisplayInfo, Snapshot};
@@ -6008,7 +6328,7 @@ ASG(NewGroup) {
         db.remove_simple_pv(name).await.expect("removed");
         let successor = db.add_simple_pv(fresh()).await.expect("re-registered");
         task.post_value(event(2.0), false);
-        task.log_event(Some(Ok(event(3.0)))).await;
+        task.log_event(Some(Ok(event(3.0))), false).await;
         assert_eq!(
             successor.snapshot().value,
             EpicsValue::Double(0.0),
@@ -6967,12 +7287,12 @@ ASG(NewGroup) {
         mgr.shutdown().await;
     }
 
-    /// No-cache, a reload that moves an alias whose downstream monitor stays
-    /// counted across it arms the new target's value monitor: the count is
-    /// the cache entry's, so the new task sees no change to wake on.
+    /// No-cache, a monitor left on the PV a reload moved an alias away from
+    /// counts for that PV alone: the new target's value monitor follows the
+    /// monitors of the PV the name's next request registers.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_reload_moving_a_monitored_alias_arms_the_new_targets_monitor() {
+    async fn a_monitor_on_the_pv_an_alias_moved_from_holds_nothing_of_the_new_target() {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
@@ -7002,7 +7322,7 @@ ASG(NewGroup) {
         mgr.ensure_subscribed(b"GW:alias", b"GW:old", None, 0)
             .await
             .expect("the alias subscribes");
-        let monitor = open_monitor(&db, "GW:alias", epics_ca_rs::protocol::DBE_VALUE);
+        let left = open_monitor(&db, "GW:alias", epics_ca_rs::protocol::DBE_VALUE);
         until("the monitor arms the old target's", || {
             old.subscriber_count() == 1
         })
@@ -7014,12 +7334,16 @@ ASG(NewGroup) {
         )
         .expect("a pvlist");
         mgr.reload(Arc::new(moved)).await;
-        until("the monitor held across arms the new target's", || {
-            new.subscriber_count() == 1
-        })
-        .await;
         until("the old target's is dropped", || {
             old.subscriber_count() == 0
+        })
+        .await;
+        mgr.ensure_subscribed(b"GW:alias", b"GW:new", None, 0)
+            .await
+            .expect("the next request subscribes the new target");
+        let monitor = open_monitor(&db, "GW:alias", epics_ca_rs::protocol::DBE_VALUE);
+        until("the new PV's monitor arms the new target's", || {
+            new.subscriber_count() == 1
         })
         .await;
 
@@ -7029,6 +7353,83 @@ ASG(NewGroup) {
         })
         .await;
 
+        drop(left);
+        mgr.shutdown().await;
+    }
+
+    /// A name a reload maps to another upstream PV leaves the cache with its
+    /// old subscription: no entry goes on reporting the old target connected,
+    /// with its value, while nothing serves the name.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_retargeted_name_leaves_the_cache_with_its_old_subscription() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let server = CaServer::builder()
+            .port(0)
+            .pv("GW:old", EpicsValue::Double(1.0))
+            .build()
+            .await
+            .expect("CA server");
+        pin_env(server.udp_port());
+        tokio::spawn(async move { server.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let mgr = pinned_manager(db.clone()).await;
+        mgr.ensure_subscribed(b"GW:alias", b"GW:old", None, 0)
+            .await
+            .expect("the alias subscribes its old target");
+        let moved = crate::pvlist::parse_pvlist(
+            "GW:.* ALLOW\nGW:alias ALIAS GW:new\n",
+            crate::ca_gateway::PVLIST_SYNTAX,
+        )
+        .expect("a pvlist")
+        .match_name(b"GW:alias");
+        assert!(matches!(
+            mgr.conform(b"GW:alias", moved).await,
+            Conformed::Retargeted(_)
+        ));
+        assert!(
+            mgr.cache.read().await.get("GW:alias").is_none(),
+            "the old target's entry stays"
+        );
+        mgr.shutdown().await;
+    }
+
+    /// A reload that moves a subscribed alias subscribes nothing for it:
+    /// like C `newAs`, it leaves the new target to the name's next search,
+    /// so an edit to a rule matching many cached names starts no connects.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reload_moving_an_alias_subscribes_nothing_for_it() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let server = CaServer::builder()
+            .port(0)
+            .pv("GW:old", EpicsValue::Double(1.0))
+            .pv("GW:new", EpicsValue::Double(2.0))
+            .build()
+            .await
+            .expect("CA server");
+        pin_env(server.udp_port());
+        tokio::spawn(async move { server.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let mgr = Arc::new(pinned_manager(db.clone()).await);
+        mgr.ensure_subscribed(b"GW:alias", b"GW:old", None, 0)
+            .await
+            .expect("the alias subscribes its old target");
+        let moved = crate::pvlist::parse_pvlist(
+            "GW:.* ALLOW\nGW:alias ALIAS GW:new\n",
+            crate::ca_gateway::PVLIST_SYNTAX,
+        )
+        .expect("a pvlist");
+        mgr.reload(Arc::new(moved)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !mgr.slots.map.lock().contains_key(b"GW:alias".as_slice()),
+            "the reload subscribed the new target"
+        );
         mgr.shutdown().await;
     }
 
@@ -7102,6 +7503,80 @@ ASG(NewGroup) {
         );
 
         mgr.shutdown().await;
+    }
+
+    /// A no-cache read stores what it read as the PV's event data, as C
+    /// `getTimeCB` does (gatePv.cc:1789-1794): a put's `old=` and the next
+    /// alarm comparison start from the last value read, not the connect's.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_no_cache_read_stores_what_it_read() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let name = "NC:readback";
+        let server = CaServer::builder()
+            .port(0)
+            .pv(name, EpicsValue::Double(1.0))
+            .build()
+            .await
+            .expect("CA server");
+        let upstream_pv = server.database().find_pv(name).expect("upstream PV");
+        pin_env(server.udp_port());
+        tokio::spawn(async move { server.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mgr = pinned_manager_full(
+            db.clone(),
+            cache.clone(),
+            CacheMode::NoCache,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+        mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+            .await
+            .expect("subscribes");
+        let pv = db.find_pv(name).expect("shadow PV");
+        until("the connect read readies the shadow PV", || {
+            !pv.is_pending()
+        })
+        .await;
+        upstream_pv.set(EpicsValue::Double(5.0));
+        let read = pv.read_snapshot().await.expect("the read forwards");
+        assert_eq!(read.value, EpicsValue::Double(5.0));
+        let entry = cache.read().await.get(name).expect("its entry");
+        let stored = entry.read().await.cached.clone().expect("event data");
+        assert_eq!(stored.value, EpicsValue::Double(5.0));
+        mgr.shutdown().await;
+    }
+
+    /// A shutdown withdraws every shadow PV its subscriptions registered, so
+    /// a server still running over the database serves none of them with a
+    /// write hook to a channel that is gone.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shutdown_withdraws_the_shadow_pvs() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let name = "SHUT:pv";
+        let server = CaServer::builder()
+            .port(0)
+            .pv(name, EpicsValue::Double(1.0))
+            .build()
+            .await
+            .expect("CA server");
+        pin_env(server.udp_port());
+        tokio::spawn(async move { server.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let mgr = pinned_manager(db.clone()).await;
+        mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+            .await
+            .expect("subscribes");
+        let pv = db.find_pv(name).expect("shadow PV");
+        mgr.shutdown().await;
+        assert!(db.find_pv(name).is_none(), "the shadow PV is still served");
+        assert!(pv.is_destroyed());
     }
 
     /// Cached mode regression: NO read hook is installed, so a GET serves
@@ -7479,6 +7954,154 @@ ASG(NewGroup) {
         assert_eq!(log, every);
     }
 
+    /// An upstream `ai` named `name` whose value monitor takes a move of
+    /// more than 2 (MDEL) and whose log monitor every move (ADEL 0), its
+    /// port, and its database.
+    #[cfg(tokio_backend)]
+    async fn filtering_upstream(name: &str) -> (u16, Arc<PvDatabase>) {
+        let server = CaServer::builder()
+            .port(0)
+            .db_string(
+                &format!("record(ai, \"{name}\") {{ field(MDEL, \"2\") field(ADEL, \"0\") }}"),
+                &HashMap::new(),
+            )
+            .expect("db")
+            .build()
+            .await
+            .expect("CA server");
+        let port = server.udp_port();
+        let db = server.database().clone();
+        tokio::spawn(async move { server.run().await });
+        (port, db)
+    }
+
+    /// Archive mode: a monitor opened after log events the value monitor
+    /// filtered out takes the last of them, the PV's current value, as C
+    /// `logEventCB` stores each one (gatePv.cc:1513); so does a read.
+    // Same in-process `CaServer` gate as the tests above.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_monitor_opened_after_log_events_takes_the_last() {
+        use epics_ca_rs::protocol::{DBE_LOG, DBE_VALUE};
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let name = "AR:late";
+        let (port, upstream_db) = filtering_upstream(name).await;
+        pin_env(port);
+        let db = Arc::new(PvDatabase::new());
+        let mut mgr = pinned_manager(db.clone()).await;
+        mgr.archive = true;
+        mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+            .await
+            .expect("upstream connects");
+        let pv = db.find_pv(name).expect("shadow PV");
+        until("the first value readies the shadow PV", || !pv.is_pending()).await;
+        let mut log = shadow_monitor(&db, name, 1, DBE_LOG);
+        let log_monitor = open_monitor(&db, name, DBE_LOG);
+        until("a DBE_LOG monitor opens the upstream log monitor", || {
+            upstream_db
+                .get_record(name)
+                .expect("upstream record")
+                .read()
+                .subscriber_count("VAL")
+                == 3
+        })
+        .await;
+
+        for v in 1..=11 {
+            mgr.put(name, &EpicsValue::Double(f64::from(v)))
+                .await
+                .expect("upstream put");
+        }
+        values_through(&mut log, 11.0).await;
+        let mut late = shadow_monitor(&db, name, 2, DBE_VALUE | DBE_LOG);
+        assert_eq!(taken(&mut late), [11.0], "the value monitor's 9 came first");
+        assert_eq!(pv.snapshot().value, EpicsValue::Double(11.0));
+        drop(log_monitor);
+        mgr.shutdown().await;
+    }
+
+    /// A backlog of value and log events is handled in the order the
+    /// upstream sent it, as libca runs C's callbacks: a downstream
+    /// DBE_VALUE|DBE_LOG monitor takes it in write order, and the shadow
+    /// ends storing the last write.
+    // Same in-process `CaServer` gate as the tests above.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn value_and_log_events_are_handled_in_arrival_order() {
+        use epics_ca_rs::protocol::{DBE_ALARM, DBE_LOG, DBE_VALUE};
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let name = "AR:order";
+        let (port, _upstream_db) = filtering_upstream(name).await;
+        pin_env(port);
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mgr = pinned_manager_full(
+            db.clone(),
+            cache.clone(),
+            CacheMode::Cached,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+        let channel = Arc::new(mgr.client.create_channel(name));
+        channel
+            .wait_connected(fact_budget::FACT_BUDGET)
+            .await
+            .expect("upstream connects");
+        let pv = db
+            .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(0.0)))
+            .await
+            .expect("shadow PV");
+        let subscribe = |mask| channel.subscribe_with_mask_autosize(0.0, mask);
+        let value = subscribe(DBE_VALUE | DBE_ALARM)
+            .await
+            .expect("value monitor");
+        let log = subscribe(DBE_LOG).await.expect("log monitor");
+        // Subscribed last, it takes each write after the other two.
+        let mut probe = subscribe(DBE_LOG).await.expect("probe");
+        let mut task = played_task(
+            Arc::downgrade(&channel),
+            name,
+            cache,
+            db.clone(),
+            ShadowLife::Alive(0, pv.clone()),
+            Follower::new(true, Some(value), None),
+            Follower::new(false, None, None),
+        )
+        .await;
+        task.archive = true;
+        task.log = Follower::new(true, Some(log), None);
+        let mut both = shadow_monitor(&db, name, 1, DBE_VALUE | DBE_LOG);
+        assert_eq!(taken(&mut both), [0.0]);
+
+        for v in 1..=11 {
+            channel
+                .put_with_timeout(&EpicsValue::Double(f64::from(v)), fact_budget::FACT_BUDGET)
+                .await
+                .expect("upstream put");
+        }
+        fact_budget::barrier::until_async(
+            "the probe takes the last write",
+            |_| false,
+            |v: &EpicsValue| *v == EpicsValue::Double(11.0),
+            async |remaining| {
+                let event = tokio::time::timeout(remaining, probe.recv()).await.ok()??;
+                Some(event.expect("a probe event").value)
+            },
+        )
+        .await;
+        let (_events, events_rx) = broadcast::channel(8);
+        let run = tokio::spawn(async move { task.run(events_rx).await });
+        let took = values_through(&mut both, 11.0).await;
+        assert!(took.is_sorted(), "taken out of write order: {took:?}");
+        assert_eq!(pv.snapshot().value, EpicsValue::Double(11.0));
+        run.abort();
+        mgr.shutdown().await;
+    }
+
     /// The upstream's value `v` as an event stamped at `1 + v` seconds.
     #[cfg(tokio_backend)]
     fn stamped(v: u32) -> Snapshot {
@@ -7499,6 +8122,182 @@ ASG(NewGroup) {
                 other => panic!("a double, got {other:?}"),
             })
             .collect()
+    }
+
+    /// A revival arms its monitors at once, though one was backing off in
+    /// the life before: that backoff ended with its life, or the revived PV
+    /// would stay pending, its reads waiting, until the old deadline.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_revival_arms_a_monitor_the_dead_life_was_backing_off() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let name = "BACKOFF:pv";
+        let server = CaServer::builder()
+            .port(0)
+            .pv(name, EpicsValue::Double(1.0))
+            .build()
+            .await
+            .expect("CA server");
+        pin_env(server.udp_port());
+        tokio::spawn(async move { server.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mgr = pinned_manager_full(
+            db.clone(),
+            cache.clone(),
+            CacheMode::Cached,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+        let channel = Arc::new(mgr.client.create_channel(name));
+        channel
+            .wait_connected(fact_budget::FACT_BUDGET)
+            .await
+            .expect("upstream connects");
+        let pv = db
+            .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
+            .await
+            .expect("shadow PV");
+        let mut task = played_task(
+            Arc::downgrade(&channel),
+            name,
+            cache,
+            db.clone(),
+            ShadowLife::Alive(0, pv),
+            Follower::new(true, None, None),
+            Follower::new(true, None, None),
+        )
+        .await;
+        while task.value.backoff < MAX_BACKOFF {
+            task.value.back_off();
+        }
+        task.death().await;
+        task.revive(&channel).await;
+        assert!(
+            db.find_pv(name).is_some_and(|pv| pv.is_pending()),
+            "the revival registers its PV pending"
+        );
+        assert!(
+            task.value.monitor.is_some(),
+            "the revival arms its value monitor"
+        );
+        mgr.shutdown().await;
+    }
+
+    /// The per-PV event count is the current life's: a death and a revival
+    /// each start it over, as C `death` and `life` zero `event_count`
+    /// (gatePv.cc:467, 577).
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_death_and_a_revival_each_start_the_event_count_over() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let name = "COUNT:pv";
+        let server = CaServer::builder()
+            .port(0)
+            .pv(name, EpicsValue::Double(1.0))
+            .build()
+            .await
+            .expect("CA server");
+        pin_env(server.udp_port());
+        tokio::spawn(async move { server.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mgr = pinned_manager_full(
+            db.clone(),
+            cache.clone(),
+            CacheMode::Cached,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+        let channel = Arc::new(mgr.client.create_channel(name));
+        channel
+            .wait_connected(fact_budget::FACT_BUDGET)
+            .await
+            .expect("upstream connects");
+        let pv = db
+            .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
+            .await
+            .expect("shadow PV");
+        let mut task = played_task(
+            Arc::downgrade(&channel),
+            name,
+            cache,
+            db.clone(),
+            ShadowLife::Alive(0, pv),
+            Follower::new(true, None, None),
+            Follower::new(true, None, None),
+        )
+        .await;
+        task.entry.write().await.event_count = 5;
+        task.death().await;
+        assert_eq!(task.entry.read().await.event_count, 0, "after the death");
+        task.entry.write().await.event_count = 3;
+        task.revive(&channel).await;
+        assert!(db.find_pv(name).is_some(), "the revival registers its PV");
+        assert_eq!(task.entry.read().await.event_count, 0, "after the revival");
+        mgr.shutdown().await;
+    }
+
+    /// A revival whose PV cannot be registered, its name taken, leaves the
+    /// entry disconnected: the name is not served, so neither the reports
+    /// nor the reaper may take it for a connected one.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_revival_that_registers_no_pv_stays_disconnected() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let name = "TAKEN:pv";
+        let server = CaServer::builder()
+            .port(0)
+            .pv(name, EpicsValue::Double(1.0))
+            .build()
+            .await
+            .expect("CA server");
+        pin_env(server.udp_port());
+        tokio::spawn(async move { server.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mgr = pinned_manager_full(
+            db.clone(),
+            cache.clone(),
+            CacheMode::Cached,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+        let channel = Arc::new(mgr.client.create_channel(name));
+        channel
+            .wait_connected(fact_budget::FACT_BUDGET)
+            .await
+            .expect("upstream connects");
+        let pv = db
+            .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
+            .await
+            .expect("shadow PV");
+        let mut task = played_task(
+            Arc::downgrade(&channel),
+            name,
+            cache,
+            db.clone(),
+            ShadowLife::Alive(0, pv),
+            Follower::new(true, None, None),
+            Follower::new(true, None, None),
+        )
+        .await;
+        task.death().await;
+        db.add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(9.0)))
+            .await
+            .expect("another PV takes the name");
+        task.revive(&channel).await;
+        assert_eq!(
+            task.entry.read().await.upstream(),
+            UpstreamState::Disconnect
+        );
+        mgr.shutdown().await;
     }
 
     /// A cached, archiving PV's task over an upstream channel to `name`,
@@ -7574,7 +8373,7 @@ ASG(NewGroup) {
             return;
         }
         let (mut task, mut log, _channel, _open, mgr) = archiving_task("LOG:held").await;
-        task.log_event(Some(Ok(stamped(0)))).await;
+        task.log_event(Some(Ok(stamped(0))), true).await;
         assert_eq!(taken(&mut log), [] as [f64; 0], "the held value came twice");
         mgr.shutdown().await;
     }
@@ -7589,13 +8388,13 @@ ASG(NewGroup) {
             return;
         }
         let (mut task, mut log, _channel, _open, mgr) = archiving_task("LOG:gap").await;
-        task.log_event(Some(Ok(stamped(0)))).await;
-        task.log_event(None).await;
+        task.log_event(Some(Ok(stamped(0))), true).await;
+        task.log_event(None, false).await;
         task.post_value(stamped(1), false);
         task.log.retry_at = None;
         task.subscribe(Monitor::Log).await;
         assert!(task.log.monitor.is_some(), "the log monitor resubscribes");
-        task.log_event(Some(Ok(stamped(1)))).await;
+        task.log_event(Some(Ok(stamped(1))), true).await;
         assert_eq!(
             taken(&mut log),
             [1.0],
@@ -7629,7 +8428,58 @@ ASG(NewGroup) {
             task.log.monitor.is_some(),
             "the log monitor subscribes anew"
         );
-        task.log_event(Some(Ok(stamped(1)))).await;
+        task.log_event(Some(Ok(stamped(1))), true).await;
+        assert_eq!(taken(&mut log), [] as [f64; 0], "the held value came twice");
+        mgr.shutdown().await;
+    }
+
+    /// An upstream log event counts in the PV's event count, as C
+    /// `logEventCB` counts it (gatePv.cc:1530).
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_log_event_counts_in_the_pv_event_count() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (mut task, _log, _channel, _open, mgr) = archiving_task("LOG:count").await;
+        let before = task.entry.read().await.event_count;
+        task.log_event(Some(Ok(stamped(1))), false).await;
+        assert_eq!(task.entry.read().await.event_count, before + 1);
+        mgr.shutdown().await;
+    }
+
+    /// A real upstream log event repeating the value and time the DBE_LOG
+    /// monitors were last posted is posted again, as C `logEventCB` posts
+    /// every log event (gatePv.cc:1467-1530): only a subscription's first
+    /// event, the current value, is held back.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repeated_log_event_reaches_the_log_monitors_each_time() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (mut task, mut log, _channel, _open, mgr) = archiving_task("LOG:repeat").await;
+        task.log_event(Some(Ok(stamped(0))), true).await;
+        task.post_value(stamped(1), false);
+        task.log_event(Some(Ok(stamped(1))), false).await;
+        task.log_event(Some(Ok(stamped(1))), false).await;
+        assert_eq!(taken(&mut log), [1.0, 1.0], "a repeat was dropped");
+        mgr.shutdown().await;
+    }
+
+    /// A value event re-storing the value and time the DBE_LOG monitors hold,
+    /// as a value resubscription's first event does, leaves them in step, so
+    /// the log resubscription's first event, that value, is not posted to
+    /// them again.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_value_event_storing_the_held_value_keeps_the_log_monitors_in_step() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (mut task, mut log, _channel, _open, mgr) = archiving_task("LOG:restore").await;
+        task.post_value(stamped(0), false);
+        task.log_event(Some(Ok(stamped(0))), true).await;
         assert_eq!(taken(&mut log), [] as [f64; 0], "the held value came twice");
         mgr.shutdown().await;
     }
@@ -7643,8 +8493,8 @@ ASG(NewGroup) {
             return;
         }
         let (mut task, mut log, _channel, _open, mgr) = archiving_task("LOG:err").await;
-        task.log_event(Some(Err(CaError::Disconnected))).await;
-        task.log_event(Some(Ok(stamped(1)))).await;
+        task.log_event(Some(Err(CaError::Disconnected)), true).await;
+        task.log_event(Some(Ok(stamped(1))), false).await;
         assert_eq!(
             taken(&mut log),
             [1.0],
@@ -8061,12 +8911,13 @@ ASG(NewGroup) {
         const NAME: &str = "N";
         const UPSTREAMS: [&str; 2] = ["U1", "U2"];
 
-        /// The slot, by upstream index.
+        /// The slot, by upstream index; a live one says whether its shadow PV
+        /// is registered.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum Model {
             Absent,
             Creating(usize),
-            Live(usize),
+            Live(usize, bool),
             Missed(usize),
             Ending,
         }
@@ -8079,6 +8930,8 @@ ASG(NewGroup) {
             CreatedMissed,
             Release(Option<usize>),
             Ended,
+            Died,
+            Revived,
         }
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8090,6 +8943,7 @@ ASG(NewGroup) {
             Wait,
             Create,
             End,
+            Gone,
             Idle,
         }
 
@@ -8100,16 +8954,20 @@ ASG(NewGroup) {
                 (Absent, Told::Create(u)) => (Creating(u), Next::Create),
                 (Creating(v), Told::Create(u)) if v == u => (model, Next::Join),
                 (Creating(_) | Ending, Told::Create(_)) => (model, Next::Wait),
-                (Live(v), Told::Create(u)) if v == u => (model, Next::Served),
-                (Live(_), Told::Create(_)) => (model, Next::OtherUpstream),
+                (Live(v, true), Told::Create(u)) if v == u => (model, Next::Served),
+                (Live(v, false), Told::Create(u)) if v == u => (model, Next::Unconnected),
+                (Live(..), Told::Create(_)) => (model, Next::OtherUpstream),
                 (Missed(v), Told::Create(u)) if v == u => (model, Next::Unconnected),
                 (Missed(_), Told::Create(u)) => (Creating(u), Next::Create),
-                (Creating(u), Told::CreatedLive) => (Live(u), Next::Idle),
+                (Creating(u), Told::CreatedLive) => (Live(u, true), Next::Idle),
                 (Creating(u), Told::CreatedMissed) => (Missed(u), Next::Idle),
-                (Live(v), Told::Release(keep)) if keep != Some(v) => (Ending, Next::End),
-                (Missed(v), Told::Release(keep)) if keep != Some(v) => (Absent, Next::Idle),
+                (Live(v, _), Told::Release(keep)) if keep != Some(v) => (Ending, Next::End),
+                (Missed(v), Told::Release(keep)) if keep != Some(v) => (Absent, Next::Gone),
+                (Absent, Told::Release(None)) => (Absent, Next::Gone),
                 (Ending, Told::Release(_)) => (model, Next::Wait),
                 (Ending, Told::Ended) => (Absent, Next::Idle),
+                (Live(v, true), Told::Died) => (Live(v, false), Next::Idle),
+                (Live(v, false), Told::Revived) => (Live(v, true), Next::Idle),
                 _ => (model, Next::Idle),
             }
         }
@@ -8125,7 +8983,9 @@ ASG(NewGroup) {
             match slots.map.lock().get(NAME.as_bytes()) {
                 None => Model::Absent,
                 Some(Slot::Creating { upstream, .. }) => Model::Creating(upstream_of(upstream)),
-                Some(Slot::Live(sub)) => Model::Live(upstream_of(&sub.upstream)),
+                Some(Slot::Live(sub)) => {
+                    Model::Live(upstream_of(&sub.upstream), sub.shadow.holds())
+                }
                 Some(Slot::Missed(kept)) => Model::Missed(upstream_of(&kept.upstream)),
                 Some(Slot::Ending { .. }) => Model::Ending,
             }
@@ -8140,6 +9000,7 @@ ASG(NewGroup) {
                 Step::Wait(_) => Next::Wait,
                 Step::Create(..) => Next::Create,
                 Step::End(..) => Next::End,
+                Step::Gone => Next::Gone,
                 Step::Idle => Next::Idle,
             }
         }
@@ -8272,7 +9133,9 @@ ASG(NewGroup) {
                                 self.shadows.push(turn.shadow.clone());
                                 At::Connect(turn)
                             }
-                            Step::End(..) | Step::Idle => unreachable!("checked by the rule"),
+                            Step::End(..) | Step::Gone | Step::Idle => {
+                                unreachable!("checked by the rule")
+                            }
                         }
                     }
                     (&Role::Create { upstream, .. }, At::Join(done, joined)) => {
@@ -8364,14 +9227,25 @@ ASG(NewGroup) {
                 Ok(Some(Actor { role, at }))
             }
 
-            fn death(&mut self) {
+            /// The live task's death or revival `told`, the slot then as the
+            /// model has it.
+            fn lived(&mut self, told: Told) -> Result<(), TestCaseError> {
+                let (model, _) = rule(self.model, told);
+                prop_assert_eq!(seen(&self.slots), model, "{:?} told {:?}", self.model, told);
+                self.model = model;
+                Ok(())
+            }
+
+            fn death(&mut self) -> Result<(), TestCaseError> {
                 if let Some(task) = &mut self.task
                     && !task.stopped
                     && !task.dead
                 {
                     now(task.shadow.withdraw(&self.db));
                     task.dead = true;
+                    self.lived(Told::Died)?;
                 }
+                Ok(())
             }
 
             fn revive(&mut self) -> Result<(), TestCaseError> {
@@ -8383,6 +9257,7 @@ ASG(NewGroup) {
                     let revived = now(task.shadow.register(&self.db, fresh));
                     prop_assert!(revived.is_ok(), "a revival found the name registered");
                     task.dead = false;
+                    self.lived(Told::Revived)?;
                 }
                 Ok(())
             }
@@ -8407,7 +9282,7 @@ ASG(NewGroup) {
                     Model::Absent | Model::Missed(_) => {
                         prop_assert!(registered.is_none(), "a PV outlived its owner")
                     }
-                    Model::Live(_) => {
+                    Model::Live(..) => {
                         if let Some(task) = &self.task
                             && !task.stopped
                             && !task.dead
@@ -8460,7 +9335,7 @@ ASG(NewGroup) {
                         then: Some((upstream, connects)),
                     },
                     Op::Death => {
-                        world.death();
+                        world.death()?;
                         world.check()?;
                         continue;
                     }

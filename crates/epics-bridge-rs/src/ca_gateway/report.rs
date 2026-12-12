@@ -72,7 +72,7 @@ pub struct PvReportEntry {
     pub subscribers: usize,
     pub events: u64,
     /// AS group from the matched pvlist rule; `None` renders as `DEFAULT`.
-    pub asg: Option<String>,
+    pub asg: Option<Vec<u8>>,
     /// AS level of the matched pvlist rule.
     pub asl: i32,
     /// Alias target, when the matched rule rewrote the name.
@@ -107,10 +107,10 @@ fn stats_block(stats: &StatsSnapshot) -> String {
     )
 }
 
-fn asg_label(asg: &Option<String>) -> &str {
+fn asg_label(asg: &Option<Vec<u8>>) -> std::borrow::Cow<'_, str> {
     match asg {
-        Some(g) if !g.is_empty() => g.as_str(),
-        _ => "DEFAULT",
+        Some(g) if !g.is_empty() => String::from_utf8_lossy(g),
+        _ => "DEFAULT".into(),
     }
 }
 
@@ -339,7 +339,7 @@ mod tests {
                 state: PvState::Active,
                 subscribers: 4,
                 events: 100,
-                asg: Some("DEFAULT".to_string()),
+                asg: Some(b"DEFAULT".to_vec()),
                 asl: 1,
                 resolved_name: None,
             },
@@ -348,7 +348,7 @@ mod tests {
                 state: PvState::Inactive,
                 subscribers: 0,
                 events: 0,
-                asg: Some("RWGROUP".to_string()),
+                asg: Some(b"RWGROUP".to_vec()),
                 asl: 0,
                 resolved_name: Some("UPSTREAM:REAL".to_string()),
             },

@@ -22392,8 +22392,7 @@ mod tests {
     /// destroy, so the reply to a re-INIT of the ioid is not followed by an
     /// update the client would decode against the new op, and nothing
     /// follows DESTROY_CHANNEL. pvxs's `doReply` deferred to the backlog
-    /// finds the op Dead (`servermon.cpp:115-127`). Revert-verify: hand the
-    /// waiting frame on at the end and it follows the next frame.
+    /// finds the op Dead (`servermon.cpp:115-127`).
     #[epics_macros_rs::epics_test]
     async fn an_end_drops_the_update_waiting_for_budget() {
         assert_eq!(starved_end(true).await, [Starved::Next]);
@@ -22549,10 +22548,6 @@ mod tests {
     /// flowing, parked in `rx.recv()`. Drive INIT -> START -> STOP against
     /// such a monitor and require the gate to see the initial Idle plus both
     /// edges.
-    ///
-    /// Revert-verify: drop the per-iteration `gate_driver.apply(executing)`
-    /// (keeping only the pre-loop application) and the log stalls at
-    /// `[false]`.
     #[epics_macros_rs::epics_test]
     async fn bfr12_gate_reaches_a_parked_monitor() {
         let intro = three_field_intro();
@@ -22919,7 +22914,6 @@ mod tests {
 
     /// The guard's `Drop` reports completion to the owner — the mechanism
     /// that makes the op-removal invariant hold on EVERY task exit.
-    /// Revert-verify: delete the `Drop` body and `try_recv` returns Empty.
     #[test]
     fn bfr12_finish_guard_signals_on_drop() {
         let (tx, mut rx) = mpsc::unbounded_channel::<MonitorFinished>();
@@ -22946,8 +22940,7 @@ mod tests {
     /// FINISH frame is destroyed by the removal it announced.
     ///
     /// Boundary: parked on a full writer queue, no signal may be out yet.
-    /// Once the slot frees, both are out. Revert-verify: signal before
-    /// reserving (the pre-fix body) and the first assertion fails.
+    /// Once the slot frees, both are out.
     #[epics_macros_rs::epics_test]
     async fn monitor_finish_signal_waits_for_the_writer_reservation() {
         use std::future::Future;
@@ -23009,7 +23002,6 @@ mod tests {
     /// A client's end that lands after the subscriber chose to send stops
     /// the frame: the reply's step, and a FINISH's push, find the op Dead
     /// (`servermon.cpp:117`), so nothing follows the destroy for the ioid.
-    /// Revert-verify: push regardless of the turn and both frames go out.
     #[epics_macros_rs::epics_test]
     async fn a_dead_turn_sends_neither_a_reply_nor_a_finish() {
         let (srv_tx, mut wire_rx, _budget, _subscribers) = SrvTx::channel(4, 1 << 20);
@@ -23050,8 +23042,6 @@ mod tests {
     /// signal (different `op_id`, e.g. from a late-dropped aborted task
     /// whose ioid was re-INIT'd) must not evict the live op, and a
     /// matching signal removes it and fires the terminal start edge once.
-    /// Revert-verify: make `apply_monitor_finish` remove unconditionally
-    /// (drop the op_id guard) and the first assertion fails.
     #[epics_macros_rs::epics_test]
     async fn bfr12_apply_finish_ignores_stale_op_id() {
         let intro = three_field_intro();
@@ -23099,8 +23089,7 @@ mod tests {
     /// After a server-originated FINISH the ioid is freed in `ch.ops`, so
     /// the duplicate-INIT fatal gate (`ch.ops().contains_key(&ioid)` in
     /// `handle_op`) no longer trips and a re-INIT of the same ioid is
-    /// accepted as a fresh operation. Revert-verify: skip the removal and
-    /// `contains_key` stays true (pre-fix: re-INIT rejected as duplicate).
+    /// accepted as a fresh operation.
     #[epics_macros_rs::epics_test]
     async fn bfr12_reinit_after_finish_accepted_as_fresh() {
         let intro = three_field_intro();
@@ -23192,11 +23181,6 @@ mod tests {
     /// signals its read-loop owner so the op is removed and the terminal
     /// start-control edge fires exactly once. This exercises the guard
     /// install at the spawn site end-to-end.
-    ///
-    /// Revert-verify: drop the `MonitorFinishGuard` install in the spawned
-    /// task and `mon_fin_rx.recv()` below times out — the op leaks in
-    /// `ch.ops` with `monitor_started == true` and `notify_monitor_start`
-    /// never reaches `false`, exactly the pre-fix behaviour.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bfr12_monitor_source_close_signals_owner_and_removes_op() {
         use crate::server_native::runtime::PvaServerConfig;
@@ -25675,8 +25659,7 @@ mod bfr15_tests {
     /// (see `exec_reply_frame_survives_an_abort_racing_its_signal`).
     ///
     /// Boundary: parked on a full writer queue, no signal may be out yet;
-    /// once the slot frees, both are out. Revert-verify: signal before
-    /// reserving (the pre-fix body) and the first assertion fails.
+    /// once the slot frees, both are out.
     #[epics_macros_rs::epics_test]
     async fn exec_finish_signal_waits_for_the_writer_reservation() {
         use std::future::Future;
@@ -25750,9 +25733,6 @@ mod bfr15_tests {
     /// the reply body to a task and installs the abort handle in the first
     /// place — which is why the loss was load-dependent and hit a different
     /// channel every run.
-    ///
-    /// Revert-verify: move the signal ahead of `tx.reserve` (the pre-fix body)
-    /// and the frame assertion fails.
     // A bare `tokio::spawn` of the task, as in
     // `cancel_request_returns_non_monitor_exec_to_idle_and_aborts_task`.
     #[cfg(tokio_backend)]
@@ -26237,8 +26217,7 @@ mod tx_byte_budget_tests {
     }
 
     /// A producer cancelled after it took its bytes and while it waits for
-    /// a queue slot gives the bytes back. Revert-verify: forgetting the
-    /// permits at acquire leaks them, and the budget shrinks per cancel.
+    /// a queue slot gives the bytes back.
     #[epics_macros_rs::epics_test]
     async fn a_reservation_cancelled_before_its_slot_returns_its_bytes() {
         let (tx, _rx, budget, _subscribers) = SrvTx::channel(1, 1024);
@@ -26256,9 +26235,7 @@ mod tx_byte_budget_tests {
     }
 
     /// A hosted subscriber's frame holds its bytes until the writer has
-    /// written it, as an `rx` frame does. Revert-verify: returning them at
-    /// the push (`N4`) returns them twice, once more from the writer, and the
-    /// budget grows past `tcp_tx_limit` on every update.
+    /// written it, as an `rx` frame does.
     #[epics_macros_rs::epics_test]
     async fn a_hosted_frame_holds_its_bytes_until_written() {
         let (tx, rx, budget, subscribers) = SrvTx::channel(4, 1024);
@@ -26497,9 +26474,7 @@ mod tx_byte_budget_tests {
 
     /// Frames from `rx` and a hosted subscriber hold their bytes while the
     /// writer's `write_all` waits on a full socket, and return all of them
-    /// once it completes. Revert-verify: returning them before the write, not
-    /// at all, or only one frame's of a batch leaves the budget wrong at one
-    /// of the two checks.
+    /// once it completes.
     #[epics_macros_rs::epics_test]
     async fn a_batch_holds_its_bytes_through_the_write() {
         use tokio::io::AsyncReadExt;
@@ -26545,7 +26520,7 @@ mod tx_byte_budget_tests {
     /// A write that keeps taking bytes is never stalled however long it
     /// takes, and one that takes none for `stall_after` is, on a paused
     /// clock and an in-process socket so the peer's pace is the test's
-    /// alone. Revert-verify: time the whole write and the first one stalls.
+    /// alone.
     #[cfg(tokio_backend)]
     #[tokio::test(start_paused = true)]
     async fn a_write_stalls_only_while_it_takes_nothing() {
@@ -27102,9 +27077,7 @@ mod hosted_subscriber_tests {
     }
 
     /// A hosted subscriber's first frame follows its INIT reply in the same
-    /// write. Revert-verify: adopting the subscriber in
-    /// [`WriterQueues::fill`] as its INIT reply is taken, before the poll
-    /// whose frames go ahead of it, fails it.
+    /// write.
     #[epics_macros_rs::epics_test]
     async fn a_hosted_subscribers_first_frame_follows_its_init_reply() {
         use super::{SrvTx, TxBudget, WriteBatch, WriterQueues};
@@ -27131,8 +27104,7 @@ mod hosted_subscriber_tests {
 
     /// An `rx` frame follows the frame a subscriber yields for a post made
     /// before it was queued, as a PUT reply follows the update its source
-    /// posted. Revert-verify: writing the `rx` entries before polling the
-    /// subscribers in [`WriterQueues::fill`] puts the reply first.
+    /// posted.
     #[epics_macros_rs::epics_test]
     async fn an_rx_frame_follows_the_update_posted_before_it() {
         use super::{SrvTx, TxBudget, WriteBatch, WriterQueues};
@@ -27224,8 +27196,6 @@ mod hosted_subscriber_tests {
 
     /// With `rx` and a subscriber both always ready, the writer takes at
     /// most [`WRITER_PASS_FRAMES`] `rx` entries between subscriber polls.
-    /// Revert-verify: draining `rx` before polling (the pre-fix writer) puts
-    /// every queued frame ahead of the subscriber's second one.
     #[epics_macros_rs::epics_test]
     async fn the_writer_polls_its_subscribers_every_pass_frames() {
         assert_eq!(
@@ -27235,9 +27205,7 @@ mod hosted_subscriber_tests {
     }
 
     /// A subscriber whose source has a value still yields its frame on a
-    /// writer pass that already spent the task's coop budget. Revert-verify:
-    /// polling `live` inside the budget leaves the source `recv` Pending with
-    /// its wake deferred until the worker parks.
+    /// writer pass that already spent the task's coop budget.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn a_spent_coop_budget_does_not_stall_the_subscribers() {
@@ -27317,8 +27285,7 @@ mod hosted_subscriber_tests {
         );
     }
 
-    /// A hosted future that panics ends alone. Revert-verify: polling it
-    /// outside `catch_unwind` in [`super::Contained`] unwinds out of `fill`.
+    /// A hosted future that panics ends alone.
     #[epics_macros_rs::epics_test]
     async fn a_hosted_panic_ends_that_subscriber_alone() {
         one_subscriber_panics(async { panic!("hosted subscriber panicked") }, drop).await;
@@ -27333,9 +27300,7 @@ mod hosted_subscriber_tests {
     }
 
     /// A subscriber whose drop panics when its [`super::OpEnd`] ends
-    /// it ends alone. Revert-verify: polling it
-    /// outside `catch_unwind` in [`super::Contained`], where the abort
-    /// drops it, unwinds out of `poll_drive`.
+    /// it ends alone.
     #[epics_macros_rs::epics_test]
     async fn a_panic_in_an_ended_subscribers_drop_ends_it_alone() {
         let doomed = async {
@@ -27346,9 +27311,7 @@ mod hosted_subscriber_tests {
     }
 
     /// When the writer exits, a subscriber whose drop panics does not stop
-    /// the others' drops, which run their finish guards. Revert-verify:
-    /// dropping it outside `catch_unwind` in [`super::Contained`] unwinds out
-    /// of the `SubscriberSet` drop.
+    /// the others' drops, which run their finish guards.
     #[epics_macros_rs::epics_test]
     async fn a_panic_in_a_subscribers_drop_at_writer_exit_spares_the_rest() {
         use super::{SrvTx, TxBudget, WriteBatch, WriterQueues};
@@ -27382,8 +27345,7 @@ mod hosted_subscriber_tests {
 
     /// `rx` frames that fill [`WRITER_COALESCE_BYTES`] before
     /// [`WRITER_PASS_FRAMES`] end the pass there, and the subscriber's frame
-    /// still goes in the same write. Revert-verify: one byte limit for the
-    /// whole write leaves no room for it, and `rx` runs on unbroken.
+    /// still goes in the same write.
     #[epics_macros_rs::epics_test]
     async fn a_full_rx_half_leaves_room_for_the_subscribers() {
         let mut frame = vec![0u8; super::WRITER_COALESCE_BYTES / 8];
@@ -27424,9 +27386,7 @@ mod hosted_subscriber_tests {
             .collect()
     }
 
-    /// A pass of small frames ends at [`WRITER_PASS_FRAMES`]. Revert-verify:
-    /// with [`super::HostQueue::room`] always ready the pass takes all four
-    /// passes' worth.
+    /// A pass of small frames ends at [`WRITER_PASS_FRAMES`].
     #[epics_macros_rs::epics_test]
     async fn a_hosted_pass_stops_at_the_frame_limit() {
         let pass = one_hosted_pass(16, 4 * super::WRITER_PASS_FRAMES).await;
@@ -27434,8 +27394,7 @@ mod hosted_subscriber_tests {
     }
 
     /// A pass of large frames ends at [`WRITER_COALESCE_BYTES`], short of
-    /// [`WRITER_PASS_FRAMES`]. Revert-verify: with
-    /// [`super::HostQueue::room`] always ready the pass takes all 32 frames.
+    /// [`WRITER_PASS_FRAMES`].
     #[epics_macros_rs::epics_test]
     async fn a_hosted_pass_stops_at_the_byte_limit() {
         let len = super::WRITER_COALESCE_BYTES / 8;
@@ -27631,9 +27590,7 @@ mod hosted_subscriber_tests {
 
     /// The connection loop polls a wake source only after its waker fires,
     /// so one wake has to cover every item the source holds: each case lands
-    /// several at once, on both drivers. Revert-verify: drop the `Ready`
-    /// re-mark in `ArmWakers::poll` and every case stalls; skip the
-    /// invalidation arm and only the last one does.
+    /// several at once, on both drivers.
     mod conn_loop {
         use std::sync::OnceLock;
 
@@ -27865,8 +27822,7 @@ mod hosted_subscriber_tests {
 
         /// The writer reaps a peer that went silent, with the loop parked on
         /// its sources: only the `WriterClosed` waker ends the connection
-        /// before the 15 s heartbeat or deadline tick would. Revert-verify:
-        /// poll that arm under `Waker::noop()` and both drivers fail here.
+        /// before the 15 s heartbeat or deadline tick would.
         fn a_silent_peer_is_reaped_from_a_parked_loop(
             serve: fn(Arc<LoopDut>, PvaServerConfig) -> (Server, TcpStream),
             live: fn(&Server) -> usize,
@@ -28057,8 +28013,7 @@ mod hosted_subscriber_tests {
         }
 
         /// A reply nobody reads still ends its connection once `send_timeout`
-        /// passes with no byte taken. Revert-verify: never arm the stall in
-        /// `SinceProgress::judge` and the connection outlives the budget.
+        /// passes with no byte taken.
         fn a_reply_nobody_reads_ends_its_connection(
             serve: fn(
                 Arc<crate::server_native::SharedSource>,

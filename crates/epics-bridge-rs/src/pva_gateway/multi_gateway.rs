@@ -83,9 +83,10 @@ use epics_pva_rs::server_native::{CompositeSource, PvaServer, PvaServerConfig};
 use super::channel_cache::{AbortOnDrop, ChannelCache, DEFAULT_CLEANUP_INTERVAL};
 use super::control::ControlSource;
 use super::error::{GwError, GwResult};
+use super::gateway::ignore_own_servers;
 use super::middleware::{AclConfig, AuditSink, GetHoldoffLayer, NoopAudit, layer_access_control};
 use super::policy::GatewayPolicy;
-use super::source::GatewayChannelSource;
+use super::source::{BannedNames, GatewayChannelSource};
 use super::status::{GatewayStatus, STATS_PERIOD, StatusInputs};
 use crate::acf_inp::{InpClient, PvaInpClient};
 use crate::putlog::PutLog;
@@ -415,6 +416,16 @@ impl MultiTenantPvaGatewayBuilder {
             .iter()
             .any(|ds| ds.status_prefix.is_some())
             .then(GatewayStatus::new);
+        let banned: BannedNames = Arc::new(match &status {
+            Some(status) => self
+                .downstreams
+                .iter()
+                .filter_map(|ds| ds.status_prefix.as_deref())
+                .flat_map(|prefix| status.pv_names(prefix))
+                .map(String::into_boxed_str)
+                .collect(),
+            None => Default::default(),
+        });
         let mut all_gw_sources: Vec<GatewayChannelSource> = Vec::new();
         let mut servers: Vec<DownstreamHandle> = Vec::with_capacity(self.downstreams.len());
         for ds in self.downstreams {
@@ -481,7 +492,7 @@ impl MultiTenantPvaGatewayBuilder {
             // PVs are not access-gated.
             // The server's policy stands with or without an upstream: its
             // proxies share it, and so do its status PVs.
-            let policy = ds.policy.server_policy(reactor, inputs);
+            let policy = ds.policy.server_policy(reactor, inputs, banned.clone());
             if !sources.is_empty() {
                 ds.policy.warn_if_ungated();
             }
@@ -549,6 +560,10 @@ impl MultiTenantPvaGatewayBuilder {
                 server: Arc::new(server),
             });
         }
+        ignore_own_servers(
+            caches.iter().map(|(_, cache)| cache),
+            servers.iter().map(|handle| &*handle.server),
+        );
 
         // Only once every server listens: a start that fails leaves the
         // tables a running gateway writes to it alone.

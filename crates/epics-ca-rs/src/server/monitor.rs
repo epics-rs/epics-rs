@@ -30,6 +30,17 @@ pub(crate) async fn deliver_monitor_event(
     if m.read_denied() && super::tcp::deliver_denied(m, outbox, client_minor) {
         return;
     }
+    if super::tcp::refuse_unframeable_update(
+        outbox,
+        m.refusal_channel(),
+        m.data_type,
+        m.data_count,
+        &m.stage,
+        client_minor,
+        &m.req_hdr,
+    ) {
+        return;
+    }
     // Back-pressure, taken once this event is known to become a frame. With
     // the outbox full this parks the circuit's event task, and every later
     // post then coalesces in the ring instead of queueing — which is what
@@ -37,52 +48,24 @@ pub(crate) async fn deliver_monitor_event(
     // without limit. C's `event_task` blocks in the socket send the same way.
     let credit = outbox.reserve().await;
     let mut read = None;
-    let update = with_live_options(m.data_type, Cow::Owned(event), &mut read, || {
+    let prepared = match with_live_options(m.data_type, Cow::Owned(event), &mut read, || {
         m.live_options()
-    });
+    }) {
+        Some(update) => match super::tcp::EventFrame::encode(m, update, outbox, client_minor) {
+            Some(prepared) => prepared,
+            None => return,
+        },
+        None => Err(super::tcp::EventUnsent::GetFail),
+    };
     // C `db_cancel_event` nulls `user_sub` under LOCKEVQUE before
     // `event_cancel_reply` writes the delete-confirmed echo, so this
     // frame either precedes the echo or never exists. `deliver` is
     // that decision: the append happens inside it, and the teardown
     // revokes before it queues the echo. `None` = cancelled while this
     // delivery was between its ring and the outbox.
-    //
-    // The read check and the append share the send lock, as `read_reply`'s
-    // `asCheckGet` does (`camessage.c:493-530`): an access change sends its
-    // `CA_PROTO_ACCESS_RIGHTS` after the level moved, so no value can follow
-    // a no-read notice.
-    let delivered = m.gate.deliver(|| {
-        outbox.with_send_lock(|sink| {
-            if m.read_denied() {
-                super::tcp::send_denied_event(m, sink, client_minor);
-                return false;
-            }
-            let Some(update) = update else {
-                super::tcp::send_get_fail_event(
-                    sink,
-                    m.refusal_channel(),
-                    m.data_type,
-                    m.data_count,
-                    m.sub_id,
-                    m.reply(client_minor),
-                );
-                return false;
-            };
-            send_event(
-                m.refusal_channel(),
-                m.data_type,
-                m.data_count,
-                m.sub_id,
-                update,
-                sink,
-                credit,
-                &m.stage,
-                client_minor,
-                &m.req_hdr,
-            );
-            true
-        })
-    });
+    let delivered = m
+        .gate
+        .deliver(|| super::tcp::append_event(m, outbox, prepared, credit, client_minor));
     if delivered != Some(true) {
         return;
     }

@@ -9,7 +9,7 @@
 //! loop {
 //!     tokio::select! {
 //!         _ = downstream.run()    => break,    // CaServer drives downstream
-//!         _ = cleanup_tick.tick() => cache.cleanup() + upstream.sweep_orphaned()
+//!         _ = cleanup_tick.tick() => upstream.cleanup()
 //!         _ = stats_tick.tick()   => stats.refresh() + publish to gateway:* PVs
 //!         _ = heartbeat_tick.tick() => heartbeat counter ++
 //!         _ = signal_handler      => reload pvlist / dump report
@@ -573,6 +573,8 @@ pub struct GatewayServer {
 struct LookupGates {
     admission: parking_lot::Mutex<Option<super::upstream::Pause>>,
     served: parking_lot::Mutex<Option<super::upstream::Pause>>,
+    /// A cached PV's lookup once the pvlist admitted it.
+    admitted: parking_lot::Mutex<Option<super::upstream::Pause>>,
 }
 
 #[cfg(tokio_backend)]
@@ -864,18 +866,15 @@ impl GatewayServer {
                     //    expects. A `None` peer (host-less internal
                     //    lookup) falls back to the global rule decision.
                     //
-                    // 2. Subscribe upstream — this also adds the PV to the
-                    //    shadow database via UpstreamManager::ensure_subscribed.
-                    //    ensure_subscribed must only succeed when the
-                    //    upstream actually connects, else this positive reply
-                    //    black-holes a non-existent PV (C answers does-not-exist
-                    //    via gatePvData::death(), gatePv.cc:622).
-                    //    Pass the matched ASG/ASL through so the per-PV
-                    //    WriteHook can do the right ACL check.
-                    //    serve under the searched name (`name`,
-                    //    the alias) while connecting upstream to the resolved
-                    //    real PV (`m.resolved_name`), so an alias search
-                    //    yields a downstream entry under the alias.
+                    // 2. Subscribe upstream through `subscribe_admitted`,
+                    //    joined by the name's requesters admitted on the same
+                    //    list. It answers a list only when the upstream
+                    //    connects, else this positive reply black-holes a
+                    //    non-existent PV (C answers does-not-exist via
+                    //    gatePvData::death(), gatePv.cc:622). The PV is
+                    //    served under the searched name (the alias) from the
+                    //    resolved real PV, and the requester's host is
+                    //    matched again on the list it is served under.
                     #[cfg(test)]
                     super::upstream::pause(&gates.admission).await;
                     let key = Admission::now(&pvlist, name, peer);
@@ -959,6 +958,10 @@ impl GatewayServer {
         let pvlist = self.pvlist.clone();
         let matching = self.matching;
         let cache = self.cache.clone();
+        let upstream = self.upstream.clone();
+        #[cfg(test)]
+        let gates = self.lookup_gates.clone();
+        let stat_prefix: Arc<[u8]> = self.stats.prefix().as_bytes().into();
         let reactor = Reactor::current().expect("the CA gateway is built on its reactor");
         let admitting = Arc::new(Admitting::new(matching, reactor));
 
@@ -968,7 +971,11 @@ impl GatewayServer {
                   -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
                 let pvlist = pvlist.clone();
                 let cache = cache.clone();
+                let upstream = upstream.clone();
                 let admitting = admitting.clone();
+                let stat_prefix = stat_prefix.clone();
+                #[cfg(test)]
+                let gates = gates.clone();
                 Box::pin(async move {
                     // Host-scoped `.pvlist` admission runs FIRST on every
                     // name — gateway-managed shadow PVs AND the gateway's
@@ -984,22 +991,27 @@ impl GatewayServer {
                     // everything, so a pass-through gateway still serves its
                     // stats.
                     let key = Admission::now(&pvlist, name.clone(), peer);
+                    let admitted_on = key.listed.pvlist.clone();
                     if !admitting
                         .admit(key, peer, |_| std::future::ready(true))
                         .await
                     {
                         return false;
                     }
+                    #[cfg(test)]
+                    super::upstream::pause(&gates.admitted).await;
+                    upstream.conformed_after(&admitted_on).await;
                     // Stat / heartbeat / control PVs are published straight
-                    // into the shadow DB and never enter the upstream cache.
-                    // They carry no upstream connection state, so once
-                    // `.pvlist`-admitted they exist unconditionally — no
-                    // `is_existent()` check is owed (C's stat branch returns
+                    // into the shadow DB under the stat prefix and never
+                    // enter the upstream cache. They carry no upstream
+                    // connection state, so once `.pvlist`-admitted they
+                    // exist unconditionally (C's stat branch returns
                     // `pverExistsHere` directly once findEntry passes,
-                    // gateServer.cc:1586-1616).
-                    let entry = match cache.read().await.get(&name) {
-                        Some(e) => e,
-                        None => return true,
+                    // gateServer.cc:1586-1616). Any other PV without an
+                    // entry is one whose subscription is being retired.
+                    let Some(entry) = cache.read().await.get(&name) else {
+                        return !stat_prefix.is_empty()
+                            && name.as_bytes().starts_with(&stat_prefix);
                     };
                     // Gateway-managed shadow PV: additionally require an
                     // existent upstream connection state. C `pvExistTest`
@@ -1033,17 +1045,14 @@ impl GatewayServer {
                 continue;
             }
 
-            // Resolve through pvlist (alias or allow check)
-            let admitted_on = self.pvlist.load_full();
-            let Some(m) = admitted_on.match_name(name) else {
-                continue; // Denied or not in list
-            };
-
-            // serve under the preload-file name (which may be
-            // an alias) while connecting to the resolved real PV.
-            let subscribed = self.upstream.subscribe_admitted(&admitted_on, name, m);
-            if subscribed.await?.is_some() {
-                count += 1;
+            match self.upstream.subscribe(name).await {
+                Ok(true) => count += 1,
+                Ok(false) => {}
+                Err(e) => tracing::warn!(
+                    pv = %String::from_utf8_lossy(name),
+                    error = %e,
+                    "ca-gateway-rs: preload PV not subscribed; skipping it"
+                ),
             }
         }
 
@@ -1141,7 +1150,6 @@ impl GatewayServer {
             .expect("the CA gateway run loop is awaited on its reactor");
 
         // Cleanup task
-        let cache_for_cleanup = cache.clone();
         let upstream_for_cleanup = upstream.clone();
         let stats_for_cleanup = stats.clone();
         let cleanup_handle = reactor.spawn(async move {
@@ -1155,10 +1163,9 @@ impl GatewayServer {
                 // fdManager event-loop pass that drives gateServer::
                 // loopCount.
                 stats_for_cleanup.record_loop();
-                let removed = cache_for_cleanup.write().await.cleanup(&timeouts).await;
-                if !removed.is_empty() {
-                    upstream_for_cleanup.sweep_orphaned().await;
-                    tracing::info!(evicted = removed.len(), "ca-gateway-rs: cache eviction");
+                let evicted = upstream_for_cleanup.cleanup(&timeouts).await;
+                if !evicted.is_empty() {
+                    tracing::info!(evicted = evicted.len(), "ca-gateway-rs: cache eviction");
                 }
             }
         });
@@ -1839,6 +1846,68 @@ mod tests {
         .unwrap()
     }
 
+    /// Run `work` with `lane` held until a match of its waits there behind
+    /// the `behind` waiting already, so it ends only if it matches on the
+    /// lane and not on the runtime thread running it.
+    #[cfg(tokio_backend)]
+    async fn past_the_lane<T>(
+        lane: crate::match_lane::Held,
+        behind: usize,
+        work: impl std::future::Future<Output = T>,
+    ) -> T {
+        let release = async move {
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+                while lane.waiting() <= behind {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the work's match reached the lane");
+        };
+        tokio::join!(work, release).0
+    }
+
+    /// A reload matches the cached names on the pvlist's match lane, as a
+    /// search does, so a long walk holds no runtime thread.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_reload_matches_the_cached_names_on_the_match_lane() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let server = gateway_caching("PV.* ALLOW\n", &["PV:x"]).await;
+        let lane = MatchLane::ca_gateway().hold();
+        let out = past_the_lane(lane, 0, reload(&server, "PV.* ALLOW\n")).await;
+        assert!(out.contains("(0 PVs pruned)"), "{out}");
+    }
+
+    /// The PV report matches the cached names on the pvlist's match lane.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn the_pv_report_matches_the_cached_names_on_the_match_lane() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let server = gateway_caching("PV.* ALLOW Group 1\n", &["PV:x"]).await;
+        let handler = CommandHandler::new(
+            server.cache.clone(),
+            server.pvlist.clone(),
+            server.access.clone(),
+            None,
+            None,
+        )
+        .with_upstream(server.upstream.clone());
+        let lane = MatchLane::ca_gateway().hold();
+        let report = past_the_lane(
+            lane,
+            0,
+            handler.dispatch(crate::ca_gateway::command::GatewayCommand::ReportSummary),
+        )
+        .await
+        .unwrap();
+        assert!(report.contains("PV:x asg=Group level=1"), "{report}");
+    }
+
     /// A reloaded list decides every name afresh: names the old list had
     /// decided to admit are refused once a reload denies them, a cached PV
     /// the reload keeps for other hosts as well as a name not yet cached.
@@ -1867,13 +1936,12 @@ mod tests {
         assert!(!server.shadow_db.has_name_from("PV:y", other).await);
     }
 
-    /// A gate match on the lane when a reload lands answers from the list
-    /// it began on, but the PV it hands out is the one the reload pruned,
-    /// destroyed, so the server retires a channel opened on it; the next
-    /// request is refused.
+    /// A gate match on the lane when a reload lands is admitted on the list
+    /// it began on, but the name has lost its cache entry to the reload's
+    /// prune, so the match hands out no PV, nor does the next request.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_match_in_flight_across_a_reload_hands_out_only_a_destroyed_pv() {
+    async fn a_match_in_flight_across_a_reload_hands_out_no_pv_the_reload_pruned() {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
@@ -1892,14 +1960,12 @@ mod tests {
         })
         .await
         .expect("the match reached the lane");
-        let out = reload(&server, "PV.* ALLOW\nPV:x DENY\n").await;
+        let out = past_the_lane(lane, 1, reload(&server, "PV.* ALLOW\nPV:x DENY\n")).await;
         assert!(out.contains("(1 PVs pruned)"), "{out}");
-        drop(lane);
-        let Some(epics_base_rs::server::database::PvEntry::Simple(pv)) = create.await.unwrap()
-        else {
-            panic!("the match answered from the list it began on");
-        };
-        assert!(pv.is_destroyed(), "handed out a live PV the reload denies");
+        assert!(
+            create.await.unwrap().is_none(),
+            "handed out a PV the reload pruned"
+        );
         assert!(
             server
                 .shadow_db
@@ -1909,8 +1975,62 @@ mod tests {
         );
     }
 
-    /// A request made after a reload matches on the new list, though a
-    /// request for the same name and host still matches on the old one.
+    /// A lookup of a cached PV admitted on the list a reload replaces judges
+    /// the cache only once that reload has pruned what its list denies.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lookup_admitted_before_a_reload_judges_the_cache_after_its_prune() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (server, _upstream) = gateway_subscribed("PV.* ALLOW\n", &["PV:x"]).await;
+        let peer = "192.0.2.5:5064".parse().ok();
+        let (admitted, resume) = super::super::upstream::Pause::arm(&server.lookup_gates.admitted);
+        let mut create = tokio::spawn({
+            let db = server.shadow_db.clone();
+            async move { db.find_entry_from("PV:x", peer).await }
+        });
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, admitted)
+            .await
+            .expect("the lookup was admitted")
+            .expect("the hold is kept");
+
+        let lane = MatchLane::ca_gateway().hold();
+        let (waiting, conform) = server.upstream.hold_next_conform_wait();
+        let judged = async {
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+                while lane.waiting() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the reload stored its list and matches on the lane");
+            resume.send(()).unwrap();
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+                tokio::select! {
+                    handed = &mut create => panic!(
+                        "the lookup was answered before the reload pruned: {}",
+                        if handed.unwrap().is_some() { "a PV" } else { "none" }
+                    ),
+                    reached = waiting => reached.expect("the hold is kept"),
+                }
+            })
+            .await
+            .expect("the lookup waited for the reload");
+            conform.send(()).unwrap();
+            drop(lane);
+        };
+        let (out, ()) = tokio::join!(reload(&server, "PV.* ALLOW\nPV:x DENY\n"), judged);
+        assert!(out.contains("(1 PVs pruned)"), "{out}");
+        assert!(
+            create.await.unwrap().is_none(),
+            "handed out a PV the reload pruned"
+        );
+    }
+
+    /// A request made once a reload stored its list matches on the new one,
+    /// though a request for the same name and host still matches on the
+    /// old one.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn a_request_after_a_reload_never_joins_a_match_on_the_old_list() {
@@ -1933,17 +2053,30 @@ mod tests {
         })
         .await
         .expect("the first match reached the lane");
-        reload(&server, "PV.* ALLOW\nPV:x DENY FROM 192.0.2.5\n").await;
-        let after = asking();
-        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
-            while !after.is_finished() && lane.waiting() < 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the request made after the reload waits on the old list's match");
-        drop(lane);
-        assert!(!after.await.unwrap(), "answered from the old list");
+        let asked = async {
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+                while lane.waiting() < 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the reload's match reached the lane");
+            let after = asking();
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+                while !after.is_finished() && lane.waiting() < 3 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the request made after the reload waits on the old list's match");
+            drop(lane);
+            after.await.unwrap()
+        };
+        let (_, answered) = tokio::join!(
+            reload(&server, "PV.* ALLOW\nPV:x DENY FROM 192.0.2.5\n"),
+            asked
+        );
+        assert!(!answered, "answered from the old list");
         before.await.unwrap();
     }
 
@@ -2213,7 +2346,7 @@ mod tests {
             .expect("the subscribe reached its commit")
             .expect("the hold is kept");
         let out = reload(&gw, "GW:.* ALLOW\nGW:present DENY\n").await;
-        assert!(out.contains("(1 PVs pruned)"), "{out}");
+        assert!(out.contains("(0 PVs pruned)"), "{out}");
         release.send(()).unwrap();
 
         assert!(!search.await.unwrap(), "answered a name the reload pruned");
@@ -2245,7 +2378,7 @@ mod tests {
         assert!(search.await.unwrap(), "a name the reload still allows");
         assert_eq!(
             gw.upstream.asg_for(b"GW:present"),
-            Some((Some("Moved".to_string()), 1))
+            Some((Some(b"Moved".to_vec()), 1))
         );
     }
 
@@ -2274,8 +2407,8 @@ mod tests {
         until_served(&gw, "GW:alias", 2.0).await;
     }
 
-    /// A reload that moves a subscribed alias re-subscribes it to the new
-    /// target.
+    /// A reload that moves a subscribed alias ends its old subscription, and
+    /// the name's next search serves the new target.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reload_moving_a_subscribed_alias_serves_its_new_target() {
@@ -2291,7 +2424,310 @@ mod tests {
         until_served(&gw, "GW:alias", 1.0).await;
 
         reload(&gw, "GW:.* ALLOW\nGW:alias ALIAS GW:new\n").await;
-        until_serving(&gw, "GW:alias", 2.0, false).await;
+        until_serving(&gw, "GW:alias", 2.0, true).await;
+    }
+
+    /// A connect completing while the reaper is busy with another entry is
+    /// not demoted after it: the reaper decides and applies each entry's
+    /// transition under that entry's lock, so a create's `Connected` lands
+    /// before the decision or after the demotion, never between them.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_connect_completing_during_a_cleanup_pass_is_not_demoted() {
+        let gw = GatewayServer::build(GatewayConfig {
+            server_port: Some(0),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        {
+            let mut cache = gw.cache.write().await;
+            cache.get_or_create("PV:a");
+            cache.get_or_create("PV:b");
+        }
+        let (connecting, busy) = {
+            let cache = gw.cache.read().await;
+            let order = cache.names();
+            (
+                cache.get(&order[0]).expect("first"),
+                cache.get(&order[1]).expect("second"),
+            )
+        };
+        let held = busy.write().await;
+        let upstream = gw.upstream.clone();
+        let reaper = tokio::spawn(async move {
+            let timeouts = CacheTimeouts {
+                connect_timeout: Duration::ZERO,
+                ..Default::default()
+            };
+            upstream.cleanup(&timeouts).await
+        });
+        // The reaper takes the first entry and waits on the second.
+        tokio::task::yield_now().await;
+        connecting
+            .write()
+            .await
+            .set_upstream(crate::ca_gateway::UpstreamState::Connected);
+        drop(held);
+        reaper.await.expect("the pass ends");
+        assert_eq!(
+            connecting.read().await.state(),
+            crate::ca_gateway::PvState::Inactive
+        );
+    }
+
+    /// A name a reload prunes while its create runs, and a later reload
+    /// admits again before that create ends, is served with its cache entry:
+    /// an entry leaves the cache only with the subscription it counts.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_name_pruned_and_readmitted_while_its_create_runs_keeps_its_entry() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (gw, _upstream) = gateway_over(&[("GW:x", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+        let (held, release) = gw.upstream.hold_watcher();
+        let search = tokio::spawn({
+            let db = gw.shadow_db.clone();
+            async move { db.has_name_from("GW:x", None).await }
+        });
+        let _channel = held.await.expect("the create reaches its hold");
+        reload(&gw, "GW:y ALLOW\n").await;
+        reload(&gw, "GW:.* ALLOW\n").await;
+        let _ = release.send(());
+        assert!(search.await.expect("the search ends"), "GW:x is served");
+        let entry = gw.cache.read().await.get("GW:x");
+        assert!(entry.is_some(), "the served name has its cache entry");
+    }
+
+    /// A channel opening on an idle PV while the reaper's pass runs keeps
+    /// the PV: the reaper judges a PV's open channels in the step that
+    /// retires it, as C reaps on the thread that creates channels.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_channel_opened_during_a_cleanup_pass_keeps_its_pv() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (gw, _upstream) = gateway_subscribed("GW:.* ALLOW\n", &["GW:a", "GW:b"]).await;
+        let (name, opened, busy) = {
+            let cache = gw.cache.read().await;
+            let order = cache.names();
+            (
+                order[0].clone(),
+                cache.get(&order[0]).expect("first"),
+                cache.get(&order[1]).expect("second"),
+            )
+        };
+        let judged = opened.read().await;
+        let held = busy.write().await;
+        let reaper = tokio::spawn({
+            let upstream = gw.upstream.clone();
+            async move {
+                let idle = CacheTimeouts {
+                    inactive_timeout: Duration::ZERO,
+                    ..Default::default()
+                };
+                upstream.cleanup(&idle).await
+            }
+        });
+        until("the pass holds the cache", async || {
+            gw.cache.try_read().is_err()
+        })
+        .await;
+        let _channel = judged
+            .attachments
+            .attach(epics_base_rs::server::pv::Attach::Channel);
+        drop(judged);
+        drop(held);
+        reaper.await.expect("the pass ends");
+        assert!(
+            gw.cache.read().await.get(&name).is_some(),
+            "a PV with a channel open is evicted"
+        );
+    }
+
+    /// A name the reaper evicts is refused to a search and to a create from
+    /// its eviction on, though its shadow PV is still being withdrawn: no
+    /// client is handed a PV whose subscription is being retired. Once it is
+    /// gone, the next search subscribes the name anew.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_evicted_name_is_refused_while_its_pv_is_withdrawn() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (gw, _upstream) = gateway_over(&[("GW:x", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+        until_served(&gw, "GW:x", 1.0).await;
+        let (arrived, release) = gw.upstream.hold_next_end();
+        let reaper = tokio::spawn({
+            let upstream = gw.upstream.clone();
+            async move {
+                let idle = CacheTimeouts {
+                    inactive_timeout: Duration::ZERO,
+                    ..Default::default()
+                };
+                upstream.cleanup(&idle).await
+            }
+        });
+        arrived.await.expect("the eviction ends the subscription");
+        assert!(
+            gw.shadow_db.find_pv("GW:x").is_some(),
+            "the shadow PV is still registered"
+        );
+        assert!(
+            !gw.shadow_db.has_name_from("GW:x", None).await,
+            "a search is answered"
+        );
+        assert!(
+            gw.shadow_db.find_entry_from("GW:x", None).await.is_none(),
+            "a create is handed the PV being retired"
+        );
+        let _ = release.send(());
+        let evicted = reaper.await.expect("the pass ends");
+        assert_eq!(evicted, ["GW:x"]);
+        until_served(&gw, "GW:x", 1.0).await;
+    }
+
+    /// A reload counts as pruned only the names whose subscriptions it
+    /// ended, not one a client searched for whose connect missed.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_counts_only_served_names_as_pruned() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (gw, _upstream) = gateway_over(
+            &[("GW:a", 1.0)],
+            "GW:.* ALLOW\n",
+            Duration::from_millis(300),
+        )
+        .await;
+        until_served(&gw, "GW:a", 1.0).await;
+        assert!(!gw.shadow_db.has_name_from("GW:absent", None).await);
+        assert!(gw.cache.read().await.get("GW:absent").is_some());
+        let out = reload(&gw, "GW:other ALLOW\n").await;
+        assert!(out.contains("(1 PVs pruned)"), "{out}");
+    }
+
+    /// A preload name whose upstream does not connect is skipped: the names
+    /// after it are still subscribed and the gateway goes on to serve.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_preload_name_that_misses_is_skipped() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (mut gw, _upstream) = gateway_over(
+            &[("GW:a", 1.0)],
+            "GW:.* ALLOW\n",
+            Duration::from_millis(300),
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("temp");
+        let preload = dir.path().join("preload");
+        std::fs::write(&preload, "GW:absent\nGW:a\n").expect("preload file");
+        gw.config.preload_path = Some(preload);
+        let preloaded =
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, gw.preload_pvs())
+                .await
+                .expect("the preload ends");
+        assert_eq!(preloaded.ok(), Some(1));
+        until_serving(&gw, "GW:a", 1.0, false).await;
+    }
+
+    /// A search for a name whose upstream went down is answered
+    /// does-not-exist, and, as C `pvExistTest` on a `gatePvDisconnect` PV
+    /// (gateServer.cc:1618-1637), neither counts as an exist test resolved
+    /// nor raises a beacon anomaly.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_for_a_disconnected_name_raises_no_beacon_anomaly() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (gw, upstream) = gateway_over(&[("GW:a", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+        until_served(&gw, "GW:a", 1.0).await;
+        upstream
+            .database()
+            .remove_simple_pv("GW:a")
+            .await
+            .expect("the upstream hosts it");
+        until("the death withdraws the shadow PV", async || {
+            gw.shadow_db.find_pv("GW:a").is_none()
+        })
+        .await;
+
+        gw.beacon_anomaly.reset();
+        let resolved = gw
+            .stats
+            .exist_count
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert!(!gw.shadow_db.has_name_from("GW:a", None).await);
+        assert_eq!(
+            gw.stats
+                .exist_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            resolved
+        );
+        assert!(gw.beacon_anomaly.elapsed().is_none(), "raised an anomaly");
+    }
+
+    /// A preload matches its names on the pvlist's match lane.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_preload_matches_its_names_on_the_match_lane() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (mut gw, _upstream) =
+            gateway_over(&[("GW:a", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+        let dir = tempfile::tempdir().expect("temp");
+        let preload = dir.path().join("preload");
+        std::fs::write(&preload, "GW:a\n").expect("preload file");
+        gw.config.preload_path = Some(preload);
+        let lane = MatchLane::ca_gateway().hold();
+        let preloaded = past_the_lane(lane, 0, gw.preload_pvs()).await;
+        assert_eq!(preloaded.ok(), Some(1));
+    }
+
+    /// A put through an alias is refused by a `DENY FROM` on the name the
+    /// client opened, as its search and create are, and not by one on the
+    /// upstream name the alias maps to.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_put_through_an_alias_is_judged_on_the_name_served() {
+        use epics_base_rs::error::DbStatus;
+        use epics_base_rs::server::pv::WriteContext;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (gw, _upstream) = gateway_over(
+            &[("UP:a", 1.0), ("UP:b", 2.0)],
+            "GW:a ALIAS UP:a\nGW:b ALIAS UP:b\n\
+             UP:.* DENY FROM 127.0.0.1\nGW:b DENY FROM 127.0.0.1\n",
+            Duration::MAX,
+        )
+        .await;
+        gw.access.store(AccessConfig::allow_all()).await;
+        until_served(&gw, "GW:a", 1.0).await;
+        until_served(&gw, "GW:b", 2.0).await;
+        let from_denied_host = WriteContext {
+            user: b"op".to_vec(),
+            host: b"127.0.0.1".to_vec(),
+            peer: "127.0.0.1:40000".to_string(),
+        };
+        let refused = async |name: &str| {
+            let pv = gw.shadow_db.find_pv(name).expect("the alias is served");
+            let write = pv.write_hook().expect("the shadow PV forwards puts");
+            let put = write(
+                epics_base_rs::types::EpicsValue::Double(5.0).into(),
+                from_denied_host.clone(),
+            );
+            put.await.err() == Some(DbStatus::CAS_NO_WRITE)
+        };
+        assert!(!refused("GW:a").await, "a deny on the upstream name");
+        assert!(refused("GW:b").await, "a deny on the name served");
     }
 
     /// A search whose upstream subscribe is still running when a reload
@@ -2352,13 +2788,13 @@ mod tests {
         drop(admitting);
         let conforming = MatchLane::ca_gateway().hold();
         until_waiting(&conforming, "the subscribed search's re-match").await;
-        reload(&gw, "GW:.* ALLOW\nGW:present ALLOW Second 1\n").await;
-        drop(conforming);
+        let second = reload(&gw, "GW:.* ALLOW\nGW:present ALLOW Second 1\n");
+        past_the_lane(conforming, 1, second).await;
 
         assert!(search.await.unwrap());
         assert_eq!(
             gw.upstream.asg_for(b"GW:present"),
-            Some((Some("Second".to_string()), 1))
+            Some((Some(b"Second".to_vec()), 1))
         );
     }
 
@@ -2502,8 +2938,8 @@ mod tests {
         }
     }
 
-    /// Archive mode through the gateway's own downstream server and its
-    /// connection-event owner: the first downstream monitor selecting
+    /// Archive mode through the gateway's own downstream server and the
+    /// shadow PV's attach hook: the first downstream monitor selecting
     /// DBE_LOG opens the upstream DBE_LOG monitor, one that leaves while
     /// others remain leaves it open, and the last one — gone by
     /// EVENT_CANCEL — closes it, while a DBE_VALUE monitor open throughout
@@ -2586,10 +3022,8 @@ mod tests {
             log_holders().await == 1
         })
         .await;
-        // The owner takes connection events in order: once it has counted
-        // this one, it has made every upstream call the leaving drew.
         let (mut late_log, late_sid) = monitor(DBE_LOG);
-        until("the owner counts the next DBE_LOG monitor", async || {
+        until("the next DBE_LOG monitor is counted", async || {
             log_holders().await == 2
         })
         .await;

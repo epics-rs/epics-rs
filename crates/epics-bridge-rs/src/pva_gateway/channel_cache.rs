@@ -31,7 +31,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -85,8 +85,9 @@ pub struct UpstreamEntry {
     /// The cached value and both fan-out streams, shared with the monitor
     /// task so it can publish without a reference to the entry.
     fanout: Arc<Fanout>,
-    /// Background upstream monitor task. Aborted on entry drop.
-    _monitor_task: AbortOnDrop,
+    /// Background upstream monitor task, spawned once the entry is placed
+    /// ([`Unplaced`]). Aborted on entry drop.
+    monitor_task: OnceLock<AbortOnDrop>,
     /// Sticky "recently used" bit, lowered by the cleanup tick.
     drop_poke: parking_lot::Mutex<bool>,
 }
@@ -187,10 +188,6 @@ impl Cycle {
     /// others keeping their value, and the cycle's first frame onto the
     /// type's defaults. [`Torn`] when it does not decode completely, which
     /// ends the subscription and the cycle with it ([`Fanout::publish`]).
-    ///
-    /// BUG 2: this runs for EVERY upstream monitor event so a gateway GET
-    /// (`UpstreamEntry::snapshot` → `get_value`) always returns the
-    /// CURRENT upstream value.
     fn fold(
         &mut self,
         desc: &Arc<FieldDesc>,
@@ -287,9 +284,9 @@ enum Setup {
     /// Accepted, then the subscription left the cycle's connection, and no
     /// INIT was accepted since: a downstream monitor waits for the next.
     Interrupted(Cycle),
-    /// Unanswered, the last subscription having ended with `error` before
-    /// its INIT was accepted, and the next is on its way: a downstream
-    /// monitor whose wait ends first is refused with `error`.
+    /// Unanswered, the last subscription having ended with `error` while it
+    /// was not serving, and the next is on its way: a downstream monitor whose
+    /// wait ends first is refused with `error`.
     Retrying { error: OpError, race: Race },
     /// The upstream declined the last subscription's INIT with this error,
     /// which no later one is taken to outlive: every downstream monitor
@@ -316,7 +313,8 @@ impl Setup {
     /// connection on another circuit than the one it was spent on renews it,
     /// as do every observed loss and accepted INIT. An end refuses when
     /// fatal, or when it declines an unanswered setup past the budget; an end
-    /// of an accepted cycle leaves the next subscription to answer.
+    /// of an accepted cycle leaves the next subscription to answer, and its
+    /// error to the monitors waiting since the cycle stopped serving.
     fn step(self, input: SetupInput) -> (Self, Stepped) {
         use SetupInput as In;
         use UpstreamEnd as End;
@@ -366,11 +364,9 @@ impl Setup {
                 )
             }
             (_, In::Ended(End::Fatal(error))) => ended(Self::Refused(error)),
-            (Self::Initialized(_), In::Ended(_))
-            | (Self::Interrupted(_), In::Ended(End::Refused(_))) => {
-                ended(Self::Pending { on: None })
-            }
-            (_, In::Ended(End::Lost(error))) => ended(Self::Retrying {
+            (Self::Initialized(_), In::Ended(_)) => ended(Self::Pending { on: None }),
+            (Self::Interrupted(_), In::Ended(End::Refused(error) | End::Lost(error)))
+            | (_, In::Ended(End::Lost(error))) => ended(Self::Retrying {
                 error,
                 race: Race::Unspent { on: None },
             }),
@@ -754,7 +750,7 @@ impl Fanout {
     }
 
     /// The error a downstream monitor whose wait ends unanswered is refused
-    /// with, if the last subscription ended before its INIT was accepted.
+    /// with, if the last subscription ended while it was not serving.
     fn refusal(&self) -> Option<OpError> {
         match &self.state.read().setup {
             Setup::Retrying { error, .. } => Some(error.clone()),
@@ -857,21 +853,21 @@ impl Fanout {
     /// [`Subscribers::register`] among the answered monitors, whatever the
     /// live subscription's setup.
     #[cfg(test)]
-    fn subscribe(&self, rights_at: impl FnOnce() -> u64) -> Subscribed<MonitorUpdate> {
+    fn subscribe(&self) -> Subscribed<MonitorUpdate> {
         let mut monitors = self.publish.lock();
         monitors
             .answered
-            .register(&self.state.read(), rights_at, TEST_QUEUE_SIZE, Some)
+            .register(&self.state.read(), TEST_QUEUE_SIZE, Some)
     }
 
     /// [`Subscribers::register_raw`] among the answered monitors, whatever
     /// the live subscription's setup.
     #[cfg(test)]
-    fn subscribe_raw(&self, rights_at: impl FnOnce() -> u64) -> Subscribed<RawMonitorEvent> {
+    fn subscribe_raw(&self) -> Subscribed<RawMonitorEvent> {
         let mut monitors = self.publish.lock();
         monitors
             .answered
-            .register_raw(&self.state.read(), rights_at, TEST_QUEUE_SIZE)
+            .register_raw(&self.state.read(), TEST_QUEUE_SIZE)
     }
 }
 
@@ -897,9 +893,6 @@ pub struct Subscribed<T> {
     /// The monitor's own queue, into which the entry's fan-out posts each
     /// later event, rights-change marker and boundary as it publishes it.
     pub updates: MonitorRing<T>,
-    /// What the source's `rights_at` read as the monitor registered, ordered
-    /// with the rights-change markers `updates` carries.
-    pub rights_at: u64,
 }
 
 /// The downstream monitors of a [`Fanout`], under its `publish` lock. Only
@@ -945,12 +938,10 @@ struct Subscribers {
 
 impl Subscribers {
     /// A decoded downstream monitor with a queue of `queue_size` carrying
-    /// `item` of each update, its seed, and what `rights_at` reads as it
-    /// registers.
+    /// `item` of each update, and its seed.
     fn register<T: SquashTail + Send + 'static>(
         &mut self,
         state: &EntryState,
-        rights_at: impl FnOnce() -> u64,
         queue_size: usize,
         item: fn(MonitorUpdate) -> Option<T>,
     ) -> Subscribed<T> {
@@ -959,7 +950,6 @@ impl Subscribers {
         Subscribed {
             seed: monitor_seed(state),
             updates,
-            rights_at: rights_at(),
         }
     }
 
@@ -968,7 +958,6 @@ impl Subscribers {
     fn register_raw(
         &mut self,
         state: &EntryState,
-        rights_at: impl FnOnce() -> u64,
         queue_size: usize,
     ) -> Subscribed<RawMonitorEvent> {
         let (outbox, updates) = MonitorRing::bounded(queue_size);
@@ -976,7 +965,6 @@ impl Subscribers {
         Subscribed {
             seed: monitor_seed(state),
             updates,
-            rights_at: rights_at(),
         }
     }
 
@@ -1192,12 +1180,11 @@ impl UpstreamEntry {
         &self,
         subscribers: &mut Subscribers,
         state: &EntryState,
-        rights_at: impl FnOnce() -> u64,
         queue_size: usize,
         item: fn(MonitorUpdate) -> Option<T>,
     ) -> Subscribed<T> {
         self.poke();
-        subscribers.register(state, rights_at, queue_size, item)
+        subscribers.register(state, queue_size, item)
     }
 
     /// [`Subscribers::register_raw`], counted as a use of this entry.
@@ -1205,22 +1192,20 @@ impl UpstreamEntry {
         &self,
         subscribers: &mut Subscribers,
         state: &EntryState,
-        rights_at: impl FnOnce() -> u64,
         queue_size: usize,
     ) -> Subscribed<RawMonitorEvent> {
         self.poke();
-        subscribers.register_raw(state, rights_at, queue_size)
+        subscribers.register_raw(state, queue_size)
     }
 
     /// [`Self::register`] among the answered monitors, whatever the live
     /// subscription's setup.
     #[cfg(test)]
-    fn subscribe(&self, rights_at: impl FnOnce() -> u64) -> Subscribed<MonitorUpdate> {
+    fn subscribe(&self) -> Subscribed<MonitorUpdate> {
         let mut monitors = self.fanout.publish.lock();
         self.register(
             &mut monitors.answered,
             &self.fanout.state.read(),
-            rights_at,
             TEST_QUEUE_SIZE,
             Some,
         )
@@ -1374,8 +1359,8 @@ impl Opening {
     }
 }
 
-/// A hold ended without its connect is not driven before its link ends, so
-/// an admission the end wakes replaces it.
+/// A hold ended without its connect is not driven by the time its link
+/// ends, so the next ask replaces it; an admission the end wakes is refused.
 impl Drop for Opening {
     fn drop(&mut self) {
         if self.connect.set(HoldConnect::Failed).is_ok() {
@@ -1417,6 +1402,9 @@ struct HoldLink {
     /// Recency grace, set by each ask and lowered one cleaner tick at a time
     /// like [`UpstreamEntry::drop_poke`].
     poked: AtomicBool,
+    /// The admissions waiting on it, under which a full cache does not
+    /// evict it ([`Admitting`]).
+    admitting: AtomicUsize,
 }
 
 impl HoldLink {
@@ -1425,6 +1413,7 @@ impl HoldLink {
             link: parking_lot::Mutex::new(link),
             changed: Notify::new(),
             poked: AtomicBool::new(true),
+            admitting: AtomicUsize::new(0),
         })
     }
 
@@ -1439,6 +1428,19 @@ impl HoldLink {
     /// Lowers the grace; whether it was set.
     fn take_poke(&self) -> bool {
         self.poked.swap(false, Ordering::Relaxed)
+    }
+
+    fn admit(&self) {
+        self.admitting.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// An admission left; whether it was the last.
+    fn leave(&self) -> bool {
+        self.admitting.fetch_sub(1, Ordering::Relaxed) == 1
+    }
+
+    fn admitted(&self) -> bool {
+        self.admitting.load(Ordering::Relaxed) > 0
     }
 
     /// `to` applied to the link unless the hold has failed or ended, which no
@@ -1651,6 +1653,23 @@ impl UpstreamHold {
     }
 }
 
+/// An admission waiting on its hold ([`ChannelCache::admit_hold`]).
+struct Admitting<'a> {
+    cache: &'a ChannelCache,
+    pv_name: &'a str,
+    link: Arc<HoldLink>,
+}
+
+/// The last admission to leave a hold still opening alone offers it to a
+/// full cache again.
+impl Drop for Admitting<'_> {
+    fn drop(&mut self) {
+        if self.link.leave() {
+            self.cache.locked(|entries, _| entries.offer(self.pv_name));
+        }
+    }
+}
+
 /// An admission waiting on the link returns once the hold is gone.
 impl Drop for UpstreamHold {
     fn drop(&mut self) {
@@ -1683,8 +1702,9 @@ struct Entries {
     /// Holds offered at each turn that left them opening alone on their
     /// channel ([`ChannelEntry::opening_alone`]), oldest offer first. Each
     /// offer is looked at once: a hold it finds no longer so is offered again
-    /// when the monitor in its way leaves, and one a downstream channel is
-    /// open on when that channel closes.
+    /// when the monitor in its way leaves, one a downstream channel is open
+    /// on when that channel closes, and one an admission waits on when the
+    /// last admission leaves.
     opening: VecDeque<(String, Weak<HoldLink>)>,
 }
 
@@ -1702,11 +1722,14 @@ impl Entries {
     }
 
     /// Whether the oldest offer is a hold still opening alone on its
-    /// channel, with no downstream channel open on it, dropping the offers
-    /// before it that no longer are.
+    /// channel, with no downstream channel open on it and no admission
+    /// waiting on it, dropping the offers before it that no longer are.
     fn evictable(&mut self, downstream: &Downstream) -> bool {
         while let Some((name, offered)) = self.opening.front() {
-            if still_offered(&self.channels, name, offered) && !downstream.in_use(name) {
+            if still_offered(&self.channels, name, offered)
+                && !downstream.in_use(name)
+                && !offered.upgrade().is_some_and(|link| link.admitted())
+            {
                 return true;
             }
             self.opening.pop_front();
@@ -1730,14 +1753,17 @@ impl Entries {
 
 /// What a pass under the cache's lock leaves for once it is released
 /// ([`ChannelCache::locked`]): what it took out of the cache, or did not
-/// place, to drop, and the monitor tasks owed a wake. Nothing under the lock
-/// wakes another thread, which could preempt the holder while every
-/// admission and attach waits on the lock, as p4p disposes of its sweep's
-/// trash and of an upstream that lost the race to be placed after unlock
+/// place, to drop, the monitor tasks of the variants it placed, to spawn,
+/// and the monitor tasks owed a wake. Nothing under the lock wakes another
+/// thread, which could preempt the holder while every admission and attach
+/// waits on the lock, as p4p disposes of its sweep's trash and of an
+/// upstream that lost the race to be placed after unlock
 /// (`pvxs_gw.cpp:855-870`, `:905-936`).
 #[derive(Default)]
 struct Deferred {
     monitors: Vec<Arc<UpstreamEntry>>,
+    spares: Vec<Unplaced>,
+    starts: Vec<Unplaced>,
     holds: Vec<UpstreamHold>,
     wakes: Vec<Arc<Fanout>>,
 }
@@ -1748,17 +1774,32 @@ impl Deferred {
         self.holds.extend(channel.upstream);
     }
 
-    fn run(self) {
+    fn run(self, reactor: &Reactor) {
         let Self {
             monitors,
+            spares,
+            starts,
             holds,
             wakes,
         } = self;
-        drop((monitors, holds));
+        drop((monitors, spares, holds));
+        for Unplaced { entry, task } in starts {
+            let task = spawn_unlocked(reactor, task);
+            let _ = entry.monitor_task.set(AbortOnDrop(task.abort_handle()));
+        }
         for fanout in wakes {
             fanout.wake();
         }
     }
+}
+
+/// A new monitor variant whose upstream monitor task is not spawned yet:
+/// only the one a pass places starts ([`Deferred::run`]), so lookups racing
+/// to place it open one upstream subscription between them, as p4p opens
+/// one per upstream (`pvxs_gw.cpp:671-700`).
+struct Unplaced {
+    entry: Arc<UpstreamEntry>,
+    task: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
 /// A new upstream monitor task until it first runs. Lost unrun, its spawn
@@ -1808,13 +1849,13 @@ thread_local! {
     static SPAWN_GATE: std::cell::RefCell<
         Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     > = const { std::cell::RefCell::new(None) };
-    /// Runs once on this thread right after the next pass that places a hold
-    /// or a monitor variant returns.
+    /// Runs once on this thread right after the next pass under the cache's
+    /// lock in `hold` or `attach` returns, whether or not it placed anything.
     static AFTER_PLACE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Test-only: this thread's hook after a placing pass.
+/// Test-only: this thread's hook after a pass in `hold` or `attach`.
 #[cfg(test)]
 fn after_place() {
     if let Some(hook) = AFTER_PLACE.take() {
@@ -2426,7 +2467,6 @@ impl ChannelCache {
         pv_name: &str,
         pv_request: Option<&PvField>,
         connect_timeout: Duration,
-        rights_at: impl FnOnce() -> u64,
         queue_size: usize,
         item: fn(MonitorUpdate) -> Option<T>,
     ) -> GwResult<Subscribed<T>> {
@@ -2434,9 +2474,7 @@ impl ChannelCache {
             pv_name,
             pv_request,
             connect_timeout,
-            |entry, subscribers, state| {
-                entry.register(subscribers, state, rights_at, queue_size, item)
-            },
+            |entry, subscribers, state| entry.register(subscribers, state, queue_size, item),
         )
         .await
     }
@@ -2447,16 +2485,13 @@ impl ChannelCache {
         pv_name: &str,
         pv_request: Option<&PvField>,
         connect_timeout: Duration,
-        rights_at: impl FnOnce() -> u64,
         queue_size: usize,
     ) -> GwResult<Subscribed<RawMonitorEvent>> {
         self.attach(
             pv_name,
             pv_request,
             connect_timeout,
-            |entry, subscribers, state| {
-                entry.register_raw(subscribers, state, rights_at, queue_size)
-            },
+            |entry, subscribers, state| entry.register_raw(subscribers, state, queue_size),
         )
         .await
     }
@@ -2477,9 +2512,9 @@ impl ChannelCache {
     /// the answer, through every subscription a [`Setup::Retrying`] fan-out
     /// opens meanwhile, and errs with the last refusal if its wait ends first.
     ///
-    /// Concurrency: spawn-and-insert happens under the same lock, so
-    /// two concurrent lookups for the same key cannot each spawn an
-    /// upstream monitor task. The wait for the upstream INIT's answer
+    /// Concurrency: lookups racing for a new key may each build a variant
+    /// outside the lock, but only the one a pass places starts its upstream
+    /// monitor task ([`Unplaced`]). The wait for the upstream INIT's answer
     /// happens AFTER the lock is released so the lock is never held
     /// across the network round-trip.
     ///
@@ -2505,9 +2540,9 @@ impl ChannelCache {
     ) -> GwResult<T> {
         let pv_request = canonical_request(pv_request);
         let req_key = pv_request_key(pv_request);
-        // A new variant's monitor task starts outside the lock before the
-        // variant is placed, and one that lost the race to place it is
-        // dropped after unlock, as a hold is ([`Self::place_hold`]).
+        // A new variant is built outside the lock and its monitor task
+        // spawned once a pass places it; one that lost the race to place it
+        // is dropped unstarted after unlock ([`Unplaced`]).
         let mut fresh = None;
         let waiting = loop {
             let placed = self.locked(|entries, deferred| {
@@ -2526,7 +2561,7 @@ impl ChannelCache {
                 // already-cached channel never trips it.
                 let new_channel = !entries.channels.contains_key(pv_name);
                 let entry = if let Some(existing) = existing {
-                    deferred.monitors.extend(fresh.take());
+                    deferred.spares.extend(fresh.take());
                     existing.poke();
                     existing
                 } else {
@@ -2535,19 +2570,21 @@ impl ChannelCache {
                             .then_some(Err(GwError::CacheFull(self.max_entries)));
                     };
                     if new_channel && !self.make_room(entries, deferred) {
-                        deferred.monitors.push(fresh);
+                        deferred.spares.push(fresh);
                         return Some(Err(GwError::CacheFull(self.max_entries)));
                     }
-                    fresh.poke();
+                    let entry = Arc::clone(&fresh.entry);
+                    entry.poke();
                     deferred.monitors.extend(
                         entries
                             .channels
                             .entry(pv_name.to_string())
                             .or_insert_with(ChannelEntry::new)
                             .monitors
-                            .insert(req_key.clone(), fresh.clone()),
+                            .insert(req_key.clone(), Arc::clone(&entry)),
                     );
-                    fresh
+                    deferred.starts.push(fresh);
+                    entry
                 };
                 Some(Ok(Waiting::enter(
                     self,
@@ -2676,6 +2713,12 @@ impl ChannelCache {
             || entries.evict_opening(&self.downstream, deferred)
     }
 
+    fn client_closed(&self) -> bool {
+        std::pin::pin!(self.client.closed())
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .is_ready()
+    }
+
     /// Whether [`Self::make_room`] would free a slot, evicting nothing: a pass
     /// that has no new channel to place yet leaves the eviction to the pass
     /// that places one, by when the cache may have room of its own.
@@ -2688,12 +2731,40 @@ impl ChannelCache {
     /// opened outside the lock, its open started, and only then placed
     /// ([`Self::place_hold`]), as p4p builds a new upstream outside its lock
     /// and only emplaces it under it (`pvxs_gw.cpp:855-870`): every hold an
-    /// asker finds in the cache is already opening.
+    /// asker finds in the cache is already opening. A closed client opens
+    /// none.
     fn hold(&self, pv_name: &str) -> GwResult<Arc<HoldLink>> {
+        self.claim_hold(pv_name, |_| {})
+    }
+
+    /// [`Self::hold`] for an admission that waits on it, marked under the
+    /// lock that finds or places it, so no full cache evicts it before the
+    /// admission leaves.
+    fn admit_hold<'a>(&'a self, pv_name: &'a str) -> GwResult<Admitting<'a>> {
+        self.claim_hold(pv_name, HoldLink::admit)
+            .map(|link| Admitting {
+                cache: self,
+                pv_name,
+                link,
+            })
+    }
+
+    /// [`Self::hold`], `claim` applied to the hold under the lock that finds
+    /// or places it.
+    fn claim_hold(&self, pv_name: &str, claim: fn(&HoldLink)) -> GwResult<Arc<HoldLink>> {
+        if self.client_closed() {
+            return Err(GwError::Upstream(epics_pva_rs::PvaError::Protocol(
+                "context closed".into(),
+            )));
+        }
         let mut fresh = None;
         loop {
             let placed = self.locked(|entries, deferred| {
-                self.place_hold(entries, pv_name, &mut fresh, deferred)
+                let placed = self.place_hold(entries, pv_name, &mut fresh, deferred);
+                if let Some(Ok(link)) = &placed {
+                    claim(link);
+                }
+                placed
             });
             #[cfg(test)]
             after_place();
@@ -2792,13 +2863,14 @@ impl ChannelCache {
     /// against the admission cap, is surfaced in the operator status report
     /// and is reachable by `:drop`/`:flush`.
     pub async fn admit_connection(&self, pv_name: &str, connect_timeout: Duration) -> GwResult<()> {
-        let link = self.hold(pv_name).inspect_err(|refused| {
+        let admitting = self.admit_hold(pv_name).inspect_err(|refused| {
             tracing::warn!(
                 pv = %pv_name,
                 error = %refused,
                 "pva-gateway: refusing connection admission"
             );
         })?;
+        let link = &admitting.link;
         let closed = || {
             Err(GwError::Other(format!(
                 "upstream channel {pv_name:?} closed before it connected"
@@ -2828,13 +2900,13 @@ impl ChannelCache {
         }
     }
 
-    /// A new entry, its upstream monitor task started. The task feeds the
-    /// entry's fan-out and opens the next subscription after each ends
-    /// ([`run_upstream_monitor`]) until the upstream refuses one, and lives
-    /// no longer than the entry, whose drop aborts it (`AbortOnDrop`) when
-    /// the cleanup tick evicts it. Lost unrun, it refuses the fan-out
-    /// ([`Unrun`]).
-    fn upstream_monitor(&self, pv_name: &str, pv_request: Option<PvField>) -> Arc<UpstreamEntry> {
+    /// A new entry and its upstream monitor task, which starts once the
+    /// entry is placed ([`Unplaced`]). The task feeds the entry's fan-out and
+    /// opens the next subscription after each ends ([`run_upstream_monitor`])
+    /// until the upstream refuses one, and lives no longer than the entry,
+    /// whose drop aborts it (`AbortOnDrop`) when the cleanup tick evicts it.
+    /// Lost unrun, it refuses the fan-out ([`Unrun`]).
+    fn upstream_monitor(&self, pv_name: &str, pv_request: Option<PvField>) -> Unplaced {
         let fanout = self.rights.fanout();
         let client = self.client.clone();
         // The downstream-forwarded pvRequest (if any) is re-cloned per
@@ -2846,16 +2918,18 @@ impl ChannelCache {
         };
         let unrun = Unrun(Some(fanout.clone()));
         let run = run_upstream_monitor(fanout.clone(), pv_name.to_string(), RESUBSCRIBE, start);
-        let task = spawn_unlocked(&self.reactor, async move {
-            unrun.ran();
-            run.await;
-        });
-        Arc::new(UpstreamEntry {
-            pv_name: pv_name.to_string(),
-            fanout,
-            _monitor_task: AbortOnDrop(task.abort_handle()),
-            drop_poke: parking_lot::Mutex::new(true),
-        })
+        Unplaced {
+            entry: Arc::new(UpstreamEntry {
+                pv_name: pv_name.to_string(),
+                fanout,
+                monitor_task: OnceLock::new(),
+                drop_poke: parking_lot::Mutex::new(true),
+            }),
+            task: Box::pin(async move {
+                unrun.ran();
+                run.await;
+            }),
+        }
     }
 
     /// `pass` under the cache's lock, then what it deferred, once the lock is
@@ -2871,7 +2945,7 @@ impl ChannelCache {
             LOCKED.set(false);
             passed
         };
-        deferred.run();
+        deferred.run(&self.reactor);
         passed
     }
 
@@ -3103,7 +3177,7 @@ impl ChannelCache {
     /// several pvRequest variants without a live upstream IOC.
     #[cfg(test)]
     pub(crate) async fn insert_test_variant(&self, pv_name: &str, req_key: Vec<u8>) {
-        let entry = self.insert_parked(pv_name, req_key).await;
+        let entry = self.insert_parked(pv_name, req_key);
         // The parked variant's INIT is accepted, so a lookup resolves it at
         // once without a live upstream IOC.
         let nt_double = Arc::new(FieldDesc::Structure {
@@ -3124,7 +3198,7 @@ impl ChannelCache {
     /// `pv_name` whose INIT is never answered, so a lookup waits on it.
     #[cfg(test)]
     pub(crate) async fn insert_unanswered_test_entry(&self, pv_name: &str) {
-        self.insert_parked(pv_name, Vec::new()).await;
+        self.insert_parked(pv_name, Vec::new());
     }
 
     /// Test-only: the lookups waiting on `pv_name`'s default-fanout INIT.
@@ -3139,12 +3213,12 @@ impl ChannelCache {
     }
 
     #[cfg(test)]
-    async fn insert_parked(&self, pv_name: &str, req_key: Vec<u8>) -> Arc<UpstreamEntry> {
+    fn insert_parked(&self, pv_name: &str, req_key: Vec<u8>) -> Arc<UpstreamEntry> {
         let task = self.reactor.spawn(std::future::pending::<()>());
         let entry = Arc::new(UpstreamEntry {
             pv_name: pv_name.to_string(),
             fanout: self.rights.fanout(),
-            _monitor_task: AbortOnDrop(task.abort_handle()),
+            monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
             drop_poke: parking_lot::Mutex::new(false),
         });
         self.entries
@@ -3433,13 +3507,11 @@ mod tests {
                 let mut monitors = fanout.publish.lock();
                 monitors
                     .answered
-                    .register(&fanout.state.read(), || 0, N + 1, Some)
+                    .register(&fanout.state.read(), N + 1, Some)
             };
             let raw = {
                 let mut monitors = fanout.publish.lock();
-                monitors
-                    .answered
-                    .register_raw(&fanout.state.read(), || 0, N + 1)
+                monitors.answered.register_raw(&fanout.state.read(), N + 1)
             };
             subs.push((decoded, raw));
         }
@@ -3469,13 +3541,10 @@ mod tests {
         }
     }
 
-    /// BUG 2 regression: `Cycle::fold` must update the snapshot on EVERY
-    /// upstream monitor event, so a gateway
-    /// GET (`UpstreamEntry::snapshot` → `get_value`) returns the live
-    /// value. Pre-fix only the first event was decoded — the snapshot
-    /// froze at the first value forever.
+    /// `Cycle::fold` folds every upstream monitor event into the snapshot,
+    /// so a monitor attaching later is seeded with the latest value.
     #[test]
-    fn bug2_get_value_tracks_every_monitor_event() {
+    fn the_snapshot_tracks_every_monitor_event() {
         let desc = FieldDesc::Scalar(ScalarType::Double);
         let desc = Arc::new(desc);
         let mut cycle = Cycle::new(desc.clone());
@@ -3490,8 +3559,7 @@ mod tests {
             Some(PvField::Scalar(ScalarValue::Double(1.0)))
         );
 
-        // Second event: value = 2.0. Pre-fix this was DROPPED — the
-        // snapshot would still read 1.0.
+        // Second event: value = 2.0.
         let body2 = encode_body(&desc, &PvField::Scalar(ScalarValue::Double(2.0)), &[0]);
         cycle
             .fold(&desc, &body2, ByteOrder::Little)
@@ -3559,8 +3627,8 @@ mod tests {
                 .publish(sub, &desc, body.into(), ByteOrder::Little)
         };
         let seeds = || {
-            let seed = entry.fanout.subscribe(|| 0).seed;
-            let raw_seed = entry.fanout.subscribe_raw(|| 0).seed;
+            let seed = entry.fanout.subscribe().seed;
+            let raw_seed = entry.fanout.subscribe_raw().seed;
             (seed.map(|s| s.value), raw_seed.map(|s| s.value))
         };
         let sub = entry.fanout.open_subscription();
@@ -3569,7 +3637,7 @@ mod tests {
             .step(sub, SetupInput::Initialized(desc.clone()));
         let whole = encode_body(&desc, &value(1, "x", 3), &[0]);
         assert_eq!(publish(sub, whole), Published::Folded);
-        let mut before = entry.subscribe(|| 0).updates;
+        let mut before = entry.subscribe().updates;
 
         // `a` decodes, then the body ends inside `b`'s characters.
         let mut torn = encode_body(&desc, &value(9, "a long message", 8), &[1, 2, 3]);
@@ -3583,9 +3651,7 @@ mod tests {
 
         let waiter = entry
             .fanout
-            .attach(|subscribers, state| {
-                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
-            })
+            .attach(|subscribers, state| entry.register(subscribers, state, TEST_QUEUE_SIZE, Some))
             .expect("the entry takes monitors");
         let since = waiter.waiting.expect("the monitor waits for the next INIT");
 
@@ -3637,8 +3703,8 @@ mod tests {
         entry
             .fanout
             .step(sub, SetupInput::Initialized(desc.clone()));
-        let mut decoded = entry.subscribe(|| 0).updates;
-        let mut raw = entry.fanout.subscribe_raw(|| 0).updates;
+        let mut decoded = entry.subscribe().updates;
+        let mut raw = entry.fanout.subscribe_raw().updates;
 
         let mut torn = encode_body(&desc, &PvField::Scalar(ScalarValue::Double(1.0)), &[0]);
         torn.truncate(torn.len() - 5);
@@ -3682,7 +3748,7 @@ mod tests {
         let fanout = rights.fanout();
         let sub = fanout.open_subscription();
         fanout.step(sub, SetupInput::Initialized(desc.clone()));
-        let mut raw = fanout.subscribe_raw(|| 0).updates;
+        let mut raw = fanout.subscribe_raw().updates;
         let mut changed = BitSet::new();
         changed.set(0);
         let mut frame = Vec::new();
@@ -3717,14 +3783,11 @@ mod tests {
         );
     }
 
-    /// BUG 2 / BUG 3 regression: a delta monitor event (only some
-    /// fields marked changed) must be MERGED onto the prior snapshot,
-    /// so unmarked fields keep their current value rather than being
-    /// zero-filled. This is what makes the gateway's default
-    /// `put_delta_checked` (get_value → fill_unmarked_from_prior →
-    /// pvput) merge against CURRENT upstream data.
+    /// A delta monitor event, only some fields marked changed, is merged
+    /// onto the prior snapshot: its unmarked fields keep their value rather
+    /// than being zero-filled.
     #[test]
-    fn bug2_delta_event_merges_onto_prior_snapshot() {
+    fn a_delta_event_merges_onto_the_prior_snapshot() {
         // A 2-field structure: bit 0 = struct, 1 = a, 2 = b.
         let desc = FieldDesc::Structure {
             struct_id: String::new(),
@@ -3793,7 +3856,7 @@ mod tests {
         let fanout = Fanout::new(Arc::default());
         let sub = fanout.open_subscription();
         fanout.step(sub, SetupInput::Initialized(desc.clone()));
-        let mut rx = fanout.subscribe(|| 0).updates;
+        let mut rx = fanout.subscribe().updates;
         let mut publish = |value: PvField, bits: &[usize]| {
             let body = encode_body(&desc, &value, bits);
             fanout.publish(sub, &desc, body.into(), ByteOrder::Little);
@@ -3908,8 +3971,8 @@ mod tests {
             fanout.publish(sub, desc, body.into(), ByteOrder::Little);
         };
         let assert_seeds = |want: PvField, why: &str| {
-            let seed = fanout.subscribe(|| 0).seed;
-            let raw_seed = fanout.subscribe_raw(|| 0).seed;
+            let seed = fanout.subscribe().seed;
+            let raw_seed = fanout.subscribe_raw().seed;
             assert_eq!(seed.map(|s| s.value).as_ref(), Some(&want), "{why}");
             assert_eq!(
                 raw_seed.map(|s| s.value).as_ref(),
@@ -3926,7 +3989,7 @@ mod tests {
         publish(&cycle, a(0.0, 9, "minor", "zz"), &[4]);
         assert_seeds(a(2.0, 0, "minor", "t1"), "a nested-leaf frame");
 
-        let mut rx = fanout.subscribe(|| 0).updates;
+        let mut rx = fanout.subscribe().updates;
         publish(&cycle, a(0.0, 2, "major", "zz"), &[2]);
         assert_eq!(
             rx.try_recv().map(|u| u.value.into_owned()).ok(),
@@ -4062,7 +4125,7 @@ mod tests {
         let entry = Arc::new(UpstreamEntry {
             pv_name: pv_name.into(),
             fanout,
-            _monitor_task: AbortOnDrop(task.abort_handle()),
+            monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
             drop_poke: parking_lot::Mutex::new(true),
         });
         cache
@@ -4157,10 +4220,9 @@ mod tests {
         )
         .await;
 
-        let rights_at = || 0;
         let mut waiting = [
-            Box::pin(cache.subscribe_raw("US:LATE", None, FACT_BUDGET, rights_at, TEST_QUEUE_SIZE)),
-            Box::pin(cache.subscribe_raw("US:LATE", None, FACT_BUDGET, rights_at, TEST_QUEUE_SIZE)),
+            Box::pin(cache.subscribe_raw("US:LATE", None, FACT_BUDGET, TEST_QUEUE_SIZE)),
+            Box::pin(cache.subscribe_raw("US:LATE", None, FACT_BUDGET, TEST_QUEUE_SIZE)),
         ];
         for monitor in &mut waiting {
             assert!(
@@ -4187,7 +4249,7 @@ mod tests {
             ..
         } = tokio::time::timeout(
             FACT_BUDGET,
-            cache.subscribe_raw("US:LATE", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE),
+            cache.subscribe_raw("US:LATE", None, FACT_BUDGET, TEST_QUEUE_SIZE),
         )
         .await
         .expect("a later monitor is answered")
@@ -4253,7 +4315,7 @@ mod tests {
         // not-a-wait: the monitor's own wait, which no accepted INIT ends
         let window = Duration::from_millis(20);
         match cache
-            .subscribe_raw("US:REFUSING", None, window, || 0, TEST_QUEUE_SIZE)
+            .subscribe_raw("US:REFUSING", None, window, TEST_QUEUE_SIZE)
             .await
         {
             Err(GwError::UpstreamSetup(error)) => {
@@ -4393,9 +4455,7 @@ mod tests {
         let entry = scripted_entry_delayed(&cache, "US:DECLINED", delays, start).await;
         let waiting = entry
             .fanout
-            .attach(|subscribers, state| {
-                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
-            })
+            .attach(|subscribers, state| entry.register(subscribers, state, TEST_QUEUE_SIZE, Some))
             .expect("the entry takes monitors");
         release.notify_one();
         assert_eq!(
@@ -4499,7 +4559,7 @@ mod tests {
             assert!(Instant::now() < deadline, "the first subscription ends");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let monitor = cache.subscribe_raw("US:FINISHED", None, SHORT_WAIT, || 0, TEST_QUEUE_SIZE);
+        let monitor = cache.subscribe_raw("US:FINISHED", None, SHORT_WAIT, TEST_QUEUE_SIZE);
         let monitor = started_waiting(&entry, Box::pin(monitor)).await;
         opened(&opens, 2).await;
         monitor.await.expect("by the next subscription's INIT");
@@ -4593,7 +4653,7 @@ mod tests {
     async fn a_monitor_arriving_on_a_grown_retry_delay_gets_the_recovered_upstream() {
         let cache = scripted_cache();
         let (entry, opens) = retrying_on_a_grown_delay(&cache, "US:RECOVERING").await;
-        let monitor = cache.subscribe_raw("US:RECOVERING", None, SHORT_WAIT, || 0, TEST_QUEUE_SIZE);
+        let monitor = cache.subscribe_raw("US:RECOVERING", None, SHORT_WAIT, TEST_QUEUE_SIZE);
         let monitor = started_waiting(&entry, Box::pin(monitor)).await;
         opened(&opens, 2).await;
         monitor.await.expect("by the recovered upstream");
@@ -4655,7 +4715,7 @@ mod tests {
         };
         let entry = scripted_entry_delayed(&cache, "US:LOOPING", delays, start).await;
         retrying(&entry).await;
-        let first = cache.subscribe_raw("US:LOOPING", None, SHORT_WAIT, || 0, TEST_QUEUE_SIZE);
+        let first = cache.subscribe_raw("US:LOOPING", None, SHORT_WAIT, TEST_QUEUE_SIZE);
         let first = started_waiting(&entry, Box::pin(first)).await;
         let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while opened_rx.len() < 3
@@ -4670,7 +4730,7 @@ mod tests {
             assert!(Instant::now() < deadline, "the pulled subscription is lost");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let second = cache.subscribe_raw("US:LOOPING", None, SHORT_WAIT, || 0, TEST_QUEUE_SIZE);
+        let second = cache.subscribe_raw("US:LOOPING", None, SHORT_WAIT, TEST_QUEUE_SIZE);
         let second = started_waiting(&entry, Box::pin(second)).await;
         fact_budget::barrier::until_async(
             "a subscription opened with no lookup started waiting since the last",
@@ -4731,7 +4791,7 @@ mod tests {
         let entry = scripted_entry_delayed(&cache, "US:DENIED", delays, start).await;
         tokio::time::timeout(
             FACT_BUDGET,
-            cache.subscribe_raw("US:DENIED", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE),
+            cache.subscribe_raw("US:DENIED", None, FACT_BUDGET, TEST_QUEUE_SIZE),
         )
         .await
         .expect("the first subscription answers")
@@ -4740,9 +4800,7 @@ mod tests {
         opened(&opens, 2).await;
         let waiting = entry
             .fanout
-            .attach(|subscribers, state| {
-                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
-            })
+            .attach(|subscribers, state| entry.register(subscribers, state, TEST_QUEUE_SIZE, Some))
             .expect("the entry takes monitors");
         refuse.notify_one();
         let answer = tokio::time::timeout(FACT_BUDGET, async {
@@ -4810,9 +4868,7 @@ mod tests {
         reconnected.notified().await;
         let waiting = entry
             .fanout
-            .attach(|subscribers, state| {
-                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
-            })
+            .attach(|subscribers, state| entry.register(subscribers, state, TEST_QUEUE_SIZE, Some))
             .expect("the entry takes monitors");
         refuse.notify_one();
         assert_eq!(
@@ -4873,10 +4929,10 @@ mod tests {
     /// [`Setup::step`], every state by every input: a departure stops the
     /// serving; a connection on another circuit than the one a race was
     /// spent on renews it; an accepted INIT starts a cycle; a fatal end
-    /// refuses; an accepted cycle's end leaves the next unanswered; a loss
-    /// is retried with the race budget renewed; the upstream's refusal of an
-    /// unanswered INIT refuses, but for a pvxs unanswered setup, retried once
-    /// per circuit.
+    /// refuses; an accepted cycle's end leaves the next unanswered, keeping
+    /// its error if it ended in an outage; a loss is retried with the race
+    /// budget renewed; the upstream's refusal of an unanswered INIT refuses,
+    /// but for a pvxs unanswered setup, retried once per circuit.
     #[test]
     fn every_input_moves_the_setup_by_the_table() {
         use epics_pva_rs::proto::Status;
@@ -4916,9 +4972,7 @@ mod tests {
             ),
             (
                 broken,
-                [
-                    broken, broken, broken, init, retry, pending, pending, refused,
-                ],
+                [broken, broken, broken, init, retry, retry, retry, refused],
             ),
             (
                 retry,
@@ -4985,6 +5039,31 @@ mod tests {
             let shown = error.to_string();
             assert_eq!(class(error), want, "{shown}");
         }
+    }
+
+    /// A lookup that waited through an outage is refused, once its wait
+    /// ends, with the upstream's refusal of the reconnect's INIT, not with a
+    /// timeout, and the next subscription is still opened.
+    #[test]
+    fn an_outage_ended_by_a_refusal_refuses_its_waiters_with_it() {
+        use epics_pva_rs::proto::Status;
+        let fanout = Fanout::new(Arc::default());
+        let sub = fanout.open_subscription();
+        let double = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        fanout.step(sub, SetupInput::Initialized(double));
+        fanout.step(sub, SetupInput::Disconnected);
+        fanout.step(
+            sub,
+            SetupInput::Ended(UpstreamEnd::Refused(OpError::remote(Status::error(
+                "denied",
+            )))),
+        );
+        let refusal = fanout.refusal().expect("the waiters are refused with it");
+        assert!(refusal.to_string().contains("denied"), "{refusal}");
+        assert!(
+            !fanout.refused(),
+            "the fan-out refused the next subscription"
+        );
     }
 
     /// An INIT of a subscription no longer live is not accepted, so it
@@ -5072,9 +5151,7 @@ mod tests {
         let entry = scripted_entry_delayed(&cache, "US:CLOSED", delays, start).await;
         let waiting = entry
             .fanout
-            .attach(|subscribers, state| {
-                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
-            })
+            .attach(|subscribers, state| entry.register(subscribers, state, TEST_QUEUE_SIZE, Some))
             .expect("the entry takes monitors");
         release.notify_one();
         let refusal = answer_of(&entry, waiting.waiting.unwrap())
@@ -5124,9 +5201,7 @@ mod tests {
         let entry = scripted_entry_delayed(&cache, "US:RESTARTED", delays, start).await;
         let waiting = entry
             .fanout
-            .attach(|subscribers, state| {
-                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
-            })
+            .attach(|subscribers, state| entry.register(subscribers, state, TEST_QUEUE_SIZE, Some))
             .expect("the entry takes monitors");
         release.notify_one();
         assert!(
@@ -5222,8 +5297,8 @@ mod tests {
 
         let next = fanout.open_subscription();
         fanout.step(next, SetupInput::Initialized(int.clone()));
-        let mut raw = fanout.subscribe_raw(|| 0).updates;
-        let mut decoded = fanout.subscribe(|| 0).updates;
+        let mut raw = fanout.subscribe_raw().updates;
+        let mut decoded = fanout.subscribe().updates;
         let frame = encode_body(&int, &PvField::Scalar(ScalarValue::Int(7)), &[0]);
         assert_eq!(
             fanout.publish(next, &int, frame.into(), ByteOrder::Little),
@@ -5249,7 +5324,7 @@ mod tests {
         let int = Arc::new(FieldDesc::Scalar(ScalarType::Int));
         let sub = fanout.open_subscription();
         fanout.step(sub, SetupInput::Initialized(double.clone()));
-        let mut earlier = fanout.subscribe_raw(|| 0).updates;
+        let mut earlier = fanout.subscribe_raw().updates;
         let mut frame = Vec::new();
         let mut changed = BitSet::new();
         changed.set(0);
@@ -5271,7 +5346,7 @@ mod tests {
         fanout.step(sub, SetupInput::Disconnected);
         fanout.step(sub, SetupInput::Connected(CircuitId(0)));
         fanout.step(sub, SetupInput::Initialized(int.clone()));
-        let mut later = fanout.subscribe_raw(|| 0).updates;
+        let mut later = fanout.subscribe_raw().updates;
         let frame = encode_body(&int, &PvField::Scalar(ScalarValue::Int(7)), &[0]);
         assert_eq!(
             fanout.publish(sub, &int, frame.into(), ByteOrder::Little),
@@ -5303,7 +5378,7 @@ mod tests {
             let fanout = Fanout::new(Arc::default());
             let sub = fanout.open_subscription();
             fanout.step(sub, SetupInput::Initialized(double.clone()));
-            let mut answered = fanout.subscribe_raw(|| 0).updates;
+            let mut answered = fanout.subscribe_raw().updates;
             fanout.step(sub, SetupInput::Disconnected);
             fanout.step(sub, SetupInput::Connected(CircuitId(0)));
             fanout.step(sub, SetupInput::Initialized(retype.clone()));
@@ -5366,9 +5441,7 @@ mod tests {
         interrupted(&entry).await;
         let waiting = entry
             .fanout
-            .attach(|subscribers, state| {
-                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
-            })
+            .attach(|subscribers, state| entry.register(subscribers, state, TEST_QUEUE_SIZE, Some))
             .expect("the entry takes monitors");
         fail.notify_one();
         assert!(
@@ -5473,9 +5546,7 @@ mod tests {
         interrupted(&entry).await;
         let waiting = entry
             .fanout
-            .attach(|subscribers, state| {
-                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
-            })
+            .attach(|subscribers, state| entry.register(subscribers, state, TEST_QUEUE_SIZE, Some))
             .expect("the entry takes monitors");
         end.notify_one();
         assert!(
@@ -5515,9 +5586,7 @@ mod tests {
         let entry = scripted_entry(&cache, "US:UNSERVED", start).await;
         let waiting = entry
             .fanout
-            .attach(|subscribers, state| {
-                entry.register(subscribers, state, || 0, TEST_QUEUE_SIZE, Some)
-            })
+            .attach(|subscribers, state| entry.register(subscribers, state, TEST_QUEUE_SIZE, Some))
             .expect("the entry takes monitors");
         refuse.notify_one();
         assert_eq!(
@@ -5594,7 +5663,7 @@ mod tests {
         .await;
 
         let mut waiting =
-            Box::pin(cache.subscribe_raw("US:QUICK", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE));
+            Box::pin(cache.subscribe_raw("US:QUICK", None, FACT_BUDGET, TEST_QUEUE_SIZE));
         assert!(still_pending(&mut waiting).await);
         release.notify_one();
         let Subscribed {
@@ -5658,7 +5727,7 @@ mod tests {
         .await;
 
         let mut waiting =
-            Box::pin(cache.subscribe_raw("US:LOST", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE));
+            Box::pin(cache.subscribe_raw("US:LOST", None, FACT_BUDGET, TEST_QUEUE_SIZE));
         assert!(still_pending(&mut waiting).await);
         release.notify_one();
         let Subscribed {
@@ -5799,14 +5868,8 @@ mod tests {
         use fact_budget::FACT_BUDGET;
         let opens = Arc::new(AtomicUsize::new(0));
         let (cache, _server) = counted_cache(UpstreamOpen::RefuseFirst, opens.clone());
-        let rights_at = || 0;
-        let mut refused = Box::pin(cache.subscribe_raw(
-            "US:COUNTED",
-            None,
-            FACT_BUDGET,
-            rights_at,
-            TEST_QUEUE_SIZE,
-        ));
+        let mut refused =
+            Box::pin(cache.subscribe_raw("US:COUNTED", None, FACT_BUDGET, TEST_QUEUE_SIZE));
         assert!(still_pending(&mut refused).await);
         let first = cache
             .peek("US:COUNTED")
@@ -5821,7 +5884,7 @@ mod tests {
         .expect("the upstream refuses the first monitor");
 
         let _replacing = cache
-            .subscribe_raw("US:COUNTED", None, FACT_BUDGET, rights_at, TEST_QUEUE_SIZE)
+            .subscribe_raw("US:COUNTED", None, FACT_BUDGET, TEST_QUEUE_SIZE)
             .await
             .expect("the next monitor opens an upstream monitor of its own");
         let replacing = cache.peek("US:COUNTED").await.expect("its entry");
@@ -5834,7 +5897,7 @@ mod tests {
         assert!(Arc::ptr_eq(&cached, &replacing));
 
         let _sharing = cache
-            .subscribe_raw("US:COUNTED", None, FACT_BUDGET, rights_at, TEST_QUEUE_SIZE)
+            .subscribe_raw("US:COUNTED", None, FACT_BUDGET, TEST_QUEUE_SIZE)
             .await
             .expect("a third monitor is answered");
         assert_eq!(replacing.subscriber_count(), 2, "the third shares it");
@@ -5859,7 +5922,7 @@ mod tests {
             ..
         } = tokio::time::timeout(
             FACT_BUDGET,
-            cache.subscribe_raw("US:COUNTED", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE),
+            cache.subscribe_raw("US:COUNTED", None, FACT_BUDGET, TEST_QUEUE_SIZE),
         )
         .await
         .expect("the waiting monitor is answered")
@@ -5874,7 +5937,7 @@ mod tests {
 
         let entry = cache.peek("US:COUNTED").await.expect("its entry");
         let _sharing = cache
-            .subscribe_raw("US:COUNTED", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE)
+            .subscribe_raw("US:COUNTED", None, FACT_BUDGET, TEST_QUEUE_SIZE)
             .await
             .expect("the next monitor is answered");
         assert_eq!(entry.subscriber_count(), 2, "the next monitor shares it");
@@ -5896,7 +5959,6 @@ mod tests {
             "US:COUNTED",
             None,
             Duration::from_millis(50),
-            || 0,
             TEST_QUEUE_SIZE,
         );
         let mut impatient = Box::pin(impatient);
@@ -5916,7 +5978,7 @@ mod tests {
             .expect("on the entry it waited on");
         assert!(Arc::ptr_eq(&answered, &entry));
         let _sharing = cache
-            .subscribe_raw("US:COUNTED", None, FACT_BUDGET, || 0, TEST_QUEUE_SIZE)
+            .subscribe_raw("US:COUNTED", None, FACT_BUDGET, TEST_QUEUE_SIZE)
             .await
             .expect("the next monitor is answered");
         assert_eq!(entry.subscriber_count(), 1, "the next monitor shares it");
@@ -6048,7 +6110,7 @@ mod tests {
         Arc::new(UpstreamEntry {
             pv_name: "X".into(),
             fanout: Arc::new(Fanout::new(Arc::default())),
-            _monitor_task: AbortOnDrop(task.abort_handle()),
+            monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
             drop_poke: parking_lot::Mutex::new(false),
         })
     }
@@ -6083,7 +6145,7 @@ mod tests {
             let mut monitors = entry.fanout.publish.lock();
             monitors
                 .answered
-                .register(&entry.fanout.state.read(), || 0, 2, Some)
+                .register(&entry.fanout.state.read(), 2, Some)
                 .updates
         };
         for i in 1..=10 {
@@ -6114,12 +6176,12 @@ mod tests {
         let entry = Arc::new(UpstreamEntry {
             pv_name: "X".into(),
             fanout: Arc::new(Fanout::new(Arc::default())),
-            _monitor_task: AbortOnDrop(task.abort_handle()),
+            monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
             drop_poke: parking_lot::Mutex::new(false),
         });
         assert_eq!(entry.subscriber_count(), 0);
-        let _r1 = entry.subscribe(|| 0);
-        let _r2 = entry.subscribe(|| 0);
+        let _r1 = entry.subscribe();
+        let _r2 = entry.subscribe();
         assert_eq!(entry.subscriber_count(), 2);
         assert!(*entry.drop_poke.lock(), "subscribe must poke");
     }
@@ -6134,7 +6196,7 @@ mod tests {
             UpstreamEntry {
                 pv_name: "X".into(),
                 fanout: Arc::new(Fanout::new(Arc::default())),
-                _monitor_task: AbortOnDrop(task.abort_handle()),
+                monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
                 drop_poke: parking_lot::Mutex::new(drop_poke),
             }
         }
@@ -6153,7 +6215,7 @@ mod tests {
         // Subscribed, poke cleared to isolate: retained because a downstream
         // is listening.
         let subbed = Arc::new(make(false));
-        let _rx = subbed.subscribe(|| 0); // subscribe() also pokes…
+        let _rx = subbed.subscribe(); // subscribe() also pokes…
         *subbed.drop_poke.lock() = false; // …clear it to prove subscriber-only retention.
         assert_eq!(subbed.subscriber_count(), 1);
         assert!(
@@ -6189,14 +6251,14 @@ mod tests {
             ))
         };
         fanout.publish(sub, &desc, frame(1.0), ByteOrder::Little);
-        let mut rx = fanout.subscribe(|| 0).updates;
-        let mut rx_raw = fanout.subscribe_raw(|| 0).updates;
+        let mut rx = fanout.subscribe().updates;
+        let mut rx_raw = fanout.subscribe_raw().updates;
 
         fanout.step(sub, SetupInput::Disconnected);
         assert!(rx.try_recv().is_err(), "no decoded boundary on a loss");
         assert!(rx_raw.try_recv().is_err(), "no raw boundary on a loss");
         assert!(
-            fanout.subscribe(|| 0).seed.is_none(),
+            fanout.subscribe().seed.is_none(),
             "nothing is served as live after the loss"
         );
         fanout.step(sub, SetupInput::Connected(CircuitId(0)));
@@ -6249,8 +6311,8 @@ mod tests {
             seed,
             updates: mut rx,
             ..
-        } = fanout.subscribe(|| 0);
-        let mut rx_raw = fanout.subscribe_raw(|| 0).updates;
+        } = fanout.subscribe();
+        let mut rx_raw = fanout.subscribe_raw().updates;
         assert_eq!(
             seed.map(|s| s.value),
             Some(PvField::Scalar(ScalarValue::Byte(2))),
@@ -6266,7 +6328,7 @@ mod tests {
         assert!(raw.type_changed && raw.body_bytes.is_empty());
         assert_eq!(raw.byte_order, ByteOrder::Big);
         assert!(
-            fanout.subscribe(|| 0).seed.is_none(),
+            fanout.subscribe().seed.is_none(),
             "nothing is served as live after the end"
         );
     }
@@ -6278,8 +6340,8 @@ mod tests {
     fn a_subscription_ends_once() {
         let fanout = Fanout::new(Arc::default());
         let sub = fanout.open_subscription();
-        let mut rx = fanout.subscribe(|| 0).updates;
-        let mut rx_raw = fanout.subscribe_raw(|| 0).updates;
+        let mut rx = fanout.subscribe().updates;
+        let mut rx_raw = fanout.subscribe_raw().updates;
 
         fanout.step(sub, SetupInput::Disconnected);
         fanout.step(
@@ -6424,9 +6486,9 @@ mod tests {
     }
 
     /// Closing the upstream client ends a hold, whether it is connected or
-    /// still retrying a refused upstream: its channel stops, the next ask
-    /// replaces it, and an admission waiting on it returns at once instead of
-    /// waiting out its window.
+    /// still retrying a refused upstream: its channel stops, the next ask is
+    /// refused without opening another, and an admission waiting on it
+    /// returns at once instead of waiting out its window.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "current_thread")]
     async fn a_hold_ends_once_its_client_is_closed() {
@@ -6461,7 +6523,7 @@ mod tests {
             );
             link
         }
-        async fn replaced(cache: &ChannelCache, pv_name: &str, ended: &Arc<HoldLink>) {
+        async fn opens_no_other(cache: &ChannelCache, pv_name: &str, ended: &Arc<HoldLink>) {
             assert!(
                 cache
                     .admit_connection(pv_name, Duration::ZERO)
@@ -6470,7 +6532,10 @@ mod tests {
             );
             let entries = cache.entries.lock();
             let hold = entries.channels[pv_name].upstream.as_ref().expect("held");
-            assert!(!Arc::ptr_eq(&hold.link, ended), "the ended hold was kept");
+            assert!(
+                Arc::ptr_eq(&hold.link, ended),
+                "a closed client opened a hold"
+            );
         }
 
         let pv = SharedPV::new();
@@ -6511,7 +6576,7 @@ mod tests {
             !matches!(down, Link::Ended),
             "its link stays open while it is held"
         );
-        replaced(&cache, "US:HELD", &link).await;
+        opens_no_other(&cache, "US:HELD", &link).await;
         drop((cache, server));
 
         let refused = std::net::TcpListener::bind("127.0.0.1:0")
@@ -6539,7 +6604,7 @@ mod tests {
             "admitted {admitted:?}"
         );
         let link = ends(&cache, "US:REFUSED").await;
-        replaced(&cache, "US:REFUSED", &link).await;
+        opens_no_other(&cache, "US:REFUSED", &link).await;
     }
 
     /// An admission waiting on a hold returns once the hold is dropped, rather
@@ -6623,6 +6688,101 @@ mod tests {
                 "{name}'s open did not run"
             );
         }
+    }
+
+    /// Of the lookups racing to place a new monitor variant, one that finds
+    /// another's placed first starts no upstream monitor of its own.
+    #[epics_base_rs::epics_test]
+    async fn a_variant_that_loses_the_race_to_be_placed_starts_no_monitor() {
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(PvaClient::builder().build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        let (arrived, spawned) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        release.send(()).unwrap();
+        AFTER_PLACE.set(Some(Box::new({
+            let cache = Arc::clone(&cache);
+            move || {
+                cache.insert_parked("US:RACED", Vec::new());
+                SPAWN_GATE.set(Some((arrived, released)));
+            }
+        })));
+        assert!(cache.lookup("US:RACED", Duration::ZERO).await.is_err());
+        SPAWN_GATE.take();
+        assert!(
+            spawned.try_recv().is_err(),
+            "the variant that lost the race started its monitor"
+        );
+    }
+
+    /// At a full cache, a new name evicts no hold an admission waits on, from
+    /// the pass that placed it on: the admission waits its window out rather
+    /// than finding its hold gone. Once it leaves, the hold yields again.
+    #[epics_base_rs::epics_test]
+    async fn a_new_name_evicts_no_hold_an_admission_waits_on() {
+        let refused = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let cache = ChannelCache::with_max_entries(
+            crate::test_reactor(),
+            Arc::new(PvaClient::builder().server_addr(refused).build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+            1,
+        );
+        cache.insert_test_hold(
+            "US:OFFERED",
+            UpstreamHold::standing(
+                HoldLink::new(Link::Opening(Instant::now())),
+                "US:OFFERED",
+                &cache.downstream,
+            ),
+        );
+        AFTER_PLACE.set(Some(Box::new({
+            let cache = Arc::clone(&cache);
+            move || {
+                AFTER_PLACE.set(Some(Box::new(move || {
+                    assert!(!cache.searched("US:NEW"), "a full cache held a new name");
+                })));
+            }
+        })));
+        let admitted = cache.admit_connection("US:ADMITTED", Duration::ZERO).await;
+        assert!(
+            matches!(admitted, Err(GwError::UpstreamTimeout(_))),
+            "admitted {admitted:?}"
+        );
+        assert!(!cache.searched("US:NEXT"));
+        let entries = cache.entries.lock();
+        assert!(
+            entries.channels.contains_key("US:NEXT"),
+            "the hold did not yield"
+        );
+        assert!(!entries.channels.contains_key("US:ADMITTED"));
+    }
+
+    /// A search after the gateway's client closed holds nothing and offers
+    /// nothing, however often the name is searched.
+    #[epics_base_rs::epics_test]
+    async fn a_closed_client_opens_no_hold() {
+        let client = Arc::new(PvaClient::builder().build());
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::clone(&client),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        client.close();
+        for _ in 0..3 {
+            assert!(!cache.searched("US:CLOSED"));
+        }
+        let entries = cache.entries.lock();
+        assert!(!entries.channels.contains_key("US:CLOSED"));
+        assert!(
+            entries.opening.is_empty(),
+            "{} offers",
+            entries.opening.len()
+        );
     }
 
     /// A hold an asker finds stays poked from the moment it is found: a sweep
@@ -7584,7 +7744,12 @@ mod tests {
                                     _ => Some(error),
                                 };
                             }
-                            Cause::Refused(_) if cycle.is_some() => self.error = None,
+                            Cause::Refused(error) if cycle.is_some() => {
+                                self.error = match cycle {
+                                    Some((_, true)) => None,
+                                    _ => Some(error),
+                                };
+                            }
                             Cause::Refused(error) if error == RACE && self.raced_on.is_none() => {
                                 self.raced_on = Some(circuit);
                                 self.error = Some(error);

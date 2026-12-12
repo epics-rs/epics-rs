@@ -16,9 +16,9 @@ use super::callbacks::ChannelLane;
 use super::state::ConnEventsView;
 use super::types::{CircuitIo, Installation, TransportCommand};
 
-/// The delivery queue of one [`super::MonitorHandle`], shared between the
-/// coordinator (producer, through [`QueueTx`]) and the handle (consumer,
-/// through [`QueueRx`]).
+/// The delivery queue of one [`super::MonitorHandle`], shared between its
+/// producers through [`QueueTx`] (the circuit's read loop with each update,
+/// the coordinator with each disconnect) and the handle through [`QueueRx`].
 ///
 /// # State machine
 ///
@@ -46,7 +46,9 @@ use super::types::{CircuitIo, Installation, TransportCommand};
 /// - **I2 — arrival order, drained before queueing resumes.** The consumer
 ///   takes `items` front to back through [`QueueInner::pop`], and
 ///   [`QueueInner::push`] is their only writer. Outside coalescing an
-///   arrival is appended. While coalescing, the newest entry is the merge
+///   arrival is appended. Each entry carries its [`super::Arrival`] among
+///   every queue of its channel, a merged one the arrival merged into it.
+///   While coalescing, the newest entry is the merge
 ///   slot: a value or an error takes its place, so the latest state wins
 ///   whichever kind it is; a disconnect, the client's or a server's, is
 ///   appended and closes the slot, and the arrival after it is appended
@@ -95,10 +97,11 @@ pub(crate) struct MonitorQueue {
     channel: Arc<ChannelLane>,
 }
 
-/// A queued value or error, and the channel's edge generation when it was
-/// read.
+/// A queued value or error, the channel's edge generation when it was
+/// read, and its place among the channel's arrivals.
 struct Queued {
     generation: u64,
+    arrival: u64,
     msg: Box<CaResult<Snapshot>>,
 }
 
@@ -117,6 +120,9 @@ struct QueueInner {
     /// The [`QueueRx`] was dropped.
     rx_gone: bool,
     reader: Reader,
+    /// The reader may be waiting with the channel lane for the send of an
+    /// edge ([`ChannelLane::wake_when_sent`]).
+    on_lane: bool,
 }
 
 /// The consumer's side of the wait.
@@ -149,6 +155,7 @@ impl QueueInner {
             tx_gone: false,
             rx_gone: false,
             reader: Reader::Running(None),
+            on_lane: false,
         }
     }
 
@@ -168,6 +175,14 @@ impl QueueInner {
         }
     }
 
+    /// The reader stopped waiting: no write wakes it. It keeps its waker
+    /// for its next wait.
+    fn unpark(&mut self) {
+        if let Reader::Parked(waker) = std::mem::replace(&mut self.reader, Reader::Running(None)) {
+            self.reader = Reader::Running(Some(waker));
+        }
+    }
+
     /// Park the reader on `waker`, cloning it only when it is not the one
     /// kept.
     fn park(&mut self, waker: &Waker) {
@@ -180,7 +195,7 @@ impl QueueInner {
 
     /// The front entry once its channel's events were sent (I4); `None`
     /// once the [`QueueTx`] is gone and nothing is queued.
-    fn take(&mut self, sent: u64) -> Poll<Option<CaResult<Snapshot>>> {
+    fn take(&mut self, sent: u64) -> Poll<Option<(super::Arrival, CaResult<Snapshot>)>> {
         match self.pop(sent) {
             Some(item) => Poll::Ready(Some(item)),
             None if self.tx_gone && self.items.is_empty() => Poll::Ready(None),
@@ -195,27 +210,33 @@ impl QueueInner {
     /// A value or an error (I2). `Delivered` outside coalescing, `Slotted`
     /// while coalescing. A disconnect, the client's or a server's, is never
     /// merged.
-    fn push(&mut self, generation: u64, entry: CaResult<Snapshot>) -> MonitorDeliveryOutcome {
+    fn push(
+        &mut self,
+        generation: u64,
+        arrival: u64,
+        entry: CaResult<Snapshot>,
+    ) -> MonitorDeliveryOutcome {
         if matches!(entry, Err(CaError::Disconnected)) {
-            return self.push_disconnect(generation);
+            return self.push_disconnect(generation, arrival);
         }
         if self.has_room() {
-            self.append(generation, entry);
+            self.append(generation, arrival, entry);
             return MonitorDeliveryOutcome::Delivered;
         }
         match self.items.back_mut() {
             Some(newest) if self.merge == Merge::Open => {
                 newest.generation = generation;
+                newest.arrival = arrival;
                 *newest.msg = entry;
             }
-            _ => self.append(generation, entry),
+            _ => self.append(generation, arrival, entry),
         }
         self.merge = Merge::Open;
         MonitorDeliveryOutcome::Slotted
     }
 
     /// Queue `msg` last, in the spare box if there is one.
-    fn append(&mut self, generation: u64, msg: CaResult<Snapshot>) {
+    fn append(&mut self, generation: u64, arrival: u64, msg: CaResult<Snapshot>) {
         let msg = match self.spare.take() {
             Some(mut spare) => {
                 *spare = msg;
@@ -223,12 +244,16 @@ impl QueueInner {
             }
             None => Box::new(msg),
         };
-        self.items.push_back(Queued { generation, msg });
+        self.items.push_back(Queued {
+            generation,
+            arrival,
+            msg,
+        });
     }
 
     /// The disconnect error (I2), never replaced; one not yet taken stands
     /// for the outages after it.
-    fn push_disconnect(&mut self, generation: u64) -> MonitorDeliveryOutcome {
+    fn push_disconnect(&mut self, generation: u64, arrival: u64) -> MonitorDeliveryOutcome {
         if self.disconnect_at(0) {
             return MonitorDeliveryOutcome::Slotted;
         }
@@ -243,7 +268,7 @@ impl QueueInner {
             self.merge = Merge::Closed;
             MonitorDeliveryOutcome::Slotted
         };
-        self.append(generation, Err(CaError::Disconnected));
+        self.append(generation, arrival, Err(CaError::Disconnected));
         outcome
     }
 
@@ -259,17 +284,19 @@ impl QueueInner {
 
     /// The SOLE taker from `items` (I2), of an entry whose edge was sent by
     /// `sent` (I4); the take that empties it ends coalescing.
-    fn pop(&mut self, sent: u64) -> Option<CaResult<Snapshot>> {
+    fn pop(&mut self, sent: u64) -> Option<(super::Arrival, CaResult<Snapshot>)> {
         if self.items.front()?.generation > sent {
             return None;
         }
-        let Queued { mut msg, .. } = self.items.pop_front()?;
+        let Queued {
+            arrival, mut msg, ..
+        } = self.items.pop_front()?;
         if self.items.is_empty() {
             self.merge = Merge::Off;
         }
         let taken = std::mem::replace(&mut *msg, Err(CaError::Disconnected));
         self.spare = Some(msg);
-        Some(taken)
+        Some((super::Arrival(arrival), taken))
     }
 }
 
@@ -328,7 +355,8 @@ impl MonitorQueue {
         g.paused = paused;
         if prev && !paused {
             if let Some((generation, value)) = g.gated.take() {
-                g.push(generation, Ok(*value));
+                let arrival = self.channel.next_arrival();
+                g.push(generation, arrival, Ok(*value));
             }
             Self::unlock_waking(g);
         }
@@ -342,7 +370,7 @@ impl MonitorQueue {
     /// Test-only: what the reader would take next, without waiting.
     #[cfg(test)]
     pub(super) fn take_deliverable(&self) -> Option<CaResult<Snapshot>> {
-        self.lock().pop(self.sent())
+        self.lock().pop(self.sent()).map(|(_, msg)| msg)
     }
 
     /// Test-only: [`Self::take_deliverable`], then the `gated` value,
@@ -356,8 +384,8 @@ impl MonitorQueue {
     }
 }
 
-/// The coordinator's end of a [`MonitorQueue`]. Dropping it ends the
-/// handle's `recv` once the queue is drained.
+/// The producers' end of a [`MonitorQueue`]. Dropping it ends the handle's
+/// `recv` once the queue is drained.
 pub(crate) struct QueueTx(Arc<MonitorQueue>);
 
 impl QueueTx {
@@ -386,7 +414,8 @@ impl QueueTx {
             }
             return MonitorDeliveryOutcome::Slotted;
         }
-        let outcome = g.push(generation, Ok(snapshot));
+        let arrival = self.0.channel.next_arrival();
+        let outcome = g.push(generation, arrival, Ok(snapshot));
         MonitorQueue::unlock_waking(g);
         outcome
     }
@@ -401,7 +430,8 @@ impl QueueTx {
             return MonitorDeliveryOutcome::ConsumerGone;
         }
         g.gated = None;
-        let outcome = g.push(generation, Err(err));
+        let arrival = self.0.channel.next_arrival();
+        let outcome = g.push(generation, arrival, Err(err));
         MonitorQueue::unlock_waking(g);
         outcome
     }
@@ -434,22 +464,30 @@ impl QueueRx {
     #[cfg(test)]
     fn take(&self) -> Poll<Option<CaResult<Snapshot>>> {
         let sent = self.0.sent();
-        self.0.lock().take(sent)
+        self.0
+            .lock()
+            .take(sent)
+            .map(|taken| taken.map(|(_, msg)| msg))
     }
 
     /// The next update, or the task parked in the same critical section
     /// that found none: woken by the next entry, the resume, the producer's
     /// drop, or the send of the connection events the front entry waits
     /// for (I4). A value written while paused wakes nobody.
-    pub(super) fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Option<CaResult<Snapshot>>> {
+    pub(super) fn poll_arrival(
+        &self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<(super::Arrival, CaResult<Snapshot>)>> {
         let sent = self.0.sent();
         let mut g = self.0.lock();
         let taken = g.take(sent);
         if taken.is_ready() {
+            self.stopped(g);
             return taken;
         }
         g.park(cx.waker());
         let held = g.items.front().map(|entry| entry.generation);
+        g.on_lane |= held.is_some();
         drop(g);
         if let Some(generation) = held
             && !self
@@ -462,12 +500,64 @@ impl QueueRx {
         Poll::Pending
     }
 
+    /// [`Self::poll_arrival`] without the arrival.
+    #[cfg(test)]
+    pub(super) fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Option<CaResult<Snapshot>>> {
+        self.poll_arrival(cx).map(|taken| taken.map(|(_, msg)| msg))
+    }
+
+    /// [`Self::poll_arrival`] until it is ready. Dropped while it waits, it
+    /// stops waiting.
+    pub(super) fn recv_arrival(&self) -> Recv<'_> {
+        Recv {
+            rx: self,
+            waiting: false,
+        }
+    }
+
+    /// [`Self::recv_arrival`] without the arrival.
     pub(super) async fn recv(&self) -> Option<CaResult<Snapshot>> {
-        std::future::poll_fn(|cx| self.poll_recv(cx)).await
+        self.recv_arrival().await.map(|(_, msg)| msg)
+    }
+
+    /// The reader stopped waiting, `g` held: no write wakes it, and the lane
+    /// forgets it.
+    fn stopped(&self, mut g: MutexGuard<'_, QueueInner>) {
+        g.unpark();
+        let on_lane = std::mem::take(&mut g.on_lane);
+        drop(g);
+        if on_lane {
+            self.0.channel.forget_reader(self.reader_id());
+        }
     }
 
     fn reader_id(&self) -> usize {
         Arc::as_ptr(&self.0) as usize
+    }
+}
+
+/// [`QueueRx::recv_arrival`]'s future.
+pub(super) struct Recv<'a> {
+    rx: &'a QueueRx,
+    /// Its last poll parked the reader.
+    waiting: bool,
+}
+
+impl std::future::Future for Recv<'_> {
+    type Output = Option<(super::Arrival, CaResult<Snapshot>)>;
+
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let polled = self.rx.poll_arrival(cx);
+        self.waiting = polled.is_pending();
+        polled
+    }
+}
+
+impl Drop for Recv<'_> {
+    fn drop(&mut self) {
+        if self.waiting {
+            self.rx.stopped(self.rx.0.lock());
+        }
     }
 }
 
@@ -492,8 +582,8 @@ impl Drop for QueueRx {
     }
 }
 
-/// Outcome of `on_monitor_data` — the single signal that drives the
-/// coordinator's delivery metrics.
+/// What a delivery to a subscription did: in `transport::deliver_update`,
+/// what counts a coalesced update and reports a consumer gone.
 ///
 /// None of these feed CA flow control (invariant I1) — that is decided
 /// from socket occupancy in `transport::read_loop`, never from how far
@@ -2853,6 +2943,142 @@ mod tests {
         drop(rx);
         assert_eq!(Arc::strong_count(&task), 1, "a waker outlives its reader");
         open.send(()).unwrap();
+    }
+
+    /// A waker that counts its wakes and signals each.
+    struct Wakes {
+        count: std::sync::atomic::AtomicUsize,
+        woken: tokio::sync::Notify,
+    }
+
+    impl std::task::Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            self.woken.notify_one();
+        }
+    }
+
+    impl Wakes {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                count: std::sync::atomic::AtomicUsize::new(0),
+                woken: tokio::sync::Notify::new(),
+            })
+        }
+
+        fn count(&self) -> usize {
+            self.count.load(Ordering::SeqCst)
+        }
+    }
+
+    /// The queues of one channel order their updates by arrival, an update
+    /// merged under flow control standing where it arrived.
+    #[test]
+    fn arrivals_order_the_updates_of_a_channels_queues() {
+        let channel = super::super::state::ConnEvents::new(
+            1,
+            256,
+            super::super::callbacks::CallbackLane::inline(),
+        )
+        .0;
+        let (a_tx, a_rx) = MonitorQueue::on(&channel.view(), 1);
+        let (b_tx, b_rx) = MonitorQueue::on(&channel.view(), 4);
+        for (tx, v) in [(&a_tx, 1), (&b_tx, 2), (&a_tx, 3), (&b_tx, 4), (&a_tx, 5)] {
+            tx.value(long_snap(v));
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut take = |rx: &QueueRx| match rx.poll_arrival(&mut cx) {
+            Poll::Ready(Some((arrival, Ok(snap)))) => (arrival, snap.value),
+            _ => panic!("an update"),
+        };
+        let mut taken = [take(&a_rx), take(&a_rx), take(&b_rx), take(&b_rx)];
+        taken.sort_by_key(|(arrival, _)| *arrival);
+        assert_eq!(
+            taken.map(|(_, value)| value),
+            [1, 2, 4, 5].map(EpicsValue::Long),
+            "5 merged into 3's place"
+        );
+    }
+
+    /// A queue whose channel's connect is announced and held on its lane
+    /// until `open` is sent, so a value written now waits for it (I4).
+    async fn behind_a_held_connect() -> (
+        crate::client::callbacks::CallbackThread,
+        crate::client::state::ConnEvents,
+        QueueTx,
+        QueueRx,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        use crate::channel::AccessRights;
+        use crate::client::callbacks::CallbackThread;
+        use crate::client::state::ConnEvents;
+        use fact_budget::FACT_BUDGET;
+
+        let reactor = epics_base_rs::runtime::task::Reactor::current().expect("reactor");
+        let thread = CallbackThread::start(&reactor).expect("lane");
+        let lane = thread.lane().clone();
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        lane.run(move || {
+            let _ = entered_tx.send(());
+            let _ = gate.recv_timeout(FACT_BUDGET);
+        });
+        entered.await.unwrap();
+        let (conn, _events) = ConnEvents::new(16, 256, lane);
+        let view = conn.view();
+        let (tx, rx) = MonitorQueue::on(&view, 4);
+        let all = AccessRights {
+            read: true,
+            write: true,
+        };
+        view.lane()
+            .announce(|s| s.connected(all, Some(DbFieldType::Long), 1));
+        (thread, conn, tx, rx, open)
+    }
+
+    /// A reader the send of its connect woke, and that took the value it
+    /// waited for, is not woken again by the next write: it is no longer
+    /// waiting.
+    #[epics_macros_rs::epics_test]
+    async fn a_reader_that_took_its_value_is_not_woken_by_the_next() {
+        use fact_budget::FACT_BUDGET;
+        let (_thread, _conn, tx, rx, open) = behind_a_held_connect().await;
+        tx.value(long_snap(1));
+        let wakes = Wakes::new();
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        let woken = wakes.woken.notified();
+        assert!(rx.poll_recv(&mut cx).is_pending());
+        open.send(()).unwrap();
+        epics_base_rs::runtime::task::timeout(FACT_BUDGET, woken)
+            .await
+            .expect("woken by the connect's send");
+        assert!(matches!(rx.poll_recv(&mut cx), Poll::Ready(Some(Ok(_)))));
+        tx.value(long_snap(2));
+        assert_eq!(wakes.count(), 1, "woken while it was not waiting");
+    }
+
+    /// A `recv` dropped while it waits for its value's connect leaves its
+    /// task: neither the connect's send nor a later write wakes it.
+    #[epics_macros_rs::epics_test]
+    async fn a_cancelled_recv_is_not_woken() {
+        let (thread, _conn, tx, rx, open) = behind_a_held_connect().await;
+        tx.value(long_snap(1));
+        let wakes = Wakes::new();
+        let waker = Waker::from(wakes.clone());
+        {
+            let mut recv = std::pin::pin!(rx.recv());
+            assert!(
+                std::future::Future::poll(recv.as_mut(), &mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+        }
+        open.send(()).unwrap();
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, thread.lane().drained())
+            .await
+            .expect("the lane drained");
+        tx.value(long_snap(2));
+        assert_eq!(wakes.count(), 0, "a cancelled recv's task was woken");
     }
 
     /// A handle's value read after a rights change is handed over while the

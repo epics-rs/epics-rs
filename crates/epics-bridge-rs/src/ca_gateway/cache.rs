@@ -26,7 +26,7 @@
 //!      │   Dead   │                last subscriber leaves             │
 //!      └──────────┘◄──────────────────────────────────────────────────┘
 
-// RTEMS-EXEC-MODEL-ALLOW(4): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(2): checked - these run and pass in the exec-backend
 // suite.
 
 use std::collections::HashMap;
@@ -92,7 +92,9 @@ pub struct Open {
     pub monitors: usize,
     /// Monitors selecting `DBE_PROPERTY`.
     pub property: usize,
-    /// Monitors selecting `DBE_LOG`.
+    /// Monitors selecting `DBE_LOG` but not `DBE_PROPERTY`: C takes a mask
+    /// with both as property-only (gateVc.cc:1219-1223) and opens the log
+    /// monitor only for a log client (gatePv.cc:1707-1712).
     pub log: usize,
     /// When the last channel closed.
     pub idle_since: Option<Instant>,
@@ -117,6 +119,11 @@ impl Attachments {
     pub fn hook(self: &Arc<Self>) -> AttachHook {
         let attachments = self.clone();
         Arc::new(move |what| attachments.attach(what))
+    }
+
+    /// `f` of the counts, with no attach or close landing until it returns.
+    pub(crate) fn hold<T>(&self, f: impl FnOnce(&Open) -> T) -> T {
+        f(&self.open.lock())
     }
 
     /// Resolves at the next change of whether monitors, property monitors or
@@ -157,7 +164,7 @@ impl Counted {
                 channel: false,
                 monitor: true,
                 property: mask & DBE_PROPERTY != 0,
-                log: mask & DBE_LOG != 0,
+                log: mask & DBE_LOG != 0 && mask & DBE_PROPERTY == 0,
             },
         }
     }
@@ -200,8 +207,8 @@ impl Drop for Detach {
 /// One PV in the gateway cache.
 ///
 /// Tracks the upstream connection state, the most recent value snapshot
-/// (for serving cached reads), the list of downstream subscriber IDs
-/// (for fan-out), and timing information for cleanup heuristics.
+/// (for serving cached reads), what downstream clients have open on it,
+/// and timing information for cleanup heuristics.
 #[derive(Debug)]
 pub struct GwPvEntry {
     /// Upstream PV name (after alias resolution).
@@ -218,7 +225,7 @@ pub struct GwPvEntry {
     /// Total events received from upstream (for stats).
     pub event_count: u64,
     /// cumulative time spent in any "upstream alive" state
-    /// (Inactive or Active). Updated by `set_state` whenever the
+    /// (Inactive or Active). Updated by `set_upstream` whenever the
     /// previous state was alive and we transition out.
     pub total_alive: Duration,
     /// Cumulative time spent in any "upstream not alive" state
@@ -244,11 +251,15 @@ impl GwPvEntry {
     /// The lifecycle state: the upstream's, with a connected PV `Active`
     /// while a downstream channel is open on it.
     pub fn state(&self) -> PvState {
+        self.state_with(&self.attachments.open())
+    }
+
+    fn state_with(&self, open: &Open) -> PvState {
         match self.upstream {
             UpstreamState::Dead => PvState::Dead,
             UpstreamState::Connecting => PvState::Connecting,
             UpstreamState::Disconnect => PvState::Disconnect,
-            UpstreamState::Connected if self.subscriber_count() > 0 => PvState::Active,
+            UpstreamState::Connected if open.channels > 0 => PvState::Active,
             UpstreamState::Connected => PvState::Inactive,
         }
     }
@@ -306,20 +317,63 @@ impl GwPvEntry {
         self.cached = None;
     }
 
+    /// C `gatePvData::life` on the entry: connected, its event count the new
+    /// life's (gatePv.cc:467).
+    pub(crate) fn life(&mut self) {
+        self.set_upstream(UpstreamState::Connected);
+        self.event_count = 0;
+    }
+
+    /// C `gatePvData::death` on the entry: disconnected, with neither the
+    /// dead life's event data nor its event count (gatePv.cc:577, 599-601).
+    pub(crate) fn death(&mut self) {
+        self.set_upstream(UpstreamState::Disconnect);
+        self.clear_event_data();
+        self.event_count = 0;
+    }
+
     /// Time elapsed in the current state: an `Inactive` PV's from the later
     /// of its connect and its last channel closing, as C `setInactiveTime`
     /// runs at both (gatePv.cc:446).
     pub fn time_in_state(&self) -> Duration {
-        let since = match self.state() {
-            PvState::Inactive => self
-                .attachments
-                .open()
+        self.time_in_state_with(&self.attachments.open())
+    }
+
+    fn time_in_state_with(&self, open: &Open) -> Duration {
+        let since = match self.state_with(open) {
+            PvState::Inactive => open
                 .idle_since
                 .map_or(self.state_since, |idle| idle.max(self.state_since)),
             _ => self.state_since,
         };
         since.elapsed()
     }
+
+    /// What the cache reaper does with the entry now, C `connectCleanup` +
+    /// `inactiveDeadCleanup`: a `Connecting` entry past `connect_timeout` is
+    /// demoted to `Dead`, so a later search can reuse the channel it kept
+    /// once the IOC appears, and evicted only after `dead_timeout`; an
+    /// `Inactive`, `Dead` or `Disconnect` one is evicted past its timeout.
+    /// An `Active` PV is never evicted. Decided on `open`, the counts
+    /// held ([`Attachments::hold`]) while what it decides is done.
+    pub(crate) fn expiry(&self, open: &Open, timeouts: &CacheTimeouts) -> Option<Expiry> {
+        let elapsed = self.time_in_state_with(open);
+        let (timeout, expiry) = match self.state_with(open) {
+            PvState::Connecting => (timeouts.connect_timeout, Expiry::ConnectTimedOut),
+            PvState::Inactive => (timeouts.inactive_timeout, Expiry::Evict),
+            PvState::Dead => (timeouts.dead_timeout, Expiry::Evict),
+            PvState::Disconnect => (timeouts.disconnect_timeout, Expiry::Evict),
+            PvState::Active => return None,
+        };
+        (elapsed > timeout).then_some(expiry)
+    }
+}
+
+/// What has come due for a cache entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Expiry {
+    ConnectTimedOut,
+    Evict,
 }
 
 /// Timeout configuration for cache cleanup.
@@ -397,9 +451,18 @@ impl PvCache {
         self.insert(GwPvEntry::new_connecting(name))
     }
 
-    /// Remove an entry by name.
-    pub fn remove(&mut self, name: impl AsRef<[u8]>) -> Option<Arc<RwLock<GwPvEntry>>> {
+    /// Remove an entry by name: the upstream manager's, which takes the
+    /// name's subscription with it.
+    pub(crate) fn remove(&mut self, name: impl AsRef<[u8]>) -> Option<Arc<RwLock<GwPvEntry>>> {
         self.entries.remove(name.as_ref())
+    }
+
+    /// Every entry, by name.
+    pub(crate) fn entries(&self) -> Vec<(RecordName, Arc<RwLock<GwPvEntry>>)> {
+        self.entries
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.clone()))
+            .collect()
     }
 
     /// All entry names (for stats / introspection).
@@ -463,62 +526,6 @@ impl PvCache {
         }
         (connecting, active, inactive, dead, disconnect, vc)
     }
-
-    /// Sweep expired entries based on timeouts.
-    /// Returns the names of removed entries.
-    ///
-    /// Mirrors `gateServer::connectCleanup` + `inactiveDeadCleanup`. The
-    /// FSM is two-stage for the connect-failure path: a `Connecting`
-    /// entry that times out is *demoted* to `Dead` first (so a fresh
-    /// search from the same client can reuse the upstream subscription
-    /// once the IOC reappears) and only evicted after `dead_timeout`
-    /// further elapses. Same for `Disconnect` → kept as-is and only
-    /// evicted after `disconnect_timeout`.
-    pub async fn cleanup(&mut self, timeouts: &CacheTimeouts) -> Vec<RecordName> {
-        let mut to_remove = Vec::new();
-        let mut to_demote: Vec<RecordName> = Vec::new();
-
-        for (name, entry) in &self.entries {
-            let entry_guard = entry.read().await;
-            let elapsed = entry_guard.time_in_state();
-            match entry_guard.state() {
-                PvState::Connecting => {
-                    if elapsed > timeouts.connect_timeout {
-                        to_demote.push(name.clone());
-                    }
-                }
-                PvState::Inactive => {
-                    if elapsed > timeouts.inactive_timeout {
-                        to_remove.push(name.clone());
-                    }
-                }
-                PvState::Dead => {
-                    if elapsed > timeouts.dead_timeout {
-                        to_remove.push(name.clone());
-                    }
-                }
-                PvState::Disconnect => {
-                    if elapsed > timeouts.disconnect_timeout {
-                        to_remove.push(name.clone());
-                    }
-                }
-                PvState::Active => { /* Active PVs are never evicted */ }
-            }
-        }
-
-        // Demote connect-timeouts to Dead (resets state_since so the
-        // dead_timeout window starts now).
-        for name in &to_demote {
-            if let Some(arc) = self.entries.get(name) {
-                arc.write().await.set_upstream(UpstreamState::Dead);
-            }
-        }
-
-        for name in &to_remove {
-            self.entries.remove(name);
-        }
-        to_remove
-    }
 }
 
 #[cfg(test)]
@@ -559,7 +566,8 @@ mod tests {
     }
 
     /// A monitor counts as a monitor, and as a property or log monitor by
-    /// the classes its mask selects; a channel is no monitor.
+    /// the classes its mask selects, one selecting both only as a property
+    /// monitor; a channel is no monitor.
     #[test]
     fn a_monitor_counts_by_the_classes_it_selects() {
         let a = Arc::new(Attachments::default());
@@ -572,11 +580,14 @@ mod tests {
             a.attach(Attach::Monitor {
                 mask: DBE_LOG | DBE_PROPERTY,
             }),
+            a.attach(Attach::Monitor {
+                mask: DBE_LOG | DBE_VALUE,
+            }),
         ];
         let open = a.open();
         assert_eq!(
             (open.channels, open.monitors, open.property, open.log),
-            (1, 3, 2, 1)
+            (1, 4, 2, 1)
         );
         drop(held);
         let open = a.open();
@@ -678,62 +689,35 @@ mod tests {
         assert_eq!(cache.count_by_state(PvState::Dead).await, 0);
     }
 
-    #[tokio::test]
-    async fn cache_cleanup_removes_expired() {
-        let mut cache = PvCache::new();
-        let dead = cache.insert(GwPvEntry::new_connecting("DEAD"));
-        let active = cache.insert(GwPvEntry::new_connecting("ALIVE"));
-
-        // Put the dead one in Dead state. `state_since` stays "now"; expiry is
-        // driven by a zero `dead_timeout` below rather than back-dating the
-        // Instant (`Instant - Duration` panics on Windows, where Instant is
-        // QPC-since-boot, when uptime is shorter than the span).
-        dead.write().await.set_upstream(UpstreamState::Dead);
-        let mut e = active.write().await;
-        e.set_upstream(UpstreamState::Connected);
-        let _channel = e.attachments.attach(Attach::Channel);
-        drop(e);
-
+    /// A `Dead` entry past `dead_timeout` is evicted; an `Active` one,
+    /// with a channel open, never is.
+    #[test]
+    fn an_entry_past_its_state_timeout_is_evicted_unless_active() {
+        let mut dead = GwPvEntry::new_connecting("DEAD");
+        dead.set_upstream(UpstreamState::Dead);
+        let mut active = GwPvEntry::new_connecting("ALIVE");
+        active.set_upstream(UpstreamState::Connected);
+        let _channel = active.attachments.attach(Attach::Channel);
         let timeouts = CacheTimeouts {
             dead_timeout: Duration::ZERO,
+            inactive_timeout: Duration::ZERO,
             ..CacheTimeouts::default()
         };
-        let removed = cache.cleanup(&timeouts).await;
-
-        assert_eq!(removed, vec!["DEAD".to_string()]);
-        assert!(cache.get("DEAD").is_none());
-        assert!(cache.get("ALIVE").is_some());
+        let expiry = |e: &GwPvEntry| e.attachments.hold(|open| e.expiry(open, &timeouts));
+        assert_eq!(expiry(&dead), Some(Expiry::Evict));
+        assert_eq!(expiry(&active), None);
     }
 
-    #[tokio::test]
-    async fn cache_cleanup_demotes_connecting_to_dead() {
-        let mut cache = PvCache::new();
-        let stuck = cache.insert(GwPvEntry::new_connecting("STUCK"));
-
-        // Drive timing via injected timeouts rather than back-dating
-        // `state_since` (`Instant - Duration` panics on Windows when the
-        // machine's uptime is shorter than the span). A zero `connect_timeout`
-        // demotes the Connecting entry on the first sweep; the default
-        // `dead_timeout` keeps it alive that same pass.
+    /// A `Connecting` entry past `connect_timeout` is demoted, not evicted.
+    #[test]
+    fn a_connecting_entry_past_its_timeout_is_demoted() {
+        let stuck = GwPvEntry::new_connecting("STUCK");
         let demote = CacheTimeouts {
             connect_timeout: Duration::ZERO,
             ..CacheTimeouts::default()
         };
-        let removed = cache.cleanup(&demote).await;
-
-        // First sweep: still in cache, but now in Dead state.
-        assert!(removed.is_empty());
-        assert!(cache.get("STUCK").is_some());
-        assert_eq!(stuck.read().await.state(), PvState::Dead);
-
-        // Second sweep with a zero `dead_timeout`: evicts the now-Dead entry
-        // (demotion reset `state_since` to "now", so a zero window suffices).
-        let evict = CacheTimeouts {
-            dead_timeout: Duration::ZERO,
-            ..CacheTimeouts::default()
-        };
-        let removed = cache.cleanup(&evict).await;
-        assert_eq!(removed, vec!["STUCK".to_string()]);
-        assert!(cache.get("STUCK").is_none());
+        let open = stuck.attachments.open();
+        assert_eq!(stuck.expiry(&open, &demote), Some(Expiry::ConnectTimedOut));
+        assert_eq!(stuck.expiry(&open, &CacheTimeouts::default()), None);
     }
 }

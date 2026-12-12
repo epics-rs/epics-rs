@@ -402,6 +402,13 @@ impl Outbox {
         result
     }
 
+    /// Hold the send buffer until the result drops, as a writer taking it
+    /// would.
+    #[cfg(test)]
+    pub(crate) fn hold_send_buffer(&self) -> impl Sized + '_ {
+        self.shared.staged.lock()
+    }
+
     /// Append one complete frame. Synchronous, so a producer aborted at an
     /// await is cut at a frame boundary.
     ///
@@ -449,30 +456,34 @@ impl Outbox {
     }
 
     /// Await `next`, first asking for a flush if `next` has to wait and
-    /// `owed` says frames were pushed since the last one. `owed` is cleared
-    /// once the flush is asked for.
+    /// `owed` says frames were pushed since the last one.
     ///
     /// `next` has to wait only once the tasks already scheduled have run: the
-    /// first pending poll yields to them instead of flushing. C starts the
+    /// first pending poll with frames owed yields to them instead of flushing,
+    /// and the next one flushes, in this call or a later one. C starts the
     /// event task a priority level below the CA server's
     /// (`caservertask.c:1508-1515`), so the posts a scan makes reach it
     /// together and leave in one send; a consumer polled straight after each
     /// post would send each alone.
     pub(crate) async fn flush_before_waiting<F: std::future::Future>(
         &self,
-        owed: &mut bool,
+        owed: &mut Owed,
         next: F,
     ) -> F::Output {
         let mut next = std::pin::pin!(next);
-        let mut yielded = false;
         std::future::poll_fn(|cx| {
             let polled = std::future::Future::poll(next.as_mut(), cx);
-            if polled.is_pending() && *owed {
-                if std::mem::replace(&mut yielded, true) {
-                    *owed = false;
-                    self.flush();
-                } else {
-                    cx.waker().wake_by_ref();
+            if polled.is_pending() {
+                match owed {
+                    Owed::Nothing => {}
+                    Owed::Frames => {
+                        *owed = Owed::Yielded;
+                        cx.waker().wake_by_ref();
+                    }
+                    Owed::Yielded => {
+                        *owed = Owed::Nothing;
+                        self.flush();
+                    }
                 }
             }
             polled
@@ -504,6 +515,27 @@ impl Outbox {
     }
 }
 
+/// What a producer pushed since it last asked for a flush, for
+/// [`Outbox::flush_before_waiting`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Owed {
+    #[default]
+    Nothing,
+    /// Frames, not yet yielded for.
+    Frames,
+    /// Frames, and a yield was taken for them: the next wait flushes.
+    Yielded,
+}
+
+impl Owed {
+    /// Frames were pushed.
+    pub(crate) fn pushed(&mut self) {
+        if *self == Owed::Nothing {
+            *self = Owed::Frames;
+        }
+    }
+}
+
 /// Where a frame builder hands the frame it sealed: a connection's [`Outbox`],
 /// or the blocking driver's event thread staging it straight into the
 /// client's send buffer (`tcp::run_event_task`).
@@ -528,6 +560,9 @@ pub(crate) trait FrameSink {
 }
 
 impl FrameSink for Outbox {
+    /// A frame larger than a send is built in the connection's [`FramePool`]
+    /// buffer before the send buffer is taken, so its encode holds up no
+    /// other producer nor the writer.
     fn frame_with(
         &self,
         hdr_len: usize,
@@ -535,7 +570,14 @@ impl FrameSink for Outbox {
         credit: Credit,
         build: impl FnOnce(&mut FrameBuf) -> Option<CaHeader>,
     ) {
-        self.with_send_lock(|locked| locked.frame_with(hdr_len, len_hint, credit, build));
+        if len_hint <= MAX_TCP {
+            self.with_send_lock(|locked| locked.frame_with(hdr_len, len_hint, credit, build));
+            return;
+        }
+        let mut frame = FrameBuf::acquire(self.pool(), len_hint);
+        if let Some(hdr) = build(&mut frame) {
+            self.push_with(frame.seal(&hdr), credit);
+        }
     }
 
     fn push_with(&self, frame: impl Into<PooledFrame>, credit: Credit) {
@@ -757,6 +799,67 @@ mod tests {
         assert_eq!(drain.try_next(), Some(frame(1)));
         assert_eq!(drain.try_next(), Some(frame(2)));
         assert_eq!(drain.try_next(), None);
+    }
+
+    /// A frame larger than a send is encoded with the send buffer free: a
+    /// reply appended meanwhile goes out ahead of it.
+    #[epics_macros_rs::epics_test]
+    async fn a_large_frame_is_encoded_with_the_send_buffer_free() {
+        use crate::protocol::{CA_MINOR_VERSION, CA_PROTO_EVENT_ADD};
+        const PAYLOAD: usize = 8 * MAX_TCP;
+        let (outbox, mut drain) = channel();
+        let reply = CaHeader::new(1).to_bytes().to_vec();
+        let other = outbox.clone();
+        outbox.frame_with(24, 24 + PAYLOAD, Credit::none(), |frame| {
+            let free = other.shared.staged.try_lock().is_some();
+            assert!(free, "the send buffer is held while the frame is encoded");
+            other.push(reply.clone());
+            frame.dst().extend(std::iter::repeat_n(7u8, PAYLOAD));
+            let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
+            hdr.set_payload_size(frame.payload_len(), (PAYLOAD / 8) as u32, CA_MINOR_VERSION)
+                .ok()?;
+            Some(hdr)
+        });
+        let sent = drain.take().to_vec();
+        assert_eq!(&sent[..reply.len()], &reply[..]);
+        assert_eq!(sent.len(), reply.len() + 24 + PAYLOAD);
+    }
+
+    /// A wait that yielded for owed frames, and was then given an event
+    /// instead, leaves the next wait to flush: an event landing in each
+    /// yield does not hold the frames until a send fills.
+    #[epics_macros_rs::epics_test]
+    async fn the_wait_after_a_yield_flushes_what_is_owed() {
+        use std::future::Future;
+        let (outbox, _drain) = channel();
+        let frame = || CaHeader::new(1).to_bytes().to_vec();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut owed = Owed::Nothing;
+        let asked = || outbox.shared.staged.lock().flush;
+
+        outbox.push(frame());
+        owed.pushed();
+        {
+            let mut landed = false;
+            let next = std::future::poll_fn(|_| {
+                if std::mem::replace(&mut landed, true) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            });
+            let mut wait = std::pin::pin!(outbox.flush_before_waiting(&mut owed, next));
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            assert!(!asked(), "the first wait yields");
+            assert!(wait.as_mut().poll(&mut cx).is_ready(), "an event landed");
+        }
+
+        outbox.push(frame());
+        owed.pushed();
+        let mut wait =
+            std::pin::pin!(outbox.flush_before_waiting(&mut owed, std::future::pending::<()>()));
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        assert!(asked(), "the frames still wait for a flush");
     }
 
     fn credited_frame(outbox: &Outbox, credit: Credit) {

@@ -35,7 +35,7 @@ pub enum TransformType {
 }
 
 impl TransformType {
-    pub fn from_u8(v: u8) -> Self {
+    pub fn from_i32(v: i32) -> Self {
         match v {
             1 => Self::Rot90CW,
             2 => Self::Rot180,
@@ -546,7 +546,7 @@ impl NDPluginProcess for TransformProcessor {
         params: &ad_core_rs::plugin::runtime::PluginParamSnapshot,
     ) -> ad_core_rs::plugin::runtime::ParamChangeResult {
         if Some(reason) == self.transform_type_idx {
-            *self.transform.lock() = TransformType::from_u8(params.value.as_i32() as u8);
+            *self.transform.lock() = TransformType::from_i32(params.value.as_i32());
         }
         ad_core_rs::plugin::runtime::ParamChangeResult::updates(vec![])
     }
@@ -887,24 +887,24 @@ mod tests {
     }
 
     #[test]
-    fn test_from_u8_cpp_enum_order() {
+    fn test_from_i32_cpp_enum_order() {
         // C++ NDPluginTransformType_t order: value 5 is Rotate90Mirror
         // (transpose), value 6 is Rotate180Mirror (vertical flip).
-        assert_eq!(TransformType::from_u8(0), TransformType::None);
-        assert_eq!(TransformType::from_u8(1), TransformType::Rot90CW);
-        assert_eq!(TransformType::from_u8(2), TransformType::Rot180);
-        assert_eq!(TransformType::from_u8(3), TransformType::Rot90CCW);
-        assert_eq!(TransformType::from_u8(4), TransformType::FlipHoriz);
-        assert_eq!(TransformType::from_u8(5), TransformType::FlipDiag);
-        assert_eq!(TransformType::from_u8(6), TransformType::FlipVert);
-        assert_eq!(TransformType::from_u8(7), TransformType::FlipAntiDiag);
+        assert_eq!(TransformType::from_i32(0), TransformType::None);
+        assert_eq!(TransformType::from_i32(1), TransformType::Rot90CW);
+        assert_eq!(TransformType::from_i32(2), TransformType::Rot180);
+        assert_eq!(TransformType::from_i32(3), TransformType::Rot90CCW);
+        assert_eq!(TransformType::from_i32(4), TransformType::FlipHoriz);
+        assert_eq!(TransformType::from_i32(5), TransformType::FlipDiag);
+        assert_eq!(TransformType::from_i32(6), TransformType::FlipVert);
+        assert_eq!(TransformType::from_i32(7), TransformType::FlipAntiDiag);
     }
 
     #[test]
     fn test_transform_5_is_transpose() {
         // Selecting transform 5 from EPICS must produce a transpose.
         let arr = make_3x2();
-        let out = apply_transform(&pool(), &arr, TransformType::from_u8(5)).unwrap();
+        let out = apply_transform(&pool(), &arr, TransformType::from_i32(5)).unwrap();
         assert_eq!(out.dims[0].size, 2);
         assert_eq!(out.dims[1].size, 3);
         assert_eq!(get_u8(&out), &[1, 4, 2, 5, 3, 6]); // transpose
@@ -914,7 +914,7 @@ mod tests {
     fn test_transform_6_is_vertical_flip() {
         // Selecting transform 6 from EPICS must produce a vertical flip.
         let arr = make_3x2();
-        let out = apply_transform(&pool(), &arr, TransformType::from_u8(6)).unwrap();
+        let out = apply_transform(&pool(), &arr, TransformType::from_i32(6)).unwrap();
         assert_eq!(out.dims[0].size, 3);
         assert_eq!(out.dims[1].size, 2);
         assert_eq!(get_u8(&out), &[4, 5, 6, 1, 2, 3]); // vertical flip
@@ -1016,7 +1016,7 @@ mod tests {
             arr.dims[x_dim] = x;
             arr.dims[y_dim] = y;
             for v in 0..8 {
-                let transform = TransformType::from_u8(v);
+                let transform = TransformType::from_i32(v);
                 let out = apply_transform(&pool(), &arr, transform).unwrap();
                 let mut want = fields(&arr.dims);
                 if transform.swaps_dims() {
@@ -1037,6 +1037,36 @@ mod tests {
         let out = apply_transform(&pool(), &arr, TransformType::Rot90CW).unwrap();
         assert_eq!(fields(&out.dims), fields(&dims));
         assert!(matches!(out.data().view(), NDDataView::U16(v) if v == data.as_slice()));
+    }
+
+    /// A Type outside the C enum falls to C's `default:` case, the
+    /// identity (NDPluginTransform.cpp:468), not to the low byte's rotation.
+    #[test]
+    fn an_out_of_range_type_is_the_identity() {
+        use ad_core_rs::plugin::runtime::{ParamChangeValue, PluginParamSnapshot};
+        let mut proc = TransformProcessor::new(TransformType::Rot180);
+        let mut base = asyn_rs::port::PortDriverBase::new(
+            "TRANS_RANGE",
+            1,
+            Default::default(),
+            asyn_rs::port::InterfaceMask::NONE,
+            asyn_rs::port::InterfaceMask::NONE,
+        );
+        ad_core_rs::params::ndarray_driver::NDArrayDriverParams::create(&mut base).unwrap();
+        proc.register_params(&mut base).unwrap();
+        let reason = proc.transform_type_idx.unwrap();
+        for v in [257, -255, 8, -1] {
+            proc.on_param_change(
+                reason,
+                &PluginParamSnapshot {
+                    enable_callbacks: true,
+                    reason,
+                    addr: 0,
+                    value: ParamChangeValue::Int32(v),
+                },
+            );
+            assert_eq!(*proc.transform.lock(), TransformType::None, "{v}");
+        }
     }
 
     // --- New TransformProcessor tests ---

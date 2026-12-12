@@ -61,6 +61,7 @@ const TYPE_SHORT: u16 = 3;
 const TYPE_LONG: u16 = 4;
 const TYPE_RATIONAL: u16 = 5;
 const TYPE_SBYTE: u16 = 6;
+const TYPE_UNDEFINED: u16 = 7;
 const TYPE_SSHORT: u16 = 8;
 const TYPE_SLONG: u16 = 9;
 const TYPE_SRATIONAL: u16 = 10;
@@ -183,6 +184,46 @@ fn attribute_tag_string(attr: &NDAttribute) -> Option<String> {
         NDAttrValue::Undefined => return None,
     };
     Some(format!("{}:{}", attr.name, value))
+}
+
+/// C `NDAttributeList::add(name, description, type, value)`
+/// (NDAttributeList.cpp:60-77): an attribute already on the list under
+/// `name` keeps its description, source and type and takes only the value.
+fn add_value(list: &mut NDAttributeList, name: &str, description: &str, value: NDAttrValue) {
+    use NDAttrValue as V;
+    let Some(existing) = list.get(name) else {
+        list.add(NDAttribute::new_static(
+            name,
+            description,
+            NDAttrSource::Driver,
+            value,
+        ));
+        return;
+    };
+    // C's setValue reads the value's bytes as the attribute's type
+    // (NDAttribute.cpp:182-234), text as a number among them; here the text
+    // is read as a number of that type, and text that is not one leaves the
+    // value as it was, as an undefined attribute's does in C.
+    let text = value.as_string();
+    let value = match existing.value {
+        V::Int8(_) => text.parse().ok().map(V::Int8),
+        V::UInt8(_) => text.parse().ok().map(V::UInt8),
+        V::Int16(_) => text.parse().ok().map(V::Int16),
+        V::UInt16(_) => text.parse().ok().map(V::UInt16),
+        V::Int32(_) => text.parse().ok().map(V::Int32),
+        V::UInt32(_) => text.parse().ok().map(V::UInt32),
+        V::Int64(_) => text.parse().ok().map(V::Int64),
+        V::UInt64(_) => text.parse().ok().map(V::UInt64),
+        V::Float32(_) => text.parse().ok().map(V::Float32),
+        V::Float64(_) => text.parse().ok().map(V::Float64),
+        V::String(_) => Some(V::String(text)),
+        V::Undefined => None,
+    };
+    if let Some(value) = value {
+        let mut attr = existing.clone();
+        attr.value = value;
+        list.add(attr);
+    }
 }
 
 /// TIFF file writer and reader, as C `NDFileTIFF`.
@@ -384,12 +425,12 @@ impl TiffWriter {
     }
 
     fn attach_color_mode(array: &mut NDArray, color_mode: NDColorMode) {
-        array.attributes.add(NDAttribute::new_static(
+        add_value(
+            &mut array.attributes,
             "ColorMode",
-            "Color mode",
-            NDAttrSource::Driver,
+            "Color Mode",
             NDAttrValue::Int32(color_mode as i32),
-        ));
+        );
     }
 }
 
@@ -626,6 +667,13 @@ struct TiffDirectory {
     /// `None` where TIFFReadDirectory estimates them from the geometry.
     counts: Option<Vec<u64>>,
     reverse_bits: bool,
+    /// The frame tags, where they read.
+    time_stamp: Option<f64>,
+    unique_id: Option<u32>,
+    epics_sec: Option<u32>,
+    epics_nsec: Option<u32>,
+    /// The attribute tags' text, in tag order.
+    attribute_tags: Vec<String>,
 }
 
 impl TiffDirectory {
@@ -739,6 +787,17 @@ impl TiffDirectory {
                     .ok_or_else(|| err("truncated"))?;
                 Ok(Some((kind, size, raw)))
             };
+        // One value of up to 8 bytes, in the file's byte order.
+        let unsigned = |v: &[u8]| {
+            let mut b = [0; 8];
+            if big_endian {
+                b[8 - v.len()..].copy_from_slice(v);
+                u64::from_be_bytes(b)
+            } else {
+                b[..v.len()].copy_from_slice(v);
+                u64::from_le_bytes(b)
+            }
+        };
         // TIFFReadDirEntry*: every integer type reads, as long as no value is
         // negative; any other type fails the open.
         let values = |tag: u16| -> ADResult<Option<Vec<u64>>> {
@@ -748,14 +807,7 @@ impl TiffDirectory {
             let signed = matches!(kind, TYPE_SBYTE | TYPE_SSHORT | TYPE_SLONG | TYPE_SLONG8);
             raw.chunks_exact(size)
                 .map(|v| {
-                    let mut b = [0; 8];
-                    let value = if big_endian {
-                        b[8 - size..].copy_from_slice(v);
-                        u64::from_be_bytes(b)
-                    } else {
-                        b[..size].copy_from_slice(v);
-                        u64::from_le_bytes(b)
-                    };
+                    let value = unsigned(v);
                     if signed && value >> (8 * size - 1) != 0 {
                         return Err(err(&format!("tag {tag} has a negative value")));
                     }
@@ -956,6 +1008,54 @@ impl TiffDirectory {
         // is LSB2MSB (tif_read.c:619-621). A FillOrder that does not read or set
         // leaves MSB2LSB: TIFFReadDirectory ignores that failure (:3804).
         let reverse_bits = one(TAG_FILL_ORDER, short).ok().flatten() == Some(2);
+
+        // C's tag extender registers the frame tags and the attribute tags
+        // (NDFileTIFF.cpp:47-51, :87-91); TIFFReadDirectory skips one that
+        // does not read as its type (TIFFFetchNormalTag with recover).
+        // TIFFReadDirEntryDouble: one value of any number type.
+        let number = |tag: u16| -> Option<f64> {
+            let (kind, size, raw) = entry_bytes(tag, double_size).ok().flatten()?;
+            if raw.len() != size {
+                return None;
+            }
+            let signed = |v: u64| ((v << (64 - 8 * size)) as i64 >> (64 - 8 * size)) as f64;
+            Some(match kind {
+                TYPE_SBYTE | TYPE_SSHORT | TYPE_SLONG | TYPE_SLONG8 => signed(unsigned(raw)),
+                TYPE_FLOAT => f64::from(f32::from_bits(unsigned(raw) as u32)),
+                TYPE_DOUBLE => f64::from_bits(unsigned(raw)),
+                TYPE_RATIONAL | TYPE_SRATIONAL => {
+                    let (numerator, denominator) =
+                        (unsigned(&raw[..4]) as u32, unsigned(&raw[4..]));
+                    match (kind, numerator) {
+                        (_, 0) => 0.0,
+                        (TYPE_RATIONAL, n) => f64::from(n) / denominator as f64,
+                        // libtiff divides by the denominator taken unsigned.
+                        (_, n) => f64::from(n as i32) / denominator as f64,
+                    }
+                }
+                _ => unsigned(raw) as f64,
+            })
+        };
+        // TIFFReadDirEntryByteArray, which takes ASCII, UNDEFINED, and each
+        // integer type whose values fit a byte.
+        let text = |tag: u16| -> Option<String> {
+            let kind = read_u16(*entries.get(&tag)? + 2).ok()?;
+            let raw = if matches!(kind, TYPE_ASCII | TYPE_UNDEFINED) {
+                entry_bytes(tag, |_| Some(1)).ok().flatten()?.2.to_vec()
+            } else {
+                values(tag)
+                    .ok()
+                    .flatten()?
+                    .into_iter()
+                    .map(|v| u8::try_from(v).ok())
+                    .collect::<Option<Vec<u8>>>()?
+            };
+            // readFile's C string ends at the first NUL.
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            Some(String::from_utf8_lossy(&raw[..end]).into_owned())
+        };
+        let frame_tag = |tag: u16| one(tag, long).ok().flatten().map(|v| v as u32);
+
         Ok(Self {
             big_endian,
             width,
@@ -974,6 +1074,13 @@ impl TiffDirectory {
             offsets,
             counts,
             reverse_bits,
+            time_stamp: number(TIFFTAG_NDTIMESTAMP),
+            unique_id: frame_tag(TIFFTAG_UNIQUEID),
+            epics_sec: frame_tag(TIFFTAG_EPICSTSSEC),
+            epics_nsec: frame_tag(TIFFTAG_EPICSTSNSEC),
+            attribute_tags: (TIFFTAG_FIRST_ATTRIBUTE..=u16::MAX)
+                .filter_map(text)
+                .collect(),
         })
     }
 
@@ -1013,6 +1120,7 @@ impl TiffDirectory {
             ref offsets,
             ref counts,
             reverse_bits,
+            ..
         } = *self;
         let data_type = match (bits, sample_format as u16) {
             (8, SAMPLEFORMAT_INT) => NDDataType::Int8,
@@ -1109,6 +1217,30 @@ impl TiffDirectory {
         }
         array.attributes = attributes;
         TiffWriter::attach_color_mode(&mut array, color_mode);
+        // NDFileTIFF.cpp:546-566.
+        if let Some(time_stamp) = self.time_stamp {
+            array.time_stamp = time_stamp;
+        }
+        if let Some(unique_id) = self.unique_id {
+            array.unique_id = unique_id as i32;
+        }
+        if let Some(sec) = self.epics_sec {
+            array.timestamp.sec = sec;
+        }
+        if let Some(nsec) = self.epics_nsec {
+            array.timestamp.nsec = nsec;
+        }
+        for text in &self.attribute_tags {
+            let (name, value) = text.split_once(':').unwrap_or((text, text));
+            if name != "ColorMode" {
+                add_value(
+                    &mut array.attributes,
+                    name,
+                    name,
+                    NDAttrValue::String(value.to_owned()),
+                );
+            }
+        }
         Ok(array)
     }
 }
@@ -2371,6 +2503,120 @@ mod tests {
     /// A pool over its maxMemory refuses the image. C goes on to dereference
     /// the NULL (NDFileTIFF.cpp:517); here readFile fails and readFileBase
     /// reports it, with nothing published.
+    /// C readFile sets the frame's timeStamp, uniqueId and EPICS time from
+    /// tags 65000-65003 and adds each attribute tag but ColorMode as a
+    /// String attribute (NDFileTIFF.cpp:546-566), on the frame ReadFile
+    /// passes on.
+    #[test]
+    fn a_read_file_restores_the_frame_tags_and_attributes() {
+        let mut arr = mono_array(4, 3);
+        arr.unique_id = 77;
+        arr.time_stamp = 1234.5;
+        arr.timestamp.sec = 1_000_000;
+        arr.timestamp.nsec = 500;
+        for (name, value) in [
+            ("Temp", NDAttrValue::Float64(1.5)),
+            ("ColorMode", NDAttrValue::Int32(0)),
+        ] {
+            arr.attributes.add(NDAttribute::new_static(
+                name,
+                "",
+                NDAttrSource::Driver,
+                value,
+            ));
+        }
+        let path = write_tiff("tiff_read_meta", &arr);
+        let mut proc = TiffFileProcessor::new();
+        let (out, _base) = crate::test_util::read_file(&mut proc, &path);
+        std::fs::remove_file(&path).ok();
+        let ad_core_rs::plugin::runtime::Published::Read(read) = &out.publish else {
+            panic!("nothing read: {:?}", out.trace);
+        };
+        let frame = (
+            read.unique_id,
+            read.time_stamp,
+            read.timestamp.sec,
+            read.timestamp.nsec,
+        );
+        assert_eq!(frame, (77, 1234.5, 1_000_000, 500));
+        let value = |name| read.attributes.get(name).map(|a| &a.value);
+        assert_eq!(value("Temp"), Some(&NDAttrValue::String("1.500000".into())));
+        assert_eq!(value("ColorMode"), Some(&NDAttrValue::Int32(0)));
+        let color_mode = read.attributes.get("ColorMode").unwrap();
+        assert_eq!(color_mode.description, "Color Mode");
+    }
+
+    /// C `readFile` puts the ColorMode and each attribute tag on the list
+    /// with `add(name, ...)` (NDFileTIFF.cpp:543, :564), which sets only the
+    /// value of an attribute the plugin's set already has under that name.
+    #[test]
+    fn a_read_file_sets_the_value_of_the_plugins_attribute_of_that_name() {
+        use NDAttrValue as V;
+        let mut arr = mono_array(4, 3);
+        for (name, value) in [
+            ("Gain", V::Float64(2.5)),
+            ("Label", V::String("y".into())),
+            ("Count", V::String("abc".into())),
+            ("Missing", V::Int32(3)),
+            ("Fresh", V::Int32(4)),
+        ] {
+            arr.attributes.add(NDAttribute::new_static(
+                name,
+                "",
+                NDAttrSource::Driver,
+                value,
+            ));
+        }
+        let path = write_tiff("tiff_read_collision", &arr);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        let mut plugin = NDAttributeList::new();
+        for (name, value) in [
+            ("ColorMode", V::Float64(9.0)),
+            ("Gain", V::Float64(1.0)),
+            ("Label", V::String("x".into())),
+            ("Count", V::Int32(5)),
+            ("Missing", V::Undefined),
+        ] {
+            plugin.add(NDAttribute::new_static(
+                name,
+                format!("{name} of the plugin"),
+                NDAttrSource::Constant("xml".into()),
+                value,
+            ));
+        }
+        let read = decode(&bytes, plugin, &NDArrayPool::new(0)).unwrap();
+        let attr = |name| {
+            let a = read.attributes.get(name).unwrap();
+            (a.description.as_str(), a.source.clone(), a.value.clone())
+        };
+        let plugins = |name: &str, value| {
+            (
+                format!("{name} of the plugin"),
+                NDAttrSource::Constant("xml".into()),
+                value,
+            )
+        };
+        for (name, value) in [
+            ("ColorMode", V::Float64(0.0)),
+            ("Gain", V::Float64(2.5)),
+            ("Label", V::String("y".into())),
+            ("Count", V::Int32(5)),
+            ("Missing", V::Undefined),
+        ] {
+            let (description, source, read) = attr(name);
+            assert_eq!(
+                (description.to_owned(), source, read),
+                plugins(name, value),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            attr("Fresh"),
+            ("Fresh", NDAttrSource::Driver, V::String("4".into()))
+        );
+    }
+
     #[test]
     fn a_read_file_the_pool_refuses_publishes_nothing() {
         let path = write_tiff("tiff_read_refused", &mono_array(4, 3));
@@ -3326,7 +3572,7 @@ mod tests {
             };
             for (tag, kind, values) in tags {
                 let size = match kind {
-                    TYPE_BYTE | TYPE_SBYTE | TYPE_ASCII => 1,
+                    TYPE_BYTE | TYPE_SBYTE | TYPE_ASCII | TYPE_UNDEFINED => 1,
                     TYPE_SHORT | TYPE_SSHORT => 2,
                     TYPE_LONG | TYPE_SLONG | TYPE_FLOAT => 4,
                     _ => 8,
@@ -3377,6 +3623,138 @@ mod tests {
         let dims: Vec<_> = array.dims.iter().map(|d| d.size.to_string()).collect();
         let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         format!("{:?} {} {hex}", array.data().data_type(), dims.join(","))
+    }
+
+    /// The frame tags and attribute tags read as C `readFile` gets them
+    /// through ADSupport's libtiff 4.0.6 with NDFileTIFF's tag registration:
+    /// the timestamp's bits, the uniqueId as C's `epicsInt32`, `-` for a tag
+    /// TIFFGetField does not give, and each attribute tag but ColorMode
+    /// split at its first colon.
+    #[test]
+    fn frame_and_attribute_tags_read_as_libtiff_reads_them() {
+        fn bytes(text: &[u8]) -> &'static [i64] {
+            text.iter()
+                .map(|&b| i64::from(b))
+                .collect::<Vec<_>>()
+                .leak()
+        }
+        fn tags(extra: Vec<(u16, u16, &'static [i64])>) -> TagFile {
+            TagFile {
+                extra: extra.leak(),
+                ..TagFile::default()
+            }
+        }
+        let rational = |n: u32, d: u32| (u64::from(n) | u64::from(d) << 32) as i64;
+        let double = |v: f64| v.to_bits() as i64;
+        let cases = [
+            (
+                "meta_native",
+                tags(vec![
+                    (65000, TYPE_DOUBLE, vec![double(1234.5)].leak()),
+                    (65001, TYPE_LONG, &[4242]),
+                    (65002, TYPE_LONG, &[1_000_000]),
+                    (65003, TYPE_LONG, &[500]),
+                    (65010, TYPE_ASCII, bytes(b"Temp:1.5\0")),
+                    (65011, TYPE_ASCII, bytes(b"NoColon\0")),
+                    (65012, TYPE_ASCII, bytes(b"ColorMode:9\0")),
+                    (65013, TYPE_ASCII, bytes(b"Label:abc:def\0")),
+                ]),
+                "ts=40934a0000000000 uid=4242 sec=1000000 nsec=500 attrs=[Temp=1.5|NoColon=NoColon|Label=abc:def|]",
+            ),
+            (
+                "meta_types",
+                tags(vec![
+                    (65000, TYPE_FLOAT, vec![i64::from(0.25f32.to_bits())].leak()),
+                    (65001, TYPE_SHORT, &[7]),
+                    (65002, TYPE_SLONG, &[-1]),
+                    (65003, TYPE_LONG8, &[5]),
+                    (65010, TYPE_BYTE, bytes(b"A:1")),
+                    (65011, TYPE_SHORT, &[66, 58, 300]),
+                    (65012, TYPE_SSHORT, &[67, 58, 50]),
+                    (65013, TYPE_SBYTE, &[68, 58, -1]),
+                ]),
+                "ts=3fd0000000000000 uid=7 sec=- nsec=5 attrs=[A=1|C=2|]",
+            ),
+            (
+                "meta_rational",
+                tags(vec![
+                    (65000, TYPE_RATIONAL, vec![rational(3, 2)].leak()),
+                    (65001, TYPE_LONG, &[1, 2]),
+                    (65002, TYPE_SLONG8, &[7]),
+                    (65010, TYPE_ASCII, &[]),
+                    (65011, TYPE_ASCII, bytes(b"In\0side:x\0")),
+                    (65012, TYPE_UNDEFINED, bytes(b"U:1")),
+                ]),
+                "ts=3ff8000000000000 uid=- sec=7 nsec=- attrs=[=|In=In|U=1|]",
+            ),
+            (
+                "meta_srational",
+                tags(vec![
+                    (
+                        65000,
+                        TYPE_SRATIONAL,
+                        vec![rational(-3i32 as u32, 2)].leak(),
+                    ),
+                    (65001, TYPE_LONG, &[u32::MAX as i64]),
+                    (65002, TYPE_SSHORT, &[-5]),
+                    (65003, TYPE_DOUBLE, vec![double(9.0)].leak()),
+                ]),
+                "ts=bff8000000000000 uid=-1 sec=- nsec=- attrs=[]",
+            ),
+            (
+                "meta_zero",
+                tags(vec![
+                    (65000, TYPE_RATIONAL, vec![rational(0, 0)].leak()),
+                    (65001, TYPE_SBYTE, &[5]),
+                    (65002, TYPE_BYTE, &[6]),
+                    (65003, TYPE_SSHORT, &[8]),
+                ]),
+                "ts=0000000000000000 uid=5 sec=6 nsec=8 attrs=[]",
+            ),
+            (
+                "meta_two",
+                tags(vec![
+                    (65000, TYPE_DOUBLE, vec![double(1.0), double(2.0)].leak()),
+                    (65001, TYPE_SRATIONAL, vec![rational(1, 1)].leak()),
+                    (65535, TYPE_ASCII, bytes(b"Last:65535\0")),
+                ]),
+                "ts=- uid=- sec=- nsec=- attrs=[Last=65535|]",
+            ),
+            (
+                "meta_big_mm",
+                TagFile {
+                    big: true,
+                    big_endian: true,
+                    ..tags(vec![
+                        (65000, TYPE_DOUBLE, vec![double(2.5)].leak()),
+                        (65001, TYPE_LONG, &[9]),
+                        (65002, TYPE_SHORT, &[3]),
+                        (65003, TYPE_SRATIONAL, vec![rational(1, 1)].leak()),
+                        (65010, TYPE_ASCII, bytes(b"Big:yes\0")),
+                    ])
+                },
+                "ts=4004000000000000 uid=9 sec=3 nsec=- attrs=[Big=yes|]",
+            ),
+        ];
+        let field = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+        for (name, file, c) in cases {
+            let d = TiffDirectory::parse(&file.file()).unwrap();
+            let attrs: String = d
+                .attribute_tags
+                .iter()
+                .map(|t| t.split_once(':').unwrap_or((t, t)))
+                .filter(|(n, _)| *n != "ColorMode")
+                .map(|(n, v)| format!("{n}={v}|"))
+                .collect();
+            let got = format!(
+                "ts={} uid={} sec={} nsec={} attrs=[{attrs}]",
+                field(d.time_stamp.map(|t| format!("{:016x}", t.to_bits()))),
+                field(d.unique_id.map(|v| (v as i32).to_string())),
+                field(d.epics_sec.map(|v| v.to_string())),
+                field(d.epics_nsec.map(|v| v.to_string())),
+            );
+            assert_eq!(got, c, "{name}");
+        }
     }
 
     /// Each file reads as C `readFile` reads it with ADSupport's libtiff

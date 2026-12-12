@@ -2451,6 +2451,7 @@ impl Hdf5Writer {
         frame_dims: &[u64],
         frame_le: &[u8],
         elem_size: usize,
+        data_type: NDDataType,
     ) -> ADResult<()> {
         let starts: Vec<u64> = coords
             .iter()
@@ -2473,14 +2474,14 @@ impl Hdf5Writer {
         }
         let written = match stored {
             DatatypeMessage::FixedPoint {
-                size,
                 signed,
                 bit_offset,
                 bit_precision,
                 ..
-            } if size as usize == elem_size && elem_size <= 8 => {
+            } => {
                 // An nbit datatype's value is the `bit_precision` bits from
-                // `bit_offset`, the bits its filter keeps.
+                // `bit_offset`, the bits its filter keeps, of the element as
+                // the band path widens it; plan_open keeps it within 8 bytes.
                 let unused = 64 - u32::from(bit_precision);
                 let value = |b: &[u8]| {
                     let mut word = [0u8; 8];
@@ -2492,26 +2493,23 @@ impl Hdf5Writer {
                         bits << unused >> unused
                     }
                 };
-                match (elem_size, signed) {
-                    (1, false) => slice!(u8, |b| value(b) as u8),
-                    (1, true) => slice!(i8, |b| value(b) as i8),
-                    (2, false) => slice!(u16, |b| value(b) as u16),
-                    (2, true) => slice!(i16, |b| value(b) as i16),
-                    (4, false) => slice!(u32, |b| value(b) as u32),
-                    (4, true) => slice!(i32, |b| value(b) as i32),
-                    (8, false) => slice!(u64, value),
-                    (8, true) => slice!(i64, |b| value(b) as i64),
-                    _ => Err(rust_hdf5::Hdf5Error::TypeMismatch(format!(
-                        "no integer holds a {elem_size}-byte element"
-                    ))),
+                if signed {
+                    slice!(i64, |b| value(b) as i64)
+                } else {
+                    slice!(u64, value)
                 }
             }
-            stored if stored == f32::hdf5_type() => slice!(f32, |b| f32::from_le_bytes(
-                b.try_into().expect("exact chunk")
-            )),
-            stored if stored == f64::hdf5_type() => slice!(f64, |b| f64::from_le_bytes(
-                b.try_into().expect("exact chunk")
-            )),
+            // A float's fields stay where the native type has them, an nbit
+            // offset only widening the element (H5Toffset.c), so its value is
+            // the native float the element starts with.
+            DatatypeMessage::FloatingPoint { .. } => match data_type {
+                NDDataType::Float32 => slice!(f32, |b| f32::from_le_bytes(
+                    b[..4].try_into().expect("a float32 element")
+                )),
+                _ => slice!(f64, |b| f64::from_le_bytes(
+                    b[..8].try_into().expect("a float64 element")
+                )),
+            },
             stored => Err(rust_hdf5::Hdf5Error::TypeMismatch(format!(
                 "no positioned write of {elem_size}-byte {stored}"
             ))),
@@ -2649,12 +2647,14 @@ impl Hdf5Writer {
     /// The open's [`OpenPlan`], or its refusal: a file another writer of
     /// this process holds, where C's create fails (NDFileHDF5.cpp:271-275),
     /// a layout that does not load or has no detector dataset (C
-    /// `createXMLFileLayout`, NDFileHDF5.cpp:471-491) or a chunk deeper than
+    /// `createXMLFileLayout`, NDFileHDF5.cpp:471-491), a chunk deeper than
     /// its fixed axis, which H5Dcreate refuses and rust-hdf5's SWMR writer
-    /// takes. The refusals rust-hdf5 makes of the creates that follow are
-    /// decided here too ([`chunk_refusal`], [`szip_refusal`],
-    /// [`Self::link_refusal`]), so a refused open makes no file; past the
-    /// create only I/O fails, and that leaves the file as C does.
+    /// takes, or an nbit element widened past 8 bytes, which no reader
+    /// converts to a native type and C overreads. The refusals rust-hdf5
+    /// makes of the creates that follow are decided here too
+    /// ([`chunk_refusal`], [`szip_refusal`], [`Self::link_refusal`]), so a
+    /// refused open makes no file; past the create only I/O fails, and that
+    /// leaves the file as C does.
     fn plan_open(
         &mut self,
         path: &Path,
@@ -2691,6 +2691,13 @@ impl Hdf5Writer {
                 "HDF5 dataset error: chunk dimension {d} is {c} but the maximum dimension size is {m}"
             )));
         }
+        if shape.elem_size > 8 {
+            return Err(ADError::UnsupportedConversion(format!(
+                "HDF5 nbit error: NumDataBits {} and DataBitsOffset {} make a {}-byte element, \
+                 wider than the 8 bytes a reader converts",
+                self.cfg.nbit_precision, self.cfg.nbit_offset, shape.elem_size
+            )));
+        }
         let swmr = self.cfg.swmr_mode;
         let dataset_failed = |why: String| {
             ADError::UnsupportedConversion(if swmr {
@@ -2716,22 +2723,6 @@ impl Hdf5Writer {
         };
         if decides {
             szip_refusal(pipeline.as_ref(), &shape.chunk).map_err(dataset_failed)?;
-            // rust-hdf5 `to_stored_byte_order` converts a stored fill only
-            // from an f32's or f64's bytes.
-            if matches!(shape.data_type, NDDataType::Float32 | NDDataType::Float64)
-                && !matches!(shape.elem_size, 4 | 8)
-            {
-                let why = format!(
-                    "dataset datatype {datatype} stores {}-byte floats in a layout no f32 or \
-                     f64 converts to",
-                    shape.elem_size
-                );
-                return Err(ADError::UnsupportedConversion(if swmr {
-                    format!("SWMR fill value error: {why}")
-                } else {
-                    format!("HDF5 dataset error: {why}")
-                }));
-            }
             self.link_refusal(swmr, &detector_keys)?;
         }
         Ok(OpenPlan {
@@ -2957,11 +2948,13 @@ impl Hdf5Writer {
         })?;
         // C's SWMR dataset shares the dcpl H5Pset_fill_value set
         // (NDFileHDF5.cpp:3895).
-        swmr.set_dataset_fill_value_bytes(
-            ds_index,
-            &stored_fill(self.cfg.fill_value, ds_data_type, shape.elem_size),
-        )
-        .map_err(|e| ADError::UnsupportedConversion(format!("SWMR fill value error: {}", e)))?;
+        let filled = match detector_fill(self.cfg.fill_value, ds_data_type, shape.elem_size) {
+            DetectorFill::Image(bytes) => swmr.set_dataset_fill_value_bytes(ds_index, &bytes),
+            DetectorFill::F32(v) => swmr.set_dataset_fill_value(ds_index, &v),
+            DetectorFill::F64(v) => swmr.set_dataset_fill_value(ds_index, &v),
+        };
+        filled
+            .map_err(|e| ADError::UnsupportedConversion(format!("SWMR fill value error: {}", e)))?;
         // Materialise the image dataset's constant attributes and the layout
         // `<hardlink>` elements — all BEFORE `start_swmr()` so SWMR readers
         // see the nested paths and aliases for the whole streaming window.
@@ -3357,7 +3350,7 @@ impl Hdf5Writer {
             .map(|key| (key.clone(), self.layout_dataset_attrs(key)))
             .collect();
 
-        let fill = self.cfg.fill_value;
+        let fill = detector_fill(self.cfg.fill_value, ds_data_type, stored_elem_size);
 
         macro_rules! create_ds {
             ($t:ty, $h5file:expr, $ds_group:expr, $ds_name:expr) => {{
@@ -3370,12 +3363,13 @@ impl Hdf5Writer {
                 .max_shape(max_shape);
                 // C parity: NDFileHDF5 sets HDF5_fillValue on the dataset
                 // creation property list (H5Pset_fill_value), so unwritten
-                // chunks read back as `fill` rather than zero. An nbit
-                // datatype (C narrows `this->datatype`) takes the fill in its
-                // stored width, widened as the data is.
+                // chunks read back as `fill` rather than zero.
                 builder = builder.datatype(datatype.clone());
-                builder =
-                    builder.fill_value_bytes(&stored_fill(fill, ds_data_type, stored_elem_size));
+                builder = match &fill {
+                    DetectorFill::Image(bytes) => builder.fill_value_bytes(bytes),
+                    DetectorFill::F32(v) => builder.fill_value(*v as $t),
+                    DetectorFill::F64(v) => builder.fill_value(*v as $t),
+                };
                 if let Some(pl) = pipeline {
                     builder = builder.filter_pipeline(pl.clone());
                 }
@@ -3604,8 +3598,15 @@ impl Hdf5Writer {
                         e
                     )))
                 })?;
-                Self::write_frame_slice(&det.ds, &coords, frame_dims, frame, elem_size)
-                    .map_err(FrameError::Dataset)?;
+                Self::write_frame_slice(
+                    &det.ds,
+                    &coords,
+                    frame_dims,
+                    frame,
+                    elem_size,
+                    shape.data_type,
+                )
+                .map_err(FrameError::Dataset)?;
             } else {
                 // Uncompressed: frames accumulate in this dataset's band and a
                 // full `fc`-deep band is flushed as a grid of write_chunks_at
@@ -4893,6 +4894,25 @@ fn widen_le(le: Vec<u8>, data_type: NDDataType, stored: usize) -> Vec<u8> {
         out.resize(out.len() + stored - native, pad);
     }
     out
+}
+
+/// How a detector dataset's fill reaches rust-hdf5. An integer's is its
+/// stored image, widened as its data is ([`stored_fill`]). A float's is its
+/// value, which rust-hdf5 converts into the stored layout: it has no raw
+/// route into the wider float an nbit offset makes, and the conversion
+/// zeroes the bits under the offset, as the nbit filter does to the data.
+enum DetectorFill {
+    Image(Vec<u8>),
+    F32(f32),
+    F64(f64),
+}
+
+fn detector_fill(fill: f64, data_type: NDDataType, stored: usize) -> DetectorFill {
+    match data_type {
+        NDDataType::Float32 => DetectorFill::F32(fill as f32),
+        NDDataType::Float64 => DetectorFill::F64(fill),
+        _ => DetectorFill::Image(stored_fill(fill, data_type, stored)),
+    }
 }
 
 /// C's `HDF5_fillValue` cast to the element type (`typeNd2Hdf`,
@@ -11017,7 +11037,7 @@ mod tests {
 
         // The refusals `plan_open` makes on C's account, whatever decides
         // rust-hdf5's.
-        let checked_by_both = ["but the maximum dimension size is"];
+        let checked_by_both = ["but the maximum dimension size is", "HDF5 nbit error: "];
         let dir = tempfile::tempdir().unwrap();
         let open =
             |n: usize, configure: &Configure, dims: &[usize], data_type, mode, swmr, theirs| {
@@ -14896,59 +14916,160 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         std::fs::remove_file(&path).ok();
     }
 
-    /// A frame sharing its chunk is patched in by a typed write, which
-    /// converts into the stored type; it must store what the band path's raw
-    /// chunk write stores, signed, float and nbit alike.
+    /// An nbit element widened past 8 bytes, which no reader converts to a
+    /// native type and C overreads, is refused before the file exists, on the
+    /// band, shared-chunk and SWMR paths alike.
     #[test]
-    fn a_frame_patched_into_a_shared_chunk_stores_what_a_band_stores() {
-        let write = |name: &str, data_type: NDDataType, nbit: bool, frames_chunks: usize| {
-            let path = temp_path(name);
-            let mut writer = Hdf5Writer::new();
-            writer.set_n_extra_dims(1);
-            writer.set_extra_dim_size(0, 2);
-            writer.set_extra_dim_size(1, 2);
-            writer.set_extra_dim_chunk(1, 1);
-            writer.set_n_frames_chunks(frames_chunks);
-            if nbit {
-                writer.set_compression_type(COMPRESS_NBIT);
-                writer.set_nbit_precision(10);
-                writer.set_nbit_offset(3);
+    fn an_nbit_element_past_8_bytes_is_refused_before_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for (data_type, precision, offset, size) in [
+            (NDDataType::Int16, 64, 30, 12),
+            (NDDataType::Float64, 64, 8, 9),
+        ] {
+            for kind in ["band", "shared", "swmr"] {
+                let what = format!("{data_type:?} {precision}/{offset} {kind}");
+                let path = dir.path().join(format!("{kind}_{precision}_{offset}.h5"));
+                let mut w = Hdf5Writer::new();
+                w.set_compression_type(COMPRESS_NBIT);
+                w.set_nbit_precision(precision);
+                w.set_nbit_offset(offset);
+                match kind {
+                    "shared" => {
+                        w.set_n_extra_dims(1);
+                        w.set_extra_dim_size(0, 2);
+                        w.set_extra_dim_size(1, 2);
+                        w.set_extra_dim_chunk(1, 1);
+                        w.set_n_frames_chunks(2);
+                    }
+                    "swmr" => w.set_swmr_mode(true),
+                    _ => {}
+                }
+                let err = w
+                    .open_file(
+                        &path,
+                        NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                        &NDArray::new(vec![NDDimension::new(4), NDDimension::new(2)], data_type),
+                    )
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains(&format!("a {size}-byte element")),
+                    "{what}: {err}"
+                );
+                assert!(w.handle.is_none(), "{what}");
+                assert!(!path.exists(), "{what}");
             }
-            let mut arr = NDArray::new(vec![NDDimension::new(4), NDDimension::new(2)], data_type);
-            for f in 0..4i16 {
-                match arr.data_mut().view_mut() {
-                    NDDataViewMut::I16(v) => v
-                        .iter_mut()
-                        .zip(0i16..)
-                        .for_each(|(x, i)| *x = -1000 * f - 37 * i - 1),
-                    NDDataViewMut::F32(v) => v
-                        .iter_mut()
-                        .zip(0i16..)
-                        .for_each(|(x, i)| *x = -1.25 * f32::from(f) - 0.5 * f32::from(i)),
-                    _ => unreachable!(),
-                }
-                if f == 0 {
-                    writer
-                        .open_file(
-                            &path,
-                            NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
-                            &arr,
-                        )
-                        .unwrap();
-                }
-                writer.write_file(&Arc::new(arr.clone())).unwrap();
+        }
+    }
+
+    /// An nbit offset widens a float (H5Toffset.c); the SWMR file opens on it
+    /// and stores what the standard file stores, the fill too.
+    #[test]
+    fn a_widened_nbit_float_stores_on_swmr_what_the_standard_path_stores() {
+        let write = |swmr: bool| {
+            let path = temp_path(&format!("hdf5_widened_float_{swmr}"));
+            let mut writer = Hdf5Writer::new();
+            writer.set_swmr_mode(swmr);
+            writer.set_num_capture(2);
+            writer.set_compression_type(COMPRESS_NBIT);
+            writer.set_nbit_precision(32);
+            writer.set_nbit_offset(8);
+            writer.set_fill_value(0.1);
+            let frame = |f: f32| {
+                NDArray::with_data(
+                    vec![NDDimension::new(2), NDDimension::new(2)],
+                    NDDataBuffer::from_vec::<f32>(
+                        (0..4u8).map(|i| f + f32::from(i) / 3.0).collect(),
+                    ),
+                )
+            };
+            writer
+                .open_file(
+                    &path,
+                    NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                    &frame(1.0),
+                )
+                .unwrap();
+            for f in [1.0, -2.5] {
+                writer.write_file(&Arc::new(frame(f))).unwrap();
             }
             writer.close_file().unwrap();
             let h5 = H5File::open(&path).unwrap();
             let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-            let out = (ds.chunk_dims().unwrap(), ds.read_raw_bytes().unwrap());
+            let out = (
+                ds.datatype().unwrap().element_size(),
+                ds.read_raw_bytes().unwrap(),
+                ds.fill_value().unwrap(),
+            );
             std::fs::remove_file(&path).ok();
             out
         };
+        let standard = write(false);
+        assert_eq!(standard.0, 5);
+        assert_eq!(
+            standard.2,
+            rust_hdf5::FillValue::UserDefined(vec![0, 0xCC, 0xCC, 0x3D, 0])
+        );
+        assert_eq!(write(true), standard);
+    }
+
+    /// A frame sharing its chunk is patched in by a typed write, which
+    /// converts into the stored type; it must store what the band path's raw
+    /// chunk write stores, signed, float and nbit alike, an nbit datatype
+    /// widened past the element too (C reads past each element there).
+    #[test]
+    fn a_frame_patched_into_a_shared_chunk_stores_what_a_band_stores() {
+        let write =
+            |name: &str, data_type: NDDataType, nbit: Option<(u32, u32)>, frames_chunks: usize| {
+                let path = temp_path(name);
+                let mut writer = Hdf5Writer::new();
+                writer.set_n_extra_dims(1);
+                writer.set_extra_dim_size(0, 2);
+                writer.set_extra_dim_size(1, 2);
+                writer.set_extra_dim_chunk(1, 1);
+                writer.set_n_frames_chunks(frames_chunks);
+                if let Some((precision, offset)) = nbit {
+                    writer.set_compression_type(COMPRESS_NBIT);
+                    writer.set_nbit_precision(precision);
+                    writer.set_nbit_offset(offset);
+                }
+                let mut arr =
+                    NDArray::new(vec![NDDimension::new(4), NDDimension::new(2)], data_type);
+                for f in 0..4i16 {
+                    match arr.data_mut().view_mut() {
+                        NDDataViewMut::I16(v) => v
+                            .iter_mut()
+                            .zip(0i16..)
+                            .for_each(|(x, i)| *x = -1000 * f - 37 * i - 1),
+                        NDDataViewMut::F32(v) => v
+                            .iter_mut()
+                            .zip(0i16..)
+                            .for_each(|(x, i)| *x = -1.25 * f32::from(f) - 0.5 * f32::from(i)),
+                        _ => unreachable!(),
+                    }
+                    if f == 0 {
+                        writer
+                            .open_file(
+                                &path,
+                                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                                &arr,
+                            )
+                            .unwrap();
+                    }
+                    writer.write_file(&Arc::new(arr.clone())).unwrap();
+                }
+                writer.close_file().unwrap();
+                let h5 = H5File::open(&path).unwrap();
+                let ds = h5.dataset("entry/instrument/detector/data").unwrap();
+                let out = (ds.chunk_dims().unwrap(), ds.read_raw_bytes().unwrap());
+                std::fs::remove_file(&path).ok();
+                out
+            };
         for (what, data_type, nbit) in [
-            ("i16", NDDataType::Int16, false),
-            ("f32", NDDataType::Float32, false),
-            ("nbit", NDDataType::Int16, true),
+            ("i16", NDDataType::Int16, None),
+            ("f32", NDDataType::Float32, None),
+            ("nbit", NDDataType::Int16, Some((10, 3))),
+            ("widened", NDDataType::Int16, Some((32, 1))),
+            ("widened f32", NDDataType::Float32, Some((32, 8))),
         ] {
             let (band_chunk, band) = write(&format!("hdf5_band_{what}"), data_type, nbit, 1);
             let (slice_chunk, slice) = write(&format!("hdf5_slice_{what}"), data_type, nbit, 2);

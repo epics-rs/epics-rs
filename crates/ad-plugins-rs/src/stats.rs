@@ -1346,7 +1346,9 @@ pub fn compute_centroid(
 /// 245-252) with its cancellation at the fourth order.
 fn centroid_from(p: &Projection) -> CentroidResult {
     let m00: f64 = p.col_thr.iter().sum();
-    if m00 == 0.0 {
+    // C forms the moments only when M00 > 0 (NDPluginStats.cpp:243); a
+    // negative CentroidThreshold can make the weight negative.
+    if m00.is_nan() || m00 <= 0.0 {
         return CentroidResult::default();
     }
     let m10: f64 = p
@@ -1383,42 +1385,38 @@ fn centroid_from(p: &Projection) -> CentroidResult {
         mu11 += dy * (m10_row - cx * t);
     }
 
-    let sigma_x = (mu20 / m00).sqrt();
-    let sigma_y = (mu02 / m00).sqrt();
-    let sigma_xy = if sigma_x > 0.0 && sigma_y > 0.0 {
+    // C tests the variances against 0, not for > 0 (NDPluginStats.cpp:265-284):
+    // a negative variance from negative weights still yields its moments.
+    let var_x = mu20 / m00;
+    let var_y = mu02 / m00;
+    let sigma_x = var_x.sqrt();
+    let sigma_y = var_y.sqrt();
+    let sigma_xy = if sigma_x != 0.0 && sigma_y != 0.0 {
         (mu11 / m00) / (sigma_x * sigma_y)
     } else {
         0.0
     };
-
-    // Skewness: M30_central / (M00 * sigma_x^3)
-    let skewness_x = if sigma_x > 0.0 {
-        m30_central / (m00 * sigma_x.powi(3))
+    let (skewness_x, kurtosis_x) = if var_x != 0.0 {
+        (
+            m30_central / (m00 * var_x.powf(1.5)),
+            m40_central / (m00 * var_x.powi(2)) - 3.0,
+        )
     } else {
-        0.0
+        (0.0, 0.0)
     };
-    let skewness_y = if sigma_y > 0.0 {
-        m03_central / (m00 * sigma_y.powi(3))
+    let (skewness_y, kurtosis_y) = if var_y != 0.0 {
+        (
+            m03_central / (m00 * var_y.powf(1.5)),
+            m04_central / (m00 * var_y.powi(2)) - 3.0,
+        )
     } else {
-        0.0
-    };
-
-    // Excess kurtosis: M40_central / (M00 * sigma_x^4) - 3
-    let kurtosis_x = if sigma_x > 0.0 {
-        m40_central / (m00 * sigma_x.powi(4)) - 3.0
-    } else {
-        0.0
-    };
-    let kurtosis_y = if sigma_y > 0.0 {
-        m04_central / (m00 * sigma_y.powi(4)) - 3.0
-    } else {
-        0.0
+        (0.0, 0.0)
     };
 
     // Eccentricity: ((mu20 - mu02)^2 - 4*mu11^2) / (mu20 + mu02)^2
     // Uses un-normalized central moments (normalization cancels in the ratio)
     let denom = mu20 + mu02;
-    let eccentricity = if denom > 0.0 {
+    let eccentricity = if denom != 0.0 {
         ((mu20 - mu02).powi(2) - 4.0 * mu11.powi(2)) / denom.powi(2)
     } else {
         0.0
@@ -2783,6 +2781,25 @@ mod tests {
         assert_eq!((s.min_x, s.max_x), (0, 0));
     }
 
+    /// C forms the moments only when M00 > 0 and tests the variances against
+    /// 0 (NDPluginStats.cpp:243, 265-284); a negative threshold lets negative
+    /// weights reach both guards.
+    #[test]
+    fn centroid_guards_follow_c_for_negative_weights() {
+        let c = compute_centroid(&NDDataBuffer::from_vec::<i16>(vec![-5, -3]), 2, 1, -10.0);
+        assert_eq!(
+            (c.centroid_total, c.centroid_x, c.sigma_x, c.orientation),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+        let c = compute_centroid(
+            &NDDataBuffer::from_vec::<i16>(vec![-10, 30, -10]),
+            3,
+            1,
+            -100.0,
+        );
+        assert_eq!((c.kurtosis_x, c.eccentricity), (-3.5, 1.0));
+    }
+
     /// A NaN opening a later parallel chunk does not hide that chunk's
     /// extremes: C starts min/max once, from the frame's first element.
     #[test]
@@ -3969,7 +3986,7 @@ mod tests {
                 }
             }
         }
-        if m00 == 0.0 {
+        if m00.is_nan() || m00 <= 0.0 {
             return CentroidResult::default();
         }
         let (cx, cy) = (m10 / m00, m01 / m00);
@@ -3992,12 +4009,21 @@ mod tests {
             }
         }
         let [mu20, mu02, mu11, mu30, mu03, mu40, mu04] = m;
-        let sigma_x = (mu20 / m00).sqrt();
-        let sigma_y = (mu02 / m00).sqrt();
-        let sigma_xy = if sigma_x > 0.0 && sigma_y > 0.0 {
+        // C's guards: the variances and mu20+mu02 tested against 0
+        // (NDPluginStats.cpp:265-284).
+        let (var_x, var_y) = (mu20 / m00, mu02 / m00);
+        let (sigma_x, sigma_y) = (var_x.sqrt(), var_y.sqrt());
+        let sigma_xy = if sigma_x != 0.0 && sigma_y != 0.0 {
             (mu11 / m00) / (sigma_x * sigma_y)
         } else {
             0.0
+        };
+        let moment = |mu: f64, var: f64, p: f64| {
+            if var != 0.0 {
+                mu / (m00 * var.powf(p))
+            } else {
+                0.0
+            }
         };
         let denom = mu20 + mu02;
         CentroidResult {
@@ -4007,27 +4033,19 @@ mod tests {
             sigma_y,
             sigma_xy,
             centroid_total: m00,
-            skewness_x: if sigma_x > 0.0 {
-                mu30 / (m00 * sigma_x.powi(3))
+            skewness_x: moment(mu30, var_x, 1.5),
+            skewness_y: moment(mu03, var_y, 1.5),
+            kurtosis_x: if var_x != 0.0 {
+                moment(mu40, var_x, 2.0) - 3.0
             } else {
                 0.0
             },
-            skewness_y: if sigma_y > 0.0 {
-                mu03 / (m00 * sigma_y.powi(3))
+            kurtosis_y: if var_y != 0.0 {
+                moment(mu04, var_y, 2.0) - 3.0
             } else {
                 0.0
             },
-            kurtosis_x: if sigma_x > 0.0 {
-                mu40 / (m00 * sigma_x.powi(4)) - 3.0
-            } else {
-                0.0
-            },
-            kurtosis_y: if sigma_y > 0.0 {
-                mu04 / (m00 * sigma_y.powi(4)) - 3.0
-            } else {
-                0.0
-            },
-            eccentricity: if denom > 0.0 {
+            eccentricity: if denom != 0.0 {
                 ((mu20 - mu02).powi(2) - 4.0 * mu11.powi(2)) / denom.powi(2)
             } else {
                 0.0
@@ -4109,8 +4127,8 @@ mod tests {
                 ("eccentricity", got.eccentricity, want.eccentricity),
                 ("orientation", got.orientation, want.orientation),
             ] {
-                // Signed data with a negative total leaves both sides NaN
-                // (sqrt of a negative variance), as the old loops did.
+                // Signed data with a negative variance leaves both sides
+                // NaN (its square root), as C.
                 if !(g.is_nan() && e.is_nan()) {
                     assert_close(&format!("{what} {field}"), g, e, rel);
                 }

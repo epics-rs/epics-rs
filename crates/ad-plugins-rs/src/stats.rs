@@ -11,7 +11,8 @@ use std::sync::Arc;
 #[cfg(feature = "parallel")]
 use crate::par_util;
 
-use ad_core_rs::ndarray::{NDArray, NDDataBuffer, NDDataView};
+use ad_core_rs::color::NDColorMode;
+use ad_core_rs::ndarray::{NDArray, NDArrayInfo, NDDataBuffer, NDDataView};
 use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::runtime::{
     ArraySource, NDPluginProcess, ParamUpdate, PluginParamSnapshot, PluginRuntimeHandle,
@@ -147,22 +148,19 @@ pub struct ProfileResult {
 /// per-pixel average background is subtracted: `net = total - bgd_avg *
 /// num_elements`, where `bgd_avg = bgd_counts / bgd_pixels`. This works for
 /// any dimensionality (1-D, 2-D, 3-D+). When `bgd_width == 0`, `net = total`.
-pub fn compute_stats(
-    data: &NDDataBuffer,
-    dims: &[ad_core_rs::ndarray::NDDimension],
-    bgd_width: usize,
-) -> StatsResult {
-    match data.view() {
-        NDDataView::I8(v) => stats_of(v, dims, bgd_width),
-        NDDataView::U8(v) => stats_of(v, dims, bgd_width),
-        NDDataView::I16(v) => stats_of(v, dims, bgd_width),
-        NDDataView::U16(v) => stats_of(v, dims, bgd_width),
-        NDDataView::I32(v) => stats_of(v, dims, bgd_width),
-        NDDataView::U32(v) => stats_of(v, dims, bgd_width),
-        NDDataView::I64(v) => stats_of(v, dims, bgd_width),
-        NDDataView::U64(v) => stats_of(v, dims, bgd_width),
-        NDDataView::F32(v) => stats_of(v, dims, bgd_width),
-        NDDataView::F64(v) => stats_of(v, dims, bgd_width),
+pub fn compute_stats(array: &NDArray, bgd_width: usize) -> StatsResult {
+    let (dims, info) = (&array.dims[..], &array.info());
+    match array.data().view() {
+        NDDataView::I8(v) => stats_of(v, dims, info, bgd_width),
+        NDDataView::U8(v) => stats_of(v, dims, info, bgd_width),
+        NDDataView::I16(v) => stats_of(v, dims, info, bgd_width),
+        NDDataView::U16(v) => stats_of(v, dims, info, bgd_width),
+        NDDataView::I32(v) => stats_of(v, dims, info, bgd_width),
+        NDDataView::U32(v) => stats_of(v, dims, info, bgd_width),
+        NDDataView::I64(v) => stats_of(v, dims, info, bgd_width),
+        NDDataView::U64(v) => stats_of(v, dims, info, bgd_width),
+        NDDataView::F32(v) => stats_of(v, dims, info, bgd_width),
+        NDDataView::F64(v) => stats_of(v, dims, info, bgd_width),
     }
 }
 
@@ -1010,6 +1008,7 @@ pub(crate) fn merge_range<T: StatsElem>(a: Range<T>, b: Range<T>) -> Range<T> {
 fn stats_of<T: StatsElem + Send + Sync>(
     v: &[T],
     dims: &[ad_core_rs::ndarray::NDDimension],
+    info: &NDArrayInfo,
     bgd_width: usize,
 ) -> StatsResult {
     if v.is_empty() {
@@ -1044,9 +1043,8 @@ fn stats_of<T: StatsElem + Send + Sync>(
     let total = range.total;
     let mean = total / n;
     let sigma = (variance / n).sqrt();
-    let min_idx = first_index(v, range.min);
-    let max_idx = first_index(v, range.max);
-    let x_size = dims.first().map_or(v.len(), |d| d.size);
+    let (min_x, min_y) = pixel_xy(first_index(v, range.min), info);
+    let (max_x, max_y) = pixel_xy(first_index(v, range.max), info);
 
     // Background subtraction.
     //
@@ -1145,12 +1143,30 @@ fn stats_of<T: StatsElem + Send + Sync>(
         total,
         net,
         num_elements: v.len(),
-        min_x: min_idx.checked_rem(x_size).unwrap_or(0),
-        min_y: min_idx.checked_div(x_size).unwrap_or(0),
-        max_x: max_idx.checked_rem(x_size).unwrap_or(0),
-        max_y: max_idx.checked_div(x_size).unwrap_or(0),
+        min_x,
+        min_y,
+        max_x,
+        max_y,
         ..StatsResult::default()
     }
+}
+
+/// The pixel holding flat element `i`, on the X and Y axes getInfo names.
+/// C divides the flat index by xSize (NDPluginStats.cpp:140-143), which on
+/// an RGB frame counts the colour index into MinX/MinY; the colour
+/// coordinate is dropped first here (C bug not copied). A mono frame of any
+/// rank is C's arithmetic exactly.
+fn pixel_xy(i: usize, info: &NDArrayInfo) -> (usize, usize) {
+    let i = match info.color_mode {
+        NDColorMode::RGB1 | NDColorMode::RGB2 | NDColorMode::RGB3 if info.color_size > 0 => {
+            i - (i / info.color_stride) % info.color_size * info.color_stride
+        }
+        _ => i,
+    };
+    let x = (i / info.x_stride.max(1))
+        .checked_rem(info.x_size)
+        .unwrap_or(0);
+    (x, i.checked_div(info.y_stride).unwrap_or(0))
 }
 
 /// The column and row sums of a 2-D frame, taken in one pass: what both
@@ -1951,7 +1967,7 @@ impl NDPluginProcess for StatsProcessor {
         let cfg = *self.config.lock();
 
         let mut result = if cfg.do_compute_statistics {
-            compute_stats(array.data(), &array.dims, cfg.bgd_width)
+            compute_stats(array, cfg.bgd_width)
         } else {
             StatsResult::default()
         };
@@ -2439,11 +2455,43 @@ mod tests {
         assert_eq!(ts.time_stamp, 7.25);
     }
 
+    fn stats_buf(data: NDDataBuffer, dims: &[NDDimension], bgd_width: usize) -> StatsResult {
+        compute_stats(&NDArray::with_data(dims.to_vec(), data), bgd_width)
+    }
+
+    /// MinX/MinY of an RGB frame are the pixel's x and y, the colour index
+    /// left out, whichever axis carries the colour.
+    #[test]
+    fn rgb_extreme_positions_are_the_pixel() {
+        let frame = |dims: [usize; 3], mode: i32, min_at: usize| {
+            let mut v = vec![50u8; dims.iter().product()];
+            v[min_at] = 1;
+            let mut a = NDArray::with_data(
+                dims.iter().map(|&d| NDDimension::new(d)).collect(),
+                NDDataBuffer::from_vec(v),
+            );
+            a.attributes
+                .add(ad_core_rs::attributes::NDAttribute::new_static(
+                    "ColorMode",
+                    "",
+                    ad_core_rs::attributes::NDAttrSource::Driver,
+                    ad_core_rs::attributes::NDAttrValue::Int32(mode),
+                ));
+            let s = compute_stats(&a, 0);
+            (s.min_x, s.min_y)
+        };
+        // Pixel (2, 1) of a 4x2 frame, colour 1: RGB1 [3,4,2], RGB2 [4,3,2],
+        // RGB3 [4,2,3].
+        assert_eq!(frame([3, 4, 2], 2, 1 + 3 * (2 + 4)), (2, 1), "RGB1");
+        assert_eq!(frame([4, 3, 2], 3, 2 + 4 * (1 + 3)), (2, 1), "RGB2");
+        assert_eq!(frame([4, 2, 3], 4, 2 + 4 * (1 + 2)), (2, 1), "RGB3");
+    }
+
     #[test]
     fn test_compute_stats_u8() {
         let dims = vec![NDDimension::new(5)];
         let data = NDDataBuffer::from_vec::<u8>(vec![10, 20, 30, 40, 50]);
-        let stats = compute_stats(&data, &dims, 0);
+        let stats = stats_buf(data, &dims, 0);
         assert_eq!(stats.min, 10.0);
         assert_eq!(stats.max, 50.0);
         assert_eq!(stats.mean, 30.0);
@@ -2455,7 +2503,7 @@ mod tests {
     fn test_compute_stats_sigma() {
         let dims = vec![NDDimension::new(8)];
         let data = NDDataBuffer::from_vec::<f64>(vec![2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]);
-        let stats = compute_stats(&data, &dims, 0);
+        let stats = stats_buf(data, &dims, 0);
         assert!((stats.mean - 5.0).abs() < 1e-10);
         assert!((stats.sigma - 2.0).abs() < 1e-10);
     }
@@ -2464,7 +2512,7 @@ mod tests {
     fn test_compute_stats_u16() {
         let dims = vec![NDDimension::new(3)];
         let data = NDDataBuffer::from_vec::<u16>(vec![100, 200, 300]);
-        let stats = compute_stats(&data, &dims, 0);
+        let stats = stats_buf(data, &dims, 0);
         assert_eq!(stats.min, 100.0);
         assert_eq!(stats.max, 300.0);
         assert_eq!(stats.mean, 200.0);
@@ -2474,7 +2522,7 @@ mod tests {
     fn test_compute_stats_f64() {
         let dims = vec![NDDimension::new(3)];
         let data = NDDataBuffer::from_vec::<f64>(vec![1.5, 2.5, 3.5]);
-        let stats = compute_stats(&data, &dims, 0);
+        let stats = stats_buf(data, &dims, 0);
         assert!((stats.min - 1.5).abs() < 1e-10);
         assert!((stats.max - 3.5).abs() < 1e-10);
         assert!((stats.mean - 2.5).abs() < 1e-10);
@@ -2484,7 +2532,7 @@ mod tests {
     fn test_compute_stats_single_element() {
         let dims = vec![NDDimension::new(1)];
         let data = NDDataBuffer::from_vec::<i32>(vec![42]);
-        let stats = compute_stats(&data, &dims, 0);
+        let stats = stats_buf(data, &dims, 0);
         assert_eq!(stats.min, 42.0);
         assert_eq!(stats.max, 42.0);
         assert_eq!(stats.mean, 42.0);
@@ -2495,7 +2543,7 @@ mod tests {
     #[test]
     fn test_compute_stats_empty() {
         let data = NDDataBuffer::from_vec::<u8>(vec![]);
-        let stats = compute_stats(&data, &[], 0);
+        let stats = stats_buf(data, &[], 0);
         assert_eq!(stats.num_elements, 0);
     }
 
@@ -2504,7 +2552,7 @@ mod tests {
         let dims = vec![NDDimension::new(4), NDDimension::new(4)];
         // 4x4 array: min at [0], max at [15]
         let data = NDDataBuffer::from_vec::<u8>((1..=16).collect());
-        let stats = compute_stats(&data, &dims, 0);
+        let stats = stats_buf(data, &dims, 0);
         assert_eq!(stats.min_x, 0); // index 0 -> x=0, y=0
         assert_eq!(stats.min_y, 0);
         assert_eq!(stats.max_x, 3); // index 15 -> x=3, y=3
@@ -2665,7 +2713,7 @@ mod tests {
             let v: Vec<T> = (0..n).map(&make).collect();
             let (mn, mx, imin, imax, total, sigma) = reference_stats(&v);
             let dims = vec![NDDimension::new(n)];
-            let s = compute_stats(&to_buf(v), &dims, 0);
+            let s = stats_buf(to_buf(v), &dims, 0);
             let what = format!("{name} n={n}");
             assert_eq!(s.min, mn, "{what} min");
             assert_eq!(s.max, mx, "{what} max");
@@ -2754,7 +2802,7 @@ mod tests {
         v[9] = 60000;
         v[2 * PAR_CHUNK_OR_LARGE + 7] = 60000;
         let dims = vec![NDDimension::new(n)];
-        let s = compute_stats(&NDDataBuffer::from_vec::<u16>(v), &dims, 0);
+        let s = stats_buf(NDDataBuffer::from_vec::<u16>(v), &dims, 0);
         assert_eq!((s.min, s.min_x), (1.0, 5));
         assert_eq!((s.max, s.max_x), (60000.0, 9));
     }
@@ -2769,14 +2817,14 @@ mod tests {
     #[test]
     fn nan_follows_the_strict_compare_rule() {
         let dims = vec![NDDimension::new(4)];
-        let s = compute_stats(
-            &NDDataBuffer::from_vec::<f64>(vec![3.0, f64::NAN, 1.0, 5.0]),
+        let s = stats_buf(
+            NDDataBuffer::from_vec::<f64>(vec![3.0, f64::NAN, 1.0, 5.0]),
             &dims,
             0,
         );
         assert_eq!((s.min, s.min_x, s.max, s.max_x), (1.0, 2, 5.0, 3));
-        let s = compute_stats(
-            &NDDataBuffer::from_vec::<f64>(vec![f64::NAN, 1.0, 5.0]),
+        let s = stats_buf(
+            NDDataBuffer::from_vec::<f64>(vec![f64::NAN, 1.0, 5.0]),
             &dims,
             0,
         );
@@ -2813,7 +2861,7 @@ mod tests {
         v[n - 2] = -1.0;
         v[n - 1] = 9.0;
         let dims = vec![NDDimension::new(n)];
-        let s = compute_stats(&NDDataBuffer::from_vec::<f64>(v), &dims, 0);
+        let s = stats_buf(NDDataBuffer::from_vec::<f64>(v), &dims, 0);
         assert_eq!((s.min, s.min_x, s.max, s.max_x), (-1.0, n - 2, 9.0, n - 1));
     }
 
@@ -2821,7 +2869,7 @@ mod tests {
     fn test_compute_stats_net_no_bgd() {
         let dims = vec![NDDimension::new(4), NDDimension::new(4)];
         let data = NDDataBuffer::from_vec::<u8>((1..=16).collect());
-        let stats = compute_stats(&data, &dims, 0);
+        let stats = stats_buf(data, &dims, 0);
         // With bgd_width=0, net should equal total
         assert_eq!(stats.net, stats.total);
     }
@@ -2834,7 +2882,7 @@ mod tests {
         // Put a bright spot at (2,2) = index 10
         pixels[2 * 4 + 2] = 110;
         let data = NDDataBuffer::from_vec::<u16>(pixels);
-        let stats = compute_stats(&data, &dims, 1);
+        let stats = stats_buf(data, &dims, 1);
 
         // With bgd_width=1, all edge pixels (1 pixel from each edge) are used for background.
         // In a 4x4 image with bgd_width=1, only pixels at (1,1), (2,1), (1,2), (2,2) are interior.
@@ -2878,7 +2926,7 @@ mod tests {
         }
         let total_expected: f64 = pixels.iter().map(|&p| p as f64).sum();
         let data = NDDataBuffer::from_vec::<u16>(pixels);
-        let stats = compute_stats(&data, &dims, 1);
+        let stats = stats_buf(data, &dims, 1);
 
         // C++ strip sum (bgd_width=1):
         //   x low strip  (ix=0): idx 0,4,8,12  -> 100,10,10,100 = 220
@@ -2915,7 +2963,7 @@ mod tests {
         // 1-D, 8 elements: [10, 20, 30, 40, 50, 60, 70, 80], bgd_width=2.
         let dims = vec![NDDimension::new(8)];
         let data = NDDataBuffer::from_vec::<u16>(vec![10, 20, 30, 40, 50, 60, 70, 80]);
-        let stats = compute_stats(&data, &dims, 2);
+        let stats = stats_buf(data, &dims, 2);
 
         // Single dimension: low strip indices 0,1 -> 10,20;
         // high strip offset 8-2=6, indices 6,7 -> 70,80.
@@ -2946,7 +2994,7 @@ mod tests {
             NDDimension::new(2),
         ];
         let data = NDDataBuffer::from_vec::<u8>(vec![1u8; 8]);
-        let stats = compute_stats(&data, &dims, 1);
+        let stats = stats_buf(data, &dims, 1);
         assert!(
             stats.net.abs() < 1e-9,
             "3-D uniform net should be 0, got {}",

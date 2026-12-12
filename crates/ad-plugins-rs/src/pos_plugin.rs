@@ -267,24 +267,28 @@ impl PosPluginState {
         }
     }
 
-    /// The value C reports in `NDPos_CurrentIndex`: 0 in Discard mode (the
-    /// cursor never moves, the front is always consumed) and the running index
-    /// in Keep mode (NDPosPlugin.cpp:190; Discard never sets CurrentIndex).
-    fn current_index_param(&self) -> i32 {
-        match self.mode {
-            PosMode::Discard => 0,
-            PosMode::Keep => self.index as i32,
+    /// C `setIntegerParam(NDPos_Running, NDPOS_IDLE)` from the frame path
+    /// (NDPosPlugin.cpp:58, :108, :120, :199): the next frame finds the
+    /// plugin idle.
+    fn set_idle(&mut self, updates: &mut Vec<ParamUpdate>) {
+        if self.running {
+            self.running = false;
+            push_int(updates, self.params.running, 0);
         }
     }
 
-    /// C exhaustion path: positions ran out, so set `NDPos_Running = IDLE` and
-    /// emit no downstream callback for this frame (NDPosPlugin.cpp:56-59,
-    /// 107-122,197-204).
-    fn exhausted_result(&mut self) -> ProcessResult {
-        self.running = false;
-        let mut updates = Vec::new();
-        push_int(&mut updates, self.params.running, 0);
-        ProcessResult::sink(updates)
+    /// C `NDPos_CurrentQty` (Discard) or `NDPos_CurrentIndex` (Keep), the
+    /// one of the two C sets after moving through the list (:111, :123,
+    /// :187, :190).
+    fn push_cursor(&self, updates: &mut Vec<ParamUpdate>) {
+        match self.mode {
+            PosMode::Discard => push_int(
+                updates,
+                self.params.current_qty,
+                self.remaining_positions() as i32,
+            ),
+            PosMode::Keep => push_int(updates, self.params.current_index, self.index as i32),
+        }
     }
 }
 
@@ -347,6 +351,33 @@ fn stream_double(value: &str) -> Option<f64> {
             let value = value.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
             crate::file_hdf5::read_double(value).map(|(v, _)| v)
         })
+}
+
+/// C's loop over the position's `std::map` (NDPosPlugin.cpp:149-166): one
+/// Float64 attribute per dimension in key order, described "Position of
+/// NDArray", and the `[k=v,...]` CurrentPos text it returns.
+fn attach_position(out: &mut NDArray, position: &HashMap<String, f64>) -> String {
+    let mut keys: Vec<&String> = position.keys().collect();
+    keys.sort();
+    let mut current_pos = String::from("[");
+    for (n, key) in keys.into_iter().enumerate() {
+        let value = position[key];
+        if n > 0 {
+            current_pos.push(',');
+        }
+        current_pos.push_str(key);
+        current_pos.push('=');
+        // `ostream << double` is `%g` (:159).
+        let _ = write!(current_pos, "{}", CFloat(value).g());
+        out.attributes.add(NDAttribute::new_static(
+            key.clone(),
+            "Position of NDArray",
+            NDAttrSource::Driver,
+            NDAttrValue::Float64(value),
+        ));
+    }
+    current_pos.push(']');
+    current_pos
 }
 
 impl NDPluginProcess for PosPluginProcessor {
@@ -499,157 +530,79 @@ impl NDPluginProcess for PosPluginProcessor {
         .settled()
     }
 
+    /// C `NDPosPlugin::processCallbacks` (NDPosPlugin.cpp:30-206) in its
+    /// order: every set C makes on a path is posted, and the frame goes on
+    /// only when it got a position.
     fn process_array(&self, array: &Arc<NDArray>, pool: &NDArrayPool) -> ProcessResult {
         let mut state = self.state.lock();
-        if !state.running {
-            // C only reaches endProcessCallbacks inside `if (running ==
-            // NDPOS_RUNNING)` (NDPosPlugin.cpp:54,202); an idle plugin emits no
-            // downstream callback, it does not pass the frame through.
+        let s = &mut *state;
+        if !s.running {
+            // C only reaches callParamCallbacks and endProcessCallbacks
+            // inside `if (running == NDPOS_RUNNING)` (:54, :201-204).
             return ProcessResult::empty();
         }
-
-        // C checks `index >= size` up front and, when the list is already
-        // exhausted, sets Running=IDLE and emits nothing (NDPosPlugin.cpp:56-59,
-        // 197-200).
-        if !state.has_position() {
-            return state.exhausted_result();
-        }
-
-        // Frame ID tracking. C compares against ExpectedID = IDStart from the
-        // very first running frame (NDPosPlugin.cpp:90-135); there is no
-        // "skip the first frame" gate, so a first frame whose uniqueId differs
-        // from IDStart is classified as missing/duplicate immediately.
-        let uid = array.unique_id;
-        if uid > state.expected_id {
-            // Missing frame(s): step ExpectedID by IDDifference, dropping one
-            // position per step, until we catch up or run out
-            // (NDPosPlugin.cpp:91-127). ExpectedID is never re-anchored to uid.
-            while state.expected_id < uid && state.has_position() {
-                state.advance();
-                state.expected_id += state.id_difference;
-                state.missing_frames += 1;
-            }
-            if !state.has_position() {
-                // Positions exhausted mid-gap: C stops and drops the frame
-                // (NDPosPlugin.cpp:107-110,119-122).
-                return state.exhausted_result();
-            }
-        } else if uid < state.expected_id {
-            state.duplicate_frames += 1;
-            // C sets skip=1 (no downstream emit) but still posts
-            // DuplicateFrames (NDPosPlugin.cpp:132-135).
-            let mut updates = Vec::new();
-            push_int(
-                &mut updates,
-                state.params.duplicate_frames,
-                state.duplicate_frames,
-            );
-            return ProcessResult::sink(updates);
-        }
-
-        // Guaranteed `Some` here: has_position() was rechecked above.
-        let position = state.current_position().unwrap().clone();
-
-        // C copies the input through the pool and attaches the position
-        // attributes to the copy (NDPosPlugin.cpp:142,163).
-        let mut out = match pool.alloc_copy(array) {
-            Ok(out) => out,
-            Err(e) => {
-                tracing::warn!(error = %e, "position output allocation failed; dropping frame");
-                return ProcessResult::empty();
-            }
-        };
-        // C `getAttributes` on the copy (NDPosPlugin.cpp:143), before the
-        // position attributes and with the counters set so far (:126, :134).
-        if let Some(attributes) = &self.attributes {
-            let mut pending = Vec::new();
-            push_int(
-                &mut pending,
-                state.params.missing_frames,
-                state.missing_frames,
-            );
-            push_int(
-                &mut pending,
-                state.params.duplicate_frames,
-                state.duplicate_frames,
-            );
-            push_int(
-                &mut pending,
-                state.params.current_qty,
-                state.remaining_positions() as i32,
-            );
-            push_int(
-                &mut pending,
-                state.params.current_index,
-                state.current_index_param(),
-            );
-            attributes.get_attributes(&mut out.attributes, &pending);
-        }
-        // C iterates the position std::map (sorted ascending by key), building
-        // the CurrentPos string "[k=v,...]" and attaching each attribute in the
-        // same loop (NDPosPlugin.cpp:149-166). The attribute description is the
-        // fixed "Position of NDArray" (line 161).
-        let mut keys: Vec<&String> = position.keys().collect();
-        keys.sort();
-        let mut current_pos = String::from("[");
-        for (n, key) in keys.iter().enumerate() {
-            let value = position[*key];
-            if n > 0 {
-                current_pos.push(',');
-            }
-            current_pos.push_str(key);
-            current_pos.push('=');
-            // `ostream << double` is `%g` (NDPosPlugin.cpp:159).
-            let _ = write!(current_pos, "{}", CFloat(value).g());
-            out.attributes.add(NDAttribute::new_static(
-                (*key).clone(),
-                "Position of NDArray",
-                NDAttrSource::Driver,
-                NDAttrValue::Float64(value),
-            ));
-        }
-        current_pos.push(']');
-
-        state.advance();
-        // C steps ExpectedID by IDDifference (NDPosPlugin.cpp:193), it does not
-        // re-anchor to the received uniqueId.
-        state.expected_id += state.id_difference;
-
-        // C posts MissingFrames/DuplicateFrames and, after advancing, the new
-        // CurrentQty (Discard) / CurrentIndex (Keep) (NDPosPlugin.cpp:126,134,
-        // 187,190).
+        let p = s.params;
         let mut updates = Vec::new();
-        push_int(
-            &mut updates,
-            state.params.missing_frames,
-            state.missing_frames,
-        );
-        push_int(
-            &mut updates,
-            state.params.duplicate_frames,
-            state.duplicate_frames,
-        );
-        push_int(
-            &mut updates,
-            state.params.current_qty,
-            state.remaining_positions() as i32,
-        );
-        push_int(
-            &mut updates,
-            state.params.current_index,
-            state.current_index_param(),
-        );
-        // C setStringParam(NDPos_CurrentPos, ...) (NDPosPlugin.cpp:166).
-        push_str(&mut updates, state.params.current_pos, current_pos);
-
-        ProcessResult {
-            output_arrays: [Arc::new(out)].into(),
-            param_updates: updates,
-            scatter: false,
-            addressed: vec![],
-            trace: vec![],
-            counted: true,
+        let mut out = None;
+        if !s.has_position() {
+            // :56-59
+            s.set_idle(&mut updates);
+        } else {
+            let id = array.unique_id;
+            let mut skip = false;
+            if s.expected_id < id {
+                // :91-126: drop a position per missing frame, stepping
+                // ExpectedID by IDDifference, until caught up or out.
+                while s.expected_id < id && s.has_position() {
+                    s.advance();
+                    s.expected_id += s.id_difference;
+                    s.missing_frames += 1;
+                }
+                if !s.has_position() {
+                    s.set_idle(&mut updates);
+                }
+                s.push_cursor(&mut updates);
+                push_int(&mut updates, p.expected_id, s.expected_id);
+                push_int(&mut updates, p.missing_frames, s.missing_frames);
+            } else if s.expected_id > id {
+                // :127-135
+                s.duplicate_frames += 1;
+                push_int(&mut updates, p.duplicate_frames, s.duplicate_frames);
+                skip = true;
+            }
+            if !skip && s.running {
+                let position = s.current_position().cloned().unwrap_or_default();
+                match pool.alloc_copy(array) {
+                    Ok(mut copy) => {
+                        // C `getAttributes` on the copy (:143), with what
+                        // this frame has set so far, before the positions.
+                        if let Some(attributes) = &self.attributes {
+                            attributes.get_attributes(&mut copy.attributes, &updates);
+                        }
+                        let current_pos = attach_position(&mut copy, &position);
+                        push_str(&mut updates, p.current_pos, current_pos);
+                        out = Some(copy);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "position output allocation failed; dropping frame");
+                        return ProcessResult::sink(updates);
+                    }
+                }
+                // :181-194
+                s.advance();
+                s.push_cursor(&mut updates);
+                s.expected_id += s.id_difference;
+                push_int(&mut updates, p.expected_id, s.expected_id);
+            }
         }
+        // :197-200: C sets Running idle when the list is empty, after the
+        // frame took the last position, which still goes on (:202).
+        if s.positions.is_empty() {
+            s.set_idle(&mut updates);
+        }
+        let mut result = ProcessResult::sink(updates);
+        result.output_arrays.extend(out.map(Arc::new));
+        result
     }
 
     fn plugin_type(&self) -> &str {
@@ -909,8 +862,9 @@ mod tests {
     #[test]
     fn test_exhaustion_stops_and_drops() {
         // ADP-38: when positions run out, C sets Running=IDLE and emits no
-        // downstream callback (no bare frame forwarded).
-        let proc = PosPluginProcessor::new(PosMode::Discard);
+        // downstream callback (no bare frame forwarded). Keep mode reaches
+        // the end only at the next frame (NDPosPlugin.cpp:56-59).
+        let proc = PosPluginProcessor::new(PosMode::Keep);
         proc.state.lock().params.running = Some(5);
         let mut p1 = HashMap::new();
         p1.insert("x".into(), 1.0);
@@ -934,6 +888,98 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    /// The Int32 values a frame posts to `reason`, in order.
+    fn posted(result: &ProcessResult, reason: usize) -> Vec<i32> {
+        result
+            .param_updates
+            .iter()
+            .filter_map(|u| match u {
+                ParamUpdate::Int32 {
+                    reason: r, value, ..
+                } if *r == reason => Some(*value),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn x_positions(n: usize) -> Vec<HashMap<String, f64>> {
+        (0..n)
+            .map(|i| HashMap::from([("X".into(), i as f64)]))
+            .collect()
+    }
+
+    /// NDPosPlugin.cpp:197-202: the frame that takes the last Discard
+    /// position goes on and posts Running idle with it.
+    #[test]
+    fn the_last_discard_position_posts_running_idle_with_its_frame() {
+        let proc = PosPluginProcessor::new(PosMode::Discard);
+        proc.state.lock().params.running = Some(5);
+        proc.load_positions(x_positions(2));
+        proc.start();
+        let pool = NDArrayPool::new(1_000_000);
+        let r1 = proc.process_array(&Arc::new(make_array(1)), &pool);
+        assert!(posted(&r1, 5).is_empty());
+        let r2 = proc.process_array(&Arc::new(make_array(2)), &pool);
+        assert_eq!(r2.output_arrays.len(), 1);
+        assert_eq!(posted(&r2, 5), [0]);
+    }
+
+    /// C is idle after the last Discard position, so a load before the next
+    /// frame does not resume it without a Running write.
+    #[test]
+    fn a_load_after_the_last_discard_position_does_not_resume() {
+        let proc = PosPluginProcessor::new(PosMode::Discard);
+        proc.load_positions(x_positions(1));
+        proc.start();
+        let pool = NDArrayPool::new(1_000_000);
+        proc.process_array(&Arc::new(make_array(1)), &pool);
+        proc.load_positions(x_positions(1));
+        let r = proc.process_array(&Arc::new(make_array(2)), &pool);
+        assert!(r.output_arrays.is_empty());
+    }
+
+    /// NDPosPlugin.cpp:194: every frame that gets a position posts the next
+    /// ExpectedID.
+    #[test]
+    fn expected_id_is_posted_per_frame() {
+        let proc = PosPluginProcessor::new(PosMode::Discard);
+        proc.state.lock().params.expected_id = Some(7);
+        proc.load_positions(x_positions(3));
+        proc.start();
+        let pool = NDArrayPool::new(1_000_000);
+        let r = proc.process_array(&Arc::new(make_array(1)), &pool);
+        assert_eq!(posted(&r, 7), [2]);
+        let r = proc.process_array(&Arc::new(make_array(2)), &pool);
+        assert_eq!(posted(&r, 7), [3]);
+    }
+
+    /// NDPosPlugin.cpp:107-126, :201: a gap that uses up the list posts the
+    /// counters it moved as well as Running idle.
+    #[test]
+    fn a_gap_that_uses_up_the_list_posts_the_counters() {
+        for (mode, cursor) in [(PosMode::Discard, 0), (PosMode::Keep, 2)] {
+            let proc = PosPluginProcessor::new(mode);
+            {
+                let p = &mut proc.state.lock().params;
+                p.running = Some(5);
+                p.current_qty = Some(6);
+                p.current_index = Some(8);
+                p.expected_id = Some(7);
+                p.missing_frames = Some(9);
+            }
+            proc.load_positions(x_positions(2));
+            proc.start();
+            let pool = NDArrayPool::new(1_000_000);
+            let r = proc.process_array(&Arc::new(make_array(5)), &pool);
+            assert!(r.output_arrays.is_empty());
+            let cursor_reason = if mode == PosMode::Discard { 6 } else { 8 };
+            assert_eq!(posted(&r, cursor_reason), [cursor], "{mode:?}");
+            assert_eq!(posted(&r, 7), [3], "{mode:?}");
+            assert_eq!(posted(&r, 9), [2], "{mode:?}");
+            assert_eq!(posted(&r, 5), [0], "{mode:?}");
+        }
     }
 
     #[test]
@@ -1109,30 +1155,14 @@ mod tests {
         proc.state.lock().params.duplicate_frames = Some(21);
         proc.state.lock().params.current_qty = Some(22);
 
-        let mut p1 = HashMap::new();
-        p1.insert("x".into(), 1.0);
-        let mut p2 = HashMap::new();
-        p2.insert("x".into(), 2.0);
-        proc.load_positions(vec![p1, p2]);
+        proc.load_positions(x_positions(3));
         proc.start();
 
         let pool = NDArrayPool::new(1_000_000);
-        let result = proc.process_array(&Arc::new(make_array(1)), &pool);
-        // CurrentQty drops to 1 remaining after consuming the first position.
-        assert!(
-            result
-                .param_updates
-                .iter()
-                .any(|u| matches!(u, ParamUpdate::Int32 { reason: 20, .. }))
-        );
-        assert!(result.param_updates.iter().any(|u| matches!(
-            u,
-            ParamUpdate::Int32 {
-                reason: 22,
-                value: 1,
-                ..
-            }
-        )));
+        // Frame 1 is missing: the gap drops a position, the frame takes one.
+        let result = proc.process_array(&Arc::new(make_array(2)), &pool);
+        assert_eq!(posted(&result, 20), [1]);
+        assert_eq!(posted(&result, 22), [2, 1]);
         assert!(
             !result
                 .param_updates

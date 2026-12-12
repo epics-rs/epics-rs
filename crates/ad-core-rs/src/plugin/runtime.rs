@@ -2650,6 +2650,8 @@ pub struct PluginPortDriver {
     /// A plugin built with blocking callbacks has not, so its configure-line
     /// queueSize stands unfloored until it first goes non-blocking.
     callback_threads: bool,
+    /// `NDPluginProcess::num_array_sources`, at least 1.
+    array_sources: usize,
 }
 
 impl PluginPortDriver {
@@ -2774,6 +2776,7 @@ impl PluginPortDriver {
             pool: pool.clone(),
             dims_prev: Arc::default(),
             callback_threads,
+            array_sources: processor.num_array_sources().max(1),
         };
         Ok((driver, processor, pool))
     }
@@ -2789,7 +2792,7 @@ impl PluginPortDriver {
     /// (NDPluginDriver.cpp:973-994), so the write fails and the readback
     /// shows what runs. C says why on the console and leaves errorMessage
     /// empty (:766-769), whatever the override then makes of the status.
-    fn base_int32(&self, reason: usize, value: i32) -> AsynResult<WriteOutcome<i32>> {
+    fn base_int32(&self, reason: usize, addr: i32, value: i32) -> AsynResult<WriteOutcome<i32>> {
         let p = &self.plugin_params;
         // connectToArrayPort reads list 0 (NDPluginDriver.cpp:590-591).
         let port =
@@ -2814,7 +2817,8 @@ impl PluginPortDriver {
             };
             (keep, settled.lines)
         } else if reason == p.nd_array_addr {
-            match self.unresolved(&port, value) {
+            let (port, addr) = self.connect_pair(addr, None, Some(value))?;
+            match self.unresolved(&port, addr) {
                 Some(why) => (value, vec![why]),
                 None => return Ok(WriteVerdict::Accept(value).into()),
             }
@@ -2856,7 +2860,12 @@ impl PluginPortDriver {
     /// `checkPath` (:536) and then overwrites it with callParamCallbacks' at
     /// :540 and again at NDPluginDriver.cpp:845, so the write succeeds; not
     /// copied.
-    fn base_octet(&self, reason: usize, value: &[u8]) -> AsynResult<WriteOutcome<Vec<u8>>> {
+    fn base_octet(
+        &self,
+        reason: usize,
+        addr: i32,
+        value: &[u8],
+    ) -> AsynResult<WriteOutcome<Vec<u8>>> {
         let refused = |keep: Vec<u8>| {
             let name = self.base.params.param_name(reason).unwrap_or("");
             WriteVerdict::Refuse {
@@ -2869,16 +2878,14 @@ impl PluginPortDriver {
         };
         let p = &self.plugin_params;
         if reason == p.nd_array_port {
-            // connectToArrayPort reads list 0 (NDPluginDriver.cpp:591).
-            let nd_addr = self.base.get_int32_param(p.nd_array_addr, 0)?;
-            return Ok(
-                match self.unresolved(&String::from_utf8_lossy(value), nd_addr) {
-                    Some(line) => {
-                        WriteOutcome::from(refused(value.to_vec())).print(TraceMask::ERROR, line)
-                    }
-                    None => WriteVerdict::Accept(value.to_vec()).into(),
-                },
-            );
+            let written = String::from_utf8_lossy(value);
+            let (port, nd_addr) = self.connect_pair(addr, Some(&written), None)?;
+            return Ok(match self.unresolved(&port, nd_addr) {
+                Some(line) => {
+                    WriteOutcome::from(refused(value.to_vec())).print(TraceMask::ERROR, line)
+                }
+                None => WriteVerdict::Accept(value.to_vec()).into(),
+            });
         }
         let nd = &self.ndarray_params;
         if reason != nd.file_path || value.is_empty() {
@@ -2957,6 +2964,34 @@ impl PluginPortDriver {
 
     fn unresolved(&self, port: &str, addr: i32) -> Option<String> {
         connect_refusal(&self.wiring, port, addr)
+    }
+
+    /// The `(NDArrayPort, NDArrayAddr)` pair an NDArrayPort/NDArrayAddr write
+    /// at `addr` connects: the written half with the other half of the same
+    /// source slot, the slot the data loop rewires (`source_index`). Past the
+    /// slots nothing moves, and C's `connectToArrayPort` reconnects the pair
+    /// stored at address 0 (NDPluginDriver.cpp:590-591).
+    fn connect_pair(
+        &self,
+        addr: i32,
+        port: Option<&str>,
+        nd_addr: Option<i32>,
+    ) -> AsynResult<(String, i32)> {
+        let p = &self.plugin_params;
+        let (list, port, nd_addr) = match source_index(addr, self.array_sources) {
+            Some(slot) => (slot as i32, port, nd_addr),
+            None => (0, None, None),
+        };
+        let port = match port {
+            Some(port) => port.to_string(),
+            None => String::from_utf8_lossy(self.base.get_string_param(p.nd_array_port, list)?)
+                .into_owned(),
+        };
+        let nd_addr = match nd_addr {
+            Some(nd_addr) => nd_addr,
+            None => self.base.get_int32_param(p.nd_array_addr, list)?,
+        };
+        Ok((port, nd_addr))
     }
 }
 
@@ -3308,7 +3343,7 @@ impl PortDriver for PluginPortDriver {
                 return Err(e);
             }
         };
-        let base = self.base_int32(reason, value)?;
+        let base = self.base_int32(reason, addr, value)?;
         for (mask, line) in &base.trace {
             self.base.trace_print(*mask, format_args!("{line}"));
         }
@@ -3451,7 +3486,7 @@ impl PortDriver for PluginPortDriver {
             .get_address(user.addr, reason)
             .unwrap_or_else(|_| asyn_rs::port::param_list(self.base.flags.multi_device, user.addr));
         let written = asyn_rs::port::c_str(data);
-        let base = self.base_octet(reason, written)?;
+        let base = self.base_octet(reason, addr, written)?;
         for (mask, line) in &base.trace {
             self.base.trace_print(*mask, format_args!("{line}"));
         }
@@ -4238,8 +4273,15 @@ fn rewire_source(
 /// (asynPortDriver.cpp:1907); an address past the slots moves nothing, as
 /// `NDPluginDriver::connectToArrayPort` reads address 0 only.
 fn source_slot(sources: &mut [(String, i32)], addr: i32) -> Option<(usize, &mut (String, i32))> {
-    let index = usize::try_from(if addr == -1 { 0 } else { addr }).ok()?;
+    let index = source_index(addr, sources.len())?;
     sources.get_mut(index).map(|slot| (index, slot))
+}
+
+/// The index of the source slot a write at `addr` moves, of `slots`.
+fn source_index(addr: i32, slots: usize) -> Option<usize> {
+    usize::try_from(if addr == -1 { 0 } else { addr })
+        .ok()
+        .filter(|&index| index < slots)
 }
 
 /// The sort-flush timer while no sort flush is armed.
@@ -6834,7 +6876,7 @@ mod tests {
             message: String::new(),
         };
 
-        let out = drv.base_int32(threads, 98).unwrap();
+        let out = drv.base_int32(threads, 0, 98).unwrap();
         assert_eq!(out.verdict, refused(1));
         assert_eq!(
             out.trace,
@@ -6853,7 +6895,7 @@ mod tests {
         drv.base
             .set_string_param(drv.plugin_params.nd_array_port, 0, "BOGUS")
             .unwrap();
-        let out = drv.base_int32(addr, 2).unwrap();
+        let out = drv.base_int32(addr, 0, 2).unwrap();
         assert_eq!(out.verdict, refused(2));
         assert_eq!(
             out.trace,
@@ -6867,6 +6909,80 @@ mod tests {
                     format!("NDPluginDriver::writeInt32 ERROR, status=3, function={addr}, paramName=NDARRAY_ADDR, value=2, connectedToArrayPort_=0\n")
                 ),
             ]
+        );
+    }
+
+    /// NDPluginGather connects each address's own pair (NDPluginGather.cpp:
+    /// 146-168): NDArrayAddress_2 is checked against NDArrayPort_2, and
+    /// NDArrayPort_2 against NDArrayAddress_2, not against address 0's.
+    #[test]
+    fn a_source_write_checks_its_own_slot() {
+        struct Gathering;
+        impl NDPluginProcess for Gathering {
+            const ASYN_FLAGS: PortFlags = ASYN_CANBLOCK;
+            const INTERFACE_MASK: InterfaceMask = InterfaceMask::NONE;
+            const INTERRUPT_MASK: InterfaceMask = InterfaceMask::NONE;
+            fn max_addr(&self) -> usize {
+                3
+            }
+            fn process_array(&self, array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
+                ProcessResult::forward(array, vec![])
+            }
+            fn plugin_type(&self) -> &str {
+                "Gathering"
+            }
+            fn num_array_sources(&self) -> usize {
+                3
+            }
+        }
+        let wiring = test_wiring();
+        wiring.register_output(
+            "UP",
+            Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mut drv, _, _) = PluginPortDriver::new(
+            "SLOTCHECK",
+            "Gathering",
+            10,
+            0,
+            &"".into(),
+            tx,
+            Gathering,
+            None,
+            1_000_000,
+            wiring,
+            PLUGIN_MAX_THREADS,
+        )
+        .unwrap();
+        let (port, addr) = (
+            drv.plugin_params.nd_array_port,
+            drv.plugin_params.nd_array_addr,
+        );
+        let accepted = |out: WriteOutcome<i32>| matches!(out.verdict, WriteVerdict::Accept(_));
+        drv.base.set_string_param(port, 2, "BOGUS").unwrap();
+        assert!(
+            !accepted(drv.base_int32(addr, 2, 0).unwrap()),
+            "slot 2 is BOGUS"
+        );
+        assert!(
+            accepted(drv.base_int32(addr, 0, 0).unwrap()),
+            "slot 0 is empty"
+        );
+
+        drv.base.set_string_param(port, 0, "BOGUS").unwrap();
+        drv.base.set_string_param(port, 2, "UP").unwrap();
+        assert!(
+            accepted(drv.base_int32(addr, 2, 1).unwrap()),
+            "slot 2 is UP"
+        );
+
+        drv.base.set_int32_param(addr, 1, 7).unwrap();
+        let out = drv.base_octet(port, 1, b"BOGUS").unwrap();
+        assert!(
+            out.trace[0].1.contains("array port BOGUS address 7,"),
+            "{:?}",
+            out.trace
         );
     }
 

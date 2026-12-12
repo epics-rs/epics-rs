@@ -3565,9 +3565,13 @@ impl Hdf5Writer {
                 }
                 (None, None) => vec![frame_idx],
             };
-            for (e, c) in det.extent.iter_mut().zip(&coords) {
-                *e = (*e).max(c + 1);
-            }
+            // The extent takes the frame once it is written or staged.
+            let extent: Vec<u64> = det
+                .extent
+                .iter()
+                .zip(&coords)
+                .map(|(&e, &c)| e.max(c + 1))
+                .collect();
 
             if let Some(cb) = &chunk_bytes {
                 // Direct chunk write. The frame passed the one-frame chunk check
@@ -3588,7 +3592,11 @@ impl Hdf5Writer {
             {
                 // The frame shares its chunk with frames that come in any
                 // order, so it is patched in, as C's hyperslab write does.
-                let mut dims = det.extent.clone();
+                let frame = det
+                    .frame_band
+                    .one(array.data())
+                    .map_err(FrameError::Dataset)?;
+                let mut dims = extent.clone();
                 dims.extend_from_slice(frame_dims);
                 det.ds.set_extent(&dims).map_err(|e| {
                     FrameError::Dataset(ADError::UnsupportedConversion(format!(
@@ -3596,10 +3604,6 @@ impl Hdf5Writer {
                         e
                     )))
                 })?;
-                let frame = det
-                    .frame_band
-                    .one(array.data())
-                    .map_err(FrameError::Dataset)?;
                 Self::write_frame_slice(&det.ds, &coords, frame_dims, frame, elem_size)
                     .map_err(FrameError::Dataset)?;
             } else {
@@ -3622,6 +3626,7 @@ impl Hdf5Writer {
                         .map_err(FrameError::Dataset)?;
                 }
             }
+            det.extent = extent;
             det.frame_count += 1;
         }
 
@@ -4311,16 +4316,25 @@ impl Hdf5Writer {
             }
         };
 
-        // The grid frame's leading coordinates, and the extent they grow.
-        let leading_coords = grid.as_mut().map(|g| {
-            let coords = positions.unwrap_or_else(|| Self::unravel(frame_idx, &g.leading));
-            for (e, c) in g.extent.iter_mut().zip(&coords) {
-                *e = (*e).max(c + 1);
-            }
-            coords
+        // The grid frame's leading coordinates, and the extent they grow,
+        // which the grid takes once the frame is written; the frame is staged,
+        // so checked, before the dataset grows for it.
+        let leading_coords = grid
+            .as_ref()
+            .map(|g| positions.unwrap_or_else(|| Self::unravel(frame_idx, &g.leading)));
+        let staged = match chunk_bytes {
+            Some(_) => None,
+            None => Some(frame.one(array.data()).map_err(FrameError::Dataset)?),
+        };
+        let extent: Option<Vec<u64>> = grid.as_ref().zip(leading_coords.as_ref()).map(|(g, c)| {
+            g.extent
+                .iter()
+                .zip(c)
+                .map(|(&e, &c)| e.max(c + 1))
+                .collect()
         });
-        if let Some(g) = grid.as_ref() {
-            let dims: Vec<u64> = g.extent.iter().chain(&g.frame_dims).copied().collect();
+        if let (Some(g), Some(extent)) = (grid.as_ref(), &extent) {
+            let dims: Vec<u64> = extent.iter().chain(&g.frame_dims).copied().collect();
             writer.set_extent(ds_index, &dims).map_err(|e| {
                 FrameError::Dataset(ADError::UnsupportedConversion(format!(
                     "SWMR set_extent error: {}",
@@ -4332,7 +4346,7 @@ impl Hdf5Writer {
         // A pre-compressed frame is one chunk, stored verbatim; filter_mask 0
         // because the codec applied the whole pipeline.
         if let Some(cb) = chunk_bytes {
-            let stored = match (grid, leading_coords) {
+            let stored = match (grid.as_ref(), leading_coords) {
                 (Some(g), Some(mut coords)) => {
                     coords.resize(g.chunk.len(), 0);
                     writer.write_chunk_raw_at(ds_index, &coords, &cb, 0)
@@ -4345,12 +4359,11 @@ impl Hdf5Writer {
                     e
                 )))
             })?;
-        } else {
+        } else if let Some(frame) = staged {
             // The SWMR streaming dataset declares a little-endian element type and
             // both `append_frame` and `write_chunks_at` copy the supplied `&[u8]`
             // verbatim, so they take the frame as the band gives it.
-            let frame = frame.one(array.data()).map_err(FrameError::Dataset)?;
-            match (grid, leading_coords) {
+            match (grid.as_ref(), leading_coords) {
                 // A chunk shared with other frames is patched, as on the
                 // standard path.
                 (Some(g), Some(leading_coords))
@@ -4403,6 +4416,9 @@ impl Hdf5Writer {
                     })?;
                 }
             }
+        }
+        if let (Some(g), Some(extent)) = (grid.as_mut(), extent) {
+            g.extent = extent;
         }
 
         // C `writeAttributeDataset(OnFrame)` follows the frame
@@ -15215,8 +15231,9 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         }
     }
 
+    /// A refused frame is refused before the grid grows for it.
     #[test]
-    fn test_swmr_grid_refuses_a_smaller_frame() {
+    fn test_swmr_grid_refuses_a_smaller_frame_before_extending() {
         for tile_rows in [6, 2] {
             let path = temp_path(&format!("hdf5_swmr_grid_smaller_{tile_rows}"));
             let mut writer = swmr_grid_2x2(tile_rows);
@@ -15230,6 +15247,13 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
                 "{err}"
             );
             writer.close_file().ok();
+            let mut reader = rust_hdf5::swmr::SwmrFileReader::open(&path).unwrap();
+            let ds = "entry/instrument/detector/data";
+            assert_eq!(
+                reader.dataset_shape(ds).unwrap(),
+                vec![1, 1, 3, 6, 8],
+                "row tile {tile_rows}"
+            );
             std::fs::remove_file(&path).ok();
         }
     }
@@ -15326,8 +15350,11 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         }
     }
 
+    /// A refused frame is refused before the dataset grows for it: the
+    /// aborted file holds the one frame written (the stress run's RGB1 to Mono
+    /// switch left an extra all-zero frame).
     #[test]
-    fn test_standard_refuses_a_smaller_frame() {
+    fn test_standard_refuses_a_smaller_frame_before_extending() {
         for case in ["frame", "band", "shared"] {
             let path = temp_path(&format!("hdf5_std_smaller_{case}"));
             let mut writer = standard_writer(case);
@@ -15342,6 +15369,14 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
                 "{case}: {err}"
             );
             writer.close_file().ok();
+            let h5 = H5File::open(&path).unwrap();
+            let ds = h5.dataset("entry/instrument/detector/data").unwrap();
+            let leading: &[u64] = if case == "shared" { &[1, 1] } else { &[1] };
+            assert_eq!(
+                ds.shape().unwrap(),
+                [leading, &[3, 6, 8]].concat(),
+                "{case}"
+            );
             std::fs::remove_file(&path).ok();
         }
     }

@@ -124,10 +124,9 @@ impl MagickWriter {
 
     /// The sample depth a file of `coder` gets. JPEG, BMP, GIF and TGA write
     /// 8 bits whatever the depth. PNG writes 8 below 9 bits and 16 above
-    /// (png.c:6283-6290); TIFF the same here, as the encoder has no other
-    /// depth. PNM writes 8, 16 or 32 (pnm.c:1325). A BitDepth of 0, which
-    /// only an unset param has, keeps 8 for a byte type and 16 for any
-    /// wider one.
+    /// (png.c:6283-6290). PNM writes 8, 16 or 32 (pnm.c:1325), and TIFF
+    /// the same or 1 (tiff.c:4259-4283). A BitDepth of 0, which only an
+    /// unset param has, keeps 8 for a byte type and 16 for any wider one.
     fn sample_depth(coder: Coder, bit_depth: u32, array: &NDArray) -> u32 {
         let depth = match bit_depth {
             0 if array.data().data_type().element_size() == 1 => 8,
@@ -136,8 +135,9 @@ impl MagickWriter {
         };
         match coder {
             Coder::Jpeg | Coder::Bmp | Coder::Gif | Coder::Tga => 8,
+            Coder::Tiff if depth == 1 => 1,
             _ if depth <= 8 => 8,
-            Coder::Pnm(_) if depth > 16 => 32,
+            Coder::Pnm(_) | Coder::Tiff if depth > 16 => 32,
             _ => 16,
         }
     }
@@ -174,7 +174,7 @@ impl MagickWriter {
             // GraphicsMagick's CompressionType does not map onto these
             // codecs' encoders, so the compress-type param has no effect.
             Coder::Bmp => px.image(depth)?.write_to(&mut cursor, ImageFormat::Bmp),
-            Coder::Tiff => px.image(depth)?.write_to(&mut cursor, ImageFormat::Tiff),
+            Coder::Tiff => return tiff_bytes(px, depth),
         };
         encoded.map_err(|e| ADError::UnsupportedConversion(format!("Magick encode error: {e}")))?;
         Ok(buf)
@@ -325,6 +325,86 @@ fn scale(q: u32, depth: u32) -> u32 {
     }
 }
 
+/// Gray quanta as rows of 1-bit samples, eight a byte from the high bit,
+/// each row padded to a byte. A quantum above half of MaxRGB is white,
+/// 1 unless `miniswhite` makes 1 black (export.c:666-697).
+fn bilevel_rows(gray: &[u32], width: usize, miniswhite: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(gray.len().div_ceil(8));
+    for row in gray.chunks(width) {
+        for eight in row.chunks(8) {
+            let ones = eight
+                .iter()
+                .enumerate()
+                .filter(|(_, q)| (**q > u32::MAX / 2) != miniswhite);
+            out.push(ones.fold(0, |byte, (i, _)| byte | 0x80 >> i));
+        }
+    }
+    out
+}
+
+/// GraphicsMagick's `WriteTIFFImage` (tiff.c:3731) for the image
+/// NDFileMagick makes, whose type picks MINISBLACK for mono and RGB for
+/// color (tiff.c:4136-4199). Samples are unsigned (tiff.c:4552) at
+/// `depth` bits, and a mono frame at BitDepth 1 gets 1-bit samples, which
+/// an RGB one does not (tiff.c:4259-4283). Strips hold libtiff's default
+/// 8 KiB of rows (tiff.c:4567-4582).
+fn tiff_bytes(px: &Pixels, depth: u32) -> ADResult<Vec<u8>> {
+    use tiff::tags::{
+        CompressionMethod, PhotometricInterpretation, PlanarConfiguration, SampleFormat, Tag,
+    };
+    let (w, h) = (px.width as usize, px.height as usize);
+    let (channels, photometric) = if px.rgb {
+        (3, PhotometricInterpretation::RGB)
+    } else {
+        (1, PhotometricInterpretation::BlackIsZero)
+    };
+    let bits = if px.rgb { depth.max(8) } else { depth };
+    let (rows, row_bytes) = if bits == 1 {
+        (bilevel_rows(&px.q, w, false), w.div_ceil(8))
+    } else {
+        let mut rows = Vec::with_capacity(px.q.len() * bits as usize / 8);
+        for &q in &px.q {
+            let v = scale(q, bits);
+            match bits {
+                8 => rows.push(v as u8),
+                16 => rows.extend((v as u16).to_ne_bytes()),
+                _ => rows.extend(v.to_ne_bytes()),
+            }
+        }
+        (rows, w * channels * bits as usize / 8)
+    };
+    let mut rows_per_strip = (8192 / row_bytes).max(1);
+    if h / rows_per_strip > 32767 {
+        rows_per_strip = (h / 32768).max(1);
+    }
+
+    let file = || -> tiff::TiffResult<Vec<u8>> {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let mut tiff = tiff::encoder::TiffEncoder::new(&mut buf)?;
+        let mut dir = tiff.image_directory()?;
+        let (mut offsets, mut counts) = (Vec::new(), Vec::new());
+        for strip in rows.chunks(rows_per_strip * row_bytes) {
+            offsets.push(u32::try_from(dir.write_data(strip)?)?);
+            counts.push(u32::try_from(strip.len())?);
+        }
+        dir.write_tag(Tag::ImageWidth, px.width)?;
+        dir.write_tag(Tag::ImageLength, px.height)?;
+        dir.write_tag(Tag::BitsPerSample, &[bits as u16; 3][..channels])?;
+        dir.write_tag(Tag::Compression, CompressionMethod::None)?;
+        dir.write_tag(Tag::PhotometricInterpretation, photometric)?;
+        dir.write_tag(Tag::StripOffsets, &offsets[..])?;
+        dir.write_tag(Tag::SamplesPerPixel, channels as u16)?;
+        dir.write_tag(Tag::RowsPerStrip, u32::try_from(rows_per_strip)?)?;
+        dir.write_tag(Tag::StripByteCounts, &counts[..])?;
+        dir.write_tag(Tag::PlanarConfiguration, PlanarConfiguration::Chunky)?;
+        let uint = SampleFormat::Uint.to_u16();
+        dir.write_tag(Tag::SampleFormat, &[uint; 3][..channels])?;
+        dir.finish()?;
+        Ok(buf.into_inner())
+    };
+    file().map_err(|e| ADError::UnsupportedConversion(format!("Magick TIFF encode error: {e}")))
+}
+
 /// GraphicsMagick's `WritePNMImage` (pnm.c:1278): the raw forms at
 /// `depth`-bit big-endian samples (export.c:3331), and at Quality 0 the
 /// ASCII forms (pnm.c:1396-1425).
@@ -355,18 +435,9 @@ fn pnm_bytes(px: &Pixels, kind: Pnm, depth: u32, quality: u8) -> ADResult<Vec<u8
                 "NDFileMagick: no encoder for ASCII PBM (Quality 0)".into(),
             ));
         }
-        // 1 is black: a quantum above half of MaxRGB is white (export.c:666-689).
         Pnm::Pbm => {
             out.extend(format!("P4\n{w} {h}\n").bytes());
-            for row in px.gray().chunks(w as usize) {
-                for eight in row.chunks(8) {
-                    let black = eight
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, q)| **q <= u32::MAX / 2);
-                    out.push(black.fold(0, |byte, (i, _)| byte | 0x80 >> i));
-                }
-            }
+            out.extend(bilevel_rows(&px.gray(), w as usize, true));
         }
         Pnm::Pgm | Pnm::Ppm | Pnm::Any => {
             let gray = match kind {
@@ -1345,6 +1416,63 @@ mod tests {
         let color = decode(written_bytes(rgb(), "tga", 8, 100).unwrap());
         assert_eq!(color.color(), image::ColorType::Rgb8);
         assert_eq!(color.as_bytes(), [10, 200, 30, 255, 0, 0]);
+    }
+
+    /// A TIFF's bits per sample, photometric, compression and samples.
+    fn read_tiff(bytes: Vec<u8>) -> (Vec<u16>, u32, u32, Vec<u32>) {
+        use tiff::decoder::{Decoder, DecodingResult};
+        use tiff::tags::Tag;
+        let mut d = Decoder::new(std::io::Cursor::new(bytes)).unwrap();
+        let bits = d.get_tag_u16_vec(Tag::BitsPerSample).unwrap();
+        let photometric = d.get_tag_u32(Tag::PhotometricInterpretation).unwrap();
+        let compression = d.get_tag_u32(Tag::Compression).unwrap();
+        let samples = match d.read_image().unwrap() {
+            DecodingResult::U8(v) => v.into_iter().map(u32::from).collect(),
+            DecodingResult::U16(v) => v.into_iter().map(u32::from).collect(),
+            DecodingResult::U32(v) => v,
+            other => panic!("{other:?}"),
+        };
+        (bits, photometric, compression, samples)
+    }
+
+    /// GraphicsMagick writes TIFF samples of 8, 16 or 32 bits, and 1-bit
+    /// MINISBLACK for a mono frame at BitDepth 1, the template's start-up
+    /// value; an RGB frame stays at 8 there (tiff.c:4259-4283).
+    #[test]
+    fn tiff_samples_follow_bit_depth() {
+        use ad_core_rs::ndarray::NDDataBuffer;
+        let mono = || {
+            NDArray::with_data(
+                vec![NDDimension::new(2), NDDimension::new(2)],
+                NDDataBuffer::from_vec::<u16>(vec![0, 1000, 65535, 25700]),
+            )
+        };
+        let rgb = || rgb1_row(NDDataBuffer::from_vec::<u8>(vec![10, 200, 30, 255, 0, 0]));
+        let tif = |arr, bit_depth| read_tiff(written_bytes(arr, "tif", bit_depth, 100).unwrap());
+        let bilevel = NDArray::with_data(
+            vec![NDDimension::new(2), NDDimension::new(2)],
+            NDDataBuffer::from_vec::<u8>(vec![0, 127, 128, 255]),
+        );
+        // A row of two 1-bit samples, white above half the quantum range.
+        assert_eq!(tif(bilevel, 1), (vec![1], 1, 1, vec![0x00, 0xC0]));
+        assert_eq!(tif(mono(), 8), (vec![8], 1, 1, vec![0, 3, 255, 100]));
+        assert_eq!(
+            tif(mono(), 16),
+            (vec![16], 1, 1, vec![0, 1000, 65535, 25700])
+        );
+        assert_eq!(
+            tif(mono(), 32),
+            (
+                vec![32],
+                1,
+                1,
+                vec![0, 1000 * 65_537, u32::MAX, 25_700 * 65_537]
+            )
+        );
+        let rgb8 = vec![10, 200, 30, 255, 0, 0];
+        assert_eq!(tif(rgb(), 1), (vec![8; 3], 2, 1, rgb8.clone()));
+        let rgb32 = rgb8.iter().map(|v| v * 16_843_009).collect();
+        assert_eq!(tif(rgb(), 32), (vec![32; 3], 2, 1, rgb32));
     }
 
     /// The zlib stream of a PNG and the filter type of each of its rows.

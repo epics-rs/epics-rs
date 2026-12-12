@@ -28,6 +28,7 @@ use ad_core_rs::pixel_cast::PixelCast;
 use ad_core_rs::plugin::runtime::{NDPluginProcess, ProcessResult};
 use parking_lot::Mutex;
 use serde::Deserialize;
+use serde::de::{self, Deserializer, IgnoredAny, SeqAccess, Visitor};
 
 /// The correction mode for a bad pixel.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,26 +51,71 @@ pub struct BadPixel {
     pub mode: BadPixelMode,
 }
 
+/// A coordinate pair as C reads it, `j[0]` and `j[1]` each converted to
+/// `epicsInt64` (NDPluginBadPixel.cpp:265-282): a decimal truncates toward
+/// zero, an element past the second is never read.
+#[derive(Debug)]
+struct CPair([i64; 2]);
+
+impl<'de> Deserialize<'de> for CPair {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct CInt(i64);
+        impl<'de> Deserialize<'de> for CInt {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl Visitor<'_> for V {
+                    type Value = CInt;
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("a number")
+                    }
+                    fn visit_i64<E>(self, v: i64) -> Result<CInt, E> {
+                        Ok(CInt(v))
+                    }
+                    fn visit_u64<E>(self, v: u64) -> Result<CInt, E> {
+                        Ok(CInt(v as i64))
+                    }
+                    fn visit_f64<E>(self, v: f64) -> Result<CInt, E> {
+                        Ok(CInt(v as i64))
+                    }
+                }
+                d.deserialize_any(V)
+            }
+        }
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = CPair;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an array of two numbers")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<CPair, A::Error> {
+                let mut pair = [0; 2];
+                for (i, v) in pair.iter_mut().enumerate() {
+                    let CInt(n) = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(i, &self))?;
+                    *v = n;
+                }
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(CPair(pair))
+            }
+        }
+        d.deserialize_seq(V)
+    }
+}
+
 /// Raw JSON shape of a single bad-pixel entry, matching the C++
 /// `readBadPixelFile` schema. `Pixel` is required; exactly one of `Set` /
 /// `Replace` / `Median` selects the correction mode.
 #[derive(Debug, Deserialize)]
 struct BadPixelJson {
     #[serde(rename = "Pixel")]
-    pixel: [i64; 2],
+    pixel: CPair,
     #[serde(rename = "Set", default)]
     set: Option<f64>,
     #[serde(rename = "Replace", default)]
-    replace: Option<[i64; 2]>,
+    replace: Option<CPair>,
     #[serde(rename = "Median", default)]
-    median: Option<[i64; 2]>,
-}
-
-/// Container for deserializing the C++ bad-pixel file: `{"Bad pixels": [...]}`.
-#[derive(Debug, Deserialize)]
-struct BadPixelFileJson {
-    #[serde(rename = "Bad pixels")]
-    bad_pixels: Vec<BadPixelJson>,
+    median: Option<CPair>,
 }
 
 /// The bad pixel list, C's `std::set<badPixel>`: keyed and ordered by the
@@ -126,16 +172,32 @@ impl BadPixelProcessor {
     /// As in C++ `readBadPixelFile`, when multiple correction keys are present
     /// the precedence is Median, then Set, then Replace (the later key wins).
     /// An entry with no correction key defaults to `Set { value: 0.0 }`.
+    ///
+    /// Only the first JSON value is read, as C's `file >> j` stops there. A
+    /// file of `null`, an object without the key or with it null is an empty
+    /// list, as C's `j["Bad pixels"]` iterates nothing there
+    /// (NDPluginBadPixel.cpp:262-264).
     pub fn load_from_json(json_str: &str) -> Result<Vec<BadPixel>, serde_json::Error> {
-        let file: BadPixelFileJson = serde_json::from_str(json_str)?;
-        Ok(file
-            .bad_pixels
+        use serde_json::{Map, Value};
+        let root: Value = serde_json::Deserializer::from_str(json_str)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| serde_json::from_str(json_str))?;
+        let list = match root {
+            Value::Null => Value::Null,
+            root => serde_json::from_value::<Map<String, Value>>(root)?
+                .remove("Bad pixels")
+                .unwrap_or(Value::Null),
+        };
+        let list: Option<Vec<BadPixelJson>> = serde_json::from_value(list)?;
+        Ok(list
+            .unwrap_or_default()
             .into_iter()
             .map(|e| {
                 // C++ checks Median, then Set, then Replace; the last present
                 // key wins.
                 let mut mode = BadPixelMode::Set { value: 0.0 };
-                if let Some(m) = e.median {
+                if let Some(CPair(m)) = e.median {
                     mode = BadPixelMode::Median {
                         half_x: m[0],
                         half_y: m[1],
@@ -144,15 +206,15 @@ impl BadPixelProcessor {
                 if let Some(v) = e.set {
                     mode = BadPixelMode::Set { value: v };
                 }
-                if let Some(r) = e.replace {
+                if let Some(CPair(r)) = e.replace {
                     mode = BadPixelMode::Replace {
                         dx: r[0] as i32,
                         dy: r[1] as i32,
                     };
                 }
                 BadPixel {
-                    x: e.pixel[0],
-                    y: e.pixel[1],
+                    x: e.pixel.0[0],
+                    y: e.pixel.0[1],
                     mode,
                 }
             })
@@ -765,6 +827,45 @@ mod tests {
         let pixels = BadPixelProcessor::load_from_json(json).unwrap();
         assert_eq!(pixels.len(), 1);
         assert_eq!(pixels[0].mode, BadPixelMode::Set { value: 0.0 });
+    }
+
+    /// C's reader (NDPluginBadPixel.cpp:257-285) takes an empty or null
+    /// list as no pixels, truncates decimal coordinates, reads two elements
+    /// of a pair and stops after the first JSON value; it still refuses an
+    /// empty file, a pair short of two numbers and an entry without Pixel.
+    #[test]
+    fn load_from_json_accepts_what_c_reads() {
+        for empty in ["{}", r#"{"Bad pixels": null}"#, "null", "{} trailing"] {
+            assert_eq!(
+                BadPixelProcessor::load_from_json(empty).unwrap(),
+                [],
+                "{empty}"
+            );
+        }
+        let json = r#"{"Bad pixels": [{"Pixel": [1.9, -2.7], "Median": [1.0, 2, 3]}]} x"#;
+        assert_eq!(
+            BadPixelProcessor::load_from_json(json).unwrap(),
+            [BadPixel {
+                x: 1,
+                y: -2,
+                mode: BadPixelMode::Median {
+                    half_x: 1,
+                    half_y: 2
+                },
+            }]
+        );
+        for refused in [
+            "",
+            "[]",
+            r#"{"Bad pixels": [{"Pixel": [1]}]}"#,
+            r#"{"Bad pixels": [{"Pixel": [1, "a"]}]}"#,
+            r#"{"Bad pixels": [{"Set": 1}]}"#,
+        ] {
+            assert!(
+                BadPixelProcessor::load_from_json(refused).is_err(),
+                "{refused}"
+            );
+        }
     }
 
     #[test]

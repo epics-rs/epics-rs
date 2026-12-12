@@ -205,6 +205,7 @@ impl OpenExtraDims {
         Err(ADError::Reported {
             lines,
             message: format!("extending the dataset [{dataset}] failed"),
+            cause: None,
         })
     }
 }
@@ -2117,13 +2118,17 @@ impl Hdf5Writer {
         let loaded = if spec.is_empty() {
             Ok(Self::default_layout())
         } else if Hdf5Layout::is_inline(spec) || Path::new(spec).exists() {
-            Hdf5Layout::load(spec).map_err(|e| e.0)
+            Hdf5Layout::load(spec).map_err(|e| layout_failed(lines, &e.0, Some(&e.0)))
         } else {
             lines.push(
                 "NDFileHDF5createFileLayout Warning: specified XML file does not exist\n"
                     .to_owned(),
             );
-            Err("specified XML file does not exist".to_owned())
+            Err(layout_failed(
+                lines,
+                "specified XML file does not exist",
+                None,
+            ))
         };
         match loaded {
             Ok(layout) => {
@@ -2132,7 +2137,7 @@ impl Hdf5Writer {
             }
             Err(e) => {
                 self.layout = None;
-                Err(layout_failed(lines, &e))
+                Err(e)
             }
         }
     }
@@ -2161,6 +2166,7 @@ impl Hdf5Writer {
                         .to_owned(),
                 ],
                 "No detector datasets found",
+                None,
             ));
         }
         Ok(paths)
@@ -2178,6 +2184,7 @@ impl Hdf5Writer {
                 "NDFileHDF5::openFile ERROR Failed to create a new output file\n".to_owned(),
             ],
             message: format!("HDF5 create error: {e}"),
+            cause: Some(format!("HDF5 create error: {e}")),
         }
     }
 
@@ -2266,6 +2273,7 @@ impl Hdf5Writer {
                          attribute {name} in list. Aborting\n"
                     )],
                     message: format!("could not find position attribute {name}"),
+                    cause: None,
                 });
             };
             // C `getValue(NDAttrInt32)` leaves the -1 for a string.
@@ -2273,6 +2281,7 @@ impl Hdf5Writer {
             offsets[n - index] = u64::try_from(pos).map_err(|_| ADError::Reported {
                 lines: Vec::new(),
                 message: format!("position attribute {name} is {pos}"),
+                cause: Some(format!("position attribute {name} is {pos}")),
             })?;
         }
         Ok(Some(offsets))
@@ -4267,6 +4276,7 @@ impl Hdf5Writer {
                 ],
                 message: "Unable to write pre-compressed data - mismatched chunk definition"
                     .to_owned(),
+                cause: None,
             }));
         }
         let total_bytes =
@@ -4448,6 +4458,7 @@ impl Hdf5Writer {
                         name.unwrap_or_default()
                     )],
                     message: e.to_string(),
+                    cause: Some(e.to_string()),
                 })
             })?;
         }
@@ -4463,17 +4474,21 @@ impl Hdf5Writer {
     fn abort(&mut self, failure: ADError) -> ADError {
         let mut lines = failure.lines().to_vec();
         lines.push("NDFileHDF5::writeFile ERROR: could not write to dataset. Aborting\n".into());
-        self.close_failed(lines, failure.to_string())
+        self.close_failed(lines, &failure)
     }
 
     /// The close C makes after a frame's dataset step or its SWMR flush
     /// failed (NDFileHDF5.cpp:1543-1552, :1603-1613): `lines`, then one more
     /// if the file did not close cleanly, and the capture dropped.
-    fn close_failed(&mut self, mut lines: Vec<String>, message: String) -> ADError {
+    fn close_failed(&mut self, mut lines: Vec<String>, failure: &ADError) -> ADError {
         if self.end_file(Ending::Aborted).is_err() {
             lines.push("NDFileHDF5::writeFile ERROR: File did not close cleanly.\n".into());
         }
-        ADError::Aborted(Box::new(ADError::Reported { lines, message }))
+        ADError::Aborted(Box::new(ADError::Reported {
+            lines,
+            message: failure.to_string(),
+            cause: failure.unstated(),
+        }))
     }
 
     /// Write what the file holds at its end and release it, for a close and
@@ -5298,12 +5313,13 @@ fn write_swmr_const_dataset(
 
 /// C `openFile`'s refusal of a layout `createFileLayout` failed, after the
 /// lines that failure printed (NDFileHDF5.cpp:278-282).
-fn layout_failed(mut lines: Vec<String>, why: &str) -> ADError {
+fn layout_failed(mut lines: Vec<String>, why: &str, cause: Option<&str>) -> ADError {
     lines
         .push("NDFileHDF5::openFile ERROR Failed to create the specified file layout\n".to_owned());
     ADError::Reported {
         lines,
         message: format!("Failed to create the specified file layout: {why}"),
+        cause: cause.map(str::to_owned),
     }
 }
 
@@ -5553,12 +5569,14 @@ impl NDFileWriter for Hdf5Writer {
             Ok(_) => Err(ADError::Reported {
                 lines,
                 message: "Invalid number of frames to capture".into(),
+                cause: None,
             }),
             Err(fault) => {
                 lines.push(fault.line().to_owned());
                 Err(ADError::Reported {
                     lines,
                     message: fault.message().to_owned(),
+                    cause: None,
                 })
             }
         };
@@ -5632,7 +5650,7 @@ impl NDFileWriter for Hdf5Writer {
             Err(FrameError::Before(e)) => return Err(e),
             Err(FrameError::Dataset(e)) => return Err(self.abort(e)),
             Err(FrameError::Flush(e)) => {
-                return Err(self.close_failed(e.lines().to_vec(), e.to_string()));
+                return Err(self.close_failed(e.lines().to_vec(), &e));
             }
         }
         self.frame_count += 1;
@@ -11323,6 +11341,75 @@ mod tests {
                 configure(&mut w);
                 w.open_file(&path, multi, &uniform_frame(9)).unwrap_err();
                 assert_eq!(detector_data(&path), [7; 16], "{name} swmr={swmr}");
+            }
+        }
+    }
+
+    /// What NDPluginFile prints on stderr beside an open's refusal: nothing
+    /// where C's own line says why, the library's reason where C's library
+    /// prints its own.
+    #[test]
+    fn a_refused_open_leaves_unstated_only_what_its_lines_lack() {
+        let dir = tempfile::tempdir().unwrap();
+        let arr = NDArray::new(
+            vec![NDDimension::new(4), NDDimension::new(4)],
+            NDDataType::UInt16,
+        );
+        let cases: [(&str, &dyn Fn(&mut Hdf5Writer), PathBuf, Option<&str>); 5] = [
+            (
+                "num capture",
+                &|w| w.set_num_capture(-1),
+                dir.path().join("a.h5"),
+                None,
+            ),
+            (
+                "layout fault",
+                &|w| w.set_layout_filename("/nonexistent/layout.xml"),
+                dir.path().join("b.h5"),
+                None,
+            ),
+            (
+                "layout load",
+                &|w| w.set_layout_filename(r#"<?xml version="1.0"?><notalayout/>"#),
+                dir.path().join("c.h5"),
+                Some("Unable to create the Root tree!"),
+            ),
+            (
+                "chunk",
+                &|w| {
+                    w.set_num_capture(1);
+                    w.set_n_frames_chunks(2);
+                },
+                dir.path().join("d.h5"),
+                Some("unsupported conversion: HDF5 dataset error: chunk dimension 0"),
+            ),
+            (
+                "create",
+                &|_| {},
+                dir.path().join("missing").join("e.h5"),
+                Some("HDF5 create error: "),
+            ),
+        ];
+        for (name, configure, path, unstated) in cases {
+            let mut w = Hdf5Writer::new();
+            configure(&mut w);
+            let err = w
+                .open_file(
+                    &path,
+                    NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                    &arr,
+                )
+                .unwrap_err();
+            match unstated {
+                None => {
+                    assert_eq!(err.unstated(), None, "{name}");
+                    assert!(!err.lines().is_empty(), "{name}");
+                }
+                Some(why) => assert!(
+                    err.unstated().is_some_and(|u| u.starts_with(why)),
+                    "{name}: {:?}",
+                    err.unstated()
+                ),
             }
         }
     }

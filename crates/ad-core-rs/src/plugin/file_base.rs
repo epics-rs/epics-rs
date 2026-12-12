@@ -183,12 +183,30 @@ impl FileAttributes {
 /// asynError, the status C's base messages quote for a failed writer call.
 const WRITER_ERROR: i32 = 3;
 
-/// A writer call that failed under NDPluginFile's `base` step: the lines the
-/// writer printed, then C's own, with C's `message` for `NDFileWriteMessage`.
-fn base_failure(writer_lines: &[String], base: &str, message: String) -> ADError {
-    let mut lines = writer_lines.to_vec();
+/// What a writer call's error says that its lines do not, under
+/// NDPluginFile's `base` step, on stderr, where C's HDF5 and the other file
+/// libraries print theirs.
+fn print_writer_error(base: &str, e: &ADError) {
+    if let Some(reason) = e.unstated() {
+        let reason = format!("NDPluginFile::{base}: {reason}\n");
+        let _ = epics_libcom_rs::runtime::stdio::with_stderr(|w| w.write_all(reason.as_bytes()));
+    }
+}
+
+/// A failure under NDPluginFile's `base` step: the lines the writer printed,
+/// then C's own, with C's `message` for `NDFileWriteMessage`.
+fn base_failure(writer: Option<&ADError>, base: &str, message: String) -> ADError {
+    let mut lines = Vec::new();
+    if let Some(e) = writer {
+        print_writer_error(base, e);
+        lines.extend_from_slice(e.lines());
+    }
     lines.push(format!("NDPluginFile::{base} {message}\n"));
-    ADError::Reported { lines, message }
+    ADError::Reported {
+        lines,
+        message,
+        cause: None,
+    }
 }
 
 /// The writer's `openFile` as C `openFileBase` (NDPluginFile.cpp:62-73) or
@@ -205,7 +223,7 @@ fn open_file_base<W: NDFileWriter + ?Sized>(
             "Error opening file {}, status={WRITER_ERROR}",
             path.display()
         );
-        let failure = base_failure(e.lines(), base, message);
+        let failure = base_failure(Some(&e), base, message);
         if e.is_aborted() {
             ADError::Aborted(Box::new(failure))
         } else {
@@ -237,7 +255,7 @@ fn open_stream_file(
 fn write_file_base<W: NDFileWriter + ?Sized>(w: &mut W, array: &Arc<NDArray>) -> ADResult<()> {
     w.write_file(array).map_err(|e| {
         let message = format!("Error writing file, status={WRITER_ERROR}");
-        let failure = base_failure(e.lines(), "writeFileBase", message);
+        let failure = base_failure(Some(&e), "writeFileBase", message);
         if e.is_aborted() {
             ADError::Aborted(Box::new(failure))
         } else {
@@ -269,8 +287,11 @@ fn close_file_base<W: NDFileWriter + ?Sized>(
         (Err(_), Ok(())) => format!("Error closing file, status={WRITER_ERROR}"),
         (Ok(()), Ok(())) => return Ok(()),
     };
-    let writer_lines = closed.as_ref().err().map_or(&[][..], ADError::lines);
-    Err(base_failure(writer_lines, "closeFileBase", message))
+    Err(base_failure(
+        closed.as_ref().err(),
+        "closeFileBase",
+        message,
+    ))
 }
 
 /// Open `path` as the `base` step names it, run `body` against the open
@@ -319,11 +340,13 @@ pub(crate) fn read_file_base<W: NDFileWriter + ?Sized>(
     let read = |w: &mut W| {
         w.read_file(pool).map_err(|e| {
             let message = format!("Error  file {}, status={WRITER_ERROR}", path.display());
-            base_failure(e.lines(), BASE, message)
+            base_failure(Some(&e), BASE, message)
         })
     };
     let close = |w: &mut W| {
-        let _ = w.close_file();
+        if let Err(e) = w.close_file() {
+            print_writer_error(BASE, &e);
+        }
         Ok(())
     };
     with_open_file(
@@ -913,6 +936,7 @@ impl NDPluginFileBase {
                     return Err(ADError::Reported {
                         lines: valid.err().unwrap_or_default(),
                         message: "Invalid frame. Ignoring.".into(),
+                        cause: None,
                     });
                 };
                 handed_on(&array);
@@ -988,6 +1012,7 @@ impl NDPluginFileBase {
             let err = ADError::Reported {
                 lines: vec!["NDPluginFile::writeFileBase: ERROR, capture buffer is empty\n".into()],
                 message: "ERROR, no capture buffer present".into(),
+                cause: None,
             };
             return (Err(err), true);
         }
@@ -1228,6 +1253,7 @@ impl NDPluginFileBase {
                 "NDPluginFile::{caller}: ERROR, a stream file is open\n"
             )],
             message: "ERROR, a stream file is open".into(),
+            cause: None,
         })
     }
 

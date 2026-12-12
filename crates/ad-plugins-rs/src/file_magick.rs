@@ -13,7 +13,7 @@ use ad_core_rs::plugin::file_controller::{
 use ad_core_rs::plugin::runtime::{NDPluginProcess, ProcessResult};
 
 use image::codecs::png::{CompressionType as PngCompression, FilterType as PngFilter};
-use image::{DynamicImage, ImageEncoder, ImageFormat};
+use image::{DynamicImage, ImageFormat};
 use parking_lot::Mutex;
 
 /// GraphicsMagick `CompressionType` ordinals as used by C++ NDFileMagick.cpp:20
@@ -179,6 +179,28 @@ impl MagickWriter {
     }
 }
 
+/// The format GraphicsMagick's coder for `path`'s extension writes, among
+/// those this writer knows. The coders register these names (jpeg.c,
+/// png.c, bmp.c, gif.c, tga.c, tiff.c, pnm.c); the image crate's own table
+/// adds .jfif and .apng, which GraphicsMagick has no coder for.
+///
+/// The same coders also take BMP2/BMP3, GIF87, PNG8 to PNG00, BIGTIFF and
+/// PTIF, each a variant with its own header, palette depth, offsets or
+/// pyramid, none of them implemented here; these give `None`.
+fn magick_format(path: &Path) -> Option<ImageFormat> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => ImageFormat::Png,
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        "bmp" => ImageFormat::Bmp,
+        "gif" => ImageFormat::Gif,
+        "tga" | "icb" | "vda" | "vst" => ImageFormat::Tga,
+        "tif" | "tiff" => ImageFormat::Tiff,
+        "pbm" | "pgm" | "ppm" | "pam" | "pnm" => ImageFormat::Pnm,
+        _ => return None,
+    })
+}
+
 /// GraphicsMagick's quantum of each element: `ConstituteImage` scales the
 /// storage type NDFileMagick picks (NDFileMagick.cpp:47-67) onto
 /// 0..=MaxRGB (constitute.c:466-509), MaxRGB being `u32::MAX` at the
@@ -238,8 +260,17 @@ impl NDFileWriter for MagickWriter {
             .ok_or_else(|| ADError::UnsupportedConversion("no file open".into()))?;
         self.cfg.refresh();
 
-        // Determine format from extension, default to PNG
-        let format = ImageFormat::from_path(path).unwrap_or(ImageFormat::Png);
+        // GraphicsMagick picks the coder from the extension and writes
+        // dozens of formats; one this build has no encoder for is refused
+        // here, before anything reaches the disk.
+        let format = magick_format(path)
+            .filter(ImageFormat::writing_enabled)
+            .ok_or_else(|| {
+                ADError::UnsupportedConversion(format!(
+                    "NDFileMagick: no encoder for {}",
+                    path.display()
+                ))
+            })?;
         let depth = Self::sample_depth(format, self.cfg.bit_depth, array);
         let mut img = Self::array_to_image(array, depth)?;
         if format == ImageFormat::Gif {
@@ -253,17 +284,13 @@ impl NDFileWriter for MagickWriter {
             img = DynamicImage::ImageRgb8(img.to_rgb8());
         }
 
-        match format {
-            ImageFormat::Jpeg => {
-                // JPEG: use the quality setting.
-                let mut buf = Vec::new();
-                let encoder =
-                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, self.cfg.quality);
-                img.write_with_encoder(encoder).map_err(|e| {
-                    ADError::UnsupportedConversion(format!("Magick encode error: {e}"))
-                })?;
-                std::fs::write(path, &buf)?;
-            }
+        // Encoded whole before the file is created, so a failed encode
+        // leaves no file.
+        let mut buf = Vec::new();
+        let encoded = match format {
+            ImageFormat::Jpeg => img.write_with_encoder(
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, self.cfg.quality),
+            ),
             ImageFormat::Png => {
                 // PNG: map the GraphicsMagick compression type onto the PNG
                 // deflate compression level. Zip/BZip → best, None → uncompressed,
@@ -273,30 +300,18 @@ impl NDFileWriter for MagickWriter {
                     MagickCompression::Zip | MagickCompression::BZip => PngCompression::Best,
                     _ => PngCompression::default(),
                 };
-                let mut buf = Vec::new();
-                let encoder = image::codecs::png::PngEncoder::new_with_quality(
+                img.write_with_encoder(image::codecs::png::PngEncoder::new_with_quality(
                     &mut buf,
                     compression,
                     PngFilter::Adaptive,
-                );
-                let rgb = img.color();
-                encoder
-                    .write_image(img.as_bytes(), img.width(), img.height(), rgb.into())
-                    .map_err(|e| {
-                        ADError::UnsupportedConversion(format!("Magick PNG encode error: {e}"))
-                    })?;
-                std::fs::write(path, &buf)?;
+                ))
             }
-            _ => {
-                // Other formats: the `image` crate's high-level save() has no
-                // compression knob; GraphicsMagick's CompressionType does not
-                // map onto these codecs, so the compress-type param has no
-                // effect for them (matches `image` crate capability).
-                img.save(path).map_err(|e| {
-                    ADError::UnsupportedConversion(format!("Magick save error: {e}"))
-                })?;
-            }
-        }
+            // GraphicsMagick's CompressionType does not map onto these
+            // codecs' encoders, so the compress-type param has no effect.
+            _ => img.write_to(&mut std::io::Cursor::new(&mut buf), format),
+        };
+        encoded.map_err(|e| ADError::UnsupportedConversion(format!("Magick encode error: {e}")))?;
+        std::fs::write(path, &buf)?;
 
         Ok(())
     }
@@ -828,6 +843,54 @@ mod tests {
         let read = image::open(&path).unwrap().into_luma8().into_raw();
         std::fs::remove_file(&path).ok();
         assert_eq!(read, want);
+    }
+
+    /// GraphicsMagick writes FITS, PGM and the rest; this writer has no
+    /// encoder for them, so it refuses the frame and, as every refused
+    /// frame, leaves no file, never another format's bytes under the name.
+    #[test]
+    fn a_format_without_an_encoder_is_refused_and_leaves_no_file() {
+        for ext in ["fits", "pgm", "tga", "nosuch"] {
+            let arr = NDArray::new(
+                vec![NDDimension::new(4), NDDimension::new(4)],
+                NDDataType::UInt8,
+            );
+            let (path, written) = write_as(arr, ext, 8);
+            assert!(written.is_err(), "{ext}");
+            assert!(!path.exists(), "{ext}: {}", path.display());
+        }
+    }
+
+    /// GraphicsMagick registers JPEG, JPG and PNG but no JFIF or APNG
+    /// coder (jpeg.c, png.c), so C refuses the names the image crate maps
+    /// to JPEG and PNG.
+    #[test]
+    fn jfif_and_apng_are_refused() {
+        for (ext, refused) in [
+            ("jfif", true),
+            ("apng", true),
+            ("jpg", false),
+            ("JPEG", false),
+            ("png", false),
+        ] {
+            let arr = NDArray::new(
+                vec![NDDimension::new(4), NDDimension::new(4)],
+                NDDataType::UInt8,
+            );
+            let (path, written) = write_as(arr, ext, 8);
+            assert_eq!(written.is_err(), refused, "{ext}");
+            assert_eq!(path.exists(), !refused, "{ext}");
+        }
+    }
+
+    /// GraphicsMagick registers ICB, VDA and VST on the TGA writer itself
+    /// (tga.c:673-698), as it registers JPG and TIF on theirs.
+    #[test]
+    fn icb_vda_and_vst_name_the_tga_coder() {
+        for ext in ["icb", "vda", "VST"] {
+            let path = PathBuf::from(format!("frame.{ext}"));
+            assert_eq!(magick_format(&path), Some(ImageFormat::Tga), "{ext}");
+        }
     }
 
     #[test]

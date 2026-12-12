@@ -1046,16 +1046,36 @@ impl NDAttributeList {
         self.slots[..self.live].iter_mut().find(|a| a.name == name)
     }
 
+    /// C `NDAttributeList::add(pName, pDescription, dataType, pValue)`
+    /// (NDAttributeList.cpp:67-75): an attribute of the same name is
+    /// replaced where it stands.
     pub fn add(&mut self, attr: NDAttribute) {
         if let Some(existing) = self.find_mut(&attr.name) {
             *existing = attr;
-        } else if let Some(slot) = self.slots.get_mut(self.live) {
+        } else {
+            self.push(attr);
+        }
+    }
+
+    /// C `NDAttributeList::add(NDAttribute *)` (NDAttributeList.cpp:41-42):
+    /// an attribute of the same name is removed and `attr` goes last.
+    pub fn append(&mut self, attr: NDAttribute) {
+        if let Some(at) = self.attrs().iter().position(|a| a.name == attr.name) {
+            self.slots[at..self.live].rotate_left(1);
+            self.slots[self.live - 1] = attr;
+        } else {
+            self.push(attr);
+        }
+    }
+
+    /// Append `attr`, into a kept slot when there is one.
+    fn push(&mut self, attr: NDAttribute) {
+        if let Some(slot) = self.slots.get_mut(self.live) {
             *slot = attr;
-            self.live += 1;
         } else {
             self.slots.push(attr);
-            self.live += 1;
         }
+        self.live += 1;
     }
 
     /// Append a copy of `attr`, into a kept slot's storage when there is one.
@@ -1472,6 +1492,29 @@ mod tests {
         assert_eq!(names, ["Ccc", "Ddd"]);
         let reused: Vec<_> = list.iter().map(|a| a.name.as_ptr()).collect();
         assert_eq!(reused, ptrs);
+    }
+
+    /// NDAttributeList.cpp:41-42 against :67-71: the pointer form moves a
+    /// re-added name last, the value form keeps it in place.
+    #[test]
+    fn append_moves_a_re_added_name_last_and_add_keeps_its_place() {
+        let names = |list: &NDAttributeList| -> Vec<(String, NDAttrValue)> {
+            list.iter()
+                .map(|a| (a.name.clone(), a.value.clone()))
+                .collect()
+        };
+        let mut list = NDAttributeList::new();
+        for name in ["A", "B", "C"] {
+            list.add(named(name, NDAttrValue::Int32(0)));
+        }
+        list.add(named("A", NDAttrValue::Int32(1)));
+        let i = |name: &str, v| (name.to_string(), NDAttrValue::Int32(v));
+        assert_eq!(names(&list), [i("A", 1), i("B", 0), i("C", 0)]);
+        list.append(named("A", NDAttrValue::Int32(2)));
+        assert_eq!(names(&list), [i("B", 0), i("C", 0), i("A", 2)]);
+        list.append(named("D", NDAttrValue::Int32(3)));
+        assert_eq!(list.len(), 4);
+        assert_eq!(list.iter().last().unwrap().name, "D");
     }
 
     #[test]

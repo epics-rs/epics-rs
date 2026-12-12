@@ -424,7 +424,7 @@ fn attach_position(out: &mut NDArray, position: &HashMap<String, f64>) -> String
         current_pos.push('=');
         // `ostream << double` is `%g` (:159).
         let _ = write!(current_pos, "{}", CFloat(value).g());
-        out.attributes.add(NDAttribute::new_static(
+        out.attributes.append(NDAttribute::new_static(
             key.clone(),
             "Position of NDArray",
             NDAttrSource::Driver,
@@ -1731,6 +1731,38 @@ mod tests {
                 )]
             );
         }
+    }
+
+    /// NDPosPlugin.cpp:163 adds with `add(NDAttribute *)`
+    /// (NDAttributeList.cpp:41-42): a position named as an attribute the
+    /// frame carries replaces it and goes last.
+    #[test]
+    fn a_position_named_as_a_frame_attribute_goes_last() {
+        let proc = PosPluginProcessor::new(PosMode::Discard);
+        proc.load_positions(x_positions(1));
+        proc.start();
+        let mut array = make_array(1);
+        for name in ["X", "Z"] {
+            array.attributes.add(NDAttribute::new_static(
+                name,
+                "",
+                NDAttrSource::Driver,
+                NDAttrValue::Int32(7),
+            ));
+        }
+        let r = proc.process_array(&Arc::new(array), &NDArrayPool::new(1_000_000));
+        let names: Vec<_> = r.output_arrays[0]
+            .attributes
+            .iter()
+            .map(|a| (a.name.as_str(), a.value.clone()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("Z", NDAttrValue::Int32(7)),
+                ("X", NDAttrValue::Float64(0.0))
+            ]
+        );
     }
 
     #[test]

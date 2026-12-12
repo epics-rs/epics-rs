@@ -608,8 +608,8 @@ impl NDPluginProcess for PosPluginProcessor {
                 Ok(id) if s.expected_id < id => {
                     while s.expected_id < id && s.has_position() {
                         s.advance();
-                        s.expected_id += s.id_difference;
-                        s.missing_frames += 1;
+                        s.expected_id = s.expected_id.wrapping_add(s.id_difference);
+                        s.missing_frames = s.missing_frames.wrapping_add(1);
                     }
                     if !s.has_position() {
                         s.set_idle(&mut updates);
@@ -620,7 +620,7 @@ impl NDPluginProcess for PosPluginProcessor {
                 }
                 // :127-135
                 Ok(id) if s.expected_id > id => {
-                    s.duplicate_frames += 1;
+                    s.duplicate_frames = s.duplicate_frames.wrapping_add(1);
                     push_int(&mut updates, p.duplicate_frames, s.duplicate_frames);
                     skip = true;
                 }
@@ -647,7 +647,7 @@ impl NDPluginProcess for PosPluginProcessor {
                 // :181-194
                 s.advance();
                 s.push_cursor(&mut updates);
-                s.expected_id += s.id_difference;
+                s.expected_id = s.expected_id.wrapping_add(s.id_difference);
                 push_int(&mut updates, p.expected_id, s.expected_id);
             }
         }
@@ -1037,6 +1037,32 @@ mod tests {
             assert_eq!(posted(&r, 9), [2], "{mode:?}");
             assert_eq!(posted(&r, 5), [0], "{mode:?}");
         }
+    }
+
+    /// C's int counters wrap; a client can write IDDifference and the
+    /// frame counters up to i32::MAX.
+    #[test]
+    fn the_id_counters_wrap_as_c_ints_do() {
+        let proc = PosPluginProcessor::new(PosMode::Keep);
+        proc.load_positions(x_positions(3));
+        proc.start();
+        let pool = NDArrayPool::new(1_000_000);
+        let state = || proc.state.lock();
+        state().id_difference = i32::MAX;
+        proc.process_array(&Arc::new(make_array(1)), &pool);
+        assert_eq!(state().expected_id, i32::MIN);
+        *state() = PosPluginState {
+            missing_frames: i32::MAX,
+            duplicate_frames: i32::MAX,
+            positions: x_positions(3).into(),
+            running: true,
+            expected_id: 1,
+            ..PosPluginState::new(PosMode::Keep)
+        };
+        proc.process_array(&Arc::new(make_array(2)), &pool);
+        assert_eq!(proc.missing_frames(), i32::MIN);
+        proc.process_array(&Arc::new(make_array(0)), &pool);
+        assert_eq!(proc.duplicate_frames(), i32::MIN);
     }
 
     #[test]

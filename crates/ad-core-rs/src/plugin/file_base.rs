@@ -475,6 +475,11 @@ pub enum FlushStep<'a> {
         file_number: i32,
         full_file_name: Option<&'a [u8]>,
         file_path_exists: Option<bool>,
+        /// FileName and AutoIncrement once the frame's FilePluginFileName or
+        /// FilePluginFileNumber named its file (NDPluginFile.cpp:38-39,
+        /// :597-616).
+        file_name: Option<&'a [u8]>,
+        auto_increment: Option<bool>,
     },
 }
 
@@ -530,11 +535,35 @@ pub struct NDPluginFileBase {
     full_file_name: Vec<u8>,
     /// `full_file_name` was made by an open and is not posted yet.
     name_unposted: bool,
+    /// FileName and AutoIncrement set by a frame's attributes, not posted
+    /// yet.
+    attr_unposted: AttrSet,
     /// `NDFilePathExists` as the last `checkPath` left it; `None` until a
     /// non-empty FilePath is checked (asynNDArrayDriver.cpp:104).
     file_path_exists: Option<bool>,
     /// C `ndArrayInfoInit`: what `isFrameValid` compares a frame against.
     init_frame: Option<InitFrame>,
+}
+
+/// What a frame's FilePluginFileName and FilePluginFileNumber changed.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Renamed {
+    pub file_name: bool,
+    pub file_number: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct AttrSet {
+    file_name: bool,
+    auto_increment: bool,
+}
+
+/// FileName and AutoIncrement as a frame's attributes set them, for their
+/// owner to post.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AttrPost {
+    pub file_name: Option<Vec<u8>>,
+    pub auto_increment: Option<bool>,
 }
 
 /// What the base reads of its writer once, at [`NDPluginFileBase::set_writer`].
@@ -584,6 +613,7 @@ impl NDPluginFileBase {
             mode: NDFileMode::Single,
             full_file_name: Vec::new(),
             name_unposted: false,
+            attr_unposted: AttrSet::default(),
             file_path_exists: None,
             init_frame: None,
         }
@@ -725,6 +755,57 @@ impl NDPluginFileBase {
     /// open, not with every frame written into it.
     pub(crate) fn post_name(&mut self) -> Option<&[u8]> {
         std::mem::take(&mut self.name_unposted).then_some(self.full_file_name.as_slice())
+    }
+
+    /// C attrFileNameSet (NDPluginFile.cpp:581-620): name the next file from
+    /// `array`'s FilePluginFileName, if a string, and FilePluginFileNumber,
+    /// which turns AutoIncrement off whether or not it changes the number.
+    pub(crate) fn name_from_attributes(&mut self, array: &NDArray) -> Renamed {
+        let mut renamed = Renamed::default();
+        if let Some(name) = array
+            .attributes
+            .get("FilePluginFileName")
+            .and_then(|attr| attr.value.as_string_typed())
+        {
+            // C's Stream check compares without case and only over the
+            // attribute's length (NDPluginFile.cpp:550), so `scan` against
+            // FileName `scan2` keeps the open file; not copied.
+            if !name.is_empty() && name.as_bytes() != self.file_name {
+                self.file_name = name.as_bytes().to_vec();
+                renamed.file_name = true;
+                self.attr_unposted.file_name = true;
+            }
+        }
+        if let Some(num) = array
+            .attributes
+            .get("FilePluginFileNumber")
+            .and_then(|attr| attr.value.as_i64())
+        {
+            if std::mem::take(&mut self.auto_increment) {
+                self.attr_unposted.auto_increment = true;
+            }
+            let num = num as i32;
+            renamed.file_number = num != self.file_number;
+            self.file_number = num;
+        }
+        renamed
+    }
+
+    /// FileName and AutoIncrement as a frame's attributes left them, not
+    /// posted yet.
+    pub(crate) fn unposted_attr(&self) -> AttrPost {
+        let set = self.attr_unposted;
+        AttrPost {
+            file_name: set.file_name.then(|| self.file_name.clone()),
+            auto_increment: set.auto_increment.then_some(self.auto_increment),
+        }
+    }
+
+    /// [`unposted_attr`](Self::unposted_attr), once.
+    pub(crate) fn post_attr(&mut self) -> AttrPost {
+        let post = self.unposted_attr();
+        self.attr_unposted = AttrSet::default();
+        post
     }
 
     /// Store a FilePath write. The port's `writeOctet` has just checked it
@@ -1103,31 +1184,45 @@ impl NDPluginFileBase {
         let frames = std::mem::take(&mut base.capture_buffer);
         let mut left = base.num_captured;
         base.num_captured = 0;
-        let mut count_down =
-            |elapsed,
-             status: FrameStatus<'_>,
-             handed_on: Option<&Arc<NDArray>>,
-             (file_number, name, exists): (i32, Option<&[u8]>, Option<bool>)| {
-                left = left.saturating_sub(1);
-                posted(FlushStep::Frame {
-                    num_captured: left,
-                    elapsed,
-                    status,
-                    handed_on,
-                    file_number,
-                    full_file_name: name,
-                    file_path_exists: exists,
-                });
-            };
+        let mut count_down = |elapsed,
+                              status: FrameStatus<'_>,
+                              handed_on: Option<&Arc<NDArray>>,
+                              (file_number, name, exists): (i32, Option<&[u8]>, Option<bool>),
+                              attr: AttrPost| {
+            left = left.saturating_sub(1);
+            posted(FlushStep::Frame {
+                num_captured: left,
+                elapsed,
+                status,
+                handed_on,
+                file_number,
+                full_file_name: name,
+                file_path_exists: exists,
+                file_name: attr.file_name.as_deref(),
+                auto_increment: attr.auto_increment,
+            });
+        };
         let named = |base: &mut Self| (base.file_number, base.file_path_exists);
         if !lock.base().one_frame_per_file() {
             // Multi-array format: open once, write all, close once.
+            if let Some(first) = frames.first() {
+                // A file is named by the first frame written into it. C
+                // names it from pArrays[0], the newest frame, which a
+                // WriteFile after the capture may not have buffered, and only
+                // under a flag the first FilePluginFileName sets for good
+                // (NDPluginFile.cpp:38-39, :444, :590); its attrFileNameCheck
+                // then opens the file again at the last frame (:541-542) and
+                // reads a missing FilePluginFileNumber through NULL
+                // (:566-567). None of that is copied.
+                lock.base().name_from_attributes(first);
+            }
             let (write_path, final_path) = lock.base().write_path(out);
             let (number, exists) = named(lock.base());
             // Left unposted until a frame's post carries it: the writer's
             // attributes read it first, and a failed open posts it at the
             // callback's end.
             let mut name = lock.base().unposted_name().map(<[u8]>::to_vec);
+            let mut attr = Some(lock.base().unposted_attr());
             let mut frame_failed = false;
             let written = lock.io(|w| {
                 write_one_file(
@@ -1145,12 +1240,16 @@ impl NDPluginFileBase {
                             failed.map_or(FrameStatus::Untouched, FrameStatus::Failed),
                             frame,
                             (number, name.take().as_deref(), exists),
+                            attr.take().unwrap_or_default(),
                         )
                     },
                 )
             });
             if name.is_none() {
                 lock.base().post_name();
+            }
+            if attr.is_none() {
+                lock.base().post_attr();
             }
             let ok = written.is_ok();
             return (
@@ -1162,6 +1261,7 @@ impl NDPluginFileBase {
         let mut last = Ok(());
         for arr in &frames {
             let start = Instant::now();
+            lock.base().name_from_attributes(arr);
             let (write_path, final_path) = lock.base().write_path(arr);
             let (number, exists) = named(lock.base());
             let mut ran = false;
@@ -1180,11 +1280,13 @@ impl NDPluginFileBase {
             let status = written
                 .as_ref()
                 .map_or_else(FrameStatus::Failed, |()| FrameStatus::Ok);
+            let attr = lock.base().post_attr();
             count_down(
                 start.elapsed(),
                 status,
                 ran.then_some(arr),
                 (number, lock.base().post_name(), exists),
+                attr,
             );
             last = written;
         }

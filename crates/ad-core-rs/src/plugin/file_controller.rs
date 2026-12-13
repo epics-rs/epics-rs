@@ -220,46 +220,32 @@ impl<W: NDFileWriter> FilePluginController<W> {
         array: &NDArray,
         updates: &mut Vec<ParamUpdate>,
     ) -> bool {
-        let mut reopen = false;
-        // C `attrFileNameSet` guards on `attrDataType == NDAttrString` before
-        // touching NDFileName; a numeric FilePluginFileName attribute is ignored
-        // (the filename is not redefined to its decimal rendering).
-        if let Some(name) = array
-            .attributes
-            .get("FilePluginFileName")
-            .and_then(|attr| attr.value.as_string_typed())
-        {
-            if !name.is_empty() && name.as_bytes() != self.file_base.file_name {
-                self.file_base.file_name = name.as_bytes().to_vec();
-                reopen = true;
-                if let Some(idx) = self.params.file_name {
-                    updates.push(ParamUpdate::octet(idx, name));
-                }
-            }
+        let renamed = self.file_base.name_from_attributes(array);
+        self.push_attr_updates(updates);
+        if renamed.file_number {
+            updates.extend(
+                self.params
+                    .file_number
+                    .map(|r| ParamUpdate::int32(r, self.file_base.file_number)),
+            );
         }
-        if let Some(attr) = array.attributes.get("FilePluginFileNumber") {
-            if let Some(num) = attr.value.as_i64() {
-                let num = num as i32;
-                // C's attrFileNameSet, whether or not the number changes
-                // (NDPluginFile.cpp:613-616).
-                if self.file_base.auto_increment {
-                    self.file_base.auto_increment = false;
-                    updates.extend(self.params.auto_increment.map(|r| ParamUpdate::int32(r, 0)));
-                }
-                if num != self.file_base.file_number {
-                    self.file_base.file_number = num;
-                    reopen = true;
-                    if let Some(idx) = self.params.file_number {
-                        updates.push(ParamUpdate::Int32 {
-                            reason: idx,
-                            addr: 0,
-                            value: num,
-                        });
-                    }
-                }
-            }
-        }
-        reopen
+        renamed.file_name || renamed.file_number
+    }
+
+    /// FileName and AutoIncrement as a frame's attributes set them, once.
+    fn push_attr_updates(&mut self, updates: &mut Vec<ParamUpdate>) {
+        let attr = self.file_base.post_attr();
+        let p = self.params;
+        updates.extend(
+            p.file_name
+                .zip(attr.file_name)
+                .map(|(r, name)| ParamUpdate::octet(r, name)),
+        );
+        updates.extend(
+            p.auto_increment
+                .zip(attr.auto_increment)
+                .map(|(r, on)| ParamUpdate::int32(r, on as i32)),
+        );
     }
 
     /// C posts a nonzero `WriteFile`/`ReadFile` before its file I/O
@@ -438,6 +424,8 @@ impl<W: NDFileWriter> FilePluginController<W> {
                 file_number,
                 full_file_name,
                 file_path_exists,
+                file_name,
+                auto_increment,
             } => {
                 if let Some(frame) = frame {
                     if let Some(view) = &view {
@@ -464,6 +452,12 @@ impl<W: NDFileWriter> FilePluginController<W> {
                         array_counter.map(|(r, count)| ParamUpdate::int32(r, count)),
                         p.execution_time
                             .map(|r| ParamUpdate::float64(r, elapsed.as_secs_f64() * 1e3)),
+                        p.file_name
+                            .zip(file_name)
+                            .map(|(r, name)| ParamUpdate::octet(r, name.to_owned())),
+                        p.auto_increment
+                            .zip(auto_increment)
+                            .map(|(r, on)| ParamUpdate::int32(r, on as i32)),
                         p.file_number.map(|r| ParamUpdate::int32(r, file_number)),
                         p.full_file_name
                             .zip(full_file_name)
@@ -563,6 +557,8 @@ impl<W: NDFileWriter> FilePluginController<W> {
 
     /// FullFileName, if an open has made one since it was last posted.
     fn push_full_file_name_update(&mut self, updates: &mut Vec<ParamUpdate>) {
+        // With what named the file, if a flush posted no frame of it.
+        self.push_attr_updates(updates);
         let name = self.file_base.post_name();
         if let (Some(idx), Some(name)) = (self.params.full_file_name, name) {
             updates.push(ParamUpdate::octet(idx, name.to_owned()));
@@ -3314,6 +3310,80 @@ mod tests {
             c.process_array(&named, &mut ());
             assert_eq!(c.writer.lock().opened, [file]);
         }
+    }
+
+    /// A Capture file is named by the FilePluginFileName/FilePluginFileNumber
+    /// of the first frame written into it, a capture at a time: a capture
+    /// whose first frame names nothing uses the PVs, whatever a later frame
+    /// carries (NDPluginFile.cpp:38-39, :290, :581-620).
+    #[test]
+    fn a_capture_file_is_named_by_its_first_frame() {
+        let named = |id, name: &str| Arc::new(with_str_attr(array(id), "FilePluginFileName", name));
+        for (multi, files) in [
+            (true, &["a_0.h5", "a_1.h5"][..]),
+            (false, &["a_0.h5", "b_1.h5", "b_2.h5", "late_3.h5"][..]),
+        ] {
+            let mut c = port_with(MockWriter::new(multi), 0, NDFileMode::Capture as i32);
+            let file_name = c.params.file_name.unwrap();
+            c.file_base.file_name = b"pv".to_vec();
+            c.file_base.file_template = b"%s%s_%d.h5".to_vec();
+            c.file_base.auto_increment = true;
+            c.file_base.set_num_capture(2);
+            c.auto_save = true;
+            c.latest_array = Some(Arc::new(array(0)));
+            let mut posts = Vec::new();
+            capture_on(&mut c);
+            c.process_array(&named(1, "a"), &mut posts);
+            let r = c.process_array(&named(2, "b"), &mut posts);
+            posts.push(r.param_updates);
+            let names: Vec<_> = posts
+                .into_iter()
+                .flatten()
+                .filter_map(|u| match u {
+                    ParamUpdate::Octet { reason, value, .. } if reason == file_name => Some(value),
+                    _ => None,
+                })
+                .collect();
+            let expected: &[&[u8]] = if multi { &[b"a"] } else { &[b"a", b"b"] };
+            assert_eq!(names, expected, "multi {multi}");
+            capture_on(&mut c);
+            c.process_array(&Arc::new(array(3)), &mut ());
+            c.process_array(&named(4, "late"), &mut ());
+            assert_eq!(c.writer.lock().opened, files, "multi {multi}");
+        }
+
+        let mut c = write_port(0, NDFileMode::Capture as i32);
+        let auto = c.params.auto_increment.unwrap();
+        c.file_base.file_name = b"pv".to_vec();
+        c.file_base.file_template = b"%s%s_%d.h5".to_vec();
+        c.file_base.auto_increment = true;
+        c.file_base.set_num_capture(1);
+        c.auto_save = true;
+        c.latest_array = Some(Arc::new(array(0)));
+        capture_on(&mut c);
+        let mut posts = Vec::new();
+        let frame = with_i32_attr(array(1), "FilePluginFileNumber", 7);
+        let r = c.process_array(&Arc::new(frame), &mut posts);
+        posts.push(r.param_updates);
+        assert_eq!(c.writer.lock().opened, ["pv_7.h5"]);
+        assert!(!c.file_base.auto_increment);
+        let posted: Vec<_> = posts.into_iter().flatten().collect();
+        assert_eq!(int_update(&posted, auto), Some(0));
+
+        // A file that never opened posts no frame: its name goes out at the
+        // callback's end.
+        let mut c = write_port(0, NDFileMode::Capture as i32);
+        let file_name = c.params.file_name.unwrap();
+        c.file_base.set_num_capture(1);
+        c.auto_save = true;
+        c.latest_array = Some(Arc::new(array(0)));
+        capture_on(&mut c);
+        c.writer.lock().fail_open = true;
+        let r = c.process_array(&named(1, "a"), &mut ());
+        assert!(r.param_updates.iter().any(|u| matches!(
+            u,
+            ParamUpdate::Octet { reason, value, .. } if *reason == file_name && value == b"a"
+        )));
     }
 
     /// C latches LazyOpen at every Capture=1 write, before doCapture can

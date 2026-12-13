@@ -274,6 +274,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-ca-rs",
+        "tests/integration/a_char_put_into_a_long_string_val_stores_its_decimal.rs",
+    ),
+    (
+        "epics-ca-rs",
         "tests/integration/a_loopback_interface_binds_two_responder_sockets.rs",
     ),
     (

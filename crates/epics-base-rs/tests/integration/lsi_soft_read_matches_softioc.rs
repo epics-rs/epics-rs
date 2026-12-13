@@ -197,7 +197,7 @@ record(lso, "O20") { field(SIZV, "20") field(OMSL, "closed_loop") field(DOL, "S6
     for (rec, n) in [("S60", 60), ("S39", 39), ("S40", 40)] {
         db.put_record_field_from_ca(
             rec,
-            "VAL",
+            "VAL$",
             EpicsValue::CharArray((&x.as_bytes()[..n]).into()),
         )
         .await
@@ -236,7 +236,7 @@ record(lsi, "L4") { field(SIZV, "80") field(INP, "W") }
         .await
         .unwrap()
         .0;
-    db.put_record_field_from_ca("W", "VAL", EpicsValue::CharArray(X.as_bytes().into()))
+    db.put_record_field_from_ca("W", "VAL$", EpicsValue::CharArray(X.as_bytes().into()))
         .await
         .unwrap();
     process(&db, "L4").await;

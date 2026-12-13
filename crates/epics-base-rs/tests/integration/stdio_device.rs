@@ -95,10 +95,10 @@ async fn stdio_lso_prints_char_array_val_to_errlog() {
         .unwrap();
 
     // lso VAL is a long-string char array; the db loader parses
-    // `field(VAL,"text")` as a scalar DBF_CHAR, so set VAL through the runtime
-    // put path (which accepts a `CharArray`) rather than a static db field.
+    // `field(VAL,"text")` as a scalar DBF_CHAR, so set VAL through its `$`
+    // address, the one that takes the whole char array.
     db.put_pv_no_process(
-        "LSO_ERR.VAL",
+        "LSO_ERR.VAL$",
         EpicsValue::CharArray(b"lso to errlog".to_vec().into()),
     )
     .await

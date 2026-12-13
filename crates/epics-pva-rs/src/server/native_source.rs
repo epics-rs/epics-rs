@@ -9084,7 +9084,7 @@ ASG(PLAIN) {
             .unwrap();
         db.put_record_field_from_ca_no_notify(
             "LS:G",
-            "VAL",
+            "VAL$",
             EpicsValue::CharArray(
                 b"a string past forty characters, served whole\0"
                     .to_vec()

@@ -1413,7 +1413,7 @@ fn dbput_request_unnamed(
     at: &crate::server::record::record_instance::PutAddr,
     value: EpicsValue,
 ) -> CaResult<PutRequest> {
-    let shape = crate::server::record::StoredShape::of(record, field);
+    let shape = crate::server::record::StoredShape::put_at(record, field, at.field().char_view());
     // C `no_elements` for this destination: the count the ARRAY arm clamps to.
     let dest_is_array = shape.is_array();
     if value.is_empty_array() {

@@ -1333,4 +1333,60 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(text, b"T h u REC new=2.5 old=1");
     }
+
+    /// `dbPutField(pcaPutLogPV, DBR_CHAR, msg, len+1)` (`caPutLogTask.c:358`)
+    /// into an lso VAL, which `cvt_dbaddr` makes a one-element `DBF_STRING`
+    /// (`lsoRecord.c:183-186`): `dbPut` clamps the request to that element and
+    /// `putCharString` stores the line's first char as its decimal.
+    #[epics_base_rs::epics_test]
+    async fn a_long_string_log_pv_stores_the_first_chars_decimal() {
+        if own_process::rerun_with_env(&[("EPICS_AS_PUT_LOG_PV", Some("CPL:LSO"))]) {
+            return;
+        }
+        use epics_base_rs::server::access_security::parse_acf;
+
+        let clients: &'static Clients = Box::leak(Box::new(Clients::new()));
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                r#"record(lso, "CPL:LSO") { field(SIZV, "128") }"#,
+                &Default::default(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.acf().store(Some(Arc::new(
+            parse_acf("ASG(DEFAULT) { RULE(1, WRITE, TRAPWRITE) }").unwrap(),
+        )));
+        let task = Arc::new(Task::new(clients));
+        let starter = Arc::clone(&task);
+        let db2 = db.clone();
+        let status = std::thread::spawn(move || starter.start(CA_PUT_LOG_ALL, 0.01, &db2))
+            .join()
+            .unwrap();
+        assert_eq!(status, CA_PUT_LOG_SUCCESS);
+        task.set_time_fmt(Some(b"T"));
+        task.send(put("REC", DbfCode::Double, double(1.0), double(2.5)));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while db.get_pv("CPL:LSO.LEN").unwrap() == EpicsValue::ULong(0) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the log PV was never written"
+            );
+            std::thread::yield_now();
+        }
+
+        let stopper = Arc::clone(&task);
+        std::thread::spawn(move || stopper.stop()).join().unwrap();
+        assert_eq!(
+            (
+                db.get_pv("CPL:LSO").unwrap(),
+                db.get_pv("CPL:LSO.LEN").unwrap()
+            ),
+            (
+                EpicsValue::CharArray(b"84\0".to_vec().into()),
+                EpicsValue::ULong(3)
+            )
+        );
+    }
 }

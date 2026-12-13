@@ -7151,30 +7151,16 @@ pub fn put_value_in_field_shape<R: Record + ?Sized>(
     field: &str,
     value: EpicsValue,
 ) -> EpicsValue {
-    put_value_in_shape(record, field, StoredShape::of(record, field), value)
+    put_value_in_shape(StoredShape::put_at(record, field, false), value)
 }
 
 /// [`put_value_in_field_shape`] against a destination already read.
-fn put_value_in_shape<R: Record + ?Sized>(
-    record: &R,
-    field: &str,
-    shape: StoredShape,
-    value: EpicsValue,
-) -> EpicsValue {
+fn put_value_in_shape(shape: StoredShape, value: EpicsValue) -> EpicsValue {
     match (shape.is_array, value.is_array()) {
         // C's SCALAR arm: the clamp at `:1360` leaves one element.
         (false, true) => value.first_element().unwrap_or(value),
-        // C's ARRAY arm at `nRequest == 1` — except into a long-string field.
-        // C's `cvt_dbaddr` re-types those five to `DBF_STRING`
-        // (`lsiRecord.c:127-134`), so their conversion row is
-        // `putStringString`, a byte copy of the text, and the record's put
-        // takes the `String` itself as that `DBR_STRING` put (all five store
-        // their `LEN` elements as a `CharArray`). Wrapping a `String` request
-        // into a one-element `StringArray` hands that row an array and the
-        // record a variant no `put_field` arm takes.
-        (true, false) if !record.field_is_long_string(field) => {
-            one_element_buffer(&value).unwrap_or(value)
-        }
+        // C's ARRAY arm at `nRequest == 1`.
+        (true, false) => one_element_buffer(&value).unwrap_or(value),
         _ => value,
     }
 }
@@ -7223,6 +7209,20 @@ pub(crate) struct StoredShape {
 }
 
 impl StoredShape {
+    /// The destination `dbPut` converts to through an address of `field`,
+    /// `$` or not. A long-string field stores its characters, but every
+    /// address of it except `$` is `cvt_dbaddr`'s one-element `DBF_STRING`
+    /// (`lsoRecord.c:183-186`, `lsiRecord.c:141-144`, `printfRecord.c:417-420`).
+    pub(crate) fn put_at<R: Record + ?Sized>(record: &R, field: &str, char_view: bool) -> Self {
+        if !char_view && record.field_is_long_string(field) {
+            return StoredShape {
+                ty: Some(DbFieldType::String),
+                is_array: false,
+            };
+        }
+        Self::of(record, field)
+    }
+
     pub(crate) fn of<R: Record + ?Sized>(record: &R, field: &str) -> Self {
         let current = record.get_field(field);
         StoredShape {
@@ -7266,7 +7266,7 @@ pub fn dbput_coerce_value<R: Record + ?Sized>(
     target: DbFieldType,
     value: EpicsValue,
 ) -> CaResult<Converted> {
-    let shape = StoredShape::of(record, field);
+    let shape = StoredShape::put_at(record, field, false);
     dbput_coerce_value_in(
         record,
         field,
@@ -7295,7 +7295,7 @@ pub(crate) fn dbput_coerce_value_in<R: Record + ?Sized>(
         multi_request: value.count() > 1,
         dbaddr,
     };
-    let value = put_value_in_shape(record, field, shape, value);
+    let value = put_value_in_shape(shape, value);
     coerce_put_value_in_row(record, field, target, value, row)
 }
 

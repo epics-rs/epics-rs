@@ -329,8 +329,8 @@ impl LogClient {
         if let Some(&listener) = self.errlog_listener.get() {
             match path {
                 ExitPath::List => {
-                    crate::runtime::log::errlog_flush();
-                    crate::runtime::log::errlog_remove_listener(listener);
+                    crate::runtime::log::errlog_flush_until(until);
+                    crate::runtime::log::errlog_remove_listener_until(listener, until);
                 }
                 #[cfg(unix)]
                 ExitPath::Process => crate::runtime::log::errlog_exit_handler(),
@@ -1401,6 +1401,99 @@ mod tests {
             stdout.contains("SHOWN log client: connected to")
                 && stdout.contains("prefix is \"pre \""),
             "{stdout}"
+        );
+    }
+
+    /// iocLog's client, logging to a server of the child's own.
+    #[cfg(all(unix, not(target_os = "rtems")))]
+    fn ioc_log_to_a_server() -> std::net::TcpStream {
+        let server = TcpListener::bind("127.0.0.1:0").expect("log server");
+        let port = server.local_addr().expect("addr").port();
+        // SAFETY: the child sets its environment before any thread reads it.
+        unsafe {
+            std::env::set_var("EPICS_IOC_LOG_INET", "127.0.0.1");
+            std::env::set_var("EPICS_IOC_LOG_PORT", port.to_string());
+        }
+        set_ioc_log_disable(false);
+        ioc_log_init().expect("the client must start");
+        accept_within(&server, fact_budget::FACT_BUDGET)
+    }
+
+    /// An exit run from an errlog listener, on the errlog worker, tears
+    /// iocLog's client down without waiting for that worker's next pass.
+    #[cfg(all(unix, not(target_os = "rtems")))]
+    #[test]
+    #[serial(ioc_log)]
+    fn an_exit_run_on_the_errlog_worker_tears_down_without_waiting_on_itself() {
+        const TEST: &str = "runtime::log_client::tests::an_exit_run_on_the_errlog_worker_tears_down_without_waiting_on_itself";
+        let Some(child) = exiting_child(TEST, &[]) else {
+            let _peer = ioc_log_to_a_server();
+            crate::runtime::log::errlog_add_listener(|m| {
+                if m.contains("tear down") {
+                    crate::runtime::exit::call_at_exits();
+                    println!("TORN");
+                    // SAFETY: ends the child once the exit run returned.
+                    unsafe { libc::_exit(0) };
+                }
+            });
+            crate::runtime::log::errlog_printf("tear down\n");
+            loop {
+                std::thread::park();
+            }
+        };
+        let out = exit_of(child);
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("TORN"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A listener that never returns holds the teardown's errlog drain only
+    /// until the teardown's deadline.
+    #[cfg(all(unix, not(target_os = "rtems")))]
+    #[test]
+    #[serial(ioc_log)]
+    fn a_stuck_errlog_listener_holds_the_teardown_for_its_deadline_only() {
+        const TEST: &str = "runtime::log_client::tests::a_stuck_errlog_listener_holds_the_teardown_for_its_deadline_only";
+        let Some(child) = exiting_child(TEST, &[]) else {
+            let _peer = ioc_log_to_a_server();
+            let entered = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&entered);
+            crate::runtime::log::errlog_add_listener(move |m| {
+                if m.contains("hold") {
+                    flag.store(true, Ordering::SeqCst);
+                    loop {
+                        std::thread::park();
+                    }
+                }
+            });
+            crate::runtime::log::errlog_printf("hold\n");
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while !entered.load(Ordering::SeqCst) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the listener never ran"
+                );
+                std::thread::yield_now();
+            }
+            let began = std::time::Instant::now();
+            crate::runtime::exit::call_at_exits();
+            println!("TORN {}", began.elapsed().as_millis());
+            // SAFETY: ends the child with its errlog worker held.
+            unsafe { libc::_exit(0) };
+        };
+        let out = exit_of(child);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let took = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("TORN "))
+            .and_then(|ms| ms.parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or_else(|| panic!("{stdout}{}", String::from_utf8_lossy(&out.stderr)));
+        assert!(
+            took < EXIT_DEADLINE + EXIT_DEADLINE / 2,
+            "the exit run took {took:?}"
         );
     }
 

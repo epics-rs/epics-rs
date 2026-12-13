@@ -959,6 +959,11 @@ mod tests {
                 let mut peer = accept_within(&server, Duration::from_secs(10));
                 peer.set_read_timeout(Some(Duration::from_secs(5)))
                     .expect("read timeout");
+                let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+                while ioc_log_client().is_none_or(|c| lock(&c.state).conn.is_none()) {
+                    assert!(std::time::Instant::now() < deadline, "never connected");
+                    std::thread::yield_now();
+                }
 
                 crate::runtime::log::errlog_printf("bind failed\n");
                 crate::runtime::log::errlog_flush();
@@ -1013,6 +1018,11 @@ mod tests {
                 let mut peer = accept_within(&server, Duration::from_secs(10));
                 peer.set_read_timeout(Some(Duration::from_millis(100)))
                     .expect("read timeout");
+                let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+                while ioc_log_client().is_none_or(|c| lock(&c.state).conn.is_none()) {
+                    assert!(std::time::Instant::now() < deadline, "never connected");
+                    std::thread::yield_now();
+                }
 
                 crate::runtime::log::errlog_printf_bytes(&[b"rd a\xffb\n"]);
                 crate::runtime::log::errlog_flush();
@@ -2052,6 +2062,11 @@ mod tests {
                 let mut peer = accept_within(&server, Duration::from_secs(10));
                 peer.set_read_timeout(Some(Duration::from_millis(300)))
                     .expect("read timeout");
+                let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+                while ioc_log_client().is_none_or(|c| lock(&c.state).conn.is_none()) {
+                    assert!(std::time::Instant::now() < deadline, "never connected");
+                    std::thread::yield_now();
+                }
 
                 set_ioc_log_disable(true);
                 crate::runtime::log::errlog_printf("suppressed\n");

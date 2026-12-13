@@ -1064,8 +1064,16 @@ fn start_capture<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
         && !c.file_base.lazy_open
         && !c.file_base.one_frame_per_file()
     {
-        // B9: eager open — needs a frame to know the layout.
-        if let Some(array) = c.latest_array.clone() {
+        // B9: eager open — needs a frame to know the layout, and one that
+        // does not name the file, as C leaves that to the first frame
+        // (NDPluginFile.cpp:442-445, :478). C asks only of FilePluginFileName,
+        // but the first frame renames on FilePluginFileNumber as well.
+        let unnamed = c.latest_array.clone().filter(|a| {
+            ["FilePluginFileName", "FilePluginFileNumber"]
+                .iter()
+                .all(|name| a.attributes.get(name).is_none())
+        });
+        if let Some(array) = unnamed {
             let opened = NDPluginFileBase::open_stream_io(&mut PortIo::new(port), &array);
             let c = port.controller();
             c.push_create_file_name_updates(updates);
@@ -3276,6 +3284,35 @@ mod tests {
             c.process_array(&frame(), &mut ());
             assert_eq!(c.writer.lock().opens, 1, "number {number}");
             assert_eq!(c.file_base.file_number, number, "number {number}");
+        }
+    }
+
+    /// A Stream start whose frame names the file, by FilePluginFileName or
+    /// FilePluginFileNumber, opens nothing: the first frame renames it, so
+    /// C leaves the open to that frame (NDPluginFile.cpp:442-445, :478) and
+    /// no file is made under the name or number the attribute replaces.
+    #[test]
+    fn a_stream_start_named_by_its_frame_opens_no_file() {
+        for (named, file) in [
+            (
+                with_str_attr(array(1), "FilePluginFileName", "attr"),
+                "attr_0.h5",
+            ),
+            (
+                with_i32_attr(array(1), "FilePluginFileNumber", 7),
+                "pv_7.h5",
+            ),
+        ] {
+            let named = Arc::new(named);
+            let mut c = write_port(0, NDFileMode::Stream as i32);
+            c.file_base.file_name = b"pv".to_vec();
+            c.file_base.file_template = b"%s%s_%d.h5".to_vec();
+            c.file_base.set_num_capture(10);
+            c.latest_array = Some(Arc::clone(&named));
+            capture_on(&mut c);
+            assert_eq!(c.writer.lock().opens, 0, "{file}");
+            c.process_array(&named, &mut ());
+            assert_eq!(c.writer.lock().opened, [file]);
         }
     }
 

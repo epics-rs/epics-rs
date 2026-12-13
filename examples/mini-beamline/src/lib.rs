@@ -10,3 +10,5 @@ pub mod moving_dot;
 pub mod physics;
 pub mod point_detector;
 pub mod random_waveform;
+#[cfg(feature = "ioc")]
+pub mod sequencer;

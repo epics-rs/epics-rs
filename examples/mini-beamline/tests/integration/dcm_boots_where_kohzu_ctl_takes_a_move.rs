@@ -174,3 +174,54 @@ async fn the_dcm_takes_an_energy_move_after_boot() {
     assert_eq!(outcome, RunOutcome::Served);
     seen.lock().take().unwrap().unwrap();
 }
+
+fn auto_at_8_kev(db: &PvDatabase) -> Result<(), String> {
+    let mode = value(db, "KohzuModeBO").to_f64();
+    match mode {
+        Some(1.0) => at_8_kev(db),
+        _ => Err(format!("KohzuModeBO {mode:?}")),
+    }
+}
+
+/// A client that puts Auto and then an energy as soon as the shell is up
+/// sees the DCM move there.
+#[epics_base_rs::epics_test]
+async fn auto_and_an_energy_put_at_the_prompt_move_the_dcm() {
+    let (motor_name, motor_factory) = motor_rs::motor_record_factory();
+    epics_base_rs::runtime::env::set_default_path(
+        "OPTICS",
+        optics_rs::OPTICS_DB_DIR.trim_end_matches("/db"),
+    );
+    let motors = SimMotorHolder::new();
+    let polling = motors.clone();
+    let mut app = IocApplication::new()
+        .port(0)
+        .register_record_type(motor_name, move || motor_factory())
+        .register_record_type("busy", || Box::new(BusyRecord::default()))
+        .register_dynamic_device_support(
+            &motor_rs::devices::devices(),
+            motor_rs::devices::device_support_factory(),
+        )
+        .register_startup_command(motors.sim_motor_create_command())
+        .register_after_init(move || polling.start_all_polling());
+    app = mini_beamline::sequencer::register_seq_start(app);
+    for line in dcm_lines() {
+        app = app.startup_line(&line);
+    }
+    let seen = Arc::new(Mutex::new(None));
+    let runner_seen = seen.clone();
+    // The runner starts where iocRun starts the servers, after the
+    // after-init hooks, as the shell does.
+    let outcome = app
+        .run_outcome(move |config| async move {
+            let db = config.db;
+            put(&db, "KohzuModeBO", 1.0).await;
+            put(&db, "BraggEAO", 8.0).await;
+            *runner_seen.lock() = Some(eventually(&db, auto_at_8_kev).await);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome, RunOutcome::Served);
+    seen.lock().take().unwrap().unwrap();
+}

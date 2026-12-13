@@ -64,8 +64,9 @@ Simulates a Kohzu-style double-crystal monochromator with optics' `kohzuCtl.st`,
 
 `kohzuCtl` refuses a theta, Y or Z readback of 0, so `st.cmd` starts the
 motors at theta 15 deg and the matching Y and Z. The program finishes its init
-in Manual (`mini:KohzuSeqMsg1SI` reads "y offset changed to 17.500000", a few
-seconds after boot). In Manual an energy setpoint waits for Move
+in Manual (`mini:KohzuSeqMsg1SI` reads "y offset changed to 17.500000"), and
+the IOC starts its servers and shell only once it waits for a command. In
+Manual an energy setpoint waits for Move
 (`mini:KohzuPutBO`); switch to Auto and the program calculates the Bragg angle
 and drives the motors on each setpoint:
 
@@ -456,8 +457,8 @@ The CA server port can be changed with the `EPICS_CA_SERVER_PORT` environment va
 ### Verify
 
 ```bash
-# Once kohzuCtl's init has set Manual, a few seconds after boot, Auto mode
-# (in Manual an energy setpoint waits for mini:KohzuPutBO)
+# kohzuCtl boots in Manual, where an energy setpoint waits for
+# mini:KohzuPutBO; Auto mode
 caput mini:KohzuModeBO 1
 
 # Set DCM energy and watch the theta motor move

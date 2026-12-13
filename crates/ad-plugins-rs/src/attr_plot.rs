@@ -210,6 +210,16 @@ impl AttrPlotState {
         Ok(())
     }
 
+    /// The `DataSelect` C's `callback_selected` posts for a block: its
+    /// selection, or NONE for one it cannot bind (NDPluginAttrPlot.cpp:235-236).
+    fn posted_select(&self, block: usize) -> i32 {
+        match self.data_selections[block] {
+            sel @ ATTRPLOT_UID_INDEX => sel,
+            sel if sel >= 0 && (sel as usize) < self.attributes.len() => sel,
+            _ => ATTRPLOT_NONE_INDEX,
+        }
+    }
+
     /// The `DataLabel` text for a block, derived from its `DataSelect`.
     fn data_label(&self, block: usize) -> String {
         match self.data_selections.get(block).copied() {
@@ -378,7 +388,7 @@ impl AttrPlotState {
                 updates.push(ParamUpdate::int32_addr(
                     select,
                     block as i32,
-                    self.data_selections[block],
+                    self.posted_select(block),
                 ));
             }
         }
@@ -408,7 +418,7 @@ impl AttrPlotState {
                 updates.push(ParamUpdate::int32_addr(
                     select,
                     addr,
-                    self.data_selections[block],
+                    self.posted_select(block),
                 ));
             }
             updates.push(ParamUpdate::callbacks(addr));
@@ -607,6 +617,52 @@ mod tests {
             .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("the next one");
         assert!(second - first >= ATTRPLOT_DATA_EXPOSURE_PERIOD.get());
+    }
+
+    /// C `callback_selected` posts NONE for a selection it cannot bind
+    /// (NDPluginAttrPlot.cpp:235-236): -5, and 0 before any attribute, read
+    /// back -2, from the write and from a frame.
+    #[test]
+    fn an_unbindable_selection_reads_back_none() {
+        let claim = asyn_rs::asyn_record::claim_port("ATTRPLOT_RBV").unwrap();
+        let (handle, _jh) = ad_core_rs::plugin::runtime::create_plugin_runtime(
+            &claim,
+            AttrPlotProcessor::new(2, 10, 2),
+            1_000_000,
+            1,
+            0,
+            "",
+            std::sync::Arc::new(ad_core_rs::plugin::wiring::WiringRegistry::new()),
+            ad_core_rs::plugin::runtime::DEFAULT_PLUGIN_THREADS,
+        );
+        let h = handle.port_runtime().port_handle().clone();
+        let select = h
+            .drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new("AP_DataSelect", 0))
+            .unwrap()
+            .reason;
+        h.write_int32_blocking(select, 0, 0).unwrap();
+        assert_eq!(
+            h.read_int32_blocking(select, 0).unwrap(),
+            ATTRPLOT_NONE_INDEX
+        );
+
+        h.write_int32_blocking(handle.plugin_params.enable_callbacks, 0, 1)
+            .unwrap();
+        crate::test_util::publish(&handle, &make_array_with_attrs(1, &[("Temp", 1.0)]));
+        assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+        h.write_int32_blocking(select, 1, -5).unwrap();
+        assert_eq!(
+            h.read_int32_blocking(select, 1).unwrap(),
+            ATTRPLOT_NONE_INDEX
+        );
+        h.write_int32_blocking(select, 1, 0).unwrap();
+        h.write_int32_blocking(select, 1, -5).unwrap();
+        crate::test_util::publish(&handle, &make_array_with_attrs(2, &[("Temp", 2.0)]));
+        assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+        assert_eq!(
+            h.read_int32_blocking(select, 1).unwrap(),
+            ATTRPLOT_NONE_INDEX
+        );
     }
 
     /// C checks a selection and applies it under the port lock a frame also

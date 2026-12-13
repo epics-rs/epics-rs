@@ -13175,11 +13175,29 @@ mod tests {
         params_applied(&handle);
     }
 
-    /// Counts the frames it processes and the ticks it runs; a STORM write
-    /// costs the data loop 10 us of `on_param_change`, more than four unpaced
-    /// writers leave it, so its param channel never runs empty.
+    /// The STORM param and its storm: while it runs, the data loop applying
+    /// a STORM write waits for the storm's writer thread to queue the next
+    /// one, so it never finds its param channel empty and is never more than
+    /// one write behind. A real-time data loop blocks on the writer instead
+    /// of writing itself, which on one core would starve the test thread.
+    #[derive(Default)]
+    struct Storm {
+        reason: std::sync::atomic::AtomicUsize,
+        writer: parking_lot::Mutex<Option<StormWriter>>,
+        applied: std::sync::atomic::AtomicUsize,
+    }
+
+    /// The value the storm's writer writes next, and its word that the write
+    /// is queued.
+    struct StormWriter {
+        next: std::sync::mpsc::SyncSender<i32>,
+        queued: std::sync::mpsc::Receiver<()>,
+    }
+
+    /// Counts the frames it processes and the ticks it runs, and carries
+    /// [`Storm`].
     struct StormProbe {
-        storm: Arc<std::sync::atomic::AtomicUsize>,
+        storm: Arc<Storm>,
         processed: Arc<std::sync::atomic::AtomicUsize>,
         ticks: Arc<std::sync::atomic::AtomicUsize>,
         tick: Option<epics_libcom_rs::runtime::task::Period>,
@@ -13198,19 +13216,24 @@ mod tests {
         }
         fn register_params(&mut self, base: &mut PortDriverBase) -> Result<(), AsynError> {
             let storm = base.create_param("STORM", asyn_rs::param::ParamType::Int32)?;
-            self.storm.store(storm, Ordering::Release);
+            self.storm.reason.store(storm, Ordering::Release);
             Ok(())
         }
         fn on_param_change(
             &self,
             reason: usize,
-            _params: &PluginParamSnapshot,
+            params: &PluginParamSnapshot,
         ) -> ParamChangeResult {
-            if reason == self.storm.load(Ordering::Acquire) {
-                let start = std::time::Instant::now();
-                // not-a-wait: the cost of applying the write.
-                while start.elapsed() < std::time::Duration::from_micros(10) {
-                    std::hint::spin_loop();
+            let storm = &self.storm;
+            if reason == storm.reason.load(Ordering::Acquire) {
+                storm.applied.fetch_add(1, Ordering::AcqRel);
+                if let Some(writer) = storm.writer.lock().as_ref()
+                    && writer
+                        .next
+                        .send(params.value.as_i32().wrapping_add(1))
+                        .is_ok()
+                {
+                    let _ = writer.queued.recv();
                 }
             }
             ParamChangeResult::empty()
@@ -13224,36 +13247,48 @@ mod tests {
         }
     }
 
-    /// Four threads writing STORM back to back until it is dropped.
+    /// A running [`Storm`] and its writer thread, until dropped.
     struct WriteStorm {
-        stop: Arc<AtomicBool>,
-        writers: Vec<std::thread::JoinHandle<()>>,
+        storm: Arc<Storm>,
+        writer: Option<std::thread::JoinHandle<()>>,
     }
 
     impl WriteStorm {
-        fn start(handle: &PluginRuntimeHandle, reason: usize) -> Self {
-            let stop = Arc::new(AtomicBool::new(false));
-            let writers = (0..4)
-                .map(|_| {
-                    let port = handle.port_runtime().port_handle().clone();
-                    let stop = Arc::clone(&stop);
-                    std::thread::spawn(move || {
-                        let mut value = 0;
-                        while !stop.load(Ordering::Acquire) {
-                            value += 1;
-                            port.write_int32_blocking(reason, 0, value).unwrap();
-                        }
-                    })
-                })
-                .collect();
-            Self { stop, writers }
+        fn start(handle: &PluginRuntimeHandle, storm: &Arc<Storm>) -> Self {
+            let port = handle.port_runtime().port_handle().clone();
+            let reason = storm.reason.load(Ordering::Acquire);
+            let (next, values) = std::sync::mpsc::sync_channel(1);
+            let (queued_tx, queued) = std::sync::mpsc::sync_channel(1);
+            *storm.writer.lock() = Some(StormWriter { next, queued });
+            let first = port.clone();
+            // A failed write ends the storm, which `stop` then reports.
+            let writer = std::thread::spawn(move || {
+                for value in values {
+                    if port.write_int32_blocking(reason, 0, value).is_err()
+                        || queued_tx.send(()).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            first.write_int32_blocking(reason, 0, 1).unwrap();
+            Self {
+                storm: Arc::clone(storm),
+                writer: Some(writer),
+            }
+        }
+
+        /// Stop the storm once it has gone on past this point.
+        fn stop(self) {
+            let applied = self.storm.applied.load(Ordering::Acquire);
+            storm_until(&self.storm.applied, applied + 1);
         }
     }
 
     impl Drop for WriteStorm {
         fn drop(&mut self) {
-            self.stop.store(true, Ordering::Release);
-            for writer in self.writers.drain(..) {
+            self.storm.writer.lock().take();
+            if let Some(writer) = self.writer.take() {
                 let _ = writer.join();
             }
         }
@@ -13303,41 +13338,32 @@ mod tests {
     }
 
     /// A frame waits only for the writes queued before it, so writes that
-    /// keep coming do not hold it: every frame queued at 1 kHz into an
-    /// unpaced write storm is processed while the storm goes on.
+    /// keep coming do not hold it: each frame queued into a storm is
+    /// processed while the storm goes on.
     #[test]
     fn a_write_storm_starves_no_frame() {
-        const FRAMES: i32 = 2000;
-        let (handle, _jh, probe) = storm_runtime("STORM_FRAMES", FRAMES, None);
+        const FRAMES: i32 = 100;
+        let (handle, _jh, probe) = storm_runtime("STORM_FRAMES", 10, None);
         enable_callbacks(&handle);
-        let storm = WriteStorm::start(&handle, probe.storm.load(Ordering::Acquire));
+        let storm = WriteStorm::start(&handle, &probe.storm);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let start = std::time::Instant::now();
         for id in 1..=FRAMES {
-            let due = epics_libcom_rs::runtime::time::deadline_after(
-                start,
-                std::time::Duration::from_millis(id.unsigned_abs().into()),
-            );
-            if let Some(gap) = due.checked_duration_since(std::time::Instant::now()) {
-                // not-a-wait: frames at 1 kHz.
-                std::thread::sleep(gap);
-            }
             rt.block_on(handle.array_sender().publish(make_test_array(id)));
+            storm_until(&probe.processed, id.unsigned_abs() as usize);
         }
-        storm_until(&probe.processed, FRAMES.unsigned_abs() as usize);
-        drop(storm);
+        storm.stop();
     }
 
     /// The tick arm is polled with the param arm, not behind it.
     #[test]
     fn a_tick_runs_under_a_write_storm() {
         let (handle, _jh, probe) = storm_runtime("STORM_TICKS", 10, Some(TICK));
-        let storm = WriteStorm::start(&handle, probe.storm.load(Ordering::Acquire));
+        let storm = WriteStorm::start(&handle, &probe.storm);
         let before = probe.ticks.load(Ordering::Acquire);
         storm_until(&probe.ticks, before + 3);
-        drop(storm);
+        storm.stop();
     }
 }

@@ -67,8 +67,12 @@ impl SimMotorHolder {
                     name: "pollMs",
                     arg_type: ArgType::Int,
                 },
+                ArgDesc {
+                    name: "start",
+                    arg_type: ArgType::Double,
+                },
             ],
-            "simMotorCreate(port, lowLimit, highLimit, [pollMs]) - Create a simulated motor (limits in steps)",
+            "simMotorCreate(port, lowLimit, highLimit, [pollMs], [start]) - Create a simulated motor (limits and start in steps)",
             move |args: &[ArgValue], ctx: &CommandContext| {
                 let port = match &args[0] {
                     ArgValue::String(s) => s.to_str()?.to_owned(),
@@ -88,9 +92,16 @@ impl SimMotorHolder {
                     ArgValue::Missing => 100,
                     _ => return Err("pollMs must be an integer".into()),
                 };
+                let start = match &args[4] {
+                    ArgValue::Double(v) => *v,
+                    ArgValue::Missing => 0.0,
+                    _ => return Err("start must be a number".into()),
+                };
 
                 let sim = Arc::new(Mutex::new(
-                    SimMotor::new().with_limits(low_limit, high_limit),
+                    SimMotor::new()
+                        .with_limits(low_limit, high_limit)
+                        .with_position(start),
                 ));
                 let motor: Arc<Mutex<dyn asyn_rs::interfaces::motor::AsynMotor>> = sim.clone();
 

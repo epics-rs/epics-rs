@@ -243,6 +243,14 @@ pub fn seq_current_state(tid: SeqThreadId) -> Option<&'static str> {
     sp.current_state(ss)
 }
 
+/// The state the state set on `tid` waits in with no `when` true and no
+/// delay pending; `None` while it runs an action or a delay is pending, or
+/// no instance runs `tid`.
+pub fn seq_idle_state(tid: SeqThreadId) -> Option<&'static str> {
+    let (sp, ss) = seq_find_state_set(tid)?;
+    sp.idle_state(ss)
+}
+
 /// `seqChanShow(tid, "str")`.
 pub fn seq_chan_show(tid: Option<SeqThreadId>, chan: Option<&str>) {
     if let Some((sp, ss)) = qry_find(tid) {
@@ -794,6 +802,7 @@ mod tests {
                     var: table.vars.safe().then(Vars::zeroed),
                     thread_id: OnceLock::new(),
                     current_state: AtomicI32::new(0),
+                    idle_state: AtomicI32::new(-1),
                     next_state: AtomicI32::new(-1),
                     prev_state: AtomicI32::new(-1),
                     mask: Mutex::new(&[]),

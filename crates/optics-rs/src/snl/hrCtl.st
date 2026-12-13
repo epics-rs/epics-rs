@@ -623,7 +623,18 @@ ss hr_Ctl
 			efClear(useSetMode_mon);
 			efClear(opMode_mon);
 			efClear(Geom_mon);
+		} state waitForCmndReady
 
+	    when (!initSeqDone) {
+		} state initSequence
+	}
+
+	/* C defect: the opAck arm went back through waitForCmndEnter, whose
+	 * efClears dropped a request landing in its delay, such as a move put
+	 * just after the ack, and left Moving Busy. It comes here, past the
+	 * efClears, which only a pass that put a requested value needs. */
+	state waitForCmndReady {
+		when () {
 			phi1MotRdbkEcho = phi1MotRdbk;
 			pvPut(phi1MotRdbkEcho);
 			phi2MotRdbkEcho = phi2MotRdbk;
@@ -688,9 +699,6 @@ ss hr_Ctl
 				pvPut(hr_Moving);
 			}
 		} state waitForCmnd  
-
-	    when (!initSeqDone) {
-		} state initSequence
 	}
 
 	state waitForCmnd {
@@ -817,7 +825,7 @@ ss hr_Ctl
 			pvPut(seqMsg1);
 			sprintf(seqMsg2, " ");
 			pvPut(seqMsg2);
-		} state waitForCmndEnter
+		} state waitForCmndReady
 
 		when (efTest(hr_Moving_mon)) {
 			efClear(hr_Moving_mon);
@@ -831,6 +839,12 @@ ss hr_Ctl
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:checkAutoMode: entry\n");
 		}
+		/* C defect: a Moving of 0, the echo of waitForCmndReady's own Done
+		 * put among them, went on in auto mode through checkDone back into
+		 * waitForCmndEnter, whose efClears dropped a client's next move put
+		 * once it saw Done. A Moving of 0 has no Busy to answer. */
+		when (!hr_Moving) {
+		} state waitForCmnd
 		when (autoMode) {
 		} state checkDone
 		when (1) {

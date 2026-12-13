@@ -2528,6 +2528,7 @@ dependencies = [
  "epics-ca-rs",
  "epics-libcom-rs",
  "epics-pva-rs",
+ "epics-seq-rs",
  "fact-budget",
  "libm",
  "motor-rs",

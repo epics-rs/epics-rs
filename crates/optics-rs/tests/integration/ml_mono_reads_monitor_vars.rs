@@ -132,9 +132,9 @@ async fn idle(db: &PvDatabase, ack: &str, msg1: &str) {
     panic!("{ack} never taken");
 }
 
-/// Run `posts` once the sequencer has passed waitForCmndEnter's efClears
-/// (ml_monoCtl.st:627-674): OperAck sends it there, and the enter's `opAck = 0` follows them.
-/// Its puts are queued, so no record lock can hold it inside the enter.
+/// Run `posts` once the sequencer waits for a command again: OperAck sends
+/// it through waitForCmndReady (ml_monoCtl.st:648-697), whose `opAck = 0` is
+/// near its end. Its puts are queued, so no record lock can hold it inside.
 async fn post_after_enter(db: &PvDatabase, posts: impl FnOnce(&PvDatabase)) {
     idle(db, "M:ml_monoOperAck", "M:ml_monoSeqMsg1").await;
     optics_rs::db_access::DbChannel::new(db, "M:ml_monoOperAck")
@@ -223,7 +223,7 @@ async fn theta_driven_to(ioc: &PvDatabase, want: f64) {
     );
 }
 
-/// OperAck 0 makes no waitForCmnd clause true (ml_monoCtl.st:771), so the
+/// OperAck 0 makes no waitForCmnd clause true (ml_monoCtl.st:779), so the
 /// state set stays put and the E put that follows drives theta as in C.
 #[epics_base_rs::epics_test]
 async fn an_oper_ack_0_leaves_the_e_put_after_it() {
@@ -366,7 +366,7 @@ fn post_y_rbv(ioc: &PvDatabase, rbv: f64) {
     inst.notify_field("RBV", EventMask::VALUE | EventMask::LOG);
 }
 
-/// updatePsuedo puts each y readback as yOffset (ml_monoCtl.st:1295-1298).
+/// updatePsuedo puts each y readback as yOffset (ml_monoCtl.st:1303-1306).
 /// The previous readback's yOffset event landing between a pass's
 /// assignment and its put must not be put in the new readback's place. th
 /// at 0 holds the main state set in chkMotorLimits, whose waitForCmndEnter
@@ -386,36 +386,65 @@ async fn a_y_readback_is_put_over_the_previous_ones_event() {
     wait_near(&ioc, "M:ml_mono_yOffset", 45.0).await;
 }
 
-/// waitForCmndEnter puts the y readback as yOffset (ml_monoCtl.st:645-647),
-/// 0.1 s after the opAck arm. A yOffset post landing between that
-/// assignment and its put must not be put in the readback's place; the
-/// next enter, after the post's yOffset arm, would put the readback again.
+/// waitForCmndEnter's pass puts the y readback as yOffset
+/// (ml_monoCtl.st:656-658), 0.1 s after the enter. A yOffset post landing
+/// between that assignment and its put must not be put in the readback's
+/// place; the next enter, after the post's yOffset arm, would put the
+/// readback again. updateRdbk's arm for a theta readback of 0 sends the idle
+/// program there.
 #[epics_base_rs::epics_test]
 async fn a_y_offset_post_during_the_enter_leaves_the_readback() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, _scan) = ioc_with([10.0, 10.0, 35.0, 100.0], &[]).await;
+    let tid = seq(&ml_monoCtl, MACROS, 0, &ioc).expect("ml_monoCtl starts");
+    settled(&ioc, "y offset changed to 35.000000").await;
+    idle(&ioc, "M:ml_monoOperAck", "M:ml_monoSeqMsg1").await;
+    reaches(tid, "waitForCmnd").await;
+    // OperAck reads 0 again once the pass has put opAck = 0, after yOffset.
+    // A write with no event leaves the program's opAck at 0.
+    ioc.get_record("M:ml_monoOperAck")
+        .unwrap()
+        .write()
+        .record
+        .put_field("VAL", EpicsValue::Enum(1))
+        .unwrap();
+    {
+        let rec = ioc.get_record("M:th").unwrap();
+        let mut inst = rec.write();
+        inst.record
+            .put_field("RBV", EpicsValue::Double(0.0))
+            .unwrap();
+        inst.notify_field("RBV", EventMask::VALUE | EventMask::LOG);
+    }
+    reaches(tid, "waitForCmndEnter").await;
+    post(&ioc, "M:ml_mono_yOffset", EpicsValue::Double(50.0));
+    wait_near(&ioc, "M:ml_monoOperAck", 0.0).await;
+    assert_eq!(f64_of(&ioc, "M:ml_mono_yOffset").await, 35.0);
+}
+
+/// A move put just after an operator ack is taken. The ack's arm went back
+/// through waitForCmndEnter's efClears, which dropped it (C defect).
+#[epics_base_rs::epics_test]
+async fn a_move_put_just_after_an_operator_ack_is_taken() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
     let (ioc, _scan) = boot([10.0, 10.0, 35.0, 100.0]).await;
     settled(&ioc, "y offset changed to 35.000000").await;
     idle(&ioc, "M:ml_monoOperAck", "M:ml_monoSeqMsg1").await;
-    // A post before the opAck arm would wake the yOffset arm ahead of it.
-    ioc.get_record("M:ml_monoSeqMsg1")
-        .unwrap()
-        .write()
-        .record
-        .put_field("VAL", EpicsValue::String("-".into()))
-        .unwrap();
-    optics_rs::db_access::DbChannel::new(&ioc, "M:ml_monoOperAck")
-        .put_f64_process(1.0)
-        .await
-        .unwrap();
-    settled(&ioc, " ").await;
-    post(&ioc, "M:ml_mono_yOffset", EpicsValue::Double(50.0));
-    wait_near(&ioc, "M:ml_monoOperAck", 0.0).await;
-    assert_eq!(f64_of(&ioc, "M:ml_mono_yOffset").await, 35.0);
+    let e = f64_of(&ioc, "M:ml_monoE").await;
+    post(&ioc, "M:ml_monoMode", EpicsValue::Enum(1));
+    post(&ioc, "M:ml_monoOperAck", EpicsValue::Enum(1));
+    // not-a-wait: a client's next put follows its ack by some ms, after the
+    // program has taken the ack.
+    task::sleep(Duration::from_millis(20)).await;
+    post(&ioc, "M:ml_monoE", EpicsValue::Double(e * 1.01));
+    theta_driven_to(&ioc, 9.89998).await;
 }
 
-/// C's TwoD from the standing D and Order (ml_monoCtl.st:1433).
+/// C's TwoD from the standing D and Order (ml_monoCtl.st:1441).
 async fn two_d(ioc: &PvDatabase) -> f64 {
     (2.0 * f64_of(ioc, "M:ml_monoD").await) / f64_of(ioc, "M:ml_monoOrder").await
 }
@@ -538,7 +567,7 @@ async fn e_move_speeds(presets: &[(&str, f64)], want: impl Fn(f64, f64) -> [f64;
 }
 
 /// Theta at VELO 0, as speed control leaves it after a move without theta
-/// travel, takes zero time (ml_monoCtl.st:991-994): Z is the slower, so it
+/// travel, takes zero time (ml_monoCtl.st:999-1002): Z is the slower, so it
 /// keeps its speed and theta gets its travel over Z's time. C took an
 /// infinite thTime and put 0 into every VELO.
 #[epics_base_rs::epics_test]
@@ -568,7 +597,7 @@ async fn a_zero_z_speed_takes_no_time() {
 
 /// Readbacks at the yOffset pass's own theta and Z leave both motors
 /// nothing to do, so thTime is 0: Put keeps Z's speed, where C put 0/0, a
-/// NaN, into its VELO (ml_monoCtl.st:1001-1010). th.VELO stays only if the
+/// NaN, into its VELO (ml_monoCtl.st:1009-1018). th.VELO stays only if the
 /// pass took that thTime >= zTime branch.
 #[epics_base_rs::epics_test]
 async fn a_put_with_nothing_to_do_keeps_the_motor_speeds() {
@@ -746,7 +775,7 @@ async fn shows(sub: &mut DbSubscription, want: f64) {
 }
 
 /// The next move puts back the speeds VELO holds, though this move's speed
-/// echo is in only after its restore (C defect, ml_monoCtl.st:979-985).
+/// echo is in only after its restore (C defect, ml_monoCtl.st:987-993).
 #[epics_base_rs::epics_test]
 async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -832,7 +861,7 @@ async fn a_motor_set_put_twice_leaves_use_set_at_the_second() {
 }
 
 /// UseSet off again before the first pass's .SET echoes are in stays off:
-/// the late echoes are not mirrored back (C defect, ml_monoCtl.st:1364-1368).
+/// the late echoes are not mirrored back (C defect, ml_monoCtl.st:1372-1376).
 #[epics_base_rs::epics_test]
 async fn a_late_motor_set_echo_is_not_mirrored_back_to_use_set() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -852,7 +881,7 @@ async fn a_late_motor_set_echo_is_not_mirrored_back_to_use_set() {
 }
 
 /// The same for th.SET off again before the UseSet echo is in
-/// (C defect, ml_monoCtl.st:1364-1368).
+/// (C defect, ml_monoCtl.st:1372-1376).
 #[epics_base_rs::epics_test]
 async fn a_late_use_set_echo_is_not_mirrored_back_to_the_motor_set() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -990,7 +1019,7 @@ fn trace_of(test: &str) -> Vec<String> {
 }
 
 /// With ml_monoCtlDebug set, an E put in manual mode prints C's lines
-/// (ml_monoCtl.st:736-739, :898-1047, :627-685).
+/// (ml_monoCtl.st:744-747, :906-1055, :627-697).
 #[epics_base_rs::epics_test]
 async fn debug_prints_c_lines() {
     if std::env::var_os(CHILD).is_none() {
@@ -1014,7 +1043,7 @@ async fn debug_prints_c_lines() {
     let tid = seq(&ml_monoCtl, MACROS, 0, &ioc).expect("ml_monoCtl starts");
     settled(&ioc, "y offset changed to 35.000000").await;
     idle(&ioc, "M:ml_monoOperAck", "M:ml_monoSeqMsg1").await;
-    // The enter puts opAck = 0 before it reads the flag (ml_monoCtl.st:674-679).
+    // waitForCmndReady puts opAck = 0 before it reads the flag (ml_monoCtl.st:685-690).
     reaches(tid, "waitForCmnd").await;
     post(&ioc, "M:ml_monoCtlDebug", EpicsValue::Long(1));
     // In-process monitors reach the program in post order: the flag before E.

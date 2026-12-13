@@ -812,18 +812,16 @@ impl Drop for AbortOnDrop {
 /// The shadow PV a name's subscription has registered, the only one under the
 /// name it may remove: its task registers and removes each life's PV here,
 /// and its end removes the last one once the task is gone. A PV another
-/// subscription of the name registered stays.
+/// subscription of the name registered stays. Its lock is held across each
+/// registration and removal, so what it holds is what the database holds.
 #[derive(Clone, Default)]
 struct Shadow(Arc<parking_lot::Mutex<Option<Arc<ProcessVariable>>>>);
 
 impl Shadow {
-    async fn register(
-        &self,
-        db: &PvDatabase,
-        pv: ProcessVariable,
-    ) -> CaResult<Arc<ProcessVariable>> {
-        let pv = db.add_simple_pv(pv).await?;
-        *self.0.lock() = Some(pv.clone());
+    fn register(&self, db: &PvDatabase, pv: ProcessVariable) -> CaResult<Arc<ProcessVariable>> {
+        let mut held = self.0.lock();
+        let pv = db.add_simple_pv(pv)?;
+        *held = Some(pv.clone());
         Ok(pv)
     }
 
@@ -832,12 +830,11 @@ impl Shadow {
     }
 
     /// Remove the PV registered here if it is still the name's.
-    async fn withdraw(&self, db: &PvDatabase) {
-        let Some(pv) = self.0.lock().clone() else {
-            return;
-        };
-        db.remove_this_simple_pv(&pv).await;
-        *self.0.lock() = None;
+    fn withdraw(&self, db: &PvDatabase) {
+        let mut held = self.0.lock();
+        if let Some(pv) = held.take() {
+            db.remove_this_simple_pv(&pv);
+        }
     }
 }
 
@@ -1397,7 +1394,7 @@ impl PvTask {
             return;
         }
         self.entry.write().await.death();
-        self.shadow.withdraw(&self.db).await;
+        self.shadow.withdraw(&self.db);
         self.retired = self.life.die();
         for monitor in Monitor::ALL {
             self.follower(monitor).end_life();
@@ -1809,7 +1806,7 @@ impl PvTask {
     }
 
     async fn register(&mut self, replacement: ProcessVariable) -> Option<Arc<ProcessVariable>> {
-        let pv = match self.shadow.register(&self.db, replacement).await {
+        let pv = match self.shadow.register(&self.db, replacement) {
             Ok(pv) => pv,
             Err(e) => {
                 tracing::debug!(
@@ -2059,7 +2056,7 @@ impl Slots {
             };
             #[cfg(test)]
             pause(&slots.end_gate).await;
-            shadow.withdraw(&slots.db).await;
+            shadow.withdraw(&slots.db);
             drop(turn);
         })
     }
@@ -2651,7 +2648,7 @@ impl UpstreamManager {
 
         // A PV a non-gateway record or alias holds the name with is a
         // collision surfacing as `Err`: only its holder removes it.
-        let pv = match turn.shadow.register(&self.shadow_db, pv).await {
+        let pv = match turn.shadow.register(&self.shadow_db, pv) {
             Ok(pv) => pv,
             Err(e) => {
                 return Err(BridgeError::PutRejected(format!(
@@ -6245,7 +6242,6 @@ ASG(NewGroup) {
                 epics_base_rs::server::pv::ProcessVariable::new(name, EpicsValue::Double(0.0))
                     .pending(),
             )
-            .await
             .expect("registered");
         let mut task = played_task(
             std::sync::Weak::new(),
@@ -6296,7 +6292,7 @@ ASG(NewGroup) {
         let name = "OWN:held";
         let db = Arc::new(PvDatabase::new());
         let fresh = || ProcessVariable::new(name, EpicsValue::Double(0.0));
-        let pv = db.add_simple_pv(fresh()).await.expect("registered");
+        let pv = db.add_simple_pv(fresh()).expect("registered");
         let mut task = played_task(
             std::sync::Weak::new(),
             name,
@@ -6326,7 +6322,7 @@ ASG(NewGroup) {
         assert_eq!(posted(&task), 1);
 
         db.remove_simple_pv(name).await.expect("removed");
-        let successor = db.add_simple_pv(fresh()).await.expect("re-registered");
+        let successor = db.add_simple_pv(fresh()).expect("re-registered");
         task.post_value(event(2.0), false);
         task.log_event(Some(Ok(event(3.0))), false).await;
         assert_eq!(
@@ -6335,6 +6331,25 @@ ASG(NewGroup) {
             "the successor took the old life's post"
         );
         assert_eq!(posted(&task), 1, "a post to a removed PV was counted");
+    }
+
+    /// A shadow records the PV it registers, and forgets the one it
+    /// removes, in the step the database takes: neither waits, so no abort
+    /// can land between them and leave a registered PV nothing records,
+    /// blocking the name.
+    #[test]
+    fn a_shadow_registers_and_withdraws_in_step_with_the_database() {
+        let name = "OWN:step";
+        let db = PvDatabase::new();
+        let shadow = Shadow::default();
+        let fresh = || ProcessVariable::new(name, EpicsValue::Double(0.0));
+        let pv = shadow.register(&db, fresh()).expect("registered");
+        assert!(shadow.holds());
+        assert!(db.find_pv(name).is_some_and(|held| Arc::ptr_eq(&held, &pv)));
+        shadow.withdraw(&db);
+        assert!(!shadow.holds());
+        assert!(pv.is_destroyed());
+        assert!(db.add_simple_pv(fresh()).is_ok(), "the name is blocked");
     }
 
     /// A death whose PV another remover already took keeps that PV's hooks
@@ -6372,7 +6387,6 @@ ASG(NewGroup) {
         cache.write().await.get_or_create(name);
         let first = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
-            .await
             .expect("the first life's PV");
         let (events, events_rx) = broadcast::channel(8);
         let mut pv_task = played_task(
@@ -8053,7 +8067,6 @@ ASG(NewGroup) {
             .expect("upstream connects");
         let pv = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(0.0)))
-            .await
             .expect("shadow PV");
         let subscribe = |mask| channel.subscribe_with_mask_autosize(0.0, mask);
         let value = subscribe(DBE_VALUE | DBE_ALARM)
@@ -8158,7 +8171,6 @@ ASG(NewGroup) {
             .expect("upstream connects");
         let pv = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
-            .await
             .expect("shadow PV");
         let mut task = played_task(
             Arc::downgrade(&channel),
@@ -8220,7 +8232,6 @@ ASG(NewGroup) {
             .expect("upstream connects");
         let pv = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
-            .await
             .expect("shadow PV");
         let mut task = played_task(
             Arc::downgrade(&channel),
@@ -8276,7 +8287,6 @@ ASG(NewGroup) {
             .expect("upstream connects");
         let pv = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
-            .await
             .expect("shadow PV");
         let mut task = played_task(
             Arc::downgrade(&channel),
@@ -8290,7 +8300,6 @@ ASG(NewGroup) {
         .await;
         task.death().await;
         db.add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(9.0)))
-            .await
             .expect("another PV takes the name");
         task.revive(&channel).await;
         assert_eq!(
@@ -8339,7 +8348,6 @@ ASG(NewGroup) {
             .expect("upstream connects");
         let pv = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(0.0)))
-            .await
             .expect("shadow PV");
         let mut task = played_task(
             Arc::downgrade(&channel),
@@ -8746,7 +8754,6 @@ ASG(NewGroup) {
                 name,
                 major(7.0),
             ))
-            .await
             .expect("upstream back");
         let upstream = upstream_db.find_pv(name).expect("upstream PV");
         until("the PV revives", || {
@@ -9005,15 +9012,6 @@ ASG(NewGroup) {
             }
         }
 
-        /// A registration or removal completes in the poll that starts it.
-        fn now<F: std::future::Future>(f: F) -> F::Output {
-            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-            match std::pin::pin!(f).poll(&mut cx) {
-                Poll::Ready(out) => out,
-                Poll::Pending => panic!("a shadow database call awaited"),
-            }
-        }
-
         #[derive(Clone, Copy, Debug)]
         enum Op {
             /// A create from an upstream, whose connect succeeds or misses.
@@ -9160,7 +9158,7 @@ ASG(NewGroup) {
                     }
                     (Role::Create { .. }, At::Register(turn, channel)) => {
                         let fresh = ProcessVariable::new(NAME, EpicsValue::Double(0.0));
-                        let registered = now(turn.shadow.register(&self.db, fresh));
+                        let registered = turn.shadow.register(&self.db, fresh);
                         prop_assert!(
                             registered.is_ok(),
                             "a connected create found the name registered"
@@ -9208,7 +9206,7 @@ ASG(NewGroup) {
                             Leaving::Sub(sub) => &sub.shadow,
                             Leaving::Registered(shadow) => shadow,
                         };
-                        now(shadow.withdraw(&self.db));
+                        shadow.withdraw(&self.db);
                         At::Finish(turn, leaving)
                     }
                     (&Role::Release { then, .. }, At::Finish(turn, leaving)) => {
@@ -9241,7 +9239,7 @@ ASG(NewGroup) {
                     && !task.stopped
                     && !task.dead
                 {
-                    now(task.shadow.withdraw(&self.db));
+                    task.shadow.withdraw(&self.db);
                     task.dead = true;
                     self.lived(Told::Died)?;
                 }
@@ -9254,7 +9252,7 @@ ASG(NewGroup) {
                     && task.dead
                 {
                     let fresh = ProcessVariable::new(NAME, EpicsValue::Double(0.0));
-                    let revived = now(task.shadow.register(&self.db, fresh));
+                    let revived = task.shadow.register(&self.db, fresh);
                     prop_assert!(revived.is_ok(), "a revival found the name registered");
                     task.dead = false;
                     self.lived(Told::Revived)?;

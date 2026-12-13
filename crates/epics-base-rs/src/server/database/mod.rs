@@ -2678,7 +2678,7 @@ impl PvDatabase {
     /// [`Self::remove_simple_pv`] of `pv` alone: it goes if it is the PV
     /// registered under its name, and any other registered under that name
     /// stays. Whether it went.
-    pub async fn remove_this_simple_pv(&self, pv: &Arc<ProcessVariable>) -> bool {
+    pub fn remove_this_simple_pv(&self, pv: &Arc<ProcessVariable>) -> bool {
         let _gate = self.lock_registration("remove_this_simple_pv");
         let removed = self.take_simple_pv(pv.name.as_bytes(), |held| Arc::ptr_eq(held, pv));
         self.destroy_removed(removed).is_some()
@@ -2708,7 +2708,7 @@ impl PvDatabase {
     /// shadow metadata travel on the object instead of being re-derived at
     /// every call site. It returns the registered PV, so a caller that posts
     /// to it holds it instead of looking the name up again.
-    pub async fn add_simple_pv(&self, pv: ProcessVariable) -> CaResult<Arc<ProcessVariable>> {
+    pub fn add_simple_pv(&self, pv: ProcessVariable) -> CaResult<Arc<ProcessVariable>> {
         let _gate = self.lock_registration("add_simple_pv");
         self.check_name_free(pv.name.as_bytes())?;
         let name = pv.name.clone();
@@ -4977,11 +4977,11 @@ mod tests {
     async fn removing_a_pv_leaves_its_successor_under_the_name() {
         let db = PvDatabase::new();
         let fresh = || ProcessVariable::new("S:pv", EpicsValue::Double(0.0));
-        let first = db.add_simple_pv(fresh()).await.unwrap();
-        assert!(db.remove_this_simple_pv(&first).await);
+        let first = db.add_simple_pv(fresh()).unwrap();
+        assert!(db.remove_this_simple_pv(&first));
         assert!(first.is_destroyed());
-        let successor = db.add_simple_pv(fresh()).await.unwrap();
-        assert!(!db.remove_this_simple_pv(&first).await);
+        let successor = db.add_simple_pv(fresh()).unwrap();
+        assert!(!db.remove_this_simple_pv(&first));
         let held = db.find_pv("S:pv").expect("the successor stays");
         assert!(Arc::ptr_eq(&held, &successor) && !successor.is_destroyed());
     }
@@ -4992,11 +4992,11 @@ mod tests {
     async fn a_removal_of_nothing_leaves_the_name_revision() {
         let db = PvDatabase::new();
         let fresh = || ProcessVariable::new("S:pv", EpicsValue::Double(0.0));
-        let first = db.add_simple_pv(fresh()).await.unwrap();
-        assert!(db.remove_this_simple_pv(&first).await);
-        db.add_simple_pv(fresh()).await.unwrap();
+        let first = db.add_simple_pv(fresh()).unwrap();
+        assert!(db.remove_this_simple_pv(&first));
+        db.add_simple_pv(fresh()).unwrap();
         let before = db.simple_pvs_revision();
-        assert!(!db.remove_this_simple_pv(&first).await);
+        assert!(!db.remove_this_simple_pv(&first));
         assert!(db.remove_simple_pv("S:absent").await.is_none());
         assert_eq!(db.simple_pvs_revision(), before);
     }

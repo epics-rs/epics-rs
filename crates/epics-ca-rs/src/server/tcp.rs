@@ -15484,7 +15484,6 @@ mod destroyed_channel_teardown_tests {
             epics_base_rs::server::pv::ProcessVariable::new("BR3:pending", EpicsValue::Double(1.0))
                 .pending(),
         )
-        .await
         .expect("add pv");
         let peer: SocketAddr = "127.0.0.1:55303".parse().unwrap();
         let (mut client, _conn_rx, _acf_tx, handle) = spawn_server(db.clone(), peer);
@@ -15566,7 +15565,6 @@ mod destroyed_channel_teardown_tests {
             epics_base_rs::server::pv::ProcessVariable::new("AR4:pending", EpicsValue::Double(1.0))
                 .pending(),
         )
-        .await
         .expect("add pv");
         db.add_pv("AR4:val", EpicsValue::Double(2.0))
             .await

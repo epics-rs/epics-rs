@@ -123,6 +123,9 @@ struct Addr {
     pfield: FieldId,
     /// A `$` read of a `DBF_STRING` field: its chars.
     chars: bool,
+    /// For an `lsi`/`lso`/`printf` string, the `LEN` or `OLEN` its
+    /// `get_array_info` gives (`lsoRecord.c:190-205`).
+    len_field: Option<String>,
 }
 
 fn addr_of(channel: &TrapWriteChannel) -> Option<Addr> {
@@ -140,6 +143,14 @@ fn addr_of(channel: &TrapWriteChannel) -> Option<Addr> {
                 no_elements: addr.no_elements as usize,
                 pfield: FieldId::new(Arc::as_ptr(record) as *const () as usize, Arc::clone(field)),
                 chars: addr.char_view && addr.field_type == DbfCode::Char,
+                len_field: record.field_is_long_string(field).then(|| {
+                    let len = if field.eq_ignore_ascii_case("OVAL") {
+                        "OLEN"
+                    } else {
+                        "LEN"
+                    };
+                    format!("{}.{len}", record.name())
+                }),
             })
         }
         ChannelTarget::SimplePv(pv) => Some(Addr {
@@ -147,6 +158,7 @@ fn addr_of(channel: &TrapWriteChannel) -> Option<Addr> {
             no_elements: pv.no_elements() as usize,
             pfield: FieldId::new(Arc::as_ptr(pv) as *const () as usize, Arc::from("")),
             chars: false,
+            len_field: None,
         }),
     }
 }
@@ -275,11 +287,22 @@ fn dbr_image(snap: &Snapshot, t: DbfCode, addr: &Addr) -> (Value, i64) {
     (image, n as i64)
 }
 
-/// C `caPutLogActualArraySize` (`caPutLogAs.c:215-228`): an array's current
-/// length, else `no_elements`.
-fn actual_array_size(snap: Option<&Snapshot>, addr: &Addr) -> i64 {
+/// C `caPutLogActualArraySize` (`caPutLogAs.c:215-228`): what
+/// `get_array_info` gives for a field of more than one element, else
+/// `no_elements`; a record type without one gives `no_elements`.
+fn actual_array_size(db: &PvDatabase, snap: Option<&Snapshot>, addr: &Addr) -> i64 {
+    if addr.no_elements <= 1 {
+        return addr.no_elements as i64;
+    }
+    if let Some(len) = &addr.len_field {
+        return match db.get_pv(len).ok().as_ref().map(numbers).as_deref() {
+            Some([Num::I(n), ..]) => *n,
+            Some([Num::U(n), ..]) => *n as i64,
+            _ => addr.no_elements as i64,
+        };
+    }
     match snap {
-        Some(snap) if addr.no_elements > 1 && !addr.chars => i64::from(snap.value.count()),
+        Some(snap) if !addr.chars => i64::from(snap.value.count()),
         _ => addr.no_elements as i64,
     }
 }
@@ -328,17 +351,21 @@ fn on_trap_write(shared: &Shared, msg: &TrapWriteMessage<'_>) {
                 is_array: no_elements > 1,
                 old_size: no_elements as i64,
                 old_log_size: 0,
-                new_size: 0,
+                new_size: no_elements as i64,
                 new_log_size: 0,
             });
             let snap = read();
+            if let (Some(a), Some(c)) = (&addr, channel) {
+                data.old_size = actual_array_size(&c.db, snap.as_ref(), a);
+            }
             match (&addr, &snap) {
                 (Some(a), Some(snap)) => {
                     (data.old_value, data.old_log_size) = dbr_image(snap, dbr_type, a);
-                    data.old_size = actual_array_size(Some(snap), a);
                 }
                 _ => {
                     errlog_printf(&format!("caPutLog: dbGetField error={S_DB_BAD_DBRTYPE}\n"));
+                    // A failed dbGet leaves the request count as it was.
+                    data.old_log_size = max_array_size(dbr_type) as i64;
                     data.dbr_type = DbfCode::String;
                     data.old_value.set_string(0, b"Not Accessible");
                 }
@@ -350,15 +377,18 @@ fn on_trap_write(shared: &Shared, msg: &TrapWriteMessage<'_>) {
                 return;
             };
             let snap = read();
+            if let (Some(a), Some(c)) = (&addr, channel) {
+                data.new_size = actual_array_size(&c.db, snap.as_ref(), a);
+                data.is_array |= a.no_elements > 1;
+            }
             match (&addr, &snap) {
                 (Some(a), Some(snap)) => {
                     (data.new_value, data.new_log_size) = dbr_image(snap, data.dbr_type, a);
-                    data.new_size = actual_array_size(Some(snap), a);
-                    data.is_array |= a.no_elements > 1;
                     data.new_time = snap.timestamp;
                 }
                 _ => {
                     errlog_printf(&format!("caPutLog: dbGetField error={S_DB_BAD_DBRTYPE}.\n"));
+                    data.new_log_size = max_array_size(data.dbr_type) as i64;
                     data.dbr_type = DbfCode::String;
                     data.new_value.set_string(0, b"Not Accessible");
                 }
@@ -560,6 +590,68 @@ mod tests {
         assert_eq!((d.old_log_size, d.old_size), (0, 0));
         assert_eq!((d.new_log_size, d.new_size), (50, 60));
         assert_eq!((d.new_value.f64_at(1), d.new_value.f64_at(49)), (1.0, 49.0));
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn a_long_string_sizes_by_its_len() {
+        let db = ioc(r#"record(lso, "CPL:LSO") { field(SIZV, "1024") }"#).await;
+        let pa = PutLogAs::default();
+        let seen = collector(&pa, &db);
+        let text = "verylongstring1_12345678901234567890123456789012345678901234567890";
+        trapped_put(
+            &db,
+            b"CPL:LSO.$",
+            "CPL:LSO",
+            "VAL",
+            b"u",
+            "h",
+            EpicsValue::String(text.into()),
+        )
+        .await;
+        let seen = seen.lock().unwrap();
+        let [d] = &seen[..] else { panic!("{seen:?}") };
+        assert_eq!(d.dbr_type, DbfCode::Char);
+        assert!(d.is_array);
+        assert_eq!(d.new_value.c_str(0), text.as_bytes());
+        // lsoRecord.c:62 leaves LEN 0 until a put sets strlen+1 (:238), and
+        // get_array_info gives LEN (:195-196).
+        assert_eq!((d.old_log_size, d.old_size), (1, 0));
+        let len = text.len() as i64 + 1;
+        assert_eq!((d.new_log_size, d.new_size), (len, len));
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn a_failed_read_logs_not_accessible() {
+        let db = ioc(r#"record(ao, "CPL:NOREAD") {}"#).await;
+        let pa = PutLogAs::default();
+        let seen = collector(&pa, &db);
+        let channel = || None;
+        let meta = TrapWriteMeta {
+            pv_name: b"CPL:NOREAD",
+            user: b"u",
+            host: "h",
+            peer: "h",
+            dbr_type: 0,
+            channel: &channel,
+        };
+        put_with_trap(true, meta, EpicsValue::Double(1.0), |v| async {
+            db.put_record_field_from_ca_no_notify("CPL:NOREAD", "VAL", v)
+                .await
+        })
+        .await
+        .unwrap();
+        let seen = seen.lock().unwrap();
+        let [d] = &seen[..] else { panic!("{seen:?}") };
+        // caPutLogAs.c:155-159, :174-178: DBR_STRING "Not Accessible", the
+        // request count the failed dbGetField left (:197, 400/40).
+        assert_eq!(d.dbr_type, DbfCode::String);
+        assert_eq!(
+            (d.old_value.c_str(0), d.new_value.c_str(0)),
+            (&b"Not Accessible"[..], &b"Not Accessible"[..])
+        );
+        assert_eq!((d.old_log_size, d.new_log_size), (10, 10));
+        assert_eq!((d.old_size, d.new_size), (1, 1));
+        assert!(!d.is_array);
     }
 
     #[epics_base_rs::epics_test]

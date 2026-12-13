@@ -545,6 +545,19 @@ pub struct NDPluginFileBase {
     init_frame: Option<InitFrame>,
 }
 
+/// A claimed close of the open stream file, and the TempSuffix rename after
+/// it.
+struct StreamClose {
+    rename: Option<(PathBuf, PathBuf)>,
+}
+
+impl StreamClose {
+    fn run(&self, w: &mut dyn NDFileWriter) -> ADResult<()> {
+        let rename = self.rename.as_ref().map(|(t, f)| (&**t, &**f));
+        close_file_base(w, rename)
+    }
+}
+
 /// What a frame's FilePluginFileName and FilePluginFileNumber changed.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Renamed {
@@ -1009,6 +1022,7 @@ impl NDPluginFileBase {
             // the frame it is checked against, so it is always valid.
             NDFileMode::Stream if base.one_frame_per_file() => {
                 let capture = base.capture_id;
+                base.name_from_attributes(&array);
                 let mode = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
                 Self::write_own_file(lock, mode, &array, handed_on)?;
                 let base = lock.base();
@@ -1026,11 +1040,29 @@ impl NDPluginFileBase {
                 if from == (FrameFrom::WriteFile { capturing: false }) {
                     lock.base().refuse_unopened_stream(&array)?;
                 }
+                // C's attrFileNameCheck (NDPluginFile.cpp:335, :530-576): a
+                // frame whose FilePluginFileName or FilePluginFileNumber
+                // renames the file closes the open one for its own. The
+                // close is in the frame's I/O window too, so a stop or
+                // restart claimed while it runs closes the frame's file after
+                // the write: the frame lands in exactly one file, the one its
+                // attributes name. C's rename also sets NumCaptured to 1
+                // (:571), which a WriteFile leaves, so the next frame opens
+                // the open file again (:541-542); neither is copied, the
+                // count is kept.
+                let base = lock.base();
+                let renamed = base.name_from_attributes(&array);
+                let reclose = (renamed.file_name || renamed.file_number)
+                    .then(|| base.claim_close())
+                    .flatten();
                 let opening = Self::claim_stream(lock, &array)?;
                 // C checks the frame after the open, then neither writes it
                 // nor hands it on (NDPluginFile.cpp:333-342).
                 let valid = lock.base().frame_valid(&array);
                 let written = lock.io(|w| {
+                    if let Some(close) = &reclose {
+                        close.run(w)?;
+                    }
                     if let Some(path) = &opening {
                         open_stream_file(w, num_capture, path, &array)?;
                     }
@@ -1358,9 +1390,7 @@ impl NDPluginFileBase {
         Ok(Some(write_path))
     }
 
-    /// Force a file close (used by a FilePluginFileName or
-    /// FilePluginFileNumber that renames the open stream, G9).
-    /// Safe to call when no file is open.
+    /// Force a file close. Safe to call when no file is open.
     pub fn force_close_io(lock: &mut impl FileIo) -> ADResult<()> {
         Self::close_stream_io(lock)
     }
@@ -1372,20 +1402,28 @@ impl NDPluginFileBase {
     /// error instead of latching the plugin open against a file it can no
     /// longer write.
     pub fn close_stream_io(lock: &mut impl FileIo) -> ADResult<()> {
-        let base = lock.base();
-        if !base.is_open {
-            return Ok(());
+        match lock.base().claim_close() {
+            Some(close) => lock.io(|w| close.run(w)),
+            None => Ok(()),
         }
-        base.is_open = false;
+    }
+
+    /// The decision half of [`Self::close_stream_io`], under the port lock:
+    /// the open stream file's close, with `is_open` cleared for it.
+    fn claim_close(&mut self) -> Option<StreamClose> {
+        if !std::mem::take(&mut self.is_open) {
+            return None;
+        }
         // C renames the name the open made, NDFullFileName (:96-117).
-        let final_name = base.full_file_name.clone();
-        let temp_name =
-            (!base.temp_suffix.is_empty()).then(|| [&final_name[..], &base.temp_suffix].concat());
-        let paths = temp_name
-            .as_deref()
-            .map(|t| (os_path(t), os_path(&final_name)));
-        let rename = paths.as_ref().map(|(t, f)| (&**t, &**f));
-        lock.io(|w| close_file_base(w, rename))
+        let final_name = &self.full_file_name;
+        let rename = (!self.temp_suffix.is_empty()).then(|| {
+            let temp = [&final_name[..], &self.temp_suffix].concat();
+            (
+                os_path(&temp).into_owned(),
+                os_path(final_name).into_owned(),
+            )
+        });
+        Some(StreamClose { rename })
     }
 
     /// The writer closed the stream file itself ([`ADError::Aborted`]): C

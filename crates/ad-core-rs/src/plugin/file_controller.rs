@@ -104,16 +104,29 @@ impl<W: NDFileWriter> FilePluginController<W> {
 
     /// The sets C has made by the time the writer runs that the store does
     /// not have yet: `createFileName`'s FileNumber and FilePathExists, and
-    /// FullFileName until it is posted.
+    /// FullFileName, FileName and AutoIncrement until they are posted.
     fn file_sets(&self) -> impl Iterator<Item = ParamUpdate> {
         let name = self
             .params
             .full_file_name
             .zip(self.file_base.unposted_name());
-        self.create_file_name_sets().chain(
-            name.into_iter()
-                .map(|(r, name)| ParamUpdate::octet(r, name.to_owned())),
-        )
+        let attr = self.file_base.unposted_attr();
+        let p = self.params;
+        self.create_file_name_sets()
+            .chain(
+                name.into_iter()
+                    .map(|(r, name)| ParamUpdate::octet(r, name.to_owned())),
+            )
+            .chain(
+                p.file_name
+                    .zip(attr.file_name)
+                    .map(|(r, name)| ParamUpdate::octet(r, name)),
+            )
+            .chain(
+                p.auto_increment
+                    .zip(attr.auto_increment)
+                    .map(|(r, on)| ParamUpdate::int32(r, on as i32)),
+            )
     }
 
     pub fn new(writer: W) -> Self {
@@ -209,27 +222,6 @@ impl<W: NDFileWriter> FilePluginController<W> {
             }
             None => true,
         }
-    }
-
-    /// G9: apply the `FilePluginFileName` / `FilePluginFileNumber` attributes
-    /// to the file base, returning param updates for the changed PVs and
-    /// whether a mid-stream file reopen is required (C++ `attrFileNameSet` /
-    /// `attrFileNameCheck`).
-    fn apply_filename_attributes(
-        &mut self,
-        array: &NDArray,
-        updates: &mut Vec<ParamUpdate>,
-    ) -> bool {
-        let renamed = self.file_base.name_from_attributes(array);
-        self.push_attr_updates(updates);
-        if renamed.file_number {
-            updates.extend(
-                self.params
-                    .file_number
-                    .map(|r| ParamUpdate::int32(r, self.file_base.file_number)),
-            );
-        }
-        renamed.file_name || renamed.file_number
     }
 
     /// FileName and AutoIncrement as a frame's attributes set them, once.
@@ -870,21 +862,6 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FrameCycle<W> for P 
             }
             NDFileMode::Stream => {
                 if c.capture_active {
-                    // G9: attribute-driven filename override / mid-stream reopen.
-                    let reopen =
-                        c.apply_filename_attributes(&array, &mut proc_result.param_updates);
-                    if reopen && c.file_base.is_open() {
-                        if let Err(e) = NDPluginFileBase::force_close_io(&mut PortIo::new(self)) {
-                            self.controller().fail_cycle(&mut proc_result, &e);
-                            return (proc_result, end);
-                        }
-                    }
-                    let c = self.controller();
-                    // A stop, or a stop and a restart, may have come in while
-                    // that close had the lock released.
-                    if !c.capture_active || c.superseded(capture) {
-                        return (proc_result, end);
-                    }
                     c.record(&proc_result.param_updates);
                     let (r, close);
                     (r, deleted, close) =
@@ -1622,13 +1599,11 @@ mod tests {
         let mut c = FilePluginController::new(MockWriter::new(true));
         c.set_port_name("F");
         let before = c.file_base.file_name.clone();
-        let mut updates = Vec::new();
-        let reopen = c.apply_filename_attributes(
-            &with_i32_attr(array(1), "FilePluginFileName", 7),
-            &mut updates,
-        );
+        let renamed =
+            c.file_base
+                .name_from_attributes(&with_i32_attr(array(1), "FilePluginFileName", 7));
         assert!(
-            !reopen,
+            !renamed.file_name && !renamed.file_number,
             "numeric FilePluginFileName must not force a reopen"
         );
         assert_eq!(
@@ -1636,7 +1611,7 @@ mod tests {
             "numeric FilePluginFileName must not redefine the filename"
         );
         assert!(
-            updates.is_empty(),
+            c.file_base.unposted_attr().file_name.is_none(),
             "numeric FilePluginFileName must not post a FileName param update"
         );
     }
@@ -3474,6 +3449,37 @@ mod tests {
         assert!(c.file_base.is_open(), "a lazy capture's WriteFile opens");
     }
 
+    /// A WriteFile frame into a running stream renames the file by its
+    /// FilePluginFileName or FilePluginFileNumber as a callback frame does:
+    /// C's attrFileNameCheck is in writeFileBase, which both run
+    /// (NDPluginFile.cpp:335, :530-576).
+    #[test]
+    fn a_write_file_into_a_stream_renames_by_its_attributes() {
+        let mut c = write_port(0, NDFileMode::Stream as i32);
+        let file_name = c.params.file_name.unwrap();
+        c.file_base.file_name = b"pv".to_vec();
+        c.file_base.file_template = b"%s%s_%d.h5".to_vec();
+        c.file_base.set_num_capture(10);
+        c.latest_array = Some(Arc::new(array(0)));
+        capture_on(&mut c);
+        c.latest_array = Some(Arc::new(with_str_attr(
+            array(1),
+            "FilePluginFileName",
+            "renamed",
+        )));
+        let out = write_file(&mut c);
+        assert!(matches!(out.verdict, WriteVerdict::Accept(0)));
+        let w = c.writer.lock();
+        assert_eq!(w.opened, ["pv_0.h5", "renamed_0.h5"]);
+        assert_eq!((w.writes, w.closes), (1, 1));
+        drop(w);
+        assert!(out.side.iter().any(|s| matches!(
+            s,
+            super::super::runtime::SideParam::Octet { reason, value, .. }
+                if *reason == file_name && value == b"renamed"
+        )));
+    }
+
     /// A Single write refused beside an open stream sets nothing first, so
     /// the stream's NumCaptured stays its own.
     #[test]
@@ -4519,33 +4525,61 @@ mod tests {
         assert_eq!(int_update(&r.param_updates, CAPTURE), None);
     }
 
-    /// A frame whose FilePluginFileName reopen closed the file while a stop
-    /// and restart ran opens nothing in the new capture.
+    /// A frame whose FilePluginFileName reopens the stream closes the old
+    /// file, opens its own and writes into it in one I/O window, so a stop,
+    /// or a stop and restart, claimed while the close runs closes the frame's
+    /// file after the write: the frame is in exactly one file, the one its
+    /// attributes name, whichever the order.
     #[test]
-    fn a_reopen_across_a_restart_opens_nothing() {
-        let (port, log) = streaming(false);
-        let gate = Gate::new();
-        port.lock().writer.lock().hold_close = Some(gate.clone());
-        let frame = {
-            let port = Arc::clone(&port);
-            std::thread::spawn(move || {
-                let renamed = with_str_attr(array(1), "FilePluginFileName", "renamed");
-                FileControl::process_array(&mut port.lock(), &Arc::new(renamed), &mut ())
-            })
-        };
-        gate.meet();
-        let mut held = port.lock();
-        held.lazy_open = true;
-        restart(&mut held);
-        gate.meet();
-        drop(held);
-        frame.join().unwrap();
+    fn a_reopen_across_a_stop_writes_the_frame_into_its_own_file() {
+        for and_restart in [false, true] {
+            let (port, log) = streaming(false);
+            let gate = Gate::new();
+            port.lock().writer.lock().hold_close = Some(gate.clone());
+            let frame = {
+                let port = Arc::clone(&port);
+                std::thread::spawn(move || {
+                    let renamed = with_str_attr(array(1), "FilePluginFileName", "renamed");
+                    FileControl::process_array(&mut port.lock(), &Arc::new(renamed), &mut ())
+                })
+            };
+            gate.meet();
+            let ended = port.lock().file_base.capture_id();
+            let stop = {
+                let port = Arc::clone(&port);
+                std::thread::spawn(move || {
+                    let mut held = port.lock();
+                    held.lazy_open = true;
+                    if and_restart {
+                        restart(&mut held);
+                    } else {
+                        held.write_int32(CAPTURE, 0, WriteVerdict::Accept(0), &mut ());
+                    }
+                })
+            };
+            drop(until_its_section(&port, "the stop never ran", |c| {
+                c.file_base.capture_id() != ended || !c.capture_active
+            }));
+            gate.meet();
+            stop.join().unwrap();
+            let r = frame.join().unwrap();
 
-        assert_eq!(*log.lock(), ["open", "close"]);
-        let c = port.lock();
-        assert!(c.capture_active);
-        assert!(!c.file_base.is_open());
-        assert_eq!(c.file_base.num_captured(), 0);
+            let what = format!("restart {and_restart}");
+            assert_eq!(
+                *log.lock(),
+                ["open", "close", "open", "write", "close"],
+                "{what}"
+            );
+            assert_eq!(
+                int_update(&r.param_updates, WRITE_STATUS),
+                Some(0),
+                "{what}"
+            );
+            let c = port.lock();
+            assert_eq!(c.capture_active, and_restart, "{what}");
+            assert!(!c.file_base.is_open(), "{what}");
+            assert_eq!(c.file_base.file_name, b"renamed", "{what}");
+        }
     }
 
     /// An autosave flush that ends after a stop and restart leaves the new
@@ -4786,33 +4820,6 @@ mod tests {
         assert!(!c.capture_active);
         assert!(!c.file_base.is_open(), "log {:?}", *log.lock());
         assert_eq!(*log.lock(), ["open", "write", "close"]);
-    }
-
-    /// A stop alone while a frame's FilePluginFileName reopen closes the
-    /// file leaves the renamed file unopened.
-    #[test]
-    fn a_reopen_across_a_stop_opens_nothing() {
-        let (port, log) = streaming(false);
-        let gate = Gate::new();
-        port.lock().writer.lock().hold_close = Some(gate.clone());
-        let frame = {
-            let port = Arc::clone(&port);
-            std::thread::spawn(move || {
-                let renamed = with_str_attr(array(1), "FilePluginFileName", "renamed");
-                FileControl::process_array(&mut port.lock(), &Arc::new(renamed), &mut ())
-            })
-        };
-        gate.meet();
-        let mut held = port.lock();
-        held.write_int32(CAPTURE, 0, WriteVerdict::Accept(0), &mut ());
-        gate.meet();
-        drop(held);
-        frame.join().unwrap();
-
-        assert_eq!(*log.lock(), ["open", "close"]);
-        let c = port.lock();
-        assert!(!c.capture_active);
-        assert!(!c.file_base.is_open());
     }
 
     /// A lazy open that fails while a stop and an eager restart land leaves

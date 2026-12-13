@@ -1,4 +1,5 @@
 use asyn_rs::port::InterfaceMask;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -47,7 +48,8 @@ impl MagickCompression {
 
 /// NDFileMagick: file writer using the `image` crate.
 ///
-/// Format is determined by the file extension (PNG, BMP, GIF, TIFF, etc.).
+/// Format is determined by the file extension (PNG, JPEG, BMP, GIF, TIFF,
+/// TGA and the PNM family).
 /// Writes every NDArray data type, in mono and RGB color modes.
 pub struct MagickWriter {
     current_path: Option<PathBuf>,
@@ -120,41 +122,190 @@ impl MagickWriter {
         })
     }
 
-    /// The NDArray as an image of `depth`-bit samples (8 or 16), by
-    /// GraphicsMagick's two steps: `ConstituteImage` scales each element onto
-    /// its quantum (see [`quanta`]), and the coder writes the quantum at the
-    /// image depth, `ScaleQuantumToChar` or `ScaleQuantumToShort`
-    /// (image.h:93-95).
-    fn array_to_image(array: &NDArray, depth: u8) -> ADResult<DynamicImage> {
-        let info = array.info();
-        let (width, height) = (info.x_size as u32, info.y_size as u32);
-        let color = Self::color_mode(array)?;
-        let is_rgb = color != NDColorMode::Mono;
+    /// The sample depth a file of `coder` gets. JPEG, BMP, GIF and TGA write
+    /// 8 bits whatever the depth. PNG writes 8 below 9 bits and 16 above
+    /// (png.c:6283-6290); TIFF the same here, as the encoder has no other
+    /// depth. PNM writes 8, 16 or 32 (pnm.c:1325). A BitDepth of 0, which
+    /// only an unset param has, keeps 8 for a byte type and 16 for any
+    /// wider one.
+    fn sample_depth(coder: Coder, bit_depth: u32, array: &NDArray) -> u32 {
+        let depth = match bit_depth {
+            0 if array.data().data_type().element_size() == 1 => 8,
+            0 => 16,
+            d => d,
+        };
+        match coder {
+            Coder::Jpeg | Coder::Bmp | Coder::Gif | Coder::Tga => 8,
+            _ if depth <= 8 => 8,
+            Coder::Pnm(_) if depth > 16 => 32,
+            _ => 16,
+        }
+    }
 
-        // Convert to RGB1 layout if needed (image crate expects interleaved RGB).
+    /// The file's bytes, encoded whole before the file is created, so a
+    /// failed encode leaves no file.
+    fn encode(coder: Coder, px: &Pixels, depth: u32, quality: u8) -> ADResult<Vec<u8>> {
+        let mut buf = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut buf);
+        let encoded = match coder {
+            Coder::Pnm(kind) => return pnm_bytes(px, kind, depth, quality),
+            Coder::Jpeg => px.image(depth)?.write_with_encoder(
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, quality),
+            ),
+            Coder::Png => {
+                let img = px.image(depth)?;
+                let (compression, filter) = png_settings(quality, img.color());
+                img.write_with_encoder(image::codecs::png::PngEncoder::new_with_quality(
+                    &mut cursor,
+                    compression,
+                    filter,
+                ))
+            }
+            Coder::Tga => return tga_bytes(px),
+            // The GIF encoder takes RGB only. A mono frame goes out as its
+            // 8-bit steps, which is C's gray palette up to 256 levels. Above
+            // that, and for every RGB frame, C reduces the image to at most
+            // 256 octree colors with dithering on (gif.c:1330-1338,
+            // quantize.c:2437-2473), which is not ported: rs writes the
+            // steps undithered, and an RGB frame gets the gif crate's exact
+            // palette up to 256 colors and NeuQuant above.
+            Coder::Gif => DynamicImage::ImageRgb8(px.image(depth)?.to_rgb8())
+                .write_to(&mut cursor, ImageFormat::Gif),
+            // GraphicsMagick's CompressionType does not map onto these
+            // codecs' encoders, so the compress-type param has no effect.
+            Coder::Bmp => px.image(depth)?.write_to(&mut cursor, ImageFormat::Bmp),
+            Coder::Tiff => px.image(depth)?.write_to(&mut cursor, ImageFormat::Tiff),
+        };
+        encoded.map_err(|e| ADError::UnsupportedConversion(format!("Magick encode error: {e}")))?;
+        Ok(buf)
+    }
+}
+
+/// The GraphicsMagick coders this writer has, picked as C picks them, by
+/// the file's extension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Coder {
+    Png,
+    Jpeg,
+    Bmp,
+    Gif,
+    Tga,
+    Tiff,
+    Pnm(Pnm),
+}
+
+/// GraphicsMagick's PNM coders. `Any`, the PNM name itself, writes PGM for
+/// the grayscale image a mono frame makes and PPM for a true-color one
+/// (pnm.c:1351-1394).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pnm {
+    Pbm,
+    Pgm,
+    Ppm,
+    Pam,
+    Any,
+}
+
+impl Coder {
+    /// The coder GraphicsMagick registers under `path`'s extension (jpeg.c,
+    /// png.c, bmp.c, gif.c, tga.c, tiff.c, pnm.c); the image crate's own
+    /// table adds .jfif and .apng, which GraphicsMagick has no coder for.
+    ///
+    /// GraphicsMagick writes dozens of formats this writer has no encoder
+    /// for: FITS, WebP (lossy at the Quality, where the pure-Rust encoder
+    /// is lossless only), XV thumbnails and the rest. Those give `None`.
+    ///
+    /// The same coders also take BMP2/BMP3, GIF87, PNG8 to PNG00, BIGTIFF
+    /// and PTIF, each a variant with its own header, palette depth, offsets
+    /// or pyramid, none of them implemented here; these give `None` too.
+    fn of(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        Some(match ext.as_str() {
+            "png" => Self::Png,
+            "jpg" | "jpeg" => Self::Jpeg,
+            "bmp" => Self::Bmp,
+            "gif" => Self::Gif,
+            "tga" | "icb" | "vda" | "vst" => Self::Tga,
+            "tif" | "tiff" => Self::Tiff,
+            "pbm" => Self::Pnm(Pnm::Pbm),
+            "pgm" => Self::Pnm(Pnm::Pgm),
+            "ppm" => Self::Pnm(Pnm::Ppm),
+            "pam" => Self::Pnm(Pnm::Pam),
+            "pnm" => Self::Pnm(Pnm::Any),
+            _ => return None,
+        })
+    }
+}
+
+/// A frame as GraphicsMagick holds it: the quantum of each sample (see
+/// [`quanta`]), three interleaved per pixel for a color frame.
+struct Pixels {
+    width: u32,
+    height: u32,
+    rgb: bool,
+    q: Vec<u32>,
+}
+
+impl Pixels {
+    fn of(array: &NDArray) -> ADResult<Self> {
+        let info = array.info();
+        let color = MagickWriter::color_mode(array)?;
+        let rgb = color != NDColorMode::Mono;
         // The scratch comes from the frame's own pool (C `pArray->pNDArrayPool`),
         // or a throwaway one for a frame that has none.
         let rgb1;
-        let src = if is_rgb && color != NDColorMode::RGB1 {
+        let src = if rgb && color != NDColorMode::RGB1 {
             let pool = array.pool().unwrap_or_else(|| NDArrayPool::new(0));
             rgb1 = convert_rgb_layout(&pool, array, color, NDColorMode::RGB1)?;
             &rgb1
         } else {
             array
         };
-        let quanta = quanta(src);
+        Ok(Self {
+            width: info.x_size as u32,
+            height: info.y_size as u32,
+            rgb,
+            q: quanta(src),
+        })
+    }
+
+    /// One quantum per pixel: a mono frame's own, an RGB frame's
+    /// `PixelIntensityToQuantum`, Rec. 601 luma truncated (colorspace.h:35-40).
+    fn gray(&self) -> Cow<'_, [u32]> {
+        if !self.rgb {
+            return Cow::Borrowed(&self.q);
+        }
+        let luma = |p: &[u32; 3]| {
+            let [r, g, b] = p.map(u64::from);
+            ((306 * r + 601 * g + 117 * b) / 1024) as u32
+        };
+        Cow::Owned(self.q.as_chunks::<3>().0.iter().map(luma).collect())
+    }
+
+    /// Three quanta per pixel: an RGB frame's own, a mono frame's gray in
+    /// each.
+    fn rgb(&self) -> Cow<'_, [u32]> {
+        if self.rgb {
+            return Cow::Borrowed(&self.q);
+        }
+        Cow::Owned(self.q.iter().flat_map(|&g| [g, g, g]).collect())
+    }
+
+    /// An image of `depth`-bit samples, 8 or 16.
+    fn image(&self, depth: u32) -> ADResult<DynamicImage> {
+        let (width, height) = (self.width, self.height);
         let mismatch = || ADError::UnsupportedConversion("image buffer size mismatch".into());
         if depth == 8 {
-            let samples = quanta.iter().map(|&q| (q / 16_843_009) as u8).collect();
-            if is_rgb {
+            let samples = self.q.iter().map(|&q| scale(q, 8) as u8).collect();
+            if self.rgb {
                 image::RgbImage::from_raw(width, height, samples).map(DynamicImage::ImageRgb8)
             } else {
                 image::GrayImage::from_raw(width, height, samples).map(DynamicImage::ImageLuma8)
             }
             .ok_or_else(mismatch)
         } else {
-            let samples = quanta.iter().map(|&q| (q / 65_537) as u16).collect();
-            if is_rgb {
+            let samples = self.q.iter().map(|&q| scale(q, 16) as u16).collect();
+            if self.rgb {
                 image::ImageBuffer::from_raw(width, height, samples).map(DynamicImage::ImageRgb16)
             } else {
                 image::ImageBuffer::from_raw(width, height, samples).map(DynamicImage::ImageLuma16)
@@ -162,43 +313,146 @@ impl MagickWriter {
             .ok_or_else(mismatch)
         }
     }
+}
 
-    /// The sample depth a file of `format` gets. JPEG, BMP and GIF write 8
-    /// bits whatever the depth. PNG writes 8 below 9 bits and 16 above
-    /// (png.c:6283-6290); TIFF the same here, as the encoder has no other
-    /// depth. A BitDepth of 0, which only an unset param has, keeps 8 for a
-    /// byte type and 16 for any wider one.
-    fn sample_depth(format: ImageFormat, bit_depth: u32, array: &NDArray) -> u8 {
-        match format {
-            ImageFormat::Jpeg | ImageFormat::Bmp | ImageFormat::Gif => 8,
-            _ if bit_depth == 0 && array.data().data_type().element_size() == 1 => 8,
-            _ if bit_depth == 0 => 16,
-            _ if bit_depth <= 8 => 8,
-            _ => 16,
-        }
+/// A quantum written as a `depth`-bit sample: `ScaleQuantumToChar`,
+/// `ScaleQuantumToShort` or `ScaleQuantumToLong` (image.h:93-96).
+fn scale(q: u32, depth: u32) -> u32 {
+    match depth {
+        8 => q / 16_843_009,
+        16 => q / 65_537,
+        _ => q,
     }
 }
 
-/// The format GraphicsMagick's coder for `path`'s extension writes, among
-/// those this writer knows. The coders register these names (jpeg.c,
-/// png.c, bmp.c, gif.c, tga.c, tiff.c, pnm.c); the image crate's own table
-/// adds .jfif and .apng, which GraphicsMagick has no coder for.
-///
-/// The same coders also take BMP2/BMP3, GIF87, PNG8 to PNG00, BIGTIFF and
-/// PTIF, each a variant with its own header, palette depth, offsets or
-/// pyramid, none of them implemented here; these give `None`.
-fn magick_format(path: &Path) -> Option<ImageFormat> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    Some(match ext.as_str() {
-        "png" => ImageFormat::Png,
-        "jpg" | "jpeg" => ImageFormat::Jpeg,
-        "bmp" => ImageFormat::Bmp,
-        "gif" => ImageFormat::Gif,
-        "tga" | "icb" | "vda" | "vst" => ImageFormat::Tga,
-        "tif" | "tiff" => ImageFormat::Tiff,
-        "pbm" | "pgm" | "ppm" | "pam" | "pnm" => ImageFormat::Pnm,
-        _ => return None,
-    })
+/// GraphicsMagick's `WritePNMImage` (pnm.c:1278): the raw forms at
+/// `depth`-bit big-endian samples (export.c:3331), and at Quality 0 the
+/// ASCII forms (pnm.c:1396-1425).
+fn pnm_bytes(px: &Pixels, kind: Pnm, depth: u32, quality: u8) -> ADResult<Vec<u8>> {
+    let (w, h) = (px.width, px.height);
+    let ascii = quality == 0;
+    let maxval = match depth {
+        8 => 255,
+        16 => 65_535,
+        _ => u32::MAX,
+    };
+    let raw = |out: &mut Vec<u8>, samples: &[u32]| {
+        for &q in samples {
+            let v = scale(q, depth);
+            match depth {
+                8 => out.push(v as u8),
+                16 => out.extend((v as u16).to_be_bytes()),
+                _ => out.extend(v.to_be_bytes()),
+            }
+        }
+    };
+    let mut out = Vec::new();
+    match kind {
+        // C dithers the frame to two colors first (pnm.c:1482,
+        // image.c:3139-3150), which this writer does not do.
+        Pnm::Pbm if ascii => {
+            return Err(ADError::UnsupportedConversion(
+                "NDFileMagick: no encoder for ASCII PBM (Quality 0)".into(),
+            ));
+        }
+        // 1 is black: a quantum above half of MaxRGB is white (export.c:666-689).
+        Pnm::Pbm => {
+            out.extend(format!("P4\n{w} {h}\n").bytes());
+            for row in px.gray().chunks(w as usize) {
+                for eight in row.chunks(8) {
+                    let black = eight
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, q)| **q <= u32::MAX / 2);
+                    out.push(black.fold(0, |byte, (i, _)| byte | 0x80 >> i));
+                }
+            }
+        }
+        Pnm::Pgm | Pnm::Ppm | Pnm::Any => {
+            let gray = match kind {
+                Pnm::Any => !px.rgb,
+                _ => kind == Pnm::Pgm,
+            };
+            let samples = if gray { px.gray() } else { px.rgb() };
+            let magic = match (gray, ascii) {
+                (true, false) => "P5",
+                (false, false) => "P6",
+                (true, true) => "P2",
+                (false, true) => "P3",
+            };
+            out.extend(format!("{magic}\n{w} {h}\n{maxval}\n").bytes());
+            if ascii {
+                use std::io::Write as _;
+                // Twelve samples a line, as pnm.c:1592 and :1687 break them.
+                // PGM puts the space after an 8-bit value and before a wider
+                // one (:1576-1588), PPM after every value (:1652-1672).
+                let space_before = gray && depth > 8;
+                for line in samples.chunks(12) {
+                    for &q in line {
+                        let v = scale(q, depth);
+                        let _ = if space_before {
+                            write!(out, " {v}")
+                        } else {
+                            write!(out, "{v} ")
+                        };
+                    }
+                    out.push(b'\n');
+                }
+            } else {
+                raw(&mut out, &samples);
+            }
+        }
+        // C labels a grayscale PAM BLACKANDWHITE at any MAXVAL (pnm.c:1852),
+        // the bilevel tuple type its own reader takes as monochrome
+        // (pnm.c:426-430); GRAYSCALE is the tuple type of a gray image.
+        Pnm::Pam => {
+            let (samples, channels, tuple) = if px.rgb {
+                (px.rgb(), 3, "RGB")
+            } else {
+                (px.gray(), 1, "GRAYSCALE")
+            };
+            out.extend(
+                format!(
+                    "P7\nWIDTH {w}\nHEIGHT {h}\nDEPTH {channels}\nMAXVAL {maxval}\nTUPLTYPE {tuple}\nENDHDR\n"
+                )
+                .bytes(),
+            );
+            raw(&mut out, &samples);
+        }
+    }
+    Ok(out)
+}
+
+/// GraphicsMagick's `WriteTGAImage` (tga.c:759) for the image NDFileMagick
+/// makes: uncompressed 8-bit gray for a mono frame, whose image type is
+/// GrayscaleType (tga.c:851), and 24-bit BGR for an RGB one. The attribute
+/// byte is 0, so rows run from the bottom (tga.c:911, :1003).
+fn tga_bytes(px: &Pixels) -> ADResult<Vec<u8>> {
+    // C casts each side to 16 bits (tga.c:908-909), a header that does not
+    // describe the pixels; such a frame is refused instead.
+    let side = |n: u32| {
+        u16::try_from(n).map_err(|_| {
+            ADError::UnsupportedConversion(format!("NDFileMagick: TGA side {n} exceeds 65535"))
+        })
+    };
+    let (w, h) = (side(px.width)?, side(px.height)?);
+    let (image_type, bits, channels) = if px.rgb { (2, 24, 3) } else { (3, 8, 1) };
+    let samples = if px.rgb { px.rgb() } else { px.gray() };
+    let mut out = vec![0, 0, image_type, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    out.extend(w.to_le_bytes());
+    out.extend(h.to_le_bytes());
+    out.extend([bits, 0]);
+    let byte = |q: u32| scale(q, 8) as u8;
+    for row in samples.chunks(usize::from(w).max(1) * channels).rev() {
+        if px.rgb {
+            for p in row.chunks(3) {
+                out.extend([byte(p[2]), byte(p[1]), byte(p[0])]);
+            }
+        } else {
+            out.extend(row.iter().map(|&q| byte(q)));
+        }
+    }
+    Ok(out)
 }
 
 /// GraphicsMagick's PNG deflate level and row filter, both from the
@@ -282,50 +536,15 @@ impl NDFileWriter for MagickWriter {
             .ok_or_else(|| ADError::UnsupportedConversion("no file open".into()))?;
         self.cfg.refresh();
 
-        // GraphicsMagick picks the coder from the extension and writes
-        // dozens of formats; one this build has no encoder for is refused
-        // here, before anything reaches the disk.
-        let format = magick_format(path)
-            .filter(ImageFormat::writing_enabled)
-            .ok_or_else(|| {
-                ADError::UnsupportedConversion(format!(
-                    "NDFileMagick: no encoder for {}",
-                    path.display()
-                ))
-            })?;
-        let depth = Self::sample_depth(format, self.cfg.bit_depth, array);
-        let mut img = Self::array_to_image(array, depth)?;
-        if format == ImageFormat::Gif {
-            // The GIF encoder takes RGB only. A mono frame goes out as its
-            // 8-bit steps, which is C's gray palette up to 256 levels. Above
-            // that, and for every RGB frame, C reduces the image to at most
-            // 256 octree colors with dithering on (gif.c:1330-1338,
-            // quantize.c:2437-2473), which is not ported: rs writes the
-            // steps undithered, and an RGB frame gets the gif crate's exact
-            // palette up to 256 colors and NeuQuant above.
-            img = DynamicImage::ImageRgb8(img.to_rgb8());
-        }
-
-        // Encoded whole before the file is created, so a failed encode
-        // leaves no file.
-        let mut buf = Vec::new();
-        let encoded = match format {
-            ImageFormat::Jpeg => img.write_with_encoder(
-                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, self.cfg.quality),
-            ),
-            ImageFormat::Png => {
-                let (compression, filter) = png_settings(self.cfg.quality, img.color());
-                img.write_with_encoder(image::codecs::png::PngEncoder::new_with_quality(
-                    &mut buf,
-                    compression,
-                    filter,
-                ))
-            }
-            // GraphicsMagick's CompressionType does not map onto these
-            // codecs' encoders, so the compress-type param has no effect.
-            _ => img.write_to(&mut std::io::Cursor::new(&mut buf), format),
-        };
-        encoded.map_err(|e| ADError::UnsupportedConversion(format!("Magick encode error: {e}")))?;
+        // Refused before anything reaches the disk.
+        let coder = Coder::of(path).ok_or_else(|| {
+            ADError::UnsupportedConversion(format!(
+                "NDFileMagick: no encoder for {}",
+                path.display()
+            ))
+        })?;
+        let depth = Self::sample_depth(coder, self.cfg.bit_depth, array);
+        let buf = Self::encode(coder, &Pixels::of(array)?, depth, self.cfg.quality)?;
         std::fs::write(path, &buf)?;
 
         Ok(())
@@ -735,9 +954,9 @@ mod tests {
                 *x = (i * 4000) as u16;
             }
         }
-        let img8 = MagickWriter::array_to_image(&arr, 8).unwrap();
+        let img8 = Pixels::of(&arr).unwrap().image(8).unwrap();
         assert!(matches!(img8, DynamicImage::ImageLuma8(_)));
-        let img16 = MagickWriter::array_to_image(&arr, 16).unwrap();
+        let img16 = Pixels::of(&arr).unwrap().image(16).unwrap();
         assert!(matches!(img16, DynamicImage::ImageLuma16(_)));
     }
 
@@ -860,12 +1079,12 @@ mod tests {
         assert_eq!(read, want);
     }
 
-    /// GraphicsMagick writes FITS, PGM and the rest; this writer has no
+    /// GraphicsMagick writes FITS, WebP and the rest; this writer has no
     /// encoder for them, so it refuses the frame and, as every refused
     /// frame, leaves no file, never another format's bytes under the name.
     #[test]
     fn a_format_without_an_encoder_is_refused_and_leaves_no_file() {
-        for ext in ["fits", "pgm", "tga", "nosuch"] {
+        for ext in ["fits", "webp", "nosuch"] {
             let arr = NDArray::new(
                 vec![NDDimension::new(4), NDDimension::new(4)],
                 NDDataType::UInt8,
@@ -904,8 +1123,228 @@ mod tests {
     fn icb_vda_and_vst_name_the_tga_coder() {
         for ext in ["icb", "vda", "VST"] {
             let path = PathBuf::from(format!("frame.{ext}"));
-            assert_eq!(magick_format(&path), Some(ImageFormat::Tga), "{ext}");
+            assert_eq!(Coder::of(&path), Some(Coder::Tga), "{ext}");
         }
+    }
+
+    /// A frame of `data` with ColorMode RGB1, `width` pixels by one row.
+    fn rgb1_row(data: ad_core_rs::ndarray::NDDataBuffer) -> NDArray {
+        use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute};
+        let width = data.len() / 3;
+        let mut arr = NDArray::with_data(
+            vec![
+                NDDimension::new(3),
+                NDDimension::new(width),
+                NDDimension::new(1),
+            ],
+            data,
+        );
+        arr.attributes.add(NDAttribute::new_static(
+            "ColorMode",
+            "",
+            NDAttrSource::Driver,
+            NDAttrValue::Int32(NDColorMode::RGB1 as i32),
+        ));
+        arr
+    }
+
+    /// The bytes a write of `arr` to a new `ext` file puts on disk; a
+    /// refused write leaves no file.
+    fn written_bytes(arr: NDArray, ext: &str, bit_depth: u32, quality: u8) -> ADResult<Vec<u8>> {
+        let path = temp_path(ext);
+        let mut writer = MagickWriter::new();
+        writer.set_bit_depth(bit_depth);
+        writer.set_quality(quality);
+        writer
+            .open_file(&path, NDFileOpenMode::WRITE, &arr)
+            .unwrap();
+        let written = writer.write_file(&Arc::new(arr));
+        let bytes = std::fs::read(&path).ok();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(written.is_ok(), bytes.is_some(), "{ext}");
+        written.map(|()| bytes.unwrap_or_default())
+    }
+
+    /// GraphicsMagick's PNM coders (pnm.c:1278-1900): PGM, PPM, PBM, PAM
+    /// and PNM, which is PGM or PPM by the frame's color, at 8, 16 or 32
+    /// big-endian bits, ASCII at Quality 0.
+    #[test]
+    fn pnm_frames_are_written() {
+        use ad_core_rs::ndarray::NDDataBuffer;
+        let mono = || {
+            NDArray::with_data(
+                vec![NDDimension::new(2), NDDimension::new(2)],
+                NDDataBuffer::from_vec::<u16>(vec![0, 1000, 65535, 25700]),
+            )
+        };
+        let rgb = || rgb1_row(NDDataBuffer::from_vec::<u8>(vec![10, 200, 30, 255, 0, 0]));
+        let file = |header: &str, body: &[u8]| [header.as_bytes(), body].concat();
+
+        // At 8 bits a UInt16 is quantum / 16843009: 1000 is 3, 25700 is 100.
+        let gray8 = [0, 3, 255, 100];
+        assert_eq!(
+            written_bytes(mono(), "pgm", 8, 100).unwrap(),
+            file("P5\n2 2\n255\n", &gray8)
+        );
+        assert_eq!(
+            written_bytes(mono(), "pgm", 16, 100).unwrap(),
+            file("P5\n2 2\n65535\n", &[0, 0, 3, 232, 255, 255, 100, 100])
+        );
+        let quanta: Vec<u8> = [0, 1000 * 65_537, u32::MAX, 25_700 * 65_537]
+            .iter()
+            .flat_map(|q: &u32| q.to_be_bytes())
+            .collect();
+        assert_eq!(
+            written_bytes(mono(), "pgm", 32, 100).unwrap(),
+            file("P5\n2 2\n4294967295\n", &quanta)
+        );
+        assert_eq!(
+            written_bytes(mono(), "pnm", 8, 100).unwrap(),
+            file("P5\n2 2\n255\n", &gray8)
+        );
+        assert_eq!(
+            written_bytes(rgb(), "pnm", 8, 100).unwrap(),
+            file("P6\n2 1\n255\n", &[10, 200, 30, 255, 0, 0])
+        );
+        assert_eq!(
+            written_bytes(mono(), "ppm", 8, 100).unwrap(),
+            file(
+                "P6\n2 2\n255\n",
+                &[0, 0, 0, 3, 3, 3, 255, 255, 255, 100, 100, 100]
+            )
+        );
+        // Rec. 601 luma: (10, 200, 30) is 123 and (255, 0, 0) is 76.
+        assert_eq!(
+            written_bytes(rgb(), "pgm", 8, 100).unwrap(),
+            file("P5\n2 1\n255\n", &[123, 76])
+        );
+        let bilevel = || {
+            NDArray::with_data(
+                vec![NDDimension::new(2), NDDimension::new(2)],
+                NDDataBuffer::from_vec::<u8>(vec![0, 127, 128, 255]),
+            )
+        };
+        assert_eq!(
+            written_bytes(bilevel(), "pbm", 8, 100).unwrap(),
+            file("P4\n2 2\n", &[0xC0, 0x00])
+        );
+        assert_eq!(
+            written_bytes(mono(), "pam", 8, 100).unwrap(),
+            file(
+                "P7\nWIDTH 2\nHEIGHT 2\nDEPTH 1\nMAXVAL 255\nTUPLTYPE GRAYSCALE\nENDHDR\n",
+                &gray8
+            )
+        );
+        assert_eq!(
+            written_bytes(rgb(), "pam", 16, 100).unwrap(),
+            file(
+                "P7\nWIDTH 2\nHEIGHT 1\nDEPTH 3\nMAXVAL 65535\nTUPLTYPE RGB\nENDHDR\n",
+                &[10, 10, 200, 200, 30, 30, 255, 255, 0, 0, 0, 0]
+            )
+        );
+        assert_eq!(
+            written_bytes(mono(), "pgm", 8, 0).unwrap(),
+            b"P2\n2 2\n255\n0 3 255 100 \n"
+        );
+        assert_eq!(
+            written_bytes(mono(), "pgm", 16, 0).unwrap(),
+            b"P2\n2 2\n65535\n 0 1000 65535 25700\n"
+        );
+        assert_eq!(
+            written_bytes(rgb(), "ppm", 8, 0).unwrap(),
+            b"P3\n2 1\n255\n10 200 30 255 0 0 \n"
+        );
+        assert_eq!(
+            written_bytes(rgb(), "ppm", 16, 0).unwrap(),
+            b"P3\n2 1\n65535\n2570 51400 7710 65535 0 0 \n"
+        );
+        assert!(written_bytes(bilevel(), "pbm", 8, 0).is_err());
+    }
+
+    /// ASCII PGM ends a line after every 12 pixels and PPM after every 4,
+    /// counted across row ends, with a last newline for a partial line
+    /// (pnm.c:1592-1596, :1620-1621, :1687-1691, :1715-1716).
+    #[test]
+    fn ascii_pnm_breaks_lines_as_c_does() {
+        use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute};
+        use ad_core_rs::ndarray::NDDataBuffer;
+        let mono = |data: NDDataBuffer| {
+            NDArray::with_data(vec![NDDimension::new(5), NDDimension::new(3)], data)
+        };
+        assert_eq!(
+            written_bytes(
+                mono(NDDataBuffer::from_vec::<u8>((0..15).collect())),
+                "pgm",
+                8,
+                0
+            )
+            .unwrap(),
+            b"P2\n5 3\n255\n0 1 2 3 4 5 6 7 8 9 10 11 \n12 13 14 \n"
+        );
+        assert_eq!(
+            written_bytes(
+                mono(NDDataBuffer::from_vec::<u16>((0..15).collect())),
+                "pgm",
+                16,
+                0
+            )
+            .unwrap(),
+            b"P2\n5 3\n65535\n 0 1 2 3 4 5 6 7 8 9 10 11\n 12 13 14\n"
+        );
+        let mut rgb = NDArray::with_data(
+            vec![
+                NDDimension::new(3),
+                NDDimension::new(3),
+                NDDimension::new(2),
+            ],
+            NDDataBuffer::from_vec::<u8>((0..18).collect()),
+        );
+        rgb.attributes.add(NDAttribute::new_static(
+            "ColorMode",
+            "",
+            NDAttrSource::Driver,
+            NDAttrValue::Int32(NDColorMode::RGB1 as i32),
+        ));
+        assert_eq!(
+            written_bytes(rgb, "ppm", 8, 0).unwrap(),
+            b"P3\n3 2\n255\n0 1 2 3 4 5 6 7 8 9 10 11 \n12 13 14 15 16 17 \n"
+        );
+    }
+
+    /// tga.c:759 writes 8-bit gray for a mono frame and 24-bit BGR for an
+    /// RGB one, with attribute byte 0 and rows from the bottom (tga.c:911,
+    /// :1003), which a reader turns back into the frame.
+    #[test]
+    fn tga_frames_are_written() {
+        use ad_core_rs::ndarray::NDDataBuffer;
+        let mono = || {
+            NDArray::with_data(
+                vec![NDDimension::new(2), NDDimension::new(2)],
+                NDDataBuffer::from_vec::<u16>(vec![0, 1000, 65535, 25700]),
+            )
+        };
+        let rgb = || rgb1_row(NDDataBuffer::from_vec::<u8>(vec![10, 200, 30, 255, 0, 0]));
+        let header = |image_type: u8, w: u8, h: u8, bits: u8| {
+            vec![
+                0, 0, image_type, 0, 0, 0, 0, 0, 0, 0, 0, 0, w, 0, h, 0, bits, 0,
+            ]
+        };
+        assert_eq!(
+            written_bytes(mono(), "tga", 16, 100).unwrap(),
+            [header(3, 2, 2, 8), vec![255, 100, 0, 3]].concat()
+        );
+        assert_eq!(
+            written_bytes(rgb(), "tga", 8, 100).unwrap(),
+            [header(2, 2, 1, 24), vec![30, 200, 10, 0, 0, 255]].concat()
+        );
+        let decode =
+            |bytes: Vec<u8>| image::load_from_memory_with_format(&bytes, ImageFormat::Tga).unwrap();
+        let gray = decode(written_bytes(mono(), "tga", 16, 100).unwrap());
+        assert_eq!(gray.color(), image::ColorType::L8);
+        assert_eq!(gray.as_bytes(), [0, 3, 255, 100]);
+        let color = decode(written_bytes(rgb(), "tga", 8, 100).unwrap());
+        assert_eq!(color.color(), image::ColorType::Rgb8);
+        assert_eq!(color.as_bytes(), [10, 200, 30, 255, 0, 0]);
     }
 
     /// The zlib stream of a PNG and the filter type of each of its rows.

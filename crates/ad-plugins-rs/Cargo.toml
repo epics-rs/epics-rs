@@ -26,7 +26,7 @@ jpeg-encoder = "0.6"
 zune-jpeg = "0.5"
 serde_json = { workspace = true }
 serde = { version = "1", features = ["derive"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "tiff"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "tiff", "tga"] }
 rayon = { version = "1", optional = true }
 # The SIMD level is chosen at run time (`Level::new` + `dispatch!`), which is
 # what reaches AVX2/AVX-512 from a binary built for the x86_64 baseline; the

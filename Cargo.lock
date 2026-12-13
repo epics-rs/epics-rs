@@ -558,6 +558,7 @@ dependencies = [
  "epics-base-rs",
  "epics-libcom-rs",
  "fact-budget",
+ "libc",
  "own-process",
 ]
 

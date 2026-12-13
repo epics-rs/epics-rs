@@ -1,11 +1,11 @@
 //! C `caPutJsonLogTask.cpp`: the JSON put logger, which logs each put as one
 //! yajl-generated object to its own servers and an optional PV.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use epics_base_rs::server::builtin_devices::timestamp::epics_time_to_strftime_in;
 use epics_base_rs::server::database::PvDatabase;
@@ -506,14 +506,91 @@ struct LogPv {
     chars: bool,
 }
 
+/// C `caPutJsonLogQ`, an `epicsMessageQueue` of `LOGDATA *`: its room is
+/// reserved when it is made, as `epicsMessageQueueCreate` callocs it
+/// (`osdMessageQueue.cpp`), and written only as puts arrive.
+struct PutQueue {
+    capacity: usize,
+    puts: Mutex<VecDeque<Box<LogData>>>,
+    arrived: Condvar,
+    receiver: Mutex<()>,
+}
+
+impl PutQueue {
+    /// `None` where `epicsMessageQueueCreate` returns NULL: no capacity, or
+    /// room the process cannot reserve.
+    fn new(capacity: u32) -> Option<Self> {
+        let capacity = capacity as usize;
+        if capacity == 0 {
+            return None;
+        }
+        let mut puts = VecDeque::new();
+        puts.try_reserve_exact(capacity).ok()?;
+        Some(Self {
+            capacity,
+            puts: Mutex::new(puts),
+            arrived: Condvar::new(),
+            receiver: Mutex::new(()),
+        })
+    }
+
+    /// `trySend`: the put comes back when the queue is full.
+    fn try_send(&self, put: Box<LogData>) -> Result<(), Box<LogData>> {
+        let mut puts = lock(&self.puts);
+        if puts.len() >= self.capacity {
+            return Err(put);
+        }
+        puts.push_back(put);
+        drop(puts);
+        self.arrived.notify_one();
+        Ok(())
+    }
+
+    /// The queue's one receiver, for as long as it is held.
+    fn receiver(&self) -> Receiving<'_> {
+        Receiving {
+            queue: self,
+            _one: lock(&self.receiver),
+        }
+    }
+}
+
+struct Receiving<'a> {
+    queue: &'a PutQueue,
+    _one: MutexGuard<'a, ()>,
+}
+
+impl Receiving<'_> {
+    /// `receive`.
+    fn recv(&self) -> Box<LogData> {
+        let puts = lock(&self.queue.puts);
+        let mut puts = self
+            .queue
+            .arrived
+            .wait_while(puts, |puts| puts.is_empty())
+            .unwrap_or_else(|e| e.into_inner());
+        puts.pop_front().expect("woken with a put")
+    }
+
+    /// `receive` with a timeout: `None` when it passed with no put.
+    fn recv_timeout(&self, timeout: Duration) -> Option<Box<LogData>> {
+        let puts = lock(&self.queue.puts);
+        let (mut puts, _) = self
+            .queue
+            .arrived
+            .wait_timeout_while(puts, timeout, |puts| puts.is_empty())
+            .unwrap_or_else(|e| e.into_inner());
+        puts.pop_front()
+    }
+}
+
 /// C `CaPutJsonLogTask`.
 pub struct JsonLog {
     clients: &'static Clients,
     config: AtomicI32,
     /// `burstTimeout`, as `f64` bits.
     burst_timeout: AtomicU64,
-    tx: SyncSender<Box<LogData>>,
-    rx: Mutex<Receiver<Box<LogData>>>,
+    queue: PutQueue,
     /// `threadId`, never cleared.
     thread: Mutex<Option<JoinHandle<()>>>,
     task_stopper: AtomicBool,
@@ -544,20 +621,16 @@ pub fn json_log() -> Option<&'static JsonLog> {
 
 impl JsonLog {
     /// A logger writing to `clients`, with a queue of
-    /// [`CA_PUT_LOG_JSON_MSG_QUEUE_SIZE`] puts; `None` where that is no size,
-    /// which `epicsMessageQueueCreate` refuses.
+    /// [`CA_PUT_LOG_JSON_MSG_QUEUE_SIZE`] puts; `None` where
+    /// `epicsMessageQueueCreate` makes no queue of that size, which C's
+    /// `unsigned int` capacity reads as it reads the `int`.
     pub fn new(clients: &'static Clients) -> Option<Self> {
-        let size = CA_PUT_LOG_JSON_MSG_QUEUE_SIZE.load(Ordering::Relaxed);
-        if size <= 0 {
-            return None;
-        }
-        let (tx, rx) = sync_channel(size as usize);
+        let queue = PutQueue::new(CA_PUT_LOG_JSON_MSG_QUEUE_SIZE.load(Ordering::Relaxed) as u32)?;
         Some(Self {
             clients,
             config: AtomicI32::new(CA_PUT_LOG_ON_CHANGE),
             burst_timeout: AtomicU64::new(0f64.to_bits()),
-            tx,
-            rx: Mutex::new(rx),
+            queue,
             thread: Mutex::new(None),
             task_stopper: AtomicBool::new(false),
             log_pv: Mutex::new(None),
@@ -795,11 +868,8 @@ impl JsonLog {
     /// C `caPutJsonLogTask` (`caPutJsonLogTask.cpp:324-428`).
     fn task(&self) {
         self.total_count.store(0, Ordering::Relaxed);
-        let rx = lock(&self.rx);
-        let Ok(first) = rx.recv() else {
-            return;
-        };
-        let mut state = Burst::new(first);
+        let rx = self.queue.receiver();
+        let mut state = Burst::new(rx.recv());
         while !self.task_stopper.load(Ordering::Relaxed) {
             let received = rx.recv_timeout(duration_from_secs(f64::from_bits(
                 self.burst_timeout.load(Ordering::Relaxed),
@@ -809,9 +879,10 @@ impl JsonLog {
                 continue;
             }
             match received {
-                Err(RecvTimeoutError::Timeout) => state.timeout(|b| self.build_json_msg(b)),
-                Ok(next) => state.next(next, config, &self.total_count, |b| self.build_json_msg(b)),
-                Err(RecvTimeoutError::Disconnected) => break,
+                None => state.timeout(|b| self.build_json_msg(b)),
+                Some(next) => {
+                    state.next(next, config, &self.total_count, |b| self.build_json_msg(b))
+                }
             }
         }
         self.task_stopper.store(false, Ordering::Relaxed);
@@ -820,7 +891,7 @@ impl JsonLog {
 
     /// C `addPutToQueue` (`caPutJsonLogTask.cpp:430-436`).
     pub fn add_put_to_queue(&self, data: Box<LogData>) {
-        if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) = self.tx.try_send(data) {
+        if self.queue.try_send(data).is_err() {
             errlog_sev_printf(
                 ErrlogSevEnum::Minor,
                 "caPutJsonLog: message queue overflow\n",
@@ -1310,6 +1381,53 @@ mod tests {
         // :242-251 and caPutLogAs.c:98-109.
         log.stop();
         errlog_flush_and_check(&errlog, "caPutLog: disabled\n");
+    }
+
+    /// C callocs the queue (`osdMessageQueue.cpp`), so a size is room the
+    /// process reserves and writes only as puts arrive, and a size it cannot
+    /// reserve makes no logger, with `getInstance`'s message, while the IOC
+    /// goes on (`caPutJsonLogTask.cpp:58-70`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_queue_size_is_reserved_unwritten_and_one_too_big_makes_no_logger() {
+        if own_process::rerun_with_env::<Option<&str>>(&[]) {
+            return;
+        }
+        fn statm_bytes(field: usize) -> usize {
+            let statm = std::fs::read_to_string("/proc/self/statm").expect("statm");
+            let pages: usize = statm
+                .split_whitespace()
+                .nth(field)
+                .unwrap()
+                .parse()
+                .unwrap();
+            // SAFETY: sysconf reads a constant.
+            pages * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize
+        }
+        let errlog = crate::put_log::tests::errlog_lines();
+        let clients: &'static Clients = Box::leak(Box::new(Clients::new()));
+
+        // 16 Mi puts: the room of one pointer each is reserved, none written.
+        CA_PUT_LOG_JSON_MSG_QUEUE_SIZE.store(1 << 24, Ordering::Relaxed);
+        let resident = statm_bytes(1);
+        let log = JsonLog::new(clients).expect("room the process can reserve");
+        let grew = statm_bytes(1).saturating_sub(resident);
+        assert!(grew < 32 << 20, "the queue wrote {grew} bytes when made");
+        drop(log);
+
+        let limit = (statm_bytes(0) + (1 << 30)) as libc::rlim_t;
+        let room = libc::rlimit {
+            rlim_cur: limit,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: a valid rlimit.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &room) }, 0);
+        CA_PUT_LOG_JSON_MSG_QUEUE_SIZE.store(1 << 28, Ordering::Relaxed);
+        assert!(json_log().is_none());
+        errlog_flush_and_check(
+            &errlog,
+            "caPutJsonLog: Failed to construct CA put JSON logger\n",
+        );
     }
 
     fn errlog_flush_and_check(errlog: &Mutex<String>, want: &str) {

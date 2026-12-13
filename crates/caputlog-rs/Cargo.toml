@@ -14,3 +14,6 @@ epics-libcom-rs = { workspace = true }
 [dev-dependencies]
 fact-budget = { path = "../fact-budget" }
 own-process = { path = "../own-process" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"

@@ -23,6 +23,7 @@
 //! | `autosave` | PV save/restore | always |
 //! | `busy` | Busy record | always |
 //! | `std` | Standard records (epid, throttle, timestamp) | no |
+//! | `caputlog` | caPutLog: trapped puts logged to log servers | no |
 //! | `scaler` | Scaler record (64-channel counter) | no |
 //! | `optics` | Beamline optics (table, monochromator, filters) | no |
 //! | `mca` | mca record (multichannel analyzer) | no |
@@ -80,6 +81,10 @@ pub mod busy {
 /// Standard records (epid, throttle, timestamp) and device support.
 #[cfg(feature = "std")]
 pub use std_rs as std_mod;
+
+/// caPutLog — trapped puts logged to log servers and a PV.
+#[cfg(feature = "caputlog")]
+pub use caputlog_rs as caputlog;
 
 /// Scaler record — multi-channel counter with preset and auto-count support.
 #[cfg(feature = "scaler")]

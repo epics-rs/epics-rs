@@ -1,0 +1,15 @@
+[package]
+name = "caputlog-rs"
+version.workspace = true
+edition.workspace = true
+description = "Rust port of the EPICS caPutLog module (put logging to a log server)"
+license-file = "LICENSE"
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+epics-base-rs = { workspace = true }
+epics-libcom-rs = { workspace = true }
+
+[dev-dependencies]
+fact-budget = { path = "../fact-budget" }

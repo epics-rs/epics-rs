@@ -1346,8 +1346,9 @@ impl ParamPost for Vec<Vec<ParamUpdate>> {
     fn hand_on(&mut self, _array: &Arc<NDArray>) {}
 }
 
-/// The `validate_*` half of an `NDPluginProcess` and its edge posts,
-/// callable through the port driver, which does not know the plugin's type.
+/// The `validate_*` half of an `NDPluginProcess`, its edge posts and its
+/// report, callable through the port driver, which does not know the
+/// plugin's type.
 trait ValidateWrite: Send + Sync {
     fn int32(
         &self,
@@ -1376,6 +1377,7 @@ trait ValidateWrite: Send + Sync {
     ) -> WriteOutcome<Vec<u8>>;
     fn posts_before_write(&self, reason: usize, value: i32) -> bool;
     fn edge_posts(&self) -> Vec<ParamUpdate>;
+    fn report(&self, out: &mut dyn std::fmt::Write, details: i32);
 }
 
 impl<P: NDPluginProcess> ValidateWrite for P {
@@ -1426,6 +1428,9 @@ impl<P: NDPluginProcess> ValidateWrite for P {
     fn edge_posts(&self) -> Vec<ParamUpdate> {
         #[allow(deprecated)]
         NDPluginProcess::edge_posts(self)
+    }
+    fn report(&self, out: &mut dyn std::fmt::Write, details: i32) {
+        NDPluginProcess::report(self, out, details)
     }
 }
 
@@ -1603,6 +1608,11 @@ pub trait NDPluginProcess: Send + Sync + 'static {
     fn posts_before_write(&self, _reason: usize, _value: i32) -> bool {
         false
     }
+
+    /// The lines a C `report` override prints before it calls
+    /// `NDPluginDriver::report` (e.g. NDPluginBadPixel.cpp:346-367), for
+    /// `asynReport`/`dbior` on the plugin's port.
+    fn report(&self, _out: &mut dyn std::fmt::Write, _details: i32) {}
 
     /// Called when a param changes. Reason is the param index.
     /// Return param updates to be written back to the port driver.
@@ -3418,6 +3428,11 @@ fn std_array_post<T: StdArrayElement>(
 impl PortDriver for PluginPortDriver {
     fn base(&self) -> &PortDriverBase {
         &self.base
+    }
+
+    fn report(&mut self, out: &mut dyn std::fmt::Write, level: i32) {
+        self.validator.report(out, level);
+        self.asyn_port_driver_report(out, level);
     }
 
     fn base_mut(&mut self) -> &mut PortDriverBase {
@@ -12275,6 +12290,51 @@ mod tests {
         assert_eq!(
             with_frame(&[], None, Vec::new(), || DROPPED.with(std::cell::Cell::get)),
             0
+        );
+    }
+
+    struct Reporting;
+
+    impl NDPluginProcess for Reporting {
+        const ASYN_FLAGS: PortFlags = ASYN_CANBLOCK;
+        const INTERFACE_MASK: InterfaceMask = InterfaceMask::NONE;
+        const INTERRUPT_MASK: InterfaceMask = InterfaceMask::NONE;
+        fn process_array(&self, _array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
+            ProcessResult::empty()
+        }
+        fn plugin_type(&self) -> &str {
+            "Reporting"
+        }
+        fn report(&self, out: &mut dyn std::fmt::Write, details: i32) {
+            if details > 0 {
+                let _ = writeln!(out, "Bad pixel 0, coords=[1,2], mode=Set, value=3.000000");
+            }
+        }
+    }
+
+    /// A C `report` override prints its lines, then `NDPluginDriver::report`
+    /// (NDPluginBadPixel.cpp:346-367): the plugin's report reaches the port's
+    /// report ahead of the asynPortDriver part, at the details it asks for.
+    #[test]
+    fn a_plugin_report_precedes_the_port_report() {
+        let (handle, _jh) = create_plugin_runtime(
+            &asyn_rs::asyn_record::claim_port("REPORTING").unwrap(),
+            Reporting,
+            1_000_000,
+            10,
+            0,
+            "",
+            test_wiring(),
+            DEFAULT_PLUGIN_THREADS,
+        );
+        let port = handle.port_runtime().port_handle();
+        let one = port.report_blocking(1).unwrap();
+        let at = one.find("Bad pixel 0, coords=[1,2], mode=Set, value=3.000000\n");
+        assert!(at.is_some() && at < one.find("Port: REPORTING\n"), "{one}");
+        let zero = port.report_blocking(0).unwrap();
+        assert!(
+            !zero.contains("Bad pixel") && zero.contains("Port: REPORTING"),
+            "{zero}"
         );
     }
 

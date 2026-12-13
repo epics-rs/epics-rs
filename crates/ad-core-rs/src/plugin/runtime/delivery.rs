@@ -80,6 +80,10 @@ pub(super) struct Routed {
     pub waveforms: Vec<StdArrayPost>,
     /// The deliveries ready now; the rest wait in the sort buffer.
     pub ready: Frame<PublishedArray>,
+    /// Deliveries not yet throttled or sorted, because `waveforms` pay the
+    /// MaxByteRate bucket first: C's StdArrays posts before it calls
+    /// `endProcessCallbacks` (NDPluginStdArrays.cpp:59, :202).
+    pub deferred: Frame<PublishedArray>,
 }
 
 impl Routed {
@@ -93,7 +97,7 @@ impl Routed {
 }
 
 /// The counters C's sort path sets.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct SortCounters {
     pub disordered_arrays: i32,
     pub dropped_output_arrays: i32,
@@ -143,6 +147,26 @@ impl Delivery {
         self.end(arrays, attributes, copy, true)
     }
 
+    /// NDPluginScatter's output (NDPluginScatter.cpp:35-50): with
+    /// NDArrayCallbacks on, a pool copy of the frame becomes `pArrays[0]` and
+    /// goes to one client. It never reaches `endProcessCallbacks`, so neither
+    /// the MaxByteRate throttle nor the sort buffer nor DisorderedArrays sees
+    /// it, and with NDArrayCallbacks off nothing is cached.
+    pub(super) fn scatter(
+        &self,
+        arrays: Frame<Arc<NDArray>>,
+        attributes: Option<&NDAttributeList>,
+    ) -> Frame<PublishedArray> {
+        if !self.array_callbacks.get() {
+            return Frame::new();
+        }
+        let ready = self.publishable(arrays, attributes, CopyArray::Always);
+        if let Some(last) = ready.last() {
+            self.state.lock().last_output_array = Some(Arc::clone(last.array()));
+        }
+        ready
+    }
+
     /// `pArrays[0] = pArray` of the `endProcessCallbacks(pArray, false, ..)`
     /// a ReadFile write runs inside `writeInt32` (NDPluginFile.cpp:190-193),
     /// so the write's next one, a PoolPreAllocBuffers say, finds it. Set on
@@ -173,7 +197,7 @@ impl Delivery {
         // Read off the registry before the leaf lock is taken.
         let waveforms = match (self.std_array_data, arrays.first()) {
             (Some(param), Some(first)) => {
-                super::std_array_waveforms(self.port_handle.interrupts(), param, first.data())
+                super::std_array_waveforms(self.port_handle.interrupts(), param, first)
             }
             _ => Vec::new(),
         };
@@ -186,7 +210,7 @@ impl Delivery {
         }
         let mut routed = Routed {
             waveforms,
-            ready: Frame::new(),
+            ..Routed::default()
         };
         if !callbacks {
             return routed;
@@ -195,7 +219,11 @@ impl Delivery {
         if cache && let Some(last) = arrays.last() {
             state.last_output_array = Some(Arc::clone(last.array()));
         }
-        routed.ready = state.route_output_arrays(arrays);
+        if routed.waveforms.is_empty() {
+            routed.ready = state.route_output_arrays(arrays);
+        } else {
+            routed.deferred = arrays;
+        }
         routed
     }
 
@@ -215,11 +243,17 @@ impl Delivery {
     ///
     /// A mailbox whose record is not accepting interrupts is neither posted
     /// nor charged; C charges it and the record drops the value. The
-    /// downstream copy has already paid in [`Self::end_process`], so it, not
-    /// the waveforms, takes a bucket too small for both.
-    pub(super) async fn post_std_arrays(&self, frame: StdArrayPosts, scope: SectionScope) -> bool {
+    /// downstream copy, [`Routed::deferred`], is throttled and sorted after
+    /// the walk, as C's `endProcessCallbacks` follows the posts
+    /// (NDPluginStdArrays.cpp:59, :202), so the waveforms take a bucket too
+    /// small for both; it is returned for delivery.
+    pub(super) async fn post_std_arrays(
+        &self,
+        frame: StdArrayPosts,
+        scope: SectionScope,
+    ) -> (bool, Frame<PublishedArray>) {
         let Some(param) = self.std_array_data else {
-            return false;
+            return (false, self.route(frame.deferred));
         };
         let stored = {
             let _in = scope.enter();
@@ -257,25 +291,26 @@ impl Delivery {
                 admitted
             });
         }
-        if throttled {
-            let (counter, value) = frame.array_counter;
-            let dropped = self.state.lock().sort_buffer.dropped_output_arrays;
+        let (ready, before, after) = {
+            let mut state = self.state.lock();
+            let before = state.sort_counters();
+            let ready = state.route_output_arrays(frame.deferred);
+            (ready, before, state.sort_counters())
+        };
+        if throttled || before != after {
+            let mut updates = Vec::new();
+            if throttled {
+                let (counter, value) = frame.array_counter;
+                updates.push(ParamSetValue::new(counter, 0, ParamValue::Int32(value - 1)));
+            }
+            frame.sort_params.sets(after, &mut updates);
             let sent = self.port_handle.submit_unanswered(
-                RequestOp::SetParams {
-                    updates: vec![
-                        ParamSetValue::new(counter, 0, ParamValue::Int32(value - 1)),
-                        ParamSetValue::new(
-                            frame.dropped_output_arrays,
-                            0,
-                            ParamValue::Int32(dropped),
-                        ),
-                    ],
-                },
+                RequestOp::SetParams { updates },
                 AsynUser::new(0).with_addr(0),
             );
             super::flush_failed(sent);
         }
-        throttled
+        (throttled, ready)
     }
 
     /// NDArrayCallbacks.
@@ -428,14 +463,15 @@ impl Delivery {
     }
 
     pub(super) fn sort_counters(&self) -> SortCounters {
-        let state = self.state.lock();
-        SortCounters {
-            disordered_arrays: state.sort_buffer.disordered_arrays,
-            dropped_output_arrays: state.sort_buffer.dropped_output_arrays,
-            sort_free: state
-                .sorting_started
-                .then(|| state.sort_size - state.sort_buffer.len()),
+        self.state.lock().sort_counters()
+    }
+
+    /// Throttle and sort what [`Routed::deferred`] held.
+    pub(super) fn route(&self, arrays: Frame<PublishedArray>) -> Frame<PublishedArray> {
+        if arrays.is_empty() {
+            return arrays;
         }
+        self.state.lock().route_output_arrays(arrays)
     }
 
     /// A control-plane write of DroppedOutputArrays (B15).
@@ -474,6 +510,16 @@ impl State {
     /// array whose uniqueId is contiguous with `prevUniqueId_` is emitted
     /// immediately (B2); only out-of-order arrays enter the sort buffer.
     /// Disordered arrays are counted at emission time in both modes (B4).
+    fn sort_counters(&self) -> SortCounters {
+        SortCounters {
+            disordered_arrays: self.sort_buffer.disordered_arrays,
+            dropped_output_arrays: self.sort_buffer.dropped_output_arrays,
+            sort_free: self
+                .sorting_started
+                .then(|| self.sort_size - self.sort_buffer.len()),
+        }
+    }
+
     fn route_output_arrays(&mut self, arrays: Frame<PublishedArray>) -> Frame<PublishedArray> {
         let mut ready = Frame::new();
         for arr in arrays {

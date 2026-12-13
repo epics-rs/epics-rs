@@ -184,6 +184,20 @@ impl WiringRegistry {
         Ok(())
     }
 
+    /// Register every attached slot of `sender_port` again: C's
+    /// `setArrayInterrupt(1)` puts a client it registers at the end of the
+    /// upstream's list (NDPluginDriver.cpp:554, asynManager.c:2588).
+    pub(crate) fn reregister(&self, sender_port: &str) {
+        let state = self.state.lock().unwrap();
+        for sub in &state.subscriptions {
+            if sub.sender_port == sender_port
+                && let Placement::Attached(at) = &sub.placement
+            {
+                at.lock().move_to_end(sender_port);
+            }
+        }
+    }
+
     /// Disconnect one subscription of `sender_port` to `(port, addr)`.
     pub fn unsubscribe(&self, sender_port: &str, port: &str, addr: i32) {
         let mut state = self.state.lock().unwrap();

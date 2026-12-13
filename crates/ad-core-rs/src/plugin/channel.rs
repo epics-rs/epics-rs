@@ -1,4 +1,4 @@
-// RTEMS-EXEC-MODEL-ALLOW(20): checked, not waived — all 20 ran and passed
+// RTEMS-EXEC-MODEL-ALLOW(17): checked, not waived — all 17 ran and passed
 // on the exec backend (measured on this tree:
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p ad-core-rs
 // --all-features`, 437/437). ad-core-rs became a census subject when its
@@ -130,6 +130,9 @@ pub struct ArrayMessage {
     /// The sender's scope, for a blocking delivery: C runs that consumer on
     /// the sender's thread, inside its lock (NDPluginDriver.cpp:332, :436).
     pub(crate) scope: SectionScope,
+    /// The last param change the plugin's port had queued when this array
+    /// was queued: every change up to it is applied before the array starts.
+    pub(crate) params: u64,
 }
 
 impl Drop for ArrayMessage {
@@ -176,9 +179,7 @@ pub enum PublishOutcome {
 /// non-aware plugin and an array inside the MinCallbackTime window occupy no
 /// queue slot in C, so they can never push a LATER array out of one. Deciding
 /// the same thing after `recv` instead turns MinCallbackTime — whose purpose
-/// is to relieve queue pressure — into a cause of it, and makes a compressed
-/// array's drop compete with the queue-full episode counter it should never
-/// have reached.
+/// is to relieve queue pressure — into a cause of it.
 ///
 /// One instance per receiving plugin, shared by every producer that feeds it,
 /// exactly as `lastProcessTime_` is one member of one plugin however many
@@ -202,6 +203,11 @@ pub struct ArrayAdmission {
     /// republish QueueFree as C's `driverCallback` does after each one
     /// (`:447-448`).
     depth_moved: tokio::sync::Notify,
+    /// The sequence number of the last param change the plugin's port has
+    /// put in its data loop's channel; an array is stamped with it as it is
+    /// queued. C's frame reads the param library when it starts, so a write
+    /// that returned before the array was queued applies to it.
+    params_sent: AtomicU64,
 }
 
 /// The three ways C++ `driverCallback` can dispose of an array before the
@@ -224,6 +230,7 @@ impl Default for ArrayAdmission {
             last_process: parking_lot::Mutex::new(None),
             counted_drop: tokio::sync::Notify::new(),
             depth_moved: tokio::sync::Notify::new(),
+            params_sent: AtomicU64::new(0),
         }
     }
 }
@@ -278,25 +285,27 @@ impl ArrayAdmission {
     pub(crate) async fn depth_moved(&self) {
         self.depth_moved.notified().await;
     }
+
+    /// The stamp for an array being queued now.
+    pub(crate) fn params_stamp(&self) -> u64 {
+        self.params_sent.load(Ordering::Acquire)
+    }
+
+    /// Param change `seq` is in the data loop's channel.
+    pub(crate) fn param_sent(&self, seq: u64) {
+        self.params_sent.store(seq, Ordering::Release);
+    }
 }
 
-/// C++ `asynUser::auxStatus` on a producer's `pasynUser`, which is the only
-/// state `driverCallback` carries from one call to the next
-/// (NDPluginDriver.cpp:405-406, :433-434).
+/// `pasynUserSelf->auxStatus`, the one `auxStatus` that `driverCallback`
+/// carries from one call to the next (NDPluginDriver.cpp:405-406, :433-434):
+/// a `ProcessPlugin` re-injection reaches `driverCallback` with it (`:741`)
+/// and nothing else writes it, so after a refusal the next refused
+/// re-injection is not counted until one is admitted.
 ///
-/// It exists so `DroppedArrays` counts one per overflow EPISODE, not one per
-/// dropped array: the first refusal arms the cell, every consecutive refusal
-/// reads it as `ignoreQueueFull` and stays silent, and the first successful
-/// enqueue leaves it disarmed so the next refusal opens a new episode. A
-/// detector running 1 kHz into a plugin that stalls for a second therefore
-/// adds 1 to the counter, not 1000.
-///
-/// One cell per PRODUCER, because that is what a `pasynUser` is. The array
-/// port edge and the plugin's own `ProcessPlugin` re-injection are two
-/// producers in C — `driverCallback` is reached with
-/// `pasynUserGenericPointer_` for the first and `pasynUserSelf` for the second
-/// (`:539-541` vs `:741`) — so they get two cells here, and one path's
-/// overflow never silences the other's count.
+/// An array-port callback has no such cell: `doCallbacksGenericPointer` sets
+/// `auxStatus` to the param status before every callback
+/// (asynPortDriver.cpp:3363), so each of its refusals counts.
 #[derive(Debug, Default)]
 pub(crate) struct OverflowEpisode(AtomicBool);
 
@@ -309,38 +318,27 @@ impl OverflowEpisode {
         self.0.swap(false, Ordering::AcqRel)
     }
 
-    /// C `pasynUser->auxStatus = asynOverflow;` on a refused `trySend` (:433),
-    /// and `NDPluginScatter`'s pre-arm of a node it means to reroute past
-    /// (NDPluginScatter.cpp:83).
+    /// C `pasynUser->auxStatus = asynOverflow;` on a refused `trySend` (:433).
     fn arm(&self) {
         self.0.store(true, Ordering::Release);
-    }
-
-    /// C `NDPluginScatter.cpp:84` — the last node is given `asynSuccess`, so
-    /// it counts its drop even if the previous round ended in overflow.
-    fn disarm(&self) {
-        self.0.store(false, Ordering::Release);
     }
 }
 
 /// The `trySend` arm of C++ `driverCallback` (NDPluginDriver.cpp:423-442):
 /// enqueue, or drop the array and count it against the *receiving* plugin's
-/// `DroppedArrays` — unless this producer's [`OverflowEpisode`] says the
-/// previous call already opened the episode.
+/// `DroppedArrays` unless the caller's `auxStatus` came in as `asynOverflow`
+/// (`ignore_queue_full`, :405).
 ///
-/// The one owner of that accounting: an upstream publish and the plugin's own
-/// `ProcessPlugin` re-injection both come through here, so a queue-full drop
-/// is counted the same however the array got to the queue.
+/// The one owner of that accounting: an upstream publish, a scatter round and
+/// the plugin's own `ProcessPlugin` re-injection all come through here, so a
+/// queue-full drop is counted the same however the array got to the queue.
 fn try_send_arm(
     tx: &parking_lot::RwLock<tokio::sync::mpsc::Sender<ArrayMessage>>,
     dropped_arrays: &AtomicI32,
     array: PublishedArray,
-    episode: &OverflowEpisode,
+    ignore_queue_full: bool,
     admission: &ArrayAdmission,
 ) -> PublishOutcome {
-    // C reads and clears `auxStatus` before deciding anything else (:405-406),
-    // so a successful enqueue below ends the episode by simply not re-arming.
-    let ignore_queue_full = episode.take();
     let tx = tx.read();
     match tx.try_reserve() {
         Ok(slot) => {
@@ -353,13 +351,13 @@ fn try_send_arm(
                 counter: Some(counter),
                 done_tx: None,
                 scope: SectionScope::default(),
+                params: admission.params_stamp(),
             });
             admission.depth_moved.notify_one();
             PublishOutcome::Delivered
         }
         Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
             admission.depth_moved.notify_one();
-            episode.arm();
             if !ignore_queue_full {
                 dropped_arrays.fetch_add(1, Ordering::AcqRel);
                 admission.note_counted_drop();
@@ -408,11 +406,6 @@ pub struct NDArraySender {
     /// sender that feeds this plugin — matching C++ `driverCallback` which
     /// increments the *receiving* plugin's `NDPluginDriverDroppedArrays`.
     dropped_arrays: Arc<AtomicI32>,
-    /// This edge's `pasynUser->auxStatus`. Shared by every clone of the
-    /// sender, because in C the cell belongs to the receiving plugin's one
-    /// registered `pasynUserGenericPointer_` and not to whichever upstream
-    /// happens to be pushing.
-    overflow: Arc<OverflowEpisode>,
     /// The receiving plugin's pre-queue gates. Consulted here rather than
     /// after `recv` because that is where C consults them — see
     /// [`ArrayAdmission`].
@@ -428,7 +421,7 @@ impl NDArraySender {
     /// - `blocking_callbacks=1`: reliable `send().await` + awaits downstream
     ///   processing completion (explicit opt-in, never drops).
     pub async fn publish(&self, array: impl Into<PublishedArray>) -> PublishOutcome {
-        self.publish_inner(array.into(), SectionScope::current())
+        self.publish_inner(array.into(), SectionScope::current(), false)
             .await
     }
 
@@ -437,11 +430,7 @@ impl NDArraySender {
     /// `auxStatus` before EVERY call — `asynOverflow` for each node it means
     /// to reroute past, `asynSuccess` for the last (NDPluginScatter.cpp:83-84)
     /// — so a full-queue consumer that is not the last is skipped without
-    /// counting a dropped array. Scatter writes the same cell
-    /// `driverCallback` arms on its own refusals, which is why this is an
-    /// arm/disarm of the episode rather than a bypass flag: were they two
-    /// mechanisms, a scatter round following a natural overflow would silence
-    /// the last node too.
+    /// counting a dropped array.
     pub async fn publish_scatter(&self, array: PublishedArray, is_last: bool) -> PublishOutcome {
         self.publish_scatter_in(array, is_last, SectionScope::current())
             .await
@@ -454,16 +443,17 @@ impl NDArraySender {
         is_last: bool,
         scope: SectionScope,
     ) -> PublishOutcome {
-        if is_last {
-            self.overflow.disarm();
-        } else {
-            self.overflow.arm();
-        }
-        self.publish_inner(array, scope).await
+        self.publish_inner(array, scope, !is_last).await
     }
 
-    /// Shared publish body; a blocking consumer runs in `scope`.
-    async fn publish_inner(&self, array: PublishedArray, scope: SectionScope) -> PublishOutcome {
+    /// Shared publish body; a blocking consumer runs in `scope`, and
+    /// `ignore_queue_full` is the `auxStatus` the caller set (C :405).
+    async fn publish_inner(
+        &self,
+        array: PublishedArray,
+        scope: SectionScope,
+        ignore_queue_full: bool,
+    ) -> PublishOutcome {
         if !self.enabled.load(Ordering::Acquire) {
             return PublishOutcome::Disabled;
         }
@@ -488,26 +478,30 @@ impl NDArraySender {
                 &self.tx,
                 &self.dropped_arrays,
                 array,
-                &self.overflow,
+                ignore_queue_full,
                 &self.admission,
             );
         }
 
-        // Reliable blocking path: never drops, awaits completion. C clears
-        // `auxStatus` at :406 before branching on `blockingCallbacks` and the
-        // inline arm never touches the queue, so an episode ends here too.
-        // Nor does it count the array as queued: C runs `processCallbacks`
-        // inline (:419-422) and only the trySend arm increments (:446).
-        self.overflow.disarm();
+        // Reliable blocking path: never drops, awaits completion. Nor does it
+        // count the array as queued: C runs `processCallbacks` inline
+        // (:419-422) and only the trySend arm increments (:446).
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let msg = ArrayMessage {
             array,
             counter: None,
             done_tx: Some(done_tx),
             scope,
+            params: self.admission.params_stamp(),
         };
-        let tx = self.tx.read().clone();
-        if tx.send(msg).await.is_err() {
+        // The clone goes once the frame is in: a QueueSize swap drains the old
+        // queue until it closes, so it must not wait on this frame's
+        // completion.
+        let sent = {
+            let tx = self.tx.read().clone();
+            tx.send(msg).await
+        };
+        if sent.is_err() {
             // Channel closed — counter was decremented by ArrayMessage::drop
             return PublishOutcome::ChannelClosed;
         }
@@ -567,12 +561,8 @@ impl NDArraySender {
         SelfQueueHandle {
             tx: Arc::downgrade(&self.tx),
             dropped_arrays: self.dropped_arrays.clone(),
-            // NOT `self.overflow`: C reaches `driverCallback` with
-            // `pasynUserSelf` for a `ProcessPlugin` re-injection (:741) and
-            // with `pasynUserGenericPointer_` for an array-port callback
-            // (:539-541), so the two producers carry separate episodes.
             overflow: OverflowEpisode::default(),
-            // The gates, unlike the episode, ARE shared: `lastProcessTime_`
+            // The gates ARE shared: `lastProcessTime_`
             // and `compressionAware_` are plugin members, so a re-injection
             // competes for the same MinCallbackTime window a detector frame
             // does.
@@ -639,9 +629,8 @@ impl NDArrayReceiver {
         self.rx.recv().await
     }
 
-    /// Take a buffered message without waiting. Used to drain a queue that has
-    /// just been replaced: the sender no longer points here, so `None` means
-    /// empty rather than "not yet".
+    /// Take a buffered message without waiting.
+    #[cfg(test)]
     pub(crate) fn try_recv_msg(&mut self) -> Option<ArrayMessage> {
         self.rx.try_recv().ok()
     }
@@ -660,7 +649,6 @@ pub(crate) struct WeakNDArraySender {
     enabled: Arc<AtomicBool>,
     blocking_mode: Arc<AtomicBool>,
     dropped_arrays: Arc<AtomicI32>,
-    overflow: Arc<OverflowEpisode>,
     admission: Arc<ArrayAdmission>,
 }
 
@@ -674,7 +662,6 @@ impl WeakNDArraySender {
             enabled: self.enabled.clone(),
             blocking_mode: self.blocking_mode.clone(),
             dropped_arrays: self.dropped_arrays.clone(),
-            overflow: self.overflow.clone(),
             admission: self.admission.clone(),
         })
     }
@@ -688,7 +675,6 @@ impl NDArraySender {
             enabled: self.enabled.clone(),
             blocking_mode: self.blocking_mode.clone(),
             dropped_arrays: self.dropped_arrays.clone(),
-            overflow: self.overflow.clone(),
             admission: self.admission.clone(),
         }
     }
@@ -718,8 +704,9 @@ impl SelfQueueHandle {
     /// left to redirect, and the caller is already shutting down.
     ///
     /// Publishes racing this land in one queue or the other and none is
-    /// refused; the caller owns draining whatever the old receiver still
-    /// holds. C instead switches its array interrupt off and waits for the old
+    /// refused; the caller owns draining the old receiver until it closes,
+    /// which it does once every blocking publish that took its sender before
+    /// the swap has sent. C instead switches its array interrupt off and waits for the old
     /// queue to empty, losing whatever arrives in that window.
     pub(crate) fn replace_queue(&self, capacity: usize) -> Option<NDArrayReceiver> {
         let cell = self.tx.upgrade()?;
@@ -760,13 +747,17 @@ impl SelfQueueHandle {
             }
             Admission::Throttled => return Some(PublishOutcome::Throttled),
         }
-        Some(try_send_arm(
+        let outcome = try_send_arm(
             &cell,
             &self.dropped_arrays,
             array,
-            &self.overflow,
+            self.overflow.take(),
             &self.admission,
-        ))
+        );
+        if outcome == PublishOutcome::DroppedQueueFull {
+            self.overflow.arm();
+        }
+        Some(outcome)
     }
 }
 
@@ -781,7 +772,6 @@ pub fn ndarray_channel(port_name: &str, queue_size: usize) -> (NDArraySender, ND
             enabled: Arc::new(AtomicBool::new(true)),
             blocking_mode: Arc::new(AtomicBool::new(false)),
             dropped_arrays: Arc::new(AtomicI32::new(0)),
-            overflow: Arc::new(OverflowEpisode::default()),
             admission: Arc::clone(&admission),
         },
         NDArrayReceiver { rx, admission },
@@ -798,7 +788,7 @@ pub(crate) async fn publish_each(
     scope: SectionScope,
 ) {
     for sender in senders {
-        sender.publish_inner(array.clone(), scope).await;
+        sender.publish_inner(array.clone(), scope, false).await;
     }
 }
 
@@ -827,7 +817,15 @@ impl NDArrayOutput {
     /// Remove a sender by port name and return it (if found).
     pub fn take(&mut self, port_name: &str) -> Option<NDArraySender> {
         let idx = self.senders.iter().position(|s| s.port_name == port_name)?;
-        Some(Arc::make_mut(&mut self.senders).swap_remove(idx))
+        Some(Arc::make_mut(&mut self.senders).remove(idx))
+    }
+
+    /// Unlink a client and append it again, as asyn re-registers one
+    /// (`ellAdd`, asynManager.c:2588).
+    pub(crate) fn move_to_end(&mut self, port_name: &str) {
+        if let Some(sender) = self.take(port_name) {
+            self.add(sender);
+        }
     }
 
     /// Publish an array to every downstream receiver in turn.
@@ -1184,112 +1182,61 @@ mod tests {
             counter: Some(counter.clone()),
             done_tx: None,
             scope: SectionScope::default(),
+            params: 0,
         };
         assert_eq!(counter.get(), 1);
         drop(msg);
         assert_eq!(counter.get(), 0);
     }
 
-    /// One drop per overflow EPISODE per producer, C's `ignoreQueueFull`
-    /// (NDPluginDriver.cpp:405, :433-441). Each case below is one boundary of
-    /// the episode's lifetime, not one scenario.
-    mod overflow_episode {
+    /// C's `ignoreQueueFull` (NDPluginDriver.cpp:405, :433-441) for each
+    /// producer: an array-port callback, whose `auxStatus` asyn resets before
+    /// every call (asynPortDriver.cpp:3363); a scatter round, which sets it
+    /// per node (NDPluginScatter.cpp:83-84); and a `ProcessPlugin`
+    /// re-injection, whose `pasynUserSelf` keeps it.
+    mod dropped_arrays {
         use super::*;
 
         fn dropped(sender: &NDArraySender) -> i32 {
             sender.dropped_arrays.load(Ordering::Acquire)
         }
 
+        /// A C harness (NDPluginDriver at depth 1, its callback thread
+        /// parked) reads DroppedArrays 3 after three refused callbacks and 5
+        /// after a queued one and two more refused.
         #[tokio::test]
-        async fn the_first_refusal_of_an_episode_counts() {
-            let (sender, _receiver) = ndarray_channel("TEST", 1);
+        async fn every_refused_array_port_callback_counts() {
+            let (sender, mut receiver) = ndarray_channel("TEST", 1);
             sender.publish(make_test_array(1)).await; // fills the queue
-            assert_eq!(
-                sender.publish(make_test_array(2)).await,
-                PublishOutcome::DroppedQueueFull
-            );
-            assert_eq!(dropped(&sender), 1);
-        }
-
-        #[tokio::test]
-        async fn consecutive_refusals_do_not_count_again() {
-            // C: the refusal at :433 leaves `auxStatus = asynOverflow`, so the
-            // next call reads `ignoreQueueFull` and skips `droppedArrays++`.
-            // Without this a detector pushing into a stalled plugin inflates
-            // the counter by one per FRAME instead of one per stall.
-            let (sender, _receiver) = ndarray_channel("TEST", 1);
-            sender.publish(make_test_array(1)).await;
-            for id in 2..=20 {
+            for id in 2..=4 {
                 assert_eq!(
                     sender.publish(make_test_array(id)).await,
                     PublishOutcome::DroppedQueueFull
                 );
             }
-            assert_eq!(dropped(&sender), 1, "19 dropped arrays, one episode");
+            assert_eq!(dropped(&sender), 3);
+            receiver.recv().await.unwrap();
+            sender.publish(make_test_array(5)).await; // queued
+            sender.publish(make_test_array(6)).await;
+            sender.publish(make_test_array(7)).await;
+            assert_eq!(dropped(&sender), 5);
+        }
+
+        /// NDPluginGather registers one asynUser per source
+        /// (NDPluginGather.cpp:61-66); none carries a refusal over.
+        #[tokio::test]
+        async fn sources_taking_turns_count_each_refusal() {
+            let (a, _receiver) = ndarray_channel("TEST", 1);
+            let b = a.clone();
+            a.publish(make_test_array(1)).await; // queued
+            b.publish(make_test_array(1)).await;
+            a.publish(make_test_array(2)).await;
+            b.publish(make_test_array(2)).await;
+            assert_eq!(dropped(&a), 3);
         }
 
         #[tokio::test]
-        async fn a_successful_enqueue_ends_the_episode() {
-            // The other edge of the same cell: C never re-arms `auxStatus` on
-            // the success path, and the unconditional `= asynSuccess` at :406
-            // has already cleared it, so the next stall is a new episode.
-            let (sender, mut receiver) = ndarray_channel("TEST", 1);
-            sender.publish(make_test_array(1)).await;
-            sender.publish(make_test_array(2)).await; // refused, counts
-            sender.publish(make_test_array(3)).await; // refused, silent
-            assert_eq!(dropped(&sender), 1);
-
-            receiver.recv().await.unwrap(); // drain: room again
-            sender.publish(make_test_array(4)).await; // accepted → episode over
-            sender.publish(make_test_array(5)).await; // refused: new episode
-            assert_eq!(dropped(&sender), 2);
-        }
-
-        #[tokio::test]
-        async fn every_clone_of_a_sender_shares_one_episode() {
-            // The cell is the receiving plugin's single registered
-            // `pasynUserGenericPointer_` (:539-541), not per upstream: two
-            // producers stalling on the same queue are one episode in C.
-            let (sender, _receiver) = ndarray_channel("TEST", 1);
-            let other = sender.clone();
-            sender.publish(make_test_array(1)).await;
-            sender.publish(make_test_array(2)).await;
-            other.publish(make_test_array(3)).await;
-            assert_eq!(dropped(&sender), 1);
-        }
-
-        #[tokio::test]
-        async fn the_reinjection_producer_carries_its_own_episode() {
-            // C reaches `driverCallback` with `pasynUserSelf` for a
-            // ProcessPlugin re-injection (:741) and with
-            // `pasynUserGenericPointer_` for an array-port callback, so an
-            // array-port overflow must not silence the re-injection's first
-            // drop.
-            let (sender, _receiver) = ndarray_channel("TEST", 1);
-            let handle = sender.self_queue_handle();
-            sender.publish(make_test_array(1)).await; // fills
-            sender.publish(make_test_array(2)).await; // array-port episode opens
-            assert_eq!(dropped(&sender), 1);
-
-            assert_eq!(
-                handle.try_enqueue(make_test_array(3)),
-                Some(PublishOutcome::DroppedQueueFull)
-            );
-            assert_eq!(
-                dropped(&sender),
-                2,
-                "a separate producer, a separate episode"
-            );
-            handle.try_enqueue(make_test_array(4));
-            assert_eq!(dropped(&sender), 2, "…which then runs its own episode");
-        }
-
-        #[tokio::test]
-        async fn a_scatter_reroute_arms_the_episode_and_the_last_node_still_counts() {
-            // C `NDPluginScatter.cpp:83-84` writes the SAME cell: overflow for
-            // a node it means to reroute past, success for the last. Because
-            // it is one cell and not a second mechanism, the last node counts
-            // its drop even though the round before it armed the flag.
+        async fn a_scatter_reroute_is_not_counted_and_the_last_node_is() {
             let (sender, _receiver) = ndarray_channel("TEST", 1);
             sender.publish(make_test_array(1)).await; // fills
             assert_eq!(
@@ -1302,31 +1249,62 @@ mod tests {
                 PublishOutcome::DroppedQueueFull
             );
             assert_eq!(dropped(&sender), 1, "the last node owns the drop");
+            sender.publish(make_test_array(4)).await;
+            assert_eq!(dropped(&sender), 2, "a reroute leaves nothing armed");
         }
 
+        /// `pasynUserSelf->auxStatus` persists: after a refused re-injection
+        /// the next refused one is not counted; array-port refusals between
+        /// them are, and do not touch it.
         #[tokio::test]
-        async fn the_blocking_arm_ends_an_open_episode() {
-            // C clears `auxStatus` at :406, before it branches on
-            // `blockingCallbacks`, and the blocking arm never touches the
-            // queue — so switching to blocking mode and back leaves no stale
-            // episode to swallow the next real drop.
+        async fn a_refused_reinjection_silences_the_next_one() {
             let (sender, mut receiver) = ndarray_channel("TEST", 1);
-            sender.publish(make_test_array(1)).await;
-            sender.publish(make_test_array(2)).await; // episode opens
+            let handle = sender.self_queue_handle();
+            sender.publish(make_test_array(1)).await; // fills
+            assert_eq!(
+                handle.try_enqueue(make_test_array(2)),
+                Some(PublishOutcome::DroppedQueueFull)
+            );
             assert_eq!(dropped(&sender), 1);
+            sender.publish(make_test_array(3)).await;
+            assert_eq!(dropped(&sender), 2);
+            handle.try_enqueue(make_test_array(4));
+            assert_eq!(dropped(&sender), 2, "the second refused re-injection");
 
             receiver.recv().await.unwrap();
-            sender.blocking_mode.store(true, Ordering::Release);
-            let s = sender.clone();
-            let pending = tokio::spawn(async move { s.publish(make_test_array(3)).await });
-            let msg = receiver.recv_msg().await.unwrap();
-            drop(msg);
-            pending.await.unwrap();
-
-            sender.blocking_mode.store(false, Ordering::Release);
-            sender.publish(make_test_array(4)).await; // fills
-            sender.publish(make_test_array(5)).await; // refused: counts
-            assert_eq!(dropped(&sender), 2);
+            handle.try_enqueue(make_test_array(5)); // queued: clears it
+            handle.try_enqueue(make_test_array(6));
+            assert_eq!(dropped(&sender), 3);
         }
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked, not waived — ran and passed on the
+    // exec backend (`EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p
+    // ad-core-rs --all-features`, 708/708), as the 17 above.
+    /// A blocking publish waiting for room in a queue a QueueSize write
+    /// swaps out still lands there, and the old queue then closes while its
+    /// frame is unfinished, so draining it to closed takes every frame.
+    #[tokio::test]
+    async fn a_swapped_queue_closes_once_its_blocking_publish_has_sent() {
+        let (sender, mut old) = ndarray_channel("TEST", 1);
+        sender.publish(make_test_array(1)).await; // fills
+        sender.blocking_mode.store(true, Ordering::Release);
+        let publisher = tokio::spawn({
+            let sender = sender.clone();
+            async move { sender.publish(make_test_array(2)).await }
+        });
+        tokio::task::yield_now().await; // it now waits for room
+        let _new = sender.self_queue_handle().replace_queue(4).unwrap();
+
+        assert_eq!(old.recv_msg().await.unwrap().array.unique_id, 1);
+        let second = old.recv_msg().await.unwrap();
+        assert_eq!(second.array.unique_id, 2);
+        assert_eq!(
+            old.rx.try_recv().err(),
+            Some(tokio::sync::mpsc::error::TryRecvError::Disconnected),
+            "the old queue closes while frame 2 is still held"
+        );
+        drop(second);
+        assert_eq!(publisher.await.unwrap(), PublishOutcome::Delivered);
     }
 }

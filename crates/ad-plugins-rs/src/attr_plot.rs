@@ -22,9 +22,8 @@
 //! (C++ `processCallbacks`, `NDPluginAttrPlot.cpp:126-146`); `AP_Data` is
 //! posted only from `callback_data` (`:96-124`), which C++ drives from
 //! `ExposeDataTask::run` once per `ND_ATTRPLOT_DATA_EXPOSURE_PERIOD` (1 s,
-//! `NDPluginAttrPlot.h:39`) and once per `DataSelect` write (`:283-289`).
-//! Posting the waveform per frame would make a `camonitor` on `AP_Data` fire
-//! at the detector frame rate.
+//! `NDPluginAttrPlot.h:39`) and once per `DataSelect` write (`:283-289`);
+//! here the runtime's tick ([`NDPluginProcess::on_tick`]) is that task.
 
 use asyn_rs::port::InterfaceMask;
 use std::collections::VecDeque;
@@ -32,7 +31,8 @@ use std::sync::Arc;
 
 /// C++ `ND_ATTRPLOT_DATA_EXPOSURE_PERIOD` (`NDPluginAttrPlot.h:39`) — the
 /// period of `ExposeDataTask::run`'s `AP_Data` post.
-const ATTRPLOT_DATA_EXPOSURE_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+const ATTRPLOT_DATA_EXPOSURE_PERIOD: epics_libcom_rs::runtime::task::Period =
+    epics_libcom_rs::runtime::task::Period::from_secs(std::num::NonZeroU64::new(1).unwrap());
 
 use ad_core_rs::ndarray::NDArray;
 use ad_core_rs::ndarray_pool::NDArrayPool;
@@ -78,9 +78,6 @@ struct AttrPlotState {
     initialized: bool,
     /// The unique_id from the last processed frame.
     last_uid: i32,
-    /// When `AP_Data` was last posted. `None` until the first exposure, which
-    /// is why the first frame of an acquisition always exposes.
-    last_expose: Option<std::time::Instant>,
     /// Param indices (set after registration).
     params: AttrPlotParams,
 }
@@ -177,7 +174,6 @@ impl AttrPlotState {
             data_selections: vec![ATTRPLOT_NONE_INDEX; n_data_blocks],
             initialized: false,
             last_uid: -1,
-            last_expose: None,
             params: AttrPlotParams::default(),
         }
     }
@@ -212,6 +208,16 @@ impl AttrPlotState {
             return Err("attribute selection out of range");
         }
         Ok(())
+    }
+
+    /// The `DataSelect` C's `callback_selected` posts for a block: its
+    /// selection, or NONE for one it cannot bind (NDPluginAttrPlot.cpp:235-236).
+    fn posted_select(&self, block: usize) -> i32 {
+        match self.data_selections[block] {
+            sel @ ATTRPLOT_UID_INDEX => sel,
+            sel if sel >= 0 && (sel as usize) < self.attributes.len() => sel,
+            _ => ATTRPLOT_NONE_INDEX,
+        }
     }
 
     /// The `DataLabel` text for a block, derived from its `DataSelect`.
@@ -262,14 +268,17 @@ impl AttrPlotState {
             })
             .collect();
 
-        let mut names: Vec<String> = Vec::new();
-        for attr in array.attributes.iter() {
-            if attr.value.as_f64().is_some() {
-                names.push(attr.name.clone());
-            }
-        }
+        // The first n numeric attributes in list order, then sorted
+        // (NDPluginAttrPlot.cpp:155-176). C's `<=` lets n+1 through and writes
+        // past `data_`; not copied.
+        let mut names: Vec<String> = array
+            .attributes
+            .iter()
+            .filter(|attr| attr.value.as_f64().is_some())
+            .map(|attr| attr.name.clone())
+            .take(self.n_attributes)
+            .collect();
         names.sort();
-        names.truncate(self.n_attributes);
 
         self.buffers = vec![VecDeque::new(); names.len()];
         self.attributes = names;
@@ -344,7 +353,7 @@ impl AttrPlotState {
     }
 
     /// The `AP_Data` waveforms — C++ `callback_data`
-    /// (`NDPluginAttrPlot.cpp:96-124`). Posted on the exposure period and on a
+    /// (`NDPluginAttrPlot.cpp:96-124`). Posted on the exposure tick and on a
     /// `DataSelect` write, never per frame.
     fn data_updates(&self) -> Vec<ParamUpdate> {
         let mut updates = Vec::new();
@@ -358,23 +367,6 @@ impl AttrPlotState {
             }
         }
         updates
-    }
-
-    /// Whether the exposure period has elapsed, arming the next one when it
-    /// has. C++ posts from a 1 Hz thread; without a periodic hook in the
-    /// plugin runtime the frame path carries the clock, so the cadence is
-    /// "at most once per period" rather than "once per period even with no
-    /// frames".
-    fn expose_due(&mut self) -> bool {
-        let now = std::time::Instant::now();
-        let due = match self.last_expose {
-            None => true,
-            Some(prev) => now.duration_since(prev) >= ATTRPLOT_DATA_EXPOSURE_PERIOD,
-        };
-        if due {
-            self.last_expose = Some(now);
-        }
-        due
     }
 
     /// The metadata + point-count updates — C++ `callback_attributes`,
@@ -396,7 +388,7 @@ impl AttrPlotState {
                 updates.push(ParamUpdate::int32_addr(
                     select,
                     block as i32,
-                    self.data_selections[block],
+                    self.posted_select(block),
                 ));
             }
         }
@@ -426,19 +418,12 @@ impl AttrPlotState {
                 updates.push(ParamUpdate::int32_addr(
                     select,
                     addr,
-                    self.data_selections[block],
+                    self.posted_select(block),
                 ));
             }
             updates.push(ParamUpdate::callbacks(addr));
         }
         updates
-    }
-
-    /// An `AP_Data` post outside the exposure clock, which it re-arms so the
-    /// post also counts as this period's exposure.
-    fn expose_now(&mut self) -> Vec<ParamUpdate> {
-        self.last_expose = Some(std::time::Instant::now());
-        self.data_updates()
     }
 }
 
@@ -471,12 +456,20 @@ impl NDPluginProcess for AttrPlotProcessor {
         state.push_data(array);
 
         // C++ `processCallbacks` posts NPts and the metadata; `AP_Data` comes
-        // from the exposure path only (ADP-53).
-        let mut updates = state.meta_updates();
-        if state.expose_due() {
-            updates.extend(state.data_updates());
-        }
-        ProcessResult::sink(updates)
+        // from the exposure tick and DataSelect writes only (ADP-53).
+        ProcessResult::sink(state.meta_updates())
+    }
+
+    /// ExposeDataTask (NDPluginAttrPlot.cpp:26-33). C starts it from
+    /// initHookAfterIocRunning through one global `plugin` that every
+    /// NDAttrPlotConfig overwrites (:300-312), so only the last plugin
+    /// configured exposes; not copied, each one does.
+    fn tick_period(&self) -> Option<epics_libcom_rs::runtime::task::Period> {
+        Some(ATTRPLOT_DATA_EXPOSURE_PERIOD)
+    }
+
+    fn on_tick(&self) -> ParamChangeResult {
+        ParamChangeResult::updates(self.state.lock().data_updates())
     }
 
     fn plugin_type(&self) -> &str {
@@ -507,8 +500,10 @@ impl NDPluginProcess for AttrPlotProcessor {
         Ok(())
     }
 
-    /// C `NDPluginAttrPlot::writeInt32` (NDPluginAttrPlot.cpp:270-296)
-    /// returns `asynError` for a selection it cannot bind and stores nothing.
+    /// C `NDPluginAttrPlot::writeInt32` (NDPluginAttrPlot.cpp:270-296): a
+    /// selection it cannot bind returns `asynError` and stores nothing; one it
+    /// can is applied and posted inside the write, under the lock a frame
+    /// takes too.
     fn validate_int32(
         &self,
         reason: usize,
@@ -517,35 +512,33 @@ impl NDPluginProcess for AttrPlotProcessor {
         verdict: WriteVerdict<i32>,
         params: &mut WritePort<'_>,
     ) -> WriteOutcome<i32> {
-        let state = self.state.lock();
-        if Some(reason) == state.params.data_select
-            && (addr < 0 || state.check_data_select(addr as usize, value).is_err())
-        {
-            return WriteOutcome::from(WriteVerdict::Refuse {
-                keep: params.get_int32_param(reason, addr).unwrap_or(0),
-                message: String::new(),
-            })
-            .settled();
+        let mut state = self.state.lock();
+        if Some(reason) == state.params.data_select {
+            if addr < 0 || state.check_data_select(addr as usize, value).is_err() {
+                return WriteOutcome::from(WriteVerdict::Refuse {
+                    keep: params.get_int32_param(reason, addr).unwrap_or(0),
+                    message: String::new(),
+                })
+                .settled();
+            }
+            if matches!(verdict, WriteVerdict::Accept(_)) {
+                state.data_selections[addr as usize] = value;
+                // C `callback_selected` then `callback_data` (:286-287).
+                let mut updates = state.selected_updates();
+                updates.extend(state.data_updates());
+                return WriteOutcome::from(verdict).set_updates(updates).settled();
+            }
         }
         verdict.into()
     }
 
-    fn on_param_change(&self, reason: usize, params: &PluginParamSnapshot) -> ParamChangeResult {
+    fn on_param_change(&self, reason: usize, _params: &PluginParamSnapshot) -> ParamChangeResult {
         let mut state = self.state.lock();
-        if Some(reason) == state.params.data_select {
-            let block = params.addr as usize;
-            let value = params.value.as_i32();
-            if state.set_data_select(block, value).is_ok() {
-                // C `callback_selected` then `callback_data` (:286-287).
-                let mut updates = state.selected_updates();
-                updates.extend(state.expose_now());
-                return ParamChangeResult::updates(updates);
-            }
-        } else if Some(reason) == state.params.reset {
+        if Some(reason) == state.params.reset {
             // C calls reset_data() on ANY write to the reset param — there is no
             // value test (NDPluginAttrPlot.cpp:290-292).
             state.reset();
-            let mut updates = state.expose_now();
+            let mut updates = state.data_updates();
             updates.extend(state.meta_updates());
             return ParamChangeResult::updates(updates);
         }
@@ -558,6 +551,7 @@ mod tests {
     use super::*;
     use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute};
     use ad_core_rs::ndarray::{NDDataType, NDDimension};
+    use ad_core_rs::plugin::runtime::{ParamChangeValue, SideParam};
 
     /// NDPluginAttrPlot.cpp:48 passes max(n_attributes, n_data_blocks)
     /// whoever builds the plugin.
@@ -574,6 +568,130 @@ mod tests {
             ad_core_rs::plugin::runtime::DEFAULT_PLUGIN_THREADS,
         );
         assert_eq!(handle.port_runtime().port_handle().max_addr(), 5);
+    }
+
+    /// ExposeDataTask (NDPluginAttrPlot.cpp:26-33): `AP_Data` posts every
+    /// second whether or not frames arrive.
+    #[test]
+    fn ap_data_posts_every_second_with_no_frames() {
+        let claim = asyn_rs::asyn_record::claim_port("ATTRPLOT_TICK").unwrap();
+        let (handle, _jh) = ad_core_rs::plugin::runtime::create_plugin_runtime(
+            &claim,
+            AttrPlotProcessor::new(2, 10, 2),
+            1_000_000,
+            1,
+            0,
+            "",
+            std::sync::Arc::new(ad_core_rs::plugin::wiring::WiringRegistry::new()),
+            ad_core_rs::plugin::runtime::DEFAULT_PLUGIN_THREADS,
+        );
+        let h = handle.port_runtime().port_handle().clone();
+        claim
+            .publish(
+                h.clone(),
+                &epics_libcom_rs::runtime::interrupt_accept::InterruptGate::opened(),
+            )
+            .unwrap();
+        let data = h
+            .drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new("AP_Data", 0))
+            .unwrap()
+            .reason;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _sync = h
+            .interrupts()
+            .register_sync_callback(
+                asyn_rs::interrupt::InterruptFilter {
+                    reason: Some(data),
+                    addr: Some(1),
+                    ..Default::default()
+                },
+                move |_| {
+                    let _ = tx.send(std::time::Instant::now());
+                },
+            )
+            .unwrap();
+        let first = rx
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("an AP_Data post");
+        let second = rx
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the next one");
+        assert!(second - first >= ATTRPLOT_DATA_EXPOSURE_PERIOD.get());
+    }
+
+    /// C `callback_selected` posts NONE for a selection it cannot bind
+    /// (NDPluginAttrPlot.cpp:235-236): -5, and 0 before any attribute, read
+    /// back -2, from the write and from a frame.
+    #[test]
+    fn an_unbindable_selection_reads_back_none() {
+        let claim = asyn_rs::asyn_record::claim_port("ATTRPLOT_RBV").unwrap();
+        let (handle, _jh) = ad_core_rs::plugin::runtime::create_plugin_runtime(
+            &claim,
+            AttrPlotProcessor::new(2, 10, 2),
+            1_000_000,
+            1,
+            0,
+            "",
+            std::sync::Arc::new(ad_core_rs::plugin::wiring::WiringRegistry::new()),
+            ad_core_rs::plugin::runtime::DEFAULT_PLUGIN_THREADS,
+        );
+        let h = handle.port_runtime().port_handle().clone();
+        let select = h
+            .drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new("AP_DataSelect", 0))
+            .unwrap()
+            .reason;
+        h.write_int32_blocking(select, 0, 0).unwrap();
+        assert_eq!(
+            h.read_int32_blocking(select, 0).unwrap(),
+            ATTRPLOT_NONE_INDEX
+        );
+
+        h.write_int32_blocking(handle.plugin_params.enable_callbacks, 0, 1)
+            .unwrap();
+        crate::test_util::publish(&handle, &make_array_with_attrs(1, &[("Temp", 1.0)]));
+        assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+        h.write_int32_blocking(select, 1, -5).unwrap();
+        assert_eq!(
+            h.read_int32_blocking(select, 1).unwrap(),
+            ATTRPLOT_NONE_INDEX
+        );
+        h.write_int32_blocking(select, 1, 0).unwrap();
+        h.write_int32_blocking(select, 1, -5).unwrap();
+        crate::test_util::publish(&handle, &make_array_with_attrs(2, &[("Temp", 2.0)]));
+        assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+        assert_eq!(
+            h.read_int32_blocking(select, 1).unwrap(),
+            ATTRPLOT_NONE_INDEX
+        );
+    }
+
+    /// C checks a selection and applies it under the port lock a frame also
+    /// holds (NDPluginAttrPlot.cpp:280-287): a frame that rebuilds the list
+    /// after the write remaps the selection by name.
+    #[test]
+    fn a_data_select_write_binds_by_the_list_it_was_checked_against() {
+        let proc = proc_with_params(4, 100, 1);
+        let pool = NDArrayPool::new(1_000_000);
+        let select = proc.state.lock().params.data_select.unwrap();
+        proc.process_array(
+            &Arc::new(make_array_with_attrs(5, &[("A", 1.0), ("B", 2.0)])),
+            &pool,
+        );
+        let out = select_write(&proc, 0, 1);
+        // A uniqueId drop: the next frame starts a new list.
+        proc.process_array(&Arc::new(make_array_with_attrs(1, &[("B", 3.0)])), &pool);
+        if !out.settled {
+            proc.on_param_change(
+                select,
+                &PluginParamSnapshot {
+                    enable_callbacks: true,
+                    reason: select,
+                    addr: 0,
+                    value: ParamChangeValue::Int32(1),
+                },
+            );
+        }
+        assert_eq!(proc.data_label(0), "B");
     }
 
     fn make_array_with_attrs(uid: i32, attrs: &[(&str, f64)]) -> NDArray {
@@ -612,14 +730,12 @@ mod tests {
             .any(|u| matches!(u, ParamUpdate::Float64Array { reason: r, .. } if *r == reason))
     }
 
-    /// ADP-53: `AP_Data` is posted on the exposure period, not per frame.
+    /// ADP-53: `AP_Data` is posted on the exposure tick, not per frame.
     /// C++ drives `callback_data` from `ExposeDataTask::run` every
     /// `ND_ATTRPLOT_DATA_EXPOSURE_PERIOD`; `processCallbacks` posts only
-    /// `NDAttrPlotNPts` (`NDPluginAttrPlot.cpp:126-146`). Three frames
-    /// processed back to back fall inside one period, so exactly one of them
-    /// may carry the waveform.
+    /// `NDAttrPlotNPts` (`NDPluginAttrPlot.cpp:126-146`).
     #[test]
-    fn test_adp53_ap_data_is_rate_limited_to_the_exposure_period() {
+    fn test_adp53_a_frame_never_posts_ap_data() {
         let proc = proc_with_params(8, 100, 4);
         let data_reason = proc.state.lock().params.data.expect("AP_Data registered");
         let npts_reason = proc.state.lock().params.npts.expect("AP_NPts registered");
@@ -642,42 +758,45 @@ mod tests {
                 "frame {uid} must still post AP_NPts",
             );
         }
-        assert_eq!(
-            exposures, 1,
-            "three frames inside one exposure period must post AP_Data once",
-        );
+        assert_eq!(exposures, 0, "no frame posts AP_Data");
     }
 
-    /// ADP-53: a `DataSelect` write posts `AP_Data` regardless of the clock —
-    /// C++ `writeInt32` calls `callback_selected()` then `callback_data()`
+    /// A `DataSelect` write of `value` at `block`, through the write hook.
+    fn select_write(proc: &AttrPlotProcessor, block: i32, value: i32) -> WriteOutcome<i32> {
+        let select = proc.state.lock().params.data_select.unwrap();
+        let mut base = asyn_rs::port::PortDriverBase::new(
+            "ATTRPLOT_SEL",
+            1,
+            asyn_rs::port::PortFlags::default(),
+            asyn_rs::port::InterfaceMask::NONE,
+            asyn_rs::port::InterfaceMask::NONE,
+        );
+        proc.validate_int32(
+            select,
+            block,
+            value,
+            WriteVerdict::Accept(value),
+            &mut WritePort::new(&mut base),
+        )
+    }
+
+    /// ADP-53: a `DataSelect` write posts `AP_Data` from the write — C++
+    /// `writeInt32` calls `callback_selected()` then `callback_data()`
     /// (`NDPluginAttrPlot.cpp:283-289`).
     #[test]
     fn test_adp53_data_select_write_exposes_immediately() {
         let proc = proc_with_params(8, 100, 4);
         let data_reason = proc.state.lock().params.data.expect("AP_Data registered");
-        let select_reason = proc
-            .state
-            .lock()
-            .params
-            .data_select
-            .expect("AP_DataSelect registered");
-        let pool = NDArrayPool::new(1_000_000);
-
         let arr = make_array_with_attrs(1, &[("Temp", 25.0)]);
-        proc.process_array(&Arc::new(arr), &pool); // consumes this period's exposure
+        proc.process_array(&Arc::new(arr), &NDArrayPool::new(1_000_000));
 
-        let snapshot = PluginParamSnapshot {
-            enable_callbacks: true,
-            reason: select_reason,
-            addr: 0,
-            value: ad_core_rs::plugin::runtime::ParamChangeValue::Int32(0),
-        };
-        let result = proc.on_param_change(select_reason, &snapshot);
+        let out = select_write(&proc, 0, 0);
+        assert!(out.settled);
         assert!(
-            result.param_updates.iter().any(|u| {
-                matches!(u, ParamUpdate::Float64Array { reason: r, .. } if *r == data_reason)
+            out.side.iter().any(|u| {
+                matches!(u, SideParam::Float64Array { reason: r, .. } if *r == data_reason)
             }),
-            "a DataSelect write must post AP_Data even inside the period",
+            "a DataSelect write must post AP_Data",
         );
     }
 
@@ -686,25 +805,18 @@ mod tests {
     #[test]
     fn a_data_select_write_posts_the_labels_before_the_data() {
         let proc = proc_with_params(8, 100, 2);
-        let select_reason = proc.state.lock().params.data_select.unwrap();
         let arr = make_array_with_attrs(1, &[("Temp", 25.0)]);
         proc.process_array(&Arc::new(arr), &NDArrayPool::new(1_000_000));
-        let snapshot = PluginParamSnapshot {
-            enable_callbacks: true,
-            reason: select_reason,
-            addr: 0,
-            value: ad_core_rs::plugin::runtime::ParamChangeValue::Int32(0),
-        };
-        let result = proc.on_param_change(select_reason, &snapshot);
-        let mut seq: Vec<(&str, i32)> = result
-            .param_updates
+        let out = select_write(&proc, 0, 0);
+        let mut seq: Vec<(&str, i32)> = out
+            .side
             .iter()
             .map(|u| match u {
-                ParamUpdate::Int32 { addr, .. }
-                | ParamUpdate::Float64 { addr, .. }
-                | ParamUpdate::Octet { addr, .. } => ("set", *addr),
-                ParamUpdate::Float64Array { addr, .. } => ("array", *addr),
-                ParamUpdate::Callbacks { addr } => ("flush", *addr),
+                SideParam::Int32 { addr, .. }
+                | SideParam::Float64 { addr, .. }
+                | SideParam::Octet { addr, .. } => ("set", *addr),
+                SideParam::Float64Array { addr, .. } => ("array", *addr),
+                SideParam::Callbacks { addr } => ("flush", *addr),
             })
             .collect();
         seq.dedup();
@@ -808,15 +920,23 @@ mod tests {
         assert_eq!(proc.attributes()[1], "Temp");
     }
 
+    /// n_attributes = 2 keeps the first two numeric attributes in list
+    /// order, then sorts them (NDPluginAttrPlot.cpp:155-176).
     #[test]
     fn test_n_attributes_caps_tracked_count() {
-        // n_attributes = 2: only the first 2 (sorted) attributes are tracked.
         let proc = AttrPlotProcessor::new(2, 100, 1);
         let pool = NDArrayPool::new(1_000_000);
-        let arr = make_array_with_attrs(1, &[("D", 4.0), ("A", 1.0), ("C", 3.0), ("B", 2.0)]);
+        let arr = make_array_with_attrs(
+            1,
+            &[
+                ("Temp", 4.0),
+                ("Pressure", 1.0),
+                ("Aux1", 3.0),
+                ("Aux2", 2.0),
+            ],
+        );
         proc.process_array(&Arc::new(arr), &pool);
-        assert_eq!(proc.num_attributes(), 2);
-        assert_eq!(proc.attributes(), vec!["A", "B"]);
+        assert_eq!(proc.attributes(), vec!["Pressure", "Temp"]);
     }
 
     #[test]

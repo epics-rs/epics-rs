@@ -174,7 +174,7 @@ impl MagickWriter {
                 .write_to(&mut cursor, ImageFormat::Gif),
             // bmp.c takes CompressType only for an 8-bit palette image
             // (bmp.c:1840-1841), which NDFileMagick never makes.
-            Coder::Bmp => px.image(depth)?.write_to(&mut cursor, ImageFormat::Bmp),
+            Coder::Bmp => return bmp_bytes(px),
             Coder::Tiff => return tiff_bytes(px, depth, s.compress_type, quality),
         };
         encoded.map_err(|e| ADError::UnsupportedConversion(format!("Magick encode error: {e}")))?;
@@ -600,6 +600,46 @@ fn tga_bytes(px: &Pixels) -> ADResult<Vec<u8>> {
         } else {
             out.extend(row.iter().map(|&q| byte(q)));
         }
+    }
+    Ok(out)
+}
+
+/// GraphicsMagick's `WriteBMPImage` (bmp.c:1521) for the image
+/// NDFileMagick makes, DirectClass in either color mode, so a mono frame is
+/// 24-bit as well: BGR rows from the bottom, each padded to 4 bytes, under
+/// a 40-byte header at 2925 pixels a meter (bmp.c:1629-1690, :1803-1826).
+fn bmp_bytes(px: &Pixels) -> ADResult<Vec<u8>> {
+    // C refuses a side past i32 (bmp.c:1684); a file past 4 GiB, whose size
+    // C writes wrapped, is refused as well.
+    let too_big = || ADError::UnsupportedConversion("NDFileMagick: frame too large for BMP".into());
+    let width = i32::try_from(px.width).map_err(|_| too_big())?;
+    let height = i32::try_from(px.height).map_err(|_| too_big())?;
+    let row = (px.width as usize * 3).next_multiple_of(4);
+    let image_size = u32::try_from(row * px.height as usize)
+        .ok()
+        .filter(|&n| n <= u32::MAX - 54)
+        .ok_or_else(too_big)?;
+    let mut out = Vec::with_capacity(54 + image_size as usize);
+    out.extend(b"BM");
+    out.extend((54 + image_size).to_le_bytes());
+    out.extend(0u32.to_le_bytes());
+    out.extend(54u32.to_le_bytes());
+    out.extend(40u32.to_le_bytes());
+    out.extend(width.to_le_bytes());
+    out.extend(height.to_le_bytes());
+    out.extend(1u16.to_le_bytes());
+    out.extend(24u16.to_le_bytes());
+    out.extend(0u32.to_le_bytes());
+    out.extend(image_size.to_le_bytes());
+    out.extend(2925u32.to_le_bytes());
+    out.extend(2925u32.to_le_bytes());
+    out.extend([0; 8]);
+    let rgb = px.rgb();
+    for line in rgb.chunks((px.width as usize * 3).max(1)).rev() {
+        for p in line.chunks(3) {
+            out.extend([p[2], p[1], p[0]].map(|q| scale(q, 8) as u8));
+        }
+        out.resize(out.len() + row - line.len(), 0);
     }
     Ok(out)
 }
@@ -1089,6 +1129,38 @@ mod tests {
         assert_eq!(read_back.color(), image::ColorType::Rgb8);
         assert_eq!((read_back.width(), read_back.height()), (4, 4));
         std::fs::remove_file(&path).ok();
+    }
+
+    /// bmp.c:1629-1635 writes NDFileMagick's DirectClass image, mono as
+    /// well as RGB, as 24-bit BGR, rows from the bottom padded to 4 bytes.
+    #[test]
+    fn bmp_frames_are_written_24_bit() {
+        use ad_core_rs::ndarray::NDDataBuffer;
+        let mono = NDArray::with_data(
+            vec![NDDimension::new(2), NDDimension::new(2)],
+            NDDataBuffer::from_vec::<u16>(vec![0, 1000, 65535, 25700]),
+        );
+        let rgb = rgb1_row(NDDataBuffer::from_vec::<u8>(vec![10, 200, 30, 255, 0, 0]));
+        let header = |file: u8, w: u8, h: u8, image: u8| {
+            let mut v = b"BM".to_vec();
+            v.extend([file, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0]);
+            v.extend([w, 0, 0, 0, h, 0, 0, 0, 1, 0, 24, 0, 0, 0, 0, 0]);
+            v.extend([image, 0, 0, 0, 0x6d, 0x0b, 0, 0, 0x6d, 0x0b, 0, 0]);
+            v.extend([0; 8]);
+            v
+        };
+        assert_eq!(
+            written_bytes(mono, "bmp", 16, 100).unwrap(),
+            [
+                header(70, 2, 2, 16),
+                vec![255, 255, 255, 100, 100, 100, 0, 0, 0, 0, 0, 3, 3, 3, 0, 0],
+            ]
+            .concat()
+        );
+        assert_eq!(
+            written_bytes(rgb, "bmp", 8, 100).unwrap(),
+            [header(62, 2, 1, 8), vec![30, 200, 10, 0, 0, 255, 0, 0]].concat()
+        );
     }
 
     #[test]

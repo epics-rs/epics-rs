@@ -154,13 +154,15 @@ impl FieldId {
 
 impl PartialEq for FieldId {
     fn eq(&self, other: &Self) -> bool {
-        let owner = match (&self.owner, &other.owner) {
-            (FieldOwner::Record(a), FieldOwner::Record(b)) => Arc::ptr_eq(a, b),
+        match (&self.owner, &other.owner) {
+            (FieldOwner::Record(a), FieldOwner::Record(b)) => {
+                Arc::ptr_eq(a, b) && self.field.eq_ignore_ascii_case(&other.field)
+            }
             (FieldOwner::Pv(a), FieldOwner::Pv(b)) => Arc::ptr_eq(a, b),
-            (FieldOwner::Named, FieldOwner::Named) => true,
+            // A PV name, which is case-sensitive.
+            (FieldOwner::Named, FieldOwner::Named) => self.field == other.field,
             _ => false,
-        };
-        owner && self.field.eq_ignore_ascii_case(&other.field)
+        }
     }
 }
 
@@ -1195,6 +1197,23 @@ mod tests {
         assert_eq!(l, b"T h u A new=1 old=0");
         let (l, _) = b.timeout(1, b"T").unwrap();
         assert_eq!(l, b"T h u BB new=0 old=0");
+        assert_eq!(total.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn names_that_differ_in_case_are_two_pvs() {
+        // PV names are case-sensitive, so `RING:X` is another PV.
+        let total = AtomicI32::new(0);
+        let mut b = Burst::new(put("ring:x", DbfCode::Double, double(0.0), double(1.0)));
+        let (l, _) = b
+            .next(
+                put("RING:X", DbfCode::Double, double(1.0), double(2.0)),
+                0,
+                &total,
+                b"T",
+            )
+            .unwrap();
+        assert_eq!(l, b"T h u ring:x new=1 old=0");
         assert_eq!(total.load(Ordering::Relaxed), 0);
     }
 

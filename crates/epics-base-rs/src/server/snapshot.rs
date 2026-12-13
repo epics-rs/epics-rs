@@ -334,6 +334,13 @@ impl Snapshot {
         self.properties.precision.then_some(d.precision)
     }
 
+    /// C `dbGet` of this channel's first `n` elements as `DBR_STRING`: the
+    /// field's own string source and precision, as the CA encode renders
+    /// them, each cut to 39 bytes. Only those `n` are converted.
+    pub fn dbr_string_head(&self, n: usize) -> crate::error::CaResult<crate::types::EpicsValue> {
+        crate::types::codec::dbr_string_head(self, n)
+    }
+
     /// The precision a `DBR_STRING` conversion of this channel's float value
     /// renders with — C `getDoubleString`/`getFloatString`.
     pub(crate) fn dbr_string_precision(&self) -> u16 {

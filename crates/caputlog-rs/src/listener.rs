@@ -270,11 +270,30 @@ fn store(v: &mut Value, i: usize, t: DbfCode, n: Num) {
     }
 }
 
+/// C `dbGet`'s `no_elements` for a `$` read (`dbAccess.c:927-937`): an
+/// `SPC_DBADDR` field's `get_array_info`, which among string fields is a
+/// long string's, else the address's own.
+fn char_count(channel: &TrapWriteChannel, addr: &Addr) -> usize {
+    if let ChannelTarget::RecordField { record, field } = channel.target()
+        && record.field_is_long_string(field)
+        && let Some(n) = record.read().record.get_array_info(field)
+    {
+        return usize::try_from(n).unwrap_or(0);
+    }
+    addr.no_elements
+}
+
 /// `dbGetField(paddr, t, buf, &options, &num_elm, 0)` with `num_elm` at
 /// [`max_array_size`]: the image the read leaves, and `num_elm` after it
 /// (`dbAccess.c:967-1046`): one for one element, else the fewest of the
-/// request, the elements there are and the field's capacity.
-fn dbr_image(snap: &Snapshot, t: DbfCode, addr: &Addr) -> (Value, i64) {
+/// request, the elements there are and the field's capacity. `chars` is
+/// [`char_count`], asked only of a `$` read as `DBR_STRING`.
+fn dbr_image(
+    snap: &Snapshot,
+    t: DbfCode,
+    addr: &Addr,
+    chars: impl FnOnce() -> usize,
+) -> (Value, i64) {
     let mut image = Value::default();
     let request = max_array_size(t);
     let counted = |count: usize| -> usize {
@@ -294,15 +313,41 @@ fn dbr_image(snap: &Snapshot, t: DbfCode, addr: &Addr) -> (Value, i64) {
             _ => &[],
         };
         let text = &text[..text.iter().position(|&b| b == 0).unwrap_or(text.len())];
+        if t == DbfCode::String {
+            // `getCharString` (`dbConvert.c:417-437`): each char, the NULs
+            // past the text included, as its decimal.
+            let n = counted(chars());
+            for i in 0..n {
+                let c = text.get(i).map_or(0, |&b| b as i8);
+                image.set_string(i, c.to_string().as_bytes());
+            }
+            return (image, n as i64);
+        }
         let len = text.len().min(request - 1);
         image.0[..len].copy_from_slice(&text[..len]);
         return (image, len as i64 + 1);
     }
     if t == DbfCode::String {
-        let n = counted(string_count(&snap.value));
-        each_string(&snap.value, snap.enums.as_ref(), n, |i, s| {
-            image.set_string(i, s);
-        });
+        let strings = string_count(&snap.value);
+        if strings > 0 {
+            let n = counted(strings);
+            each_string(&snap.value, snap.enums.as_ref(), n, |i, s| {
+                image.set_string(i, s);
+            });
+            return (image, n as i64);
+        }
+        // A number read as `DBR_STRING`: `cvt_*_st` and `get*String`, at the
+        // record's precision for a float.
+        let n = counted(number_count(&snap.value));
+        match snap.dbr_string_head(n) {
+            Ok(EpicsValue::String(s)) => image.set_string(0, s.as_bytes()),
+            Ok(EpicsValue::StringArray(a)) => {
+                for (i, s) in a.iter().enumerate() {
+                    image.set_string(i, s.as_bytes());
+                }
+            }
+            _ => {}
+        }
         return (image, n as i64);
     }
     let n = counted(number_count(&snap.value));
@@ -382,7 +427,8 @@ fn on_trap_write(shared: &Shared, pending: &Pending, msg: &TrapWriteMessage<'_>)
             }
             match (&addr, &snap) {
                 (Some(a), Some(snap)) => {
-                    (data.old_value, data.old_log_size) = dbr_image(snap, dbr_type, a);
+                    let chars = || channel.map_or(a.no_elements, |c| char_count(c, a));
+                    (data.old_value, data.old_log_size) = dbr_image(snap, dbr_type, a, chars);
                 }
                 _ => {
                     errlog_printf(&format!("caPutLog: dbGetField error={S_DB_BAD_DBRTYPE}\n"));
@@ -405,7 +451,8 @@ fn on_trap_write(shared: &Shared, pending: &Pending, msg: &TrapWriteMessage<'_>)
             }
             match (&addr, &snap) {
                 (Some(a), Some(snap)) => {
-                    (data.new_value, data.new_log_size) = dbr_image(snap, data.dbr_type, a);
+                    let chars = || channel.map_or(a.no_elements, |c| char_count(c, a));
+                    (data.new_value, data.new_log_size) = dbr_image(snap, data.dbr_type, a, chars);
                     data.new_time = snap.timestamp;
                 }
                 _ => {
@@ -839,6 +886,81 @@ mod tests {
         assert_eq!(d.new_value.c_str(0), b"Not Accessible");
         // caPutLogAs.c:153, :172 count before checking the read's status.
         assert_eq!((d.old_size, d.new_size), (3, 3));
+    }
+
+    /// A read before the put that fails leaves the entry at `DBR_STRING`
+    /// (`caPutLogAs.c:155-159`), and the read after it then renders a number
+    /// as `getDoubleString` does, at the default precision of 6.
+    #[epics_base_rs::epics_test]
+    async fn a_number_read_as_dbr_string_is_logged_as_its_text() {
+        use epics_base_rs::server::pv::ProcessVariable;
+        let db = ioc("").await;
+        let pv = db
+            .add_simple_pv(ProcessVariable::new("CPL:LATE", EpicsValue::Double(0.0)).pending())
+            .expect("add");
+        let pa = PutLogAs::default();
+        let seen = collector(&pa, &db);
+        let opened = channel_create(&db, b"CPL:LATE", None)
+            .await
+            .ok()
+            .map(|c| TrapWriteChannel::of_db_channel(&db, &c));
+        let channel = || opened.clone();
+        let meta = TrapWriteMeta {
+            pv_name: b"CPL:LATE",
+            user: b"u",
+            host: "h",
+            peer: "h",
+            dbr_type: 0,
+            channel: &channel,
+        };
+        let ready = Snapshot::new(EpicsValue::Double(2.5), 0, 0, std::time::SystemTime::now());
+        let reactor = epics_base_rs::runtime::task::Reactor::current().expect("a runtime");
+        put_with_trap(true, meta, EpicsValue::Double(2.5), |_| async {
+            pv.make_ready(ready, &reactor);
+            Ok::<_, ()>(())
+        })
+        .await
+        .unwrap();
+        let seen = seen.lock().unwrap();
+        let [d] = &seen[..] else { panic!("{seen:?}") };
+        assert_eq!(d.dbr_type, DbfCode::String);
+        assert_eq!(d.old_value.c_str(0), b"Not Accessible");
+        assert_eq!(
+            (d.new_value.c_str(0), d.new_log_size),
+            (&b"2.500000"[..], 1)
+        );
+    }
+
+    /// A `$` field read as `DBR_STRING` is `getCharString`
+    /// (`dbConvert.c:417-437`): each char as its decimal, up to the long
+    /// string's `LEN` or the string field's size.
+    #[epics_base_rs::epics_test]
+    async fn a_dollar_field_read_as_dbr_string_logs_each_char_as_its_decimal() {
+        let db = ioc(r#"record(lso, "CPL:LSO") { field(DESC, "hi") }"#).await;
+        db.put_record_field_from_ca_no_notify("CPL:LSO", "VAL", EpicsValue::String("hey".into()))
+            .await
+            .expect("put");
+        let read = |name: &'static str| {
+            let db = Arc::clone(&db);
+            async move {
+                let c = channel_create(&db, name.as_bytes(), None)
+                    .await
+                    .expect(name);
+                let c = TrapWriteChannel::of_db_channel(&db, &c);
+                let a = addr_of(&c).expect(name);
+                let snap = c.read().expect(name);
+                let (image, n) = dbr_image(&snap, DbfCode::String, &a, || char_count(&c, &a));
+                let text: Vec<_> = (0..n as usize)
+                    .map(|i| String::from_utf8(image.c_str(i * MAX_STRING_SIZE).to_vec()).unwrap())
+                    .collect();
+                text
+            }
+        };
+        assert_eq!(read("CPL:LSO.VAL$").await, ["104", "101", "121", "0"]);
+        assert_eq!(
+            read("CPL:LSO.DESC$").await,
+            ["104", "105", "0", "0", "0", "0", "0", "0", "0", "0"]
+        );
     }
 
     /// A second `caPutLogAsInit` registers another listener and leaves the

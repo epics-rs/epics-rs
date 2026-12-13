@@ -1072,7 +1072,10 @@ fn start_capture<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     updates: &mut Vec<ParamUpdate>,
 ) -> ADResult<()> {
     let c = port.controller();
+    // C's freeCaptureBuffer, NumCaptured 0 with it, whatever the start
+    // goes on to do (NDPluginFile.cpp:404, :462, :480).
     c.file_base.begin_capture();
+    c.push_num_captured_update(updates);
     if c.file_base.mode() == NDFileMode::Capture {
         // NDPluginFile.cpp:470.
         c.file_base.register_init_frame(c.latest_array.as_deref());
@@ -1099,7 +1102,6 @@ fn start_capture<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     let c = port.controller();
     c.capture_active = true;
     c.push_capture_update(updates);
-    c.push_num_captured_update(updates);
     Ok(())
 }
 
@@ -3186,6 +3188,28 @@ mod tests {
         let made = dir.exists();
         std::fs::remove_dir_all(&dir).ok();
         assert!(!made, "a Single write made {}", dir.display());
+    }
+
+    /// C frees the capture buffer, setting NumCaptured 0, at every Capture
+    /// or Stream start past its mode check, a Stream start whose open fails
+    /// included (NDPluginFile.cpp:404, :462, :478-480).
+    #[test]
+    fn a_refused_stream_start_posts_num_captured_0() {
+        let mut c = write_port(0, NDFileMode::Stream as i32);
+        let nc = c.params.num_captured.unwrap();
+        c.latest_array = Some(Arc::new(array(0)));
+        c.file_base.set_num_capture(2);
+        capture_on(&mut c);
+        c.process_array(&Arc::new(array(1)), &mut ());
+        c.process_array(&Arc::new(array(2)), &mut ());
+        assert!(!c.capture_active);
+        assert_eq!(c.file_base.num_captured(), 2);
+
+        c.writer.lock().fail_open = true;
+        let out = capture_on(&mut c);
+        assert!(matches!(out.verdict, WriteVerdict::Refuse { .. }));
+        assert_eq!(c.file_base.num_captured(), 0);
+        assert_eq!(side_int(&out, nc), Some(0));
     }
 
     /// A Single write refused beside an open stream sets nothing first, so

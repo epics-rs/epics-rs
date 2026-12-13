@@ -615,10 +615,39 @@ pub fn enable_keepalive(sock: &TcpStream) -> io::Result<()> {
     sys::enable_keepalive(sock)
 }
 
-/// `SO_LINGER` on a connected TCP socket: `Some` makes its `close` wait up
-/// to that long for what it still holds to be sent.
+/// `SO_LINGER` on a connected TCP socket: `Some` makes its `close` wait for
+/// what it still holds to be sent, as C's `l_linger` of the whole seconds
+/// says, which XNU reads as clock ticks.
 pub fn set_linger(sock: &TcpStream, linger: Option<Duration>) -> io::Result<()> {
     sys::set_linger(sock, linger)
+}
+
+/// C's `setsockopt(SO_LINGER)`. Not socket2's, which sets `SO_LINGER_SEC` on
+/// Apple targets and so lingers a hundred times longer there than C does.
+#[cfg(unix)]
+fn so_linger(sock: &TcpStream, linger: Option<Duration>) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let linger = libc::linger {
+        l_onoff: libc::c_int::from(linger.is_some()),
+        l_linger: linger.map_or(0, |d| {
+            d.as_secs().min(libc::c_int::MAX as u64) as libc::c_int
+        }),
+    };
+    // SAFETY: the socket is open; `linger` outlives the call and its size is
+    // the one passed.
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            &linger as *const libc::linger as *const libc::c_void,
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// C `hostToIPAddr`: the first IPv4 address of `name`. The error is the
@@ -1065,6 +1094,11 @@ mod sys {
         socket2::SockRef::from(sock).set_keepalive(true)
     }
 
+    #[cfg(unix)]
+    pub(super) fn set_linger(sock: &TcpStream, linger: Option<Duration>) -> io::Result<()> {
+        super::so_linger(sock, linger)
+    }
+    #[cfg(not(unix))]
     pub(super) fn set_linger(sock: &TcpStream, linger: Option<Duration>) -> io::Result<()> {
         socket2::SockRef::from(sock).set_linger(linger)
     }
@@ -1365,28 +1399,7 @@ mod sys {
     }
 
     pub(super) fn set_linger(sock: &TcpStream, linger: Option<Duration>) -> io::Result<()> {
-        use std::os::fd::AsRawFd;
-        let linger = libc::linger {
-            l_onoff: libc::c_int::from(linger.is_some()),
-            l_linger: linger.map_or(0, |d| {
-                d.as_secs().min(libc::c_int::MAX as u64) as libc::c_int
-            }),
-        };
-        // SAFETY: the socket is open; `linger` outlives the call and its
-        // size is the one passed.
-        let rc = unsafe {
-            libc::setsockopt(
-                sock.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_LINGER,
-                &linger as *const libc::linger as *const libc::c_void,
-                std::mem::size_of::<libc::linger>() as libc::socklen_t,
-            )
-        };
-        if rc != 0 {
-            return Err(last_error());
-        }
-        Ok(())
+        super::so_linger(sock, linger)
     }
 
     pub(super) fn tcp_connect_blocking(remote: SocketAddr) -> Result<TcpStream, ConnectError> {
@@ -1554,6 +1567,35 @@ mod tests {
     /// Privileged port 1: no test can bind it, so a connect is always refused.
     /// A freed ephemeral port can be taken by a concurrent test's listener.
     const DEAD_PORT: u16 = 1;
+
+    /// C's `setsockopt(SO_LINGER)` with the whole seconds as `l_linger`,
+    /// read back as C would: XNU keeps that count as clock ticks, where
+    /// `SO_LINGER_SEC` would have stored seconds.
+    #[cfg(all(unix, not(target_os = "rtems")))]
+    #[test]
+    fn set_linger_sets_so_linger_as_c_does() {
+        use std::os::fd::AsRawFd as _;
+        let server = TcpListener::bind(localhost(0)).expect("bind");
+        let sock = TcpStream::connect(server.local_addr().expect("addr")).expect("connect");
+        set_linger(&sock, Some(Duration::from_secs(300))).expect("set_linger");
+        let mut linger = libc::linger {
+            l_onoff: 0,
+            l_linger: 0,
+        };
+        let mut len = std::mem::size_of::<libc::linger>() as libc::socklen_t;
+        // SAFETY: `linger` is a `libc::linger` of the size passed in `len`.
+        let rc = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&mut linger as *mut libc::linger).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockopt");
+        assert_eq!((linger.l_onoff, linger.l_linger), (1, 300));
+    }
 
     /// Zero stays a probe and `None` is `poll`'s wait-forever; a positive wait
     /// rounds up to whole milliseconds.

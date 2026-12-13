@@ -457,7 +457,15 @@ struct TiffFile {
 }
 
 impl TiffFile {
-    fn new(layout: &TiffLayout, bytes_per_sample: usize, tags: &[IfdEntry]) -> Self {
+    fn new(layout: &TiffLayout, bytes_per_sample: usize, tags: &[IfdEntry]) -> ADResult<Self> {
+        // libtiff's TIFFWriteEncodedStrip writes no strip of an image with
+        // no columns or rows.
+        if layout.width == 0 || layout.height == 0 {
+            return Err(ADError::InvalidDimensions(format!(
+                "TIFF: a {}x{} image is empty",
+                layout.width, layout.height
+            )));
+        }
         let writes = TiffWriter::strip_writes(layout, bytes_per_sample);
         let mut strip_offsets = vec![0u32; writes.len()];
         let mut strip_byte_counts = vec![0u32; writes.len()];
@@ -502,13 +510,21 @@ impl TiffFile {
         }
         directory.extend_from_slice(&0u32.to_le_bytes()); // no next IFD
         directory.extend_from_slice(&values);
-        Self {
+        // A classic TIFF's offsets are 32 bits: libtiff refuses the strip
+        // that ends past them (tif_write.c:734) and the directory that does
+        // (tif_dirwrite.c:793, :2327), and the directory ends the file.
+        if u32::try_from(ifd_offset + directory.len()).is_err() {
+            return Err(ADError::InvalidDimensions(
+                "TIFF: the file passes 4 GiB, a classic TIFF's limit".into(),
+            ));
+        }
+        Ok(Self {
             strips: writes.into_iter().map(|(_, range)| range).collect(),
             needs: end - 8,
             color_mode: layout.color_mode,
             ifd_offset,
             directory,
-        }
+        })
     }
 
     fn check(&self, raw: &[u8]) -> ADResult<()> {
@@ -555,15 +571,18 @@ impl NDFileWriter for TiffWriter {
             return Ok(());
         }
         // Every refusal comes before the file is made. C's TIFFOpen creates it
-        // ahead of the structure check (NDFileTIFF.cpp:120 vs :180-224) and
-        // leaves a header-only file behind for a frame it refuses. A frame
+        // ahead of the structure check (NDFileTIFF.cpp:120 vs :180-224), and an
+        // empty image or a file past 4 GiB fails C's TIFFWriteEncodedStrip at
+        // write (:383-418), after which Single mode still hands the frame on
+        // (NDPluginFile.cpp:244-252); either way C leaves a header-only file.
+        // Here no file is made and a refused frame is not handed on. A frame
         // shorter than its dimensions C reads past; refused.
         let layout = Self::layout(array)?;
         // The plugin's set, then the frame's on top (:240-242).
         let mut attributes = self.plugin_attributes.clone();
         attributes.copy_from(&array.attributes);
         let tags = Self::tags(array, &attributes, &layout)?;
-        let tiff = TiffFile::new(&layout, array.data().data_type().element_size(), &tags);
+        let tiff = TiffFile::new(&layout, array.data().data_type().element_size(), &tags)?;
         tiff.check(array.data().as_u8_slice())?;
         let file = std::fs::File::create(path).map_err(|e| open_failed(path, e))?;
         self.open = Some(OpenTiff::Write { file, tiff });
@@ -2245,6 +2264,54 @@ mod tests {
         writer.close_file().ok();
         assert!(path.exists());
         std::fs::remove_file(&path).ok();
+    }
+
+    /// A classic TIFF's offsets are 32 bits, so the file, header to the
+    /// directory's end, ends by 2^32 (tif_write.c:734, tif_dirwrite.c:793).
+    #[test]
+    fn a_tiff_past_4_gib_fails_the_open() {
+        let file = |strip_bytes: usize| {
+            let layout = TiffLayout {
+                width: 1,
+                height: strip_bytes,
+                samples_per_pixel: 1,
+                photometric: PHOTOMETRIC_MINISBLACK,
+                planar_config: PLANARCONFIG_CONTIG,
+                rows_per_strip: strip_bytes,
+                color_mode: NDColorMode::Mono,
+            };
+            TiffFile::new(&layout, 1, &[])
+        };
+        // The 8-byte header, the strip, a pad to an even offset, and a
+        // directory of two entries, 30 bytes.
+        let last = u32::MAX as usize - 8 - 30;
+        assert!(file(last - 1).is_ok());
+        assert!(matches!(
+            file(last),
+            Err(ADError::InvalidDimensions(m)) if m.contains("4 GiB")
+        ));
+
+        let dims = vec![NDDimension::new(65536), NDDimension::new(65536)];
+        let arr = NDArray::with_data(dims, NDDataBuffer::from_vec(Vec::<u8>::new()));
+        let path = temp_path("tiff_4gib");
+        let opened = TiffWriter::new().open_file(&path, NDFileOpenMode::WRITE, &arr);
+        assert!(matches!(opened, Err(ADError::InvalidDimensions(m)) if m.contains("4 GiB")));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_empty_image_fails_the_open() {
+        for sizes in [&[0, 4][..], &[4, 0], &[0]] {
+            let dims = sizes.iter().map(|&n| NDDimension::new(n)).collect();
+            let arr = NDArray::with_data(dims, NDDataBuffer::from_vec(Vec::<u8>::new()));
+            let path = temp_path("tiff_empty");
+            let opened = TiffWriter::new().open_file(&path, NDFileOpenMode::WRITE, &arr);
+            assert!(
+                matches!(&opened, Err(ADError::InvalidDimensions(m)) if m.contains("is empty")),
+                "{sizes:?}: {opened:?}"
+            );
+            assert!(!path.exists(), "{sizes:?}");
+        }
     }
 
     #[test]

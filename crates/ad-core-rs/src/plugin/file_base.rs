@@ -183,12 +183,30 @@ impl FileAttributes {
 /// asynError, the status C's base messages quote for a failed writer call.
 const WRITER_ERROR: i32 = 3;
 
-/// A writer call that failed under NDPluginFile's `base` step: the lines the
-/// writer printed, then C's own, with C's `message` for `NDFileWriteMessage`.
-fn base_failure(writer_lines: &[String], base: &str, message: String) -> ADError {
-    let mut lines = writer_lines.to_vec();
+/// What a writer call's error says that its lines do not, under
+/// NDPluginFile's `base` step, on stderr, where C's HDF5 and the other file
+/// libraries print theirs.
+fn print_writer_error(base: &str, e: &ADError) {
+    if let Some(reason) = e.unstated() {
+        let reason = format!("NDPluginFile::{base}: {reason}\n");
+        let _ = epics_libcom_rs::runtime::stdio::with_stderr(|w| w.write_all(reason.as_bytes()));
+    }
+}
+
+/// A failure under NDPluginFile's `base` step: the lines the writer printed,
+/// then C's own, with C's `message` for `NDFileWriteMessage`.
+fn base_failure(writer: Option<&ADError>, base: &str, message: String) -> ADError {
+    let mut lines = Vec::new();
+    if let Some(e) = writer {
+        print_writer_error(base, e);
+        lines.extend_from_slice(e.lines());
+    }
     lines.push(format!("NDPluginFile::{base} {message}\n"));
-    ADError::Reported { lines, message }
+    ADError::Reported {
+        lines,
+        message,
+        cause: None,
+    }
 }
 
 /// The writer's `openFile` as C `openFileBase` (NDPluginFile.cpp:62-73) or
@@ -205,7 +223,7 @@ fn open_file_base<W: NDFileWriter + ?Sized>(
             "Error opening file {}, status={WRITER_ERROR}",
             path.display()
         );
-        let failure = base_failure(e.lines(), base, message);
+        let failure = base_failure(Some(&e), base, message);
         if e.is_aborted() {
             ADError::Aborted(Box::new(failure))
         } else {
@@ -237,7 +255,7 @@ fn open_stream_file(
 fn write_file_base<W: NDFileWriter + ?Sized>(w: &mut W, array: &Arc<NDArray>) -> ADResult<()> {
     w.write_file(array).map_err(|e| {
         let message = format!("Error writing file, status={WRITER_ERROR}");
-        let failure = base_failure(e.lines(), "writeFileBase", message);
+        let failure = base_failure(Some(&e), "writeFileBase", message);
         if e.is_aborted() {
             ADError::Aborted(Box::new(failure))
         } else {
@@ -269,8 +287,11 @@ fn close_file_base<W: NDFileWriter + ?Sized>(
         (Err(_), Ok(())) => format!("Error closing file, status={WRITER_ERROR}"),
         (Ok(()), Ok(())) => return Ok(()),
     };
-    let writer_lines = closed.as_ref().err().map_or(&[][..], ADError::lines);
-    Err(base_failure(writer_lines, "closeFileBase", message))
+    Err(base_failure(
+        closed.as_ref().err(),
+        "closeFileBase",
+        message,
+    ))
 }
 
 /// Open `path` as the `base` step names it, run `body` against the open
@@ -319,11 +340,13 @@ pub(crate) fn read_file_base<W: NDFileWriter + ?Sized>(
     let read = |w: &mut W| {
         w.read_file(pool).map_err(|e| {
             let message = format!("Error  file {}, status={WRITER_ERROR}", path.display());
-            base_failure(e.lines(), BASE, message)
+            base_failure(Some(&e), BASE, message)
         })
     };
     let close = |w: &mut W| {
-        let _ = w.close_file();
+        if let Err(e) = w.close_file() {
+            print_writer_error(BASE, &e);
+        }
         Ok(())
     };
     with_open_file(
@@ -913,6 +936,7 @@ impl NDPluginFileBase {
                     return Err(ADError::Reported {
                         lines: valid.err().unwrap_or_default(),
                         message: "Invalid frame. Ignoring.".into(),
+                        cause: None,
                     });
                 };
                 handed_on(&array);
@@ -988,6 +1012,7 @@ impl NDPluginFileBase {
             let err = ADError::Reported {
                 lines: vec!["NDPluginFile::writeFileBase: ERROR, capture buffer is empty\n".into()],
                 message: "ERROR, no capture buffer present".into(),
+                cause: None,
             };
             return (Err(err), true);
         }
@@ -1228,6 +1253,7 @@ impl NDPluginFileBase {
                 "NDPluginFile::{caller}: ERROR, a stream file is open\n"
             )],
             message: "ERROR, a stream file is open".into(),
+            cause: None,
         })
     }
 
@@ -1309,6 +1335,148 @@ impl NDPluginFileBase {
     /// against, or none.
     pub fn register_init_frame(&mut self, array: Option<&NDArray>) {
         self.init_frame = array.map(InitFrame::of);
+    }
+}
+
+/// The files this process's writers hold: C libhdf5's shared-file list,
+/// against which a create that would truncate a file the process holds open
+/// is refused (H5Fint.c:1254-1269). rust-hdf5 keeps none, and its SWMR
+/// writer gives up its file lock at `start_swmr`.
+pub mod held_files {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    use parking_lot::Mutex;
+
+    /// What makes two opens one file: device and inode, as libhdf5's sec2
+    /// driver compares them (`H5FD__sec2_cmp`), so a hard link, a symlink or
+    /// another spelling of a held file is that file; elsewhere the canonical
+    /// path, as rust-hdf5 compares its own opens.
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct FileIdentity {
+        #[cfg(unix)]
+        dev_ino: (u64, u64),
+        #[cfg(not(unix))]
+        canonical: std::path::PathBuf,
+    }
+
+    impl FileIdentity {
+        /// The file `path` names now, if any.
+        fn of(path: &Path) -> Option<Self> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let meta = std::fs::metadata(path).ok()?;
+                Some(Self {
+                    dev_ino: (meta.dev(), meta.ino()),
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                Some(Self {
+                    canonical: std::fs::canonicalize(path).ok()?,
+                })
+            }
+        }
+    }
+
+    /// Counted, as a file its holder closed can lose its name and give its
+    /// inode to another create before the holder lets go.
+    static HELD: Mutex<BTreeMap<FileIdentity, usize>> = Mutex::new(BTreeMap::new());
+
+    pub const REFUSAL: &str = "unable to truncate a file which is already open";
+
+    /// A writer's hold on the file its create made, let go on drop.
+    pub struct HeldFile(FileIdentity);
+
+    /// Whether `path` names a file a writer holds.
+    pub fn is_held(path: &Path) -> bool {
+        let held = HELD.lock();
+        FileIdentity::of(path).is_some_and(|id| held.contains_key(&id))
+    }
+
+    /// `make`'s file at `path`, held from its create on, unless `path` names
+    /// a held file.
+    pub fn create<F>(
+        path: &Path,
+        make: impl FnOnce(&Path) -> Result<F, String>,
+    ) -> Result<(F, HeldFile), String> {
+        let mut held = HELD.lock();
+        if FileIdentity::of(path).is_some_and(|id| held.contains_key(&id)) {
+            return Err(REFUSAL.to_owned());
+        }
+        let file = make(path)?;
+        let id = FileIdentity::of(path)
+            .ok_or_else(|| format!("{} is gone after its create", path.display()))?;
+        *held.entry(id.clone()).or_default() += 1;
+        Ok((file, HeldFile(id)))
+    }
+
+    impl Drop for HeldFile {
+        fn drop(&mut self) {
+            let mut held = HELD.lock();
+            if let Some(n) = held.get_mut(&self.0) {
+                *n -= 1;
+                if *n == 0 {
+                    held.remove(&self.0);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::path::PathBuf;
+
+        fn scratch(name: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!("held-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+            std::fs::write(path, bytes).map_err(|e| e.to_string())
+        }
+
+        /// The create itself is the gate: a held file is refused there, and
+        /// nothing is made.
+        #[test]
+        fn a_create_of_a_held_file_is_refused_and_makes_nothing() {
+            let dir = scratch("refused");
+            let path = dir.join("held.h5");
+            let ((), holder) = create(&path, |p| write(p, b"")).unwrap();
+            let mut made = false;
+            let refused = create(&path, |_| {
+                made = true;
+                Ok(())
+            });
+            assert_eq!(refused.err().as_deref(), Some(REFUSAL));
+            assert!(!made);
+            drop(holder);
+            assert!(create(&path, |_| Ok(())).is_ok(), "let go on drop");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        /// Two holds on one file: the first let go leaves it held.
+        #[cfg(unix)]
+        #[test]
+        fn a_file_held_twice_stays_held_until_both_let_go() {
+            let dir = scratch("twice");
+            let path = dir.join("x.h5");
+            let ((), first) = create(&path, |p| write(p, b"")).unwrap();
+            let moved = dir.join("moved.h5");
+            std::fs::rename(&path, &moved).unwrap();
+            let ((), second) = create(&path, |p| {
+                std::fs::hard_link(&moved, p).map_err(|e| e.to_string())
+            })
+            .unwrap();
+            drop(first);
+            assert!(is_held(&path), "the second hold let go with the first");
+            drop(second);
+            assert!(!is_held(&path));
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 }
 

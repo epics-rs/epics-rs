@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ad_core_rs::attributes::{
     NDAttrDataType, NDAttrSource, NDAttrValue, NDAttribute, NDAttributeList,
@@ -10,18 +11,20 @@ use ad_core_rs::error::{ADError, ADResult};
 use ad_core_rs::finalize::Finalize;
 use ad_core_rs::ndarray::{NDArray, NDDataBuffer, NDDataType, NDDataView};
 use ad_core_rs::ndarray_pool::NDArrayPool;
+use ad_core_rs::plugin::file_base::held_files::{self, HeldFile};
 use ad_core_rs::plugin::file_base::{FileAttributes, NDFileOpenMode, NDFileWriter};
 use ad_core_rs::plugin::file_controller::{
     FileControl, FilePluginController, SettingsStore, WriterSettings,
 };
 use ad_core_rs::plugin::runtime::{
-    NDPluginProcess, ParamChangeResult, ParamChangeValue, ParamUpdate, PluginAttributes,
+    NDPluginProcess, ParamChangeResult, ParamChangeValue, ParamPost, ParamUpdate, PluginAttributes,
     PluginParamSnapshot, PluginPool, PortPost, ProcessResult, WriteOutcome, WritePort,
     WriteVerdict,
 };
 use asyn_rs::port::InterfaceMask;
 use asyn_rs::port::PortDriverBase;
 use asyn_rs::trace::TraceMask;
+use epics_libcom_rs::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority};
 use parking_lot::Mutex;
 
 use rust_hdf5::H5File;
@@ -202,6 +205,7 @@ impl OpenExtraDims {
         Err(ADError::Reported {
             lines,
             message: format!("extending the dataset [{dataset}] failed"),
+            cause: None,
         })
     }
 }
@@ -738,14 +742,32 @@ impl FrameBand {
     /// checks only element width and X/Y size (NDPluginFile.cpp:665-703), so a
     /// frame larger in another dimension gets here. A shorter one, which
     /// `H5Dwrite` would read past, is refused.
+    /// A full band is handed out once: it is no longer staged, so a band
+    /// whose write fails is lost rather than written again at the close.
     fn add<'a>(&'a mut self, data: &'a NDDataBuffer, depth: usize) -> ADResult<Option<&'a [u8]>> {
         if depth == 1 {
             return self.one(data).map(Some);
         }
         self.check(data)?;
+        if self.frames == 0 {
+            self.bytes.clear();
+        }
         extend_le(data, self.elements, self.stored, &mut self.bytes);
         self.frames += 1;
-        Ok((self.frames >= depth).then_some(&self.bytes[..]))
+        if self.frames < depth {
+            return Ok(None);
+        }
+        self.frames = 0;
+        Ok(Some(&self.bytes))
+    }
+
+    /// The frames of a partial band, handed out once as a full one is.
+    fn rest(&mut self) -> Option<&[u8]> {
+        if self.frames == 0 {
+            return None;
+        }
+        self.frames = 0;
+        Some(&self.bytes)
     }
 
     /// A band of the one frame at the front of `data`, which leaves no frame
@@ -771,27 +793,40 @@ impl FrameBand {
         }
         Ok(())
     }
+}
 
-    fn clear(&mut self) {
-        self.bytes.clear();
-        self.frames = 0;
+/// One more step of a file's end: the first failure is the end's, and a
+/// later one goes to stderr, where C's HDF5 prints each call that fails.
+fn keep_first(ended: ADResult<()>, step: ADResult<()>) -> ADResult<()> {
+    match (ended, step) {
+        (Ok(()), step) => step,
+        (Err(first), Err(later)) => {
+            epics_base_rs::stderr_println!("NDFileHDF5: ending the file: {later}");
+            Err(first)
+        }
+        (ended, Ok(())) => ended,
     }
+}
 
-    fn is_empty(&self) -> bool {
-        self.frames == 0
-    }
-
-    /// The frames staged so far.
-    fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
+/// When a standard file writes its layout's element attributes: C's
+/// `storeOnOpenAttributes` and `storeOnCloseAttributes`.
+#[derive(Clone, Copy, PartialEq)]
+enum ElementPhase {
+    /// The open's, on what the open made.
+    Open,
+    /// The open's, on the attribute datasets the file makes at its end: C
+    /// has them at the open, before the performance dataset and the
+    /// hardlinks (NDFileHDF5.cpp:297-321).
+    AttributeDatasets,
+    Close,
 }
 
 /// A writer's file, standard or SWMR. However it is let go, by `close` or
 /// dropped on a failed open, close or write, it is finalized by the one
 /// `AD_HDF5_FSYNC_ON_CLOSE` rule: rust-hdf5's own drop would always sync.
 struct OpenFile<F: Closes> {
-    file: Option<F>,
+    /// The file and the hold its create took, until the finalizer.
+    file: Option<(F, HeldFile)>,
     fsync: bool,
 }
 
@@ -821,9 +856,9 @@ impl Closes for Box<SwmrFileWriter> {
 }
 
 impl<F: Closes> OpenFile<F> {
-    fn new(file: F, fsync: bool) -> Self {
+    fn new(file: F, fsync: bool, held: HeldFile) -> Self {
         Self {
-            file: Some(file),
+            file: Some((file, held)),
             fsync,
         }
     }
@@ -833,9 +868,11 @@ impl<F: Closes> OpenFile<F> {
     }
 
     fn finalize(&mut self) -> rust_hdf5::Result<()> {
-        self.file
-            .take()
-            .map_or(Ok(()), |file| file.close_by(self.fsync))
+        // `_held`, not `_`: the hold outlives the close.
+        let Some((file, _held)) = self.file.take() else {
+            return Ok(());
+        };
+        file.close_by(self.fsync)
     }
 }
 
@@ -843,13 +880,13 @@ impl<F: Closes> std::ops::Deref for OpenFile<F> {
     type Target = F;
 
     fn deref(&self) -> &F {
-        self.file.as_ref().expect("only finalize takes the file")
+        &self.file.as_ref().expect("only finalize takes the file").0
     }
 }
 
 impl<F: Closes> std::ops::DerefMut for OpenFile<F> {
     fn deref_mut(&mut self) -> &mut F {
-        self.file.as_mut().expect("only finalize takes the file")
+        &mut self.file.as_mut().expect("only finalize takes the file").0
     }
 }
 
@@ -861,9 +898,48 @@ impl<F: Closes> Drop for OpenFile<F> {
     }
 }
 
+/// C's `this->file != 0`, against which `writeInt32` refuses the settings
+/// that shape a file (NDFileHDF5.cpp:1764-2076). The port reads it without
+/// the writer's lock; only a [`FileClaim`] holds it.
+#[derive(Clone, Default)]
+struct FileOpen(Arc<AtomicUsize>);
+
+impl FileOpen {
+    fn is_held(&self) -> bool {
+        self.0.load(Ordering::SeqCst) > 0
+    }
+
+    /// A count, not a flag: a file opened over an open one must not be
+    /// released by the old file's claim.
+    fn claim(&self) -> FileClaim {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        FileClaim(self.clone())
+    }
+}
+
+/// The writer's hold on [`FileOpen`], taken where an open reads its settings
+/// and carried by the [`Hdf5Handle`] it builds, so a failed open, the end of
+/// a close and an abort all release it by dropping the file.
+struct FileClaim(FileOpen);
+
+/// How a file ends: closed (C `closeFile`), or aborted after a frame's
+/// dataset step failed (`writeFile`, NDFileHDF5.cpp:1519-1557).
+#[derive(Clone, Copy, PartialEq)]
+enum Ending {
+    Closed,
+    Aborted,
+}
+
+impl Drop for FileClaim {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Internal handle: either a standard H5File or a SWMR streaming writer.
 enum Hdf5Handle {
     Standard {
+        _claim: FileClaim,
         file: OpenFile<H5File>,
         /// Detector image datasets keyed by C full name (leading slash) — the
         /// C `detDataMap`. Created at open; one entry for the
@@ -876,6 +952,7 @@ enum Hdf5Handle {
         shape: OpenShape,
     },
     Swmr {
+        _claim: FileClaim,
         // Boxed: `SwmrFileWriter` is much larger than the `Standard` variant.
         writer: OpenFile<Box<SwmrFileWriter>>,
         ds_index: usize,
@@ -905,6 +982,256 @@ impl Hdf5Handle {
     }
 }
 
+/// What an open decides from its settings and first frame, all before the
+/// file exists.
+struct OpenPlan {
+    shape: OpenShape,
+    /// The detector dataspace at open, its fixed leading axes and maxdims, as
+    /// [`Hdf5Writer::standard_layout`] and
+    /// [`Hdf5Writer::detector_max_shape`] give them.
+    dims: Vec<u64>,
+    leading: Option<Vec<u64>>,
+    max_shape: Vec<Option<u64>>,
+    /// The detector datasets' full names (C `detDataMap`).
+    detector_keys: Vec<String>,
+    /// The detector datasets' stored type and filters.
+    datatype: DatatypeMessage,
+    pipeline: Option<FilterPipeline>,
+}
+
+/// The SWMR detector dataset as `open_swmr` creates it: a grid over fixed
+/// leading axes (`Some`), with its dims at open, or one extensible frame
+/// axis (`None`).
+///
+/// The standard path's dataspace (C's, compressed or not): a Single file's
+/// frame alone, or with `HDF5_nExtraDims >= 1` a fixed grid of shape
+/// `[eds[N], …, eds[0], Y, X]` filled at odometer positions via
+/// `write_chunk_at`, otherwise one extensible frame axis.
+/// C defect, not copied: C's SWMR Single file closes with its frame
+/// unwritten, so `data` reads all fill (C oracle: storage 0). The frame is
+/// written here as in a standard Single file.
+fn swmr_grid(
+    shape: &OpenShape,
+    dims: &[u64],
+    mut leading: Option<Vec<u64>>,
+) -> (Option<Vec<u64>>, Vec<u64>) {
+    // rust-hdf5 appends to a SWMR frame axis in order only; positioned
+    // frames are placed in a grid over their positions.
+    if leading.is_none() && shape.extra_dims.positioned {
+        leading = Some(shape.extra_dims.sizes.clone());
+    }
+    // C `dims_` starts at 1 on each leading axis.
+    let lead_rank = dims.len() - shape.frame_dims.len();
+    let grid_dims = std::iter::repeat_n(1, lead_rank)
+        .chain(shape.frame_dims.iter().copied())
+        .collect();
+    (leading, grid_dims)
+}
+
+/// The dims and maxdims (`u64::MAX` unlimited) the detector dataset's create
+/// hands rust-hdf5's `construct_chunked_dataset` on each path.
+fn chunked_extent(
+    swmr: bool,
+    shape: &OpenShape,
+    dims: &[u64],
+    leading: Option<&Vec<u64>>,
+    max_shape: &[Option<u64>],
+) -> (Vec<u64>, Vec<u64>) {
+    let max = |m: &Option<u64>| m.unwrap_or(u64::MAX);
+    if !swmr {
+        return (dims.to_vec(), max_shape.iter().map(max).collect());
+    }
+    match swmr_grid(shape, dims, leading.cloned()) {
+        (Some(_), grid_dims) => (grid_dims, max_shape.iter().map(max).collect()),
+        // `create_streaming_dataset_with_max_frames`, no frame yet.
+        (None, _) => {
+            let frame = shape.frame_dims.iter().copied();
+            (
+                std::iter::once(0).chain(frame.clone()).collect(),
+                std::iter::once(max(&max_shape[0])).chain(frame).collect(),
+            )
+        }
+    }
+}
+
+/// rust-hdf5 0.8.4's refusals of a chunked dataset of `elem_size`-byte
+/// elements that its filters play no part in: the chunk's byte count
+/// `construct_chunked_dataset` takes, `check_dataset_extent`,
+/// `validate_chunk_geometry` and a fixed-array index's chunk grid. None of
+/// them is public. A chunk past its fixed maxdim is left to `plan_open`,
+/// which refuses it on both paths as C does.
+fn chunk_refusal(dims: &[u64], max: &[u64], chunk: &[u64], elem_size: u64) -> Result<(), String> {
+    if chunk
+        .iter()
+        .try_fold(elem_size, |b, &c| b.checked_mul(c))
+        .is_none()
+    {
+        return Err(format!(
+            "a chunk of {chunk:?} elements of {elem_size} bytes overflows u64"
+        ));
+    }
+    if let Some(d) = dims.iter().position(|&d| d >= 1 << 63) {
+        return Err(format!(
+            "dimension {d} of its extent is {}, 2^63 or more",
+            dims[d]
+        ));
+    }
+    if chunk.is_empty() {
+        return Err("chunk dimensionality must be positive".into());
+    }
+    let mut elements = 1u64;
+    // This writer's chunk dimensions are at least 1.
+    for (d, &c) in chunk.iter().enumerate() {
+        if c > u64::from(u32::MAX) {
+            return Err(format!(
+                "chunk dimension {d} is {c}: all chunk dimensions must be less than 2^32"
+            ));
+        }
+        elements *= c;
+        if elements > u64::from(u32::MAX) {
+            return Err(format!(
+                "chunk dimension {d} takes the chunk to {elements} elements: number of \
+                 elements in chunk must be < 4GB"
+            ));
+        }
+    }
+    if elements * elem_size > u64::from(u32::MAX) {
+        return Err(format!(
+            "a chunk of {} bytes: chunk size must be < 4GB",
+            elements * elem_size
+        ));
+    }
+    // A fixed maximum other than one chunk is indexed by a fixed array.
+    if !max.contains(&u64::MAX) && !(chunk == dims && max == dims) {
+        let grid: Vec<u64> = max.iter().zip(chunk).map(|(m, c)| m.div_ceil(*c)).collect();
+        if !grid.contains(&0)
+            && grid
+                .iter()
+                .try_fold(1u64, |n, &g| n.checked_mul(g))
+                .is_none()
+        {
+            return Err(format!("chunk grid {grid:?} overflows u64"));
+        }
+    }
+    Ok(())
+}
+
+/// The refusals of SZIP's `set_local` (rust-hdf5 `szip::set_local`,
+/// H5Zszip.c:113-237), the only one of the schemes' filters that refuses a
+/// chunk [`chunk_refusal`] passes: a block past a chunk both narrower and
+/// smaller than it, and a scanline past 32 bits.
+fn szip_refusal(pipeline: Option<&FilterPipeline>, chunk: &[u64]) -> Result<(), String> {
+    use rust_hdf5::format::szip::{MAX_PIXELS_PER_BLOCK, MAX_PIXELS_PER_SCANLINE};
+    let Some(szip) = pipeline.and_then(|p| p.filters.iter().find(|f| f.id == FILTER_SZIP)) else {
+        return Ok(());
+    };
+    let ppb = u64::from(szip.cd_values.get(1).copied().unwrap_or(0));
+    let blocks = ppb * u64::from(MAX_PIXELS_PER_SCANLINE / MAX_PIXELS_PER_BLOCK);
+    let last = chunk.last().copied().unwrap_or(0);
+    let scanline = if last < ppb {
+        let npoints: u64 = chunk.iter().product();
+        if npoints < ppb {
+            return Err(
+                "SZIP: pixels per block greater than total number of elements in the chunk".into(),
+            );
+        }
+        blocks.min(npoints)
+    } else if last <= u64::from(MAX_PIXELS_PER_SCANLINE) {
+        blocks.min(last)
+    } else {
+        blocks
+    };
+    if scanline > u64::from(u32::MAX) {
+        return Err(format!("SZIP: {scanline} does not fit a parameter"));
+    }
+    Ok(())
+}
+
+/// The links a file holds, by canonical path (`true` for a group), and
+/// rust-hdf5's verdict on a create's name: its path rules (`path.rs`
+/// `require_name`, `link`, `canonical`) and its create gate's
+/// (`Hdf5Writer::begin_create` and `create_group`: a parent group that
+/// exists, a name nothing holds).
+#[derive(Default)]
+struct Links(std::collections::HashMap<String, bool>);
+
+impl Links {
+    fn create(&mut self, name: &str, group: bool) -> Result<(), String> {
+        if name.is_empty() {
+            return Err("name parameter cannot be an empty string".into());
+        }
+        let trimmed = name.trim_end_matches('/');
+        let (dir, leaf) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
+        if matches!(leaf, "" | ".") {
+            return Err(format!("'{name}' names no link to create"));
+        }
+        let dir = dir
+            .split('/')
+            .filter(|c| !matches!(*c, "" | "."))
+            .collect::<Vec<_>>()
+            .join("/");
+        if !dir.is_empty() && self.0.get(&dir) != Some(&true) {
+            return Err(format!("group '/{dir}' does not exist"));
+        }
+        let full = if dir.is_empty() {
+            leaf.to_owned()
+        } else {
+            format!("{dir}/{leaf}")
+        };
+        if self.0.contains_key(&full) {
+            return Err(format!("'{full}' already exists"));
+        }
+        self.0.insert(full, group);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Leaves rust-hdf5's refusals to rust-hdf5, for a test to compare.
+    static RUST_HDF5_DECIDES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether `plan_open` decides the refusals rust-hdf5 would make after the
+/// create.
+#[cfg(not(test))]
+fn decides_rust_hdf5_refusals() -> bool {
+    true
+}
+
+#[cfg(test)]
+fn decides_rust_hdf5_refusals() -> bool {
+    !RUST_HDF5_DECIDES.get()
+}
+
+/// The layout's groups as both opens create them: by path, parents first
+/// (shorter paths sort first), each path once.
+fn layout_group_nodes(layout: &Hdf5Layout) -> Vec<(String, &crate::hdf5_layout::LayoutGroup)> {
+    fn collect<'a>(
+        g: &'a crate::hdf5_layout::LayoutGroup,
+        prefix: &str,
+        out: &mut Vec<(String, &'a crate::hdf5_layout::LayoutGroup)>,
+    ) {
+        let here = if prefix.is_empty() {
+            g.name.clone()
+        } else {
+            format!("{}/{}", prefix, g.name)
+        };
+        out.push((here.clone(), g));
+        for sub in &g.groups {
+            collect(sub, &here, out);
+        }
+    }
+    let mut nodes = Vec::new();
+    for g in &layout.groups {
+        collect(g, "", &mut nodes);
+    }
+    nodes.sort_by_key(|(p, _)| p.matches('/').count());
+    let mut created = std::collections::HashSet::new();
+    nodes.retain(|(p, _)| created.insert(p.clone()));
+    nodes
+}
+
 /// Fixed multi-extra-dimension grid layout for the SWMR write path. The
 /// streaming dataset is a `create_grid_dataset` of full shape
 /// `[eds[N], …, eds[0], Y, X]`; each frame is written at its odometer chunk
@@ -927,7 +1254,8 @@ struct SwmrGridLayout {
 
 /// The HDF5 settings as C keeps them in the param library: the port's write
 /// stores here without waiting on a file write in progress, and the writer
-/// reads them where C reads its params (open, each frame, close).
+/// reads them once per open and, for what C reads again per frame, at each
+/// frame.
 #[derive(Clone)]
 pub struct Hdf5Settings {
     compression_type: i32,
@@ -988,6 +1316,20 @@ impl Default for Hdf5Settings {
             store_performance: false,
             layout_spec: String::new(),
         }
+    }
+}
+
+/// The settings C reads again for each frame and takes while a file is
+/// open: flushNthFrame and the position names (NDFileHDF5.cpp:1392-1408).
+struct FrameSettings(WriterSettings<Hdf5Settings>);
+
+impl FrameSettings {
+    fn flush_nth_frame(&self) -> usize {
+        self.0.flush_nth_frame
+    }
+
+    fn pos_name(&self, axis: usize) -> &str {
+        &self.0.pos_names[axis]
     }
 }
 
@@ -1434,9 +1776,12 @@ pub struct Hdf5Writer {
     /// What `configure_compression` left for the port to post and print;
     /// shared so the port drains it without the writer's lock.
     open_posts: Arc<Mutex<OpenPosts>>,
-    /// The settings store the port writes into, and the copy of it this
-    /// writer last read (C reads its params at open, per frame and at close).
-    cfg: WriterSettings<Hdf5Settings>,
+    file_open: FileOpen,
+    /// The settings the open file was opened with, read once by
+    /// [`Self::claim`] and used by its open, frames and close: C reads each
+    /// group once at open and refuses a write to it while the file is open.
+    cfg: Hdf5Settings,
+    frame_cfg: FrameSettings,
     /// C `multiFrameFile`, the open's Multiple bit (NDFileHDF5.cpp:224-231),
     /// and the configured capture target (C `NDFileNumCapture`, pushed by the
     /// controller before `open_file`). Both feed `attribute_chunking`: C reads
@@ -1483,16 +1828,11 @@ pub struct Hdf5Writer {
     hostname: String,
     /// Attribute names created in the open file.
     created_attrs: CreatedAttrs,
-    /// Live NDAttribute values for the names referenced by layout
-    /// `<attribute source="ndattribute">` element-attrs (ADP-79). `first` is
-    /// the open-time frame (C `storeOnOpenAttributes` → OnFileOpen/OnFrame),
-    /// `last` the most recent frame (C `storeOnCloseAttributes` → OnFileClose).
-    /// Empty for the default layout, which declares no such element-attrs.
+    /// The open's values of the NDAttributes layout
+    /// `<attribute source="ndattribute">` element-attrs name (ADP-79), for C
+    /// `storeOnOpenAttributes` → OnFileOpen/OnFrame. Empty for the default
+    /// layout, which declares no such element-attrs.
     ndattr_first_values: std::collections::HashMap<String, NDAttrValue>,
-    ndattr_last_values: std::collections::HashMap<String, NDAttrValue>,
-    /// Distinct NDAttribute names referenced by element-attrs, captured at
-    /// open so per-frame updates need not re-walk the layout.
-    ndattr_element_names: Vec<String>,
 }
 
 impl Hdf5Writer {
@@ -1503,7 +1843,9 @@ impl Hdf5Writer {
             frame_count: 0,
             dataset_name: "data".to_string(),
             open_posts: Arc::default(),
-            cfg: WriterSettings::new(Hdf5Settings::default()),
+            file_open: FileOpen::default(),
+            cfg: Hdf5Settings::default(),
+            frame_cfg: FrameSettings(WriterSettings::new(Hdf5Settings::default())),
             multi_frame: false,
             num_capture: 1,
             swmr_cb_counter: 0,
@@ -1526,8 +1868,6 @@ impl Hdf5Writer {
                 .unwrap_or_default(),
             created_attrs: CreatedAttrs::default(),
             ndattr_first_values: std::collections::HashMap::new(),
-            ndattr_last_values: std::collections::HashMap::new(),
-            ndattr_element_names: Vec::new(),
         }
     }
 
@@ -1550,7 +1890,16 @@ impl Hdf5Writer {
 
     /// The store this writer reads; the port writes settings through it.
     pub fn settings(&self) -> SettingsStore<Hdf5Settings> {
-        self.cfg.store()
+        self.frame_cfg.0.store()
+    }
+
+    /// Hold [`FileOpen`], then read the settings the file opens with, so a
+    /// write the port checks after the claim cannot land between the read
+    /// and the close.
+    fn claim(&mut self) -> FileClaim {
+        let claim = self.file_open.claim();
+        self.cfg = self.settings().get(Hdf5Settings::clone);
+        claim
     }
 
     /// The params C `configureCompression` sets, which `openFile` runs for
@@ -1565,8 +1914,8 @@ impl Hdf5Writer {
             .map_or(array.data().data_type(), |c| c.original_data_type);
         posts.extend(self.cfg.overridden(&posts).nbit_readback(data_type));
         if !posts.is_empty() {
-            self.cfg.store().update(|s| s.apply(&posts));
-            self.read_settings();
+            self.cfg.apply(&posts);
+            self.settings().update(|s| s.apply(&posts));
         }
         let mut configured = self.open_posts.lock();
         configured
@@ -1575,9 +1924,10 @@ impl Hdf5Writer {
         if self.cfg.compression_type == COMPRESS_JPEG
             && Hdf5Settings::jpeg_geometry(array).is_none()
         {
-            configured
-                .lines
-                .push("JPEG compression only supports 2-D mono and 3-D RGB1 modes\n".to_owned());
+            configured.lines.push((
+                TraceMask::ERROR,
+                "JPEG compression only supports 2-D mono and 3-D RGB1 modes\n".to_owned(),
+            ));
         }
     }
 
@@ -1607,26 +1957,27 @@ impl Hdf5Writer {
             frames_chunks = frames_chunks.max(1);
             posts.push(OpenPost::NFramesChunks(frames_chunks as i32));
         }
-        let raise_flush = self.cfg.flush_nth_frame < frames_chunks;
-        if raise_flush {
-            posts.push(OpenPost::FlushNthFrame(frames_chunks as i32));
-        }
-        self.cfg.store().update(|s| {
+        let set = |s: &mut Hdf5Settings| {
             for (dim, &v) in sizes.iter().enumerate() {
                 s.set_chunk_size(dim, v as usize);
             }
             s.set_n_frames_chunks(frames_chunks);
-            if raise_flush {
+        };
+        set(&mut self.cfg);
+        // flushNthFrame is taken while the file is open, so the raise is
+        // decided against the store, as C reads, compares and sets it under
+        // one lock (NDFileHDF5.cpp:3278-3284).
+        let mut raised = None;
+        self.settings().update(|s| {
+            set(s);
+            if s.flush_nth_frame < frames_chunks {
                 s.set_flush_nth_frame(frames_chunks);
+                raised = Some(frames_chunks);
             }
+            self.cfg.flush_nth_frame = s.flush_nth_frame;
         });
-        self.read_settings();
+        posts.extend(raised.map(|v| OpenPost::FlushNthFrame(v as i32)));
         self.open_posts.lock().posts.extend(posts);
-    }
-
-    /// Read the settings where C reads its params: open, each frame, close.
-    fn read_settings(&mut self) {
-        self.cfg.refresh();
     }
 
     pub fn set_dataset_name(&mut self, name: &str) {
@@ -1634,117 +1985,116 @@ impl Hdf5Writer {
     }
 
     pub fn set_compression_type(&mut self, v: i32) {
-        self.cfg.store().update(|s| s.set_compression_type(v));
+        self.settings().update(|s| s.set_compression_type(v));
     }
 
     pub fn set_z_compress_level(&mut self, v: i32) {
-        self.cfg.store().update(|s| s.set_z_compress_level(v));
+        self.settings().update(|s| s.set_z_compress_level(v));
     }
 
     pub fn set_szip_num_pixels(&mut self, v: u32) {
-        self.cfg.store().update(|s| s.set_szip_num_pixels(v));
+        self.settings().update(|s| s.set_szip_num_pixels(v));
     }
 
     pub fn set_blosc_shuffle_type(&mut self, v: i32) {
-        self.cfg.store().update(|s| s.set_blosc_shuffle_type(v));
+        self.settings().update(|s| s.set_blosc_shuffle_type(v));
     }
 
     pub fn set_blosc_compressor(&mut self, v: i32) {
-        self.cfg.store().update(|s| s.set_blosc_compressor(v));
+        self.settings().update(|s| s.set_blosc_compressor(v));
     }
 
     pub fn set_blosc_compress_level(&mut self, v: i32) {
-        self.cfg.store().update(|s| s.set_blosc_compress_level(v));
+        self.settings().update(|s| s.set_blosc_compress_level(v));
     }
 
     pub fn set_zstd_level(&mut self, v: i32) {
-        self.cfg.store().update(|s| s.set_zstd_level(v));
+        self.settings().update(|s| s.set_zstd_level(v));
     }
 
     pub fn set_nbit_precision(&mut self, v: u32) {
-        self.cfg.store().update(|s| s.set_nbit_precision(v));
+        self.settings().update(|s| s.set_nbit_precision(v));
     }
 
     pub fn set_nbit_offset(&mut self, v: u32) {
-        self.cfg.store().update(|s| s.set_nbit_offset(v));
+        self.settings().update(|s| s.set_nbit_offset(v));
     }
 
     pub fn set_jpeg_quality(&mut self, v: u32) {
-        self.cfg.store().update(|s| s.set_jpeg_quality(v));
+        self.settings().update(|s| s.set_jpeg_quality(v));
     }
 
     pub fn set_store_attributes(&mut self, v: bool) {
-        self.cfg.store().update(|s| s.set_store_attributes(v));
+        self.settings().update(|s| s.set_store_attributes(v));
     }
 
     pub fn set_store_performance(&mut self, v: bool) {
-        self.cfg.store().update(|s| s.set_store_performance(v));
+        self.settings().update(|s| s.set_store_performance(v));
     }
 
     pub fn set_swmr_mode(&mut self, v: bool) {
-        self.cfg.store().update(|s| s.set_swmr_mode(v));
+        self.settings().update(|s| s.set_swmr_mode(v));
     }
 
     pub fn set_flush_nth_frame(&mut self, v: usize) {
-        self.cfg.store().update(|s| s.set_flush_nth_frame(v));
+        self.settings().update(|s| s.set_flush_nth_frame(v));
     }
 
     pub fn set_chunk_size_auto(&mut self, v: bool) {
-        self.cfg.store().update(|s| s.set_chunk_size_auto(v));
+        self.settings().update(|s| s.set_chunk_size_auto(v));
     }
 
     pub fn set_n_row_chunks(&mut self, v: usize) {
-        self.cfg.store().update(|s| s.set_n_row_chunks(v));
+        self.settings().update(|s| s.set_n_row_chunks(v));
     }
 
     pub fn set_n_col_chunks(&mut self, v: usize) {
-        self.cfg.store().update(|s| s.set_n_col_chunks(v));
+        self.settings().update(|s| s.set_n_col_chunks(v));
     }
 
     pub fn set_n_frames_chunks(&mut self, v: usize) {
-        self.cfg.store().update(|s| s.set_n_frames_chunks(v));
+        self.settings().update(|s| s.set_n_frames_chunks(v));
     }
 
     pub fn set_ndattr_chunk(&mut self, v: usize) {
-        self.cfg.store().update(|s| s.set_ndattr_chunk(v));
+        self.settings().update(|s| s.set_ndattr_chunk(v));
     }
 
     pub fn set_n_extra_dims(&mut self, v: usize) {
-        self.cfg.store().update(|s| s.set_n_extra_dims(v));
+        self.settings().update(|s| s.set_n_extra_dims(v));
     }
 
     pub fn set_extra_dim_size(&mut self, idx: usize, size: usize) {
-        self.cfg.store().update(|s| s.set_extra_dim_size(idx, size));
+        self.settings().update(|s| s.set_extra_dim_size(idx, size));
     }
 
     pub fn set_extra_dim_name(&mut self, idx: usize, name: &str) {
-        self.cfg.store().update(|s| s.set_extra_dim_name(idx, name));
+        self.settings().update(|s| s.set_extra_dim_name(idx, name));
     }
 
     pub fn set_extra_dim_chunk(&mut self, idx: usize, chunk: i32) {
-        self.cfg
-            .store()
+        self.settings()
             .update(|s| s.set_extra_dim_chunk(idx, chunk));
     }
 
     pub fn set_fill_value(&mut self, v: f64) {
-        self.cfg.store().update(|s| s.set_fill_value(v));
+        self.settings().update(|s| s.set_fill_value(v));
     }
 
     pub fn set_dim_att_datasets(&mut self, v: bool) {
-        self.cfg.store().update(|s| s.set_dim_att_datasets(v));
+        self.settings().update(|s| s.set_dim_att_datasets(v));
     }
 
     pub fn set_pos_running(&mut self, v: bool) {
-        self.cfg.store().update(|s| s.set_pos_running(v));
+        self.settings().update(|s| s.set_pos_running(v));
     }
 
     pub fn set_pos_name(&mut self, idx: usize, name: &str) {
-        self.cfg.store().update(|s| s.set_pos_name(idx, name));
+        self.settings().update(|s| s.set_pos_name(idx, name));
     }
 
     pub fn set_pos_index_name(&mut self, idx: usize, name: &str) {
-        self.cfg.store().update(|s| s.set_pos_index_name(idx, name));
+        self.settings().update(|s| s.set_pos_index_name(idx, name));
     }
 
     /// Parse the built-in [`DEFAULT_LAYOUT_XML`] into an `Hdf5Layout`. The
@@ -1755,27 +2105,30 @@ impl Hdf5Writer {
     }
 
     pub fn set_layout_filename(&mut self, spec: &str) {
-        self.cfg.store().update(|s| s.set_layout_filename(spec));
+        self.settings().update(|s| s.set_layout_filename(spec));
     }
 
     /// C `createFileLayout` (NDFileHDF5.cpp:3898-3939): the default layout
     /// for an empty XMLFileName, inline XML or an existing file parsed, and
     /// the open fails on a parse error or a missing file.
     fn load_layout(&mut self) -> ADResult<()> {
-        self.read_settings();
         let spec = self.cfg.layout_spec.as_str();
         // A parse error prints only under HDF5_LOGGING (NDFileHDF5LayoutXML.h:34-41).
         let mut lines = Vec::new();
         let loaded = if spec.is_empty() {
             Ok(Self::default_layout())
         } else if Hdf5Layout::is_inline(spec) || Path::new(spec).exists() {
-            Hdf5Layout::load(spec).map_err(|e| e.0)
+            Hdf5Layout::load(spec).map_err(|e| layout_failed(lines, &e.0, Some(&e.0)))
         } else {
             lines.push(
                 "NDFileHDF5createFileLayout Warning: specified XML file does not exist\n"
                     .to_owned(),
             );
-            Err("specified XML file does not exist".to_owned())
+            Err(layout_failed(
+                lines,
+                "specified XML file does not exist",
+                None,
+            ))
         };
         match loaded {
             Ok(layout) => {
@@ -1784,7 +2137,7 @@ impl Hdf5Writer {
             }
             Err(e) => {
                 self.layout = None;
-                Err(layout_failed(lines, &e))
+                Err(e)
             }
         }
     }
@@ -1813,6 +2166,7 @@ impl Hdf5Writer {
                         .to_owned(),
                 ],
                 "No detector datasets found",
+                None,
             ));
         }
         Ok(paths)
@@ -1830,6 +2184,7 @@ impl Hdf5Writer {
                 "NDFileHDF5::openFile ERROR Failed to create a new output file\n".to_owned(),
             ],
             message: format!("HDF5 create error: {e}"),
+            cause: Some(format!("HDF5 create error: {e}")),
         }
     }
 
@@ -1910,7 +2265,7 @@ impl Hdf5Writer {
         let n = extra.sizes.len() - 1;
         let mut offsets = vec![0; n + 1];
         for index in 0..=n {
-            let name = &self.cfg.pos_names[index];
+            let name = self.frame_cfg.pos_name(index);
             let Some(attr) = array.attributes.get(name) else {
                 return Err(ADError::Reported {
                     lines: vec![format!(
@@ -1918,6 +2273,7 @@ impl Hdf5Writer {
                          attribute {name} in list. Aborting\n"
                     )],
                     message: format!("could not find position attribute {name}"),
+                    cause: None,
                 });
             };
             // C `getValue(NDAttrInt32)` leaves the -1 for a string.
@@ -1925,6 +2281,7 @@ impl Hdf5Writer {
             offsets[n - index] = u64::try_from(pos).map_err(|_| ADError::Reported {
                 lines: Vec::new(),
                 message: format!("position attribute {name} is {pos}"),
+                cause: Some(format!("position attribute {name} is {pos}")),
             })?;
         }
         Ok(Some(offsets))
@@ -2103,6 +2460,7 @@ impl Hdf5Writer {
         frame_dims: &[u64],
         frame_le: &[u8],
         elem_size: usize,
+        data_type: NDDataType,
     ) -> ADResult<()> {
         let starts: Vec<u64> = coords
             .iter()
@@ -2125,14 +2483,14 @@ impl Hdf5Writer {
         }
         let written = match stored {
             DatatypeMessage::FixedPoint {
-                size,
                 signed,
                 bit_offset,
                 bit_precision,
                 ..
-            } if size as usize == elem_size && elem_size <= 8 => {
+            } => {
                 // An nbit datatype's value is the `bit_precision` bits from
-                // `bit_offset`, the bits its filter keeps.
+                // `bit_offset`, the bits its filter keeps, of the element as
+                // the band path widens it; plan_open keeps it within 8 bytes.
                 let unused = 64 - u32::from(bit_precision);
                 let value = |b: &[u8]| {
                     let mut word = [0u8; 8];
@@ -2144,26 +2502,23 @@ impl Hdf5Writer {
                         bits << unused >> unused
                     }
                 };
-                match (elem_size, signed) {
-                    (1, false) => slice!(u8, |b| value(b) as u8),
-                    (1, true) => slice!(i8, |b| value(b) as i8),
-                    (2, false) => slice!(u16, |b| value(b) as u16),
-                    (2, true) => slice!(i16, |b| value(b) as i16),
-                    (4, false) => slice!(u32, |b| value(b) as u32),
-                    (4, true) => slice!(i32, |b| value(b) as i32),
-                    (8, false) => slice!(u64, value),
-                    (8, true) => slice!(i64, |b| value(b) as i64),
-                    _ => Err(rust_hdf5::Hdf5Error::TypeMismatch(format!(
-                        "no integer holds a {elem_size}-byte element"
-                    ))),
+                if signed {
+                    slice!(i64, |b| value(b) as i64)
+                } else {
+                    slice!(u64, value)
                 }
             }
-            stored if stored == f32::hdf5_type() => slice!(f32, |b| f32::from_le_bytes(
-                b.try_into().expect("exact chunk")
-            )),
-            stored if stored == f64::hdf5_type() => slice!(f64, |b| f64::from_le_bytes(
-                b.try_into().expect("exact chunk")
-            )),
+            // A float's fields stay where the native type has them, an nbit
+            // offset only widening the element (H5Toffset.c), so its value is
+            // the native float the element starts with.
+            DatatypeMessage::FloatingPoint { .. } => match data_type {
+                NDDataType::Float32 => slice!(f32, |b| f32::from_le_bytes(
+                    b[..4].try_into().expect("a float32 element")
+                )),
+                _ => slice!(f64, |b| f64::from_le_bytes(
+                    b[..8].try_into().expect("a float64 element")
+                )),
+            },
             stored => Err(rust_hdf5::Hdf5Error::TypeMismatch(format!(
                 "no positioned write of {elem_size}-byte {stored}"
             ))),
@@ -2271,35 +2626,244 @@ impl Hdf5Writer {
         };
         let (frame_dims, chunk, elem_size) = (&shape.frame_dims, &shape.chunk, shape.elem_size);
         let fc = Self::frames_per_chunk(chunk, chunk.len() - frame_dims.len());
+        let mut ended = Ok(());
         for det in detectors.values_mut() {
-            let total = det.frame_count;
+            let last = det.frame_count.saturating_sub(1);
             // A partial band only survives the extensible single-axis layout
             // (the fixed multi-dim layout writes one frame per call, `fc == 1`).
-            if !det.frame_band.is_empty() {
-                let last = total.saturating_sub(1);
+            if let Some(band) = det.frame_band.rest() {
                 let leading_coords = match &leading {
                     Some(lead) => Self::unravel(last as u64, lead),
                     None => vec![(last / fc) as u64],
                 };
-                Self::flush_band(
-                    &det.ds,
-                    &leading_coords,
-                    det.frame_band.bytes(),
-                    frame_dims,
-                    chunk,
-                    elem_size,
-                )?;
-                det.frame_band.clear();
+                let flushed =
+                    Self::flush_band(&det.ds, &leading_coords, band, frame_dims, chunk, elem_size);
+                ended = keep_first(ended, flushed);
             }
             // The extent C's `dims_` reached: write_chunk_at rounds the frame
             // axis up to the chunk, and a fixed-maximum index does not grow at
             // all.
             let mut dims = det.extent.clone();
             dims.extend_from_slice(frame_dims);
-            det.ds.set_extent(&dims).map_err(|e| {
+            let extended = det.ds.set_extent(&dims).map_err(|e| {
                 ADError::UnsupportedConversion(format!("HDF5 set_extent error: {}", e))
-            })?;
+            });
+            ended = keep_first(ended, extended);
         }
+        ended
+    }
+
+    /// The open's [`OpenPlan`], or its refusal: a file another writer of
+    /// this process holds, where C's create fails (NDFileHDF5.cpp:271-275),
+    /// a layout that does not load or has no detector dataset (C
+    /// `createXMLFileLayout`, NDFileHDF5.cpp:471-491), a chunk deeper than
+    /// its fixed axis, which H5Dcreate refuses and rust-hdf5's SWMR writer
+    /// takes, or an nbit element widened past 8 bytes, which no reader
+    /// converts to a native type and C overreads. The refusals rust-hdf5
+    /// makes of the creates that follow are decided here too
+    /// ([`chunk_refusal`], [`szip_refusal`], [`Self::link_refusal`]), so a
+    /// refused open makes no file; past the create only I/O fails, and that
+    /// leaves the file as C does.
+    fn plan_open(
+        &mut self,
+        path: &Path,
+        array: &NDArray,
+        extra_dims: OpenExtraDims,
+        attr_chunk: u64,
+    ) -> ADResult<OpenPlan> {
+        // C creates the file (NDFileHDF5.cpp:271) before it loads the layout
+        // (:279).
+        if held_files::is_held(path) {
+            return Err(Self::create_failed(path, held_files::REFUSAL));
+        }
+        self.load_layout()?;
+        // Resolve where image/attribute/performance datasets land for this
+        // file: the loaded layout XML tree, or the flat root default.
+        self.resolve_layout_paths();
+        // Seed the open-time NDAttribute values for any layout
+        // `<attribute source="ndattribute">` element-attrs (ADP-79).
+        self.seed_ndattr_element_values();
+        let (shape, dims, leading) = self.shape_at_open(array, extra_dims, attr_chunk);
+        let detector_keys = match self.layout.as_ref() {
+            Some(l) => Self::layout_detector_paths(l)?,
+            None => vec![format!("/{}", self.resolved_dataset_path)],
+        };
+        let max_shape = self.detector_max_shape(&dims, leading.is_none());
+        let deeper = shape
+            .chunk
+            .iter()
+            .zip(&max_shape)
+            .enumerate()
+            .find_map(|(d, (&c, &m))| m.filter(|&m| c > m).map(|m| (d, c, m)));
+        if let Some((d, c, m)) = deeper {
+            return Err(ADError::UnsupportedConversion(format!(
+                "HDF5 dataset error: chunk dimension {d} is {c} but the maximum dimension size is {m}"
+            )));
+        }
+        if shape.elem_size > 8 {
+            return Err(ADError::UnsupportedConversion(format!(
+                "HDF5 nbit error: NumDataBits {} and DataBitsOffset {} make a {}-byte element, \
+                 wider than the 8 bytes a reader converts",
+                self.cfg.nbit_precision, self.cfg.nbit_offset, shape.elem_size
+            )));
+        }
+        let swmr = self.cfg.swmr_mode;
+        let dataset_failed = |why: String| {
+            ADError::UnsupportedConversion(if swmr {
+                format!("SWMR create dataset error: {why}")
+            } else {
+                format!("HDF5 dataset error: {why}")
+            })
+        };
+        let decides = decides_rust_hdf5_refusals();
+        let (ext_dims, ext_max) = chunked_extent(swmr, &shape, &dims, leading.as_ref(), &max_shape);
+        // Before the pipeline: BLOSC's block size takes the chunk's bytes.
+        if decides {
+            chunk_refusal(&ext_dims, &ext_max, &shape.chunk, shape.elem_size as u64)
+                .map_err(dataset_failed)?;
+        }
+        let (datatype, pipeline) = match self.cfg.nbit_packing(shape.data_type) {
+            Some((dt, pl)) => (dt, Some(pl)),
+            None => (
+                native_datatype(shape.data_type),
+                self.cfg
+                    .build_pipeline(array, &shape.chunk, shape.elem_size),
+            ),
+        };
+        if decides {
+            szip_refusal(pipeline.as_ref(), &shape.chunk).map_err(dataset_failed)?;
+            self.link_refusal(swmr, &detector_keys)?;
+        }
+        Ok(OpenPlan {
+            shape,
+            dims,
+            leading,
+            max_shape,
+            detector_keys,
+            datatype,
+            pipeline,
+        })
+    }
+
+    /// rust-hdf5's verdict on the names an open creates before its detector
+    /// datasets are made, theirs included, as [`Links`] resolves them: the
+    /// layout's groups and their constant datasets, in the order and by the
+    /// calls each path makes. A constant dataset rust-hdf5 refuses is left
+    /// out (`left_out`), but one it makes takes its name.
+    fn link_refusal(&self, swmr: bool, detector_keys: &[String]) -> ADResult<()> {
+        let Some(layout) = self.layout.as_ref() else {
+            return Ok(());
+        };
+        let empty = || "name parameter cannot be an empty string".to_owned();
+        let mut links = Links::default();
+        for (path, node) in layout_group_nodes(layout) {
+            // Both paths create the part of the path after its last '/'.
+            let made = if path.ends_with('/') {
+                Err(empty())
+            } else {
+                links.create(&path, true)
+            };
+            made.map_err(|why| {
+                ADError::UnsupportedConversion(if swmr {
+                    format!("SWMR layout group '{path}': {why}")
+                } else {
+                    format!("HDF5 layout group '{path}': {why}")
+                })
+            })?;
+            for d in node
+                .datasets
+                .iter()
+                .filter(|d| d.source == crate::hdf5_layout::LayoutSource::Constant)
+            {
+                // The standard path names one from its group, where an
+                // absolute name starts at the root.
+                let _ = match (swmr, d.name.as_str()) {
+                    (false, name) if name.starts_with('/') => links.create(name, false),
+                    (_, name) => links.create(&format!("{path}/{name}"), false),
+                };
+            }
+        }
+        let made = if swmr {
+            links.create(&self.resolved_dataset_path, false)
+        } else {
+            // Each in the group its key names before the last '/'.
+            detector_keys.iter().try_for_each(|key| {
+                let key = key.trim_start_matches('/');
+                if key.ends_with('/') {
+                    Err(empty())
+                } else {
+                    links.create(key, false)
+                }
+            })
+        };
+        made.map_err(|why| {
+            ADError::UnsupportedConversion(if swmr {
+                format!("SWMR create dataset error: {why}")
+            } else {
+                format!("HDF5 dataset error: {why}")
+            })
+        })
+    }
+
+    fn open_standard(
+        &mut self,
+        claim: FileClaim,
+        path: &Path,
+        array: &NDArray,
+        plan: OpenPlan,
+    ) -> ADResult<()> {
+        let OpenPlan {
+            shape,
+            dims,
+            leading,
+            max_shape,
+            detector_keys,
+            datatype,
+            pipeline,
+        } = plan;
+        let (h5file, held) =
+            held_files::create(path, |p| H5File::create(p).map_err(|e| e.to_string()))
+                .map_err(|e| Self::create_failed(path, e))?;
+        self.handle = Some(Hdf5Handle::Standard {
+            _claim: claim,
+            file: OpenFile::new(h5file, self.fsync_on_close, held),
+            detectors: std::collections::HashMap::new(),
+            leading,
+            shape,
+        });
+        let mut opening = Finalize::new(self, |w: &mut Self| w.handle = None);
+        // C `createFileLayout` from the open array, then
+        // `createAttributeDataset` and `writeAttributeDataset(OnFileOpen)`
+        // (NDFileHDF5.cpp:278, :297-299).
+        opening.run(|w| {
+            w.create_detector_datasets(
+                array,
+                &dims,
+                &max_shape,
+                &detector_keys,
+                &datatype,
+                pipeline.as_ref(),
+            )?;
+            w.attr_datasets = w.attribute_datasets(w.open_shape()?);
+            write_attribute_datasets(
+                &mut w.attr_datasets,
+                &w.file_attributes,
+                LayoutWhen::OnFileOpen,
+                None,
+                None,
+            )?;
+            // C `storeOnOpenAttributes` (NDFileHDF5.cpp:303).
+            if let Some(Hdf5Handle::Standard {
+                ref file,
+                ref detectors,
+                ..
+            }) = w.handle
+            {
+                w.flush_ndattr_element_attrs(file, detectors, ElementPhase::Open);
+            }
+            ADResult::Ok(())
+        })?;
+        opening.disarm();
         Ok(())
     }
 
@@ -2323,19 +2887,26 @@ impl Hdf5Writer {
     /// owner — nothing re-parents it afterwards.
     fn open_swmr(
         &mut self,
+        claim: FileClaim,
         path: &Path,
         array: &NDArray,
-        extra_dims: OpenExtraDims,
-        attr_chunk: u64,
+        plan: OpenPlan,
     ) -> ADResult<()> {
-        let (shape, grid_shape, mut grid_leading) =
-            self.shape_at_open(array, extra_dims, attr_chunk);
-        let swmr = SwmrFileWriter::create(path).map_err(|e| Self::create_failed(path, e))?;
-        let mut swmr = OpenFile::new(Box::new(swmr), self.fsync_on_close);
+        let OpenPlan {
+            shape,
+            dims,
+            leading,
+            max_shape,
+            datatype,
+            pipeline,
+            ..
+        } = plan;
+        let (swmr, held) = held_files::create(path, |p| {
+            SwmrFileWriter::create(p).map_err(|e| e.to_string())
+        })
+        .map_err(|e| Self::create_failed(path, e))?;
+        let mut swmr = OpenFile::new(Box::new(swmr), self.fsync_on_close, held);
         self.build_swmr_layout_groups(&mut swmr)?;
-        if let Some(layout) = self.layout.as_ref() {
-            Self::layout_detector_paths(layout)?;
-        }
         if let Some(path) = self.hostname_group() {
             let group_path = format!("/{path}");
             let _ = self
@@ -2351,34 +2922,8 @@ impl Hdf5Writer {
         // `create_streaming_dataset_chunked` band-buffers whole frames and
         // zero-pads the final partial band at close, keeping the logical
         // frame count exact.
-        // The standard path's dataspace (C's, compressed or not): a Single
-        // file's frame alone, or with `HDF5_nExtraDims >= 1` a fixed grid of
-        // shape `[eds[N], …, eds[0], Y, X]` filled at odometer positions via
-        // `write_chunk_at`, otherwise one extensible frame axis.
-        // C defect, not copied: C's SWMR Single file closes with its frame
-        // unwritten, so `data` reads all fill (C oracle: storage 0). The
-        // frame is written here as in a standard Single file.
-        let max_shape = self.detector_max_shape(&grid_shape, grid_leading.is_none());
-        // rust-hdf5 appends to a SWMR frame axis in order only; positioned
-        // frames are placed in a grid over their positions.
-        if grid_leading.is_none() && shape.extra_dims.positioned {
-            grid_leading = Some(shape.extra_dims.sizes.clone());
-        }
+        let (grid_leading, grid_dims) = swmr_grid(&shape, &dims, leading);
         let use_grid = grid_leading.is_some();
-        // C `dims_` starts at 1 on each leading axis.
-        let lead_rank = grid_shape.len() - shape.frame_dims.len();
-        let grid_dims: Vec<u64> = std::iter::repeat_n(1, lead_rank)
-            .chain(shape.frame_dims.iter().copied())
-            .collect();
-        // The nbit filter travels with its datatype, as on the standard path.
-        let (datatype, pipeline) = match self.cfg.nbit_packing(ds_data_type) {
-            Some((dt, pl)) => (dt, Some(pl)),
-            None => (
-                native_datatype(ds_data_type),
-                self.cfg
-                    .build_pipeline(array, &shape.chunk, shape.elem_size),
-            ),
-        };
 
         // The streaming dataset is created with its full nested layout path
         // as the dataset name (default flat `data` without a layout). The
@@ -2412,18 +2957,20 @@ impl Hdf5Writer {
         })?;
         // C's SWMR dataset shares the dcpl H5Pset_fill_value set
         // (NDFileHDF5.cpp:3895).
-        swmr.set_dataset_fill_value_bytes(
-            ds_index,
-            &stored_fill(self.cfg.fill_value, ds_data_type, shape.elem_size),
-        )
-        .map_err(|e| ADError::UnsupportedConversion(format!("SWMR fill value error: {}", e)))?;
+        let filled = match detector_fill(self.cfg.fill_value, ds_data_type, shape.elem_size) {
+            DetectorFill::Image(bytes) => swmr.set_dataset_fill_value_bytes(ds_index, &bytes),
+            DetectorFill::F32(v) => swmr.set_dataset_fill_value(ds_index, &v),
+            DetectorFill::F64(v) => swmr.set_dataset_fill_value(ds_index, &v),
+        };
+        filled
+            .map_err(|e| ADError::UnsupportedConversion(format!("SWMR fill value error: {}", e)))?;
         // Materialise the image dataset's constant attributes and the layout
         // `<hardlink>` elements — all BEFORE `start_swmr()` so SWMR readers
         // see the nested paths and aliases for the whole streaming window.
         // C `NDFileHDF5.cpp:319`-`325`: `createHardLinks` then `startSWMR`.
-        self.write_swmr_layout_dataset_attrs(&mut swmr, ds_index)?;
-        self.write_swmr_ndarray_default_attrs(&mut swmr, ds_index, array)?;
-        self.create_swmr_attribute_datasets(&mut swmr, &shape)?;
+        self.write_swmr_layout_dataset_attrs(&mut swmr, ds_index);
+        self.write_swmr_ndarray_default_attrs(&mut swmr, ds_index, array);
+        self.create_swmr_attribute_datasets(&mut swmr, &shape);
         write_attribute_datasets(
             &mut self.attr_datasets,
             &self.file_attributes,
@@ -2431,9 +2978,11 @@ impl Hdf5Writer {
             None,
             Some(&mut swmr),
         )?;
+        // C `storeOnOpenAttributes` (NDFileHDF5.cpp:303), before the
+        // performance dataset and the hardlinks (:314, :321).
+        self.write_swmr_ndattr_element_attrs(&mut swmr, false);
         let perf = self.create_swmr_performance_dataset(&mut swmr, shape.attr_chunk);
-        self.build_swmr_layout_hardlinks(&mut swmr)?;
-        self.write_swmr_ndattr_element_attrs(&mut swmr, false)?;
+        self.build_swmr_layout_hardlinks(&mut swmr);
 
         swmr.start_swmr()
             .map_err(|e| ADError::UnsupportedConversion(format!("SWMR start error: {}", e)))?;
@@ -2465,6 +3014,7 @@ impl Hdf5Writer {
             None
         };
         self.handle = Some(Hdf5Handle::Swmr {
+            _claim: claim,
             writer: swmr,
             ds_index,
             compression_dropped,
@@ -2473,6 +3023,10 @@ impl Hdf5Writer {
             frame: FrameBand::new(&shape),
             shape,
         });
+        self.open_posts
+            .lock()
+            .posts
+            .push(OpenPost::SwmrRunning(true));
         Ok(())
     }
 
@@ -2493,31 +3047,7 @@ impl Hdf5Writer {
             &self.open_posts,
             layout.tree_attributes(self.cfg.store_attributes),
         );
-        fn collect<'a>(
-            g: &'a crate::hdf5_layout::LayoutGroup,
-            prefix: &str,
-            out: &mut Vec<(String, &'a crate::hdf5_layout::LayoutGroup)>,
-        ) {
-            let here = if prefix.is_empty() {
-                g.name.clone()
-            } else {
-                format!("{}/{}", prefix, g.name)
-            };
-            out.push((here.clone(), g));
-            for sub in &g.groups {
-                collect(sub, &here, out);
-            }
-        }
-        let mut nodes = Vec::new();
-        for g in &layout.groups {
-            collect(g, "", &mut nodes);
-        }
-        nodes.sort_by_key(|(p, _)| p.matches('/').count());
-        let mut created: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for (path, node) in &nodes {
-            if !created.insert(path.clone()) {
-                continue;
-            }
+        for (path, node) in &layout_group_nodes(layout) {
             let (parent, leaf) = match path.rsplit_once('/') {
                 Some((p, l)) => (format!("/{}", p), l),
                 None => ("/".to_string(), path.as_str()),
@@ -2527,12 +3057,15 @@ impl Hdf5Writer {
             })?;
             for d in &node.datasets {
                 if d.source == crate::hdf5_layout::LayoutSource::Constant {
-                    let _ = write_swmr_const_dataset(
+                    let made = write_swmr_const_dataset(
                         swmr,
                         &format!("{}/{}", path, d.name),
                         d,
                         &self.created_attrs,
                     );
+                    left_out(&self.open_posts, made, |line| {
+                        [line, constant_dataset_left_out(&d.name)]
+                    });
                 }
             }
             // C attaches the group's constant <attribute> nodes (NX_class) via
@@ -2541,7 +3074,7 @@ impl Hdf5Writer {
             if self.cfg.store_attributes {
                 let group_path = format!("/{}", path);
                 let mut target = self.created_attrs.on(path, SwmrGroup(swmr, &group_path));
-                write_swmr_group_constant_attrs(&mut target, &group_path, &node.attributes)?;
+                write_group_constant_attrs(&mut target, &node.attributes);
             }
         }
         Ok(())
@@ -2556,10 +3089,9 @@ impl Hdf5Writer {
     /// `createHardLinks`, which runs before `startSWMR`. A link created before
     /// `start_swmr()` is visible to SWMR readers for the whole streaming
     /// window. No-op when no layout is loaded.
-    fn build_swmr_layout_hardlinks(&self, swmr: &mut SwmrFileWriter) -> ADResult<()> {
-        let layout = match self.layout.as_ref() {
-            Some(l) => l,
-            None => return Ok(()),
+    fn build_swmr_layout_hardlinks(&self, swmr: &mut SwmrFileWriter) {
+        let Some(layout) = self.layout.as_ref() else {
+            return;
         };
         fn collect<'a>(
             g: &'a crate::hdf5_layout::LayoutGroup,
@@ -2584,15 +3116,11 @@ impl Hdf5Writer {
         }
         for (parent_path, hl) in &links {
             let parent = format!("/{}", parent_path);
-            swmr.create_hard_link(&parent, &hl.name, &hl.target)
-                .map_err(|e| {
-                    ADError::UnsupportedConversion(format!(
-                        "SWMR layout hardlink '{}/{}' -> '{}': {}",
-                        parent_path, hl.name, hl.target, e
-                    ))
-                })?;
+            let made = swmr.create_hard_link(&parent, &hl.name, &hl.target);
+            left_out(&self.open_posts, made, |_| {
+                [hardlink_left_out(parent_path, hl)]
+            });
         }
-        Ok(())
     }
 
     /// The `<attribute>` nodes the layout attaches to the dataset whose full
@@ -2614,11 +3142,7 @@ impl Hdf5Writer {
     /// to the primary image dataset against a `SwmrFileWriter` (e.g. the NeXus
     /// `signal=1` marker); `ndattribute`-sourced nodes carry per-frame values
     /// and are written by [`Self::write_swmr_ndattr_element_attrs`].
-    fn write_swmr_layout_dataset_attrs(
-        &self,
-        swmr: &mut SwmrFileWriter,
-        ds_index: usize,
-    ) -> ADResult<()> {
+    fn write_swmr_layout_dataset_attrs(&self, swmr: &mut SwmrFileWriter, ds_index: usize) {
         let attrs = self.layout_dataset_attrs(&self.resolved_dataset_path);
         let mut target = self
             .created_attrs
@@ -2627,14 +3151,8 @@ impl Hdf5Writer {
             .iter()
             .filter(|a| a.source == crate::hdf5_layout::LayoutSource::Constant)
         {
-            target.layout_constant(a).map_err(|e| {
-                ADError::UnsupportedConversion(format!(
-                    "SWMR layout dataset attribute '{}': {}",
-                    a.name, e
-                ))
-            })?;
+            let _ = target.layout_constant(a);
         }
-        Ok(())
     }
 
     /// Resolve the on-disk dataset/group paths from the loaded layout XML.
@@ -2681,31 +3199,7 @@ impl Hdf5Writer {
             &self.open_posts,
             layout.tree_attributes(self.cfg.store_attributes),
         );
-        fn collect<'a>(
-            g: &'a crate::hdf5_layout::LayoutGroup,
-            prefix: &str,
-            out: &mut Vec<(String, &'a crate::hdf5_layout::LayoutGroup)>,
-        ) {
-            let here = if prefix.is_empty() {
-                g.name.clone()
-            } else {
-                format!("{}/{}", prefix, g.name)
-            };
-            out.push((here.clone(), g));
-            for sub in &g.groups {
-                collect(sub, &here, out);
-            }
-        }
-        let mut nodes = Vec::new();
-        for g in &layout.groups {
-            collect(g, "", &mut nodes);
-        }
-        nodes.sort_by_key(|(p, _)| p.matches('/').count());
-        let mut created: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for (path, node) in &nodes {
-            if !created.insert(path.clone()) {
-                continue;
-            }
+        for (path, node) in &layout_group_nodes(layout) {
             let (parent, leaf) = match path.rsplit_once('/') {
                 Some((p, l)) => (p, l),
                 None => ("", path.as_str()),
@@ -2723,11 +3217,12 @@ impl Hdf5Writer {
             .map_err(|e| {
                 ADError::UnsupportedConversion(format!("HDF5 layout group '{}': {}", path, e))
             })?;
-            // createTree writes the group's constant datasets, logging a failed
-            // one and continuing (NDFileHDF5.cpp:664-688).
             for d in &node.datasets {
                 if d.source == crate::hdf5_layout::LayoutSource::Constant {
-                    let _ = write_const_dataset(&group, d, &self.created_attrs);
+                    let made = write_const_dataset(&group, d, &self.created_attrs);
+                    left_out(&self.open_posts, made, |line| {
+                        [line, constant_dataset_left_out(&d.name)]
+                    });
                 }
             }
             // C attaches the group's constant <attribute> nodes (e.g. the NeXus
@@ -2758,10 +3253,9 @@ impl Hdf5Writer {
     /// its own counterpart, `build_swmr_layout_hardlinks`, which runs before
     /// `start_swmr()` (C++ `NDFileHDF5.cpp:319`-`325`: `createHardLinks` then
     /// `startSWMR`) so SWMR readers see the links during streaming.
-    fn build_layout_hardlinks(&self, file: &H5File) -> ADResult<()> {
-        let layout = match self.layout.as_ref() {
-            Some(l) => l,
-            None => return Ok(()),
+    fn build_layout_hardlinks(&self, file: &H5File) {
+        let Some(layout) = self.layout.as_ref() else {
+            return;
         };
         // Collect (parent_group_path, hardlink) for every group in the tree.
         fn collect<'a>(
@@ -2786,9 +3280,6 @@ impl Hdf5Writer {
             collect(g, "", &mut links);
         }
         for (parent_path, hl) in &links {
-            // The enclosing group already exists (created by
-            // `build_layout_groups`); re-open it and create the link inside it.
-            let parent = Self::open_write_group(file, parent_path)?;
             // C resolves the target from the file (`H5Lcreate_hard(this->file,
             // target, …)`, NDFileHDF5.cpp:738); `H5Group::link` resolves a
             // relative one from the group.
@@ -2796,14 +3287,15 @@ impl Hdf5Writer {
                 t if t.is_empty() || t.starts_with('/') => t.to_owned(),
                 t => format!("/{t}"),
             };
-            parent.link(&hl.name, &target).map_err(|e| {
-                ADError::UnsupportedConversion(format!(
-                    "HDF5 layout hardlink '{}/{}' -> '{}': {}",
-                    parent_path, hl.name, hl.target, e
-                ))
-            })?;
+            let made = Self::open_write_group(file, parent_path).and_then(|parent| {
+                parent
+                    .link(&hl.name, &target)
+                    .map_err(|e| ADError::UnsupportedConversion(e.to_string()))
+            });
+            left_out(&self.open_posts, made, |_| {
+                [hardlink_left_out(parent_path, hl)]
+            });
         }
-        Ok(())
     }
 
     /// Re-open an already-created group by full path in write mode. In write
@@ -2832,7 +3324,15 @@ impl Hdf5Writer {
     /// (`createDatasetDetector`, NDFileHDF5.cpp:1324-1357) and routes frames
     /// among them; the common single-dataset layout produces exactly one. All
     /// datasets share the datatype/dataspace/frame shape of the open array.
-    fn create_detector_datasets(&mut self, array: &NDArray, dims: &[u64]) -> ADResult<()> {
+    fn create_detector_datasets(
+        &mut self,
+        array: &NDArray,
+        dims: &[u64],
+        max_shape: &[Option<u64>],
+        detector_keys: &[String],
+        datatype: &DatatypeMessage,
+        pipeline: Option<&FilterPipeline>,
+    ) -> ADResult<()> {
         let Some(Hdf5Handle::Standard {
             file: h5file,
             leading,
@@ -2843,38 +3343,23 @@ impl Hdf5Writer {
             return Err(ADError::UnsupportedConversion("no HDF5 file open".into()));
         };
         let ds_data_type = shape.data_type;
-        // N-bit packing couples a reduced-precision datatype override with the
-        // nbit filter (C narrows `this->datatype` then `H5Pset_nbit`).
-        let (nbit_dt, pipeline) = match self.cfg.nbit_packing(ds_data_type) {
-            Some((dt, pl)) => (Some(dt), Some(pl)),
-            None => (
-                None,
-                self.cfg
-                    .build_pipeline(array, &shape.chunk, shape.elem_size),
-            ),
-        };
         let stored_elem_size = shape.elem_size;
-        let max_shape = self.detector_max_shape(dims, leading.is_none());
 
         // Build the layout group hierarchy (if a layout XML is loaded) before
         // placing the dataset. With no layout this is a no-op and the dataset
         // lands flat at the file root.
         self.build_layout_groups(h5file)?;
 
-        // Enumerate every detector-source dataset (C `detDataMap`), each with
-        // the `<attribute>` nodes the layout XML attaches to it (e.g. the
-        // NeXus `signal=1` marker). Keys are leading-slash full names so the
+        // Every detector-source dataset (C `detDataMap`), each with the
+        // `<attribute>` nodes the layout XML attaches to it (e.g. the NeXus
+        // `signal=1` marker). Keys are leading-slash full names so the
         // `detector_data_destination` routing value matches C `detDataMap`.
-        let detector_keys: Vec<String> = match self.layout.as_ref() {
-            Some(l) => Self::layout_detector_paths(l)?,
-            None => vec![format!("/{}", self.resolved_dataset_path)],
-        };
         let detector_specs: Vec<(String, Vec<crate::hdf5_layout::LayoutAttribute>)> = detector_keys
             .iter()
             .map(|key| (key.clone(), self.layout_dataset_attrs(key)))
             .collect();
 
-        let fill = self.cfg.fill_value;
+        let fill = detector_fill(self.cfg.fill_value, ds_data_type, stored_elem_size);
 
         macro_rules! create_ds {
             ($t:ty, $h5file:expr, $ds_group:expr, $ds_name:expr) => {{
@@ -2884,18 +3369,17 @@ impl Hdf5Writer {
                 }
                 .shape(dims)
                 .chunk(&shape.chunk[..])
-                .max_shape(&max_shape[..]);
+                .max_shape(max_shape);
                 // C parity: NDFileHDF5 sets HDF5_fillValue on the dataset
                 // creation property list (H5Pset_fill_value), so unwritten
-                // chunks read back as `fill` rather than zero. An nbit
-                // datatype (C narrows `this->datatype`) takes the fill in its
-                // stored width, widened as the data is.
-                if let Some(ref dt) = nbit_dt {
-                    builder = builder.datatype(dt.clone());
-                }
-                builder =
-                    builder.fill_value_bytes(&stored_fill(fill, ds_data_type, stored_elem_size));
-                if let Some(ref pl) = pipeline {
+                // chunks read back as `fill` rather than zero.
+                builder = builder.datatype(datatype.clone());
+                builder = match &fill {
+                    DetectorFill::Image(bytes) => builder.fill_value_bytes(bytes),
+                    DetectorFill::F32(v) => builder.fill_value(*v as $t),
+                    DetectorFill::F64(v) => builder.fill_value(*v as $t),
+                };
+                if let Some(pl) = pipeline {
                     builder = builder.filter_pipeline(pl.clone());
                 }
                 builder.create($ds_name.as_str()).map_err(|e| {
@@ -3017,13 +3501,10 @@ impl Hdf5Writer {
     /// dataset (C `detector_data_destination`) and extending that dataset's
     /// leading dimension. Each detector dataset keeps its own frame counter and
     /// band; the file-wide `frame_count` is the total across all of them.
-    fn write_standard(&mut self, array: &NDArray) -> Result<(), FrameError> {
+    fn write_standard(&mut self, array: &NDArray, dest_key: String) -> Result<(), FrameError> {
         let Some(Hdf5Handle::Standard { shape, .. }) = &self.handle else {
             return Err(ADError::UnsupportedConversion("dataset not initialised".into()).into());
         };
-        // C resolves the destination first; its error returns without the
-        // abort (NDFileHDF5.cpp:1467-1473).
-        let dest_key = self.resolve_destination_key(array)?;
         let elsewhere = dest_key != format!("/{}", self.resolved_dataset_path);
         // Every frame needs its positions; only the default dataset's go
         // there (NDFileHDF5.cpp:1480-1517).
@@ -3087,9 +3568,13 @@ impl Hdf5Writer {
                 }
                 (None, None) => vec![frame_idx],
             };
-            for (e, c) in det.extent.iter_mut().zip(&coords) {
-                *e = (*e).max(c + 1);
-            }
+            // The extent takes the frame once it is written or staged.
+            let extent: Vec<u64> = det
+                .extent
+                .iter()
+                .zip(&coords)
+                .map(|(&e, &c)| e.max(c + 1))
+                .collect();
 
             if let Some(cb) = &chunk_bytes {
                 // Direct chunk write. The frame passed the one-frame chunk check
@@ -3110,7 +3595,11 @@ impl Hdf5Writer {
             {
                 // The frame shares its chunk with frames that come in any
                 // order, so it is patched in, as C's hyperslab write does.
-                let mut dims = det.extent.clone();
+                let frame = det
+                    .frame_band
+                    .one(array.data())
+                    .map_err(FrameError::Dataset)?;
+                let mut dims = extent.clone();
                 dims.extend_from_slice(frame_dims);
                 det.ds.set_extent(&dims).map_err(|e| {
                     FrameError::Dataset(ADError::UnsupportedConversion(format!(
@@ -3118,12 +3607,15 @@ impl Hdf5Writer {
                         e
                     )))
                 })?;
-                let frame = det
-                    .frame_band
-                    .one(array.data())
-                    .map_err(FrameError::Dataset)?;
-                Self::write_frame_slice(&det.ds, &coords, frame_dims, frame, elem_size)
-                    .map_err(FrameError::Dataset)?;
+                Self::write_frame_slice(
+                    &det.ds,
+                    &coords,
+                    frame_dims,
+                    frame,
+                    elem_size,
+                    shape.data_type,
+                )
+                .map_err(FrameError::Dataset)?;
             } else {
                 // Uncompressed: frames accumulate in this dataset's band and a
                 // full `fc`-deep band is flushed as a grid of write_chunks_at
@@ -3142,9 +3634,9 @@ impl Hdf5Writer {
                     };
                     Self::flush_band(&det.ds, &leading_coords, band, frame_dims, chunk, elem_size)
                         .map_err(FrameError::Dataset)?;
-                    det.frame_band.clear();
                 }
             }
+            det.extent = extent;
             det.frame_count += 1;
         }
 
@@ -3286,89 +3778,60 @@ impl Hdf5Writer {
         }
     }
 
-    /// Reset and seed the NDAttribute element-attr value caches (ADP-79) from
-    /// the open-time frame. The distinct referenced names are cached so the
-    /// per-frame update (`update_ndattr_element_values`) need not re-walk the
-    /// layout. No-op unless the layout declares `<attribute source="ndattribute">`
-    /// on a group or dataset (the default NeXus layout declares none).
+    /// Reset and seed [`Self::ndattr_first_values`] (ADP-79) from the
+    /// open's `pFileAttributes`. No-op unless the layout declares
+    /// `<attribute source="ndattribute">` on a group or dataset (the default
+    /// NeXus layout declares none).
     ///
-    /// C stores these only when StoreAttr is 1 (NDFileHDF5.cpp:297-309,
-    /// :1661-1664); with it 0 the caches stay empty, so no element-attr has a
-    /// value to write.
+    /// C stores these only when StoreAttr is 1 (NDFileHDF5.cpp:297-309); with
+    /// it 0 the cache stays empty, so no element-attr has a value to write.
     fn seed_ndattr_element_values(&mut self) {
         self.ndattr_first_values.clear();
-        self.ndattr_last_values.clear();
-        self.ndattr_element_names.clear();
         let Some(layout) = self.layout.as_ref().filter(|_| self.cfg.store_attributes) else {
             return;
         };
-        let mut names: Vec<String> = Vec::new();
         for e in layout.ndattribute_element_attrs() {
-            if !names.contains(&e.ndattribute) {
-                names.push(e.ndattribute);
-            }
-        }
-        for name in &names {
-            if let Some(attr) = self.file_attributes.get(name) {
+            if let Some(attr) = self.file_attributes.get(&e.ndattribute) {
                 self.ndattr_first_values
-                    .insert(name.clone(), attr.value.clone());
-                self.ndattr_last_values
-                    .insert(name.clone(), attr.value.clone());
-            }
-        }
-        self.ndattr_element_names = names;
-    }
-
-    /// Update the last-frame value cache for every referenced element-attr
-    /// NDAttribute name (C `pFileAttributes` tracks the most recent frame, so a
-    /// `when="OnFileClose"` attribute records the final value). First-frame
-    /// values are left untouched — an attribute absent at open stays unwritten
-    /// for `OnFileOpen`/`OnFrame`, matching C's open-time `find` miss.
-    fn update_ndattr_element_values(&mut self) {
-        if self.ndattr_element_names.is_empty() {
-            return;
-        }
-        let Self {
-            ndattr_element_names,
-            ndattr_last_values,
-            file_attributes,
-            ..
-        } = self;
-        for name in ndattr_element_names.iter() {
-            if let Some(attr) = file_attributes.get(name) {
-                ndattr_last_values.insert(name.clone(), attr.value.clone());
+                    .insert(e.ndattribute, attr.value.clone());
             }
         }
     }
 
-    /// Materialise every layout `<attribute source="ndattribute">` as an HDF5
-    /// attribute on its group/dataset (C `storeOnOpenCloseAttribute`). Called at
-    /// close on the standard path, when every group and dataset exists: an
-    /// `OnFileOpen`/`OnFrame` attribute takes the first-frame value (C writes it
-    /// at open, where a later close re-create would fail as a duplicate, so the
-    /// open value wins), an `OnFileClose` attribute the last-frame value.
+    /// Materialise the layout `<attribute source="ndattribute">` nodes as HDF5
+    /// attributes on their groups/datasets (C `storeOnOpenCloseAttribute`), in
+    /// C's two phases: the `OnFileOpen`/`OnFrame` ones with the open's values,
+    /// at the open; at the close the `OnFileClose` ones with the last frame's.
     /// The HDF5 attribute datatype follows the live NDAttribute value (C `typeNd2Hdf` on
     /// the runtime type); an undefined/absent value is skipped.
     ///
     /// Group attributes are written through the file handle. Dataset attributes
     /// need a live dataset handle: a detector dataset retains its create-time
-    /// handle in `detectors` at close, and the lazily-created attribute/
-    /// performance datasets are reopened by full path through
+    /// handle in `detectors`, and the others are reopened by full path through
     /// `H5File::dataset_writer` (rust-hdf5 0.2.22), so dataset element-attrs are
     /// honoured for every dataset.
     fn flush_ndattr_element_attrs(
         &self,
         file: &H5File,
         detectors: &std::collections::HashMap<String, DetectorDataset>,
-    ) -> ADResult<()> {
+        phase: ElementPhase,
+    ) {
         let Some(layout) = self.layout.as_ref() else {
-            return Ok(());
+            return;
         };
         for e in layout.ndattribute_element_attrs() {
+            if (e.when == LayoutWhen::OnFileClose) != (phase == ElementPhase::Close) {
+                continue;
+            }
+            let path = e.element_path.trim_start_matches('/');
+            if phase == ElementPhase::AttributeDatasets
+                && !(e.is_dataset && self.attr_datasets.iter().any(|ad| ad.path() == path))
+            {
+                continue;
+            }
             let Some(value) = self.ndattr_element_value(&e) else {
                 continue;
             };
-            let path = e.element_path.trim_start_matches('/');
             if e.is_dataset {
                 // A detector dataset retains its create-time write handle in
                 // `detectors` (keyed by leading-slash full name); the lazily-
@@ -3389,8 +3852,7 @@ impl Hdf5Writer {
                         value,
                     );
                 }
-            } else {
-                let group = Self::open_write_group(file, path)?;
+            } else if let Ok(group) = Self::open_write_group(file, path) {
                 let _ = write_ndattr_value(
                     &mut self.created_attrs.on(path, &group),
                     &e.attr_name,
@@ -3398,7 +3860,6 @@ impl Hdf5Writer {
                 );
             }
         }
-        Ok(())
     }
 
     /// [`ndarray_default_attrs`] on the single streaming dataset (addressed by
@@ -3408,27 +3869,30 @@ impl Hdf5Writer {
         swmr: &mut SwmrFileWriter,
         ds_index: usize,
         array: &NDArray,
-    ) -> ADResult<()> {
+    ) {
         let layout_attrs = self.layout_dataset_attrs(&self.resolved_dataset_path);
         let mut target = self
             .created_attrs
             .on(&self.resolved_dataset_path, SwmrDataset(swmr, ds_index));
         for (name, vals) in ndarray_default_attrs(array, &layout_attrs) {
-            target.numbers(name, &vals).map_err(|e| {
-                ADError::UnsupportedConversion(format!("SWMR {} attr: {}", name, e))
-            })?;
+            let _ = target.numbers(name, &vals);
         }
-        Ok(())
     }
 
     /// The value a layout `<attribute source="ndattribute">` is written with:
-    /// `OnFileOpen`/`OnFrame` the first-frame value, `OnFileClose` the last.
+    /// `OnFileOpen`/`OnFrame` the open's, `OnFileClose` what `pFileAttributes`
+    /// holds at the close, as the OnFileClose datasets read it
+    /// (NDFileHDF5.cpp:1661-1663), under StoreAttr.
     fn ndattr_element_value(&self, e: &NdAttrElementAttr) -> Option<&NDAttrValue> {
         match e.when {
             LayoutWhen::OnFileOpen | LayoutWhen::OnFrame => {
                 self.ndattr_first_values.get(&e.ndattribute)
             }
-            LayoutWhen::OnFileClose => self.ndattr_last_values.get(&e.ndattribute),
+            LayoutWhen::OnFileClose => self
+                .file_attributes
+                .get(&e.ndattribute)
+                .filter(|_| self.cfg.store_attributes)
+                .map(|a| &a.value),
         }
     }
 
@@ -3438,13 +3902,9 @@ impl Hdf5Writer {
     /// (`storeOnCloseAttributes`). Group attrs address the group by path;
     /// dataset attrs address any dataset the open has created (the
     /// detector's and the layout constants) by its path.
-    fn write_swmr_ndattr_element_attrs(
-        &self,
-        swmr: &mut SwmrFileWriter,
-        at_close: bool,
-    ) -> ADResult<()> {
+    fn write_swmr_ndattr_element_attrs(&self, swmr: &mut SwmrFileWriter, at_close: bool) {
         let Some(layout) = self.layout.as_ref() else {
-            return Ok(());
+            return;
         };
         for e in layout.ndattribute_element_attrs() {
             if (e.when == LayoutWhen::OnFileClose) != at_close {
@@ -3456,10 +3916,7 @@ impl Hdf5Writer {
             // storeOnOpenCloseAttribute only warns on a failed attribute.
             let path = e.element_path.trim_start_matches('/');
             if e.is_dataset {
-                let index = swmr.dataset_index(path).map_err(|e| {
-                    ADError::UnsupportedConversion(format!("SWMR dataset '{path}': {e}"))
-                })?;
-                if let Some(index) = index {
+                if let Ok(Some(index)) = swmr.dataset_index(path) {
                     let mut target = self.created_attrs.on(path, SwmrDataset(swmr, index));
                     let _ = write_ndattr_value(&mut target, &e.attr_name, value);
                 }
@@ -3470,7 +3927,23 @@ impl Hdf5Writer {
                 let _ = write_ndattr_value(&mut target, &e.attr_name, value);
             }
         }
-        Ok(())
+    }
+
+    /// The group the performance dataset goes in, under StorePerform; with
+    /// none, C's warning (NDFileHDF5.cpp:2624-2632).
+    fn performance_group(&self) -> Option<&str> {
+        if !self.cfg.store_performance {
+            return None;
+        }
+        let group = self.resolved_perf_group.as_deref();
+        if group.is_none() {
+            self.open_posts.lock().lines.push((
+                TraceMask::WARNING,
+                "NDFileHDF5::writePerformanceDataset No default attribute group defined.\n"
+                    .to_owned(),
+            ));
+        }
+        group
     }
 
     /// C `createPerformanceDataset` (NDFileHDF5.cpp:2596-2671) on a
@@ -3482,45 +3955,35 @@ impl Hdf5Writer {
         swmr: &mut SwmrFileWriter,
         attr_chunk: u64,
     ) -> Option<usize> {
-        let group = self
-            .resolved_perf_group
-            .as_deref()
-            .filter(|_| self.cfg.store_performance)?;
+        let group = self.performance_group()?;
         let path = if group.is_empty() {
             "timestamp".to_owned()
         } else {
             format!("{group}/timestamp")
         };
-        swmr.create_grid_dataset_with_max(
+        let made = swmr.create_grid_dataset_with_max(
             &path,
             f64::hdf5_type(),
             &[1, 5],
             &[None, None],
             &[attr_chunk, 5],
             None,
-        )
-        .ok()
+        );
+        left_out(&self.open_posts, made, |_| [performance_dataset_left_out()])
     }
 
     /// C `createAttributeDataset` (NDFileHDF5.cpp:2707-2867) on a
     /// `SwmrFileWriter`, before `start_swmr()`: one dataset per NDAttribute
     /// with C's datatype, fill and chunk, its layout constants and
     /// descriptors. `write_swmr` writes the values.
-    fn create_swmr_attribute_datasets(
-        &mut self,
-        swmr: &mut SwmrFileWriter,
-        open: &OpenShape,
-    ) -> ADResult<()> {
-        self.attr_datasets = self.attribute_datasets(open);
-        let err = |e: rust_hdf5::Hdf5Error| {
-            ADError::UnsupportedConversion(format!("SWMR attribute dataset error: {e}"))
-        };
+    fn create_swmr_attribute_datasets(&mut self, swmr: &mut SwmrFileWriter, open: &OpenShape) {
         let OpenExtraDims {
             sizes: bounds,
             positioned,
             ..
         } = &open.extra_dims;
-        for ad in &mut self.attr_datasets {
+        let mut made = Vec::new();
+        for mut ad in self.attribute_datasets(open) {
             let path = ad.path();
             let fill = ad.fill();
             ad.shape = match std::mem::replace(&mut ad.shape, AttrShape::Scalar) {
@@ -3534,28 +3997,25 @@ impl Hdf5Writer {
                 }
                 shape => shape,
             };
-            ad.sink = match &ad.shape {
+            let created = match &ad.shape {
                 // C `dims_` 1 and `maxdims_` unlimited on every axis
                 // (NDFileHDF5AttributeDataset.cpp:251-255, :298-304).
-                AttrShape::Grid { dims, chunk } => {
-                    let index = swmr
-                        .create_grid_dataset_with_max(
-                            &path,
-                            ad.datatype(),
-                            &vec![1; dims.len()],
-                            &vec![None; dims.len()],
-                            chunk,
-                            None,
-                        )
-                        .map_err(err)?;
-                    AttrSink::SwmrGrid {
+                AttrShape::Grid { dims, chunk } => swmr
+                    .create_grid_dataset_with_max(
+                        &path,
+                        ad.datatype(),
+                        &vec![1; dims.len()],
+                        &vec![None; dims.len()],
+                        chunk,
+                        None,
+                    )
+                    .map(|index| AttrSink::SwmrGrid {
                         index,
                         cells: grid_cells(&[], dims, &fill),
                         dirty: Default::default(),
-                    }
-                }
-                AttrShape::Series { chunk } => AttrSink::Swmr(
-                    swmr.create_streaming_dataset_with_max_frames(
+                    }),
+                AttrShape::Series { chunk } => swmr
+                    .create_streaming_dataset_with_max_frames(
                         &path,
                         ad.datatype(),
                         &[],
@@ -3563,36 +4023,40 @@ impl Hdf5Writer {
                         None,
                         None,
                     )
-                    .map_err(err)?,
-                ),
+                    .map(AttrSink::Swmr),
                 // C's rank-0 `H5Pset_chunk` fails, leaving it contiguous.
-                AttrShape::Scalar => AttrSink::SwmrScalar(
-                    swmr.create_dataset_typed(&path, ad.datatype(), &[])
-                        .map_err(err)?,
-                ),
+                AttrShape::Scalar => swmr
+                    .create_dataset_typed(&path, ad.datatype(), &[])
+                    .map(AttrSink::SwmrScalar),
+            }
+            .and_then(|sink| {
+                let (AttrSink::Swmr(index)
+                | AttrSink::SwmrGrid { index, .. }
+                | AttrSink::SwmrScalar(index)) = sink
+                else {
+                    unreachable!("every SWMR attribute dataset has a writer sink");
+                };
+                swmr.set_dataset_fill_value_bytes(index, &fill)?;
+                Ok((index, sink))
+            });
+            let Some((index, sink)) = left_out(&self.open_posts, created, |e| {
+                [attribute_dataset_left_out(&path, e)]
+            }) else {
+                continue;
             };
-        }
-        for ad in &self.attr_datasets {
-            let layout_attrs = self.ndattr_dataset_layout_attrs(&ad.name);
-            let path = ad.path();
-            let (AttrSink::Swmr(index)
-            | AttrSink::SwmrGrid { index, .. }
-            | AttrSink::SwmrScalar(index)) = ad.sink
-            else {
-                unreachable!("every SWMR attribute dataset has a writer sink");
-            };
-            swmr.set_dataset_fill_value_bytes(index, &ad.fill())
-                .map_err(err)?;
+            ad.sink = sink;
             let mut target = self.created_attrs.on(&path, SwmrDataset(swmr, index));
-            for a in layout_attrs
+            for a in self
+                .ndattr_dataset_layout_attrs(&ad.name)
                 .iter()
                 .filter(|a| a.source == crate::hdf5_layout::LayoutSource::Constant)
             {
                 let _ = target.layout_constant(a);
             }
-            write_ndattr_descriptors(&mut target, ad);
+            write_ndattr_descriptors(&mut target, &ad);
+            made.push(ad);
         }
-        Ok(())
+        self.attr_datasets = made;
     }
 
     /// The `<attribute>` nodes of the layout dataset declared for the
@@ -3606,9 +4070,9 @@ impl Hdf5Writer {
 
     /// Flush accumulated NDAttribute datasets into the open standard file,
     /// each in its group with its [`AttrShape`].
-    fn flush_attribute_datasets(&mut self) -> ADResult<()> {
+    fn flush_attribute_datasets(&mut self) {
         if self.attr_datasets.is_empty() {
-            return Ok(());
+            return;
         }
         let layout_attrs: Vec<_> = self
             .attr_datasets
@@ -3617,7 +4081,7 @@ impl Hdf5Writer {
             .collect();
         let h5file = match self.handle {
             Some(Hdf5Handle::Standard { ref file, .. }) => file,
-            _ => return Ok(()),
+            _ => return,
         };
         // Group handles, cached by path; `build_layout_groups` created them.
         let mut group_cache: std::collections::HashMap<String, rust_hdf5::H5Group> =
@@ -3629,12 +4093,17 @@ impl Hdf5Writer {
                 continue;
             };
             if !group_cache.contains_key(group_path) {
-                let g = Self::open_write_group(h5file, group_path)?;
+                let group = Self::open_write_group(h5file, group_path);
+                let Some(g) = left_out(&self.open_posts, group, |e| {
+                    [attribute_dataset_left_out(&ad.path(), e)]
+                }) else {
+                    continue;
+                };
                 group_cache.insert(group_path.clone(), g);
             }
             let group = &group_cache[group_path];
 
-            let ds = match ad.data_type {
+            let made = match ad.data_type {
                 NDAttrDataType::Int8 => write_standard_attribute_dataset::<i8>(group, ad, buffer),
                 NDAttrDataType::UInt8 => write_standard_attribute_dataset::<u8>(group, ad, buffer),
                 NDAttrDataType::Int16 => write_standard_attribute_dataset::<i16>(group, ad, buffer),
@@ -3661,7 +4130,12 @@ impl Hdf5Writer {
                 NDAttrDataType::String => {
                     write_standard_attribute_dataset::<FixedStr256>(group, ad, buffer)
                 }
-            }?;
+            };
+            let Some(ds) = left_out(&self.open_posts, made, |e| {
+                [attribute_dataset_left_out(&ad.path(), e)]
+            }) else {
+                continue;
+            };
 
             // C writes the layout dataset's constant <attribute> nodes
             // (NDFileHDF5.cpp:2816), then up to four self-describing string
@@ -3675,7 +4149,6 @@ impl Hdf5Writer {
             }
             write_ndattr_descriptors(&mut target, ad);
         }
-        Ok(())
     }
 
     /// C `createPerformanceDataset` (NDFileHDF5.cpp:2596-2671) in the open
@@ -3686,10 +4159,7 @@ impl Hdf5Writer {
     /// keeps none (:313-316, :2661-2668), as when an NDAttribute holds
     /// `timestamp`.
     fn create_performance_dataset(&self) -> Option<rust_hdf5::H5Dataset> {
-        let perf_group = self
-            .resolved_perf_group
-            .as_deref()
-            .filter(|_| self.cfg.store_performance)?;
+        let perf_group = self.performance_group()?;
         let Some(Hdf5Handle::Standard {
             ref file,
             ref shape,
@@ -3698,35 +4168,38 @@ impl Hdf5Writer {
         else {
             return None;
         };
-        Self::open_write_group(file, perf_group)
-            .ok()?
-            .new_dataset::<f64>()
-            .shape([1, 5])
-            .chunk(&[shape.attr_chunk, 5])
-            // C `maxdims = {H5S_UNLIMITED, H5S_UNLIMITED}` (NDFileHDF5.cpp:2600).
-            .max_shape(&[None, None])
-            .create("timestamp")
-            .ok()
+        let made = Self::open_write_group(file, perf_group).and_then(|group| {
+            group
+                .new_dataset::<f64>()
+                .shape([1, 5])
+                .chunk(&[shape.attr_chunk, 5])
+                // C `maxdims = {H5S_UNLIMITED, H5S_UNLIMITED}` (NDFileHDF5.cpp:2600).
+                .max_shape(&[None, None])
+                .create("timestamp")
+                .map_err(|e| ADError::UnsupportedConversion(e.to_string()))
+        });
+        left_out(&self.open_posts, made, |_| [performance_dataset_left_out()])
     }
 
     /// Write the `timestamp` performance dataset (`[nframes, 5]` doubles)
     /// into the open standard file. Mirrors C++ `writePerformanceDataset`.
-    fn flush_performance_dataset(&mut self) -> ADResult<()> {
+    /// The rows' write fails silently as C's does (:2689-2696).
+    fn flush_performance_dataset(&mut self) {
         let Some(ds) = self.create_performance_dataset() else {
-            return Ok(());
+            return;
+        };
+        let Ok(attr_chunk) = self.open_shape().map(|s| s.attr_chunk) else {
+            return;
         };
         let n = self.perf_rows.len();
-        // The written chunks extend the extent to whole chunks, so trim it to
-        // the `n` rows C's `H5Dset_extent` sets (NDFileHDF5.cpp:2690).
-        let hdf5_err = |e: rust_hdf5::Hdf5Error| {
-            ADError::UnsupportedConversion(format!("HDF5 chunk write error: {}", e))
-        };
-        let attr_chunk = self.open_shape()?.attr_chunk;
-        for (c, chunk) in (0..).zip(self.performance_chunks(attr_chunk)) {
-            ds.write_chunk_at(&[c, 0], &chunk).map_err(hdf5_err)?;
-        }
-        ds.set_extent(&[n as u64, 5]).map_err(hdf5_err)?;
-        Ok(())
+        let _: rust_hdf5::Result<()> = (|| {
+            for (c, chunk) in (0..).zip(self.performance_chunks(attr_chunk)) {
+                ds.write_chunk_at(&[c, 0], &chunk)?;
+            }
+            // The written chunks extend the extent to whole chunks, so trim it
+            // to the `n` rows C's `H5Dset_extent` sets (NDFileHDF5.cpp:2690).
+            ds.set_extent(&[n as u64, 5])
+        })();
     }
 
     /// The `timestamp` rows as the `[chunking, 5]` little-endian chunks of
@@ -3803,6 +4276,7 @@ impl Hdf5Writer {
                 ],
                 message: "Unable to write pre-compressed data - mismatched chunk definition"
                     .to_owned(),
+                cause: None,
             }));
         }
         let total_bytes =
@@ -3853,16 +4327,25 @@ impl Hdf5Writer {
             }
         };
 
-        // The grid frame's leading coordinates, and the extent they grow.
-        let leading_coords = grid.as_mut().map(|g| {
-            let coords = positions.unwrap_or_else(|| Self::unravel(frame_idx, &g.leading));
-            for (e, c) in g.extent.iter_mut().zip(&coords) {
-                *e = (*e).max(c + 1);
-            }
-            coords
+        // The grid frame's leading coordinates, and the extent they grow,
+        // which the grid takes once the frame is written; the frame is staged,
+        // so checked, before the dataset grows for it.
+        let leading_coords = grid
+            .as_ref()
+            .map(|g| positions.unwrap_or_else(|| Self::unravel(frame_idx, &g.leading)));
+        let staged = match chunk_bytes {
+            Some(_) => None,
+            None => Some(frame.one(array.data()).map_err(FrameError::Dataset)?),
+        };
+        let extent: Option<Vec<u64>> = grid.as_ref().zip(leading_coords.as_ref()).map(|(g, c)| {
+            g.extent
+                .iter()
+                .zip(c)
+                .map(|(&e, &c)| e.max(c + 1))
+                .collect()
         });
-        if let Some(g) = grid.as_ref() {
-            let dims: Vec<u64> = g.extent.iter().chain(&g.frame_dims).copied().collect();
+        if let (Some(g), Some(extent)) = (grid.as_ref(), &extent) {
+            let dims: Vec<u64> = extent.iter().chain(&g.frame_dims).copied().collect();
             writer.set_extent(ds_index, &dims).map_err(|e| {
                 FrameError::Dataset(ADError::UnsupportedConversion(format!(
                     "SWMR set_extent error: {}",
@@ -3874,7 +4357,7 @@ impl Hdf5Writer {
         // A pre-compressed frame is one chunk, stored verbatim; filter_mask 0
         // because the codec applied the whole pipeline.
         if let Some(cb) = chunk_bytes {
-            let stored = match (grid, leading_coords) {
+            let stored = match (grid.as_ref(), leading_coords) {
                 (Some(g), Some(mut coords)) => {
                     coords.resize(g.chunk.len(), 0);
                     writer.write_chunk_raw_at(ds_index, &coords, &cb, 0)
@@ -3887,12 +4370,11 @@ impl Hdf5Writer {
                     e
                 )))
             })?;
-        } else {
+        } else if let Some(frame) = staged {
             // The SWMR streaming dataset declares a little-endian element type and
             // both `append_frame` and `write_chunks_at` copy the supplied `&[u8]`
             // verbatim, so they take the frame as the band gives it.
-            let frame = frame.one(array.data()).map_err(FrameError::Dataset)?;
-            match (grid, leading_coords) {
+            match (grid.as_ref(), leading_coords) {
                 // A chunk shared with other frames is patched, as on the
                 // standard path.
                 (Some(g), Some(leading_coords))
@@ -3946,6 +4428,9 @@ impl Hdf5Writer {
                 }
             }
         }
+        if let (Some(g), Some(extent)) = (grid.as_mut(), extent) {
+            g.extent = extent;
+        }
 
         // C `writeAttributeDataset(OnFrame)` follows the frame
         // (NDFileHDF5.cpp:1560-1570).
@@ -3962,7 +4447,8 @@ impl Hdf5Writer {
 
         // Periodic flush
         let count = self.frame_count + 1; // will be incremented after return
-        if self.cfg.flush_nth_frame > 0 && count % self.cfg.flush_nth_frame == 0 {
+        let flush = self.frame_cfg.flush_nth_frame();
+        if flush > 0 && count % flush == 0 {
             // C `NDFileHDF5Dataset::flushDataset` (NDFileHDF5Dataset.cpp:395-400).
             flush_swmr_writer(&mut self.attr_datasets, writer).map_err(|e| {
                 let name = self.resolved_dataset_path.rsplit('/').next();
@@ -3972,6 +4458,7 @@ impl Hdf5Writer {
                         name.unwrap_or_default()
                     )],
                     message: e.to_string(),
+                    cause: Some(e.to_string()),
                 })
             })?;
         }
@@ -3987,50 +4474,207 @@ impl Hdf5Writer {
     fn abort(&mut self, failure: ADError) -> ADError {
         let mut lines = failure.lines().to_vec();
         lines.push("NDFileHDF5::writeFile ERROR: could not write to dataset. Aborting\n".into());
-        self.close_failed(lines, failure.to_string())
+        self.close_failed(lines, &failure)
     }
 
     /// The close C makes after a frame's dataset step or its SWMR flush
     /// failed (NDFileHDF5.cpp:1543-1552, :1603-1613): `lines`, then one more
     /// if the file did not close cleanly, and the capture dropped.
-    fn close_failed(&mut self, mut lines: Vec<String>, message: String) -> ADError {
-        if self.close_aborted().is_err() {
+    fn close_failed(&mut self, mut lines: Vec<String>, failure: &ADError) -> ADError {
+        if self.end_file(Ending::Aborted).is_err() {
             lines.push("NDFileHDF5::writeFile ERROR: File did not close cleanly.\n".into());
         }
-        self.handle = None;
-        self.current_path = None;
-        ADError::Aborted(Box::new(ADError::Reported { lines, message }))
+        ADError::Aborted(Box::new(ADError::Reported {
+            lines,
+            message: failure.to_string(),
+            cause: failure.unstated(),
+        }))
     }
 
-    fn close_aborted(&mut self) -> Result<(), String> {
-        let e = |e: &dyn std::fmt::Display| e.to_string();
-        match self.handle {
-            Some(Hdf5Handle::Standard { .. }) => {
-                self.finalize_standard_datasets().map_err(|x| e(&x))?;
-                self.flush_attribute_datasets().map_err(|x| e(&x))?;
-                drop(self.create_performance_dataset());
-                if let Some(Hdf5Handle::Standard { ref file, .. }) = self.handle {
-                    self.build_layout_hardlinks(file).map_err(|x| e(&x))?;
-                }
-                if let Some(Hdf5Handle::Standard {
-                    file, detectors, ..
-                }) = self.handle.take()
-                {
-                    let closed = file.close();
-                    drop(detectors);
-                    closed.map_err(|x| e(&x))?;
-                }
+    /// Write what the file holds at its end and release it, for a close and
+    /// an abort alike: the frame bands, every attribute dataset with what its
+    /// frames wrote (one never written holding the one fill element C creates
+    /// it with, NDFileHDF5AttributeDataset.cpp:251-255), the objects the open
+    /// made; a close adds what C writes only in `closeFile` (:1660-1666), the
+    /// OnFileClose values and the performance rows.
+    ///
+    /// Every step below is fallible and each one runs against the open handle,
+    /// so the release is owned by a finalizer rather than by the tail of the
+    /// function: dropping `handle` closes the H5 file id and its dataset ids on
+    /// every exit path, and HDF5 finalises the file on that drop. Without it a
+    /// failing flush leaked one file id per attempt and left the file
+    /// unfinalised under its `.tmp` name.
+    fn end_file(&mut self, ending: Ending) -> ADResult<()> {
+        let closed = ending == Ending::Closed;
+        let was_open = self.handle.is_some();
+        let mut ending = Finalize::new(self, move |w: &mut Self| {
+            w.handle = None;
+            w.current_path = None;
+            if was_open {
+                w.open_posts.lock().posts.push(OpenPost::SwmrRunning(false));
             }
-            Some(Hdf5Handle::Swmr { .. }) => {
-                if let Some(Hdf5Handle::Swmr { mut writer, .. }) = self.handle.take() {
-                    write_swmr_attribute_grids(&mut self.attr_datasets, &mut writer)
-                        .map_err(|x| e(&x))?;
-                    writer.close().map_err(|x| e(&x))?;
+        });
+        ending.run(|w| {
+            // Every step runs whatever an earlier one returned; the first
+            // failure is the end's.
+            let mut ended = Ok(());
+            match w.handle {
+                Some(Hdf5Handle::Standard { .. }) => {
+                    // Flush each detector dataset's partial frame band and trim its
+                    // extent, then emit the accumulated attribute and performance
+                    // datasets before the file is finalised.
+                    ended = keep_first(ended, w.finalize_standard_datasets());
+                    // C `writeAttributeDataset(OnFileClose)` (NDFileHDF5.cpp:1661-1662).
+                    if closed && w.cfg.store_attributes {
+                        ended = keep_first(
+                            ended,
+                            write_attribute_datasets(
+                                &mut w.attr_datasets,
+                                &w.file_attributes,
+                                LayoutWhen::OnFileClose,
+                                None,
+                                None,
+                            ),
+                        );
+                    }
+                    ended = keep_first(
+                        ended,
+                        pad_unwritten_attribute_datasets(&mut w.attr_datasets, None),
+                    );
+                    w.flush_attribute_datasets();
+                    if let Some(Hdf5Handle::Standard {
+                        ref file,
+                        ref detectors,
+                        ..
+                    }) = w.handle
+                    {
+                        w.flush_ndattr_element_attrs(
+                            file,
+                            detectors,
+                            ElementPhase::AttributeDatasets,
+                        );
+                    }
+                    if closed {
+                        w.flush_performance_dataset();
+                    } else {
+                        drop(w.create_performance_dataset());
+                    }
+                    // Materialise layout `<hardlink>` elements last, once every
+                    // dataset a link may target exists on disk.
+                    if let Some(Hdf5Handle::Standard {
+                        ref file,
+                        ref detectors,
+                        ..
+                    }) = w.handle
+                    {
+                        w.build_layout_hardlinks(file);
+                        if closed {
+                            // C `storeOnCloseAttributes` (NDFileHDF5.cpp:1663).
+                            w.flush_ndattr_element_attrs(file, detectors, ElementPhase::Close);
+                        }
+                    }
+                    // Detector dataset handles are released only after the file
+                    // is finalized, preserving the prior file-before-datasets
+                    // drop order.
+                    if let Some(Hdf5Handle::Standard {
+                        file, detectors, ..
+                    }) = w.handle.take()
+                    {
+                        ended = keep_first(
+                            ended,
+                            file.close().map_err(|e| {
+                                ADError::UnsupportedConversion(format!("HDF5 close error: {e}"))
+                            }),
+                        );
+                        drop(detectors);
+                    }
                 }
+                Some(Hdf5Handle::Swmr { .. }) => {
+                    // The layout group tree, the nested dataset placement and the
+                    // layout `<hardlink>` elements were all materialised in
+                    // `open_swmr` before `start_swmr()` (C `NDFileHDF5.cpp:319`-
+                    // `325`: `createHardLinks` then `startSWMR`), so SWMR readers
+                    // see them for the whole streaming window.
+                    if let Some(Hdf5Handle::Swmr {
+                        mut writer,
+                        ds_index,
+                        grid,
+                        perf,
+                        shape,
+                        ..
+                    }) = w.handle.take()
+                    {
+                        if closed && w.cfg.store_attributes {
+                            ended = keep_first(
+                                ended,
+                                write_attribute_datasets(
+                                    &mut w.attr_datasets,
+                                    &w.file_attributes,
+                                    LayoutWhen::OnFileClose,
+                                    None,
+                                    Some(writer.as_mut()),
+                                ),
+                            );
+                        }
+                        ended = keep_first(
+                            ended,
+                            pad_unwritten_attribute_datasets(
+                                &mut w.attr_datasets,
+                                Some(writer.as_mut()),
+                            ),
+                        );
+                        if closed {
+                            // C `storeOnCloseAttributes` (NDFileHDF5.cpp:1663).
+                            w.write_swmr_ndattr_element_attrs(&mut writer, true);
+                        }
+                        // C's detector dataset starts at extent 1 too
+                        // (NDFileHDF5Dataset.cpp:89).
+                        if w.frame_count == 0 && grid.is_none() {
+                            let data_type = shape.data_type;
+                            let fill = widen_le(
+                                ad_core_rs::convert::c_cast_f64_le(w.cfg.fill_value, data_type),
+                                data_type,
+                                shape.elem_size,
+                            );
+                            let elements = shape.frame_dims.iter().product::<u64>() as usize;
+                            let appended = writer
+                                .append_frame(ds_index, &fill.repeat(elements))
+                                .map_err(|e| {
+                                    ADError::UnsupportedConversion(format!(
+                                        "SWMR append error: {e}"
+                                    ))
+                                });
+                            ended = keep_first(ended, appended);
+                        }
+                        // C `writePerformanceDataset` (NDFileHDF5.cpp:1666,
+                        // :2689-2696): every row, then the extent to the rows,
+                        // failing silently.
+                        if let Some(index) = perf.filter(|_| closed && w.cfg.store_performance) {
+                            let _: rust_hdf5::Result<()> = (|| {
+                                for (c, chunk) in
+                                    w.performance_chunks(shape.attr_chunk).iter().enumerate()
+                                {
+                                    writer.write_chunk_at(index, &[c as u64, 0], chunk)?;
+                                }
+                                writer.set_extent(index, &[w.perf_rows.len() as u64, 5])
+                            })();
+                        }
+                        ended = keep_first(
+                            ended,
+                            write_swmr_attribute_grids(&mut w.attr_datasets, &mut writer),
+                        );
+                        ended = keep_first(
+                            ended,
+                            writer.close().map_err(|e| {
+                                ADError::UnsupportedConversion(format!("SWMR close error: {}", e))
+                            }),
+                        );
+                    }
+                }
+                None => {}
             }
-            None => {}
-        }
-        Ok(())
+            ended
+        })
     }
 
     /// Record one frame's I/O timing into the performance buffer.
@@ -4265,6 +4909,25 @@ fn widen_le(le: Vec<u8>, data_type: NDDataType, stored: usize) -> Vec<u8> {
         out.resize(out.len() + stored - native, pad);
     }
     out
+}
+
+/// How a detector dataset's fill reaches rust-hdf5. An integer's is its
+/// stored image, widened as its data is ([`stored_fill`]). A float's is its
+/// value, which rust-hdf5 converts into the stored layout: it has no raw
+/// route into the wider float an nbit offset makes, and the conversion
+/// zeroes the bits under the offset, as the nbit filter does to the data.
+enum DetectorFill {
+    Image(Vec<u8>),
+    F32(f32),
+    F64(f64),
+}
+
+fn detector_fill(fill: f64, data_type: NDDataType, stored: usize) -> DetectorFill {
+    match data_type {
+        NDDataType::Float32 => DetectorFill::F32(fill as f32),
+        NDDataType::Float64 => DetectorFill::F64(fill),
+        _ => DetectorFill::Image(stored_fill(fill, data_type, stored)),
+    }
 }
 
 /// C's `HDF5_fillValue` cast to the element type (`typeNd2Hdf`,
@@ -4583,34 +5246,39 @@ fn write_const_dataset(
     group: &rust_hdf5::H5Group,
     d: &crate::hdf5_layout::LayoutDataset,
     created: &CreatedAttrs,
-) -> rust_hdf5::Result<rust_hdf5::H5Dataset> {
+) -> Result<rust_hdf5::H5Dataset, (TraceMask, String)> {
     fn list<T: H5Type>(
         group: &rust_hdf5::H5Group,
         name: &str,
         values: &[T],
-    ) -> rust_hdf5::Result<rust_hdf5::H5Dataset> {
+    ) -> Result<rust_hdf5::H5Dataset, ConstStage> {
         let ds = group
             .new_dataset::<T>()
             .shape(const_list_dims(values.len()))
-            .create(name)?;
-        ds.write_raw(values)?;
+            .create(name)
+            .map_err(|_| ConstStage::Create)?;
+        ds.write_raw(values).map_err(|_| ConstStage::Write)?;
         Ok(ds)
     }
-    let ds = match LayoutConst::new(d.data_type, &d.value) {
-        LayoutConst::Int(v) => list(group, &d.name, &v)?,
-        LayoutConst::Float(v) => list(group, &d.name, &v)?,
+    let made = match LayoutConst::new(d.data_type, &d.value) {
+        LayoutConst::Int(v) => list(group, &d.name, &v),
+        LayoutConst::Float(v) => list(group, &d.name, &v),
         LayoutConst::Str(s) => {
             // writeH5dsetStr: in a 1-D space of one.
             let (datatype, bytes) = c_string(s);
-            let ds = group
+            group
                 .new_dataset::<u8>()
                 .datatype(datatype)
                 .shape([1])
-                .create(&d.name)?;
-            ds.write_raw_bytes(&bytes)?;
-            ds
+                .create(&d.name)
+                .map_err(|_| ConstStage::Create)
+                .and_then(|ds| {
+                    ds.write_raw_bytes(&bytes).map_err(|_| ConstStage::Write)?;
+                    Ok(ds)
+                })
         }
     };
+    let ds = made.map_err(|stage| const_dataset_failed(d, stage))?;
     let mut target = created.on(&format!("{}/{}", group.name(), d.name), &ds);
     for a in d.constant_attributes() {
         let _ = target.layout_constant(a);
@@ -4625,15 +5293,17 @@ fn write_swmr_const_dataset(
     path: &str,
     d: &crate::hdf5_layout::LayoutDataset,
     created: &CreatedAttrs,
-) -> rust_hdf5::Result<usize> {
-    let index = match LayoutConst::new(d.data_type, &d.value) {
-        LayoutConst::Int(v) => swmr.write_dataset(path, &const_list_dims(v.len()), &v)?,
-        LayoutConst::Float(v) => swmr.write_dataset(path, &const_list_dims(v.len()), &v)?,
+) -> Result<usize, (TraceMask, String)> {
+    // rust-hdf5 creates and writes it in one call.
+    let made = match LayoutConst::new(d.data_type, &d.value) {
+        LayoutConst::Int(v) => swmr.write_dataset(path, &const_list_dims(v.len()), &v),
+        LayoutConst::Float(v) => swmr.write_dataset(path, &const_list_dims(v.len()), &v),
         LayoutConst::Str(s) => {
             let (datatype, bytes) = c_string(s);
-            swmr.write_dataset_typed(path, datatype, &[1], &bytes)?
+            swmr.write_dataset_typed(path, datatype, &[1], &bytes)
         }
     };
+    let index = made.map_err(|_| const_dataset_failed(d, ConstStage::Create))?;
     let mut target = created.on(path, SwmrDataset(swmr, index));
     for a in d.constant_attributes() {
         let _ = target.layout_constant(a);
@@ -4643,12 +5313,13 @@ fn write_swmr_const_dataset(
 
 /// C `openFile`'s refusal of a layout `createFileLayout` failed, after the
 /// lines that failure printed (NDFileHDF5.cpp:278-282).
-fn layout_failed(mut lines: Vec<String>, why: &str) -> ADError {
+fn layout_failed(mut lines: Vec<String>, why: &str, cause: Option<&str>) -> ADError {
     lines
         .push("NDFileHDF5::openFile ERROR Failed to create the specified file layout\n".to_owned());
     ADError::Reported {
         lines,
         message: format!("Failed to create the specified file layout: {why}"),
+        cause: cause.map(str::to_owned),
     }
 }
 
@@ -4663,9 +5334,12 @@ fn post_unknown_types<'a>(
             .into_iter()
             .filter(|a| a.source == crate::hdf5_layout::LayoutSource::Unset)
             .map(|a| {
-                format!(
-                    "NDFileHDF5::writeHdfAttributes unknown type: unable to create attribute: {}\n",
-                    a.name
+                (
+                    TraceMask::ERROR,
+                    format!(
+                        "NDFileHDF5::writeHdfAttributes unknown type: unable to create attribute: {}\n",
+                        a.name
+                    ),
                 )
             }),
     );
@@ -4823,28 +5497,6 @@ fn write_group_constant_attrs(
     }
 }
 
-/// SWMR counterpart of [`write_group_constant_attrs`], `group_path` naming
-/// the group in its errors.
-fn write_swmr_group_constant_attrs(
-    target: &mut impl AttrTarget,
-    group_path: &str,
-    attrs: &[crate::hdf5_layout::LayoutAttribute],
-) -> ADResult<()> {
-    use crate::hdf5_layout::LayoutSource;
-    for a in attrs {
-        if a.source != LayoutSource::Constant {
-            continue;
-        }
-        target.layout_constant(a).map_err(|e| {
-            ADError::UnsupportedConversion(format!(
-                "SWMR layout group attribute '{}/{}': {}",
-                group_path, a.name, e
-            ))
-        })?;
-    }
-    Ok(())
-}
-
 impl Default for Hdf5Writer {
     fn default() -> Self {
         Self::new()
@@ -4890,7 +5542,7 @@ impl NDFileWriter for Hdf5Writer {
     fn open_file(&mut self, path: &Path, mode: NDFileOpenMode, array: &NDArray) -> ADResult<()> {
         // C resets the flush counter and verifies the layout before it
         // returns for any refusal (:185-217); a refused layout creates no file.
-        self.read_settings();
+        let claim = self.claim();
         self.swmr_cb_counter = 0;
         let layout = verify_layout(&self.cfg.layout_spec);
         self.open_posts.lock().posts.extend([
@@ -4917,12 +5569,14 @@ impl NDFileWriter for Hdf5Writer {
             Ok(_) => Err(ADError::Reported {
                 lines,
                 message: "Invalid number of frames to capture".into(),
+                cause: None,
             }),
             Err(fault) => {
                 lines.push(fault.line().to_owned());
                 Err(ADError::Reported {
                     lines,
                     message: fault.message().to_owned(),
+                    cause: None,
                 })
             }
         };
@@ -4954,52 +5608,13 @@ impl NDFileWriter for Hdf5Writer {
         self.file_attributes.open(&set, array);
         self.configure_chunking(array);
         let attr_chunk = self.attribute_chunking();
-        if let Err(e) = self.load_layout() {
-            // C creates the file before it loads the layout (NDFileHDF5.cpp:
-            // 271, :279), so a failed layout leaves the empty file behind.
-            let file = H5File::create(path).map_err(|e| Self::create_failed(path, e))?;
-            drop(OpenFile::new(file, self.fsync_on_close));
-            return Err(e);
-        }
-        // Resolve where image/attribute/performance datasets land for this
-        // file: the loaded layout XML tree, or the flat root default.
-        self.resolve_layout_paths();
-        // Seed the open-time NDAttribute values for any layout
-        // `<attribute source="ndattribute">` element-attrs (ADP-79).
-        self.seed_ndattr_element_values();
-
+        let plan = self.plan_open(path, array, extra_dims, attr_chunk)?;
         if self.cfg.swmr_mode {
-            self.open_swmr(path, array, extra_dims, attr_chunk)
+            self.open_swmr(claim, path, array, plan)?;
         } else {
-            let h5file = H5File::create(path).map_err(|e| Self::create_failed(path, e))?;
-            let h5file = OpenFile::new(h5file, self.fsync_on_close);
-            let (shape, dims, leading) = self.shape_at_open(array, extra_dims, attr_chunk);
-            self.handle = Some(Hdf5Handle::Standard {
-                file: h5file,
-                detectors: std::collections::HashMap::new(),
-                leading,
-                shape,
-            });
-            // A failed open closes the file it built, which stays on disk as
-            // C's does; C holds it open until the next openFile (:221).
-            let mut opening = Finalize::new(self, |w: &mut Self| w.handle = None);
-            // C `createFileLayout` from the open array, then
-            // `createAttributeDataset` and `writeAttributeDataset(OnFileOpen)`
-            // (NDFileHDF5.cpp:278, :297-299).
-            opening.run(|w| {
-                w.create_detector_datasets(array, &dims)?;
-                w.attr_datasets = w.attribute_datasets(w.open_shape()?);
-                write_attribute_datasets(
-                    &mut w.attr_datasets,
-                    &w.file_attributes,
-                    LayoutWhen::OnFileOpen,
-                    None,
-                    None,
-                )
-            })?;
-            opening.disarm();
-            Ok(())
+            self.open_standard(claim, path, array, plan)?;
         }
+        Ok(())
     }
 
     fn set_num_capture(&mut self, n: i32) {
@@ -5011,7 +5626,7 @@ impl NDFileWriter for Hdf5Writer {
     }
 
     fn write_file(&mut self, array: &Arc<NDArray>) -> ADResult<()> {
-        self.read_settings();
+        self.frame_cfg.0.refresh();
         let start = std::time::Instant::now();
 
         // C `writeFile` merges the plugin's set, the default attributes and
@@ -5021,23 +5636,23 @@ impl NDFileWriter for Hdf5Writer {
         set.copy_from(&default_attributes(array));
         self.file_attributes.frame(&set, array);
 
-        let is_swmr = matches!(self.handle, Some(Hdf5Handle::Swmr { .. }));
-        let written = if is_swmr {
-            self.write_swmr(array)
-        } else {
-            self.write_standard(array)
+        // C resolves every frame's destination before it writes; one it
+        // cannot read refuses the frame without the abort
+        // (NDFileHDF5.cpp:1449-1474).
+        let dest_key = self.resolve_destination_key(array)?;
+        let written = match self.handle {
+            // The SWMR file holds the default dataset alone.
+            Some(Hdf5Handle::Swmr { .. }) => self.write_swmr(array),
+            _ => self.write_standard(array, dest_key),
         };
         match written {
             Ok(()) => {}
             Err(FrameError::Before(e)) => return Err(e),
             Err(FrameError::Dataset(e)) => return Err(self.abort(e)),
             Err(FrameError::Flush(e)) => {
-                return Err(self.close_failed(e.lines().to_vec(), e.to_string()));
+                return Err(self.close_failed(e.lines().to_vec(), &e));
             }
         }
-        // Track the latest NDAttribute values for `when="OnFileClose"`
-        // element-attrs (ADP-79); no-op unless the layout declares any.
-        self.update_ndattr_element_values();
         self.frame_count += 1;
 
         let elapsed = start.elapsed().as_secs_f64();
@@ -5057,148 +5672,8 @@ impl NDFileWriter for Hdf5Writer {
         ))
     }
 
-    /// Close the open file.
-    ///
-    /// Every step below is fallible and each one runs against the open handle,
-    /// so the release is owned by a finalizer rather than by the tail of the
-    /// function: dropping `handle` closes the H5 file id and its dataset ids on
-    /// every exit path, and HDF5 finalises the file on that drop. Without it a
-    /// failing flush leaked one file id per attempt and left the file
-    /// unfinalised under its `.tmp` name.
     fn close_file(&mut self) -> ADResult<()> {
-        self.read_settings();
-        let mut closing = Finalize::new(self, |w: &mut Self| {
-            w.handle = None;
-            w.current_path = None;
-        });
-        closing.run(|w| {
-            match w.handle {
-                Some(Hdf5Handle::Standard { .. }) => {
-                    // Flush each detector dataset's partial frame band and trim its
-                    // extent, then emit the accumulated attribute and performance
-                    // datasets before the file is finalised.
-                    w.finalize_standard_datasets()?;
-                    // C `writeAttributeDataset(OnFileClose)` (NDFileHDF5.cpp:1661-1662).
-                    if w.cfg.store_attributes {
-                        write_attribute_datasets(
-                            &mut w.attr_datasets,
-                            &w.file_attributes,
-                            LayoutWhen::OnFileClose,
-                            None,
-                            None,
-                        )?;
-                    }
-                    pad_unwritten_attribute_datasets(&mut w.attr_datasets, None)?;
-                    w.flush_attribute_datasets()?;
-                    w.flush_performance_dataset()?;
-                    // Materialise layout `<hardlink>` elements last, once every
-                    // dataset a link may target exists on disk.
-                    match w.handle {
-                        Some(Hdf5Handle::Standard {
-                            ref file,
-                            ref detectors,
-                            ..
-                        }) => {
-                            w.build_layout_hardlinks(file)?;
-                            // Every group and dataset now exists, so layout
-                            // `<attribute source="ndattribute">` element-attrs can
-                            // be attached with their open/close values (ADP-79).
-                            w.flush_ndattr_element_attrs(file, detectors)?;
-                        }
-                        _ => unreachable!("handle is Standard in this arm"),
-                    }
-                    // Detector dataset handles are released only after the file
-                    // is finalized, preserving the prior file-before-datasets
-                    // drop order.
-                    if let Some(Hdf5Handle::Standard {
-                        file, detectors, ..
-                    }) = w.handle.take()
-                    {
-                        file.close().map_err(|e| {
-                            ADError::UnsupportedConversion(format!("HDF5 close error: {e}"))
-                        })?;
-                        drop(detectors);
-                    }
-                }
-                Some(Hdf5Handle::Swmr { .. }) => {
-                    // The layout group tree, the nested dataset placement and the
-                    // layout `<hardlink>` elements were all materialised in
-                    // `open_swmr` before `start_swmr()` (C `NDFileHDF5.cpp:319`-
-                    // `325`: `createHardLinks` then `startSWMR`), so SWMR readers
-                    // see them for the whole streaming window. Close adds what
-                    // C writes at close: the OnFileClose values and the
-                    // performance rows.
-                    if let Some(Hdf5Handle::Swmr {
-                        mut writer,
-                        ds_index,
-                        grid,
-                        perf,
-                        shape,
-                        ..
-                    }) = w.handle.take()
-                    {
-                        if w.cfg.store_attributes {
-                            write_attribute_datasets(
-                                &mut w.attr_datasets,
-                                &w.file_attributes,
-                                LayoutWhen::OnFileClose,
-                                None,
-                                Some(writer.as_mut()),
-                            )?;
-                        }
-                        pad_unwritten_attribute_datasets(
-                            &mut w.attr_datasets,
-                            Some(writer.as_mut()),
-                        )?;
-                        // C `storeOnCloseAttributes` (NDFileHDF5.cpp:1663).
-                        w.write_swmr_ndattr_element_attrs(&mut writer, true)?;
-                        // C's detector dataset starts at extent 1 too
-                        // (NDFileHDF5Dataset.cpp:89).
-                        if w.frame_count == 0 && grid.is_none() {
-                            let data_type = shape.data_type;
-                            let fill = widen_le(
-                                ad_core_rs::convert::c_cast_f64_le(w.cfg.fill_value, data_type),
-                                data_type,
-                                shape.elem_size,
-                            );
-                            let elements = shape.frame_dims.iter().product::<u64>() as usize;
-                            writer
-                                .append_frame(ds_index, &fill.repeat(elements))
-                                .map_err(|e| {
-                                    ADError::UnsupportedConversion(format!(
-                                        "SWMR append error: {e}"
-                                    ))
-                                })?;
-                        }
-                        // C `writePerformanceDataset` (NDFileHDF5.cpp:1666,
-                        // :2677-2695): every row, then the extent to the rows.
-                        if let Some(index) = perf.filter(|_| w.cfg.store_performance) {
-                            let err = |e: rust_hdf5::Hdf5Error| {
-                                ADError::UnsupportedConversion(format!(
-                                    "SWMR performance write error: {e}"
-                                ))
-                            };
-                            for (c, chunk) in
-                                w.performance_chunks(shape.attr_chunk).iter().enumerate()
-                            {
-                                writer
-                                    .write_chunk_at(index, &[c as u64, 0], chunk)
-                                    .map_err(err)?;
-                            }
-                            writer
-                                .set_extent(index, &[w.perf_rows.len() as u64, 5])
-                                .map_err(err)?;
-                        }
-                        write_swmr_attribute_grids(&mut w.attr_datasets, &mut writer)?;
-                        writer.close().map_err(|e| {
-                            ADError::UnsupportedConversion(format!("SWMR close error: {}", e))
-                        })?;
-                    }
-                }
-                None => {}
-            }
-            Ok(())
-        })
+        self.end_file(Ending::Closed)
     }
 
     fn supports_multiple_arrays(&self) -> bool {
@@ -5300,7 +5775,94 @@ fn verify_layout(spec: &str) -> Result<&'static str, LayoutFault> {
 #[derive(Debug, Default)]
 struct OpenPosts {
     posts: Vec<OpenPost>,
-    lines: Vec<String>,
+    /// The lines the writer printed, as C's `asynPrint` at its mask.
+    lines: Vec<(TraceMask, String)>,
+}
+
+/// `made`, or `None` once `line` has printed why: C's rule for what a file
+/// can do without (an attribute dataset, the performance dataset, a constant
+/// dataset, a hardlink). C prints what it could not make and goes on without
+/// it (NDFileHDF5.cpp:678-685, :739-742, :2655-2656, :2799-2827), so the open
+/// or close that makes it goes on too.
+fn left_out<T, E, L: IntoIterator<Item = (TraceMask, String)>>(
+    posts: &Mutex<OpenPosts>,
+    made: Result<T, E>,
+    lines: impl FnOnce(E) -> L,
+) -> Option<T> {
+    made.map_err(|e| {
+        let lines = lines(e);
+        posts.lock().lines.extend(lines)
+    })
+    .ok()
+}
+
+/// The line for an attribute dataset left out: C has none of its own, only
+/// the HDF5 error stack (not copied), so it prints where a warning does.
+fn attribute_dataset_left_out(path: &str, e: impl std::fmt::Display) -> (TraceMask, String) {
+    (
+        TraceMask::WARNING,
+        format!("NDFileHDF5::createAttributeDataset unable to create dataset: /{path}: {e}\n"),
+    )
+}
+
+/// Where C's writeH5dset* failed a constant dataset.
+#[derive(Clone, Copy)]
+enum ConstStage {
+    Create,
+    Write,
+}
+
+/// C writeH5dsetStr / writeH5dsetInt32 / writeH5dsetFloat64's line for a
+/// constant dataset it could not create or write (NDFileHDF5.cpp:826-1035).
+fn const_dataset_failed(
+    d: &crate::hdf5_layout::LayoutDataset,
+    stage: ConstStage,
+) -> (TraceMask, String) {
+    use crate::hdf5_layout::LayoutDataType;
+    let (function, what) = match d.data_type {
+        LayoutDataType::String => ("writeH5dsetStr", "constant dataset"),
+        LayoutDataType::Int => ("writeH5dsetInt32", "dataset"),
+        LayoutDataType::Float => ("writeH5dsetFloat64", "dataset"),
+    };
+    let stage = match stage {
+        ConstStage::Create => "create",
+        ConstStage::Write => "write",
+    };
+    (
+        TraceMask::ERROR,
+        format!(
+            "NDFileHDF5::{function} unable to {stage} {what}: {}\n",
+            d.name
+        ),
+    )
+}
+
+/// C `createTree`'s line for a constant dataset it could not make (:678-685).
+fn constant_dataset_left_out(name: &str) -> (TraceMask, String) {
+    (
+        TraceMask::WARNING,
+        format!("NDFileHDF5::createTree Failed to create dataset: {name}. Continuing to next.\n"),
+    )
+}
+
+/// C `createHardLinks`'s line for a link it could not make (:739-742).
+fn hardlink_left_out(parent: &str, hl: &crate::hdf5_layout::LayoutHardlink) -> (TraceMask, String) {
+    (
+        TraceMask::ERROR,
+        format!(
+            "NDFileHDF5::createHardLinks error creating hard link from: {} to /{parent}/{}\n",
+            hl.target, hl.name
+        ),
+    )
+}
+
+/// C `createPerformanceDataset`'s line, unterminated as C prints it
+/// (:2655-2656).
+fn performance_dataset_left_out() -> (TraceMask, String) {
+    (
+        TraceMask::WARNING,
+        "NDFileHDF5::writePerformanceDataset: unable to create 'timestamp' dataset.".to_owned(),
+    )
 }
 
 /// A param C `openFile` sets.
@@ -5317,6 +5879,11 @@ enum OpenPost {
     NFramesChunks(i32),
     /// flushNthFrame raised to nFramesChunks (:3277-3283).
     FlushNthFrame(i32),
+    /// SWMRRunning, set once SWMR mode starts (:333) and cleared by the close
+    /// (:1733). An abort clears it too; C's leaves it at 1 on the file it
+    /// closed (:1549-1552 sets only Capture and WriteFile), a stale readback
+    /// not copied.
+    SwmrRunning(bool),
 }
 
 /// HDF5 file processor wrapping `FilePluginController<Hdf5Writer>`.
@@ -5326,6 +5893,13 @@ pub struct Hdf5FileProcessor {
     settings: SettingsStore<Hdf5Settings>,
     /// The writer's `open_posts`, drained without the writer's lock.
     open_posts: Arc<Mutex<OpenPosts>>,
+    /// The writer's [`FileOpen`], read without the writer's lock.
+    file_open: FileOpen,
+    /// The controller's writer, for the flush thread; the controller alone
+    /// owns it, so it drops with the processor.
+    writer: std::sync::Weak<Mutex<Hdf5Writer>>,
+    /// Wakes the flush thread, started by the first SWMRFlushNow.
+    flush_wake: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>>,
     hdf5_params: Hdf5ParamIndices,
     attributes: Option<PluginAttributes>,
 }
@@ -5362,27 +5936,73 @@ impl Hdf5FileProcessor {
                     OpenPost::ChunkSize(dim, v) => [int(p.chunk_size[dim], v), None],
                     OpenPost::NFramesChunks(v) => [int(p.n_frames_chunks, v), None],
                     OpenPost::FlushNthFrame(v) => [int(p.flush_nth_frame, v), None],
+                    OpenPost::SwmrRunning(on) => [int(p.swmr_running, on as i32), None],
                 }
             })
             .flatten()
             .collect()
     }
 
-    /// The lines the open printed, as C's `asynPrint`.
-    fn open_trace(&self) -> Vec<(TraceMask, String)> {
-        let lines = std::mem::take(&mut self.open_posts.lock().lines);
-        lines.into_iter().map(|l| (TraceMask::ERROR, l)).collect()
+    /// The lines the writer printed, as C's `asynPrint`.
+    fn writer_trace(&self) -> Vec<(TraceMask, String)> {
+        std::mem::take(&mut self.open_posts.lock().lines)
     }
 
     pub fn new() -> Self {
         let writer = Hdf5Writer::new();
+        let settings = writer.settings();
+        let open_posts = writer.open_posts();
+        let file_open = writer.file_open.clone();
+        let ctrl = FilePluginController::new(writer);
         Self {
-            settings: writer.settings(),
-            open_posts: writer.open_posts(),
-            ctrl: Mutex::new(FilePluginController::new(writer)),
+            settings,
+            open_posts,
+            file_open,
+            writer: Arc::downgrade(&ctrl.writer),
+            flush_wake: std::sync::OnceLock::new(),
+            ctrl: Mutex::new(ctrl),
             hdf5_params: Hdf5ParamIndices::default(),
             attributes: None,
         }
+    }
+
+    /// C `writeInt32` signals its flush thread and returns (NDFileHDF5.cpp:
+    /// 2039-2045); the thread waits for the writer, flushes, and clears
+    /// SWMRFlushNow (:344-399). A request made while another is queued is
+    /// served by that one.
+    fn request_flush(&self) {
+        let wake = self.flush_wake.get_or_init(|| {
+            let (wake, woken) = std::sync::mpsc::sync_channel::<()>(1);
+            let writer = self.writer.clone();
+            let attributes = self.attributes.clone();
+            let p = &self.hdf5_params;
+            let (counter, request) = (p.swmr_cb_counter, p.swmr_flush_now);
+            MandatoryThread::new(
+                "HDF5FlushTask",
+                ThreadPriority::Medium,
+                StackSizeClass::Medium,
+            )
+            .spawn(move || {
+                while woken.recv().is_ok() {
+                    let Some(writer) = writer.upgrade() else {
+                        continue;
+                    };
+                    let count = {
+                        let mut w = writer.lock();
+                        w.flush_swmr();
+                        w.swmr_cb_counter as i32
+                    };
+                    drop(writer);
+                    let updates = [(counter, count), (request, 0)]
+                        .into_iter()
+                        .filter_map(|(reason, v)| Some(ParamUpdate::int32(reason?, v)))
+                        .collect();
+                    PortPost::of(attributes.as_ref()).post(updates);
+                }
+            });
+            wake
+        });
+        let _ = wake.try_send(());
     }
 
     pub fn set_dataset_name(&mut self, name: &str) {
@@ -5417,8 +6037,7 @@ impl Hdf5FileProcessor {
         // C hands every write it has no branch for to NDPluginFile::writeInt32
         // (NDFileHDF5.cpp:2059): `None`.
         let name = params.params.param_name(reason)?;
-        // C's `this->file != 0`.
-        let open = self.ctrl.lock().file_base.is_open();
+        let open = self.file_open.is_held();
         let int = |n: &str| {
             params
                 .find_param(n)
@@ -5945,23 +6564,12 @@ impl NDPluginProcess for Hdf5FileProcessor {
         // which takes that lock in its writes.
         let mut post = PortPost::of(self.attributes.as_ref());
         let mut ctrl = self.ctrl.lock();
-        let was_swmr = ctrl.writer.lock().is_swmr_active();
         let mut result = ctrl.process_array(array, &mut post);
         result.param_updates.extend(self.open_updates());
-        // Printed in openFile, ahead of anything its write reports.
-        result.trace.splice(0..0, self.open_trace());
+        // Printed in openFile and closeFile, ahead of anything the write
+        // reports.
+        result.trace.splice(0..0, self.writer_trace());
         let is_swmr = ctrl.writer.lock().is_swmr_active();
-
-        // SWMR running status changed. A writeFile abort clears it too; C
-        // leaves SWMRRunning at 1 on the file it closed (NDFileHDF5.cpp:1549-1552
-        // sets only Capture and WriteFile), a stale readback not copied.
-        if was_swmr != is_swmr {
-            if let Some(idx) = self.hdf5_params.swmr_running {
-                result
-                    .param_updates
-                    .push(ParamUpdate::int32(idx, if is_swmr { 1 } else { 0 }));
-            }
-        }
 
         // SWMR callback counter
         if is_swmr {
@@ -6178,7 +6786,7 @@ impl NDPluginProcess for Hdf5FileProcessor {
                 .validate_int32(reason, value, verdict, params),
         };
         let mut out = out.set_updates(self.open_updates());
-        out.trace.splice(0..0, self.open_trace());
+        out.trace.splice(0..0, self.writer_trace());
         if out.settled {
             return out;
         }
@@ -6219,21 +6827,8 @@ impl NDPluginProcess for Hdf5FileProcessor {
     }
 
     fn on_param_change(&self, reason: usize, params: &PluginParamSnapshot) -> ParamChangeResult {
-        let ctrl = self.ctrl.lock();
-        if Some(reason) == self.hdf5_params.swmr_flush_now {
-            if params.value.as_i32() != 0 {
-                ctrl.writer.lock().flush_swmr();
-                let mut updates = vec![];
-                if let Some(idx) = self.hdf5_params.swmr_cb_counter {
-                    updates.push(ParamUpdate::int32(
-                        idx,
-                        ctrl.writer.lock().swmr_cb_counter as i32,
-                    ));
-                }
-                // C flushTask clears the request once flushed (:398).
-                updates.push(ParamUpdate::int32(reason, 0));
-                return ParamChangeResult::updates(updates);
-            }
+        if Some(reason) == self.hdf5_params.swmr_flush_now && params.value.as_i32() != 0 {
+            self.request_flush();
         }
         ParamChangeResult::empty()
     }
@@ -6287,6 +6882,10 @@ mod tests {
         let both = deep.add(&data, 2).unwrap().unwrap();
         assert_eq!(both.len(), 64);
         assert_ne!(both.as_ptr(), own);
+        assert!(deep.rest().is_none(), "a full band is handed out once");
+        assert!(deep.add(&data, 2).unwrap().is_none());
+        assert_eq!(deep.rest().unwrap().len(), 32, "the next band starts empty");
+        assert!(deep.rest().is_none());
 
         let mut wide = band(4);
         let widened = wide.one(&data).unwrap();
@@ -6294,7 +6893,10 @@ mod tests {
             widened,
             widen_le(nd_buffer_to_le_bytes(&data), NDDataType::UInt16, 4)
         );
-        assert!(wide.is_empty(), "a one-frame band leaves nothing pending");
+        assert!(
+            wide.rest().is_none(),
+            "a one-frame band leaves nothing pending"
+        );
 
         assert!(stored_as_is(2, 2, true));
         assert!(!stored_as_is(2, 2, false), "a big-endian host swaps");
@@ -6547,6 +7149,12 @@ mod tests {
 
     fn idx(base: &asyn_rs::port::PortDriverBase, name: &str) -> usize {
         base.find_param(name).unwrap()
+    }
+
+    /// `load_layout` over the settings an open reads.
+    fn load_layout_at_open(w: &mut Hdf5Writer) -> ADResult<()> {
+        let _claim = w.claim();
+        w.load_layout()
     }
 
     /// The template's PINI outputs read their param back at init and write
@@ -7332,7 +7940,8 @@ mod tests {
                 OpenPost::NFramesChunks(1),
                 OpenPost::FlushNthFrame(1),
                 OpenPost::Compression(CompressionParam::Type, 3),
-                OpenPost::Compression(CompressionParam::ZLevel, 4)
+                OpenPost::Compression(CompressionParam::ZLevel, 4),
+                OpenPost::SwmrRunning(true)
             ]
         );
         assert_eq!(
@@ -7342,6 +7951,39 @@ mod tests {
             (3, 4)
         );
         writer.close_file().unwrap();
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// An abort clears SWMRRunning as a close does: the file is closed. C
+    /// leaves it at 1 (NDFileHDF5.cpp:1519-1556 clears it nowhere).
+    #[test]
+    fn an_abort_clears_swmr_running() {
+        let path = temp_path("hdf5_swmr_running_abort");
+        let mut w = Hdf5Writer::new();
+        w.set_swmr_mode(true);
+        w.set_n_extra_dims(1);
+        w.set_extra_dim_size(0, 2);
+        w.set_extra_dim_size(1, 3);
+        w.set_num_capture(6);
+        w.set_pos_running(true);
+        w.set_pos_name(0, "PosN");
+        w.set_pos_name(1, "PosX");
+        let at = |n: i32| {
+            attrs_frame(&[
+                ("PosN", NDAttrValue::Int32(n)),
+                ("PosX", NDAttrValue::Int32(0)),
+            ])
+        };
+        w.open_file(
+            &path,
+            NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+            &at(0),
+        )
+        .unwrap();
+        let last = |w: &Hdf5Writer| w.open_posts.lock().posts.last().copied();
+        assert_eq!(last(&w), Some(OpenPost::SwmrRunning(true)));
+        assert!(w.write_file(&Arc::new(at(5))).unwrap_err().is_aborted());
+        assert_eq!(last(&w), Some(OpenPost::SwmrRunning(false)));
         std::fs::remove_file(&path).ok();
     }
 
@@ -7376,7 +8018,8 @@ mod tests {
                     OpenPost::ChunkSize(1, 4),
                     OpenPost::FlushNthFrame(1),
                     OpenPost::Compression(CompressionParam::NbitOffset, want.0),
-                    OpenPost::Compression(CompressionParam::NbitPrecision, want.1)
+                    OpenPost::Compression(CompressionParam::NbitPrecision, want.1),
+                    OpenPost::SwmrRunning(false)
                 ],
                 "{dt:?} precision {precision} offset {offset}"
             );
@@ -7455,7 +8098,7 @@ mod tests {
         );
         let mut w = writer.lock();
         assert_eq!(w.cfg.compression_type, 0, "not read before the next open");
-        w.read_settings();
+        drop(w.claim());
         assert_eq!(w.cfg.compression_type, 3);
     }
 
@@ -7493,7 +8136,7 @@ mod tests {
         assert_eq!(side_valid(&out), Some(1));
         {
             let c = proc.ctrl.lock();
-            c.writer.lock().load_layout().unwrap();
+            load_layout_at_open(&mut c.writer.lock()).unwrap();
             assert_eq!(
                 c.writer.lock().layout.as_ref().unwrap().groups[0].name,
                 "inline"
@@ -7506,7 +8149,7 @@ mod tests {
         assert_eq!(side_valid(&out), Some(1));
         {
             let c = proc.ctrl.lock();
-            c.writer.lock().load_layout().unwrap();
+            load_layout_at_open(&mut c.writer.lock()).unwrap();
             assert_eq!(
                 c.writer.lock().layout.as_ref().unwrap().groups[0].name,
                 "fromfile"
@@ -7517,7 +8160,7 @@ mod tests {
         let out = write("");
         assert_eq!(side_valid(&out), Some(1));
         let c = proc.ctrl.lock();
-        c.writer.lock().load_layout().unwrap();
+        load_layout_at_open(&mut c.writer.lock()).unwrap();
         assert!(
             c.writer.lock().layout.is_some(),
             "the default layout is loaded"
@@ -7582,26 +8225,1150 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// C flushTask clears SWMRFlushNow once it has flushed (:398).
+    /// SWMRFlushNow only wakes the flush thread (NDFileHDF5.cpp:2039-2045):
+    /// the request returns while a frame write holds the writer, and the
+    /// flush runs once the writer is free.
     #[test]
-    fn a_swmr_flush_clears_the_request_as_c_flush_task_does() {
-        let (proc, base) = hdf5_port();
+    fn a_flush_request_does_not_wait_for_the_writer() {
+        let (proc, mut base) = hdf5_port();
+        int_write(&proc, &mut base, "HDF5_SWMRMode", 1);
+        let dir = tempfile::tempdir().unwrap();
+        open_capture_file(&proc, &dir.path().join("flush.h5"), 0);
+        capture_write(&proc, 0..1);
         let flush = idx(&base, "HDF5_SWMRFlushNow");
-        let updates = proc
-            .on_param_change(
-                flush,
-                &PluginParamSnapshot {
-                    enable_callbacks: true,
-                    reason: flush,
-                    addr: 0,
-                    value: ad_core_rs::plugin::runtime::ParamChangeValue::Int32(1),
-                },
+        let writer = Arc::clone(&proc.ctrl.lock().writer);
+        assert!(
+            crate::test_util::returns_while_busy(&writer, || {
+                proc.on_param_change(
+                    flush,
+                    &PluginParamSnapshot {
+                        enable_callbacks: true,
+                        reason: flush,
+                        addr: 0,
+                        value: ParamChangeValue::Int32(1),
+                    },
+                );
+            }),
+            "the flush request waited for the frame write"
+        );
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while writer.lock().swmr_cb_counter == 0 {
+            assert!(std::time::Instant::now() < deadline, "never flushed");
+            std::thread::yield_now();
+        }
+        capture_close(&proc);
+    }
+
+    /// The flush thread holds the writer only while it flushes, so dropping
+    /// the processor drops the writer, and finalizes its open file, before
+    /// the drop returns.
+    #[test]
+    fn dropping_the_processor_after_a_flush_drops_the_writer() {
+        let proc = Hdf5FileProcessor::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drop.h5");
+        {
+            let c = proc.ctrl.lock();
+            let mut w = c.writer.lock();
+            w.set_swmr_mode(true);
+            w.set_num_capture(0);
+            w.open_file(
+                &path,
+                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                &attr_frame(0),
             )
-            .param_updates;
-        assert!(updates.iter().any(|u| matches!(
-            u,
-            ParamUpdate::Int32 { reason, value: 0, .. } if *reason == flush
+            .unwrap();
+            w.write_file(&Arc::new(attr_frame(0))).unwrap();
+        }
+        proc.request_flush();
+        let writer = proc.writer.clone();
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        loop {
+            let flushed = writer
+                .upgrade()
+                .is_some_and(|w| w.lock().swmr_cb_counter > 0);
+            if flushed && writer.strong_count() == 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the flush thread kept the writer"
+            );
+            std::thread::yield_now();
+        }
+        drop(proc);
+        assert_eq!(writer.strong_count(), 0);
+        let h5 = H5File::open(&path).unwrap();
+        assert_eq!(
+            h5.dataset("entry/instrument/detector/data")
+                .unwrap()
+                .shape()
+                .unwrap(),
+            [1, 4, 4]
+        );
+    }
+
+    /// C's openFile sets SWMRRunning once SWMR mode starts (NDFileHDF5.cpp:
+    /// 333) and closeFile clears it (:1733): a Stream capture shows it from
+    /// the Capture that opens it, before any frame.
+    #[test]
+    fn swmr_running_is_set_by_the_open_and_cleared_by_the_close() {
+        use crate::test_util::{auto_save_to, publish, running, wait_saved};
+        let (handle, _rx, _jh) = running("HDF5_SWMR_RUNNING", Hdf5FileProcessor::new());
+        let port = handle.port_runtime().port_handle();
+        let reason = |name: &str| {
+            port.drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new(name, 0))
+                .unwrap()
+                .reason
+        };
+        let read = |name: &str| port.read_int32_blocking(reason(name), 0).unwrap();
+        let path = temp_path("hdf5_swmr_running");
+        auto_save_to(&handle, &path);
+        // A Single save leaves the frame a Stream capture opens on.
+        publish(&handle, &attr_frame(0));
+        wait_saved(&handle, 1);
+        for (name, value) in [
+            ("HDF5_SWMRMode", 1),
+            ("WRITE_MODE", 2),
+            ("NUM_CAPTURE", 0),
+            ("CAPTURE", 1),
+        ] {
+            port.write_int32_blocking(reason(name), 0, value).unwrap();
+        }
+        assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+        assert_eq!(read("HDF5_SWMRRunning"), 1);
+        port.write_int32_blocking(reason("CAPTURE"), 0, 0).unwrap();
+        assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+        assert_eq!(read("HDF5_SWMRRunning"), 0);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// C's flush thread clears SWMRFlushNow once it has flushed (:398); the
+    /// port's later writes and the plugin's param changes go on meanwhile.
+    #[test]
+    fn the_flush_thread_clears_swmr_flush_now_after_the_flush() {
+        use crate::test_util::{auto_save_to, publish, running, wait_saved};
+        let proc = Hdf5FileProcessor::new();
+        let writer = Arc::clone(&proc.ctrl.lock().writer);
+        let (handle, _rx, _jh) = running("HDF5_FLUSH_THREAD", proc);
+        let port = handle.port_runtime().port_handle();
+        let reason = |name: &str| {
+            port.drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new(name, 0))
+                .unwrap()
+                .reason
+        };
+        let read = |name: &str| port.read_int32_blocking(reason(name), 0).unwrap();
+        let path = temp_path("hdf5_flush_thread");
+        auto_save_to(&handle, &path);
+        // A Single save leaves the frame a Stream capture opens on.
+        publish(&handle, &attr_frame(0));
+        wait_saved(&handle, 1);
+        for (name, value) in [
+            ("HDF5_SWMRMode", 1),
+            ("WRITE_MODE", 2),
+            ("NUM_CAPTURE", 0),
+            ("CAPTURE", 1),
+        ] {
+            port.write_int32_blocking(reason(name), 0, value).unwrap();
+        }
+        publish(&handle, &attr_frame(1));
+        wait_saved(&handle, 2);
+        assert_eq!(read("HDF5_SWMRRunning"), 1);
+        let counted = read("HDF5_SWMRCbCounter");
+
+        let busy = writer.lock();
+        port.write_int32_blocking(reason("HDF5_SWMRFlushNow"), 0, 1)
+            .unwrap();
+        assert!(
+            handle.wait_params_applied(fact_budget::FACT_BUDGET),
+            "the param change waited for the writer"
+        );
+        assert_eq!(read("HDF5_SWMRFlushNow"), 1, "cleared before the flush");
+        drop(busy);
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while read("HDF5_SWMRFlushNow") != 0 {
+            assert!(std::time::Instant::now() < deadline, "never cleared");
+            std::thread::yield_now();
+        }
+        assert_eq!(read("HDF5_SWMRCbCounter"), counted + 1);
+        port.write_int32_blocking(reason("CAPTURE"), 0, 0).unwrap();
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A 4x4 UInt16 frame with uniqueId `i` and the NDAttribute `A` = `i`.
+    fn attr_frame(i: i32) -> NDArray {
+        let mut arr = NDArray::with_data(
+            vec![NDDimension::new(4), NDDimension::new(4)],
+            NDDataBuffer::from_vec::<u16>(vec![i as u16; 16]),
+        );
+        arr.unique_id = i;
+        arr.attributes.add(NDAttribute::new_static(
+            "A",
+            "frame index",
+            NDAttrSource::Driver,
+            NDAttrValue::Int32(i),
+        ));
+        arr
+    }
+
+    fn int_write(
+        proc: &Hdf5FileProcessor,
+        base: &mut asyn_rs::port::PortDriverBase,
+        name: &str,
+        v: i32,
+    ) -> WriteVerdict<i32> {
+        proc.validate_int32(
+            idx(base, name),
+            0,
+            v,
+            WriteVerdict::Accept(v),
+            &mut ad_core_rs::plugin::runtime::WritePort::new(base),
+        )
+        .verdict
+    }
+
+    fn refused(v: WriteVerdict<i32>) -> bool {
+        matches!(v, WriteVerdict::Refuse { .. })
+    }
+
+    /// The processor's writer, opened as a Capture flush or a Single write
+    /// opens it: the file base holds no Stream and the port lock is free.
+    fn open_capture_file(proc: &Hdf5FileProcessor, path: &Path, num_capture: i32) {
+        let writer = Arc::clone(&proc.ctrl.lock().writer);
+        let mut w = writer.lock();
+        w.set_num_capture(num_capture);
+        w.open_file(
+            path,
+            NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+            &attr_frame(0),
+        )
+        .unwrap();
+        assert!(!proc.ctrl.lock().file_base.is_open());
+    }
+
+    fn capture_write(proc: &Hdf5FileProcessor, frames: std::ops::Range<i32>) {
+        let writer = Arc::clone(&proc.ctrl.lock().writer);
+        for i in frames {
+            writer.lock().write_file(&Arc::new(attr_frame(i))).unwrap();
+        }
+    }
+
+    fn capture_close(proc: &Hdf5FileProcessor) {
+        let writer = Arc::clone(&proc.ctrl.lock().writer);
+        writer.lock().close_file().unwrap();
+    }
+
+    /// C refuses StoreAttr while `this->file != 0` (NDFileHDF5.cpp:1909-1914),
+    /// which holds for a Capture flush's file: every frame keeps its row.
+    #[test]
+    fn store_attributes_is_refused_while_a_capture_file_is_open() {
+        let (proc, mut base) = hdf5_port();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store_attr.h5");
+        open_capture_file(&proc, &path, 6);
+        capture_write(&proc, 0..2);
+        assert!(refused(int_write(
+            &proc,
+            &mut base,
+            "HDF5_storeAttributes",
+            0
         )));
+        capture_write(&proc, 2..4);
+        assert!(refused(int_write(
+            &proc,
+            &mut base,
+            "HDF5_storeAttributes",
+            1
+        )));
+        capture_write(&proc, 4..6);
+        capture_close(&proc);
+        let h5 = H5File::open(&path).unwrap();
+        let rows = |name: &str| -> Vec<i32> {
+            h5.dataset(&format!("entry/instrument/NDAttributes/{name}"))
+                .unwrap()
+                .read_raw()
+                .unwrap()
+        };
+        assert_eq!(rows("A"), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(rows("NDArrayUniqueId"), [0, 1, 2, 3, 4, 5]);
+    }
+
+    /// StorePerform cleared while a Capture file is written: C refuses it
+    /// and writes every timing row at close (NDFileHDF5.cpp:1666).
+    #[test]
+    fn store_performance_is_refused_while_a_capture_file_is_open() {
+        let (proc, mut base) = hdf5_port();
+        assert_eq!(
+            int_write(&proc, &mut base, "HDF5_storePerformance", 1),
+            WriteVerdict::Accept(1)
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store_perf.h5");
+        open_capture_file(&proc, &path, 4);
+        capture_write(&proc, 0..3);
+        assert!(refused(int_write(
+            &proc,
+            &mut base,
+            "HDF5_storePerformance",
+            0
+        )));
+        capture_write(&proc, 3..4);
+        capture_close(&proc);
+        let h5 = H5File::open(&path).unwrap();
+        let ts = h5
+            .dataset("entry/instrument/performance/timestamp")
+            .unwrap();
+        assert_eq!(ts.shape().unwrap(), [4, 5]);
+    }
+
+    /// C takes SWMRFlushNow for any open file (`this->file != 0`,
+    /// NDFileHDF5.cpp:2039-2045), a Capture-mode SWMR file included.
+    #[test]
+    fn swmr_flush_now_is_taken_while_a_capture_swmr_file_is_open() {
+        let (proc, mut base) = hdf5_port();
+        int_write(&proc, &mut base, "HDF5_SWMRMode", 1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swmr_flush.h5");
+        open_capture_file(&proc, &path, 4);
+        capture_write(&proc, 0..1);
+        assert_eq!(
+            int_write(&proc, &mut base, "HDF5_SWMRFlushNow", 1),
+            WriteVerdict::Accept(1)
+        );
+        capture_close(&proc);
+        assert!(refused(int_write(&proc, &mut base, "HDF5_SWMRFlushNow", 1)));
+    }
+
+    /// Every other setting C refuses on `this->file != 0` (NDFileHDF5.cpp:
+    /// 1764-2076), refused while a Capture file is open and taken once the
+    /// writer has closed it.
+    #[test]
+    fn every_file_shaping_write_waits_for_the_capture_file_to_close() {
+        let (proc, mut base) = hdf5_port();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shaping.h5");
+        let writes = [
+            ("HDF5_nExtraDims", 1),
+            ("HDF5_nColChunks", 2),
+            ("HDF5_nRowChunks", 2),
+            ("HDF5_nFramesChunks", 2),
+            ("HDF5_chunkSize2", 2),
+            ("HDF5_extraDimSizeN", 2),
+            ("HDF5_extraDimChunkN", 2),
+            ("HDF5_compressionType", COMPRESS_ZLIB),
+            ("HDF5_nbitsPrecision", 4),
+            ("HDF5_nbitsOffset", 2),
+            ("HDF5_szipNumPixels", 8),
+            ("HDF5_zCompressLevel", 3),
+            ("HDF5_zstdLevel", 5),
+        ];
+        open_capture_file(&proc, &path, 2);
+        capture_write(&proc, 0..1);
+        for (name, v) in writes {
+            assert!(refused(int_write(&proc, &mut base, name, v)), "{name}");
+        }
+        capture_close(&proc);
+        for (name, v) in writes {
+            assert_eq!(
+                int_write(&proc, &mut base, name, v),
+                WriteVerdict::Accept(v),
+                "{name}"
+            );
+        }
+    }
+
+    /// A Stream's close clears the file base's open state before the writer
+    /// closes (file_base.rs `close_stream_io`); the writer's file is open, and
+    /// the write refused, until that close has finished.
+    #[test]
+    fn a_stream_refuses_until_the_writer_has_closed_its_file() {
+        let (proc, mut base) = hdf5_port();
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = [dir.path().as_os_str().as_encoded_bytes(), b"/"].concat();
+        for (name, value) in [
+            ("FILE_PATH", &file_path[..]),
+            ("FILE_NAME", b"stream"),
+            ("FILE_TEMPLATE", b"%s%s.h5"),
+        ] {
+            proc.validate_octet(
+                idx(&base, name),
+                0,
+                value,
+                WriteVerdict::Accept(value.to_vec()),
+                &base,
+            );
+            base.set_string_param(idx(&base, name), 0, value).unwrap();
+        }
+        int_write(&proc, &mut base, "WRITE_MODE", 2);
+        int_write(&proc, &mut base, "NUM_CAPTURE", 2);
+        proc.ctrl.lock().latest_array = Some(Arc::new(attr_frame(0)));
+        assert_eq!(
+            int_write(&proc, &mut base, "CAPTURE", 1),
+            WriteVerdict::Accept(1)
+        );
+        assert!(proc.ctrl.lock().file_base.is_open());
+        // Where `close_stream_io` leaves the base while the writer's close runs.
+        proc.ctrl.lock().file_base.writer_aborted();
+        assert!(refused(int_write(
+            &proc,
+            &mut base,
+            "HDF5_storeAttributes",
+            0
+        )));
+        capture_close(&proc);
+        assert_eq!(
+            int_write(&proc, &mut base, "HDF5_storeAttributes", 0),
+            WriteVerdict::Accept(0)
+        );
+    }
+
+    /// The writer's open state ends with the file however the file ends: a
+    /// refused open, a close that fails partway, and an abort on a frame.
+    #[test]
+    fn a_failed_open_a_failed_close_and_an_abort_end_the_open_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let multi = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+
+        let mut w = Hdf5Writer::new();
+        let open = w.file_open.clone();
+        w.set_layout_filename(dir.path().join("missing.xml").to_str().unwrap());
+        assert!(
+            w.open_file(&dir.path().join("refused.h5"), multi, &attr_frame(0))
+                .is_err()
+        );
+        assert!(!open.is_held(), "refused open");
+
+        let (mut w, layout) = writer_whose_close_fails(&dir.path().join("close.h5"));
+        let open = w.file_open.clone();
+        assert!(open.is_held());
+        assert!(w.close_file().is_err());
+        assert!(!open.is_held(), "failed close");
+        std::fs::remove_file(&layout).ok();
+
+        let mut w = Hdf5Writer::new();
+        let open = w.file_open.clone();
+        w.set_pos_running(true);
+        w.open_file(&dir.path().join("abort.h5"), multi, &attr_frame(0))
+            .unwrap();
+        assert!(open.is_held());
+        let aborted = w.write_file(&Arc::new(attr_frame(1)));
+        assert!(matches!(aborted, Err(ADError::Aborted(_))), "{aborted:?}");
+        assert!(!open.is_held(), "abort");
+    }
+
+    /// The settings store as a write the open did not see leaves it: what a
+    /// Stream close or a port write racing the claim would hand the writer.
+    fn store_write(w: &Hdf5Writer, f: impl FnOnce(&mut Hdf5Settings)) {
+        w.settings().update(f);
+    }
+
+    /// A SWMR file closed with no frame reads the fill its dataset was
+    /// created with; C uses FillValue only at open (NDFileHDF5.cpp:3491-3495).
+    #[test]
+    fn a_frameless_swmr_file_pads_with_the_fill_it_opened_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fill.h5");
+        let mut w = Hdf5Writer::new();
+        w.set_swmr_mode(true);
+        w.set_fill_value(5.0);
+        w.set_num_capture(0);
+        w.open_file(
+            &path,
+            NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+            &attr_frame(0),
+        )
+        .unwrap();
+        store_write(&w, |s| s.set_fill_value(9.0));
+        w.close_file().unwrap();
+        let h5 = H5File::open(&path).unwrap();
+        let data: Vec<u16> = h5
+            .dataset("entry/instrument/detector/data")
+            .unwrap()
+            .read_raw()
+            .unwrap();
+        assert_eq!(data, [5; 16]);
+    }
+
+    /// StoreAttr and StorePerform are the open's: a frame and the close use
+    /// them, not a value written since.
+    #[test]
+    fn frames_and_the_close_store_what_the_open_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("open_settings.h5");
+        let mut w = Hdf5Writer::new();
+        w.set_store_attributes(true);
+        w.set_store_performance(true);
+        w.set_num_capture(4);
+        w.open_file(
+            &path,
+            NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+            &attr_frame(0),
+        )
+        .unwrap();
+        for i in 0..2 {
+            w.write_file(&Arc::new(attr_frame(i))).unwrap();
+        }
+        store_write(&w, |s| {
+            s.set_store_attributes(false);
+            s.set_store_performance(false);
+        });
+        for i in 2..4 {
+            w.write_file(&Arc::new(attr_frame(i))).unwrap();
+        }
+        w.close_file().unwrap();
+        let h5 = H5File::open(&path).unwrap();
+        let a: Vec<i32> = h5
+            .dataset("entry/instrument/NDAttributes/A")
+            .unwrap()
+            .read_raw()
+            .unwrap();
+        assert_eq!(a, [0, 1, 2, 3]);
+        let ts = h5
+            .dataset("entry/instrument/performance/timestamp")
+            .unwrap();
+        assert_eq!(ts.shape().unwrap(), [4, 5]);
+    }
+
+    /// HDF5_dimAttDatasets is fixed at open, as nExtraDims and posRunning
+    /// are: the attribute rows follow the detector dataset the open chose.
+    /// C reads it again per frame (NDFileHDF5.cpp:1393) and misaligns rows;
+    /// not copied.
+    #[test]
+    fn dim_att_datasets_is_fixed_at_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let xml = dir.path().join("dest.xml");
+        std::fs::write(
+            &xml,
+            r#"<hdf5_layout>
+              <global name="detector_data_destination" ndattribute="dest"/>
+              <group name="entry">
+                <dataset name="data1" source="detector" det_default="true"/>
+                <dataset name="data2" source="detector"/>
+                <group name="NDAttributes" ndattr_default="true"/>
+              </group>
+            </hdf5_layout>"#,
+        )
+        .unwrap();
+        let mk = |v: f64, dest: &str| {
+            let mut arr = NDArray::new(vec![NDDimension::new(4)], NDDataType::UInt8);
+            for (name, value) in [
+                ("AcqT", NDAttrValue::Float64(v)),
+                ("dest", NDAttrValue::String(dest.into())),
+            ] {
+                arr.attributes.add(NDAttribute::new_static(
+                    name,
+                    "",
+                    NDAttrSource::Driver,
+                    value,
+                ));
+            }
+            arr
+        };
+        for (at_open, want) in [(true, vec![1.0, 3.0]), (false, vec![1.0, 2.0, 3.0])] {
+            let path = dir.path().join(format!("dimatt_{at_open}.h5"));
+            let mut w = Hdf5Writer::new();
+            w.set_num_capture(3);
+            w.set_dim_att_datasets(at_open);
+            w.set_layout_filename(xml.to_str().unwrap());
+            w.open_file(
+                &path,
+                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                &mk(0.5, ""),
+            )
+            .unwrap();
+            w.write_file(&Arc::new(mk(1.0, ""))).unwrap();
+            store_write(&w, |s| s.set_dim_att_datasets(!at_open));
+            w.write_file(&Arc::new(mk(2.0, "/entry/data2"))).unwrap();
+            w.write_file(&Arc::new(mk(3.0, ""))).unwrap();
+            w.close_file().unwrap();
+            let h5 = H5File::open(&path).unwrap();
+            let acq: Vec<f64> = h5
+                .dataset("entry/NDAttributes/AcqT")
+                .unwrap()
+                .read_raw()
+                .unwrap();
+            assert_eq!(acq, want, "dimAttDatasets {at_open} at open");
+        }
+    }
+
+    /// A multi-frame file takes at least one frame per chunk, as C's
+    /// configureDims clamps nFramesChunks (NDFileHDF5.cpp:3266-3274).
+    #[test]
+    fn n_frames_chunks_zero_chunks_one_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chunk0.h5");
+        let mut w = Hdf5Writer::new();
+        w.set_n_frames_chunks(0);
+        w.set_num_capture(2);
+        w.open_file(
+            &path,
+            NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+            &attr_frame(0),
+        )
+        .unwrap();
+        w.write_file(&Arc::new(attr_frame(0))).unwrap();
+        w.close_file().unwrap();
+        let h5 = H5File::open(&path).unwrap();
+        let ds = h5.dataset("entry/instrument/detector/data").unwrap();
+        assert_eq!(ds.chunk_dims(), Some(vec![1, 4, 4]));
+    }
+
+    /// A setting written while an open runs does not reach that file: C
+    /// reads the chunk and compression groups once each (NDFileHDF5.cpp:
+    /// 3246-3283, :3316-3346). The layout file is a FIFO, so the write lands
+    /// inside `load_layout`, ahead of the NBIT readback in
+    /// `configure_compression`; read there, nFramesChunks 0 made a 0 chunk
+    /// rust-hdf5 refuses, and the open failed.
+    #[cfg(unix)]
+    #[test]
+    fn a_setting_written_during_the_open_does_not_reach_its_file() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::AtomicUsize;
+        // verify_layout reads the file twice, load_layout once.
+        const READS: usize = 3;
+        let dir = tempfile::tempdir().unwrap();
+        // One FIFO per read, so a read's writer never meets an earlier read's
+        // reader; the layout name is a symlink moved on to the next FIFO once
+        // a reader has opened the current one.
+        let fifos: Vec<PathBuf> = (0..READS)
+            .map(|i| {
+                let fifo = dir.path().join(format!("layout{i}.xml"));
+                let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+                // SAFETY: a NUL-terminated path in a directory this test owns.
+                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+                fifo
+            })
+            .collect();
+        let spec = dir.path().join("layout.xml");
+        let point_at = |fifo: &Path| {
+            let next = dir.path().join("layout.next");
+            std::os::unix::fs::symlink(fifo, &next).unwrap();
+            std::fs::rename(&next, &spec).unwrap();
+        };
+        point_at(&fifos[0]);
+        let mut w = Hdf5Writer::new();
+        w.set_layout_filename(spec.to_str().unwrap());
+        w.set_compression_type(COMPRESS_NBIT);
+        w.set_nbit_precision(12);
+        w.set_n_frames_chunks(2);
+        w.set_num_capture(4);
+        let store = w.settings();
+        let xml = br#"<hdf5_layout><group name="entry"><dataset name="data" source="detector" det_default="true"/></group></hdf5_layout>"#;
+        let fed = AtomicUsize::new(0);
+        let path = dir.path().join("mid_open.h5");
+        let opened = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for (read, fifo) in fifos.iter().enumerate() {
+                    // Opening a FIFO to write waits for its reader.
+                    let mut f = std::fs::OpenOptions::new().write(true).open(fifo).unwrap();
+                    fed.fetch_add(1, Ordering::SeqCst);
+                    match fifos.get(read + 1) {
+                        Some(next) => point_at(next),
+                        None => store.update(|s| s.set_n_frames_chunks(0)),
+                    }
+                    f.write_all(xml).unwrap();
+                    drop(f);
+                }
+            });
+            let opened = w.open_file(
+                &path,
+                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                &attr_frame(0),
+            );
+            // An open that read fewer times leaves the feeder waiting.
+            while fed.load(Ordering::SeqCst) < READS {
+                std::fs::File::open(&spec)
+                    .unwrap()
+                    .read_to_end(&mut Vec::new())
+                    .unwrap();
+            }
+            opened
+        });
+        opened.unwrap();
+        w.write_file(&Arc::new(attr_frame(0))).unwrap();
+        w.close_file().unwrap();
+        let h5 = H5File::open(&path).unwrap();
+        let ds = h5.dataset("entry/data").unwrap();
+        assert_eq!(ds.chunk_dims(), Some(vec![2, 4, 4]));
+    }
+
+    /// C's configureDims reads flushNthFrame and raises it to nFramesChunks
+    /// under the port lock (NDFileHDF5.cpp:3278-3284), so a FlushNthFrame
+    /// written during the open stands. The write lands after the claim's
+    /// copy, in verify_layout's second read of a FIFO layout.
+    #[cfg(unix)]
+    #[test]
+    fn flush_nth_frame_written_during_the_open_is_kept() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const READS: usize = 3;
+        let dir = tempfile::tempdir().unwrap();
+        let fifos: Vec<PathBuf> = (0..READS)
+            .map(|i| {
+                let fifo = dir.path().join(format!("layout{i}.xml"));
+                let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+                // SAFETY: `c` is a NUL-terminated path live across the call.
+                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+                fifo
+            })
+            .collect();
+        let spec = dir.path().join("layout.xml");
+        let point_at = |fifo: &Path| {
+            let next = dir.path().join("layout.next");
+            std::os::unix::fs::symlink(fifo, &next).unwrap();
+            std::fs::rename(&next, &spec).unwrap();
+        };
+        point_at(&fifos[0]);
+        let mut w = Hdf5Writer::new();
+        w.set_layout_filename(spec.to_str().unwrap());
+        w.set_n_frames_chunks(2);
+        w.set_flush_nth_frame(0);
+        w.set_num_capture(4);
+        let store = w.settings();
+        let xml = br#"<hdf5_layout><group name="entry"><dataset name="data" source="detector" det_default="true"/></group></hdf5_layout>"#;
+        let fed = AtomicUsize::new(0);
+        let path = dir.path().join("flush_mid_open.h5");
+        let opened = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for (read, fifo) in fifos.iter().enumerate() {
+                    let mut f = std::fs::OpenOptions::new().write(true).open(fifo).unwrap();
+                    fed.fetch_add(1, Ordering::SeqCst);
+                    if read == 1 {
+                        store.update(|s| s.set_flush_nth_frame(10));
+                    }
+                    if let Some(next) = fifos.get(read + 1) {
+                        point_at(next);
+                    }
+                    f.write_all(xml).unwrap();
+                    drop(f);
+                }
+            });
+            let opened = w.open_file(
+                &path,
+                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                &attr_frame(0),
+            );
+            while fed.load(Ordering::SeqCst) < READS {
+                std::fs::File::open(&spec)
+                    .unwrap()
+                    .read_to_end(&mut Vec::new())
+                    .unwrap();
+            }
+            opened
+        });
+        opened.unwrap();
+        assert_eq!(w.settings().get(|s| s.flush_nth_frame), 10);
+        assert!(
+            !w.open_posts
+                .lock()
+                .posts
+                .iter()
+                .any(|p| matches!(p, OpenPost::FlushNthFrame(_)))
+        );
+        w.close_file().unwrap();
+    }
+
+    /// A four-element UInt8 frame carrying `attrs`.
+    fn attrs_frame(attrs: &[(&str, NDAttrValue)]) -> NDArray {
+        let mut arr = NDArray::new(vec![NDDimension::new(4)], NDDataType::UInt8);
+        for (n, v) in attrs {
+            arr.attributes.add(NDAttribute::new_static(
+                *n,
+                "",
+                NDAttrSource::Driver,
+                v.clone(),
+            ));
+        }
+        arr
+    }
+
+    /// The lines the writer printed since the last call.
+    fn printed(w: &Hdf5Writer) -> Vec<(TraceMask, String)> {
+        std::mem::take(&mut w.open_posts.lock().lines)
+    }
+
+    /// Opens a capture file on `layout` (none: the default) with `frame`,
+    /// writes it twice and closes, each step succeeding.
+    fn capture_twice(path: &Path, layout: Option<&Path>, swmr: bool, frame: NDArray) -> Hdf5Writer {
+        let mut w = Hdf5Writer::new();
+        w.set_num_capture(0);
+        w.set_swmr_mode(swmr);
+        w.set_store_attributes(true);
+        w.set_store_performance(true);
+        if let Some(layout) = layout {
+            w.set_layout_filename(layout.to_str().unwrap());
+        }
+        w.open_file(
+            path,
+            NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+            &frame,
+        )
+        .unwrap();
+        let frame = Arc::new(frame);
+        w.write_file(&frame).unwrap();
+        w.write_file(&frame).unwrap();
+        w.close_file().unwrap();
+        w
+    }
+
+    /// C's createHardLinks prints a link it cannot make and goes on
+    /// (NDFileHDF5.cpp:739-742): the open and the close keep every other
+    /// object, the element attributes included.
+    #[test]
+    fn a_hardlink_to_a_missing_object_is_printed_and_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let xml = dir.path().join("layout.xml");
+        std::fs::write(
+            &xml,
+            r#"<hdf5_layout>
+              <group name="entry">
+                <attribute name="GainAtOpen" source="ndattribute" ndattribute="Gain" when="OnFileOpen"/>
+                <attribute name="GainAtClose" source="ndattribute" ndattribute="Gain" when="OnFileClose"/>
+                <group name="data">
+                  <dataset name="data" source="detector" det_default="true"/>
+                  <hardlink name="I0" target="/entry/NDAttributes/I0"/>
+                </group>
+                <group name="NDAttributes" ndattr_default="true"/>
+              </group>
+            </hdf5_layout>"#,
+        )
+        .unwrap();
+        for swmr in [false, true] {
+            let path = dir.path().join(format!("link_{swmr}.h5"));
+            let frame = attrs_frame(&[("Gain", NDAttrValue::Int32(7))]);
+            let w = capture_twice(&path, Some(&xml), swmr, frame);
+            assert_eq!(
+                printed(&w),
+                [(
+                    TraceMask::ERROR,
+                    "NDFileHDF5::createHardLinks error creating hard link from: \
+                     /entry/NDAttributes/I0 to /entry/data/I0\n"
+                        .to_owned()
+                )],
+                "swmr={swmr}"
+            );
+            let h5 = H5File::open(&path).unwrap();
+            assert_eq!(
+                h5.dataset("entry/data/data").unwrap().shape().unwrap(),
+                [2, 4],
+                "swmr={swmr}"
+            );
+            assert!(h5.dataset("entry/data/I0").is_err(), "swmr={swmr}");
+            let mut attrs = h5
+                .root_group()
+                .group("entry")
+                .unwrap()
+                .attr_names()
+                .unwrap();
+            attrs.sort();
+            assert_eq!(attrs, ["GainAtClose", "GainAtOpen"], "swmr={swmr}");
+        }
+    }
+
+    /// A constant dataset C cannot make prints writeH5dset*'s ERROR line,
+    /// then createTree's WARNING, and the open goes on to the next
+    /// (NDFileHDF5.cpp:826-1000, :678-685).
+    #[test]
+    fn a_constant_dataset_that_cannot_be_made_is_printed_and_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let xml = dir.path().join("layout.xml");
+        std::fs::write(
+            &xml,
+            r#"<hdf5_layout>
+              <group name="entry">
+                <dataset name="data" source="detector" det_default="true"/>
+                <dataset name="no/group" source="constant" value="1" type="int"/>
+                <dataset name="no/float" source="constant" value="1.5" type="float"/>
+                <dataset name="no/text" source="constant" value="a" type="string"/>
+                <dataset name="kept" source="constant" value="2" type="int"/>
+              </group>
+            </hdf5_layout>"#,
+        )
+        .unwrap();
+        let left_out = |function: &str, what: &str, name: &str| {
+            [
+                (
+                    TraceMask::ERROR,
+                    format!("NDFileHDF5::{function} unable to create {what}: {name}\n"),
+                ),
+                (
+                    TraceMask::WARNING,
+                    format!(
+                        "NDFileHDF5::createTree Failed to create dataset: {name}. Continuing to next.\n"
+                    ),
+                ),
+            ]
+        };
+        for swmr in [false, true] {
+            let path = dir.path().join(format!("const_{swmr}.h5"));
+            let w = capture_twice(&path, Some(&xml), swmr, attrs_frame(&[]));
+            let mut want: Vec<_> = left_out("writeH5dsetFloat64", "dataset", "no/float").into();
+            want.extend(left_out("writeH5dsetInt32", "dataset", "no/group"));
+            want.extend(left_out("writeH5dsetStr", "constant dataset", "no/text"));
+            assert_eq!(printed(&w), want, "swmr={swmr}");
+            let h5 = H5File::open(&path).unwrap();
+            let kept: Vec<i32> = h5.dataset("entry/kept").unwrap().read_raw().unwrap();
+            assert_eq!(kept, [2], "swmr={swmr}");
+            assert!(h5.dataset("entry/no/group").is_err(), "swmr={swmr}");
+        }
+    }
+
+    /// With no default attribute group C warns and makes no performance
+    /// dataset (NDFileHDF5.cpp:2624-2632).
+    #[test]
+    fn no_default_attribute_group_warns_and_makes_no_performance_dataset() {
+        let dir = tempfile::tempdir().unwrap();
+        let xml = dir.path().join("layout.xml");
+        std::fs::write(
+            &xml,
+            r#"<hdf5_layout auto_ndattr_default="false"><group name="entry">
+              <dataset name="data" source="detector" det_default="true"/>
+            </group></hdf5_layout>"#,
+        )
+        .unwrap();
+        for swmr in [false, true] {
+            let path = dir.path().join(format!("noperf_{swmr}.h5"));
+            let w = capture_twice(&path, Some(&xml), swmr, attrs_frame(&[]));
+            assert_eq!(
+                printed(&w),
+                [(
+                    TraceMask::WARNING,
+                    "NDFileHDF5::writePerformanceDataset No default attribute group defined.\n"
+                        .to_owned()
+                )],
+                "swmr={swmr}"
+            );
+            let h5 = H5File::open(&path).unwrap();
+            let names = h5.dataset_names().unwrap();
+            assert!(
+                !names.iter().any(|n| n.ends_with("timestamp")),
+                "swmr={swmr} {names:?}"
+            );
+        }
+    }
+
+    /// An abort keeps what C's file holds at that point: the element
+    /// attributes C writes at open (NDFileHDF5.cpp:303), on a group and on an
+    /// attribute dataset, and the one fill element of an attribute dataset
+    /// never written (NDFileHDF5AttributeDataset.cpp:251-255).
+    #[test]
+    fn an_aborted_file_keeps_what_the_open_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let xml = dir.path().join("layout.xml");
+        std::fs::write(
+            &xml,
+            r#"<hdf5_layout>
+              <group name="entry">
+                <attribute name="GainAtOpen" source="ndattribute" ndattribute="Gain" when="OnFileOpen"/>
+                <attribute name="GainAtClose" source="ndattribute" ndattribute="Gain" when="OnFileClose"/>
+                <dataset name="data" source="detector" det_default="true"/>
+                <group name="NDAttributes" ndattr_default="true">
+                  <dataset name="GainEnd" source="ndattribute" ndattribute="GainE" when="OnFileClose">
+                    <attribute name="AtOpen" source="ndattribute" ndattribute="Gain" when="OnFileOpen"/>
+                  </dataset>
+                </group>
+              </group>
+            </hdf5_layout>"#,
+        )
+        .unwrap();
+        for swmr in [false, true] {
+            let path = dir.path().join(format!("abort_{swmr}.h5"));
+            let mut w = Hdf5Writer::new();
+            w.set_swmr_mode(swmr);
+            w.set_store_attributes(true);
+            w.set_layout_filename(xml.to_str().unwrap());
+            w.set_n_extra_dims(1);
+            w.set_extra_dim_size(0, 2);
+            w.set_extra_dim_size(1, 3);
+            w.set_num_capture(6);
+            w.set_pos_running(true);
+            w.set_pos_name(0, "PosN");
+            w.set_pos_name(1, "PosX");
+            let at = |n: i32| {
+                attrs_frame(&[
+                    ("Gain", NDAttrValue::Int32(7)),
+                    ("GainE", NDAttrValue::Int32(8)),
+                    ("PosN", NDAttrValue::Int32(n)),
+                    ("PosX", NDAttrValue::Int32(0)),
+                ])
+            };
+            w.open_file(
+                &path,
+                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                &at(0),
+            )
+            .unwrap();
+            w.write_file(&Arc::new(at(0))).unwrap();
+            let e = w.write_file(&Arc::new(at(5))).unwrap_err();
+            assert!(e.is_aborted(), "swmr={swmr}");
+            let h5 = H5File::open(&path).unwrap();
+            let entry = h5.root_group().group("entry").unwrap();
+            assert_eq!(entry.attr_names().unwrap(), ["GainAtOpen"], "swmr={swmr}");
+            let end = h5.dataset("entry/NDAttributes/GainEnd").unwrap();
+            assert_eq!(end.read_raw::<i32>().unwrap(), [0], "swmr={swmr}");
+            assert_eq!(
+                end.attr("AtOpen").unwrap().read_numeric::<i32>().unwrap(),
+                7,
+                "swmr={swmr}"
+            );
+        }
+    }
+
+    /// A frame refused before its write (a non-string destination, C
+    /// NDFileHDF5.cpp:1467-1473) has merged its values into `pFileAttributes`
+    /// already (:1437); C's OnFileClose element attribute and OnFileClose
+    /// dataset both read them at the close (:1661-1663).
+    fn assert_on_file_close_agrees_after_a_refused_frame(swmr: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let xml = dir.path().join("layout.xml");
+        std::fs::write(
+            &xml,
+            r#"<hdf5_layout>
+              <global name="detector_data_destination" ndattribute="dest"/>
+              <group name="entry">
+                <attribute name="GainAtClose" source="ndattribute" ndattribute="Gain" when="OnFileClose"/>
+                <dataset name="data" source="detector" det_default="true"/>
+                <group name="NDAttributes" ndattr_default="true">
+                  <dataset name="GainEnd" source="ndattribute" ndattribute="Gain" when="OnFileClose"/>
+                </group>
+              </group>
+            </hdf5_layout>"#,
+        )
+        .unwrap();
+        let path = dir.path().join(format!("refused_{swmr}.h5"));
+        let mut w = Hdf5Writer::new();
+        w.set_num_capture(0);
+        w.set_swmr_mode(swmr);
+        w.set_store_attributes(true);
+        w.set_layout_filename(xml.to_str().unwrap());
+        let ok = attrs_frame(&[("Gain", NDAttrValue::Int32(1))]);
+        let bad = attrs_frame(&[
+            ("Gain", NDAttrValue::Int32(2)),
+            ("dest", NDAttrValue::Int32(0)),
+        ]);
+        w.open_file(&path, NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE, &ok)
+            .unwrap();
+        w.write_file(&Arc::new(ok)).unwrap();
+        assert!(w.write_file(&Arc::new(bad)).is_err(), "swmr={swmr}");
+        w.close_file().unwrap();
+        let h5 = H5File::open(&path).unwrap();
+        assert_eq!(
+            h5.dataset("entry/data").unwrap().shape().unwrap(),
+            [1, 4],
+            "swmr={swmr}"
+        );
+        let entry = h5.root_group().group("entry").unwrap();
+        let attr = entry
+            .attr("GainAtClose")
+            .unwrap()
+            .read_numeric::<i32>()
+            .unwrap();
+        let ds: Vec<i32> = h5
+            .dataset("entry/NDAttributes/GainEnd")
+            .unwrap()
+            .read_raw()
+            .unwrap();
+        assert_eq!((attr, ds), (2, vec![2]), "swmr={swmr}");
+    }
+
+    #[test]
+    fn on_file_close_attributes_agree_after_a_refused_frame() {
+        assert_on_file_close_agrees_after_a_refused_frame(false);
+    }
+
+    /// C checks every frame's destination, SWMR or not (NDFileHDF5.cpp:
+    /// 1449-1474).
+    #[test]
+    fn swmr_refuses_a_frame_whose_destination_is_not_a_string() {
+        assert_on_file_close_agrees_after_a_refused_frame(true);
+    }
+
+    /// An attribute dataset C's H5Dcreate2 refuses leaves only itself out
+    /// (NDFileHDF5.cpp:2799-2827): a name taken by another NDAttribute's
+    /// dataset, and a name no group holds.
+    #[test]
+    fn an_attribute_dataset_that_cannot_be_made_is_printed_and_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let xml = dir.path().join("layout.xml");
+        std::fs::write(
+            &xml,
+            r#"<hdf5_layout>
+              <group name="entry">
+                <dataset name="data" source="detector" det_default="true"/>
+                <group name="NDAttributes" ndattr_default="true">
+                  <dataset name="Temp" source="ndattribute" ndattribute="TempPV"/>
+                </group>
+              </group>
+            </hdf5_layout>"#,
+        )
+        .unwrap();
+        let cases = [
+            (
+                "collision",
+                Some(&xml),
+                "entry/NDAttributes",
+                vec![
+                    ("Temp", NDAttrValue::Float64(1.5)),
+                    ("TempPV", NDAttrValue::Float64(2.5)),
+                    ("Zzz", NDAttrValue::Float64(9.0)),
+                ],
+                "entry/NDAttributes/Temp",
+            ),
+            (
+                "slash",
+                None,
+                "entry/instrument/NDAttributes",
+                vec![
+                    ("a/b", NDAttrValue::Float64(1.5)),
+                    ("Zzz", NDAttrValue::Float64(9.0)),
+                ],
+                "entry/instrument/NDAttributes/a/b",
+            ),
+        ];
+        for (case, layout, group, attrs, refused) in cases {
+            for swmr in [false, true] {
+                let path = dir.path().join(format!("{case}_{swmr}.h5"));
+                let w = capture_twice(
+                    &path,
+                    layout.map(|p| p.as_path()),
+                    swmr,
+                    attrs_frame(&attrs),
+                );
+                let lines = printed(&w);
+                assert_eq!(lines.len(), 1, "{case} swmr={swmr}: {lines:?}");
+                assert_eq!(lines[0].0, TraceMask::WARNING, "{case} swmr={swmr}");
+                assert!(
+                    lines[0].1.starts_with(&format!(
+                        "NDFileHDF5::createAttributeDataset unable to create dataset: /{refused}"
+                    )),
+                    "{case} swmr={swmr}: {lines:?}"
+                );
+                let h5 = H5File::open(&path).unwrap();
+                let read = |name: &str| -> Vec<f64> {
+                    h5.dataset(&format!("{group}/{name}"))
+                        .unwrap_or_else(|e| panic!("{case} swmr={swmr} {name}: {e}"))
+                        .read_raw()
+                        .unwrap()
+                };
+                assert_eq!(read("Zzz"), [9.0, 9.0], "{case} swmr={swmr}");
+                if case == "collision" {
+                    assert_eq!(read("Temp"), [1.5, 1.5], "{case} swmr={swmr}");
+                }
+                let ids: Vec<i32> = h5
+                    .dataset(&format!("{group}/NDArrayUniqueId"))
+                    .unwrap()
+                    .read_raw()
+                    .unwrap();
+                assert_eq!(ids.len(), 2, "{case} swmr={swmr}");
+                assert!(
+                    h5.dataset_names()
+                        .unwrap()
+                        .iter()
+                        .any(|n| n.ends_with("timestamp")),
+                    "{case} swmr={swmr}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -8767,12 +10534,15 @@ mod tests {
                 } else {
                     &["dnosrc"]
                 };
-                let expected: Vec<String> = expected
+                let expected: Vec<_> = expected
                     .iter()
                     .map(|n| {
-                        format!(
-                            "NDFileHDF5::writeHdfAttributes unknown type: \
-                             unable to create attribute: {n}\n"
+                        (
+                            TraceMask::ERROR,
+                            format!(
+                                "NDFileHDF5::writeHdfAttributes unknown type: \
+                                 unable to create attribute: {n}\n"
+                            ),
                         )
                     })
                     .collect();
@@ -8810,11 +10580,11 @@ mod tests {
         }
     }
 
-    /// C refuses a layout without a detector dataset once `createTree` has
-    /// built the rest, and that tree stays in the file (NDFileHDF5.cpp:463-491,
-    /// C oracle). A root detector dataset counts for none.
+    /// C refuses a layout without a detector dataset (NDFileHDF5.cpp:471-491)
+    /// once `createTree` has built the rest into the file it keeps; rs refuses
+    /// it before the file exists. A root detector dataset counts for none.
     #[test]
-    fn a_layout_without_a_detector_dataset_refuses_the_open_after_the_tree() {
+    fn a_layout_without_a_detector_dataset_refuses_the_open_before_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let layouts = [
             r#"<hdf5_layout><group name="entry">
@@ -8854,42 +10624,875 @@ mod tests {
                     .open_file(&path, NDFileOpenMode::WRITE, &arr)
                     .unwrap_err();
                 assert_eq!(err.lines(), refusal, "layout {i} swmr={swmr}");
-                let unknown: &[&str] = if i == 0 {
-                    &[
-                        "NDFileHDF5::writeHdfAttributes unknown type: unable to create attribute: nosrc\n",
-                    ]
-                } else {
-                    &[]
-                };
-                assert_eq!(
-                    writer.open_posts.lock().lines,
-                    unknown,
+                assert!(
+                    writer.open_posts.lock().lines.is_empty(),
                     "layout {i} swmr={swmr}"
                 );
                 assert!(writer.handle.is_none(), "layout {i} swmr={swmr}");
-                let h5 = H5File::open(&path).unwrap();
-                assert_eq!(
-                    h5.dataset("entry/c").unwrap().read_raw::<i32>().unwrap(),
-                    vec![2],
-                    "layout {i} swmr={swmr}"
+                assert!(!path.exists(), "layout {i} swmr={swmr}");
+            }
+        }
+    }
+
+    /// An open refused by rs's plan (a frame chunk deeper than NumCapture),
+    /// by its layout (well formed, so verified, but no layout), or for what
+    /// rust-hdf5 refuses after the file exists (the chunk's geometry, its
+    /// index's grid, the extent, SZIP's parameters, a layout's names) leaves
+    /// no file and says why. C keeps the file, and the next capture crashes.
+    fn assert_a_refused_open_leaves_no_file(swmr: bool) {
+        type Configure<'a> = &'a dyn Fn(&mut Hdf5Writer);
+        let dir = tempfile::tempdir().unwrap();
+        let frames = |n: usize| {
+            move |w: &mut Hdf5Writer| {
+                w.set_num_capture(0);
+                w.set_n_frames_chunks(n);
+            }
+        };
+        let extra = |size: usize| {
+            move |w: &mut Hdf5Writer| {
+                w.set_n_extra_dims(1);
+                for i in 0..2 {
+                    w.set_extra_dim_size(i, size);
+                    w.set_extra_dim_chunk(i, 1);
+                }
+            }
+        };
+        let layout = |xml: &'static str| move |w: &mut Hdf5Writer| w.set_layout_filename(xml);
+        let square = (vec![4, 4], NDDataType::UInt16);
+        let cases: [(&str, Configure, (Vec<usize>, NDDataType), [&str; 2]); 14] = [
+            (
+                "chunk",
+                &|w| {
+                    w.set_num_capture(1);
+                    w.set_n_frames_chunks(2);
+                },
+                square.clone(),
+                ["chunk dimension 0 is 2 but the maximum dimension size is 1"; 2],
+            ),
+            (
+                "layout",
+                &layout(r#"<?xml version="1.0"?><notalayout/>"#),
+                square.clone(),
+                [""; 2],
+            ),
+            (
+                "szip",
+                &|w| {
+                    w.set_compression_type(COMPRESS_SZIP);
+                    w.set_szip_num_pixels(8);
+                    w.set_n_extra_dims(1);
+                    w.set_extra_dim_size(0, 2);
+                    w.set_extra_dim_size(1, 2);
+                    w.set_chunk_size_auto(false);
+                    w.set_n_row_chunks(1);
+                    w.set_n_col_chunks(4);
+                },
+                square.clone(),
+                ["pixels per block"; 2],
+            ),
+            (
+                "szip scanline",
+                &|w| {
+                    w.set_compression_type(COMPRESS_SZIP);
+                    w.set_szip_num_pixels(1 << 25);
+                },
+                (vec![1 << 25], NDDataType::UInt8),
+                ["4294967296 does not fit a parameter"; 2],
+            ),
+            (
+                "chunk dimension",
+                &frames((1 << 32) + 1),
+                square.clone(),
+                ["all chunk dimensions must be less than 2^32"; 2],
+            ),
+            (
+                "chunk elements",
+                &frames(1 << 28),
+                square.clone(),
+                ["number of elements in chunk must be < 4GB"; 2],
+            ),
+            (
+                "chunk bytes",
+                &frames(1 << 27),
+                square.clone(),
+                ["chunk size must be < 4GB"; 2],
+            ),
+            (
+                "chunk byte count",
+                &frames(usize::MAX),
+                square.clone(),
+                ["bytes overflows u64"; 2],
+            ),
+            (
+                "blosc chunk byte count",
+                &|w| {
+                    frames(usize::MAX)(w);
+                    w.set_compression_type(COMPRESS_BLOSC);
+                },
+                square.clone(),
+                ["bytes overflows u64"; 2],
+            ),
+            (
+                "chunk grid",
+                &extra(1 << 62),
+                square.clone(),
+                ["chunk grid"; 2],
+            ),
+            (
+                "extent",
+                &extra(1 << 63),
+                square.clone(),
+                ["2^63 or more", "chunk grid"],
+            ),
+            (
+                "group name",
+                &layout(
+                    r#"<?xml version="1.0"?><hdf5_layout><group name="a/b"><dataset name="data" source="detector"/></group></hdf5_layout>"#,
+                ),
+                square.clone(),
+                ["group '/a' does not exist"; 2],
+            ),
+            (
+                "dataset name",
+                &layout(
+                    r#"<?xml version="1.0"?><hdf5_layout><group name="entry"><dataset name="." source="detector"/></group></hdf5_layout>"#,
+                ),
+                square.clone(),
+                ["names no link"; 2],
+            ),
+            (
+                "constant's name",
+                &layout(
+                    r#"<?xml version="1.0"?><hdf5_layout><group name="entry"><dataset name="x" source="constant" value="1" type="int"/><dataset name="data" source="detector"/></group><group name="entry/x"/></hdf5_layout>"#,
+                ),
+                square,
+                ["'entry/x' already exists"; 2],
+            ),
+        ];
+        for (name, configure, (dims, data_type), why) in cases {
+            let path = dir.path().join(format!("{name}.h5"));
+            let mut w = Hdf5Writer::new();
+            w.set_swmr_mode(swmr);
+            configure(&mut w);
+            let err = w
+                .open_file(
+                    &path,
+                    NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                    &NDArray::new(dims.into_iter().map(NDDimension::new).collect(), data_type),
+                )
+                .unwrap_err();
+            let why = why[usize::from(swmr)];
+            assert!(err.to_string().contains(why), "{name} swmr={swmr}: {err}");
+            assert!(w.handle.is_none(), "{name} swmr={swmr}");
+            assert!(!path.exists(), "{name} swmr={swmr}");
+        }
+    }
+
+    /// `plan_open` refuses what rust-hdf5 would refuse after the create, and
+    /// nothing else: run with those refusals left to rust-hdf5, an open is
+    /// refused exactly when it is refused before the create, which leaves no
+    /// file. The settings reach each of them on either path: a chunk past
+    /// each geometry limit, a fixed index's grid past 64 bits, an extent of
+    /// 2^63, SZIP's block and scanline, and odd names in each place either
+    /// path creates one, a constant dataset's included.
+    #[test]
+    fn plan_open_refuses_what_rust_hdf5_refuses() {
+        type Configure = Box<dyn Fn(&mut Hdf5Writer)>;
+        let square = || vec![4, 4];
+        let mut cases: Vec<(String, Configure, Vec<usize>, NDDataType)> = Vec::new();
+        let mut single = Vec::new();
+        let schemes: [(&str, fn(&mut Hdf5Writer)); 3] = [
+            ("none", |_| {}),
+            ("szip", |w| {
+                w.set_compression_type(COMPRESS_SZIP);
+                w.set_szip_num_pixels(8);
+            }),
+            ("nbit", |w| {
+                w.set_compression_type(COMPRESS_NBIT);
+                w.set_nbit_precision(12);
+                w.set_nbit_offset(2);
+            }),
+        ];
+        for (scheme, set) in schemes {
+            let mut geometry: Vec<(String, Configure)> = Vec::new();
+            for f in [
+                0,
+                1,
+                2,
+                1 << 27,
+                1 << 28,
+                (1 << 32) - 1,
+                (1 << 32) + 1,
+                usize::MAX,
+            ] {
+                for capture in [0, 3] {
+                    geometry.push((
+                        format!("frames {f} capture {capture}"),
+                        Box::new(move |w| {
+                            w.set_num_capture(capture);
+                            w.set_n_frames_chunks(f);
+                        }),
+                    ));
+                }
+            }
+            for n in [1, 9] {
+                for size in [0, 1, 2, 1 << 31, 1 << 32, 1 << 62, 1 << 63, usize::MAX] {
+                    for chunk in [0, 1, 1000] {
+                        for positioned in [false, true] {
+                            geometry.push((
+                                format!("extra {n} size {size} chunk {chunk} pos {positioned}"),
+                                Box::new(move |w| {
+                                    w.set_n_extra_dims(n);
+                                    w.set_pos_running(positioned);
+                                    for i in 0..=n {
+                                        w.set_extra_dim_size(i, size);
+                                        w.set_extra_dim_chunk(i, chunk);
+                                    }
+                                }),
+                            ));
+                        }
+                    }
+                }
+            }
+            // Uneven extents at the extent limit and the grid's.
+            for (a, b) in [((1 << 63) - 1, 1), (1 << 62, 2)] {
+                for positioned in [false, true] {
+                    geometry.push((
+                        format!("extra {a}x{b} chunk 1 pos {positioned}"),
+                        Box::new(move |w| {
+                            w.set_n_extra_dims(1);
+                            w.set_pos_running(positioned);
+                            for (i, size) in [a, b].into_iter().enumerate() {
+                                w.set_extra_dim_size(i, size);
+                                w.set_extra_dim_chunk(i, 1);
+                            }
+                        }),
+                    ));
+                }
+            }
+            for (what, configure) in geometry {
+                cases.push((
+                    format!("{scheme} {what}"),
+                    Box::new(move |w| {
+                        set(w);
+                        configure(w);
+                    }),
+                    square(),
+                    NDDataType::UInt16,
+                ));
+            }
+        }
+        for pixels in [0, 2, 8, 32, 1 << 25, u32::MAX] {
+            for dims in [
+                vec![4, 4],
+                vec![1, 1],
+                vec![3, 5],
+                vec![5000, 1],
+                vec![1, 5000],
+            ] {
+                cases.push((
+                    format!("szip {pixels} {dims:?}"),
+                    Box::new(move |w| {
+                        w.set_compression_type(COMPRESS_SZIP);
+                        w.set_szip_num_pixels(pixels);
+                    }),
+                    dims,
+                    NDDataType::UInt16,
+                ));
+            }
+        }
+        for dims in [vec![], vec![4, 4], vec![5000, 1]] {
+            for pixels in [0, 8, 16, 32] {
+                single.push((
+                    format!("single szip {pixels} {dims:?}"),
+                    Box::new(move |w: &mut Hdf5Writer| {
+                        w.set_compression_type(COMPRESS_SZIP);
+                        w.set_szip_num_pixels(pixels);
+                    }) as Configure,
+                    dims.clone(),
+                    NDDataType::UInt16,
+                ));
+            }
+        }
+        for dims in [vec![0, 4], vec![4, 0], vec![0]] {
+            cases.push((
+                format!("empty {dims:?}"),
+                Box::new(|_| {}),
+                dims,
+                NDDataType::UInt16,
+            ));
+        }
+        // A block of exactly the chunk's elements, which SZIP takes.
+        for (pixels, frames) in [(16, 1), (32, 2)] {
+            cases.push((
+                format!("szip {pixels} on {frames} 4x4 frames"),
+                Box::new(move |w| {
+                    w.set_compression_type(COMPRESS_SZIP);
+                    w.set_szip_num_pixels(pixels);
+                    w.set_num_capture(0);
+                    w.set_n_frames_chunks(frames);
+                }),
+                square(),
+                NDDataType::UInt16,
+            ));
+        }
+        // A chunk dimension either side of 2^32, its chunk's elements and
+        // bytes the same. The SWMR close pads its one frame to the whole
+        // 4 GiB chunk, so these take the standard path alone.
+        let mut standard = Vec::new();
+        for frames in [(1 << 32) - 1, 1 << 32] {
+            standard.push((
+                format!("frames {frames} of 1x1"),
+                Box::new(move |w: &mut Hdf5Writer| {
+                    w.set_num_capture(0);
+                    w.set_n_frames_chunks(frames);
+                }) as Configure,
+                vec![1, 1],
+                NDDataType::UInt8,
+            ));
+        }
+        cases.push((
+            "szip scanline".into(),
+            Box::new(|w| {
+                w.set_compression_type(COMPRESS_SZIP);
+                w.set_szip_num_pixels(1 << 25);
+            }),
+            vec![1 << 25],
+            NDDataType::UInt8,
+        ));
+        for data_type in [
+            NDDataType::UInt16,
+            NDDataType::Int32,
+            NDDataType::Float32,
+            NDDataType::Float64,
+        ] {
+            for precision in [0, 8, 12, 16, 33, 64] {
+                for offset in [0, 4, 32] {
+                    cases.push((
+                        format!("nbit {precision} {offset} fill -1.5"),
+                        Box::new(move |w| {
+                            w.set_compression_type(COMPRESS_NBIT);
+                            w.set_nbit_precision(precision);
+                            w.set_nbit_offset(offset);
+                            w.set_fill_value(-1.5);
+                        }),
+                        square(),
+                        data_type,
+                    ));
+                }
+            }
+        }
+        for scheme in [
+            COMPRESS_ZLIB,
+            COMPRESS_BLOSC,
+            COMPRESS_BSHUF,
+            COMPRESS_LZ4,
+            COMPRESS_ZSTD,
+            COMPRESS_JPEG,
+        ] {
+            cases.push((
+                format!("scheme {scheme}"),
+                Box::new(move |w| w.set_compression_type(scheme)),
+                square(),
+                NDDataType::UInt8,
+            ));
+        }
+        let layout = |body: String| -> Configure {
+            let xml = format!(r#"<?xml version="1.0"?><hdf5_layout>{body}</hdf5_layout>"#);
+            Box::new(move |w| w.set_layout_filename(&xml))
+        };
+        let det = r#"<dataset name="data" source="detector"/>"#;
+        let constant =
+            |n: &str| format!(r#"<dataset name="{n}" source="constant" value="1" type="int"/>"#);
+        for n in [
+            "", ".", "..", "a/b", "/x", "a/", "/", "./x", "x/.", "entry", "é",
+        ] {
+            let bodies = [
+                format!(r#"<group name="{n}">{det}</group>"#),
+                format!(r#"<group name="entry"><group name="{n}">{det}</group></group>"#),
+                format!(r#"<group name="entry"><dataset name="{n}" source="detector"/></group>"#),
+                format!(
+                    r#"<group name="entry">{det}<dataset name="{n}" source="detector"/></group>"#
+                ),
+                format!(
+                    r#"<group name="entry">{}{det}<group name="a"/></group>"#,
+                    constant(n)
+                ),
+                format!(
+                    r#"<group name="entry">{}{det}</group><group name="x"/>"#,
+                    constant(n)
+                ),
+            ];
+            for body in bodies {
+                cases.push((
+                    format!("layout {body}"),
+                    layout(body),
+                    square(),
+                    NDDataType::UInt16,
+                ));
+            }
+        }
+        for body in [
+            format!(
+                r#"<group name="entry">{}{det}</group><group name="entry/x"/>"#,
+                constant("x")
+            ),
+            format!(
+                r#"<group name="entry">{}<group name="a/b">{det}</group></group>"#,
+                constant("a")
+            ),
+            format!(
+                r#"<group name="entry"><group name="a"/><group name="a/b">{det}</group></group>"#
+            ),
+        ] {
+            cases.push((
+                format!("layout {body}"),
+                layout(body),
+                square(),
+                NDDataType::UInt16,
+            ));
+        }
+
+        // The refusals `plan_open` makes on C's account, whatever decides
+        // rust-hdf5's.
+        let checked_by_both = ["but the maximum dimension size is", "HDF5 nbit error: "];
+        let dir = tempfile::tempdir().unwrap();
+        let open =
+            |n: usize, configure: &Configure, dims: &[usize], data_type, mode, swmr, theirs| {
+                let path = dir.path().join(format!("{n}.h5"));
+                let mut w = Hdf5Writer::new();
+                w.set_swmr_mode(swmr);
+                configure(&mut w);
+                RUST_HDF5_DECIDES.set(theirs);
+                let opened = w.open_file(
+                    &path,
+                    mode,
+                    &NDArray::new(
+                        dims.iter().copied().map(NDDimension::new).collect(),
+                        data_type,
+                    ),
                 );
-                let names = h5.dataset_names().unwrap();
-                assert_eq!(names, vec!["entry/c".to_owned()], "layout {i} swmr={swmr}");
-                if i == 0 {
-                    let entry = h5.root_group().group("entry").unwrap();
-                    assert_eq!(entry.attr_string("NX_class").unwrap(), "NXentry");
-                    // createAttributeDataset never ran, so no host is named.
-                    let ndattrs = entry.group("NDAttributes").unwrap();
+                RUST_HDF5_DECIDES.set(false);
+                let made = path.exists();
+                if opened.is_ok() {
+                    let _ = w.close_file();
+                }
+                std::fs::remove_file(&path).ok();
+                (opened.map_err(|e| e.to_string()), made)
+            };
+        let multiple = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+        let cases = cases
+            .into_iter()
+            .map(|case| (case, multiple, true))
+            .chain(
+                single
+                    .into_iter()
+                    .map(|case| (case, NDFileOpenMode::WRITE, true)),
+            )
+            .chain(standard.into_iter().map(|case| (case, multiple, false)))
+            .collect::<Vec<_>>();
+        let mut n = 0;
+        for swmr in [false, true] {
+            for ((what, configure, dims, data_type), mode, on_swmr) in &cases {
+                if swmr && !on_swmr {
+                    continue;
+                }
+                n += 2;
+                let (ours, made) = open(n, configure, dims, *data_type, *mode, swmr, false);
+                let (theirs, theirs_made) =
+                    open(n + 1, configure, dims, *data_type, *mode, swmr, true);
+                assert_eq!(
+                    ours.is_err(),
+                    theirs.is_err(),
+                    "{what} swmr={swmr}: plan_open {ours:?}, rust-hdf5 {theirs:?}"
+                );
+                assert!(
+                    !(ours.is_err() && made),
+                    "{what} swmr={swmr}: {ours:?} made the file"
+                );
+                // rust-hdf5 refuses only after its create, so a refusal that
+                // made no file there either is one both runs check.
+                if let Err(why) = &ours
+                    && !theirs_made
+                {
                     assert!(
-                        !ndattrs
-                            .attr_names()
-                            .unwrap()
-                            .contains(&"hostname".to_owned()),
-                        "swmr={swmr}"
+                        theirs.as_ref().err() == Some(why)
+                            && checked_by_both.iter().any(|rule| why.contains(rule)),
+                        "{what} swmr={swmr}: {why} never reached rust-hdf5"
                     );
                 }
             }
         }
+    }
+
+    /// An open refused through a symlink (SZIP blocks larger than a chunk,
+    /// which rust-hdf5 refused after its create had followed the link) leaves
+    /// the link and what it points at as they were, a missing target missing.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_open_through_a_symlink_leaves_the_link_and_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        for swmr in [false, true] {
+            for existing in [false, true] {
+                let target = dir.path().join(format!("real-{swmr}-{existing}.h5"));
+                let link = dir.path().join(format!("link-{swmr}-{existing}.h5"));
+                if existing {
+                    std::fs::write(&target, b"kept").unwrap();
+                }
+                std::os::unix::fs::symlink(&target, &link).unwrap();
+                let mut w = Hdf5Writer::new();
+                w.set_swmr_mode(swmr);
+                w.set_compression_type(COMPRESS_SZIP);
+                w.set_szip_num_pixels(32);
+                let err = w
+                    .open_file(
+                        &link,
+                        NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                        &NDArray::new(
+                            vec![NDDimension::new(4), NDDimension::new(4)],
+                            NDDataType::UInt16,
+                        ),
+                    )
+                    .unwrap_err();
+                let case = format!("swmr={swmr} existing={existing}");
+                assert!(
+                    err.to_string().contains("pixels per block"),
+                    "{case}: {err}"
+                );
+                assert_eq!(std::fs::read_link(&link).unwrap(), target, "{case}");
+                if existing {
+                    assert_eq!(std::fs::read(&target).unwrap(), b"kept", "{case}");
+                } else {
+                    assert!(!target.exists(), "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_open_leaves_no_file() {
+        assert_a_refused_open_leaves_no_file(false);
+    }
+
+    #[test]
+    fn swmr_a_refused_open_leaves_no_file() {
+        assert_a_refused_open_leaves_no_file(true);
+    }
+
+    fn uniform_frame(v: u16) -> NDArray {
+        NDArray::with_data(
+            vec![NDDimension::new(4), NDDimension::new(4)],
+            NDDataBuffer::from_vec::<u16>(vec![v; 16]),
+        )
+    }
+
+    fn detector_data(path: &Path) -> Vec<u16> {
+        H5File::open(path)
+            .unwrap()
+            .dataset("entry/instrument/detector/data")
+            .unwrap()
+            .read_raw::<u16>()
+            .unwrap()
+    }
+
+    /// C's create refuses a file the process holds open (H5Fint.c:1254-1269),
+    /// standard or SWMR, whose lock rust-hdf5 gives up at `start_swmr`: an
+    /// open of a held file truncates nothing and, refused, removes nothing,
+    /// and its refusal comes before the layout's, which C loads after the
+    /// create. The file is free again once its writer closes it.
+    #[test]
+    fn an_open_of_a_file_another_writer_holds_is_refused() {
+        let multi = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+        let szip = |w: &mut Hdf5Writer| {
+            w.set_compression_type(COMPRESS_SZIP);
+            w.set_szip_num_pixels(8);
+            w.set_n_extra_dims(1);
+            w.set_extra_dim_size(0, 2);
+            w.set_extra_dim_size(1, 2);
+            w.set_chunk_size_auto(false);
+            w.set_n_row_chunks(1);
+            w.set_n_col_chunks(4);
+        };
+        let layout =
+            |w: &mut Hdf5Writer| w.set_layout_filename(r#"<?xml version="1.0"?><notalayout/>"#);
+        let cases: [(&str, &dyn Fn(&mut Hdf5Writer)); 3] =
+            [("plain", &|_| {}), ("szip", &szip), ("layout", &layout)];
+        for held_swmr in [false, true] {
+            for &(name, configure) in &cases {
+                let what = format!("held swmr={held_swmr} {name}");
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("x_001.h5");
+                let mut held = Hdf5Writer::new();
+                held.set_swmr_mode(held_swmr);
+                held.set_num_capture(0);
+                held.open_file(&path, multi, &uniform_frame(0)).unwrap();
+                for i in 1..=3 {
+                    held.write_file(&Arc::new(uniform_frame(i))).unwrap();
+                }
+                let mut other = Hdf5Writer::new();
+                configure(&mut other);
+                let err = other
+                    .open_file(&path, multi, &uniform_frame(9))
+                    .unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    "HDF5 create error: unable to truncate a file which is already open",
+                    "{what}"
+                );
+                assert_eq!(
+                    err.lines(),
+                    [
+                        format!(
+                            "NDFileHDF5::createNewFile Unable to create HDF5 file: {}\n",
+                            path.display()
+                        ),
+                        "NDFileHDF5::openFile ERROR Failed to create a new output file\n".into(),
+                    ],
+                    "{what}"
+                );
+                held.close_file().unwrap();
+                let want: Vec<u16> = (1..=3).flat_map(|i| [i; 16]).collect();
+                assert_eq!(detector_data(&path), want, "{what}");
+                let mut next = Hdf5Writer::new();
+                next.open_file(&path, multi, &uniform_frame(5)).unwrap();
+                next.close_file().unwrap();
+            }
+        }
+    }
+
+    /// C's shared-file list knows a file by device and inode
+    /// (H5FD__sec2_cmp), so a held file is refused under any name that
+    /// reaches it, and before the refusals an open decides after its create
+    /// (here a chunk deeper than its fixed axis).
+    #[cfg(unix)]
+    #[test]
+    fn a_held_file_is_refused_through_a_hard_link_or_a_symlink() {
+        let multi = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+        for held_swmr in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("x_001.h5");
+            let mut held = Hdf5Writer::new();
+            held.set_swmr_mode(held_swmr);
+            held.set_num_capture(0);
+            held.open_file(&path, multi, &uniform_frame(0)).unwrap();
+            held.write_file(&Arc::new(uniform_frame(1))).unwrap();
+            let hard = dir.path().join("hard.h5");
+            std::fs::hard_link(&path, &hard).unwrap();
+            let sym = dir.path().join("sym.h5");
+            std::os::unix::fs::symlink(&path, &sym).unwrap();
+            let spelled = dir.path().join(".").join("x_001.h5");
+            for alias in [&hard, &sym, &spelled] {
+                for swmr in [false, true] {
+                    let what = format!("held swmr={held_swmr} {} swmr={swmr}", alias.display());
+                    let mut other = Hdf5Writer::new();
+                    other.set_swmr_mode(swmr);
+                    other.set_num_capture(1);
+                    other.set_n_frames_chunks(2);
+                    let err = other
+                        .open_file(alias, multi, &uniform_frame(9))
+                        .unwrap_err();
+                    assert_eq!(
+                        err.to_string(),
+                        "HDF5 create error: unable to truncate a file which is already open",
+                        "{what}"
+                    );
+                }
+            }
+            held.close_file().unwrap();
+            assert_eq!(detector_data(&path), [1; 16], "held swmr={held_swmr}");
+            let mut next = Hdf5Writer::new();
+            next.open_file(&hard, multi, &uniform_frame(5)).unwrap();
+            next.close_file().unwrap();
+        }
+    }
+
+    /// Each refusal an open decides comes before its create, so an earlier
+    /// capture's file of the same name stays whole.
+    #[test]
+    fn a_refusal_before_the_create_keeps_a_same_name_file() {
+        let multi = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+        let cases: [(&str, &dyn Fn(&mut Hdf5Writer)); 3] = [
+            ("chunk", &|w| {
+                w.set_num_capture(1);
+                w.set_n_frames_chunks(2);
+            }),
+            ("layout", &|w| {
+                w.set_layout_filename(r#"<?xml version="1.0"?><notalayout/>"#)
+            }),
+            ("no detector", &|w| {
+                w.set_layout_filename(
+                    r#"<?xml version="1.0"?><hdf5_layout><group name="entry">
+                      <dataset name="c" source="constant" value="2" type="int"/>
+                    </group></hdf5_layout>"#,
+                )
+            }),
+        ];
+        for swmr in [false, true] {
+            for &(name, configure) in &cases {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("x.h5");
+                let mut earlier = Hdf5Writer::new();
+                earlier.set_num_capture(1);
+                earlier.open_file(&path, multi, &uniform_frame(7)).unwrap();
+                earlier.write_file(&Arc::new(uniform_frame(7))).unwrap();
+                earlier.close_file().unwrap();
+                let mut w = Hdf5Writer::new();
+                w.set_swmr_mode(swmr);
+                configure(&mut w);
+                w.open_file(&path, multi, &uniform_frame(9)).unwrap_err();
+                assert_eq!(detector_data(&path), [7; 16], "{name} swmr={swmr}");
+            }
+        }
+    }
+
+    /// What NDPluginFile prints on stderr beside an open's refusal: nothing
+    /// where C's own line says why, the library's reason where C's library
+    /// prints its own.
+    #[test]
+    fn a_refused_open_leaves_unstated_only_what_its_lines_lack() {
+        let dir = tempfile::tempdir().unwrap();
+        let arr = NDArray::new(
+            vec![NDDimension::new(4), NDDimension::new(4)],
+            NDDataType::UInt16,
+        );
+        let cases: [(&str, &dyn Fn(&mut Hdf5Writer), PathBuf, Option<&str>); 5] = [
+            (
+                "num capture",
+                &|w| w.set_num_capture(-1),
+                dir.path().join("a.h5"),
+                None,
+            ),
+            (
+                "layout fault",
+                &|w| w.set_layout_filename("/nonexistent/layout.xml"),
+                dir.path().join("b.h5"),
+                None,
+            ),
+            (
+                "layout load",
+                &|w| w.set_layout_filename(r#"<?xml version="1.0"?><notalayout/>"#),
+                dir.path().join("c.h5"),
+                Some("Unable to create the Root tree!"),
+            ),
+            (
+                "chunk",
+                &|w| {
+                    w.set_num_capture(1);
+                    w.set_n_frames_chunks(2);
+                },
+                dir.path().join("d.h5"),
+                Some("unsupported conversion: HDF5 dataset error: chunk dimension 0"),
+            ),
+            (
+                "create",
+                &|_| {},
+                dir.path().join("missing").join("e.h5"),
+                Some("HDF5 create error: "),
+            ),
+        ];
+        for (name, configure, path, unstated) in cases {
+            let mut w = Hdf5Writer::new();
+            configure(&mut w);
+            let err = w
+                .open_file(
+                    &path,
+                    NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                    &arr,
+                )
+                .unwrap_err();
+            match unstated {
+                None => {
+                    assert_eq!(err.unstated(), None, "{name}");
+                    assert!(!err.lines().is_empty(), "{name}");
+                }
+                Some(why) => assert!(
+                    err.unstated().is_some_and(|u| u.starts_with(why)),
+                    "{name}: {:?}",
+                    err.unstated()
+                ),
+            }
+        }
+    }
+
+    /// A lazy Stream capture opens on each frame; an open refused every time
+    /// (stress replay: NumCapture 1, NumFramesChunks 2) left one empty file
+    /// per frame. Now it leaves none, standard or SWMR, refused by rs's plan
+    /// or for SZIP blocks larger than a chunk, which rust-hdf5 refuses after
+    /// the create; FileNumber still advances per open as C's does.
+    #[test]
+    fn a_lazy_stream_whose_open_is_refused_leaves_no_files() {
+        let mut port = 0;
+        for swmr in [0, 1] {
+            for refusal in [
+                [("NUM_CAPTURE", 1), ("HDF5_nFramesChunks", 2)],
+                [
+                    ("HDF5_compressionType", COMPRESS_SZIP),
+                    ("HDF5_szipNumPixels", 32),
+                ],
+            ] {
+                port += 1;
+                assert_a_lazy_stream_is_refused(port, swmr, refusal);
+            }
+        }
+    }
+
+    fn assert_a_lazy_stream_is_refused(port: usize, swmr: i32, refusal: [(&str, i32); 2]) {
+        use crate::test_util::{publish, running, wait_saved};
+        let (handle, _rx, _jh) = running(
+            &format!("HDF5_REFUSED_LAZY{port}"),
+            Hdf5FileProcessor::new(),
+        );
+        let port = handle.port_runtime().port_handle();
+        let reason = |name: &str| {
+            port.drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new(name, 0))
+                .unwrap()
+                .reason
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let params = &handle.ndarray_params;
+        let path = [dir.path().as_os_str().as_encoded_bytes(), b"/"].concat();
+        for (param, value) in [
+            (params.file_path, &path[..]),
+            (params.file_name, b"lazy"),
+            (params.file_template, b"%s%s_%d.h5"),
+        ] {
+            port.submit_blocking(
+                asyn_rs::request::RequestOp::OctetWrite {
+                    data: value.to_vec(),
+                },
+                asyn_rs::user::AsynUser::new(param),
+            )
+            .unwrap();
+        }
+        for (name, value) in [
+            ("AUTO_INCREMENT", 1),
+            ("FILE_NUMBER", 0),
+            ("WRITE_MODE", 2),
+            ("FILE_LAZY_OPEN", 1),
+            ("NUM_CAPTURE", 1),
+            ("HDF5_SWMRMode", swmr),
+        ]
+        .into_iter()
+        .chain(refusal)
+        .chain([("CAPTURE", 1)])
+        {
+            port.write_int32_blocking(reason(name), 0, value).unwrap();
+        }
+        for n in 1..=3 {
+            publish(&handle, &ramp_u16(4, 5));
+            wait_saved(&handle, n);
+        }
+        assert_eq!(
+            port.read_int32_blocking(reason("FILE_NUMBER"), 0).unwrap(),
+            3,
+            "swmr={swmr} {refusal:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "swmr={swmr} {refusal:?}"
+        );
+        port.write_int32_blocking(reason("CAPTURE"), 0, 0).unwrap();
     }
 
     /// C `openFile` creates the layout tree and the detector datasets
@@ -9032,6 +11635,15 @@ mod tests {
         writer.write_file(&Arc::new(mk(2.5))).unwrap();
         writer.close_file().unwrap();
         std::fs::remove_file(&xml).ok();
+        assert_eq!(
+            printed(&writer),
+            [(
+                TraceMask::WARNING,
+                "NDFileHDF5::writePerformanceDataset: unable to create 'timestamp' dataset."
+                    .to_owned()
+            )],
+            "swmr={swmr}"
+        );
 
         let h5 = H5File::open(&path).unwrap();
         let ts = h5.dataset("entry/NDAttributes/timestamp").unwrap();
@@ -11889,7 +14501,7 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         // must declare NN coding, and the data must round-trip.
         let mut writer = Hdf5Writer::new();
         writer.set_compression_type(COMPRESS_SZIP);
-        writer.read_settings(); // as open_file does
+        drop(writer.claim()); // as open_file reads them
         let pipeline = writer
             .cfg
             .build_pipeline(&mono_frame(), &[4, 5], 2)
@@ -11926,7 +14538,7 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         // BLOSC cd_values[5] carries the shuffle type.
         let mut writer = Hdf5Writer::new();
         writer.set_compression_type(COMPRESS_BLOSC);
-        writer.read_settings(); // as open_file does
+        drop(writer.claim()); // as open_file reads them
         let pipeline = writer
             .cfg
             .build_pipeline(&mono_frame(), &[4, 5], 2)
@@ -11949,7 +14561,7 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         writer.set_compression_type(COMPRESS_NBIT);
         writer.set_nbit_precision(10);
         writer.set_nbit_offset(0);
-        writer.read_settings(); // as open_file does
+        drop(writer.claim()); // as open_file reads them
         assert!(
             writer
                 .cfg
@@ -12391,59 +15003,160 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         std::fs::remove_file(&path).ok();
     }
 
-    /// A frame sharing its chunk is patched in by a typed write, which
-    /// converts into the stored type; it must store what the band path's raw
-    /// chunk write stores, signed, float and nbit alike.
+    /// An nbit element widened past 8 bytes, which no reader converts to a
+    /// native type and C overreads, is refused before the file exists, on the
+    /// band, shared-chunk and SWMR paths alike.
     #[test]
-    fn a_frame_patched_into_a_shared_chunk_stores_what_a_band_stores() {
-        let write = |name: &str, data_type: NDDataType, nbit: bool, frames_chunks: usize| {
-            let path = temp_path(name);
-            let mut writer = Hdf5Writer::new();
-            writer.set_n_extra_dims(1);
-            writer.set_extra_dim_size(0, 2);
-            writer.set_extra_dim_size(1, 2);
-            writer.set_extra_dim_chunk(1, 1);
-            writer.set_n_frames_chunks(frames_chunks);
-            if nbit {
-                writer.set_compression_type(COMPRESS_NBIT);
-                writer.set_nbit_precision(10);
-                writer.set_nbit_offset(3);
+    fn an_nbit_element_past_8_bytes_is_refused_before_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for (data_type, precision, offset, size) in [
+            (NDDataType::Int16, 64, 30, 12),
+            (NDDataType::Float64, 64, 8, 9),
+        ] {
+            for kind in ["band", "shared", "swmr"] {
+                let what = format!("{data_type:?} {precision}/{offset} {kind}");
+                let path = dir.path().join(format!("{kind}_{precision}_{offset}.h5"));
+                let mut w = Hdf5Writer::new();
+                w.set_compression_type(COMPRESS_NBIT);
+                w.set_nbit_precision(precision);
+                w.set_nbit_offset(offset);
+                match kind {
+                    "shared" => {
+                        w.set_n_extra_dims(1);
+                        w.set_extra_dim_size(0, 2);
+                        w.set_extra_dim_size(1, 2);
+                        w.set_extra_dim_chunk(1, 1);
+                        w.set_n_frames_chunks(2);
+                    }
+                    "swmr" => w.set_swmr_mode(true),
+                    _ => {}
+                }
+                let err = w
+                    .open_file(
+                        &path,
+                        NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                        &NDArray::new(vec![NDDimension::new(4), NDDimension::new(2)], data_type),
+                    )
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains(&format!("a {size}-byte element")),
+                    "{what}: {err}"
+                );
+                assert!(w.handle.is_none(), "{what}");
+                assert!(!path.exists(), "{what}");
             }
-            let mut arr = NDArray::new(vec![NDDimension::new(4), NDDimension::new(2)], data_type);
-            for f in 0..4i16 {
-                match arr.data_mut().view_mut() {
-                    NDDataViewMut::I16(v) => v
-                        .iter_mut()
-                        .zip(0i16..)
-                        .for_each(|(x, i)| *x = -1000 * f - 37 * i - 1),
-                    NDDataViewMut::F32(v) => v
-                        .iter_mut()
-                        .zip(0i16..)
-                        .for_each(|(x, i)| *x = -1.25 * f32::from(f) - 0.5 * f32::from(i)),
-                    _ => unreachable!(),
-                }
-                if f == 0 {
-                    writer
-                        .open_file(
-                            &path,
-                            NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
-                            &arr,
-                        )
-                        .unwrap();
-                }
-                writer.write_file(&Arc::new(arr.clone())).unwrap();
+        }
+    }
+
+    /// An nbit offset widens a float (H5Toffset.c); the SWMR file opens on it
+    /// and stores what the standard file stores, the fill too.
+    #[test]
+    fn a_widened_nbit_float_stores_on_swmr_what_the_standard_path_stores() {
+        let write = |swmr: bool| {
+            let path = temp_path(&format!("hdf5_widened_float_{swmr}"));
+            let mut writer = Hdf5Writer::new();
+            writer.set_swmr_mode(swmr);
+            writer.set_num_capture(2);
+            writer.set_compression_type(COMPRESS_NBIT);
+            writer.set_nbit_precision(32);
+            writer.set_nbit_offset(8);
+            writer.set_fill_value(0.1);
+            let frame = |f: f32| {
+                NDArray::with_data(
+                    vec![NDDimension::new(2), NDDimension::new(2)],
+                    NDDataBuffer::from_vec::<f32>(
+                        (0..4u8).map(|i| f + f32::from(i) / 3.0).collect(),
+                    ),
+                )
+            };
+            writer
+                .open_file(
+                    &path,
+                    NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                    &frame(1.0),
+                )
+                .unwrap();
+            for f in [1.0, -2.5] {
+                writer.write_file(&Arc::new(frame(f))).unwrap();
             }
             writer.close_file().unwrap();
             let h5 = H5File::open(&path).unwrap();
             let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-            let out = (ds.chunk_dims().unwrap(), ds.read_raw_bytes().unwrap());
+            let out = (
+                ds.datatype().unwrap().element_size(),
+                ds.read_raw_bytes().unwrap(),
+                ds.fill_value().unwrap(),
+            );
             std::fs::remove_file(&path).ok();
             out
         };
+        let standard = write(false);
+        assert_eq!(standard.0, 5);
+        assert_eq!(
+            standard.2,
+            rust_hdf5::FillValue::UserDefined(vec![0, 0xCC, 0xCC, 0x3D, 0])
+        );
+        assert_eq!(write(true), standard);
+    }
+
+    /// A frame sharing its chunk is patched in by a typed write, which
+    /// converts into the stored type; it must store what the band path's raw
+    /// chunk write stores, signed, float and nbit alike, an nbit datatype
+    /// widened past the element too (C reads past each element there).
+    #[test]
+    fn a_frame_patched_into_a_shared_chunk_stores_what_a_band_stores() {
+        let write =
+            |name: &str, data_type: NDDataType, nbit: Option<(u32, u32)>, frames_chunks: usize| {
+                let path = temp_path(name);
+                let mut writer = Hdf5Writer::new();
+                writer.set_n_extra_dims(1);
+                writer.set_extra_dim_size(0, 2);
+                writer.set_extra_dim_size(1, 2);
+                writer.set_extra_dim_chunk(1, 1);
+                writer.set_n_frames_chunks(frames_chunks);
+                if let Some((precision, offset)) = nbit {
+                    writer.set_compression_type(COMPRESS_NBIT);
+                    writer.set_nbit_precision(precision);
+                    writer.set_nbit_offset(offset);
+                }
+                let mut arr =
+                    NDArray::new(vec![NDDimension::new(4), NDDimension::new(2)], data_type);
+                for f in 0..4i16 {
+                    match arr.data_mut().view_mut() {
+                        NDDataViewMut::I16(v) => v
+                            .iter_mut()
+                            .zip(0i16..)
+                            .for_each(|(x, i)| *x = -1000 * f - 37 * i - 1),
+                        NDDataViewMut::F32(v) => v
+                            .iter_mut()
+                            .zip(0i16..)
+                            .for_each(|(x, i)| *x = -1.25 * f32::from(f) - 0.5 * f32::from(i)),
+                        _ => unreachable!(),
+                    }
+                    if f == 0 {
+                        writer
+                            .open_file(
+                                &path,
+                                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                                &arr,
+                            )
+                            .unwrap();
+                    }
+                    writer.write_file(&Arc::new(arr.clone())).unwrap();
+                }
+                writer.close_file().unwrap();
+                let h5 = H5File::open(&path).unwrap();
+                let ds = h5.dataset("entry/instrument/detector/data").unwrap();
+                let out = (ds.chunk_dims().unwrap(), ds.read_raw_bytes().unwrap());
+                std::fs::remove_file(&path).ok();
+                out
+            };
         for (what, data_type, nbit) in [
-            ("i16", NDDataType::Int16, false),
-            ("f32", NDDataType::Float32, false),
-            ("nbit", NDDataType::Int16, true),
+            ("i16", NDDataType::Int16, None),
+            ("f32", NDDataType::Float32, None),
+            ("nbit", NDDataType::Int16, Some((10, 3))),
+            ("widened", NDDataType::Int16, Some((32, 1))),
+            ("widened f32", NDDataType::Float32, Some((32, 8))),
         ] {
             let (band_chunk, band) = write(&format!("hdf5_band_{what}"), data_type, nbit, 1);
             let (slice_chunk, slice) = write(&format!("hdf5_slice_{what}"), data_type, nbit, 2);
@@ -12726,8 +15439,9 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         }
     }
 
+    /// A refused frame is refused before the grid grows for it.
     #[test]
-    fn test_swmr_grid_refuses_a_smaller_frame() {
+    fn test_swmr_grid_refuses_a_smaller_frame_before_extending() {
         for tile_rows in [6, 2] {
             let path = temp_path(&format!("hdf5_swmr_grid_smaller_{tile_rows}"));
             let mut writer = swmr_grid_2x2(tile_rows);
@@ -12741,6 +15455,13 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
                 "{err}"
             );
             writer.close_file().ok();
+            let mut reader = rust_hdf5::swmr::SwmrFileReader::open(&path).unwrap();
+            let ds = "entry/instrument/detector/data";
+            assert_eq!(
+                reader.dataset_shape(ds).unwrap(),
+                vec![1, 1, 3, 6, 8],
+                "row tile {tile_rows}"
+            );
             std::fs::remove_file(&path).ok();
         }
     }
@@ -12837,8 +15558,11 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         }
     }
 
+    /// A refused frame is refused before the dataset grows for it: the
+    /// aborted file holds the one frame written (the stress run's RGB1 to Mono
+    /// switch left an extra all-zero frame).
     #[test]
-    fn test_standard_refuses_a_smaller_frame() {
+    fn test_standard_refuses_a_smaller_frame_before_extending() {
         for case in ["frame", "band", "shared"] {
             let path = temp_path(&format!("hdf5_std_smaller_{case}"));
             let mut writer = standard_writer(case);
@@ -12853,6 +15577,14 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
                 "{case}: {err}"
             );
             writer.close_file().ok();
+            let h5 = H5File::open(&path).unwrap();
+            let ds = h5.dataset("entry/instrument/detector/data").unwrap();
+            let leading: &[u64] = if case == "shared" { &[1, 1] } else { &[1] };
+            assert_eq!(
+                ds.shape().unwrap(),
+                [leading, &[3, 6, 8]].concat(),
+                "{case}"
+            );
             std::fs::remove_file(&path).ok();
         }
     }
@@ -13012,21 +15744,21 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         )
         .unwrap();
         writer.set_layout_filename(good.to_str().unwrap());
-        writer.load_layout().unwrap();
+        load_layout_at_open(&mut writer).unwrap();
         assert_eq!(writer.layout.as_ref().unwrap().groups[0].name, "entry");
 
         writer.set_layout_filename("");
-        writer.load_layout().unwrap();
+        load_layout_at_open(&mut writer).unwrap();
         assert!(writer.layout.is_some(), "the default layout");
 
         let bad = dir.join(format!("adcore_layout_bad_{}.xml", std::process::id()));
         std::fs::write(&bad, r#"<not_a_layout/>"#).unwrap();
         writer.set_layout_filename(bad.to_str().unwrap());
-        assert!(writer.load_layout().is_err());
+        assert!(load_layout_at_open(&mut writer).is_err());
         assert!(writer.layout.is_none());
 
         writer.set_layout_filename(dir.join("adcore_layout_missing.xml").to_str().unwrap());
-        assert!(writer.load_layout().is_err());
+        assert!(load_layout_at_open(&mut writer).is_err());
 
         std::fs::remove_file(&good).ok();
         std::fs::remove_file(&bad).ok();
@@ -13364,8 +16096,11 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         }
     }
 
-    /// A writer with one frame written to a file whose layout `<hardlink>`
-    /// targets nothing, so its close fails partway; and the layout's path.
+    /// A writer with one frame written whose close fails partway; and the
+    /// layout's path. A detector extent of the wrong rank stands in for an
+    /// ENOSPC failure: it fails the `set_extent` of
+    /// `finalize_standard_datasets`, a step the close runs before it releases
+    /// the handle.
     fn writer_whose_close_fails(path: &Path) -> (Hdf5Writer, PathBuf) {
         let layout = std::env::temp_dir().join(format!(
             "adcore_layout_broken_hardlink_{}.xml",
@@ -13377,7 +16112,6 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
               <group name="entry">
                 <group name="data">
                   <dataset name="data" source="detector" det_default="true"/>
-                  <hardlink name="broken" target="/no_such_object"/>
                 </group>
               </group>
             </hdf5_layout>"#,
@@ -13394,23 +16128,287 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
             .open_file(path, NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE, &arr)
             .unwrap();
         writer.write_file(&Arc::new(arr)).unwrap();
+        let Some(Hdf5Handle::Standard { detectors, .. }) = writer.handle.as_mut() else {
+            unreachable!("a standard file is open");
+        };
+        for det in detectors.values_mut() {
+            det.extent.push(1);
+        }
         (writer, layout)
     }
 
+    const GAIN_LAYOUT: &str = r#"<?xml version="1.0"?><hdf5_layout>
+      <group name="entry">
+        <attribute name="GainAtOpen" source="ndattribute" ndattribute="Gain" when="OnFileOpen"/>
+        <group name="data">
+          <dataset name="data" source="detector" det_default="true"/>
+          <hardlink name="alias" target="/entry/data/data"/>
+        </group>
+        <group name="NDAttributes" ndattr_default="true"/>
+      </group>
+    </hdf5_layout>"#;
+
+    fn gain_frame(data: Vec<u16>) -> NDArray {
+        let mut arr = NDArray::with_data(
+            vec![NDDimension::new(64), NDDimension::new(64)],
+            NDDataBuffer::from_vec::<u16>(data),
+        );
+        arr.attributes.add(NDAttribute::new_static(
+            "Gain",
+            "",
+            NDAttrSource::Driver,
+            NDAttrValue::Int32(7),
+        ));
+        arr
+    }
+
+    /// C writes the OnFileOpen element attributes at the open
+    /// (NDFileHDF5.cpp:303), so a close that fails keeps them.
+    #[test]
+    fn a_failed_close_keeps_the_on_file_open_element_attributes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gain.h5");
+        let mut w = Hdf5Writer::new();
+        w.set_num_capture(0);
+        w.set_store_attributes(true);
+        w.set_layout_filename(GAIN_LAYOUT);
+        let frame = gain_frame(vec![5; 64 * 64]);
+        w.open_file(
+            &path,
+            NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+            &frame,
+        )
+        .unwrap();
+        w.write_file(&Arc::new(frame)).unwrap();
+        let Some(Hdf5Handle::Standard { detectors, .. }) = w.handle.as_mut() else {
+            unreachable!("a standard file is open");
+        };
+        for det in detectors.values_mut() {
+            det.extent.push(1);
+        }
+        assert!(w.close_file().is_err());
+        let h5 = H5File::open(&path).unwrap();
+        let entry = h5.root_group().group("entry").unwrap();
+        assert_eq!(
+            entry
+                .attr("GainAtOpen")
+                .unwrap()
+                .read_numeric::<i32>()
+                .unwrap(),
+            7
+        );
+    }
+
+    /// end_file and finalize_standard_datasets run every step whatever an
+    /// earlier one returned: a close whose detector extent fails, and one
+    /// whose partial band fails, still end the file with its hardlink,
+    /// attribute and performance datasets, and return the failure.
+    #[test]
+    fn a_close_runs_every_step_after_a_failed_one() {
+        for band_fails in [false, true] {
+            let what = if band_fails { "band" } else { "extent" };
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("steps.h5");
+            let mut w = Hdf5Writer::new();
+            w.set_store_attributes(true);
+            w.set_store_performance(true);
+            w.set_layout_filename(GAIN_LAYOUT);
+            let frames = if band_fails {
+                // A fixed frame axis of 4 in bands of 2: the third frame is
+                // pending at the close.
+                w.set_num_capture(4);
+                w.set_n_frames_chunks(2);
+                3
+            } else {
+                w.set_num_capture(0);
+                2
+            };
+            let frame = || gain_frame(vec![5; 64 * 64]);
+            w.open_file(
+                &path,
+                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                &frame(),
+            )
+            .unwrap();
+            for _ in 0..frames {
+                w.write_file(&Arc::new(frame())).unwrap();
+            }
+            let Some(Hdf5Handle::Standard { detectors, .. }) = w.handle.as_mut() else {
+                unreachable!("a standard file is open");
+            };
+            for det in detectors.values_mut() {
+                if band_fails {
+                    // The pending band's place falls past the fixed axis.
+                    det.frame_count = 99;
+                } else {
+                    det.extent.push(1);
+                }
+            }
+            assert!(w.close_file().is_err(), "{what}");
+            let h5 = H5File::open(&path).unwrap();
+            let shape = |name: &str| {
+                h5.dataset(name)
+                    .and_then(|d| d.shape())
+                    .map_err(|e| e.to_string())
+            };
+            assert!(
+                h5.dataset("entry/data/alias").is_ok(),
+                "{what}: the hardlink"
+            );
+            assert_eq!(
+                shape("entry/NDAttributes/NDArrayUniqueId"),
+                Ok(vec![frames]),
+                "{what}"
+            );
+            assert_eq!(
+                shape("entry/NDAttributes/timestamp"),
+                Ok(vec![frames, 5]),
+                "{what}"
+            );
+            if band_fails {
+                assert_eq!(
+                    shape("entry/data/data"),
+                    Ok(vec![3, 64, 64]),
+                    "the extent after the failed band"
+                );
+            }
+        }
+    }
+
+    /// C writes the open's element attributes before it makes the
+    /// performance dataset (NDFileHDF5.cpp:303, :314), so one the layout puts
+    /// on `performance/timestamp` is never written.
+    #[test]
+    fn the_open_element_attributes_never_reach_the_performance_dataset() {
+        let layout = r#"<?xml version="1.0"?><hdf5_layout>
+          <group name="entry">
+            <attribute name="GainAtOpen" source="ndattribute" ndattribute="Gain" when="OnFileOpen"/>
+            <dataset name="data" source="detector" det_default="true"/>
+            <group name="performance">
+              <dataset name="timestamp">
+                <attribute name="GainAtOpen" source="ndattribute" ndattribute="Gain" when="OnFileOpen"/>
+              </dataset>
+            </group>
+            <group name="NDAttributes" ndattr_default="true"/>
+          </group>
+        </hdf5_layout>"#;
+        let dir = tempfile::tempdir().unwrap();
+        for swmr in [false, true] {
+            let path = dir.path().join(format!("perf_{swmr}.h5"));
+            let mut w = Hdf5Writer::new();
+            w.set_num_capture(0);
+            w.set_swmr_mode(swmr);
+            w.set_store_attributes(true);
+            w.set_store_performance(true);
+            w.set_layout_filename(layout);
+            let frame = gain_frame(vec![5; 64 * 64]);
+            w.open_file(
+                &path,
+                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                &frame,
+            )
+            .unwrap();
+            w.write_file(&Arc::new(frame)).unwrap();
+            w.close_file().unwrap();
+            let h5 = H5File::open(&path).unwrap();
+            let timestamp = h5.dataset("entry/performance/timestamp").unwrap();
+            assert_eq!(
+                timestamp.attr_names().unwrap(),
+                Vec::<String>::new(),
+                "swmr={swmr}"
+            );
+            let entry = h5.root_group().group("entry").unwrap();
+            assert_eq!(entry.attr_names().unwrap(), ["GainAtOpen"], "swmr={swmr}");
+        }
+    }
+
+    /// A frame band whose chunk write fails is lost: the abort writes it no
+    /// more, and ends the file with every step after it, so the frames
+    /// written before, the attribute datasets, the hardlinks and the open's
+    /// timestamp dataset, unwritten as C leaves it, are all in the closed
+    /// file (NDFileHDF5.cpp:1519-1556). From the second band on, a write of
+    /// a band's size fails, as a full disk fails it.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn an_abort_after_a_failed_band_write_ends_the_file() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("band.h5");
+        let mut w = Hdf5Writer::new();
+        w.set_num_capture(0);
+        w.set_store_attributes(true);
+        w.set_store_performance(true);
+        w.set_layout_filename(GAIN_LAYOUT);
+        w.set_n_frames_chunks(3);
+        let flat = || gain_frame(vec![5; 64 * 64]);
+        let multi = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+        w.open_file(&path, multi, &flat()).unwrap();
+        for _ in 0..3 {
+            w.write_file(&Arc::new(flat())).unwrap();
+        }
+        fail_writes_of(3 * 64 * 64 * 2);
+        let mut aborted = None;
+        for _ in 0..3 {
+            if let Err(e) = w.write_file(&Arc::new(flat())) {
+                aborted = Some(e);
+                break;
+            }
+        }
+        let aborted = aborted.expect("the second band fails");
+        assert!(aborted.is_aborted());
+        assert_eq!(
+            aborted.lines(),
+            ["NDFileHDF5::writeFile ERROR: could not write to dataset. Aborting\n"],
+            "the lost band is not written again, so the file closes cleanly"
+        );
+        assert!(w.handle.is_none());
+        let h5 = H5File::open(&path).unwrap();
+        let read = |path: &str| h5.dataset(path).ok();
+        let kept = [
+            (
+                "the frames written before",
+                read("entry/data/data")
+                    .and_then(|d| d.read_raw::<u16>().ok())
+                    .is_some_and(|v| {
+                        v.len() >= 3 * 64 * 64 && v[..3 * 64 * 64] == [5; 3 * 64 * 64]
+                    }),
+            ),
+            ("the hardlink", read("entry/data/alias").is_some()),
+            (
+                "the attribute datasets",
+                read("entry/NDAttributes/NDArrayUniqueId")
+                    .and_then(|d| d.shape().ok())
+                    .is_some_and(|s| s[0] >= 3),
+            ),
+            (
+                "the unwritten timestamp",
+                read("entry/NDAttributes/timestamp")
+                    .and_then(|d| d.read_raw::<f64>().ok())
+                    .is_some_and(|v| v == [0.0; 5]),
+            ),
+            (
+                "the open's element attribute",
+                h5.root_group()
+                    .group("entry")
+                    .and_then(|g| g.attr("GainAtOpen"))
+                    .and_then(|a| a.read_numeric::<i32>())
+                    .is_ok_and(|v| v == 7),
+            ),
+        ];
+        let lost: Vec<_> = kept.iter().filter(|(_, k)| !k).map(|(n, _)| n).collect();
+        assert!(lost.is_empty(), "lost {lost:?}");
+    }
+
     /// D2: a close whose finalisation fails partway must still release the H5
-    /// file id and its dataset ids, and finalize the file it releases. The
-    /// broken `<hardlink>` stands in for the ENOSPC flush failure: it fails
-    /// `build_layout_hardlinks`, a fallible step the close runs before it
-    /// releases the handle.
+    /// file id and its dataset ids, and finalize the file it releases.
     #[test]
     fn close_file_releases_the_handle_when_finalisation_fails() {
         let path = temp_path("hdf5_close_fail_releases_handle");
         let (mut writer, layout) = writer_whose_close_fails(&path);
 
-        assert!(
-            writer.close_file().is_err(),
-            "a hardlink to a missing object must fail the close"
-        );
+        assert!(writer.close_file().is_err(), "the close must fail");
         assert!(
             writer.handle.is_none(),
             "a failed close must still release the H5 file id and its dataset ids"
@@ -13428,6 +16426,42 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
 
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(&layout).ok();
+    }
+
+    /// Makes every pwrite of `len` bytes fail with ENOSPC on this thread and
+    /// any it starts.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn fail_writes_of(len: u32) {
+        own_process::assert_alone("a write fault");
+        const LD_W_ABS: u16 = 0x20;
+        const JEQ_K: u16 = 0x15;
+        const RET_K: u16 = 0x06;
+        const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+        let op = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+        let prog = [
+            op(LD_W_ABS, 0, 0, 4), // seccomp_data.arch
+            op(JEQ_K, 0, 7, AUDIT_ARCH_X86_64),
+            op(LD_W_ABS, 0, 0, 0), // .nr
+            op(JEQ_K, 0, 5, libc::SYS_pwrite64 as u32),
+            op(LD_W_ABS, 0, 0, 36), // .args[2], high word
+            op(JEQ_K, 0, 3, 0),
+            op(LD_W_ABS, 0, 0, 32), // .args[2], low word
+            op(JEQ_K, 0, 1, len),
+            op(RET_K, 0, 0, libc::SECCOMP_RET_ERRNO | libc::ENOSPC as u32),
+            op(RET_K, 0, 0, libc::SECCOMP_RET_ALLOW),
+        ];
+        let fprog = libc::sock_fprog {
+            len: prog.len() as u16,
+            filter: prog.as_ptr() as *mut _,
+        };
+        // SAFETY: `fprog` points at `prog`, live across both calls.
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+            assert_eq!(
+                libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &fprog),
+                0
+            );
+        }
     }
 
     /// Makes fsync and fdatasync fail with EIO on this thread and any it
@@ -13855,7 +16889,7 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
     #[test]
     fn test_swmr_default_layout_group_nx_class_attributes() {
         // The SWMR path materialises the same NX_class group markers
-        // (build_swmr_layout_groups → write_swmr_group_constant_attrs).
+        // (build_swmr_layout_groups → write_group_constant_attrs).
         let path = temp_path("hdf5_swmr_nxclass");
         let mut writer = Hdf5Writer::new();
         writer.set_swmr_mode(true);
@@ -15076,7 +18110,10 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         let err = writer.write_file(&Arc::new(comp)).unwrap_err();
         assert_eq!(
             writer.open_posts.lock().lines,
-            ["JPEG compression only supports 2-D mono and 3-D RGB1 modes\n"]
+            [(
+                TraceMask::ERROR,
+                "JPEG compression only supports 2-D mono and 3-D RGB1 modes\n".to_owned()
+            )]
         );
         assert_eq!(err.lines(), [MISMATCHED, ABORTING]);
         writer.close_file().ok();
@@ -15539,5 +18576,340 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
                 ]
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod c_parity_asserts {
+    use super::*;
+    use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute};
+    use ad_core_rs::ndarray::NDDimension;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static N: AtomicU32 = AtomicU32::new(0);
+
+    fn tmp(tag: &str, ext: &str) -> PathBuf {
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("cpa_{}_{tag}_{n}.{ext}", std::process::id()))
+    }
+
+    fn layout_file(tag: &str, xml: &str) -> PathBuf {
+        let p = tmp(tag, "xml");
+        std::fs::write(&p, xml).unwrap();
+        p
+    }
+
+    fn frame(attrs: &[(&str, NDAttrValue)]) -> NDArray {
+        let mut arr = NDArray::new(vec![NDDimension::new(4)], NDDataType::UInt8);
+        for (n, v) in attrs {
+            arr.attributes.add(NDAttribute::new_static(
+                *n,
+                "",
+                NDAttrSource::Driver,
+                v.clone(),
+            ));
+        }
+        arr
+    }
+
+    fn multi() -> NDFileOpenMode {
+        NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE
+    }
+
+    fn lines(w: &Hdf5Writer) -> Vec<(TraceMask, String)> {
+        std::mem::take(&mut w.open_posts.lock().lines)
+    }
+
+    /// Finding 1a: C createHardLinks logs and goes on (NDFileHDF5.cpp:739-742).
+    #[test]
+    fn hardlink_to_absent_ndattr_dataset() {
+        let xml = layout_file(
+            "hl",
+            r#"<hdf5_layout>
+              <group name="entry">
+                <attribute name="GainAtOpen" source="ndattribute" ndattribute="Gain" when="OnFileOpen"/>
+                <attribute name="GainAtClose" source="ndattribute" ndattribute="Gain" when="OnFileClose"/>
+                <group name="data">
+                  <dataset name="data" source="detector" det_default="true"/>
+                  <hardlink name="I0" target="/entry/NDAttributes/I0"/>
+                </group>
+                <group name="NDAttributes" ndattr_default="true"/>
+              </group>
+            </hdf5_layout>"#,
+        );
+        for swmr in [false, true] {
+            let path = tmp(&format!("hl_{swmr}"), "h5");
+            let mut w = Hdf5Writer::new();
+            w.set_num_capture(0);
+            w.set_swmr_mode(swmr);
+            w.set_store_attributes(true);
+            w.set_store_performance(true);
+            w.set_layout_filename(xml.to_str().unwrap());
+            let a = frame(&[("Gain", NDAttrValue::Int32(7))]);
+            w.open_file(&path, multi(), &a).unwrap();
+            w.write_file(&Arc::new(a)).unwrap();
+            w.close_file().unwrap();
+            let printed = lines(&w);
+            assert_eq!(printed.len(), 1, "swmr={swmr} {printed:?}");
+            assert_eq!(printed[0].0, TraceMask::ERROR);
+            assert!(printed[0].1.contains("createHardLinks error creating hard link from: /entry/NDAttributes/I0 to /entry/data/I0"));
+            let h5 = H5File::open(&path).unwrap();
+            let names = h5.dataset_names().unwrap();
+            assert!(
+                names
+                    .iter()
+                    .any(|n| n.ends_with("NDAttributes/NDArrayUniqueId")),
+                "swmr={swmr} {names:?}"
+            );
+            assert!(
+                names.iter().any(|n| n.ends_with("NDAttributes/timestamp")),
+                "swmr={swmr} {names:?}"
+            );
+            assert_eq!(
+                h5.dataset("entry/data/data").unwrap().shape().unwrap(),
+                vec![1, 4]
+            );
+            let g = h5.root_group().group("entry").unwrap();
+            let mut attrs = g.attr_names().unwrap();
+            attrs.sort();
+            assert_eq!(attrs, ["GainAtClose", "GainAtOpen"], "swmr={swmr}");
+            assert_eq!(
+                g.attr("GainAtOpen").unwrap().read_numeric::<i32>().unwrap(),
+                7
+            );
+            std::fs::remove_file(&path).ok();
+        }
+        std::fs::remove_file(&xml).ok();
+    }
+
+    /// Finding 1b: C's sorted pFileAttributes creates the undeclared Temp
+    /// first; TempPV's layout dataset `Temp` fails H5Dcreate2 alone.
+    #[test]
+    fn attribute_dataset_name_collision() {
+        let xml = layout_file(
+            "coll",
+            r#"<hdf5_layout>
+              <group name="entry">
+                <dataset name="data" source="detector" det_default="true"/>
+                <group name="NDAttributes" ndattr_default="true">
+                  <dataset name="Temp" source="ndattribute" ndattribute="TempPV"/>
+                </group>
+              </group>
+            </hdf5_layout>"#,
+        );
+        for swmr in [false, true] {
+            let path = tmp(&format!("coll_{swmr}"), "h5");
+            let mut w = Hdf5Writer::new();
+            w.set_num_capture(0);
+            w.set_swmr_mode(swmr);
+            w.set_store_attributes(true);
+            w.set_store_performance(true);
+            w.set_layout_filename(xml.to_str().unwrap());
+            let a = frame(&[
+                ("Temp", NDAttrValue::Float64(1.5)),
+                ("TempPV", NDAttrValue::Float64(2.5)),
+                ("Zzz", NDAttrValue::Int32(9)),
+            ]);
+            w.open_file(&path, multi(), &a).unwrap();
+            w.write_file(&Arc::new(a)).unwrap();
+            w.close_file().unwrap();
+            assert_eq!(lines(&w).len(), 1, "swmr={swmr}");
+            let h5 = H5File::open(&path).unwrap();
+            let temp: Vec<f64> = h5
+                .dataset("entry/NDAttributes/Temp")
+                .unwrap()
+                .read_raw()
+                .unwrap();
+            let zzz: Vec<i32> = h5
+                .dataset("entry/NDAttributes/Zzz")
+                .unwrap()
+                .read_raw()
+                .unwrap();
+            assert_eq!((temp, zzz), (vec![1.5], vec![9]), "swmr={swmr}");
+            let ts = h5
+                .dataset("entry/NDAttributes/timestamp")
+                .unwrap()
+                .shape()
+                .unwrap();
+            assert_eq!(ts, vec![1, 5], "swmr={swmr}");
+            std::fs::remove_file(&path).ok();
+        }
+        std::fs::remove_file(&xml).ok();
+    }
+
+    /// Finding 1c.
+    #[test]
+    fn attribute_name_with_slash() {
+        for swmr in [false, true] {
+            let path = tmp(&format!("slash_{swmr}"), "h5");
+            let mut w = Hdf5Writer::new();
+            w.set_num_capture(0);
+            w.set_swmr_mode(swmr);
+            w.set_store_attributes(true);
+            let a = frame(&[
+                ("a/b", NDAttrValue::Float64(1.5)),
+                ("Zzz", NDAttrValue::Int32(9)),
+            ]);
+            w.open_file(&path, multi(), &a).unwrap();
+            w.write_file(&Arc::new(a)).unwrap();
+            w.close_file().unwrap();
+            let h5 = H5File::open(&path).unwrap();
+            let zzz: Vec<i32> = h5
+                .dataset("entry/instrument/NDAttributes/Zzz")
+                .unwrap()
+                .read_raw()
+                .unwrap();
+            assert_eq!(zzz, vec![9], "swmr={swmr}");
+            std::fs::remove_file(&path).ok();
+        }
+    }
+
+    /// Findings 3 and 4: an aborted file holds C's open-time element
+    /// attribute and the one fill element of each unwritten dataset.
+    #[test]
+    fn aborted_file() {
+        let xml = layout_file(
+            "abort",
+            r#"<hdf5_layout>
+              <group name="entry">
+                <attribute name="GainAtOpen" source="ndattribute" ndattribute="Gain" when="OnFileOpen"/>
+                <attribute name="GainAtClose" source="ndattribute" ndattribute="Gain" when="OnFileClose"/>
+                <dataset name="data" source="detector" det_default="true"/>
+                <group name="NDAttributes" ndattr_default="true">
+                  <dataset name="GainEnd" source="ndattribute" ndattribute="GainE" when="OnFileClose"/>
+                </group>
+              </group>
+            </hdf5_layout>"#,
+        );
+        for swmr in [false, true] {
+            for first_frame_aborts in [false, true] {
+                let path = tmp(&format!("abort_{swmr}_{first_frame_aborts}"), "h5");
+                let mut w = Hdf5Writer::new();
+                w.set_swmr_mode(swmr);
+                w.set_store_attributes(true);
+                w.set_layout_filename(xml.to_str().unwrap());
+                w.set_n_extra_dims(1);
+                w.set_extra_dim_size(0, 2);
+                w.set_extra_dim_size(1, 3);
+                w.set_num_capture(6);
+                w.set_pos_running(true);
+                w.set_pos_name(0, "PosN");
+                w.set_pos_name(1, "PosX");
+                let mk = |n: i32| {
+                    frame(&[
+                        ("Gain", NDAttrValue::Int32(7)),
+                        ("GainE", NDAttrValue::Int32(8)),
+                        ("AcqT", NDAttrValue::Float64(1.0)),
+                        ("PosN", NDAttrValue::Int32(n)),
+                        ("PosX", NDAttrValue::Int32(0)),
+                    ])
+                };
+                w.open_file(&path, multi(), &mk(0)).unwrap();
+                if !first_frame_aborts {
+                    w.write_file(&Arc::new(mk(0))).unwrap();
+                }
+                let e = w.write_file(&Arc::new(mk(5))).unwrap_err();
+                assert!(e.is_aborted());
+                let tag = format!("swmr={swmr} first={first_frame_aborts}");
+                let h5 = H5File::open(&path).unwrap();
+                let g = h5.root_group().group("entry").unwrap();
+                assert_eq!(g.attr_names().unwrap(), ["GainAtOpen"], "{tag}");
+                let end = h5.dataset("entry/NDAttributes/GainEnd").unwrap();
+                assert_eq!(end.read_raw::<i32>().unwrap(), [0], "{tag}");
+                let acq = h5.dataset("entry/NDAttributes/AcqT").unwrap();
+                let acq_n: u64 = acq.shape().unwrap().iter().product();
+                assert!(acq_n >= 1, "{tag} AcqT shape {:?}", acq.shape());
+                std::fs::remove_file(&path).ok();
+            }
+        }
+        std::fs::remove_file(&xml).ok();
+    }
+
+    /// Finding 5 and the SWMR destination note.
+    #[test]
+    fn on_close_after_a_refused_frame() {
+        let xml = layout_file(
+            "refused",
+            r#"<hdf5_layout>
+              <global name="detector_data_destination" ndattribute="dest"/>
+              <group name="entry">
+                <attribute name="GainAtClose" source="ndattribute" ndattribute="Gain" when="OnFileClose"/>
+                <dataset name="data" source="detector" det_default="true"/>
+                <group name="NDAttributes" ndattr_default="true">
+                  <dataset name="GainEnd" source="ndattribute" ndattribute="Gain" when="OnFileClose"/>
+                </group>
+              </group>
+            </hdf5_layout>"#,
+        );
+        for swmr in [false, true] {
+            let ok = frame(&[("Gain", NDAttrValue::Int32(1))]);
+            let bad = frame(&[
+                ("Gain", NDAttrValue::Int32(2)),
+                ("dest", NDAttrValue::Int32(0)),
+            ]);
+            for trailing in [false, true] {
+                let path = tmp(&format!("refused_{swmr}_{trailing}"), "h5");
+                let mut w = Hdf5Writer::new();
+                w.set_num_capture(0);
+                w.set_swmr_mode(swmr);
+                w.set_store_attributes(true);
+                w.set_layout_filename(xml.to_str().unwrap());
+                w.open_file(&path, multi(), &ok).unwrap();
+                w.write_file(&Arc::new(ok.clone())).unwrap();
+                let e = w.write_file(&Arc::new(bad.clone())).unwrap_err();
+                assert!(!e.is_aborted(), "swmr={swmr}");
+                if trailing {
+                    w.write_file(&Arc::new(ok.clone())).unwrap();
+                }
+                w.close_file().unwrap();
+                let h5 = H5File::open(&path).unwrap();
+                let n = if trailing { 2 } else { 1 };
+                assert_eq!(
+                    h5.dataset("entry/data").unwrap().shape().unwrap(),
+                    vec![n, 4],
+                    "swmr={swmr}"
+                );
+                let g = h5.root_group().group("entry").unwrap();
+                let attr = g
+                    .attr("GainAtClose")
+                    .unwrap()
+                    .read_numeric::<i32>()
+                    .unwrap();
+                let ds: Vec<i32> = h5
+                    .dataset("entry/NDAttributes/GainEnd")
+                    .unwrap()
+                    .read_raw()
+                    .unwrap();
+                let v = if trailing { 1 } else { 2 };
+                assert_eq!((attr, ds), (v, vec![v]), "swmr={swmr} trailing={trailing}");
+                std::fs::remove_file(&path).ok();
+            }
+        }
+        std::fs::remove_file(&xml).ok();
+    }
+
+    /// Finding 2 (other area, already in the base): StoreAttr toggled on
+    /// the writer between frames no longer changes the open file.
+    #[test]
+    fn store_attr_off_mid_file() {
+        let path = tmp("storeattr", "h5");
+        let mut w = Hdf5Writer::new();
+        w.set_num_capture(3);
+        w.set_store_attributes(true);
+        let mk = |v: f64| frame(&[("AcqT", NDAttrValue::Float64(v))]);
+        w.open_file(&path, multi(), &mk(1.0)).unwrap();
+        w.write_file(&Arc::new(mk(1.0))).unwrap();
+        w.set_store_attributes(false);
+        w.write_file(&Arc::new(mk(2.0))).unwrap();
+        w.write_file(&Arc::new(mk(3.0))).unwrap();
+        w.close_file().unwrap();
+        let h5 = H5File::open(&path).unwrap();
+        let got: Vec<f64> = h5
+            .dataset("entry/instrument/NDAttributes/AcqT")
+            .unwrap()
+            .read_raw()
+            .unwrap();
+        assert_eq!(got, vec![1.0, 2.0, 3.0]);
+        std::fs::remove_file(&path).ok();
     }
 }

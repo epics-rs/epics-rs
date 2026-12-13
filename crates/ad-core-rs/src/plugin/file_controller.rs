@@ -1461,6 +1461,8 @@ mod tests {
         readable: bool,
         /// Make `open_file` fail with a line of the writer's own.
         fail_open: bool,
+        /// What the failed open's library said beside that line.
+        open_cause: Option<String>,
         /// Make `write_file` close its file and abort, as NDFileHDF5 does.
         abort_write: bool,
         /// How long each `write_file` takes.
@@ -1481,6 +1483,7 @@ mod tests {
                 fail_write_number: None,
                 readable: false,
                 fail_open: false,
+                open_cause: None,
                 abort_write: false,
                 write_time: std::time::Duration::ZERO,
                 num_capture: None,
@@ -1495,6 +1498,7 @@ mod tests {
                 return Err(ADError::Reported {
                     lines: vec!["Mock::openFile cannot open\n".into()],
                     message: "cannot open".into(),
+                    cause: self.open_cause.clone(),
                 });
             }
             Ok(())
@@ -1506,6 +1510,7 @@ mod tests {
                 return Err(ADError::Aborted(Box::new(ADError::Reported {
                     lines: vec!["Mock::writeFile Aborting\n".into()],
                     message: "aborted".into(),
+                    cause: None,
                 })));
             }
             if let Some(n) = self.fail_write_after {
@@ -3656,13 +3661,40 @@ mod tests {
             .collect()
     }
 
+    /// `f`'s result and what it printed to this thread's stderr.
+    fn stderr_of<R>(f: impl FnOnce() -> R) -> (R, String) {
+        #[derive(Clone, Default)]
+        struct Sink(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                std::cell::RefCell::borrow_mut(&self.0).extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Sink::default();
+        let r = epics_libcom_rs::runtime::stdio::redirect_stderr(sink.clone(), f);
+        let printed = String::from_utf8(sink.0.take()).unwrap();
+        (r, printed)
+    }
+
     /// NDPluginFile.cpp:66-73: the writer's own lines, then C's, and C's
-    /// text in WriteMessage.
+    /// text in WriteMessage; on stderr only what the writer's library said
+    /// beside its line, as C's HDF5 prints its own.
     #[test]
     fn a_failed_open_prints_open_file_base_after_the_writer() {
         let mut c = base_port();
         c.writer.lock().fail_open = true;
-        let out = write_file(&mut c);
+        c.writer.lock().open_cause = Some("disk full".into());
+        let (_, stderr) = stderr_of(|| write_file(&mut c));
+        assert_eq!(stderr, "NDPluginFile::openFileBase: disk full\n");
+
+        let mut c = base_port();
+        c.writer.lock().fail_open = true;
+        let (out, stderr) = stderr_of(|| write_file(&mut c));
+        assert_eq!(stderr, "", "the writer's line says why");
         assert_eq!(
             out.trace,
             error_lines(&[
@@ -3687,7 +3719,11 @@ mod tests {
         let mut c = base_port();
         c.auto_save = true;
         c.writer.lock().fail_write_after = Some(0);
-        let result = c.process_array(&Arc::new(array(2)), &mut ());
+        let (result, stderr) = stderr_of(|| c.process_array(&Arc::new(array(2)), &mut ()));
+        assert_eq!(
+            stderr,
+            "NDPluginFile::writeFileBase: unsupported conversion: disk full\n"
+        );
         assert_eq!(
             result.trace,
             error_lines(&["NDPluginFile::writeFileBase Error writing file, status=3\n"])
@@ -3707,7 +3743,11 @@ mod tests {
     fn a_failed_close_or_rename_prints_close_file_base() {
         let mut c = base_port();
         c.writer.lock().fail_close = true;
-        let out = write_file(&mut c);
+        let (out, stderr) = stderr_of(|| write_file(&mut c));
+        assert_eq!(
+            stderr,
+            "NDPluginFile::closeFileBase: unsupported conversion: disk full\n"
+        );
         assert_eq!(
             out.trace,
             error_lines(&[
@@ -3722,7 +3762,8 @@ mod tests {
 
         let mut c = base_port();
         c.file_base.temp_suffix = ".tmp".into();
-        let out = write_file(&mut c);
+        let (out, stderr) = stderr_of(|| write_file(&mut c));
+        assert_eq!(stderr, "", "a rename has no writer error");
         let text = format!("Error renaming temporary file {0}.tmp to {0}", d_f0());
         assert_eq!(
             out.trace,
@@ -3768,7 +3809,12 @@ mod tests {
     fn a_failed_read_prints_read_file_base() {
         let mut c = base_port();
         let reason = c.params.read_file.unwrap();
-        let out = c.write_int32(reason, 1, WriteVerdict::Accept(1), &mut ());
+        let (out, stderr) =
+            stderr_of(|| c.write_int32(reason, 1, WriteVerdict::Accept(1), &mut ()));
+        assert_eq!(
+            stderr,
+            "NDPluginFile::readFileBase: unsupported conversion: n/a\n"
+        );
         assert_eq!(
             out.trace,
             error_lines(&[
@@ -3786,7 +3832,9 @@ mod tests {
 
         let mut c = base_port();
         c.writer.lock().fail_open = true;
-        let out = c.write_int32(reason, 1, WriteVerdict::Accept(1), &mut ());
+        let (out, stderr) =
+            stderr_of(|| c.write_int32(reason, 1, WriteVerdict::Accept(1), &mut ()));
+        assert_eq!(stderr, "", "the writer's line says why");
         assert_eq!(
             out.trace,
             error_lines(&[
@@ -3798,6 +3846,18 @@ mod tests {
                 &refused_line(reason, 1),
             ])
         );
+        // C ignores the close's status after a read (NDPluginFile.cpp:181),
+        // not what HDF5 prints.
+        let mut c = base_port();
+        c.writer.lock().readable = true;
+        c.writer.lock().fail_close = true;
+        let (out, stderr) =
+            stderr_of(|| c.write_int32(reason, 1, WriteVerdict::Accept(1), &mut ()));
+        assert_eq!(
+            stderr,
+            "NDPluginFile::readFileBase: unsupported conversion: disk full\n"
+        );
+        assert!(out.trace.is_empty(), "{:?}", out.trace);
     }
 
     const CAPTURE: usize = 66;

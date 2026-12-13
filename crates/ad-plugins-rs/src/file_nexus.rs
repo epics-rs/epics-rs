@@ -21,6 +21,7 @@ use ad_core_rs::attributes::{NDAttrValue, NDAttributeList};
 use ad_core_rs::error::{ADError, ADResult};
 use ad_core_rs::ndarray::{NDArray, NDDataBuffer, NDDataType, NDDataView};
 use ad_core_rs::ndarray_pool::NDArrayPool;
+use ad_core_rs::plugin::file_base::held_files::{self, HeldFile};
 use ad_core_rs::plugin::file_base::{NDFileOpenMode, NDFileWriter};
 use ad_core_rs::plugin::file_controller::{
     FileControl, FilePluginController, SettingsStore, WriterSettings,
@@ -197,10 +198,33 @@ fn is_nexus_group(el: &XmlElement) -> bool {
     NEXUS_GROUP_CLASSES.contains(&el.name.as_str()) || el.attr("type") == Some("UserGroup")
 }
 
+/// The writer's file, closed before its hold on the file is let go: a
+/// dataset handle still alive keeps a dropped `H5File` open.
+struct NexusFile {
+    file: Option<H5File>,
+    _held: HeldFile,
+}
+
+impl std::ops::Deref for NexusFile {
+    type Target = H5File;
+
+    fn deref(&self) -> &H5File {
+        self.file.as_ref().expect("only the drop takes the file")
+    }
+}
+
+impl Drop for NexusFile {
+    fn drop(&mut self) {
+        if let Some(Err(e)) = self.file.take().map(H5File::close) {
+            epics_base_rs::stderr_println!("NDFileNexus: closing the file failed: {e}");
+        }
+    }
+}
+
 /// NeXus file writer using HDF5 with NeXus group structure.
 pub struct NexusWriter {
     current_path: Option<PathBuf>,
-    file: Option<H5File>,
+    file: Option<NexusFile>,
     frame_count: usize,
     /// Reusable dataset handle for the main array data, multi-frame writes.
     dataset: Option<H5Dataset>,
@@ -628,7 +652,13 @@ impl NDFileWriter for NexusWriter {
         self.uid_dataset = None;
         self.ts_dataset = None;
 
-        let h5file = H5File::create(path)
+        // C's NXopen creates through libhdf5, whose shared-file list refuses
+        // a file the process holds open, an HDF5 plugin's included.
+        let h5file = held_files::create(path, |p| H5File::create(p).map_err(|e| e.to_string()))
+            .map(|(file, held)| NexusFile {
+                file: Some(file),
+                _held: held,
+            })
             .map_err(|e| ADError::UnsupportedConversion(format!("NeXus create error: {}", e)))?;
 
         // Root-group NX_class is a true HDF5 attribute.
@@ -686,7 +716,7 @@ impl NDFileWriter for NexusWriter {
     fn write_file(&mut self, array: &Arc<NDArray>) -> ADResult<()> {
         let h5file = self
             .file
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| ADError::UnsupportedConversion("no NeXus file open".into()))?;
 
         let frame_shape: Vec<u64> = array.dims.iter().rev().map(|d| d.size as u64).collect();
@@ -1102,6 +1132,69 @@ mod tests {
             prefix,
             n
         ))
+    }
+
+    /// C's NXopen and NDFileHDF5's create both go through libhdf5's
+    /// shared-file list, so each refuses a file the other holds.
+    #[test]
+    fn a_file_an_hdf5_writer_holds_is_refused_and_the_reverse() {
+        use crate::file_hdf5::Hdf5Writer;
+        let multi = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+        let frame = |v: u8| {
+            let mut arr = NDArray::new(
+                vec![NDDimension::new(4), NDDimension::new(4)],
+                NDDataType::UInt8,
+            );
+            if let NDDataViewMut::U8(d) = arr.data_mut().view_mut() {
+                d.fill(v);
+            }
+            arr
+        };
+        let kept = |path: &Path| -> Vec<u8> {
+            H5File::open(path)
+                .unwrap()
+                .dataset("entry/instrument/detector/data")
+                .unwrap()
+                .read_raw()
+                .unwrap()
+        };
+        for swmr in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("held.h5");
+            let mut hdf5 = Hdf5Writer::new();
+            hdf5.set_swmr_mode(swmr);
+            hdf5.set_num_capture(0);
+            hdf5.open_file(&path, multi, &frame(0)).unwrap();
+            hdf5.write_file(&Arc::new(frame(1))).unwrap();
+            let err = NexusWriter::new()
+                .open_file(&path, NDFileOpenMode::WRITE, &frame(9))
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "unsupported conversion: NeXus create error: \
+                 unable to truncate a file which is already open",
+                "swmr={swmr}"
+            );
+            hdf5.close_file().unwrap();
+            assert_eq!(kept(&path), [1; 16], "swmr={swmr}");
+
+            let path = dir.path().join("held.nxs");
+            let mut nexus = NexusWriter::new();
+            nexus.open_file(&path, multi, &frame(0)).unwrap();
+            nexus.write_file(&Arc::new(frame(2))).unwrap();
+            let mut hdf5 = Hdf5Writer::new();
+            hdf5.set_swmr_mode(swmr);
+            let err = hdf5.open_file(&path, multi, &frame(9)).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "HDF5 create error: unable to truncate a file which is already open",
+                "swmr={swmr}"
+            );
+            nexus.close_file().unwrap();
+            assert_eq!(kept(&path), [2; 16], "swmr={swmr}");
+            hdf5.open_file(&path, multi, &frame(9)).unwrap();
+            hdf5.close_file().unwrap();
+        }
     }
 
     /// C `openFile` refuses NDFileModeRead (NDFileNexus.cpp:45), so ReadFile

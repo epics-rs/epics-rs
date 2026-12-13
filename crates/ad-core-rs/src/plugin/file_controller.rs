@@ -351,10 +351,7 @@ impl<W: NDFileWriter> FilePluginController<W> {
                     "NDPluginFile::doCapture ERROR: No arrays collected: cannot allocate capture buffer\n",
                 );
             }
-            // `stop_capture` sets it back to 0.
-            NDFileMode::Stream if value != 0 => out = set_int(out, p.write_file, 1),
-            NDFileMode::Stream => {}
-            NDFileMode::Single | NDFileMode::Capture => {}
+            NDFileMode::Stream | NDFileMode::Single | NDFileMode::Capture => {}
         }
         if lazy {
             out = set_str(out, p.write_message, "Lazy Open...");
@@ -1078,6 +1075,11 @@ fn start_capture<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     let c = port.controller();
     c.capture_active = true;
     c.push_capture_update(updates);
+    if c.file_base.mode() == NDFileMode::Stream {
+        // `stop_capture` sets it back to 0. C sets it whatever the open
+        // returned (NDPluginFile.cpp:479-481), a defect not copied.
+        updates.extend(c.params.write_file.map(|r| ParamUpdate::int32(r, 1)));
+    }
     Ok(())
 }
 
@@ -3226,6 +3228,24 @@ mod tests {
         assert!(matches!(out.verdict, WriteVerdict::Refuse { .. }));
         assert_eq!(c.file_base.num_captured(), 0);
         assert_eq!(side_int(&out, nc), Some(0));
+    }
+
+    /// A Stream start whose open fails leaves WriteFile as it was: C sets it
+    /// 1 whatever the open returned (NDPluginFile.cpp:479-481), so
+    /// WriteFile_RBV says writing with no capture running.
+    #[test]
+    fn a_refused_stream_start_posts_no_write_file_1() {
+        let mut c = write_port(0, NDFileMode::Stream as i32);
+        let write_file = c.params.write_file.unwrap();
+        c.latest_array = Some(Arc::new(array(0)));
+        c.writer.lock().fail_open = true;
+        let out = capture_on(&mut c);
+        assert!(matches!(out.verdict, WriteVerdict::Refuse { .. }));
+        assert_ne!(side_int(&out, write_file), Some(1));
+        c.writer.lock().fail_open = false;
+        let out = capture_on(&mut c);
+        assert!(matches!(out.verdict, WriteVerdict::Accept(1)));
+        assert_eq!(side_int(&out, write_file), Some(1));
     }
 
     /// C latches LazyOpen at every Capture=1 write, before doCapture can

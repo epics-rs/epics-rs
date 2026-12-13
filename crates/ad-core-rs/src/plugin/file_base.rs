@@ -393,9 +393,12 @@ pub(crate) struct WriteEnd {
     /// (:376-391).
     pub deleted: Option<String>,
     /// C's `status` is not asynSuccess: the frame failed, or a
-    /// DeleteDriverFile `remove` did, which sets neither WriteStatus nor
-    /// WriteMessage.
+    /// DeleteDriverFile `remove` or a FilePluginClose read did, which set
+    /// neither WriteStatus nor WriteMessage.
     pub failed: bool,
+    /// The written Stream frame's FilePluginClose ends the stream (C
+    /// attrFileCloseCheck, NDPluginFile.cpp:359, :496-519).
+    pub close: bool,
 }
 
 impl WriteEnd {
@@ -418,6 +421,23 @@ impl WriteEnd {
     pub(crate) fn printed(&self) -> impl Iterator<Item = &String> {
         self.lines.iter().chain(&self.deleted)
     }
+}
+
+/// C attrFileCloseCheck's `getValue(NDAttrInt32)` of `array`'s
+/// FilePluginClose (NDPluginFile.cpp:506): whether it closes the stream, or
+/// `None` for a string or undefined value, which that read refuses
+/// (NDAttribute.cpp:352-358).
+fn file_close(array: &NDArray) -> Option<bool> {
+    let Some(attr) = array.attributes.get("FilePluginClose") else {
+        return Some(false);
+    };
+    // C's `(epicsInt32)` keeps an integer's low 32 bits and makes a float 0
+    // only inside (-1, 1); x86-64 gives INT_MIN for NaN and out of range.
+    Some(match attr.value {
+        NDAttrValue::Float32(v) => v.abs() >= 1.0 || v.is_nan(),
+        NDAttrValue::Float64(v) => v.abs() >= 1.0 || v.is_nan(),
+        ref v => v.as_i64()? as i32 != 0,
+    })
 }
 
 /// `e` with `lines`, which C printed before it, ahead of its own.
@@ -1103,7 +1123,12 @@ impl NDPluginFileBase {
                 let base = lock.base();
                 let end = base.delete_driver_file(&array);
                 base.count_streamed(capture, from);
-                Ok(end)
+                // C's closeFileBase status replaces attrFileCloseCheck's
+                // (:359-361), so an unreadable FilePluginClose fails nothing.
+                Ok(WriteEnd {
+                    close: file_close(&array) == Some(true),
+                    ..end
+                })
             }
             NDFileMode::Stream => {
                 // The open and the write share one I/O window, so a close
@@ -1164,6 +1189,12 @@ impl NDPluginFileBase {
                     Ok(Some(written)) => {
                         handed_on(&array);
                         written.map(|()| {
+                            // An unreadable FilePluginClose fails C's
+                            // writeFileBase (:514-516), so the written frame
+                            // keeps its driver file and is not counted.
+                            let Some(close) = file_close(&array) else {
+                                return WriteEnd::failure();
+                            };
                             let base = lock.base();
                             let end = base.delete_driver_file(&array);
                             // C counts the frame only if writeFileBase's
@@ -1171,7 +1202,7 @@ impl NDPluginFileBase {
                             // a driver file it cannot delete leaves a written
                             // frame uncounted; not copied.
                             base.count_streamed(capture, from);
-                            end
+                            WriteEnd { close, ..end }
                         })
                     }
                 };
@@ -2424,6 +2455,34 @@ mod tests {
             0,
             "NumCaptured must not count a frame that is not on disk"
         );
+    }
+
+    /// C reads FilePluginClose through an `(epicsInt32)` cast (NDAttribute.cpp:
+    /// 318-334): a wide integer by its low 32 bits, a float as x86-64
+    /// truncates it, to INT_MIN for NaN and out of range.
+    #[test]
+    fn file_plugin_close_reads_as_a_c_epics_int32() {
+        use crate::attributes::NDAttrSource;
+        let close = |value| {
+            let mut arr = NDArray::new(vec![NDDimension::new(4)], NDDataType::UInt8);
+            arr.attributes.add(NDAttribute::new_static(
+                "FilePluginClose",
+                "",
+                NDAttrSource::Driver,
+                value,
+            ));
+            file_close(&arr)
+        };
+        assert_eq!(file_close(&make_array(1)), Some(false));
+        assert_eq!(close(NDAttrValue::Int32(0)), Some(false));
+        assert_eq!(close(NDAttrValue::Int64(1 << 32)), Some(false));
+        assert_eq!(close(NDAttrValue::UInt64(u64::MAX)), Some(true));
+        assert_eq!(close(NDAttrValue::Float64(0.9)), Some(false));
+        assert_eq!(close(NDAttrValue::Float64(-0.9)), Some(false));
+        assert_eq!(close(NDAttrValue::Float64(f64::NAN)), Some(true));
+        assert_eq!(close(NDAttrValue::Float32(4294967296.0)), Some(true));
+        assert_eq!(close(NDAttrValue::String("0".into())), None);
+        assert_eq!(close(NDAttrValue::Undefined), None);
     }
 
     /// A `FileIo` whose base was never told its writer is refused a

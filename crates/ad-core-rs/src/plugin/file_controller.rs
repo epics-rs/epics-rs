@@ -1118,11 +1118,6 @@ fn write_stream_frame<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     from: FrameFrom,
     hand_on: &mut dyn FnMut(&Arc<NDArray>),
 ) -> (ADResult<()>, WriteEnd, bool) {
-    let close = array
-        .attributes
-        .get("FilePluginClose")
-        .and_then(|a| a.value.as_i64())
-        .is_some_and(|v| v != 0);
     let c = port.controller();
     c.record(write_ok(c.params));
     let lock = &mut PortIo::new(port);
@@ -1138,7 +1133,7 @@ fn write_stream_frame<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     // with "NULL TIFF file", leaving the frame uncounted, and JPEG finishes
     // its file twice. Neither defect is copied: the frame's file is closed
     // once, and no stream file is open.
-    let close = close && written.is_ok() && !port.controller().superseded(capture);
+    let close = write_end.close && !port.controller().superseded(capture);
     (written, write_end, close)
 }
 
@@ -4737,6 +4732,65 @@ mod tests {
             assert_eq!(trace, error_lines(&want), "{what}");
             assert!(!c.capture_active, "{what}");
         }
+    }
+
+    /// A FilePluginClose C's `getValue(NDAttrInt32)` cannot read, a string
+    /// or undefined, fails writeFileBase after the write (NDPluginFile.cpp:
+    /// 514-516): the frame is written but not counted, keeps its driver file
+    /// and ends nothing, and a WriteFile of it fails. For a one-frame writer
+    /// the close's status replaces that one (:360-361).
+    #[test]
+    fn an_unreadable_file_plugin_close_fails_the_frame() {
+        let dir = std::env::temp_dir().join(format!("fc-closeattr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let driver_file = dir.join("raw");
+        for multi in [true, false] {
+            for write_file_frame in [false, true] {
+                for value in [NDAttrValue::String("1".into()), NDAttrValue::Undefined] {
+                    let what = format!("multi {multi}, WriteFile {write_file_frame}, {value:?}");
+                    std::fs::write(&driver_file, b"raw").unwrap();
+                    let mut c = port_with(MockWriter::new(multi), 0, NDFileMode::Stream as i32);
+                    let p = c.params;
+                    c.file_base.delete_driver_file = true;
+                    c.file_base.set_num_capture(10);
+                    c.latest_array = Some(Arc::new(array(0)));
+                    capture_on(&mut c);
+                    let mut frame =
+                        with_str_attr(array(1), "DriverFileName", driver_file.to_str().unwrap());
+                    frame.attributes.add(NDAttribute::new_static(
+                        "FilePluginClose",
+                        "",
+                        NDAttrSource::Driver,
+                        value,
+                    ));
+                    let trace = if write_file_frame {
+                        c.latest_array = Some(Arc::new(frame));
+                        let out = write_file(&mut c);
+                        assert_eq!(out.verdict, zeroed(!multi), "{what}");
+                        out.trace
+                    } else {
+                        let r = c.process_array(&Arc::new(frame), &mut ());
+                        let status = int_update(&r.param_updates, p.write_status.unwrap());
+                        assert_ne!(status, Some(1), "{what}");
+                        r.trace
+                    };
+                    let refused = refused_line(p.write_file.unwrap(), 1);
+                    let want: &[&str] = if multi && write_file_frame {
+                        &[&refused]
+                    } else {
+                        &[]
+                    };
+                    assert_eq!(trace, error_lines(want), "{what}");
+                    assert_eq!(c.writer.lock().writes, 1, "{what}");
+                    let counted = !multi && !write_file_frame;
+                    assert_eq!(c.file_base.num_captured(), counted as usize, "{what}");
+                    assert_eq!(driver_file.exists(), multi, "{what}");
+                    assert!(c.capture_active, "{what}");
+                    assert_eq!(c.file_base.is_open(), multi, "{what}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Stop and restart the capture on the controller itself, which keeps

@@ -23,7 +23,9 @@ use epics_base_rs::server::database::char_view::{
 
 use crate::server_native::source::{MonitorStream, UpstreamMonitor};
 use epics_base_rs::server::database::filters::{ChannelName, FilterChain, db_channel_create};
-use epics_base_rs::server::database::{ExistenceGate, Lookup, PvDatabase, PvEntry, SearchResolver};
+use epics_base_rs::server::database::{
+    ClientPutStarted, ExistenceGate, Lookup, PvDatabase, PvEntry, SearchResolver,
+};
 use epics_base_rs::server::pv::MonitorEvent;
 use epics_base_rs::server::recgbl::{alarm_condition_string, alarm_status};
 use epics_base_rs::server::snapshot::Snapshot;
@@ -1825,7 +1827,11 @@ impl ChannelSource for PvDatabaseSource {
                 // `RecordInstance::notify` until the record's async work ends.
                 Some(PvEntry::Record(rec)) => {
                     let epics = record_put_value(&db, &rec, &cn, &value, &filters)?;
-                    let result = put_record_field(&db, &cn, epics, &PutOptions::default()).await;
+                    let result = start_record_field(&db, &cn, epics, &PutOptions::default())
+                        .await
+                        .settled()
+                        .await
+                        .map_err(|e| OpError::failed(e.db_put_message()));
                     db.events_delivered().await;
                     result
                 }
@@ -1852,7 +1858,7 @@ impl ChannelSource for PvDatabaseSource {
     /// write over CA — or over PVA through the QSRV bridge — logged.
     ///
     /// The bracket itself is not written here: it is the workspace's one
-    /// put-log owner, [`epics_base_rs::server::access_security::put_with_trap`],
+    /// put-log owner, [`epics_base_rs::server::access_security::start_with_trap`],
     /// which the QSRV bridge also calls. Only a record-backed channel is
     /// audited — a mailbox `SharedPV` has no `dbChannel` and no ASG, and
     /// pvxs opens no `SecurityLogger` for one either.
@@ -2685,19 +2691,19 @@ fn scalar_shaped(
 // ── PvField → EpicsValue (PUT path) ────────────────────────────────────
 
 /// `write` inside the `asTrapWrite` put-log bracket pvxs's `SecurityLogger`
-/// opens for every record put ([`epics_base_rs::server::access_security::put_with_trap`]).
-async fn trapped_put<F, Fut>(
+/// opens for every record put ([`epics_base_rs::server::access_security::start_with_trap`]).
+async fn trapped_put<'a, F, Fut>(
     db: &PvDatabase,
     checked: &epics_base_rs::server::access_security::AccessChecked,
     ctx: &crate::server_native::ChannelContext,
     cn: &ChannelName,
     rec: &epics_base_rs::server::record::RecordCell,
     epics: EpicsValue,
-    write: F,
+    start: F,
 ) -> Result<(), OpError>
 where
     F: FnOnce(EpicsValue) -> Fut,
-    Fut: std::future::Future<Output = Result<(), OpError>>,
+    Fut: std::future::Future<Output = ClientPutStarted<'a>>,
 {
     use epics_base_rs::server::access_security as acs;
     // pvxs logs `dbChannelFinalFieldType(pChan)`, i.e. the DBF of the
@@ -2729,7 +2735,11 @@ where
         dbr_type,
         channel: &channel,
     };
-    acs::put_with_trap(checked.rule_was_trap(), meta, epics, write).await
+    acs::start_with_trap(checked.rule_was_trap(), meta, epics, start)
+        .await
+        .settled()
+        .await
+        .map_err(|e| OpError::failed(e.db_put_message()))
 }
 
 /// What a record channel's PUT does to the record.
@@ -2755,7 +2765,6 @@ async fn put_record(
     put: RecordPut<'_>,
     opts: &PutOptions,
 ) -> Result<(), OpError> {
-    let failed = |e: epics_base_rs::error::CaError| OpError::failed(e.db_put_message());
     let current = || {
         let value = rec.read().client_field_value(&cn.field);
         value.unwrap_or(EpicsValue::Long(0))
@@ -2765,23 +2774,22 @@ async fn put_record(
             RecordPut::Write(value) => {
                 let (epics, char_address) = record_put_value(db, rec, cn, value, filters)?;
                 trapped_put(db, checked, ctx, cn, rec, epics, |v| {
-                    put_record_field(db, cn, (v, char_address), opts)
+                    start_record_field(db, cn, (v, char_address), opts)
                 })
                 .await
             }
             RecordPut::PostProcess => {
                 trapped_put(db, checked, ctx, cn, rec, current(), |_| async {
-                    db.process_field_from_client(&cn.record, &cn.field, opts.process)
-                        .await
-                        .map_err(failed)
+                    ClientPutStarted::finished(
+                        db.process_field_from_client(&cn.record, &cn.field, opts.process)
+                            .await,
+                    )
                 })
                 .await
             }
             RecordPut::Nothing => {
-                trapped_put(db, checked, ctx, cn, rec, current(), |_| async {
-                    db.notify_unwritten_from_client(&cn.record, &cn.field)
-                        .await
-                        .map_err(failed)
+                trapped_put(db, checked, ctx, cn, rec, current(), |_| {
+                    db.start_notify_unwritten_from_client(cn.record.as_bytes(), &cn.field)
                 })
                 .await
             }
@@ -2805,25 +2813,32 @@ async fn put_record(
 /// `dbPutField` (`dbAccess.c:1242-1282`), not `dbPut`: the DISP/no-mod
 /// gates, the field write, the device write, the process the client's
 /// `record._options.process` asked for and the monitor post.
-/// [`PvDatabase::put_field_from_client`] is the one owner of that routing
+/// [`PvDatabase::start_put_field_from_client`] is the one owner of that routing
 /// — the QSRV bridge channel reaches the same entry — so the two PVA
 /// servers cannot disagree about what `process=false` or `block=true`
 /// means.
-async fn put_record_field(
-    db: &PvDatabase,
-    cn: &ChannelName,
+/// The put begun, as far as pvxs's `dbProcessNotify` takes it before its
+/// `SecurityLogger` ends (`ioc/singlesource.cpp:354-368`).
+async fn start_record_field<'a>(
+    db: &'a PvDatabase,
+    cn: &'a ChannelName,
     (epics, char_address): (EpicsValue, bool),
     opts: &PutOptions,
-) -> Result<(), OpError> {
+) -> ClientPutStarted<'a> {
     // The char address is the `$` name's.
     let field = if char_address {
         std::borrow::Cow::Owned(format!("{}$", cn.field))
     } else {
         std::borrow::Cow::Borrowed(cn.field.as_str())
     };
-    db.put_field_from_client(&cn.record, &field, epics, opts.process, opts.block)
-        .await
-        .map_err(|e| OpError::failed(e.db_put_message()))
+    db.start_put_field_from_client(
+        cn.record.as_bytes(),
+        &field,
+        epics,
+        opts.process,
+        opts.block,
+    )
+    .await
 }
 
 /// Read the PUT INIT pvRequest's `record._options.process` / `.block`.

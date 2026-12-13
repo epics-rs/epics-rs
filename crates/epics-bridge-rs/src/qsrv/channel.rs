@@ -2,14 +2,14 @@
 //!
 //! Corresponds to C++ QSRV's `PDBSinglePV` / `PDBSingleChannel`.
 
-// RTEMS-EXEC-MODEL-ALLOW(16): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(17): checked - these run and pass in the exec-backend
 // suite.
 
 use std::sync::Arc;
 
 use epics_base_rs::server::access_security::TrapWriteChannel;
-use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::char_view::{ChannelAddr, PvaDollar};
+use epics_base_rs::server::database::{ClientPutStarted, PvDatabase};
 use epics_base_rs::types::{DbFieldType, DbfLinkClass, EpicsValue, RecordName};
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, convert};
 use epics_pva_rs::server_native::source::RemoteLog;
@@ -757,15 +757,17 @@ impl BridgeChannel {
         // `dbr_type` is the channel's final field type
         // (`dbChannelFinalCAType`); `value_str`/`no_elements` are
         // rendered from the value inside the helper.
+        // pvxs's `SecurityLogger` ends when `dbProcessNotify` returns, before
+        // a blocking put completes (`singlesource.cpp:354-368`).
         let ch = || self.trap_channel();
-        super::trap_write::put_with_trap(
+        super::trap_write::start_with_trap(
             grant,
             self.trap_meta(&ch),
             epics_val,
             |value| async move {
                 // The whole `record._options.process`/`block` decision tree —
                 // link-field override included — is the database's
-                // `put_field_from_client`, shared with the native PVA source so
+                // `start_put_field_from_client`, shared with the native PVA source so
                 // the two servers cannot drift on what `process=false` or
                 // `block=true` means.
                 let field = if char_address {
@@ -774,18 +776,20 @@ impl BridgeChannel {
                     std::borrow::Cow::Borrowed(self.field.as_str())
                 };
                 self.db
-                    .put_field_from_client(
-                        &self.record_name,
+                    .start_put_field_from_client(
+                        self.record_name.as_bytes(),
                         &field,
                         value,
                         opts.process,
                         opts.block,
                     )
                     .await
-                    .map_err(super::put_status::db_put_refused)
             },
         )
         .await
+        .settled()
+        .await
+        .map_err(super::put_status::db_put_refused)
     }
 }
 
@@ -808,19 +812,23 @@ impl BridgeChannel {
             .client_field_value(&self.field)
             .unwrap_or(EpicsValue::Long(0));
         let ch = || self.trap_channel();
-        super::trap_write::put_with_trap(grant, self.trap_meta(&ch), current, |_| async move {
-            let done = if post_process {
-                self.db
-                    .process_field_from_client(&self.record_name, &self.field, opts.process)
-                    .await
+        super::trap_write::start_with_trap(grant, self.trap_meta(&ch), current, |_| async move {
+            if post_process {
+                ClientPutStarted::finished(
+                    self.db
+                        .process_field_from_client(&self.record_name, &self.field, opts.process)
+                        .await,
+                )
             } else {
                 self.db
-                    .notify_unwritten_from_client(&self.record_name, &self.field)
+                    .start_notify_unwritten_from_client(self.record_name.as_bytes(), &self.field)
                     .await
-            };
-            done.map_err(super::put_status::db_put_refused)
+            }
         })
         .await
+        .settled()
+        .await
+        .map_err(super::put_status::db_put_refused)
     }
 
     fn trap_meta<'a>(
@@ -1165,6 +1173,90 @@ mod tests {
             Some(EpicsValue::Double(42.0)),
             "Force+block must have driven the OUT write before returning, got {v:?}"
         );
+    }
+
+    /// pvxs's `SecurityLogger` ends when `dbProcessNotify` returns
+    /// (`ioc/singlesource.cpp:354-368`): a trapped blocking put to a record
+    /// still processing has its AfterWrite before the put completes.
+    #[tokio::test]
+    async fn a_trapped_blocking_put_logs_its_after_write_once_processing_started() {
+        use epics_base_rs::server::access_security::{TrapWriteOp, register_trap_write_listener};
+        use epics_base_rs::server::record::Record;
+        use epics_base_rs::server::records::ai::AiRecord;
+        use epics_base_rs::server::records::scalcout::ScalcoutRecord;
+
+        struct Trap;
+        #[async_trait::async_trait]
+        impl super::super::provider::AccessControl for Trap {
+            async fn write_grant(
+                &self,
+                _channel: &[u8],
+                _creds: &super::super::provider::ClientCreds,
+            ) -> super::super::provider::WriteGrant {
+                super::super::provider::WriteGrant {
+                    allowed: true,
+                    rule_was_trap: true,
+                }
+            }
+        }
+
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("TRB:TGT", Box::new(AiRecord::new(0.0)))
+            .await
+            .unwrap();
+        // ODLY=100 s holds the record active, so the put's completion waits.
+        let mut sc = ScalcoutRecord::default();
+        sc.put_field("CALC", EpicsValue::String("42".into()))
+            .unwrap();
+        sc.special("CALC", true, &Default::default()).unwrap();
+        sc.oopt = 0;
+        sc.put_field("ODLY", EpicsValue::Double(100.0)).unwrap();
+        sc.put_field("OUT", EpicsValue::String("TRB:TGT".into()))
+            .unwrap();
+        db.add_record("TRB:SC", Box::new(sc)).await.unwrap();
+
+        let ops = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = ops.clone();
+        let _handle = register_trap_write_listener(Arc::new(move |msg| {
+            if msg.pv_name == b"TRB:SC.A" {
+                sink.lock().unwrap().push(msg.op);
+            }
+        }));
+        let ch = BridgeChannel::new(db.clone(), b"TRB:SC.A")
+            .await
+            .expect("channel over scalcout A")
+            .with_access(super::super::provider::AccessContext::with_identity(
+                Arc::new(Trap),
+                "op".into(),
+                "h".into(),
+            ));
+        let mut put = PvStructure::new("epics:nt/NTScalar:1.0");
+        put.fields
+            .push(("value".into(), PvField::Scalar(ScalarValue::Double(1.0))));
+        let putting = tokio::spawn(async move {
+            ch.put_with_options(
+                &put,
+                PutOptions {
+                    process: ProcessMode::Passive,
+                    block: true,
+                },
+            )
+            .await
+        });
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !ops.lock().unwrap().contains(&TrapWriteOp::AfterWrite) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no AfterWrite while the put waits: {:?}",
+                ops.lock().unwrap()
+            );
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !putting.is_finished(),
+            "the put waits on the record's processing"
+        );
+        putting.abort();
     }
 
     /// End-to-end proof that `put_with_options(Force, block)` HOLDS the reply

@@ -1,7 +1,7 @@
 //! QSRV PUT trap-write (`asTrapWrite`) emission.
 //!
 //! The QSRV-typed face of the workspace's one put-log write-owner,
-//! [`epics_base_rs::server::access_security::put_with_trap`]: this module
+//! [`epics_base_rs::server::access_security::start_with_trap`]: this module
 //! only reads the trap flag out of a [`WriteGrant`] and hands the write
 //! down. caPutLog and site put-loggers attach to the hook underneath
 //! (registered via
@@ -42,30 +42,32 @@ use epics_base_rs::server::access_security;
 use epics_base_rs::types::EpicsValue;
 
 pub(crate) use epics_base_rs::server::access_security::TrapWriteMeta;
+use epics_base_rs::server::database::ClientPutStarted;
 
 use super::provider::WriteGrant;
-use crate::error::BridgeResult;
 
 /// Bracket one backing record PUT with the EPICS `asTrapWrite`
-/// put-logging hook, then run and return the write's result.
+/// put-logging hook, closed once the put has started: pvxs's
+/// `SecurityLogger` ends when `dbProcessNotify` returns, before a blocking
+/// put completes (`ioc/singlesource.cpp:354-368`).
 ///
 /// `grant` is the SINGLE source of "is this a trapped write" — the
 /// matched ACF/ASG rule's `TRAPWRITE` flag, decided once by the access
 /// layer (see [`WriteGrant`]). Reading that one flag out of the grant is
 /// all this wrapper does; the bracket itself lives in
-/// [`access_security::put_with_trap`], shared with the native PVA source
+/// [`access_security::start_with_trap`], shared with the native PVA source
 /// so both servers emit the same put-log for the same write.
-pub(crate) async fn put_with_trap<F, Fut>(
+pub(crate) async fn start_with_trap<'a, F, Fut>(
     grant: WriteGrant,
     meta: TrapWriteMeta<'_>,
     value: EpicsValue,
-    write: F,
-) -> BridgeResult<()>
+    start: F,
+) -> ClientPutStarted<'a>
 where
     F: FnOnce(EpicsValue) -> Fut,
-    Fut: std::future::Future<Output = BridgeResult<()>>,
+    Fut: std::future::Future<Output = ClientPutStarted<'a>>,
 {
-    access_security::put_with_trap(grant.rule_was_trap, meta, value, write).await
+    access_security::start_with_trap(grant.rule_was_trap, meta, value, start).await
 }
 
 #[cfg(test)]
@@ -117,14 +119,14 @@ mod tests {
             allowed: true,
             rule_was_trap: true,
         };
-        let fut = put_with_trap(
+        let fut = start_with_trap(
             grant,
             meta("trap:cancel"),
             EpicsValue::Long(42),
             |_v| async {
                 // never completes — models record processing still running
                 // when the client disconnects.
-                std::future::pending::<BridgeResult<()>>().await
+                std::future::pending::<ClientPutStarted<'static>>().await
             },
         );
         // `timeout` polls `fut` (firing BeforeWrite) then drops it when
@@ -153,9 +155,11 @@ mod tests {
             allowed: true,
             rule_was_trap: true,
         };
-        put_with_trap(grant, meta("trap:ok"), EpicsValue::Long(7), |_v| async {
-            Ok(())
+        start_with_trap(grant, meta("trap:ok"), EpicsValue::Long(7), |_v| async {
+            ClientPutStarted::finished(Ok(()))
         })
+        .await
+        .settled()
         .await
         .unwrap();
 

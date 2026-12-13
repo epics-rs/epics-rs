@@ -2643,6 +2643,31 @@ where
     result
 }
 
+/// [`put_with_trap`] for a put whose bracket closes once it has started:
+/// pvxs's `SecurityLogger` ends when `dbProcessNotify` returns, before a
+/// blocking put completes (`ioc/singlesource.cpp:354-368`). The caller
+/// awaits [`ClientPutStarted::settled`] after.
+///
+/// [`ClientPutStarted::settled`]: crate::server::database::ClientPutStarted::settled
+pub async fn start_with_trap<'a, F, Fut>(
+    rule_was_trap: bool,
+    meta: TrapWriteMeta<'_>,
+    value: crate::types::EpicsValue,
+    start: F,
+) -> crate::server::database::ClientPutStarted<'a>
+where
+    F: FnOnce(crate::types::EpicsValue) -> Fut,
+    Fut: std::future::Future<Output = crate::server::database::ClientPutStarted<'a>>,
+{
+    if !trap_write_armed(rule_was_trap) {
+        return start(value).await;
+    }
+    let mut guard = TrapWriteGuard::begin(trap_fields(&meta, Some(&value)));
+    let started = start(value).await;
+    guard.complete(if started.is_ok() { "ok" } else { "fail" });
+    started
+}
+
 /// [`put_with_trap`]'s synchronous twin, for a write already holding the
 /// record's advisory gate (the QSRV atomic group PUT, `already_locked`
 /// entries). C's `SecurityLogger` bracket is plain synchronous C++ with

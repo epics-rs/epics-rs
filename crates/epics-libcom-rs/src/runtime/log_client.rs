@@ -87,8 +87,13 @@ const CONNECT_SLICE: Duration = Duration::from_millis(100);
 static IOC_LOG_DISABLE: AtomicBool = AtomicBool::new(false);
 
 /// C `logClientPrefix` (`logClient.c:66`): file-scope, shared by every client,
-/// and prepended to every message.
-static PREFIX: Mutex<Option<String>> = Mutex::new(None);
+/// and prepended to every message. Read only through [`prefix`], so it is
+/// never held while a client's state is taken or waited on.
+static PREFIX: Mutex<Option<Arc<str>>> = Mutex::new(None);
+
+fn prefix() -> Option<Arc<str>> {
+    lock(&PREFIX).clone()
+}
 
 /// C's single `iocLogClient` (`iocLog.c:31`) — `iocLogInit` is a no-op while
 /// it is live, however many times it is called.
@@ -365,10 +370,11 @@ impl LogClient {
     /// message, in one turn so the two cannot interleave with another
     /// thread's pair.
     pub fn send(&self, message: &[u8]) {
+        let prefix = prefix();
         let _order = lock(&self.send_order);
         let mut state = lock(&self.state);
         let mut lost = 0;
-        if let Some(prefix) = lock(&PREFIX).as_deref() {
+        if let Some(prefix) = prefix {
             let overflowed;
             (state, overflowed) = self.send_chunk(state, prefix.as_bytes());
             lost += usize::from(overflowed);
@@ -799,7 +805,7 @@ pub fn ioc_log_prefix(prefix: &str) {
     let refused = match current.as_deref() {
         Some(existing) => (existing != prefix).then(|| existing.to_string()),
         None => {
-            *current = Some(prefix.to_string());
+            *current = Some(Arc::from(prefix));
             None
         }
     };
@@ -815,7 +821,7 @@ pub fn ioc_log_prefix(prefix: &str) {
 /// The prefix in force, if one was set.
 #[must_use]
 pub fn ioc_log_prefix_get() -> Option<String> {
-    lock(&PREFIX).clone()
+    prefix().map(|p| p.to_string())
 }
 
 /// C `setIocLogDisable` (`libComRegister.c:226-229`).
@@ -853,6 +859,7 @@ impl LogClient {
     /// C `logClientShow` (`logClient.c:513-545`). The buffer goes out as
     /// `"%.*s"` writes it: its own bytes, with no newline added.
     pub fn show(&self, level: u32) -> Vec<u8> {
+        let prefix = prefix();
         let state = lock(&self.state);
         let mut out = Vec::new();
         let _ = writeln!(
@@ -865,7 +872,7 @@ impl LogClient {
             },
             self.name
         );
-        if let Some(prefix) = lock(&PREFIX).as_deref() {
+        if let Some(prefix) = prefix {
             let _ = writeln!(out, "log client: prefix is \"{prefix}\"");
         }
         if level > 0 {
@@ -1315,6 +1322,88 @@ mod tests {
         Some(cmd.spawn().expect("child"))
     }
 
+    /// The kernel's smallest buffer for `opt` on `fd`.
+    #[cfg(all(unix, not(target_os = "rtems")))]
+    fn smallest(fd: i32, opt: libc::c_int) {
+        let one: libc::c_int = 1;
+        // SAFETY: a valid socket and an int option of its own size.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                opt,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0, "setsockopt");
+    }
+
+    /// A send waiting on its flush holds no lock `show` takes: C's
+    /// `logClientShow` reads `logClientPrefix` with no lock at all.
+    #[cfg(all(unix, not(target_os = "rtems")))]
+    #[test]
+    #[serial(ioc_log)]
+    fn show_answers_while_a_send_waits_on_its_flush() {
+        use std::os::fd::AsRawFd as _;
+        const TEST: &str =
+            "runtime::log_client::tests::show_answers_while_a_send_waits_on_its_flush";
+        let Some(child) = exiting_child(TEST, &[]) else {
+            *PREFIX.lock().expect("prefix") = None;
+            ioc_log_prefix("pre ");
+            let server = TcpListener::bind("127.0.0.1:0").expect("log server");
+            smallest(server.as_raw_fd(), libc::SO_RCVBUF);
+            let client = LogClient::create(server.local_addr().expect("addr"))
+                .expect("the client must start");
+            let _peer = accept_within(&server, fact_budget::FACT_BUDGET);
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            let fd = loop {
+                if let Some(conn) = client.state.lock().unwrap().conn.as_ref() {
+                    break conn.sock.as_raw_fd();
+                }
+                assert!(std::time::Instant::now() < deadline, "never connected");
+                std::thread::yield_now();
+            };
+            smallest(fd, libc::SO_SNDBUF);
+            let fill = [b'x'; 1024];
+            // SAFETY: a send without waiting on the client's own socket.
+            while unsafe { libc::send(fd, fill.as_ptr().cast(), fill.len(), libc::MSG_DONTWAIT) }
+                > 0
+            {}
+            client
+                .state
+                .lock()
+                .unwrap()
+                .msg_buf
+                .resize(MSG_BUF_SIZE, b'x');
+            let sender = Arc::clone(&client);
+            std::thread::spawn(move || sender.send(b"x\n"));
+            loop {
+                let state = client.state.lock().unwrap();
+                if state.flushes.asked > state.flushes.done {
+                    break;
+                }
+                drop(state);
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the send never asked a flush"
+                );
+                std::thread::yield_now();
+            }
+            let shown = client.show(0);
+            println!("SHOWN {}", String::from_utf8_lossy(&shown).trim_end());
+            // SAFETY: ends the child without the teardown of a stalled client.
+            unsafe { libc::_exit(0) };
+        };
+        let out = exit_of(child);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("SHOWN log client: connected to")
+                && stdout.contains("prefix is \"pre \""),
+            "{stdout}"
+        );
+    }
+
     /// The child waits for the parent's line before its last act.
     #[cfg(all(unix, not(target_os = "rtems")))]
     fn wait_for_go() {
@@ -1473,20 +1562,6 @@ mod tests {
     fn stalled_servers_hold_the_exit_for_a_deadline_each(test: &str, end: fn() -> !) {
         use std::io::BufRead as _;
         use std::os::fd::AsRawFd as _;
-        fn smallest(fd: i32, opt: libc::c_int) {
-            let one: libc::c_int = 1;
-            // SAFETY: a valid socket and an int option of its own size.
-            let rc = unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    opt,
-                    (&one as *const libc::c_int).cast(),
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                )
-            };
-            assert_eq!(rc, 0, "setsockopt");
-        }
         let Some(child) = exiting_child(test, &[]) else {
             let mut held = Vec::new();
             let mut pumped = Vec::new();
@@ -1681,20 +1756,6 @@ mod tests {
     #[cfg(all(unix, not(target_os = "rtems")))]
     fn a_stalled_server_holds_the_exit_for_one_deadline(test: &str, first: FirstAtExit) {
         use std::os::fd::AsRawFd as _;
-        fn smallest(fd: i32, opt: libc::c_int) {
-            let one: libc::c_int = 1;
-            // SAFETY: a valid socket and an int option of its own size.
-            let rc = unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    opt,
-                    (&one as *const libc::c_int).cast(),
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                )
-            };
-            assert_eq!(rc, 0, "setsockopt");
-        }
         let Some(child) = exiting_child(test, &[]) else {
             let server = TcpListener::bind("127.0.0.1:0").expect("log server");
             smallest(server.as_raw_fd(), libc::SO_RCVBUF);

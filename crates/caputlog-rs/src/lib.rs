@@ -14,6 +14,7 @@
 //! | `epics-base` | `R7.0.10` |
 
 pub mod client;
+pub mod listener;
 pub mod task;
 
 /// C `caPutLogSuccess` (`caPutLog.h:11`).

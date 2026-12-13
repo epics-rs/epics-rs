@@ -1,29 +1,39 @@
 use asyn_rs::port::InterfaceMask;
-use std::borrow::Cow;
 use std::sync::Arc;
 
-#[cfg(feature = "parallel")]
 use crate::par_util;
 use parking_lot::Mutex;
 
 use ad_core_rs::color::{self, NDBayerPattern, NDColorMode};
 use ad_core_rs::error::{ADError, ADResult};
-use ad_core_rs::ndarray::{NDArray, NDDataView, NDDataViewMut, NDDimension};
+use ad_core_rs::ndarray::{NDArray, NDDataView, NDDataViewMut};
 use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::runtime::{NDPluginProcess, ProcessResult};
+#[cfg(feature = "simd")]
+use ad_core_rs::simd::LaneVec;
 
-/// Bayer demosaic to RGB1 by bilinear interpolation, in the element type.
+/// Without lanes [`demosaic_planes`] takes any element type.
+#[cfg(not(feature = "simd"))]
+trait LaneVec: Copy {}
+#[cfg(not(feature = "simd"))]
+impl<T: Copy> LaneVec for T {}
+
+/// Bayer demosaic by bilinear interpolation, in the element type, straight
+/// into the one output of the layout `target` C allocates: Mono, RGB1, RGB2
+/// or RGB3 (NDPluginColorConvert.cpp:192-235). `None` for any other target.
 ///
-/// C runs `convertColor<epicsType>` on the pixels themselves and interpolates
-/// in `unsigned int` (NDPluginColorConvert.cpp:262-289): a neighbour sum
-/// divided by 4 or 2, truncating, which an 8- or 16-bit value never
-/// overflows. Only the pixels not touching a border are interpolated
-/// (`:267`); a border pixel keeps its native channel and zero in the other
-/// two.
-pub fn bayer_to_rgb1(
+/// C runs `convertColor<epicsType>` on the pixels themselves, every data
+/// type (`:580-610`), and interpolates in `unsigned int`
+/// (NDPluginColorConvert.cpp:262-289): a neighbour sum in the pixel's type
+/// divided by 4 or 2, truncating. Only the pixels not touching a border are
+/// interpolated (`:267`); a border pixel keeps its native channel and zero
+/// in the other two. Mono is `(r + g + b) / 3` of those (`:291`). See
+/// [`BayerPixel`] for values `unsigned int` cannot hold.
+pub fn convert_bayer(
     pool: &NDArrayPool,
     src: &NDArray,
     pattern: NDBayerPattern,
+    target: NDColorMode,
 ) -> ADResult<Option<NDArray>> {
     if src.dims.len() != 2 {
         return Ok(None);
@@ -54,22 +64,26 @@ pub fn bayer_to_rgb1(
         r_col_even,
     };
 
-    if !matches!(src.data().view(), NDDataView::U8(_) | NDDataView::U16(_)) {
-        return Ok(None);
-    }
-    // C allocates the RGB1 output through the pool
-    // (NDPluginColorConvert.cpp:93,119,155).
-    let dims = vec![
-        NDDimension::new(3),
-        NDDimension::new(w),
-        NDDimension::new(h),
-    ];
+    let dims = match target {
+        // C's Mono output is a copy of the input, its dims included (:195).
+        NDColorMode::Mono => src.dims.clone(),
+        _ => match color::rgb_dims(target, w, h) {
+            Some(dims) => dims,
+            None => return Ok(None),
+        },
+    };
     let mut arr = pool.alloc(dims, src.data().data_type())?;
-    match (src.data().view(), arr.data_mut().view_mut()) {
-        (NDDataView::U8(v), NDDataViewMut::U8(out)) => demosaic(v, w, h, phase, out),
-        (NDDataView::U16(v), NDDataViewMut::U16(out)) => demosaic(v, w, h, phase, out),
-        _ => unreachable!("the output was allocated in the source type"),
+    macro_rules! each_type {
+        ($($v:ident),*) => {
+            match (src.data().view(), arr.data_mut().view_mut()) {
+                $((NDDataView::$v(v), NDDataViewMut::$v(out)) => {
+                    demosaic(v, w, h, phase, target, out)
+                })*
+                _ => unreachable!("the output was allocated in the source type"),
+            }
+        };
     }
+    each_type!(I8, U8, I16, U16, I32, U32, I64, U64, F32, F64);
     arr.unique_id = src.unique_id;
     arr.copy_time_stamps_from(src);
     arr.attributes = src.attributes.clone();
@@ -83,35 +97,89 @@ struct BayerPhase {
     r_col_even: bool,
 }
 
-/// A pixel type C's Bayer interpolation runs on: its values fit an
-/// `unsigned int`, and so does any mean of them.
+/// A pixel type C's Bayer interpolation runs on. C sums the neighbours in the
+/// pixel's own type, converts to `unsigned int` and divides there
+/// (NDPluginColorConvert.cpp:261-291): for values that fit, every channel is
+/// the floor of its sum over 1, 2, 4 or, for Mono, 3. That floor is what this
+/// computes for every value, the sum in an `Acc` wide enough to hold it; C's
+/// wrap of a negative or a too-large value through `unsigned int` is a C bug
+/// not copied.
 trait BayerPixel: Copy + Default + Send + Sync {
-    fn to_u32(self) -> u32;
-    fn from_u32(v: u32) -> Self;
+    /// The type the neighbour sums are taken in.
+    type Acc: Copy + std::ops::Add<Output = Self::Acc>;
+    fn acc(self) -> Self::Acc;
+    /// `floor(sum / k)` as the pixel type.
+    fn mean(sum: Self::Acc, k: u8) -> Self;
+    /// The pixel's own channel, `(unsigned int)*pIn` (`:261-263`).
+    fn own(self) -> Self;
+    /// C's Bayer Mono value, `(r + g + b) / 3` (`:291`).
+    fn mono(r: Self, g: Self, b: Self) -> Self;
     /// The interior pixels of an interior row on lanes, as many as fill
     /// whole vectors: see [`simd_kernels`]. Returns the pixels covered.
     #[cfg(feature = "simd")]
+    #[inline(always)]
     fn interior_lanes<S: fearless_simd::Simd>(
-        simd: S,
-        above: &[Self],
-        row: &[Self],
-        below: &[Self],
-        even_row: bool,
-        first_even: bool,
-        out: &mut [Self],
-    ) -> usize;
+        _simd: S,
+        _above: &[Self],
+        _row: &[Self],
+        _below: &[Self],
+        _even_row: bool,
+        _first_even: bool,
+        _out: &mut [Self],
+    ) -> usize {
+        0
+    }
 }
 
-macro_rules! bayer_pixel {
+macro_rules! bayer_int {
+    ($t:ty, $acc:ty) => {
+        impl BayerPixel for $t {
+            type Acc = $acc;
+            #[inline(always)]
+            fn acc(self) -> $acc {
+                self as $acc
+            }
+            #[inline(always)]
+            fn mean(sum: $acc, k: u8) -> Self {
+                sum.div_euclid(k as $acc) as $t
+            }
+            #[inline(always)]
+            fn own(self) -> Self {
+                self
+            }
+            #[inline(always)]
+            fn mono(r: Self, g: Self, b: Self) -> Self {
+                Self::mean(r.acc() + g.acc() + b.acc(), 3)
+            }
+        }
+    };
+}
+bayer_int!(i8, i32);
+bayer_int!(i16, i32);
+bayer_int!(i32, i64);
+bayer_int!(u32, u64);
+bayer_int!(i64, i128);
+bayer_int!(u64, u128);
+
+macro_rules! bayer_lanes {
     ($t:ty, $kernel:ident) => {
         impl BayerPixel for $t {
+            type Acc = u32;
             #[inline(always)]
-            fn to_u32(self) -> u32 {
+            fn acc(self) -> u32 {
                 self as u32
             }
             #[inline(always)]
-            fn from_u32(v: u32) -> Self {
-                v as $t
+            fn mean(sum: u32, k: u8) -> Self {
+                (sum / k as u32) as $t
+            }
+            #[inline(always)]
+            fn own(self) -> Self {
+                self
+            }
+            #[inline(always)]
+            fn mono(r: Self, g: Self, b: Self) -> Self {
+                Self::mean(r.acc() + g.acc() + b.acc(), 3)
             }
             #[cfg(feature = "simd")]
             #[inline(always)]
@@ -129,8 +197,34 @@ macro_rules! bayer_pixel {
         }
     };
 }
-bayer_pixel!(u8, demosaic_u8);
-bayer_pixel!(u16, demosaic_u16);
+bayer_lanes!(u8, demosaic_u8);
+bayer_lanes!(u16, demosaic_u16);
+
+macro_rules! bayer_float {
+    ($t:ty) => {
+        impl BayerPixel for $t {
+            type Acc = $t;
+            #[inline(always)]
+            fn acc(self) -> $t {
+                self
+            }
+            #[inline(always)]
+            fn mean(sum: $t, k: u8) -> Self {
+                (sum / k as $t).floor()
+            }
+            #[inline(always)]
+            fn own(self) -> Self {
+                self.floor()
+            }
+            #[inline(always)]
+            fn mono(r: Self, g: Self, b: Self) -> Self {
+                ((r as f64 + g as f64 + b as f64) / 3.0).floor() as $t
+            }
+        }
+    };
+}
+bayer_float!(f32);
+bayer_float!(f64);
 
 /// [`demosaic_row`]'s interior loop on explicit vectors. One vector holds
 /// one pixel per lane; its nine inputs are the loads of the three rows at
@@ -141,8 +235,36 @@ bayer_pixel!(u16, demosaic_u16);
 /// per channel and two selects per output vector.
 #[cfg(feature = "simd")]
 mod simd_kernels {
+    use ad_core_rs::simd::{LaneVec, load_vecs, shuffle, split_tables};
     use fearless_simd::{Simd, prelude::*};
     use fearless_simd_macros::simd;
+
+    /// [`super::demosaic_planes`] with the split on lanes, a vector of
+    /// pixels per step. The lane tables take about a microsecond to build,
+    /// so they are built once for all the rows.
+    #[simd]
+    pub(super) fn demosaic_planes<S: Simd, T: LaneVec>(
+        simd: S,
+        y0: usize,
+        rows: &mut [[&mut [T]; 3]],
+        scratch: &mut [T],
+        fill: &dyn Fn(usize, &mut [T]),
+    ) {
+        let per = T::Vec::<S>::LEN;
+        let t = split_tables::<S, 3>(simd, std::mem::size_of::<T>());
+        for (k, planes) in rows.iter_mut().enumerate() {
+            fill(y0 + k, scratch);
+            let x = (planes.iter().map(|p| p.len()).min()).map_or(0, |x| x.min(scratch.len() / 3));
+            let x0 = x / per * per;
+            for ix in (0..x0).step_by(per) {
+                let split = shuffle::<S, 3>(&t, load_vecs::<S, T, 3>(simd, &scratch[3 * ix..]));
+                for (p, v) in planes.iter_mut().zip(split) {
+                    T::Vec::<S>::from_bytes(v).store_slice(&mut p[ix..][..per]);
+                }
+            }
+            super::split_rgb1_from(scratch, planes, x0);
+        }
+    }
 
     macro_rules! demosaic_kernel {
         ($t:ty, $vec:ident, $wide:ty, $wides:ident, $name:ident) => {
@@ -243,9 +365,18 @@ mod simd_kernels {
     demosaic_kernel!(u16, u16s, u32, u32s, demosaic_u16);
 }
 
-/// The RGB1 frame of `src` (`w * h` pixels, zero-padded if shorter) into
-/// `out`, row by row across the thread pool when the frame is large enough.
-fn demosaic<T: BayerPixel>(src: &[T], w: usize, h: usize, phase: BayerPhase, out: &mut [T]) {
+/// The frame of `src` (`w * h` pixels, zero-padded if shorter) into `out`
+/// in the layout `target`, row by row across the thread pool when the frame
+/// is large enough. A row demosaics as RGB1; any other layout takes it from
+/// a row of scratch.
+fn demosaic<T: BayerPixel + LaneVec>(
+    src: &[T],
+    w: usize,
+    h: usize,
+    phase: BayerPhase,
+    target: NDColorMode,
+    out: &mut [T],
+) {
     let n = w * h;
     let padded: Vec<T>;
     let src = if src.len() >= n {
@@ -259,24 +390,99 @@ fn demosaic<T: BayerPixel>(src: &[T], w: usize, h: usize, phase: BayerPhase, out
             .collect();
         &padded
     };
+    if w == 0 {
+        return;
+    }
     let row = |y: usize, out_row: &mut [T]| demosaic_row(src, w, h, phase, y, out_row);
+    // The three channel runs of each output row: RGB2 keeps them inside
+    // the row, RGB3 in its three planes.
+    let mut planes: Vec<[&mut [T]; 3]> = match target {
+        NDColorMode::RGB1 => {
+            return by_rows(out, w * 3, 1, n, |y0, rows| {
+                for (k, o) in rows.chunks_mut(w * 3).enumerate() {
+                    row(y0 + k, o);
+                }
+            });
+        }
+        NDColorMode::Mono => {
+            return by_rows(out, w, 1, n, |y0, rows| {
+                let mut scratch = vec![T::default(); w * 3];
+                for (k, o) in rows.chunks_mut(w).enumerate() {
+                    row(y0 + k, &mut scratch);
+                    for (p, v) in scratch.as_chunks::<3>().0.iter().zip(o) {
+                        *v = T::mono(p[0], p[1], p[2]);
+                    }
+                }
+            });
+        }
+        NDColorMode::RGB2 => out
+            .chunks_mut(w * 3)
+            .map(|o| {
+                let (r, gb) = o.split_at_mut(w);
+                let (g, b) = gb.split_at_mut(w);
+                [r, g, b]
+            })
+            .collect(),
+        _ => {
+            let (r, gb) = out.split_at_mut(n);
+            let (g, b) = gb.split_at_mut(n);
+            (r.chunks_mut(w).zip(g.chunks_mut(w)).zip(b.chunks_mut(w)))
+                .map(|((r, g), b)| [r, g, b])
+                .collect()
+        }
+    };
+    // Sixteen rows a chunk, so the split's lane tables are built once per
+    // chunk and not per row.
+    by_rows(&mut planes, 1, 16, n, |y0, rows| {
+        demosaic_planes(y0, rows, &mut vec![T::default(); w * 3], &row);
+    });
+}
 
-    #[cfg(feature = "parallel")]
+/// `f(y0, rows)` over `out` cut in rows of `unit` elements, `y0` the first
+/// row's index, across the pool in chunks of `chunk` rows when a frame of
+/// `n` pixels is worth it.
+fn by_rows<U: Send>(
+    out: &mut [U],
+    unit: usize,
+    chunk: usize,
+    n: usize,
+    f: impl Fn(usize, &mut [U]) + Sync,
+) {
     // At least 800 ps per pixel serially, u8 and u16 alike; the split
     // measured faster from 30 us at every frame gap (u16 200x200 0.74x
     // serial back-to-back, 0.97x 10 ms apart), but not at 128x128 10 ms
     // apart (1.12x), where it ends before a sleeping worker wakes.
-    if w > 0 {
-        let split = par_util::Split::new(out.len(), w * 3, w * 3);
-        if par_util::pool_wins(n, 800, 30, split.chunks()) {
-            par_util::for_each_chunk_mut(out, split, |at, out_row| row(at / (w * 3), out_row));
-            return;
-        }
+    let split = par_util::Split::new(out.len(), unit, unit * chunk);
+    if par_util::pool_wins(n, 800, 30, split.chunks()) {
+        par_util::for_each_chunk_mut(out, split, |at, rows| f(at / unit, rows));
+    } else {
+        f(0, out);
     }
-    if w > 0 {
-        for (y, out_row) in out.chunks_mut(w * 3).enumerate() {
-            row(y, out_row);
-        }
+}
+
+/// Rows `y0..` of the frame, each demosaiced by `fill` into `scratch` as
+/// RGB1 and split into its three planes in `rows`.
+fn demosaic_planes<T: LaneVec>(
+    y0: usize,
+    rows: &mut [[&mut [T]; 3]],
+    scratch: &mut [T],
+    fill: &dyn Fn(usize, &mut [T]),
+) {
+    #[cfg(feature = "simd")]
+    fearless_simd::dispatch!(ad_core_rs::simd::level(), s => simd_kernels::demosaic_planes(s, y0, &mut *rows, &mut *scratch, fill));
+    #[cfg(not(feature = "simd"))]
+    for (k, planes) in rows.iter_mut().enumerate() {
+        fill(y0 + k, scratch);
+        split_rgb1_from(scratch, planes, 0);
+    }
+}
+
+/// The RGB1 pixels of `v` from pixel `x0` on into the planes, as many as
+/// they hold.
+fn split_rgb1_from<T: Copy>(v: &[T], [r, g, b]: &mut [&mut [T]; 3], x0: usize) {
+    let px = v.as_chunks::<3>().0[x0..].iter();
+    for (((p, r), g), b) in px.zip(&mut r[x0..]).zip(&mut g[x0..]).zip(&mut b[x0..]) {
+        (*r, *g, *b) = (p[0], p[1], p[2]);
     }
 }
 
@@ -329,15 +535,15 @@ fn demosaic_row<T: BayerPixel>(
     for (i, px) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
         let i = i + done;
         let even_col = (i % 2 == 0) == first_even;
-        let val = c[i].to_u32();
-        let (l, r, a, b) = (l[i].to_u32(), r[i].to_u32(), a[i].to_u32(), b[i].to_u32());
+        let val = c[i].own();
+        let (l, r, a, b) = (l[i].acc(), r[i].acc(), a[i].acc(), b[i].acc());
         // The four orthogonal and four diagonal neighbours, each over 4
         // (`:269-270`, `:274-275`); the two horizontal and the two vertical
-        // ones, each over 2 (`:279-280`, `:284-285`).
-        let orthogonal = (l + r + a + b) / 4;
-        let diagonal = (al[i].to_u32() + ar[i].to_u32() + bl[i].to_u32() + br[i].to_u32()) / 4;
-        let horizontal = (l + r) / 2;
-        let vertical = (a + b) / 2;
+        // ones, each over 2 (`:279-280`, `:284-285`). Summed in C's order.
+        let orthogonal = T::mean(a + l + r + b, 4);
+        let diagonal = T::mean(al[i].acc() + ar[i].acc() + bl[i].acc() + br[i].acc(), 4);
+        let horizontal = T::mean(l + r, 2);
+        let vertical = T::mean(a + b, 2);
         let (r, g, b) = if even_row {
             if even_col {
                 (val, orthogonal, diagonal)
@@ -351,9 +557,9 @@ fn demosaic_row<T: BayerPixel>(
         } else {
             (diagonal, orthogonal, val)
         };
-        px[0] = T::from_u32(r);
-        px[1] = T::from_u32(g);
-        px[2] = T::from_u32(b);
+        px[0] = r;
+        px[1] = g;
+        px[2] = b;
     }
 }
 
@@ -361,7 +567,7 @@ fn demosaic_row<T: BayerPixel>(
 /// (NDPluginColorConvert.cpp:267 falls through with the zeroed output).
 #[inline(always)]
 fn demosaic_pixel<T: BayerPixel>(val: T, even_row: bool, even_col: bool, px: &mut [T]) {
-    let zero = T::from_u32(0);
+    let zero = T::default();
     let channel = match (even_row, even_col) {
         (true, true) => 0,
         (true, false) | (false, true) => 1,
@@ -370,7 +576,7 @@ fn demosaic_pixel<T: BayerPixel>(val: T, even_row: bool, even_col: bool, px: &mu
     px[0] = zero;
     px[1] = zero;
     px[2] = zero;
-    px[channel] = val;
+    px[channel] = val.own();
 }
 
 /// Rainbow false-color lookup table (`falseColor == 1`), 256 RGB entries.
@@ -913,7 +1119,9 @@ fn false_color_lut(false_color: i32) -> Option<&'static [[u8; 3]; 256]> {
     }
 }
 
-/// Convert a mono 8-bit image to RGB1 using a false-color LUT.
+/// Convert a mono 8-bit image to the RGB layout `target` using a false-color
+/// LUT, straight into the one output C allocates
+/// (NDPluginColorConvert.cpp:93-173).
 ///
 /// C reads the `FalseColor` parameter **only** for 8-bit arrays
 /// (NDPluginColorConvert.cpp:59-60: `if (pArray->dataType == NDInt8 ||
@@ -929,10 +1137,11 @@ fn false_color_lut(false_color: i32) -> Option<&'static [[u8; 3]; 256]> {
 ///
 /// Returns `None` for a non-8-bit or non-2-D input, or a `false_color` value
 /// with no table.
-fn false_color_mono_to_rgb1(
+fn false_color_mono_to_rgb(
     pool: &NDArrayPool,
     src: &NDArray,
     false_color: i32,
+    target: NDColorMode,
 ) -> ADResult<Option<NDArray>> {
     if src.dims.len() != 2 {
         return Ok(None);
@@ -948,29 +1157,32 @@ fn false_color_mono_to_rgb1(
     if !matches!(src.data().view(), NDDataView::U8(_) | NDDataView::I8(_)) {
         return Ok(None);
     }
-    // C allocates the RGB1 output through the pool (NDPluginColorConvert.cpp:93).
-    let dims = vec![
-        NDDimension::new(3),
-        NDDimension::new(w),
-        NDDimension::new(h),
-    ];
+    let (Some(dims), Some((sx, sc, sy))) = (
+        color::rgb_dims(target, w, h),
+        color::rgb_strides(target, w, h),
+    ) else {
+        return Ok(None);
+    };
     let mut arr = pool.alloc(dims, src.data().data_type())?;
+    let at = |i: usize| (i % w) * sx + (i / w) * sy;
     // Map each sample through the LUT by its low byte, keeping the input type.
     match (src.data().view(), arr.data_mut().view_mut()) {
         (NDDataView::U8(src_slice), NDDataViewMut::U8(out)) => {
             for i in 0..n {
                 let [r, g, b] = lut[src_slice[i] as usize];
-                out[i * 3] = r;
-                out[i * 3 + 1] = g;
-                out[i * 3 + 2] = b;
+                let o = at(i);
+                out[o] = r;
+                out[o + sc] = g;
+                out[o + 2 * sc] = b;
             }
         }
         (NDDataView::I8(src_slice), NDDataViewMut::I8(out)) => {
             for i in 0..n {
                 let [r, g, b] = lut[src_slice[i] as u8 as usize];
-                out[i * 3] = r as i8;
-                out[i * 3 + 1] = g as i8;
-                out[i * 3 + 2] = b as i8;
+                let o = at(i);
+                out[o] = r as i8;
+                out[o + sc] = g as i8;
+                out[o + 2 * sc] = b as i8;
             }
         }
         _ => unreachable!("the output was allocated in the source type"),
@@ -985,14 +1197,24 @@ fn false_color_mono_to_rgb1(
 #[derive(Debug, Clone)]
 pub struct ColorConvertConfig {
     pub target_mode: NDColorMode,
+    /// The pattern of a Bayer frame without a `BayerPattern` attribute;
+    /// C's is RGGB (NDPluginColorConvert.cpp:43).
     pub bayer_pattern: NDBayerPattern,
     /// False color mode: 0=off, 1=Rainbow, 2=Iron. Nonzero is treated as enabled.
     pub false_color: i32,
 }
 
+/// What a frame reads under the lock: ColorModeOut as C's
+/// `getIntegerParam` gives it, any value, and the rest of the config.
+struct Settings {
+    color_mode_out: i32,
+    bayer_pattern: NDBayerPattern,
+    false_color: i32,
+}
+
 /// Pure color conversion processing logic.
 pub struct ColorConvertProcessor {
-    config: Mutex<ColorConvertConfig>,
+    settings: Mutex<Settings>,
     color_mode_out_idx: Option<usize>,
     false_color_idx: Option<usize>,
     attributes: Option<ad_core_rs::plugin::runtime::PluginAttributes>,
@@ -1001,7 +1223,11 @@ pub struct ColorConvertProcessor {
 impl ColorConvertProcessor {
     pub fn new(config: ColorConvertConfig) -> Self {
         Self {
-            config: Mutex::new(config),
+            settings: Mutex::new(Settings {
+                color_mode_out: config.target_mode as i32,
+                bayer_pattern: config.bayer_pattern,
+                false_color: config.false_color,
+            }),
             color_mode_out_idx: None,
             false_color_idx: None,
             attributes: None,
@@ -1035,8 +1261,8 @@ impl NDPluginProcess for ColorConvertProcessor {
         base.create_param("FALSE_COLOR", ParamType::Int32)?;
         // The param reads the mode the processor converts to; the IOC builds
         // Mono, as NDPluginColorConvert.cpp:661 seeds it.
-        let target = self.config.lock().target_mode;
-        base.set_int32_param(color_mode_out, 0, target as i32)?;
+        let target = self.settings.lock().color_mode_out;
+        base.set_int32_param(color_mode_out, 0, target)?;
         self.color_mode_out_idx = Some(color_mode_out);
         self.false_color_idx = base.find_param("FALSE_COLOR");
         Ok(())
@@ -1048,9 +1274,9 @@ impl NDPluginProcess for ColorConvertProcessor {
         params: &ad_core_rs::plugin::runtime::PluginParamSnapshot,
     ) -> ad_core_rs::plugin::runtime::ParamChangeResult {
         if Some(reason) == self.color_mode_out_idx {
-            self.config.lock().target_mode = NDColorMode::from_i32(params.value.as_i32());
+            self.settings.lock().color_mode_out = params.value.as_i32();
         } else if Some(reason) == self.false_color_idx {
-            self.config.lock().false_color = params.value.as_i32();
+            self.settings.lock().false_color = params.value.as_i32();
         }
         ad_core_rs::plugin::runtime::ParamChangeResult::updates(vec![])
     }
@@ -1059,12 +1285,24 @@ impl NDPluginProcess for ColorConvertProcessor {
         // C `convertColor` (NDPluginColorConvert.cpp:44,54-55) starts from
         // `int colorMode = NDColorModeMono` and overwrites it only from the
         // `ColorMode` attribute; it never infers a layout from the dimensions.
-        // `NDArray::info()` owns that rule for the whole workspace.
-        let src_mode = array.info().color_mode;
+        // It reads the attribute itself, so a value outside the modes reaches
+        // its `switch` and matches no case, as does such a ColorModeOut.
+        let src_mode = array
+            .attributes
+            .get("ColorMode")
+            .and_then(|a| a.value.as_i64())
+            .map_or(0, |v| v as i32);
         let (target, false_color, bayer_pattern) = {
-            let config = self.config.lock();
-            (config.target_mode, config.false_color, config.bayer_pattern)
+            let s = self.settings.lock();
+            (s.color_mode_out, s.false_color, s.bayer_pattern)
         };
+        // C takes the pattern from the frame (:55-56) and uses only its two
+        // low bits (:245-246).
+        let bayer_pattern = array
+            .attributes
+            .get("BayerPattern")
+            .and_then(|a| a.value.as_i64())
+            .map_or(bayer_pattern, |v| NDBayerPattern::from_i32(v as i32 & 3));
 
         // C:540 — `if (!pArrayOut) pArrayOut = this->pNDArrayPool->copy(pArray, NULL, 1);`
         // Every arm that does not convert (same mode, unsupported pair, or a shape the
@@ -1083,7 +1321,21 @@ impl NDPluginProcess for ColorConvertProcessor {
             Err(_) => ProcessResult::forward(array, vec![]),
         };
 
-        if src_mode == target {
+        // C has no YUV conversion: a YUV input or target matches no case and
+        // the frame goes on unchanged (NDPluginColorConvert.cpp:536-540).
+        let yuv = |m| {
+            matches!(
+                m,
+                NDColorMode::YUV444 | NDColorMode::YUV422 | NDColorMode::YUV411
+            )
+        };
+        let (Ok(src_mode), Ok(target)) = (
+            NDColorMode::try_from(src_mode),
+            NDColorMode::try_from(target),
+        ) else {
+            return passthrough();
+        };
+        if src_mode == target || yuv(src_mode) || yuv(target) {
             return passthrough();
         }
 
@@ -1096,66 +1348,27 @@ impl NDPluginProcess for ColorConvertProcessor {
             Err(_) => Ok(None),
         };
 
-        // Step 1: Convert source to RGB1 intermediate
-        let rgb1 = match src_mode {
-            NDColorMode::RGB1 => Ok(Some(Cow::Borrowed(array.as_ref()))),
-            NDColorMode::Mono => {
+        // Every conversion writes its target straight from the source, into
+        // the one output C allocates for it.
+        use NDColorMode::{Bayer, Mono, RGB1, RGB2, RGB3};
+        let result = match (src_mode, target) {
+            (Mono, RGB1 | RGB2 | RGB3) => {
                 let false_colored = if false_color != 0 {
-                    false_color_mono_to_rgb1(pool, array, false_color)
+                    false_color_mono_to_rgb(pool, array, false_color, target)
                 } else {
                     Ok(None)
                 };
                 match false_colored {
-                    Ok(None) => converted(color::mono_to_rgb1(pool, array)),
+                    Ok(None) => converted(color::mono_to_rgb(pool, array, target)),
                     other => other,
                 }
             }
-            .map(|r| r.map(Cow::Owned)),
-            NDColorMode::Bayer => {
-                bayer_to_rgb1(pool, array, bayer_pattern).map(|r| r.map(Cow::Owned))
+            (Bayer, _) => convert_bayer(pool, array, bayer_pattern, target),
+            (RGB1 | RGB2 | RGB3, Mono) => converted(color::rgb_to_mono(pool, array, src_mode)),
+            (RGB1 | RGB2 | RGB3, RGB1 | RGB2 | RGB3) => {
+                converted(color::convert_rgb_layout(pool, array, src_mode, target))
             }
-            NDColorMode::RGB2 | NDColorMode::RGB3 => converted(color::convert_rgb_layout(
-                pool,
-                array,
-                src_mode,
-                NDColorMode::RGB1,
-            ))
-            .map(|r| r.map(Cow::Owned)),
-            NDColorMode::YUV444 => {
-                converted(color::yuv444_to_rgb1(pool, array)).map(|r| r.map(Cow::Owned))
-            }
-            NDColorMode::YUV422 => {
-                converted(color::yuv422_to_rgb1(pool, array)).map(|r| r.map(Cow::Owned))
-            }
-            NDColorMode::YUV411 => {
-                converted(color::yuv411_to_rgb1(pool, array)).map(|r| r.map(Cow::Owned))
-            }
-        };
-
-        let rgb1 = match rgb1 {
-            Ok(Some(r)) => r,
-            Ok(None) => return passthrough(),
-            Err(e) => {
-                tracing::warn!(error = %e, "color convert output allocation failed; dropping frame");
-                return ProcessResult::empty();
-            }
-        };
-
-        // Step 2: Convert RGB1 intermediate to target. `src_mode != target`
-        // here, so an RGB1 target always takes the owned intermediate.
-        let result = match target {
-            NDColorMode::RGB1 => Ok(Some(rgb1.into_owned())),
-            NDColorMode::Mono => converted(color::rgb1_to_mono(pool, &rgb1)),
-            NDColorMode::Bayer => Ok(None),
-            NDColorMode::RGB2 | NDColorMode::RGB3 => converted(color::convert_rgb_layout(
-                pool,
-                &rgb1,
-                NDColorMode::RGB1,
-                target,
-            )),
-            NDColorMode::YUV444 => converted(color::rgb1_to_yuv444(pool, &rgb1)),
-            NDColorMode::YUV422 => converted(color::rgb1_to_yuv422(pool, &rgb1)),
-            NDColorMode::YUV411 => converted(color::rgb1_to_yuv411(pool, &rgb1)),
+            _ => Ok(None),
         };
 
         match result {
@@ -1165,16 +1378,7 @@ impl NDPluginProcess for ColorConvertProcessor {
             }
             Ok(Some(mut out)) => {
                 // C++: set ColorMode attribute on output array
-                let color_mode_val = match target {
-                    NDColorMode::Mono => 0i32,
-                    NDColorMode::Bayer => 1,
-                    NDColorMode::RGB1 => 2,
-                    NDColorMode::RGB2 => 3,
-                    NDColorMode::RGB3 => 4,
-                    NDColorMode::YUV444 => 5,
-                    NDColorMode::YUV422 => 6,
-                    NDColorMode::YUV411 => 7,
-                };
+                let color_mode_val = target as i32;
                 if let Some(attributes) = self.plugin_attributes() {
                     out.attributes.copy_from(&attributes);
                 }
@@ -1204,7 +1408,7 @@ impl NDPluginProcess for ColorConvertProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ad_core_rs::ndarray::{NDDataBuffer, NDDataType};
+    use ad_core_rs::ndarray::{NDDataBuffer, NDDataType, NDDimension};
 
     fn pool() -> Arc<NDArrayPool> {
         NDArrayPool::new(0)
@@ -1245,10 +1449,12 @@ mod tests {
         src.time_stamp = 123.5;
 
         for out in [
-            bayer_to_rgb1(&pool(), &src, NDBayerPattern::RGGB)
+            convert_bayer(&pool(), &src, NDBayerPattern::RGGB, NDColorMode::RGB1)
                 .unwrap()
                 .unwrap(),
-            false_color_mono_to_rgb1(&pool(), &src, 1).unwrap().unwrap(),
+            false_color_mono_to_rgb(&pool(), &src, 1, NDColorMode::RGB1)
+                .unwrap()
+                .unwrap(),
         ] {
             assert_eq!(out.timestamp, src.timestamp, "epicsTS was dropped");
             assert_eq!(
@@ -1272,7 +1478,7 @@ mod tests {
             }
         }
 
-        let rgb = bayer_to_rgb1(&pool(), &arr, NDBayerPattern::RGGB)
+        let rgb = convert_bayer(&pool(), &arr, NDBayerPattern::RGGB, NDColorMode::RGB1)
             .unwrap()
             .unwrap();
         assert_eq!(rgb.dims.len(), 3);
@@ -1313,7 +1519,9 @@ mod tests {
             (NDBayerPattern::GRBG, (1, 0), (0, 3)),
             (NDBayerPattern::BGGR, (3, 3), (0, 0)),
         ] {
-            let rgb = bayer_to_rgb1(&pool(), &arr, pattern).unwrap().unwrap();
+            let rgb = convert_bayer(&pool(), &arr, pattern, NDColorMode::RGB1)
+                .unwrap()
+                .unwrap();
             let at = |(x, y): (usize, usize)| 10 + (y * 4 + x) as u8;
             assert_eq!(
                 rgb1_pixel(&rgb, 4, red.0, red.1),
@@ -1341,7 +1549,7 @@ mod tests {
         if let NDDataViewMut::U8(v) = arr.data_mut().view_mut() {
             v.iter_mut().for_each(|p| *p = 100);
         }
-        let rgb = bayer_to_rgb1(&pool(), &arr, NDBayerPattern::RGGB)
+        let rgb = convert_bayer(&pool(), &arr, NDBayerPattern::RGGB, NDColorMode::RGB1)
             .unwrap()
             .unwrap();
 
@@ -1372,7 +1580,7 @@ mod tests {
             // row0: 200 40 200 / row1: 80 128 80 / row2: 200 40 200
             v.copy_from_slice(&[200, 40, 200, 80, 128, 80, 200, 40, 200]);
         }
-        let rgb = bayer_to_rgb1(&pool(), &arr, NDBayerPattern::RGGB)
+        let rgb = convert_bayer(&pool(), &arr, NDBayerPattern::RGGB, NDColorMode::RGB1)
             .unwrap()
             .unwrap();
 
@@ -1442,6 +1650,42 @@ mod tests {
     /// one past the parallel threshold, for both element types.
     /// The interior kernel of every SIMD level against the C arithmetic,
     /// on rows wide enough for several vectors and a tail.
+    /// The lane split of RGB1 rows into planes is the scalar one on every
+    /// level, for every element width and a tail past the last vector.
+    #[cfg(feature = "simd")]
+    #[test]
+    fn demosaic_planes_split_as_scalar_on_every_level() {
+        macro_rules! check {
+            ($($t:ty),*) => {$(
+                for x in [1, 63, 64, 65, 131] {
+                    let h = 3;
+                    let v: Vec<$t> = (0..3 * x * h).map(|i| (i * 37 + 11) as $t).collect();
+                    let fill = |y: usize, s: &mut [$t]| s.copy_from_slice(&v[3 * x * y..][..3 * x]);
+                    let mut want = vec![<$t>::default(); 3 * x * h];
+                    for (i, p) in v.chunks(3).enumerate() {
+                        let (y, ix) = (i / x, i % x);
+                        for c in 0..3 {
+                            want[c * x * h + y * x + ix] = p[c];
+                        }
+                    }
+                    for level in ad_core_rs::simd::levels() {
+                        let mut got = vec![<$t>::default(); 3 * x * h];
+                        let (r, gb) = got.split_at_mut(x * h);
+                        let (g, b) = gb.split_at_mut(x * h);
+                        let mut rows: Vec<[&mut [$t]; 3]> = (r.chunks_mut(x).zip(g.chunks_mut(x)).zip(b.chunks_mut(x)))
+                            .map(|((r, g), b)| [r, g, b])
+                            .collect();
+                        let mut scratch = vec![<$t>::default(); 3 * x];
+                        fearless_simd::dispatch!(level, s => simd_kernels::demosaic_planes(s, 0, &mut rows, &mut scratch, &fill));
+                        drop(rows);
+                        assert_eq!(got, want, "{level:?} {} {x}", stringify!($t));
+                    }
+                }
+            )*};
+        }
+        check!(i8, u8, i16, u16, i32, u32, i64, u64, f32, f64);
+    }
+
     #[cfg(feature = "simd")]
     #[test]
     fn demosaic_kernels_match_the_c_pixel_arithmetic_on_every_level() {
@@ -1532,7 +1776,9 @@ mod tests {
                         dims.clone(),
                         NDDataBuffer::from_vec::<u16>(vals.iter().map(|&v| v as u16).collect()),
                     );
-                    let got = bayer_to_rgb1(&pool(), &u16s, pattern).unwrap().unwrap();
+                    let got = convert_bayer(&pool(), &u16s, pattern, NDColorMode::RGB1)
+                        .unwrap()
+                        .unwrap();
                     let NDDataView::U16(got) = got.data().view() else {
                         panic!("u16 in, u16 out");
                     };
@@ -1552,7 +1798,9 @@ mod tests {
                         dims,
                         NDDataBuffer::from_vec::<u8>(vals.iter().map(|&v| v as u8).collect()),
                     );
-                    let got = bayer_to_rgb1(&pool(), &u8s, pattern).unwrap().unwrap();
+                    let got = convert_bayer(&pool(), &u8s, pattern, NDColorMode::RGB1)
+                        .unwrap()
+                        .unwrap();
                     let NDDataView::U8(got) = got.data().view() else {
                         panic!("u8 in, u8 out");
                     };
@@ -1563,6 +1811,237 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// C demosaics with the frame's BayerPattern attribute
+    /// (NDPluginColorConvert.cpp:55-56, :245-246).
+    #[test]
+    fn the_bayer_pattern_comes_from_the_frame() {
+        use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute};
+        let proc = ColorConvertProcessor::new(ColorConvertConfig {
+            target_mode: NDColorMode::RGB1,
+            bayer_pattern: NDBayerPattern::RGGB,
+            false_color: 0,
+        });
+        for pattern in [
+            NDBayerPattern::GBRG,
+            NDBayerPattern::GRBG,
+            NDBayerPattern::BGGR,
+        ] {
+            let mut arr = NDArray::with_data(
+                vec![NDDimension::new(4), NDDimension::new(4)],
+                NDDataBuffer::from_vec::<u8>((0..16).map(|i| i * 10).collect()),
+            );
+            set_color_mode_attr(&mut arr, NDColorMode::Bayer);
+            arr.attributes.add(NDAttribute::new_static(
+                "BayerPattern",
+                String::new(),
+                NDAttrSource::Driver,
+                NDAttrValue::Int32(pattern as i32),
+            ));
+            let want = convert_bayer(&pool(), &arr, pattern, NDColorMode::RGB1)
+                .unwrap()
+                .unwrap();
+            let r = proc.process_array(&Arc::new(arr), &pool());
+            assert_eq!(
+                r.output_arrays[0].data().as_slice::<u8>(),
+                want.data().as_slice::<u8>(),
+                "{pattern:?}"
+            );
+        }
+    }
+
+    /// The dimension sizes of a `w` x `h` frame in `mode`.
+    fn sizes_in(mode: NDColorMode, w: usize, h: usize) -> Vec<usize> {
+        match mode {
+            NDColorMode::RGB1 => vec![3, w, h],
+            NDColorMode::RGB2 => vec![w, 3, h],
+            NDColorMode::RGB3 => vec![w, h, 3],
+            _ => vec![w, h],
+        }
+    }
+
+    /// A `w` x `h` frame in `mode`, u16 values from `seed`, ColorMode set.
+    fn frame_in(mode: NDColorMode, w: usize, h: usize, seed: u16) -> NDArray {
+        let sizes = sizes_in(mode, w, h);
+        let n: usize = sizes.iter().product();
+        let mut arr = NDArray::with_data(
+            sizes.into_iter().map(NDDimension::new).collect(),
+            NDDataBuffer::from_vec::<u16>(
+                (0..n as u16)
+                    .map(|i| i.wrapping_mul(37).wrapping_add(seed))
+                    .collect(),
+            ),
+        );
+        set_color_mode_attr(&mut arr, mode);
+        arr
+    }
+
+    fn convert_with(pool: &NDArrayPool, src: &NDArray, target: NDColorMode) -> ProcessResult {
+        let proc = ColorConvertProcessor::new(ColorConvertConfig {
+            target_mode: target,
+            bayer_pattern: NDBayerPattern::RGGB,
+            false_color: 0,
+        });
+        proc.process_array(&Arc::new(src.clone()), pool)
+    }
+
+    /// C converts every pair into one output (NDPluginColorConvert.cpp:
+    /// 84-535): a pool with room for that output alone converts the frame.
+    #[test]
+    fn every_conversion_takes_one_output_buffer() {
+        use NDColorMode::{Bayer, Mono, RGB2, RGB3};
+        let (w, h) = (5, 4);
+        for (input, target) in [
+            (RGB2, RGB3),
+            (RGB3, RGB2),
+            (RGB3, Mono),
+            (Mono, RGB2),
+            (Mono, RGB3),
+            (Bayer, Mono),
+            (Bayer, RGB2),
+            (Bayer, RGB3),
+        ] {
+            let out_elems = if target == Mono { w * h } else { 3 * w * h };
+            let pool = NDArrayPool::new(out_elems * 2);
+            let r = convert_with(&pool, &frame_in(input, w, h, 1), target);
+            assert_eq!(r.output_arrays.len(), 1, "{input:?} -> {target:?}");
+            let got: Vec<usize> = r.output_arrays[0].dims.iter().map(|d| d.size).collect();
+            assert_eq!(got, sizes_in(target, w, h), "{input:?} -> {target:?}");
+        }
+    }
+
+    /// Each direct conversion gives what the route through RGB1 gives.
+    #[test]
+    fn direct_conversions_match_the_rgb1_route() {
+        use NDColorMode::{Bayer, Mono, RGB1, RGB2, RGB3};
+        let pool = NDArrayPool::new(0);
+        let to_rgb1 = |src: &NDArray, mode| match mode {
+            Mono => color::mono_to_rgb(&pool, src, RGB1).unwrap(),
+            Bayer => convert_bayer(&pool, src, NDBayerPattern::RGGB, RGB1)
+                .unwrap()
+                .unwrap(),
+            RGB1 => src.clone(),
+            _ => color::convert_rgb_layout(&pool, src, mode, RGB1).unwrap(),
+        };
+        let from_rgb1 = |rgb1: &NDArray, target| match target {
+            Mono => color::rgb_to_mono(&pool, rgb1, RGB1).unwrap(),
+            RGB1 => rgb1.clone(),
+            _ => color::convert_rgb_layout(&pool, rgb1, RGB1, target).unwrap(),
+        };
+        // 131 columns reach the lane paths.
+        for ((w, h), input) in [(5, 4), (131, 5)]
+            .into_iter()
+            .flat_map(|wh| [Mono, Bayer, RGB1, RGB2, RGB3].map(|i| (wh, i)))
+        {
+            for target in [Mono, RGB1, RGB2, RGB3] {
+                if input == target {
+                    continue;
+                }
+                let src = frame_in(input, w, h, 3);
+                let want = from_rgb1(&to_rgb1(&src, input), target);
+                let r = convert_with(&pool, &src, target);
+                assert_eq!(
+                    r.output_arrays[0].data().as_slice::<u16>(),
+                    want.data().as_slice::<u16>(),
+                    "{input:?} -> {target:?} {w}x{h}"
+                );
+            }
+        }
+    }
+
+    /// C carries the input's dimension records, permuted, on an RGB layout
+    /// change and keeps them on Bayer -> Mono (NDPluginColorConvert.cpp:195,
+    /// 372-374, 389-391, 439-441, 460-462, 506-508, 527-529).
+    #[test]
+    fn layout_changes_carry_the_input_dims() {
+        use NDColorMode::{Bayer, Mono, RGB1, RGB2, RGB3};
+        let pool = NDArrayPool::new(0);
+        let marked = |mode| {
+            let mut arr = frame_in(mode, 4, 2, 0);
+            for (i, d) in arr.dims.iter_mut().enumerate() {
+                d.offset = 10 + i;
+                d.binning = 2 + i;
+                d.reverse = i == 1;
+            }
+            arr
+        };
+        let records = |arr: &NDArray| -> Vec<(usize, usize, usize, bool)> {
+            arr.dims
+                .iter()
+                .map(|d| (d.size, d.offset, d.binning, d.reverse))
+                .collect()
+        };
+        // Each layout's (x, y, colour) dimension index.
+        let axes = |mode| match mode {
+            RGB1 => [1, 2, 0],
+            RGB2 => [0, 2, 1],
+            _ => [0, 1, 2],
+        };
+        for input in [RGB1, RGB2, RGB3] {
+            for target in [RGB1, RGB2, RGB3] {
+                if input == target {
+                    continue;
+                }
+                let src = marked(input);
+                let r = convert_with(&pool, &src, target);
+                let mut want = records(&src);
+                for (to, from) in axes(target).into_iter().zip(axes(input)) {
+                    want[to] = records(&src)[from];
+                }
+                assert_eq!(
+                    records(&r.output_arrays[0]),
+                    want,
+                    "{input:?} -> {target:?}"
+                );
+            }
+        }
+        let src = marked(Bayer);
+        let r = convert_with(&pool, &src, Mono);
+        assert_eq!(records(&r.output_arrays[0]), records(&src));
+    }
+
+    /// C demosaics every data type (NDPluginColorConvert.cpp:580-610); for
+    /// non-negative whole values that fit `unsigned int` every type gives
+    /// the UInt16 result, and a fractional own channel truncates (`:261`).
+    #[test]
+    fn bayer_converts_every_data_type() {
+        let (w, h) = (6, 5);
+        let vals: Vec<u16> = (0..(w * h) as u16).map(|i| i * 37 % 100).collect();
+        let frame = |data: NDDataBuffer| {
+            let mut arr = NDArray::with_data(vec![NDDimension::new(w), NDDimension::new(h)], data);
+            set_color_mode_attr(&mut arr, NDColorMode::Bayer);
+            arr
+        };
+        let pool = NDArrayPool::new(0);
+        for target in [NDColorMode::RGB1, NDColorMode::Mono] {
+            let want: Vec<f64> = {
+                let r = convert_with(&pool, &frame(NDDataBuffer::from_vec(vals.clone())), target);
+                let NDDataView::U16(v) = r.output_arrays[0].data().view() else {
+                    panic!("u16 in, u16 out");
+                };
+                v.iter().map(|&x| x as f64).collect()
+            };
+            macro_rules! each {
+                ($($t:ty),*) => {$(
+                    let data = NDDataBuffer::from_vec::<$t>(vals.iter().map(|&v| v as $t).collect());
+                    let r = convert_with(&pool, &frame(data), target);
+                    let got: Vec<f64> = (0..want.len())
+                        .map(|i| r.output_arrays[0].data().get_as_f64(i).unwrap())
+                        .collect();
+                    assert_eq!(got, want, "{} {target:?}", stringify!($t));
+                )*};
+            }
+            each!(i8, i16, i32, u32, i64, u64, f32, f64);
+        }
+        let mut data: Vec<f32> = vec![0.0; w * h];
+        data[0] = 2.7;
+        let r = convert_with(
+            &pool,
+            &frame(NDDataBuffer::from_vec(data)),
+            NDColorMode::RGB1,
+        );
+        assert_eq!(r.output_arrays[0].data().get_as_f64(0), Some(2.0));
     }
 
     #[test]
@@ -1983,137 +2462,100 @@ mod tests {
         assert_eq!(result.output_arrays[0].dims.len(), 2);
     }
 
+    /// C converts nothing to or from YUV: the input goes on unchanged with
+    /// its own ColorMode (NDPluginColorConvert.cpp:536-540).
     #[test]
-    fn test_rgb1_to_yuv444_conversion() {
-        let config = ColorConvertConfig {
-            target_mode: NDColorMode::YUV444,
-            bayer_pattern: NDBayerPattern::RGGB,
-            false_color: 0,
-        };
-        let proc = ColorConvertProcessor::new(config);
+    fn yuv_targets_and_inputs_pass_through() {
         let pool = NDArrayPool::new(1_000_000);
-
-        let mut arr = NDArray::new(
-            vec![
-                NDDimension::new(3),
-                NDDimension::new(4),
-                NDDimension::new(4),
-            ],
-            NDDataType::UInt8,
-        );
-        set_color_mode_attr(&mut arr, NDColorMode::RGB1);
-        if let NDDataViewMut::U8(v) = arr.data_mut().view_mut() {
-            for i in 0..v.len() {
-                v[i] = (i % 256) as u8;
-            }
+        let rgb1 = |mode| {
+            let mut arr = NDArray::with_data(
+                vec![
+                    NDDimension::new(3),
+                    NDDimension::new(2),
+                    NDDimension::new(2),
+                ],
+                NDDataBuffer::from_vec::<u8>((0..12).collect()),
+            );
+            set_color_mode_attr(&mut arr, mode);
+            arr
+        };
+        let cases = [
+            (NDColorMode::RGB1, NDColorMode::YUV444),
+            (NDColorMode::RGB1, NDColorMode::YUV422),
+            (NDColorMode::RGB1, NDColorMode::YUV411),
+            (NDColorMode::YUV444, NDColorMode::RGB1),
+            (NDColorMode::YUV422, NDColorMode::Mono),
+            (NDColorMode::YUV411, NDColorMode::RGB2),
+        ];
+        for (input, target) in cases {
+            let proc = ColorConvertProcessor::new(ColorConvertConfig {
+                target_mode: target,
+                bayer_pattern: NDBayerPattern::RGGB,
+                false_color: 0,
+            });
+            let src = rgb1(input);
+            let r = proc.process_array(&Arc::new(src.clone()), &pool);
+            let out = &r.output_arrays[0];
+            assert_eq!(out.data().as_slice::<u8>(), src.data().as_slice::<u8>());
+            assert_eq!(out.dims.len(), 3, "{input:?} -> {target:?}");
+            assert_eq!(
+                out.attributes.get("ColorMode").unwrap().value,
+                ad_core_rs::attributes::NDAttrValue::Int32(input as i32),
+                "{input:?} -> {target:?}"
+            );
         }
-
-        let arr = Arc::new(arr);
-        let result = proc.process_array(&arr, &pool);
-        assert!(
-            !Arc::ptr_eq(&result.output_arrays[0], &arr),
-            "RGB1 -> YUV444 converts"
-        );
-        assert_eq!(result.output_arrays.len(), 1);
-        let out = &result.output_arrays[0];
-        assert_eq!(out.dims.len(), 3);
-        assert_eq!(out.dims[0].size, 3);
-        assert_eq!(
-            out.attributes.get("ColorMode").unwrap().value,
-            ad_core_rs::attributes::NDAttrValue::Int32(NDColorMode::YUV444 as i32)
-        );
     }
 
+    /// A ColorModeOut or a ColorMode attribute outside 0-7 matches no C
+    /// `switch` case: the input goes on (NDPluginColorConvert.cpp:536-540).
     #[test]
-    fn test_yuv422_to_rgb1_conversion() {
-        let config = ColorConvertConfig {
-            target_mode: NDColorMode::RGB1,
-            bayer_pattern: NDBayerPattern::RGGB,
-            false_color: 0,
-        };
-        let proc = ColorConvertProcessor::new(config);
+    fn out_of_range_color_modes_pass_through() {
+        use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute};
         let pool = NDArrayPool::new(1_000_000);
-
-        // packed_x=8 means 4 pixels wide, 2 rows
-        let mut arr = NDArray::new(
-            vec![NDDimension::new(8), NDDimension::new(2)],
-            NDDataType::UInt8,
-        );
-        set_color_mode_attr(&mut arr, NDColorMode::YUV422);
-        if let NDDataViewMut::U8(v) = arr.data_mut().view_mut() {
-            // UYVY pattern: U Y0 V Y1
-            let uyvy: [u8; 16] = [
-                128, 100, 128, 150, 128, 200, 128, 50, 128, 128, 128, 128, 128, 64, 128, 192,
-            ];
-            v[..16].copy_from_slice(&uyvy);
-        }
-
-        let result = proc.process_array(&Arc::new(arr), &pool);
-        assert_eq!(result.output_arrays.len(), 1);
-        let out = &result.output_arrays[0];
-        assert_eq!(out.dims[0].size, 3);
-        assert_eq!(out.dims[1].size, 4);
-        assert_eq!(out.dims[2].size, 2);
-    }
-
-    #[test]
-    fn test_mono_to_yuv422_conversion() {
-        let config = ColorConvertConfig {
-            target_mode: NDColorMode::YUV422,
-            bayer_pattern: NDBayerPattern::RGGB,
-            false_color: 0,
+        let frame = |mode: i32, dims: &[usize]| {
+            let mut arr = NDArray::with_data(
+                dims.iter().map(|&n| NDDimension::new(n)).collect(),
+                NDDataBuffer::from_vec::<u8>((0..12).collect()),
+            );
+            arr.attributes.add(NDAttribute::new_static(
+                "ColorMode",
+                String::new(),
+                NDAttrSource::Driver,
+                NDAttrValue::Int32(mode),
+            ));
+            arr
         };
-        let proc = ColorConvertProcessor::new(config);
-        let pool = NDArrayPool::new(1_000_000);
-
-        let mut arr = NDArray::new(
-            vec![NDDimension::new(4), NDDimension::new(2)],
-            NDDataType::UInt8,
-        );
-        if let NDDataViewMut::U8(v) = arr.data_mut().view_mut() {
-            for i in 0..8 {
-                v[i] = (i * 30) as u8;
-            }
+        for (input, dims, target) in [(2, &[3, 2, 2][..], 8), (8, &[4, 3][..], 2)] {
+            use ad_core_rs::plugin::runtime::{ParamChangeValue, PluginParamSnapshot};
+            let mut proc = ColorConvertProcessor::new(ColorConvertConfig {
+                target_mode: NDColorMode::Mono,
+                bayer_pattern: NDBayerPattern::RGGB,
+                false_color: 0,
+            });
+            let mut base = asyn_rs::port::PortDriverBase::new(
+                "CC_RANGE",
+                1,
+                Default::default(),
+                InterfaceMask::NONE,
+                InterfaceMask::NONE,
+            );
+            proc.register_params(&mut base).unwrap();
+            let reason = proc.color_mode_out_idx.unwrap();
+            proc.on_param_change(
+                reason,
+                &PluginParamSnapshot {
+                    enable_callbacks: true,
+                    reason,
+                    addr: 0,
+                    value: ParamChangeValue::Int32(target),
+                },
+            );
+            let src = frame(input, dims);
+            let r = proc.process_array(&Arc::new(src.clone()), &pool);
+            let out = &r.output_arrays[0];
+            assert_eq!(out.dims.len(), dims.len(), "{input} -> {target}");
+            assert_eq!(out.data().as_slice::<u8>(), src.data().as_slice::<u8>());
         }
-
-        let result = proc.process_array(&Arc::new(arr), &pool);
-        assert_eq!(result.output_arrays.len(), 1);
-        let out = &result.output_arrays[0];
-        assert_eq!(out.dims.len(), 2);
-        assert_eq!(out.dims[0].size, 8); // packed_x = 4*2
-    }
-
-    #[test]
-    fn test_yuv444_to_mono_conversion() {
-        let config = ColorConvertConfig {
-            target_mode: NDColorMode::Mono,
-            bayer_pattern: NDBayerPattern::RGGB,
-            false_color: 0,
-        };
-        let proc = ColorConvertProcessor::new(config);
-        let pool = NDArrayPool::new(1_000_000);
-
-        let mut arr = NDArray::new(
-            vec![
-                NDDimension::new(3),
-                NDDimension::new(4),
-                NDDimension::new(4),
-            ],
-            NDDataType::UInt8,
-        );
-        set_color_mode_attr(&mut arr, NDColorMode::YUV444);
-        if let NDDataViewMut::U8(v) = arr.data_mut().view_mut() {
-            for i in 0..v.len() {
-                v[i] = 128;
-            }
-        }
-
-        let result = proc.process_array(&Arc::new(arr), &pool);
-        assert_eq!(result.output_arrays.len(), 1);
-        let out = &result.output_arrays[0];
-        assert_eq!(out.dims.len(), 2);
-        assert_eq!(out.dims[0].size, 4);
-        assert_eq!(out.dims[1].size, 4);
     }
 
     #[test]
@@ -2161,7 +2603,7 @@ mod tests {
             v.fill(128);
         }
 
-        let first = bayer_to_rgb1(&pool, &arr, NDBayerPattern::RGGB)
+        let first = convert_bayer(&pool, &arr, NDBayerPattern::RGGB, NDColorMode::RGB1)
             .unwrap()
             .unwrap();
         assert_eq!(first.pool_id(), pool.id());
@@ -2172,7 +2614,7 @@ mod tests {
         let ptr = v.as_ptr();
         drop(first);
 
-        let second = bayer_to_rgb1(&pool, &arr, NDBayerPattern::RGGB)
+        let second = convert_bayer(&pool, &arr, NDBayerPattern::RGGB, NDColorMode::RGB1)
             .unwrap()
             .unwrap();
         let NDDataView::U8(v) = second.data().view() else {

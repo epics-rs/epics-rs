@@ -118,7 +118,7 @@ fn find_peak_2d(data: &NDDataBuffer, x_size: usize, y_size: usize) -> (usize, us
     ad_core_rs::with_buffer!(data, |v| {
         let v = &v[..(x_size * y_size).min(v.len())];
         for (iy, row) in v.chunks(x_size).enumerate() {
-            let row_max = StatsElem::to_f64(StatsElem::range(row).max);
+            let row_max = StatsElem::to_f64(StatsElem::range(row, row[0]).max);
             if row_max.is_nan() {
                 for (ix, &e) in row.iter().enumerate() {
                     let val = StatsElem::to_f64(e);
@@ -141,25 +141,69 @@ fn find_peak_2d(data: &NDDataBuffer, x_size: usize, y_size: usize) -> (usize, us
     (max_x, max_y)
 }
 
-/// Extract an ROI from an NDArray, dispatching on dimensionality.
-///
-/// 2-D arrays go through [`extract_roi_2d`]. 3-D color arrays
-/// (RGB1/RGB2/RGB3) are handled by [`extract_roi_3d`], which — like C++
-/// `NDPluginROI` via `userDims = {xDim, yDim, colorDim}` — keeps ROI Dim0/Dim1
-/// bound to the image X/Y axes and Dim2 to the color axis regardless of the
-/// physical dimension order.
-pub fn extract_roi(pool: &NDArrayPool, src: &NDArray, config: &ROIConfig) -> Option<NDArray> {
-    use ad_core_rs::color::NDColorMode;
-    if src.dims.len() >= 3 {
-        let info = src.info();
-        if matches!(
-            info.color_mode,
-            NDColorMode::RGB1 | NDColorMode::RGB2 | NDColorMode::RGB3
-        ) {
-            return extract_roi_3d(pool, src, config);
+/// One frame's ROI geometry, worked out once: the readbacks post it and the
+/// extraction cuts it.
+pub struct RoiGeometry {
+    /// The array dimension each ROI axis (Dim0/1/2) controls, `None` past the
+    /// frame's rank.
+    pub slots: [Option<usize>; 3],
+    /// Per ROI axis, the controlled dimension's size and the resolved
+    /// `(offset, size, binning)` C posts for an enabled axis.
+    pub axes: [(usize, (usize, usize, usize)); 3],
+    /// The slice C's `convert()` takes, one entry per array dimension
+    /// (NDPluginROI.cpp:150-175), before [`extract_roi_with`] centres it.
+    pub dims_out: Vec<NDDimension>,
+}
+
+impl RoiGeometry {
+    /// C's per-axis loop (NDPluginROI.cpp:84-103) over `userDims = {xDim,
+    /// yDim, colorDim}` (:80-82), for every layout: 1-D, mono, RGB and
+    /// non-RGB 3-D alike. Past 3-D getInfo has no colour axis and leaves
+    /// colorDim 0, so C sizes Dim2 from X while cutting dimension 2 with it;
+    /// Dim2 controls dimension 2 there (C bug not copied). Dimensions no ROI
+    /// axis controls pass through whole.
+    pub fn new(src: &NDArray, config: &ROIConfig) -> Self {
+        let ndims = src.dims.len();
+        let user_dims = src.info().user_dims();
+        let slots: [Option<usize>; 3] = std::array::from_fn(|k| {
+            (k < ndims).then_some(if ndims > 3 { k } else { user_dims[k] })
+        });
+        let mut axes = [(0, (0, 0, 1)); 3];
+        let mut dims_out: Vec<NDDimension> =
+            src.dims.iter().map(|d| NDDimension::new(d.size)).collect();
+        for (k, slot) in slots.iter().enumerate() {
+            let Some(slot) = *slot else { continue };
+            let dim_size = src.dims[slot].size;
+            let (offset, size, bin) = resolve_axis(&config.dims[k], dim_size);
+            axes[k] = (dim_size, (offset, size, bin));
+            dims_out[slot] = NDDimension {
+                size,
+                offset,
+                binning: bin,
+                reverse: config.dims[k].reverse,
+            };
+        }
+        Self {
+            slots,
+            axes,
+            dims_out,
         }
     }
-    extract_roi_2d(pool, src, config)
+}
+
+fn is_rgb(src: &NDArray) -> bool {
+    use ad_core_rs::color::NDColorMode;
+    src.dims.len() == 3
+        && matches!(
+            src.info().color_mode,
+            NDColorMode::RGB1 | NDColorMode::RGB2 | NDColorMode::RGB3
+        )
+}
+
+/// Extract an ROI from an NDArray: [`RoiGeometry::new`], then
+/// [`extract_roi_with`].
+pub fn extract_roi(pool: &NDArrayPool, src: &NDArray, config: &ROIConfig) -> Option<NDArray> {
+    extract_roi_with(pool, src, &RoiGeometry::new(src, config), config)
 }
 
 /// Resolve one ROI axis to C's clamped `(offset, size, binning)` — C++
@@ -250,80 +294,59 @@ fn convert_roi(
     }
 }
 
-/// Extract an ROI from a 3-D RGB color array.
+/// Cut `geometry` out of `src` (NDPluginROI.cpp:150-215).
 ///
-/// Mirrors C++ `NDPluginROI`: ROI `dims[0]` selects the X axis, `dims[1]` the
-/// Y axis and `dims[2]` the color axis (`userDims = {xDim, yDim, colorDim}`),
-/// so the ROI geometry is independent of the RGB1/RGB2/RGB3 memory layout.
-/// Per-axis binning and reverse are applied; the output keeps the source
-/// color mode and dimension order.
-pub fn extract_roi_3d(pool: &NDArrayPool, src: &NDArray, config: &ROIConfig) -> Option<NDArray> {
-    let info = src.info();
-    let (src_x, src_y, src_c) = (info.x_size, info.y_size, info.color_size.max(1));
-    if src_x == 0 || src_y == 0 || src_c == 0 {
-        return None;
-    }
-
-    let (x_min, x_roi, bin_x) = resolve_axis(&config.dims[0], src_x);
-    let (y_min, y_roi, bin_y) = resolve_axis(&config.dims[1], src_y);
-    let (c_min, c_roi, bin_c) = resolve_axis(&config.dims[2], src_c);
-
-    let (out_x, out_y, out_c) = (x_roi / bin_x, y_roi / bin_y, c_roi / bin_c);
-    if out_x == 0 || out_y == 0 || out_c == 0 {
-        return None;
-    }
-
-    // C `userDims = {xDim, yDim, colorDim}` (NDPluginROI.cpp:80-82): the ROI
-    // axes are written into the ARRAY dimension slots the image info reports,
-    // so the geometry is layout-independent.
-    let user_dims = info.user_dims();
-    let mut dims_out: Vec<NDDimension> = src.dims.clone();
-    for d in dims_out.iter_mut() {
-        d.offset = 0;
-        d.binning = 1;
-        d.reverse = false;
-    }
-    for (roi_dim, (min, size, bin)) in [
-        (x_min, x_roi, bin_x),
-        (y_min, y_roi, bin_y),
-        (c_min, c_roi, bin_c),
-    ]
-    .into_iter()
-    .enumerate()
+/// A single colour selected from an RGB frame is Mono: C forces collapseDims
+/// and sets the ColorMode attribute (:177-200). When the colour axis is 1 the
+/// extracted buffer is already in [x, y] order for every RGB layout, so
+/// dropping the size-1 axes needs no reordering.
+pub fn extract_roi_with(
+    pool: &NDArrayPool,
+    src: &NDArray,
+    geometry: &RoiGeometry,
+    config: &ROIConfig,
+) -> Option<NDArray> {
+    if geometry
+        .dims_out
+        .iter()
+        .any(|d| d.size / d.binning.max(1) == 0)
     {
-        let d = dims_out.get_mut(user_dims[roi_dim])?;
-        d.offset = min;
-        d.size = size;
-        d.binning = bin;
-        d.reverse = config.dims[roi_dim].reverse;
+        return None;
     }
-
-    let mut arr = convert_roi(pool, src, &dims_out, config)?;
-
-    // Single-color selection: when the color axis collapses to 1 and the
-    // source is an RGB mode, C forces collapseDims and tags the output Mono
-    // (NDPluginROI.cpp:177-200). The user collapseDims param otherwise still
-    // collapses any size-1 dimension (NDPluginROI.cpp:202-215). When out_c == 1
-    // the extracted buffer is already in [x, y] row-major order for every RGB
-    // layout, so dropping the size-1 axes needs no data reordering.
-    let single_color = out_c == 1
-        && matches!(
-            info.color_mode,
-            ad_core_rs::color::NDColorMode::RGB1
-                | ad_core_rs::color::NDColorMode::RGB2
-                | ad_core_rs::color::NDColorMode::RGB3
-        );
-    if single_color || config.collapse_dims {
-        let collapsed: Vec<NDDimension> = arr.dims.iter().filter(|d| d.size > 1).cloned().collect();
-        arr.dims = if collapsed.is_empty() {
-            vec![NDDimension::new(1)]
-        } else {
-            collapsed
+    // The autocenter scan reads the whole frame, so it runs here, where the
+    // plugin no longer holds its config lock.
+    let centred;
+    let dims_out = if config.autocenter != AutoCenter::None && src.dims.len() >= 2 && !is_rgb(src) {
+        let (src_x, src_y) = (src.dims[0].size, src.dims[1].size);
+        let (px, py) = match config.autocenter {
+            AutoCenter::CenterOfMass => find_centroid_2d(src.data(), src_x, src_y),
+            _ => find_peak_2d(src.data(), src_x, src_y),
         };
-    }
+        let mut dims_out = geometry.dims_out.clone();
+        for (d, (p, n)) in dims_out[..2].iter_mut().zip([(px, src_x), (py, src_y)]) {
+            d.offset = p.saturating_sub(d.size / 2).min(n.saturating_sub(d.size));
+        }
+        centred = dims_out;
+        &centred
+    } else {
+        &geometry.dims_out
+    };
+    let mut arr = convert_roi(pool, src, dims_out, config)?;
 
-    // A single selected color plane is mono (C NDPluginROI.cpp:185/192/199
-    // overrides the ColorMode attribute on the collapsed output).
+    let single_color = is_rgb(src) && geometry.slots[2].is_some_and(|c| arr.dims[c].size == 1);
+    if single_color || config.collapse_dims {
+        // C's loop (NDPluginROI.cpp:203-214) drops size-1 dimensions while
+        // more than one is left, so an all-1 output keeps its last
+        // dimension, offset and binning included.
+        let mut i = 0;
+        while i < arr.dims.len() && arr.dims.len() > 1 {
+            if arr.dims[i].size == 1 {
+                arr.dims.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
     if single_color {
         use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute};
         arr.attributes.add(NDAttribute::new_static(
@@ -333,88 +356,6 @@ pub fn extract_roi_3d(pool: &NDArrayPool, src: &NDArray, config: &ROIConfig) -> 
             NDAttrValue::Int32(ad_core_rs::color::NDColorMode::Mono as i32),
         ));
     }
-    Some(arr)
-}
-
-/// Extract ROI sub-region from a 2-D (mono) array.
-pub fn extract_roi_2d(pool: &NDArrayPool, src: &NDArray, config: &ROIConfig) -> Option<NDArray> {
-    if src.dims.len() < 2 {
-        return None;
-    }
-
-    let src_x = src.dims[0].size;
-    let src_y = src.dims[1].size;
-
-    let (eff_x_min, eff_x_size, bin_x) = resolve_axis(&config.dims[0], src_x);
-    let (eff_y_min, eff_y_size, bin_y) = resolve_axis(&config.dims[1], src_y);
-
-    // Apply autocenter: shift ROI min so that the ROI is centered on the
-    // centroid or peak, keeping the effective size the same.
-    let (roi_x_min, roi_y_min) = match config.autocenter {
-        AutoCenter::None => (eff_x_min, eff_y_min),
-        AutoCenter::CenterOfMass => {
-            let (cx, cy) = find_centroid_2d(src.data(), src_x, src_y);
-            let mx = cx
-                .saturating_sub(eff_x_size / 2)
-                .min(src_x.saturating_sub(eff_x_size));
-            let my = cy
-                .saturating_sub(eff_y_size / 2)
-                .min(src_y.saturating_sub(eff_y_size));
-            (mx, my)
-        }
-        AutoCenter::PeakPosition => {
-            let (px, py) = find_peak_2d(src.data(), src_x, src_y);
-            let mx = px
-                .saturating_sub(eff_x_size / 2)
-                .min(src_x.saturating_sub(eff_x_size));
-            let my = py
-                .saturating_sub(eff_y_size / 2)
-                .min(src_y.saturating_sub(eff_y_size));
-            (mx, my)
-        }
-    };
-
-    if eff_x_size == 0 || eff_y_size == 0 {
-        return None;
-    }
-
-    if eff_x_size / bin_x == 0 || eff_y_size / bin_y == 0 {
-        return None;
-    }
-
-    // Dimensions beyond X/Y (a non-RGB array with ndims > 2) pass through
-    // whole and unbinned, as C's `for (dim=0; dim<pArray->ndims; dim++)` loop
-    // leaves any dimension without an ROI axis.
-    let mut dims_out: Vec<NDDimension> = src.dims.clone();
-    for d in dims_out.iter_mut() {
-        d.offset = 0;
-        d.binning = 1;
-        d.reverse = false;
-    }
-    dims_out[0] = NDDimension {
-        size: eff_x_size,
-        offset: roi_x_min,
-        binning: bin_x,
-        reverse: config.dims[0].reverse,
-    };
-    dims_out[1] = NDDimension {
-        size: eff_y_size,
-        offset: roi_y_min,
-        binning: bin_y,
-        reverse: config.dims[1].reverse,
-    };
-
-    let mut arr = convert_roi(pool, src, &dims_out, config)?;
-
-    if config.collapse_dims {
-        let collapsed: Vec<NDDimension> = arr.dims.iter().filter(|d| d.size > 1).cloned().collect();
-        arr.dims = if collapsed.is_empty() {
-            vec![NDDimension::new(arr.dims[0].size)]
-        } else {
-            collapsed
-        };
-    }
-
     Some(arr)
 }
 
@@ -472,16 +413,16 @@ impl ROIProcessor {
         updates: &mut Vec<ParamUpdate>,
         output: &NDArray,
         input_ndims: usize,
-        user_dims: [usize; 3],
+        slots: [Option<usize>; 3],
     ) {
         let ndims = output.dims.len();
         for (i, reason) in self.params.array_size.into_iter().enumerate() {
             let axis = if ndims == input_ndims {
-                user_dims[i]
+                slots[i]
             } else {
-                i
+                Some(i)
             };
-            let size = match output.dims.get(axis) {
+            let size = match axis.and_then(|a| output.dims.get(a)) {
                 Some(d) if i < ndims => d.size,
                 _ => 0,
             };
@@ -527,30 +468,21 @@ impl NDPluginProcess for ROIProcessor {
     }
 
     fn process_array(&self, array: &Arc<NDArray>, pool: &NDArrayPool) -> ProcessResult {
-        // C `NDPluginROI.cpp:105-131`: DimNMaxSize is the size of the axis ROI
-        // dim N *controls*, i.e. `pArray->dims[userDims[N]].size` with
-        // `userDims = {xDim, yDim, colorDim}` (`:80-82`) — the same logical
-        // mapping the ROI geometry itself uses. It is 0 for a dim beyond
-        // `pArray->ndims` (`:106-108` zero all three first, `:111/:120/:129`
-        // only override within ndims).
-        let user_dims = array.info().user_dims();
         let mut updates = Vec::new();
         // C reads the ROI geometry under the port lock and releases it before
-        // extracting (NDPluginROI.cpp:140), so the copy below runs on a clone.
+        // extracting (NDPluginROI.cpp:140), so the extraction runs on a clone.
         let mut guard = self.config.lock();
-        for (i, dim_params) in self.params.dims.iter().enumerate() {
-            let dim_size = if i < array.dims.len() {
-                array.dims[user_dims[i]].size
-            } else {
-                0
-            };
+        let geometry = RoiGeometry::new(array, &guard);
+        // NDPluginROI.cpp:105-131: MaxSize is the size of the dimension the
+        // axis controls, 0 past the frame's rank; an enabled axis posts its
+        // clamped geometry. Min and Size keep the request (C
+        // requestedOffset_/requestedSize_); Bin has none, C reads the clamped
+        // param back next frame.
+        for (k, dim_params) in self.params.dims.iter().enumerate() {
+            let (dim_size, (offset, size, bin)) = geometry.axes[k];
             updates.push(ParamUpdate::int32(dim_params.max_size, dim_size as i32));
-            // :113-115 etc. post the clamped geometry of an enabled axis. Min
-            // and Size keep the request (C requestedOffset_/requestedSize_);
-            // Bin has none, C reads the clamped param back next frame.
-            if i < array.dims.len() && guard.dims[i].enable {
-                let (offset, size, bin) = resolve_axis(&guard.dims[i], dim_size);
-                guard.dims[i].bin = bin;
+            if geometry.slots[k].is_some() && guard.dims[k].enable {
+                guard.dims[k].bin = bin;
                 updates.push(ParamUpdate::int32(dim_params.min, offset as i32));
                 updates.push(ParamUpdate::int32(dim_params.size, size as i32));
                 updates.push(ParamUpdate::int32(dim_params.bin, bin as i32));
@@ -558,9 +490,9 @@ impl NDPluginProcess for ROIProcessor {
         }
         let config = guard.clone();
         drop(guard);
-        match extract_roi(pool, array, &config) {
+        match extract_roi_with(pool, array, &geometry, &config) {
             Some(roi_arr) => {
-                self.push_array_sizes(&mut updates, &roi_arr, array.dims.len(), user_dims);
+                self.push_array_sizes(&mut updates, &roi_arr, array.dims.len(), geometry.slots);
                 ProcessResult {
                     output_arrays: [Arc::new(roi_arr)].into(),
                     param_updates: updates,
@@ -620,6 +552,9 @@ impl NDPluginProcess for ROIProcessor {
         let p = &self.params;
         let mut config = self.config.lock();
         for i in 0..3 {
+            // C copies Min and Size into a size_t (NDPluginROI.cpp:87-95), so
+            // its MAX(.., 0) is a no-op: -1 becomes the last pixel or the rest
+            // of the frame. They clamp to 0 here (C bug not copied).
             if reason == p.dims[i].min {
                 config.dims[i].min = snapshot.value.as_i32().max(0) as usize;
                 return ad_core_rs::plugin::runtime::ParamChangeResult::empty();
@@ -969,7 +904,7 @@ mod tests {
             auto_size: false,
         };
 
-        let roi = extract_roi_2d(&pool(), &arr, &config).unwrap();
+        let roi = extract_roi(&pool(), &arr, &config).unwrap();
         // Disabled → the whole 4-wide axis at full resolution, NOT 4/2 == 2 bins,
         // and the stale min = 2 is ignored.
         assert_eq!(roi.dims[0].size, 4, "disabled axis keeps its full size");
@@ -986,7 +921,7 @@ mod tests {
         config.dims[0].enable = true;
         config.dims[0].min = 0;
         config.dims[0].auto_size = true; // size = full axis, bin = 2
-        let roi = extract_roi_2d(&pool(), &arr, &config).unwrap();
+        let roi = extract_roi(&pool(), &arr, &config).unwrap();
         assert_eq!(
             roi.dims[0].size, 2,
             "enabled axis with bin=2 halves the axis"
@@ -1041,7 +976,7 @@ mod tests {
             };
         }
 
-        let roi = extract_roi_3d(&pool(), &arr, &config).unwrap();
+        let roi = extract_roi(&pool(), &arr, &config).unwrap();
         // Disabled colour axis: all 3 planes survive, unbinned. With the stale
         // bin = 3 applied it would have collapsed to a single summed plane.
         assert_eq!(
@@ -1073,7 +1008,7 @@ mod tests {
             auto_size: false,
         };
 
-        let roi = extract_roi_2d(&pool(), &arr, &config).unwrap();
+        let roi = extract_roi(&pool(), &arr, &config).unwrap();
         assert_eq!(roi.dims[0].size, 2);
         assert_eq!(roi.dims[1].size, 2);
         if let NDDataView::U8(v) = roi.data().view() {
@@ -1106,7 +1041,7 @@ mod tests {
             auto_size: false,
         };
 
-        let roi = extract_roi_2d(&pool(), &arr, &config).unwrap();
+        let roi = extract_roi(&pool(), &arr, &config).unwrap();
         assert_eq!(roi.dims[0].size, 2);
         assert_eq!(roi.dims[1].size, 2);
         if let NDDataView::U8(v) = roi.data().view() {
@@ -1136,7 +1071,7 @@ mod tests {
             auto_size: false,
         };
 
-        let roi = extract_roi_2d(&pool(), &arr, &config).unwrap();
+        let roi = extract_roi(&pool(), &arr, &config).unwrap();
         if let NDDataView::U8(v) = roi.data().view() {
             assert_eq!(v[0], 3);
             assert_eq!(v[1], 2);
@@ -1167,7 +1102,7 @@ mod tests {
         };
         config.collapse_dims = true;
 
-        let roi = extract_roi_2d(&pool(), &arr, &config).unwrap();
+        let roi = extract_roi(&pool(), &arr, &config).unwrap();
         assert_eq!(roi.dims.len(), 1);
         assert_eq!(roi.dims[0].size, 4);
     }
@@ -1195,7 +1130,7 @@ mod tests {
         config.enable_scale = true;
         config.scale = 2.0;
 
-        let roi = extract_roi_2d(&pool(), &arr, &config).unwrap();
+        let roi = extract_roi(&pool(), &arr, &config).unwrap();
         if let NDDataView::U8(v) = roi.data().view() {
             // C++: scale is a divisor
             assert_eq!(v[0], 0); // 0 / 2 = 0
@@ -1225,7 +1160,7 @@ mod tests {
         };
         config.data_type = Some(NDDataType::UInt16);
 
-        let roi = extract_roi_2d(&pool(), &arr, &config).unwrap();
+        let roi = extract_roi(&pool(), &arr, &config).unwrap();
         assert_eq!(roi.data().data_type(), NDDataType::UInt16);
     }
 
@@ -1435,6 +1370,118 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_frame_with_no_dimensions_is_dropped() {
+        let pool = NDArrayPool::new(1_000_000);
+        let arr = NDArray::new(vec![], NDDataType::UInt8);
+        assert!(extract_roi(&pool, &arr, &ROIConfig::default()).is_none());
+        let r = ROIProcessor::new(ROIConfig::default()).process_array(&Arc::new(arr), &pool);
+        assert!(r.output_arrays.is_empty());
+    }
+
+    /// C runs one per-axis loop over `userDims` for every rank
+    /// (NDPluginROI.cpp:80-103, 174): a 1-D frame gets its Dim0 cut, and a
+    /// non-RGB 3-D frame its Dim2 cut, with the readbacks and ArraySize
+    /// describing the output.
+    #[test]
+    fn one_geometry_cuts_1d_and_3d_mono_frames() {
+        use asyn_rs::port::{InterfaceMask, PortDriverBase, PortFlags};
+        let mut config = ROIConfig::default();
+        config.dims[0] = ROIDimConfig {
+            min: 2,
+            size: 4,
+            ..Default::default()
+        };
+        config.dims[1].size = 1000;
+        config.dims[2] = ROIDimConfig {
+            min: 1,
+            size: 2,
+            ..Default::default()
+        };
+        let mut proc = ROIProcessor::new(config);
+        let mut base = PortDriverBase::new(
+            "ROI_RANKS",
+            1,
+            PortFlags::default(),
+            InterfaceMask::NONE,
+            InterfaceMask::NONE,
+        );
+        ad_core_rs::params::ndarray_driver::NDArrayDriverParams::create(&mut base).unwrap();
+        proc.register_params(&mut base).unwrap();
+        let pool = NDArrayPool::new(1_000_000);
+        let posted = |result: &ProcessResult, reason: usize| {
+            result.param_updates.iter().find_map(|u| match u {
+                ParamUpdate::Int32 {
+                    reason: r, value, ..
+                } if *r == reason => Some(*value),
+                _ => None,
+            })
+        };
+        let sizes = proc.params().array_size;
+
+        let mut line = NDArray::new(vec![NDDimension::new(8)], NDDataType::UInt8);
+        if let NDDataViewMut::U8(v) = line.data_mut().view_mut() {
+            v.iter_mut().enumerate().for_each(|(i, x)| *x = i as u8);
+        }
+        let r = proc.process_array(&Arc::new(line), &pool);
+        assert_eq!(r.output_arrays.len(), 1, "1-D frame passed on");
+        let out = &r.output_arrays[0];
+        assert_eq!(out.dims.iter().map(|d| d.size).collect::<Vec<_>>(), [4]);
+        assert_eq!(out.data().as_u8_slice(), &[2, 3, 4, 5]);
+        assert_eq!(sizes.map(|s| posted(&r, s)), [Some(4), Some(0), Some(0)]);
+
+        let mut cube = NDArray::new(
+            vec![
+                NDDimension::new(4),
+                NDDimension::new(3),
+                NDDimension::new(5),
+            ],
+            NDDataType::UInt8,
+        );
+        if let NDDataViewMut::U8(v) = cube.data_mut().view_mut() {
+            v.iter_mut()
+                .enumerate()
+                .for_each(|(i, x)| *x = (i / 12) as u8);
+        }
+        let r = proc.process_array(&Arc::new(cube), &pool);
+        let out = &r.output_arrays[0];
+        assert_eq!(
+            out.dims.iter().map(|d| d.size).collect::<Vec<_>>(),
+            [2, 3, 2]
+        );
+        assert_eq!(out.data().as_u8_slice()[0], 1, "starts at z = 1");
+        let d2 = proc.params().dims[2];
+        assert_eq!(
+            [d2.min, d2.size, d2.max_size].map(|i| posted(&r, i)),
+            [Some(1), Some(2), Some(5)]
+        );
+        assert_eq!(sizes.map(|s| posted(&r, s)), [Some(2), Some(3), Some(2)]);
+    }
+
+    /// C collapses while more than one dimension is left
+    /// (NDPluginROI.cpp:203-214): a 1x1 output keeps its last dimension with
+    /// the ROI offset, not a fresh one.
+    #[test]
+    fn collapse_of_an_all_one_output_keeps_the_last_dimension() {
+        let mut config = ROIConfig::default();
+        config.dims[0] = ROIDimConfig {
+            min: 2,
+            size: 1,
+            ..Default::default()
+        };
+        config.dims[1] = ROIDimConfig {
+            min: 3,
+            size: 1,
+            ..Default::default()
+        };
+        config.collapse_dims = true;
+        let roi = extract_roi(&pool(), &make_4x4_u8(), &config).unwrap();
+        let dims: Vec<_> = (roi.dims.iter())
+            .map(|d| (d.size, d.offset, d.binning, d.reverse))
+            .collect();
+        assert_eq!(dims, [(1, 3, 1, false)]);
+    }
+
     // --- Auto-size / dim-disable / autocenter tests ---
 
     #[test]
@@ -1459,7 +1506,7 @@ mod tests {
             auto_size: true,
         };
 
-        let roi = extract_roi_2d(&pool(), &arr, &config).unwrap();
+        let roi = extract_roi(&pool(), &arr, &config).unwrap();
         // C++: autoSize sets size = dimSize, then size = MIN(size, dimSize -
         // offset). With offset_x = 1 the X size clamps to 4 - 1 = 3; the Y
         // dimension with offset 0 stays at the full 4.
@@ -1489,7 +1536,7 @@ mod tests {
             auto_size: false,
         };
 
-        let roi = extract_roi_2d(&pool(), &arr, &config).unwrap();
+        let roi = extract_roi(&pool(), &arr, &config).unwrap();
         // X dim disabled, so full range: size=4
         assert_eq!(roi.dims[0].size, 4);
         assert_eq!(roi.dims[1].size, 4);
@@ -1529,7 +1576,7 @@ mod tests {
         };
         config.autocenter = AutoCenter::PeakPosition;
 
-        let roi = extract_roi_2d(&pool(), &arr, &config).unwrap();
+        let roi = extract_roi(&pool(), &arr, &config).unwrap();
         assert_eq!(roi.dims[0].size, 4);
         assert_eq!(roi.dims[1].size, 4);
 
@@ -1652,7 +1699,7 @@ mod tests {
             enable: true,
             auto_size: false,
         };
-        let roi = extract_roi_2d(&pool(), &arr, &config).unwrap();
+        let roi = extract_roi(&pool(), &arr, &config).unwrap();
         // offset clamps to 3, size clamps to 4-3 = 1.
         assert_eq!(roi.dims[0].size, 1);
         if let NDDataView::U8(v) = roi.data().view() {
@@ -1683,7 +1730,7 @@ mod tests {
             enable: true,
             auto_size: false,
         };
-        let roi = extract_roi_2d(&pool(), &arr, &config).unwrap();
+        let roi = extract_roi(&pool(), &arr, &config).unwrap();
         // bin clamps to size 2 => out_x = 2/2 = 1.
         assert_eq!(roi.dims[0].size, 1);
         if let NDDataView::U8(v) = roi.data().view() {
@@ -1899,7 +1946,7 @@ mod tests {
             };
         }
 
-        let roi = extract_roi_2d(&pool(), &arr, &config).unwrap();
+        let roi = extract_roi(&pool(), &arr, &config).unwrap();
         if let NDDataView::U8(v) = roi.data().view() {
             assert_eq!(v[0], 132, "900 % 256 == 132 (C wraps), not 255");
         } else {
@@ -1936,7 +1983,7 @@ mod tests {
             };
         }
 
-        let roi = extract_roi_2d(&pool(), &arr, &config).unwrap();
+        let roi = extract_roi(&pool(), &arr, &config).unwrap();
         if let NDDataView::U8(v) = roi.data().view() {
             assert_eq!(v[0], 100, "900/9 via the Float64 path");
         } else {
@@ -1978,7 +2025,7 @@ mod tests {
             auto_size: false,
         };
 
-        let roi = extract_roi_2d(&pool(), &arr, &config).unwrap();
+        let roi = extract_roi(&pool(), &arr, &config).unwrap();
         assert_eq!(roi.data().data_type(), NDDataType::UInt8);
         if let NDDataView::U8(v) = roi.data().view() {
             assert_eq!(v[0], 44, "(epicsUInt8)300 == 44");
@@ -2016,7 +2063,7 @@ mod tests {
             };
         }
 
-        let roi = extract_roi_2d(&pool(), &arr, &config).unwrap();
+        let roi = extract_roi(&pool(), &arr, &config).unwrap();
         if let NDDataView::U16(v) = roi.data().view() {
             assert_eq!(v[0], 900, "the bin sum accumulates in UInt16");
         } else {

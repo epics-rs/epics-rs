@@ -18,14 +18,17 @@
 //!   (the `Median` values are half-extents, matching C++ `medianCoordinate`).
 
 use asyn_rs::port::InterfaceMask;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use ad_core_rs::ndarray::{NDArray, NDDataMut};
+use ad_core_rs::convert::CCastF64;
+use ad_core_rs::ndarray::NDArray;
 use ad_core_rs::ndarray_pool::NDArrayPool;
+use ad_core_rs::pixel_cast::PixelCast;
 use ad_core_rs::plugin::runtime::{NDPluginProcess, ProcessResult};
 use parking_lot::Mutex;
 use serde::Deserialize;
+use serde::de::{self, Deserializer, IgnoredAny, SeqAccess, Visitor};
 
 /// The correction mode for a bad pixel.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,46 +51,98 @@ pub struct BadPixel {
     pub mode: BadPixelMode,
 }
 
+/// A coordinate pair as C reads it, `j[0]` and `j[1]` each converted to
+/// `epicsInt64` (NDPluginBadPixel.cpp:265-282): a decimal truncates toward
+/// zero, an element past the second is never read.
+#[derive(Debug)]
+struct CPair([i64; 2]);
+
+impl<'de> Deserialize<'de> for CPair {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct CInt(i64);
+        impl<'de> Deserialize<'de> for CInt {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl Visitor<'_> for V {
+                    type Value = CInt;
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("a number")
+                    }
+                    fn visit_i64<E>(self, v: i64) -> Result<CInt, E> {
+                        Ok(CInt(v))
+                    }
+                    fn visit_u64<E>(self, v: u64) -> Result<CInt, E> {
+                        Ok(CInt(v as i64))
+                    }
+                    fn visit_f64<E>(self, v: f64) -> Result<CInt, E> {
+                        Ok(CInt(v as i64))
+                    }
+                }
+                d.deserialize_any(V)
+            }
+        }
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = CPair;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an array of two numbers")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<CPair, A::Error> {
+                let mut pair = [0; 2];
+                for (i, v) in pair.iter_mut().enumerate() {
+                    let CInt(n) = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(i, &self))?;
+                    *v = n;
+                }
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(CPair(pair))
+            }
+        }
+        d.deserialize_seq(V)
+    }
+}
+
 /// Raw JSON shape of a single bad-pixel entry, matching the C++
 /// `readBadPixelFile` schema. `Pixel` is required; exactly one of `Set` /
 /// `Replace` / `Median` selects the correction mode.
 #[derive(Debug, Deserialize)]
 struct BadPixelJson {
     #[serde(rename = "Pixel")]
-    pixel: [i64; 2],
+    pixel: CPair,
     #[serde(rename = "Set", default)]
     set: Option<f64>,
     #[serde(rename = "Replace", default)]
-    replace: Option<[i64; 2]>,
+    replace: Option<CPair>,
     #[serde(rename = "Median", default)]
-    median: Option<[i64; 2]>,
+    median: Option<CPair>,
 }
 
-/// Container for deserializing the C++ bad-pixel file: `{"Bad pixels": [...]}`.
-#[derive(Debug, Deserialize)]
-struct BadPixelFileJson {
-    #[serde(rename = "Bad pixels")]
-    bad_pixels: Vec<BadPixelJson>,
-}
-
-/// The bad pixel list and its sensor-space lookup set, which are only ever
-/// replaced together.
+/// The bad pixel list, C's `std::set<badPixel>`: keyed and ordered by the
+/// sensor coordinate (y, x), the first entry for a coordinate kept
+/// (NDPluginBadPixel.h:25-30, .cpp:284).
 struct BadPixelList {
-    pixels: Vec<BadPixel>,
-    /// Set of sensor-space (x, y) for fast bad-pixel lookup, matching the C++
-    /// `badPixelList` which is keyed on the sensor `coordinate`.
-    bad_set: HashSet<(i64, i64)>,
+    ordered: BTreeMap<(i64, i64), BadPixel>,
+    /// The coordinates of `ordered`, for the per-neighbour lookups.
+    coordinates: HashSet<(i64, i64)>,
 }
 
 impl BadPixelList {
     fn new(pixels: Vec<BadPixel>) -> Self {
-        let bad_set: HashSet<(i64, i64)> = pixels.iter().map(|p| (p.x, p.y)).collect();
-        Self { pixels, bad_set }
+        let mut ordered = BTreeMap::new();
+        for p in pixels {
+            ordered.entry((p.y, p.x)).or_insert(p);
+        }
+        let coordinates = ordered.keys().copied().collect();
+        Self {
+            ordered,
+            coordinates,
+        }
     }
 
     /// Check if a sensor-space coordinate is a registered bad pixel.
     fn is_bad(&self, x: i64, y: i64) -> bool {
-        self.bad_set.contains(&(x, y))
+        self.coordinates.contains(&(y, x))
     }
 }
 
@@ -117,16 +172,32 @@ impl BadPixelProcessor {
     /// As in C++ `readBadPixelFile`, when multiple correction keys are present
     /// the precedence is Median, then Set, then Replace (the later key wins).
     /// An entry with no correction key defaults to `Set { value: 0.0 }`.
+    ///
+    /// Only the first JSON value is read, as C's `file >> j` stops there. A
+    /// file of `null`, an object without the key or with it null is an empty
+    /// list, as C's `j["Bad pixels"]` iterates nothing there
+    /// (NDPluginBadPixel.cpp:262-264).
     pub fn load_from_json(json_str: &str) -> Result<Vec<BadPixel>, serde_json::Error> {
-        let file: BadPixelFileJson = serde_json::from_str(json_str)?;
-        Ok(file
-            .bad_pixels
+        use serde_json::{Map, Value};
+        let root: Value = serde_json::Deserializer::from_str(json_str)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| serde_json::from_str(json_str))?;
+        let list = match root {
+            Value::Null => Value::Null,
+            root => serde_json::from_value::<Map<String, Value>>(root)?
+                .remove("Bad pixels")
+                .unwrap_or(Value::Null),
+        };
+        let list: Option<Vec<BadPixelJson>> = serde_json::from_value(list)?;
+        Ok(list
+            .unwrap_or_default()
             .into_iter()
             .map(|e| {
                 // C++ checks Median, then Set, then Replace; the last present
                 // key wins.
                 let mut mode = BadPixelMode::Set { value: 0.0 };
-                if let Some(m) = e.median {
+                if let Some(CPair(m)) = e.median {
                     mode = BadPixelMode::Median {
                         half_x: m[0],
                         half_y: m[1],
@@ -135,15 +206,15 @@ impl BadPixelProcessor {
                 if let Some(v) = e.set {
                     mode = BadPixelMode::Set { value: v };
                 }
-                if let Some(r) = e.replace {
+                if let Some(CPair(r)) = e.replace {
                     mode = BadPixelMode::Replace {
                         dx: r[0] as i32,
                         dy: r[1] as i32,
                     };
                 }
                 BadPixel {
-                    x: e.pixel[0],
-                    y: e.pixel[1],
+                    x: e.pixel.0[0],
+                    y: e.pixel.0[1],
                     mode,
                 }
             })
@@ -155,9 +226,9 @@ impl BadPixelProcessor {
         *self.list.lock() = Arc::new(BadPixelList::new(pixels));
     }
 
-    /// Get the current bad pixel list.
+    /// Get the current bad pixel list, in (y, x) order.
     pub fn pixels(&self) -> Vec<BadPixel> {
-        self.list.lock().pixels.clone()
+        self.list.lock().ordered.values().cloned().collect()
     }
 
     /// Apply corrections to a mutable data buffer.
@@ -167,11 +238,14 @@ impl BadPixelProcessor {
     /// an array offset via `pixel_offset` (C++ `computePixelOffset`).
     /// Replace/Median offsets are scaled by the array binning (`scaleX`,
     /// `scaleY`), and the "is the neighbor also bad" test queries the bad set
-    /// in sensor space.
+    /// in sensor space. Pixels are corrected in place in the list's order, so
+    /// on a binned frame a later entry reads and overwrites what an earlier
+    /// one wrote, as C's loop does (NDPluginBadPixel.cpp:113-131). Replace
+    /// copies the element; Set and Median go through `cast`.
     #[allow(clippy::too_many_arguments)]
-    fn apply_corrections(
+    fn apply_corrections<T: PixelCast + CCastF64>(
         list: &BadPixelList,
-        mut data: NDDataMut<'_>,
+        data: &mut [T],
         width: usize,
         height: usize,
         offset_x: i64,
@@ -201,16 +275,14 @@ impl BadPixelProcessor {
             }
         };
 
-        // Collect corrections, then apply (Replace reads the original buffer).
-        let mut corrections: Vec<(usize, f64)> = Vec::with_capacity(list.pixels.len());
-
-        for bp in &list.pixels {
+        for bp in list.ordered.values() {
             let Some(offset) = pixel_offset(bp.x, bp.y) else {
                 continue;
             };
 
             let value = match &bp.mode {
-                BadPixelMode::Set { value } => *value,
+                // C's `(epicsType)bp.setValue` (NDPluginBadPixel.cpp:118).
+                BadPixelMode::Set { value } => T::c_cast_f64(*value),
 
                 BadPixelMode::Replace { dx, dy } => {
                     // Neighbor coordinate in SENSOR space, scaled by binning.
@@ -223,8 +295,8 @@ impl BadPixelProcessor {
                     let Some(replace_offset) = pixel_offset(nx, ny) else {
                         continue;
                     };
-                    match data.get_as_f64(replace_offset) {
-                        Some(v) => v,
+                    match data.get(replace_offset) {
+                        Some(&v) => v,
                         None => continue,
                     }
                 }
@@ -246,8 +318,8 @@ impl BadPixelProcessor {
                             let Some(idx) = pixel_offset(cx, cy) else {
                                 continue;
                             };
-                            if let Some(v) = data.get_as_f64(idx) {
-                                neighbors.push(v);
+                            if let Some(&v) = data.get(idx) {
+                                neighbors.push(v.to_f64());
                             }
                         }
                     }
@@ -258,20 +330,18 @@ impl BadPixelProcessor {
 
                     neighbors.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                     let mid = neighbors.len() / 2;
-                    if neighbors.len() % 2 == 0 {
+                    // C's `(epicsType)replaceValue` (NDPluginBadPixel.cpp:163).
+                    T::c_cast_f64(if neighbors.len() % 2 == 0 {
                         (neighbors[mid - 1] + neighbors[mid]) / 2.0
                     } else {
                         neighbors[mid]
-                    }
+                    })
                 }
             };
 
-            corrections.push((offset, value));
-        }
-
-        // Apply all corrections
-        for (idx, value) in corrections {
-            data.set_from_f64(idx, value);
+            if let Some(e) = data.get_mut(offset) {
+                *e = value;
+            }
         }
     }
 }
@@ -334,7 +404,6 @@ impl NDPluginProcess for BadPixelProcessor {
     fn process_array(&self, array: &Arc<NDArray>, pool: &NDArrayPool) -> ProcessResult {
         let info = array.info();
         let width = info.x_size;
-        let height = info.y_size;
 
         let list = Arc::clone(&self.list.lock());
 
@@ -342,15 +411,16 @@ impl NDPluginProcess for BadPixelProcessor {
         // the axis the image info names — `pArray->dims[pArrayInfo->xDim]` and
         // `[pArrayInfo->yDim]` — not from the physical dims[0]/dims[1]. They
         // differ for every non-RGB3 color layout (RGB1 keeps X in dims[1]).
-        // Y falls back to offset 0 / binning 1 when `ndims <= 1` (`:105-108`).
+        // Y falls back to height 1, offset 0, binning 1 when `ndims <= 1`
+        // (`:105-108`).
         let [x_dim, y_dim, _] = info.user_dims();
         let offset_x = array.dims.get(x_dim).map_or(0, |d| d.offset as i64);
         let binning_x = array.dims.get(x_dim).map_or(1, |d| d.binning.max(1) as i64);
-        let (offset_y, binning_y) = if array.dims.len() > 1 {
+        let (height, offset_y, binning_y) = if array.dims.len() > 1 {
             let d = &array.dims[y_dim];
-            (d.offset as i64, d.binning.max(1) as i64)
+            (info.y_size, d.offset as i64, d.binning.max(1) as i64)
         } else {
-            (0, 1)
+            (1, 0, 1)
         };
 
         // C copies the input through the pool before correcting it, an empty
@@ -362,16 +432,9 @@ impl NDPluginProcess for BadPixelProcessor {
                 return ProcessResult::empty();
             }
         };
-        Self::apply_corrections(
-            &list,
-            out.data_mut(),
-            width,
-            height,
-            offset_x,
-            offset_y,
-            binning_x,
-            binning_y,
-        );
+        ad_core_rs::with_buffer_mut_typed!(out.data_mut(), |v: T| Self::apply_corrections(
+            &list, v, width, height, offset_x, offset_y, binning_x, binning_y,
+        ));
         ProcessResult::arrays(vec![Arc::new(out)])
     }
 
@@ -438,7 +501,7 @@ mod tests {
 
         let out = write(good.to_str().unwrap());
         assert!(matches!(out.verdict, WriteVerdict::Accept(_)) && out.settled);
-        assert_eq!(proc.list.lock().pixels.len(), 1);
+        assert_eq!(proc.pixels().len(), 1);
 
         let bad = dir.join("missing.json");
         let bad = bad.to_str().unwrap();
@@ -454,7 +517,7 @@ mod tests {
             }
         );
         assert_eq!(out.trace.len(), 1);
-        assert_eq!(proc.list.lock().pixels.len(), 1);
+        assert_eq!(proc.pixels().len(), 1);
     }
     use ad_core_rs::ndarray::{NDDataType, NDDataView, NDDataViewMut, NDDimension};
 
@@ -766,6 +829,45 @@ mod tests {
         assert_eq!(pixels[0].mode, BadPixelMode::Set { value: 0.0 });
     }
 
+    /// C's reader (NDPluginBadPixel.cpp:257-285) takes an empty or null
+    /// list as no pixels, truncates decimal coordinates, reads two elements
+    /// of a pair and stops after the first JSON value; it still refuses an
+    /// empty file, a pair short of two numbers and an entry without Pixel.
+    #[test]
+    fn load_from_json_accepts_what_c_reads() {
+        for empty in ["{}", r#"{"Bad pixels": null}"#, "null", "{} trailing"] {
+            assert_eq!(
+                BadPixelProcessor::load_from_json(empty).unwrap(),
+                [],
+                "{empty}"
+            );
+        }
+        let json = r#"{"Bad pixels": [{"Pixel": [1.9, -2.7], "Median": [1.0, 2, 3]}]} x"#;
+        assert_eq!(
+            BadPixelProcessor::load_from_json(json).unwrap(),
+            [BadPixel {
+                x: 1,
+                y: -2,
+                mode: BadPixelMode::Median {
+                    half_x: 1,
+                    half_y: 2
+                },
+            }]
+        );
+        for refused in [
+            "",
+            "[]",
+            r#"{"Bad pixels": [{"Pixel": [1]}]}"#,
+            r#"{"Bad pixels": [{"Pixel": [1, "a"]}]}"#,
+            r#"{"Bad pixels": [{"Set": 1}]}"#,
+        ] {
+            assert!(
+                BadPixelProcessor::load_from_json(refused).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
     #[test]
     fn test_no_bad_pixels_passthrough() {
         let arr = make_2d_array(4, 4, |x, y| (x + y * 4) as f64);
@@ -822,6 +924,108 @@ mod tests {
         let out = &result.output_arrays[0];
         assert!((get_pixel(out, 1, 1, 4) - 0.0).abs() < 1e-10);
         assert!((get_pixel(out, 0, 0, 4) - 100.0).abs() < 1e-10);
+    }
+
+    /// A 1-D frame is one row: C sizes Y as 1 (NDPluginBadPixel.cpp:105-108).
+    #[test]
+    fn a_1d_frame_is_corrected_as_one_row() {
+        let mut arr = NDArray::new(vec![NDDimension::new(8)], NDDataType::Float64);
+        arr.data_mut()
+            .fill_from_f64(&[0.0, 1.0, 1000.0, 3.0, 4.0, 5.0, 1000.0, 7.0]);
+        let pixels = vec![
+            set(2, 0, 99.0),
+            BadPixel {
+                x: 6,
+                y: 0,
+                mode: BadPixelMode::Median {
+                    half_x: 1,
+                    half_y: 1,
+                },
+            },
+        ];
+        let proc = BadPixelProcessor::new(pixels);
+        let out = proc.process_array(&Arc::new(arr), &NDArrayPool::new(1_000_000));
+        let v = out.output_arrays[0]
+            .data()
+            .as_slice::<f64>()
+            .unwrap()
+            .to_vec();
+        assert_eq!(v, [0.0, 1.0, 99.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+    }
+
+    /// C keeps the first entry for a coordinate and corrects in (y, x)
+    /// order in place (NDPluginBadPixel.h:25-30, .cpp:113-131, :284).
+    #[test]
+    fn entries_follow_c_set_order_and_correct_in_place() {
+        let correct = |pixels: Vec<BadPixel>, bin_x: usize| {
+            let mut arr = NDArray::new(vec![NDDimension::new(4)], NDDataType::Float64);
+            arr.dims[0].binning = bin_x;
+            arr.data_mut().fill_from_f64(&[1.0, 2.0, 3.0, 4.0]);
+            let proc = BadPixelProcessor::new(pixels);
+            let out = proc.process_array(&Arc::new(arr), &NDArrayPool::new(1_000_000));
+            out.output_arrays[0]
+                .data()
+                .as_slice::<f64>()
+                .unwrap()
+                .to_vec()
+        };
+        let replace = BadPixel {
+            x: 2,
+            y: 0,
+            mode: BadPixelMode::Replace { dx: -1, dy: 0 },
+        };
+        let duplicate = correct(vec![set(1, 0, 5.0), set(1, 0, 9.0)], 1)[1];
+        let binned = correct(vec![set(1, 0, 7.0), set(0, 0, 5.0)], 2)[0];
+        let reread = correct(vec![replace, set(1, 0, 7.0)], 2)[1];
+        assert_eq!((duplicate, binned, reread), (5.0, 7.0, 7.0));
+    }
+
+    /// Replace copies the element, `pData[offset] = pData[replaceOffset]`
+    /// (NDPluginBadPixel.cpp:131): a 64-bit value keeps every bit.
+    #[test]
+    fn replace_copies_a_64_bit_element_exactly() {
+        let big = (1i64 << 60) + 1;
+        let arr = NDArray::with_data(
+            vec![NDDimension::new(2)],
+            ad_core_rs::ndarray::NDDataBuffer::from_vec(vec![big, 0]),
+        );
+        let replace = BadPixel {
+            x: 1,
+            y: 0,
+            mode: BadPixelMode::Replace { dx: -1, dy: 0 },
+        };
+        let proc = BadPixelProcessor::new(vec![replace]);
+        let out = proc.process_array(&Arc::new(arr), &NDArrayPool::new(1_000_000));
+        assert_eq!(
+            out.output_arrays[0].data().as_slice::<i64>(),
+            Some(&[big, big][..])
+        );
+    }
+
+    /// C stores a Set value with a plain cast (NDPluginBadPixel.cpp:118):
+    /// 300 into UInt8 is 44 and -1 is 255, 70000 into Int16 is 4464.
+    #[test]
+    fn set_values_take_c_cast() {
+        let proc = BadPixelProcessor::new(vec![set(0, 0, 300.0), set(1, 0, -1.0)]);
+        let arr = NDArray::with_data(
+            vec![NDDimension::new(2)],
+            ad_core_rs::ndarray::NDDataBuffer::from_vec(vec![7u8, 7]),
+        );
+        let out = proc.process_array(&Arc::new(arr), &NDArrayPool::new(0));
+        assert_eq!(
+            out.output_arrays[0].data().as_slice::<u8>(),
+            Some(&[44, 255][..])
+        );
+        let proc = BadPixelProcessor::new(vec![set(0, 0, 70000.0)]);
+        let arr = NDArray::with_data(
+            vec![NDDimension::new(1)],
+            ad_core_rs::ndarray::NDDataBuffer::from_vec(vec![7i16]),
+        );
+        let out = proc.process_array(&Arc::new(arr), &NDArrayPool::new(0));
+        assert_eq!(
+            out.output_arrays[0].data().as_slice::<i16>(),
+            Some(&[4464][..])
+        );
     }
 
     #[test]

@@ -276,7 +276,8 @@ impl ROIStatProcessor {
 }
 
 /// One ROI reduced over the typed frame. Each row of the rectangle goes
-/// through [`StatsElem::range`], the kernel `compute_stats` runs, so the
+/// through [`StatsElem::range`], the kernel `compute_stats` runs, seeded from
+/// the ROI's first pixel as C's `initial` (NDPluginROIStat.cpp:82-95), so the
 /// extremes are taken in the element type under C's strict compare and the
 /// total in its exact accumulator; a background strip only needs the total.
 /// A rectangle that does not fit the buffer yields the zero result.
@@ -299,13 +300,14 @@ fn roi_stats_of<T: StatsElem>(
         }
         n_elements = size_x;
         let strip = &v[offset_x..offset_x + size_x];
+        let seed = strip[0];
         if bgd_width > 0 {
             let bw_x = bgd_width.min(size_x);
             n_bgd += 2 * bw_x;
-            bgd += T::range(&strip[..bw_x]).total;
-            bgd += T::range(&strip[size_x - bw_x..]).total;
+            bgd += T::range(&strip[..bw_x], seed).total;
+            bgd += T::range(&strip[size_x - bw_x..], seed).total;
         }
-        T::range(strip)
+        T::range(strip, seed)
     } else if ndims == 2 {
         let (offset_y, size_y) = (offset[1], size[1]);
         if size_x == 0 || size_y == 0 {
@@ -322,24 +324,25 @@ fn roi_stats_of<T: StatsElem>(
             return ROIStatResult::default();
         };
         n_elements = size_x * size_y;
+        let seed = rows[0][0];
         if bgd_width > 0 {
             let bw_x = bgd_width.min(size_x);
             let bw_y = bgd_width.min(size_y);
             // Top and bottom bw_y rows (full ROI width).
             for &r in rows[..bw_y].iter().chain(&rows[size_y - bw_y..]) {
                 n_bgd += size_x;
-                bgd += T::range(r).total;
+                bgd += T::range(r, seed).total;
             }
             // Left and right bw_x columns of the middle rows: none when the
             // top and bottom borders already overlap (C's loop bounds cross).
             for &r in rows.get(bw_y..size_y - bw_y).unwrap_or(&[]) {
                 n_bgd += 2 * bw_x;
-                bgd += T::range(&r[..bw_x]).total;
-                bgd += T::range(&r[size_x - bw_x..]).total;
+                bgd += T::range(&r[..bw_x], seed).total;
+                bgd += T::range(&r[size_x - bw_x..], seed).total;
             }
         }
         rows.iter()
-            .map(|&r| T::range(r))
+            .map(|&r| T::range(r, seed))
             .reduce(merge_range)
             .expect("size_y > 0")
     } else {
@@ -388,7 +391,7 @@ impl NDPluginProcess for ROIStatProcessor {
     fn validate_int32(
         &self,
         reason: usize,
-        _addr: i32,
+        addr: i32,
         value: i32,
         verdict: ad_core_rs::plugin::runtime::WriteVerdict<i32>,
         _params: &mut ad_core_rs::plugin::runtime::WritePort<'_>,
@@ -405,13 +408,31 @@ impl NDPluginProcess for ROIStatProcessor {
             accepted => accepted,
         };
         let p = &self.params;
-        if reason != p.ts_control && reason != p.ts_num_points {
+        if ![p.ts_control, p.ts_num_points, p.reset, p.reset_all].contains(&reason) {
             return verdict.into();
         }
         let value = verdict.kept();
         let mut state = self.state.lock();
         let mut updates = Vec::new();
-        if reason == p.ts_num_points {
+        if reason == p.reset || reason == p.reset_all {
+            // NDPluginROIStat.cpp:351-356 calls clear (:420-426) per ROI,
+            // inside the write.
+            let rois = if reason == p.reset {
+                addr as usize..addr as usize + 1
+            } else {
+                0..state.rois.len()
+            };
+            for roi in rois {
+                if let Some(r) = state.results.get_mut(roi) {
+                    *r = ROIStatResult::default();
+                }
+                let addr = roi as i32;
+                for stat in [p.min_value, p.max_value, p.mean_value, p.total, p.net] {
+                    updates.push(ParamUpdate::float64_addr(stat, addr, 0.0));
+                }
+                updates.push(ParamUpdate::callbacks(addr));
+            }
+        } else if reason == p.ts_num_points {
             // C reallocates the series zeroed and keeps currentTSPoint_.
             state.ts_num_points = value.max(0) as usize;
             state.size_time_series();
@@ -471,26 +492,31 @@ impl NDPluginProcess for ROIStatProcessor {
         let array_size_x = dims[0];
         let supported = ndims == 1 || ndims == 2;
 
-        // C clamps the geometry under the port lock, releases it
-        // (NDPluginROIStat.cpp:267) and only then runs the per-ROI statistics.
-        // Those per-pixel loops are the whole reason the callback pool exists,
-        // so the guard covers reading `rois` and writing the results back, and
-        // nothing in between.
-        let rois: Vec<ROIStatROI> = self.state.lock().rois.clone();
-
-        // Clamp each enabled ROI's geometry to the array bounds (C clamp
-        // loop). `None` for disabled ROIs or unsupported ranks — those keep
-        // zero stats and skip the geometry write-back.
-        let clamped: Vec<Option<([usize; 2], [usize; 2])>> = rois
-            .iter()
-            .map(|roi| {
-                if roi.enabled && supported {
-                    Self::clamp_roi_geometry(roi, ndims, dims)
-                } else {
-                    None
-                }
-            })
-            .collect();
+        // C reads each used ROI's geometry from the parameter library, clamps
+        // it and stores the clamp back before it unlocks (NDPluginROIStat.cpp:
+        // 228-261). `state.rois` is this plugin's copy of those params, so the
+        // clamp lands there and the next frame starts from it. The per-ROI
+        // statistics then run without the lock, on this frame's copy.
+        // `None` for disabled ROIs or unsupported ranks: those keep zero
+        // stats and skip the geometry write-back.
+        let (rois, clamped): (Vec<ROIStatROI>, Vec<Option<([usize; 2], [usize; 2])>>) = {
+            let mut state = self.state.lock();
+            state
+                .rois
+                .iter_mut()
+                .map(|roi| {
+                    let clamp = if roi.enabled && supported {
+                        Self::clamp_roi_geometry(roi, ndims, dims)
+                    } else {
+                        None
+                    };
+                    if let Some((offset, size)) = clamp {
+                        (roi.offset, roi.size) = (offset, size);
+                    }
+                    (roi.clone(), clamp)
+                })
+                .unzip()
+        };
 
         let serial_results = || -> Vec<ROIStatResult> {
             rois.iter()
@@ -589,7 +615,10 @@ impl NDPluginProcess for ROIStatProcessor {
                 addr,
                 if ndims >= 2 { dims[1] as i32 } else { 0 },
             ));
-            if let Some((offset, size)) = clamped[i] {
+            // The geometry posted is the params' as they stand now: the clamp,
+            // or a write that landed during the frame, which C keeps too.
+            if clamped[i].is_some() {
+                let ROIStatROI { offset, size, .. } = state.rois[i];
                 if ndims >= 1 {
                     updates.push(ParamUpdate::int32_addr(p.dim0_min, addr, offset[0] as i32));
                     updates.push(ParamUpdate::int32_addr(p.dim0_size, addr, size[0] as i32));
@@ -602,12 +631,13 @@ impl NDPluginProcess for ROIStatProcessor {
             // NDPluginROIStat.cpp:311, ahead of the series posts.
             updates.push(ParamUpdate::callbacks(addr));
         }
-        // NDPluginROIStat.cpp:290-321: each used ROI stores this frame's
+        // NDPluginROIStat.cpp:290-321: each ROI used at the frame's start
+        // (:230, the same copy the posts above read) stores this frame's
         // point; a full series stops and posts.
         if state.ts_mode == TSMode::Acquiring {
             let n = state.ts_num_points;
             let k = state.ts_current;
-            for (i, roi) in state.rois.iter().enumerate() {
+            for (i, roi) in rois.iter().enumerate() {
                 if !roi.enabled {
                     continue;
                 }
@@ -639,7 +669,16 @@ impl NDPluginProcess for ROIStatProcessor {
         }
 
         // C `endProcessCallbacks(pArray, true, true)` (NDPluginROIStat.cpp:323).
-        ProcessResult::forward(array, updates)
+        let mut result = ProcessResult::forward(array, updates);
+        if !supported {
+            // NDPluginROIStat.cpp:215-220, on every such frame.
+            result.trace.push((
+                asyn_rs::trace::TraceMask::ERROR,
+                "NDPluginROIStat::processCallbacks: error, number of array dimensions must be 1 or 2\n"
+                    .into(),
+            ));
+        }
+        result
     }
 
     fn plugin_type(&self) -> &str {
@@ -730,6 +769,10 @@ impl NDPluginProcess for ROIStatProcessor {
         let mut guard = self.state.lock();
         let state = &mut *guard;
 
+        // C copies Min, Size and BgdWidth into size_t (NDPluginROIStat.cpp:
+        // 235-239, NDROI_t), so a negative one wraps: the last pixel, the rest
+        // of the frame, or an all-background ROI (:46-47). They clamp to 0
+        // here (C bug not copied).
         if reason == p.use_ && addr < state.rois.len() {
             state.rois[addr].enabled = snapshot.value.as_i32() != 0;
         } else if reason == p.dim0_min && addr < state.rois.len() {
@@ -742,12 +785,6 @@ impl NDPluginProcess for ROIStatProcessor {
             state.rois[addr].size[1] = snapshot.value.as_i32().max(0) as usize;
         } else if reason == p.bgd_width && addr < state.rois.len() {
             state.rois[addr].bgd_width = snapshot.value.as_i32().max(0) as usize;
-        } else if reason == p.reset && addr < state.rois.len() {
-            state.results[addr] = ROIStatResult::default();
-        } else if reason == p.reset_all {
-            for r in &mut state.results {
-                *r = ROIStatResult::default();
-            }
         }
         ad_core_rs::plugin::runtime::ParamChangeResult::empty()
     }
@@ -1146,6 +1183,102 @@ mod tests {
         arr
     }
 
+    fn two_roi_runtime(
+        name: &str,
+    ) -> (
+        PluginRuntimeHandle,
+        ROIStatParams,
+        std::thread::JoinHandle<()>,
+    ) {
+        create_roi_stat_runtime(
+            &asyn_rs::asyn_record::claim_port(name).unwrap(),
+            10_000_000,
+            4,
+            0,
+            "",
+            Arc::new(WiringRegistry::new()),
+            2,
+            ad_core_rs::plugin::runtime::DEFAULT_PLUGIN_THREADS,
+        )
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked, not waived — its two tests ran and
+    // passed on the exec backend (`EPICS_RS_BUILD_EXEC_BACKEND=thread cargo
+    // nextest run -p ad-plugins-rs --all-features -E 'test(/roi_stat/)'`,
+    // 31/31).
+    fn publish_and_wait(handle: &PluginRuntimeHandle, frame: &NDArray) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(
+            handle.array_sender().publish(
+                ad_core_rs::ndarray_pool::DriverPool::standalone(0)
+                    .alloc_copy(frame)
+                    .unwrap(),
+            ),
+        );
+        assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+    }
+
+    /// C's clear() zeroes and posts the five stats of the ROI, or of every
+    /// ROI for ResetAll, inside the write (NDPluginROIStat.cpp:351-356,
+    /// 420-426).
+    #[test]
+    fn reset_and_reset_all_zero_the_stat_readbacks() {
+        let (handle, p, _jh) = two_roi_runtime("RS_RESET");
+        let port = handle.port_runtime().port_handle();
+        for addr in 0..2 {
+            for (reason, value) in [(p.use_, 1), (p.dim0_size, 2), (p.dim1_size, 2)] {
+                port.write_int32_blocking(reason, addr, value).unwrap();
+            }
+        }
+        port.write_int32_blocking(handle.plugin_params.enable_callbacks, 0, 1)
+            .unwrap();
+        assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+        publish_and_wait(&handle, &make_2d_array(4, 4, |_, _| 1.0));
+        let stats = |addr| {
+            [p.min_value, p.max_value, p.mean_value, p.total, p.net]
+                .map(|r| port.read_float64_blocking(r, addr).unwrap())
+        };
+        assert_eq!(stats(0), [1.0, 1.0, 1.0, 4.0, 4.0]);
+        port.write_int32_blocking(p.reset, 0, 1).unwrap();
+        assert_eq!((stats(0), stats(1)[3]), ([0.0; 5], 4.0), "Reset ROI 0");
+        port.write_int32_blocking(p.reset_all, 0, 1).unwrap();
+        assert_eq!(stats(1), [0.0; 5], "ResetAll");
+    }
+
+    /// C reads the geometry back from the params it clamped on the previous
+    /// frame (NDPluginROIStat.cpp:235-261), so a clamp persists when the
+    /// frame grows again.
+    #[test]
+    fn clamped_geometry_persists_into_a_larger_frame() {
+        let (handle, p, _jh) = two_roi_runtime("RS_STICKY");
+        let port = handle.port_runtime().port_handle();
+        for (reason, value) in [
+            (p.use_, 1),
+            (p.dim0_min, 10),
+            (p.dim0_size, 2),
+            (p.dim1_size, 1),
+        ] {
+            port.write_int32_blocking(reason, 0, value).unwrap();
+        }
+        port.write_int32_blocking(handle.plugin_params.enable_callbacks, 0, 1)
+            .unwrap();
+        assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+        let readback = || {
+            (
+                port.read_int32_blocking(p.dim0_min, 0).unwrap(),
+                port.read_int32_blocking(p.dim0_size, 0).unwrap(),
+                port.read_float64_blocking(p.total, 0).unwrap(),
+            )
+        };
+        publish_and_wait(&handle, &make_2d_array(4, 4, |x, _| x as f64));
+        assert_eq!(readback(), (3, 1, 3.0), "4x4 frame");
+        publish_and_wait(&handle, &make_2d_array(16, 4, |x, _| x as f64));
+        assert_eq!(readback(), (3, 1, 3.0), "16x4 frame keeps the clamp");
+    }
+
     /// C hands every frame on, whatever its rank (NDPluginROIStat.cpp:323).
     #[test]
     fn every_frame_is_handed_on() {
@@ -1171,6 +1304,25 @@ mod tests {
             assert_eq!(result.output_arrays.len(), 1);
             assert!(Arc::ptr_eq(&result.output_arrays[0], &arr));
         }
+    }
+
+    /// C prints its rank error on every frame that is not 1-D or 2-D
+    /// (NDPluginROIStat.cpp:215-220), and only on those.
+    #[test]
+    fn a_frame_of_another_rank_prints_c_error() {
+        let pool = NDArrayPool::new(1_000_000);
+        let proc = ROIStatProcessor::new(vec![ROIStatROI::default()], 0);
+        let three_d = NDArray::new(vec![NDDimension::new(2); 3], NDDataType::Float64);
+        for (arr, lines) in [(three_d, 1), (make_2d_array(2, 2, |_, _| 1.0), 0)] {
+            let result = proc.process_array(&Arc::new(arr), &pool);
+            assert_eq!(result.trace.len(), lines);
+        }
+        let result =
+            proc.process_array(&Arc::new(NDArray::new(vec![], NDDataType::Float64)), &pool);
+        assert_eq!(
+            result.trace[0].1,
+            "NDPluginROIStat::processCallbacks: error, number of array dimensions must be 1 or 2\n"
+        );
     }
 
     #[test]
@@ -1793,5 +1945,18 @@ mod tests {
         assert_eq!(r.max, 0.0);
         let r = ROIStatProcessor::compute_roi_stats(&data, 1, 4, [10, 0], [3, 1], 0);
         assert_eq!(r.total, 0.0);
+    }
+
+    /// C seeds min/max from the ROI's first pixel only, and every later
+    /// non-NaN pixel can move them (NDPluginROIStat.cpp:82-95), so a row
+    /// opening with a NaN still counts.
+    #[test]
+    fn nan_opening_a_later_row_keeps_its_extremes() {
+        let data = NDDataBuffer::from_vec::<f64>(vec![5.0, 5.0, f64::NAN, 1.0, f64::NAN, 9.0]);
+        let r = ROIStatProcessor::compute_roi_stats(&data, 2, 2, [0, 0], [2, 3], 0);
+        assert_eq!((r.min, r.max), (1.0, 9.0));
+        let data = NDDataBuffer::from_vec::<f32>(vec![5.0, 5.0, f32::NAN, 1.0]);
+        let r = ROIStatProcessor::compute_roi_stats(&data, 2, 2, [0, 0], [2, 2], 0);
+        assert_eq!((r.min, r.max), (1.0, 5.0));
     }
 }

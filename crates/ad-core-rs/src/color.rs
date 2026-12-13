@@ -16,6 +16,19 @@ pub enum NDColorMode {
     YUV411 = 7,
 }
 
+impl TryFrom<i32> for NDColorMode {
+    type Error = i32;
+
+    /// The mode a value names; a value outside 0-7 names none, as no C
+    /// `switch (colorMode)` arm matches it.
+    fn try_from(v: i32) -> Result<Self, i32> {
+        match v {
+            0..=7 => Ok(Self::from_i32(v)),
+            _ => Err(v),
+        }
+    }
+}
+
 impl NDColorMode {
     pub fn from_i32(v: i32) -> Self {
         match v {
@@ -107,25 +120,35 @@ fn u8_slice(arr: &mut NDArray) -> &mut [u8] {
     }
 }
 
-/// Convert a mono 2D array to RGB1 (3-channel interleaved) by replicating the value.
-pub fn mono_to_rgb1(pool: &NDArrayPool, src: &NDArray) -> ADResult<NDArray> {
+/// Convert a mono 2D array to the RGB layout `dst_mode` by replicating the
+/// value, straight into the one output C allocates
+/// (NDPluginColorConvert.cpp:84-173).
+pub fn mono_to_rgb(pool: &NDArrayPool, src: &NDArray, dst_mode: NDColorMode) -> ADResult<NDArray> {
     if src.dims.len() != 2 {
         return Err(ADError::InvalidDimensions(
-            "mono_to_rgb1 requires 2D input".into(),
+            "mono_to_rgb requires 2D input".into(),
         ));
     }
     let x = src.dims[0].size;
     let y = src.dims[1].size;
     let n = x * y;
-
-    let dims = vec![
-        NDDimension::new(3),
-        NDDimension::new(x),
-        NDDimension::new(y),
-    ];
+    let (Some(dims), Some((_, sc, sy))) = (rgb_dims(dst_mode, x, y), rgb_strides(dst_mode, x, y))
+    else {
+        return Err(ADError::UnsupportedConversion(format!(
+            "mono_to_rgb: target mode {dst_mode:?} not RGB"
+        )));
+    };
     let mut arr = output(pool, src, dims, src.data().data_type())?;
     same_type!(src.data(), arr.data_mut(), |v, out| {
-        broadcast3(&v[..n], &mut out[..3 * n])
+        if dst_mode == NDColorMode::RGB1 {
+            broadcast3(&v[..n], &mut out[..3 * n])
+        } else {
+            for (iy, row) in v[..n].chunks_exact(x.max(1)).enumerate() {
+                for c in 0..3 {
+                    out[c * sc + iy * sy..][..x].copy_from_slice(row);
+                }
+            }
+        }
     });
     Ok(arr)
 }
@@ -147,39 +170,47 @@ fn broadcast3_scalar<T: Copy>(v: &[T], out: &mut [T]) {
     }
 }
 
-/// Convert RGB1 (3-channel interleaved) to mono.
+/// Convert the RGB layout `src_mode` to mono.
 ///
 /// C `NDPluginColorConvert::convertColor` uses the unweighted mean
 /// `value = (R + G + B) / 3.` cast to the output type — a C cast that
 /// truncates toward zero, not luminance weighting and not rounding
-/// (`NDPluginColorConvert.cpp:392-395`; the RGB2/RGB3 mono paths `:462`/`:533`
-/// and the Bayer mono path `:331` use the same `(R+G+B)/3`). This is the
-/// single chokepoint: ad-plugins routes RGB2/RGB3/Bayer→mono through here
-/// after converting to RGB1 (`color_convert.rs:437`).
-pub fn rgb1_to_mono(pool: &NDArrayPool, src: &NDArray) -> ADResult<NDArray> {
-    if src.dims.len() != 3 || src.dims[0].size != 3 {
-        return Err(ADError::InvalidDimensions(
-            "rgb1_to_mono requires 3D input with dims[0]=3".into(),
-        ));
-    }
-    let x = src.dims[1].size;
-    let y = src.dims[2].size;
+/// (`NDPluginColorConvert.cpp:392-395`, RGB2 `:462`, RGB3 `:533`).
+pub fn rgb_to_mono(pool: &NDArrayPool, src: &NDArray, src_mode: NDColorMode) -> ADResult<NDArray> {
+    let (x, y) = rgb_xy(src, src_mode)?;
     let n = x * y;
+    let (_, sc, sy) = rgb_strides(src_mode, x, y).expect("rgb_xy checked the mode");
 
     let dims = vec![NDDimension::new(x), NDDimension::new(y)];
     let mut arr = output(pool, src, dims, src.data().data_type())?;
     same_type!(src.data(), arr.data_mut(), |v, out| {
-        rgb1_mean(&v[..3 * n], &mut out[..n])
+        if src_mode == NDColorMode::RGB1 {
+            rgb1_mean(&v[..3 * n], &mut out[..n])
+        } else {
+            // RGB2 and RGB3 keep each channel of a row contiguous.
+            for (iy, row) in out[..n].chunks_exact_mut(x.max(1)).enumerate() {
+                planes_mean([0, 1, 2].map(|c| &v[iy * sy + c * sc..][..x]), row);
+            }
+        }
     });
     Ok(arr)
 }
 
-/// The mean of [`rgb1_to_mono`] over the RGB1 pixels `v` into `out`: on
+/// C's `(R + G + B) / 3.` cast to the pixel type.
+#[inline(always)]
+fn mean3<T: LaneElem>(r: T, g: T, b: T) -> T {
+    T::from_f64(T::sum3(r, g, b) / 3.0)
+}
+
+/// The mean of [`rgb_to_mono`] over the RGB1 pixels `v` into `out`: on
 /// lanes as far as whole vectors of pixels reach, then scalar.
 fn rgb1_mean<T: LaneElem>(v: &[T], out: &mut [T]) {
     #[cfg(feature = "simd")]
-    let done =
-        fearless_simd::dispatch!(crate::simd::level(), s => simd_kernels::rgb1_mean(s, v, out));
+    let done = if T::SUM3_ON_LANES {
+        fearless_simd::dispatch!(crate::simd::level(), s => simd_kernels::rgb1_mean(s, v, out))
+    } else {
+        0
+    };
     #[cfg(not(feature = "simd"))]
     let done = 0;
     rgb1_mean_scalar(&v[3 * done..], &mut out[done..]);
@@ -187,8 +218,23 @@ fn rgb1_mean<T: LaneElem>(v: &[T], out: &mut [T]) {
 
 fn rgb1_mean_scalar<T: LaneElem>(v: &[T], out: &mut [T]) {
     for (px, o) in v.as_chunks::<3>().0.iter().zip(out) {
-        // C: value = (R+G+B)/3. then (epicsType)value — truncate.
-        *o = T::from_f64(((px[0].to_f64() + px[1].to_f64()) + px[2].to_f64()) / 3.0);
+        *o = mean3(px[0], px[1], px[2]);
+    }
+}
+
+/// C's mean of the channel runs `planes` into `out`, pixel by pixel.
+fn planes_mean<T: LaneElem>(planes: [&[T]; 3], out: &mut [T]) {
+    #[cfg(feature = "simd")]
+    let done = if T::SUM3_ON_LANES {
+        fearless_simd::dispatch!(crate::simd::level(), s => simd_kernels::planes_mean(s, planes, &mut *out))
+    } else {
+        0
+    };
+    #[cfg(not(feature = "simd"))]
+    let done = 0;
+    let [r, g, b] = planes.map(|p| &p[done..]);
+    for (((o, &r), &g), &b) in out[done..].iter_mut().zip(r).zip(g).zip(b) {
+        *o = mean3(r, g, b);
     }
 }
 
@@ -202,58 +248,24 @@ pub fn convert_rgb_layout(
     src_mode: NDColorMode,
     dst_mode: NDColorMode,
 ) -> ADResult<NDArray> {
-    if src.dims.len() != 3 {
-        return Err(ADError::InvalidDimensions(
-            "RGB conversion requires 3D input".into(),
-        ));
-    }
-
-    // Determine x, y, color from source layout
-    let (color, x, y) = match src_mode {
-        NDColorMode::RGB1 => (src.dims[0].size, src.dims[1].size, src.dims[2].size),
-        NDColorMode::RGB2 => (src.dims[1].size, src.dims[0].size, src.dims[2].size),
-        NDColorMode::RGB3 => (src.dims[2].size, src.dims[0].size, src.dims[1].size),
-        _ => {
-            return Err(ADError::UnsupportedConversion(format!(
-                "convert_rgb_layout: source mode {:?} not RGB",
-                src_mode
-            )));
-        }
+    let (x, y) = rgb_xy(src, src_mode)?;
+    let (Some(dst_axes), Some(dst_strides)) = (rgb_axes(dst_mode), rgb_strides(dst_mode, x, y))
+    else {
+        return Err(ADError::UnsupportedConversion(format!(
+            "convert_rgb_layout: target mode {:?} not RGB",
+            dst_mode
+        )));
     };
-
-    if color != 3 {
-        return Err(ADError::InvalidDimensions(
-            "RGB conversion requires color dimension = 3".into(),
-        ));
+    let src_axes = rgb_axes(src_mode).expect("rgb_xy checked the mode");
+    let src_strides = rgb_strides(src_mode, x, y).expect("rgb_xy checked the mode");
+    // C copies the input's dimension records, offset, binning and reverse
+    // included, each axis to its place in the new layout
+    // (NDPluginColorConvert.cpp:372-374, 389-391, 439-441, 460-462, 506-508,
+    // 527-529).
+    let mut out_dims = src.dims.clone();
+    for (&to, &from) in dst_axes.iter().zip(&src_axes) {
+        out_dims[to] = src.dims[from].clone();
     }
-
-    // Build output dimensions
-    let out_dims = match dst_mode {
-        NDColorMode::RGB1 => vec![
-            NDDimension::new(3),
-            NDDimension::new(x),
-            NDDimension::new(y),
-        ],
-        NDColorMode::RGB2 => vec![
-            NDDimension::new(x),
-            NDDimension::new(3),
-            NDDimension::new(y),
-        ],
-        NDColorMode::RGB3 => vec![
-            NDDimension::new(x),
-            NDDimension::new(y),
-            NDDimension::new(3),
-        ],
-        _ => {
-            return Err(ADError::UnsupportedConversion(format!(
-                "convert_rgb_layout: target mode {:?} not RGB",
-                dst_mode
-            )));
-        }
-    };
-
-    let src_strides = rgb_strides(src_mode, x, y);
-    let dst_strides = rgb_strides(dst_mode, x, y);
     let mut arr = output(pool, src, out_dims, src.data().data_type())?;
     same_type!(src.data(), arr.data_mut(), |v, out| {
         rgb_layout_rows(v, out, x, y, src_strides, dst_strides)
@@ -276,15 +288,58 @@ pub fn convert_rgb_layout(
     Ok(arr)
 }
 
+/// The (x, y) pixel size of `src` laid out as the RGB mode `mode`: three
+/// dimensions, the colour one of size 3.
+fn rgb_xy(src: &NDArray, mode: NDColorMode) -> ADResult<(usize, usize)> {
+    if src.dims.len() != 3 {
+        return Err(ADError::InvalidDimensions(
+            "RGB conversion requires 3D input".into(),
+        ));
+    }
+    let Some([xa, ya, ca]) = rgb_axes(mode) else {
+        return Err(ADError::UnsupportedConversion(format!(
+            "source mode {mode:?} not RGB"
+        )));
+    };
+    let (x, y) = (src.dims[xa].size, src.dims[ya].size);
+    if src.dims[ca].size != 3 {
+        return Err(ADError::InvalidDimensions(
+            "RGB conversion requires color dimension = 3".into(),
+        ));
+    }
+    Ok((x, y))
+}
+
+/// The dimension index of the x, y and colour axes of the RGB layout `mode`;
+/// `None` for a mode that is not RGB.
+fn rgb_axes(mode: NDColorMode) -> Option<[usize; 3]> {
+    match mode {
+        NDColorMode::RGB1 => Some([1, 2, 0]),
+        NDColorMode::RGB2 => Some([0, 2, 1]),
+        NDColorMode::RGB3 => Some([0, 1, 2]),
+        _ => None,
+    }
+}
+
+/// The dimensions of an `x` by `y` frame in the RGB layout `mode`, as C
+/// allocates them fresh; `None` for a mode that is not RGB.
+pub fn rgb_dims(mode: NDColorMode, x: usize, y: usize) -> Option<Vec<NDDimension>> {
+    let mut sizes = [0; 3];
+    for (axis, size) in rgb_axes(mode)?.into_iter().zip([x, y, 3]) {
+        sizes[axis] = size;
+    }
+    Some(sizes.into_iter().map(NDDimension::new).collect())
+}
+
 /// The element strides over (ix, c, iy) of an RGB layout of `x` by `y`
 /// pixels; a run along x is then a strided copy, contiguous in RGB2 and
-/// RGB3.
-fn rgb_strides(mode: NDColorMode, x: usize, y: usize) -> (usize, usize, usize) {
+/// RGB3. `None` for a mode that is not RGB.
+pub fn rgb_strides(mode: NDColorMode, x: usize, y: usize) -> Option<(usize, usize, usize)> {
     match mode {
-        NDColorMode::RGB1 => (3, 1, x * 3),
-        NDColorMode::RGB2 => (1, x, x * 3),
-        NDColorMode::RGB3 => (1, x * y, x),
-        _ => unreachable!("checked above"),
+        NDColorMode::RGB1 => Some((3, 1, x * 3)),
+        NDColorMode::RGB2 => Some((1, x, x * 3)),
+        NDColorMode::RGB3 => Some((1, x * y, x)),
+        _ => None,
     }
 }
 
@@ -419,6 +474,34 @@ impl<T: Copy> LaneVec for T {}
 trait LaneElem: LaneVec {
     fn to_f64(self) -> f64;
     fn from_f64(v: f64) -> Self;
+    /// C's `R + G + B` in the pixel's own type, as a double
+    /// (NDPluginColorConvert.cpp:392, :462, :533). A sum in `f64` is that
+    /// value for every type up to 32 bits and for `f64`; a 32-bit sum C
+    /// would wrap is kept whole, a C bug not copied.
+    #[inline(always)]
+    fn sum3(r: Self, g: Self, b: Self) -> f64 {
+        (r.to_f64() + g.to_f64()) + b.to_f64()
+    }
+    /// Whether the lane kernels take [`sum3`](Self::sum3), through
+    /// [`sum3_vec`](Self::sum3_vec).
+    #[cfg(feature = "simd")]
+    const SUM3_ON_LANES: bool = true;
+    /// [`sum3`](Self::sum3) of a vector of each channel, as its `f64`
+    /// vectors into the head of `out`.
+    #[cfg(feature = "simd")]
+    #[inline(always)]
+    fn sum3_vec<S: fearless_simd::Simd>(simd: S, planes: [Self::Vec<S>; 3], out: &mut [S::f64s]) {
+        use fearless_simd::SimdBase;
+        let zero = S::f64s::splat(simd, 0.0);
+        let mut wide = [[zero; simd_kernels::WIDE]; 3];
+        for (c, p) in planes.into_iter().enumerate() {
+            Self::widen_vec(simd, p, &mut wide[c]);
+        }
+        let [r, g, b] = wide;
+        for j in 0..Self::Vec::<S>::LEN / S::f64s::LEN {
+            out[j] = (r[j] + g[j]) + b[j];
+        }
+    }
     /// One vector as its `f64` vectors in element order, into the head
     /// of `out`.
     #[cfg(feature = "simd")]
@@ -431,7 +514,11 @@ trait LaneElem: LaneVec {
 
 macro_rules! lane_elem {
     ($t:ty, $widen_vec:ident, $narrow_vec:ident) => {
+        lane_elem!($t, $widen_vec, $narrow_vec, {});
+    };
+    ($t:ty, $widen_vec:ident, $narrow_vec:ident, { $($sum3:tt)* }) => {
         impl LaneElem for $t {
+            $($sum3)*
             #[inline(always)]
             fn to_f64(self) -> f64 {
                 self as f64
@@ -461,9 +548,35 @@ lane_elem!(i16, to_f64s_i16, from_f64s_i16);
 lane_elem!(u16, to_f64s_u16, from_f64s_u16);
 lane_elem!(i32, to_f64s_i32, from_f64s_i32);
 lane_elem!(u32, to_f64s_u32, from_f64s_u32);
-lane_elem!(i64, to_f64s_i64, from_f64s_i64);
-lane_elem!(u64, to_f64s_u64, from_f64s_u64);
-lane_elem!(f32, to_f64s_f32, from_f64s_f32);
+// A 64-bit sum rounds once, as C's conversion of it does; a sum C would
+// wrap is kept whole, a C bug not copied.
+lane_elem!(i64, to_f64s_i64, from_f64s_i64, {
+    #[cfg(feature = "simd")]
+    const SUM3_ON_LANES: bool = false;
+    #[inline(always)]
+    fn sum3(r: Self, g: Self, b: Self) -> f64 {
+        (r as i128 + g as i128 + b as i128) as f64
+    }
+});
+lane_elem!(u64, to_f64s_u64, from_f64s_u64, {
+    #[cfg(feature = "simd")]
+    const SUM3_ON_LANES: bool = false;
+    #[inline(always)]
+    fn sum3(r: Self, g: Self, b: Self) -> f64 {
+        (r as u128 + g as u128 + b as u128) as f64
+    }
+});
+lane_elem!(f32, to_f64s_f32, from_f64s_f32, {
+    #[inline(always)]
+    fn sum3(r: Self, g: Self, b: Self) -> f64 {
+        ((r + g) + b) as f64
+    }
+    #[cfg(feature = "simd")]
+    #[inline(always)]
+    fn sum3_vec<S: fearless_simd::Simd>(simd: S, [r, g, b]: [S::f32s; 3], out: &mut [S::f64s]) {
+        Self::widen_vec(simd, (r + g) + b, out);
+    }
+});
 
 impl LaneElem for f64 {
     #[inline(always)]
@@ -968,7 +1081,7 @@ mod simd_kernels {
     }
 
     /// `f64` vectors per vector of the narrowest element, on every level.
-    const WIDE: usize = 8;
+    pub(super) const WIDE: usize = 8;
 
     /// A vector of `T` as its `f64` vectors, into the head of `w`.
     #[inline(always)]
@@ -989,25 +1102,53 @@ mod simd_kernels {
     #[simd]
     pub(super) fn rgb1_mean<S: Simd, T: LaneElem>(simd: S, v: &[T], out: &mut [T]) -> usize {
         let per = T::Vec::<S>::LEN;
-        let k = per / S::f64s::LEN;
         let t = split_tables::<S, 3>(simd, std::mem::size_of::<T>());
-        let zero = S::f64s::splat(simd, 0.0);
-        let three = S::f64s::splat(simd, 3.0);
         let steps = (v.len() / 3).min(out.len()) / per;
         for (src, dst) in v.chunks_exact(3 * per).zip(out.chunks_exact_mut(per)) {
             let split = shuffle::<S, 3>(&t, load_vecs::<S, T, 3>(simd, src));
-            let mut wide = [[zero; WIDE]; 3];
-            for (c, p) in split.into_iter().enumerate() {
-                T::widen_vec(simd, T::Vec::<S>::from_bytes(p), &mut wide[c]);
-            }
-            let [r, g, b] = wide;
-            let mut mean = [zero; WIDE];
-            for j in 0..k {
-                mean[j] = ((r[j] + g[j]) + b[j]) / three;
-            }
-            T::narrow_vec(simd, &mean[..k]).store_slice(dst);
+            let planes = [
+                T::Vec::<S>::from_bytes(split[0]),
+                T::Vec::<S>::from_bytes(split[1]),
+                T::Vec::<S>::from_bytes(split[2]),
+            ];
+            mean3_vecs::<S, T>(simd, planes).store_slice(dst);
         }
         steps * per
+    }
+
+    /// [`super::planes_mean`] on lanes, a vector of pixels per step.
+    /// Returns the pixels done, every whole vector of them.
+    #[simd]
+    pub(super) fn planes_mean<S: Simd, T: LaneElem>(
+        simd: S,
+        planes: [&[T]; 3],
+        out: &mut [T],
+    ) -> usize {
+        let per = T::Vec::<S>::LEN;
+        let n = (planes.iter().map(|p| p.len())).fold(out.len(), usize::min);
+        for at in (0..n / per * per).step_by(per) {
+            let v = [
+                T::Vec::<S>::from_slice(simd, &planes[0][at..at + per]),
+                T::Vec::<S>::from_slice(simd, &planes[1][at..at + per]),
+                T::Vec::<S>::from_slice(simd, &planes[2][at..at + per]),
+            ];
+            mean3_vecs::<S, T>(simd, v).store_slice(&mut out[at..at + per]);
+        }
+        n / per * per
+    }
+
+    /// [`super::mean3`] of a vector of each channel: the sum widens, and
+    /// the mean narrows back.
+    #[inline(always)]
+    fn mean3_vecs<S: Simd, T: LaneElem>(simd: S, planes: [T::Vec<S>; 3]) -> T::Vec<S> {
+        let k = T::Vec::<S>::LEN / S::f64s::LEN;
+        let three = S::f64s::splat(simd, 3.0);
+        let mut mean = [S::f64s::splat(simd, 0.0); WIDE];
+        T::sum3_vec(simd, planes, &mut mean);
+        for m in &mut mean[..k] {
+            *m /= three;
+        }
+        T::narrow_vec(simd, &mean[..k])
     }
 
     /// [`super::broadcast3_scalar`] on lanes: a vector of values joins
@@ -1421,7 +1562,7 @@ mod simd_tests {
     /// floats with NaN, the infinities and values the `f32` narrowing
     /// rounds mixed in, on a pixel count that leaves a tail.
     #[test]
-    fn rgb1_mean_matches_scalar_on_every_level() {
+    fn rgb1_and_planes_mean_match_scalar_on_every_level() {
         let pixels = 3 * 64 + 5;
         let mut x = 0x2545_f491_u64;
         let mut next = move || {
@@ -1437,13 +1578,24 @@ mod simd_tests {
                 let v: Vec<$t> = (0..pixels * 3).map(|i| f(next(), i)).collect();
                 let mut want = vec![<$t>::default(); pixels];
                 rgb1_mean_scalar(&v, &mut want);
-                for level in levels() {
+                // The kernels run only where they take `sum3`.
+                let levels = if <$t as LaneElem>::SUM3_ON_LANES { levels() } else { vec![] };
+                for level in levels {
                     let mut got = vec![<$t>::default(); pixels];
                     let done = dispatch!(level, s => simd_kernels::rgb1_mean(s, &v, &mut got));
                     assert!(done > 0 && done <= pixels, "{level:?} {}", stringify!($t));
                     rgb1_mean_scalar(&v[3 * done..], &mut got[done..]);
                     for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
                         assert!(eq(g, w), "{level:?} {} pixel {i}: {g:?} vs {w:?}", stringify!($t));
+                    }
+                    let planes: [Vec<$t>; 3] =
+                        std::array::from_fn(|c| v.iter().skip(c).step_by(3).copied().collect());
+                    let mut got = vec![<$t>::default(); pixels];
+                    let done = dispatch!(level, s => simd_kernels::planes_mean(s, [&planes[0][..], &planes[1][..], &planes[2][..]], &mut got));
+                    assert!(done > 0 && done <= pixels, "{level:?} {} planes", stringify!($t));
+                    rgb1_mean_scalar(&v[3 * done..], &mut got[done..]);
+                    for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                        assert!(eq(g, w), "{level:?} {} planes pixel {i}: {g:?} vs {w:?}", stringify!($t));
                     }
                 }
             }};
@@ -1518,8 +1670,8 @@ mod simd_tests {
                 for (src, dst) in pairs {
                     for (x, y) in [(1, 2), (7, 3), (64, 1), (65, 2), (131, 3)] {
                         let v: Vec<$t> = (0..3 * x * y).map(|i| (i * 37 + 11) as $t).collect();
-                        let s = rgb_strides(src, x, y);
-                        let d = rgb_strides(dst, x, y);
+                        let s = rgb_strides(src, x, y).unwrap();
+                        let d = rgb_strides(dst, x, y).unwrap();
                         let mut want = vec![<$t>::default(); 3 * x * y];
                         rgb_layout_rows_scalar(&v, &mut want, x, y, 0, s, d);
                         for level in levels() {
@@ -1642,6 +1794,7 @@ mod simd_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ndarray::NDDataBuffer;
 
     fn pool() -> std::sync::Arc<NDArrayPool> {
         NDArrayPool::new(0)
@@ -1659,7 +1812,7 @@ mod tests {
             v[2] = 30;
             v[3] = 40;
         }
-        let rgb = mono_to_rgb1(&pool(), &arr).unwrap();
+        let rgb = mono_to_rgb(&pool(), &arr, NDColorMode::RGB1).unwrap();
         assert_eq!(rgb.dims.len(), 3);
         assert_eq!(rgb.dims[0].size, 3);
         assert_eq!(rgb.dims[1].size, 2);
@@ -1696,7 +1849,7 @@ mod tests {
             v[4] = 255;
             v[5] = 0;
         }
-        let mono = rgb1_to_mono(&pool(), &arr).unwrap();
+        let mono = rgb_to_mono(&pool(), &arr, NDColorMode::RGB1).unwrap();
         assert_eq!(mono.dims.len(), 2);
         assert_eq!(mono.dims[0].size, 2);
         if let NDDataView::U8(v) = mono.data().view() {
@@ -1705,6 +1858,38 @@ mod tests {
             assert_eq!(v[1], 85); // (0+255+0)/3 = 85
         } else {
             panic!("wrong type");
+        }
+    }
+
+    /// C sums R + G + B in the pixel's own type before `/ 3.`
+    /// (NDPluginColorConvert.cpp:392, :533): Float32 [2^24, 1, 1] sums to
+    /// 2^24 and UInt64 [2^53, 1, 1] to 2^53 + 2, on every path.
+    #[test]
+    fn rgb_to_mono_sums_in_the_pixel_type() {
+        let n = 64;
+        fn layout<T: Copy>(mode: NDColorMode, n: usize, [r, g, b]: [T; 3]) -> Vec<T> {
+            match mode {
+                NDColorMode::RGB1 => (0..n).flat_map(|_| [r, g, b]).collect(),
+                _ => [r, g, b].iter().flat_map(|&c| vec![c; n]).collect(),
+            }
+        }
+        for mode in [NDColorMode::RGB1, NDColorMode::RGB3] {
+            for (data, want) in [
+                (
+                    NDDataBuffer::from_vec(layout(mode, n, [16_777_216.0f32, 1.0, 1.0])),
+                    5_592_405.5,
+                ),
+                (
+                    NDDataBuffer::from_vec(layout(mode, n, [1u64 << 53, 1, 1])),
+                    3_002_399_751_580_331.0,
+                ),
+            ] {
+                let arr = NDArray::with_data(rgb_dims(mode, n, 1).unwrap(), data);
+                let mono = rgb_to_mono(&pool(), &arr, mode).unwrap();
+                for i in 0..n {
+                    assert_eq!(mono.data().get_as_f64(i), Some(want), "{mode:?} {i}");
+                }
+            }
         }
     }
 
@@ -1948,7 +2133,7 @@ mod tests {
             v[0] = 1000;
             v[1] = 2000;
         }
-        let rgb = mono_to_rgb1(&pool(), &arr).unwrap();
+        let rgb = mono_to_rgb(&pool(), &arr, NDColorMode::RGB1).unwrap();
         if let NDDataView::U16(v) = rgb.data().view() {
             assert_eq!(v[0], 1000);
             assert_eq!(v[1], 1000);

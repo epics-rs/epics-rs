@@ -1717,8 +1717,10 @@ async fn trapped_group_put_emits_per_member_astrapwrite() {
 
 /// pvxs's member `SecurityLogger` gets the member's `dbChannel`, which
 /// `Channel(def.channel)` named as the `+channel` spells it
-/// (`ioc/groupsource.cpp:594-602`). A put-logger reads the field through it
-/// before and after the member write, inside the atomic put's lock as well.
+/// (`ioc/groupsource.cpp:594-602`). Every member's is made before the lock
+/// and any write, and every one ends after all the puts and the unlock, so a
+/// put-logger reads each field before and after the whole group put, a
+/// member the put does not write included.
 #[tokio::test]
 async fn trapped_group_put_hands_the_listener_each_member_channel() {
     use std::sync::Mutex;
@@ -1754,7 +1756,8 @@ async fn trapped_group_put_hands_the_listener_each_member_channel() {
         let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
             .db_string(
                 r#"record(ao, "TR:GAO") {}
-                   record(stringout, "TR:GSO") { field(VAL, "old") }"#,
+                   record(stringout, "TR:GSO") { field(VAL, "old") }
+                   record(longout, "TR:GLO") { field(VAL, "3") }"#,
                 &std::collections::HashMap::new(),
             )
             .unwrap()
@@ -1765,7 +1768,8 @@ async fn trapped_group_put_hands_the_listener_each_member_channel() {
             r#"{{ "TEST:grpch": {{
                 "+atomic": {atomic},
                 "num": {{ "+channel": "TR:GAO", "+type": "plain", "+putorder": 0 }},
-                "txt": {{ "+channel": "TR:GSO.VAL$", "+type": "plain", "+putorder": 1 }}
+                "txt": {{ "+channel": "TR:GSO.VAL$", "+type": "plain", "+putorder": 1 }},
+                "idle": {{ "+channel": "TR:GLO", "+type": "plain", "+putorder": 2 }}
             }} }}"#
         );
         let provider = Arc::new(BridgeProvider::new(db.clone()));
@@ -1798,19 +1802,29 @@ async fn trapped_group_put_hands_the_listener_each_member_channel() {
                     Some(EpicsValue::Double(0.0))
                 ),
                 (
-                    TrapWriteOp::AfterWrite,
-                    b"TR:GAO".to_vec(),
-                    Some(EpicsValue::Double(7.5))
-                ),
-                (
                     TrapWriteOp::BeforeWrite,
                     b"TR:GSO.VAL$".to_vec(),
                     Some(EpicsValue::String("old".into()))
                 ),
                 (
+                    TrapWriteOp::BeforeWrite,
+                    b"TR:GLO".to_vec(),
+                    Some(EpicsValue::Long(3))
+                ),
+                (
+                    TrapWriteOp::AfterWrite,
+                    b"TR:GAO".to_vec(),
+                    Some(EpicsValue::Double(7.5))
+                ),
+                (
                     TrapWriteOp::AfterWrite,
                     b"TR:GSO.VAL$".to_vec(),
                     Some(EpicsValue::String("new".into()))
+                ),
+                (
+                    TrapWriteOp::AfterWrite,
+                    b"TR:GLO".to_vec(),
+                    Some(EpicsValue::Long(3))
                 ),
             ],
             "atomic={atomic}"

@@ -2637,7 +2637,7 @@ where
         return write(value).await;
     }
 
-    let mut guard = TrapWriteGuard::begin(trap_fields(&meta, &value));
+    let mut guard = TrapWriteGuard::begin(trap_fields(&meta, Some(&value)));
     let result = write(value).await;
     guard.complete(if result.is_ok() { "ok" } else { "fail" });
     result
@@ -2662,25 +2662,53 @@ where
         return write(value);
     }
 
-    let mut guard = TrapWriteGuard::begin(trap_fields(&meta, &value));
+    let mut guard = TrapWriteGuard::begin(trap_fields(&meta, Some(&value)));
     let result = write(value);
     guard.complete(if result.is_ok() { "ok" } else { "fail" });
     result
 }
 
-fn trap_fields(meta: &TrapWriteMeta<'_>, value: &crate::types::EpicsValue) -> TrapWriteFields {
+/// The BeforeWrite of a write `meta` describes, and the guard owing its
+/// AfterWrite; `None` where the write is not audited. For a bracket opened
+/// apart from its write, as pvxs's group `SecurityLogger`s are
+/// (`ioc/groupsource.cpp:594-602`). `value` is what will be written, if
+/// known; without one the count is the channel's, as pvxs passes
+/// `dbChannelFinalElements`.
+pub fn trap_write_open(
+    rule_was_trap: bool,
+    meta: &TrapWriteMeta<'_>,
+    value: Option<&crate::types::EpicsValue>,
+) -> Option<TrapWriteGuard> {
+    trap_write_armed(rule_was_trap).then(|| TrapWriteGuard::begin(trap_fields(meta, value)))
+}
+
+fn trap_fields(
+    meta: &TrapWriteMeta<'_>,
+    value: Option<&crate::types::EpicsValue>,
+) -> TrapWriteFields {
+    let channel = (meta.channel)();
+    let (value_str, no_elements) = match value {
+        Some(value) => (value.display_truncated(64), value.count()),
+        None => (
+            String::new(),
+            channel
+                .as_ref()
+                .and_then(TrapWriteChannel::dbaddr)
+                .map_or(0, |a| a.no_elements),
+        ),
+    };
     TrapWriteFields {
         pv_name: meta.pv_name.to_vec(),
         user: meta.user.to_vec(),
         host: meta.host.as_bytes().to_vec(),
         peer: meta.peer.to_string(),
-        value_str: value.display_truncated(64),
+        value_str,
         dbr_type: meta.dbr_type,
-        no_elements: value.count(),
+        no_elements,
         event_id: next_trap_write_event_id(),
         rule_was_trap: true,
         cancel_status: "cancel".to_string(),
-        channel: (meta.channel)(),
+        channel,
     }
 }
 

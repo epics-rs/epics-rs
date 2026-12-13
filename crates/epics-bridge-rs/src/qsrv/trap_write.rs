@@ -68,21 +68,6 @@ where
     access_security::put_with_trap(grant.rule_was_trap, meta, value, write).await
 }
 
-/// [`put_with_trap`]'s synchronous twin, for a write already holding the
-/// member-record advisory gate (the QSRV atomic group PUT,
-/// `already_locked` entries).
-pub(crate) fn put_with_trap_already_locked<F>(
-    grant: WriteGrant,
-    meta: TrapWriteMeta<'_>,
-    value: EpicsValue,
-    write: F,
-) -> BridgeResult<()>
-where
-    F: FnOnce(EpicsValue) -> BridgeResult<()>,
-{
-    access_security::put_with_trap_blocking(grant.rule_was_trap, meta, value, write)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

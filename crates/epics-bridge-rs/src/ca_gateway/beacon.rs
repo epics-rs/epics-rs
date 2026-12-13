@@ -1,10 +1,11 @@
 //! Beacon anomaly generation.
 //!
 //! Corresponds to C++ ca-gateway's `gateServer::generateBeaconAnomaly`
-//! (gateServer.cc:422-432). When the gateway adds a new PV to its cache
-//! (because a downstream client searched for it for the first time), it
-//! triggers a beacon anomaly so that other downstream clients re-search
-//! and discover the gateway as a server for that name.
+//! (gateServer.cc:422-432), which C calls when a disconnected PV connects
+//! again (`gatePvData::life`, gatePv.cc:545) and after an access reload
+//! (`gateServer::newAs`, gateServer.cc:686), so downstream clients
+//! re-search for names that may have come back. A name a search connects
+//! for the first time raises none.
 //!
 //! Real beacon emission is handled by the underlying [`epics_ca_rs`]
 //! `CaServer` beacon emitter (lives in `epics-ca-rs::server::beacon`).

@@ -417,37 +417,7 @@ async fn main() -> CaResult<()> {
     //   seqStart("orient", "P=mini:,PM=mini:,mTTH=tth,mTH=th,mCHI=chi,mPHI=phi")
     // ========================================================================
 
-    app = app.register_startup_command(CommandDef::new(
-        "seqStart",
-        vec![
-            ArgDesc {
-                name: "program",
-                arg_type: ArgType::String,
-            },
-            ArgDesc {
-                name: "macros",
-                arg_type: ArgType::String,
-            },
-        ],
-        "seqStart program macros - Start an optics SNL program",
-        move |args: &[ArgValue], ctx: &CommandContext| {
-            let program = match &args[0] {
-                ArgValue::String(s) => s.to_str()?.to_owned(),
-                _ => return Err("expected program name".into()),
-            };
-            let macros = match &args[1] {
-                ArgValue::String(s) => s.to_str()?.to_owned(),
-                _ => return Err("expected macros string".into()),
-            };
-            // seq_cmd.c:162: a plain printf, and no error status.
-            if let Err(e) =
-                optics_rs::seq_runner::seq_start(&program, &macros, ctx.bridge(), ctx.db())
-            {
-                ctx.console_println(&e);
-            }
-            Ok(CommandOutcome::Continue)
-        },
-    ));
+    app = mini_beamline::sequencer::register_seq_start(app);
 
     // ========================================================================
     // Shell commands (available after iocInit in the interactive REPL)

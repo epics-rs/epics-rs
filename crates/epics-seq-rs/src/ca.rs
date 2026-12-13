@@ -577,6 +577,7 @@ mod tests {
             var: table.vars.safe().then(Vars::zeroed),
             thread_id: OnceLock::new(),
             current_state: AtomicI32::new(0),
+            idle_state: AtomicI32::new(-1),
             next_state: AtomicI32::new(0),
             prev_state: AtomicI32::new(-1),
             mask: Mutex::new(&[0]),

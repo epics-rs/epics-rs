@@ -27,6 +27,7 @@ fn create_child() {
         ArgValue::Double(-100.0),
         ArgValue::Double(100.0),
         ArgValue::Missing,
+        ArgValue::Missing,
     ];
     let cmd = SimMotorHolder::new().sim_motor_create_command();
     cmd.handler.call(&args, &ctx).unwrap();

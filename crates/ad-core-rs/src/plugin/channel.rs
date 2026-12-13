@@ -252,12 +252,17 @@ impl ArrayAdmission {
     /// `trySend`, so an array that passes the gate and is then refused by a
     /// full queue still resets the clock (`:417` vs `:433`).
     pub(crate) fn classify(&self, array: &NDArray) -> Admission {
+        let min = f64::from_bits(self.min_callback_time.load(Ordering::Acquire));
+        self.classify_at(array, min)
+    }
+
+    /// [`Self::classify`] against MinCallbackTime `min`.
+    pub(crate) fn classify_at(&self, array: &NDArray, min: f64) -> Admission {
         // The compression gate is FIRST in C, so a compressed array is dropped
         // and counted even when it arrives inside a throttle window.
         if array.codec.is_some() && !self.compression_aware.load(Ordering::Acquire) {
             return Admission::DropCompressed;
         }
-        let min = f64::from_bits(self.min_callback_time.load(Ordering::Acquire));
         let mut last = self.last_process.lock();
         if min > 0.0
             && let Some(previous) = *last
@@ -534,8 +539,8 @@ impl NDArraySender {
         &self.dropped_arrays
     }
 
-    /// The receiving plugin's pre-queue gates, so the plugin runtime can keep
-    /// them current from its param loop.
+    /// The receiving plugin's pre-queue gates, so the plugin's port can keep
+    /// them current as its writes return.
     pub fn admission(&self) -> &Arc<ArrayAdmission> {
         &self.admission
     }
@@ -735,10 +740,11 @@ impl SelfQueueHandle {
     /// operation at all — it runs `processCallbacks` inline on the calling
     /// thread — so the caller keeps its own inline path for that mode.
     ///
+    /// `min` is the MinCallbackTime the re-injection is gated by.
     /// `None` once every sender is gone, which is the caller shutting down.
-    pub(crate) fn try_enqueue(&self, array: PublishedArray) -> Option<PublishOutcome> {
+    pub(crate) fn try_enqueue(&self, array: PublishedArray, min: f64) -> Option<PublishOutcome> {
         let cell = self.tx.upgrade()?;
-        match self.admission.classify(&array) {
+        match self.admission.classify_at(&array, min) {
             Admission::Admit => {}
             Admission::DropCompressed => {
                 self.dropped_arrays.fetch_add(1, Ordering::AcqRel);
@@ -1262,18 +1268,18 @@ mod tests {
             let handle = sender.self_queue_handle();
             sender.publish(make_test_array(1)).await; // fills
             assert_eq!(
-                handle.try_enqueue(make_test_array(2)),
+                handle.try_enqueue(make_test_array(2), 0.0),
                 Some(PublishOutcome::DroppedQueueFull)
             );
             assert_eq!(dropped(&sender), 1);
             sender.publish(make_test_array(3)).await;
             assert_eq!(dropped(&sender), 2);
-            handle.try_enqueue(make_test_array(4));
+            handle.try_enqueue(make_test_array(4), 0.0);
             assert_eq!(dropped(&sender), 2, "the second refused re-injection");
 
             receiver.recv().await.unwrap();
-            handle.try_enqueue(make_test_array(5)); // queued: clears it
-            handle.try_enqueue(make_test_array(6));
+            handle.try_enqueue(make_test_array(5), 0.0); // queued: clears it
+            handle.try_enqueue(make_test_array(6), 0.0);
             assert_eq!(dropped(&sender), 3);
         }
     }

@@ -62,18 +62,15 @@ Simulates a Kohzu-style double-crystal monochromator with optics' `kohzuCtl.st`,
 | `mini:KohzuMoving` | busy | Moving indicator |
 | `mini:KohzuModeBO` | bo | Manual(0) / Auto(1) |
 
-The motors boot at 0, and `kohzuCtl` refuses a theta, Y or Z readback of 0
-(`mini:KohzuSeqMsg1SI` reads "Theta Readback of 0 not reasonable"), so move them
-off zero first. The program then finishes its init and sets Manual once more
-(`mini:KohzuSeqMsg1SI` reads "y offset changed to 17.500000", about 3 s later).
-After that, switch to Auto and set the energy; the program calculates the Bragg
-angle and drives the motors:
+`kohzuCtl` refuses a theta, Y or Z readback of 0, so `st.cmd` starts the
+motors at theta 15 deg and the matching Y and Z. The program finishes its init
+in Manual (`mini:KohzuSeqMsg1SI` reads "y offset changed to 17.500000"), and
+the IOC starts its servers and shell only once it waits for a command. In
+Manual an energy setpoint waits for Move
+(`mini:KohzuPutBO`); switch to Auto and the program calculates the Bragg angle
+and drives the motors on each setpoint:
 
 ```bash
-caput -w 10 mini:dcm:theta 10
-caput -w 10 mini:dcm:y 10
-caput -w 10 mini:dcm:z 50
-sleep 5
 caput mini:KohzuModeBO 1
 caput mini:BraggEAO 8.0
 caget mini:BraggThetaRdbkAO
@@ -329,7 +326,7 @@ Values must be set before the `miniBeamlineConfig()` call.
 Motors are configured in `st.cmd` using `simMotorCreate` and `dbLoadRecords`:
 
 ```
-# simMotorCreate(port, lowLimit, highLimit, [pollMs]), limits in steps
+# simMotorCreate(port, lowLimit, highLimit, [pollMs], [start]), limits and start in steps
 simMotorCreate("ph_mtr", -100000, 100000, 100)
 
 # dbLoadRecords(template, macros)
@@ -355,9 +352,9 @@ Optics devices are configured in `st.cmd`:
 
 ```bash
 # Kohzu DCM: 3 SimMotors + kohzuSeq.db + kohzuCtl state machine
-simMotorCreate("dcm_theta", -10000, 90000, 100)
-simMotorCreate("dcm_y", -250000, 250000, 100)
-simMotorCreate("dcm_z", -250000, 250000, 100)
+simMotorCreate("dcm_theta", -10000, 90000, 100, 15000)
+simMotorCreate("dcm_y", -250000, 250000, 100, -18117)
+simMotorCreate("dcm_z", -250000, 250000, 100, 67615)
 dbLoadRecords("$(MOTOR)/ioc/motor.template", "P=mini:,M=dcm:theta,PORT=dcm_theta,VELO=5,ACCL=0.2")
 dbLoadRecords("$(MOTOR)/ioc/motor.template", "P=mini:,M=dcm:y,PORT=dcm_y,VELO=10,ACCL=0.2,HLM=250,LLM=-250")
 dbLoadRecords("$(MOTOR)/ioc/motor.template", "P=mini:,M=dcm:z,PORT=dcm_z,VELO=50,ACCL=0.2,HLM=250,LLM=-250")
@@ -460,13 +457,8 @@ The CA server port can be changed with the `EPICS_CA_SERVER_PORT` environment va
 ### Verify
 
 ```bash
-# Move the DCM motors off 0 (kohzuCtl refuses a 0 readback), wait for its
-# init to set Manual, then Auto mode (required — Manual mode ignores energy
-# setpoints)
-caput -w 10 mini:dcm:theta 10
-caput -w 10 mini:dcm:y 10
-caput -w 10 mini:dcm:z 50
-sleep 5
+# kohzuCtl boots in Manual, where an energy setpoint waits for
+# mini:KohzuPutBO; Auto mode
 caput mini:KohzuModeBO 1
 
 # Set DCM energy and watch the theta motor move

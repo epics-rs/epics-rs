@@ -14,7 +14,7 @@ use epics_base_rs::error::CaResult;
 use epics_base_rs::net::{PortOrigin, PortUse, port_held};
 #[cfg(tokio_backend)]
 use epics_base_rs::net::{enable_so_rxq_ovfl_for_socket, recv_from_with_drop_count_socket};
-use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::database::{NameSearch, PvDatabase};
 
 /// Decide the UDP responder sockets to open: one `(bind_ip,
 /// mcast_groups)` spec per CA `casIntfAddrList` interface entry.
@@ -869,18 +869,15 @@ pub(crate) fn answer_now(lookup: impl std::future::Future<Output = bool>) -> Opt
 /// answers on completion (`casDGClient.cc:511-547`), the VERSION being the
 /// one the client sent before it (`casAsyncPVExistIOI.cpp:21-33`).
 pub(crate) struct DeferredSearch {
-    name: Vec<u8>,
+    lookup: NameSearch,
     peer: SocketAddr,
     reply: Vec<u8>,
 }
 
 impl DeferredSearch {
-    /// Looks the name up to the end: the client and its reply when the name
-    /// exists.
-    pub(crate) async fn resolve(self, db: &PvDatabase) -> Option<(SocketAddr, Vec<u8>)> {
-        db.has_name_from(&self.name, Some(self.peer))
-            .await
-            .then_some((self.peer, self.reply))
+    /// Waits the lookup out: the client and its reply when the name exists.
+    pub(crate) async fn resolve(self) -> Option<(SocketAddr, Vec<u8>)> {
+        self.lookup.await.then_some((self.peer, self.reply))
     }
 }
 
@@ -1069,10 +1066,11 @@ pub(crate) fn parse_search_datagram(
                 // admission at search time (parity with C
                 // `pvExistTest` passing the client host to
                 // `gateAs::findEntry`).
-                match answer_now(db.has_name_from(pv_name, Some(lookup_src))) {
+                let mut lookup = db.search(pv_name, Some(lookup_src));
+                match answer_now(&mut lookup) {
                     Some(false) => {}
                     None => deferred.push(DeferredSearch {
-                        name: pv_name.to_vec(),
+                        lookup,
                         peer: lookup_src,
                         reply: one_search_reply(tcp_port, hdr.available, *last_version),
                     }),
@@ -1257,9 +1255,9 @@ async fn recv_loop(
                 send_reply_dg(&socket, current_src, &dg, &bind_ip).await;
             }
             for search in deferred {
-                let (db, socket) = (db.clone(), socket.clone());
+                let socket = socket.clone();
                 resolving.spawn(async move {
-                    if let Some((peer, dg)) = search.resolve(&db).await {
+                    if let Some((peer, dg)) = search.resolve().await {
                         send_reply_dg(&socket, peer, &dg, &bind_ip).await;
                     }
                 });

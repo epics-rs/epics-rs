@@ -681,7 +681,19 @@ state waitForCmndEnter {
 		efClear(kMbusy);
 		if (efTestAndClear(lambda_mon)) pvGet(lambda);
 		if (efTestAndClear(theta_mon)) pvGet(theta);
+	} state waitForCmndReady
 
+	when (!initSeqDone) {
+	} state initSequence
+}
+
+/* C defect: busyChanged's Done arm, taken on the echo of the pvPut of
+ * kohzuMoving below, and the opAck arm went back through waitForCmndEnter,
+ * whose efClears dropped a request landing in its delay, such as a client's
+ * next move once it sees Done, and left KohzuMoving Busy. They come here,
+ * past the efClears, which only a pass that put E, lambda or theta needs. */
+state waitForCmndReady {
+	when () {
 		thetaMotRdbkEcho = thetaMotRdbk;
 		pvPut(thetaMotRdbkEcho);
 		yMotRdbkEcho = yMotRdbk;
@@ -731,9 +743,6 @@ state waitForCmndEnter {
 		prev_zMotDesired = zMotDesired;
 		willViolateLimit = 0;
 	} state waitForCmnd  
-
-	when (!initSeqDone) {
-	} state initSequence
 }
 
 state waitForCmnd {
@@ -811,7 +820,7 @@ state waitForCmnd {
 		pvPut(seqMsg1);
 		sprintf(seqMsg2, " ");
 		pvPut(seqMsg2);
-	} state waitForCmndEnter
+	} state waitForCmndReady
 }
 
 state tweak {
@@ -956,7 +965,7 @@ state busyChanged {
 	} state eChanged
 	when (kohzuMoving == 0) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:busyChanged\n to Done");
-	} state waitForCmndEnter
+	} state waitForCmndReady
 }
 	
 state eChanged {

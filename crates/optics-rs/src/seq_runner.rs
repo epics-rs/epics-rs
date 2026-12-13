@@ -22,6 +22,7 @@
 
 use epics_base_rs::runtime::task::BlockingBridge;
 use epics_base_rs::server::database::PvDatabase;
+use epics_seq_rs::SeqThreadId;
 
 // `SEQ_PROGRAMS`: every program `build.rs` compiled from `src/snl/*.st`.
 include!(concat!(env!("OUT_DIR"), "/seq_programs.rs"));
@@ -44,9 +45,9 @@ include!(concat!(env!("OUT_DIR"), "/seq_programs.rs"));
 /// | `Io` | Ion chamber intensity |
 /// | `flexCombinedMotion` | Coarse+fine flexure stage |
 ///
-/// Returns `Ok(())` if the program was found and spawned, or `Err` with
-/// seq_cmd.c's console line for one it does not know. A compiled program is
-/// started by `seq`, whose result seq_cmd.c:159-160 ignores.
+/// Returns `seq`'s thread id for a program it knows, `None` when `seq`
+/// refused the start, or `Err` with seq_cmd.c's console line for one it
+/// does not know.
 ///
 /// Must be called with the runtime access captured for the shell thread (use
 /// `CommandContext::bridge()` from st.cmd startup commands, since st.cmd runs
@@ -56,10 +57,9 @@ pub fn seq_start(
     macro_str: &str,
     _bridge: &BlockingBridge,
     db: &PvDatabase,
-) -> Result<(), String> {
+) -> Result<Option<SeqThreadId>, String> {
     if let Some(compiled) = SEQ_PROGRAMS.iter().find(|p| p.prog_name() == program) {
-        let _ = compiled.start(macro_str, 0, db);
-        return Ok(());
+        return Ok(compiled.start(macro_str, 0, db));
     }
     Err(format!("Can't find sequencer `{program}'."))
 }
@@ -222,7 +222,7 @@ mod tests {
     /// initSequence puts the `Y_OFF` macro into the y offset
     /// (`ml_monoCtl.st:584-595`), and updatePsuedo puts the y motor readback,
     /// 0 here, once the readback's first monitor sets `yMotRdbk_mon`, as every
-    /// monitor sets its synced flag (`seq_ca.c:328-329`, `ml_monoCtl.st:1295-1298`).
+    /// monitor sets its synced flag (`seq_ca.c:328-329`, `ml_monoCtl.st:1303-1306`).
     /// The two state sets run on their own threads, so either put may be the
     /// last, but each puts its own value, where C could put one twice.
     #[epics_base_rs::epics_test]
@@ -294,7 +294,10 @@ mod tests {
             epics_base_rs::runtime::task::BlockingBridge::capture()
         };
         let db = PvDatabase::new();
-        assert_eq!(seq_start("kohzuCtl", "P=T:", &bridge, &db), Ok(()));
+        assert!(matches!(
+            seq_start("kohzuCtl", "P=T:", &bridge, &db),
+            Ok(Some(_))
+        ));
     }
 
     /// The motors `kohzuSeq.db` leaves to the IOC. kohzuCtl is built `+c`,

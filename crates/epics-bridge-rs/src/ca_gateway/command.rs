@@ -96,12 +96,9 @@ pub struct CommandHandler {
     access: Arc<AccessSlot>,
     pvlist_path: Option<PathBuf>,
     access_path: Option<PathBuf>,
-    /// Beacon-anomaly throttle. After a successful `AS`/`PVL` pvlist
-    /// reload — which may newly admit PVs — `request()` is fired so CA
-    /// clients re-search and discover the now-available names immediately.
-    /// Mirrors C `gateServer::newAs` calling `generateBeaconAnomaly()`
-    /// after `reInitialize` "because new PVs may have become available"
-    /// (gateServer.cc:684-686). `None` in stat-only/test handlers.
+    /// Beacon-anomaly throttle, requested after each successful `AS`
+    /// reload and each `PVL` reload of a pvlist file (C `newAs`,
+    /// gateServer.cc:684-686). `None` in stat-only/test handlers.
     beacon_anomaly: Option<Arc<super::beacon::BeaconAnomaly>>,
     /// Stats counters, snapshotted into the R1/R2 report headers. `None`
     /// in test handlers that don't exercise reports.
@@ -222,9 +219,12 @@ impl CommandHandler {
                 self.emit_report("R3", section, format!("{rules} pvlist rules"))
             }
             GatewayCommand::ReloadPvList => match self.reload_pvlist_and_prune().await? {
-                Some((count, pruned)) => Ok(format!(
-                    "Reloaded pvlist: {count} rules ({pruned} PVs pruned)\n"
-                )),
+                Some((count, pruned)) => {
+                    self.announce_reload();
+                    Ok(format!(
+                        "Reloaded pvlist: {count} rules ({pruned} PVs pruned)\n"
+                    ))
+                }
                 None => Ok("No pvlist path configured\n".to_string()),
             },
             GatewayCommand::ReloadAccess => {
@@ -256,6 +256,9 @@ impl CommandHandler {
                         "Reloaded pvlist: {count} rules ({pruned} PVs pruned)\n"
                     ));
                 }
+                // `newAs` ends in one whatever files it read
+                // (gateServer.cc:684-686).
+                self.announce_reload();
                 Ok(out)
             }
         }
@@ -364,18 +367,16 @@ impl CommandHandler {
                 0
             }
         };
+        Ok(Some((count, pruned)))
+    }
 
-        // Announce the reload: a pvlist edit can newly admit PVs, so emit
-        // a beacon anomaly to make downstream CA clients re-search and
-        // discover the now-available names immediately, rather than
-        // waiting for the next periodic beacon. The BeaconAnomaly throttle
-        // collapses repeated reloads within its inhibit window. Mirrors C
-        // gateServer::newAs calling generateBeaconAnomaly() after the
-        // reInitialize (gateServer.cc:684-686).
+    /// A reload may admit names clients searched for in vain: a beacon
+    /// anomaly has them search again, as C `gateServer::newAs` ends in
+    /// `generateBeaconAnomaly` (gateServer.cc:684-686).
+    fn announce_reload(&self) {
         if let Some(beacon) = &self.beacon_anomaly {
             beacon.request();
         }
-        Ok(Some((count, pruned)))
     }
 
     /// Process a `gateway.command` file with C `gateServer::gateCommands`
@@ -716,6 +717,33 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&pvl_path);
+    }
+
+    /// An `AS` reload raises a beacon anomaly with no pvlist file
+    /// configured, as C `newAs` ends in one whatever it read
+    /// (gateServer.cc:684-686).
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_access_reload_without_a_pvlist_raises_a_beacon_anomaly() {
+        let dir = tempfile::tempdir().unwrap();
+        let acf_path = dir.path().join("gw.access");
+        std::fs::write(&acf_path, "ASG(DEFAULT) {\n    RULE(1, READ)\n}\n").unwrap();
+        let beacon = Arc::new(super::super::beacon::BeaconAnomaly::new());
+        let handler = CommandHandler::new(
+            Arc::new(RwLock::new(PvCache::new())),
+            Arc::new(ArcSwap::from_pointee(PvList::new())),
+            Arc::new(AccessSlot::new(AccessConfig::allow_all())),
+            None,
+            Some(acf_path),
+        )
+        .with_beacon_anomaly(beacon.clone());
+
+        let out = handler
+            .dispatch(GatewayCommand::ReloadAccess)
+            .await
+            .unwrap();
+        assert!(out.contains("Reloaded access file"), "{out}");
+        assert!(beacon.elapsed().is_some(), "raised no anomaly");
     }
 
     #[cfg(tokio_backend)]

@@ -3,6 +3,7 @@
 
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::records::busy::BusyRecord;
@@ -20,6 +21,10 @@ const MOTORS: &str = r#"
 record(motor, "H:p1") { field(HLM, "1500000") field(LLM, "10000") }
 record(motor, "H:p2") { field(HLM, "1500000") field(LLM, "10000") }
 "#;
+const SIM_MOTORS: &str = r#"
+record(motor, "H:p1") { field(DTYP, "asynMotor") field(OUT, "@asyn(HRSIM_p1,0)") field(MRES, "1") field(VELO, "1000000") field(ACCL, "0.01") field(DHLM, "1500000") field(DLLM, "10000") }
+record(motor, "H:p2") { field(DTYP, "asynMotor") field(OUT, "@asyn(HRSIM_p2,0)") field(MRES, "1") field(VELO, "1000000") field(ACCL, "0.01") field(DHLM, "1500000") field(DLLM, "10000") }
+"#;
 
 async fn f64_of(ioc: &PvDatabase, pv: &str) -> f64 {
     ioc.get_pv(pv).unwrap().to_f64().unwrap()
@@ -33,17 +38,78 @@ async fn string_of(ioc: &PvDatabase, pv: &str) -> String {
 }
 
 async fn boot() -> (Arc<PvDatabase>, ScanOwner) {
-    let macros: HashMap<String, String> =
-        [("P", "H:"), ("N", "1"), ("M_PHI1", "p1"), ("M_PHI2", "p2")]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-    let ioc = IocBuilder::new()
-        .register_record_type("busy", || Box::new(BusyRecord::default()))
+    let builder = IocBuilder::new()
         .register_record_type("motor", || Box::new(motor_rs::MotorRecord::new()))
-        .db_string(MOTORS, &macros)
-        .unwrap()
-        .db_file(HR_DB, &macros)
+        .db_string(MOTORS, &macros())
+        .unwrap();
+    boot_on(builder, |db| {
+        // No driver moves these motors: the RBV set here is the one hrCtl reads.
+        for name in ["H:p1", "H:p2"] {
+            db.get_record(name)
+                .unwrap()
+                .write()
+                .record
+                .put_field("RBV", EpicsValue::Double(200_000.0))
+                .unwrap();
+        }
+    })
+    .await
+}
+
+/// [`boot`] with the motors on simulated axes, at the same positions, so a
+/// move ends and its put completes.
+async fn boot_sim() -> (Arc<PvDatabase>, ScanOwner) {
+    use motor_rs::builder::{AxisSetup, MotorBuilder};
+    use std::sync::Mutex;
+    for m in ["p1", "p2"] {
+        let name = format!("HRSIM_{m}");
+        let motor: Arc<Mutex<dyn asyn_rs::interfaces::motor::AsynMotor>> = Arc::new(Mutex::new(
+            motor_rs::sim_motor::SimMotor::new()
+                .with_limits(-1e9, 1e9)
+                .with_position(200_000.0),
+        ));
+        let AxisSetup {
+            axis, poll_loop, ..
+        } = MotorBuilder::new(motor)
+            .trace_user(motor_rs::trace::TraceUser::Asyn {
+                port: name.clone(),
+                addr: 0,
+            })
+            .poll_interval(Duration::from_millis(10))
+            .build_axis();
+        motor_rs::devices::register_controller_port(&asyn_rs::registry::open_owner(), &name, 1, ())
+            .unwrap();
+        motor_rs::devices::register_axis(axis).unwrap();
+        poll_loop.start();
+    }
+    let (name, factory) = motor_rs::motor_record_factory();
+    let builder = IocBuilder::new()
+        .register_record_type(name, factory)
+        .register_dynamic_device_support(
+            &motor_rs::devices::devices(),
+            motor_rs::devices::device_support_factory(),
+        )
+        .db_string(SIM_MOTORS, &macros())
+        .unwrap();
+    boot_on(builder, |_| {}).await
+}
+
+fn macros() -> HashMap<String, String> {
+    [("P", "H:"), ("N", "1"), ("M_PHI1", "p1"), ("M_PHI2", "p2")]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// Load hrSeq.db beside the motors `builder` holds, run `after_pini`, and
+/// start hrCtl.
+async fn boot_on(
+    builder: IocBuilder,
+    after_pini: impl FnOnce(&PvDatabase),
+) -> (Arc<PvDatabase>, ScanOwner) {
+    let ioc = builder
+        .register_record_type("busy", || Box::new(BusyRecord::default()))
+        .db_file(HR_DB, &macros())
         .unwrap()
         .build_served()
         .await
@@ -53,14 +119,7 @@ async fn boot() -> (Arc<PvDatabase>, ScanOwner) {
     let scan = ScanOwner::start(ioc.clone());
     ioc.wait_for_pini().await;
     let db = PvDatabase::clone(&ioc);
-    for name in ["H:p1", "H:p2"] {
-        db.get_record(name)
-            .unwrap()
-            .write()
-            .record
-            .put_field("RBV", EpicsValue::Double(200_000.0))
-            .unwrap();
-    }
+    after_pini(&db);
     seq(&hrCtl, "P=H:, N=1, M_PHI1=p1, M_PHI2=p2", 0, &db).expect("hrCtl starts");
     // The boot phiLimits pass: theta1Hi = HLM in degrees.
     wait_near(&ioc, "H:HR1_Theta1AO.DRVH", 1.5e6 * UR2D).await;
@@ -94,9 +153,9 @@ async fn idle(db: &PvDatabase, ack: &str, msg1: &str) {
     panic!("{ack} never taken");
 }
 
-/// Run `posts` once the sequencer has passed waitForCmndEnter's efClears
-/// (hrCtl.st:606-682): OperAck sends it there, and the enter's `opAck = 0` follows them.
-/// Its puts are queued, so no record lock can hold it inside the enter.
+/// Run `posts` once the sequencer waits for a command again: OperAck sends
+/// it through waitForCmndReady (hrCtl.st:636-702), whose `opAck = 0` is near
+/// its end. Its puts are queued, so no record lock can hold it inside.
 async fn post_after_enter(db: &PvDatabase, posts: impl FnOnce(&PvDatabase)) {
     idle(db, "H:HR1_OperAckBO", "H:HR1_SeqMsg1SI").await;
     optics_rs::db_access::DbChannel::new(db, "H:HR1_OperAckBO")
@@ -156,7 +215,7 @@ async fn wait_near(ioc: &PvDatabase, pv: &str, want: f64) {
 }
 
 /// A motor soft-limit change, UseSet=Set and UseSet=Use each run C's
-/// phiLimits (hrCtl.st:700-706, :768-786): Set zeroes the drive limits,
+/// phiLimits (hrCtl.st:708-714, :776-794): Set zeroes the drive limits,
 /// Use derives them again from the motor HLM/LLM.
 #[epics_base_rs::epics_test]
 async fn use_set_zeroes_the_drive_limits_and_use_restores_them() {
@@ -172,7 +231,7 @@ async fn use_set_zeroes_the_drive_limits_and_use_restores_them() {
             db.put_record_field_from_ca(rec, field, v).await.unwrap();
         }
     };
-    // phi1Hi = phi1MotHiLim*uR2D + phi1Off + worldOff*uR2D (hrCtl.st:848).
+    // phi1Hi = phi1MotHiLim*uR2D + phi1Off + worldOff*uR2D (hrCtl.st:862).
     let want = 1e6 * UR2D
         + f64_of(&ioc, "H:HR1_phi1OffAO").await
         + f64_of(&ioc, "H:HR1_worldOffAO").await * UR2D;
@@ -232,7 +291,7 @@ async fn set_mode_takes_e_as_its_own_limit_put_clamped_it() {
 }
 
 /// updatePsuedo echoes each motor's VAL and DMOV as it is posted, with no
-/// command pass (hrCtl.st:1518-1540).
+/// command pass (hrCtl.st:1532-1554).
 #[epics_base_rs::epics_test]
 async fn the_cmd_and_dmov_echoes_follow_the_motor_monitors() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -267,7 +326,7 @@ async fn put_process(ioc: &PvDatabase, pv: &str, v: f64) {
 }
 
 /// calcMovements' phi1MotDesired for `theta1`, with opMode 0
-/// (hrCtl.st:1184, :1239).
+/// (hrCtl.st:1198, :1253).
 async fn desired(ioc: &PvDatabase, theta1: f64) -> f64 {
     let off = f64_of(ioc, "H:HR1_phi1OffAO").await + f64_of(ioc, "H:HR1_worldOffAO").await * UR2D;
     (theta1 - off) / UR2D
@@ -347,6 +406,67 @@ async fn a_desired_edit_inside_the_put_pass_is_dropped() {
     moved_to(&ioc, 20.0).await;
 }
 
+/// A move put just after HR Moving shows the last one Done is taken. In
+/// auto mode the echo of the program's own Done put went through
+/// checkAutoMode and checkDone back into waitForCmndEnter, whose efClears
+/// dropped the put and left Moving Busy (C defect).
+#[epics_base_rs::epics_test]
+async fn a_move_put_just_after_done_is_taken() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, _scan) = boot_sim().await;
+    let db = PvDatabase::clone(&ioc);
+    idle(&db, "H:HR1_OperAckBO", "H:HR1_SeqMsg1SI").await;
+    put_process(&ioc, "H:HR1_ModeBO", 1.0).await;
+    let mut moving = DbSubscription::subscribe(&db, "H:HR1_Moving")
+        .await
+        .unwrap();
+    put_process(&ioc, "H:HR1_Theta1AO", 20.0).await;
+    wait_near(&ioc, "H:p1.VAL", desired(&ioc, 20.0).await).await;
+    shows(&mut moving, 0.0).await;
+    moves_on_the_next_put(&ioc).await;
+}
+
+/// The same for a move put just after an operator ack, whose arm went back
+/// through the same efClears (C defect).
+#[epics_base_rs::epics_test]
+async fn a_move_put_just_after_an_operator_ack_is_taken() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, _scan) = boot_sim().await;
+    let db = PvDatabase::clone(&ioc);
+    idle(&db, "H:HR1_OperAckBO", "H:HR1_SeqMsg1SI").await;
+    put_process(&ioc, "H:HR1_ModeBO", 1.0).await;
+    put_process(&ioc, "H:HR1_OperAckBO", 1.0).await;
+    moves_on_the_next_put(&ioc).await;
+}
+
+/// Put theta1 30 a client's reaction later, and find phi1 driven there and
+/// Moving Done.
+async fn moves_on_the_next_put(ioc: &PvDatabase) {
+    // not-a-wait: a client's next put follows what it saw by some ms, after
+    // the program has taken that event too.
+    task::sleep(Duration::from_millis(20)).await;
+    put_process(ioc, "H:HR1_Theta1AO", 30.0).await;
+    wait_near(ioc, "H:p1.VAL", desired(ioc, 30.0).await).await;
+    wait_near(ioc, "H:HR1_Moving", 0.0).await;
+}
+
+/// Wait for an event of `sub` at `want`.
+async fn shows(sub: &mut DbSubscription, want: f64) {
+    loop {
+        let got = task::timeout(fact_budget::FACT_BUDGET, sub.recv_f64())
+            .await
+            .unwrap_or_else(|_| panic!("no event at {want}"))
+            .unwrap();
+        if got == want {
+            return;
+        }
+    }
+}
+
 const CHILD: &str = "HR_CTL_DEBUG_CHILD";
 
 /// `test` run again in a child whose stdout is not captured, and the
@@ -371,8 +491,8 @@ fn trace_of(test: &str) -> Vec<String> {
 }
 
 /// With hrCtlDebug set, an opMode change prints C's lines: each state's
-/// entry block and the clauses it takes (hrCtl.st:788-794, :1232-1319,
-/// :602-698).
+/// entry block and the clauses it takes (hrCtl.st:796-802, :1246-1333,
+/// :602-706).
 #[epics_base_rs::epics_test]
 async fn debug_prints_c_lines() {
     if std::env::var_os(CHILD).is_none() {

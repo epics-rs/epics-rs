@@ -635,7 +635,18 @@ state waitForCmndEnter {
 		if (efTestAndClear(E_mon)) pvGet(E);
 		if (efTestAndClear(lambda_mon)) pvGet(lambda);
 		if (efTestAndClear(theta_mon)) pvGet(theta);
+	} state waitForCmndReady
 
+	when (!initSeqDone) {
+	} state initSequence
+}
+
+/* C defect: the opAck arm went back through waitForCmndEnter, whose
+ * efClears dropped a request landing in its delay, such as a move put just
+ * after the ack, and left Moving Busy. It comes here, past the efClears,
+ * which only a pass that put E, lambda or theta needs. */
+state waitForCmndReady {
+	when () {
 		thetaMotRdbkEcho = thetaMotRdbk;
 		pvPut(thetaMotRdbkEcho);
 		yMotRdbkEcho = yMotRdbk;
@@ -685,9 +696,6 @@ state waitForCmndEnter {
 		prev_zMotDesired = zMotDesired;
 		willViolateLimit = 0;
 	} state waitForCmnd  
-
-	when (!initSeqDone) {
-	} state initSequence
 }
 
 state waitForCmnd {
@@ -757,7 +765,7 @@ state waitForCmnd {
 		pvPut(seqMsg1);
 		sprintf(seqMsg2, " ");
 		pvPut(seqMsg2);
-	} state waitForCmndEnter
+	} state waitForCmndReady
 }
 
 state dInputChanged {

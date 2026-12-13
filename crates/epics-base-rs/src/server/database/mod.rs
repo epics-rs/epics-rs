@@ -439,10 +439,46 @@ pub type SearchResolver = Arc<
     dyn Fn(
             RecordName,
             Option<std::net::SocketAddr>,
+            Lookup,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
         + Send
         + Sync,
 >;
+
+/// The request a [`SearchResolver`] or an [`ExistenceGate`] is asked on
+/// behalf of. cas asks a server's `pvExistTest` for a SEARCH only and
+/// `pvAttach` for a channel create, so a hook that keeps C's per-search
+/// accounting tells them apart here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lookup {
+    /// A name search, UDP or TCP: [`PvDatabase::search`].
+    Search,
+    /// A channel create, or a channel's re-check:
+    /// [`PvDatabase::find_entry_from`].
+    Create,
+}
+
+/// A SEARCH's lookup ([`PvDatabase::search`]): its answer, or the hook
+/// still deciding it. It owns what it reads, so a server that cannot wait
+/// for it keeps it past the datagram instead of asking again.
+pub enum NameSearch {
+    Answered(bool),
+    Deciding(std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>),
+}
+
+impl std::future::Future for NameSearch {
+    type Output = bool;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<bool> {
+        match self.get_mut() {
+            Self::Answered(found) => std::task::Poll::Ready(*found),
+            Self::Deciding(lookup) => lookup.as_mut().poll(cx),
+        }
+    }
+}
 
 /// Per-request admission gate for an **already-registered** simple PV.
 ///
@@ -468,6 +504,7 @@ pub type ExistenceGate = Arc<
     dyn Fn(
             RecordName,
             Option<std::net::SocketAddr>,
+            Lookup,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
         + Send
         + Sync,
@@ -2009,23 +2046,6 @@ impl PvDatabase {
         &self.inner.acf
     }
 
-    /// True when a cached simple PV named `name` must be treated as
-    /// non-existent for `peer` because the installed [`ExistenceGate`]
-    /// denied it. Always `false` when no gate is installed (a plain IOC)
-    /// or when `name` does not resolve to a simple PV — records and
-    /// aliases are never gateway-managed and bypass the gate.
-    ///
-    /// The single consultation point for the gate, shared by
-    /// [`Self::find_entry_from`] and [`Self::has_name_from`] so the
-    /// "cached simple PV ⇒ exists" short-circuit is closed uniformly on
-    /// both the create and search paths.
-    async fn simple_pv_gate_denies(&self, name: &[u8], peer: Option<std::net::SocketAddr>) -> bool {
-        let Some((gate, record_path)) = self.existence_gate_for(name) else {
-            return false;
-        };
-        !gate(record_path, peer).await
-    }
-
     /// The installed [`ExistenceGate`] and the record path it decides `name`
     /// by, when `name` is a cached simple PV; `None` when no gate decides it.
     pub fn existence_gate_for(&self, name: &[u8]) -> Option<(Arc<ExistenceGate>, RecordName)> {
@@ -2658,7 +2678,7 @@ impl PvDatabase {
     /// [`Self::remove_simple_pv`] of `pv` alone: it goes if it is the PV
     /// registered under its name, and any other registered under that name
     /// stays. Whether it went.
-    pub async fn remove_this_simple_pv(&self, pv: &Arc<ProcessVariable>) -> bool {
+    pub fn remove_this_simple_pv(&self, pv: &Arc<ProcessVariable>) -> bool {
         let _gate = self.lock_registration("remove_this_simple_pv");
         let removed = self.take_simple_pv(pv.name.as_bytes(), |held| Arc::ptr_eq(held, pv));
         self.destroy_removed(removed).is_some()
@@ -2688,7 +2708,7 @@ impl PvDatabase {
     /// shadow metadata travel on the object instead of being re-derived at
     /// every call site. It returns the registered PV, so a caller that posts
     /// to it holds it instead of looking the name up again.
-    pub async fn add_simple_pv(&self, pv: ProcessVariable) -> CaResult<Arc<ProcessVariable>> {
+    pub fn add_simple_pv(&self, pv: ProcessVariable) -> CaResult<Arc<ProcessVariable>> {
         let _gate = self.lock_registration("add_simple_pv");
         self.check_name_free(pv.name.as_bytes())?;
         let name = pv.name.clone();
@@ -4371,14 +4391,17 @@ impl PvDatabase {
             // instead of returning the stale shadow entry — C ca-gateway
             // re-runs `gateAs::findEntry`/cache-state on every
             // `pvExistTest` (gateServer.cc:1516-1637). Records/aliases
-            // bypass the gate (see `simple_pv_gate_denies`).
-            if matches!(entry, PvEntry::Simple(_)) && self.simple_pv_gate_denies(name, peer).await {
+            // bypass the gate (see `existence_gate_for`).
+            if matches!(entry, PvEntry::Simple(_))
+                && let Some((gate, record_path)) = self.existence_gate_for(name)
+                && !gate(record_path, peer, Lookup::Create).await
+            {
                 return None;
             }
             return Some(entry);
         }
-        // Try the search resolver
-        if self.search_resolver_admits(name, peer).await {
+        let resolver = self.search_resolver()?;
+        if resolver(name.into(), peer, Lookup::Create).await {
             return self.find_entry_no_resolve(name).await;
         }
         None
@@ -4403,32 +4426,34 @@ impl PvDatabase {
         name: impl AsRef<[u8]>,
         peer: Option<std::net::SocketAddr>,
     ) -> bool {
-        let name = name.as_ref();
-        if self.has_name_no_resolve(name) {
-            // Same per-request gate as `find_entry_from`: a cached simple
-            // PV the gateway's host/state admission denies must answer
-            // does-not-exist at search time. Records/aliases bypass.
-            if self.simple_pv_gate_denies(name, peer).await {
-                return false;
-            }
-            return true;
-        }
-        if self.search_resolver_admits(name, peer).await {
-            return self.has_name_no_resolve(name);
-        }
-        false
+        self.search(name.as_ref(), peer).await
     }
 
-    /// Ask the installed [`SearchResolver`] to make `name` resolvable.
-    async fn search_resolver_admits(
-        &self,
-        name: &[u8],
-        peer: Option<std::net::SocketAddr>,
-    ) -> bool {
-        let Some(resolver) = self.inner.search_resolver.load_full().map(|r| (*r).clone()) else {
-            return false;
+    /// [`Self::has_name_from`] as one lookup a server may keep: a cached
+    /// simple PV is decided by the [`ExistenceGate`], when one is installed,
+    /// a record or alias is found at once, and any other name is left to the
+    /// [`SearchResolver`]. Which applies is decided by one look at the
+    /// simple PVs, so a search with hooks installed asks exactly one of them
+    /// unless the name is a record or alias.
+    pub fn search(&self, name: &[u8], peer: Option<std::net::SocketAddr>) -> NameSearch {
+        let record_path = filters::split_channel_name(name).record_path;
+        if self.simple_pv_named(&record_path) {
+            return match self.inner.existence_gate.load_full() {
+                Some(gate) => NameSearch::Deciding(gate(record_path.into(), peer, Lookup::Search)),
+                None => NameSearch::Answered(true),
+            };
+        }
+        if self.channel_test(name) {
+            return NameSearch::Answered(true);
+        }
+        let Some(resolver) = self.search_resolver() else {
+            return NameSearch::Answered(false);
         };
-        resolver(name.into(), peer).await
+        let resolving = resolver(name.into(), peer, Lookup::Search);
+        let (db, name) = (self.clone(), RecordName::from(name));
+        NameSearch::Deciding(Box::pin(async move {
+            resolving.await && db.has_name_no_resolve(&name)
+        }))
     }
 
     /// Look up a simple PV by name (backward-compatible).
@@ -4952,11 +4977,11 @@ mod tests {
     async fn removing_a_pv_leaves_its_successor_under_the_name() {
         let db = PvDatabase::new();
         let fresh = || ProcessVariable::new("S:pv", EpicsValue::Double(0.0));
-        let first = db.add_simple_pv(fresh()).await.unwrap();
-        assert!(db.remove_this_simple_pv(&first).await);
+        let first = db.add_simple_pv(fresh()).unwrap();
+        assert!(db.remove_this_simple_pv(&first));
         assert!(first.is_destroyed());
-        let successor = db.add_simple_pv(fresh()).await.unwrap();
-        assert!(!db.remove_this_simple_pv(&first).await);
+        let successor = db.add_simple_pv(fresh()).unwrap();
+        assert!(!db.remove_this_simple_pv(&first));
         let held = db.find_pv("S:pv").expect("the successor stays");
         assert!(Arc::ptr_eq(&held, &successor) && !successor.is_destroyed());
     }
@@ -4967,11 +4992,11 @@ mod tests {
     async fn a_removal_of_nothing_leaves_the_name_revision() {
         let db = PvDatabase::new();
         let fresh = || ProcessVariable::new("S:pv", EpicsValue::Double(0.0));
-        let first = db.add_simple_pv(fresh()).await.unwrap();
-        assert!(db.remove_this_simple_pv(&first).await);
-        db.add_simple_pv(fresh()).await.unwrap();
+        let first = db.add_simple_pv(fresh()).unwrap();
+        assert!(db.remove_this_simple_pv(&first));
+        db.add_simple_pv(fresh()).unwrap();
         let before = db.simple_pvs_revision();
-        assert!(!db.remove_this_simple_pv(&first).await);
+        assert!(!db.remove_this_simple_pv(&first));
         assert!(db.remove_simple_pv("S:absent").await.is_none());
         assert_eq!(db.simple_pvs_revision(), before);
     }
@@ -5736,7 +5761,7 @@ mod tests {
 
         // Gate denies the simple PV only for `denied` (the gateway's
         // host-scoped `.pvlist` admission has exactly this shape).
-        let gate: ExistenceGate = Arc::new(move |name, peer| {
+        let gate: ExistenceGate = Arc::new(move |name, peer, _| {
             Box::pin(async move { !(name == "SHADOW:x" && peer == Some(denied)) })
         });
         db.set_existence_gate(gate).await;

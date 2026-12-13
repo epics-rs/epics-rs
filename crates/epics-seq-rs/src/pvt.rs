@@ -284,6 +284,9 @@ pub struct Sscb<V: 'static> {
     pub thread_id: OnceLock<SeqThreadId>,
     /// State indices, -1 for none.
     pub current_state: AtomicI32,
+    /// The state this state set waits in after a `when` test found none
+    /// true with no delay armed, -1 from its wake until its next such test.
+    pub idle_state: AtomicI32,
     pub next_state: AtomicI32,
     pub prev_state: AtomicI32,
     pub mask: Mutex<&'static [SeqMask]>,
@@ -362,6 +365,9 @@ pub trait ProgInstance: Send + Sync {
     /// State set `ss`'s current state, `seqShow`'s "Current state".
     fn current_state(&self, ss: usize) -> Option<&'static str>;
 
+    /// [`crate::seq_idle_state`] of state set `ss`.
+    fn idle_state(&self, ss: usize) -> Option<&'static str>;
+
     /// `seqStop`'s `seq_exit(sp->ss)`.
     fn stop(&self);
 
@@ -406,6 +412,13 @@ impl<V: ProgramVars> ProgInstance for Program<V> {
         let ss = &self.ss[ss];
         let cur = ss.current_state.load(Ordering::Acquire);
         let st = ss.def.states.get(usize::try_from(cur).ok()?)?;
+        Some(st.state_name)
+    }
+
+    fn idle_state(&self, ss: usize) -> Option<&'static str> {
+        let ss = &self.ss[ss];
+        let idle = ss.idle_state.load(Ordering::Acquire);
+        let st = ss.def.states.get(usize::try_from(idle).ok()?)?;
         Some(st.state_name)
     }
 

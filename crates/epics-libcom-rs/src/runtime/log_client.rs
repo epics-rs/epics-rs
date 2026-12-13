@@ -302,7 +302,9 @@ impl LogClient {
         live.len() != before
     }
 
-    fn is_live(self: &Arc<Self>) -> bool {
+    /// Whether this client's teardown has not begun: a stopped client sends
+    /// nothing, and its owner makes another to log again.
+    pub fn is_live(self: &Arc<Self>) -> bool {
         lock(&LIVE).iter().any(|c| Arc::ptr_eq(c, self))
     }
 

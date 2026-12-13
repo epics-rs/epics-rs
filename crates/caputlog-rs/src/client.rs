@@ -49,8 +49,12 @@ impl Clients {
         }
     }
 
+    /// The clients not stopped by an exit run; a stopped one is dropped, so
+    /// its address is made again as `iocLogInit` makes its client again.
     fn list(&self) -> std::sync::MutexGuard<'_, Vec<ClientItem>> {
-        self.list.lock().unwrap_or_else(|e| e.into_inner())
+        let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|c| c.client.is_live());
+        list
     }
 
     /// C `caPutLogClientInit` (`caPutLogClient.c:84-144`): a client for each
@@ -248,6 +252,32 @@ mod tests {
         assert_eq!(clients.init(None), CA_PUT_LOG_SUCCESS);
         let shown = String::from_utf8(clients.show(0)).unwrap();
         assert_eq!(shown.matches("log server at").count(), 1, "{shown}");
+    }
+
+    /// An exit run stops every client, as C's `logClientDestroy` does; a
+    /// later init for the same address makes its client again, as a later
+    /// `iocLogInit` does, instead of keeping the stopped one.
+    #[test]
+    fn an_init_after_an_exit_run_makes_a_stopped_client_again() {
+        if own_process::rerun_with_env::<Option<&str>>(&[]) {
+            return;
+        }
+        let (server, port) = listener();
+        let clients = Clients::new();
+        let addr = format!("127.0.0.1:{port}");
+        assert_eq!(clients.init(Some(addr.as_bytes())), CA_PUT_LOG_SUCCESS);
+        let _first = server.accept().expect("accept");
+        epics_libcom_rs::runtime::exit::call_at_exits();
+
+        let err = Arc::new(Mutex::new(Vec::new()));
+        let status =
+            epics_libcom_rs::runtime::stdio::redirect_stderr(SharedBuf(Arc::clone(&err)), || {
+                clients.init(Some(addr.as_bytes()))
+            });
+        assert_eq!(status, CA_PUT_LOG_SUCCESS);
+        assert_eq!(String::from_utf8_lossy(&err.lock().unwrap()), "");
+        clients.send(b"after the exit\n");
+        assert_eq!(read_line(&server), b"after the exit\n");
     }
 
     struct SharedBuf(Arc<Mutex<Vec<u8>>>);

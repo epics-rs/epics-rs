@@ -2206,10 +2206,35 @@ pub struct TrapWriteMessage<'a> {
 /// after the write (`caPutLogAs.c:116-148`). Each server makes it from its
 /// own channel, so its address is the one that server opened.
 #[derive(Clone)]
-pub struct TrapWriteChannel {
+pub struct TrapWriteChannel(std::sync::Arc<dyn ChannelParts>);
+
+/// Behind a trait object, so a future that holds a trap guard is `Send`
+/// without the compiler walking the database's whole type from it, which
+/// overflows its recursion limit under a CA client's dispatch.
+trait ChannelParts: Send + Sync {
+    fn db(&self) -> &crate::server::database::PvDatabase;
+    fn target(&self) -> &crate::server::database::channel_io::ChannelTarget;
+    fn long_string_mode(&self) -> crate::server::database::channel_io::LongStringMode;
+}
+
+struct Parts {
     db: crate::server::database::PvDatabase,
     target: crate::server::database::channel_io::ChannelTarget,
     long_string_mode: crate::server::database::channel_io::LongStringMode,
+}
+
+impl ChannelParts for Parts {
+    fn db(&self) -> &crate::server::database::PvDatabase {
+        &self.db
+    }
+
+    fn target(&self) -> &crate::server::database::channel_io::ChannelTarget {
+        &self.target
+    }
+
+    fn long_string_mode(&self) -> crate::server::database::channel_io::LongStringMode {
+        self.long_string_mode
+    }
 }
 
 impl std::fmt::Debug for TrapWriteChannel {
@@ -2217,9 +2242,9 @@ impl std::fmt::Debug for TrapWriteChannel {
         f.debug_struct("TrapWriteChannel")
             .field(
                 "target",
-                &String::from_utf8_lossy(&self.target.audit_name()),
+                &String::from_utf8_lossy(&self.0.target().audit_name()),
             )
-            .field("long_string_mode", &self.long_string_mode)
+            .field("long_string_mode", &self.0.long_string_mode())
             .finish_non_exhaustive()
     }
 }
@@ -2230,11 +2255,11 @@ impl TrapWriteChannel {
         db: &crate::server::database::PvDatabase,
         channel: &crate::server::database::channel_io::DbAccessChannel,
     ) -> Self {
-        Self {
+        Self(std::sync::Arc::new(Parts {
             db: db.clone(),
             target: channel.target.clone(),
             long_string_mode: channel.long_string_mode,
-        }
+        }))
     }
 
     /// pvxs's put `dbChannel` on `record`'s `field`, opened with `$` or not:
@@ -2264,22 +2289,22 @@ impl TrapWriteChannel {
             },
             None => record_channel_mode(&db, &record, field, string_view)?,
         };
-        Some(Self {
+        Some(Self(std::sync::Arc::new(Parts {
             db,
             target: crate::server::database::channel_io::ChannelTarget::RecordField {
                 record,
                 field: field.into(),
             },
             long_string_mode,
-        })
+        })))
     }
 
     pub fn db(&self) -> &crate::server::database::PvDatabase {
-        &self.db
+        self.0.db()
     }
 
     pub fn target(&self) -> &crate::server::database::channel_io::ChannelTarget {
-        &self.target
+        self.0.target()
     }
 
     /// `pchan->addr`: the record field's address as the channel holds it,
@@ -2287,16 +2312,16 @@ impl TrapWriteChannel {
     /// PV no record holds, or a record gone since.
     pub fn dbaddr(&self) -> Option<crate::server::database::DbAddr> {
         use crate::server::database::channel_io::{ChannelTarget, LongStringMode};
-        let ChannelTarget::RecordField { record, field } = &self.target else {
+        let ChannelTarget::RecordField { record, field } = self.target() else {
             return None;
         };
         let mut name = record.name().as_bytes().to_vec();
         name.push(b'.');
         name.extend_from_slice(field.as_bytes());
-        if matches!(self.long_string_mode, LongStringMode::DollarChar { .. }) {
+        if matches!(self.0.long_string_mode(), LongStringMode::DollarChar { .. }) {
             name.push(b'$');
         }
-        self.db.async_handle().name_to_dbaddr(&name, None)
+        self.db().async_handle().name_to_dbaddr(&name, None)
     }
 
     /// The field as it stands, with its time stamp: `dbGetField` on the
@@ -2306,9 +2331,9 @@ impl TrapWriteChannel {
     /// upstream) or the field is gone.
     pub fn read(&self) -> Option<crate::server::snapshot::Snapshot> {
         use crate::server::database::channel_io::{ChannelTarget, record_channel_read};
-        match &self.target {
+        match self.target() {
             ChannelTarget::RecordField { record, field } => {
-                record_channel_read(&self.db, record, field, self.long_string_mode)
+                record_channel_read(self.db(), record, field, self.0.long_string_mode())
             }
             ChannelTarget::SimplePv(pv) => pv.read_snapshot_local(),
         }

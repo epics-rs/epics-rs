@@ -225,6 +225,9 @@ impl Drop for NexusFile {
 pub struct NexusWriter {
     current_path: Option<PathBuf>,
     file: Option<NexusFile>,
+    /// Opened without NDFileModeMultiple: C's Single write mode, whose data
+    /// has no frame axis (NDFileNexus.cpp:400-401).
+    single: bool,
     frame_count: usize,
     /// Reusable dataset handle for the main array data, multi-frame writes.
     dataset: Option<H5Dataset>,
@@ -255,6 +258,7 @@ impl NexusWriter {
         Self {
             current_path: None,
             file: None,
+            single: false,
             frame_count: 0,
             dataset: None,
             uid_dataset: None,
@@ -636,6 +640,35 @@ impl NxValue {
     }
 }
 
+/// The data dataset of a frame of `frame` shape (slowest axis first): the
+/// frame itself, contiguous, in Single mode (NDFileNexus.cpp:400-401), and
+/// otherwise one frame on an unlimited leading frame axis that each later
+/// frame extends.
+fn new_data<T: H5Type>(
+    group: &rust_hdf5::H5Group,
+    name: &str,
+    frame: &[u64],
+    single: bool,
+) -> rust_hdf5::Result<H5Dataset> {
+    let builder = group.new_dataset::<T>();
+    if single {
+        return builder.shape(frame).create(name);
+    }
+    let shape: Vec<u64> = std::iter::once(1).chain(frame.iter().copied()).collect();
+    // Only the leading frame axis is unlimited. rust-hdf5 picks the chunk
+    // index from the unlimited-dimension count: one unlimited dim →
+    // extensible array (linear `write_chunk`); two or more → v2 B-tree
+    // (which requires `write_chunk_at`).
+    let max_shape: Vec<Option<u64>> = std::iter::once(None)
+        .chain(frame.iter().map(|&d| Some(d)))
+        .collect();
+    builder
+        .shape(&shape[..])
+        .chunk(&shape)
+        .max_shape(&max_shape)
+        .create(name)
+}
+
 impl Default for NexusWriter {
     fn default() -> Self {
         Self::new()
@@ -647,6 +680,7 @@ impl NDFileWriter for NexusWriter {
         // NDFileNexus.cpp:45-48
         mode.refuse_read_or_append("NDFileNexus")?;
         self.current_path = Some(path.to_path_buf());
+        self.single = !mode.contains(NDFileOpenMode::MULTIPLE);
         self.frame_count = 0;
         self.dataset = None;
         self.uid_dataset = None;
@@ -743,54 +777,30 @@ impl NDFileWriter for NexusWriter {
         let frame_bytes = nd_buffer_to_le_bytes(array.data());
 
         if self.frame_count == 0 {
-            // First frame: create a chunked dataset with leading frame dim.
-            // Shape: [1, dim0, dim1, ...], chunk: [1, dim0, dim1, ...]
-            let mut ds_shape = vec![1];
-            ds_shape.extend_from_slice(&frame_shape);
-            let chunk_dims = ds_shape.clone();
-            // Only the leading frame axis is unlimited. rust-hdf5 0.2.15 picks
-            // the chunk index from the unlimited-dimension count: one unlimited
-            // dim → extensible array (linear `write_chunk`); two or more →
-            // v2 B-tree (which requires `write_chunk_at`). `.resizable()` would
-            // make every axis unlimited and force the v2 B-tree path.
-            let mut image_max_shape: Vec<Option<u64>> = vec![None];
-            image_max_shape.extend(frame_shape.iter().map(|&d| Some(d)));
-
-            // Create the image dataset typed per the NDArray data type; all
-            // ten NDArray types are covered so read_file can recover them.
-            macro_rules! create_image_ds {
-                ($group:expr, $t:ty, $name:expr) => {{
-                    $group
-                        .new_dataset::<$t>()
-                        .shape(&ds_shape[..])
-                        .chunk(&chunk_dims[..])
-                        .max_shape(&image_max_shape[..])
-                        .create($name)
-                        .map_err(|e| {
-                            ADError::UnsupportedConversion(format!("NeXus dataset error: {}", e))
-                        })?
-                }};
+            type NewData =
+                fn(&rust_hdf5::H5Group, &str, &[u64], bool) -> rust_hdf5::Result<H5Dataset>;
+            let new_data: NewData = match array.data().data_type() {
+                NDDataType::Int8 => new_data::<i8>,
+                NDDataType::UInt8 => new_data::<u8>,
+                NDDataType::Int16 => new_data::<i16>,
+                NDDataType::UInt16 => new_data::<u16>,
+                NDDataType::Int32 => new_data::<i32>,
+                NDDataType::UInt32 => new_data::<u32>,
+                NDDataType::Int64 => new_data::<i64>,
+                NDDataType::UInt64 => new_data::<u64>,
+                NDDataType::Float32 => new_data::<f32>,
+                NDDataType::Float64 => new_data::<f64>,
+            };
+            let ds =
+                new_data(&data_group, &data_node_name, &frame_shape, self.single).map_err(|e| {
+                    ADError::UnsupportedConversion(format!("NeXus dataset error: {}", e))
+                })?;
+            if self.single {
+                ds.write_raw_bytes(&frame_bytes)
+            } else {
+                ds.write_chunk(0, &frame_bytes)
             }
-            macro_rules! create_typed {
-                ($group:expr, $name:expr) => {{
-                    match array.data().data_type() {
-                        NDDataType::Int8 => create_image_ds!($group, i8, $name),
-                        NDDataType::UInt8 => create_image_ds!($group, u8, $name),
-                        NDDataType::Int16 => create_image_ds!($group, i16, $name),
-                        NDDataType::UInt16 => create_image_ds!($group, u16, $name),
-                        NDDataType::Int32 => create_image_ds!($group, i32, $name),
-                        NDDataType::UInt32 => create_image_ds!($group, u32, $name),
-                        NDDataType::Int64 => create_image_ds!($group, i64, $name),
-                        NDDataType::UInt64 => create_image_ds!($group, u64, $name),
-                        NDDataType::Float32 => create_image_ds!($group, f32, $name),
-                        NDDataType::Float64 => create_image_ds!($group, f64, $name),
-                    }
-                }};
-            }
-
-            let ds = create_typed!(data_group, &data_node_name);
-            ds.write_chunk(0, &frame_bytes)
-                .map_err(|e| ADError::UnsupportedConversion(format!("NeXus write error: {}", e)))?;
+            .map_err(|e| ADError::UnsupportedConversion(format!("NeXus write error: {}", e)))?;
             AttrNode::write_all(&self.data_attrs, &ds)?;
             self.dataset = Some(ds);
 
@@ -1451,9 +1461,12 @@ mod tests {
         writer.close_file().unwrap();
 
         let h5file = H5File::open(&path).unwrap();
-        // Array dataset lives at the template-specified path.
+        // Array dataset lives at the template-specified path, in Single mode
+        // the frame alone and contiguous (NDFileNexus.cpp:400-401).
         let ds = h5file.dataset("scan/measurement/frames").unwrap();
-        assert_eq!(ds.shape().unwrap(), vec![1, 2, 3]);
+        assert_eq!(ds.shape().unwrap(), vec![2, 3]);
+        assert_eq!(ds.max_shape().unwrap(), [Some(2), Some(3)]);
+        assert!(!ds.is_chunked());
         // Constant title dataset created from the template node text.
         let title = h5file.dataset("scan/measurement/title").unwrap();
         assert_eq!(title.read_strings().unwrap(), ["const-title"]);
@@ -1926,7 +1939,7 @@ mod tests {
         );
         wait_saved(&handle, 1);
         let h5 = H5File::open(&path).unwrap();
-        assert_eq!(h5.dataset("e/d/x").unwrap().shape().unwrap(), vec![1, 4]);
+        assert_eq!(h5.dataset("e/d/x").unwrap().shape().unwrap(), vec![4]);
         assert!(h5.dataset("entry/instrument/detector/data").is_err());
         for f in [&path, &good, &bad] {
             std::fs::remove_file(f).ok();
@@ -2077,7 +2090,6 @@ mod tests {
             let h5 = H5File::open(&path).unwrap();
             let read = crate::test_util::read_native(&h5.dataset(&data_path).unwrap(), None);
             assert_eq!(read.data_type(), dt, "{:?}: type must round-trip", dt);
-            // Leading frame dim [1] + 2x2 => 3 dims, 4 elements.
             assert_eq!(read.len(), 4, "{:?}: element count", dt);
             for i in 0..4 {
                 assert_eq!(

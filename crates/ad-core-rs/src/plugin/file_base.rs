@@ -385,10 +385,13 @@ pub(crate) fn attr_file_number(array: &NDArray) -> Option<i32> {
 /// its frame is done.
 #[derive(Debug, Default)]
 pub(crate) struct WriteEnd {
-    /// The lines of steps the frame outlived, in the order C prints them: a
-    /// stream rename's failed close (NDPluginFile.cpp:570-572) and a
-    /// DeleteDriverFile `remove` that failed (:376-391).
+    /// The lines of steps the frame outlived before C's DeleteDriverFile
+    /// step, in the order C prints them: a stream rename's failed close
+    /// (NDPluginFile.cpp:570-572) and a failed FilePluginClose close (:359).
     pub lines: Vec<String>,
+    /// The line of a DeleteDriverFile `remove` that failed, the last step
+    /// (:376-391).
+    pub deleted: Option<String>,
     /// C's `status` is not asynSuccess: the frame failed, or a
     /// DeleteDriverFile `remove` did, which sets neither WriteStatus nor
     /// WriteMessage.
@@ -398,9 +401,22 @@ pub(crate) struct WriteEnd {
 impl WriteEnd {
     pub(crate) fn failure() -> Self {
         Self {
-            lines: Vec::new(),
             failed: true,
+            ..Self::default()
         }
+    }
+
+    /// The failed close of a frame's FilePluginClose, which C runs inside
+    /// writeFileBase (NDPluginFile.cpp:359): its lines join the frame's,
+    /// and the error keeps only WriteStatus and WriteMessage.
+    pub(crate) fn close_failed(&mut self, e: ADError) -> ADError {
+        self.lines.extend_from_slice(e.lines());
+        e.without_lines()
+    }
+
+    /// Every line, in the order C prints them.
+    pub(crate) fn printed(&self) -> impl Iterator<Item = &String> {
+        self.lines.iter().chain(&self.deleted)
     }
 }
 
@@ -949,11 +965,11 @@ impl NDPluginFileBase {
         match std::fs::remove_file(driver_file) {
             Ok(()) => WriteEnd::default(),
             Err(e) => WriteEnd {
-                lines: vec![format!(
+                deleted: Some(format!(
                     "NDPluginFile::writeFileBase: error deleting file {driver_file}, error={}\n",
                     epics_libcom_rs::runtime::crt_errno::strerror(&e)
-                )],
-                failed: true,
+                )),
+                ..WriteEnd::failure()
             },
         }
     }
@@ -1161,10 +1177,10 @@ impl NDPluginFileBase {
                 };
                 let closed = closed.map_or_else(|e| e.lines().to_vec(), |()| Vec::new());
                 match ended {
-                    Ok(mut end) => {
-                        end.lines.splice(0..0, closed);
-                        Ok(end)
-                    }
+                    Ok(end) => Ok(WriteEnd {
+                        lines: closed,
+                        ..end
+                    }),
                     Err(e) => Err(after_lines(closed, e)),
                 }
             }

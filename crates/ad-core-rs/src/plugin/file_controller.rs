@@ -888,7 +888,11 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FrameCycle<W> for P 
                             && target > 0
                             && c.file_base.num_captured() as i64 >= i64::from(target)
                     {
-                        let (ended, stopped) = stop_capture(self);
+                        let (ended, stopped) = if close {
+                            close_on_attr(self, &mut write_end)
+                        } else {
+                            stop_capture(self)
+                        };
                         end = Some(ended);
                         if let Err(e) = stopped {
                             print_write_end(&mut proc_result.trace, &write_end);
@@ -1138,6 +1142,18 @@ fn write_stream_frame<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     (written, write_end, close)
 }
 
+/// C's attrFileCloseCheck (NDPluginFile.cpp:359, :496-519): the stream a
+/// frame's FilePluginClose ends. The close is a step of writeFileBase, so a
+/// failed one prints with the frame's lines, before its DeleteDriverFile
+/// line; a close at NumCapture comes after writeFileBase (:780-782).
+fn close_on_attr<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
+    port: &mut P,
+    write_end: &mut WriteEnd,
+) -> (CaptureEnd, ADResult<()>) {
+    let (ended, stopped) = stop_capture(port);
+    (ended, stopped.map_err(|e| write_end.close_failed(e)))
+}
+
 /// The one owner that ends a capture after its flush, whatever the flush
 /// returned (NDPluginFile.cpp:762-768): a writer abort through
 /// `abort_capture`, anything else through `stop_capture`, which outside
@@ -1213,7 +1229,7 @@ fn act_int32<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
             NDFileMode::Stream => {
                 let capture = c.file_base.capture_id();
                 let capturing = c.capture_active;
-                let (written, write_end, close) = write_stream_frame(
+                let (written, mut write_end, close) = write_stream_frame(
                     port,
                     array,
                     capture,
@@ -1221,7 +1237,7 @@ fn act_int32<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
                     &mut |a| post.hand_on(a),
                 );
                 let written = if close {
-                    let (ended, stopped) = stop_capture(port);
+                    let (ended, stopped) = close_on_attr(port, &mut write_end);
                     if !port.controller().superseded(ended.capture) {
                         updates.extend(ended.posts);
                     }
@@ -1358,14 +1374,9 @@ fn write_single<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     })
 }
 
-/// The lines of the steps a frame outlived ([`WriteEnd::lines`]).
+/// The lines C prints for a frame's writeFileBase ([`WriteEnd::printed`]).
 fn print_write_end(trace: &mut Vec<(TraceMask, String)>, write_end: &WriteEnd) {
-    trace.extend(
-        write_end
-            .lines
-            .iter()
-            .map(|l| (TraceMask::ERROR, l.clone())),
-    );
+    trace.extend(write_end.printed().map(|l| (TraceMask::ERROR, l.clone())));
 }
 
 /// The port's side of a writer's settings: a write lands here at once, never
@@ -4672,6 +4683,59 @@ mod tests {
             assert!(!c.capture_active, "FilePluginClose {close_attr}");
             c.process_array(&Arc::new(array(2)), &mut ());
             assert_eq!(c.writer.lock().opens, 1, "FilePluginClose {close_attr}");
+        }
+    }
+
+    /// C's FilePluginClose close runs inside writeFileBase, after a rename's
+    /// close and before the DeleteDriverFile step, so its failure prints
+    /// between their lines (NDPluginFile.cpp:335, :359, :376-391), from a
+    /// callback as from WriteFile. The close at NumCapture runs after
+    /// writeFileBase (:780-782) and prints after them.
+    #[test]
+    fn a_failed_stream_close_prints_where_c_closes() {
+        let missing = std::env::temp_dir()
+            .join(format!("nodel-order-{}", std::process::id()))
+            .join("raw");
+        let missing = missing.to_str().unwrap().to_string();
+        let unremoved = format!(
+            "NDPluginFile::writeFileBase: error deleting file {missing}, error=No such file or directory\n"
+        );
+        let unrenamed = |name: &str| {
+            format!(
+                "NDPluginFile::closeFileBase Error renaming temporary file {name}.tmp to {name}\n"
+            )
+        };
+        let (pv, renamed) = (unrenamed("pv_0.h5"), unrenamed("renamed_0.h5"));
+        for (close_attr, write_file_frame) in [(true, false), (true, true), (false, false)] {
+            let what = format!("FilePluginClose {close_attr}, WriteFile {write_file_frame}");
+            let mut c = write_port(0, NDFileMode::Stream as i32);
+            let p = c.params;
+            c.file_base.file_name = b"pv".to_vec();
+            c.file_base.file_template = b"%s%s_%d.h5".to_vec();
+            c.file_base.temp_suffix = b".tmp".to_vec();
+            c.file_base.delete_driver_file = true;
+            c.file_base.set_num_capture(if close_attr { 10 } else { 1 });
+            c.latest_array = Some(Arc::new(array(0)));
+            capture_on(&mut c);
+            let mut frame = with_str_attr(array(1), "DriverFileName", &missing);
+            if close_attr {
+                frame = with_str_attr(frame, "FilePluginFileName", "renamed");
+                frame = with_i32_attr(frame, "FilePluginClose", 1);
+            }
+            let refused = refused_line(p.write_file.unwrap(), 1);
+            let (trace, want) = if write_file_frame {
+                c.latest_array = Some(Arc::new(frame));
+                let out = write_file(&mut c);
+                (out.trace, vec![&*pv, &*renamed, &*unremoved, &*refused])
+            } else if close_attr {
+                let r = c.process_array(&Arc::new(frame), &mut ());
+                (r.trace, vec![&*pv, &*renamed, &*unremoved])
+            } else {
+                let r = c.process_array(&Arc::new(frame), &mut ());
+                (r.trace, vec![&*unremoved, &*pv])
+            };
+            assert_eq!(trace, error_lines(&want), "{what}");
+            assert!(!c.capture_active, "{what}");
         }
     }
 

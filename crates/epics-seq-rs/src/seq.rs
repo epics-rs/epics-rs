@@ -283,6 +283,7 @@ impl<V: ProgramVars> InitProg<V> {
                 var: safe.then(|| var.clone()),
                 thread_id: OnceLock::new(),
                 current_state: AtomicI32::new(0),
+                idle_state: AtomicI32::new(-1),
                 next_state: AtomicI32::new(0),
                 prev_state: AtomicI32::new(0),
                 mask: Mutex::new(&[]),

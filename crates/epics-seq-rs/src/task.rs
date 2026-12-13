@@ -177,6 +177,7 @@ impl<V: ProgramVars> Program<V> {
             loop {
                 let timeout = *ss.wakeup_time.lock() - now;
                 self.sync_wait(nss, timeout);
+                ss.idle_state.store(-1, Ordering::Release);
                 if self.die.load(Ordering::Acquire) {
                     break 'run;
                 }
@@ -193,6 +194,9 @@ impl<V: ProgramVars> Program<V> {
                         }
                     }
                     break;
+                }
+                if *ss.wakeup_time.lock() == f64::INFINITY {
+                    ss.idle_state.store(cur as i32, Ordering::Release);
                 }
                 now = pv_time_get_current_double();
             }
@@ -841,5 +845,111 @@ mod tests {
         run_one_state("d5:n", event, action);
         assert_eq!(PUT_THEN_CLEAR.load(Ordering::SeqCst), 2);
         assert!(SEEN_AFTER_CLEAR.load(Ordering::SeqCst));
+    }
+
+    /// A one-state program `s` named `prog_name` with `event_func` and
+    /// `action_func`, registered, its sequencer on a thread of its own, and
+    /// that thread's id.
+    fn spawn_one_state(
+        prog_name: &'static str,
+        event_func: crate::program::EventFn<Vars>,
+        action_func: crate::program::ActionFn<Vars>,
+    ) -> (Arc<Program<Vars>>, std::thread::JoinHandle<()>, SeqThreadId) {
+        let base = program(vec![], VarModel::Reentrant, "", 1);
+        let states = Box::leak(Box::new([crate::program::SeqState {
+            state_name: "s",
+            action_func,
+            event_func,
+            entry_func: None,
+            exit_func: None,
+            event_mask: base.ss[0].states[0].event_mask,
+            options: StateOptions::new(0),
+        }]));
+        let ss = Box::leak(Box::new([crate::program::SeqSs {
+            ss_name: "ss",
+            states,
+        }]));
+        let table = Box::leak(Box::new(crate::program::SeqProgram {
+            prog_name,
+            ss,
+            ..base
+        }));
+        crate::cmd::seq_register_sequencer_program(table);
+        let p = build_on(table, served_db());
+        let run = Arc::clone(&p);
+        let thread = std::thread::spawn(move || run.sequencer("t"));
+        until(|| p.ss[0].thread_id.get().is_some());
+        let tid = *p.ss[0].thread_id.get().unwrap();
+        (p, thread, tid)
+    }
+
+    fn until(fact: impl Fn() -> bool) {
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !fact() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn no_action(_: &StateSet<Vars>, _: usize, _: &mut usize) {}
+
+    #[test]
+    fn a_state_set_with_no_when_true_and_no_delay_is_idle_in_its_state() {
+        fn event(_: &StateSet<Vars>, _: &mut usize, _: &mut usize) -> bool {
+            false
+        }
+        let (p, thread, tid) = spawn_one_state("idleNoWhen", event, no_action);
+        until(|| crate::seq_idle_state(tid) == Some("s"));
+        p.exit();
+        thread.join().unwrap();
+    }
+
+    const DELAY: f64 = 0.5;
+    static NEVER: AtomicBool = AtomicBool::new(false);
+
+    /// While its `when`'s delay is pending the state set is not idle; once
+    /// the delay has passed with the `when` still false, it is.
+    #[test]
+    fn a_state_set_with_a_delay_pending_is_not_idle() {
+        fn event(ss: &StateSet<Vars>, _: &mut usize, _: &mut usize) -> bool {
+            ss.delay(DELAY) && NEVER.load(Ordering::SeqCst)
+        }
+        let (p, thread, tid) = spawn_one_state("idleDelay", event, no_action);
+        until(|| crate::seq_idle_state(tid) == Some("s"));
+        let idle_after = pv_time_get_current_double() - *p.ss[0].time_entered.lock();
+        assert!(idle_after >= DELAY, "idle {idle_after} s after entry");
+        p.exit();
+        thread.join().unwrap();
+    }
+
+    static GO: AtomicBool = AtomicBool::new(false);
+    static IN_ACTION: crate::pvt::SeqEvent = crate::pvt::SeqEvent::new();
+    static RELEASE: crate::pvt::SeqEvent = crate::pvt::SeqEvent::new();
+
+    /// Idle until woken to a `when` that is true, and not idle while its
+    /// action runs.
+    #[test]
+    fn a_state_set_running_an_action_is_not_idle() {
+        fn event(_: &StateSet<Vars>, _: &mut usize, _: &mut usize) -> bool {
+            GO.load(Ordering::SeqCst)
+        }
+        fn action(ss: &StateSet<Vars>, _: usize, _: &mut usize) {
+            IN_ACTION.signal();
+            assert!(RELEASE.wait_timeout(fact_budget::FACT_BUDGET.as_secs_f64()));
+            ss.prog.die.store(true, Ordering::Release);
+        }
+        let (p, thread, tid) = spawn_one_state("idleAction", event, action);
+        until(|| crate::seq_idle_state(tid) == Some("s"));
+        GO.store(true, Ordering::SeqCst);
+        p.ss_wakeup(0);
+        assert!(IN_ACTION.wait_timeout(fact_budget::FACT_BUDGET.as_secs_f64()));
+        assert_eq!(crate::seq_idle_state(tid), None);
+        RELEASE.signal();
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_tid_no_instance_runs_has_no_idle_state() {
+        assert_eq!(crate::seq_idle_state(SeqThreadId::current()), None);
     }
 }

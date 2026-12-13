@@ -117,6 +117,7 @@ mod tests {
             host: "h",
             peer: "h:5075",
             dbr_type: 5,
+            channel: &|| None,
         }
     }
 

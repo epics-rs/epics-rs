@@ -2713,12 +2713,23 @@ where
         0
     };
     let peer = ctx.peer.to_string();
+    let channel = || {
+        Some(acs::TrapWriteChannel {
+            db: db.clone(),
+            target: epics_base_rs::server::database::channel_io::ChannelTarget::RecordField {
+                record: db.get_record(&cn.record)?,
+                field: cn.field.as_str().into(),
+            },
+            string_view: cn.string_view,
+        })
+    };
     let meta = acs::TrapWriteMeta {
         pv_name: checked.pv_name(),
         user: ctx.creds.account.as_bytes(),
         host: &ctx.creds.host,
         peer: &peer,
         dbr_type,
+        channel: &channel,
     };
     acs::put_with_trap(checked.rule_was_trap(), meta, epics, write).await
 }
@@ -7375,6 +7386,77 @@ ASG(AUDIT) {
         assert_eq!(
             *seen.lock().unwrap(),
             [(b"LS:T.VAL".to_vec(), char), (b"LS:T.VAL$".to_vec(), char)]
+        );
+    }
+
+    /// pvxs's `SecurityLogger` hands the listeners the put's `dbChannel`
+    /// (`ioc/securitylogger.h:46-58`), named as the client opened it, `$`
+    /// included: a put-logger reads the field through it before and after.
+    #[epics_macros_rs::epics_test]
+    async fn native_put_hands_the_listener_the_channel_named_as_opened() {
+        use epics_base_rs::server::access_security::{TrapWriteOp, register_trap_write_listener};
+        use std::sync::Mutex;
+
+        let acf =
+            parse_acf("ASG(AUDIT) {\n RULE(1, READ)\n RULE(1, WRITE, TRAPWRITE)\n}\n").unwrap();
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                r#"record(ao, "TR:NAO") { field(ASG, "AUDIT") }
+                   record(lso, "TR:NLS") { field(SIZV, "64") field(ASG, "AUDIT") }"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.acf().store(Some(Arc::new(acf)));
+        let source = PvDatabaseSource::new(db);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let _handle = register_trap_write_listener(Arc::new(move |msg| {
+            if msg.pv_name.starts_with(b"TR:N") {
+                let read = msg.channel.and_then(|c| c.read()).map(|s| s.value);
+                sink.lock()
+                    .unwrap()
+                    .push((msg.op, msg.pv_name.to_vec(), read));
+            }
+        }));
+        for (name, value) in [
+            ("TR:NAO", pv_double(7.5)),
+            (
+                "TR:NLS.VAL$",
+                PvField::Scalar(ScalarValue::String("new".into())),
+            ),
+        ] {
+            source
+                .put_value_ctx(name, value, make_ctx("lab-pc1", "op", "ca"))
+                .await
+                .expect(name);
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (
+                    TrapWriteOp::BeforeWrite,
+                    b"TR:NAO".to_vec(),
+                    Some(EpicsValue::Double(0.0))
+                ),
+                (
+                    TrapWriteOp::AfterWrite,
+                    b"TR:NAO".to_vec(),
+                    Some(EpicsValue::Double(7.5))
+                ),
+                (
+                    TrapWriteOp::BeforeWrite,
+                    b"TR:NLS.VAL$".to_vec(),
+                    Some(EpicsValue::String("".into()))
+                ),
+                (
+                    TrapWriteOp::AfterWrite,
+                    b"TR:NLS.VAL$".to_vec(),
+                    Some(EpicsValue::String("new".into()))
+                ),
+            ]
         );
     }
 

@@ -11,7 +11,7 @@
 //! the target's own selection for no reason.
 #![cfg(feature = "qsrv-core")]
 
-// RTEMS-EXEC-MODEL-ALLOW(39): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(40): checked - these run and pass in the exec-backend
 // suite.
 
 use std::sync::Arc;
@@ -1712,6 +1712,109 @@ async fn trapped_group_put_emits_per_member_astrapwrite() {
         assert_eq!(pairs[0].2, None);
         assert_eq!(pairs[1].0, TrapWriteOp::AfterWrite);
         assert_eq!(pairs[1].2, Some("ok".to_string()));
+    }
+}
+
+/// pvxs's member `SecurityLogger` gets the member's `dbChannel`, which
+/// `Channel(def.channel)` named as the `+channel` spells it
+/// (`ioc/groupsource.cpp:594-602`). A put-logger reads the field through it
+/// before and after the member write, inside the atomic put's lock as well.
+#[tokio::test]
+async fn trapped_group_put_hands_the_listener_each_member_channel() {
+    use std::sync::Mutex;
+
+    use epics_base_rs::server::access_security::{
+        TrapWriteMessage, TrapWriteOp, register_trap_write_listener,
+    };
+    use epics_bridge_rs::qsrv::{AccessContext, AccessControl, ClientCreds, WriteGrant};
+
+    struct TrapAll;
+    #[async_trait::async_trait]
+    impl AccessControl for TrapAll {
+        async fn write_grant(&self, _channel: &[u8], _creds: &ClientCreds) -> WriteGrant {
+            WriteGrant {
+                allowed: true,
+                rule_was_trap: true,
+            }
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let _handle = register_trap_write_listener(Arc::new(move |msg: &TrapWriteMessage<'_>| {
+        if msg.pv_name.starts_with(b"TR:G") {
+            let read = msg.channel.and_then(|c| c.read()).map(|s| s.value);
+            sink.lock()
+                .unwrap()
+                .push((msg.op, msg.pv_name.to_vec(), read));
+        }
+    }));
+
+    for atomic in [true, false] {
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                r#"record(ao, "TR:GAO") {}
+                   record(stringout, "TR:GSO") { field(VAL, "old") }"#,
+                &std::collections::HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let json = format!(
+            r#"{{ "TEST:grpch": {{
+                "+atomic": {atomic},
+                "num": {{ "+channel": "TR:GAO", "+type": "plain", "+putorder": 0 }},
+                "txt": {{ "+channel": "TR:GSO.VAL$", "+type": "plain", "+putorder": 1 }}
+            }} }}"#
+        );
+        let provider = Arc::new(BridgeProvider::new(db.clone()));
+        provider.load_group_config(&json).expect("load");
+        let def = provider
+            .groups()
+            .get("TEST:grpch")
+            .cloned()
+            .expect("grp registered");
+        let ch = GroupChannel::new(db.clone(), def).with_access(AccessContext::with_identity(
+            Arc::new(TrapAll),
+            "op".into(),
+            "h1".into(),
+        ));
+        let mut put = PvStructure::new("epics:nt/NTGroup:1.0");
+        put.fields
+            .push(("num".into(), PvField::Scalar(ScalarValue::Double(7.5))));
+        put.fields.push((
+            "txt".into(),
+            PvField::Scalar(ScalarValue::String("new".into())),
+        ));
+        ch.put(&put).await.expect("trapped group put");
+
+        assert_eq!(
+            std::mem::take(&mut *seen.lock().unwrap()),
+            vec![
+                (
+                    TrapWriteOp::BeforeWrite,
+                    b"TR:GAO".to_vec(),
+                    Some(EpicsValue::Double(0.0))
+                ),
+                (
+                    TrapWriteOp::AfterWrite,
+                    b"TR:GAO".to_vec(),
+                    Some(EpicsValue::Double(7.5))
+                ),
+                (
+                    TrapWriteOp::BeforeWrite,
+                    b"TR:GSO.VAL$".to_vec(),
+                    Some(EpicsValue::String("old".into()))
+                ),
+                (
+                    TrapWriteOp::AfterWrite,
+                    b"TR:GSO.VAL$".to_vec(),
+                    Some(EpicsValue::String("new".into()))
+                ),
+            ],
+            "atomic={atomic}"
+        );
     }
 }
 

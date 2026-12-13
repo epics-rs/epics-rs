@@ -2075,15 +2075,27 @@ impl GroupChannel {
         puts: &mut epics_base_rs::server::database::HeldPuts<'m, 'h>,
     ) -> BridgeResult<()> {
         use super::channel::ProcessMode;
-        let (record_name, field_name) = member.names();
-        let pv_name = [record_name, b".", field_name.as_bytes()].concat();
+        let (record_name, field) = member.names();
         let field_name = member.put_field();
+        let channel = || {
+            Some(epics_base_rs::server::access_security::TrapWriteChannel {
+                db: PvDatabase::clone(&self.db),
+                target: epics_base_rs::server::database::channel_io::ChannelTarget::RecordField {
+                    record: self.db.get_record(record_name)?,
+                    field: field.into(),
+                },
+                string_view: member.string_view,
+            })
+        };
+        // pvxs's member `dbChannel` is `Channel(def.channel)`, named as the
+        // group's `+channel` spells it (`dbChannel.c:467-472`).
         let meta = super::trap_write::TrapWriteMeta {
-            pv_name: &pv_name,
+            pv_name: &member.def.channel,
             user: self.access.creds.user.as_bytes(),
             host: &self.access.creds.host,
             peer: &self.access.creds.host,
             dbr_type: value.dbr_type() as u16,
+            channel: &channel,
         };
         // Synchronous bracket: after H6 every `_already_locked` callee below
         // is a plain `fn`, so this reaches the end of the atomic PUT's

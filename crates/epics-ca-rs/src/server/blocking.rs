@@ -6094,7 +6094,7 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = events.clone();
         let _handle = register_trap_write_listener(Arc::new(move |msg| {
-            if msg.pv_name == b"BLK:TRAPREF.VAL" {
+            if msg.pv_name == b"BLK:TRAPREF" {
                 sink.lock().unwrap().push((
                     msg.op,
                     msg.status.map(str::to_owned),
@@ -6170,6 +6170,100 @@ mod tests {
             ],
             "every refused put is bracketed, and the log carries the type the \
              client sent plus whatever value the buffer held"
+        );
+    }
+
+    /// rsrv hands the listeners `pciu->dbch` (`camessage.c:1795-1800`): the
+    /// channel named as the client opened it, `$` included, through which a
+    /// put-logger reads the field before the put and again after it.
+    #[test]
+    fn the_put_log_reads_the_channel_named_as_opened() {
+        use epics_base_rs::server::access_security::{TrapWriteOp, register_trap_write_listener};
+        use epics_base_rs::types::EpicsValue;
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let _handle = register_trap_write_listener(Arc::new(move |msg| {
+            if msg.pv_name.starts_with(b"BLK:TRAPCH") {
+                let read = msg.channel.and_then(|c| c.read()).map(|s| s.value);
+                sink.lock()
+                    .unwrap()
+                    .push((msg.op, msg.pv_name.to_vec(), read));
+            }
+        }));
+
+        let db = seed_ao_db("BLK:TRAPCH");
+        block_on_sync(db.add_record(
+            "BLK:TRAPCHSO",
+            Box::new(epics_base_rs::server::records::stringout::StringoutRecord::new("old")),
+        ))
+        .expect("no runtime on test thread")
+        .expect("add_record");
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
+        let addr = server.local_addr().unwrap();
+        let srv = server.clone();
+        let accept = thread::spawn(move || srv.serve());
+
+        let notify = |sid: u32, ioid: u32, dbr_type: u16, count: u32, body: &[u8]| {
+            let mut padded = body.to_vec();
+            padded.resize(body.len().div_ceil(8) * 8, 0);
+            let mut h = CaHeader::new(CA_PROTO_WRITE_NOTIFY);
+            h.data_type = dbr_type;
+            h.cid = sid;
+            h.available = ioid;
+            h.set_payload_size(padded.len(), count, CA_MINOR_VERSION)
+                .expect("modern peer");
+            let mut f = h.to_bytes().to_vec();
+            f.extend_from_slice(&padded);
+            f
+        };
+
+        let (mut c, sid) = connected_client(addr, "BLK:TRAPCH");
+        c.write_all(&notify(
+            sid,
+            1,
+            epics_base_rs::types::DBR_DOUBLE,
+            1,
+            &7.5f64.to_be_bytes(),
+        ))
+        .unwrap();
+        read_until_cmmd(&mut c, CA_PROTO_WRITE_NOTIFY);
+        drop(c);
+
+        let (mut c, sid) = connected_client(addr, "BLK:TRAPCHSO.VAL$");
+        c.write_all(&notify(sid, 2, epics_base_rs::types::DBR_CHAR, 4, b"new\0"))
+            .unwrap();
+        read_until_cmmd(&mut c, CA_PROTO_WRITE_NOTIFY);
+        drop(c);
+
+        server.shutdown();
+        accept.join().unwrap().unwrap();
+
+        let got = events.lock().unwrap().clone();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    TrapWriteOp::BeforeWrite,
+                    b"BLK:TRAPCH".to_vec(),
+                    Some(EpicsValue::Double(0.0))
+                ),
+                (
+                    TrapWriteOp::AfterWrite,
+                    b"BLK:TRAPCH".to_vec(),
+                    Some(EpicsValue::Double(7.5))
+                ),
+                (
+                    TrapWriteOp::BeforeWrite,
+                    b"BLK:TRAPCHSO.VAL$".to_vec(),
+                    Some(EpicsValue::String("old".into()))
+                ),
+                (
+                    TrapWriteOp::AfterWrite,
+                    b"BLK:TRAPCHSO.VAL$".to_vec(),
+                    Some(EpicsValue::String("new".into()))
+                ),
+            ]
         );
     }
 

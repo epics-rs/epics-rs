@@ -41,7 +41,7 @@ impl ChannelTarget {
         }
     }
 
-    /// The name the audit log and the trap-write listeners record: `REC.FIELD`.
+    /// The name the audit log records: `REC.FIELD`.
     pub fn audit_name(&self) -> Vec<u8> {
         match self {
             ChannelTarget::SimplePv(pv) => pv.name.to_vec(),

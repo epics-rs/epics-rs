@@ -5242,13 +5242,12 @@ async fn write_admitted(
     // function) without a deeper refactor.
     let mut trap_guard = trap_listeners_active.then(|| {
         let id = state.identity();
+        let entry = state.channels.get(&sid);
         epics_base_rs::server::access_security::TrapWriteGuard::begin(
             epics_base_rs::server::access_security::TrapWriteFields {
-                pv_name: state
-                    .channels
-                    .get(&sid)
-                    .map(|e| e.target.audit_name())
-                    .unwrap_or_default(),
+                // C passes `pciu->dbch`, whose name is the one the client
+                // opened (`dbChannel.c:467-472`).
+                pv_name: entry.map(|e| e.pv_name.to_vec()).unwrap_or_default(),
                 user: id.username.clone(),
                 host: id.hostname.as_bytes().to_vec(),
                 peer: state.peer.clone(),
@@ -5265,6 +5264,14 @@ async fn write_admitted(
                 // the supersede / teardown tail so listeners can
                 // tell it from a clean completion.
                 cancel_status: "cancel".to_string(),
+                channel: entry.map(|e| epics_base_rs::server::access_security::TrapWriteChannel {
+                    db: PvDatabase::clone(db),
+                    target: e.target.clone(),
+                    string_view: matches!(
+                        e.long_string_mode,
+                        epics_base_rs::server::database::channel_io::LongStringMode::DollarChar { .. }
+                    ),
+                }),
             },
         )
     });
@@ -10623,6 +10630,7 @@ mod put_notify_serialize_tests {
             event_id: next_trap_write_event_id(),
             rule_was_trap: true,
             cancel_status: "cancel".to_string(),
+            channel: None,
         });
         let (completion, settled) = PutNotifyCompletion::new(Some(guard));
         let slot = PutNotifySlot::default();

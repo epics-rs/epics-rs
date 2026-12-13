@@ -17,7 +17,7 @@
 //! the target's own selection for no reason.
 #![cfg(feature = "qsrv-core")]
 
-// RTEMS-EXEC-MODEL-ALLOW(43): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(44): checked - these run and pass in the exec-backend
 // suite.
 
 use std::sync::Arc;
@@ -1183,6 +1183,76 @@ async fn trapped_char_address_put_logs_dbr_char() {
             assert_eq!(e.dbr_type, DbFieldType::Char as u16, "{name}");
         }
     }
+}
+
+/// pvxs's `SecurityLogger` hands the listeners the put's `dbChannel`
+/// (`ioc/securitylogger.h:46-58`), named as the client opened it, `$`
+/// included: a put-logger reads the field through it before and after.
+#[tokio::test]
+async fn trapped_put_hands_the_listener_the_channel_named_as_opened() {
+    let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+        .db_string(
+            r#"record(ao, "TR:CH") {}
+               record(stringout, "TR:CHSO") { field(VAL, "old") }"#,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let _handle = register_trap_write_listener(Arc::new(move |msg: &TrapWriteMessage<'_>| {
+        if msg.pv_name.starts_with(b"TR:CH") {
+            let read = msg.channel.and_then(|c| c.read()).map(|s| s.value);
+            sink.lock()
+                .unwrap()
+                .push((msg.op, msg.pv_name.to_vec(), read));
+        }
+    }));
+    for (name, value) in [
+        ("TR:CH", ScalarValue::Double(7.5)),
+        ("TR:CHSO.VAL$", ScalarValue::String("new".into())),
+    ] {
+        let ch = BridgeChannel::new(db.clone(), name.as_bytes())
+            .await
+            .expect(name)
+            .with_access(AccessContext::with_identity(
+                Arc::new(TrapStub {
+                    rule_was_trap: true,
+                }),
+                "operator".into(),
+                "host.acme".into(),
+            ));
+        let mut put = PvStructure::new("epics:nt/NTScalar:1.0");
+        put.fields.push(("value".into(), PvField::Scalar(value)));
+        ch.put(&put).await.expect(name);
+    }
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (
+                TrapWriteOp::BeforeWrite,
+                b"TR:CH".to_vec(),
+                Some(EpicsValue::Double(0.0))
+            ),
+            (
+                TrapWriteOp::AfterWrite,
+                b"TR:CH".to_vec(),
+                Some(EpicsValue::Double(7.5))
+            ),
+            (
+                TrapWriteOp::BeforeWrite,
+                b"TR:CHSO.VAL$".to_vec(),
+                Some(EpicsValue::String("old".into()))
+            ),
+            (
+                TrapWriteOp::AfterWrite,
+                b"TR:CHSO.VAL$".to_vec(),
+                Some(EpicsValue::String("new".into()))
+            ),
+        ]
+    );
 }
 
 /// A non-trapped PUT (matched rule has no `TRAPWRITE`) dispatches no

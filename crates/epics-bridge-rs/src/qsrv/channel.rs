@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use epics_base_rs::server::access_security::TrapWriteChannel;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::char_view::{ChannelAddr, PvaDollar};
 use epics_base_rs::types::{DbFieldType, DbfLinkClass, EpicsValue, RecordName};
@@ -756,22 +757,34 @@ impl BridgeChannel {
         // `dbr_type` is the channel's final field type
         // (`dbChannelFinalCAType`); `value_str`/`no_elements` are
         // rendered from the value inside the helper.
-        super::trap_write::put_with_trap(grant, self.trap_meta(), epics_val, |value| async move {
-            // The whole `record._options.process`/`block` decision tree —
-            // link-field override included — is the database's
-            // `put_field_from_client`, shared with the native PVA source so
-            // the two servers cannot drift on what `process=false` or
-            // `block=true` means.
-            let field = if char_address {
-                std::borrow::Cow::Owned(format!("{}$", self.field))
-            } else {
-                std::borrow::Cow::Borrowed(self.field.as_str())
-            };
-            self.db
-                .put_field_from_client(&self.record_name, &field, value, opts.process, opts.block)
-                .await
-                .map_err(super::put_status::db_put_refused)
-        })
+        let ch = || self.trap_channel();
+        super::trap_write::put_with_trap(
+            grant,
+            self.trap_meta(&ch),
+            epics_val,
+            |value| async move {
+                // The whole `record._options.process`/`block` decision tree —
+                // link-field override included — is the database's
+                // `put_field_from_client`, shared with the native PVA source so
+                // the two servers cannot drift on what `process=false` or
+                // `block=true` means.
+                let field = if char_address {
+                    std::borrow::Cow::Owned(format!("{}$", self.field))
+                } else {
+                    std::borrow::Cow::Borrowed(self.field.as_str())
+                };
+                self.db
+                    .put_field_from_client(
+                        &self.record_name,
+                        &field,
+                        value,
+                        opts.process,
+                        opts.block,
+                    )
+                    .await
+                    .map_err(super::put_status::db_put_refused)
+            },
+        )
         .await
     }
 }
@@ -794,7 +807,8 @@ impl BridgeChannel {
             .read()
             .client_field_value(&self.field)
             .unwrap_or(EpicsValue::Long(0));
-        super::trap_write::put_with_trap(grant, self.trap_meta(), current, |_| async move {
+        let ch = || self.trap_channel();
+        super::trap_write::put_with_trap(grant, self.trap_meta(&ch), current, |_| async move {
             let done = if post_process {
                 self.db
                     .process_field_from_client(&self.record_name, &self.field, opts.process)
@@ -809,14 +823,30 @@ impl BridgeChannel {
         .await
     }
 
-    fn trap_meta(&self) -> super::trap_write::TrapWriteMeta<'_> {
+    fn trap_meta<'a>(
+        &'a self,
+        channel: &'a (dyn Fn() -> Option<TrapWriteChannel> + Sync),
+    ) -> super::trap_write::TrapWriteMeta<'a> {
         super::trap_write::TrapWriteMeta {
             pv_name: &self.pv_name,
             user: self.access.creds.user.as_bytes(),
             host: &self.access.creds.host,
             peer: &self.access.creds.host,
             dbr_type: self.value_dbf as u16,
+            channel,
         }
+    }
+
+    /// pvxs's put `dbChannel`, which its `SecurityLogger` hands the listeners.
+    fn trap_channel(&self) -> Option<TrapWriteChannel> {
+        Some(TrapWriteChannel {
+            db: PvDatabase::clone(&self.db),
+            target: epics_base_rs::server::database::channel_io::ChannelTarget::RecordField {
+                record: self.db.get_record(&self.record_name)?,
+                field: self.field.as_str().into(),
+            },
+            string_view: self.string_view,
+        })
     }
 }
 

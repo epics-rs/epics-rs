@@ -14,8 +14,19 @@
 //! | `epics-base` | `R7.0.10` |
 
 pub mod client;
+pub mod task;
 
 /// C `caPutLogSuccess` (`caPutLog.h:11`).
 pub const CA_PUT_LOG_SUCCESS: i32 = 0;
 /// C `caPutLogError` (`caPutLog.h:12`).
 pub const CA_PUT_LOG_ERROR: i32 = -1;
+
+/// C `caPutLogNone` (`caPutLog.h:15`): no logging.
+pub const CA_PUT_LOG_NONE: i32 = -1;
+/// C `caPutLogOnChange` (`caPutLog.h:16`): a single put only when it changed
+/// the value.
+pub const CA_PUT_LOG_ON_CHANGE: i32 = 0;
+/// C `caPutLogAll` (`caPutLog.h:17`): every put, bursts squashed.
+pub const CA_PUT_LOG_ALL: i32 = 1;
+/// C `caPutLogAllNoFilter` (`caPutLog.h:18`): every put.
+pub const CA_PUT_LOG_ALL_NO_FILTER: i32 = 2;

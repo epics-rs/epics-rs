@@ -13,3 +13,4 @@ epics-libcom-rs = { workspace = true }
 
 [dev-dependencies]
 fact-budget = { path = "../fact-budget" }
+own-process = { path = "../own-process" }

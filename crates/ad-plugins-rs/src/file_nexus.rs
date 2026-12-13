@@ -705,7 +705,9 @@ impl NxValue {
 /// The data dataset of a frame of `frame` shape (slowest axis first): the
 /// frame itself, contiguous, in Single mode (NDFileNexus.cpp:400-401), and
 /// otherwise one frame on an unlimited leading frame axis that each later
-/// frame extends.
+/// frame extends. C sizes that axis to NumCapture at the open (:402-410),
+/// so a stream stopped early keeps its unwritten frames as zeros; here the
+/// axis holds the frames written.
 fn new_data<T: H5Type>(
     group: &rust_hdf5::H5Group,
     name: &str,

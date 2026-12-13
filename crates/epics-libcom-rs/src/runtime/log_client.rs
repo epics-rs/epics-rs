@@ -78,9 +78,17 @@ enum Lifecycle {
     Stopped,
 }
 
+/// A connection and C's `backlog` on it: how many bytes at the front of
+/// `msg_buf` its socket took that its kernel still held when last counted.
+/// Those are written to no later pass and go again on the next connection.
+struct Connection {
+    sock: Arc<TcpStream>,
+    backlog: usize,
+}
+
 struct LogClientState {
     /// Written only by the restart thread, and never with this state locked.
-    sock: Option<Arc<TcpStream>>,
+    conn: Option<Connection>,
     /// C `nextMsgIndex` bytes of `msgBuf`.
     msg_buf: Vec<u8>,
     connect_count: u32,
@@ -150,7 +158,7 @@ impl LogClient {
             name: addr.to_string(),
             send_order: Mutex::new(()),
             state: Mutex::new(LogClientState {
-                sock: None,
+                conn: None,
                 msg_buf: Vec::with_capacity(MSG_BUF_SIZE),
                 connect_count: 0,
                 lifecycle: Lifecycle::Running,
@@ -202,14 +210,14 @@ impl LogClient {
         &'a self,
         mut state: MutexGuard<'a, LogClientState>,
     ) -> MutexGuard<'a, LogClientState> {
-        if state.sock.is_none() {
+        if state.conn.is_none() {
             return state;
         }
         state.flushes_asked += 1;
         let ticket = state.flushes_asked;
         self.wake.notify_all();
         while state.flushes_done < ticket
-            && state.sock.is_some()
+            && state.conn.is_some()
             && state.lifecycle != Lifecycle::Stopped
         {
             state = match state.exit_deadline {
@@ -226,45 +234,71 @@ impl LogClient {
         state
     }
 
-    /// One pass of C `logClientFlush`, by the restart thread alone: the
-    /// buffer is written with the state unlocked, so a server that stops
-    /// reading holds up only this thread, never a sender or exit.
+    /// One pass of C `logClientFlush` (`logClient.c:221-273`), by the
+    /// restart thread alone: the buffer is written with the state unlocked,
+    /// so a server that stops reading holds up only this thread, never a
+    /// sender or exit. A failed write keeps the whole buffer for the next
+    /// connection, as C does.
     fn flush_pass(&self) {
-        let (asked, sock, bytes) = {
+        let (asked, conn, bytes) = {
             let state = self.state.lock().expect("log client");
             (
                 state.flushes_asked,
-                state.sock.clone(),
+                state
+                    .conn
+                    .as_ref()
+                    .map(|c| (Arc::clone(&c.sock), c.backlog)),
                 state.msg_buf.clone(),
             )
         };
-        let written = match &sock {
-            Some(sock) if !bytes.is_empty() => Some((&**sock).write_all(&bytes)),
-            _ => None,
+        let Some((sock, backlog)) = conn else {
+            self.flush_done(self.state.lock().expect("log client"), asked);
+            return;
         };
-        let mut state = self.state.lock().expect("log client");
-        match written {
-            Some(Ok(())) => {
-                state.msg_buf.drain(..bytes.len());
+        let mut sent = Ok(());
+        if backlog < bytes.len() {
+            sent = (&*sock).write_all(&bytes[backlog..]);
+        }
+        if backlog > 0 && sent.is_ok() {
+            // On Linux a send of no bytes finds a peer that is gone.
+            if let Err(e) = (&*sock).write(&[])
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                )
+            {
+                sent = Err(e);
             }
-            Some(Err(e)) => {
+        }
+        let mut guard = self.state.lock().expect("log client");
+        let state = &mut *guard;
+        let current = state.conn.as_mut().filter(|c| Arc::ptr_eq(&c.sock, &sock));
+        match sent {
+            Err(e) => {
                 if state.lifecycle == Lifecycle::Running {
                     crate::stderr_println!(
                         "log client: lost contact with log server at '{}'\n because \"{e}\"",
                         self.name
                     );
                 }
-                if state
-                    .sock
-                    .as_ref()
-                    .zip(sock.as_ref())
-                    .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
-                {
-                    state.sock = None;
+                if current.is_some() {
+                    state.conn = None;
                 }
             }
-            None => {}
+            Ok(()) => {
+                if let Some(current) = current
+                    && !bytes.is_empty()
+                {
+                    let unsent = socket_unsent_count(&sock).map_or(0, |n| n.min(bytes.len()));
+                    current.backlog = unsent;
+                    state.msg_buf.drain(..bytes.len() - unsent);
+                }
+            }
         }
+        self.flush_done(guard, asked);
+    }
+
+    fn flush_done(&self, mut state: MutexGuard<'_, LogClientState>, asked: u64) {
         state.flushes_done = state.flushes_done.max(asked);
         self.wake.notify_all();
     }
@@ -278,7 +312,10 @@ impl LogClient {
         match sock {
             Ok(sock) => {
                 let _ = sock.set_nodelay(true);
-                state.sock = Some(Arc::new(sock));
+                state.conn = Some(Connection {
+                    sock: Arc::new(sock),
+                    backlog: 0,
+                });
                 state.connect_count += 1;
                 crate::stderr_println!("log client: connected to log server at '{}'", self.name);
             }
@@ -287,9 +324,69 @@ impl LogClient {
                 // (`connFailStatus`), so a log server that is simply not
                 // running does not fill the console every 5 seconds. Silence
                 // here is the same choice made whole.
-                state.sock = None;
+                state.conn = None;
             }
         }
+    }
+}
+
+/// C `epicsSocketUnsentCount` (`osdSockUnsentCount.c`): the bytes `sock`
+/// took that its kernel still holds. `None` where C's returns -1: an error,
+/// or a platform with no way to tell (the default one, RTEMS among them).
+fn socket_unsent_count(sock: &TcpStream) -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd as _;
+        let mut unsent: libc::c_int = 0;
+        // SAFETY: TIOCOUTQ writes one int to a valid pointer.
+        let rc = unsafe { libc::ioctl(sock.as_raw_fd(), libc::TIOCOUTQ, &mut unsent) };
+        (rc == 0).then(|| usize::try_from(unsent).ok()).flatten()
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::fd::AsRawFd as _;
+        let mut unsent: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: SO_NWRITE writes one int, its size in `len`.
+        let rc = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_NWRITE,
+                (&mut unsent as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        (rc == 0).then(|| usize::try_from(unsent).ok()).flatten()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket as _;
+        use windows_sys::Win32::Networking::WinSock::{SIO_TCP_INFO, TCP_INFO_v0, WSAIoctl};
+        let version: u32 = 0;
+        let mut info = TCP_INFO_v0::default();
+        let mut returned: u32 = 0;
+        // SAFETY: the in and out buffers outlive the call and their sizes
+        // are theirs; no overlapped I/O.
+        let rc = unsafe {
+            WSAIoctl(
+                sock.as_raw_socket() as _,
+                SIO_TCP_INFO,
+                (&version as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+                (&mut info as *mut TCP_INFO_v0).cast(),
+                std::mem::size_of::<TCP_INFO_v0>() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        (rc == 0).then_some(info.BytesInFlight as usize)
+    }
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
+    {
+        let _ = sock;
+        None
     }
 }
 
@@ -306,7 +403,7 @@ fn restart_thread(client: Arc<LogClient>) {
             if state.lifecycle != Lifecycle::Running {
                 break;
             }
-            state.sock.is_some()
+            state.conn.is_some()
         };
         if !connected {
             client.connect();
@@ -319,7 +416,7 @@ fn restart_thread(client: Arc<LogClient>) {
     }
     client.flush_pass();
     let mut state = client.state.lock().expect("log client");
-    state.sock = None;
+    state.conn = None;
     state.lifecycle = Lifecycle::Stopped;
     client.wake.notify_all();
 }
@@ -378,8 +475,8 @@ fn exit_all() {
             .wait_timeout_while(state, left, |s| s.lifecycle != Lifecycle::Stopped)
             .expect("log client");
         if state.lifecycle != Lifecycle::Stopped {
-            if let Some(sock) = &state.sock {
-                let _ = sock.shutdown(std::net::Shutdown::Both);
+            if let Some(conn) = &state.conn {
+                let _ = conn.sock.shutdown(std::net::Shutdown::Both);
             }
             crate::stderr_println!(
                 "log client shutdown: timed out stopping reconnect\n thread for '{}' after {:.1} seconds - cleanup aborted",
@@ -524,7 +621,7 @@ impl LogClient {
         let _ = writeln!(
             out,
             "log client: {} log server at '{}'",
-            if state.sock.is_some() {
+            if state.conn.is_some() {
                 "connected to"
             } else {
                 "disconnected from"
@@ -538,7 +635,7 @@ impl LogClient {
             let _ = writeln!(
                 out,
                 "log client: sock {}, connect cycles = {}",
-                if state.sock.is_some() {
+                if state.conn.is_some() {
                     "OK"
                 } else {
                     "INVALID"
@@ -1023,8 +1120,8 @@ mod tests {
                 let peer = accept_within(&server, fact_budget::FACT_BUDGET);
                 let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
                 let fd = loop {
-                    if let Some(sock) = client.state.lock().unwrap().sock.as_ref() {
-                        break sock.as_raw_fd();
+                    if let Some(conn) = client.state.lock().unwrap().conn.as_ref() {
+                        break conn.sock.as_raw_fd();
                     }
                     assert!(std::time::Instant::now() < deadline, "never connected");
                     std::thread::yield_now();
@@ -1148,6 +1245,111 @@ mod tests {
                     std::env::remove_var("EPICS_IOC_LOG_INET");
                     std::env::remove_var("EPICS_IOC_LOG_PORT");
                 }
+            },
+        );
+    }
+
+    /// C keeps what the kernel has yet to deliver (`logClient.c:260-270`):
+    /// lines still in the client's kernel queue when the connection is reset
+    /// go again on the next connection, with what followed them. Only what
+    /// the server's kernel took and its reader never read is gone with the
+    /// reset, in C as here, and that is at most its receive buffer.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial(ioc_log)]
+    fn a_reset_with_lines_in_the_kernel_queue_sends_them_on_the_next_connection() {
+        with_a_process_of_its_own(
+            "runtime::log_client::tests::a_reset_with_lines_in_the_kernel_queue_sends_them_on_the_next_connection",
+            || {
+                use std::os::fd::AsRawFd as _;
+                fn set(fd: i32, opt: libc::c_int, value: &[u8]) {
+                    // SAFETY: a valid socket and an option of `value`'s size.
+                    let rc = unsafe {
+                        libc::setsockopt(
+                            fd,
+                            libc::SOL_SOCKET,
+                            opt,
+                            value.as_ptr().cast(),
+                            value.len() as libc::socklen_t,
+                        )
+                    };
+                    assert_eq!(rc, 0, "setsockopt");
+                }
+                *PREFIX.lock().expect("prefix") = None;
+                let server = TcpListener::bind("127.0.0.1:0").expect("log server");
+                set(server.as_raw_fd(), libc::SO_RCVBUF, &1i32.to_ne_bytes());
+                let client = LogClient::create(server.local_addr().expect("addr"))
+                    .expect("the client must start");
+                let first = accept_within(&server, fact_budget::FACT_BUDGET);
+                let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+                while client.state.lock().unwrap().conn.is_none() {
+                    assert!(std::time::Instant::now() < deadline, "never connected");
+                    std::thread::yield_now();
+                }
+                let mut taken: libc::c_int = 0;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: SO_RCVBUF writes one int, its size in `len`.
+                let rc = unsafe {
+                    libc::getsockopt(
+                        first.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_RCVBUF,
+                        (&mut taken as *mut libc::c_int).cast(),
+                        &mut len,
+                    )
+                };
+                assert_eq!(rc, 0, "getsockopt");
+                let taken = taken as usize;
+
+                let line = |i: usize| format!("put {i:04} {}\n", "x".repeat(1014)).into_bytes();
+                let mut stream = Vec::new();
+                for i in 0..6 {
+                    client.send(&line(i));
+                    stream.extend_from_slice(&line(i));
+                }
+                client.flush();
+                assert!(
+                    stream.len() > taken + line(0).len(),
+                    "a line must be left in the client's kernel queue"
+                );
+
+                let linger = libc::linger {
+                    l_onoff: 1,
+                    l_linger: 0,
+                };
+                // SAFETY: `linger` as the bytes of its own type.
+                let linger = unsafe {
+                    std::slice::from_raw_parts(
+                        (&linger as *const libc::linger).cast::<u8>(),
+                        std::mem::size_of::<libc::linger>(),
+                    )
+                };
+                set(first.as_raw_fd(), libc::SO_LINGER, linger);
+                drop(first);
+                client.send(b"after\n");
+                client.flush();
+                stream.extend_from_slice(b"after\n");
+
+                let mut second = accept_within(&server, fact_budget::FACT_BUDGET);
+                second
+                    .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+                    .expect("read timeout");
+                let mut got = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !got.ends_with(b"after\n") {
+                    let n = second.read(&mut buf).expect("the lines after the reset");
+                    assert!(n > 0, "the client closed before its last line");
+                    got.extend_from_slice(&buf[..n]);
+                }
+                assert!(
+                    stream.ends_with(&got),
+                    "the second connection resumes the stream"
+                );
+                let lost = stream.len() - got.len();
+                assert!(
+                    lost <= taken,
+                    "{lost} bytes lost, more than the {taken} the server's kernel could hold"
+                );
             },
         );
     }

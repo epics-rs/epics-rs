@@ -2331,6 +2331,7 @@ impl GroupChannel {
         by_put_order.sort_by_key(|(m, _)| m.def.put_order.unwrap_or(i64::MIN));
         let mut grants: HashMap<&str, super::provider::WriteGrant> = HashMap::new();
         let mut traps = MemberTraps(Vec::new());
+        let logged = epics_base_rs::server::access_security::has_trap_write_listeners();
         for (m, action) in by_put_order {
             let (record_name, field_name) = m.names();
             // pvxs runs `IOCSource::doPreProcessing` (iocsource.cpp:365-369)
@@ -2346,15 +2347,17 @@ impl GroupChannel {
             // the `Force`/`Inhibit` group routes go through `put_pv`, which
             // does not itself gate DISP.
             super::put_status::check_preconditions(&self.db, record_name, field_name).await?;
-            let field = m.def.field_name.as_str();
-            let grant = self.access.write_grant(&m.pv_name).await;
-            grants.insert(field, grant);
-            if let Some(guard) = self.open_member_trap(m, grant, converted.get(field)) {
-                traps.0.push(MemberTrap {
-                    field: field.to_owned(),
-                    guard,
-                    status: None,
-                });
+            if logged {
+                let field = m.def.field_name.as_str();
+                let grant = self.access.write_grant(&m.pv_name).await;
+                grants.insert(field, grant);
+                if let Some(guard) = self.open_member_trap(m, grant, converted.get(field)) {
+                    traps.0.push(MemberTrap {
+                        field: field.to_owned(),
+                        guard,
+                        status: None,
+                    });
+                }
             }
             if action == MemberPutAction::Write && self.member_targets_link_field(m).await {
                 return Err(super::put_status::links_not_supported(&format!(

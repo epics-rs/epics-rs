@@ -11,7 +11,7 @@
 //! the target's own selection for no reason.
 #![cfg(feature = "qsrv-core")]
 
-// RTEMS-EXEC-MODEL-ALLOW(43): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(44): checked - these run and pass in the exec-backend
 // suite.
 
 use std::sync::Arc;
@@ -1985,6 +1985,60 @@ async fn a_disabled_group_member_refuses_the_put_after_the_brackets_before_it() 
             ),
         ]
     );
+}
+
+/// With no put-log listener there is no trap to open, so a group put asks
+/// for no member's grant beyond the ones its write checks need.
+#[tokio::test]
+async fn an_unlogged_group_put_resolves_only_the_grants_it_checks() {
+    use std::sync::Mutex;
+
+    use epics_bridge_rs::qsrv::{AccessContext, AccessControl, ClientCreds, WriteGrant};
+
+    struct Counting(Arc<Mutex<Vec<Vec<u8>>>>);
+    #[async_trait::async_trait]
+    impl AccessControl for Counting {
+        async fn write_grant(&self, channel: &[u8], _creds: &ClientCreds) -> WriteGrant {
+            self.0.lock().unwrap().push(channel.to_vec());
+            WriteGrant {
+                allowed: true,
+                rule_was_trap: true,
+            }
+        }
+    }
+
+    let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+        .db_string(
+            r#"record(ao, "TR:AGA") {}
+               record(ao, "TR:AGB") {}"#,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let provider = Arc::new(BridgeProvider::new(db.clone()));
+    provider
+        .load_group_config(
+            r#"{ "TEST:grpag": {
+                "a": { "+channel": "TR:AGA", "+type": "plain", "+putorder": 0 },
+                "b": { "+channel": "TR:AGB", "+type": "plain", "+putorder": 1 }
+            } }"#,
+        )
+        .expect("load");
+    let def = provider.groups().get("TEST:grpag").cloned().expect("grp");
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let ch = GroupChannel::new(db.clone(), def).with_access(AccessContext::with_identity(
+        Arc::new(Counting(asked.clone())),
+        "op".into(),
+        "h1".into(),
+    ));
+    let mut put = PvStructure::new("epics:nt/NTGroup:1.0");
+    put.fields
+        .push(("a".into(), PvField::Scalar(ScalarValue::Double(1.5))));
+    ch.put(&put).await.expect("group put");
+
+    assert_eq!(*asked.lock().unwrap(), vec![b"TR:AGA".to_vec()]);
 }
 
 /// A group member on a long string, its `+channel` without `$`, is the

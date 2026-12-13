@@ -368,16 +368,62 @@ pub(crate) fn read_file_base<W: NDFileWriter + ?Sized>(
     )
 }
 
+/// What C's writeFileBase leaves beside WriteStatus and WriteMessage once
+/// its frame is done.
+#[derive(Debug, Default)]
+pub(crate) struct WriteEnd {
+    /// The lines of steps the frame outlived, in the order C prints them: a
+    /// stream rename's failed close (NDPluginFile.cpp:570-572) and a
+    /// DeleteDriverFile `remove` that failed (:376-391).
+    pub lines: Vec<String>,
+    /// C's `status` is not asynSuccess: the frame failed, or a
+    /// DeleteDriverFile `remove` did, which sets neither WriteStatus nor
+    /// WriteMessage.
+    pub failed: bool,
+}
+
+impl WriteEnd {
+    pub(crate) fn failure() -> Self {
+        Self {
+            lines: Vec::new(),
+            failed: true,
+        }
+    }
+}
+
+/// `e` with `lines`, which C printed before it, ahead of its own.
+fn after_lines(mut lines: Vec<String>, e: ADError) -> ADError {
+    if lines.is_empty() {
+        return e;
+    }
+    match e {
+        ADError::Reported {
+            lines: own,
+            message,
+            cause,
+        } => {
+            lines.extend(own);
+            ADError::Reported {
+                lines,
+                message,
+                cause,
+            }
+        }
+        ADError::Aborted(e) => ADError::Aborted(Box::new(after_lines(lines, *e))),
+        e => ADError::Reported {
+            lines,
+            message: e.to_string(),
+            cause: e.unstated(),
+        },
+    }
+}
+
 /// The file I/O half of NDPluginFile's locking. C runs `openFile`,
 /// `writeFile`, `readFile` and `closeFile` with the port lock released and
 /// `fileMutex` held (NDPluginFile.cpp:62-76, :247-251), so a frame callback
 /// can queue while a file is written. `io` is that window; `base` is the
 /// state the port lock guards, and is never reached from inside `io`.
-/// The status C's writeFileBase ends with once its write is done: `Err`
-/// fails it without touching WriteStatus or WriteMessage, with the line C
-/// prints when its DeleteDriverFile `remove` fails (NDPluginFile.cpp:376-391).
-pub(crate) type Deleted = Result<(), Option<String>>;
-
+///
 /// An implementation states its writer to the base with
 /// [`NDPluginFileBase::set_writer`]; a base never told refuses to stream.
 pub trait FileIo {
@@ -875,26 +921,32 @@ impl NDPluginFileBase {
     /// is set, keyed off the `DriverFileName` attribute. C deletes it for
     /// `pArrays[0]` once per successful writeFileBase, in every write mode
     /// (NDPluginFile.cpp:376-391).
-    fn delete_driver_file(&self, array: &NDArray) -> Deleted {
+    fn delete_driver_file(&self, array: &NDArray) -> WriteEnd {
         if !self.delete_driver_file {
-            return Ok(());
+            return WriteEnd::default();
         }
         let Some(attr) = array.attributes.get("DriverFileName") else {
-            return Ok(());
+            return WriteEnd::default();
         };
         // `getValue(NDAttrString, …)` is ND_ERROR for any other type
         // (NDAttribute.cpp:353, :357, :386), so no file is removed.
-        let driver_file = attr.value.as_string_typed().ok_or(None)?;
+        let Some(driver_file) = attr.value.as_string_typed() else {
+            return WriteEnd::failure();
+        };
         if driver_file.is_empty() {
-            return Ok(());
+            return WriteEnd::default();
         }
         // C returns remove()'s -1 as writeFileBase's asynStatus.
-        std::fs::remove_file(driver_file).map_err(|e| {
-            Some(format!(
-                "NDPluginFile::writeFileBase: error deleting file {driver_file}, error={}\n",
-                epics_libcom_rs::runtime::crt_errno::strerror(&e)
-            ))
-        })
+        match std::fs::remove_file(driver_file) {
+            Ok(()) => WriteEnd::default(),
+            Err(e) => WriteEnd {
+                lines: vec![format!(
+                    "NDPluginFile::writeFileBase: error deleting file {driver_file}, error={}\n",
+                    epics_libcom_rs::runtime::crt_errno::strerror(&e)
+                )],
+                failed: true,
+            },
+        }
     }
 
     /// Process an incoming array according to the current file mode, with
@@ -947,7 +999,7 @@ impl NDPluginFileBase {
         lock: &mut impl FileIo,
         array: Arc<NDArray>,
         handed_on: &mut dyn FnMut(&Arc<NDArray>),
-    ) -> (ADResult<()>, Deleted) {
+    ) -> (ADResult<()>, WriteEnd) {
         Self::status(Self::process_array_inner(
             lock,
             array,
@@ -963,7 +1015,7 @@ impl NDPluginFileBase {
         array: Arc<NDArray>,
         handed_on: &mut dyn FnMut(&Arc<NDArray>),
         capturing: bool,
-    ) -> (ADResult<()>, Deleted) {
+    ) -> (ADResult<()>, WriteEnd) {
         Self::status(Self::process_array_inner(
             lock,
             array,
@@ -972,10 +1024,10 @@ impl NDPluginFileBase {
         ))
     }
 
-    fn status(result: ADResult<Deleted>) -> (ADResult<()>, Deleted) {
+    fn status(result: ADResult<WriteEnd>) -> (ADResult<()>, WriteEnd) {
         match result {
-            Ok(deleted) => (Ok(()), deleted),
-            Err(e) => (Err(e), Err(None)),
+            Ok(end) => (Ok(()), end),
+            Err(e) => (Err(e), WriteEnd::failure()),
         }
     }
 
@@ -984,7 +1036,7 @@ impl NDPluginFileBase {
         array: Arc<NDArray>,
         handed_on: &mut dyn FnMut(&Arc<NDArray>),
         from: FrameFrom,
-    ) -> ADResult<Deleted> {
+    ) -> ADResult<WriteEnd> {
         let base = lock.base();
         let num_capture = base.num_capture;
         match base.mode {
@@ -1002,20 +1054,19 @@ impl NDPluginFileBase {
                     base.num_captured = base.capture_buffer.len();
                 }
                 if base.num_captured as i64 >= i64::from(base.num_capture) {
-                    let (flushed, deleted) =
-                        Self::flush_capture_status_io(lock, &array, &mut |step| {
-                            if let FlushStep::Frame {
-                                handed_on: Some(frame),
-                                ..
-                            } = step
-                            {
-                                handed_on(frame);
-                            }
-                        });
+                    let (flushed, end) = Self::flush_capture_status_io(lock, &array, &mut |step| {
+                        if let FlushStep::Frame {
+                            handed_on: Some(frame),
+                            ..
+                        } = step
+                        {
+                            handed_on(frame);
+                        }
+                    });
                     flushed?;
-                    return Ok(deleted);
+                    return Ok(end);
                 }
-                Ok(Ok(()))
+                Ok(WriteEnd::default())
             }
             // C opens, writes and closes a file per frame for a writer that
             // holds one frame (NDPluginFile.cpp:334-361); the open registers
@@ -1026,9 +1077,9 @@ impl NDPluginFileBase {
                 let mode = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
                 Self::write_own_file(lock, mode, &array, handed_on)?;
                 let base = lock.base();
-                let deleted = base.delete_driver_file(&array);
+                let end = base.delete_driver_file(&array);
                 base.count_streamed(capture, from);
-                Ok(deleted)
+                Ok(end)
             }
             NDFileMode::Stream => {
                 // The open and the write share one I/O window, so a close
@@ -1059,40 +1110,55 @@ impl NDPluginFileBase {
                 // C checks the frame after the open, then neither writes it
                 // nor hands it on (NDPluginFile.cpp:333-342).
                 let valid = lock.base().frame_valid(&array);
-                let written = lock.io(|w| {
-                    if let Some(close) = &reclose {
-                        close.run(w)?;
+                let (closed, written) = lock.io(|w| {
+                    // C ignores closeFileBase's status here and its
+                    // openFileBase sets WriteStatus back to OK (:570-572,
+                    // :41-42): the renamed file is opened and written all
+                    // the same, and the close leaves only its lines.
+                    let closed = reclose.as_ref().map_or(Ok(()), |close| close.run(w));
+                    let written = match &opening {
+                        Some(path) => open_stream_file(w, num_capture, path, &array),
+                        None => Ok(()),
                     }
-                    if let Some(path) = &opening {
-                        open_stream_file(w, num_capture, path, &array)?;
-                    }
-                    Ok(valid.is_ok().then(|| {
-                        w.set_num_capture(num_capture);
-                        write_file_base(w, &array)
-                    }))
+                    .map(|()| {
+                        valid.is_ok().then(|| {
+                            w.set_num_capture(num_capture);
+                            write_file_base(w, &array)
+                        })
+                    });
+                    (closed, written)
                 });
                 let current = lock.base().capture_id == capture;
-                let written = match written {
-                    Ok(written) => written,
+                let ended = match written {
                     Err(e) => {
                         if current {
                             lock.base().is_open = false;
                         }
-                        return Err(e);
+                        Err(e)
+                    }
+                    Ok(None) => Err(invalid_frame(valid.err().unwrap_or_default())),
+                    Ok(Some(written)) => {
+                        handed_on(&array);
+                        written.map(|()| {
+                            let base = lock.base();
+                            let end = base.delete_driver_file(&array);
+                            // C counts the frame only if writeFileBase's
+                            // status is clean (NDPluginFile.cpp:775-777), so
+                            // a driver file it cannot delete leaves a written
+                            // frame uncounted; not copied.
+                            base.count_streamed(capture, from);
+                            end
+                        })
                     }
                 };
-                let Some(written) = written else {
-                    return Err(invalid_frame(valid.err().unwrap_or_default()));
-                };
-                handed_on(&array);
-                written?;
-                let base = lock.base();
-                let deleted = base.delete_driver_file(&array);
-                // C counts the frame only if writeFileBase's status is clean
-                // (NDPluginFile.cpp:775-777), so a driver file it cannot delete
-                // leaves a written frame uncounted; not copied.
-                base.count_streamed(capture, from);
-                Ok(deleted)
+                let closed = closed.map_or_else(|e| e.lines().to_vec(), |()| Vec::new());
+                match ended {
+                    Ok(mut end) => {
+                        end.lines.splice(0..0, closed);
+                        Ok(end)
+                    }
+                    Err(e) => Err(after_lines(closed, e)),
+                }
             }
         }
     }
@@ -1161,10 +1227,10 @@ impl NDPluginFileBase {
         lock: &mut impl FileIo,
         out: &NDArray,
         posted: &mut dyn FnMut(FlushStep<'_>),
-    ) -> (ADResult<()>, Deleted) {
+    ) -> (ADResult<()>, WriteEnd) {
         let (result, status_ok) = Self::write_capture(lock, out, posted);
         if !status_ok {
-            return (result, Err(None));
+            return (result, WriteEnd::failure());
         }
         (result, lock.base().delete_driver_file(out))
     }

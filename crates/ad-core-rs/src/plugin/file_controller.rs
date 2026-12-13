@@ -11,7 +11,7 @@ use crate::ndarray_pool::DriverPool;
 
 use super::file_base::{
     FileIo, FlushStep, FrameFrom, FrameStatus, NDFileMode, NDFileWriter, NDPluginFileBase,
-    WriteEnd, read_file_base,
+    WriteEnd, attr_file_number, read_file_base,
 };
 use super::runtime::{
     AttributeView, ParamPost, ParamUpdate, PluginPool, ProcessResult, WriteOutcome, WriteVerdict,
@@ -1042,9 +1042,7 @@ fn start_capture<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
         // (NDPluginFile.cpp:442-445, :478). C asks only of FilePluginFileName,
         // but the first frame renames on FilePluginFileNumber as well.
         let unnamed = c.latest_array.clone().filter(|a| {
-            ["FilePluginFileName", "FilePluginFileNumber"]
-                .iter()
-                .all(|name| a.attributes.get(name).is_none())
+            a.attributes.get("FilePluginFileName").is_none() && attr_file_number(a).is_none()
         });
         if let Some(array) = unnamed {
             let opened = NDPluginFileBase::open_stream_io(&mut PortIo::new(port), &array);
@@ -1616,6 +1614,43 @@ mod tests {
             c.file_base.unposted_attr().file_name.is_none(),
             "numeric FilePluginFileName must not post a FileName param update"
         );
+    }
+
+    /// C attrFileNameSet takes FilePluginFileNumber only as NDAttrInt32
+    /// (NDPluginFile.cpp:607-617): any other number names no file and leaves
+    /// AutoIncrement on.
+    #[test]
+    fn a_file_number_attribute_names_a_file_only_as_int32() {
+        let numbers = [
+            NDAttrValue::Int16(7),
+            NDAttrValue::UInt32(7),
+            NDAttrValue::Int64(7),
+            NDAttrValue::Float64(7.9),
+        ];
+        for value in numbers {
+            let what = format!("{value:?}");
+            let mut c = write_port(0, NDFileMode::Capture as i32);
+            c.file_base.file_name = b"pv".to_vec();
+            c.file_base.file_template = b"%s%s_%d.h5".to_vec();
+            c.file_base.file_number = 3;
+            c.file_base.auto_increment = true;
+            c.file_base.set_num_capture(1);
+            c.auto_save = true;
+            c.latest_array = Some(Arc::new(array(0)));
+            capture_on(&mut c);
+            let mut frame = array(1);
+            frame.attributes.add(NDAttribute::new_static(
+                "FilePluginFileNumber",
+                "",
+                NDAttrSource::Driver,
+                value,
+            ));
+            let r = c.process_array(&Arc::new(frame), &mut ());
+            assert_eq!(c.writer.lock().opened, ["pv_3.h5"], "{what}");
+            assert!(c.file_base.auto_increment, "{what}");
+            let auto = c.params.auto_increment.unwrap();
+            assert_eq!(int_update(&r.param_updates, auto), None, "{what}");
+        }
     }
 
     #[test]
@@ -3287,6 +3322,23 @@ mod tests {
             c.process_array(&named, &mut ());
             assert_eq!(c.writer.lock().opened, [file]);
         }
+
+        // A FilePluginFileNumber that is no NDAttrInt32 names nothing, so
+        // the start opens the file.
+        let mut unnamed = array(1);
+        unnamed.attributes.add(NDAttribute::new_static(
+            "FilePluginFileNumber",
+            "",
+            NDAttrSource::Driver,
+            NDAttrValue::Float64(7.0),
+        ));
+        let mut c = write_port(0, NDFileMode::Stream as i32);
+        c.file_base.file_name = b"pv".to_vec();
+        c.file_base.file_template = b"%s%s_%d.h5".to_vec();
+        c.file_base.set_num_capture(10);
+        c.latest_array = Some(Arc::new(unnamed));
+        capture_on(&mut c);
+        assert_eq!(c.writer.lock().opened, ["pv_0.h5"]);
     }
 
     /// A Capture file is named by the FilePluginFileName/FilePluginFileNumber

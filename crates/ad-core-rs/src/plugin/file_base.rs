@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::attributes::{NDAttribute, NDAttributeList};
+use crate::attributes::{NDAttrValue, NDAttribute, NDAttributeList};
 use crate::driver::ndarray_driver::os_path;
 use crate::error::{ADError, ADResult};
 use crate::finalize::Finalize;
@@ -366,6 +366,19 @@ pub(crate) fn read_file_base<W: NDFileWriter + ?Sized>(
         read,
         close,
     )
+}
+
+/// The number `array`'s FilePluginFileNumber names a file by: C's
+/// attrFileNameSet takes it only as NDAttrInt32 (NDPluginFile.cpp:607-617).
+/// C's Stream attrFileNameCheck reads any number as Int32 and sets
+/// FileNumber from it (:555-565), which attrFileNameSet then leaves alone,
+/// so with AutoIncrement on another number reopens and truncates one file
+/// at every frame; not copied.
+pub(crate) fn attr_file_number(array: &NDArray) -> Option<i32> {
+    match array.attributes.get("FilePluginFileNumber")?.value {
+        NDAttrValue::Int32(number) => Some(number),
+        _ => None,
+    }
 }
 
 /// What C's writeFileBase leaves beside WriteStatus and WriteMessage once
@@ -818,7 +831,8 @@ impl NDPluginFileBase {
 
     /// C attrFileNameSet (NDPluginFile.cpp:581-620): name the next file from
     /// `array`'s FilePluginFileName, if a string, and FilePluginFileNumber,
-    /// which turns AutoIncrement off whether or not it changes the number.
+    /// if an Int32 ([`attr_file_number`]), which turns AutoIncrement off
+    /// whether or not it changes the number.
     pub(crate) fn name_from_attributes(&mut self, array: &NDArray) -> Renamed {
         let mut renamed = Renamed::default();
         if let Some(name) = array
@@ -835,15 +849,10 @@ impl NDPluginFileBase {
                 self.attr_unposted.file_name = true;
             }
         }
-        if let Some(num) = array
-            .attributes
-            .get("FilePluginFileNumber")
-            .and_then(|attr| attr.value.as_i64())
-        {
+        if let Some(num) = attr_file_number(array) {
             if std::mem::take(&mut self.auto_increment) {
                 self.attr_unposted.auto_increment = true;
             }
-            let num = num as i32;
             renamed.file_number = num != self.file_number;
             self.file_number = num;
         }

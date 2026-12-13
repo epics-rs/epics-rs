@@ -306,9 +306,33 @@ impl NexusWriter {
         })
     }
 
-    /// Write `NX_class` as a true HDF5 attribute on the root group.
-    fn apply_root_nx_class(file: &H5File, class_name: &str) {
-        let _ = file.set_attr_string("NX_class", class_name);
+    /// The root's attributes as C's file has them: NXopen's NeXus_version,
+    /// file_name, HDF5_Version and file_time (napi5.c:338-440), then
+    /// openFile's `creator` (NDFileNexus.cpp:69); no NX_class.
+    fn write_root_attrs(file: &H5File, path: &Path) -> ADResult<()> {
+        // C prints the offset as ±hh:mm (NXIformatNeXusTime, napi.c:2012).
+        let mut time = epics_base_rs::server::builtin_devices::timestamp::epics_time_to_strftime(
+            "%Y-%m-%dT%H:%M:%S%z",
+            std::time::SystemTime::now().into(),
+        );
+        if time.len() == "YYYY-MM-DDThh:mm:ss+hhmm".len() {
+            time.insert(time.len() - 2, ':');
+        }
+        let root = file.root_group();
+        for (name, value) in [
+            // ADSupport's NeXus API (napi.h:60).
+            ("NeXus_version", &b"4.4.2"[..]),
+            ("file_name", path.as_os_str().as_encoded_bytes()),
+            // C names the libhdf5 it links; here that library is rust-hdf5.
+            ("HDF5_Version", env!("RUST_HDF5_PIN").as_bytes()),
+            ("file_time", time.as_bytes()),
+            ("creator", b"areaDetector NDFileNexus plugin v0.2"),
+        ] {
+            NxValue::Char(value.to_vec())
+                .write_attr(&mut &root, name)
+                .map_err(|e| ADError::UnsupportedConversion(format!("NeXus root {name}: {e}")))?;
+        }
+        Ok(())
     }
 
     /// Process the NeXus XML template to build the file's group/dataset tree
@@ -739,8 +763,7 @@ impl NDFileWriter for NexusWriter {
             })
             .map_err(|e| ADError::UnsupportedConversion(format!("NeXus create error: {}", e)))?;
 
-        // Root-group NX_class is a true HDF5 attribute.
-        Self::apply_root_nx_class(&h5file, "NXroot");
+        Self::write_root_attrs(&h5file, path)?;
 
         self.dataset = None;
         self.uid_dataset = None;
@@ -1782,6 +1805,50 @@ mod tests {
             [None]
         );
         assert!(h5.dataset("entry/data/unset").is_err());
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The root carries NXopen's attributes and openFile's `creator`, each a
+    /// string as long as its text, and no NX_class (NDFileNexus.cpp:63-69,
+    /// napi5.c:338-440).
+    #[test]
+    fn the_root_carries_c_attributes_and_no_nx_class() {
+        let template = r#"<NXroot><NXentry name="entry"><NXdata name="data">
+              <frames type="pArray"/>
+            </NXdata></NXentry></NXroot>"#;
+        let path = write_one_frame(template, "nexus_root_attrs", vec![]);
+        let root = H5File::open(&path).unwrap().root_group();
+        let mut names = root.attr_names().unwrap();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "HDF5_Version",
+                "NeXus_version",
+                "creator",
+                "file_name",
+                "file_time"
+            ]
+        );
+        let text = |name: &str| {
+            let attr = root.attr(name).unwrap();
+            let value = attr.read_string().unwrap();
+            assert!(
+                matches!(attr.datatype().unwrap(), DatatypeMessage::FixedString { size, .. } if size as usize == value.len()),
+                "{name}"
+            );
+            value
+        };
+        assert_eq!(text("creator"), "areaDetector NDFileNexus plugin v0.2");
+        assert_eq!(text("NeXus_version"), "4.4.2");
+        assert_eq!(text("HDF5_Version"), env!("RUST_HDF5_PIN"));
+        assert_eq!(text("file_name"), path.to_str().unwrap());
+        let time = text("file_time");
+        let (date, offset) = time.split_at(19);
+        assert!(
+            date.as_bytes()[10] == b'T' && offset.len() == 6 && offset.as_bytes()[3] == b':',
+            "{time}"
+        );
         std::fs::remove_file(&path).ok();
     }
 

@@ -138,14 +138,14 @@ fn addr_of(channel: &TrapWriteChannel) -> Option<Addr> {
             Some(Addr {
                 field_type: addr.field_type,
                 no_elements: addr.no_elements as usize,
-                pfield: FieldId::new(Arc::as_ptr(record) as *const () as usize, Arc::clone(field)),
+                pfield: FieldId::record(Arc::clone(record), Arc::clone(field)),
                 chars: addr.char_view && addr.field_type == DbfCode::Char,
             })
         }
         ChannelTarget::SimplePv(pv) => Some(Addr {
             field_type: pv.db_field_type().dbf_code(),
             no_elements: pv.no_elements() as usize,
-            pfield: FieldId::new(Arc::as_ptr(pv) as *const () as usize, Arc::from("")),
+            pfield: FieldId::pv(Arc::clone(pv)),
             chars: false,
         }),
     }
@@ -402,7 +402,7 @@ fn on_trap_write(shared: &Shared, pending: &Pending, msg: &TrapWriteMessage<'_>)
                 ),
                 None => (
                     DbfCode::String,
-                    FieldId::new(0, Arc::from(String::from_utf8_lossy(msg.pv_name).as_ref())),
+                    FieldId::named(Arc::from(String::from_utf8_lossy(msg.pv_name).as_ref())),
                     1,
                 ),
             };
@@ -1103,5 +1103,38 @@ mod tests {
         )
         .await;
         assert_eq!(*seen.lock().unwrap(), 1);
+    }
+
+    /// C's `pfield` (`caPutLogAs.c:146`) is an address no live field gives up;
+    /// a simple PV here can be removed, and the one made after it is not its
+    /// field, wherever the allocator puts it.
+    #[epics_base_rs::epics_test]
+    async fn a_removed_pv_is_not_the_field_of_the_one_made_after_it() {
+        use epics_base_rs::server::pv::ProcessVariable;
+        let db = ioc("").await;
+        let first = {
+            let pv = db
+                .add_simple_pv(ProcessVariable::new("CPL:GONE", EpicsValue::Double(0.0)))
+                .expect("add");
+            let channel = channel_create(&db, b"CPL:GONE", None)
+                .await
+                .expect("channel");
+            let field = addr_of(&TrapWriteChannel::of_db_channel(&db, &channel))
+                .expect("addressed")
+                .pfield;
+            drop(channel);
+            assert!(db.remove_this_simple_pv(&pv));
+            field
+        };
+        let _pv = db
+            .add_simple_pv(ProcessVariable::new("CPL:GONE", EpicsValue::Double(0.0)))
+            .expect("add");
+        let channel = channel_create(&db, b"CPL:GONE", None)
+            .await
+            .expect("channel");
+        let second = addr_of(&TrapWriteChannel::of_db_channel(&db, &channel))
+            .expect("addressed")
+            .pfield;
+        assert_ne!(first, second);
     }
 }

@@ -10,6 +10,8 @@ use epics_base_rs::server::builtin_devices::timestamp::{
     epics_time_to_strftime_bytes, epics_time_to_strftime_in,
 };
 use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::pv::ProcessVariable;
+use epics_base_rs::server::record::RecordCell;
 use epics_base_rs::types::{DbfCode, EpicsValue, WallTime};
 use epics_libcom_rs::cfmt::CFloat;
 use epics_libcom_rs::runtime::log::{ErrlogSevEnum, errlog_sev_printf};
@@ -111,24 +113,68 @@ impl Value {
 
 /// Which field a put went to: C compares `pfield`, the address of the
 /// field's storage (`caPutLogAs.c:146`), so a `$` channel and a plain one on
-/// one field are the same PV to the burst filter.
-#[derive(Clone, Debug)]
+/// one field are the same PV to the burst filter. The owner is held, so its
+/// address is not another's while a put to it is queued.
+#[derive(Clone)]
 pub struct FieldId {
-    owner: usize,
+    owner: FieldOwner,
     field: Arc<str>,
 }
 
+#[derive(Clone)]
+enum FieldOwner {
+    Record(Arc<RecordCell>),
+    Pv(Arc<ProcessVariable>),
+    /// A put with no channel, known by its name alone.
+    Named,
+}
+
 impl FieldId {
-    /// `owner` names the storage the field belongs to: a record cell or a
-    /// simple PV, by address.
-    pub fn new(owner: usize, field: Arc<str>) -> Self {
-        Self { owner, field }
+    pub fn record(record: Arc<RecordCell>, field: Arc<str>) -> Self {
+        Self {
+            owner: FieldOwner::Record(record),
+            field,
+        }
+    }
+
+    pub fn pv(pv: Arc<ProcessVariable>) -> Self {
+        Self {
+            owner: FieldOwner::Pv(pv),
+            field: Arc::from(""),
+        }
+    }
+
+    pub fn named(name: Arc<str>) -> Self {
+        Self {
+            owner: FieldOwner::Named,
+            field: name,
+        }
     }
 }
 
 impl PartialEq for FieldId {
     fn eq(&self, other: &Self) -> bool {
-        self.owner == other.owner && self.field.eq_ignore_ascii_case(&other.field)
+        let owner = match (&self.owner, &other.owner) {
+            (FieldOwner::Record(a), FieldOwner::Record(b)) => Arc::ptr_eq(a, b),
+            (FieldOwner::Pv(a), FieldOwner::Pv(b)) => Arc::ptr_eq(a, b),
+            (FieldOwner::Named, FieldOwner::Named) => true,
+            _ => false,
+        };
+        owner && self.field.eq_ignore_ascii_case(&other.field)
+    }
+}
+
+impl std::fmt::Debug for FieldId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let owner: *const () = match &self.owner {
+            FieldOwner::Record(r) => Arc::as_ptr(r).cast(),
+            FieldOwner::Pv(p) => Arc::as_ptr(p).cast(),
+            FieldOwner::Named => std::ptr::null(),
+        };
+        f.debug_struct("FieldId")
+            .field("owner", &owner)
+            .field("field", &self.field)
+            .finish()
     }
 }
 
@@ -870,7 +916,7 @@ mod tests {
             userid: b"u".to_vec(),
             hostid: b"h".to_vec(),
             pv_name: pv.as_bytes().to_vec(),
-            pfield: FieldId::new(pv.len(), pv.into()),
+            pfield: FieldId::named(pv.into()),
             dbr_type: t,
             old_value: old,
             new_time: WallTime::from_unix(1_700_000_000, 0),

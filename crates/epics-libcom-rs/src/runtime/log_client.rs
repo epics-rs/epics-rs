@@ -474,8 +474,9 @@ impl LogClient {
         self.flush_done(guard, asked);
         if let Some(e) = lost_contact {
             report!(
-                "log client: lost contact with log server at '{}'\n because \"{e}\"",
-                self.name
+                "log client: lost contact with log server at '{}'\n because \"{}\"",
+                self.name,
+                crate::net::sock_err_string(&e)
             );
         }
     }
@@ -537,21 +538,28 @@ impl LogClient {
         }
         // A dead peer is noticed, and with it what its kernel never sent.
         if let Err(e) = crate::runtime::socket::enable_keepalive(&sock) {
-            report!("log client: unable to enable SO_KEEPALIVE\n because '{e}'");
+            report!(
+                "log client: unable to enable SO_KEEPALIVE\n because '{}'",
+                crate::net::sock_err_string(&e)
+            );
         }
         // The client only writes.
         if let Err(e) = sock.shutdown(std::net::Shutdown::Read) {
             report!(
-                "{}:{} shutdown(sock,SHUT_RD) error was '{e}'",
+                "{}:{} shutdown(sock,SHUT_RD) error was '{}'",
                 file!(),
-                line!()
+                line!(),
+                crate::net::sock_err_string(&e)
             );
         }
         // A close waits for what was sent to go, so connections follow one
         // another in order (`logClient.c:388-393`).
         if let Err(e) = crate::runtime::socket::set_linger(&sock, Some(Duration::from_secs(60 * 5)))
         {
-            report!("log client: unable to set SO_LINGER\n because '{e}'");
+            report!(
+                "log client: unable to set SO_LINGER\n because '{}'",
+                crate::net::sock_err_string(&e)
+            );
         }
         let mut state = lock(&self.state);
         state.conn = Some(Connection {
@@ -1854,6 +1862,63 @@ mod tests {
             "log client: failed to connect to server '{refusing}' because 'Connection refused'\n"
         );
         assert_eq!(stderr.matches(&line).count(), 1, "{stderr}");
+    }
+
+    /// C words a socket error with `epicsSocketConvertErrnoToString`, the
+    /// bare `strerror` text (`logClient.c:253-255`): a server that resets
+    /// the connection is reported without the errno Rust appends.
+    #[cfg(all(unix, not(target_os = "rtems")))]
+    #[test]
+    #[serial(ioc_log)]
+    fn a_lost_connection_is_reported_in_cs_words() {
+        use std::os::fd::AsRawFd as _;
+        const TEST: &str = "runtime::log_client::tests::a_lost_connection_is_reported_in_cs_words";
+        const SERVER: &str = "EPICS_RS_LOG_CLIENT_TEST_SERVER";
+        let server = TcpListener::bind("127.0.0.1:0").expect("log server");
+        let addr = server.local_addr().expect("addr");
+        let Some(mut child) = exiting_child(TEST, &[(SERVER, addr.to_string())]) else {
+            let addr = std::env::var(SERVER)
+                .expect("server")
+                .parse()
+                .expect("addr");
+            let client = LogClient::create(addr).expect("the client must start");
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while lock(&client.state).conn.is_none() {
+                assert!(std::time::Instant::now() < deadline, "never connected");
+                std::thread::yield_now();
+            }
+            wait_for_go();
+            while lock(&client.state).conn.is_some() {
+                assert!(std::time::Instant::now() < deadline, "never lost contact");
+                client.send(b"after the reset\n");
+                client.flush();
+            }
+            println!("EXITING");
+            std::process::exit(0);
+        };
+        let peer = accept_within(&server, fact_budget::FACT_BUDGET);
+        let reset = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: a valid socket and a `linger` of its own size.
+        let rc = unsafe {
+            libc::setsockopt(
+                peer.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&reset as *const libc::linger).cast(),
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0, "setsockopt");
+        drop(peer);
+        go(&mut child);
+        let (_, stderr) = timed_exit(child);
+        let head = format!("log client: lost contact with log server at '{addr}'\n because \"");
+        let at = stderr.find(&head).unwrap_or_else(|| panic!("{stderr}"));
+        let why = stderr[at + head.len()..].lines().next().unwrap_or_default();
+        assert!(why.ends_with('"') && !why.contains("os error"), "{why}");
     }
 
     /// C `iocLogInit` keeps no client whose `logClientCreate` failed

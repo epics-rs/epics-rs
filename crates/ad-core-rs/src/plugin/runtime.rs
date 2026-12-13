@@ -87,6 +87,10 @@ enum PluginParamMsg {
 struct ParamChanges {
     tx: tokio::sync::mpsc::UnboundedSender<PluginParamMsg>,
     admission: Arc<crate::plugin::channel::ArrayAdmission>,
+    /// The EnableCallbacks and BlockingCallbacks a producer reads as it hands
+    /// the plugin an array; its MinCallbackTime is the admission's.
+    enabled: Arc<AtomicBool>,
+    blocking: Arc<AtomicBool>,
     seq: u64,
 }
 
@@ -94,10 +98,14 @@ impl ParamChanges {
     fn new(
         tx: tokio::sync::mpsc::UnboundedSender<PluginParamMsg>,
         admission: Arc<crate::plugin::channel::ArrayAdmission>,
+        enabled: Arc<AtomicBool>,
+        blocking: Arc<AtomicBool>,
     ) -> Self {
         Self {
             tx,
             admission,
+            enabled,
+            blocking,
             seq: 0,
         }
     }
@@ -123,7 +131,7 @@ impl ParamChanges {
 /// A port no producer stamps arrays from.
 impl From<tokio::sync::mpsc::UnboundedSender<PluginParamMsg>> for ParamChanges {
     fn from(tx: tokio::sync::mpsc::UnboundedSender<PluginParamMsg>) -> Self {
-        Self::new(tx, Arc::default())
+        Self::new(tx, Arc::default(), Arc::default(), Arc::default())
     }
 }
 
@@ -2878,6 +2886,28 @@ impl PluginPortDriver {
         reason >= self.first_processor_param
     }
 
+    /// Queue a write for the data loop and move the gate a producer reads for
+    /// it, as C's `writeInt32` registers the array interrupt before returning
+    /// (NDPluginDriver.cpp:720-726) and `driverCallback` reads MinCallbackTime
+    /// and BlockingCallbacks from the param library (:411-413). The gate moves
+    /// after the change is numbered, so an array it lets in waits for it.
+    fn change(&mut self, reason: usize, addr: i32, value: ParamChangeValue) {
+        let p = self.plugin_params;
+        let (on, seconds) = (value.as_i32() != 0, value.as_f64());
+        let changes = &mut self.param_changes;
+        changes.change(reason, addr, value);
+        if reason == p.enable_callbacks {
+            if on && !changes.enabled.load(Ordering::Acquire) {
+                self.wiring.reregister(&self.base.port_name);
+            }
+            changes.enabled.store(on, Ordering::Release);
+        } else if reason == p.blocking_callbacks {
+            changes.blocking.store(on, Ordering::Release);
+        } else if reason == p.min_callback_time {
+            changes.admission.set_min_callback_time(seconds);
+        }
+    }
+
     /// What C `NDPluginDriver::writeInt32` leaves for an int32 write, which
     /// the plugin's override (`validate_int32`) then sees. For NumThreads
     /// and QueueSize C stores the written value and lets
@@ -3595,8 +3625,7 @@ impl PortDriver for PluginPortDriver {
                 if !starts {
                     // A write that clamped the other field: the data plane
                     // runs that one too.
-                    self.param_changes
-                        .change(other, 0, ParamChangeValue::Int32(settled));
+                    self.change(other, 0, ParamChangeValue::Int32(settled));
                 }
             }
             // QueueFree = QueueSize (:1024), success or not.
@@ -3614,8 +3643,7 @@ impl PortDriver for PluginPortDriver {
         self.store_side(posts, side, trace)?;
         self.send_published(publish, addressed);
         if !settled {
-            self.param_changes
-                .change(reason, addr, ParamChangeValue::Int32(runs.unwrap_or(value)));
+            self.change(reason, addr, ParamChangeValue::Int32(runs.unwrap_or(value)));
         }
         verdict.into_result()
     }
@@ -3644,8 +3672,7 @@ impl PortDriver for PluginPortDriver {
         self.store_side(posts, side, trace)?;
         self.send_published(publish, addressed);
         if !settled {
-            self.param_changes
-                .change(reason, addr, ParamChangeValue::Float64(value));
+            self.change(reason, addr, ParamChangeValue::Float64(value));
         }
         verdict.into_result()
     }
@@ -3702,7 +3729,7 @@ impl PortDriver for PluginPortDriver {
         self.store_side(WriteEpilogue::Addr.posts(addr, true), side, trace)?;
         self.send_published(publish, addressed);
         if !settled {
-            self.param_changes.change(
+            self.change(
                 reason,
                 addr,
                 ParamChangeValue::Octet(
@@ -3817,8 +3844,9 @@ impl PluginRuntimeHandle {
     /// param change submitted before this call.
     ///
     /// `write_*_blocking` on the port handle returns once the port actor has
-    /// recorded the write and queued it for the data plane; the data thread
-    /// applies it (the EnableCallbacks flip, NDArrayPort/NDArrayAddr rewiring,
+    /// recorded the write, queued it for the data plane and moved the gates
+    /// producers read (EnableCallbacks, BlockingCallbacks, MinCallbackTime);
+    /// the data thread applies it (NDArrayPort/NDArrayAddr rewiring,
     /// processor param updates) asynchronously. This is the fence between the
     /// two planes: it enqueues a barrier behind every already-queued change
     /// and waits for the data thread to acknowledge it — the param channel is
@@ -3985,7 +4013,14 @@ pub fn create_plugin_runtime_with_output<P: NDPluginProcess>(
     // Array channel (data plane). Made first: the port numbers its changes
     // through the same admission the producers stamp arrays from.
     let (array_sender, array_rx) = ndarray_channel(port_name, queue_size.max(1) as usize);
-    let param_changes = ParamChanges::new(param_tx, Arc::clone(array_sender.admission()));
+    let enabled = Arc::new(AtomicBool::new(false));
+    let blocking_mode = Arc::new(AtomicBool::new(blocking_callbacks != 0));
+    let param_changes = ParamChanges::new(
+        param_tx,
+        Arc::clone(array_sender.admission()),
+        Arc::clone(&enabled),
+        Arc::clone(&blocking_mode),
+    );
 
     // Capture plugin type and array data handle before mutable borrow
     let plugin_type_name = processor.plugin_type().to_string();
@@ -4036,10 +4071,6 @@ pub fn create_plugin_runtime_with_output<P: NDPluginProcess>(
 
     // Clone port handle for the data thread to write params back
     let port_handle = port_runtime.port_handle().clone();
-
-    // Shared mode flags
-    let enabled = Arc::new(AtomicBool::new(false));
-    let blocking_mode = Arc::new(AtomicBool::new(blocking_callbacks != 0));
 
     // Shared processor (accessible from data thread)
     let array_outputs: Vec<_> = std::iter::once(output)
@@ -4092,9 +4123,6 @@ pub fn create_plugin_runtime_with_output<P: NDPluginProcess>(
     }));
     let _ = hand_on_cell.set(shared.lock().hand_on());
 
-    let data_enabled = enabled.clone();
-    let data_blocking = blocking_mode.clone();
-
     let mut array_sender = array_sender;
     array_sender.set_mode_flags(enabled, blocking_mode);
     // The data loop owns queue replacement; the handle is weak so it does not
@@ -4121,8 +4149,7 @@ pub fn create_plugin_runtime_with_output<P: NDPluginProcess>(
             data_sender,
             param_rx,
             plugin_params,
-            data_enabled,
-            data_blocking,
+            blocking_callbacks != 0,
             sender_port_name,
             initial_upstream,
             wiring,
@@ -4488,8 +4515,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
     sender: WeakNDArraySender,
     mut param_rx: tokio::sync::mpsc::UnboundedReceiver<PluginParamMsg>,
     plugin_params: PluginBaseParams,
-    enabled: Arc<AtomicBool>,
-    blocking_mode: Arc<AtomicBool>,
+    blocking_callbacks: bool,
     sender_port_name: String,
     initial_upstream: ArraySource,
     wiring: Arc<WiringRegistry>,
@@ -4568,6 +4594,13 @@ fn plugin_data_loop<P: NDPluginProcess>(
         // belongs to the plugin, not to the queue in front of it, so a
         // QueueSize write must not reset the MinCallbackTime clock.
         let admission = Arc::clone(array_rx.admission());
+        // EnableCallbacks, BlockingCallbacks and MinCallbackTime as of the
+        // changes applied so far, which is what C's param library holds when
+        // a ProcessPlugin write runs (NDPluginDriver.cpp:739-746). The gates
+        // producers read are the port's, moved as each write returns.
+        let mut enabled = false;
+        let mut blocking = blocking_callbacks;
+        let mut min_callback_time = 0.0;
 
         loop {
             // Release held barriers once the array queue is empty AND every
@@ -4618,10 +4651,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                         Some(PluginParamMsg::Change(seq, reason, addr, value)) => {
                             if reason == enable_callbacks_reason {
                                 let on = value.as_i32() != 0;
-                                if on && !enabled.load(Ordering::Acquire) {
-                                    wiring.reregister(&sender_port_name);
-                                }
-                                enabled.store(on, Ordering::Release);
+                                enabled = on;
                                 // B6: disabling releases the cached input array
                                 // (C++ writeInt32 NDPluginDriver.cpp:712-722).
                                 if !on {
@@ -4629,7 +4659,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                 }
                             }
                             if reason == blocking_callbacks_reason {
-                                blocking_mode.store(value.as_i32() != 0, Ordering::Release);
+                                blocking = value.as_i32() != 0;
                             }
                             // NDArrayCallbacks gates downstream array delivery
                             // (C++ endProcessCallbacks NDPluginDriver.cpp:
@@ -4638,11 +4668,8 @@ fn plugin_data_loop<P: NDPluginProcess>(
                             if reason == array_callbacks_reason {
                                 shared.lock().array_callbacks.set(value.as_i32() != 0);
                             }
-                            // Handle MinCallbackTime param change
-                            // The gate is on the producer side, where C reads
-                            // MinCallbackTime (`:398`).
                             if reason == min_callback_time_reason {
-                                admission.set_min_callback_time(value.as_f64());
+                                min_callback_time = value.as_f64();
                             }
                             // G7: MaxByteRate change resets the output throttler
                             // (C++ writeFloat64 NDPluginDriver.cpp:788-790).
@@ -4760,7 +4787,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                 // deleteCallbackThreads unregisters the
                                 // plugin and createCallbackThreads registers
                                 // it again (`:1044`, `:1025`).
-                                if enabled.load(Ordering::Acquire) {
+                                if enabled {
                                     wiring.reregister(&sender_port_name);
                                 }
                             }
@@ -4799,7 +4826,6 @@ fn plugin_data_loop<P: NDPluginProcess>(
                             // below. Any value triggers it, 0 included (`:755`).
                             if reason == process_plugin_reason {
                                 let cached = shared.lock().prev_input_array.clone();
-                                let blocking = blocking_mode.load(Ordering::Acquire);
                                 match cached {
                                     Some(array) if !blocking => {
                                         // `try_enqueue` runs both gates before
@@ -4813,7 +4839,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                         if let Some(
                                             PublishOutcome::DroppedQueueFull
                                             | PublishOutcome::DroppedCompressed,
-                                        ) = queue_handle.try_enqueue(array)
+                                        ) = queue_handle.try_enqueue(array, min_callback_time)
                                         {
                                             // The counter the enqueue bumped is
                                             // the plugin's own; only the
@@ -4833,7 +4859,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                         // `blockingCallbacks` (`:385-407` vs
                                         // `:419`), so the same two gates apply
                                         // to the inline arm.
-                                        match admission.classify(&array) {
+                                        match admission.classify_at(&array, min_callback_time) {
                                             Admission::Throttled => {}
                                             Admission::DropCompressed => {
                                                 let out = {
@@ -4966,7 +4992,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                 }
                             }
                             let snapshot = PluginParamSnapshot {
-                                enable_callbacks: enabled.load(Ordering::Acquire),
+                                enable_callbacks: enabled,
                                 reason,
                                 addr,
                                 value,
@@ -5694,7 +5720,7 @@ mod tests {
     }
 
     /// Enable callbacks on a plugin handle (plugins default to disabled) and
-    /// fence until the data thread has actually flipped the enable flag.
+    /// fence until the data thread has applied it.
     fn enable_callbacks(handle: &PluginRuntimeHandle) {
         handle
             .port_runtime()
@@ -13055,6 +13081,98 @@ mod tests {
                 "frame {id} started before the write queued ahead of it applied"
             );
         }
+    }
+
+    /// A write to a gate a producer reads as it hands over an array gates the
+    /// next array once the write has returned: C's `writeInt32` registers the
+    /// array interrupt before it returns (NDPluginDriver.cpp:720-726), and
+    /// `driverCallback` reads MinCallbackTime and BlockingCallbacks from the
+    /// param library the write has set (:411-413). The data loop is parked
+    /// across each write and publish, so it cannot be what moved the gate.
+    #[test]
+    fn a_returned_gate_write_gates_the_next_array() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (parked_tx, parked_rx) = std::sync::mpsc::sync_channel(1);
+        let (seen_tx, seen_rx) = std::sync::mpsc::sync_channel(1);
+        let ids = Arc::new(parking_lot::Mutex::new((0, 0)));
+        let probe = OrderProbe {
+            probe: 0,
+            hold: 0,
+            current: std::sync::atomic::AtomicI32::new(0),
+            parked: parked_tx,
+            release: parking_lot::Mutex::new(release_rx),
+            seen: seen_tx,
+            ids: Arc::clone(&ids),
+        };
+        let (handle, _jh) = create_plugin_runtime(
+            &asyn_rs::asyn_record::claim_port("GATE_PROBE").unwrap(),
+            probe,
+            1_000_000,
+            10,
+            0,
+            "",
+            test_wiring(),
+            DEFAULT_PLUGIN_THREADS,
+        );
+        let port = handle.port_runtime().port_handle();
+        let p = handle.plugin_params;
+        let hold = ids.lock().1;
+        let budget = fact_budget::FACT_BUDGET;
+        let park = || {
+            port.write_int32_blocking(hold, 0, 1).unwrap();
+            parked_rx
+                .recv_timeout(budget)
+                .expect("the data loop parked");
+        };
+        let publish = |id| block(handle.array_sender().publish(make_test_array(id)));
+        let processed = || seen_rx.recv_timeout(budget).expect("the frame processed").0;
+
+        park();
+        port.write_int32_blocking(p.enable_callbacks, 0, 1).unwrap();
+        assert_eq!(
+            publish(1),
+            PublishOutcome::Delivered,
+            "after EnableCallbacks 1"
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(processed(), 1);
+
+        park();
+        port.write_float64_blocking(p.min_callback_time, 0, 1e6)
+            .unwrap();
+        assert_eq!(
+            publish(2),
+            PublishOutcome::Throttled,
+            "after MinCallbackTime"
+        );
+        release_tx.send(()).unwrap();
+        port.write_float64_blocking(p.min_callback_time, 0, 0.0)
+            .unwrap();
+
+        park();
+        port.write_int32_blocking(p.blocking_callbacks, 0, 1)
+            .unwrap();
+        let mut blocking = std::pin::pin!(handle.array_sender().publish(make_test_array(3)));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            blocking.as_mut().poll(&mut cx).is_pending(),
+            "after BlockingCallbacks 1 a publish waits for its frame"
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(block(blocking), PublishOutcome::Delivered);
+        assert_eq!(processed(), 3);
+        port.write_int32_blocking(p.blocking_callbacks, 0, 0)
+            .unwrap();
+
+        park();
+        port.write_int32_blocking(p.enable_callbacks, 0, 0).unwrap();
+        assert_eq!(
+            publish(4),
+            PublishOutcome::Disabled,
+            "after EnableCallbacks 0"
+        );
+        release_tx.send(()).unwrap();
+        params_applied(&handle);
     }
 
     /// Counts the frames it processes and the ticks it runs; a STORM write

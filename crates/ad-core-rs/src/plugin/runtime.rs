@@ -3479,6 +3479,17 @@ impl PortDriver for PluginPortDriver {
         self.asyn_port_driver_report(out, level);
     }
 
+    /// asynNDArrayDriver::writeGenericPointer (asynNDArrayDriver.cpp:606-614)
+    /// succeeds and ignores the array. NDPluginFile::writeNDArray
+    /// (NDPluginFile.cpp:879) never runs in C: asyn calls writeGenericPointer.
+    fn write_generic_pointer(
+        &mut self,
+        _user: &mut AsynUser,
+        _value: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> AsynResult<()> {
+        Ok(())
+    }
+
     fn base_mut(&mut self) -> &mut PortDriverBase {
         &mut self.base
     }
@@ -7241,6 +7252,34 @@ mod tests {
     /// :606-609) and then
     /// `"%s::%s ERROR, status=%d, function=%d, paramName=%s, value=%d, connectedToArrayPort_=%d\n"`
     /// (:766-769), and leaves errorMessage empty.
+    /// A generic-pointer write to a plugin port succeeds and does nothing
+    /// (asynNDArrayDriver.cpp:606-614): no frame, no param change.
+    #[test]
+    fn a_generic_pointer_write_is_accepted_and_ignored() {
+        let wiring = test_wiring();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mut drv, _, _) = PluginPortDriver::new(
+            "GPWRITE",
+            "Passthrough",
+            10,
+            0,
+            &"".into(),
+            tx,
+            PassthroughProcessor,
+            None,
+            1_000_000,
+            wiring,
+            PLUGIN_MAX_THREADS,
+        )
+        .unwrap();
+        let counter = drv.ndarray_params.array_counter;
+        let array: Arc<dyn std::any::Any + Send + Sync> = Arc::new(make_test_array(1));
+        drv.write_generic_pointer(&mut AsynUser::new(drv.ndarray_params.ndarray_data), array)
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(drv.base.get_int32_param(counter, 0).unwrap(), 0);
+    }
+
     #[test]
     fn base_refusals_print_c_lines_and_leave_error_message_empty() {
         let wiring = test_wiring();

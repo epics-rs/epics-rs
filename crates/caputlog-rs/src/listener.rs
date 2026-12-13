@@ -50,9 +50,12 @@ struct Callbacks {
 struct Shared {
     /// `psendCallback`, `pstopCallback`.
     callbacks: Mutex<Callbacks>,
-    /// `pmessage->userPvt` between a put's two calls.
-    pending: Mutex<HashMap<u64, Box<LogData>>>,
 }
+
+/// One registration's `userPvt` between a put's two calls: C keeps one per
+/// listener per put and frees it with the listener (`asTrapWrite.c:86-110`,
+/// :138-150), so it lives in the listener's closure and goes with it.
+type Pending = Mutex<HashMap<u64, Box<LogData>>>;
 
 /// C `caPutLogAs.c`'s statics: the listener and the callbacks it feeds.
 #[derive(Default)]
@@ -90,7 +93,10 @@ impl PutLogAs {
             return CA_PUT_LOG_ERROR;
         }
         let shared = Arc::clone(&self.shared);
-        let handle = register_trap_write_listener(Arc::new(move |msg| on_trap_write(&shared, msg)));
+        let pending = Pending::default();
+        let handle = register_trap_write_listener(Arc::new(move |msg| {
+            on_trap_write(&shared, &pending, msg)
+        }));
         if let Some(old) = lock(&self.listener).replace(handle) {
             lock(&self.displaced).push(old);
         }
@@ -314,7 +320,7 @@ fn sec_past_epoch(t: WallTime) -> u64 {
 }
 
 /// C `caPutLogAs` (`caPutLogAs.c:111-188`).
-fn on_trap_write(shared: &Shared, msg: &TrapWriteMessage<'_>) {
+fn on_trap_write(shared: &Shared, pending: &Pending, msg: &TrapWriteMessage<'_>) {
     if !msg.rule_was_trap {
         return;
     }
@@ -370,10 +376,10 @@ fn on_trap_write(shared: &Shared, msg: &TrapWriteMessage<'_>) {
                     data.old_value.set_string(0, b"Not Accessible");
                 }
             }
-            lock(&shared.pending).insert(msg.event_id, data);
+            lock(pending).insert(msg.event_id, data);
         }
         TrapWriteOp::AfterWrite => {
-            let Some(mut data) = lock(&shared.pending).remove(&msg.event_id) else {
+            let Some(mut data) = lock(pending).remove(&msg.event_id) else {
                 return;
             };
             let snap = read();
@@ -639,6 +645,34 @@ mod tests {
         assert!(!d.is_array);
         // caPutLogTask.c:614-617 quotes every DBR_STRING.
         assert_eq!(line(d), r#"T h u CPL:LSOS new="new" old="old""#);
+    }
+
+    /// A second `caPutLogAsInit` registers another listener and leaves the
+    /// first registered (`caPutLogAs.c:89-95`); each keeps its own `userPvt`
+    /// for a put (`asTrapWrite.c:110-130`), so one put is logged twice.
+    #[epics_base_rs::epics_test]
+    async fn a_second_init_logs_each_put_once_per_listener() {
+        let db = ioc(r#"record(ao, "CPL:TWICE") { field(VAL, "1") }"#).await;
+        let pa = PutLogAs::default();
+        let first = collector(&pa, &db);
+        let seen = collector(&pa, &db);
+        trapped_put(
+            &db,
+            b"CPL:TWICE",
+            "CPL:TWICE",
+            "VAL",
+            b"u",
+            "h",
+            EpicsValue::Double(2.0),
+        )
+        .await;
+        assert!(
+            first.lock().unwrap().is_empty(),
+            "C calls only the last send"
+        );
+        let seen = seen.lock().unwrap();
+        let lines: Vec<_> = seen.iter().map(line).collect();
+        assert_eq!(lines, ["T h u CPL:TWICE new=2 old=1"; 2]);
     }
 
     #[epics_base_rs::epics_test]

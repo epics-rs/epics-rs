@@ -839,14 +839,12 @@ impl BridgeChannel {
 
     /// pvxs's put `dbChannel`, which its `SecurityLogger` hands the listeners.
     fn trap_channel(&self) -> Option<TrapWriteChannel> {
-        Some(TrapWriteChannel {
-            db: PvDatabase::clone(&self.db),
-            target: epics_base_rs::server::database::channel_io::ChannelTarget::RecordField {
-                record: self.db.get_record(&self.record_name)?,
-                field: self.field.as_str().into(),
-            },
-            string_view: self.string_view,
-        })
+        TrapWriteChannel::record_field(
+            PvDatabase::clone(&self.db),
+            self.db.get_record(&self.record_name)?,
+            &self.field,
+            self.string_view,
+        )
     }
 }
 

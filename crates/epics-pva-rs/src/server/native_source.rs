@@ -2714,14 +2714,12 @@ where
     };
     let peer = ctx.peer.to_string();
     let channel = || {
-        Some(acs::TrapWriteChannel {
-            db: db.clone(),
-            target: epics_base_rs::server::database::channel_io::ChannelTarget::RecordField {
-                record: db.get_record(&cn.record)?,
-                field: cn.field.as_str().into(),
-            },
-            string_view: cn.string_view,
-        })
+        acs::TrapWriteChannel::record_field(
+            db.clone(),
+            db.get_record(&cn.record)?,
+            &cn.field,
+            cn.string_view,
+        )
     };
     let meta = acs::TrapWriteMeta {
         pv_name: checked.pv_name(),

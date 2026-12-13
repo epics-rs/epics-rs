@@ -179,7 +179,6 @@ pub(crate) mod tests {
     async fn init_logs_trapped_puts_until_the_exit_proc() {
         use epics_base_rs::server::access_security::put_with_trap;
         use epics_base_rs::server::access_security::{TrapWriteChannel, TrapWriteMeta};
-        use epics_base_rs::server::database::channel_io::ChannelTarget;
         use epics_base_rs::types::EpicsValue;
         use std::io::{BufRead, BufReader};
 
@@ -216,14 +215,7 @@ pub(crate) mod tests {
         pl.task().set_time_fmt(Some("T"));
 
         let channel = || {
-            Some(TrapWriteChannel {
-                db: (*db).clone(),
-                target: ChannelTarget::RecordField {
-                    record: db.get_record("CPL:INIT")?,
-                    field: Arc::from("VAL"),
-                },
-                string_view: false,
-            })
+            TrapWriteChannel::record_field((*db).clone(), db.get_record("CPL:INIT")?, "VAL", false)
         };
         let meta = TrapWriteMeta {
             pv_name: b"CPL:INIT",

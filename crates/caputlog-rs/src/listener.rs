@@ -9,7 +9,7 @@ use epics_base_rs::server::access_security::{
     register_trap_write_listener,
 };
 use epics_base_rs::server::database::PvDatabase;
-use epics_base_rs::server::database::channel_io::ChannelTarget;
+use epics_base_rs::server::database::channel_io::{ChannelTarget, LongStringMode};
 use epics_base_rs::server::snapshot::{EnumInfo, Snapshot};
 use epics_base_rs::types::{DbfCode, EpicsValue, WallTime};
 use epics_libcom_rs::runtime::log::{ErrlogSevEnum, errlog_printf, errlog_sev_printf};
@@ -134,7 +134,7 @@ fn addr_of(channel: &TrapWriteChannel) -> Option<Addr> {
             let mut name = record.name().as_bytes().to_vec();
             name.push(b'.');
             name.extend_from_slice(field.as_bytes());
-            if channel.string_view {
+            if matches!(channel.long_string_mode, LongStringMode::DollarChar { .. }) {
                 name.push(b'$');
             }
             let addr = channel.db.async_handle().name_to_dbaddr(&name, None)?;
@@ -445,14 +445,7 @@ mod tests {
     ) {
         let string_view = opened.ends_with(b"$");
         let channel = || {
-            Some(TrapWriteChannel {
-                db: db.clone(),
-                target: ChannelTarget::RecordField {
-                    record: db.get_record(record)?,
-                    field: Arc::from(field),
-                },
-                string_view,
-            })
+            TrapWriteChannel::record_field(db.clone(), db.get_record(record)?, field, string_view)
         };
         let meta = TrapWriteMeta {
             pv_name: opened,
@@ -618,6 +611,34 @@ mod tests {
         assert_eq!((d.old_log_size, d.old_size), (1, 0));
         let len = text.len() as i64 + 1;
         assert_eq!((d.new_log_size, d.new_size), (len, len));
+    }
+
+    /// Without `$`, `cvt_dbaddr` addresses an lso VAL as one `DBF_STRING`
+    /// (lsoRecord.c:183-185), so the put logs its text as a string does.
+    #[epics_base_rs::epics_test]
+    async fn a_long_string_without_dollar_logs_as_a_string() {
+        let db = ioc(r#"record(lso, "CPL:LSOS") {}"#).await;
+        db.put_record_field_from_ca_no_notify("CPL:LSOS", "VAL", EpicsValue::String("old".into()))
+            .await
+            .expect("put");
+        let pa = PutLogAs::default();
+        let seen = collector(&pa, &db);
+        trapped_put(
+            &db,
+            b"CPL:LSOS",
+            "CPL:LSOS",
+            "VAL",
+            b"u",
+            "h",
+            EpicsValue::String("new".into()),
+        )
+        .await;
+        let seen = seen.lock().unwrap();
+        let [d] = &seen[..] else { panic!("{seen:?}") };
+        assert_eq!(d.dbr_type, DbfCode::String);
+        assert!(!d.is_array);
+        // caPutLogTask.c:614-617 quotes every DBR_STRING.
+        assert_eq!(line(d), r#"T h u CPL:LSOS new="new" old="old""#);
     }
 
     #[epics_base_rs::epics_test]

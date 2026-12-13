@@ -2078,14 +2078,12 @@ impl GroupChannel {
         let (record_name, field) = member.names();
         let field_name = member.put_field();
         let channel = || {
-            Some(epics_base_rs::server::access_security::TrapWriteChannel {
-                db: PvDatabase::clone(&self.db),
-                target: epics_base_rs::server::database::channel_io::ChannelTarget::RecordField {
-                    record: self.db.get_record(record_name)?,
-                    field: field.into(),
-                },
-                string_view: member.string_view,
-            })
+            epics_base_rs::server::access_security::TrapWriteChannel::record_field(
+                PvDatabase::clone(&self.db),
+                self.db.get_record(record_name)?,
+                field,
+                member.string_view,
+            )
         };
         // pvxs's member `dbChannel` is `Channel(def.channel)`, named as the
         // group's `+channel` spells it (`dbChannel.c:467-472`).

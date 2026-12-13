@@ -2208,9 +2208,10 @@ pub struct TrapWriteMessage<'a> {
 pub struct TrapWriteChannel {
     pub db: crate::server::database::PvDatabase,
     pub target: crate::server::database::channel_io::ChannelTarget,
-    /// Opened with `$`: `dbChannelCreate` addresses the field as its
-    /// `DBF_CHAR` image (`dbChannel.c:486-505`).
-    pub string_view: bool,
+    /// How the channel addresses a string field: `$`'s `DBF_CHAR` image,
+    /// or for a long string the one `DBF_STRING` `cvt_dbaddr` makes of it
+    /// (`dbChannel.c:486-505`).
+    pub long_string_mode: crate::server::database::channel_io::LongStringMode,
 }
 
 impl std::fmt::Debug for TrapWriteChannel {
@@ -2220,24 +2221,47 @@ impl std::fmt::Debug for TrapWriteChannel {
                 "target",
                 &String::from_utf8_lossy(&self.target.audit_name()),
             )
-            .field("string_view", &self.string_view)
+            .field("long_string_mode", &self.long_string_mode)
             .finish_non_exhaustive()
     }
 }
 
 impl TrapWriteChannel {
+    /// The channel a server opened on `record`'s `field`, with `$` or not,
+    /// addressed as `dbChannelCreate` addresses it; `None` where that
+    /// refuses the channel.
+    pub fn record_field(
+        db: crate::server::database::PvDatabase,
+        record: std::sync::Arc<crate::server::record::RecordCell>,
+        field: &str,
+        string_view: bool,
+    ) -> Option<Self> {
+        let long_string_mode = crate::server::database::channel_io::record_channel_mode(
+            &db,
+            &record,
+            field,
+            string_view,
+        )?;
+        Some(Self {
+            db,
+            target: crate::server::database::channel_io::ChannelTarget::RecordField {
+                record,
+                field: field.into(),
+            },
+            long_string_mode,
+        })
+    }
+
     /// The field as it stands, with its time stamp: `dbGetField` on the
     /// channel's address, under the record's scan lock. That lock is
     /// recursive, so a writer already holding it may call. `None` where the
     /// channel has no synchronous read (a gateway PV whose read goes
     /// upstream) or the field is gone.
     pub fn read(&self) -> Option<crate::server::snapshot::Snapshot> {
-        use crate::server::database::channel_io::{
-            ChannelTarget, record_field_snapshot_scan_locked,
-        };
+        use crate::server::database::channel_io::{ChannelTarget, record_channel_read};
         match &self.target {
             ChannelTarget::RecordField { record, field } => {
-                record_field_snapshot_scan_locked(&self.db, record, field, self.string_view)
+                record_channel_read(&self.db, record, field, self.long_string_mode)
             }
             ChannelTarget::SimplePv(pv) => pv.read_snapshot_local(),
         }

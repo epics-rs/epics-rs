@@ -359,6 +359,34 @@ pub fn record_field_snapshot_scan_locked(
     db.channel_snapshot_for_field(record, field, string_view)
 }
 
+/// The [`LongStringMode`] `dbChannelCreate` gives a channel on `rec`'s
+/// `field`, opened with `$` or not; `None` where it refuses the channel.
+pub fn record_channel_mode(
+    db: &PvDatabase,
+    rec: &Arc<RecordCell>,
+    field: &str,
+    string_view: bool,
+) -> Option<LongStringMode> {
+    record_channel_shape(db, rec, field, string_view, &FilterChain::new()).map(|(_, _, mode)| mode)
+}
+
+/// `dbGet` of the whole field through a channel addressed in `mode`, under
+/// the record's scan lock: a long-string field read without `$` is the one
+/// `DBF_STRING` `cvt_dbaddr` makes of it, as the CA delivery stage serves it.
+pub fn record_channel_read(
+    db: &PvDatabase,
+    rec: &Arc<RecordCell>,
+    field: &str,
+    mode: LongStringMode,
+) -> Option<crate::server::snapshot::Snapshot> {
+    let string_view = matches!(mode, LongStringMode::DollarChar { .. });
+    let mut snap = record_field_snapshot_scan_locked(db, rec, field, string_view)?;
+    if mode == LongStringMode::NativeString {
+        snap.value = crate::server::database::dbr_delivery::apply_native_long_string(snap.value);
+    }
+    Some(snap)
+}
+
 pub fn get_full_snapshot(
     db: &PvDatabase,
     target: &ChannelTarget,

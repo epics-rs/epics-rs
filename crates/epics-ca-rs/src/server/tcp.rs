@@ -5264,14 +5264,13 @@ async fn write_admitted(
                 // the supersede / teardown tail so listeners can
                 // tell it from a clean completion.
                 cancel_status: "cancel".to_string(),
-                channel: entry.map(|e| epics_base_rs::server::access_security::TrapWriteChannel {
-                    db: PvDatabase::clone(db),
-                    target: e.target.clone(),
-                    string_view: matches!(
-                        e.long_string_mode,
-                        epics_base_rs::server::database::channel_io::LongStringMode::DollarChar { .. }
-                    ),
-                }),
+                channel: entry.map(
+                    |e| epics_base_rs::server::access_security::TrapWriteChannel {
+                        db: PvDatabase::clone(db),
+                        target: e.target.clone(),
+                        long_string_mode: e.long_string_mode,
+                    },
+                ),
             },
         )
     });

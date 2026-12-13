@@ -430,21 +430,18 @@ fn get_config() -> Result<SocketAddr, IocLogError> {
 /// not name a server, or when the reconnection thread cannot be created —
 /// exactly the two paths on which C returns `iocLogError`.
 pub fn ioc_log_init() -> Result<(), IocLogError> {
+    static INIT: Mutex<()> = Mutex::new(());
     if IOC_LOG_DISABLE.load(Ordering::Relaxed) {
         return Ok(());
     }
+    let _init = INIT.lock().unwrap_or_else(|e| e.into_inner());
     if CLIENT.get().is_some() {
         return Ok(());
     }
     let addr = get_config()?;
     let client = LogClient::new(addr);
-    if CLIENT.set(Arc::clone(&client)).is_err() {
-        // Another thread won the race; its client is the one registered.
-        return Ok(());
-    }
-    if client.start().is_err() {
-        return Err(IocLogError::NoServerConfigured);
-    }
+    client.start().map_err(|()| IocLogError::NoRestartThread)?;
+    let _ = CLIENT.set(Arc::clone(&client));
 
     // C `logClientSendMessage` (`iocLog.c:79-84`) reads `iocLogDisable` on
     // every message, not once at init, so `setIocLogDisable 1` silences a
@@ -1100,6 +1097,58 @@ mod tests {
         stalled_servers_hold_the_exit_for_one_shared_deadline(
             "runtime::log_client::tests::stalled_servers_hold_epics_exit_for_one_shared_deadline",
             || crate::runtime::exit::exit(0),
+        );
+    }
+
+    /// C `iocLogInit` keeps no client whose `logClientCreate` failed
+    /// (`iocLog.c:110-115`, `:136-141`), so a later call tries again. A real
+    /// `EAGAIN` from thread creation, under `RLIMIT_NPROC`, which Linux
+    /// counts threads against and root is not held to.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial(ioc_log)]
+    fn an_init_whose_thread_cannot_start_keeps_no_client() {
+        // SAFETY: a plain libc call.
+        assert_ne!(
+            unsafe { libc::geteuid() },
+            0,
+            "must not run as root: root bypasses RLIMIT_NPROC"
+        );
+        with_a_process_of_its_own(
+            "runtime::log_client::tests::an_init_whose_thread_cannot_start_keeps_no_client",
+            || {
+                let server = TcpListener::bind("127.0.0.1:0").expect("log server");
+                let port = server.local_addr().expect("addr").port();
+                unsafe {
+                    std::env::set_var("EPICS_IOC_LOG_INET", "127.0.0.1");
+                    std::env::set_var("EPICS_IOC_LOG_PORT", port.to_string());
+                }
+                set_ioc_log_disable(false);
+                let mut was = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                // SAFETY: plain libc calls on a local struct.
+                assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut was) }, 0);
+                let refuse = libc::rlimit {
+                    rlim_cur: 1,
+                    rlim_max: was.rlim_max,
+                };
+                assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &refuse) }, 0);
+                assert_eq!(ioc_log_init(), Err(IocLogError::NoRestartThread));
+                assert_eq!(
+                    ioc_log_init(),
+                    Err(IocLogError::NoRestartThread),
+                    "a retry must try again, not find a client with no thread"
+                );
+                assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &was) }, 0);
+                assert_eq!(ioc_log_init(), Ok(()));
+                let _peer = accept_within(&server, fact_budget::FACT_BUDGET);
+                unsafe {
+                    std::env::remove_var("EPICS_IOC_LOG_INET");
+                    std::env::remove_var("EPICS_IOC_LOG_PORT");
+                }
+            },
         );
     }
 

@@ -492,7 +492,6 @@ pub struct NDPluginFileBase {
     pub file_template: Vec<u8>,
     pub auto_increment: bool,
     pub temp_suffix: Vec<u8>,
-    pub create_dir: i32,
     pub lazy_open: bool,
     pub delete_driver_file: bool,
     capture_buffer: Vec<Arc<NDArray>>,
@@ -554,7 +553,6 @@ impl NDPluginFileBase {
             file_template: Vec::new(),
             auto_increment: false,
             temp_suffix: Vec::new(),
-            create_dir: 0,
             lazy_open: false,
             delete_driver_file: false,
             capture_buffer: Vec::new(),
@@ -741,17 +739,6 @@ impl NDPluginFileBase {
             self.file_number += 1;
         }
         self.full_file_name.clone()
-    }
-
-    /// Create directory if needed.
-    /// C ADCore behavior: createDir != 0 → create directories.
-    /// Positive or negative values both trigger creation (negative = depth hint in C,
-    /// but in practice create_dir_all handles any depth).
-    pub fn ensure_directory(&self) -> ADResult<()> {
-        if self.create_dir != 0 && !self.file_path.is_empty() {
-            std::fs::create_dir_all(os_path(&self.file_path))?;
-        }
-        Ok(())
     }
 
     /// Open the next file name, under its temp suffix when one is set; the
@@ -2007,13 +1994,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.to_string(), "ERROR, no capture buffer present");
         assert!(!files[0].exists());
-    }
-
-    #[test]
-    fn test_ensure_directory() {
-        let fb = NDPluginFileBase::new();
-        // With create_dir=0 and empty path, should be a no-op
-        fb.ensure_directory().unwrap();
     }
 
     /// D6: a Single-mode write that fails must still close the file it opened,

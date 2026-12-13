@@ -32,7 +32,6 @@ pub struct FileParamIndices {
     pub num_capture: Option<usize>,
     pub capture: Option<usize>,
     pub auto_save: Option<usize>,
-    pub create_dir: Option<usize>,
     pub file_path_exists: Option<usize>,
     pub write_status: Option<usize>,
     pub write_message: Option<usize>,
@@ -48,7 +47,7 @@ pub struct FileParamIndices {
 
 /// Generic file plugin controller that wraps any NDFileWriter with the full
 /// C ADCore NDPluginFile control-plane logic: auto_save, capture, stream,
-/// temp_suffix rename, create_dir, param updates, error reporting.
+/// temp_suffix rename, param updates, error reporting.
 ///
 /// Each file format plugin (TIFF, HDF5, JPEG) creates one of these and
 /// delegates `process_array`, `register_params`, and `on_param_change` to it.
@@ -164,7 +163,6 @@ impl<W: NDFileWriter> FilePluginController<W> {
         self.params.num_capture = base.find_param("NUM_CAPTURE");
         self.params.capture = base.find_param("CAPTURE");
         self.params.auto_save = base.find_param("AUTO_SAVE");
-        self.params.create_dir = base.find_param("CREATE_DIR");
         self.params.file_path_exists = base.find_param("FILE_PATH_EXISTS");
         self.params.write_status = base.find_param("WRITE_STATUS");
         self.params.write_message = base.find_param("WRITE_MESSAGE");
@@ -1052,8 +1050,6 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FileControl<W> for P
             // C keeps the int as written: 0 or less ends a Capture on the first
             // frame here and never ends a Stream (NDPluginFile.cpp:756-781).
             c.file_base.set_num_capture(value);
-        } else if Some(reason) == p.create_dir {
-            c.file_base.create_dir = value;
         } else if Some(reason) == p.lazy_open {
             c.lazy_open = value != 0;
         } else if Some(reason) == p.delete_driver_file {
@@ -1353,9 +1349,6 @@ fn write_single<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
         return (Err(e), Err(None));
     }
     c.record(c.num_captured_set());
-    if let Err(e) = c.file_base.ensure_directory() {
-        return (Err(e), Err(None));
-    }
     NDPluginFileBase::process_array_status_io(&mut PortIo::new(port), array, &mut |a| {
         post.hand_on(a)
     })
@@ -3161,6 +3154,38 @@ mod tests {
             c.process_array(&Arc::new(array(id)), &mut ());
         }
         assert_eq!(c.writer.lock().opened, ["_0.tif", "_1.tif"]);
+    }
+
+    /// C makes FilePath's directories only as FilePath is written, to the
+    /// CreateDirectory depth (asynNDArrayDriver.cpp:123-176, :529-536), so a
+    /// Single write, from WriteFile or AutoSave, makes none.
+    #[test]
+    fn a_single_write_makes_no_directory() {
+        let mut c = write_port(0, NDFileMode::Single as i32);
+        let create_dir = {
+            let mut base = asyn_rs::port::PortDriverBase::new(
+                "F",
+                1,
+                Default::default(),
+                asyn_rs::port::InterfaceMask::NONE,
+                asyn_rs::port::InterfaceMask::NONE,
+            );
+            crate::params::ndarray_driver::NDArrayDriverParams::create(&mut base)
+                .unwrap()
+                .0
+                .create_dir
+        };
+        c.store_int32(create_dir, WriteVerdict::Accept(1).into());
+        let dir = std::env::temp_dir().join(format!("fc-nodir-{}", std::process::id()));
+        c.file_base.file_path = format!("{}/a/b/", dir.display()).into();
+        c.latest_array = Some(Arc::new(array(1)));
+        write_file(&mut c);
+        c.auto_save = true;
+        c.process_array(&Arc::new(array(2)), &mut ());
+        assert_eq!(c.writer.lock().writes, 2);
+        let made = dir.exists();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(!made, "a Single write made {}", dir.display());
     }
 
     /// A Single write refused beside an open stream sets nothing first, so

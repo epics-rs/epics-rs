@@ -277,16 +277,13 @@ impl LogClient {
     /// sending on it; here every platform shuts it, and a thread that does
     /// not stop within C's timeout keeps its socket open.
     fn destroy(&self) {
-        let (listener, sock) = {
+        let listener = {
             let mut state = lock(&self.state);
             if state.lifecycle.runs() {
                 state.lifecycle = Lifecycle::Stopping;
             }
             self.wake.notify_all();
-            (
-                state.listener.take(),
-                state.conn.as_ref().map(|c| Arc::clone(&c.sock)),
-            )
+            state.listener.take()
         };
         // C's `iocLogClientDestroy` (`iocLog.c:91-94`), which runs before the
         // client's own destroy. Not under the lock: the errlog worker calls
@@ -294,11 +291,13 @@ impl LogClient {
         if let Some(listener) = listener {
             crate::runtime::log::errlog_remove_listener(listener);
         }
-        if let Some(sock) = sock {
-            let _ = sock.shutdown(std::net::Shutdown::Write);
-        }
         let begin = Instant::now();
         let mut state = lock(&self.state);
+        // Through the connection, never a copy of its socket: a copy here
+        // could be the last, and its drop the lingering close on this thread.
+        if let Some(conn) = &state.conn {
+            let _ = conn.sock.shutdown(std::net::Shutdown::Write);
+        }
         while state.lifecycle != Lifecycle::Stopped && begin.elapsed() < SHUTDOWN_TIMEOUT {
             state = wait_timeout(&self.wake, state, SHUTDOWN_TIMEOUT / 10);
         }
@@ -1219,6 +1218,114 @@ mod tests {
             .msg_buf
             .resize(MSG_BUF_SIZE, b'x');
         (client, peer)
+    }
+
+    /// The thread of this process in `close(fd)`, read from `/proc` without
+    /// touching `fd`: a probe holding its file could itself run the close.
+    #[cfg(target_os = "linux")]
+    fn closer_of(fd: i32) -> Option<i32> {
+        let line = format!("{} {fd:#x} ", libc::SYS_close);
+        std::fs::read_dir("/proc/self/task")
+            .expect("tasks")
+            .filter_map(|t| {
+                let t = t.ok()?.path();
+                let syscall = std::fs::read_to_string(t.join("syscall")).ok()?;
+                syscall.starts_with(&line).then_some(())?;
+                t.file_name()?.to_str()?.parse().ok()
+            })
+            .next()
+    }
+
+    /// The exit path holds no copy of the socket, so the restart thread,
+    /// which drops the connection when its send fails, runs the lingering
+    /// close, as C's `logClientFlush` does, and never the destroy. Held: the
+    /// restart thread in a send to a server that takes nothing, and the
+    /// destroy removing the listener.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial(ioc_log)]
+    fn a_failed_send_during_the_destroy_closes_on_the_restart_thread() {
+        use std::os::fd::AsRawFd as _;
+        const TEST: &str = "runtime::log_client::tests::a_failed_send_during_the_destroy_closes_on_the_restart_thread";
+        let Some(child) = exiting_child(TEST, &[]) else {
+            let (client, _peer) = stalled_client();
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            let fd = lock(&client.state)
+                .conn
+                .as_ref()
+                .expect("connected")
+                .sock
+                .as_raw_fd();
+            lock(&client.state).listener =
+                Some(crate::runtime::log::errlog_add_listener_bytes(|_| {}));
+            lock(&client.state).flushes.ask();
+            client.wake.notify_all();
+            // The restart thread holds its copy for the send it waits in.
+            while lock(&client.state)
+                .conn
+                .as_ref()
+                .is_some_and(|c| Arc::strong_count(&c.sock) < 2)
+            {
+                assert!(std::time::Instant::now() < deadline, "never sent");
+                std::thread::yield_now();
+            }
+            let (inside, held) = std::sync::mpsc::channel();
+            let (proceed, go_on) = std::sync::mpsc::channel::<()>();
+            let go_on = Mutex::new(go_on);
+            crate::runtime::log::errlog_add_listener_bytes(move |message| {
+                if message.starts_with(b"hold the listeners") {
+                    let _ = inside.send(());
+                    let _ = go_on.lock().unwrap().recv();
+                }
+            });
+            crate::runtime::log::errlog_printf("hold the listeners\n");
+            held.recv_timeout(fact_budget::FACT_BUDGET)
+                .expect("the worker calls the listener");
+            let (tid, destroyer_tid) = std::sync::mpsc::channel();
+            let destroyer = Arc::clone(&client);
+            std::thread::spawn(move || {
+                // SAFETY: no arguments, no memory.
+                let _ = tid.send(unsafe { libc::gettid() });
+                destroyer.destroy();
+            });
+            let destroyer_tid = destroyer_tid.recv().expect("tid");
+            while lock(&client.state).lifecycle.runs() {
+                assert!(std::time::Instant::now() < deadline, "never destroyed");
+                std::thread::yield_now();
+            }
+            // SAFETY: the client's socket, open while the connection holds it.
+            assert_eq!(unsafe { libc::shutdown(fd, libc::SHUT_WR) }, 0);
+            // The restart thread closes it, or stops and leaves it to the destroy.
+            while closer_of(fd).is_none() && lock(&client.state).lifecycle != Lifecycle::Stopped {
+                assert!(std::time::Instant::now() < deadline, "never failed");
+                std::thread::yield_now();
+            }
+            let _ = proceed.send(());
+            let closer = loop {
+                if let Some(closer) = closer_of(fd) {
+                    break closer;
+                }
+                assert!(std::time::Instant::now() < deadline, "never closed");
+                std::thread::yield_now();
+            };
+            println!(
+                "CLOSED ON {}",
+                if closer == destroyer_tid {
+                    "THE DESTROY"
+                } else {
+                    "ANOTHER THREAD"
+                }
+            );
+            // SAFETY: ends the child while a thread lingers in the close.
+            unsafe { libc::_exit(0) };
+        };
+        let out = exit_of(child);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("CLOSED ON ANOTHER THREAD"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     /// A send waiting on its flush holds no lock `show` takes: C's

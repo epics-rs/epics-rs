@@ -1,7 +1,8 @@
 //! Port of the EPICS [caPutLog](https://github.com/epics-modules/caPutLog)
 //! module: every trapped put (an ACF `RULE(..., WRITE, TRAPWRITE)`) is logged
 //! with its old and new value to one or more log servers and, optionally, to
-//! a PV, as a text line or as a JSON object ([`json_log`]).
+//! a PV: as a text line once [`register_caputlog_dbd`] has run, or as a JSON
+//! object once [`register_caputjsonlog_dbd`] has.
 //!
 //! # C reference pins
 //!
@@ -16,6 +17,7 @@
 pub mod client;
 pub mod iocsh;
 pub mod json;
+pub mod json_iocsh;
 pub mod listener;
 pub mod put_log;
 pub mod task;
@@ -24,6 +26,7 @@ use std::sync::atomic::AtomicI32;
 
 pub use iocsh::register_caputlog_dbd;
 pub use json::{JsonLog, json_log};
+pub use json_iocsh::register_caputjsonlog_dbd;
 pub use put_log::{CaPutLog, ca_put_log};
 
 /// C `caPutLogRegisterDone` (`caPutLogAs.c:60`): 0 before any registrar ran,

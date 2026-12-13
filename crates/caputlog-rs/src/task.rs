@@ -10,7 +10,7 @@ use std::thread::JoinHandle;
 use epics_base_rs::server::builtin_devices::timestamp::{
     epics_time_to_strftime_bytes, epics_time_to_strftime_in,
 };
-use epics_base_rs::server::database::{DbNameParts, PvDatabase};
+use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::types::{DbfCode, EpicsValue, WallTime};
 use epics_libcom_rs::cfmt::CFloat;
 use epics_libcom_rs::runtime::log::{ErrlogSevEnum, errlog_sev_printf};
@@ -732,15 +732,14 @@ impl Task {
                 }
                 None
             }
-            Some(name) if db.async_handle().has_pv(&name) => {
-                let parts = DbNameParts::of(&name);
-                let mut field = parts.field_or_val().to_owned();
-                if parts.char_view() {
+            Some(name) if let Some(addr) = db.async_handle().name_to_dbaddr(&name, None) => {
+                let mut field = addr.field;
+                if addr.char_view {
                     field.push('$');
                 }
                 Some(LogPv {
                     db: db.clone(),
-                    record: parts.record.to_vec(),
+                    record: addr.record.as_bytes().to_vec(),
                     field,
                 })
             }
@@ -1200,6 +1199,41 @@ mod tests {
         );
         task.shared.config.store(7, Ordering::Relaxed);
         assert!(task.show_text().starts_with("caPutLog mode: 7 = invalid\n"));
+    }
+
+    /// `dbNameToAddr` resolves a record's field only (`caPutLogTask.c:154-160`),
+    /// so a PV no record holds is refused once, at the start.
+    #[epics_base_rs::epics_test]
+    async fn a_log_pv_no_record_holds_is_refused_at_the_start() {
+        if own_process::rerun_with_env(&[("EPICS_AS_PUT_LOG_PV", Some("CPL:SPV"))]) {
+            return;
+        }
+        use epics_base_rs::server::access_security::parse_acf;
+
+        let errlog = crate::put_log::tests::errlog_lines();
+        let db = PvDatabase::new();
+        db.add_pv("CPL:SPV", EpicsValue::CharArray(vec![0; 64].into()))
+            .await
+            .unwrap();
+        db.acf().store(Some(Arc::new(
+            parse_acf("ASG(DEFAULT) { RULE(1, WRITE, TRAPWRITE) }").unwrap(),
+        )));
+        let clients: &'static Clients = Box::leak(Box::new(Clients::new()));
+        let task = Arc::new(Task::new(clients));
+        let starter = Arc::clone(&task);
+        let db2 = db.clone();
+        let status = std::thread::spawn(move || starter.start(CA_PUT_LOG_ALL, 0.01, &db2))
+            .join()
+            .unwrap();
+        assert_eq!(status, CA_PUT_LOG_SUCCESS);
+        assert!(lock(&task.shared.log_pv).is_none());
+        let stopper = Arc::clone(&task);
+        std::thread::spawn(move || stopper.stop()).join().unwrap();
+        epics_libcom_rs::runtime::log::errlog_flush();
+        assert_eq!(
+            errlog.lock().unwrap().as_str(),
+            "sevr=major caPutLog: PV for CA Put Logging not found, logging to PV disabled\n"
+        );
     }
 
     #[epics_base_rs::epics_test]

@@ -134,6 +134,8 @@ struct LogClientState {
     /// 0 since the last connect.
     conn_fail: i32,
     lifecycle: Lifecycle,
+    /// iocLog's errlog listener on this client; `destroy` removes it.
+    listener: Option<crate::runtime::log::ErrlogListenerId>,
     flushes: Flushes,
 }
 
@@ -226,6 +228,7 @@ impl LogClient {
                 connect_count: 0,
                 conn_fail: 0,
                 lifecycle: Lifecycle::Running,
+                listener: None,
                 flushes: Flushes {
                     asked: 0,
                     done: 0,
@@ -274,14 +277,23 @@ impl LogClient {
     /// sending on it; here every platform shuts it, and a thread that does
     /// not stop within C's timeout keeps its socket open.
     fn destroy(&self) {
-        let sock = {
+        let (listener, sock) = {
             let mut state = lock(&self.state);
             if state.lifecycle.runs() {
                 state.lifecycle = Lifecycle::Stopping;
             }
             self.wake.notify_all();
-            state.conn.as_ref().map(|c| Arc::clone(&c.sock))
+            (
+                state.listener.take(),
+                state.conn.as_ref().map(|c| Arc::clone(&c.sock)),
+            )
         };
+        // C's `iocLogClientDestroy` (`iocLog.c:91-94`), which runs before the
+        // client's own destroy. Not under the lock: the errlog worker calls
+        // the listener holding its listeners lock, and the listener takes it.
+        if let Some(listener) = listener {
+            crate::runtime::log::errlog_remove_listener(listener);
+        }
         if let Some(sock) = sock {
             let _ = sock.shutdown(std::net::Shutdown::Write);
         }
@@ -686,13 +698,13 @@ pub fn ioc_log_init() -> Result<(), IocLogError> {
             sender.send(message);
         }
     });
-    if client.is_live() {
-        // C `iocLogClientDestroy` (`iocLog.c:91-94`, `:112`), registered after
-        // the client's own, so the exit run removes the listener first.
-        crate::runtime::exit::at_exit("iocLogClientDestroy", move || {
-            crate::runtime::log::errlog_remove_listener(listener);
-        });
+    // Handed over under the lock `destroy` marks the client under, so the
+    // destroy removes it whichever of the two comes first.
+    let mut state = lock(&client.state);
+    if state.lifecycle.runs() {
+        state.listener = Some(listener);
     } else {
+        drop(state);
         crate::runtime::log::errlog_remove_listener(listener);
     }
     Ok(())
@@ -1278,6 +1290,75 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).contains("INITIALISED"),
             "{out:?}"
         );
+    }
+
+    /// An exit run that took its list while `iocLogInit` waited to add its
+    /// listener destroys the client after the listener is added, and the
+    /// listener goes with it.
+    #[cfg(all(unix, not(target_os = "rtems")))]
+    #[test]
+    #[serial(ioc_log)]
+    fn an_exit_run_racing_ioc_log_init_removes_its_listener() {
+        const TEST: &str =
+            "runtime::log_client::tests::an_exit_run_racing_ioc_log_init_removes_its_listener";
+        let Some(child) = exiting_child(TEST, &[]) else {
+            let server = TcpListener::bind("127.0.0.1:0").expect("log server");
+            let port = server.local_addr().expect("addr").port();
+            // SAFETY: the child sets its environment before any thread reads it.
+            unsafe {
+                std::env::set_var("EPICS_IOC_LOG_INET", "127.0.0.1");
+                std::env::set_var("EPICS_IOC_LOG_PORT", port.to_string());
+            }
+            set_ioc_log_disable(false);
+            let (inside, held) = std::sync::mpsc::channel();
+            let (proceed, go_on) = std::sync::mpsc::channel::<()>();
+            let go_on = Mutex::new(go_on);
+            crate::runtime::log::errlog_add_listener_bytes(move |message| {
+                if message.starts_with(b"hold the listeners") {
+                    let _ = inside.send(());
+                    let _ = go_on.lock().unwrap().recv();
+                }
+            });
+            let before = crate::runtime::log::errlog_listener_count();
+            crate::runtime::log::errlog_printf("hold the listeners\n");
+            held.recv_timeout(fact_budget::FACT_BUDGET)
+                .expect("the worker calls the listener");
+            let init = std::thread::spawn(ioc_log_init);
+            // `CLIENT` is let go once the client's exit node is registered;
+            // the init then waits on the worker to add its listener.
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while ioc_log_client().is_none() {
+                assert!(std::time::Instant::now() < deadline, "never created");
+                std::thread::yield_now();
+            }
+            let (running, ran) = std::sync::mpsc::channel();
+            let (finish, hold) = std::sync::mpsc::channel::<()>();
+            crate::runtime::exit::at_exit("hold the run", move || {
+                let _ = running.send(());
+                let _ = hold.recv();
+            });
+            let run = std::thread::spawn(crate::runtime::exit::call_at_exits);
+            ran.recv_timeout(fact_budget::FACT_BUDGET)
+                .expect("the run takes its list");
+            proceed.send(()).expect("proceed");
+            init.join().expect("init").expect("the client must start");
+            finish.send(()).expect("finish");
+            run.join().expect("run");
+            println!(
+                "LISTENERS {before} {}",
+                crate::runtime::log::errlog_listener_count()
+            );
+            // SAFETY: ends the child without another exit run.
+            unsafe { libc::_exit(0) };
+        };
+        let out = exit_of(child);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let counts = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("LISTENERS "))
+            .unwrap_or_else(|| panic!("{out:?}"));
+        let (before, after) = counts.split_once(' ').expect("two counts");
+        assert_eq!(after, before, "the destroyed client's listener stayed");
     }
 
     /// iocLog's client, logging to a server of the child's own.

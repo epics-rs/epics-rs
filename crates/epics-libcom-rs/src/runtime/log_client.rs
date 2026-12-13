@@ -49,6 +49,8 @@ impl std::error::Error for IocLogError {}
 const MSG_BUF_SIZE: usize = 0x4000;
 /// C `LOG_RESTART_DELAY` (`logClient.c:60`).
 const RESTART_DELAY: Duration = Duration::from_secs(5);
+/// C `LOG_SERVER_SHUTDOWN_TIMEOUT` (`logClient.c:61`).
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// C `iocLogDisable` (`iocLog.c:26`) — an exported iocsh variable, so it can
 /// be flipped before *or* after `iocLogInit`.
@@ -62,12 +64,20 @@ static PREFIX: Mutex<Option<String>> = Mutex::new(None);
 /// this is set, however many times it is called.
 static CLIENT: OnceLock<Arc<LogClient>> = OnceLock::new();
 
+/// C `shutdown` and `shutdownConfirm` as the one state they encode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lifecycle {
+    Running,
+    ShutdownRequested,
+    Stopped,
+}
+
 struct LogClientState {
     sock: Option<TcpStream>,
     /// C `nextMsgIndex` bytes of `msgBuf`.
     msg_buf: Vec<u8>,
     connect_count: u32,
-    shutdown: bool,
+    lifecycle: Lifecycle,
 }
 
 /// C `logClientId`: one connection to one log server, buffered and kept up
@@ -78,7 +88,8 @@ pub struct LogClient {
     /// C `pClient->name`, the dotted address the diagnostics quote.
     name: String,
     state: Mutex<LogClientState>,
-    /// C `shutdownNotify` — what cuts the restart thread's wait short.
+    /// C `shutdownNotify` and `stateChangeNotify`: every [`Lifecycle`]
+    /// change is announced here, and each waiter names the state it awaits.
     wake: Condvar,
 }
 
@@ -120,12 +131,14 @@ impl LogClient {
                 sock: None,
                 msg_buf: Vec::with_capacity(MSG_BUF_SIZE),
                 connect_count: 0,
-                shutdown: false,
+                lifecycle: Lifecycle::Running,
             }),
             wake: Condvar::new(),
         })
     }
 
+    /// The restart thread, and C's `epicsAtExit(logClientDestroy)`
+    /// (`logClient.c:482`), armed only once there is a thread to stop.
     fn start(self: &Arc<Self>) -> Result<(), ()> {
         let worker = Arc::clone(self);
         crate::runtime::task::spawn_dedicated_thread(
@@ -134,10 +147,48 @@ impl LogClient {
             crate::runtime::task::StackSizeClass::Small,
             move || restart_thread(worker),
         )
-        .map(drop)
         .map_err(|_| {
             crate::stderr_println!("log client: unable to start reconnection thread");
-        })
+        })?;
+        let client = Arc::clone(self);
+        crate::runtime::exit::at_exit(format!("logClient {}", self.name), move || {
+            client.destroy();
+        });
+        Ok(())
+    }
+
+    /// C `logClientDestroy` (`logClient.c:105-166`): stop the restart
+    /// thread, wait up to 30 s for it to confirm, then close.
+    ///
+    /// C closes without flushing, so what was buffered since the restart
+    /// thread's last pass never reaches the server and an IOC's last 5 s of
+    /// puts are lost at exit. This flushes first, with C's shutdown timeout
+    /// as the bound on a server that no longer reads.
+    fn destroy(&self) {
+        let mut state = self.state.lock().expect("log client");
+        if state.lifecycle == Lifecycle::Running {
+            state.lifecycle = Lifecycle::ShutdownRequested;
+        }
+        self.wake.notify_all();
+        let (mut state, _) = self
+            .wake
+            .wait_timeout_while(state, SHUTDOWN_TIMEOUT, |s| {
+                s.lifecycle != Lifecycle::Stopped
+            })
+            .expect("log client");
+        if state.lifecycle != Lifecycle::Stopped {
+            crate::stderr_println!(
+                "log client shutdown: timed out stopping reconnect\n thread for '{}' after {:.1} seconds - cleanup aborted",
+                self.name,
+                SHUTDOWN_TIMEOUT.as_secs_f64()
+            );
+            return;
+        }
+        if let Some(sock) = state.sock.as_ref() {
+            let _ = sock.set_write_timeout(Some(SHUTDOWN_TIMEOUT));
+        }
+        self.flush_locked(&mut state);
+        state.sock = None;
     }
 
     /// C `logClientSend` (`logClient.c:202-221`) — the prefix, then the
@@ -163,10 +214,12 @@ impl LogClient {
                 state.msg_buf.clear();
             }
             Err(e) => {
-                crate::stderr_println!(
-                    "log client: lost contact with log server at '{}'\n because \"{e}\"",
-                    self.name
-                );
+                if state.lifecycle == Lifecycle::Running {
+                    crate::stderr_println!(
+                        "log client: lost contact with log server at '{}'\n because \"{e}\"",
+                        self.name
+                    );
+                }
                 state.sock = None;
             }
         }
@@ -200,13 +253,13 @@ impl LogClient {
 /// wait 5 s, repeat.
 fn restart_thread(client: Arc<LogClient>) {
     loop {
-        let (connected, shutdown) = {
+        let connected = {
             let state = client.state.lock().expect("log client");
-            (state.sock.is_some(), state.shutdown)
+            if state.lifecycle != Lifecycle::Running {
+                break;
+            }
+            state.sock.is_some()
         };
-        if shutdown {
-            return;
-        }
         if !connected {
             client.connect();
         }
@@ -217,8 +270,10 @@ fn restart_thread(client: Arc<LogClient>) {
         let state = client.state.lock().expect("log client");
         let _ = client
             .wake
-            .wait_timeout_while(state, RESTART_DELAY, |s| !s.shutdown);
+            .wait_timeout_while(state, RESTART_DELAY, |s| s.lifecycle == Lifecycle::Running);
     }
+    client.state.lock().expect("log client").lifecycle = Lifecycle::Stopped;
+    client.wake.notify_all();
 }
 
 /// C `getConfig` (`iocLog.c:37-66`) — both variables, both diagnostics.
@@ -624,7 +679,7 @@ mod tests {
                 sock: None,
                 msg_buf: b"rd a\xffb\n".to_vec(),
                 connect_count: 0,
-                shutdown: false,
+                lifecycle: Lifecycle::Running,
             }),
             wake: Condvar::new(),
         };
@@ -636,6 +691,69 @@ mod tests {
               -------------------------\n\
               rd a\xffb\n\
               -------------------------\n"
+        );
+    }
+
+    /// C's `logClientDestroy` closes without flushing (`logClient.c:105-166`),
+    /// dropping what the restart thread had not sent yet. A line sent just
+    /// before exit must reach the server, and the close must follow it.
+    #[test]
+    #[serial(ioc_log)]
+    fn a_line_sent_just_before_exit_reaches_the_server() {
+        with_a_process_of_its_own(
+            "runtime::log_client::tests::a_line_sent_just_before_exit_reaches_the_server",
+            || {
+                let server = TcpListener::bind("127.0.0.1:0").expect("log server");
+                let client = LogClient::create(server.local_addr().expect("addr"))
+                    .expect("the client must start");
+                let mut peer = accept_within(&server, fact_budget::FACT_BUDGET);
+
+                client.send(b"last put\n");
+                crate::runtime::exit::call_at_exits();
+
+                peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+                    .expect("read timeout");
+                let mut got = Vec::new();
+                peer.read_to_end(&mut got)
+                    .expect("the client must have closed at exit");
+                assert_eq!(got, b"last put\n");
+            },
+        );
+    }
+
+    /// The iocLog client is a `logClientCreate` client too, so its errlog
+    /// line sent just before exit reaches the server the same way.
+    #[test]
+    #[serial(ioc_log)]
+    fn an_ioc_log_line_sent_just_before_exit_reaches_the_server() {
+        with_a_process_of_its_own(
+            "runtime::log_client::tests::an_ioc_log_line_sent_just_before_exit_reaches_the_server",
+            || {
+                let server = TcpListener::bind("127.0.0.1:0").expect("log server");
+                let port = server.local_addr().expect("addr").port();
+                unsafe {
+                    std::env::set_var("EPICS_IOC_LOG_INET", "127.0.0.1");
+                    std::env::set_var("EPICS_IOC_LOG_PORT", port.to_string());
+                }
+                set_ioc_log_disable(false);
+                ioc_log_init().expect("the client must start");
+                let mut peer = accept_within(&server, fact_budget::FACT_BUDGET);
+
+                crate::runtime::log::errlog_printf("last message\n");
+                crate::runtime::log::errlog_flush();
+                crate::runtime::exit::call_at_exits();
+
+                peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+                    .expect("read timeout");
+                let mut got = Vec::new();
+                peer.read_to_end(&mut got)
+                    .expect("the client must have closed at exit");
+                assert_eq!(got, b"last message\n");
+                unsafe {
+                    std::env::remove_var("EPICS_IOC_LOG_INET");
+                    std::env::remove_var("EPICS_IOC_LOG_PORT");
+                }
+            },
         );
     }
 

@@ -734,7 +734,7 @@ pub fn ioc_log_prefix(prefix: &str) {
     };
     drop(current);
     if let Some(existing) = refused {
-        println!(
+        crate::epics_println!(
             "{} iocLogPrefix: The prefix was already set to \"{existing}\" and can't be changed.",
             crate::runtime::log::erl_warning()
         );
@@ -1495,6 +1495,36 @@ mod tests {
         let out = exit_of(child);
         assert!(out.status.success(), "the child ended {:?}", out.status);
         read.expect("the client must close as the process ends");
+    }
+
+    /// The refusal is C's `printf`, whose failure is not looked at: a
+    /// closed stdout ends neither the call nor the process.
+    #[cfg(all(unix, not(target_os = "rtems")))]
+    #[test]
+    #[serial(ioc_log)]
+    fn a_refused_prefix_on_a_closed_stdout_does_not_panic() {
+        use std::io::BufRead as _;
+        const TEST: &str =
+            "runtime::log_client::tests::a_refused_prefix_on_a_closed_stdout_does_not_panic";
+        let Some(mut child) = exiting_child(TEST, &[]) else {
+            println!("READY");
+            wait_for_go();
+            ioc_log_prefix("fac=SR ");
+            ioc_log_prefix("fac=BTS ");
+            // SAFETY: ends the child before its harness writes again.
+            unsafe { libc::_exit(0) };
+        };
+        let mut stdout = std::io::BufReader::new(child.stdout.take().expect("stdout"));
+        let mut line = String::new();
+        while line.trim_end() != "READY" {
+            line.clear();
+            let n = stdout.read_line(&mut line).expect("child stdout");
+            assert!(n > 0, "the child ended before it was ready");
+        }
+        drop(stdout);
+        go(&mut child);
+        let out = exit_of(child);
+        assert!(out.status.success(), "{out:?}");
     }
 
     /// C `logClientConnect` (`logClient.c:358-404`): keepalive on, so a dead

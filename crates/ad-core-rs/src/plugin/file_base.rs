@@ -262,6 +262,16 @@ fn write_file_base<W: NDFileWriter + ?Sized>(w: &mut W, array: &Arc<NDArray>) ->
     })
 }
 
+/// C writeFileBase's refusal of a frame isFrameValid rejects
+/// (NDPluginFile.cpp:338-342).
+fn invalid_frame(lines: Vec<String>) -> ADError {
+    ADError::Reported {
+        lines,
+        message: "Invalid frame. Ignoring.".into(),
+        cause: None,
+    }
+}
+
 /// C `closeFileBase` (NDPluginFile.cpp:83-130): the writer's `closeFile`,
 /// then the temp file renamed to its final name when `rename` names both —
 /// whether or not the close succeeded. A failed rename's message replaces the
@@ -483,11 +493,12 @@ pub enum FrameStatus<'a> {
 
 /// What brings a frame to the base: C counts a Stream frame in
 /// processCallbacks (NDPluginFile.cpp:775-779), not in the writeFileBase a
-/// WriteFile runs (:812-813).
+/// WriteFile runs (:812-813), which opens a stream file only for a running
+/// capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameFrom {
     Callback,
-    WriteFile,
+    WriteFile { capturing: bool },
 }
 
 /// File path/name management and capture buffering for file plugins.
@@ -852,17 +863,18 @@ impl NDPluginFileBase {
     }
 
     /// [`process_array_status_io`](Self::process_array_status_io) for the
-    /// frame a Stream WriteFile writes.
+    /// frame a Stream WriteFile writes, `capturing` while a capture runs.
     pub(crate) fn write_file_status_io(
         lock: &mut impl FileIo,
         array: Arc<NDArray>,
         handed_on: &mut dyn FnMut(&Arc<NDArray>),
+        capturing: bool,
     ) -> (ADResult<()>, Deleted) {
         Self::status(Self::process_array_inner(
             lock,
             array,
             handed_on,
-            FrameFrom::WriteFile,
+            FrameFrom::WriteFile { capturing },
         ))
     }
 
@@ -930,6 +942,9 @@ impl NDPluginFileBase {
                 // between them closes the file the write then fails on; not
                 // copied.
                 let capture = lock.base().capture_id;
+                if from == (FrameFrom::WriteFile { capturing: false }) {
+                    lock.base().refuse_unopened_stream(&array)?;
+                }
                 let opening = Self::claim_stream(lock, &array)?;
                 // C checks the frame after the open, then neither writes it
                 // nor hands it on (NDPluginFile.cpp:333-342).
@@ -954,11 +969,7 @@ impl NDPluginFileBase {
                     }
                 };
                 let Some(written) = written else {
-                    return Err(ADError::Reported {
-                        lines: valid.err().unwrap_or_default(),
-                        message: "Invalid frame. Ignoring.".into(),
-                        cause: None,
-                    });
+                    return Err(invalid_frame(valid.err().unwrap_or_default()));
                 };
                 handed_on(&array);
                 written?;
@@ -1302,6 +1313,25 @@ impl NDPluginFileBase {
         if from == FrameFrom::Callback && self.capture_id == capture {
             self.num_captured += 1;
         }
+    }
+
+    /// A Stream WriteFile with no capture running has no file to write to.
+    /// C's non-lazy writeFileBase checks the frame, then writes into none
+    /// and fails at the writer (NDPluginFile.cpp:338-357,
+    /// NDFileHDF5.cpp:1384-1389); the lazy one opens a file nothing closes
+    /// (:333-335), a defect not copied.
+    fn refuse_unopened_stream(&self, array: &NDArray) -> ADResult<()> {
+        if self.is_open {
+            return Ok(());
+        }
+        Err(match self.frame_valid(array) {
+            Err(lines) => invalid_frame(lines),
+            Ok(()) => base_failure(
+                None,
+                "writeFileBase",
+                format!("Error writing file, status={WRITER_ERROR}"),
+            ),
+        })
     }
 
     /// C opens a Single or Capture file, or one to read, through the writer

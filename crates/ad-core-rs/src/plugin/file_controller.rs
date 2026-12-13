@@ -1225,9 +1225,13 @@ fn act_int32<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
             }
             NDFileMode::Stream => {
                 c.record(write_ok(c.params));
-                NDPluginFileBase::write_file_status_io(&mut PortIo::new(port), array, &mut |a| {
-                    post.hand_on(a)
-                })
+                let capturing = c.capture_active;
+                NDPluginFileBase::write_file_status_io(
+                    &mut PortIo::new(port),
+                    array,
+                    &mut |a| post.hand_on(a),
+                    capturing,
+                )
             }
         };
         let c = port.controller();
@@ -3250,6 +3254,56 @@ mod tests {
         assert_eq!(c.writer.lock().writes, 4);
     }
 
+    /// A Stream WriteFile opens a file only for a running capture. With
+    /// none, C's non-lazy writeFileBase finds the frame invalid if no open
+    /// registered one, or else writes into no file and fails at the writer
+    /// (NDPluginFile.cpp:338-357, NDFileHDF5.cpp:1384-1389), and a later
+    /// Single write must not be refused beside a file left open.
+    #[test]
+    fn a_stream_write_file_opens_only_for_a_running_capture() {
+        for lazy in [0, 1] {
+            let mut c = write_port(lazy, NDFileMode::Stream as i32);
+            c.latest_array = Some(Arc::new(array(1)));
+            let out = write_file(&mut c);
+            assert!(matches!(out.verdict, WriteVerdict::Refuse { .. }));
+            assert_eq!(
+                message(&c, &out).as_deref(),
+                Some("Invalid frame. Ignoring."),
+                "lazy {lazy}"
+            );
+            assert_eq!(c.writer.lock().opens, 0, "lazy {lazy}");
+            assert!(!c.file_base.is_open());
+            let mode = c.params.write_mode.unwrap();
+            c.store_int32(mode, WriteVerdict::Accept(0).into());
+            let out = write_file(&mut c);
+            assert!(
+                matches!(out.verdict, WriteVerdict::Accept(0)),
+                "lazy {lazy}"
+            );
+        }
+
+        let mut c = write_port(0, NDFileMode::Stream as i32);
+        c.latest_array = Some(Arc::new(array(1)));
+        c.file_base.set_num_capture(10);
+        capture_on(&mut c);
+        let capture = c.params.capture.unwrap();
+        c.write_int32(capture, 0, WriteVerdict::Accept(0), &mut ());
+        let out = write_file(&mut c);
+        assert!(matches!(out.verdict, WriteVerdict::Refuse { .. }));
+        assert_eq!(
+            message(&c, &out).as_deref(),
+            Some("Error writing file, status=3")
+        );
+        assert_eq!(c.writer.lock().opens, 1);
+
+        let mut c = write_port(1, NDFileMode::Stream as i32);
+        c.latest_array = Some(Arc::new(array(1)));
+        capture_on(&mut c);
+        let out = write_file(&mut c);
+        assert!(matches!(out.verdict, WriteVerdict::Accept(0)));
+        assert!(c.file_base.is_open(), "a lazy capture's WriteFile opens");
+    }
+
     /// A Single write refused beside an open stream sets nothing first, so
     /// the stream's NumCaptured stays its own.
     #[test]
@@ -4695,17 +4749,17 @@ mod tests {
         c.params.write_file = Some(WRITE_FILE);
         c.file_base.set_mode(NDFileMode::Stream);
         c.latest_array = Some(Arc::new(array(0)));
-        c.write_int32(WRITE_FILE, 1, WriteVerdict::Accept(1), &mut ());
+        c.write_int32(CAPTURE, 1, WriteVerdict::Accept(1), &mut ());
         assert!(c.file_base.is_open());
         c.file_base.set_mode(NDFileMode::Capture);
 
         c.write_int32(CAPTURE, 0, WriteVerdict::Accept(0), &mut ());
-        assert_eq!(*log.lock(), ["open", "write"]);
+        assert_eq!(*log.lock(), ["open"]);
         assert!(c.file_base.is_open());
 
         let close = with_i32_attr(array(1), "FilePluginClose", 1);
         c.process_array(&Arc::new(close), &mut ());
-        assert_eq!(*log.lock(), ["open", "write", "close"]);
+        assert_eq!(*log.lock(), ["open", "close"]);
         assert!(!c.file_base.is_open());
     }
 

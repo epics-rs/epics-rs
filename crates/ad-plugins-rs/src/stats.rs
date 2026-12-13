@@ -11,7 +11,8 @@ use std::sync::Arc;
 #[cfg(feature = "parallel")]
 use crate::par_util;
 
-use ad_core_rs::ndarray::{NDArray, NDDataBuffer, NDDataView};
+use ad_core_rs::color::NDColorMode;
+use ad_core_rs::ndarray::{NDArray, NDArrayInfo, NDDataBuffer, NDDataView};
 use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::runtime::{
     ArraySource, NDPluginProcess, ParamUpdate, PluginParamSnapshot, PluginRuntimeHandle,
@@ -147,22 +148,19 @@ pub struct ProfileResult {
 /// per-pixel average background is subtracted: `net = total - bgd_avg *
 /// num_elements`, where `bgd_avg = bgd_counts / bgd_pixels`. This works for
 /// any dimensionality (1-D, 2-D, 3-D+). When `bgd_width == 0`, `net = total`.
-pub fn compute_stats(
-    data: &NDDataBuffer,
-    dims: &[ad_core_rs::ndarray::NDDimension],
-    bgd_width: usize,
-) -> StatsResult {
-    match data.view() {
-        NDDataView::I8(v) => stats_of(v, dims, bgd_width),
-        NDDataView::U8(v) => stats_of(v, dims, bgd_width),
-        NDDataView::I16(v) => stats_of(v, dims, bgd_width),
-        NDDataView::U16(v) => stats_of(v, dims, bgd_width),
-        NDDataView::I32(v) => stats_of(v, dims, bgd_width),
-        NDDataView::U32(v) => stats_of(v, dims, bgd_width),
-        NDDataView::I64(v) => stats_of(v, dims, bgd_width),
-        NDDataView::U64(v) => stats_of(v, dims, bgd_width),
-        NDDataView::F32(v) => stats_of(v, dims, bgd_width),
-        NDDataView::F64(v) => stats_of(v, dims, bgd_width),
+pub fn compute_stats(array: &NDArray, bgd_width: usize) -> StatsResult {
+    let (dims, info) = (&array.dims[..], &array.info());
+    match array.data().view() {
+        NDDataView::I8(v) => stats_of(v, dims, info, bgd_width),
+        NDDataView::U8(v) => stats_of(v, dims, info, bgd_width),
+        NDDataView::I16(v) => stats_of(v, dims, info, bgd_width),
+        NDDataView::U16(v) => stats_of(v, dims, info, bgd_width),
+        NDDataView::I32(v) => stats_of(v, dims, info, bgd_width),
+        NDDataView::U32(v) => stats_of(v, dims, info, bgd_width),
+        NDDataView::I64(v) => stats_of(v, dims, info, bgd_width),
+        NDDataView::U64(v) => stats_of(v, dims, info, bgd_width),
+        NDDataView::F32(v) => stats_of(v, dims, info, bgd_width),
+        NDDataView::F64(v) => stats_of(v, dims, info, bgd_width),
     }
 }
 
@@ -193,9 +191,12 @@ pub(crate) trait StatsElem: Copy + PartialOrd + 'static {
     fn lower(cur: Self, e: Self) -> Self;
     fn upper(cur: Self, e: Self) -> Self;
     /// The two reductions, as this type runs them: the lane loops below, or,
-    /// with the `simd` feature, `simd_kernels`.
-    fn range(v: &[Self]) -> Range<Self> {
-        range_pass(v)
+    /// with the `simd` feature, `simd_kernels`. `seed` is the first element
+    /// of the region `v` is part of, where C starts its extremes: a slice
+    /// cut from the middle of a frame or ROI starts from it too, so a NaN
+    /// opening the slice does not hide the slice's other values.
+    fn range(v: &[Self], seed: Self) -> Range<Self> {
+        range_pass(v, seed)
     }
     fn variance(v: &[Self], mean: f64) -> f64 {
         variance_pass(v, mean)
@@ -248,8 +249,8 @@ macro_rules! stats_elem {
                 (index as i64 + <$t>::MIN as i64) as f64
             }
             #[cfg(feature = "simd")]
-            fn range(v: &[Self]) -> Range<Self> {
-                fearless_simd::dispatch!(ad_core_rs::simd::level(), s => simd_kernels::$range(s, v))
+            fn range(v: &[Self], seed: Self) -> Range<Self> {
+                fearless_simd::dispatch!(ad_core_rs::simd::level(), s => simd_kernels::$range(s, v, seed))
             }
             #[cfg(feature = "simd")]
             fn variance(v: &[Self], mean: f64) -> f64 {
@@ -300,8 +301,8 @@ macro_rules! stats_elem {
             type Acc = $acc;
             type Lane = $lane;
             #[cfg(feature = "simd")]
-            fn range(v: &[Self]) -> Range<Self> {
-                fearless_simd::dispatch!(ad_core_rs::simd::level(), s => simd_kernels::$range(s, v))
+            fn range(v: &[Self], seed: Self) -> Range<Self> {
+                fearless_simd::dispatch!(ad_core_rs::simd::level(), s => simd_kernels::$range(s, v, seed))
             }
             #[cfg(feature = "simd")]
             fn variance(v: &[Self], mean: f64) -> f64 {
@@ -346,8 +347,8 @@ macro_rules! stats_elem {
             type Acc = f64;
             type Lane = f64;
             #[cfg(feature = "simd")]
-            fn range(v: &[Self]) -> Range<Self> {
-                fearless_simd::dispatch!(ad_core_rs::simd::level(), s => simd_kernels::$range(s, v))
+            fn range(v: &[Self], seed: Self) -> Range<Self> {
+                fearless_simd::dispatch!(ad_core_rs::simd::level(), s => simd_kernels::$range(s, v, seed))
             }
             #[cfg(feature = "simd")]
             fn variance(v: &[Self], mean: f64) -> f64 {
@@ -428,12 +429,12 @@ pub(crate) struct Range<T> {
 }
 
 /// One pass: per-lane min, max and sum, then a lane fold. Strict `<`/`>`
-/// against the first element, as C `doComputeStatisticsT`
-/// (NDPluginStats.cpp:121-136): a NaN never becomes an extreme, and a NaN in
-/// the first slot is never displaced.
-fn range_pass<T: StatsElem>(v: &[T]) -> Range<T> {
-    let mut mins = [v[0]; LANES];
-    let mut maxs = [v[0]; LANES];
+/// against `seed`, as C `doComputeStatisticsT` (NDPluginStats.cpp:121-136)
+/// against the frame's first element: a NaN never becomes an extreme, and a
+/// NaN seed is never displaced.
+fn range_pass<T: StatsElem>(v: &[T], seed: T) -> Range<T> {
+    let mut mins = [seed; LANES];
+    let mut maxs = [seed; LANES];
     let mut sums = [T::Acc::default(); LANES];
     // A fixed-size view: with the length known, no bounds check sits in the
     // loop, which is what keeps it vectorizable.
@@ -458,8 +459,8 @@ fn range_pass<T: StatsElem>(v: &[T]) -> Range<T> {
             break;
         }
     }
-    let mut min = v[0];
-    let mut max = v[0];
+    let mut min = seed;
+    let mut max = seed;
     let mut total = T::Acc::default();
     for l in 0..LANES {
         min = T::lower(min, mins[l]);
@@ -656,10 +657,10 @@ mod simd_kernels {
             project_kernel!($t, $vec, $project, |$y| $to_f64);
 
             #[simd]
-            pub(super) fn $range<S: Simd>(simd: S, v: &[$t]) -> Range<$t> {
+            pub(super) fn $range<S: Simd>(simd: S, v: &[$t], seed: $t) -> Range<$t> {
                 let mut chunks = v.chunks_exact(S::$vec::LEN);
-                let mut mins = S::$vec::splat(simd, v[0]);
-                let mut maxs = S::$vec::splat(simd, v[0]);
+                let mut mins = S::$vec::splat(simd, seed);
+                let mut maxs = S::$vec::splat(simd, seed);
                 let mut total: $acc = 0;
                 loop {
                     let mut lanes = S::$lanes::splat(simd, 0);
@@ -888,10 +889,10 @@ mod simd_kernels {
     macro_rules! wide_range_kernel {
         ($t:ty, $vec:ident, $name:ident) => {
             #[simd]
-            pub(super) fn $name<S: Simd>(simd: S, v: &[$t]) -> Range<$t> {
+            pub(super) fn $name<S: Simd>(simd: S, v: &[$t], seed: $t) -> Range<$t> {
                 let mut chunks = v.chunks_exact(S::$vec::LEN);
-                let mut mins = S::$vec::splat(simd, v[0]);
-                let mut maxs = S::$vec::splat(simd, v[0]);
+                let mut mins = S::$vec::splat(simd, seed);
+                let mut maxs = S::$vec::splat(simd, seed);
                 let mut sums = S::f64s::splat(simd, 0.0);
                 for c in &mut chunks {
                     let x = S::$vec::from_slice(simd, c);
@@ -917,16 +918,16 @@ mod simd_kernels {
 
     /// [`super::range_pass`] for a float type: strict `<`/`>` compares with a
     /// select, so a NaN never wins a lane and the NaN a lane holds from
-    /// `v[0]` is never displaced; the lane fold and the tail keep the same
+    /// `seed` is never displaced; the lane fold and the tail keep the same
     /// rule through [`StatsElem::lower`]/[`StatsElem::upper`]. `$to_f64` splits a chunk
     /// into its `f64` vectors for the sum.
     macro_rules! float_range_kernel {
         ($t:ty, $vec:ident, $name:ident, |$y:ident| $to_f64:expr) => {
             #[simd]
-            pub(super) fn $name<S: Simd>(simd: S, v: &[$t]) -> Range<$t> {
+            pub(super) fn $name<S: Simd>(simd: S, v: &[$t], seed: $t) -> Range<$t> {
                 let mut chunks = v.chunks_exact(S::$vec::LEN);
-                let mut mins = S::$vec::splat(simd, v[0]);
-                let mut maxs = S::$vec::splat(simd, v[0]);
+                let mut mins = S::$vec::splat(simd, seed);
+                let mut maxs = S::$vec::splat(simd, seed);
                 let mut sums = S::f64s::splat(simd, 0.0);
                 for c in &mut chunks {
                     let $y = S::$vec::from_slice(simd, c);
@@ -936,8 +937,8 @@ mod simd_kernels {
                         sums += f;
                     }
                 }
-                let mut min = v[0];
-                let mut max = v[0];
+                let mut min = seed;
+                let mut max = seed;
                 for (&lo, &hi) in mins.as_slice().iter().zip(maxs.as_slice()) {
                     min = <$t as StatsElem>::lower(min, lo);
                     max = <$t as StatsElem>::upper(max, hi);
@@ -994,7 +995,8 @@ mod simd_kernels {
     variance_kernel!(f64, f64s, variance_f64, |y| [y]);
 }
 
-/// Merge two partial ranges; ties keep `a`, the earlier slice.
+/// Merge two partial ranges, each seeded from the region's first element;
+/// ties keep `a`, the earlier slice.
 pub(crate) fn merge_range<T: StatsElem>(a: Range<T>, b: Range<T>) -> Range<T> {
     Range {
         min: T::lower(a.min, b.min),
@@ -1006,6 +1008,7 @@ pub(crate) fn merge_range<T: StatsElem>(a: Range<T>, b: Range<T>) -> Range<T> {
 fn stats_of<T: StatsElem + Send + Sync>(
     v: &[T],
     dims: &[ad_core_rs::ndarray::NDDimension],
+    info: &NDArrayInfo,
     bgd_width: usize,
 ) -> StatsResult {
     if v.is_empty() {
@@ -1021,28 +1024,27 @@ fn stats_of<T: StatsElem + Send + Sync>(
     // sizes; the split measured faster from 80 us (u16 600x600 0.85x serial,
     // f64 512x512 0.83x, u8 724x724 0.55x).
     if par_util::pool_wins(v.len(), 190 + 25 * size_of::<T>(), 80, split.chunks()) {
-        range = (par_util::map_chunks(v, split, T::range).into_iter())
+        range = (par_util::map_chunks(v, split, |c| T::range(c, v[0])).into_iter())
             .reduce(merge_range)
             .expect("a non-empty slice has at least one chunk");
         let mean = range.total / n;
         variance =
             (par_util::map_chunks(v, split, |c| T::variance(c, mean)).into_iter()).sum::<f64>();
     } else {
-        range = T::range(v);
+        range = T::range(v, v[0]);
         variance = T::variance(v, range.total / n);
     }
     #[cfg(not(feature = "parallel"))]
     {
-        range = T::range(v);
+        range = T::range(v, v[0]);
         variance = T::variance(v, range.total / n);
     }
 
     let total = range.total;
     let mean = total / n;
     let sigma = (variance / n).sqrt();
-    let min_idx = first_index(v, range.min);
-    let max_idx = first_index(v, range.max);
-    let x_size = dims.first().map_or(v.len(), |d| d.size);
+    let (min_x, min_y) = pixel_xy(first_index(v, range.min), info);
+    let (max_x, max_y) = pixel_xy(first_index(v, range.max), info);
 
     // Background subtraction.
     //
@@ -1141,12 +1143,30 @@ fn stats_of<T: StatsElem + Send + Sync>(
         total,
         net,
         num_elements: v.len(),
-        min_x: min_idx.checked_rem(x_size).unwrap_or(0),
-        min_y: min_idx.checked_div(x_size).unwrap_or(0),
-        max_x: max_idx.checked_rem(x_size).unwrap_or(0),
-        max_y: max_idx.checked_div(x_size).unwrap_or(0),
+        min_x,
+        min_y,
+        max_x,
+        max_y,
         ..StatsResult::default()
     }
+}
+
+/// The pixel holding flat element `i`, on the X and Y axes getInfo names.
+/// C divides the flat index by xSize (NDPluginStats.cpp:140-143), which on
+/// an RGB frame counts the colour index into MinX/MinY; the colour
+/// coordinate is dropped first here (C bug not copied). A mono frame of any
+/// rank is C's arithmetic exactly.
+fn pixel_xy(i: usize, info: &NDArrayInfo) -> (usize, usize) {
+    let i = match info.color_mode {
+        NDColorMode::RGB1 | NDColorMode::RGB2 | NDColorMode::RGB3 if info.color_size > 0 => {
+            i - (i / info.color_stride) % info.color_size * info.color_stride
+        }
+        _ => i,
+    };
+    let x = (i / info.x_stride.max(1))
+        .checked_rem(info.x_size)
+        .unwrap_or(0);
+    (x, i.checked_div(info.y_stride).unwrap_or(0))
 }
 
 /// The column and row sums of a 2-D frame, taken in one pass: what both
@@ -1342,7 +1362,9 @@ pub fn compute_centroid(
 /// 245-252) with its cancellation at the fourth order.
 fn centroid_from(p: &Projection) -> CentroidResult {
     let m00: f64 = p.col_thr.iter().sum();
-    if m00 == 0.0 {
+    // C forms the moments only when M00 > 0 (NDPluginStats.cpp:243); a
+    // negative CentroidThreshold can make the weight negative.
+    if m00.is_nan() || m00 <= 0.0 {
         return CentroidResult::default();
     }
     let m10: f64 = p
@@ -1379,42 +1401,38 @@ fn centroid_from(p: &Projection) -> CentroidResult {
         mu11 += dy * (m10_row - cx * t);
     }
 
-    let sigma_x = (mu20 / m00).sqrt();
-    let sigma_y = (mu02 / m00).sqrt();
-    let sigma_xy = if sigma_x > 0.0 && sigma_y > 0.0 {
+    // C tests the variances against 0, not for > 0 (NDPluginStats.cpp:265-284):
+    // a negative variance from negative weights still yields its moments.
+    let var_x = mu20 / m00;
+    let var_y = mu02 / m00;
+    let sigma_x = var_x.sqrt();
+    let sigma_y = var_y.sqrt();
+    let sigma_xy = if sigma_x != 0.0 && sigma_y != 0.0 {
         (mu11 / m00) / (sigma_x * sigma_y)
     } else {
         0.0
     };
-
-    // Skewness: M30_central / (M00 * sigma_x^3)
-    let skewness_x = if sigma_x > 0.0 {
-        m30_central / (m00 * sigma_x.powi(3))
+    let (skewness_x, kurtosis_x) = if var_x != 0.0 {
+        (
+            m30_central / (m00 * var_x.powf(1.5)),
+            m40_central / (m00 * var_x.powi(2)) - 3.0,
+        )
     } else {
-        0.0
+        (0.0, 0.0)
     };
-    let skewness_y = if sigma_y > 0.0 {
-        m03_central / (m00 * sigma_y.powi(3))
+    let (skewness_y, kurtosis_y) = if var_y != 0.0 {
+        (
+            m03_central / (m00 * var_y.powf(1.5)),
+            m04_central / (m00 * var_y.powi(2)) - 3.0,
+        )
     } else {
-        0.0
-    };
-
-    // Excess kurtosis: M40_central / (M00 * sigma_x^4) - 3
-    let kurtosis_x = if sigma_x > 0.0 {
-        m40_central / (m00 * sigma_x.powi(4)) - 3.0
-    } else {
-        0.0
-    };
-    let kurtosis_y = if sigma_y > 0.0 {
-        m04_central / (m00 * sigma_y.powi(4)) - 3.0
-    } else {
-        0.0
+        (0.0, 0.0)
     };
 
     // Eccentricity: ((mu20 - mu02)^2 - 4*mu11^2) / (mu20 + mu02)^2
     // Uses un-normalized central moments (normalization cancels in the ratio)
     let denom = mu20 + mu02;
-    let eccentricity = if denom > 0.0 {
+    let eccentricity = if denom != 0.0 {
         ((mu20 - mu02).powi(2) - 4.0 * mu11.powi(2)) / denom.powi(2)
     } else {
         0.0
@@ -1949,7 +1967,7 @@ impl NDPluginProcess for StatsProcessor {
         let cfg = *self.config.lock();
 
         let mut result = if cfg.do_compute_statistics {
-            compute_stats(array.data(), &array.dims, cfg.bgd_width)
+            compute_stats(array, cfg.bgd_width)
         } else {
             StatsResult::default()
         };
@@ -2288,6 +2306,9 @@ impl NDPluginProcess for StatsProcessor {
         } else if reason == p.centroid_threshold {
             cfg.centroid_threshold = snapshot.value.as_f64();
         } else if reason == p.cursor_x {
+            // C stores the cursor in a size_t (NDPluginStats.cpp:457-458), so
+            // its MAX(ix, 0) is a no-op and -1 reads the last column/row
+            // (:357-362); a negative cursor clamps to 0 here (C bug not copied).
             cfg.cursor_x = snapshot.value.as_i32().max(0) as usize;
         } else if reason == p.cursor_y {
             cfg.cursor_y = snapshot.value.as_i32().max(0) as usize;
@@ -2434,11 +2455,43 @@ mod tests {
         assert_eq!(ts.time_stamp, 7.25);
     }
 
+    fn stats_buf(data: NDDataBuffer, dims: &[NDDimension], bgd_width: usize) -> StatsResult {
+        compute_stats(&NDArray::with_data(dims.to_vec(), data), bgd_width)
+    }
+
+    /// MinX/MinY of an RGB frame are the pixel's x and y, the colour index
+    /// left out, whichever axis carries the colour.
+    #[test]
+    fn rgb_extreme_positions_are_the_pixel() {
+        let frame = |dims: [usize; 3], mode: i32, min_at: usize| {
+            let mut v = vec![50u8; dims.iter().product()];
+            v[min_at] = 1;
+            let mut a = NDArray::with_data(
+                dims.iter().map(|&d| NDDimension::new(d)).collect(),
+                NDDataBuffer::from_vec(v),
+            );
+            a.attributes
+                .add(ad_core_rs::attributes::NDAttribute::new_static(
+                    "ColorMode",
+                    "",
+                    ad_core_rs::attributes::NDAttrSource::Driver,
+                    ad_core_rs::attributes::NDAttrValue::Int32(mode),
+                ));
+            let s = compute_stats(&a, 0);
+            (s.min_x, s.min_y)
+        };
+        // Pixel (2, 1) of a 4x2 frame, colour 1: RGB1 [3,4,2], RGB2 [4,3,2],
+        // RGB3 [4,2,3].
+        assert_eq!(frame([3, 4, 2], 2, 1 + 3 * (2 + 4)), (2, 1), "RGB1");
+        assert_eq!(frame([4, 3, 2], 3, 2 + 4 * (1 + 3)), (2, 1), "RGB2");
+        assert_eq!(frame([4, 2, 3], 4, 2 + 4 * (1 + 2)), (2, 1), "RGB3");
+    }
+
     #[test]
     fn test_compute_stats_u8() {
         let dims = vec![NDDimension::new(5)];
         let data = NDDataBuffer::from_vec::<u8>(vec![10, 20, 30, 40, 50]);
-        let stats = compute_stats(&data, &dims, 0);
+        let stats = stats_buf(data, &dims, 0);
         assert_eq!(stats.min, 10.0);
         assert_eq!(stats.max, 50.0);
         assert_eq!(stats.mean, 30.0);
@@ -2450,7 +2503,7 @@ mod tests {
     fn test_compute_stats_sigma() {
         let dims = vec![NDDimension::new(8)];
         let data = NDDataBuffer::from_vec::<f64>(vec![2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]);
-        let stats = compute_stats(&data, &dims, 0);
+        let stats = stats_buf(data, &dims, 0);
         assert!((stats.mean - 5.0).abs() < 1e-10);
         assert!((stats.sigma - 2.0).abs() < 1e-10);
     }
@@ -2459,7 +2512,7 @@ mod tests {
     fn test_compute_stats_u16() {
         let dims = vec![NDDimension::new(3)];
         let data = NDDataBuffer::from_vec::<u16>(vec![100, 200, 300]);
-        let stats = compute_stats(&data, &dims, 0);
+        let stats = stats_buf(data, &dims, 0);
         assert_eq!(stats.min, 100.0);
         assert_eq!(stats.max, 300.0);
         assert_eq!(stats.mean, 200.0);
@@ -2469,7 +2522,7 @@ mod tests {
     fn test_compute_stats_f64() {
         let dims = vec![NDDimension::new(3)];
         let data = NDDataBuffer::from_vec::<f64>(vec![1.5, 2.5, 3.5]);
-        let stats = compute_stats(&data, &dims, 0);
+        let stats = stats_buf(data, &dims, 0);
         assert!((stats.min - 1.5).abs() < 1e-10);
         assert!((stats.max - 3.5).abs() < 1e-10);
         assert!((stats.mean - 2.5).abs() < 1e-10);
@@ -2479,7 +2532,7 @@ mod tests {
     fn test_compute_stats_single_element() {
         let dims = vec![NDDimension::new(1)];
         let data = NDDataBuffer::from_vec::<i32>(vec![42]);
-        let stats = compute_stats(&data, &dims, 0);
+        let stats = stats_buf(data, &dims, 0);
         assert_eq!(stats.min, 42.0);
         assert_eq!(stats.max, 42.0);
         assert_eq!(stats.mean, 42.0);
@@ -2490,7 +2543,7 @@ mod tests {
     #[test]
     fn test_compute_stats_empty() {
         let data = NDDataBuffer::from_vec::<u8>(vec![]);
-        let stats = compute_stats(&data, &[], 0);
+        let stats = stats_buf(data, &[], 0);
         assert_eq!(stats.num_elements, 0);
     }
 
@@ -2499,7 +2552,7 @@ mod tests {
         let dims = vec![NDDimension::new(4), NDDimension::new(4)];
         // 4x4 array: min at [0], max at [15]
         let data = NDDataBuffer::from_vec::<u8>((1..=16).collect());
-        let stats = compute_stats(&data, &dims, 0);
+        let stats = stats_buf(data, &dims, 0);
         assert_eq!(stats.min_x, 0); // index 0 -> x=0, y=0
         assert_eq!(stats.min_y, 0);
         assert_eq!(stats.max_x, 3); // index 15 -> x=3, y=3
@@ -2594,13 +2647,13 @@ mod tests {
                 let what = format!("{level:?} n={n}");
                 same(
                     &format!("{what} i64"),
-                    dispatch!(level, s => simd_kernels::range_i64(s, &ints)),
-                    range_pass(&ints),
+                    dispatch!(level, s => simd_kernels::range_i64(s, &ints, ints[0])),
+                    range_pass(&ints, ints[0]),
                 );
                 same(
                     &format!("{what} u64"),
-                    dispatch!(level, s => simd_kernels::range_u64(s, &uints)),
-                    range_pass(&uints),
+                    dispatch!(level, s => simd_kernels::range_u64(s, &uints, uints[0])),
+                    range_pass(&uints, uints[0]),
                 );
                 // A sum of squares near 1e16 over 1e5 elements: the lane
                 // association differs, so the two round apart by up to
@@ -2634,14 +2687,14 @@ mod tests {
                     );
                     same(
                         &format!("{what} f64 case {k}"),
-                        dispatch!(level, s => simd_kernels::range_f64(s, v)),
-                        range_pass(v),
+                        dispatch!(level, s => simd_kernels::range_f64(s, v, v[0])),
+                        range_pass(v, v[0]),
                     );
                     let v32: Vec<f32> = v.iter().map(|&x| x as f32).collect();
                     same(
                         &format!("{what} f32 case {k}"),
-                        dispatch!(level, s => simd_kernels::range_f32(s, &v32)),
-                        range_pass(&v32),
+                        dispatch!(level, s => simd_kernels::range_f32(s, &v32, v32[0])),
+                        range_pass(&v32, v32[0]),
                     );
                 }
             }
@@ -2660,7 +2713,7 @@ mod tests {
             let v: Vec<T> = (0..n).map(&make).collect();
             let (mn, mx, imin, imax, total, sigma) = reference_stats(&v);
             let dims = vec![NDDimension::new(n)];
-            let s = compute_stats(&to_buf(v), &dims, 0);
+            let s = stats_buf(to_buf(v), &dims, 0);
             let what = format!("{name} n={n}");
             assert_eq!(s.min, mn, "{what} min");
             assert_eq!(s.max, mx, "{what} max");
@@ -2749,7 +2802,7 @@ mod tests {
         v[9] = 60000;
         v[2 * PAR_CHUNK_OR_LARGE + 7] = 60000;
         let dims = vec![NDDimension::new(n)];
-        let s = compute_stats(&NDDataBuffer::from_vec::<u16>(v), &dims, 0);
+        let s = stats_buf(NDDataBuffer::from_vec::<u16>(v), &dims, 0);
         assert_eq!((s.min, s.min_x), (1.0, 5));
         assert_eq!((s.max, s.max_x), (60000.0, 9));
     }
@@ -2764,14 +2817,14 @@ mod tests {
     #[test]
     fn nan_follows_the_strict_compare_rule() {
         let dims = vec![NDDimension::new(4)];
-        let s = compute_stats(
-            &NDDataBuffer::from_vec::<f64>(vec![3.0, f64::NAN, 1.0, 5.0]),
+        let s = stats_buf(
+            NDDataBuffer::from_vec::<f64>(vec![3.0, f64::NAN, 1.0, 5.0]),
             &dims,
             0,
         );
         assert_eq!((s.min, s.min_x, s.max, s.max_x), (1.0, 2, 5.0, 3));
-        let s = compute_stats(
-            &NDDataBuffer::from_vec::<f64>(vec![f64::NAN, 1.0, 5.0]),
+        let s = stats_buf(
+            NDDataBuffer::from_vec::<f64>(vec![f64::NAN, 1.0, 5.0]),
             &dims,
             0,
         );
@@ -2779,11 +2832,44 @@ mod tests {
         assert_eq!((s.min_x, s.max_x), (0, 0));
     }
 
+    /// C forms the moments only when M00 > 0 and tests the variances against
+    /// 0 (NDPluginStats.cpp:243, 265-284); a negative threshold lets negative
+    /// weights reach both guards.
+    #[test]
+    fn centroid_guards_follow_c_for_negative_weights() {
+        let c = compute_centroid(&NDDataBuffer::from_vec::<i16>(vec![-5, -3]), 2, 1, -10.0);
+        assert_eq!(
+            (c.centroid_total, c.centroid_x, c.sigma_x, c.orientation),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+        let c = compute_centroid(
+            &NDDataBuffer::from_vec::<i16>(vec![-10, 30, -10]),
+            3,
+            1,
+            -100.0,
+        );
+        assert_eq!((c.kurtosis_x, c.eccentricity), (-3.5, 1.0));
+    }
+
+    /// A NaN opening a later parallel chunk does not hide that chunk's
+    /// extremes: C starts min/max once, from the frame's first element.
+    #[test]
+    fn nan_opening_a_later_chunk_keeps_its_extremes() {
+        let n = 2 * PAR_CHUNK_OR_LARGE + 11;
+        let mut v = vec![f64::NAN; n];
+        v[0] = 5.0;
+        v[n - 2] = -1.0;
+        v[n - 1] = 9.0;
+        let dims = vec![NDDimension::new(n)];
+        let s = stats_buf(NDDataBuffer::from_vec::<f64>(v), &dims, 0);
+        assert_eq!((s.min, s.min_x, s.max, s.max_x), (-1.0, n - 2, 9.0, n - 1));
+    }
+
     #[test]
     fn test_compute_stats_net_no_bgd() {
         let dims = vec![NDDimension::new(4), NDDimension::new(4)];
         let data = NDDataBuffer::from_vec::<u8>((1..=16).collect());
-        let stats = compute_stats(&data, &dims, 0);
+        let stats = stats_buf(data, &dims, 0);
         // With bgd_width=0, net should equal total
         assert_eq!(stats.net, stats.total);
     }
@@ -2796,7 +2882,7 @@ mod tests {
         // Put a bright spot at (2,2) = index 10
         pixels[2 * 4 + 2] = 110;
         let data = NDDataBuffer::from_vec::<u16>(pixels);
-        let stats = compute_stats(&data, &dims, 1);
+        let stats = stats_buf(data, &dims, 1);
 
         // With bgd_width=1, all edge pixels (1 pixel from each edge) are used for background.
         // In a 4x4 image with bgd_width=1, only pixels at (1,1), (2,1), (1,2), (2,2) are interior.
@@ -2840,7 +2926,7 @@ mod tests {
         }
         let total_expected: f64 = pixels.iter().map(|&p| p as f64).sum();
         let data = NDDataBuffer::from_vec::<u16>(pixels);
-        let stats = compute_stats(&data, &dims, 1);
+        let stats = stats_buf(data, &dims, 1);
 
         // C++ strip sum (bgd_width=1):
         //   x low strip  (ix=0): idx 0,4,8,12  -> 100,10,10,100 = 220
@@ -2877,7 +2963,7 @@ mod tests {
         // 1-D, 8 elements: [10, 20, 30, 40, 50, 60, 70, 80], bgd_width=2.
         let dims = vec![NDDimension::new(8)];
         let data = NDDataBuffer::from_vec::<u16>(vec![10, 20, 30, 40, 50, 60, 70, 80]);
-        let stats = compute_stats(&data, &dims, 2);
+        let stats = stats_buf(data, &dims, 2);
 
         // Single dimension: low strip indices 0,1 -> 10,20;
         // high strip offset 8-2=6, indices 6,7 -> 70,80.
@@ -2908,7 +2994,7 @@ mod tests {
             NDDimension::new(2),
         ];
         let data = NDDataBuffer::from_vec::<u8>(vec![1u8; 8]);
-        let stats = compute_stats(&data, &dims, 1);
+        let stats = stats_buf(data, &dims, 1);
         assert!(
             stats.net.abs() < 1e-9,
             "3-D uniform net should be 0, got {}",
@@ -3951,7 +4037,7 @@ mod tests {
                 }
             }
         }
-        if m00 == 0.0 {
+        if m00.is_nan() || m00 <= 0.0 {
             return CentroidResult::default();
         }
         let (cx, cy) = (m10 / m00, m01 / m00);
@@ -3974,12 +4060,21 @@ mod tests {
             }
         }
         let [mu20, mu02, mu11, mu30, mu03, mu40, mu04] = m;
-        let sigma_x = (mu20 / m00).sqrt();
-        let sigma_y = (mu02 / m00).sqrt();
-        let sigma_xy = if sigma_x > 0.0 && sigma_y > 0.0 {
+        // C's guards: the variances and mu20+mu02 tested against 0
+        // (NDPluginStats.cpp:265-284).
+        let (var_x, var_y) = (mu20 / m00, mu02 / m00);
+        let (sigma_x, sigma_y) = (var_x.sqrt(), var_y.sqrt());
+        let sigma_xy = if sigma_x != 0.0 && sigma_y != 0.0 {
             (mu11 / m00) / (sigma_x * sigma_y)
         } else {
             0.0
+        };
+        let moment = |mu: f64, var: f64, p: f64| {
+            if var != 0.0 {
+                mu / (m00 * var.powf(p))
+            } else {
+                0.0
+            }
         };
         let denom = mu20 + mu02;
         CentroidResult {
@@ -3989,27 +4084,19 @@ mod tests {
             sigma_y,
             sigma_xy,
             centroid_total: m00,
-            skewness_x: if sigma_x > 0.0 {
-                mu30 / (m00 * sigma_x.powi(3))
+            skewness_x: moment(mu30, var_x, 1.5),
+            skewness_y: moment(mu03, var_y, 1.5),
+            kurtosis_x: if var_x != 0.0 {
+                moment(mu40, var_x, 2.0) - 3.0
             } else {
                 0.0
             },
-            skewness_y: if sigma_y > 0.0 {
-                mu03 / (m00 * sigma_y.powi(3))
+            kurtosis_y: if var_y != 0.0 {
+                moment(mu04, var_y, 2.0) - 3.0
             } else {
                 0.0
             },
-            kurtosis_x: if sigma_x > 0.0 {
-                mu40 / (m00 * sigma_x.powi(4)) - 3.0
-            } else {
-                0.0
-            },
-            kurtosis_y: if sigma_y > 0.0 {
-                mu04 / (m00 * sigma_y.powi(4)) - 3.0
-            } else {
-                0.0
-            },
-            eccentricity: if denom > 0.0 {
+            eccentricity: if denom != 0.0 {
                 ((mu20 - mu02).powi(2) - 4.0 * mu11.powi(2)) / denom.powi(2)
             } else {
                 0.0
@@ -4091,8 +4178,8 @@ mod tests {
                 ("eccentricity", got.eccentricity, want.eccentricity),
                 ("orientation", got.orientation, want.orientation),
             ] {
-                // Signed data with a negative total leaves both sides NaN
-                // (sqrt of a negative variance), as the old loops did.
+                // Signed data with a negative variance leaves both sides
+                // NaN (its square root), as C.
                 if !(g.is_nan() && e.is_nan()) {
                     assert_close(&format!("{what} {field}"), g, e, rel);
                 }

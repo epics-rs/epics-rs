@@ -421,6 +421,34 @@ pub(crate) fn convert_buffer_into(src: &NDDataBuffer, out: &mut NDDataBuffer) {
     crate::with_buffer!(src, |v| cast_into!(&v[..n], out));
 }
 
+/// [`convert_buffer_into`] from `f64` values: C's convert of a Float64
+/// scratch frame into `out`'s element type, every element through `CCast`.
+pub(crate) fn convert_f64_into(values: &[f64], out: &mut NDDataBuffer) {
+    out.resize(values.len());
+    let n = out.len();
+    crate::with_buffer_mut_typed!(out, |o: T| CCast::<T>::cast_into(&values[..n], o));
+}
+
+/// An element type C's cast `(T)value` takes an `f64` into, by the `CCast`
+/// [`NDArrayPool::convert_type`](crate::ndarray_pool::NDArrayPool::convert_type)
+/// applies to every element.
+pub trait CCastF64: Copy {
+    fn c_cast_f64(value: f64) -> Self;
+}
+
+macro_rules! c_cast_f64 {
+    ($($t:ty),*) => {$(
+        impl CCastF64 for $t {
+            #[inline]
+            fn c_cast_f64(value: f64) -> Self {
+                <f64 as CCast<$t>>::c_cast(value)
+            }
+        }
+    )*};
+}
+
+c_cast_f64!(i8, u8, i16, u16, i32, u32, i64, u64, f32, f64);
+
 /// The C cast `(D)value` of one `f64` to the element type of `data_type`,
 /// in little-endian bytes: the `CCast`
 /// [`NDArrayPool::convert_type`](crate::ndarray_pool::NDArrayPool::convert_type)
@@ -458,6 +486,13 @@ pub fn output_dims(src: &NDArray, dims_out: &[NDDimension]) -> ADResult<Vec<NDDi
     }
 
     let ndims = src.dims.len();
+    // C converts a frame with no dimensions as one element
+    // (NDArrayPool.cpp:631-672); refused here, the kernel runs along dim 0.
+    if ndims == 0 {
+        return Err(ADError::InvalidDimensions(
+            "convert: the frame has no dimensions".into(),
+        ));
+    }
     if dims_out.len() != ndims {
         return Err(ADError::InvalidDimensions(format!(
             "convert: dims_out length {} != source ndims {}",
@@ -483,8 +518,14 @@ pub fn output_dims(src: &NDArray, dims_out: &[NDDimension]) -> ADResult<Vec<NDDi
                 i, d.size, bin,
             )));
         }
-        // Validate that offset + size fits within source dimension
-        if d.offset + d.size > src.dims[i].size {
+        // Validate that offset + size fits within source dimension. C has no
+        // such check and reads past the input (NDArrayPool.cpp:632-645); the
+        // sum is checked so a wrapped offset (a driver's -1 as size_t) fails
+        // here too.
+        if d.offset
+            .checked_add(d.size)
+            .is_none_or(|end| end > src.dims[i].size)
+        {
             return Err(ADError::InvalidDimensions(format!(
                 "convert: dims_out[{}] offset {} + size {} > src dim size {}",
                 i, d.offset, d.size, src.dims[i].size,
@@ -493,7 +534,10 @@ pub fn output_dims(src: &NDArray, dims_out: &[NDDimension]) -> ADResult<Vec<NDDi
         out_sizes.push(out_size);
     }
 
-    // Build output dimension metadata.
+    // Build output dimension metadata, on every path. C returns early for a
+    // full-frame convert to the same type (NDArrayPool.cpp:667-672) and skips
+    // :720-724, so its output loses the input's offset, binning and reverse
+    // (C bug not copied).
     // C++ NDArrayPool.cpp:719-724 makes `reverse` cumulative:
     //   if (pIn->dims[i].reverse) pOut->dims[i].reverse = !pOut->dims[i].reverse;
     // i.e. out.reverse = dims_out[i].reverse XOR src.dims[i].reverse.
@@ -502,8 +546,8 @@ pub fn output_dims(src: &NDArray, dims_out: &[NDDimension]) -> ADResult<Vec<NDDi
         let bin = dims_out[i].binning.max(1);
         out_dims.push(NDDimension {
             size: out_sizes[i],
-            offset: src.dims[i].offset + dims_out[i].offset,
-            binning: src.dims[i].binning * bin,
+            offset: src.dims[i].offset.wrapping_add(dims_out[i].offset),
+            binning: src.dims[i].binning.wrapping_mul(bin),
             reverse: dims_out[i].reverse ^ src.dims[i].reverse,
         });
     }
@@ -644,6 +688,35 @@ pub fn convert_dims_into(
 #[cfg(test)]
 mod tests {
     use super::CCast;
+
+    /// An offset near `usize::MAX`, a driver's -1 cast to size_t, is out of
+    /// the source and fails the convert; `offset + size` must not wrap past
+    /// the bounds check into the row loop.
+    #[test]
+    fn a_wrapped_offset_fails_the_convert() {
+        use crate::ndarray::{NDArray, NDDataBuffer, NDDataType, NDDimension};
+        for sizes in [[0, 0], [4, 4]] {
+            let n = sizes[0] * sizes[1];
+            let src = NDArray::with_data(
+                sizes.iter().map(|&s| NDDimension::new(s)).collect(),
+                NDDataBuffer::from_vec(vec![0u16; n]),
+            );
+            let mut dims_out = vec![NDDimension::new(1), NDDimension::new(1)];
+            for d in &mut dims_out {
+                d.offset = usize::MAX;
+            }
+            let mut out = NDDataBuffer::zeros(NDDataType::UInt16, 0);
+            assert!(super::convert_dims_into(&src, &dims_out, &mut out).is_err());
+        }
+    }
+
+    #[test]
+    fn a_frame_with_no_dimensions_fails_the_convert() {
+        use crate::ndarray::{NDArray, NDDataBuffer, NDDataType};
+        let src = NDArray::with_data(vec![], NDDataBuffer::from_vec(vec![7u16]));
+        let mut out = NDDataBuffer::zeros(NDDataType::UInt16, 0);
+        assert!(super::convert_dims_into(&src, &[], &mut out).is_err());
+    }
 
     #[test]
     fn float_to_int_casts_truncate_then_wrap_like_c() {

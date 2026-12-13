@@ -958,7 +958,7 @@ impl DriverAttributes {
             {
                 sources.push(Arc::clone(src));
             }
-            self.list.add(attr);
+            self.list.append(attr);
         }
         // The EPICS_PV attributes kept before a bad one are live in C too: the
         // PVAttribute constructor connects its channel.
@@ -3387,6 +3387,36 @@ pub(crate) mod tests {
                 .unwrap(),
             ATTR_STATUS_XML_SYNTAX_ERROR
         );
+    }
+
+    /// C `readNDAttributesFile` adds each attribute with
+    /// `add(NDAttribute *)` (asynNDArrayDriver.cpp:442-468), so a name the
+    /// file defines again moves last with the later definition.
+    #[test]
+    fn test_read_nd_attributes_file_moves_a_redefined_name_last() {
+        let mut drv = NDArrayDriverBase::new(
+            "RVDUP",
+            1,
+            1_000_000,
+            ASYN_CANBLOCK,
+            InterfaceMask::NONE,
+            InterfaceMask::NONE,
+        )
+        .unwrap();
+        let xml = r#"<Attributes>
+            <Attribute name="A" type="CONST" source="x"/>
+            <Attribute name="B" type="CONST" source="y"/>
+            <Attribute name="A" type="CONST" source="z"/>
+        </Attributes>"#;
+        let file = drv.params.attributes_file;
+        drv.port_base.set_string_param(file, 0, xml).unwrap();
+        drv.read_nd_attributes_file().unwrap();
+        let attrs: Vec<(String, String)> = drv
+            .attributes()
+            .iter()
+            .map(|a| (a.name.clone(), a.source.source_string().to_string()))
+            .collect();
+        assert_eq!(attrs, [("B".into(), "y".into()), ("A".into(), "z".into())]);
     }
 
     /// Every attribute of a file that loads whole; the error of one that

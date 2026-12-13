@@ -26,7 +26,10 @@ jpeg-encoder = "0.6"
 zune-jpeg = "0.5"
 serde_json = { workspace = true }
 serde = { version = "1", features = ["derive"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "tiff"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "tga"] }
+# NDFileMagick's TIFF encoder, and the independent decoder the tests of
+# src/file_tiff.rs check its hand-written encoder with.
+tiff = "0.11"
 rayon = { version = "1", optional = true }
 # The SIMD level is chosen at run time (`Level::new` + `dispatch!`), which is
 # what reaches AVX2/AVX-512 from a binary built for the x86_64 baseline; the
@@ -57,9 +60,6 @@ source-guard = { path = "../source-guard" }
 alloc-count = { path = "../alloc-count" }
 own-process = { path = "../own-process" }
 tempfile = "3"
-# Independent TIFF decoder, used only to check the bytes our hand-written
-# encoder produces (src/file_tiff.rs). Not used by the writer itself.
-tiff = "0.11"
 
 [features]
 default = ["parallel", "simd"]

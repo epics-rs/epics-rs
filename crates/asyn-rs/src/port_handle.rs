@@ -2257,6 +2257,14 @@ impl CallbacksGate {
         self.sections.updates()
     }
 
+    /// Make spare `updates` for a caller whose steady pattern has up to `n`
+    /// sections the actor has not run yet, before its first section: they
+    /// carry sections from the start, so the pattern's peak takes them all
+    /// from spares however late it first comes.
+    pub fn keep_spares(&self, n: usize) {
+        self.sections.keep(n);
+    }
+
     /// Queue the sets ahead of anything the section causes; the callbacks
     /// fire once the returned [`CallbacksAfter`] ends. Until then the port
     /// runs only requests made in [`CallbacksAfter::scope`]: `within`, the

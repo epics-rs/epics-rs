@@ -37,19 +37,28 @@ pub struct AttrPlotArgs {
 /// n_selected_blocks, in_port, in_addr, queue_size, blockingCallbacks, ...`.
 ///
 /// An omitted integer is C's `args[i].ival` 0 (`NDPluginAttrPlot.cpp:348`);
-/// for `cache_size` that is the unlimited per-buffer cache, and the runtime
-/// floors `queue_size` as C does.
+/// the runtime floors `queue_size` as C does. A `cache_size` below 1 is
+/// refused: C's CircularBuffer takes `% max_length_` of it on the first frame
+/// (CircularBuffer.h:36), which crashes the IOC.
 pub fn parse_attr_plot_args(args: &[ArgValue]) -> Result<AttrPlotArgs, String> {
     let port_name = match sval(args, 0) {
         Some(s) if !s.is_empty() => s.to_str()?.to_owned(),
         _ => return Err("NDAttrPlotConfig: portName required".into()),
     };
     let count = |i: usize| ival(args, i).max(0) as usize;
+    let cache_size = match ival(args, 2) {
+        n if n >= 1 => n as usize,
+        n => {
+            return Err(format!(
+                "NDAttrPlotConfig: cache_size {n} must be at least 1"
+            ));
+        }
+    };
     let port = sval(args, 4).map_or(Ok(String::new()), |s| s.to_str().map(str::to_owned))?;
     Ok(AttrPlotArgs {
         port_name,
         n_attributes: count(1),
-        cache_size: count(2),
+        cache_size,
         n_data_blocks: count(3),
         source: ArraySource {
             port,
@@ -102,17 +111,27 @@ mod tests {
         let args = vec![
             ArgValue::String("AP2".into()),
             ArgValue::Missing, // n_attributes absent
-            ArgValue::Int(0),  // cache_size = unlimited (explicit 0, not a fallback)
+            ArgValue::Int(1),
         ];
         let p = parse_attr_plot_args(&args).unwrap();
         assert_eq!(p.n_attributes, 0, "absent n_attributes is iocsh's 0");
-        assert_eq!(
-            p.cache_size, 0,
-            "explicit 0 cache_size honoured (unlimited)"
-        );
         assert_eq!(p.n_data_blocks, 0, "absent n_data_blocks is iocsh's 0");
         assert_eq!(p.source.port, "", "absent in_port -> empty");
         // iocsh hands C an absent int as 0, which the runtime floors to 1.
         assert_eq!(p.queue_size, 0, "absent queue_size is iocsh's 0");
+    }
+
+    #[test]
+    fn parse_attr_plot_args_refuses_a_cache_below_one() {
+        for cache in [ArgValue::Missing, ArgValue::Int(0), ArgValue::Int(-3)] {
+            let args = vec![ArgValue::String("AP3".into()), ArgValue::Int(4), cache];
+            assert!(parse_attr_plot_args(&args).is_err());
+        }
+        let args = vec![
+            ArgValue::String("AP3".into()),
+            ArgValue::Int(4),
+            ArgValue::Int(1),
+        ];
+        assert_eq!(parse_attr_plot_args(&args).unwrap().cache_size, 1);
     }
 }

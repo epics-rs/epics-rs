@@ -10,8 +10,8 @@ use crate::ndarray::{NDArray, NDDataType, NDDimension};
 use crate::ndarray_pool::DriverPool;
 
 use super::file_base::{
-    Deleted, FileIo, FlushStep, FrameStatus, NDFileMode, NDFileWriter, NDPluginFileBase,
-    read_file_base,
+    FileIo, FlushStep, FrameFrom, FrameStatus, NDFileMode, NDFileWriter, NDPluginFileBase,
+    WriteEnd, attr_file_number, read_file_base,
 };
 use super::runtime::{
     AttributeView, ParamPost, ParamUpdate, PluginPool, ProcessResult, WriteOutcome, WriteVerdict,
@@ -32,7 +32,6 @@ pub struct FileParamIndices {
     pub num_capture: Option<usize>,
     pub capture: Option<usize>,
     pub auto_save: Option<usize>,
-    pub create_dir: Option<usize>,
     pub file_path_exists: Option<usize>,
     pub write_status: Option<usize>,
     pub write_message: Option<usize>,
@@ -48,7 +47,7 @@ pub struct FileParamIndices {
 
 /// Generic file plugin controller that wraps any NDFileWriter with the full
 /// C ADCore NDPluginFile control-plane logic: auto_save, capture, stream,
-/// temp_suffix rename, create_dir, param updates, error reporting.
+/// temp_suffix rename, param updates, error reporting.
 ///
 /// Each file format plugin (TIFF, HDF5, JPEG) creates one of these and
 /// delegates `process_array`, `register_params`, and `on_param_change` to it.
@@ -58,7 +57,7 @@ pub struct FileParamIndices {
 /// MUST: `capture_active`, `file_base.capture_buffer` / `file_base.is_open`,
 /// `file_base.num_captured` and the `CAPTURE` PV are only mutated together,
 /// and only through `start_capture()` and `end_capture_state()`, which
-/// `stop_capture()`, `close_capture()` and `abort_capture()` end through.
+/// `stop_capture()` and `abort_capture()` end through.
 /// No other method may
 /// flip `capture_active` directly. This makes capture start/stop a single
 /// owned transition so a mode switch or buffer-full event cannot leave the
@@ -79,8 +78,6 @@ pub struct FilePluginController<W: NDFileWriter> {
     /// C's `fileMutexId`: held for file I/O, which runs with the port lock
     /// released. Never locked from inside it.
     pub writer: Arc<Mutex<W>>,
-    /// `supportsMultipleArrays`, a constructor constant in C.
-    multiple_arrays: bool,
     pub params: FileParamIndices,
     pub auto_save: bool,
     /// Capture/stream-in-progress flag. INVARIANT: only `start_capture` /
@@ -107,24 +104,36 @@ impl<W: NDFileWriter> FilePluginController<W> {
 
     /// The sets C has made by the time the writer runs that the store does
     /// not have yet: `createFileName`'s FileNumber and FilePathExists, and
-    /// FullFileName until it is posted.
+    /// FullFileName, FileName and AutoIncrement until they are posted.
     fn file_sets(&self) -> impl Iterator<Item = ParamUpdate> {
         let name = self
             .params
             .full_file_name
             .zip(self.file_base.unposted_name());
-        self.create_file_name_sets().chain(
-            name.into_iter()
-                .map(|(r, name)| ParamUpdate::octet(r, name.to_owned())),
-        )
+        let attr = self.file_base.unposted_attr();
+        let p = self.params;
+        self.create_file_name_sets()
+            .chain(
+                name.into_iter()
+                    .map(|(r, name)| ParamUpdate::octet(r, name.to_owned())),
+            )
+            .chain(
+                p.file_name
+                    .zip(attr.file_name)
+                    .map(|(r, name)| ParamUpdate::octet(r, name)),
+            )
+            .chain(
+                p.auto_increment
+                    .zip(attr.auto_increment)
+                    .map(|(r, on)| ParamUpdate::int32(r, on as i32)),
+            )
     }
 
     pub fn new(writer: W) -> Self {
         let mut file_base = NDPluginFileBase::new();
-        file_base.set_writes_incrementally(writer.writes_incrementally());
+        file_base.set_writer(&writer);
         Self {
             file_base,
-            multiple_arrays: writer.supports_multiple_arrays(),
             writer: Arc::new(Mutex::new(writer)),
             params: FileParamIndices::default(),
             auto_save: false,
@@ -167,7 +176,6 @@ impl<W: NDFileWriter> FilePluginController<W> {
         self.params.num_capture = base.find_param("NUM_CAPTURE");
         self.params.capture = base.find_param("CAPTURE");
         self.params.auto_save = base.find_param("AUTO_SAVE");
-        self.params.create_dir = base.find_param("CREATE_DIR");
         self.params.file_path_exists = base.find_param("FILE_PATH_EXISTS");
         self.params.write_status = base.find_param("WRITE_STATUS");
         self.params.write_message = base.find_param("WRITE_MESSAGE");
@@ -216,50 +224,20 @@ impl<W: NDFileWriter> FilePluginController<W> {
         }
     }
 
-    /// G9: apply the `FilePluginFileName` / `FilePluginFileNumber` attributes
-    /// to the file base, returning param updates for the changed PVs and
-    /// whether a mid-stream file reopen is required (C++ `attrFileNameSet` /
-    /// `attrFileNameCheck`).
-    fn apply_filename_attributes(
-        &mut self,
-        array: &NDArray,
-        updates: &mut Vec<ParamUpdate>,
-    ) -> bool {
-        let mut reopen = false;
-        // C `attrFileNameSet` guards on `attrDataType == NDAttrString` before
-        // touching NDFileName; a numeric FilePluginFileName attribute is ignored
-        // (the filename is not redefined to its decimal rendering).
-        if let Some(name) = array
-            .attributes
-            .get("FilePluginFileName")
-            .and_then(|attr| attr.value.as_string_typed())
-        {
-            if !name.is_empty() && name.as_bytes() != self.file_base.file_name {
-                self.file_base.file_name = name.as_bytes().to_vec();
-                reopen = true;
-                if let Some(idx) = self.params.file_name {
-                    updates.push(ParamUpdate::octet(idx, name));
-                }
-            }
-        }
-        if let Some(attr) = array.attributes.get("FilePluginFileNumber") {
-            if let Some(num) = attr.value.as_i64() {
-                let num = num as i32;
-                if num != self.file_base.file_number {
-                    self.file_base.file_number = num;
-                    self.file_base.auto_increment = false; // C parity
-                    reopen = true;
-                    if let Some(idx) = self.params.file_number {
-                        updates.push(ParamUpdate::Int32 {
-                            reason: idx,
-                            addr: 0,
-                            value: num,
-                        });
-                    }
-                }
-            }
-        }
-        reopen
+    /// FileName and AutoIncrement as a frame's attributes set them, once.
+    fn push_attr_updates(&mut self, updates: &mut Vec<ParamUpdate>) {
+        let attr = self.file_base.post_attr();
+        let p = self.params;
+        updates.extend(
+            p.file_name
+                .zip(attr.file_name)
+                .map(|(r, name)| ParamUpdate::octet(r, name)),
+        );
+        updates.extend(
+            p.auto_increment
+                .zip(attr.auto_increment)
+                .map(|(r, on)| ParamUpdate::int32(r, on as i32)),
+        );
     }
 
     /// C posts a nonzero `WriteFile`/`ReadFile` before its file I/O
@@ -312,12 +290,7 @@ impl<W: NDFileWriter> FilePluginController<W> {
         };
         let has_array = self.latest_array.is_some();
         let out = WriteOutcome::from(verdict);
-        // C latches LazyOpen when a capture starts (:843).
-        let lazy = if value != 0 {
-            self.lazy_open
-        } else {
-            self.file_base.lazy_open
-        };
+        let lazy = self.file_base.lazy_open;
         let mut out = out;
         if value != 0 {
             out = set_int(out, p.write_status, 0);
@@ -361,10 +334,7 @@ impl<W: NDFileWriter> FilePluginController<W> {
                     "NDPluginFile::doCapture ERROR: No arrays collected: cannot allocate capture buffer\n",
                 );
             }
-            // `stop_capture` sets it back to 0.
-            NDFileMode::Stream if value != 0 => out = set_int(out, p.write_file, 1),
-            NDFileMode::Stream => {}
-            NDFileMode::Single | NDFileMode::Capture => {}
+            NDFileMode::Stream | NDFileMode::Single | NDFileMode::Capture => {}
         }
         if lazy {
             out = set_str(out, p.write_message, "Lazy Open...");
@@ -446,6 +416,8 @@ impl<W: NDFileWriter> FilePluginController<W> {
                 file_number,
                 full_file_name,
                 file_path_exists,
+                file_name,
+                auto_increment,
             } => {
                 if let Some(frame) = frame {
                     if let Some(view) = &view {
@@ -472,6 +444,12 @@ impl<W: NDFileWriter> FilePluginController<W> {
                         array_counter.map(|(r, count)| ParamUpdate::int32(r, count)),
                         p.execution_time
                             .map(|r| ParamUpdate::float64(r, elapsed.as_secs_f64() * 1e3)),
+                        p.file_name
+                            .zip(file_name)
+                            .map(|(r, name)| ParamUpdate::octet(r, name.to_owned())),
+                        p.auto_increment
+                            .zip(auto_increment)
+                            .map(|(r, on)| ParamUpdate::int32(r, on as i32)),
                         p.file_number.map(|r| ParamUpdate::int32(r, file_number)),
                         p.full_file_name
                             .zip(full_file_name)
@@ -571,6 +549,8 @@ impl<W: NDFileWriter> FilePluginController<W> {
 
     /// FullFileName, if an open has made one since it was last posted.
     fn push_full_file_name_update(&mut self, updates: &mut Vec<ParamUpdate>) {
+        // With what named the file, if a flush posted no frame of it.
+        self.push_attr_updates(updates);
         let name = self.file_base.post_name();
         if let (Some(idx), Some(name)) = (self.params.full_file_name, name) {
             updates.push(ParamUpdate::octet(idx, name.to_owned()));
@@ -793,30 +773,10 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FrameCycle<W> for P 
             NDFileMode::Stream => c.capture_active,
         };
 
-        // G9: FilePluginClose attribute forces an immediate file close.
-        let force_close = array
-            .attributes
-            .get("FilePluginClose")
-            .and_then(|a| a.value.as_i64())
-            .map(|v| v != 0)
-            .unwrap_or(false);
-        if force_close {
-            // C acts on FilePluginClose only after writing a Stream frame
-            // (NDPluginFile.cpp:359), then clears NDFileCapture whatever the
-            // close returned (:509-512), leaving NDWriteFile 1. rs acts on it
-            // in any mode, without writing the frame, and sets WriteFile 0:
-            // a deviation.
-            let (ended, closed) = close_capture(self);
-            if let Err(e) = closed {
-                self.controller().fail_cycle(&mut proc_result, &e);
-            }
-            return (proc_result, Some(ended));
-        }
-
         // `Ok(true)` only where C calls writeFileBase, which alone sets
         // WriteStatus/WriteMessage (NDPluginFile.cpp:745-785).
         let c = self.controller();
-        let mut deleted: Deleted = Ok(());
+        let mut write_end = WriteEnd::default();
         let result: ADResult<bool> = match c.file_base.mode() {
             NDFileMode::Single => {
                 if c.auto_save {
@@ -824,7 +784,7 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FrameCycle<W> for P 
                     started.extend(c.write_file_start());
                     post.post(started);
                     let r;
-                    (r, deleted) = write_single(self, array, post);
+                    (r, write_end) = write_single(self, array, post);
                     let c = self.controller();
                     c.push_num_captured_update(&mut proc_result.param_updates);
                     c.push_write_file_end(&mut proc_result.param_updates);
@@ -870,7 +830,7 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FrameCycle<W> for P 
                                 &mut proc_result.param_updates,
                             );
                             let r;
-                            (r, deleted) = NDPluginFileBase::flush_capture_status_io(
+                            (r, write_end) = NDPluginFileBase::flush_capture_status_io(
                                 &mut PortIo::new(self),
                                 &latest,
                                 &mut posted,
@@ -902,29 +862,12 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FrameCycle<W> for P 
             }
             NDFileMode::Stream => {
                 if c.capture_active {
-                    // G9: attribute-driven filename override / mid-stream reopen.
-                    let reopen =
-                        c.apply_filename_attributes(&array, &mut proc_result.param_updates);
-                    if reopen && c.file_base.is_open() {
-                        if let Err(e) = NDPluginFileBase::force_close_io(&mut PortIo::new(self)) {
-                            self.controller().fail_cycle(&mut proc_result, &e);
-                            return (proc_result, end);
-                        }
-                    }
-                    let c = self.controller();
-                    // A stop, or a stop and a restart, may have come in while
-                    // that close had the lock released.
-                    if !c.capture_active || c.superseded(capture) {
-                        return (proc_result, end);
-                    }
                     c.record(&proc_result.param_updates);
-                    c.record(write_ok(c.params));
-                    let r;
-                    (r, deleted) = NDPluginFileBase::process_array_status_io(
-                        &mut PortIo::new(self),
-                        array,
-                        &mut |a| post.hand_on(a),
-                    );
+                    let (r, close);
+                    (r, write_end, close) =
+                        write_stream_frame(self, array, capture, FrameFrom::Callback, &mut |a| {
+                            post.hand_on(a)
+                        });
                     let current = !self.controller().superseded(capture);
                     if current {
                         end = abort_on_writer_abort(self, &r);
@@ -938,15 +881,21 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FrameCycle<W> for P 
                         c.push_num_captured_update(&mut proc_result.param_updates);
                     }
                     let target = c.file_base.num_capture_target();
-                    if current
-                        && r.is_ok()
-                        && target > 0
-                        && c.file_base.num_captured() as i64 >= i64::from(target)
+                    // Or at the frame that reaches NumCapture (:780-782).
+                    if close
+                        || current
+                            && r.is_ok()
+                            && target > 0
+                            && c.file_base.num_captured() as i64 >= i64::from(target)
                     {
-                        let (ended, stopped) = stop_capture(self);
+                        let (ended, stopped) = if close {
+                            close_on_attr(self, &mut write_end)
+                        } else {
+                            stop_capture(self)
+                        };
                         end = Some(ended);
                         if let Err(e) = stopped {
-                            print_deleted(&mut proc_result.trace, &deleted);
+                            print_write_end(&mut proc_result.trace, &write_end);
                             self.controller().fail_cycle(&mut proc_result, &e);
                             return (proc_result, end);
                         }
@@ -970,8 +919,8 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FrameCycle<W> for P 
             c.fail_cycle(&mut proc_result, &err);
         }
         // processCallbacks ignores writeFileBase's status here, but not its
-        // line; Stream's count is the comment in `process_array_inner`.
-        print_deleted(&mut proc_result.trace, &deleted);
+        // lines; Stream's count is the comment in `process_array_inner`.
+        print_write_end(&mut proc_result.trace, &write_end);
         (proc_result, end)
     }
 }
@@ -1055,8 +1004,6 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FileControl<W> for P
             // C keeps the int as written: 0 or less ends a Capture on the first
             // frame here and never ends a Stream (NDPluginFile.cpp:756-781).
             c.file_base.set_num_capture(value);
-        } else if Some(reason) == p.create_dir {
-            c.file_base.create_dir = value;
         } else if Some(reason) == p.lazy_open {
             c.lazy_open = value != 0;
         } else if Some(reason) == p.delete_driver_file {
@@ -1079,18 +1026,29 @@ fn start_capture<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     updates: &mut Vec<ParamUpdate>,
 ) -> ADResult<()> {
     let c = port.controller();
+    // C's freeCaptureBuffer, NumCaptured 0 with it, whatever the start
+    // goes on to do (NDPluginFile.cpp:404, :462, :480).
     c.file_base.begin_capture();
+    c.push_num_captured_update(updates);
     if c.file_base.mode() == NDFileMode::Capture {
         // NDPluginFile.cpp:470.
         c.file_base.register_init_frame(c.latest_array.as_deref());
     }
-    c.file_base.lazy_open = c.lazy_open;
     // C clears NDFullFileName as a capture starts (NDPluginFile.cpp:847).
     c.file_base.clear_full_file_name();
 
-    if c.file_base.mode() == NDFileMode::Stream && !c.lazy_open && c.multiple_arrays {
-        // B9: eager open — needs a frame to know the layout.
-        if let Some(array) = c.latest_array.clone() {
+    if c.file_base.mode() == NDFileMode::Stream
+        && !c.file_base.lazy_open
+        && !c.file_base.one_frame_per_file()
+    {
+        // B9: eager open — needs a frame to know the layout, and one that
+        // does not name the file, as C leaves that to the first frame
+        // (NDPluginFile.cpp:442-445, :478). C asks only of FilePluginFileName,
+        // but the first frame renames on FilePluginFileNumber as well.
+        let unnamed = c.latest_array.clone().filter(|a| {
+            a.attributes.get("FilePluginFileName").is_none() && attr_file_number(a).is_none()
+        });
+        if let Some(array) = unnamed {
             let opened = NDPluginFileBase::open_stream_io(&mut PortIo::new(port), &array);
             let c = port.controller();
             c.push_create_file_name_updates(updates);
@@ -1105,7 +1063,11 @@ fn start_capture<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     let c = port.controller();
     c.capture_active = true;
     c.push_capture_update(updates);
-    c.push_num_captured_update(updates);
+    if c.file_base.mode() == NDFileMode::Stream {
+        // `stop_capture` sets it back to 0. C sets it whatever the open
+        // returned (NDPluginFile.cpp:479-481), a defect not copied.
+        updates.extend(c.params.write_file.map(|r| ParamUpdate::int32(r, 1)));
+    }
     Ok(())
 }
 
@@ -1145,18 +1107,46 @@ fn stop_capture<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     )
 }
 
-/// FilePluginClose: [`stop_capture`] with the close of whatever file is
-/// open, in any mode, claimed in the same section, so no lock is let go
-/// between the end and its one close.
-fn close_capture<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
+/// C writeFileBase's Stream arm (NDPluginFile.cpp:333-361), which the
+/// callback and a WriteFile both run: the frame is written, and whether its
+/// FilePluginClose then ends the stream (attrFileCloseCheck, :359,
+/// :496-519), for the caller to end it.
+fn write_stream_frame<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     port: &mut P,
-) -> (CaptureEnd, ADResult<()>) {
+    array: Arc<NDArray>,
+    capture: u64,
+    from: FrameFrom,
+    hand_on: &mut dyn FnMut(&Arc<NDArray>),
+) -> (ADResult<()>, WriteEnd, bool) {
     let c = port.controller();
-    let end = c.end_capture_state(c.file_base.mode() == NDFileMode::Stream);
-    (
-        end,
-        NDPluginFileBase::force_close_io(&mut PortIo::new(port)),
-    )
+    c.record(write_ok(c.params));
+    let lock = &mut PortIo::new(port);
+    let (written, write_end) = match from {
+        FrameFrom::Callback => NDPluginFileBase::process_array_status_io(lock, array, hand_on),
+        FrameFrom::WriteFile { capturing } => {
+            NDPluginFileBase::write_file_status_io(lock, array, hand_on, capturing)
+        }
+    };
+    // C ends the stream here leaving WriteFile 1 unless a WriteFile wrote
+    // the frame (:508-512, :820), and for a writer that holds one frame then
+    // closes the frame's file a second time (:510, :361): TIFF fails that
+    // with "NULL TIFF file", leaving the frame uncounted, and JPEG finishes
+    // its file twice. Neither defect is copied: the frame's file is closed
+    // once, and no stream file is open.
+    let close = write_end.close && !port.controller().superseded(capture);
+    (written, write_end, close)
+}
+
+/// C's attrFileCloseCheck (NDPluginFile.cpp:359, :496-519): the stream a
+/// frame's FilePluginClose ends. The close is a step of writeFileBase, so a
+/// failed one prints with the frame's lines, before its DeleteDriverFile
+/// line; a close at NumCapture comes after writeFileBase (:780-782).
+fn close_on_attr<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
+    port: &mut P,
+    write_end: &mut WriteEnd,
+) -> (CaptureEnd, ADResult<()>) {
+    let (ended, stopped) = stop_capture(port);
+    (ended, stopped.map_err(|e| write_end.close_failed(e)))
 }
 
 /// The one owner that ends a capture after its flush, whatever the flush
@@ -1213,7 +1203,7 @@ fn act_int32<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
                 )
                 .settled();
         };
-        let (result, deleted) = match c.file_base.mode() {
+        let (result, write_end) = match c.file_base.mode() {
             NDFileMode::Single => {
                 post.post(c.write_file_start());
                 write_single(port, array, post)
@@ -1232,15 +1222,30 @@ fn act_int32<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
                 )
             }
             NDFileMode::Stream => {
-                c.record(write_ok(c.params));
-                NDPluginFileBase::process_array_status_io(&mut PortIo::new(port), array, &mut |a| {
-                    post.hand_on(a)
-                })
+                let capture = c.file_base.capture_id();
+                let capturing = c.capture_active;
+                let (written, mut write_end, close) = write_stream_frame(
+                    port,
+                    array,
+                    capture,
+                    FrameFrom::WriteFile { capturing },
+                    &mut |a| post.hand_on(a),
+                );
+                let written = if close {
+                    let (ended, stopped) = close_on_attr(port, &mut write_end);
+                    if !port.controller().superseded(ended.capture) {
+                        updates.extend(ended.posts);
+                    }
+                    written.and(stopped)
+                } else {
+                    written
+                };
+                (written, write_end)
             }
         };
         let c = port.controller();
         // C sets the flag back to 0, since this could be a busy record (:820).
-        let mut out = WriteOutcome::from(zeroed(deleted.is_ok()));
+        let mut out = WriteOutcome::from(zeroed(!write_end.failed));
         out.trace = trace;
         match &result {
             Ok(()) => {
@@ -1256,7 +1261,7 @@ fn act_int32<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
                 c.push_file_base_readbacks(&mut updates);
             }
         }
-        print_deleted(&mut out.trace, &deleted);
+        print_write_end(&mut out.trace, &write_end);
         if let Some(ended) = abort_on_writer_abort(port, &result) {
             updates.extend(ended.posts);
         }
@@ -1306,6 +1311,10 @@ fn act_int32<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     if Some(reason) != p.capture {
         return verdict.into();
     }
+    if value != 0 {
+        // C latches it at every start, before doCapture (:839-843).
+        c.file_base.lazy_open = c.lazy_open;
+    }
     let mut out = c.check_capture(value, verdict);
     if out.settled {
         return out;
@@ -1349,26 +1358,20 @@ fn write_single<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     port: &mut P,
     array: Arc<NDArray>,
     post: &mut dyn ParamPost,
-) -> (ADResult<()>, Deleted) {
+) -> (ADResult<()>, WriteEnd) {
     let c = port.controller();
     if let Err(e) = c.file_base.count_single() {
-        return (Err(e), Err(None));
+        return (Err(e), WriteEnd::failure());
     }
     c.record(c.num_captured_set());
-    if let Err(e) = c.file_base.ensure_directory() {
-        return (Err(e), Err(None));
-    }
     NDPluginFileBase::process_array_status_io(&mut PortIo::new(port), array, &mut |a| {
         post.hand_on(a)
     })
 }
 
-/// The line C prints when writeFileBase cannot delete the driver's file
-/// (NDPluginFile.cpp:385-387).
-fn print_deleted(trace: &mut Vec<(TraceMask, String)>, deleted: &Deleted) {
-    if let Err(Some(line)) = deleted {
-        trace.push((TraceMask::ERROR, line.clone()));
-    }
+/// The lines C prints for a frame's writeFileBase ([`WriteEnd::printed`]).
+fn print_write_end(trace: &mut Vec<(TraceMask, String)>, write_end: &WriteEnd) {
+    trace.extend(write_end.printed().map(|l| (TraceMask::ERROR, l.clone())));
 }
 
 /// The port's side of a writer's settings: a write lands here at once, never
@@ -1602,13 +1605,11 @@ mod tests {
         let mut c = FilePluginController::new(MockWriter::new(true));
         c.set_port_name("F");
         let before = c.file_base.file_name.clone();
-        let mut updates = Vec::new();
-        let reopen = c.apply_filename_attributes(
-            &with_i32_attr(array(1), "FilePluginFileName", 7),
-            &mut updates,
-        );
+        let renamed =
+            c.file_base
+                .name_from_attributes(&with_i32_attr(array(1), "FilePluginFileName", 7));
         assert!(
-            !reopen,
+            !renamed.file_name && !renamed.file_number,
             "numeric FilePluginFileName must not force a reopen"
         );
         assert_eq!(
@@ -1616,9 +1617,46 @@ mod tests {
             "numeric FilePluginFileName must not redefine the filename"
         );
         assert!(
-            updates.is_empty(),
+            c.file_base.unposted_attr().file_name.is_none(),
             "numeric FilePluginFileName must not post a FileName param update"
         );
+    }
+
+    /// C attrFileNameSet takes FilePluginFileNumber only as NDAttrInt32
+    /// (NDPluginFile.cpp:607-617): any other number names no file and leaves
+    /// AutoIncrement on.
+    #[test]
+    fn a_file_number_attribute_names_a_file_only_as_int32() {
+        let numbers = [
+            NDAttrValue::Int16(7),
+            NDAttrValue::UInt32(7),
+            NDAttrValue::Int64(7),
+            NDAttrValue::Float64(7.9),
+        ];
+        for value in numbers {
+            let what = format!("{value:?}");
+            let mut c = write_port(0, NDFileMode::Capture as i32);
+            c.file_base.file_name = b"pv".to_vec();
+            c.file_base.file_template = b"%s%s_%d.h5".to_vec();
+            c.file_base.file_number = 3;
+            c.file_base.auto_increment = true;
+            c.file_base.set_num_capture(1);
+            c.auto_save = true;
+            c.latest_array = Some(Arc::new(array(0)));
+            capture_on(&mut c);
+            let mut frame = array(1);
+            frame.attributes.add(NDAttribute::new_static(
+                "FilePluginFileNumber",
+                "",
+                NDAttrSource::Driver,
+                value,
+            ));
+            let r = c.process_array(&Arc::new(frame), &mut ());
+            assert_eq!(c.writer.lock().opened, ["pv_3.h5"], "{what}");
+            assert!(c.file_base.auto_increment, "{what}");
+            let auto = c.params.auto_increment.unwrap();
+            assert_eq!(int_update(&r.param_updates, auto), None, "{what}");
+        }
     }
 
     #[test]
@@ -1643,7 +1681,7 @@ mod tests {
         c.set_port_name("F");
         c.file_base.set_mode(NDFileMode::Stream);
         c.file_base.set_num_capture(10);
-        c.lazy_open = true;
+        c.file_base.lazy_open = true;
         let mut updates = Vec::new();
         c.process_array(&Arc::new(array(1)), &mut ()); // cache an array
         start_capture(&mut c, &mut updates).unwrap();
@@ -1703,7 +1741,7 @@ mod tests {
         c.set_port_name("F");
         c.file_base.set_mode(NDFileMode::Stream);
         c.file_base.set_num_capture(10);
-        c.lazy_open = true;
+        c.file_base.lazy_open = true;
         c.process_array(&Arc::new(array(1)), &mut ());
         let mut updates = Vec::new();
         start_capture(&mut c, &mut updates).unwrap();
@@ -2947,7 +2985,7 @@ mod tests {
         c.file_base.temp_suffix = ".tmp".into();
         c.file_base.set_num_capture(10);
         c.capture_active = false;
-        c.lazy_open = true;
+        c.file_base.lazy_open = true;
         c.process_array(&Arc::new(array(1)), &mut ());
         start_capture(&mut c, &mut Vec::new()).unwrap();
         c.process_array(&Arc::new(array(2)), &mut ());
@@ -3010,6 +3048,11 @@ mod tests {
     /// A controller wired to a port with the NDFile params, at the given
     /// LazyOpen and FileWriteMode.
     fn write_port(lazy: i32, mode: i32) -> FilePluginController<MockWriter> {
+        port_with(MockWriter::new(true), lazy, mode)
+    }
+
+    /// [`write_port`] with `writer`.
+    fn port_with(writer: MockWriter, lazy: i32, mode: i32) -> FilePluginController<MockWriter> {
         let mut base = asyn_rs::port::PortDriverBase::new(
             "F",
             1,
@@ -3018,7 +3061,7 @@ mod tests {
             asyn_rs::port::InterfaceMask::NONE,
         );
         crate::params::ndarray_driver::NDArrayDriverParams::create(&mut base).unwrap();
-        let mut c = FilePluginController::new(MockWriter::new(true));
+        let mut c = FilePluginController::new(writer);
         c.register_params(&mut base).unwrap();
         c.store_int32(
             c.params.lazy_open.unwrap(),
@@ -3107,6 +3150,513 @@ mod tests {
             ])
         );
         untouched(&c, "ReadFile");
+    }
+
+    /// A Stream of a writer that holds one frame opens no file at the start
+    /// and leaves none open: each frame's file is opened, written and closed
+    /// with it, and its name posted with it (NDPluginFile.cpp:334-361, :478,
+    /// :484).
+    #[test]
+    fn a_one_frame_writer_streams_a_file_per_frame() {
+        let mut c = port_with(MockWriter::new(false), 0, NDFileMode::Stream as i32);
+        let name = c.params.full_file_name.unwrap();
+        c.file_base.file_name = b"s".to_vec();
+        c.file_base.file_template = b"%s%s_%d.tif".to_vec();
+        c.file_base.auto_increment = true;
+        c.file_base.set_num_capture(3);
+        c.latest_array = Some(Arc::new(array(0)));
+        capture_on(&mut c);
+        assert_eq!(c.writer.lock().opens, 0, "no file at the start");
+        let mut names = Vec::new();
+        for id in 1..=3 {
+            let r = c.process_array(&Arc::new(array(id)), &mut ());
+            names.extend(r.param_updates.iter().filter_map(|u| match u {
+                ParamUpdate::Octet { reason, value, .. } if *reason == name => {
+                    Some(String::from_utf8(value.clone()).unwrap())
+                }
+                _ => None,
+            }));
+        }
+        let w = c.writer.lock();
+        assert_eq!((w.opens, w.writes, w.closes), (3, 3, 3));
+        assert_eq!(names, ["s_0.tif", "s_1.tif", "s_2.tif"]);
+        assert!(!c.capture_active);
+        assert!(!c.file_base.is_open());
+    }
+
+    /// C's supportsMultipleArrays is a constructor constant, so a capture
+    /// flush goes by the shape the writer stated at construction: a file per
+    /// frame for a one-frame writer, whatever it would answer now.
+    #[test]
+    fn a_capture_flush_goes_by_the_writers_stated_shape() {
+        let mut c = port_with(MockWriter::new(false), 0, NDFileMode::Capture as i32);
+        c.file_base.file_template = b"%s%s_%d.tif".to_vec();
+        c.file_base.auto_increment = true;
+        c.file_base.set_num_capture(2);
+        c.auto_save = true;
+        c.latest_array = Some(Arc::new(array(0)));
+        c.writer.lock().multi = true;
+        capture_on(&mut c);
+        for id in 1..=2 {
+            c.process_array(&Arc::new(array(id)), &mut ());
+        }
+        assert_eq!(c.writer.lock().opened, ["_0.tif", "_1.tif"]);
+    }
+
+    /// C makes FilePath's directories only as FilePath is written, to the
+    /// CreateDirectory depth (asynNDArrayDriver.cpp:123-176, :529-536), so a
+    /// Single write, from WriteFile or AutoSave, makes none.
+    #[test]
+    fn a_single_write_makes_no_directory() {
+        let mut c = write_port(0, NDFileMode::Single as i32);
+        let create_dir = {
+            let mut base = asyn_rs::port::PortDriverBase::new(
+                "F",
+                1,
+                Default::default(),
+                asyn_rs::port::InterfaceMask::NONE,
+                asyn_rs::port::InterfaceMask::NONE,
+            );
+            crate::params::ndarray_driver::NDArrayDriverParams::create(&mut base)
+                .unwrap()
+                .0
+                .create_dir
+        };
+        c.store_int32(create_dir, WriteVerdict::Accept(1).into());
+        let dir = std::env::temp_dir().join(format!("fc-nodir-{}", std::process::id()));
+        c.file_base.file_path = format!("{}/a/b/", dir.display()).into();
+        c.latest_array = Some(Arc::new(array(1)));
+        write_file(&mut c);
+        c.auto_save = true;
+        c.process_array(&Arc::new(array(2)), &mut ());
+        assert_eq!(c.writer.lock().writes, 2);
+        let made = dir.exists();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(!made, "a Single write made {}", dir.display());
+    }
+
+    /// C frees the capture buffer, setting NumCaptured 0, at every Capture
+    /// or Stream start past its mode check, a Stream start whose open fails
+    /// included (NDPluginFile.cpp:404, :462, :478-480).
+    #[test]
+    fn a_refused_stream_start_posts_num_captured_0() {
+        let mut c = write_port(0, NDFileMode::Stream as i32);
+        let nc = c.params.num_captured.unwrap();
+        c.latest_array = Some(Arc::new(array(0)));
+        c.file_base.set_num_capture(2);
+        capture_on(&mut c);
+        c.process_array(&Arc::new(array(1)), &mut ());
+        c.process_array(&Arc::new(array(2)), &mut ());
+        assert!(!c.capture_active);
+        assert_eq!(c.file_base.num_captured(), 2);
+
+        c.writer.lock().fail_open = true;
+        let out = capture_on(&mut c);
+        assert!(matches!(out.verdict, WriteVerdict::Refuse { .. }));
+        assert_eq!(c.file_base.num_captured(), 0);
+        assert_eq!(side_int(&out, nc), Some(0));
+    }
+
+    /// A Stream start whose open fails leaves WriteFile as it was: C sets it
+    /// 1 whatever the open returned (NDPluginFile.cpp:479-481), so
+    /// WriteFile_RBV says writing with no capture running.
+    #[test]
+    fn a_refused_stream_start_posts_no_write_file_1() {
+        let mut c = write_port(0, NDFileMode::Stream as i32);
+        let write_file = c.params.write_file.unwrap();
+        c.latest_array = Some(Arc::new(array(0)));
+        c.writer.lock().fail_open = true;
+        let out = capture_on(&mut c);
+        assert!(matches!(out.verdict, WriteVerdict::Refuse { .. }));
+        assert_ne!(side_int(&out, write_file), Some(1));
+        c.writer.lock().fail_open = false;
+        let out = capture_on(&mut c);
+        assert!(matches!(out.verdict, WriteVerdict::Accept(1)));
+        assert_eq!(side_int(&out, write_file), Some(1));
+    }
+
+    /// A FilePluginFileNumber turns AutoIncrement off and says so, as C's
+    /// attrFileNameSet sets NDAutoIncrement 0 (NDPluginFile.cpp:613-616),
+    /// whether or not it renumbers the file, so the open does not move
+    /// FileNumber past the number the next frame names.
+    #[test]
+    fn a_file_number_attribute_posts_auto_increment_0() {
+        for number in [0, 7] {
+            let mut c = write_port(1, NDFileMode::Stream as i32);
+            let auto = c.params.auto_increment.unwrap();
+            c.store_int32(auto, WriteVerdict::Accept(1).into());
+            c.file_base.set_num_capture(10);
+            capture_on(&mut c);
+            let frame = || Arc::new(with_i32_attr(array(1), "FilePluginFileNumber", number));
+            let r = c.process_array(&frame(), &mut ());
+            assert!(!c.file_base.auto_increment, "number {number}");
+            assert_eq!(
+                int_update(&r.param_updates, auto),
+                Some(0),
+                "number {number}"
+            );
+            c.process_array(&frame(), &mut ());
+            assert_eq!(c.writer.lock().opens, 1, "number {number}");
+            assert_eq!(c.file_base.file_number, number, "number {number}");
+        }
+    }
+
+    /// A Stream start whose frame names the file, by FilePluginFileName or
+    /// FilePluginFileNumber, opens nothing: the first frame renames it, so
+    /// C leaves the open to that frame (NDPluginFile.cpp:442-445, :478) and
+    /// no file is made under the name or number the attribute replaces.
+    #[test]
+    fn a_stream_start_named_by_its_frame_opens_no_file() {
+        for (named, file) in [
+            (
+                with_str_attr(array(1), "FilePluginFileName", "attr"),
+                "attr_0.h5",
+            ),
+            (
+                with_i32_attr(array(1), "FilePluginFileNumber", 7),
+                "pv_7.h5",
+            ),
+        ] {
+            let named = Arc::new(named);
+            let mut c = write_port(0, NDFileMode::Stream as i32);
+            c.file_base.file_name = b"pv".to_vec();
+            c.file_base.file_template = b"%s%s_%d.h5".to_vec();
+            c.file_base.set_num_capture(10);
+            c.latest_array = Some(Arc::clone(&named));
+            capture_on(&mut c);
+            assert_eq!(c.writer.lock().opens, 0, "{file}");
+            c.process_array(&named, &mut ());
+            assert_eq!(c.writer.lock().opened, [file]);
+        }
+
+        // A FilePluginFileNumber that is no NDAttrInt32 names nothing, so
+        // the start opens the file.
+        let mut unnamed = array(1);
+        unnamed.attributes.add(NDAttribute::new_static(
+            "FilePluginFileNumber",
+            "",
+            NDAttrSource::Driver,
+            NDAttrValue::Float64(7.0),
+        ));
+        let mut c = write_port(0, NDFileMode::Stream as i32);
+        c.file_base.file_name = b"pv".to_vec();
+        c.file_base.file_template = b"%s%s_%d.h5".to_vec();
+        c.file_base.set_num_capture(10);
+        c.latest_array = Some(Arc::new(unnamed));
+        capture_on(&mut c);
+        assert_eq!(c.writer.lock().opened, ["pv_0.h5"]);
+    }
+
+    /// A Single file is named by its frame's FilePluginFileName and
+    /// FilePluginFileNumber, frame by frame, from AutoSave as from WriteFile,
+    /// as a Capture or Stream file is. C applies them at an open only once a
+    /// capture start has seen a FilePluginFileName (NDPluginFile.cpp:38-39,
+    /// :245, :444); that flag is not copied.
+    #[test]
+    fn a_single_file_is_named_by_its_frame() {
+        let mut c = write_port(0, NDFileMode::Single as i32);
+        let p = c.params;
+        c.file_base.file_name = b"pv".to_vec();
+        c.file_base.file_template = b"%s%s_%d.h5".to_vec();
+        c.file_base.auto_increment = true;
+        c.auto_save = true;
+        let named = with_str_attr(array(1), "FilePluginFileName", "attr");
+        let r = c.process_array(&Arc::new(named), &mut ());
+        assert!(r.param_updates.iter().any(|u| matches!(
+            u,
+            ParamUpdate::Octet { reason, value, .. }
+                if Some(*reason) == p.file_name && value == b"attr"
+        )));
+        let numbered = with_i32_attr(array(2), "FilePluginFileNumber", 7);
+        let r = c.process_array(&Arc::new(numbered), &mut ());
+        assert_eq!(
+            int_update(&r.param_updates, p.auto_increment.unwrap()),
+            Some(0)
+        );
+        c.process_array(&Arc::new(array(3)), &mut ());
+        c.latest_array = Some(Arc::new(with_i32_attr(array(4), "FilePluginFileNumber", 9)));
+        let out = write_file(&mut c);
+        assert!(matches!(out.verdict, WriteVerdict::Accept(0)));
+        assert_eq!(
+            c.writer.lock().opened,
+            ["attr_0.h5", "attr_7.h5", "attr_7.h5", "attr_9.h5"]
+        );
+    }
+
+    /// A Capture file is named by the FilePluginFileName/FilePluginFileNumber
+    /// of the first frame written into it, a capture at a time: a capture
+    /// whose first frame names nothing uses the PVs, whatever a later frame
+    /// carries (NDPluginFile.cpp:38-39, :290, :581-620).
+    #[test]
+    fn a_capture_file_is_named_by_its_first_frame() {
+        let named = |id, name: &str| Arc::new(with_str_attr(array(id), "FilePluginFileName", name));
+        for (multi, files) in [
+            (true, &["a_0.h5", "a_1.h5"][..]),
+            (false, &["a_0.h5", "b_1.h5", "b_2.h5", "late_3.h5"][..]),
+        ] {
+            let mut c = port_with(MockWriter::new(multi), 0, NDFileMode::Capture as i32);
+            let file_name = c.params.file_name.unwrap();
+            c.file_base.file_name = b"pv".to_vec();
+            c.file_base.file_template = b"%s%s_%d.h5".to_vec();
+            c.file_base.auto_increment = true;
+            c.file_base.set_num_capture(2);
+            c.auto_save = true;
+            c.latest_array = Some(Arc::new(array(0)));
+            let mut posts = Vec::new();
+            capture_on(&mut c);
+            c.process_array(&named(1, "a"), &mut posts);
+            let r = c.process_array(&named(2, "b"), &mut posts);
+            posts.push(r.param_updates);
+            let names: Vec<_> = posts
+                .into_iter()
+                .flatten()
+                .filter_map(|u| match u {
+                    ParamUpdate::Octet { reason, value, .. } if reason == file_name => Some(value),
+                    _ => None,
+                })
+                .collect();
+            let expected: &[&[u8]] = if multi { &[b"a"] } else { &[b"a", b"b"] };
+            assert_eq!(names, expected, "multi {multi}");
+            capture_on(&mut c);
+            c.process_array(&Arc::new(array(3)), &mut ());
+            c.process_array(&named(4, "late"), &mut ());
+            assert_eq!(c.writer.lock().opened, files, "multi {multi}");
+        }
+
+        let mut c = write_port(0, NDFileMode::Capture as i32);
+        let auto = c.params.auto_increment.unwrap();
+        c.file_base.file_name = b"pv".to_vec();
+        c.file_base.file_template = b"%s%s_%d.h5".to_vec();
+        c.file_base.auto_increment = true;
+        c.file_base.set_num_capture(1);
+        c.auto_save = true;
+        c.latest_array = Some(Arc::new(array(0)));
+        capture_on(&mut c);
+        let mut posts = Vec::new();
+        let frame = with_i32_attr(array(1), "FilePluginFileNumber", 7);
+        let r = c.process_array(&Arc::new(frame), &mut posts);
+        posts.push(r.param_updates);
+        assert_eq!(c.writer.lock().opened, ["pv_7.h5"]);
+        assert!(!c.file_base.auto_increment);
+        let posted: Vec<_> = posts.into_iter().flatten().collect();
+        assert_eq!(int_update(&posted, auto), Some(0));
+
+        // A file that never opened posts no frame: its name goes out at the
+        // callback's end.
+        let mut c = write_port(0, NDFileMode::Capture as i32);
+        let file_name = c.params.file_name.unwrap();
+        c.file_base.set_num_capture(1);
+        c.auto_save = true;
+        c.latest_array = Some(Arc::new(array(0)));
+        capture_on(&mut c);
+        c.writer.lock().fail_open = true;
+        let r = c.process_array(&named(1, "a"), &mut ());
+        assert!(r.param_updates.iter().any(|u| matches!(
+            u,
+            ParamUpdate::Octet { reason, value, .. } if *reason == file_name && value == b"a"
+        )));
+    }
+
+    /// C latches LazyOpen at every Capture=1 write, before doCapture can
+    /// refuse it (NDPluginFile.cpp:839-843), so a stop after a refused lazy
+    /// start runs, and says "Lazy Open...", as that latch says (:429, :852).
+    #[test]
+    fn a_refused_start_latches_lazy_open() {
+        let mut c = write_port(1, NDFileMode::Capture as i32);
+        let capture = c.params.capture.unwrap();
+        let out = capture_on(&mut c);
+        assert!(matches!(out.verdict, WriteVerdict::Refuse { .. }));
+        let out = c.write_int32(capture, 0, WriteVerdict::Accept(0), &mut ());
+        assert!(matches!(out.verdict, WriteVerdict::Accept(0)));
+        assert_eq!(message(&c, &out).as_deref(), Some("Lazy Open..."));
+    }
+
+    /// C counts a Stream frame in processCallbacks (NDPluginFile.cpp:775-
+    /// 779), not in writeFileBase, so a WriteFile into a running stream is
+    /// written but not counted, and the stream still ends on its NumCapture
+    /// callback frames.
+    #[test]
+    fn a_write_file_into_a_stream_is_not_counted() {
+        let mut c = write_port(0, NDFileMode::Stream as i32);
+        let nc = c.params.num_captured.unwrap();
+        c.latest_array = Some(Arc::new(array(0)));
+        c.file_base.set_num_capture(3);
+        capture_on(&mut c);
+        c.process_array(&Arc::new(array(1)), &mut ());
+        let out = write_file(&mut c);
+        assert!(matches!(out.verdict, WriteVerdict::Accept(0)));
+        assert_eq!(c.writer.lock().writes, 2);
+        assert_eq!(c.file_base.num_captured(), 1);
+        assert_eq!(side_int(&out, nc), Some(1));
+        c.process_array(&Arc::new(array(2)), &mut ());
+        assert!(c.capture_active, "two callback frames of three");
+        c.process_array(&Arc::new(array(3)), &mut ());
+        assert!(!c.capture_active);
+        assert_eq!(c.writer.lock().writes, 4);
+    }
+
+    /// A Stream WriteFile opens a file only for a running capture. With
+    /// none, C's non-lazy writeFileBase finds the frame invalid if no open
+    /// registered one, or else writes into no file and fails at the writer
+    /// (NDPluginFile.cpp:338-357, NDFileHDF5.cpp:1384-1389), and a later
+    /// Single write must not be refused beside a file left open.
+    #[test]
+    fn a_stream_write_file_opens_only_for_a_running_capture() {
+        for lazy in [0, 1] {
+            let mut c = write_port(lazy, NDFileMode::Stream as i32);
+            c.latest_array = Some(Arc::new(array(1)));
+            let out = write_file(&mut c);
+            assert!(matches!(out.verdict, WriteVerdict::Refuse { .. }));
+            assert_eq!(
+                message(&c, &out).as_deref(),
+                Some("Invalid frame. Ignoring."),
+                "lazy {lazy}"
+            );
+            assert_eq!(c.writer.lock().opens, 0, "lazy {lazy}");
+            assert!(!c.file_base.is_open());
+            let mode = c.params.write_mode.unwrap();
+            c.store_int32(mode, WriteVerdict::Accept(0).into());
+            let out = write_file(&mut c);
+            assert!(
+                matches!(out.verdict, WriteVerdict::Accept(0)),
+                "lazy {lazy}"
+            );
+        }
+
+        let mut c = write_port(0, NDFileMode::Stream as i32);
+        c.latest_array = Some(Arc::new(array(1)));
+        c.file_base.set_num_capture(10);
+        capture_on(&mut c);
+        let capture = c.params.capture.unwrap();
+        c.write_int32(capture, 0, WriteVerdict::Accept(0), &mut ());
+        let out = write_file(&mut c);
+        assert!(matches!(out.verdict, WriteVerdict::Refuse { .. }));
+        assert_eq!(
+            message(&c, &out).as_deref(),
+            Some("Error writing file, status=3")
+        );
+        assert_eq!(c.writer.lock().opens, 1);
+
+        let mut c = write_port(1, NDFileMode::Stream as i32);
+        c.latest_array = Some(Arc::new(array(1)));
+        capture_on(&mut c);
+        let out = write_file(&mut c);
+        assert!(matches!(out.verdict, WriteVerdict::Accept(0)));
+        assert!(c.file_base.is_open(), "a lazy capture's WriteFile opens");
+    }
+
+    /// A WriteFile frame into a running stream renames the file by its
+    /// FilePluginFileName or FilePluginFileNumber as a callback frame does:
+    /// C's attrFileNameCheck is in writeFileBase, which both run
+    /// (NDPluginFile.cpp:335, :530-576).
+    #[test]
+    fn a_write_file_into_a_stream_renames_by_its_attributes() {
+        let mut c = write_port(0, NDFileMode::Stream as i32);
+        let file_name = c.params.file_name.unwrap();
+        c.file_base.file_name = b"pv".to_vec();
+        c.file_base.file_template = b"%s%s_%d.h5".to_vec();
+        c.file_base.set_num_capture(10);
+        c.latest_array = Some(Arc::new(array(0)));
+        capture_on(&mut c);
+        c.latest_array = Some(Arc::new(with_str_attr(
+            array(1),
+            "FilePluginFileName",
+            "renamed",
+        )));
+        let out = write_file(&mut c);
+        assert!(matches!(out.verdict, WriteVerdict::Accept(0)));
+        let w = c.writer.lock();
+        assert_eq!(w.opened, ["pv_0.h5", "renamed_0.h5"]);
+        assert_eq!((w.writes, w.closes), (1, 1));
+        drop(w);
+        assert!(out.side.iter().any(|s| matches!(
+            s,
+            super::super::runtime::SideParam::Octet { reason, value, .. }
+                if *reason == file_name && value == b"renamed"
+        )));
+    }
+
+    /// A frame renaming the stream is written into the renamed file even
+    /// when the old file's close fails, from a callback as from WriteFile:
+    /// C's attrFileNameCheck ignores closeFileBase's status, and openFileBase
+    /// sets WriteStatus back to OK (NDPluginFile.cpp:570-572, :41-42), so the
+    /// close's line is all that is left of it, printed before any of the
+    /// open's.
+    #[test]
+    fn a_failed_close_of_a_renamed_stream_still_writes_the_frame() {
+        let close_line = "NDPluginFile::closeFileBase Error closing file, status=3\n";
+        for (write_file_frame, fail_open) in [(false, false), (true, false), (false, true)] {
+            let what = format!("WriteFile {write_file_frame}, failed open {fail_open}");
+            let mut c = write_port(0, NDFileMode::Stream as i32);
+            let p = c.params;
+            c.file_base.file_name = b"pv".to_vec();
+            c.file_base.file_template = b"%s%s_%d.h5".to_vec();
+            c.file_base.auto_increment = true;
+            c.file_base.set_num_capture(10);
+            c.latest_array = Some(Arc::new(array(0)));
+            capture_on(&mut c);
+            c.writer.lock().fail_close = true;
+            c.writer.lock().fail_open = fail_open;
+            let renamed = Arc::new(with_str_attr(array(1), "FilePluginFileName", "renamed"));
+            let (status, full_name, trace) = if write_file_frame {
+                c.latest_array = Some(renamed);
+                let out = write_file(&mut c);
+                let name = out.side.iter().rev().find_map(|s| match s {
+                    super::super::runtime::SideParam::Octet { reason, value, .. }
+                        if Some(*reason) == p.full_file_name =>
+                    {
+                        Some(value.clone())
+                    }
+                    _ => None,
+                });
+                (side_int(&out, p.write_status.unwrap()), name, out.trace)
+            } else {
+                let r = c.process_array(&renamed, &mut ());
+                let name = r.param_updates.iter().rev().find_map(|u| match u {
+                    ParamUpdate::Octet { reason, value, .. }
+                        if Some(*reason) == p.full_file_name =>
+                    {
+                        Some(value.clone())
+                    }
+                    _ => None,
+                });
+                (
+                    int_update(&r.param_updates, p.write_status.unwrap()),
+                    name,
+                    r.trace,
+                )
+            };
+            assert_eq!(
+                c.writer.lock().opened,
+                ["pv_0.h5", "renamed_1.h5"],
+                "{what}"
+            );
+            assert_eq!(full_name.as_deref(), Some(&b"renamed_1.h5"[..]), "{what}");
+            assert_eq!(c.file_base.file_number, 2, "{what}");
+            if fail_open {
+                assert_eq!(status, Some(1), "{what}");
+                assert_eq!(
+                    trace,
+                    error_lines(&[
+                        close_line,
+                        "Mock::openFile cannot open\n",
+                        "NDPluginFile::openFileBase Error opening file renamed_1.h5, status=3\n",
+                    ]),
+                    "{what}"
+                );
+                continue;
+            }
+            assert_eq!(status, Some(0), "{what}");
+            assert_eq!(trace, error_lines(&[close_line]), "{what}");
+            assert_eq!(c.writer.lock().writes, 1, "{what}");
+            c.process_array(&Arc::new(array(2)), &mut ());
+            let w = c.writer.lock();
+            assert_eq!(
+                (w.opens, w.writes),
+                (2, 2),
+                "{what}: the next frame joins it"
+            );
+        }
     }
 
     /// A Single write refused beside an open stream sets nothing first, so
@@ -3888,12 +4438,16 @@ mod tests {
         hold_close: Option<Gate>,
         hold_attrs: Option<Gate>,
         fail_next_open: bool,
+        fail_next_close: bool,
         abort_next_write: bool,
         writes_on_close: bool,
+        /// Make the file each open names, so a TempSuffix rename has one
+        /// to move.
+        makes_files: bool,
     }
 
     impl NDFileWriter for HeldWriter {
-        fn open_file(&mut self, _p: &Path, _m: NDFileOpenMode, _a: &NDArray) -> ADResult<()> {
+        fn open_file(&mut self, p: &Path, _m: NDFileOpenMode, _a: &NDArray) -> ADResult<()> {
             if let Some(gate) = self.hold_open.take() {
                 gate.meet();
                 gate.meet();
@@ -3901,6 +4455,9 @@ mod tests {
             if std::mem::take(&mut self.fail_next_open) {
                 self.log.lock().push("open failed");
                 return Err(ADError::UnsupportedConversion("open failed".into()));
+            }
+            if self.makes_files {
+                std::fs::write(p, b"")?;
             }
             self.log.lock().push("open");
             self.open = true;
@@ -3935,6 +4492,9 @@ mod tests {
             }
             if std::mem::take(&mut self.open) {
                 self.log.lock().push("close");
+            }
+            if std::mem::take(&mut self.fail_next_close) {
+                return Err(ADError::UnsupportedConversion("disk full".into()));
             }
             Ok(())
         }
@@ -4121,6 +4681,118 @@ mod tests {
         }
     }
 
+    /// C's FilePluginClose close runs inside writeFileBase, after a rename's
+    /// close and before the DeleteDriverFile step, so its failure prints
+    /// between their lines (NDPluginFile.cpp:335, :359, :376-391), from a
+    /// callback as from WriteFile. The close at NumCapture runs after
+    /// writeFileBase (:780-782) and prints after them.
+    #[test]
+    fn a_failed_stream_close_prints_where_c_closes() {
+        let missing = std::env::temp_dir()
+            .join(format!("nodel-order-{}", std::process::id()))
+            .join("raw");
+        let missing = missing.to_str().unwrap().to_string();
+        let unremoved = format!(
+            "NDPluginFile::writeFileBase: error deleting file {missing}, error=No such file or directory\n"
+        );
+        let unrenamed = |name: &str| {
+            format!(
+                "NDPluginFile::closeFileBase Error renaming temporary file {name}.tmp to {name}\n"
+            )
+        };
+        let (pv, renamed) = (unrenamed("pv_0.h5"), unrenamed("renamed_0.h5"));
+        for (close_attr, write_file_frame) in [(true, false), (true, true), (false, false)] {
+            let what = format!("FilePluginClose {close_attr}, WriteFile {write_file_frame}");
+            let mut c = write_port(0, NDFileMode::Stream as i32);
+            let p = c.params;
+            c.file_base.file_name = b"pv".to_vec();
+            c.file_base.file_template = b"%s%s_%d.h5".to_vec();
+            c.file_base.temp_suffix = b".tmp".to_vec();
+            c.file_base.delete_driver_file = true;
+            c.file_base.set_num_capture(if close_attr { 10 } else { 1 });
+            c.latest_array = Some(Arc::new(array(0)));
+            capture_on(&mut c);
+            let mut frame = with_str_attr(array(1), "DriverFileName", &missing);
+            if close_attr {
+                frame = with_str_attr(frame, "FilePluginFileName", "renamed");
+                frame = with_i32_attr(frame, "FilePluginClose", 1);
+            }
+            let refused = refused_line(p.write_file.unwrap(), 1);
+            let (trace, want) = if write_file_frame {
+                c.latest_array = Some(Arc::new(frame));
+                let out = write_file(&mut c);
+                (out.trace, vec![&*pv, &*renamed, &*unremoved, &*refused])
+            } else if close_attr {
+                let r = c.process_array(&Arc::new(frame), &mut ());
+                (r.trace, vec![&*pv, &*renamed, &*unremoved])
+            } else {
+                let r = c.process_array(&Arc::new(frame), &mut ());
+                (r.trace, vec![&*unremoved, &*pv])
+            };
+            assert_eq!(trace, error_lines(&want), "{what}");
+            assert!(!c.capture_active, "{what}");
+        }
+    }
+
+    /// A FilePluginClose C's `getValue(NDAttrInt32)` cannot read, a string
+    /// or undefined, fails writeFileBase after the write (NDPluginFile.cpp:
+    /// 514-516): the frame is written but not counted, keeps its driver file
+    /// and ends nothing, and a WriteFile of it fails. For a one-frame writer
+    /// the close's status replaces that one (:360-361).
+    #[test]
+    fn an_unreadable_file_plugin_close_fails_the_frame() {
+        let dir = std::env::temp_dir().join(format!("fc-closeattr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let driver_file = dir.join("raw");
+        for multi in [true, false] {
+            for write_file_frame in [false, true] {
+                for value in [NDAttrValue::String("1".into()), NDAttrValue::Undefined] {
+                    let what = format!("multi {multi}, WriteFile {write_file_frame}, {value:?}");
+                    std::fs::write(&driver_file, b"raw").unwrap();
+                    let mut c = port_with(MockWriter::new(multi), 0, NDFileMode::Stream as i32);
+                    let p = c.params;
+                    c.file_base.delete_driver_file = true;
+                    c.file_base.set_num_capture(10);
+                    c.latest_array = Some(Arc::new(array(0)));
+                    capture_on(&mut c);
+                    let mut frame =
+                        with_str_attr(array(1), "DriverFileName", driver_file.to_str().unwrap());
+                    frame.attributes.add(NDAttribute::new_static(
+                        "FilePluginClose",
+                        "",
+                        NDAttrSource::Driver,
+                        value,
+                    ));
+                    let trace = if write_file_frame {
+                        c.latest_array = Some(Arc::new(frame));
+                        let out = write_file(&mut c);
+                        assert_eq!(out.verdict, zeroed(!multi), "{what}");
+                        out.trace
+                    } else {
+                        let r = c.process_array(&Arc::new(frame), &mut ());
+                        let status = int_update(&r.param_updates, p.write_status.unwrap());
+                        assert_ne!(status, Some(1), "{what}");
+                        r.trace
+                    };
+                    let refused = refused_line(p.write_file.unwrap(), 1);
+                    let want: &[&str] = if multi && write_file_frame {
+                        &[&refused]
+                    } else {
+                        &[]
+                    };
+                    assert_eq!(trace, error_lines(want), "{what}");
+                    assert_eq!(c.writer.lock().writes, 1, "{what}");
+                    let counted = !multi && !write_file_frame;
+                    assert_eq!(c.file_base.num_captured(), counted as usize, "{what}");
+                    assert_eq!(driver_file.exists(), multi, "{what}");
+                    assert!(c.capture_active, "{what}");
+                    assert_eq!(c.file_base.is_open(), multi, "{what}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Stop and restart the capture on the controller itself, which keeps
     /// the port lock throughout, as both can run while a frame waits for it.
     fn restart(c: &mut FilePluginController<HeldWriter>) {
@@ -4154,33 +4826,118 @@ mod tests {
         assert_eq!(int_update(&r.param_updates, CAPTURE), None);
     }
 
-    /// A frame whose FilePluginFileName reopen closed the file while a stop
-    /// and restart ran opens nothing in the new capture.
+    /// A frame whose FilePluginFileName reopens the stream closes the old
+    /// file, opens its own and writes into it in one I/O window, so a stop,
+    /// or a stop and restart, claimed while the close runs closes the frame's
+    /// file after the write: the frame is in exactly one file, the one its
+    /// attributes name, whichever the order.
     #[test]
-    fn a_reopen_across_a_restart_opens_nothing() {
-        let (port, log) = streaming(false);
+    fn a_reopen_across_a_stop_writes_the_frame_into_its_own_file() {
+        for and_restart in [false, true] {
+            let (port, log) = streaming(false);
+            let gate = Gate::new();
+            port.lock().writer.lock().hold_close = Some(gate.clone());
+            let frame = {
+                let port = Arc::clone(&port);
+                std::thread::spawn(move || {
+                    let renamed = with_str_attr(array(1), "FilePluginFileName", "renamed");
+                    FileControl::process_array(&mut port.lock(), &Arc::new(renamed), &mut ())
+                })
+            };
+            gate.meet();
+            let ended = port.lock().file_base.capture_id();
+            let stop = {
+                let port = Arc::clone(&port);
+                std::thread::spawn(move || {
+                    let mut held = port.lock();
+                    held.lazy_open = true;
+                    if and_restart {
+                        restart(&mut held);
+                    } else {
+                        held.write_int32(CAPTURE, 0, WriteVerdict::Accept(0), &mut ());
+                    }
+                })
+            };
+            drop(until_its_section(&port, "the stop never ran", |c| {
+                c.file_base.capture_id() != ended || !c.capture_active
+            }));
+            gate.meet();
+            stop.join().unwrap();
+            let r = frame.join().unwrap();
+
+            let what = format!("restart {and_restart}");
+            assert_eq!(
+                *log.lock(),
+                ["open", "close", "open", "write", "close"],
+                "{what}"
+            );
+            assert_eq!(
+                int_update(&r.param_updates, WRITE_STATUS),
+                Some(0),
+                "{what}"
+            );
+            let c = port.lock();
+            assert_eq!(c.capture_active, and_restart, "{what}");
+            assert!(!c.file_base.is_open(), "{what}");
+            assert_eq!(c.file_base.file_name, b"renamed", "{what}");
+        }
+    }
+
+    /// A stop claimed while a renaming frame's close of the old file runs
+    /// and fails renames the temp file of the frame's own file, which the
+    /// frame opened and wrote after the failed close, so the stop has a
+    /// file to rename and nothing to report.
+    #[test]
+    fn a_stop_during_a_failed_reclose_renames_the_frames_temp_file() {
+        let dir = std::env::temp_dir().join(format!("fc-reclose-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (port, log) = streaming(true);
+        {
+            let mut c = port.lock();
+            c.file_base.file_path = format!("{}/", dir.display()).into();
+            c.file_base.file_name = b"pv".to_vec();
+            c.file_base.file_template = b"%s%s_%d.h5".to_vec();
+            c.file_base.temp_suffix = b".tmp".to_vec();
+            c.writer.lock().makes_files = true;
+        }
+        spawn_frame(&port, 1).join().unwrap();
         let gate = Gate::new();
-        port.lock().writer.lock().hold_close = Some(gate.clone());
+        {
+            let c = port.lock();
+            let mut w = c.writer.lock();
+            w.hold_close = Some(gate.clone());
+            w.fail_next_close = true;
+        }
         let frame = {
             let port = Arc::clone(&port);
             std::thread::spawn(move || {
-                let renamed = with_str_attr(array(1), "FilePluginFileName", "renamed");
+                let renamed = with_str_attr(array(2), "FilePluginFileName", "renamed");
                 FileControl::process_array(&mut port.lock(), &Arc::new(renamed), &mut ())
             })
         };
         gate.meet();
-        let mut held = port.lock();
-        held.lazy_open = true;
-        restart(&mut held);
+        let stop = spawn_stop(&port);
+        drop(until_its_section(&port, "the stop never ran", |c| {
+            !c.capture_active
+        }));
         gate.meet();
-        drop(held);
-        frame.join().unwrap();
+        let stopped = stop.join().unwrap();
+        let r = frame.join().unwrap();
 
-        assert_eq!(*log.lock(), ["open", "close"]);
-        let c = port.lock();
-        assert!(c.capture_active);
-        assert!(!c.file_base.is_open());
-        assert_eq!(c.file_base.num_captured(), 0);
+        assert_eq!(
+            *log.lock(),
+            ["open", "write", "close", "open", "write", "close"]
+        );
+        assert_eq!(int_update(&r.param_updates, WRITE_STATUS), Some(0));
+        assert!(matches!(stopped.verdict, WriteVerdict::Accept(0)));
+        assert_eq!(stopped.trace, []);
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        assert_eq!(files, ["pv_0.h5", "renamed_0.h5"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// An autosave flush that ends after a stop and restart leaves the new
@@ -4247,14 +5004,64 @@ mod tests {
             drop(held);
             let r = frame.join().unwrap();
 
-            let written: &[&str] = if close_attr { &[] } else { &["write"] };
-            let expected = [&["open"][..], written, &["close", "open"]].concat();
+            let expected = ["open", "write", "close", "open"];
             assert_eq!(*log.lock(), expected, "FilePluginClose {close_attr}");
             assert!(port.lock().capture_active, "FilePluginClose {close_attr}");
             let capture = int_update(&r.param_updates, CAPTURE);
             assert_eq!(capture, None, "FilePluginClose {close_attr}");
             let write_file = int_update(&r.param_updates, WRITE_FILE);
             assert_eq!(write_file, None, "FilePluginClose {close_attr}");
+        }
+    }
+
+    /// C acts on FilePluginClose only in Stream mode, after writing the
+    /// frame that carries it (NDPluginFile.cpp:359, :496-519), so that frame
+    /// is its file's last; a saved or buffered frame ignores it.
+    #[test]
+    fn a_close_attr_frame_is_written_into_the_file_it_closes() {
+        let close = || Arc::new(with_i32_attr(array(1), "FilePluginClose", 1));
+        let (port, log) = streaming(false);
+        FileControl::process_array(&mut port.lock(), &close(), &mut ());
+        assert_eq!(*log.lock(), ["open", "write", "close"]);
+        assert!(!port.lock().capture_active);
+        assert_eq!(port.lock().file_base.num_captured(), 1);
+
+        let mut c = FilePluginController::new(MockWriter::new(true));
+        c.set_port_name("F");
+        c.auto_save = true;
+        c.process_array(&close(), &mut ());
+        let w = c.writer.lock();
+        assert_eq!((w.opens, w.writes, w.closes), (1, 1, 1), "Single");
+        drop(w);
+
+        let mut c = FilePluginController::new(MockWriter::new(true));
+        c.set_port_name("F");
+        c.params.capture = Some(CAPTURE);
+        c.file_base.set_mode(NDFileMode::Capture);
+        c.file_base.set_num_capture(10);
+        c.latest_array = Some(Arc::new(array(0)));
+        c.write_int32(CAPTURE, 1, WriteVerdict::Accept(1), &mut ());
+        c.process_array(&close(), &mut ());
+        assert!(c.capture_active, "Capture");
+        assert_eq!(c.file_base.num_captured(), 1, "Capture");
+
+        // A WriteFile into the stream writes through the same check, and
+        // sets WriteFile back to 0 (:359, :508-512, :820).
+        for lazy in [0, 1] {
+            let mut c = write_port(lazy, NDFileMode::Stream as i32);
+            let capture = c.params.capture.unwrap();
+            c.file_base.set_num_capture(10);
+            c.latest_array = Some(close());
+            capture_on(&mut c);
+            let out = write_file(&mut c);
+            assert!(
+                matches!(out.verdict, WriteVerdict::Accept(0)),
+                "lazy {lazy}"
+            );
+            assert!(!c.capture_active, "lazy {lazy}");
+            assert_eq!(side_int(&out, capture), Some(0), "lazy {lazy}");
+            let w = c.writer.lock();
+            assert_eq!((w.opens, w.writes, w.closes), (1, 1, 1), "lazy {lazy}");
         }
     }
 
@@ -4275,7 +5082,7 @@ mod tests {
 
         let c = port.lock();
         assert!(c.capture_active);
-        assert_eq!(*log.lock(), ["open", "close", "open"]);
+        assert_eq!(*log.lock(), ["open", "write", "close", "open"]);
         assert!(c.file_base.is_open());
     }
 
@@ -4302,11 +5109,11 @@ mod tests {
 
         let c = port.lock();
         assert!(c.capture_active);
-        assert_eq!(*log.lock(), ["open", "close", "open"]);
+        assert_eq!(*log.lock(), ["open", "write", "close", "open"]);
         assert!(c.file_base.is_open());
     }
 
-    /// The controller states its writer's writes_incrementally to the base
+    /// The controller states its writer to the base
     /// as it is made, so a writer that writes only on close is refused a
     /// stream for what it is.
     #[test]
@@ -4371,33 +5178,6 @@ mod tests {
         assert!(!c.capture_active);
         assert!(!c.file_base.is_open(), "log {:?}", *log.lock());
         assert_eq!(*log.lock(), ["open", "write", "close"]);
-    }
-
-    /// A stop alone while a frame's FilePluginFileName reopen closes the
-    /// file leaves the renamed file unopened.
-    #[test]
-    fn a_reopen_across_a_stop_opens_nothing() {
-        let (port, log) = streaming(false);
-        let gate = Gate::new();
-        port.lock().writer.lock().hold_close = Some(gate.clone());
-        let frame = {
-            let port = Arc::clone(&port);
-            std::thread::spawn(move || {
-                let renamed = with_str_attr(array(1), "FilePluginFileName", "renamed");
-                FileControl::process_array(&mut port.lock(), &Arc::new(renamed), &mut ())
-            })
-        };
-        gate.meet();
-        let mut held = port.lock();
-        held.write_int32(CAPTURE, 0, WriteVerdict::Accept(0), &mut ());
-        gate.meet();
-        drop(held);
-        frame.join().unwrap();
-
-        assert_eq!(*log.lock(), ["open", "close"]);
-        let c = port.lock();
-        assert!(!c.capture_active);
-        assert!(!c.file_base.is_open());
     }
 
     /// A lazy open that fails while a stop and an eager restart land leaves
@@ -4541,9 +5321,8 @@ mod tests {
     }
 
     /// Capture 0 outside Stream mode closes no file, as C's doCapture(0)
-    /// closes only a stream (NDPluginFile.cpp:482-485). FilePluginClose
-    /// closes it: C acts on that attribute only after a Stream write (:359),
-    /// and rs acting on it in any mode is a deviation.
+    /// closes only a stream (NDPluginFile.cpp:482-485), and neither does
+    /// FilePluginClose, which C acts on only after a Stream write (:359).
     #[test]
     fn a_stop_outside_stream_mode_closes_nothing() {
         let writer = HeldWriter::default();
@@ -4554,18 +5333,18 @@ mod tests {
         c.params.write_file = Some(WRITE_FILE);
         c.file_base.set_mode(NDFileMode::Stream);
         c.latest_array = Some(Arc::new(array(0)));
-        c.write_int32(WRITE_FILE, 1, WriteVerdict::Accept(1), &mut ());
+        c.write_int32(CAPTURE, 1, WriteVerdict::Accept(1), &mut ());
         assert!(c.file_base.is_open());
         c.file_base.set_mode(NDFileMode::Capture);
 
         c.write_int32(CAPTURE, 0, WriteVerdict::Accept(0), &mut ());
-        assert_eq!(*log.lock(), ["open", "write"]);
+        assert_eq!(*log.lock(), ["open"]);
         assert!(c.file_base.is_open());
 
         let close = with_i32_attr(array(1), "FilePluginClose", 1);
         c.process_array(&Arc::new(close), &mut ());
-        assert_eq!(*log.lock(), ["open", "write", "close"]);
-        assert!(!c.file_base.is_open());
+        assert_eq!(*log.lock(), ["open"]);
+        assert!(c.file_base.is_open());
     }
 
     /// A Stream ended by a frame, on NumCapture or FilePluginClose, sets
@@ -4638,8 +5417,8 @@ mod tests {
         assert_eq!(side_int(&out, WRITE_FILE), None);
     }
 
-    /// A FilePluginClose frame outside Stream mode ends the capture with no
-    /// WriteFile 0, as no Stream ends.
+    /// A FilePluginClose frame outside Stream mode leaves the capture and
+    /// WriteFile alone (NDPluginFile.cpp:359).
     #[test]
     fn a_close_attr_outside_stream_mode_posts_no_write_file() {
         let mut c = FilePluginController::new(MockWriter::new(true));
@@ -4653,8 +5432,8 @@ mod tests {
 
         let close = with_i32_attr(array(1), "FilePluginClose", 1);
         let r = c.process_array(&Arc::new(close), &mut ());
-        assert!(!c.capture_active);
-        assert_eq!(int_update(&r.param_updates, CAPTURE), Some(0));
+        assert!(c.capture_active);
+        assert_eq!(int_update(&r.param_updates, CAPTURE), None);
         assert_eq!(int_update(&r.param_updates, WRITE_FILE), None);
     }
 }

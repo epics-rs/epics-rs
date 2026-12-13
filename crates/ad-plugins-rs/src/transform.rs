@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use ad_core_rs::color::NDColorMode;
 use ad_core_rs::error::ADResult;
-use ad_core_rs::ndarray::{NDArray, NDDataView, NDDataViewMut, NDDimension};
+use ad_core_rs::ndarray::{NDArray, NDDataView, NDDataViewMut};
 use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::runtime::{NDPluginProcess, ParamUpdate, ProcessResult};
 use parking_lot::Mutex;
@@ -35,7 +35,7 @@ pub enum TransformType {
 }
 
 impl TransformType {
-    pub fn from_u8(v: u8) -> Self {
+    pub fn from_i32(v: i32) -> Self {
         match v {
             1 => Self::Rot90CW,
             2 => Self::Rot180,
@@ -91,40 +91,10 @@ fn strides_for(color_mode: NDColorMode, xs: usize, ys: usize, cs: usize) -> (usi
     }
 }
 
-/// Build the destination dimension vector for `color_mode` with the given
-/// X/Y/color sizes, matching the C++ dimension order per color mode.
-fn dims_for(
-    color_mode: NDColorMode,
-    xs: usize,
-    ys: usize,
-    cs: usize,
-    ndims: usize,
-) -> Vec<NDDimension> {
-    if ndims < 3 {
-        return vec![NDDimension::new(xs), NDDimension::new(ys)];
-    }
-    match color_mode {
-        NDColorMode::RGB1 => vec![
-            NDDimension::new(cs),
-            NDDimension::new(xs),
-            NDDimension::new(ys),
-        ],
-        NDColorMode::RGB2 => vec![
-            NDDimension::new(xs),
-            NDDimension::new(cs),
-            NDDimension::new(ys),
-        ],
-        _ => vec![
-            NDDimension::new(xs),
-            NDDimension::new(ys),
-            NDDimension::new(cs),
-        ],
-    }
-}
-
 /// Apply a transform to an NDArray, allocating the output from `pool` as
-/// C's `NDPluginTransform` does with `pNDArrayPool->copy(pArray, NULL, 0)`
-/// (NDPluginTransform.cpp:497).
+/// C's `NDPluginTransform` does with `pNDArrayPool->copy(pArray, NULL, 1)`
+/// (NDPluginTransform.cpp:497), which copies the data: a frame left
+/// untransformed goes out as that copy.
 ///
 /// Handles 2-D mono images and 3-D RGB1/RGB2/RGB3 color images. The per-color
 /// reindexing mirrors C++ `transformNDArray`: source `(x, y)` is geometrically
@@ -136,6 +106,10 @@ pub fn apply_transform(
     transform: TransformType,
 ) -> ADResult<NDArray> {
     if transform == TransformType::None || src.dims.len() < 2 {
+        return pool.alloc_copy(src);
+    }
+    if src.dims.len() > 3 {
+        // NDPluginTransform.cpp:501-506: the copy goes out untransformed.
         return pool.alloc_copy(src);
     }
 
@@ -166,7 +140,14 @@ pub fn apply_transform(
         transform,
     };
 
-    let dims = dims_for(info.color_mode, dst_w, dst_h, color, src.dims.len());
+    // Offset, binning and reverse belong to their axis, so they move with
+    // the size. C swaps only `.size` (NDPluginTransform.cpp:71-72 and the
+    // other swapping cases), which hands X's offset to the dimension that
+    // now holds Y.
+    let mut dims = src.dims.clone();
+    if transform.swaps_dims() {
+        dims.swap(info.x_dim, info.y_dim);
+    }
     let mut arr = pool.alloc(dims, src.data().data_type())?;
     macro_rules! same_type {
         ($($variant:ident),*) => {
@@ -503,7 +484,7 @@ impl NDPluginProcess for TransformProcessor {
         // straight into the call would live to the end of the statement and
         // hold across the whole rotation.
         let transform = *self.transform.lock();
-        match apply_transform(pool, array, transform) {
+        let mut result = match apply_transform(pool, array, transform) {
             Ok(out) => {
                 // NDPluginTransform.cpp:509-513: X/Y index the output by the
                 // input's xDim/yDim, and Z is 3 for any 3-D output.
@@ -525,7 +506,16 @@ impl NDPluginProcess for TransformProcessor {
                 tracing::warn!(error = %e, "transform output allocation failed; dropping frame");
                 ProcessResult::empty()
             }
+        };
+        // :501-506, whatever the Type.
+        if array.dims.len() > 3 {
+            result.trace.push((
+                asyn_rs::trace::TraceMask::ERROR,
+                "NDPluginTransform::processCallbacks, this method is meant to transform 2Dimages when the number of dimensions is <= 3\n"
+                    .into(),
+            ));
         }
+        result
     }
 
     fn plugin_type(&self) -> &str {
@@ -556,7 +546,7 @@ impl NDPluginProcess for TransformProcessor {
         params: &ad_core_rs::plugin::runtime::PluginParamSnapshot,
     ) -> ad_core_rs::plugin::runtime::ParamChangeResult {
         if Some(reason) == self.transform_type_idx {
-            *self.transform.lock() = TransformType::from_u8(params.value.as_i32() as u8);
+            *self.transform.lock() = TransformType::from_i32(params.value.as_i32());
         }
         ad_core_rs::plugin::runtime::ParamChangeResult::updates(vec![])
     }
@@ -612,7 +602,7 @@ mod tests {
             clamp
         );
     }
-    use ad_core_rs::ndarray::{NDDataBuffer, NDDataType};
+    use ad_core_rs::ndarray::{NDDataBuffer, NDDataType, NDDimension};
 
     #[test]
     fn test_register_params_seeds_the_processor_transform() {
@@ -681,7 +671,13 @@ mod tests {
             let data: Vec<u16> = (0..w * h * color)
                 .map(|i| (i * 7919 % 65521) as u16)
                 .collect();
-            let dims = dims_for(mode, w, h, color, if color == 1 { 2 } else { 3 });
+            let sizes = match mode {
+                NDColorMode::Mono => vec![w, h],
+                NDColorMode::RGB1 => vec![color, w, h],
+                NDColorMode::RGB2 => vec![w, color, h],
+                _ => vec![w, h, color],
+            };
+            let dims = sizes.into_iter().map(NDDimension::new).collect();
             let mut arr = NDArray::with_data(dims, NDDataBuffer::from_vec::<u16>(data.clone()));
             arr.attributes.add(NDAttribute::new_static(
                 "ColorMode",
@@ -891,24 +887,24 @@ mod tests {
     }
 
     #[test]
-    fn test_from_u8_cpp_enum_order() {
+    fn test_from_i32_cpp_enum_order() {
         // C++ NDPluginTransformType_t order: value 5 is Rotate90Mirror
         // (transpose), value 6 is Rotate180Mirror (vertical flip).
-        assert_eq!(TransformType::from_u8(0), TransformType::None);
-        assert_eq!(TransformType::from_u8(1), TransformType::Rot90CW);
-        assert_eq!(TransformType::from_u8(2), TransformType::Rot180);
-        assert_eq!(TransformType::from_u8(3), TransformType::Rot90CCW);
-        assert_eq!(TransformType::from_u8(4), TransformType::FlipHoriz);
-        assert_eq!(TransformType::from_u8(5), TransformType::FlipDiag);
-        assert_eq!(TransformType::from_u8(6), TransformType::FlipVert);
-        assert_eq!(TransformType::from_u8(7), TransformType::FlipAntiDiag);
+        assert_eq!(TransformType::from_i32(0), TransformType::None);
+        assert_eq!(TransformType::from_i32(1), TransformType::Rot90CW);
+        assert_eq!(TransformType::from_i32(2), TransformType::Rot180);
+        assert_eq!(TransformType::from_i32(3), TransformType::Rot90CCW);
+        assert_eq!(TransformType::from_i32(4), TransformType::FlipHoriz);
+        assert_eq!(TransformType::from_i32(5), TransformType::FlipDiag);
+        assert_eq!(TransformType::from_i32(6), TransformType::FlipVert);
+        assert_eq!(TransformType::from_i32(7), TransformType::FlipAntiDiag);
     }
 
     #[test]
     fn test_transform_5_is_transpose() {
         // Selecting transform 5 from EPICS must produce a transpose.
         let arr = make_3x2();
-        let out = apply_transform(&pool(), &arr, TransformType::from_u8(5)).unwrap();
+        let out = apply_transform(&pool(), &arr, TransformType::from_i32(5)).unwrap();
         assert_eq!(out.dims[0].size, 2);
         assert_eq!(out.dims[1].size, 3);
         assert_eq!(get_u8(&out), &[1, 4, 2, 5, 3, 6]); // transpose
@@ -918,7 +914,7 @@ mod tests {
     fn test_transform_6_is_vertical_flip() {
         // Selecting transform 6 from EPICS must produce a vertical flip.
         let arr = make_3x2();
-        let out = apply_transform(&pool(), &arr, TransformType::from_u8(6)).unwrap();
+        let out = apply_transform(&pool(), &arr, TransformType::from_i32(6)).unwrap();
         assert_eq!(out.dims[0].size, 3);
         assert_eq!(out.dims[1].size, 2);
         assert_eq!(get_u8(&out), &[4, 5, 6, 1, 2, 3]); // vertical flip
@@ -995,6 +991,84 @@ mod tests {
         }
     }
 
+    /// A dimension's offset, binning and reverse stay with its axis: in
+    /// place for the flips that keep X and Y, swapped with the sizes for
+    /// the four that exchange them, on a 2-D and on an RGB1 frame.
+    fn fields(dims: &[NDDimension]) -> Vec<(usize, usize, usize, bool)> {
+        dims.iter()
+            .map(|d| (d.size, d.offset, d.binning, d.reverse))
+            .collect()
+    }
+
+    #[test]
+    fn dimension_metadata_travels_with_its_axis() {
+        let axis = |size, offset, binning, reverse| NDDimension {
+            size,
+            offset,
+            binning,
+            reverse,
+        };
+        let mono = make_3x2();
+        let rgb1 = make_rgb1_2x2();
+        for (mut arr, x_dim, y_dim) in [(mono, 0, 1), (rgb1, 1, 2)] {
+            let x = axis(arr.dims[x_dim].size, 10, 2, true);
+            let y = axis(arr.dims[y_dim].size, 20, 4, false);
+            arr.dims[x_dim] = x;
+            arr.dims[y_dim] = y;
+            for v in 0..8 {
+                let transform = TransformType::from_i32(v);
+                let out = apply_transform(&pool(), &arr, transform).unwrap();
+                let mut want = fields(&arr.dims);
+                if transform.swaps_dims() {
+                    want.swap(x_dim, y_dim);
+                }
+                assert_eq!(fields(&out.dims), want, "{transform:?}");
+            }
+        }
+    }
+
+    /// NDPluginTransform.cpp:501-506: a frame of more than 3 dimensions
+    /// goes out whole and untransformed.
+    #[test]
+    fn a_4d_frame_passes_through_whole() {
+        let data: Vec<u16> = (0..48).collect();
+        let dims = [4, 3, 2, 2].map(NDDimension::new).to_vec();
+        let arr = NDArray::with_data(dims.clone(), NDDataBuffer::from_vec::<u16>(data.clone()));
+        let out = apply_transform(&pool(), &arr, TransformType::Rot90CW).unwrap();
+        assert_eq!(fields(&out.dims), fields(&dims));
+        assert!(matches!(out.data().view(), NDDataView::U16(v) if v == data.as_slice()));
+    }
+
+    /// A Type outside the C enum falls to C's `default:` case, the
+    /// identity (NDPluginTransform.cpp:468), not to the low byte's rotation.
+    #[test]
+    fn an_out_of_range_type_is_the_identity() {
+        use ad_core_rs::plugin::runtime::{ParamChangeValue, PluginParamSnapshot};
+        let mut proc = TransformProcessor::new(TransformType::Rot180);
+        let mut base = asyn_rs::port::PortDriverBase::new(
+            "TRANS_RANGE",
+            1,
+            Default::default(),
+            asyn_rs::port::InterfaceMask::NONE,
+            asyn_rs::port::InterfaceMask::NONE,
+        );
+        ad_core_rs::params::ndarray_driver::NDArrayDriverParams::create(&mut base).unwrap();
+        proc.register_params(&mut base).unwrap();
+        let reason = proc.transform_type_idx.unwrap();
+        for v in [257, -255, 8, -1] {
+            proc.on_param_change(
+                reason,
+                &PluginParamSnapshot {
+                    enable_callbacks: true,
+                    reason,
+                    addr: 0,
+                    value: ParamChangeValue::Int32(v),
+                },
+            );
+            assert_eq!(*proc.transform.lock(), TransformType::None, "{v}");
+        }
+    }
+
     // --- New TransformProcessor tests ---
 
     #[test]
@@ -1008,5 +1082,28 @@ mod tests {
         assert_eq!(result.output_arrays[0].dims[0].size, 2); // swapped
         assert_eq!(result.output_arrays[0].dims[1].size, 3);
         assert_eq!(get_u8(&result.output_arrays[0]), &[4, 1, 5, 2, 6, 3]);
+    }
+
+    /// NDPluginTransform.cpp:501-506 prints its error for every frame of
+    /// more than 3 dims, at any Type, and for no other frame.
+    #[test]
+    fn a_4d_frame_prints_c_s_error_at_any_type() {
+        let pool = NDArrayPool::new(1_000_000);
+        let line = (
+            asyn_rs::trace::TraceMask::ERROR,
+            "NDPluginTransform::processCallbacks, this method is meant to transform 2Dimages when the number of dimensions is <= 3\n".to_string(),
+        );
+        let frame_4d = Arc::new(NDArray::with_data(
+            [4, 3, 2, 2].map(NDDimension::new).to_vec(),
+            NDDataBuffer::from_vec::<u16>((0..48).collect()),
+        ));
+        for transform in [TransformType::None, TransformType::Rot90CW] {
+            let proc = TransformProcessor::new(transform);
+            let result = proc.process_array(&frame_4d, &pool);
+            assert_eq!(result.output_arrays.len(), 1, "{transform:?}");
+            assert_eq!(result.trace, std::slice::from_ref(&line), "{transform:?}");
+            let result = proc.process_array(&Arc::new(make_3x2()), &pool);
+            assert!(result.trace.is_empty(), "{transform:?}");
+        }
     }
 }

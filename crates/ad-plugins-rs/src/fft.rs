@@ -14,36 +14,27 @@ use rustfft::{Fft, FftPlanner};
 #[cfg(feature = "parallel")]
 use crate::par_util;
 
-/// FFT direction (forward or inverse transform).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FFTDirection {
-    Forward,
-    Inverse,
-}
-
 /// Configuration for FFT processing.
 ///
 /// The transform rank (1-D vs 2-D) is NOT configured here: like C
 /// `NDPluginFFT::processCallbacks` (NDPluginFFT.cpp:298-315) it is taken from
 /// the input array's `ndims` on every frame, so a 1-D input drives a 1-D FFT
-/// and a 2-D input a full 2-D FFT.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// and a 2-D input a full 2-D FFT. There is no direction: C creates
+/// FFT_DIRECTION (NDPluginFFT.cpp:61) and never reads it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FFTConfig {
-    pub direction: FFTDirection,
     /// Zero out DC component (k=0) in the output magnitudes.
     pub suppress_dc: bool,
     /// Average N frames of magnitude. 0 or 1 means no averaging.
     pub num_average: usize,
 }
 
-impl Default for FFTConfig {
-    fn default() -> Self {
-        Self {
-            direction: FFTDirection::Forward,
-            suppress_dc: false,
-            num_average: 0,
-        }
-    }
+/// The transform C runs, unscaled: `fft_1D`/`fft_ND` are Numerical Recipes'
+/// `four1`/`fourn` with `isign = 1` (NDPluginFFT.cpp:130, :156; fft.c:40,
+/// :106), the exp(+2πi·jk/n) sum rustfft plans as its inverse. Its bins are
+/// the conjugates of rustfft's forward ones, which FFTImaginary shows.
+fn c_transform(planner: &mut FftPlanner<f64>, n: usize) -> Arc<dyn Fft<f64>> {
+    planner.plan_fft_inverse(n)
 }
 
 /// Smallest power of two greater than or equal to `n` (C++ `nextPow2`).
@@ -61,9 +52,11 @@ pub fn next_pow2(n: usize) -> usize {
 }
 
 /// The output array for `values`, as C's gated block (NDPluginFFT.cpp:212-218):
-/// a pool `alloc`, the averaged values copied in, and `src`'s attributes. C
-/// computes into its own buffers and allocates the output only inside
-/// `if (arrayCallbacks)` (:209-212), and stamps it with `getTimeStamp(&epicsTS)`,
+/// a pool `alloc` and the averaged values copied in. Its attributes are the
+/// plugin's own set alone, which the runtime's `getAttributes` adds (:215);
+/// none of `src`'s reach it. C computes into its own buffers and allocates
+/// the output only inside `if (arrayCallbacks)` (:209-212), and stamps it
+/// with `getTimeStamp(&epicsTS)`,
 /// the port timestamp `beginProcessCallbacks` set from the input's epicsTS
 /// (:216, :295; NDPluginDriver.cpp:232), and `timeStamp` with the wall clock
 /// (:217-218), so the pair disagrees by design. `unique_id` stays at the pool
@@ -82,7 +75,6 @@ fn pool_output(
     to_f64_into(out, values, jobs);
     arr.timestamp = src.timestamp;
     arr.time_stamp = ad_core_rs::timestamp::EpicsTimestamp::now().as_f64();
-    arr.attributes = src.attributes.clone();
     Ok(arr)
 }
 
@@ -95,7 +87,7 @@ struct Buffers {
     data: LineBuf,
     /// The gathered columns of [`fft_columns`].
     cols: LineBuf,
-    /// The spectrum, or the inverse transform's samples.
+    /// The spectrum.
     out: Vec<f64>,
     /// One set per pool job of the widest pass so far.
     per_job: Vec<JobBufs>,
@@ -120,9 +112,9 @@ struct Scratch {
     bufs: Buffers,
 }
 
-/// The input dims, height 0 for a 1-D frame, and the direction: what sizes
-/// a frame's [`Scratch`].
-type FrameShape = ([usize; 2], FFTDirection);
+/// The input dims, height 0 for a 1-D frame: what sizes a frame's
+/// [`Scratch`].
+type FrameShape = [usize; 2];
 
 /// Free [`Scratch`] sets, all grown for frames of `shape`.
 #[derive(Default)]
@@ -247,13 +239,12 @@ impl Jobs {
 
 /// The jobs a frame's passes run as: the pool of this thread's domain when
 /// its transform passes cover [`POOL_ELEMENTS`], `w*h/2` padded values
-/// forward (rows in pairs, half the columns) and `w*h` inverse, else one.
-/// A 1-D frame is one row, one chunk, which leaves the pool only the
-/// conversions around it, and those lose more than they gain.
-fn frame_jobs(dims: &[NDDimension], direction: FFTDirection) -> Jobs {
-    let values = match (dims, direction) {
-        ([w, h], FFTDirection::Forward) => next_pow2(w.size) * next_pow2(h.size) / 2,
-        ([w, h], FFTDirection::Inverse) => w.size * h.size,
+/// (rows in pairs, half the columns), else one. A 1-D frame is one row, one
+/// chunk, which leaves the pool only the conversions around it, and those
+/// lose more than they gain.
+fn frame_jobs(dims: &[NDDimension]) -> Jobs {
+    let values = match dims {
+        [w, h] => next_pow2(w.size) * next_pow2(h.size) / 2,
         _ => 0,
     };
     if values >= POOL_ELEMENTS {
@@ -538,10 +529,10 @@ fn fft_columns(
 pub fn fft_1d_rows(src: &NDArray, suppress_dc: bool) -> Option<NDArray> {
     let mut planner = FftPlanner::<f64>::new();
     let mut s = Scratch::default();
-    let jobs = frame_jobs(&src.dims, FFTDirection::Forward);
+    let jobs = frame_jobs(&src.dims);
     load_f64(src.data(), jobs, &mut s.vals);
     let dims = fft_1d_rows_with(
-        |n| planner.plan_fft_forward(n),
+        |n| c_transform(&mut planner, n),
         jobs,
         src,
         &s.vals,
@@ -653,10 +644,10 @@ fn fft_1d_rows_with(
 pub fn fft_2d(src: &NDArray, suppress_dc: bool) -> Option<NDArray> {
     let mut planner = FftPlanner::<f64>::new();
     let mut s = Scratch::default();
-    let jobs = frame_jobs(&src.dims, FFTDirection::Forward);
+    let jobs = frame_jobs(&src.dims);
     load_f64(src.data(), jobs, &mut s.vals);
     let dims = fft_2d_with(
-        |n| planner.plan_fft_forward(n),
+        |n| c_transform(&mut planner, n),
         jobs,
         src,
         &s.vals,
@@ -694,6 +685,10 @@ fn fft_2d_with(
     // C++ zero-pads each dimension to the next power of two.
     let w = next_pow2(src_w);
     let h = next_pow2(src_h);
+    // C hands fourn nTimeX as nn[1], the axis it steps slowest
+    // (NDPluginFFT.cpp:154-156, fft.c:79-84), so a non-square frame is
+    // transformed as nTimeX rows of nTimeY. That C bug is not copied: this
+    // is the frame's 2-D transform, which C's matches only when w == h.
 
     // C++: nFreqX = paddedX/2, nFreqY = paddedY/2 but at least 1
     // (NDPluginFFT.cpp:102), so a one-row frame is that row's spectrum;
@@ -758,115 +753,9 @@ fn fft_2d_with(
     Some(vec![NDDimension::new(n_freq_x), NDDimension::new(n_freq_y)])
 }
 
-/// The inverse transform of each `width`-wide row of `vals`, scaled by
-/// `1/width`, into `bufs.out`, with the inverse plan from `plan` and every
-/// pass as `jobs` pool jobs.
-fn fft_1d_rows_inverse_with(
-    plan: impl FnOnce(usize) -> Arc<dyn Fft<f64>>,
-    jobs: Jobs,
-    src: &NDArray,
-    vals: &[f64],
-    suppress_dc: bool,
-    bufs: &mut Buffers,
-) -> Option<Vec<NDDimension>> {
-    if src.dims.is_empty() {
-        return None;
-    }
-
-    let width = src.dims[0].size;
-    let height = if src.dims.len() >= 2 {
-        src.dims[1].size
-    } else {
-        1
-    };
-
-    if width == 0 {
-        return None;
-    }
-
-    let fft = plan(width);
-    let scale = 1.0 / width as f64;
-
-    // An inverse transform of a real-valued spectrum yields signed real
-    // samples: take the real part, not the modulus, so negative samples
-    // survive a forward->inverse round trip.
-    let samples = &mut bufs.out;
-    resize(samples, width * height, 0.0, jobs);
-
-    let zero = Complex::new(0.0, 0.0);
-    for_each_chunk_with(samples, width, jobs, &mut bufs.per_job, |job, row, out| {
-        let row_buf = job.row.at_least(width);
-        load_row(row_buf, vals, row, width);
-        if suppress_dc {
-            row_buf[0] = zero;
-        }
-        run(&*fft, row_buf, &mut job.scratch);
-        for (s, c) in out.iter_mut().zip(&*row_buf) {
-            *s = c.re * scale;
-        }
-    });
-
-    Some(src.dims.clone())
-}
-
-/// The 2-D inverse transform of `vals`, columns then rows, scaled by
-/// `1/(w*h)`, into `bufs.out`, as [`fft_1d_rows_inverse_with`] runs.
-fn fft_2d_inverse_with(
-    mut plan: impl FnMut(usize) -> Arc<dyn Fft<f64>>,
-    jobs: Jobs,
-    src: &NDArray,
-    vals: &[f64],
-    suppress_dc: bool,
-    bufs: &mut Buffers,
-) -> Option<Vec<NDDimension>> {
-    if src.dims.len() < 2 {
-        return None;
-    }
-
-    let w = src.dims[0].size;
-    let h = src.dims[1].size;
-
-    if w == 0 || h == 0 {
-        return None;
-    }
-
-    let rows = plan(w);
-    let cols = plan(h);
-    let scale = 1.0 / (w * h) as f64;
-
-    // Every row loads in full, so a reused `data` keeps nothing of an
-    // earlier frame.
-    let zero = Complex::new(0.0, 0.0);
-    let data = bufs.data.resize(w * h, jobs);
-    for_each_chunk(data, w, jobs, |row, r| load_row(r, vals, row, w));
-
-    if suppress_dc {
-        data[0] = zero;
-    }
-
-    fft_columns(&cols, data, w, jobs, &mut bufs.cols, &mut bufs.per_job);
-    // One rustfft call per run of rows: a call per row left 128x64 slower
-    // than one call over the frame.
-    for_each_run_with(data, w, jobs, &mut bufs.per_job, |job, _, r| {
-        run(&*rows, r, &mut job.scratch)
-    });
-
-    // Inverse transform yields signed real samples: keep the real part.
-    let data = &*data;
-    let samples = &mut bufs.out;
-    resize(samples, w * h, 0.0, jobs);
-    for_each_run(samples, w, jobs, |row, out| {
-        for (s, c) in out.iter_mut().zip(&data[row * w..]) {
-            *s = c.re * scale;
-        }
-    });
-    Some(vec![NDDimension::new(w), NDDimension::new(h)])
-}
-
 /// FFT processing engine with cached planner and optional magnitude averaging.
 #[derive(Default)]
 struct FFTParamIndices {
-    direction: Option<usize>,
     suppress_dc: Option<usize>,
     num_average: Option<usize>,
     num_averaged: Option<usize>,
@@ -905,9 +794,8 @@ struct FFTState {
     averaged_for: usize,
     /// The ResetAverage param, which C reads and clears at the next frame.
     reset_average: bool,
-    /// C `nTimeXIn_` and `nTimeYIn_`, with the direction, that the average
-    /// holds frames of.
-    averaged_shape: Option<(usize, usize, FFTDirection)>,
+    /// C `nTimeXIn_` and `nTimeYIn_`, that the average holds frames of.
+    averaged_shape: Option<(usize, usize)>,
     /// Seconds per input time point (C++ `timePerPoint_`); scales the time
     /// and frequency axis waveforms.
     time_per_point: f64,
@@ -993,15 +881,11 @@ impl FFTState {
     }
 
     /// Restart the average on a new input size, C's `sizeChanged`
-    /// (NDPluginFFT.cpp:317-322), or a new direction. C zeroes
+    /// (NDPluginFFT.cpp:317-322). C zeroes
     /// `FFTAbsValue_` there (:111-115) but keeps `numAveraged`, so the next
     /// frames average against zeros; that C bug is not copied.
     fn check_dims_changed(&mut self, dims: &[NDDimension]) {
-        let shape = (
-            dims[0].size,
-            dims.get(1).map_or(1, |d| d.size),
-            self.config.direction,
-        );
+        let shape = (dims[0].size, dims.get(1).map_or(1, |d| d.size));
         if self.averaged_shape != Some(shape) {
             self.averaged_shape = Some(shape);
             self.num_averaged = 1;
@@ -1054,15 +938,10 @@ struct FFTFrame<'a> {
 }
 
 impl FFTFrame<'_> {
-    /// Look a forward plan up in the shared cache. The lock spans the lookup
-    /// only -- never `Fft::process`.
+    /// Look C's transform ([`c_transform`]) up in the shared cache. The
+    /// lock spans the lookup only -- never `Fft::process`.
     fn plan_forward(&self, len: usize) -> Arc<dyn Fft<f64>> {
-        self.planner.lock().plan_fft_forward(len)
-    }
-
-    /// Inverse counterpart of [`FFTFrame::plan_forward`].
-    fn plan_inverse(&self, len: usize) -> Arc<dyn Fft<f64>> {
-        self.planner.lock().plan_fft_inverse(len)
+        c_transform(&mut self.planner.lock(), len)
     }
 
     /// Compute FFT using cached planner for plan reuse across frames, into
@@ -1085,51 +964,30 @@ impl FFTFrame<'_> {
     ) -> Option<Vec<NDDimension>> {
         let suppress_dc = self.config.suppress_dc;
 
-        match (src.dims.len(), self.config.direction) {
-            (1, FFTDirection::Forward) => {
-                fft_1d_rows_with(|n| self.plan_forward(n), jobs, src, vals, suppress_dc, bufs)
-            }
-            (1, FFTDirection::Inverse) => fft_1d_rows_inverse_with(
-                |n| self.plan_inverse(n),
-                jobs,
-                src,
-                vals,
-                suppress_dc,
-                bufs,
-            ),
-            (2, FFTDirection::Forward) => {
-                fft_2d_with(|n| self.plan_forward(n), jobs, src, vals, suppress_dc, bufs)
-            }
-            (2, FFTDirection::Inverse) => {
-                fft_2d_inverse_with(|n| self.plan_inverse(n), jobs, src, vals, suppress_dc, bufs)
-            }
+        match src.dims.len() {
+            1 => fft_1d_rows_with(|n| self.plan_forward(n), jobs, src, vals, suppress_dc, bufs),
+            2 => fft_2d_with(|n| self.plan_forward(n), jobs, src, vals, suppress_dc, bufs),
             _ => None,
         }
     }
 
     /// Frequency-axis values for `n_freq` bins (C++ `createAxisArrays`):
-    /// `freqStep = 0.5 / timePerPoint / (nFreqX - 1)`.
+    /// `freqStep = 0.5 / timePerPoint / (nFreqX - 1)` (NDPluginFFT.cpp:249).
+    /// C divides by zero there for a TimePerPoint of 0 or an nFreqX of 1,
+    /// posting NaN and inf; that C bug is not copied: those axes are zeros.
     fn freq_axis(&self, n_freq: usize) -> Vec<f64> {
-        if n_freq <= 1 {
+        if n_freq <= 1 || self.time_per_point == 0.0 {
             return vec![0.0; n_freq];
         }
-        let tpp = if self.time_per_point > 0.0 {
-            self.time_per_point
-        } else {
-            1.0
-        };
-        let step = 0.5 / tpp / (n_freq - 1) as f64;
+        let step = 0.5 / self.time_per_point / (n_freq - 1) as f64;
         (0..n_freq).map(|i| i as f64 * step).collect()
     }
 
-    /// Time-axis values for `n_time` points: `i * timePerPoint`.
+    /// Time-axis values for `n_time` points: `i * timePerPoint` (:246).
     fn time_axis(&self, n_time: usize) -> Vec<f64> {
-        let tpp = if self.time_per_point > 0.0 {
-            self.time_per_point
-        } else {
-            1.0
-        };
-        (0..n_time).map(|i| i as f64 * tpp).collect()
+        (0..n_time)
+            .map(|i| i as f64 * self.time_per_point)
+            .collect()
     }
 }
 
@@ -1175,13 +1033,10 @@ impl NDPluginProcess for FFTProcessor {
             )
         };
 
-        let shape = (
-            [array.dims[0].size, array.dims.get(1).map_or(0, |d| d.size)],
-            frame.config.direction,
-        );
+        let shape = [array.dims[0].size, array.dims.get(1).map_or(0, |d| d.size)];
         let (mut scratch, stale) = self.scratch.lock().take(shape);
         drop(stale);
-        let jobs = frame_jobs(&array.dims, frame.config.direction);
+        let jobs = frame_jobs(&array.dims);
         load_f64(array.data(), jobs, &mut scratch.vals);
         let dims = frame.compute_fft(array, &scratch.vals, jobs, &mut scratch.bufs);
         let mut updates = Vec::new();
@@ -1191,13 +1046,9 @@ impl NDPluginProcess for FFTProcessor {
             updates.extend(self.axis_posts(&frame, array.dims[0].size));
         }
 
-        // Emit the C++ NDPluginFFT waveform records. On a forward transform
-        // these are the time series and the real/imaginary/abs spectrum
-        // (C++ doFFTCallbacks).
-        // The inverse transform has no spectrum to publish.
-        if frame.config.direction == FFTDirection::Forward
-            && let Some(dims) = &dims
-        {
+        // Emit the C++ NDPluginFFT waveform records: the time series and
+        // the real/imaginary/abs spectrum (C++ doFFTCallbacks).
+        if let Some(dims) = &dims {
             let (time_series, real, imag) = first_row_waveforms(
                 &scratch.vals,
                 array.dims[0].size,
@@ -1242,8 +1093,7 @@ impl NDPluginProcess for FFTProcessor {
             // spectrum: C posts `MIN(nFreqX, nFreqX_)` of it
             // (NDPluginFFT.cpp:227), and the averaging restarts on a size
             // change, so the two widths agree.
-            if frame.config.direction == FFTDirection::Forward
-                && let Some(idx) = self.params.abs_value
+            if let Some(idx) = self.params.abs_value
                 && !mags.is_empty()
             {
                 let first_row = mags[..dims[0].size].to_vec();
@@ -1298,7 +1148,6 @@ impl NDPluginProcess for FFTProcessor {
         base.create_param("FFT_IMAGINARY", ParamType::Float64Array)?;
         base.create_param("FFT_ABS_VALUE", ParamType::Float64Array)?;
 
-        self.params.direction = base.find_param("FFT_DIRECTION");
         self.params.suppress_dc = base.find_param("FFT_SUPPRESS_DC");
         self.params.num_average = base.find_param("FFT_NUM_AVERAGE");
         self.params.num_averaged = base.find_param("FFT_NUM_AVERAGED");
@@ -1328,24 +1177,16 @@ impl NDPluginProcess for FFTProcessor {
         params: &ad_core_rs::plugin::runtime::PluginParamSnapshot,
     ) -> ad_core_rs::plugin::runtime::ParamChangeResult {
         let mut state = self.state.lock();
-        if Some(reason) == self.params.direction {
-            state.config.direction = if params.value.as_i32() == 0 {
-                FFTDirection::Forward
-            } else {
-                FFTDirection::Inverse
-            };
-        } else if Some(reason) == self.params.suppress_dc {
+        if Some(reason) == self.params.suppress_dc {
             state.config.suppress_dc = params.value.as_i32() != 0;
         } else if Some(reason) == self.params.num_average {
             state.config.num_average = params.value.as_i32().max(0) as usize;
         } else if Some(reason) == self.params.reset_average {
             state.reset_average = params.value.as_i32() != 0;
         } else if Some(reason) == self.params.time_per_point {
-            // Scales the FFTTimeAxis / FFTFreqAxis waveforms.
-            let v = params.value.as_f64();
-            if v > 0.0 {
-                state.time_per_point = v;
-            }
+            // Scales the FFTTimeAxis / FFTFreqAxis waveforms, whatever its
+            // sign (:327-331).
+            state.time_per_point = params.value.as_f64();
         }
         ad_core_rs::plugin::runtime::ParamChangeResult::updates(vec![])
     }
@@ -1487,43 +1328,10 @@ mod tests {
         return jobs.n > 1;
     }
 
-    /// The 2-D inverse as one serial pass: every row loaded, the columns,
-    /// then one `process` over the whole frame.
-    fn whole_frame_inverse(
-        planner: &mut FftPlanner<f64>,
-        vals: &[f64],
-        (w, h): (usize, usize),
-        suppress_dc: bool,
-    ) -> Vec<u64> {
-        let mut data = vec![Complex::new(0.0, 0.0); w * h];
-        for (row, r) in data.chunks_exact_mut(w).enumerate() {
-            load_row(r, vals, row, w);
-        }
-        if suppress_dc {
-            data[0] = Complex::new(0.0, 0.0);
-        }
-        fft_columns(
-            &planner.plan_fft_inverse(h),
-            &mut data,
-            w,
-            Jobs::ONE,
-            &mut LineBuf::default(),
-            &mut Vec::new(),
-        );
-        run(
-            &*planner.plan_fft_inverse(w),
-            &mut data,
-            &mut LineBuf::default(),
-        );
-        let scale = 1.0 / (w * h) as f64;
-        data.iter().map(|c| (c.re * scale).to_bits()).collect()
-    }
-
     /// The pool cuts the rows into pair chunks or single rows, the columns
     /// into waves of blocks and the magnitudes into rows; each runs the
-    /// serial arithmetic, so the output is the serial one bit for bit, and
-    /// the 2-D inverse is the whole-frame pass it replaced. Odd and even
-    /// heights and non-power-of-two widths.
+    /// serial arithmetic, so the output is the serial one bit for bit. Odd
+    /// and even heights and non-power-of-two widths.
     #[test]
     fn pooled_transforms_are_bit_identical_to_serial() {
         let mut planner = FftPlanner::<f64>::new();
@@ -1551,20 +1359,6 @@ mod tests {
                 };
                 let want = rows_1d(jobs(1));
                 assert_eq!(rows_1d(jobs(3)), want, "1d {w}x{h}");
-                let mut inverse_1d = |jobs: Jobs| {
-                    let mut bufs = Buffers::default();
-                    let dims = fft_1d_rows_inverse_with(
-                        |n| planner.plan_fft_inverse(n),
-                        jobs,
-                        &arr,
-                        &vals,
-                        suppress_dc,
-                        &mut bufs,
-                    );
-                    out_bits(dims, bufs)
-                };
-                let want = inverse_1d(jobs(1));
-                assert_eq!(inverse_1d(jobs(3)), want, "1d inverse {w}x{h}");
                 if h == 1 {
                     continue;
                 }
@@ -1582,25 +1376,6 @@ mod tests {
                 };
                 let want = fft_2d(jobs(1));
                 assert_eq!(fft_2d(jobs(3)), want, "2d {w}x{h}");
-                let mut inverse_2d = |jobs: Jobs| {
-                    let mut bufs = Buffers::default();
-                    let dims = fft_2d_inverse_with(
-                        |n| planner.plan_fft_inverse(n),
-                        jobs,
-                        &arr,
-                        &vals,
-                        suppress_dc,
-                        &mut bufs,
-                    );
-                    out_bits(dims, bufs)
-                };
-                let want = inverse_2d(jobs(1));
-                assert_eq!(inverse_2d(jobs(3)), want, "2d inverse {w}x{h}");
-                assert_eq!(
-                    want.1,
-                    whole_frame_inverse(&mut planner, &vals, (w, h), suppress_dc),
-                    "2d inverse {w}x{h} against one pass"
-                );
             }
         }
     }
@@ -1636,32 +1411,26 @@ mod tests {
     }
 
     /// The pool takes a frame from `POOL_ELEMENTS` values per transform
-    /// pass: half the padded frame forward, the frame inverse, never a 1-D
-    /// frame.
+    /// pass, half the padded frame, never a 1-D frame.
     #[test]
     fn frame_jobs_pools_from_the_transform_values() {
         let pool = cfg!(feature = "parallel");
         let dims = |d: &[usize]| d.iter().map(|&n| NDDimension::new(n)).collect::<Vec<_>>();
-        let pools = |d: &[usize], direction| pooled(frame_jobs(&dims(d), direction));
-        let (fwd, inv) = (FFTDirection::Forward, FFTDirection::Inverse);
-        assert!(!pools(&[1 << 24], fwd));
-        assert!(!pools(&[1 << 24], inv));
-        assert!(!pools(&[1024, 512], fwd));
-        assert_eq!(pools(&[1024, 1024], fwd), pool);
-        assert_eq!(pools(&[1000, 600], fwd), pool);
-        assert!(!pools(&[1023, 512], inv));
-        assert_eq!(pools(&[1024, 512], inv), pool);
-        assert!(!pools(&[1024, 512, 2], fwd));
+        let pools = |d: &[usize]| pooled(frame_jobs(&dims(d)));
+        assert!(!pools(&[1 << 24]));
+        assert!(!pools(&[1024, 512]));
+        assert_eq!(pools(&[1024, 1024]), pool);
+        assert_eq!(pools(&[1000, 600]), pool);
+        assert!(!pools(&[1024, 512, 2]));
     }
 
-    /// The inverse runs `fft_columns` over the full, unpadded width: six
-    /// blocks, the last of 5 columns, one per wave on this thread, in waves
+    /// `fft_columns` over a width of 45: six blocks, the last of 5 columns, one per wave on this thread, in waves
     /// of 4 and 2 (2 jobs, a wave gathering at least `WAVE_ELEMENTS`), of 5
     /// and 1, and in one wave.
     #[test]
     fn pooled_columns_are_bit_identical_to_serial() {
         let (w, h) = (45, 1 << 15);
-        let fft = FftPlanner::<f64>::new().plan_fft_inverse(h);
+        let fft = c_transform(&mut FftPlanner::<f64>::new(), h);
         let data: Vec<Complex<f64>> = (0..w * h)
             .map(|i| Complex::new(((i * 7919) % 251) as f64, ((i * 104729) % 97) as f64))
             .collect();
@@ -1742,25 +1511,19 @@ mod tests {
                 _ => unreachable!(),
             }
         };
-        for direction in [FFTDirection::Forward, FFTDirection::Inverse] {
-            let config = FFTConfig {
-                direction,
-                ..FFTConfig::default()
-            };
-            for (first, second) in [
-                (frame(100, 64, 1), frame(97, 33, 2)),
-                (frame(250, 1, 1), frame(129, 1, 2)),
-            ] {
-                let reused = FFTProcessor::with_config(config);
-                out(&reused, &first);
-                let fresh = FFTProcessor::with_config(config);
-                assert_eq!(
-                    out(&reused, &second),
-                    out(&fresh, &second),
-                    "{direction:?} {:?}",
-                    second.dims
-                );
-            }
+        for (first, second) in [
+            (frame(100, 64, 1), frame(97, 33, 2)),
+            (frame(250, 1, 1), frame(129, 1, 2)),
+        ] {
+            let reused = FFTProcessor::new();
+            out(&reused, &first);
+            let fresh = FFTProcessor::new();
+            assert_eq!(
+                out(&reused, &second),
+                out(&fresh, &second),
+                "{:?}",
+                second.dims
+            );
         }
     }
 
@@ -1786,27 +1549,22 @@ mod tests {
                 NDDataBuffer::from_vec::<u16>((0..w * h).map(|i| (i % 251) as u16).collect()),
             ))
         };
-        for direction in [FFTDirection::Forward, FFTDirection::Inverse] {
-            let fft = FFTProcessor::with_config(FFTConfig {
-                direction,
-                ..FFTConfig::default()
-            });
-            drop(fft.process_array(&frame(16, 16), &pool));
-            let small = set_bytes(&fft.scratch.lock().sets[0]);
-            drop(fft.process_array(&frame(256, 256), &pool));
-            drop(fft.process_array(&frame(16, 16), &pool));
-            let free = fft.scratch.lock();
-            assert_eq!(free.sets.len(), 1, "{direction:?}");
-            assert_eq!(set_bytes(&free.sets[0]), small, "{direction:?}");
-        }
+        let fft = FFTProcessor::new();
+        drop(fft.process_array(&frame(16, 16), &pool));
+        let small = set_bytes(&fft.scratch.lock().sets[0]);
+        drop(fft.process_array(&frame(256, 256), &pool));
+        drop(fft.process_array(&frame(16, 16), &pool));
+        let free = fft.scratch.lock();
+        assert_eq!(free.sets.len(), 1);
+        assert_eq!(set_bytes(&free.sets[0]), small);
     }
 
     /// A set taken for one shape and given back after a frame of another
     /// shape took its own is not kept: the list holds that shape's sets only.
     #[test]
     fn a_set_of_an_old_shape_is_not_given_back() {
-        let a = ([16, 16], FFTDirection::Forward);
-        let b = ([16, 16], FFTDirection::Inverse);
+        let a = [16, 16];
+        let b = [16, 32];
         let mut free = FreeSets::default();
         let (set_a, stale) = free.take(a);
         assert!(stale.is_empty());
@@ -1996,7 +1754,6 @@ mod tests {
     #[test]
     fn test_processor_with_config() {
         let config = FFTConfig {
-            direction: FFTDirection::Forward,
             suppress_dc: true,
             num_average: 0,
         };
@@ -2023,7 +1780,6 @@ mod tests {
     #[test]
     fn test_processor_averaging() {
         let config = FFTConfig {
-            direction: FFTDirection::Forward,
             suppress_dc: false,
             num_average: 2,
         };
@@ -2064,7 +1820,6 @@ mod tests {
     #[test]
     fn test_processor_averaging_dimension_change_resets() {
         let config = FFTConfig {
-            direction: FFTDirection::Forward,
             suppress_dc: false,
             num_average: 3,
         };
@@ -2128,48 +1883,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_inverse_fft_1d() {
-        // IFFT of a known forward FFT should give back the original magnitudes
-        // For a real constant signal, forward FFT gives [N, 0, 0, ...0]
-        // IFFT of [N, 0, ...0] (real input) should give constant = 1.0 for each sample
-        let n = 8;
-        let mut arr = NDArray::new(vec![NDDimension::new(n)], NDDataType::Float64);
-        if let NDDataViewMut::F64(v) = arr.data_mut().view_mut() {
-            v[0] = 8.0; // DC = N
-            // rest are 0
-        }
-
-        let config = FFTConfig {
-            direction: FFTDirection::Inverse,
-            suppress_dc: false,
-            num_average: 0,
-        };
-        let proc = FFTProcessor::with_config(config);
-        let pool = NDArrayPool::new(0);
-
-        let result = proc.process_array(&Arc::new(arr), &pool);
-        assert_eq!(result.output_arrays.len(), 1);
-        if let NDDataView::F64(v) = result.output_arrays[0].data().view() {
-            // Each sample should be magnitude 1.0 (8/8 = 1.0 after normalization)
-            for i in 0..n {
-                assert!(
-                    (v[i] - 1.0).abs() < 1e-10,
-                    "sample {} = {}, expected 1.0",
-                    i,
-                    v[i]
-                );
-            }
-        } else {
-            panic!("expected F64 data");
-        }
-    }
-
-    /// C `NDPluginFFT::doArrayCallbacks` (NDPluginFFT.cpp:212-220) allocates a
-    /// bare array, copies the attribute list, takes epicsTS from the port (the
+    /// C `NDPluginFFT::doArrayCallbacks` (NDPluginFFT.cpp:212-220) allocates
+    /// from its own pool, copies only the plugin's own attribute set into it
+    /// (:215, asynNDArrayDriver.cpp:494-501), takes epicsTS from the port (the
     /// input's, :295) and timeStamp from the wall clock, and numbers it
-    /// `uniqueId_++` — so a spectrum carries the input's attributes and
-    /// epicsTS but neither its id nor its timeStamp.
+    /// `uniqueId_++` — so a spectrum carries the input's epicsTS but none of
+    /// its attributes, its id or its timeStamp.
     #[test]
     fn test_fft_output_identity_is_the_plugins_not_the_inputs() {
         let mut arr = NDArray::new(vec![NDDimension::new(4)], NDDataType::Float64);
@@ -2195,7 +1914,7 @@ mod tests {
         assert_ne!(result.unique_id, 42, "the input's id was inherited");
         assert_eq!(result.timestamp, arr.timestamp);
         assert_ne!(result.time_stamp, arr.time_stamp);
-        assert!(result.attributes.get("ColorMode").is_some());
+        assert!(result.attributes.get("ColorMode").is_none());
     }
 
     /// C `getAttributes(pArrayOut->pAttributeList)` (NDPluginFFT.cpp:215)
@@ -2597,9 +2316,82 @@ mod tests {
         assert_eq!(abs, &spectrum[..8]);
     }
 
+    /// C's transform is exp(+i) (fft.c:40, NDPluginFFT.cpp:130): an impulse
+    /// at sample 1 of 4 has FFTImaginary [0, 1], C's own fft.c output.
+    #[test]
+    fn imaginary_of_an_impulse_at_1_is_c_s() {
+        let proc = fft_proc_with_params(FFTConfig::default());
+        let arr = NDArray::with_data(
+            vec![NDDimension::new(4)],
+            NDDataBuffer::from_vec::<f64>(vec![0.0, 1.0, 0.0, 0.0]),
+        );
+        let u = proc
+            .process_array(&Arc::new(arr), &NDArrayPool::new(0))
+            .param_updates;
+        let imag = find_array_update(&u, proc.params.imaginary.unwrap()).unwrap();
+        assert_eq!(imag, vec![0.0, 1.0]);
+    }
+
+    /// The 2-D transform is exp(+i) too (fft.c:106, NDPluginFFT.cpp:156):
+    /// FFTReal, FFTImaginary and the spectrum of this 8x8 frame are C's own
+    /// fft.c output through computeFFT_2D.
+    #[test]
+    fn an_8x8_frame_has_c_s_2d_spectrum() {
+        const REAL: [f64; 4] = [452.0, 28.48380207782337, 353.0, -326.48380207782344];
+        const IMAG: [f64; 4] = [
+            0.0,
+            68.76598128423223,
+            352.9999999999999,
+            -135.23401871576783,
+        ];
+        const SPECTRUM: [f64; 16] = [
+            7.0625,
+            1.1629962779297762,
+            7.800271679964101,
+            5.521617513919404,
+            3.0322280144212668,
+            3.001673172613674,
+            2.297381185068018,
+            7.246680083135405,
+            4.1542523394709665,
+            3.0016731726136703,
+            5.546368814931981,
+            1.243333737908058,
+            9.524789178431133,
+            3.001673172613672,
+            13.390118814931979,
+            7.2466800831354,
+        ];
+        let proc = fft_proc_with_params(FFTConfig::default());
+        let arr = NDArray::with_data(
+            vec![NDDimension::new(8), NDDimension::new(8)],
+            NDDataBuffer::from_vec::<f64>(
+                (0..64).map(|i| ((i * 7919) % 251) as f64 - 120.0).collect(),
+            ),
+        );
+        let r = proc.process_array(&Arc::new(arr), &NDArrayPool::new(0));
+        let real = find_array_update(&r.param_updates, proc.params.real.unwrap()).unwrap();
+        let imag = find_array_update(&r.param_updates, proc.params.imaginary.unwrap()).unwrap();
+        let NDDataView::F64(spectrum) = r.output_arrays[0].data().view() else {
+            panic!("expected F64 output");
+        };
+        for (got, want) in [
+            (real, &REAL[..]),
+            (imag, &IMAG[..]),
+            (spectrum, &SPECTRUM[..]),
+        ] {
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() <= 1e-9 * w.abs().max(1.0), "{g} vs {w}");
+            }
+        }
+    }
+
     /// C takes FFTReal and FFTImaginary of a 2-D frame from the first row of
     /// the 2-D transform (NDPluginFFT.cpp:158-161, :225-226), not from a
-    /// transform of the first input row.
+    /// transform of the first input row. For this non-square frame C's own
+    /// numbers differ: it transforms with the axes swapped (see
+    /// `fft_2d_with`).
     #[test]
     fn real_and_imaginary_are_the_first_row_of_the_2d_transform() {
         let (w, h) = (13, 6);
@@ -2611,9 +2403,9 @@ mod tests {
         let mut data = vec![Complex::new(0.0, 0.0); pw * ph];
         for (r, row) in data.chunks_exact_mut(pw).take(h).enumerate() {
             load_row(row, &vals, r, w);
-            planner.plan_fft_forward(pw).process(row);
+            c_transform(&mut planner, pw).process(row);
         }
-        let col = planner.plan_fft_forward(ph);
+        let col = c_transform(&mut planner, ph);
         let want: Vec<Complex<f64>> = (0..pw / 2)
             .map(|fx| {
                 let mut column: Vec<_> = (0..ph).map(|r| data[r * pw + fx]).collect();
@@ -2703,6 +2495,44 @@ mod tests {
         assert!((freq_axis[3] - 3.0 * step).abs() < 1e-12);
     }
 
+    /// C applies any TimePerPoint (NDPluginFFT.cpp:327-331): a negative one
+    /// gives negative axes, and 0 a zero time axis. Its frequency axis
+    /// divides by that 0 (:249); rs posts zeros.
+    #[test]
+    fn every_time_per_point_scales_the_axes() {
+        use ad_core_rs::plugin::runtime::{ParamChangeValue, PluginParamSnapshot};
+        let proc = fft_proc_with_params(FFTConfig::default());
+        let p = &proc.params;
+        let (time_axis, freq_axis, tpp) = (
+            p.time_axis.unwrap(),
+            p.freq_axis.unwrap(),
+            p.time_per_point.unwrap(),
+        );
+        let pool = NDArrayPool::new(0);
+        let axes = |v: f64| {
+            proc.on_param_change(
+                tpp,
+                &PluginParamSnapshot {
+                    enable_callbacks: true,
+                    reason: tpp,
+                    addr: 0,
+                    value: ParamChangeValue::Float64(v),
+                },
+            );
+            let u = proc.process_array(&ones(8), &pool).param_updates;
+            (
+                find_array_update(&u, time_axis).map(<[f64]>::to_vec),
+                find_array_update(&u, freq_axis).map(<[f64]>::to_vec),
+            )
+        };
+        let (t, f) = axes(-0.5);
+        assert_eq!(t.unwrap()[1], -0.5);
+        assert_eq!(f.unwrap()[3], -1.0);
+        let (t, f) = axes(0.0);
+        assert_eq!(t, Some(vec![0.0; 8]));
+        assert_eq!(f, Some(vec![0.0; 4]));
+    }
+
     /// C posts the axes from `createAxisArrays` ahead of the spectrum
     /// (NDPluginFFT.cpp:324-331 before :224-227), and only on a frame whose
     /// input size or TimePerPoint changed.
@@ -2748,13 +2578,42 @@ mod tests {
         assert_eq!(posted(16), spectrum, "nothing changed again");
     }
 
-    /// C runs `createAxisArrays` on every size or TimePerPoint change,
-    /// whatever the frame then computes (NDPluginFFT.cpp:118, :328-331): it
-    /// reads no P_FFTDirection, and a width-1 input posts a one-point time
-    /// axis and an empty frequency axis.
+    /// C creates FFT_DIRECTION (NDPluginFFT.cpp:61) and never reads it: a
+    /// write of 1 leaves the forward spectrum and its waveforms.
     #[test]
-    fn an_inverse_or_width_1_frame_posts_the_axes_it_changes() {
+    fn direction_1_still_gives_the_forward_spectrum() {
         use ad_core_rs::plugin::runtime::{ParamChangeValue, PluginParamSnapshot};
+        let mut proc = FFTProcessor::new();
+        let mut base = asyn_rs::port::PortDriverBase::new(
+            "FFT_DIR",
+            1,
+            asyn_rs::port::PortFlags::default(),
+            asyn_rs::port::InterfaceMask::NONE,
+            asyn_rs::port::InterfaceMask::NONE,
+        );
+        proc.register_params(&mut base).unwrap();
+        let direction = base.find_param("FFT_DIRECTION").unwrap();
+        proc.on_param_change(
+            direction,
+            &PluginParamSnapshot {
+                enable_callbacks: true,
+                reason: direction,
+                addr: 0,
+                value: ParamChangeValue::Int32(1),
+            },
+        );
+        let r = proc.process_array(&ones(1000), &NDArrayPool::new(0));
+        let dims: Vec<usize> = r.output_arrays[0].dims.iter().map(|d| d.size).collect();
+        assert_eq!(dims, [512]);
+        let real = find_array_update(&r.param_updates, proc.params.real.unwrap());
+        assert_eq!(real.map(<[f64]>::len), Some(512));
+    }
+
+    /// C runs `createAxisArrays` on every size or TimePerPoint change,
+    /// whatever the frame then computes (NDPluginFFT.cpp:118, :328-331): a
+    /// width-1 input posts a one-point time axis and an empty frequency axis.
+    #[test]
+    fn a_width_1_frame_posts_the_axes_it_changes() {
         let proc = fft_proc_with_params(FFTConfig::default());
         let p = &proc.params;
         let (time_axis, freq_axis) = (p.time_axis.unwrap(), p.freq_axis.unwrap());
@@ -2767,23 +2626,9 @@ mod tests {
                 find_array_update(&u, freq_axis).map(<[f64]>::to_vec),
             )
         };
-        let direction = p.direction.unwrap();
-        let set_direction = |v| {
-            proc.on_param_change(
-                direction,
-                &PluginParamSnapshot {
-                    enable_callbacks: true,
-                    reason: direction,
-                    addr: 0,
-                    value: ParamChangeValue::Int32(v),
-                },
-            )
-        };
-        set_direction(1);
         let (t, f) = axes(8);
         assert_eq!((t.map(|t| t.len()), f.map(|f| f.len())), (Some(8), Some(4)));
-        set_direction(0);
-        assert_eq!(axes(8), (None, None), "a forward frame of the same size");
+        assert_eq!(axes(8), (None, None), "a frame of the same size");
         assert_eq!(axes(1), (Some(vec![0.0]), Some(vec![])), "a width-1 frame");
         assert_eq!(axes(1), (None, None), "the same width again");
     }
@@ -2824,66 +2669,6 @@ mod tests {
         // Real spectrum and FreqAxis stay at nFreqX = padded/2 = 4.
         assert_eq!(real.len(), 4);
         assert_eq!(freq_axis.len(), 4);
-    }
-
-    #[test]
-    fn test_fft_inverse_emits_no_spectrum_waveforms() {
-        // The inverse transform has no spectrum to publish.
-        let config = FFTConfig {
-            direction: FFTDirection::Inverse,
-            suppress_dc: false,
-            num_average: 0,
-        };
-        let proc = fft_proc_with_params(config);
-        let pool = NDArrayPool::new(0);
-        let mut arr = NDArray::new(vec![NDDimension::new(8)], NDDataType::Float64);
-        if let NDDataViewMut::F64(v) = arr.data_mut().view_mut() {
-            v[0] = 8.0;
-        }
-        let result = proc.process_array(&Arc::new(arr), &pool);
-        let p = &proc.params;
-        let spectrum = [p.time_series, p.real, p.imaginary, p.abs_value].map(Option::unwrap);
-        let array_updates = result
-            .param_updates
-            .iter()
-            .filter(|x| matches!(x, ParamUpdate::Float64Array { reason, .. } if spectrum.contains(reason)))
-            .count();
-        assert_eq!(
-            array_updates, 0,
-            "inverse FFT must not emit spectrum waveforms"
-        );
-    }
-
-    #[test]
-    fn test_inverse_fft_preserves_sign() {
-        // Regression: the inverse transform must yield signed real samples.
-        // Build a spectrum whose inverse is a signed cosine and verify the
-        // output contains negative values (the old code took the modulus).
-        let n = 8;
-        let mut arr = NDArray::new(vec![NDDimension::new(n)], NDDataType::Float64);
-        if let NDDataViewMut::F64(v) = arr.data_mut().view_mut() {
-            // Spectrum with a single non-DC bin: inverse is a real cosine
-            // that swings negative.
-            v[1] = 4.0;
-            v[n - 1] = 4.0;
-        }
-        let config = FFTConfig {
-            direction: FFTDirection::Inverse,
-            suppress_dc: false,
-            num_average: 0,
-        };
-        let proc = FFTProcessor::with_config(config);
-        let pool = NDArrayPool::new(0);
-        let result = proc.process_array(&Arc::new(arr), &pool);
-        if let NDDataView::F64(v) = result.output_arrays[0].data().view() {
-            let has_negative = v.iter().any(|&x| x < -1e-6);
-            assert!(
-                has_negative,
-                "inverse FFT must keep negative samples: {v:?}"
-            );
-        } else {
-            panic!("expected F64 data");
-        }
     }
 
     fn ones(n: usize) -> Arc<NDArray> {

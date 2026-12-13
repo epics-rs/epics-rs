@@ -42,48 +42,130 @@ const NC_PROPERTIES: &str = concat!(
 /// right-aligned in ten columns (nc4hdf5.c `dimscale_wo_var`), and reads it
 /// back to tell a pure dimension from a coordinate variable.
 const DIM_WITHOUT_VARIABLE: &str = "This is a netCDF dimension but not a netCDF variable.";
-/// Fixed field width of a string-valued attribute dataset's element, C
-/// `MAX_ATTRIBUTE_STRING_SIZE` (netCDF-3 spelled the same limit as the
-/// `attrStringSize` dimension).
+/// C `MAX_ATTRIBUTE_STRING_SIZE`, the length of the `attrStringSize`
+/// dimension every string attribute's variable has after `numArrays`.
 const ATTR_STRING_SIZE: usize = 256;
 /// C's global attribute holding the `NDDataType` ordinal (NDFileNetCDF.cpp:92).
 const DTYPE_ATTR: &str = "dataType";
 
-/// A fixed-length, null-terminated ASCII string of `N` bytes — libhdf5's
-/// `H5Tcopy(H5T_C_S1)` + `H5Tset_size(N)` + `H5Tset_strpad(H5T_STR_NULLTERM)`,
-/// which is what `H5LT_set_attribute_string` builds (H5LT.c:3355-3363) and the
-/// only string shape the dimension-scale API accepts.
-///
-/// Both users need exactly this and not a variable-length string: a
-/// string-valued NDAttribute was a 2-D NC_CHAR variable `[numArrays,
-/// attrStringSize]` in netCDF-3, whose netCDF-4 equivalent is a rank-1 dataset
-/// of `H5T_C_S1` sized to `ATTR_STRING_SIZE`; and `H5DSis_scale` reads a
-/// scale's `CLASS` with a fixed-size expectation (see `create_dim_scale`).
+/// netCDF-4's NC_CHAR element: a one-byte null-terminated ASCII string, as
+/// netcdf-c writes a `char` variable.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-struct FixedStr<const N: usize>([u8; N]);
+struct NcChar(u8);
 
-impl<const N: usize> FixedStr<N> {
-    /// Truncate to the field width, keeping room for the terminator, as C's
-    /// `strncpy` into a `MAX_ATTRIBUTE_STRING_SIZE` field does.
-    fn new(s: &str) -> Self {
-        let mut bytes = [0u8; N];
-        let src = s.as_bytes();
-        let n = src.len().min(N - 1);
-        bytes[..n].copy_from_slice(&src[..n]);
-        Self(bytes)
-    }
-}
-
-// SAFETY: a byte array, every byte of it initialized and any bytes valid.
-unsafe impl<const N: usize> rust_hdf5::types::H5Type for FixedStr<N> {
+// SAFETY: one byte, initialized, any value valid.
+unsafe impl rust_hdf5::types::H5Type for NcChar {
     fn hdf5_type() -> DatatypeMessage {
-        DatatypeMessage::fixed_string(N as u32)
+        DatatypeMessage::fixed_string(1)
     }
 
     fn element_size() -> usize {
-        N
+        1
     }
+}
+
+/// The text attributes C writes per NDAttribute, `Attr_<name>_<suffix>`
+/// (NDFileNetCDF.cpp:263-280).
+const ATTR_TEXT_SUFFIXES: [&str; 4] = ["DataType", "Description", "Source", "SourceType"];
+
+/// C's ERR line for what libnetcdf refuses while C defines the file
+/// (NDFileNetCDF.cpp:26-29).
+fn define_refused(error: &str, what: &str) -> ADError {
+    ADError::Reported {
+        lines: vec![format!("NDFileNetCDF:openFile error={error}\n")],
+        message: format!("{error}: {what}"),
+        cause: None,
+    }
+}
+
+/// C defines each frame axis as a dimension (:123-127), and netcdf-c takes a
+/// size of 0 as NC_UNLIMITED, which a classic file holds once and first: a
+/// second fails `nc_def_dim`, and a lone one behind numArrays the
+/// `array_data` define (:202-204). Here that is before the file is made.
+fn check_dims(array: &NDArray, multiple: bool) -> ADResult<()> {
+    let empty = array.dims.iter().filter(|d| d.size == 0).count();
+    let error = match (empty, multiple) {
+        (0, _) => return Ok(()),
+        (1, false) => "NetCDF: NC_UNLIMITED in the wrong index",
+        _ => "NetCDF: NC_UNLIMITED size already in use",
+    };
+    Err(define_refused(error, "a frame axis of size 0"))
+}
+
+/// netcdf-c's NC_check_name (dstring.c:167-220): the error text of a name
+/// `nc_put_att_text` or `nc_def_var` refuses, if it does.
+fn nc_name_error(name: &[u8]) -> Option<&'static str> {
+    const BAD: &str = "NetCDF: Name contains illegal characters";
+    const NC_MAX_NAME: usize = 256;
+    let Ok(name) = std::str::from_utf8(name) else {
+        return Some(BAD);
+    };
+    let mut chars = name.char_indices();
+    let Some((_, first)) = chars.next() else {
+        return Some(BAD);
+    };
+    if name.contains('/') || first.is_ascii() && !(first.is_ascii_alphanumeric() || first == '_') {
+        return Some(BAD);
+    }
+    for (at, c) in chars {
+        if c.is_ascii_control() {
+            return Some(BAD);
+        }
+        if at + c.len_utf8() > NC_MAX_NAME {
+            return Some("NetCDF: NC_MAX_NAME exceeded");
+        }
+    }
+    name.ends_with(' ').then_some(BAD)
+}
+
+/// C fails its open on the first name libnetcdf refuses, in its order: per
+/// attribute, its text attributes, then its variable (:212-326), each cut to
+/// 255 bytes in its buffer (:55), so C never meets NC_MAX_NAME. Here that is
+/// before the file is made, where C leaves a partial file. The cut, which
+/// makes two names that agree that far collide, is not copied: a whole name
+/// libnetcdf would refuse is refused after C's checks.
+fn check_attr_names(attrs: &FileAttributes) -> ADResult<()> {
+    let names: Vec<String> = attrs
+        .iter()
+        .flat_map(|attr| {
+            ATTR_TEXT_SUFFIXES
+                .iter()
+                .map(move |suffix| format!("Attr_{}_{suffix}", attr.name))
+                .chain([format!("Attr_{}", attr.name)])
+        })
+        .collect();
+    let as_c_forms = names.iter().map(|name| {
+        (
+            name,
+            &name.as_bytes()[..name.len().min(ATTR_STRING_SIZE - 1)],
+        )
+    });
+    let whole = names.iter().map(|name| (name, name.as_bytes()));
+    for (name, bytes) in as_c_forms.chain(whole) {
+        if let Some(error) = nc_name_error(bytes) {
+            return Err(define_refused(error, name));
+        }
+    }
+    Ok(())
+}
+
+/// C `nc_put_att_text` of a global attribute: netcdf-c writes a scalar
+/// fixed-length string as long as the text.
+fn put_att_text(file: &H5File, name: &str, text: &str) -> ADResult<()> {
+    // netcdf-c gives empty text the NULL dataspace, length 0; rust-hdf5
+    // writes no NULL-dataspace attribute, so here it is one NUL, length 1.
+    let bytes = if text.is_empty() {
+        vec![0]
+    } else {
+        text.as_bytes().to_vec()
+    };
+    file.set_attr_typed(
+        name,
+        DatatypeMessage::fixed_string(bytes.len() as u32),
+        bytes,
+    )
+    .map_err(map_h5)
 }
 
 /// Map an `NDAttrSource` to the C++ `sourceTypeString_` label
@@ -221,7 +303,8 @@ fn create_record_var<T: rust_hdf5::types::H5Type>(
 }
 
 /// Create the `Attr_<name>` variable for an attribute, typed as its value is
-/// (C NDFileNetCDF.cpp:312-321).
+/// (C NDFileNetCDF.cpp:312-321); text is a `char` variable over
+/// `attrStringSize`.
 fn create_attr_var(
     file: &H5File,
     name: &str,
@@ -239,41 +322,145 @@ fn create_attr_var(
         NDAttrValue::UInt64(_) => create_record_var::<u64>,
         NDAttrValue::Float32(_) => create_record_var::<f32>,
         NDAttrValue::Float64(_) => create_record_var::<f64>,
-        NDAttrValue::String(_) => create_record_var::<FixedStr<ATTR_STRING_SIZE>>,
+        NDAttrValue::String(_) => {
+            return create_record_var::<NcChar>(file, name, &[ATTR_STRING_SIZE as u64], multiple);
+        }
         // C defines an undefined attribute as NC_BYTE (:305-306).
         NDAttrValue::Undefined => create_record_var::<i8>,
     };
     create(file, name, &[], multiple)
 }
 
-/// Append `value` as one record of an `Attr_<name>` variable defined with
-/// `defined`'s type.
-fn append_attr(ds: &H5Dataset, defined: &NDAttrValue, value: &NDAttrValue) -> ADResult<()> {
-    let i = value.as_i64().unwrap_or(0);
-    // A frame without a value is NaN in a float variable, where C writes a
-    // 0 byte (NDFileNetCDF.cpp:470-473).
-    let f = match value {
-        NDAttrValue::Undefined => f64::NAN,
-        value => value.as_f64().unwrap_or(0.0),
-    };
-    match defined {
-        NDAttrValue::Int8(_) => ds.append(&[i as i8]),
-        NDAttrValue::UInt8(_) => ds.append(&[i as u8]),
-        NDAttrValue::Int16(_) => ds.append(&[i as i16]),
-        NDAttrValue::UInt16(_) => ds.append(&[i as u16]),
-        NDAttrValue::Int32(_) => ds.append(&[i as i32]),
-        NDAttrValue::UInt32(_) => ds.append(&[i as u32]),
-        NDAttrValue::Int64(_) => ds.append(&[i]),
-        NDAttrValue::UInt64(_) => ds.append(&[i as u64]),
-        NDAttrValue::Float32(_) => ds.append(&[f as f32]),
-        NDAttrValue::Float64(_) => ds.append(&[f]),
-        NDAttrValue::String(_) => {
-            ds.append(&[FixedStr::<ATTR_STRING_SIZE>::new(&value.as_string())])
+/// One record of an `Attr_<name>` variable, in the variable's type.
+enum AttrRecord {
+    I8(i8),
+    U8(u8),
+    I16(i16),
+    U16(u16),
+    I32(i32),
+    U32(u32),
+    I64(i64),
+    U64(u64),
+    F32(f32),
+    F64(f64),
+    Text(String),
+}
+
+impl AttrRecord {
+    /// The record a frame's `value` makes in a variable defined as `defined`.
+    /// C writes the value as the frame's own type (NDFileNetCDF.cpp:419-483)
+    /// and netCDF converts it to the variable's, refusing a number for text
+    /// or text for a number (NC_ECHAR) and a value out of the variable's
+    /// range (NC_ERANGE); either fails the frame.
+    fn of(defined: &NDAttrValue, value: &NDAttrValue) -> Option<Self> {
+        use NDAttrValue as V;
+        #[derive(Clone, Copy)]
+        enum Number {
+            Int(i128),
+            F32(f32),
+            F64(f64),
         }
-        // netCDF cannot store NaN; C writes a 0 byte (:470-473).
-        NDAttrValue::Undefined => ds.append(&[0i8]),
+        // C puts UInt8/16/32 through the signed call of their width
+        // (:425-441), so a signed integer variable gets their bits as a
+        // signed value. A float variable takes the value itself, where C's
+        // signed put stores it negative; not copied.
+        let signed = matches!(
+            defined,
+            V::Int8(_) | V::Int16(_) | V::Int32(_) | V::Int64(_) | V::Undefined
+        );
+        let number = match value {
+            // C writes a 0 byte (:470-473), its comment holding that netCDF
+            // cannot store NaN. A float variable can, and NaN there reads as
+            // no value where 0 reads as a measured 0. A char variable, which
+            // netCDF refuses a byte, takes empty text.
+            V::Undefined => {
+                return match defined {
+                    V::Float32(_) => Some(Self::F32(f32::NAN)),
+                    V::Float64(_) => Some(Self::F64(f64::NAN)),
+                    V::String(_) => Some(Self::Text(String::new())),
+                    _ => Self::of(defined, &V::Int8(0)),
+                };
+            }
+            V::String(text) => {
+                return matches!(defined, V::String(_)).then(|| Self::Text(text.clone()));
+            }
+            V::UInt8(v) if signed => Number::Int(v.cast_signed().into()),
+            V::UInt16(v) if signed => Number::Int(v.cast_signed().into()),
+            V::UInt32(v) if signed => Number::Int(v.cast_signed().into()),
+            V::Float32(v) => Number::F32(*v),
+            V::Float64(v) => Number::F64(*v),
+            V::UInt64(v) => Number::Int(i128::from(*v)),
+            other => Number::Int(i128::from(other.as_i64()?)),
+        };
+        // netCDF compares a float with the range before C truncates it, and
+        // hands NaN to an undefined C cast (nc4_convert_type); refused here.
+        let int = |min: i128, max: i128| {
+            let v = match number {
+                Number::Int(v) => return (min..=max).contains(&v).then_some(v),
+                Number::F32(v) => f64::from(v),
+                Number::F64(v) => v,
+            };
+            (v >= min as f64 && v <= max as f64).then_some(v as i128)
+        };
+        Some(match defined {
+            // C defines an undefined attribute as NC_BYTE (:305-306).
+            V::Int8(_) | V::Undefined => Self::I8(int(i8::MIN.into(), i8::MAX.into())? as i8),
+            // C defines each unsigned attribute as a signed type (:282-300),
+            // which stores a later negative value. Here it is netCDF-4's
+            // unsigned type, and the value is refused as libnetcdf refuses it.
+            V::UInt8(_) => Self::U8(int(0, u8::MAX.into())? as u8),
+            V::Int16(_) => Self::I16(int(i16::MIN.into(), i16::MAX.into())? as i16),
+            V::UInt16(_) => Self::U16(int(0, u16::MAX.into())? as u16),
+            V::Int32(_) => Self::I32(int(i32::MIN.into(), i32::MAX.into())? as i32),
+            V::UInt32(_) => Self::U32(int(0, u32::MAX.into())? as u32),
+            V::Int64(_) => Self::I64(int(i64::MIN.into(), i64::MAX.into())? as i64),
+            V::UInt64(_) => Self::U64(int(0, u64::MAX.into())? as u64),
+            V::Float32(_) => Self::F32(match number {
+                Number::Int(v) => v as f32,
+                // C's put_float (:443-446) is not range-checked; ±inf stays.
+                Number::F32(v) => v,
+                Number::F64(v) if v > f64::from(f32::MAX) || v < f64::from(f32::MIN) => {
+                    return None;
+                }
+                Number::F64(v) => v as f32,
+            }),
+            V::Float64(_) => Self::F64(match number {
+                Number::Int(v) => v as f64,
+                Number::F32(v) => v.into(),
+                Number::F64(v) => v,
+            }),
+            V::String(_) => return None,
+        })
     }
-    .map_err(map_h5)
+
+    fn append(&self, ds: &H5Dataset) -> ADResult<()> {
+        match self {
+            Self::I8(v) => ds.append(&[*v]),
+            Self::U8(v) => ds.append(&[*v]),
+            Self::I16(v) => ds.append(&[*v]),
+            Self::U16(v) => ds.append(&[*v]),
+            Self::I32(v) => ds.append(&[*v]),
+            Self::U32(v) => ds.append(&[*v]),
+            Self::I64(v) => ds.append(&[*v]),
+            Self::U64(v) => ds.append(&[*v]),
+            Self::F32(v) => ds.append(&[*v]),
+            Self::F64(v) => ds.append(&[*v]),
+            Self::Text(text) => {
+                // Cut to 255 bytes and a NUL. C strncpy's 256 (NDAttribute.cpp:355),
+                // so longer text has no NUL for its strlen (NDFileNetCDF.cpp:466);
+                // not copied. The rest of the row is the NUL fill C leaves.
+                let mut row = [NcChar(0); ATTR_STRING_SIZE];
+                for (cell, &byte) in row
+                    .iter_mut()
+                    .zip(&text.as_bytes()[..text.len().min(ATTR_STRING_SIZE - 1)])
+                {
+                    *cell = NcChar(byte);
+                }
+                ds.append(&row)
+            }
+        }
+        .map_err(map_h5)
+    }
 }
 
 impl OpenFile {
@@ -284,19 +471,31 @@ impl OpenFile {
         array: &NDArray,
         attrs: &FileAttributes,
     ) -> ADResult<Self> {
+        // C defines array_data from the type a compressed frame was
+        // compressed from (NDFileNetCDF.cpp:154-180) and writes its codec
+        // bytes as that type's values, reading past them; not copied.
+        if array.codec.is_some() {
+            return Err(ADError::UnsupportedConversion(
+                "netCDF cannot write a compressed frame".into(),
+            ));
+        }
         let dims = &array.dims;
         let ndims = dims.len();
         let data_type = array.data().data_type();
-        let file = H5File::create(path).map_err(map_h5)?;
+        check_dims(array, multiple)?;
+        check_attr_names(attrs)?;
+        // netcdf-c numbers dimensions, variables and attributes in creation
+        // order, and opens for write only a file that records it.
+        let file = H5File::options()
+            .track_order(true)
+            .create(path)
+            .map_err(map_h5)?;
 
         // --- Global attributes (C :92-101, :108-110, :140-151) --------------
         // The same set and values C writes, as root-group attributes: that is
         // where a netCDF-4 file keeps its global attributes. `_NCProperties`
-        // is the one addition the container asks for. HDF5 stores attributes
-        // in a name-indexed header, so unlike a netCDF-3 header this order is
-        // not file format.
-        file.set_attr_string("_NCProperties", NC_PROPERTIES)
-            .map_err(map_h5)?;
+        // is the one addition the container asks for.
+        put_att_text(&file, "_NCProperties", NC_PROPERTIES)?;
         file.set_attr_numeric(DTYPE_ATTR, &(data_type as i32))
             .map_err(map_h5)?;
         file.set_attr_numeric("NDNetCDFFileVersion", &ND_NETCDF_FILE_VERSION)
@@ -320,16 +519,16 @@ impl OpenFile {
         }
         // The four text attributes C writes per NDAttribute (:208-310).
         for attr in attrs.iter() {
-            for (suffix, value) in [
-                ("DataType", attr_data_type_string(&attr.value)),
-                ("Description", attr.description.as_str()),
+            let values = [
+                attr_data_type_string(&attr.value),
+                attr.description.as_str(),
                 // C writes `NDAttribute::getSource()` verbatim; never
                 // synthesize it.
-                ("Source", attr.source.source_string()),
-                ("SourceType", attr_source_type_string(&attr.source)),
-            ] {
-                file.set_attr_string(&format!("Attr_{}_{suffix}", attr.name), value)
-                    .map_err(map_h5)?;
+                attr.source.source_string(),
+                attr_source_type_string(&attr.source),
+            ];
+            for (suffix, value) in ATTR_TEXT_SUFFIXES.iter().zip(values) {
+                put_att_text(&file, &format!("Attr_{}_{suffix}", attr.name), value)?;
             }
         }
 
@@ -346,6 +545,8 @@ impl OpenFile {
         for (i, &len) in record_dims.iter().enumerate() {
             dim_scales.push(create_dim_scale(&file, &format!("dim{i}"), len)?);
         }
+        // Defined whether or not a string attribute uses it (C :134-137).
+        let string_scale = create_dim_scale(&file, "attrStringSize", ATTR_STRING_SIZE as u64)?;
 
         // --- Variables (C :183-204, :312-321) -------------------------------
         // Every variable's leading axis is the frame dimension, and
@@ -389,6 +590,9 @@ impl OpenFile {
         for attr in attrs.iter() {
             let ds = create_attr_var(&file, &format!("Attr_{}", attr.name), &attr.value, multiple)?;
             ds.attach_scale(0, &frame_scale).map_err(map_h5)?;
+            if let NDAttrValue::String(_) = attr.value {
+                ds.attach_scale(1, &string_scale).map_err(map_h5)?;
+            }
             attr_vars.push((ds, attr.value.clone()));
         }
 
@@ -409,6 +613,13 @@ impl OpenFile {
 
     /// C `writeFile` (NDFileNetCDF.cpp:335-487): one record per frame.
     fn append(&mut self, array: &NDArray, attrs: &FileAttributes) -> ADResult<()> {
+        // The base passes a frame whose x and y size and element width match
+        // (NDPluginFile.cpp:665-705). C then writes it as a hyperslab of its
+        // own extent (NDFileNetCDF.cpp:364-369): a smaller frame leaves fill
+        // values in its record, one of another rank sets count[] for its own
+        // rank, not the variable's, and one of another type the same width
+        // (UInt16 after Int16) goes through the same nc_put_vara_short
+        // (:391-395). Here the frame is refused instead.
         if array.data().data_type() != self.data_type
             || !array
                 .dims
@@ -421,6 +632,29 @@ impl OpenFile {
                 array.unique_id
             )));
         }
+        // C writes every attribute variable out of the sticky list
+        // (:419-483), so an attribute that drops out of a later frame goes on
+        // record at its most recent value. Every record is made before any is
+        // written, so a refused frame leaves none. C has put uniqueId through
+        // array_data and the attributes before the refused one into the
+        // record by then; the next frame overwrites it, and after the last
+        // frame it stays in C's file as a partial record.
+        let records = self
+            .attrs
+            .iter()
+            .zip(attrs.iter())
+            .map(|((_, defined), attr)| {
+                AttrRecord::of(defined, &attr.value).ok_or_else(|| {
+                    ADError::UnsupportedConversion(format!(
+                        "frame {}: attribute {} value {:?} does not fit its {} variable",
+                        array.unique_id,
+                        attr.name,
+                        attr.value,
+                        attr_data_type_string(defined)
+                    ))
+                })
+            })
+            .collect::<ADResult<Vec<_>>>()?;
         self.unique_id.append(&[array.unique_id]).map_err(map_h5)?;
         self.time_stamp
             .append(&[array.time_stamp])
@@ -445,11 +679,8 @@ impl OpenFile {
             NDDataView::F64(v) => ds.append(v),
         }
         .map_err(map_h5)?;
-        // C writes every attribute variable out of the sticky list
-        // (:419-483), so an attribute that drops out of a later frame goes on
-        // record at its most recent value.
-        for ((ds, defined), attr) in self.attrs.iter().zip(attrs.iter()) {
-            append_attr(ds, defined, &attr.value)?;
+        for ((ds, _), record) in self.attrs.iter().zip(&records) {
+            record.append(ds)?;
         }
         self.records += 1;
         self.frame_scale.extend(&[self.records]).map_err(map_h5)
@@ -658,6 +889,105 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    #[test]
+    fn an_attribute_name_netcdf_refuses_fails_the_open_with_no_file() {
+        let open = |name: &str| -> ADResult<()> {
+            let mut arr = make_u8(&[4], |_| 0);
+            arr.attributes.add(NDAttribute::new_static(
+                name,
+                "",
+                NDAttrSource::Driver,
+                NDAttrValue::Int32(1),
+            ));
+            let path = temp_path("nc_name");
+            let opened = NetcdfWriter::new().open_file(&path, NDFileOpenMode::WRITE, &arr);
+            assert_eq!(path.exists(), opened.is_ok(), "{name}");
+            std::fs::remove_file(&path).ok();
+            opened
+        };
+        let lines = |name: &str| match open(name) {
+            Err(ADError::Reported { lines, .. }) => lines,
+            other => panic!("{name}: {other:?}"),
+        };
+        let bad = ["NDFileNetCDF:openFile error=NetCDF: Name contains illegal characters\n"];
+        assert_eq!(lines("a/b"), bad);
+        // Every name of the attribute is refused; C's first is the DataType.
+        assert!(matches!(
+            open("tab\tin"),
+            Err(ADError::Reported { lines, message, .. })
+                if lines == bad && message.ends_with(": Attr_tab\tin_DataType")
+        ));
+        // Only the variable, `Attr_<name>`, ends in the space.
+        assert_eq!(lines("trailing "), bad);
+        // `Attr_<name>_Description` is 17 bytes longer than the name.
+        assert!(open(&"x".repeat(239)).is_ok());
+        assert_eq!(
+            lines(&"x".repeat(240)),
+            ["NDFileNetCDF:openFile error=NetCDF: NC_MAX_NAME exceeded\n"]
+        );
+        // C passes each text name cut to 255 bytes, then refuses the
+        // variable `Attr_<name>`, 246 bytes ending in the space.
+        assert_eq!(lines(&format!("{} ", "x".repeat(240))), bad);
+        // The cut splits the trailing character.
+        assert_eq!(lines(&format!("{}\u{e9}", "x".repeat(249))), bad);
+        assert!(open("caf\u{e9} \u{e9}").is_ok());
+
+        // C fails on `Attr_a ` before it reaches the second attribute.
+        let mut arr = make_u8(&[4], |_| 0);
+        for name in ["a ".to_owned(), "x".repeat(240)] {
+            arr.attributes.add(NDAttribute::new_static(
+                name,
+                "",
+                NDAttrSource::Driver,
+                NDAttrValue::Int32(1),
+            ));
+        }
+        let path = temp_path("nc_name_order");
+        let opened = NetcdfWriter::new().open_file(&path, NDFileOpenMode::WRITE, &arr);
+        assert!(!path.exists());
+        let Err(ADError::Reported { lines, .. }) = opened else {
+            panic!("{opened:?}");
+        };
+        assert_eq!(lines, bad);
+    }
+
+    /// netcdf-c takes a dimension of size 0 as NC_UNLIMITED.
+    #[test]
+    fn a_frame_axis_of_size_0_fails_the_open_with_no_file() {
+        let open = |sizes: &[usize], mode: NDFileOpenMode, attr: Option<&str>| {
+            let mut arr = make_u8(sizes, |_| 0);
+            if let Some(name) = attr {
+                arr.attributes.add(NDAttribute::new_static(
+                    name,
+                    "",
+                    NDAttrSource::Driver,
+                    NDAttrValue::Int32(1),
+                ));
+            }
+            let path = temp_path("nc_axis0");
+            let opened = NetcdfWriter::new().open_file(&path, mode, &arr);
+            assert!(!path.exists(), "{sizes:?}");
+            match opened {
+                Err(ADError::Reported { lines, .. }) => lines,
+                other => panic!("{sizes:?}: {other:?}"),
+            }
+        };
+        let line = |error: &str| [format!("NDFileNetCDF:openFile error=NetCDF: {error}\n")];
+        let (single, multiple) = (
+            NDFileOpenMode::WRITE,
+            NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+        );
+        let wrong_index = line("NC_UNLIMITED in the wrong index");
+        let in_use = line("NC_UNLIMITED size already in use");
+        for sizes in [&[0, 4][..], &[4, 0], &[0]] {
+            assert_eq!(open(sizes, single, None), wrong_index, "{sizes:?}");
+            assert_eq!(open(sizes, multiple, None), in_use, "{sizes:?}");
+        }
+        assert_eq!(open(&[0, 0], single, None), in_use);
+        // C defines the dimensions before any attribute.
+        assert_eq!(open(&[0, 4], single, Some("a/b")), wrong_index);
+    }
+
     fn make_u8(dims: &[usize], fill: impl Fn(usize) -> u8) -> NDArray {
         let n: usize = dims.iter().product();
         let mut arr = NDArray::new(
@@ -718,6 +1048,32 @@ mod tests {
         );
         assert!(writer.open.is_none());
         assert!(writer.write_file(&Arc::new(arr)).is_err());
+    }
+
+    /// A compressed frame's buffer is its codec stream, whatever type it was
+    /// compressed from.
+    #[test]
+    fn a_compressed_frame_fails_the_open() {
+        use ad_core_rs::codec::{Codec, CodecName};
+        for original_data_type in [NDDataType::UInt16, NDDataType::UInt8] {
+            let mut arr = make_u8(&[64, 64], |_| 0);
+            arr.codec = Some(Codec {
+                name: CodecName::LZ4,
+                level: Codec::UNSET,
+                shuffle: Codec::UNSET,
+                compressor: Codec::UNSET,
+                original_data_type,
+            });
+            let path = temp_path("nc_compressed");
+            let mut writer = NetcdfWriter::new();
+            assert!(
+                writer
+                    .open_file(&path, NDFileOpenMode::WRITE, &arr)
+                    .is_err(),
+                "{original_data_type:?}"
+            );
+            assert!(!path.exists());
+        }
     }
 
     /// Each record is written by `write_file`, so the writer keeps no
@@ -1132,6 +1488,243 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// A frame of another shape or type than the open one is refused, where
+    /// C writes it as a hyperslab of its own extent.
+    #[test]
+    fn a_frame_unlike_the_open_one_is_refused() {
+        let path = temp_path("nc_reshaped");
+        let mut writer = NetcdfWriter::new();
+        let first = Arc::new(make_u8(&[2, 2, 2], |i| i as u8));
+        writer
+            .open_file(
+                &path,
+                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                &first,
+            )
+            .unwrap();
+        writer.write_file(&first).unwrap();
+        let int8 = NDArray::new(
+            (0..3).map(|_| NDDimension::new(2)).collect(),
+            NDDataType::Int8,
+        );
+        for refused in [make_u8(&[2, 2, 1], |_| 9), make_u8(&[2, 2], |_| 9), int8] {
+            assert!(writer.write_file(&Arc::new(refused)).is_err());
+        }
+        writer.close_file().unwrap();
+        let file = H5File::open(&path).unwrap();
+        assert_eq!(
+            file.dataset(VAR_NAME).unwrap().shape().unwrap(),
+            [1, 2, 2, 2]
+        );
+        drop(file);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// An attribute with no value at the open is a byte variable
+    /// (NDFileNetCDF.cpp:305-306), and C writes each later frame's value as
+    /// that frame's type for netCDF to convert (:419-483).
+    #[test]
+    fn an_attribute_undefined_at_the_open_records_its_later_values() {
+        let mk = |shutter: NDAttrValue, temp: NDAttrValue| {
+            let mut arr = make_u8(&[2], |_| 0);
+            for (name, value) in [("shutter", shutter), ("temp", temp)] {
+                arr.attributes.add(NDAttribute::new_static(
+                    name,
+                    "",
+                    NDAttrSource::Driver,
+                    value,
+                ));
+            }
+            arr
+        };
+        let path = write_frames(
+            "nc_attr_undefined_at_open",
+            NDFileMode::Stream,
+            &[
+                mk(NDAttrValue::Undefined, NDAttrValue::Undefined),
+                mk(NDAttrValue::Int32(1), NDAttrValue::Float64(23.5)),
+                mk(NDAttrValue::Int32(0), NDAttrValue::Float64(-5.0)),
+            ],
+        );
+        let file = H5File::open(&path).unwrap();
+        let read = |name: &str| file.dataset(name).unwrap().read_raw::<i8>().unwrap();
+        // libnetcdf's records for the same frames.
+        assert_eq!(read("Attr_shutter"), [0, 1, 0]);
+        assert_eq!(read("Attr_temp"), [0, 23, -5]);
+        drop(file);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// netCDF refuses a value its variable cannot hold (NC_ERANGE) and text
+    /// for a number or a number for text (NC_ECHAR), and C's writeFile fails
+    /// the frame; no part of it is recorded.
+    #[test]
+    fn a_value_its_variable_cannot_hold_fails_the_frame() {
+        let mk = |unique_id: i32, gain: NDAttrValue, model: NDAttrValue| {
+            let mut arr = make_u8(&[2], |_| 0);
+            arr.unique_id = unique_id;
+            for (name, value) in [("gain", gain), ("model", model)] {
+                arr.attributes.add(NDAttribute::new_static(
+                    name,
+                    "",
+                    NDAttrSource::Driver,
+                    value,
+                ));
+            }
+            Arc::new(arr)
+        };
+        let text = |t: &str| NDAttrValue::String(t.into());
+        let path = temp_path("nc_attr_refused");
+        let mut writer = NetcdfWriter::new();
+        let first = mk(1, NDAttrValue::Int16(7), text("a"));
+        writer
+            .open_file(
+                &path,
+                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                &first,
+            )
+            .unwrap();
+        writer.write_file(&first).unwrap();
+        for refused in [
+            mk(2, NDAttrValue::Int32(40000), text("b")),
+            mk(3, NDAttrValue::Float64(32767.5), text("b")),
+            mk(4, text("8"), text("b")),
+            mk(5, NDAttrValue::Int16(8), NDAttrValue::Int32(8)),
+        ] {
+            assert!(
+                writer.write_file(&refused).is_err(),
+                "frame {}",
+                refused.unique_id
+            );
+        }
+        writer
+            .write_file(&mk(6, NDAttrValue::Float64(-32768.0), text("c")))
+            .unwrap();
+        writer.close_file().unwrap();
+
+        let file = H5File::open(&path).unwrap();
+        assert_eq!(
+            file.dataset("uniqueId").unwrap().read_raw::<i32>().unwrap(),
+            [1, 6]
+        );
+        assert_eq!(
+            file.dataset("Attr_gain")
+                .unwrap()
+                .read_raw::<i16>()
+                .unwrap(),
+            [7, -32768]
+        );
+        assert_eq!(
+            file.dataset("Attr_model").unwrap().shape().unwrap(),
+            [2, ATTR_STRING_SIZE as u64]
+        );
+        assert_eq!(file.dataset(VAR_NAME).unwrap().shape().unwrap(), [2, 2]);
+        drop(file);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// C puts an unsigned value through the signed call of its width
+    /// (NDFileNetCDF.cpp:425-441); these are libnetcdf's records for those
+    /// calls.
+    #[test]
+    fn an_unsigned_value_in_a_signed_variable_is_recorded_as_c_puts_it() {
+        use NDAttrValue as V;
+        let mk = |values: [V; 4]| {
+            let mut arr = make_u8(&[2], |_| 0);
+            for (name, value) in ["byte", "short", "int", "unsigned"].into_iter().zip(values) {
+                arr.attributes.add(NDAttribute::new_static(
+                    name,
+                    "",
+                    NDAttrSource::Driver,
+                    value,
+                ));
+            }
+            arr
+        };
+        let path = write_frames(
+            "nc_attr_unsigned_in_signed",
+            NDFileMode::Stream,
+            &[
+                mk([V::Undefined, V::Int16(1), V::Int32(1), V::UInt16(1)]),
+                mk([
+                    V::UInt8(200),
+                    V::UInt16(40000),
+                    V::UInt32(3_000_000_000),
+                    V::UInt16(40000),
+                ]),
+                mk([V::UInt16(65535), V::UInt8(200), V::Int32(2), V::UInt8(200)]),
+            ],
+        );
+        let file = H5File::open(&path).unwrap();
+        let ds = |name: &str| file.dataset(name).unwrap();
+        assert_eq!(ds("Attr_byte").read_raw::<i8>().unwrap(), [0, -56, -1]);
+        assert_eq!(
+            ds("Attr_short").read_raw::<i16>().unwrap(),
+            [1, -25536, -56]
+        );
+        assert_eq!(
+            ds("Attr_int").read_raw::<i32>().unwrap(),
+            [1, -1_294_967_296, 2]
+        );
+        // An unsigned variable takes the value itself.
+        assert_eq!(
+            ds("Attr_unsigned").read_raw::<u16>().unwrap(),
+            [1, 40000, 200]
+        );
+        drop(file);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// C's put_float (NDFileNetCDF.cpp:443-446) stores ±inf in a float
+    /// variable; libnetcdf range-checks only a double put into one.
+    #[test]
+    fn a_float32_infinity_is_recorded_in_its_float32_variable() {
+        let mk = |unique_id: i32, ratio: NDAttrValue| {
+            let mut arr = make_u8(&[2], |_| 0);
+            arr.unique_id = unique_id;
+            arr.attributes.add(NDAttribute::new_static(
+                "ratio",
+                "",
+                NDAttrSource::Driver,
+                ratio,
+            ));
+            Arc::new(arr)
+        };
+        let path = temp_path("nc_attr_f32_inf");
+        let mut writer = NetcdfWriter::new();
+        let first = mk(1, NDAttrValue::Float32(1.0));
+        writer
+            .open_file(
+                &path,
+                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                &first,
+            )
+            .unwrap();
+        writer.write_file(&first).unwrap();
+        writer
+            .write_file(&mk(2, NDAttrValue::Float32(f32::INFINITY)))
+            .unwrap();
+        writer
+            .write_file(&mk(3, NDAttrValue::Float32(f32::NEG_INFINITY)))
+            .unwrap();
+        assert!(
+            writer
+                .write_file(&mk(4, NDAttrValue::Float64(f64::INFINITY)))
+                .is_err()
+        );
+        writer.close_file().unwrap();
+        let file = H5File::open(&path).unwrap();
+        assert_eq!(
+            file.dataset("Attr_ratio")
+                .unwrap()
+                .read_raw::<f32>()
+                .unwrap(),
+            [1.0, f32::INFINITY, f32::NEG_INFINITY]
+        );
+        drop(file);
+        std::fs::remove_file(&path).ok();
+    }
+
     /// C++ always defines array_data with rank ndims+1 (NDFileNetCDF.cpp:202-204),
     /// reversing the NDArray dimensions because the first netCDF dimension
     /// varies slowest (:123-132). A 2-D single-frame file is therefore a 3-D
@@ -1263,9 +1856,7 @@ mod tests {
         assert_eq!(NDDataType::Float64 as i32, 9);
     }
 
-    /// An attribute dataset's element is the attribute's own type, and a
-    /// string attribute's is the fixed 256-byte field C writes
-    /// (NDFileNetCDF.cpp:302-316 spelled it `[numArrays, attrStringSize]`).
+    /// An attribute dataset's element is the attribute's own type.
     #[test]
     fn attr_datasets_are_typed_like_the_attribute() {
         let mut arr = make_u8(&[2, 2], |_| 0);
@@ -1296,7 +1887,6 @@ mod tests {
             // netCDF-4 stores it as itself.
             ("Attr_I64", 8),
             ("Attr_F32", 4),
-            ("Attr_Str", ATTR_STRING_SIZE),
             // C defines an undefined attribute as NC_BYTE and writes 0
             // (NDFileNetCDF.cpp:305-306, :470-473).
             ("Attr_Undef", 1),
@@ -1316,9 +1906,113 @@ mod tests {
                 .unwrap(),
             vec![0]
         );
-        let text = file.dataset("Attr_Str").unwrap().read_raw_bytes().unwrap();
-        assert_eq!(text.len(), ATTR_STRING_SIZE);
-        assert_eq!(&text[..6], b"hello\0", "NUL-terminated in a fixed field");
+        drop(file);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Text is netCDF character data, as C writes it: each global text
+    /// attribute with `nc_put_att_text` (NDFileNetCDF.cpp:264-280) and a
+    /// string attribute's variable as `char Attr_x(numArrays,
+    /// attrStringSize)` (:134-137, :316-318). netcdf-c writes NC_CHAR as
+    /// fixed-length strings, and reads a variable-length one as `string`,
+    /// which its text calls refuse.
+    #[test]
+    fn text_is_netcdf_character_data() {
+        let mut arr = make_u8(&[2, 2], |_| 0);
+        arr.attributes.add(NDAttribute::new_static(
+            "model",
+            "Camera model",
+            NDAttrSource::Driver,
+            NDAttrValue::String("Zyla 5.5".into()),
+        ));
+        let path = write_frames("nc_text", NDFileMode::Single, &[arr]);
+
+        let file = H5File::open(&path).unwrap();
+        for (name, text) in [
+            ("Attr_model_DataType", "String"),
+            ("Attr_model_Description", "Camera model"),
+            ("_NCProperties", NC_PROPERTIES),
+        ] {
+            let attr = file.attr(name).unwrap();
+            assert_eq!(
+                attr.datatype().unwrap(),
+                DatatypeMessage::fixed_string(text.len() as u32),
+                "{name}"
+            );
+            assert_eq!(attr.read_string().unwrap(), text, "{name}");
+        }
+        let model = file.dataset("Attr_model").unwrap();
+        assert_eq!(model.datatype().unwrap(), DatatypeMessage::fixed_string(1));
+        assert_eq!(model.shape().unwrap(), vec![1, ATTR_STRING_SIZE as u64]);
+        let row = model.read_raw_bytes().unwrap();
+        assert_eq!(&row[..9], b"Zyla 5.5\0");
+        assert!(row[9..].iter().all(|&b| b == 0));
+        let scale = file.dataset("attrStringSize").unwrap();
+        assert_eq!(scale.shape().unwrap(), vec![ATTR_STRING_SIZE as u64]);
+        assert_eq!(
+            scale.attr("NAME").unwrap().read_string().unwrap(),
+            dim_scale_name(ATTR_STRING_SIZE as u64)
+        );
+        assert!(
+            model
+                .attr_names()
+                .unwrap()
+                .contains(&"DIMENSION_LIST".to_string())
+        );
+        drop(file);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// netcdf-c lists dimensions, variables and global attributes in
+    /// creation order, which is C's define order (NDFileNetCDF.cpp:92-321).
+    #[test]
+    fn the_file_keeps_c_s_define_order() {
+        let mut arr = make_u8(&[4, 2], |_| 0);
+        for name in ["zeta", "alpha"] {
+            arr.attributes.add(NDAttribute::new_static(
+                name,
+                "",
+                NDAttrSource::Driver,
+                NDAttrValue::Int32(1),
+            ));
+        }
+        let path = write_frames("nc_order", NDFileMode::Single, &[arr]);
+        let file = H5File::open(&path).unwrap();
+        let root = file.root_group();
+        assert!(root.link_creation_order().unwrap().is_tracked());
+        assert!(root.attr_creation_order().unwrap().is_tracked());
+        assert_eq!(
+            root.link_names().unwrap(),
+            [
+                "numArrays",
+                "dim0",
+                "dim1",
+                "attrStringSize",
+                "uniqueId",
+                "timeStamp",
+                "epicsTSSec",
+                "epicsTSNsec",
+                "array_data",
+                "Attr_zeta",
+                "Attr_alpha",
+            ]
+        );
+        let globals = file.attr_names().unwrap();
+        assert_eq!(
+            globals[..8],
+            [
+                "_NCProperties",
+                "dataType",
+                "NDNetCDFFileVersion",
+                "numArrayDims",
+                "dimSize",
+                "dimOffset",
+                "dimBinning",
+                "dimReverse",
+            ]
+        );
+        assert_eq!(globals[8], "Attr_zeta_DataType");
+        assert_eq!(globals[12], "Attr_alpha_DataType");
         drop(file);
         std::fs::remove_file(&path).ok();
     }
@@ -1343,6 +2037,7 @@ mod tests {
             names,
             vec![
                 "array_data",
+                "attrStringSize",
                 "dim0",
                 "dim1",
                 "epicsTSNsec",

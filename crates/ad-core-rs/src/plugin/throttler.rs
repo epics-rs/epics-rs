@@ -17,8 +17,6 @@ pub struct Throttler {
     limit: f64,
     /// Currently available tokens.
     available: f64,
-    /// How much to refill per millisecond (`limit / 1000`).
-    refill_amount: f64,
     /// When the last refill happened.
     last_refill: Instant,
 }
@@ -29,7 +27,6 @@ impl Throttler {
         let mut t = Self {
             limit: 0.0,
             available: 0.0,
-            refill_amount: 0.0,
             last_refill: Instant::now(),
         };
         t.reset(limit);
@@ -42,20 +39,21 @@ impl Throttler {
     pub fn reset(&mut self, limit: f64) {
         self.limit = limit;
         self.available = limit;
-        self.refill_amount = limit / 1000.0;
         self.last_refill = Instant::now();
     }
 
-    /// Refill the bucket based on elapsed time, returning available tokens.
-    fn refill(&mut self) -> f64 {
-        let now = Instant::now();
-        let refill_count = (now.duration_since(self.last_refill).as_secs_f64() * 1000.0) as i64;
-        if refill_count != 0 {
-            self.available = self
-                .limit
-                .min(self.available + refill_count as f64 * self.refill_amount);
-            self.last_refill = now;
-        }
+    /// Refill the bucket for the time since the last refill, returning the
+    /// available tokens. C casts the elapsed time to whole seconds before
+    /// scaling it (throttler.cpp:23, `(int)diff*1000`), and its intended
+    /// whole-millisecond count still drops the rest of every millisecond when
+    /// the clock is reset to `now`; at a 1.5 ms frame period that passes two
+    /// thirds of MaxByteRate. Neither is copied: every instant counts.
+    fn refill(&mut self, now: Instant) -> f64 {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        self.available = self.limit.min(self.available + elapsed * self.limit);
+        self.last_refill = now;
         self.available
     }
 
@@ -64,10 +62,14 @@ impl Throttler {
     ///
     /// When `limit == 0` throttling is disabled and this always returns `true`.
     pub fn try_take(&mut self, tokens: f64) -> bool {
+        self.try_take_at(tokens, Instant::now())
+    }
+
+    fn try_take_at(&mut self, tokens: f64, now: Instant) -> bool {
         if self.limit == 0.0 {
             return true;
         }
-        if tokens > self.refill() {
+        if tokens > self.refill(now) {
             return false;
         }
         self.available -= tokens;
@@ -110,6 +112,29 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         // After 200ms at 1000/sec, ~200 tokens refilled.
         assert!(t.try_take(150.0));
+    }
+
+    /// Throttled output at a 1.5 ms period passes MaxByteRate, not the 2/3
+    /// of it a whole-millisecond refill leaves.
+    #[test]
+    fn a_throttled_stream_passes_the_whole_rate() {
+        let mut t = Throttler::new(1000.0);
+        let start = t.last_refill;
+        assert!(t.try_take_at(1000.0, start)); // empty
+        let passed: f64 = (1..=2000)
+            .map(|i| {
+                epics_libcom_rs::runtime::time::deadline_after(
+                    start,
+                    Duration::from_micros(1500 * i),
+                )
+            })
+            .filter(|&at| t.try_take_at(2.0, at))
+            .map(|_| 2.0)
+            .sum();
+        assert!(
+            (2990.0..=3000.0).contains(&passed),
+            "passed {passed} of 3000"
+        );
     }
 
     #[test]

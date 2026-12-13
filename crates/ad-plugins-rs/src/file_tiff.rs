@@ -1,7 +1,8 @@
 use asyn_rs::port::InterfaceMask;
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute, NDAttributeList};
@@ -60,6 +61,7 @@ const TYPE_SHORT: u16 = 3;
 const TYPE_LONG: u16 = 4;
 const TYPE_RATIONAL: u16 = 5;
 const TYPE_SBYTE: u16 = 6;
+const TYPE_UNDEFINED: u16 = 7;
 const TYPE_SSHORT: u16 = 8;
 const TYPE_SLONG: u16 = 9;
 const TYPE_SRATIONAL: u16 = 10;
@@ -164,7 +166,8 @@ impl IfdEntry {
 /// Format an NDAttribute value as the C++ `epicsSnprintf` "name:value" tag
 /// string (NDFileTIFF.cpp:303-327). Numeric values keep their type, not a
 /// generic stringification: signed `%lld`, unsigned `%llu`, float `%f`.
-fn attribute_tag_string(attr: &NDAttribute) -> String {
+/// An undefined attribute has no tag, and takes no tag number (:330-346).
+fn attribute_tag_string(attr: &NDAttribute) -> Option<String> {
     let value = match &attr.value {
         NDAttrValue::Int8(v) => format!("{}", v),
         NDAttrValue::Int16(v) => format!("{}", v),
@@ -178,22 +181,74 @@ fn attribute_tag_string(attr: &NDAttribute) -> String {
         NDAttrValue::Float32(v) => format!("{:.6}", CFloat(f64::from(*v))),
         NDAttrValue::Float64(v) => format!("{:.6}", CFloat(*v)),
         NDAttrValue::String(s) => s.clone(),
-        NDAttrValue::Undefined => String::new(),
+        NDAttrValue::Undefined => return None,
     };
-    format!("{}:{}", attr.name, value)
+    Some(format!("{}:{}", attr.name, value))
 }
 
-/// TIFF file writer using the `tiff` crate for proper encoding/decoding.
+/// C `NDAttributeList::add(name, description, type, value)`
+/// (NDAttributeList.cpp:60-77): an attribute already on the list under
+/// `name` keeps its description, source and type and takes only the value.
+fn add_value(list: &mut NDAttributeList, name: &str, description: &str, value: NDAttrValue) {
+    use NDAttrValue as V;
+    let Some(existing) = list.get(name) else {
+        list.add(NDAttribute::new_static(
+            name,
+            description,
+            NDAttrSource::Driver,
+            value,
+        ));
+        return;
+    };
+    // C's setValue reads the value's bytes as the attribute's type
+    // (NDAttribute.cpp:182-234), text as a number among them; here the text
+    // is read as a number of that type, and text that is not one leaves the
+    // value as it was, as an undefined attribute's does in C.
+    let text = value.as_string();
+    let value = match existing.value {
+        V::Int8(_) => text.parse().ok().map(V::Int8),
+        V::UInt8(_) => text.parse().ok().map(V::UInt8),
+        V::Int16(_) => text.parse().ok().map(V::Int16),
+        V::UInt16(_) => text.parse().ok().map(V::UInt16),
+        V::Int32(_) => text.parse().ok().map(V::Int32),
+        V::UInt32(_) => text.parse().ok().map(V::UInt32),
+        V::Int64(_) => text.parse().ok().map(V::Int64),
+        V::UInt64(_) => text.parse().ok().map(V::UInt64),
+        V::Float32(_) => text.parse().ok().map(V::Float32),
+        V::Float64(_) => text.parse().ok().map(V::Float64),
+        V::String(_) => Some(V::String(text)),
+        V::Undefined => None,
+    };
+    if let Some(value) = value {
+        let mut attr = existing.clone();
+        attr.value = value;
+        list.add(attr);
+    }
+}
+
+/// TIFF file writer and reader, as C `NDFileTIFF`.
 pub struct TiffWriter {
-    current_path: Option<PathBuf>,
+    open: Option<OpenTiff>,
     /// The plugin's own set, C `getAttributes` in `openFile` and `readFile`.
     plugin_attributes: NDAttributeList,
+}
+
+/// What C's `openFile` leaves in `this->tiff` for `writeFile` or `readFile`.
+enum OpenTiff {
+    /// The file created, with the layout and tags `TIFFSetField` fixed from
+    /// the frame it was opened with (NDFileTIFF.cpp:115-355).
+    Write { file: std::fs::File, tiff: TiffFile },
+    /// The file and the first directory `TIFFOpen` read from it (:103).
+    Read {
+        bytes: Vec<u8>,
+        directory: TiffDirectory,
+    },
 }
 
 impl TiffWriter {
     pub fn new() -> Self {
         Self {
-            current_path: None,
+            open: None,
             plugin_attributes: NDAttributeList::new(),
         }
     }
@@ -312,54 +367,16 @@ impl TiffWriter {
         }
     }
 
-    /// Serialise a classic little-endian TIFF: header, strip data, then the IFD
-    /// and its value area.
-    ///
-    /// Written by hand rather than through the `tiff` crate because that crate
-    /// cannot express `PLANARCONFIG_SEPARATE` (its ImageEncoder assumes chunky
-    /// strips of `width * samples` each) and unconditionally emits XResolution /
-    /// YResolution / ResolutionUnit, which C never sets. The tag set below is
-    /// exactly C's `TIFFSetField` calls plus the baseline structural tags libtiff
-    /// itself writes (Compression, StripOffsets, StripByteCounts).
-    /// `attributes` is C's `pFileAttributes`, every tag below reads it.
-    fn encode(
+    /// The tags C's `openFile` sets from the frame it opens with and from
+    /// `attributes`, its `pFileAttributes` (NDFileTIFF.cpp:226-355): every tag
+    /// of the file but the strip tables `writeFile` fills.
+    fn tags(
         array: &NDArray,
         attributes: &NDAttributeList,
         layout: &TiffLayout,
-    ) -> ADResult<Vec<u8>> {
-        let raw = array.data().as_u8_slice();
+    ) -> ADResult<Vec<IfdEntry>> {
         let (sample_format, bits_per_sample) =
             Self::sample_format_and_bits(array.data().data_type());
-        let bytes_per_sample = usize::from(bits_per_sample) / 8;
-
-        let writes = Self::strip_writes(layout, bytes_per_sample);
-        let expected: usize = writes.iter().map(|(_, r)| r.len()).sum();
-        if raw.len() < expected {
-            return Err(ADError::InvalidDimensions(format!(
-                "TIFF: array holds {} bytes, the {:?} layout needs {}",
-                raw.len(),
-                layout.color_mode,
-                expected
-            )));
-        }
-
-        let mut out: Vec<u8> = Vec::with_capacity(expected + 1024);
-        out.extend_from_slice(b"II"); // little-endian
-        out.extend_from_slice(&42u16.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes()); // IFD offset, patched below
-
-        let strip_count = writes.len();
-        let mut strip_offsets = vec![0u32; strip_count];
-        let mut strip_byte_counts = vec![0u32; strip_count];
-        for (index, range) in writes {
-            strip_offsets[index] = out.len() as u32;
-            strip_byte_counts[index] = range.len() as u32;
-            out.extend_from_slice(&raw[range]);
-        }
-        if out.len() % 2 != 0 {
-            out.push(0); // IFDs must begin on a word boundary
-        }
-
         let samples = usize::from(layout.samples_per_pixel);
         let mut entries = vec![
             IfdEntry::short_or_long(TAG_IMAGE_WIDTH, layout.width)?,
@@ -367,10 +384,8 @@ impl TiffWriter {
             IfdEntry::short(TAG_BITS_PER_SAMPLE, &vec![bits_per_sample; samples]),
             IfdEntry::short(TAG_COMPRESSION, &[COMPRESSION_NONE]),
             IfdEntry::short(TAG_PHOTOMETRIC, &[layout.photometric]),
-            IfdEntry::long(TAG_STRIP_OFFSETS, &strip_offsets),
             IfdEntry::short(TAG_SAMPLES_PER_PIXEL, &[layout.samples_per_pixel]),
             IfdEntry::short_or_long(TAG_ROWS_PER_STRIP, layout.rows_per_strip)?,
-            IfdEntry::long(TAG_STRIP_BYTE_COUNTS, &strip_byte_counts),
             IfdEntry::short(TAG_PLANAR_CONFIG, &[layout.planar_config]),
             IfdEntry::short(TAG_SAMPLE_FORMAT, &vec![sample_format; samples]),
         ];
@@ -400,33 +415,92 @@ impl TiffWriter {
         entries.push(IfdEntry::long(TIFFTAG_EPICSTSSEC, &[array.timestamp.sec]));
         entries.push(IfdEntry::long(TIFFTAG_EPICSTSNSEC, &[array.timestamp.nsec]));
 
-        // NDArray attributes as ASCII tags from 65010 (:277-355).
-        for (i, attr) in attributes.iter().enumerate() {
-            let Some(tag) = TIFFTAG_FIRST_ATTRIBUTE.checked_add(i as u16) else {
-                break; // C stops at TIFFTAG_LAST_ATTRIBUTE (65535).
-            };
-            entries.push(IfdEntry::ascii(tag, &attribute_tag_string(attr)));
+        // NDArray attributes as ASCII tags from 65010 up to C's
+        // TIFFTAG_LAST_ATTRIBUTE, 65535 (:277-355).
+        let tags = TIFFTAG_FIRST_ATTRIBUTE..=u16::MAX;
+        for (tag, text) in tags.zip(attributes.iter().filter_map(attribute_tag_string)) {
+            entries.push(IfdEntry::ascii(tag, &text));
         }
+        Ok(entries)
+    }
 
+    fn attach_color_mode(array: &mut NDArray, color_mode: NDColorMode) {
+        add_value(
+            &mut array.attributes,
+            "ColorMode",
+            "Color Mode",
+            NDAttrValue::Int32(color_mode as i32),
+        );
+    }
+}
+
+/// A classic little-endian TIFF laid out from the frame C's `openFile` set
+/// it up with: header, strip data, then the IFD and its value area. All but
+/// the strips' samples is fixed at open, so the file's size is known before
+/// it is created.
+///
+/// Written by hand rather than through the `tiff` crate because that crate
+/// cannot express `PLANARCONFIG_SEPARATE` (its ImageEncoder assumes chunky
+/// strips of `width * samples` each) and unconditionally emits XResolution /
+/// YResolution / ResolutionUnit, which C never sets. The tag set is exactly
+/// C's `TIFFSetField` calls, [`TiffWriter::tags`], plus the baseline
+/// structural tags libtiff itself writes (StripOffsets, StripByteCounts).
+struct TiffFile {
+    /// Each strip's source byte range, in the order C writes them.
+    strips: Vec<Range<usize>>,
+    /// The bytes the strips take from the frame.
+    needs: usize,
+    color_mode: NDColorMode,
+    ifd_offset: usize,
+    /// The IFD and its value area.
+    directory: Vec<u8>,
+}
+
+impl TiffFile {
+    fn new(layout: &TiffLayout, bytes_per_sample: usize, tags: &[IfdEntry]) -> ADResult<Self> {
+        // libtiff's TIFFWriteEncodedStrip writes no strip of an image with
+        // no columns or rows.
+        if layout.width == 0 || layout.height == 0 {
+            return Err(ADError::InvalidDimensions(format!(
+                "TIFF: a {}x{} image is empty",
+                layout.width, layout.height
+            )));
+        }
+        let writes = TiffWriter::strip_writes(layout, bytes_per_sample);
+        let mut strip_offsets = vec![0u32; writes.len()];
+        let mut strip_byte_counts = vec![0u32; writes.len()];
+        let mut end = 8;
+        for (index, range) in &writes {
+            strip_offsets[*index] = end as u32;
+            strip_byte_counts[*index] = range.len() as u32;
+            end += range.len();
+        }
+        // IFDs must begin on a word boundary.
+        let ifd_offset = end + end % 2;
+
+        let strips = [
+            IfdEntry::long(TAG_STRIP_OFFSETS, &strip_offsets),
+            IfdEntry::long(TAG_STRIP_BYTE_COUNTS, &strip_byte_counts),
+        ];
+        let mut entries: Vec<&IfdEntry> = tags.iter().chain(&strips).collect();
         entries.sort_by_key(|e| e.tag); // TIFF requires ascending tag order
 
-        let ifd_offset = out.len();
         let ifd_size = 2 + 12 * entries.len() + 4;
         let mut values_offset = ifd_offset + ifd_size;
-        let mut ifd: Vec<u8> = Vec::with_capacity(ifd_size);
+        let mut directory: Vec<u8> = Vec::with_capacity(ifd_size);
         let mut values: Vec<u8> = Vec::new();
 
-        ifd.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        directory.extend_from_slice(&(entries.len() as u16).to_le_bytes());
         for entry in &entries {
-            ifd.extend_from_slice(&entry.tag.to_le_bytes());
-            ifd.extend_from_slice(&entry.field_type.to_le_bytes());
-            ifd.extend_from_slice(&entry.count.to_le_bytes());
+            directory.extend_from_slice(&entry.tag.to_le_bytes());
+            directory.extend_from_slice(&entry.field_type.to_le_bytes());
+            directory.extend_from_slice(&entry.count.to_le_bytes());
             if entry.data.len() <= 4 {
                 let mut inline = entry.data.clone();
                 inline.resize(4, 0);
-                ifd.extend_from_slice(&inline);
+                directory.extend_from_slice(&inline);
             } else {
-                ifd.extend_from_slice(&(values_offset as u32).to_le_bytes());
+                directory.extend_from_slice(&(values_offset as u32).to_le_bytes());
                 values.extend_from_slice(&entry.data);
                 if values.len() % 2 != 0 {
                     values.push(0);
@@ -434,62 +508,112 @@ impl TiffWriter {
                 values_offset = ifd_offset + ifd_size + values.len();
             }
         }
-        ifd.extend_from_slice(&0u32.to_le_bytes()); // no next IFD
-
-        out.extend_from_slice(&ifd);
-        out.extend_from_slice(&values);
-        out[4..8].copy_from_slice(&(ifd_offset as u32).to_le_bytes());
-        Ok(out)
+        directory.extend_from_slice(&0u32.to_le_bytes()); // no next IFD
+        directory.extend_from_slice(&values);
+        // A classic TIFF's offsets are 32 bits: libtiff refuses the strip
+        // that ends past them (tif_write.c:734) and the directory that does
+        // (tif_dirwrite.c:793, :2327), and the directory ends the file.
+        if u32::try_from(ifd_offset + directory.len()).is_err() {
+            return Err(ADError::InvalidDimensions(
+                "TIFF: the file passes 4 GiB, a classic TIFF's limit".into(),
+            ));
+        }
+        Ok(Self {
+            strips: writes.into_iter().map(|(_, range)| range).collect(),
+            needs: end - 8,
+            color_mode: layout.color_mode,
+            ifd_offset,
+            directory,
+        })
     }
 
-    fn attach_color_mode(array: &mut NDArray, color_mode: NDColorMode) {
-        array.attributes.add(NDAttribute::new_static(
-            "ColorMode",
-            "Color mode",
-            NDAttrSource::Driver,
-            NDAttrValue::Int32(color_mode as i32),
-        ));
+    fn check(&self, raw: &[u8]) -> ADResult<()> {
+        if raw.len() < self.needs {
+            return Err(ADError::InvalidDimensions(format!(
+                "TIFF: array holds {} bytes, the {:?} layout needs {}",
+                raw.len(),
+                self.color_mode,
+                self.needs
+            )));
+        }
+        Ok(())
+    }
+
+    /// The file, with `raw`'s samples in its strips.
+    fn encode(&self, raw: &[u8]) -> ADResult<Vec<u8>> {
+        self.check(raw)?;
+        let mut out = Vec::with_capacity(self.ifd_offset + self.directory.len());
+        out.extend_from_slice(b"II"); // little-endian
+        out.extend_from_slice(&42u16.to_le_bytes());
+        out.extend_from_slice(&(self.ifd_offset as u32).to_le_bytes());
+        for range in &self.strips {
+            out.extend_from_slice(&raw[range.clone()]);
+        }
+        out.resize(self.ifd_offset, 0);
+        out.extend_from_slice(&self.directory);
+        Ok(out)
     }
 }
 
 impl NDFileWriter for TiffWriter {
-    fn open_file(&mut self, path: &Path, mode: NDFileOpenMode, _array: &NDArray) -> ADResult<()> {
+    fn open_file(&mut self, path: &Path, mode: NDFileOpenMode, array: &NDArray) -> ADResult<()> {
+        self.open = None;
         // C reads but does not append (NDFileTIFF.cpp:102).
         if mode.contains(NDFileOpenMode::APPEND) {
             return Err(ADError::UnsupportedConversion(
                 "NDFileTIFF cannot append".into(),
             ));
         }
-        self.current_path = Some(path.to_path_buf());
+        if mode.contains(NDFileOpenMode::READ) {
+            let bytes = std::fs::read(path).map_err(|e| open_failed(path, e))?;
+            let directory = TiffDirectory::parse(&bytes).map_err(|e| open_failed(path, e))?;
+            self.open = Some(OpenTiff::Read { bytes, directory });
+            return Ok(());
+        }
+        // C lays the file out from the type a compressed frame was compressed
+        // from (NDFileTIFF.cpp:138-179) and writes its codec bytes as pixels,
+        // reading past them; not copied.
+        if array.codec.is_some() {
+            return Err(ADError::UnsupportedConversion(
+                "TIFF cannot write a compressed frame".into(),
+            ));
+        }
+        // Every refusal comes before the file is made. C's TIFFOpen creates it
+        // ahead of the structure check (NDFileTIFF.cpp:120 vs :180-224), and an
+        // empty image or a file past 4 GiB fails C's TIFFWriteEncodedStrip at
+        // write (:383-418), after which Single mode still hands the frame on
+        // (NDPluginFile.cpp:244-252); either way C leaves a header-only file.
+        // Here no file is made and a refused frame is not handed on. A frame
+        // shorter than its dimensions C reads past; refused.
+        let layout = Self::layout(array)?;
+        // The plugin's set, then the frame's on top (:240-242).
+        let mut attributes = self.plugin_attributes.clone();
+        attributes.copy_from(&array.attributes);
+        let tags = Self::tags(array, &attributes, &layout)?;
+        let tiff = TiffFile::new(&layout, array.data().data_type().element_size(), &tags)?;
+        tiff.check(array.data().as_u8_slice())?;
+        let file = std::fs::File::create(path).map_err(|e| open_failed(path, e))?;
+        self.open = Some(OpenTiff::Write { file, tiff });
         Ok(())
     }
 
     fn write_file(&mut self, array: &Arc<NDArray>) -> ADResult<()> {
-        let path = self
-            .current_path
-            .as_ref()
-            .ok_or_else(|| ADError::UnsupportedConversion("no file open".into()))?;
-        let layout = Self::layout(array)?;
-        // C `openFile`: the plugin's set, then the frame's on top
-        // (NDFileTIFF.cpp:240-242).
-        let mut attributes = self.plugin_attributes.clone();
-        attributes.copy_from(&array.attributes);
-        let bytes = Self::encode(array, &attributes, &layout)?;
-        std::fs::write(path, bytes)?;
+        let Some(OpenTiff::Write { file, tiff }) = &mut self.open else {
+            return Err(ADError::UnsupportedConversion("no file open".into()));
+        };
+        file.write_all(&tiff.encode(array.data().as_u8_slice())?)?;
         Ok(())
     }
 
     fn read_file(&mut self, pool: &NDArrayPool) -> ADResult<NDArray> {
-        let path = self
-            .current_path
-            .as_ref()
-            .ok_or_else(|| ADError::UnsupportedConversion("no file open".into()))?;
-        let bytes = std::fs::read(path)?;
-        decode(&bytes, self.plugin_attributes.clone(), pool)
+        let Some(OpenTiff::Read { bytes, directory }) = &self.open else {
+            return Err(ADError::UnsupportedConversion("no file open".into()));
+        };
+        directory.read_image(bytes, self.plugin_attributes.clone(), pool)
     }
 
     fn close_file(&mut self) -> ADResult<()> {
-        self.current_path = None;
+        self.open = None;
         Ok(())
     }
 
@@ -524,437 +648,629 @@ fn double_size(kind: u16) -> Option<usize> {
     }
 }
 
-/// Read one classic TIFF, mirroring C `NDFileTIFF::readFile`
-/// (NDFileTIFF.cpp:426-560).
-///
-/// C classifies the image from (photometric, planarConfig, samplesPerPixel):
-/// MINISBLACK/CONTIG/1 → Mono `[x, y]`, RGB/CONTIG/3 → RGB1 `[3, x, y]`, and
-/// RGB/SEPARATE/3 → RGB3 `[x, y, 3]` — a planar file always comes back as RGB3,
-/// even when written from an RGB2 array, because the strips are read in index
-/// order and that order is plane R, plane G, plane B. Anything else is an error.
-/// The image is allocated from `pool` and its strips are read into it in
-/// index order (:515-533); C dereferences a refused alloc, here the read
-/// fails. The image starts from `attributes`, the plugin's set C `readFile`
-/// gets ahead of ColorMode (NDFileTIFF.cpp:540-543).
-fn decode(bytes: &[u8], attributes: NDAttributeList, pool: &NDArrayPool) -> ADResult<NDArray> {
-    let err = |m: &str| ADError::UnsupportedConversion(format!("TIFF decode error: {m}"));
+/// C's line for a file `TIFFOpen` fails on (NDFileTIFF.cpp:107-111,
+/// :120-124).
+fn open_failed(path: &Path, cause: impl std::fmt::Display) -> ADError {
+    ADError::Reported {
+        lines: vec![format!(
+            "NDFileTIFF:openFile error opening file {}\n",
+            path.display()
+        )],
+        message: cause.to_string(),
+        cause: Some(cause.to_string()),
+    }
+}
 
-    // libtiff reads either byte order: the header and IFD in the file's,
-    // the samples swabbed to the host's (tif_postdecode).
-    let big_endian = match bytes.get(0..2) {
-        Some(b"II") => false,
-        Some(b"MM") => true,
-        _ => return Err(err("not a TIFF")),
-    };
-    // An offset read from a BigTIFF can be anywhere up to u64::MAX.
-    let read_u16 = |off: usize| -> ADResult<u16> {
-        bytes
-            .get(off..)
-            .and_then(|b| b.first_chunk())
-            .map(|&b| {
-                if big_endian {
-                    u16::from_be_bytes(b)
-                } else {
-                    u16::from_le_bytes(b)
-                }
-            })
-            .ok_or_else(|| err("truncated"))
-    };
-    let read_u32 = |off: usize| -> ADResult<u32> {
-        bytes
-            .get(off..)
-            .and_then(|b| b.first_chunk())
-            .map(|&b| {
-                if big_endian {
-                    u32::from_be_bytes(b)
-                } else {
-                    u32::from_le_bytes(b)
-                }
-            })
-            .ok_or_else(|| err("truncated"))
-    };
-    let read_u64 = |off: usize| -> ADResult<u64> {
-        bytes
-            .get(off..)
-            .and_then(|b| b.first_chunk())
-            .map(|&b| {
-                if big_endian {
-                    u64::from_be_bytes(b)
-                } else {
-                    u64::from_le_bytes(b)
-                }
-            })
-            .ok_or_else(|| err("truncated"))
-    };
+fn tiff_error(m: &str) -> ADError {
+    ADError::UnsupportedConversion(format!("TIFF decode error: {m}"))
+}
 
-    // A BigTIFF widens the IFD offset, the entry count, and each entry's
-    // count and value field to 8 bytes.
-    let big = match read_u16(2)? {
-        42 => false,
-        43 if read_u16(4)? == 8 && read_u16(6)? == 0 => true,
-        _ => return Err(err("not a TIFF version 42, or 43 with 8-byte offsets")),
-    };
-    let field = if big { 8 } else { 4 };
-    let word = |off: usize| -> ADResult<usize> {
-        let v = if big {
-            read_u64(off)?
-        } else {
-            u64::from(read_u32(off)?)
+/// TIFFFetchStripThing cuts or zero-fills a table to the strip count; a
+/// strip past the file's entries reads 0 here without that table, which C
+/// allocates whole and crashes on for a 2^32-strip header.
+fn at(table: &[u64], strip: usize) -> u64 {
+    table.get(strip).copied().unwrap_or(0)
+}
+
+/// The first directory of a classic TIFF or BigTIFF as `TIFFOpen` reads it
+/// (tif_dirread.c TIFFReadDirectory): a file it refuses fails C's `openFile`
+/// (NDFileTIFF.cpp:103-108), and `readFile` reads the image from what it set.
+struct TiffDirectory {
+    big_endian: bool,
+    width: usize,
+    height: usize,
+    samples_per_pixel: u64,
+    bits: u64,
+    compression: u64,
+    photometric: u64,
+    planar_config: u64,
+    sample_format: u64,
+    tiled: bool,
+    rows_per_strip: usize,
+    strips_per_plane: usize,
+    planes: usize,
+    /// TIFFScanlineSize: one row of one plane.
+    scanline: u64,
+    offsets: Vec<u64>,
+    /// `None` where TIFFReadDirectory estimates them from the geometry.
+    counts: Option<Vec<u64>>,
+    reverse_bits: bool,
+    /// The frame tags, where they read.
+    time_stamp: Option<f64>,
+    unique_id: Option<u32>,
+    epics_sec: Option<u32>,
+    epics_nsec: Option<u32>,
+    /// The attribute tags' text, in tag order.
+    attribute_tags: Vec<String>,
+}
+
+impl TiffDirectory {
+    fn parse(bytes: &[u8]) -> ADResult<Self> {
+        let err = tiff_error;
+
+        // libtiff reads either byte order: the header and IFD in the file's,
+        // the samples swabbed to the host's (tif_postdecode).
+        let big_endian = match bytes.get(0..2) {
+            Some(b"II") => false,
+            Some(b"MM") => true,
+            _ => return Err(err("not a TIFF")),
         };
-        usize::try_from(v).map_err(|_| err("truncated"))
-    };
+        // An offset read from a BigTIFF can be anywhere up to u64::MAX.
+        let read_u16 = |off: usize| -> ADResult<u16> {
+            bytes
+                .get(off..)
+                .and_then(|b| b.first_chunk())
+                .map(|&b| {
+                    if big_endian {
+                        u16::from_be_bytes(b)
+                    } else {
+                        u16::from_le_bytes(b)
+                    }
+                })
+                .ok_or_else(|| err("truncated"))
+        };
+        let read_u32 = |off: usize| -> ADResult<u32> {
+            bytes
+                .get(off..)
+                .and_then(|b| b.first_chunk())
+                .map(|&b| {
+                    if big_endian {
+                        u32::from_be_bytes(b)
+                    } else {
+                        u32::from_le_bytes(b)
+                    }
+                })
+                .ok_or_else(|| err("truncated"))
+        };
+        let read_u64 = |off: usize| -> ADResult<u64> {
+            bytes
+                .get(off..)
+                .and_then(|b| b.first_chunk())
+                .map(|&b| {
+                    if big_endian {
+                        u64::from_be_bytes(b)
+                    } else {
+                        u64::from_le_bytes(b)
+                    }
+                })
+                .ok_or_else(|| err("truncated"))
+        };
 
-    // The entry of each tag; a repeated tag keeps its first, as
-    // TIFFReadDirectory ignores the later ones.
-    let ifd = word(if big { 8 } else { 4 })?;
-    let (entry_count, first) = if big {
-        (word(ifd)?, ifd + 8)
-    } else {
-        (usize::from(read_u16(ifd)?), ifd + 2)
-    };
-    // TIFFFetchDirectory takes 1 to 4096 entries, all inside the file.
-    let entry_size = 4 + 2 * field;
-    if !(1..=4096).contains(&entry_count) || first + entry_size * entry_count > bytes.len() {
-        return Err(err("bad directory"));
-    }
-    let mut entries: BTreeMap<u16, usize> = BTreeMap::new();
-    for i in 0..entry_count {
-        let entry = first + entry_size * i;
-        entries.entry(read_u16(entry)?).or_insert(entry);
-    }
-    // An entry's type, value size and values' bytes, for a type its reader
-    // takes (`size`); another type, or values past the end of the file, fail
-    // the open.
-    let entry_bytes =
-        |tag: u16, size: fn(u16) -> Option<usize>| -> ADResult<Option<(u16, usize, &[u8])>> {
-            let Some(&entry) = entries.get(&tag) else {
+        // A BigTIFF widens the IFD offset, the entry count, and each entry's
+        // count and value field to 8 bytes.
+        let big = match read_u16(2)? {
+            42 => false,
+            43 if read_u16(4)? == 8 && read_u16(6)? == 0 => true,
+            _ => return Err(err("not a TIFF version 42, or 43 with 8-byte offsets")),
+        };
+        let field = if big { 8 } else { 4 };
+        let word = |off: usize| -> ADResult<usize> {
+            let v = if big {
+                read_u64(off)?
+            } else {
+                u64::from(read_u32(off)?)
+            };
+            usize::try_from(v).map_err(|_| err("truncated"))
+        };
+
+        // The entry of each tag; a repeated tag keeps its first, as
+        // TIFFReadDirectory ignores the later ones.
+        let ifd = word(if big { 8 } else { 4 })?;
+        let (entry_count, first) = if big {
+            (word(ifd)?, ifd + 8)
+        } else {
+            (usize::from(read_u16(ifd)?), ifd + 2)
+        };
+        // TIFFFetchDirectory takes 1 to 4096 entries, all inside the file.
+        let entry_size = 4 + 2 * field;
+        if !(1..=4096).contains(&entry_count) || first + entry_size * entry_count > bytes.len() {
+            return Err(err("bad directory"));
+        }
+        let mut entries: BTreeMap<u16, usize> = BTreeMap::new();
+        for i in 0..entry_count {
+            let entry = first + entry_size * i;
+            entries.entry(read_u16(entry)?).or_insert(entry);
+        }
+        // An entry's type, value size and values' bytes, for a type its reader
+        // takes (`size`); another type, or values past the end of the file, fail
+        // the open.
+        let entry_bytes =
+            |tag: u16, size: fn(u16) -> Option<usize>| -> ADResult<Option<(u16, usize, &[u8])>> {
+                let Some(&entry) = entries.get(&tag) else {
+                    return Ok(None);
+                };
+                let kind = read_u16(entry + 2)?;
+                let size = size(kind).ok_or_else(|| err(&format!("tag {tag} has type {kind}")))?;
+                let len = word(entry + 4)?
+                    .checked_mul(size)
+                    .ok_or_else(|| err("truncated"))?;
+                let at = if len <= field {
+                    entry + 4 + field
+                } else {
+                    word(entry + 4 + field)?
+                };
+                let raw = bytes
+                    .get(at..)
+                    .and_then(|b| b.get(..len))
+                    .ok_or_else(|| err("truncated"))?;
+                Ok(Some((kind, size, raw)))
+            };
+        // One value of up to 8 bytes, in the file's byte order.
+        let unsigned = |v: &[u8]| {
+            let mut b = [0; 8];
+            if big_endian {
+                b[8 - v.len()..].copy_from_slice(v);
+                u64::from_be_bytes(b)
+            } else {
+                b[..v.len()].copy_from_slice(v);
+                u64::from_le_bytes(b)
+            }
+        };
+        // TIFFReadDirEntry*: every integer type reads, as long as no value is
+        // negative; any other type fails the open.
+        let values = |tag: u16| -> ADResult<Option<Vec<u64>>> {
+            let Some((kind, size, raw)) = entry_bytes(tag, integer_size)? else {
                 return Ok(None);
             };
-            let kind = read_u16(entry + 2)?;
-            let size = size(kind).ok_or_else(|| err(&format!("tag {tag} has type {kind}")))?;
-            let len = word(entry + 4)?
-                .checked_mul(size)
-                .ok_or_else(|| err("truncated"))?;
-            let at = if len <= field {
-                entry + 4 + field
-            } else {
-                word(entry + 4 + field)?
-            };
-            let raw = bytes
-                .get(at..)
-                .and_then(|b| b.get(..len))
-                .ok_or_else(|| err("truncated"))?;
-            Ok(Some((kind, size, raw)))
+            let signed = matches!(kind, TYPE_SBYTE | TYPE_SSHORT | TYPE_SLONG | TYPE_SLONG8);
+            raw.chunks_exact(size)
+                .map(|v| {
+                    let value = unsigned(v);
+                    if signed && value >> (8 * size - 1) != 0 {
+                        return Err(err(&format!("tag {tag} has a negative value")));
+                    }
+                    Ok(value)
+                })
+                .collect::<ADResult<Vec<_>>>()
+                .map(Some)
         };
-    // TIFFReadDirEntry*: every integer type reads, as long as no value is
-    // negative; any other type fails the open.
-    let values = |tag: u16| -> ADResult<Option<Vec<u64>>> {
-        let Some((kind, size, raw)) = entry_bytes(tag, integer_size)? else {
-            return Ok(None);
-        };
-        let signed = matches!(kind, TYPE_SBYTE | TYPE_SSHORT | TYPE_SLONG | TYPE_SLONG8);
-        raw.chunks_exact(size)
-            .map(|v| {
-                let mut b = [0; 8];
-                let value = if big_endian {
-                    b[8 - size..].copy_from_slice(v);
-                    u64::from_be_bytes(b)
-                } else {
-                    b[..size].copy_from_slice(v);
-                    u64::from_le_bytes(b)
-                };
-                if signed && value >> (8 * size - 1) != 0 {
-                    return Err(err(&format!("tag {tag} has a negative value")));
-                }
-                Ok(value)
-            })
-            .collect::<ADResult<Vec<_>>>()
-            .map(Some)
-    };
-    // TIFFReadDirEntryShort/Long: one value, no greater than `max`.
-    let one = |tag: u16, max: u64| -> ADResult<Option<u64>> {
-        match values(tag)?.as_deref() {
-            None => Ok(None),
-            Some(&[v]) if v <= max => Ok(Some(v)),
-            Some(_) => Err(err(&format!("tag {tag} is not one value up to {max}"))),
-        }
-    };
-    let short = u64::from(u16::MAX);
-    let long = u64::from(u32::MAX);
-
-    let width = one(TAG_IMAGE_WIDTH, long)?.ok_or_else(|| err("no ImageWidth"))? as usize;
-    let height = one(TAG_IMAGE_LENGTH, long)?.ok_or_else(|| err("no ImageLength"))? as usize;
-    let samples_per_pixel = match one(TAG_SAMPLES_PER_PIXEL, short)? {
-        Some(0) => return Err(err("bad value 0 for SamplesPerPixel")),
-        Some(n) => n,
-        None => 1,
-    };
-    // One value, or one per sample all alike (TIFFReadDirEntryPersampleShort).
-    let per_sample = |tag: u16| -> ADResult<Option<u64>> {
-        let Some(v) = values(tag)? else {
-            return Ok(None);
-        };
-        let samples = samples_per_pixel as usize;
-        match v[..] {
-            [one] if one <= short => Ok(Some(one)),
-            _ if v.len() >= samples
-                && v.iter().all(|&s| s <= short)
-                && v[..samples].iter().all(|&s| s == v[0]) =>
-            {
-                Ok(Some(v[0]))
+        // TIFFReadDirEntryShort/Long: one value, no greater than `max`.
+        let one = |tag: u16, max: u64| -> ADResult<Option<u64>> {
+            match values(tag)?.as_deref() {
+                None => Ok(None),
+                Some(&[v]) if v <= max => Ok(Some(v)),
+                Some(_) => Err(err(&format!("tag {tag} is not one value up to {max}"))),
             }
-            _ => Err(err(&format!("tag {tag} is not one value per sample"))),
-        }
-    };
-    // C decodes through libtiff's codecs; with none here, a compressed strip
-    // would come back as its raw bytes.
-    let compression = per_sample(TAG_COMPRESSION)?.unwrap_or(u64::from(COMPRESSION_NONE));
-    if compression != u64::from(COMPRESSION_NONE) {
-        return Err(err(&format!("unsupported Compression={compression}")));
-    }
-    let bits = per_sample(TAG_BITS_PER_SAMPLE)?.ok_or_else(|| err("no BitsPerSample"))?;
-    // Without a Photometric that reads, C's photoMetric is left uninitialized
-    // (TIFFReadDirectory reads the tag with recover); refused here.
-    let photometric =
-        one(TAG_PHOTOMETRIC, short)?.ok_or_else(|| err("no PhotometricInterpretation"))?;
-    // TIFFReadDirectory reads a Palette file without a ColorMap as RGB with 3
-    // samples, else MinIsBlack, from 8 bits up, and fails it below 8. A
-    // ColorMap sets only after BitsPerSample, with 3 << bits values that read.
-    let colormap = || {
-        entries.get(&TAG_BITS_PER_SAMPLE) < entries.get(&TAG_COLOR_MAP)
-            && values(TAG_COLOR_MAP).ok().flatten().is_some_and(|v| {
-                Some(v.len() as u64) == 1u64.checked_shl(bits as u32).and_then(|n| n.checked_mul(3))
-                    && v.iter().all(|&c| c <= short)
+        };
+        let short = u64::from(u16::MAX);
+        let long = u64::from(u32::MAX);
+
+        let width = one(TAG_IMAGE_WIDTH, long)?.ok_or_else(|| err("no ImageWidth"))? as usize;
+        let height = one(TAG_IMAGE_LENGTH, long)?.ok_or_else(|| err("no ImageLength"))? as usize;
+        let samples_per_pixel = match one(TAG_SAMPLES_PER_PIXEL, short)? {
+            Some(0) => return Err(err("bad value 0 for SamplesPerPixel")),
+            Some(n) => n,
+            None => 1,
+        };
+        // One value, or one per sample all alike (TIFFReadDirEntryPersampleShort).
+        let per_sample = |tag: u16| -> ADResult<Option<u64>> {
+            let Some(v) = values(tag)? else {
+                return Ok(None);
+            };
+            let samples = samples_per_pixel as usize;
+            match v[..] {
+                [one] if one <= short => Ok(Some(one)),
+                _ if v.len() >= samples
+                    && v.iter().all(|&s| s <= short)
+                    && v[..samples].iter().all(|&s| s == v[0]) =>
+                {
+                    Ok(Some(v[0]))
+                }
+                _ => Err(err(&format!("tag {tag} is not one value per sample"))),
+            }
+        };
+        let compression = per_sample(TAG_COMPRESSION)?.unwrap_or(u64::from(COMPRESSION_NONE));
+        let bits = per_sample(TAG_BITS_PER_SAMPLE)?.ok_or_else(|| err("no BitsPerSample"))?;
+        // Without a Photometric that reads, C's photoMetric is left uninitialized
+        // (TIFFReadDirectory reads the tag with recover); refused here.
+        let photometric =
+            one(TAG_PHOTOMETRIC, short)?.ok_or_else(|| err("no PhotometricInterpretation"))?;
+        // TIFFReadDirectory reads a Palette file without a ColorMap as RGB with 3
+        // samples, else MinIsBlack, from 8 bits up, and fails it below 8. A
+        // ColorMap sets only after BitsPerSample, with 3 << bits values that read.
+        let colormap = || {
+            entries.get(&TAG_BITS_PER_SAMPLE) < entries.get(&TAG_COLOR_MAP)
+                && values(TAG_COLOR_MAP).ok().flatten().is_some_and(|v| {
+                    Some(v.len() as u64)
+                        == 1u64.checked_shl(bits as u32).and_then(|n| n.checked_mul(3))
+                        && v.iter().all(|&c| c <= short)
+                })
+        };
+        let photometric = if photometric == u64::from(PHOTOMETRIC_PALETTE) && !colormap() {
+            if bits < 8 {
+                return Err(err("no ColorMap for a Palette image"));
+            }
+            u64::from(if samples_per_pixel == 3 {
+                PHOTOMETRIC_RGB
+            } else {
+                PHOTOMETRIC_MINISBLACK
             })
-    };
-    let photometric = if photometric == u64::from(PHOTOMETRIC_PALETTE) && !colormap() {
-        if bits < 8 {
-            return Err(err("no ColorMap for a Palette image"));
-        }
-        u64::from(if samples_per_pixel == 3 {
-            PHOTOMETRIC_RGB
         } else {
-            PHOTOMETRIC_MINISBLACK
-        })
-    } else {
-        photometric
-    };
-    let planar_config = one(TAG_PLANAR_CONFIG, short)?.unwrap_or(u64::from(PLANARCONFIG_CONTIG));
-    // _TIFFVSetField fails the open on a SampleFormat outside 1..=6, and sets
-    // the sample format from DataType VOID..=IEEEFP as well; the later entry
-    // of the two wins. Without either, C's sampleFormat is left
-    // uninitialized; UINT here, as its 0 branch (:457-463) intends.
-    let sample_format = match per_sample(TAG_SAMPLE_FORMAT)? {
-        Some(v) if !(SAMPLEFORMAT_UINT..=SAMPLEFORMAT_COMPLEXIEEEFP).contains(&(v as u16)) => {
-            return Err(err(&format!("bad value {v} for SampleFormat")));
+            photometric
+        };
+        let planar_config =
+            one(TAG_PLANAR_CONFIG, short)?.unwrap_or(u64::from(PLANARCONFIG_CONTIG));
+        // _TIFFVSetField fails the open on a SampleFormat outside 1..=6, and sets
+        // the sample format from DataType VOID..=IEEEFP as well; the later entry
+        // of the two wins. Without either, C's sampleFormat is left
+        // uninitialized; UINT here, as its 0 branch (:457-463) intends.
+        let sample_format = match per_sample(TAG_SAMPLE_FORMAT)? {
+            Some(v) if !(SAMPLEFORMAT_UINT..=SAMPLEFORMAT_COMPLEXIEEEFP).contains(&(v as u16)) => {
+                return Err(err(&format!("bad value {v} for SampleFormat")));
+            }
+            v => v,
+        };
+        let data_type_format = match per_sample(TAG_DATA_TYPE)? {
+            None => None,
+            Some(0) => Some(SAMPLEFORMAT_VOID),
+            Some(1) => Some(SAMPLEFORMAT_INT),
+            Some(2) => Some(SAMPLEFORMAT_UINT),
+            Some(3) => Some(SAMPLEFORMAT_IEEEFP),
+            Some(v) => return Err(err(&format!("bad value {v} for DataType"))),
+        };
+        let sample_format = if entries.get(&TAG_DATA_TYPE) > entries.get(&TAG_SAMPLE_FORMAT) {
+            data_type_format.map(u64::from)
+        } else {
+            sample_format
         }
-        v => v,
-    };
-    let data_type_format = match per_sample(TAG_DATA_TYPE)? {
-        None => None,
-        Some(0) => Some(SAMPLEFORMAT_VOID),
-        Some(1) => Some(SAMPLEFORMAT_INT),
-        Some(2) => Some(SAMPLEFORMAT_UINT),
-        Some(3) => Some(SAMPLEFORMAT_IEEEFP),
-        Some(v) => return Err(err(&format!("bad value {v} for DataType"))),
-    };
-    let sample_format = if entries.get(&TAG_DATA_TYPE) > entries.get(&TAG_SAMPLE_FORMAT) {
-        data_type_format.map(u64::from)
-    } else {
-        sample_format
+        .unwrap_or(u64::from(SAMPLEFORMAT_UINT));
+        // TIFFReadDirectory reads these too, and fails the open where an entry
+        // does not read or its value does not set; readFile never looks at them.
+        one(TAG_IMAGE_DEPTH, long)?;
+        // A TileWidth or TileLength makes the file tiled.
+        let mut tiled = false;
+        for tag in [TAG_TILE_WIDTH, TAG_TILE_LENGTH] {
+            tiled |= one(tag, long)?.is_some();
+        }
+        if one(TAG_TILE_DEPTH, long)? == Some(0) {
+            return Err(err("bad value 0 for TileDepth"));
+        }
+        for tag in [TAG_MIN_SAMPLE_VALUE, TAG_MAX_SAMPLE_VALUE] {
+            per_sample(tag)?;
+        }
+        // setExtraSamples: no more than one per sample, each a known kind or
+        // Corel's 999.
+        if let Some(v) = values(TAG_EXTRA_SAMPLES)?
+            && (v.len() > samples_per_pixel as usize || v.iter().any(|&s| s > 2 && s != 999))
+        {
+            return Err(err(&format!("bad ExtraSamples {v:?}")));
+        }
+        for tag in [TAG_SMIN_SAMPLE_VALUE, TAG_SMAX_SAMPLE_VALUE] {
+            if let Some((_, size, raw)) = entry_bytes(tag, double_size)?
+                && raw.len() / size != samples_per_pixel as usize
+            {
+                return Err(err(&format!("tag {tag} is not one value per sample")));
+            }
+        }
+
+        // libtiff refuses these at TIFFOpen (tif_dirread.c:3561, :3621, :4053).
+        if width == 0 || height == 0 {
+            return Err(err("no image"));
+        }
+        let rows_per_strip = match one(TAG_ROWS_PER_STRIP, long)? {
+            Some(0) => return Err(err("bad value 0 for RowsPerStrip")),
+            Some(rows) => rows,
+            None => long,
+        };
+        let separate = planar_config == u64::from(PLANARCONFIG_SEPARATE);
+        let planes = if separate { samples_per_pixel } else { 1 };
+        // TIFFNumberOfStrips: howmany_32 gives 0 where height + RowsPerStrip
+        // passes a u32, _TIFFMultiply32 gives 0 where the planes do, and
+        // TIFFReadDirectory fails on 0 strips (tif_strip.c:61-72,
+        // tif_dirread.c:3620).
+        let strips_per_plane = if rows_per_strip == long {
+            1
+        } else if (height as u64) < long - (rows_per_strip - 1) {
+            (height as u64).div_ceil(rows_per_strip)
+        } else {
+            0
+        };
+        if strips_per_plane == 0 || strips_per_plane * planes > long {
+            return Err(err("zero number of strips"));
+        }
+        let (rows_per_strip, planes) = ((rows_per_strip as usize).min(height), planes as usize);
+        let strips_per_plane = strips_per_plane as usize;
+        let num_strips = strips_per_plane * planes;
+        // TileOffsets and TileByteCounts fill the same tables as StripOffsets
+        // and StripByteCounts; the later entry in the directory wins.
+        let table = |strip: u16, tile: u16| -> ADResult<Option<Vec<u64>>> {
+            let (strip_values, tile_values) = (values(strip)?, values(tile)?);
+            Ok(if entries.get(&tile) > entries.get(&strip) {
+                tile_values
+            } else {
+                strip_values
+            })
+        };
+        let offsets =
+            table(TAG_STRIP_OFFSETS, TAG_TILE_OFFSETS)?.ok_or_else(|| err("no StripOffsets"))?;
+        let samples_in_scanline = if separate { 1 } else { samples_per_pixel };
+        let scanline = width as u64 * (bits / 8) * samples_in_scanline;
+        let file_size = bytes.len() as u64;
+        // TIFFReadDirectory estimates the counts from the geometry (`None`) when
+        // they are missing, when a single one is 0, past the file or short of the
+        // image, or when the first two of more than two contiguous strips differ
+        // (tif_dirread.c:3901-3976).
+        let counts = match table(TAG_STRIP_BYTE_COUNTS, TAG_TILE_BYTE_COUNTS)? {
+            None if num_strips != planes => return Err(err("no StripByteCounts")),
+            Some(c)
+                if num_strips == 1
+                    && at(&offsets, 0) != 0
+                    && (at(&c, 0) == 0
+                        || at(&c, 0) > file_size.wrapping_sub(at(&offsets, 0))
+                        || at(&c, 0) < scanline.saturating_mul(height as u64)) =>
+            {
+                None
+            }
+            Some(c)
+                if !separate
+                    && num_strips > 2
+                    && at(&c, 0) != at(&c, 1)
+                    && at(&c, 0) != 0
+                    && at(&c, 1) != 0 =>
+            {
+                None
+            }
+            counts => counts,
+        };
+        // TIFFFillStrip reverses the bits of each raw strip byte where FillOrder
+        // is LSB2MSB (tif_read.c:619-621). A FillOrder that does not read or set
+        // leaves MSB2LSB: TIFFReadDirectory ignores that failure (:3804).
+        let reverse_bits = one(TAG_FILL_ORDER, short).ok().flatten() == Some(2);
+
+        // C's tag extender registers the frame tags and the attribute tags
+        // (NDFileTIFF.cpp:47-51, :87-91); TIFFReadDirectory skips one that
+        // does not read as its type (TIFFFetchNormalTag with recover).
+        // TIFFReadDirEntryDouble: one value of any number type.
+        let number = |tag: u16| -> Option<f64> {
+            let (kind, size, raw) = entry_bytes(tag, double_size).ok().flatten()?;
+            if raw.len() != size {
+                return None;
+            }
+            let signed = |v: u64| ((v << (64 - 8 * size)) as i64 >> (64 - 8 * size)) as f64;
+            Some(match kind {
+                TYPE_SBYTE | TYPE_SSHORT | TYPE_SLONG | TYPE_SLONG8 => signed(unsigned(raw)),
+                TYPE_FLOAT => f64::from(f32::from_bits(unsigned(raw) as u32)),
+                TYPE_DOUBLE => f64::from_bits(unsigned(raw)),
+                TYPE_RATIONAL | TYPE_SRATIONAL => {
+                    let (numerator, denominator) =
+                        (unsigned(&raw[..4]) as u32, unsigned(&raw[4..]));
+                    match (kind, numerator) {
+                        (_, 0) => 0.0,
+                        (TYPE_RATIONAL, n) => f64::from(n) / denominator as f64,
+                        // libtiff divides by the denominator taken unsigned.
+                        (_, n) => f64::from(n as i32) / denominator as f64,
+                    }
+                }
+                _ => unsigned(raw) as f64,
+            })
+        };
+        // TIFFReadDirEntryByteArray, which takes ASCII, UNDEFINED, and each
+        // integer type whose values fit a byte.
+        let text = |tag: u16| -> Option<String> {
+            let kind = read_u16(*entries.get(&tag)? + 2).ok()?;
+            let raw = if matches!(kind, TYPE_ASCII | TYPE_UNDEFINED) {
+                entry_bytes(tag, |_| Some(1)).ok().flatten()?.2.to_vec()
+            } else {
+                values(tag)
+                    .ok()
+                    .flatten()?
+                    .into_iter()
+                    .map(|v| u8::try_from(v).ok())
+                    .collect::<Option<Vec<u8>>>()?
+            };
+            // readFile's C string ends at the first NUL.
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            Some(String::from_utf8_lossy(&raw[..end]).into_owned())
+        };
+        let frame_tag = |tag: u16| one(tag, long).ok().flatten().map(|v| v as u32);
+
+        Ok(Self {
+            big_endian,
+            width,
+            height,
+            samples_per_pixel,
+            bits,
+            compression,
+            photometric,
+            planar_config,
+            sample_format,
+            tiled,
+            rows_per_strip,
+            strips_per_plane,
+            planes,
+            scanline,
+            offsets,
+            counts,
+            reverse_bits,
+            time_stamp: number(TIFFTAG_NDTIMESTAMP),
+            unique_id: frame_tag(TIFFTAG_UNIQUEID),
+            epics_sec: frame_tag(TIFFTAG_EPICSTSSEC),
+            epics_nsec: frame_tag(TIFFTAG_EPICSTSNSEC),
+            attribute_tags: (TIFFTAG_FIRST_ATTRIBUTE..=u16::MAX)
+                .filter_map(text)
+                .collect(),
+        })
     }
-    .unwrap_or(u64::from(SAMPLEFORMAT_UINT));
-    // TIFFReadDirectory reads these too, and fails the open where an entry
-    // does not read or its value does not set; readFile never looks at them.
-    one(TAG_IMAGE_DEPTH, long)?;
-    // A TileWidth or TileLength makes the file tiled, and readFile's
-    // TIFFReadEncodedStrip fails on a tiled file.
-    for tag in [TAG_TILE_WIDTH, TAG_TILE_LENGTH] {
-        if one(tag, long)?.is_some() {
+
+    /// C `readFile` (NDFileTIFF.cpp:426-569) on the open file `bytes`.
+    ///
+    /// C classifies the image from (photometric, planarConfig, samplesPerPixel):
+    /// MINISBLACK/CONTIG/1 → Mono `[x, y]`, RGB/CONTIG/3 → RGB1 `[3, x, y]`, and
+    /// RGB/SEPARATE/3 → RGB3 `[x, y, 3]` — a planar file always comes back as RGB3,
+    /// even when written from an RGB2 array, because the strips are read in index
+    /// order and that order is plane R, plane G, plane B. Anything else is an error.
+    /// The image is allocated from `pool` and its strips are read into it in
+    /// index order (:515-533); C dereferences a refused alloc, here the read
+    /// fails. The image starts from `attributes`, the plugin's set C `readFile`
+    /// gets ahead of ColorMode (NDFileTIFF.cpp:540-543).
+    fn read_image(
+        &self,
+        bytes: &[u8],
+        attributes: NDAttributeList,
+        pool: &NDArrayPool,
+    ) -> ADResult<NDArray> {
+        let err = tiff_error;
+        let Self {
+            big_endian,
+            width,
+            height,
+            samples_per_pixel,
+            bits,
+            compression,
+            photometric,
+            planar_config,
+            sample_format,
+            tiled,
+            rows_per_strip,
+            strips_per_plane,
+            planes,
+            scanline,
+            ref offsets,
+            ref counts,
+            reverse_bits,
+            ..
+        } = *self;
+        let data_type = match (bits, sample_format as u16) {
+            (8, SAMPLEFORMAT_INT) => NDDataType::Int8,
+            (8, SAMPLEFORMAT_UINT) => NDDataType::UInt8,
+            (16, SAMPLEFORMAT_INT) => NDDataType::Int16,
+            (16, SAMPLEFORMAT_UINT) => NDDataType::UInt16,
+            (32, SAMPLEFORMAT_INT) => NDDataType::Int32,
+            (32, SAMPLEFORMAT_UINT) => NDDataType::UInt32,
+            (64, SAMPLEFORMAT_INT) => NDDataType::Int64,
+            (64, SAMPLEFORMAT_UINT) => NDDataType::UInt64,
+            (32, SAMPLEFORMAT_IEEEFP) => NDDataType::Float32,
+            (64, SAMPLEFORMAT_IEEEFP) => NDDataType::Float64,
+            _ => {
+                return Err(err(&format!(
+                    "unsupported bitsPerSample={bits} sampleFormat={sample_format}"
+                )));
+            }
+        };
+
+        let (dims, color_mode) = match (photometric as u16, planar_config as u16, samples_per_pixel)
+        {
+            (PHOTOMETRIC_MINISBLACK, PLANARCONFIG_CONTIG, 1) => (
+                vec![NDDimension::new(width), NDDimension::new(height)],
+                NDColorMode::Mono,
+            ),
+            (PHOTOMETRIC_RGB, PLANARCONFIG_CONTIG, 3) => (
+                vec![
+                    NDDimension::new(3),
+                    NDDimension::new(width),
+                    NDDimension::new(height),
+                ],
+                NDColorMode::RGB1,
+            ),
+            (PHOTOMETRIC_RGB, PLANARCONFIG_SEPARATE, 3) => (
+                vec![
+                    NDDimension::new(width),
+                    NDDimension::new(height),
+                    NDDimension::new(3),
+                ],
+                NDColorMode::RGB3,
+            ),
+            _ => {
+                return Err(err(&format!(
+                    "unsupported photoMetric={photometric}, planarConfig={planar_config}, \
+                 samplesPerPixel={samples_per_pixel}"
+                )));
+            }
+        };
+
+        // C decodes through libtiff's codecs; with none here, a compressed strip
+        // would come back as its raw bytes.
+        if compression != u64::from(COMPRESSION_NONE) {
+            return Err(err(&format!("unsupported Compression={compression}")));
+        }
+        // readFile's TIFFReadEncodedStrip fails on a tiled file.
+        if tiled {
             return Err(err("a tiled TIFF is not read"));
         }
-    }
-    if one(TAG_TILE_DEPTH, long)? == Some(0) {
-        return Err(err("bad value 0 for TileDepth"));
-    }
-    for tag in [TAG_MIN_SAMPLE_VALUE, TAG_MAX_SAMPLE_VALUE] {
-        per_sample(tag)?;
-    }
-    // setExtraSamples: no more than one per sample, each a known kind or
-    // Corel's 999.
-    if let Some(v) = values(TAG_EXTRA_SAMPLES)?
-        && (v.len() > samples_per_pixel as usize || v.iter().any(|&s| s > 2 && s != 999))
-    {
-        return Err(err(&format!("bad ExtraSamples {v:?}")));
-    }
-    for tag in [TAG_SMIN_SAMPLE_VALUE, TAG_SMAX_SAMPLE_VALUE] {
-        if let Some((_, size, raw)) = entry_bytes(tag, double_size)?
-            && raw.len() / size != samples_per_pixel as usize
-        {
-            return Err(err(&format!("tag {tag} is not one value per sample")));
+        let num_strips = strips_per_plane * planes;
+        let mut array = pool.alloc(dims, data_type)?;
+        let image = array.data_mut().as_u8_slice_mut();
+        let size = image.len();
+        let scanline = scanline as usize;
+        let file_size = bytes.len() as u64;
+        let estimate = (scanline * (height / strips_per_plane)) as u64;
+        let mut total = 0;
+        for strip in 0..num_strips {
+            // TIFFReadEncodedStrip: the strip's rows from the geometry, capped at
+            // what the image has left; the count only has to cover them.
+            let rows = (height - strip % strips_per_plane * rows_per_strip).min(rows_per_strip);
+            let len = (rows * scanline).min(size - total);
+            let offset = at(offsets, strip);
+            let count = counts.as_deref().map_or(estimate, |c| at(c, strip));
+            if count > file_size || offset > file_size - count {
+                return Err(err(&format!("strip {strip} runs past the end of the file")));
+            }
+            if count < len as u64 {
+                return Err(err(&format!(
+                    "strip {strip} has {count} bytes, its rows {len}"
+                )));
+            }
+            let start = offset as usize;
+            let strip_bytes = &mut image[total..total + len];
+            strip_bytes.copy_from_slice(&bytes[start..start + len]);
+            if reverse_bits {
+                strip_bytes.iter_mut().for_each(|b| *b = b.reverse_bits());
+            }
+            total += len;
         }
+        if big_endian != cfg!(target_endian = "big") {
+            image
+                .chunks_exact_mut(data_type.element_size())
+                .for_each(<[u8]>::reverse);
+        }
+        array.attributes = attributes;
+        TiffWriter::attach_color_mode(&mut array, color_mode);
+        // NDFileTIFF.cpp:546-566.
+        if let Some(time_stamp) = self.time_stamp {
+            array.time_stamp = time_stamp;
+        }
+        if let Some(unique_id) = self.unique_id {
+            array.unique_id = unique_id as i32;
+        }
+        if let Some(sec) = self.epics_sec {
+            array.timestamp.sec = sec;
+        }
+        if let Some(nsec) = self.epics_nsec {
+            array.timestamp.nsec = nsec;
+        }
+        for text in &self.attribute_tags {
+            let (name, value) = text.split_once(':').unwrap_or((text, text));
+            if name != "ColorMode" {
+                add_value(
+                    &mut array.attributes,
+                    name,
+                    name,
+                    NDAttrValue::String(value.to_owned()),
+                );
+            }
+        }
+        Ok(array)
     }
-
-    let data_type = match (bits, sample_format as u16) {
-        (8, SAMPLEFORMAT_INT) => NDDataType::Int8,
-        (8, SAMPLEFORMAT_UINT) => NDDataType::UInt8,
-        (16, SAMPLEFORMAT_INT) => NDDataType::Int16,
-        (16, SAMPLEFORMAT_UINT) => NDDataType::UInt16,
-        (32, SAMPLEFORMAT_INT) => NDDataType::Int32,
-        (32, SAMPLEFORMAT_UINT) => NDDataType::UInt32,
-        (64, SAMPLEFORMAT_INT) => NDDataType::Int64,
-        (64, SAMPLEFORMAT_UINT) => NDDataType::UInt64,
-        (32, SAMPLEFORMAT_IEEEFP) => NDDataType::Float32,
-        (64, SAMPLEFORMAT_IEEEFP) => NDDataType::Float64,
-        _ => {
-            return Err(err(&format!(
-                "unsupported bitsPerSample={bits} sampleFormat={sample_format}"
-            )));
-        }
-    };
-
-    let (dims, color_mode) = match (photometric as u16, planar_config as u16, samples_per_pixel) {
-        (PHOTOMETRIC_MINISBLACK, PLANARCONFIG_CONTIG, 1) => (
-            vec![NDDimension::new(width), NDDimension::new(height)],
-            NDColorMode::Mono,
-        ),
-        (PHOTOMETRIC_RGB, PLANARCONFIG_CONTIG, 3) => (
-            vec![
-                NDDimension::new(3),
-                NDDimension::new(width),
-                NDDimension::new(height),
-            ],
-            NDColorMode::RGB1,
-        ),
-        (PHOTOMETRIC_RGB, PLANARCONFIG_SEPARATE, 3) => (
-            vec![
-                NDDimension::new(width),
-                NDDimension::new(height),
-                NDDimension::new(3),
-            ],
-            NDColorMode::RGB3,
-        ),
-        _ => {
-            return Err(err(&format!(
-                "unsupported photoMetric={photometric}, planarConfig={planar_config}, \
-                 samplesPerPixel={samples_per_pixel}"
-            )));
-        }
-    };
-
-    // libtiff refuses these at TIFFOpen (tif_dirread.c:3561, :3621, :4053).
-    if width == 0 || height == 0 {
-        return Err(err("no image"));
-    }
-    let rows_per_strip = match one(TAG_ROWS_PER_STRIP, long)? {
-        Some(0) => return Err(err("bad value 0 for RowsPerStrip")),
-        Some(rows) => rows,
-        None => long,
-    };
-    let separate = planar_config == u64::from(PLANARCONFIG_SEPARATE);
-    let planes = if separate { samples_per_pixel } else { 1 };
-    // TIFFNumberOfStrips: howmany_32 gives 0 where height + RowsPerStrip
-    // passes a u32, _TIFFMultiply32 gives 0 where the planes do, and
-    // TIFFReadDirectory fails on 0 strips (tif_strip.c:61-72,
-    // tif_dirread.c:3620).
-    let strips_per_plane = if rows_per_strip == long {
-        1
-    } else if (height as u64) < long - (rows_per_strip - 1) {
-        (height as u64).div_ceil(rows_per_strip)
-    } else {
-        0
-    };
-    if strips_per_plane == 0 || strips_per_plane * planes > long {
-        return Err(err("zero number of strips"));
-    }
-    let (rows_per_strip, planes) = ((rows_per_strip as usize).min(height), planes as usize);
-    let strips_per_plane = strips_per_plane as usize;
-    let num_strips = strips_per_plane * planes;
-    // TileOffsets and TileByteCounts fill the same tables as StripOffsets
-    // and StripByteCounts; the later entry in the directory wins.
-    let table = |strip: u16, tile: u16| -> ADResult<Option<Vec<u64>>> {
-        let (strip_values, tile_values) = (values(strip)?, values(tile)?);
-        Ok(if entries.get(&tile) > entries.get(&strip) {
-            tile_values
-        } else {
-            strip_values
-        })
-    };
-    // TIFFFetchStripThing cuts or zero-fills a table to the strip count; a
-    // strip past the file's entries reads 0 here without that table, which
-    // C allocates whole and crashes on for a 2^32-strip header.
-    let at = |table: &[u64], strip: usize| table.get(strip).copied().unwrap_or(0);
-    let offsets =
-        table(TAG_STRIP_OFFSETS, TAG_TILE_OFFSETS)?.ok_or_else(|| err("no StripOffsets"))?;
-    let mut array = pool.alloc(dims, data_type)?;
-    let image = array.data_mut().as_u8_slice_mut();
-    let size = image.len();
-    // TIFFScanlineSize: one row of one plane.
-    let scanline = size / height / planes;
-    let file_size = bytes.len() as u64;
-    // TIFFReadDirectory estimates the counts from the geometry (`None`) when
-    // they are missing, when a single one is 0, past the file or short of the
-    // image, or when the first two of more than two contiguous strips differ
-    // (tif_dirread.c:3901-3976).
-    let counts = match table(TAG_STRIP_BYTE_COUNTS, TAG_TILE_BYTE_COUNTS)? {
-        None if num_strips != planes => return Err(err("no StripByteCounts")),
-        Some(c)
-            if num_strips == 1
-                && at(&offsets, 0) != 0
-                && (at(&c, 0) == 0
-                    || at(&c, 0) > file_size.wrapping_sub(at(&offsets, 0))
-                    || at(&c, 0) < (scanline * height) as u64) =>
-        {
-            None
-        }
-        Some(c)
-            if !separate
-                && num_strips > 2
-                && at(&c, 0) != at(&c, 1)
-                && at(&c, 0) != 0
-                && at(&c, 1) != 0 =>
-        {
-            None
-        }
-        counts => counts,
-    };
-    let estimate = (scanline * (height / strips_per_plane)) as u64;
-    // TIFFFillStrip reverses the bits of each raw strip byte where FillOrder
-    // is LSB2MSB (tif_read.c:619-621). A FillOrder that does not read or set
-    // leaves MSB2LSB: TIFFReadDirectory ignores that failure (:3804).
-    let reverse_bits = one(TAG_FILL_ORDER, short).ok().flatten() == Some(2);
-    let mut total = 0;
-    for strip in 0..num_strips {
-        // TIFFReadEncodedStrip: the strip's rows from the geometry, capped at
-        // what the image has left; the count only has to cover them.
-        let rows = (height - strip % strips_per_plane * rows_per_strip).min(rows_per_strip);
-        let len = (rows * scanline).min(size - total);
-        let offset = at(&offsets, strip);
-        let count = counts.as_deref().map_or(estimate, |c| at(c, strip));
-        if count > file_size || offset > file_size - count {
-            return Err(err(&format!("strip {strip} runs past the end of the file")));
-        }
-        if count < len as u64 {
-            return Err(err(&format!(
-                "strip {strip} has {count} bytes, its rows {len}"
-            )));
-        }
-        let start = offset as usize;
-        let strip_bytes = &mut image[total..total + len];
-        strip_bytes.copy_from_slice(&bytes[start..start + len]);
-        if reverse_bits {
-            strip_bytes.iter_mut().for_each(|b| *b = b.reverse_bits());
-        }
-        total += len;
-    }
-    if big_endian != cfg!(target_endian = "big") {
-        image
-            .chunks_exact_mut(data_type.element_size())
-            .for_each(<[u8]>::reverse);
-    }
-    array.attributes = attributes;
-    TiffWriter::attach_color_mode(&mut array, color_mode);
-    Ok(array)
 }
 
 /// TIFF file processor wrapping `FilePluginController<TiffWriter>`.
@@ -1067,7 +1383,7 @@ mod tests {
             )
         );
     }
-    use ad_core_rs::ndarray::{NDDataView, NDDataViewMut};
+    use ad_core_rs::ndarray::{NDDataBuffer, NDDataView, NDDataViewMut};
     use ad_core_rs::plugin::file_base::NDFileMode;
     // The tests verify the bytes this module writes with an INDEPENDENT TIFF
     // decoder (the `tiff` crate), not with our own reader.
@@ -1089,12 +1405,49 @@ mod tests {
                 value,
             ))
         };
-        assert_eq!(tag(NDAttrValue::Float64(f64::NAN)), "A:nan");
-        assert_eq!(tag(NDAttrValue::Float64(-f64::NAN)), "A:-nan");
-        assert_eq!(tag(NDAttrValue::Float32(f32::NAN)), "A:nan");
-        assert_eq!(tag(NDAttrValue::Float32(-f32::NAN)), "A:-nan");
+        assert_eq!(tag(NDAttrValue::Float64(f64::NAN)).unwrap(), "A:nan");
+        assert_eq!(tag(NDAttrValue::Float64(-f64::NAN)).unwrap(), "A:-nan");
+        assert_eq!(tag(NDAttrValue::Float32(f32::NAN)).unwrap(), "A:nan");
+        assert_eq!(tag(NDAttrValue::Float32(-f32::NAN)).unwrap(), "A:-nan");
     }
+
+    /// The attribute after an undefined one takes the tag the undefined one
+    /// would have, as C numbers only the tags it sets.
+    #[test]
+    fn an_undefined_attribute_takes_no_tag() {
+        let mut arr = mono_array(2, 2);
+        for (name, value) in [
+            ("A", NDAttrValue::Int32(1)),
+            ("B", NDAttrValue::Undefined),
+            ("C", NDAttrValue::Int32(3)),
+        ] {
+            arr.attributes.add(NDAttribute::new_static(
+                name,
+                "",
+                NDAttrSource::Driver,
+                value,
+            ));
+        }
+        let path = write_tiff("tiff_undef_attr", &arr);
+        let mut decoder = Decoder::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let tags: Vec<Option<String>> = (65010..=65012)
+            .map(|t| {
+                decoder
+                    .find_tag(Tag::Unknown(t))
+                    .unwrap()
+                    .map(|v| v.into_string().unwrap())
+            })
+            .collect();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(tags, [Some("A:1".into()), Some("C:3".into()), None]);
+    }
+    use std::path::PathBuf;
     use tiff::tags::Tag;
+
+    /// C's TIFFOpen for reading, then its readFile.
+    fn decode(bytes: &[u8], attributes: NDAttributeList, pool: &NDArrayPool) -> ADResult<NDArray> {
+        TiffDirectory::parse(bytes)?.read_image(bytes, attributes, pool)
+    }
 
     static TEST_COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -1235,6 +1588,53 @@ mod tests {
         assert!(handle.wait_params_applied(std::time::Duration::from_secs(10)));
         assert_eq!(port.read_int32_blocking(p.array_counter, 0).unwrap(), 1);
         std::fs::remove_file(&path).ok();
+    }
+
+    /// C's openFile refuses a frame it has no layout for, and NDPluginFile
+    /// hands nothing on after a failed open (NDPluginFile.cpp:244-247).
+    #[test]
+    fn a_frame_refused_at_the_open_is_not_handed_on() {
+        use crate::test_util::{auto_save_to, publish, running, wait_saved};
+        let (handle, mut rx, _jh) = running("TIFF_OPEN_REFUSED", TiffFileProcessor::new());
+        let port = handle.port_runtime().port_handle();
+        port.write_int32_blocking(handle.ndarray_params.array_callbacks, 0, 1)
+            .unwrap();
+        let path = temp_path("open_refused");
+        auto_save_to(&handle, &path);
+        let dims = |sizes: &[usize]| sizes.iter().map(|&n| NDDimension::new(n)).collect();
+        // 3-D with no ColorMode attribute: C's colorMode stays Mono.
+        let mut refused = NDArray::new(dims(&[3, 4, 4]), NDDataType::UInt8);
+        refused.unique_id = 3;
+        publish(&handle, &refused);
+        let mut written = NDArray::new(dims(&[4, 4]), NDDataType::UInt8);
+        written.unique_id = 4;
+        publish(&handle, &written);
+        wait_saved(&handle, 2);
+        assert_eq!(rx.blocking_recv().unwrap().unique_id, 4);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// TIFFOpen reads the header and first directory, so a missing file or
+    /// one that is not a TIFF fails C's openFile, not its readFile.
+    #[test]
+    fn a_file_that_is_not_a_tiff_fails_the_read_open() {
+        let foreign = temp_path("tiff_foreign");
+        std::fs::write(&foreign, b"not a TIFF file").unwrap();
+        let missing = temp_path("tiff_missing");
+        for path in [&foreign, &missing] {
+            let mut proc = TiffFileProcessor::new();
+            let (out, base) = crate::test_util::read_file(&mut proc, path);
+            let mut lines = vec![(
+                asyn_rs::trace::TraceMask::ERROR,
+                format!(
+                    "NDFileTIFF:openFile error opening file {}\n",
+                    path.display()
+                ),
+            )];
+            lines.extend(crate::test_util::read_refused_lines(path, &base));
+            assert_eq!(out.trace, lines);
+        }
+        std::fs::remove_file(&foreign).ok();
     }
 
     /// C's FilePath and FileName are byte strings from the octet write to
@@ -1834,21 +2234,18 @@ mod tests {
             ]
         };
 
-        // No ColorMode attribute → C's colorMode stays Mono → asynError.
+        // No ColorMode attribute → C's colorMode stays Mono → asynError,
+        // from `openFile` (NDFileTIFF.cpp:220-224).
         let arr = NDArray::new(rgb1_dims(), NDDataType::UInt8);
         let path = temp_path("tiff_3d_no_colormode");
         let mut writer = TiffWriter::new();
-        writer
+        let err = writer
             .open_file(&path, NDFileOpenMode::WRITE, &arr)
-            .expect("open");
-        let err = writer.write_file(&Arc::new(arr)).unwrap_err();
+            .unwrap_err();
         assert!(
             matches!(err, ADError::InvalidDimensions(_)),
             "3-D without ColorMode must be rejected, got {err:?}"
         );
-        // ADP-95(b): C rejects in `openFile` (NDFileTIFF.cpp:220-224), before any write, so no file
-        // exists. The port decides one call later but must leave the same
-        // absence — a caller branching on the error must not find a file.
         assert!(
             !path.exists(),
             "a rejected array must leave no file: {}",
@@ -1876,6 +2273,117 @@ mod tests {
         writer.close_file().ok();
         assert!(path.exists());
         std::fs::remove_file(&path).ok();
+    }
+
+    /// A compressed frame's buffer is its codec stream, whatever type it was
+    /// compressed from.
+    #[test]
+    fn a_compressed_frame_fails_the_open() {
+        use ad_core_rs::codec::{Codec, CodecName};
+        for original_data_type in [NDDataType::UInt16, NDDataType::UInt8] {
+            let mut arr = NDArray::new(
+                vec![NDDimension::new(64), NDDimension::new(64)],
+                NDDataType::UInt8,
+            );
+            arr.codec = Some(Codec {
+                name: CodecName::LZ4,
+                level: Codec::UNSET,
+                shuffle: Codec::UNSET,
+                compressor: Codec::UNSET,
+                original_data_type,
+            });
+            let path = temp_path("tiff_compressed");
+            let mut writer = TiffWriter::new();
+            assert!(
+                writer
+                    .open_file(&path, NDFileOpenMode::WRITE, &arr)
+                    .is_err(),
+                "{original_data_type:?}"
+            );
+            assert!(!path.exists());
+        }
+    }
+
+    /// A classic TIFF's offsets are 32 bits, so the file, header to the
+    /// directory's end, ends by 2^32 (tif_write.c:734, tif_dirwrite.c:793).
+    #[test]
+    fn a_tiff_past_4_gib_fails_the_open() {
+        let file = |strip_bytes: usize| {
+            let layout = TiffLayout {
+                width: 1,
+                height: strip_bytes,
+                samples_per_pixel: 1,
+                photometric: PHOTOMETRIC_MINISBLACK,
+                planar_config: PLANARCONFIG_CONTIG,
+                rows_per_strip: strip_bytes,
+                color_mode: NDColorMode::Mono,
+            };
+            TiffFile::new(&layout, 1, &[])
+        };
+        // The 8-byte header, the strip, a pad to an even offset, and a
+        // directory of two entries, 30 bytes.
+        let last = u32::MAX as usize - 8 - 30;
+        assert!(file(last - 1).is_ok());
+        assert!(matches!(
+            file(last),
+            Err(ADError::InvalidDimensions(m)) if m.contains("4 GiB")
+        ));
+
+        let dims = vec![NDDimension::new(65536), NDDimension::new(65536)];
+        let arr = NDArray::with_data(dims, NDDataBuffer::from_vec(Vec::<u8>::new()));
+        let path = temp_path("tiff_4gib");
+        let opened = TiffWriter::new().open_file(&path, NDFileOpenMode::WRITE, &arr);
+        assert!(matches!(opened, Err(ADError::InvalidDimensions(m)) if m.contains("4 GiB")));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_empty_image_fails_the_open() {
+        for sizes in [&[0, 4][..], &[4, 0], &[0]] {
+            let dims = sizes.iter().map(|&n| NDDimension::new(n)).collect();
+            let arr = NDArray::with_data(dims, NDDataBuffer::from_vec(Vec::<u8>::new()));
+            let path = temp_path("tiff_empty");
+            let opened = TiffWriter::new().open_file(&path, NDFileOpenMode::WRITE, &arr);
+            assert!(
+                matches!(&opened, Err(ADError::InvalidDimensions(m)) if m.contains("is empty")),
+                "{sizes:?}: {opened:?}"
+            );
+            assert!(!path.exists(), "{sizes:?}");
+        }
+    }
+
+    #[test]
+    fn a_frame_shorter_than_its_dimensions_fails_the_open() {
+        let dims = vec![NDDimension::new(4), NDDimension::new(4)];
+        let arr = NDArray::with_data(dims, NDDataBuffer::from_vec(vec![0u8; 15]));
+        let path = temp_path("tiff_short");
+        let opened = TiffWriter::new().open_file(&path, NDFileOpenMode::WRITE, &arr);
+        assert!(
+            matches!(&opened, Err(ADError::InvalidDimensions(m)) if m.contains("holds 15 bytes")),
+            "{opened:?}"
+        );
+        assert!(!path.exists());
+    }
+
+    /// TIFFOpen creates the file in openFile (NDFileTIFF.cpp:120-124).
+    #[test]
+    fn a_path_that_cannot_be_created_fails_the_open() {
+        let path = temp_path("no_dir").join("frame.tif");
+        let arr = NDArray::new(
+            vec![NDDimension::new(4), NDDimension::new(4)],
+            NDDataType::UInt8,
+        );
+        let opened = TiffWriter::new().open_file(&path, NDFileOpenMode::WRITE, &arr);
+        let Err(ADError::Reported { lines, .. }) = opened else {
+            panic!("{opened:?}");
+        };
+        assert_eq!(
+            lines,
+            [format!(
+                "NDFileTIFF:openFile error opening file {}\n",
+                path.display()
+            )]
+        );
     }
 
     #[test]
@@ -1950,8 +2458,9 @@ mod tests {
             .open_file(&path, NDFileOpenMode::WRITE, &arr)
             .unwrap();
         writer.write_file(&Arc::new(arr.clone())).unwrap();
+        writer.close_file().unwrap();
 
-        let read_back = writer.read_file(&NDArrayPool::new(0)).unwrap();
+        let read_back = read_tiff(&path);
         if let (NDDataView::U8(orig), NDDataView::U8(read)) =
             (arr.data().view(), read_back.data().view())
         {
@@ -1959,8 +2468,6 @@ mod tests {
         } else {
             panic!("data type mismatch on roundtrip");
         }
-
-        writer.close_file().unwrap();
         std::fs::remove_file(&path).ok();
     }
 
@@ -1983,8 +2490,9 @@ mod tests {
             .open_file(&path, NDFileOpenMode::WRITE, &arr)
             .unwrap();
         writer.write_file(&Arc::new(arr.clone())).unwrap();
+        writer.close_file().unwrap();
 
-        let read_back = writer.read_file(&NDArrayPool::new(0)).unwrap();
+        let read_back = read_tiff(&path);
         if let (NDDataView::U16(orig), NDDataView::U16(read)) =
             (arr.data().view(), read_back.data().view())
         {
@@ -1992,8 +2500,6 @@ mod tests {
         } else {
             panic!("data type mismatch on roundtrip");
         }
-
-        writer.close_file().unwrap();
         std::fs::remove_file(&path).ok();
     }
 
@@ -2102,6 +2608,120 @@ mod tests {
     /// A pool over its maxMemory refuses the image. C goes on to dereference
     /// the NULL (NDFileTIFF.cpp:517); here readFile fails and readFileBase
     /// reports it, with nothing published.
+    /// C readFile sets the frame's timeStamp, uniqueId and EPICS time from
+    /// tags 65000-65003 and adds each attribute tag but ColorMode as a
+    /// String attribute (NDFileTIFF.cpp:546-566), on the frame ReadFile
+    /// passes on.
+    #[test]
+    fn a_read_file_restores_the_frame_tags_and_attributes() {
+        let mut arr = mono_array(4, 3);
+        arr.unique_id = 77;
+        arr.time_stamp = 1234.5;
+        arr.timestamp.sec = 1_000_000;
+        arr.timestamp.nsec = 500;
+        for (name, value) in [
+            ("Temp", NDAttrValue::Float64(1.5)),
+            ("ColorMode", NDAttrValue::Int32(0)),
+        ] {
+            arr.attributes.add(NDAttribute::new_static(
+                name,
+                "",
+                NDAttrSource::Driver,
+                value,
+            ));
+        }
+        let path = write_tiff("tiff_read_meta", &arr);
+        let mut proc = TiffFileProcessor::new();
+        let (out, _base) = crate::test_util::read_file(&mut proc, &path);
+        std::fs::remove_file(&path).ok();
+        let ad_core_rs::plugin::runtime::Published::Read(read) = &out.publish else {
+            panic!("nothing read: {:?}", out.trace);
+        };
+        let frame = (
+            read.unique_id,
+            read.time_stamp,
+            read.timestamp.sec,
+            read.timestamp.nsec,
+        );
+        assert_eq!(frame, (77, 1234.5, 1_000_000, 500));
+        let value = |name| read.attributes.get(name).map(|a| &a.value);
+        assert_eq!(value("Temp"), Some(&NDAttrValue::String("1.500000".into())));
+        assert_eq!(value("ColorMode"), Some(&NDAttrValue::Int32(0)));
+        let color_mode = read.attributes.get("ColorMode").unwrap();
+        assert_eq!(color_mode.description, "Color Mode");
+    }
+
+    /// C `readFile` puts the ColorMode and each attribute tag on the list
+    /// with `add(name, ...)` (NDFileTIFF.cpp:543, :564), which sets only the
+    /// value of an attribute the plugin's set already has under that name.
+    #[test]
+    fn a_read_file_sets_the_value_of_the_plugins_attribute_of_that_name() {
+        use NDAttrValue as V;
+        let mut arr = mono_array(4, 3);
+        for (name, value) in [
+            ("Gain", V::Float64(2.5)),
+            ("Label", V::String("y".into())),
+            ("Count", V::String("abc".into())),
+            ("Missing", V::Int32(3)),
+            ("Fresh", V::Int32(4)),
+        ] {
+            arr.attributes.add(NDAttribute::new_static(
+                name,
+                "",
+                NDAttrSource::Driver,
+                value,
+            ));
+        }
+        let path = write_tiff("tiff_read_collision", &arr);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        let mut plugin = NDAttributeList::new();
+        for (name, value) in [
+            ("ColorMode", V::Float64(9.0)),
+            ("Gain", V::Float64(1.0)),
+            ("Label", V::String("x".into())),
+            ("Count", V::Int32(5)),
+            ("Missing", V::Undefined),
+        ] {
+            plugin.add(NDAttribute::new_static(
+                name,
+                format!("{name} of the plugin"),
+                NDAttrSource::Constant("xml".into()),
+                value,
+            ));
+        }
+        let read = decode(&bytes, plugin, &NDArrayPool::new(0)).unwrap();
+        let attr = |name| {
+            let a = read.attributes.get(name).unwrap();
+            (a.description.as_str(), a.source.clone(), a.value.clone())
+        };
+        let plugins = |name: &str, value| {
+            (
+                format!("{name} of the plugin"),
+                NDAttrSource::Constant("xml".into()),
+                value,
+            )
+        };
+        for (name, value) in [
+            ("ColorMode", V::Float64(0.0)),
+            ("Gain", V::Float64(2.5)),
+            ("Label", V::String("y".into())),
+            ("Count", V::Int32(5)),
+            ("Missing", V::Undefined),
+        ] {
+            let (description, source, read) = attr(name);
+            assert_eq!(
+                (description.to_owned(), source, read),
+                plugins(name, value),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            attr("Fresh"),
+            ("Fresh", NDAttrSource::Driver, V::String("4".into()))
+        );
+    }
+
     #[test]
     fn a_read_file_the_pool_refuses_publishes_nothing() {
         let path = write_tiff("tiff_read_refused", &mono_array(4, 3));
@@ -2355,6 +2975,18 @@ mod tests {
         out
     }
 
+    /// C's openFile for reading, readFile and closeFile on `path`.
+    fn read_tiff(path: &Path) -> NDArray {
+        let mut reader = TiffWriter::new();
+        let layout = NDArray::new(vec![NDDimension::new(1)], NDDataType::UInt8);
+        reader
+            .open_file(path, NDFileOpenMode::READ, &layout)
+            .unwrap();
+        let image = reader.read_file(&NDArrayPool::new(0)).unwrap();
+        reader.close_file().unwrap();
+        image
+    }
+
     fn write_tiff(prefix: &str, array: &NDArray) -> PathBuf {
         let path = temp_path(prefix);
         let mut writer = TiffWriter::new();
@@ -2495,17 +3127,7 @@ mod tests {
         // of a planar image, which is why read_file is hand-written too.
         let (w, h) = (4usize, 3usize);
         let path = write_tiff("planar_read", &rgb_array(NDColorMode::RGB2, w, h));
-
-        let mut writer = TiffWriter::new();
-        writer
-            .open_file(
-                &path,
-                NDFileOpenMode::WRITE,
-                &NDArray::new(vec![], NDDataType::UInt8),
-            )
-            .unwrap();
-        let read_back = writer.read_file(&NDArrayPool::new(0)).unwrap();
-        writer.close_file().unwrap();
+        let read_back = read_tiff(&path);
 
         assert_eq!(
             read_back.dims.iter().map(|d| d.size).collect::<Vec<_>>(),
@@ -3055,7 +3677,7 @@ mod tests {
             };
             for (tag, kind, values) in tags {
                 let size = match kind {
-                    TYPE_BYTE | TYPE_SBYTE | TYPE_ASCII => 1,
+                    TYPE_BYTE | TYPE_SBYTE | TYPE_ASCII | TYPE_UNDEFINED => 1,
                     TYPE_SHORT | TYPE_SSHORT => 2,
                     TYPE_LONG | TYPE_SLONG | TYPE_FLOAT => 4,
                     _ => 8,
@@ -3106,6 +3728,138 @@ mod tests {
         let dims: Vec<_> = array.dims.iter().map(|d| d.size.to_string()).collect();
         let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         format!("{:?} {} {hex}", array.data().data_type(), dims.join(","))
+    }
+
+    /// The frame tags and attribute tags read as C `readFile` gets them
+    /// through ADSupport's libtiff 4.0.6 with NDFileTIFF's tag registration:
+    /// the timestamp's bits, the uniqueId as C's `epicsInt32`, `-` for a tag
+    /// TIFFGetField does not give, and each attribute tag but ColorMode
+    /// split at its first colon.
+    #[test]
+    fn frame_and_attribute_tags_read_as_libtiff_reads_them() {
+        fn bytes(text: &[u8]) -> &'static [i64] {
+            text.iter()
+                .map(|&b| i64::from(b))
+                .collect::<Vec<_>>()
+                .leak()
+        }
+        fn tags(extra: Vec<(u16, u16, &'static [i64])>) -> TagFile {
+            TagFile {
+                extra: extra.leak(),
+                ..TagFile::default()
+            }
+        }
+        let rational = |n: u32, d: u32| (u64::from(n) | u64::from(d) << 32) as i64;
+        let double = |v: f64| v.to_bits() as i64;
+        let cases = [
+            (
+                "meta_native",
+                tags(vec![
+                    (65000, TYPE_DOUBLE, vec![double(1234.5)].leak()),
+                    (65001, TYPE_LONG, &[4242]),
+                    (65002, TYPE_LONG, &[1_000_000]),
+                    (65003, TYPE_LONG, &[500]),
+                    (65010, TYPE_ASCII, bytes(b"Temp:1.5\0")),
+                    (65011, TYPE_ASCII, bytes(b"NoColon\0")),
+                    (65012, TYPE_ASCII, bytes(b"ColorMode:9\0")),
+                    (65013, TYPE_ASCII, bytes(b"Label:abc:def\0")),
+                ]),
+                "ts=40934a0000000000 uid=4242 sec=1000000 nsec=500 attrs=[Temp=1.5|NoColon=NoColon|Label=abc:def|]",
+            ),
+            (
+                "meta_types",
+                tags(vec![
+                    (65000, TYPE_FLOAT, vec![i64::from(0.25f32.to_bits())].leak()),
+                    (65001, TYPE_SHORT, &[7]),
+                    (65002, TYPE_SLONG, &[-1]),
+                    (65003, TYPE_LONG8, &[5]),
+                    (65010, TYPE_BYTE, bytes(b"A:1")),
+                    (65011, TYPE_SHORT, &[66, 58, 300]),
+                    (65012, TYPE_SSHORT, &[67, 58, 50]),
+                    (65013, TYPE_SBYTE, &[68, 58, -1]),
+                ]),
+                "ts=3fd0000000000000 uid=7 sec=- nsec=5 attrs=[A=1|C=2|]",
+            ),
+            (
+                "meta_rational",
+                tags(vec![
+                    (65000, TYPE_RATIONAL, vec![rational(3, 2)].leak()),
+                    (65001, TYPE_LONG, &[1, 2]),
+                    (65002, TYPE_SLONG8, &[7]),
+                    (65010, TYPE_ASCII, &[]),
+                    (65011, TYPE_ASCII, bytes(b"In\0side:x\0")),
+                    (65012, TYPE_UNDEFINED, bytes(b"U:1")),
+                ]),
+                "ts=3ff8000000000000 uid=- sec=7 nsec=- attrs=[=|In=In|U=1|]",
+            ),
+            (
+                "meta_srational",
+                tags(vec![
+                    (
+                        65000,
+                        TYPE_SRATIONAL,
+                        vec![rational(-3i32 as u32, 2)].leak(),
+                    ),
+                    (65001, TYPE_LONG, &[u32::MAX as i64]),
+                    (65002, TYPE_SSHORT, &[-5]),
+                    (65003, TYPE_DOUBLE, vec![double(9.0)].leak()),
+                ]),
+                "ts=bff8000000000000 uid=-1 sec=- nsec=- attrs=[]",
+            ),
+            (
+                "meta_zero",
+                tags(vec![
+                    (65000, TYPE_RATIONAL, vec![rational(0, 0)].leak()),
+                    (65001, TYPE_SBYTE, &[5]),
+                    (65002, TYPE_BYTE, &[6]),
+                    (65003, TYPE_SSHORT, &[8]),
+                ]),
+                "ts=0000000000000000 uid=5 sec=6 nsec=8 attrs=[]",
+            ),
+            (
+                "meta_two",
+                tags(vec![
+                    (65000, TYPE_DOUBLE, vec![double(1.0), double(2.0)].leak()),
+                    (65001, TYPE_SRATIONAL, vec![rational(1, 1)].leak()),
+                    (65535, TYPE_ASCII, bytes(b"Last:65535\0")),
+                ]),
+                "ts=- uid=- sec=- nsec=- attrs=[Last=65535|]",
+            ),
+            (
+                "meta_big_mm",
+                TagFile {
+                    big: true,
+                    big_endian: true,
+                    ..tags(vec![
+                        (65000, TYPE_DOUBLE, vec![double(2.5)].leak()),
+                        (65001, TYPE_LONG, &[9]),
+                        (65002, TYPE_SHORT, &[3]),
+                        (65003, TYPE_SRATIONAL, vec![rational(1, 1)].leak()),
+                        (65010, TYPE_ASCII, bytes(b"Big:yes\0")),
+                    ])
+                },
+                "ts=4004000000000000 uid=9 sec=3 nsec=- attrs=[Big=yes|]",
+            ),
+        ];
+        let field = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+        for (name, file, c) in cases {
+            let d = TiffDirectory::parse(&file.file()).unwrap();
+            let attrs: String = d
+                .attribute_tags
+                .iter()
+                .map(|t| t.split_once(':').unwrap_or((t, t)))
+                .filter(|(n, _)| *n != "ColorMode")
+                .map(|(n, v)| format!("{n}={v}|"))
+                .collect();
+            let got = format!(
+                "ts={} uid={} sec={} nsec={} attrs=[{attrs}]",
+                field(d.time_stamp.map(|t| format!("{:016x}", t.to_bits()))),
+                field(d.unique_id.map(|v| (v as i32).to_string())),
+                field(d.epics_sec.map(|v| v.to_string())),
+                field(d.epics_nsec.map(|v| v.to_string())),
+            );
+            assert_eq!(got, c, "{name}");
+        }
     }
 
     /// Each file reads as C `readFile` reads it with ADSupport's libtiff

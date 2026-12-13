@@ -116,7 +116,8 @@ fn ad_ioc_with_driver(upstream: &str) -> (AdIoc, IocShell) {
 }
 
 /// A `name(...)` line for the registered command: `port` first, every other
-/// string `upstream`, `queueSize` 20, every other number 0.
+/// string `upstream`, `queueSize` 20, `cacheSize` 1 (the least
+/// NDAttrPlotConfig takes), every other number 0.
 fn configure_line(ioc: &AdIoc, name: &str, port: &str, upstream: &str) -> String {
     let def = ioc
         .app()
@@ -131,6 +132,7 @@ fn configure_line(ioc: &AdIoc, name: &str, port: &str, upstream: &str) -> String
         .map(|(i, a)| match (i, &a.arg_type) {
             (0, _) => format!("\"{port}\""),
             (_, ArgType::Int) if a.name == "queueSize" => "20".into(),
+            (_, ArgType::Int) if a.name == "cacheSize" => "1".into(),
             (_, ArgType::Int | ArgType::Double) => "0".into(),
             // NDPva and NDPvxs both add theirs to pvxs's `__builtin`.
             _ if a.name == "pvName" => format!("\"{port}\""),

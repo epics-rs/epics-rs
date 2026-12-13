@@ -8,14 +8,11 @@ use epics_base_rs::server::iocsh::registry::{
     ival, sval,
 };
 use epics_base_rs::server::iocsh::vars::{VarAccess, VarDef, register_variable};
-use epics_libcom_rs::runtime::log::{ERL_ERROR, errlog_printf};
+use epics_libcom_rs::runtime::log::{ERL_ERROR, erl_warning, errlog_printf};
 
 use crate::REGISTER_DONE;
 use crate::put_log::ca_put_log;
 use crate::task::CA_PUT_LOG_DEBUG;
-
-/// C `ERL_WARNING` (`errlog.h:292-306`).
-pub(crate) const ERL_WARNING: &str = "\x1b[35;1mWARNING\x1b[0m";
 
 fn arg(name: &'static str, arg_type: ArgType) -> ArgDesc {
     ArgDesc { name, arg_type }
@@ -39,10 +36,11 @@ pub fn register_caputlog_dbd() {
 fn ca_put_log_register() {
     if REGISTER_DONE.load(Ordering::Acquire) == 2 {
         errlog_printf(&format!(
-            "{ERL_WARNING}: Registration of caPutLog commands skipped, as\n  \
+            "{}: Registration of caPutLog commands skipped, as\n  \
              the caPutJsonLog commands have already been registered.\n  \
              This IOC may have been built with both 'caPutJsonLog.dbd'\n  \
-             and 'caPutLog.dbd', please rebuild it using only one.\n"
+             and 'caPutLog.dbd', please rebuild it using only one.\n",
+            erl_warning()
         ));
         return;
     }

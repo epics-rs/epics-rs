@@ -116,51 +116,39 @@ impl Value {
 /// one field are the same PV to the burst filter. The owner is held, so its
 /// address is not another's while a put to it is queued.
 #[derive(Clone)]
-pub struct FieldId {
-    owner: FieldOwner,
-    field: Arc<str>,
-}
+pub struct FieldId(FieldOwner);
 
 #[derive(Clone)]
 enum FieldOwner {
-    Record(Arc<RecordCell>),
+    Record(Arc<RecordCell>, Arc<str>),
     Pv(Arc<ProcessVariable>),
-    /// A put with no channel, known by its name alone.
-    Named,
+    /// A put with no channel, known by the bytes of its name alone.
+    Named(Arc<[u8]>),
 }
 
 impl FieldId {
     pub fn record(record: Arc<RecordCell>, field: Arc<str>) -> Self {
-        Self {
-            owner: FieldOwner::Record(record),
-            field,
-        }
+        Self(FieldOwner::Record(record, field))
     }
 
     pub fn pv(pv: Arc<ProcessVariable>) -> Self {
-        Self {
-            owner: FieldOwner::Pv(pv),
-            field: Arc::from(""),
-        }
+        Self(FieldOwner::Pv(pv))
     }
 
-    pub fn named(name: Arc<str>) -> Self {
-        Self {
-            owner: FieldOwner::Named,
-            field: name,
-        }
+    pub fn named(name: Arc<[u8]>) -> Self {
+        Self(FieldOwner::Named(name))
     }
 }
 
 impl PartialEq for FieldId {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.owner, &other.owner) {
-            (FieldOwner::Record(a), FieldOwner::Record(b)) => {
-                Arc::ptr_eq(a, b) && self.field.eq_ignore_ascii_case(&other.field)
+        match (&self.0, &other.0) {
+            (FieldOwner::Record(a, f), FieldOwner::Record(b, g)) => {
+                Arc::ptr_eq(a, b) && f.eq_ignore_ascii_case(g)
             }
             (FieldOwner::Pv(a), FieldOwner::Pv(b)) => Arc::ptr_eq(a, b),
             // A PV name, which is case-sensitive.
-            (FieldOwner::Named, FieldOwner::Named) => self.field == other.field,
+            (FieldOwner::Named(a), FieldOwner::Named(b)) => a == b,
             _ => false,
         }
     }
@@ -168,15 +156,15 @@ impl PartialEq for FieldId {
 
 impl std::fmt::Debug for FieldId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let owner: *const () = match &self.owner {
-            FieldOwner::Record(r) => Arc::as_ptr(r).cast(),
-            FieldOwner::Pv(p) => Arc::as_ptr(p).cast(),
-            FieldOwner::Named => std::ptr::null(),
-        };
-        f.debug_struct("FieldId")
-            .field("owner", &owner)
-            .field("field", &self.field)
-            .finish()
+        let mut d = f.debug_struct("FieldId");
+        match &self.0 {
+            FieldOwner::Record(r, field) => {
+                d.field("record", &Arc::as_ptr(r)).field("field", field)
+            }
+            FieldOwner::Pv(p) => d.field("pv", &Arc::as_ptr(p)),
+            FieldOwner::Named(name) => d.field("name", &format_args!("{}", name.escape_ascii())),
+        }
+        .finish()
     }
 }
 
@@ -918,7 +906,7 @@ mod tests {
             userid: b"u".to_vec(),
             hostid: b"h".to_vec(),
             pv_name: pv.as_bytes().to_vec(),
-            pfield: FieldId::named(pv.into()),
+            pfield: FieldId::named(pv.as_bytes().into()),
             dbr_type: t,
             old_value: old,
             new_time: WallTime::from_unix(1_700_000_000, 0),

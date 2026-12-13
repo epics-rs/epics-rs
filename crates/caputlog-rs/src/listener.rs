@@ -400,11 +400,7 @@ fn on_trap_write(shared: &Shared, pending: &Pending, msg: &TrapWriteMessage<'_>)
                     a.pfield.clone(),
                     a.no_elements,
                 ),
-                None => (
-                    DbfCode::String,
-                    FieldId::named(Arc::from(String::from_utf8_lossy(msg.pv_name).as_ref())),
-                    1,
-                ),
+                None => (DbfCode::String, FieldId::named(Arc::from(msg.pv_name)), 1),
             };
             let mut data = Box::new(LogData {
                 userid: c_string(msg.user, MAX_USERID_SIZE),
@@ -886,6 +882,36 @@ mod tests {
         assert_eq!(d.new_value.c_str(0), b"Not Accessible");
         // caPutLogAs.c:153, :172 count before checking the read's status.
         assert_eq!((d.old_size, d.new_size), (3, 3));
+    }
+
+    /// A put with no channel is known by its name's bytes, so two names
+    /// that differ only past UTF-8 are two PVs to the burst filter.
+    #[epics_base_rs::epics_test]
+    async fn a_named_put_keeps_the_bytes_of_its_name() {
+        let db = ioc("").await;
+        let pa = PutLogAs::default();
+        let seen = collector(&pa, &db);
+        for name in [&b"CPL:\xff"[..], b"CPL:\xfe"] {
+            let channel = || None;
+            let meta = TrapWriteMeta {
+                pv_name: name,
+                user: b"u",
+                host: "h",
+                peer: "h",
+                dbr_type: 0,
+                channel: &channel,
+            };
+            put_with_trap(true, meta, EpicsValue::Double(1.0), |_| async {
+                Ok::<_, ()>(())
+            })
+            .await
+            .unwrap();
+        }
+        let seen = seen.lock().unwrap();
+        let [a, b] = &seen[..] else {
+            panic!("{seen:?}")
+        };
+        assert_ne!(a.pfield, b.pfield);
     }
 
     /// A read before the put that fails leaves the entry at `DBR_STRING`

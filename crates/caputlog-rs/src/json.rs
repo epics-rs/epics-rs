@@ -893,7 +893,7 @@ mod tests {
             userid: b"u".to_vec(),
             hostid: b"h".to_vec(),
             pv_name: pv.as_bytes().to_vec(),
-            pfield: FieldId::named(pv.into()),
+            pfield: FieldId::named(pv.as_bytes().into()),
             dbr_type: t,
             old_value: old,
             new_time: WallTime::from_unix(T.0, T.1),

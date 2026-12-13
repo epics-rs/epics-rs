@@ -1265,17 +1265,13 @@ fn errlog_pvt2(bufsize: usize, max_msg_size: usize) -> &'static Errlog {
 /// so the exit handler never waits for itself.
 static WORKER: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
-fn on_errlog_worker() -> bool {
-    WORKER.get() == Some(&crate::runtime::task::os_thread_id())
-}
-
 /// C `errlogExitHandler` (`errlog.c:523-531`): stop admitting, and wait for
 /// the worker to write out what was already queued.
 ///
 /// Nothing here may touch `std` thread-local state that is set up lazily or
 /// torn down (`thread::current`, `park`, a `thread_local!` with a destructor):
 /// see [`Errlog::stopped`]. The queue lock's holder count is neither.
-pub(crate) fn errlog_exit_handler() {
+fn errlog_exit_handler() {
     let Some(errlog) = ERRLOG.get() else {
         return;
     };
@@ -1287,7 +1283,7 @@ pub(crate) fn errlog_exit_handler() {
         q.at_exit = true;
     }
     errlog.work.signal();
-    if on_errlog_worker() {
+    if WORKER.get() == Some(&crate::runtime::task::os_thread_id()) {
         return;
     }
     let mut stopped = errlog.stopped.lock();
@@ -1645,20 +1641,15 @@ fn errlog_clamp_sizes(bufsize: usize, max_msg_size: usize) -> (usize, usize) {
 }
 
 /// C `errlogSequence` (`errlog.c:189-217`): block until the worker completes
-/// one pass of its loop, or until `until`: `false` when that came first.
+/// one pass of its loop.
 ///
 /// The event is the caller's, not the facility's, so the worker needs no
 /// chain to pass a wake from one waiting producer to the next.
-fn errlog_sequence(
-    errlog: &'static Errlog,
-    mine: &std::sync::Arc<Event>,
-    waiter: &EventWaiter,
-    until: Option<std::time::Instant>,
-) -> bool {
+fn errlog_sequence(errlog: &'static Errlog, mine: &std::sync::Arc<Event>, waiter: &EventWaiter) {
     let start = {
         let mut q = errlog.queue.lock();
         if q.at_exit {
-            return true;
+            return;
         }
         let start = q.flush_seq;
         q.flushers.push(Flusher {
@@ -1669,38 +1660,18 @@ fn errlog_sequence(
     };
     // C `errlog.c:209` — force the worker to wake and increment the sequence.
     errlog.work.signal();
-    let passed = || {
+    waiter.wait_until(|| {
         let q = errlog.queue.lock();
         q.flush_seq != start || q.at_exit
-    };
-    let answered = match until {
-        None => {
-            waiter.wait_until(passed);
-            true
-        }
-        Some(until) => waiter.wait_until_deadline(until, passed),
-    };
+    });
     let mut q = errlog.queue.lock();
     q.flushers
         .retain(|f| !std::sync::Arc::ptr_eq(&f.event, mine));
-    answered
 }
 
 /// C `errlogFlush` (`errlog.c:614-622`): TWO sequences, because it takes both
 /// buffers being handled to know every message logged so far has been seen.
 pub fn errlog_flush() {
-    flush(None);
-}
-
-/// [`errlog_flush`] that gives up at `until`, and at once on the worker,
-/// which would wait on itself.
-pub(crate) fn errlog_flush_until(until: std::time::Instant) {
-    if !on_errlog_worker() {
-        flush(Some(until));
-    }
-}
-
-fn flush(until: Option<std::time::Instant>) {
     thread_local! {
         // An `Event` has one waiter for life, so a thread's flushes share one.
         static FLUSH: std::sync::Arc<Event> = std::sync::Arc::new(Event::new());
@@ -1711,9 +1682,8 @@ fn flush(until: Option<std::time::Instant>) {
         .try_with(std::sync::Arc::clone)
         .unwrap_or_else(|_| std::sync::Arc::new(Event::new()));
     let waiter = mine.waiter();
-    if errlog_sequence(errlog, &mine, &waiter, until) {
-        errlog_sequence(errlog, &mine, &waiter, until);
-    }
+    errlog_sequence(errlog, &mine, &waiter);
+    errlog_sequence(errlog, &mine, &waiter);
 }
 
 /// [`errlog_add_listener_bytes`] for a listener that wants text: a byte that
@@ -1762,25 +1732,7 @@ fn add_listener(listener: ErrlogListenerFn) -> ErrlogListenerId {
 /// called again, as in C: from another thread it waits out the message being
 /// delivered, and from inside a callback the lock is this thread's already.
 pub fn errlog_remove_listener(id: ErrlogListenerId) -> bool {
-    remove_listener_from(&errlog_pvt().listeners.lock(), id)
-}
-
-/// [`errlog_remove_listener`] that gives up at `until`, while the worker is
-/// still in a listener: `false` then, and the listener stays.
-pub(crate) fn errlog_remove_listener_until(
-    id: ErrlogListenerId,
-    until: std::time::Instant,
-) -> bool {
-    errlog_pvt()
-        .listeners
-        .try_lock_until(until)
-        .is_some_and(|list| remove_listener_from(&list, id))
-}
-
-fn remove_listener_from(
-    list: &std::cell::RefCell<Vec<ListenerNode>>,
-    id: ErrlogListenerId,
-) -> bool {
+    let list = errlog_pvt().listeners.lock();
     let mut nodes = list.borrow_mut();
     let Some(at) = nodes.iter().position(|n| n.id == id && !n.removed) else {
         return false;

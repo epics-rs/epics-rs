@@ -16,7 +16,7 @@
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::runtime::env_table::{EPICS_IOC_LOG_INET, EPICS_IOC_LOG_PORT};
@@ -73,11 +73,8 @@ fn wait_timeout<'a, T>(cv: &Condvar, guard: MutexGuard<'a, T>, d: Duration) -> M
 const MSG_BUF_SIZE: usize = 0x4000;
 /// C `LOG_RESTART_DELAY` (`logClient.c:60`).
 const RESTART_DELAY: Duration = Duration::from_secs(5);
-/// How long a client's teardown waits for its last flush, from when that
-/// teardown starts. C waits `LOG_SERVER_SHUTDOWN_TIMEOUT` (30 s,
-/// `logClient.c:61`) and flushes nothing; one restart period, the longest a
-/// line waits for its flush in a running IOC, bounds it instead.
-const EXIT_DEADLINE: Duration = RESTART_DELAY;
+/// C `LOG_SERVER_SHUTDOWN_TIMEOUT` (`logClient.c:61`).
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often a connect under way looks up to see whether its client is
 /// stopping: no wait for a socket can be woken by the client's condvar.
 const CONNECT_SLICE: Duration = Duration::from_millis(100);
@@ -99,62 +96,108 @@ fn prefix() -> Option<Arc<str>> {
 /// it is live, however many times it is called.
 static CLIENT: Mutex<Option<Arc<LogClient>>> = Mutex::new(None);
 
-/// Every client whose restart thread started and whose teardown has not:
-/// taking a client out is the one claim on its teardown.
-static LIVE: Mutex<Vec<Arc<LogClient>>> = Mutex::new(Vec::new());
-
-/// C `shutdown` and `shutdownConfirm` as the one state they encode, with
-/// when a teardown under way stops waiting.
+/// C `shutdown` and `shutdownConfirm` as the one state they encode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lifecycle {
     Running,
-    /// A teardown began; the restart thread goes on while what is owed to
-    /// the client is drained into it.
-    Draining {
-        until: Instant,
-    },
-    /// The restart thread makes its last pass and stops.
-    Stopping {
-        until: Instant,
-    },
+    /// `shutdown`: the restart thread stops at its next look.
+    Stopping,
+    /// `shutdownConfirm`.
     Stopped,
 }
 
 impl Lifecycle {
     /// Whether the restart thread goes on.
     fn runs(self) -> bool {
-        matches!(self, Self::Running | Self::Draining { .. })
+        self == Self::Running
+    }
+}
+
+/// A connection's socket. On WIN32 C's `logClientDestroy` closes it to end
+/// a send blocked in it, which a shutdown does not
+/// (`esscimqi_socketCloseRequired`, `logClient.c:122-124`).
+struct Sock {
+    stream: std::mem::ManuallyDrop<TcpStream>,
+    #[cfg(windows)]
+    closed: AtomicBool,
+}
+
+impl Sock {
+    fn new(stream: TcpStream) -> Self {
+        Self {
+            stream: std::mem::ManuallyDrop::new(stream),
+            #[cfg(windows)]
+            closed: AtomicBool::new(false),
+        }
     }
 
-    /// When every wait on the restart thread ends, once a teardown began.
-    fn until(self) -> Option<Instant> {
-        match self {
-            Self::Draining { until } | Self::Stopping { until } => Some(until),
-            Self::Running | Self::Stopped => None,
+    /// `send`, which on WIN32 fails once `close` began rather than reach a
+    /// handle that may name another socket by then.
+    fn send(&self, bytes: &[u8]) -> std::io::Result<usize> {
+        #[cfg(windows)]
+        if self.closed.load(Ordering::Acquire) {
+            return Err(std::io::ErrorKind::NotConnected.into());
+        }
+        (&*self.stream).write(bytes)
+    }
+
+    fn send_all(&self, mut bytes: &[u8]) -> std::io::Result<()> {
+        while !bytes.is_empty() {
+            match self.send(bytes) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(n) => bytes = &bytes[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn close(&self) {
+        use std::os::windows::io::AsRawSocket as _;
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            // SAFETY: this socket's own handle, closed once; `drop` then
+            // leaves it.
+            unsafe {
+                windows_sys::Win32::Networking::WinSock::closesocket(
+                    self.stream.as_raw_socket() as _
+                )
+            };
         }
     }
 }
 
-/// Which exit runs a client's teardown.
-#[derive(Clone, Copy)]
-enum ExitPath {
-    /// The `epicsExit` list, after which the process may run another IOC.
-    List,
-    /// The process's `atexit`, for an IOC whose `main` returns.
-    #[cfg(unix)]
-    Process,
+impl std::ops::Deref for Sock {
+    type Target = TcpStream;
+
+    fn deref(&self) -> &TcpStream {
+        &self.stream
+    }
+}
+
+impl Drop for Sock {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if *self.closed.get_mut() {
+            return;
+        }
+        // SAFETY: the stream is dropped here only.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.stream) };
+    }
 }
 
 /// A connection and C's `backlog` on it: how many bytes at the front of
 /// `msg_buf` its socket took that its kernel still held when last counted.
 /// Those are written to no later pass and go again on the next connection.
 struct Connection {
-    sock: Arc<TcpStream>,
+    sock: Arc<Sock>,
     backlog: usize,
 }
 
 struct LogClientState {
-    /// Written only by the restart thread, and never with this state locked.
+    /// Set and cleared by the restart thread while it runs; taken by
+    /// `destroy`, on WIN32 at once and elsewhere once the thread stopped.
     conn: Option<Connection>,
     /// C `nextMsgIndex` bytes of `msgBuf`.
     msg_buf: Vec<u8>,
@@ -200,8 +243,6 @@ pub struct LogClient {
     addr: SocketAddr,
     /// C `pClient->name`, the dotted address the diagnostics quote.
     name: String,
-    /// The errlog listener that feeds this client, iocLog's.
-    errlog_listener: OnceLock<crate::runtime::log::ErrlogListenerId>,
     /// C `pClient->mutex` held across a whole [`Self::send`], so a prefix
     /// and its message are never split by another sender's.
     send_order: Mutex<()>,
@@ -250,7 +291,6 @@ impl LogClient {
         Arc::new(Self {
             addr,
             name: addr.to_string(),
-            errlog_listener: OnceLock::new(),
             send_order: Mutex::new(()),
             state: Mutex::new(LogClientState {
                 conn: None,
@@ -270,7 +310,7 @@ impl LogClient {
 
     /// The restart thread, and C's `epicsAtExit(logClientDestroy)`
     /// (`logClient.c:482`) once there is a thread to stop, so every run of
-    /// the exit list tears down the clients created before it.
+    /// the exit list destroys the clients created before it.
     fn start(self: &Arc<Self>) -> Result<(), ()> {
         let worker = Arc::clone(self);
         crate::runtime::task::spawn_dedicated_thread(
@@ -282,91 +322,62 @@ impl LogClient {
         .map_err(|_| {
             report!("log client: unable to start reconnection thread");
         })?;
-        lock(&LIVE).push(Arc::clone(self));
         let client = Arc::clone(self);
         crate::runtime::exit::at_exit(format!("logClient {}", self.name), move || {
-            if client.claim() {
-                client.tear_down(ExitPath::List);
-            }
+            client.destroy();
         });
-        arm_process_exit();
         Ok(())
     }
 
-    /// Take this client out of [`LIVE`]: `true` for the one caller that
-    /// then tears it down.
-    fn claim(self: &Arc<Self>) -> bool {
-        let mut live = lock(&LIVE);
-        let before = live.len();
-        live.retain(|c| !Arc::ptr_eq(c, self));
-        live.len() != before
-    }
-
-    /// Whether this client's teardown has not begun: a stopped client sends
+    /// Whether this client's destroy has not begun: a destroyed client sends
     /// nothing, and its owner makes another to log again.
-    pub fn is_live(self: &Arc<Self>) -> bool {
-        lock(&LIVE).iter().any(|c| Arc::ptr_eq(c, self))
+    pub fn is_live(&self) -> bool {
+        lock(&self.state).lifecycle.runs()
     }
 
-    /// C `logClientDestroy` (`logClient.c:105-166`), by the caller that
-    /// [`Self::claim`]ed the client, under one [`EXIT_DEADLINE`] from now.
-    /// iocLog's client first takes what errlog holds for it, then the
-    /// restart thread makes its last pass and closes. Every wait on that
-    /// thread ends by the deadline, or by a flush already owed and overdue,
-    /// whose server has taken nothing for a restart period. A client still
-    /// writing then has its socket shut, as C's `shutdown(SHUT_WR)` unblocks
-    /// a send, and is reported with C's message.
-    ///
-    /// On [`ExitPath::Process`] this runs from `atexit`, so it touches no
-    /// lazily made or torn-down thread-local state, as errlog's handler does
-    /// not.
-    fn tear_down(&self, path: ExitPath) {
-        let until = crate::runtime::time::deadline_from_now(EXIT_DEADLINE);
-        {
+    /// C `logClientDestroy` (`logClient.c:105-166`): the restart thread is
+    /// told to stop and a send it is blocked in is ended, then it is waited
+    /// for as long as C waits, and the socket closed. Nothing is flushed, so
+    /// what the thread had not sent is lost, as in C. A connect under way
+    /// looks up at the lifecycle between its slices.
+    fn destroy(&self) {
+        let sock = {
             let mut state = lock(&self.state);
             if state.lifecycle.runs() {
-                state.lifecycle = Lifecycle::Draining { until };
+                state.lifecycle = Lifecycle::Stopping;
             }
             self.wake.notify_all();
+            // WIN32's `logClientClose`, the others' `shutdown(SHUT_WR)`.
+            #[cfg(windows)]
+            let sock = state.conn.take().map(|c| c.sock);
+            #[cfg(not(windows))]
+            let sock = state.conn.as_ref().map(|c| Arc::clone(&c.sock));
+            sock
+        };
+        if let Some(sock) = sock {
+            #[cfg(windows)]
+            sock.close();
+            #[cfg(not(windows))]
+            let _ = sock.shutdown(std::net::Shutdown::Write);
         }
-        if let Some(&listener) = self.errlog_listener.get() {
-            match path {
-                ExitPath::List => {
-                    crate::runtime::log::errlog_flush_until(until);
-                    crate::runtime::log::errlog_remove_listener_until(listener, until);
-                }
-                #[cfg(unix)]
-                ExitPath::Process => crate::runtime::log::errlog_exit_handler(),
-            }
-        }
+        let begin = Instant::now();
         let mut state = lock(&self.state);
-        if state.lifecycle.runs() {
-            state.lifecycle = Lifecycle::Stopping { until };
+        while state.lifecycle != Lifecycle::Stopped && begin.elapsed() < SHUTDOWN_TIMEOUT {
+            state = wait_timeout(&self.wake, state, SHUTDOWN_TIMEOUT / 10);
         }
-        self.wake.notify_all();
-        while state.lifecycle != Lifecycle::Stopped {
-            let bound = state
-                .flushes
-                .owed_until
-                .map_or(until, |owed| owed.min(until));
-            let left = bound.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            state = wait_timeout(&self.wake, state, left);
-        }
-        let stuck = state.lifecycle != Lifecycle::Stopped;
-        if stuck && let Some(conn) = &state.conn {
-            let _ = conn.sock.shutdown(std::net::Shutdown::Both);
-        }
-        drop(state);
-        if stuck {
+        if state.lifecycle != Lifecycle::Stopped {
+            drop(state);
             report!(
                 "log client shutdown: timed out stopping reconnect\n thread for '{}' after {:.1} seconds - cleanup aborted",
                 self.name,
-                crate::cfmt::CFloat(EXIT_DEADLINE.as_secs_f64())
+                crate::cfmt::CFloat(SHUTDOWN_TIMEOUT.as_secs_f64())
             );
+            return;
         }
+        // `logClientClose`; its close lingers, so not under the lock.
+        let conn = state.conn.take();
+        drop(state);
+        drop(conn);
     }
 
     /// C `logClientSend` (`logClient.c:202-221`) — the prefix, then the
@@ -392,9 +403,8 @@ impl LogClient {
 
     /// C `logClientFlush` (`logClient.c:221-273`): what is buffered is
     /// pushed before this returns, by the restart thread, as C's flush
-    /// returns once `send` has. Disconnected, there is nothing to wait for.
-    /// The wait ends at the flush's `owed_until`, or at the deadline of the
-    /// client's teardown once one began.
+    /// returns once `send` has. Disconnected, or destroyed, there is nothing
+    /// to wait for. The wait ends at the flush's `owed_until`.
     fn flush_wait<'a>(
         &'a self,
         mut state: MutexGuard<'a, LogClientState>,
@@ -404,12 +414,8 @@ impl LogClient {
         }
         let ticket = state.flushes.ask();
         self.wake.notify_all();
-        while state.flushes.done < ticket
-            && state.conn.is_some()
-            && state.lifecycle != Lifecycle::Stopped
-        {
-            let teardown = state.lifecycle.until();
-            let Some(until) = state.flushes.owed_until.into_iter().chain(teardown).min() else {
+        while state.flushes.done < ticket && state.conn.is_some() && state.lifecycle.runs() {
+            let Some(until) = state.flushes.owed_until else {
                 break;
             };
             let left = until.saturating_duration_since(Instant::now());
@@ -444,11 +450,11 @@ impl LogClient {
         };
         let mut sent = Ok(());
         if backlog < bytes.len() {
-            sent = (&*sock).write_all(&bytes[backlog..]);
+            sent = sock.send_all(&bytes[backlog..]);
         }
         if backlog > 0 && sent.is_ok() {
             // On Linux a send of no bytes finds a peer that is gone.
-            if let Err(e) = (&*sock).write(&[])
+            if let Err(e) = sock.send(&[])
                 && matches!(
                     e.kind(),
                     std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
@@ -571,8 +577,11 @@ impl LogClient {
             );
         }
         let mut state = lock(&self.state);
+        if !state.lifecycle.runs() {
+            return;
+        }
         state.conn = Some(Connection {
-            sock: Arc::new(sock),
+            sock: Arc::new(Sock::new(sock)),
             backlog: 0,
         });
         state.connect_count += 1;
@@ -663,11 +672,7 @@ fn socket_unsent_count(sock: &TcpStream) -> Option<usize> {
 }
 
 /// C `logClientRestart` (`logClient.c:426-449`): reconnect if down, flush,
-/// wait 5 s or until a flush is asked for, repeat.
-///
-/// C leaves the loop without flushing, so what was buffered since the last
-/// pass never reaches the server and an IOC's last puts are lost at exit.
-/// The pass on the way out sends them.
+/// wait 5 s or until a flush is asked for, repeat; then `shutdownConfirm`.
 fn restart_thread(client: Arc<LogClient>) {
     loop {
         let connected = {
@@ -686,41 +691,8 @@ fn restart_thread(client: Arc<LogClient>) {
             s.lifecycle.runs() && s.flushes.asked == s.flushes.done
         });
     }
-    client.flush_pass();
-    let mut state = lock(&client.state);
-    // Its close lingers, so not under the lock, and not before exit is told.
-    let conn = state.conn.take();
-    state.lifecycle = Lifecycle::Stopped;
+    lock(&client.state).lifecycle = Lifecycle::Stopped;
     client.wake.notify_all();
-    drop(state);
-    drop(conn);
-}
-
-/// The process's `atexit`, once, for an IOC whose `main` returns and so runs
-/// no exit list, as errlog's drain is.
-fn arm_process_exit() {
-    #[cfg(unix)]
-    {
-        static ARMED: std::sync::Once = std::sync::Once::new();
-        ARMED.call_once(|| {
-            extern "C" fn on_exit() {
-                tear_down_the_rest();
-            }
-            // SAFETY: registers a plain `extern "C"` function with no state.
-            unsafe { libc::atexit(on_exit) };
-        });
-    }
-}
-
-/// Every client no exit list tore down, most recent first.
-#[cfg(unix)]
-fn tear_down_the_rest() {
-    loop {
-        let Some(client) = lock(&LIVE).pop() else {
-            return;
-        };
-        client.tear_down(ExitPath::Process);
-    }
 }
 
 /// C `getConfig` (`iocLog.c:37-66`) — both variables, both diagnostics.
@@ -768,7 +740,7 @@ pub fn ioc_log_init() -> Result<(), IocLogError> {
     }
     let client = {
         let mut current = lock(&CLIENT);
-        if current.as_ref().is_some_and(LogClient::is_live) {
+        if current.as_ref().is_some_and(|c| c.is_live()) {
             return Ok(());
         }
         let addr = get_config()?;
@@ -782,17 +754,20 @@ pub fn ioc_log_init() -> Result<(), IocLogError> {
     //
     // C `logClientSendMessage` (`iocLog.c:79-84`) reads `iocLogDisable` on
     // every message, not once at init, so `setIocLogDisable 1` silences a
-    // client that is already running. C's `iocLogClientDestroy` removes it
-    // at exit (`iocLog.c:91-94`, `:112`); the client's teardown does here.
+    // client that is already running.
     let sender = Arc::clone(&client);
     let listener = crate::runtime::log::errlog_add_listener_bytes(move |message| {
         if !IOC_LOG_DISABLE.load(Ordering::Relaxed) {
             sender.send(message);
         }
     });
-    let _ = client.errlog_listener.set(listener);
-    if !client.is_live() {
-        // Torn down before the teardown could find the listener.
+    if client.is_live() {
+        // C `iocLogClientDestroy` (`iocLog.c:91-94`, `:112`), registered after
+        // the client's own, so the exit run removes the listener first.
+        crate::runtime::exit::at_exit("iocLogClientDestroy", move || {
+            crate::runtime::log::errlog_remove_listener(listener);
+        });
+    } else {
         crate::runtime::log::errlog_remove_listener(listener);
     }
     Ok(())
@@ -1145,91 +1120,34 @@ mod tests {
         );
     }
 
-    /// C's `logClientDestroy` closes without flushing (`logClient.c:105-166`),
-    /// dropping what the restart thread had not sent yet. A line sent just
-    /// before exit must reach the server, and the close must follow it.
-    #[test]
-    #[serial(ioc_log)]
-    fn a_line_sent_just_before_exit_reaches_the_server() {
-        with_a_process_of_its_own(
-            "runtime::log_client::tests::a_line_sent_just_before_exit_reaches_the_server",
-            || {
-                let server = TcpListener::bind("127.0.0.1:0").expect("log server");
-                let client = LogClient::create(server.local_addr().expect("addr"))
-                    .expect("the client must start");
-                let mut peer = accept_within(&server, fact_budget::FACT_BUDGET);
-
-                client.send(b"last put\n");
-                crate::runtime::exit::call_at_exits();
-
-                peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
-                    .expect("read timeout");
-                let mut got = Vec::new();
-                peer.read_to_end(&mut got)
-                    .expect("the client must have closed at exit");
-                assert_eq!(got, b"last put\n");
-            },
-        );
-    }
-
-    /// The iocLog client is a `logClientCreate` client too, so its errlog
-    /// line sent just before exit reaches the server the same way.
-    #[test]
-    #[serial(ioc_log)]
-    fn an_ioc_log_line_sent_just_before_exit_reaches_the_server() {
-        with_a_process_of_its_own(
-            "runtime::log_client::tests::an_ioc_log_line_sent_just_before_exit_reaches_the_server",
-            || {
-                let server = TcpListener::bind("127.0.0.1:0").expect("log server");
-                let port = server.local_addr().expect("addr").port();
-                unsafe {
-                    std::env::set_var("EPICS_IOC_LOG_INET", "127.0.0.1");
-                    std::env::set_var("EPICS_IOC_LOG_PORT", port.to_string());
-                }
-                set_ioc_log_disable(false);
-                ioc_log_init().expect("the client must start");
-                let mut peer = accept_within(&server, fact_budget::FACT_BUDGET);
-
-                crate::runtime::log::errlog_printf("last message\n");
-                crate::runtime::log::errlog_flush();
-                crate::runtime::exit::call_at_exits();
-
-                peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
-                    .expect("read timeout");
-                let mut got = Vec::new();
-                peer.read_to_end(&mut got)
-                    .expect("the client must have closed at exit");
-                assert_eq!(got, b"last message\n");
-                unsafe {
-                    std::env::remove_var("EPICS_IOC_LOG_INET");
-                    std::env::remove_var("EPICS_IOC_LOG_PORT");
-                }
-            },
-        );
-    }
-
     /// The exit list runs once per IOC, and a process may run another IOC
-    /// after it, as repics does: each run tears down the clients made
-    /// before it, those of the later IOC too (`logClient.c:482`).
+    /// after it, as repics does: each run destroys the clients made before
+    /// it (`logClient.c:482`), stopping each restart thread and closing its
+    /// socket within C's timeout (`logClient.c:105-166`).
     #[test]
     #[serial(ioc_log)]
-    fn each_exit_run_tears_down_the_clients_made_before_it() {
+    fn each_exit_run_stops_the_clients_made_before_it_and_closes_them() {
         with_a_process_of_its_own(
-            "runtime::log_client::tests::each_exit_run_tears_down_the_clients_made_before_it",
+            "runtime::log_client::tests::each_exit_run_stops_the_clients_made_before_it_and_closes_them",
             || {
-                for line in [&b"first ioc\n"[..], b"second ioc\n"] {
+                for _ioc in 0..2 {
                     let server = TcpListener::bind("127.0.0.1:0").expect("log server");
                     let client = LogClient::create(server.local_addr().expect("addr"))
                         .expect("the client must start");
                     let mut peer = accept_within(&server, fact_budget::FACT_BUDGET);
-                    client.send(line);
+                    let began = Instant::now();
                     crate::runtime::exit::call_at_exits();
+                    assert!(began.elapsed() < SHUTDOWN_TIMEOUT);
+                    let state = lock(&client.state);
+                    assert_eq!(state.lifecycle, Lifecycle::Stopped);
+                    assert!(state.conn.is_none());
+                    drop(state);
                     peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
                         .expect("read timeout");
                     let mut got = Vec::new();
                     peer.read_to_end(&mut got)
                         .expect("the client must have closed at exit");
-                    assert_eq!(got, line);
+                    assert!(got.is_empty());
                 }
             },
         );
@@ -1264,6 +1182,7 @@ mod tests {
                     }
                     crate::runtime::log::errlog_printf(line);
                     crate::runtime::log::errlog_flush();
+                    ioc_log_flush();
                     crate::runtime::exit::call_at_exits();
                     peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
                         .expect("read timeout");
@@ -1276,35 +1195,6 @@ mod tests {
                     std::env::remove_var("EPICS_IOC_LOG_INET");
                     std::env::remove_var("EPICS_IOC_LOG_PORT");
                 }
-            },
-        );
-    }
-
-    /// A callback that runs before the client's teardown and takes longer
-    /// than [`EXIT_DEADLINE`], here a stalled client's own teardown, leaves
-    /// the teardown its whole deadline: the line sent after it still goes
-    /// out in the last pass.
-    #[cfg(all(unix, not(target_os = "rtems")))]
-    #[test]
-    #[serial(ioc_log)]
-    fn a_slow_exit_callback_leaves_the_teardown_its_deadline() {
-        with_a_process_of_its_own(
-            "runtime::log_client::tests::a_slow_exit_callback_leaves_the_teardown_its_deadline",
-            || {
-                let server = TcpListener::bind("127.0.0.1:0").expect("log server");
-                let client = LogClient::create(server.local_addr().expect("addr"))
-                    .expect("the client must start");
-                let mut peer = accept_within(&server, fact_budget::FACT_BUDGET);
-                let late = Arc::clone(&client);
-                crate::runtime::exit::at_exit("late", move || late.send(b"late\n"));
-                let (_slow, _held) = stalled_client();
-                crate::runtime::exit::call_at_exits();
-                peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
-                    .expect("read timeout");
-                let mut got = Vec::new();
-                peer.read_to_end(&mut got)
-                    .expect("the client must have closed at exit");
-                assert_eq!(got, b"late\n");
             },
         );
     }
@@ -1480,8 +1370,9 @@ mod tests {
         accept_within(&server, fact_budget::FACT_BUDGET)
     }
 
-    /// An exit run from an errlog listener, on the errlog worker, tears
-    /// iocLog's client down without waiting for that worker's next pass.
+    /// An exit run from an errlog listener, on the errlog worker, removes
+    /// iocLog's listener from inside that worker's own pass and destroys the
+    /// client.
     #[cfg(all(unix, not(target_os = "rtems")))]
     #[test]
     #[serial(ioc_log)]
@@ -1507,54 +1398,6 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).contains("TORN"),
             "{}",
             String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    /// A listener that never returns holds the teardown's errlog drain only
-    /// until the teardown's deadline.
-    #[cfg(all(unix, not(target_os = "rtems")))]
-    #[test]
-    #[serial(ioc_log)]
-    fn a_stuck_errlog_listener_holds_the_teardown_for_its_deadline_only() {
-        const TEST: &str = "runtime::log_client::tests::a_stuck_errlog_listener_holds_the_teardown_for_its_deadline_only";
-        let Some(child) = exiting_child(TEST, &[]) else {
-            let _peer = ioc_log_to_a_server();
-            let entered = Arc::new(AtomicBool::new(false));
-            let flag = Arc::clone(&entered);
-            crate::runtime::log::errlog_add_listener(move |m| {
-                if m.contains("hold") {
-                    flag.store(true, Ordering::SeqCst);
-                    loop {
-                        std::thread::park();
-                    }
-                }
-            });
-            crate::runtime::log::errlog_printf("hold\n");
-            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-            while !entered.load(Ordering::SeqCst) {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the listener never ran"
-                );
-                std::thread::yield_now();
-            }
-            let began = std::time::Instant::now();
-            crate::runtime::exit::call_at_exits();
-            println!("TORN {}", began.elapsed().as_millis());
-            // SAFETY: ends the child with its errlog worker held.
-            unsafe { libc::_exit(0) };
-        };
-        let out = exit_of(child);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let took = stdout
-            .lines()
-            .find_map(|l| l.strip_prefix("TORN "))
-            .and_then(|ms| ms.parse::<u64>().ok())
-            .map(Duration::from_millis)
-            .unwrap_or_else(|| panic!("{stdout}{}", String::from_utf8_lossy(&out.stderr)));
-        assert!(
-            took < EXIT_DEADLINE + EXIT_DEADLINE / 2,
-            "the exit run took {took:?}"
         );
     }
 
@@ -1597,8 +1440,7 @@ mod tests {
 
     /// A process whose stderr is gone, as under a closed pipe: C's `fprintf`
     /// diagnostics fail quietly, so the client still connects, sends, and is
-    /// torn down by the process's `atexit` without a panic, which there
-    /// would abort the process.
+    /// destroyed by `epicsExit` without a panic.
     #[cfg(all(unix, not(target_os = "rtems")))]
     #[test]
     #[serial(ioc_log)]
@@ -1620,7 +1462,7 @@ mod tests {
                 std::thread::yield_now();
             }
             client.send(b"last put\n");
-            std::process::exit(0);
+            crate::runtime::exit::exit(0);
         };
         drop(child.stderr.take());
         go(&mut child);
@@ -1632,176 +1474,6 @@ mod tests {
         let out = exit_of(child);
         assert!(out.status.success(), "the child ended {:?}", out.status);
         read.expect("the client must close as the process ends");
-        assert_eq!(got, b"last put\n");
-    }
-
-    /// An IOC whose `main` returns runs no `epicsExit` list, only the
-    /// process's `atexit`: the line it sent last must still reach the server.
-    #[cfg(all(unix, not(target_os = "rtems")))]
-    #[test]
-    #[serial(ioc_log)]
-    fn a_line_sent_as_the_process_returns_reaches_the_server() {
-        const TEST: &str =
-            "runtime::log_client::tests::a_line_sent_as_the_process_returns_reaches_the_server";
-        const SERVER: &str = "EPICS_RS_LOG_CLIENT_TEST_SERVER";
-        let server = TcpListener::bind("127.0.0.1:0").expect("log server");
-        let addr = server.local_addr().expect("addr");
-        let Some(mut child) = exiting_child(TEST, &[(SERVER, addr.to_string())]) else {
-            let addr = std::env::var(SERVER)
-                .expect("server")
-                .parse()
-                .expect("addr");
-            let client = LogClient::create(addr).expect("the client must start");
-            wait_for_go();
-            client.send(b"last put\n");
-            std::process::exit(0);
-        };
-        let mut peer = accept_within(&server, fact_budget::FACT_BUDGET);
-        go(&mut child);
-        peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
-            .expect("read timeout");
-        let mut got = Vec::new();
-        let read = peer.read_to_end(&mut got);
-        let out = exit_of(child);
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        read.expect("the client must close as the process ends");
-        assert_eq!(got, b"last put\n");
-    }
-
-    /// errlog's queue drains from the process's `atexit` as well, so the
-    /// log client must take its last lines before it closes.
-    #[cfg(all(unix, not(target_os = "rtems")))]
-    #[test]
-    #[serial(ioc_log)]
-    fn an_errlog_line_queued_as_the_process_returns_reaches_the_server() {
-        const TEST: &str = "runtime::log_client::tests::an_errlog_line_queued_as_the_process_returns_reaches_the_server";
-        let server = TcpListener::bind("127.0.0.1:0").expect("log server");
-        let port = server.local_addr().expect("addr").port();
-        let env = [
-            ("EPICS_IOC_LOG_INET", "127.0.0.1".to_string()),
-            ("EPICS_IOC_LOG_PORT", port.to_string()),
-        ];
-        let Some(mut child) = exiting_child(TEST, &env) else {
-            set_ioc_log_disable(false);
-            ioc_log_init().expect("the client must start");
-            wait_for_go();
-            crate::runtime::log::errlog_printf("last message\n");
-            std::process::exit(0);
-        };
-        let mut peer = accept_within(&server, fact_budget::FACT_BUDGET);
-        go(&mut child);
-        peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
-            .expect("read timeout");
-        let mut got = Vec::new();
-        let read = peer.read_to_end(&mut got);
-        let out = exit_of(child);
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        read.expect("the client must close as the process ends");
-        assert_eq!(got, b"last message\n");
-    }
-
-    /// Two servers that stop reading, with socket buffers too small for one
-    /// full client buffer, so each client's last write blocks: the exit,
-    /// ended by `end`, still finishes within one deadline per client, as C's
-    /// teardowns run one after another, and reports each client as C does.
-    #[cfg(all(unix, not(target_os = "rtems")))]
-    fn stalled_servers_hold_the_exit_for_a_deadline_each(test: &str, end: fn() -> !) {
-        use std::io::BufRead as _;
-        use std::os::fd::AsRawFd as _;
-        let Some(child) = exiting_child(test, &[]) else {
-            let mut held = Vec::new();
-            let mut pumped = Vec::new();
-            for _ in 0..2 {
-                let server = TcpListener::bind("127.0.0.1:0").expect("log server");
-                smallest(server.as_raw_fd(), libc::SO_RCVBUF);
-                let client = LogClient::create(server.local_addr().expect("addr"))
-                    .expect("the client must start");
-                let peer = accept_within(&server, fact_budget::FACT_BUDGET);
-                let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-                let fd = loop {
-                    if let Some(conn) = client.state.lock().unwrap().conn.as_ref() {
-                        break conn.sock.as_raw_fd();
-                    }
-                    assert!(std::time::Instant::now() < deadline, "never connected");
-                    std::thread::yield_now();
-                };
-                smallest(fd, libc::SO_SNDBUF);
-                let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let count = Arc::clone(&sent);
-                std::thread::spawn(move || {
-                    let mut line = vec![b'x'; 1023];
-                    line.push(b'\n');
-                    loop {
-                        client.send(&line);
-                        count.fetch_add(line.len(), Ordering::Relaxed);
-                    }
-                });
-                held.push(peer);
-                pumped.push(sent);
-            }
-            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-            while pumped
-                .iter()
-                .any(|sent| sent.load(Ordering::Relaxed) < MSG_BUF_SIZE)
-            {
-                assert!(std::time::Instant::now() < deadline, "buffers never filled");
-                std::thread::yield_now();
-            }
-            println!("EXITING");
-            end();
-        };
-        let mut child = child;
-        let mut stdout = std::io::BufReader::new(child.stdout.take().expect("stdout"));
-        let mut line = String::new();
-        while line.trim_end() != "EXITING" {
-            line.clear();
-            assert!(
-                stdout.read_line(&mut line).expect("child stdout") > 0,
-                "the child ended before it exited"
-            );
-        }
-        let began = std::time::Instant::now();
-        let out = exit_of(child);
-        let took = began.elapsed();
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{stderr}");
-        assert!(
-            took < 2 * EXIT_DEADLINE + EXIT_DEADLINE / 2,
-            "exit took {took:?}, more than {EXIT_DEADLINE:?} a client"
-        );
-        assert_eq!(
-            stderr.matches("- cleanup aborted").count(),
-            2,
-            "C's message, once per client: {stderr}"
-        );
-    }
-
-    #[cfg(all(unix, not(target_os = "rtems")))]
-    #[test]
-    #[serial(ioc_log)]
-    fn stalled_servers_hold_a_returning_process_for_a_deadline_each() {
-        stalled_servers_hold_the_exit_for_a_deadline_each(
-            "runtime::log_client::tests::stalled_servers_hold_a_returning_process_for_a_deadline_each",
-            || std::process::exit(0),
-        );
-    }
-
-    #[cfg(all(unix, not(target_os = "rtems")))]
-    #[test]
-    #[serial(ioc_log)]
-    fn stalled_servers_hold_epics_exit_for_a_deadline_each() {
-        stalled_servers_hold_the_exit_for_a_deadline_each(
-            "runtime::log_client::tests::stalled_servers_hold_epics_exit_for_a_deadline_each",
-            || crate::runtime::exit::exit(0),
-        );
     }
 
     /// C `logClientConnect` (`logClient.c:358-404`): keepalive on, so a dead
@@ -1860,27 +1532,6 @@ mod tests {
         );
     }
 
-    /// Which of iocLog and errlog registers its `atexit` first, so runs last.
-    #[cfg(all(unix, not(target_os = "rtems")))]
-    #[derive(Clone, Copy)]
-    enum FirstAtExit {
-        LogClient,
-        Errlog,
-    }
-
-    /// iocLog's client on `EPICS_IOC_LOG_INET:PORT` as set, its `atexit`
-    /// and errlog's registered in the order `first` names, the console off.
-    #[cfg(all(unix, not(target_os = "rtems")))]
-    fn ioc_log_with_first_at_exit(first: FirstAtExit) -> Arc<LogClient> {
-        if let FirstAtExit::Errlog = first {
-            crate::runtime::log::eltc(false);
-        }
-        set_ioc_log_disable(false);
-        ioc_log_init().expect("the client must start");
-        crate::runtime::log::eltc(false);
-        ioc_log_client().expect("the client")
-    }
-
     /// A child's exit after its `EXITING` line: how long it took, and its
     /// stderr.
     #[cfg(all(unix, not(target_os = "rtems")))]
@@ -1903,102 +1554,36 @@ mod tests {
         (took, stderr)
     }
 
-    /// errlog's listener is blocked on a full buffer that a server which
-    /// stopped reading will never drain, as `main` returns: the exit ends
-    /// within one deadline whichever `atexit` runs first, and reports the
-    /// client as C does.
-    #[cfg(all(unix, not(target_os = "rtems")))]
-    fn a_stalled_server_holds_the_exit_for_one_deadline(test: &str, first: FirstAtExit) {
-        use std::os::fd::AsRawFd as _;
-        let Some(child) = exiting_child(test, &[]) else {
-            let server = TcpListener::bind("127.0.0.1:0").expect("log server");
-            smallest(server.as_raw_fd(), libc::SO_RCVBUF);
-            let port = server.local_addr().expect("addr").port();
-            // SAFETY: this child runs this test alone.
-            unsafe {
-                std::env::set_var("EPICS_IOC_LOG_INET", "127.0.0.1");
-                std::env::set_var("EPICS_IOC_LOG_PORT", port.to_string());
-            }
-            let client = ioc_log_with_first_at_exit(first);
-            let _peer = accept_within(&server, fact_budget::FACT_BUDGET);
-            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-            let fd = loop {
-                if let Some(conn) = client.state.lock().unwrap().conn.as_ref() {
-                    break conn.sock.as_raw_fd();
-                }
-                assert!(std::time::Instant::now() < deadline, "never connected");
-                std::thread::yield_now();
-            };
-            smallest(fd, libc::SO_SNDBUF);
-            std::thread::spawn(|| {
-                let line = format!("{}\n", "x".repeat(200));
-                loop {
-                    crate::runtime::log::errlog_printf(&line);
-                }
-            });
-            loop {
-                let state = client.state.lock().unwrap();
-                if state.msg_buf.len() > MSG_BUF_SIZE / 2
-                    && state.flushes.asked > state.flushes.done
-                {
-                    break;
-                }
-                drop(state);
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the buffer never filled"
-                );
-                std::thread::yield_now();
-            }
-            println!("EXITING");
-            std::process::exit(0);
-        };
-        let (took, stderr) = timed_exit(child);
-        assert!(
-            took < EXIT_DEADLINE + EXIT_DEADLINE / 2,
-            "exit took {took:?}, more than one {EXIT_DEADLINE:?}"
-        );
-        assert_eq!(
-            stderr.matches("- cleanup aborted").count(),
-            1,
-            "C's message, once: {stderr}"
-        );
-    }
-
-    #[cfg(all(unix, not(target_os = "rtems")))]
-    #[test]
-    #[serial(ioc_log)]
-    fn a_stalled_server_holds_the_exit_once_when_errlog_drains_first() {
-        a_stalled_server_holds_the_exit_for_one_deadline(
-            "runtime::log_client::tests::a_stalled_server_holds_the_exit_once_when_errlog_drains_first",
-            FirstAtExit::LogClient,
-        );
-    }
-
-    #[cfg(all(unix, not(target_os = "rtems")))]
-    #[test]
-    #[serial(ioc_log)]
-    fn a_stalled_server_holds_the_exit_once_when_the_log_client_stops_first() {
-        a_stalled_server_holds_the_exit_for_one_deadline(
-            "runtime::log_client::tests::a_stalled_server_holds_the_exit_once_when_the_log_client_stops_first",
-            FirstAtExit::Errlog,
-        );
-    }
-
     /// A server address that drops SYNs (TEST-NET-1, RFC 5737), the
-    /// restart thread's connect under way as `main` returns: the client has
-    /// nothing to flush, so the exit does not wait out the connect and does
-    /// not report a cleanup that did not fail.
+    /// restart thread's connect under way at `epicsExit`: the connect looks
+    /// up between its slices, so the exit does not wait it out and does not
+    /// report a cleanup that did not fail.
     #[cfg(target_os = "linux")]
-    fn a_connect_under_way_does_not_hold_the_exit(test: &str, first: FirstAtExit) {
+    #[test]
+    #[serial(ioc_log)]
+    fn a_connect_under_way_does_not_hold_the_exit() {
+        use crate::runtime::socket::{TcpConnectError, tcp_connect_nonblocking};
+        const TEST: &str = "runtime::log_client::tests::a_connect_under_way_does_not_hold_the_exit";
         const PORT: u16 = 7004;
-        let Some(child) = exiting_child(test, &[]) else {
+        // A host with no route to TEST-NET fails the connect at once.
+        let remote = SocketAddr::from(([192, 0, 2, 1], PORT));
+        if let Err(TcpConnectError::Connect(e)) = tcp_connect_nonblocking(remote)
+            && matches!(
+                e.kind(),
+                std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable
+            )
+        {
+            eprintln!("skipped: no connect to {remote} can be under way: {e}");
+            return;
+        }
+        let Some(child) = exiting_child(TEST, &[]) else {
             // SAFETY: this child runs this test alone.
             unsafe {
                 std::env::set_var("EPICS_IOC_LOG_INET", "192.0.2.1");
                 std::env::set_var("EPICS_IOC_LOG_PORT", PORT.to_string());
             }
-            ioc_log_with_first_at_exit(first);
+            set_ioc_log_disable(false);
+            ioc_log_init().expect("the client must start");
             // `/proc/net/tcp` gives the remote as little-endian hex, and
             // state 02 is SYN_SENT.
             let remote = format!("010200C0:{PORT:04X}");
@@ -2017,36 +1602,15 @@ mod tests {
                 );
                 std::thread::yield_now();
             }
-            crate::runtime::log::errlog_printf("last message\n");
             println!("EXITING");
-            std::process::exit(0);
+            crate::runtime::exit::exit(0);
         };
         let (took, stderr) = timed_exit(child);
         assert!(
-            took < EXIT_DEADLINE / 2,
+            took < SHUTDOWN_TIMEOUT / 10,
             "exit took {took:?} behind a connect"
         );
         assert!(!stderr.contains("cleanup aborted"), "{stderr}");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[serial(ioc_log)]
-    fn a_connect_under_way_does_not_hold_the_exit_when_errlog_drains_first() {
-        a_connect_under_way_does_not_hold_the_exit(
-            "runtime::log_client::tests::a_connect_under_way_does_not_hold_the_exit_when_errlog_drains_first",
-            FirstAtExit::LogClient,
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[serial(ioc_log)]
-    fn a_connect_under_way_does_not_hold_the_exit_when_the_log_client_stops_first() {
-        a_connect_under_way_does_not_hold_the_exit(
-            "runtime::log_client::tests::a_connect_under_way_does_not_hold_the_exit_when_the_log_client_stops_first",
-            FirstAtExit::Errlog,
-        );
     }
 
     /// C `logClientConnect` (`logClient.c:340-352`) reports a failed connect

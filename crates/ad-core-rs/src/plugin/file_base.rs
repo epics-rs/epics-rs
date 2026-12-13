@@ -481,6 +481,15 @@ pub enum FrameStatus<'a> {
     Failed(&'a ADError),
 }
 
+/// What brings a frame to the base: C counts a Stream frame in
+/// processCallbacks (NDPluginFile.cpp:775-779), not in the writeFileBase a
+/// WriteFile runs (:812-813).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameFrom {
+    Callback,
+    WriteFile,
+}
+
 /// File path/name management and capture buffering for file plugins.
 ///
 /// Paths, names and the template are the bytes C's `char *` holds, as the
@@ -834,7 +843,30 @@ impl NDPluginFileBase {
         array: Arc<NDArray>,
         handed_on: &mut dyn FnMut(&Arc<NDArray>),
     ) -> (ADResult<()>, Deleted) {
-        let result = Self::process_array_inner(lock, array, handed_on);
+        Self::status(Self::process_array_inner(
+            lock,
+            array,
+            handed_on,
+            FrameFrom::Callback,
+        ))
+    }
+
+    /// [`process_array_status_io`](Self::process_array_status_io) for the
+    /// frame a Stream WriteFile writes.
+    pub(crate) fn write_file_status_io(
+        lock: &mut impl FileIo,
+        array: Arc<NDArray>,
+        handed_on: &mut dyn FnMut(&Arc<NDArray>),
+    ) -> (ADResult<()>, Deleted) {
+        Self::status(Self::process_array_inner(
+            lock,
+            array,
+            handed_on,
+            FrameFrom::WriteFile,
+        ))
+    }
+
+    fn status(result: ADResult<Deleted>) -> (ADResult<()>, Deleted) {
         match result {
             Ok(deleted) => (Ok(()), deleted),
             Err(e) => (Err(e), Err(None)),
@@ -845,6 +877,7 @@ impl NDPluginFileBase {
         lock: &mut impl FileIo,
         array: Arc<NDArray>,
         handed_on: &mut dyn FnMut(&Arc<NDArray>),
+        from: FrameFrom,
     ) -> ADResult<Deleted> {
         let base = lock.base();
         let num_capture = base.num_capture;
@@ -887,9 +920,7 @@ impl NDPluginFileBase {
                 Self::write_own_file(lock, mode, &array, handed_on)?;
                 let base = lock.base();
                 let deleted = base.delete_driver_file(&array);
-                if base.capture_id == capture {
-                    base.num_captured += 1;
-                }
+                base.count_streamed(capture, from);
                 Ok(deleted)
             }
             NDFileMode::Stream => {
@@ -936,9 +967,7 @@ impl NDPluginFileBase {
                 // C counts the frame only if writeFileBase's status is clean
                 // (NDPluginFile.cpp:775-777), so a driver file it cannot delete
                 // leaves a written frame uncounted; not copied.
-                if current {
-                    base.num_captured += 1;
-                }
+                base.count_streamed(capture, from);
                 Ok(deleted)
             }
         }
@@ -1265,6 +1294,14 @@ impl NDPluginFileBase {
 
     pub fn num_captured(&self) -> usize {
         self.num_captured
+    }
+
+    /// Count a Stream frame written under `capture`, unless a capture has
+    /// started since or a WriteFile wrote it.
+    fn count_streamed(&mut self, capture: u64, from: FrameFrom) {
+        if from == FrameFrom::Callback && self.capture_id == capture {
+            self.num_captured += 1;
+        }
     }
 
     /// C opens a Single or Capture file, or one to read, through the writer

@@ -1225,7 +1225,7 @@ fn act_int32<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
             }
             NDFileMode::Stream => {
                 c.record(write_ok(c.params));
-                NDPluginFileBase::process_array_status_io(&mut PortIo::new(port), array, &mut |a| {
+                NDPluginFileBase::write_file_status_io(&mut PortIo::new(port), array, &mut |a| {
                     post.hand_on(a)
                 })
             }
@@ -3224,6 +3224,30 @@ mod tests {
         let out = c.write_int32(capture, 0, WriteVerdict::Accept(0), &mut ());
         assert!(matches!(out.verdict, WriteVerdict::Accept(0)));
         assert_eq!(message(&c, &out).as_deref(), Some("Lazy Open..."));
+    }
+
+    /// C counts a Stream frame in processCallbacks (NDPluginFile.cpp:775-
+    /// 779), not in writeFileBase, so a WriteFile into a running stream is
+    /// written but not counted, and the stream still ends on its NumCapture
+    /// callback frames.
+    #[test]
+    fn a_write_file_into_a_stream_is_not_counted() {
+        let mut c = write_port(0, NDFileMode::Stream as i32);
+        let nc = c.params.num_captured.unwrap();
+        c.latest_array = Some(Arc::new(array(0)));
+        c.file_base.set_num_capture(3);
+        capture_on(&mut c);
+        c.process_array(&Arc::new(array(1)), &mut ());
+        let out = write_file(&mut c);
+        assert!(matches!(out.verdict, WriteVerdict::Accept(0)));
+        assert_eq!(c.writer.lock().writes, 2);
+        assert_eq!(c.file_base.num_captured(), 1);
+        assert_eq!(side_int(&out, nc), Some(1));
+        c.process_array(&Arc::new(array(2)), &mut ());
+        assert!(c.capture_active, "two callback frames of three");
+        c.process_array(&Arc::new(array(3)), &mut ());
+        assert!(!c.capture_active);
+        assert_eq!(c.writer.lock().writes, 4);
     }
 
     /// A Single write refused beside an open stream sets nothing first, so

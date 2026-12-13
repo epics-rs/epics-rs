@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use alloc_count::{Counts, thread};
 use asyn_rs::param::{ParamType, ParamValue};
 use asyn_rs::port::{InterfaceMask, PortDriver, PortDriverBase, PortFlags};
+use asyn_rs::port_handle::CallbacksGate;
 use asyn_rs::request::{ParamSetValue, SectionScope};
 use asyn_rs::runtime::{RuntimeConfig, create_port_runtime_unclaimed};
 use epics_libcom_rs::runtime::interrupt_accept::InterruptGate;
@@ -181,6 +182,85 @@ fn a_backlog_of_sections_allocates_nothing_once_one_came_back() {
         allocs[2..].iter().all(|&a| a == 0),
         "backlogs of {DEEP} sections: {allocs:?}"
     );
+    runtime.shutdown();
+}
+
+/// One section of `sets` sets of `v`, ended at once.
+fn post(gate: &mut CallbacksGate, reason: usize, sets: usize, v: i32) {
+    let mut updates = gate.updates();
+    for _ in 0..sets {
+        updates.push(ParamSetValue::new(reason, 0, ParamValue::Int32(v)));
+    }
+    gate.open(0, None, updates, SectionScope::default())
+        .unwrap()
+        .end()
+        .unwrap();
+}
+
+/// A caller that posts twice a frame — its frame's sets, then one more after
+/// its delivery, as a plugin posts ExecutionTime — and waits for the first
+/// post's callbacks before the next frame has up to three sections the actor
+/// has not run: the trailing post and the next frame's two. Warm-up runs each
+/// section before the next, so the peak first comes with an actor stalled
+/// later; the spares kept for it, each grown to a frame's sets while it
+/// cycled, cover it.
+#[test]
+fn a_two_post_frames_peak_reached_after_warm_up_allocates_nothing() {
+    const FRAME_SETS: usize = 8;
+    const PEAK: usize = 3;
+    let (runtime, reason, posts, stall) = port("enqTwoPosts");
+    let handle = runtime.port_handle();
+    let mut gate = handle.callbacks_gate();
+    gate.keep_spares(PEAK);
+    let post = |g: &mut CallbacksGate, sets: usize, v: i32| post(g, reason, sets, v);
+    for i in 1..=N {
+        post(&mut gate, FRAME_SETS, i);
+        handle.read_int32_blocking(reason, 0).unwrap();
+        post(&mut gate, 1, i);
+        handle.read_int32_blocking(reason, 0).unwrap();
+    }
+
+    let stalled = stall.lock().unwrap();
+    let before = posts.load(Ordering::SeqCst);
+    let g = &mut gate;
+    let ((), Counts { allocs, .. }) = thread::counted(move || {
+        post(g, FRAME_SETS, -1);
+        // The actor has stored the frame's sets and stalls in its callbacks.
+        while posts.load(Ordering::SeqCst) == before {
+            std::thread::yield_now();
+        }
+        post(g, 1, -2);
+        post(g, FRAME_SETS, -3);
+        post(g, 1, -4);
+    });
+    drop(stalled);
+    assert_eq!(handle.read_int32_blocking(reason, 0).unwrap(), -4);
+    assert_eq!(allocs, 0, "the peak of {PEAK} after {N} warm-up frames");
+    runtime.shutdown();
+}
+
+/// Four spares taken in turn by frames of a long and a short post: two only
+/// ever carry the short one, until an odd post — a QueueFree post between
+/// frames — moves the long one onto one of them. Grown when taken, it fits.
+#[test]
+fn a_spare_that_carried_only_short_posts_fits_a_long_one() {
+    const FRAME_SETS: usize = 8;
+    let (runtime, reason, _, _) = port("enqShortSpare");
+    let handle = runtime.port_handle();
+    let mut gate = handle.callbacks_gate();
+    gate.keep_spares(4);
+    for i in 1..=N {
+        for sets in [FRAME_SETS, 1] {
+            post(&mut gate, reason, sets, i);
+            handle.read_int32_blocking(reason, 0).unwrap();
+        }
+    }
+    let ((), Counts { allocs: odd, .. }) = thread::counted(|| post(&mut gate, reason, 1, -1));
+    handle.read_int32_blocking(reason, 0).unwrap();
+    let ((), Counts { allocs: long, .. }) =
+        thread::counted(|| post(&mut gate, reason, FRAME_SETS, -2));
+    assert_eq!(handle.read_int32_blocking(reason, 0).unwrap(), -2);
+    assert_eq!(odd + long, 0);
     runtime.shutdown();
 }
 

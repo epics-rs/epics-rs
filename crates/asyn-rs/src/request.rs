@@ -2138,10 +2138,20 @@ pub struct Sections {
     /// The lists whose callbacks the actor holds.
     held: Mutex<Vec<i32>>,
     /// The `updates` of sections the actor has run, cleared, for the
-    /// caller's next ones. Every one is kept, so the list holds as many as
-    /// the actor has ever trailed by and a backlog that deep again allocates
-    /// none.
-    spare: Mutex<Vec<Vec<ParamSetValue>>>,
+    /// caller's next ones.
+    spare: Mutex<Spares>,
+}
+
+/// Every spare is kept, so the list holds as many as the actor has ever
+/// trailed by, or as the caller asked for, and a backlog that deep again
+/// allocates none. They are taken in the order they came back, so each one
+/// carries sections in turn, and each is grown to the most sets a section
+/// has carried when taken: none is first grown when the caller's pattern
+/// first leans on it.
+#[derive(Debug, Default)]
+struct Spares {
+    list: std::collections::VecDeque<Vec<ParamSetValue>>,
+    sets: usize,
 }
 
 impl Sections {
@@ -2179,12 +2189,27 @@ impl Sections {
     /// The caller: an empty `updates` for its next section, one the actor
     /// handed back when there is one.
     pub(crate) fn updates(&self) -> Vec<ParamSetValue> {
-        self.spare.lock().pop().unwrap_or_default()
+        let mut spares = self.spare.lock();
+        let mut updates = spares.list.pop_front().unwrap_or_default();
+        updates.reserve(spares.sets);
+        updates
+    }
+
+    /// The caller: spares until there are `n` in all, before its sections
+    /// start.
+    pub(crate) fn keep(&self, n: usize) {
+        let mut spares = self.spare.lock();
+        let more = n.saturating_sub(spares.list.len());
+        spares
+            .list
+            .extend(std::iter::repeat_with(Vec::new).take(more));
     }
 
     fn give_back(&self, mut updates: Vec<ParamSetValue>) {
+        let mut spares = self.spare.lock();
+        spares.sets = spares.sets.max(updates.len());
         updates.clear();
-        self.spare.lock().push(updates);
+        spares.list.push_back(updates);
     }
 }
 

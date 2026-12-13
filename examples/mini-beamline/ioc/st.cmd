@@ -7,7 +7,8 @@ epicsEnvSet("BEAM_PERIOD",    "4.0")
 epicsEnvSet("BEAM_UPDATE_MS", "100")
 
 # ===== Simulated Motors =====
-# simMotorCreate(port, lowLimit, highLimit, pollMs), limits in steps
+# simMotorCreate(port, lowLimit, highLimit, [pollMs], [start]), limits and
+# start in steps
 simMotorCreate("ph_mtr", -100000, 100000, 100)
 simMotorCreate("edge_mtr", -100000, 100000, 100)
 simMotorCreate("slit_mtr", -100000, 100000, 100)
@@ -20,9 +21,12 @@ simMotorCreate("dot_mtry", -500000, 500000, 100)
 # narrower simulated range the motor slams into the simulator's limit switch
 # mid-move and kohzuCtl aborts the whole move and drops to Manual mode
 # ("Z Motor hit a limit switch!").
-simMotorCreate("dcm_theta", -10000, 90000, 100)
-simMotorCreate("dcm_y", -250000, 250000, 100)
-simMotorCreate("dcm_z", -250000, 250000, 100)
+# kohzuCtl holds its init on a theta, Y or Z readback of 0, so the axes start
+# at theta 15 deg and the Y = -yOffset/cos(theta), Z = yOffset/sin(theta) of
+# its default geometry at yOffset 17.5 (MRES 0.001).
+simMotorCreate("dcm_theta", -10000, 90000, 100, 15000)
+simMotorCreate("dcm_y", -250000, 250000, 100, -18117)
+simMotorCreate("dcm_z", -250000, 250000, 100, 67615)
 
 # ===== Simulated HSC-1 Slit Controller =====
 simHscCreate("HSC1", 100)

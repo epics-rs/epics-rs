@@ -6,14 +6,15 @@
 //! buffer, the output delivery, the param posts — runs on one data loop
 //! per plugin, which owns that state alone where C takes the port lock.
 
-// RTEMS-EXEC-MODEL-ALLOW(14): checked, not waived — all 14 ran and passed
+// RTEMS-EXEC-MODEL-ALLOW(15): checked, not waived — all 15 ran and passed
 // on the exec backend (measured on this tree:
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p ad-core-rs
-// --all-features`, 578/578). ad-core-rs became a census subject when its
+// --all-features`, 737/737). ad-core-rs became a census subject when its
 // `build.rs` began deriving `tokio_backend`; nothing here builds a CA
 // server, and the reactor these obtain comes from `#[tokio::test]`
-// itself or, in `std_array_posts`, a current-thread runtime the test
-// builds, neither of which the backend removes.
+// itself or, in `std_array_posts` and `a_write_storm_starves_no_frame`, a
+// current-thread runtime the test builds, neither of which the backend
+// removes.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

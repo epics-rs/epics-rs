@@ -726,7 +726,9 @@ pub fn ioc_log_prefix(prefix: &str) {
     let refused = match current.as_deref() {
         Some(existing) => (existing != prefix).then(|| existing.to_string()),
         None => {
-            *current = Some(Arc::from(prefix));
+            if !prefix.is_empty() {
+                *current = Some(Arc::from(prefix));
+            }
             None
         }
     };
@@ -1137,6 +1139,19 @@ mod tests {
     }
 
     /// A child of the test binary that runs `test` alone and ends by
+    /// C keeps a prefix only when it has characters (`logClient.c:568-575`),
+    /// so `iocLogPrefix ""` leaves the prefix unset for a later one.
+    #[test]
+    #[serial(ioc_log)]
+    fn an_empty_prefix_is_not_kept() {
+        *PREFIX.lock().expect("prefix") = None;
+        ioc_log_prefix("");
+        assert_eq!(ioc_log_prefix_get(), None);
+        ioc_log_prefix("fac=SR ");
+        assert_eq!(ioc_log_prefix_get().as_deref(), Some("fac=SR "));
+        *PREFIX.lock().expect("prefix") = None;
+    }
+
     /// `std::process::exit`, as an IOC whose `main` returns ends: the
     /// process's `atexit` handlers run and no `epicsExit` list does. `None`
     /// in that child; in the parent, the child with its stdio piped.

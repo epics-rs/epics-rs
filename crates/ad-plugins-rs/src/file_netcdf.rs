@@ -65,6 +65,90 @@ unsafe impl rust_hdf5::types::H5Type for NcChar {
     }
 }
 
+/// The text attributes C writes per NDAttribute, `Attr_<name>_<suffix>`
+/// (NDFileNetCDF.cpp:263-280).
+const ATTR_TEXT_SUFFIXES: [&str; 4] = ["DataType", "Description", "Source", "SourceType"];
+
+/// C's ERR line for what libnetcdf refuses while C defines the file
+/// (NDFileNetCDF.cpp:26-29).
+fn define_refused(error: &str, what: &str) -> ADError {
+    ADError::Reported {
+        lines: vec![format!("NDFileNetCDF:openFile error={error}\n")],
+        message: format!("{error}: {what}"),
+    }
+}
+
+/// C defines each frame axis as a dimension (:123-127), and netcdf-c takes a
+/// size of 0 as NC_UNLIMITED, which a classic file holds once and first: a
+/// second fails `nc_def_dim`, and a lone one behind numArrays the
+/// `array_data` define (:202-204). Here that is before the file is made.
+fn check_dims(array: &NDArray, multiple: bool) -> ADResult<()> {
+    let empty = array.dims.iter().filter(|d| d.size == 0).count();
+    let error = match (empty, multiple) {
+        (0, _) => return Ok(()),
+        (1, false) => "NetCDF: NC_UNLIMITED in the wrong index",
+        _ => "NetCDF: NC_UNLIMITED size already in use",
+    };
+    Err(define_refused(error, "a frame axis of size 0"))
+}
+
+/// netcdf-c's NC_check_name (dstring.c:167-220): the error text of a name
+/// `nc_put_att_text` or `nc_def_var` refuses, if it does.
+fn nc_name_error(name: &[u8]) -> Option<&'static str> {
+    const BAD: &str = "NetCDF: Name contains illegal characters";
+    const NC_MAX_NAME: usize = 256;
+    let Ok(name) = std::str::from_utf8(name) else {
+        return Some(BAD);
+    };
+    let mut chars = name.char_indices();
+    let Some((_, first)) = chars.next() else {
+        return Some(BAD);
+    };
+    if name.contains('/') || first.is_ascii() && !(first.is_ascii_alphanumeric() || first == '_') {
+        return Some(BAD);
+    }
+    for (at, c) in chars {
+        if c.is_ascii_control() {
+            return Some(BAD);
+        }
+        if at + c.len_utf8() > NC_MAX_NAME {
+            return Some("NetCDF: NC_MAX_NAME exceeded");
+        }
+    }
+    name.ends_with(' ').then_some(BAD)
+}
+
+/// C fails its open on the first name libnetcdf refuses, in its order: per
+/// attribute, its text attributes, then its variable (:212-326), each cut to
+/// 255 bytes in its buffer (:55), so C never meets NC_MAX_NAME. Here that is
+/// before the file is made, where C leaves a partial file. The cut, which
+/// makes two names that agree that far collide, is not copied: a whole name
+/// libnetcdf would refuse is refused after C's checks.
+fn check_attr_names(attrs: &FileAttributes) -> ADResult<()> {
+    let names: Vec<String> = attrs
+        .iter()
+        .flat_map(|attr| {
+            ATTR_TEXT_SUFFIXES
+                .iter()
+                .map(move |suffix| format!("Attr_{}_{suffix}", attr.name))
+                .chain([format!("Attr_{}", attr.name)])
+        })
+        .collect();
+    let as_c_forms = names.iter().map(|name| {
+        (
+            name,
+            &name.as_bytes()[..name.len().min(ATTR_STRING_SIZE - 1)],
+        )
+    });
+    let whole = names.iter().map(|name| (name, name.as_bytes()));
+    for (name, bytes) in as_c_forms.chain(whole) {
+        if let Some(error) = nc_name_error(bytes) {
+            return Err(define_refused(error, name));
+        }
+    }
+    Ok(())
+}
+
 /// C `nc_put_att_text` of a global attribute: netcdf-c writes a scalar
 /// fixed-length string as long as the text.
 fn put_att_text(file: &H5File, name: &str, text: &str) -> ADResult<()> {
@@ -397,6 +481,8 @@ impl OpenFile {
         let dims = &array.dims;
         let ndims = dims.len();
         let data_type = array.data().data_type();
+        check_dims(array, multiple)?;
+        check_attr_names(attrs)?;
         // netcdf-c numbers dimensions, variables and attributes in creation
         // order, and opens for write only a file that records it.
         let file = H5File::options()
@@ -432,14 +518,15 @@ impl OpenFile {
         }
         // The four text attributes C writes per NDAttribute (:208-310).
         for attr in attrs.iter() {
-            for (suffix, value) in [
-                ("DataType", attr_data_type_string(&attr.value)),
-                ("Description", attr.description.as_str()),
+            let values = [
+                attr_data_type_string(&attr.value),
+                attr.description.as_str(),
                 // C writes `NDAttribute::getSource()` verbatim; never
                 // synthesize it.
-                ("Source", attr.source.source_string()),
-                ("SourceType", attr_source_type_string(&attr.source)),
-            ] {
+                attr.source.source_string(),
+                attr_source_type_string(&attr.source),
+            ];
+            for (suffix, value) in ATTR_TEXT_SUFFIXES.iter().zip(values) {
                 put_att_text(&file, &format!("Attr_{}_{suffix}", attr.name), value)?;
             }
         }
@@ -799,6 +886,105 @@ mod tests {
         );
         assert_eq!(out.publish, ad_core_rs::plugin::runtime::Published::Nothing);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn an_attribute_name_netcdf_refuses_fails_the_open_with_no_file() {
+        let open = |name: &str| -> ADResult<()> {
+            let mut arr = make_u8(&[4], |_| 0);
+            arr.attributes.add(NDAttribute::new_static(
+                name,
+                "",
+                NDAttrSource::Driver,
+                NDAttrValue::Int32(1),
+            ));
+            let path = temp_path("nc_name");
+            let opened = NetcdfWriter::new().open_file(&path, NDFileOpenMode::WRITE, &arr);
+            assert_eq!(path.exists(), opened.is_ok(), "{name}");
+            std::fs::remove_file(&path).ok();
+            opened
+        };
+        let lines = |name: &str| match open(name) {
+            Err(ADError::Reported { lines, .. }) => lines,
+            other => panic!("{name}: {other:?}"),
+        };
+        let bad = ["NDFileNetCDF:openFile error=NetCDF: Name contains illegal characters\n"];
+        assert_eq!(lines("a/b"), bad);
+        // Every name of the attribute is refused; C's first is the DataType.
+        assert!(matches!(
+            open("tab\tin"),
+            Err(ADError::Reported { lines, message })
+                if lines == bad && message.ends_with(": Attr_tab\tin_DataType")
+        ));
+        // Only the variable, `Attr_<name>`, ends in the space.
+        assert_eq!(lines("trailing "), bad);
+        // `Attr_<name>_Description` is 17 bytes longer than the name.
+        assert!(open(&"x".repeat(239)).is_ok());
+        assert_eq!(
+            lines(&"x".repeat(240)),
+            ["NDFileNetCDF:openFile error=NetCDF: NC_MAX_NAME exceeded\n"]
+        );
+        // C passes each text name cut to 255 bytes, then refuses the
+        // variable `Attr_<name>`, 246 bytes ending in the space.
+        assert_eq!(lines(&format!("{} ", "x".repeat(240))), bad);
+        // The cut splits the trailing character.
+        assert_eq!(lines(&format!("{}\u{e9}", "x".repeat(249))), bad);
+        assert!(open("caf\u{e9} \u{e9}").is_ok());
+
+        // C fails on `Attr_a ` before it reaches the second attribute.
+        let mut arr = make_u8(&[4], |_| 0);
+        for name in ["a ".to_owned(), "x".repeat(240)] {
+            arr.attributes.add(NDAttribute::new_static(
+                name,
+                "",
+                NDAttrSource::Driver,
+                NDAttrValue::Int32(1),
+            ));
+        }
+        let path = temp_path("nc_name_order");
+        let opened = NetcdfWriter::new().open_file(&path, NDFileOpenMode::WRITE, &arr);
+        assert!(!path.exists());
+        let Err(ADError::Reported { lines, .. }) = opened else {
+            panic!("{opened:?}");
+        };
+        assert_eq!(lines, bad);
+    }
+
+    /// netcdf-c takes a dimension of size 0 as NC_UNLIMITED.
+    #[test]
+    fn a_frame_axis_of_size_0_fails_the_open_with_no_file() {
+        let open = |sizes: &[usize], mode: NDFileOpenMode, attr: Option<&str>| {
+            let mut arr = make_u8(sizes, |_| 0);
+            if let Some(name) = attr {
+                arr.attributes.add(NDAttribute::new_static(
+                    name,
+                    "",
+                    NDAttrSource::Driver,
+                    NDAttrValue::Int32(1),
+                ));
+            }
+            let path = temp_path("nc_axis0");
+            let opened = NetcdfWriter::new().open_file(&path, mode, &arr);
+            assert!(!path.exists(), "{sizes:?}");
+            match opened {
+                Err(ADError::Reported { lines, .. }) => lines,
+                other => panic!("{sizes:?}: {other:?}"),
+            }
+        };
+        let line = |error: &str| [format!("NDFileNetCDF:openFile error=NetCDF: {error}\n")];
+        let (single, multiple) = (
+            NDFileOpenMode::WRITE,
+            NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+        );
+        let wrong_index = line("NC_UNLIMITED in the wrong index");
+        let in_use = line("NC_UNLIMITED size already in use");
+        for sizes in [&[0, 4][..], &[4, 0], &[0]] {
+            assert_eq!(open(sizes, single, None), wrong_index, "{sizes:?}");
+            assert_eq!(open(sizes, multiple, None), in_use, "{sizes:?}");
+        }
+        assert_eq!(open(&[0, 0], single, None), in_use);
+        // C defines the dimensions before any attribute.
+        assert_eq!(open(&[0, 4], single, Some("a/b")), wrong_index);
     }
 
     fn make_u8(dims: &[usize], fill: impl Fn(usize) -> u8) -> NDArray {

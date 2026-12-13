@@ -812,18 +812,16 @@ impl Drop for AbortOnDrop {
 /// The shadow PV a name's subscription has registered, the only one under the
 /// name it may remove: its task registers and removes each life's PV here,
 /// and its end removes the last one once the task is gone. A PV another
-/// subscription of the name registered stays.
+/// subscription of the name registered stays. Its lock is held across each
+/// registration and removal, so what it holds is what the database holds.
 #[derive(Clone, Default)]
 struct Shadow(Arc<parking_lot::Mutex<Option<Arc<ProcessVariable>>>>);
 
 impl Shadow {
-    async fn register(
-        &self,
-        db: &PvDatabase,
-        pv: ProcessVariable,
-    ) -> CaResult<Arc<ProcessVariable>> {
-        let pv = db.add_simple_pv(pv).await?;
-        *self.0.lock() = Some(pv.clone());
+    fn register(&self, db: &PvDatabase, pv: ProcessVariable) -> CaResult<Arc<ProcessVariable>> {
+        let mut held = self.0.lock();
+        let pv = db.add_simple_pv(pv)?;
+        *held = Some(pv.clone());
         Ok(pv)
     }
 
@@ -832,12 +830,11 @@ impl Shadow {
     }
 
     /// Remove the PV registered here if it is still the name's.
-    async fn withdraw(&self, db: &PvDatabase) {
-        let Some(pv) = self.0.lock().clone() else {
-            return;
-        };
-        db.remove_this_simple_pv(&pv).await;
-        *self.0.lock() = None;
+    fn withdraw(&self, db: &PvDatabase) {
+        let mut held = self.0.lock();
+        if let Some(pv) = held.take() {
+            db.remove_this_simple_pv(&pv);
+        }
     }
 }
 
@@ -1161,9 +1158,11 @@ struct PvTask {
     value: Follower,
     property: Follower,
     log: Follower,
-    /// Every downstream `DBE_LOG` monitor holds the snapshot the shadow
-    /// stores: each took it at its `EVENT_ADD`, from the readying, or from
-    /// the last post that reached it, and no store has passed them by since.
+    /// Every downstream monitor selecting `DBE_LOG`, `DBE_PROPERTY` too or
+    /// not, holds the snapshot the shadow stores: each took it at its
+    /// `EVENT_ADD`, from the readying, or from the last post that reached
+    /// it, and no store or property post has moved them apart since.
+    /// Written only by [`Self::step_log`].
     log_in_step: bool,
     /// The control get the last property event triggered; the property
     /// monitor is not read again until it ends.
@@ -1397,7 +1396,7 @@ impl PvTask {
             return;
         }
         self.entry.write().await.death();
-        self.shadow.withdraw(&self.db).await;
+        self.shadow.withdraw(&self.db);
         self.retired = self.life.die();
         for monitor in Monitor::ALL {
             self.follower(monitor).end_life();
@@ -1589,7 +1588,7 @@ impl PvTask {
                 match monitor {
                     Monitor::Value => {}
                     Monitor::Property => self.refresh = None,
-                    Monitor::Log => self.log_in_step = true,
+                    Monitor::Log => self.step_log(self.log_in_step),
                 }
                 continue;
             }
@@ -1657,18 +1656,28 @@ impl PvTask {
         let stored = pv.snapshot();
         let unmoved = snapshot.value == stored.value && snapshot.timestamp == stored.timestamp;
         pv.set_snapshot_as(snapshot, post);
-        self.log_in_step = post.contains(EventMask::LOG)
-            || (self.log_in_step && unmoved)
-            || self
-                .wants
-                .as_ref()
-                .is_none_or(|wants| wants.open().log == 0);
+        self.step_log(post.contains(EventMask::LOG) || (self.log_in_step && unmoved));
     }
 
     /// Ready the life's PV with `snapshot`, which every monitor takes.
     fn make_ready(&mut self, pv: &ProcessVariable, snapshot: Snapshot) {
         pv.make_ready(snapshot, &self.reactor);
-        self.log_in_step = true;
+        self.step_log(true);
+    }
+
+    /// Set [`Self::log_in_step`] to whether the monitors a post reached or
+    /// passed by hold the stored snapshot, or to true with none open that a
+    /// `DBE_LOG` post reaches.
+    fn step_log(&mut self, in_step: bool) {
+        self.log_in_step = in_step || self.open().log_selecting() == 0;
+    }
+
+    /// What downstream clients have open on the PV, as far as the task
+    /// follows it.
+    fn open(&self) -> Open {
+        self.wants
+            .as_ref()
+            .map_or_else(Open::default, |wants| wants.open())
     }
 
     /// C `logEventCB` (gatePv.cc:1467-1530): a `DBE_LOG` event is stored as
@@ -1764,10 +1773,19 @@ impl PvTask {
                     self.offer(meta, true)
                 };
                 if let Some(meta) = meta {
-                    match self.life.shadow() {
+                    match self.life.shadow().cloned() {
                         Some(pv) => {
+                            // The post moves the `DBE_LOG | DBE_PROPERTY`
+                            // monitors to the control snapshot, whose time
+                            // is undefined, while the store keeps its own.
+                            let stored = pv.snapshot();
+                            let held =
+                                meta.value == stored.value && meta.timestamp == stored.timestamp;
                             pv.set_metadata(ctrl_metadata(&meta));
                             pv.post_property(meta).await;
+                            self.step_log(
+                                self.log_in_step && (held || self.open().log_property == 0),
+                            );
                         }
                         None => tracing::debug!(
                             pv = %self.name,
@@ -1809,7 +1827,7 @@ impl PvTask {
     }
 
     async fn register(&mut self, replacement: ProcessVariable) -> Option<Arc<ProcessVariable>> {
-        let pv = match self.shadow.register(&self.db, replacement).await {
+        let pv = match self.shadow.register(&self.db, replacement) {
             Ok(pv) => pv,
             Err(e) => {
                 tracing::debug!(
@@ -2059,7 +2077,7 @@ impl Slots {
             };
             #[cfg(test)]
             pause(&slots.end_gate).await;
-            shadow.withdraw(&slots.db).await;
+            shadow.withdraw(&slots.db);
             drop(turn);
         })
     }
@@ -2651,7 +2669,7 @@ impl UpstreamManager {
 
         // A PV a non-gateway record or alias holds the name with is a
         // collision surfacing as `Err`: only its holder removes it.
-        let pv = match turn.shadow.register(&self.shadow_db, pv).await {
+        let pv = match turn.shadow.register(&self.shadow_db, pv) {
             Ok(pv) => pv,
             Err(e) => {
                 return Err(BridgeError::PutRejected(format!(
@@ -6245,7 +6263,6 @@ ASG(NewGroup) {
                 epics_base_rs::server::pv::ProcessVariable::new(name, EpicsValue::Double(0.0))
                     .pending(),
             )
-            .await
             .expect("registered");
         let mut task = played_task(
             std::sync::Weak::new(),
@@ -6296,7 +6313,7 @@ ASG(NewGroup) {
         let name = "OWN:held";
         let db = Arc::new(PvDatabase::new());
         let fresh = || ProcessVariable::new(name, EpicsValue::Double(0.0));
-        let pv = db.add_simple_pv(fresh()).await.expect("registered");
+        let pv = db.add_simple_pv(fresh()).expect("registered");
         let mut task = played_task(
             std::sync::Weak::new(),
             name,
@@ -6326,7 +6343,7 @@ ASG(NewGroup) {
         assert_eq!(posted(&task), 1);
 
         db.remove_simple_pv(name).await.expect("removed");
-        let successor = db.add_simple_pv(fresh()).await.expect("re-registered");
+        let successor = db.add_simple_pv(fresh()).expect("re-registered");
         task.post_value(event(2.0), false);
         task.log_event(Some(Ok(event(3.0))), false).await;
         assert_eq!(
@@ -6335,6 +6352,25 @@ ASG(NewGroup) {
             "the successor took the old life's post"
         );
         assert_eq!(posted(&task), 1, "a post to a removed PV was counted");
+    }
+
+    /// A shadow records the PV it registers, and forgets the one it
+    /// removes, in the step the database takes: neither waits, so no abort
+    /// can land between them and leave a registered PV nothing records,
+    /// blocking the name.
+    #[test]
+    fn a_shadow_registers_and_withdraws_in_step_with_the_database() {
+        let name = "OWN:step";
+        let db = PvDatabase::new();
+        let shadow = Shadow::default();
+        let fresh = || ProcessVariable::new(name, EpicsValue::Double(0.0));
+        let pv = shadow.register(&db, fresh()).expect("registered");
+        assert!(shadow.holds());
+        assert!(db.find_pv(name).is_some_and(|held| Arc::ptr_eq(&held, &pv)));
+        shadow.withdraw(&db);
+        assert!(!shadow.holds());
+        assert!(pv.is_destroyed());
+        assert!(db.add_simple_pv(fresh()).is_ok(), "the name is blocked");
     }
 
     /// A death whose PV another remover already took keeps that PV's hooks
@@ -6372,7 +6408,6 @@ ASG(NewGroup) {
         cache.write().await.get_or_create(name);
         let first = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
-            .await
             .expect("the first life's PV");
         let (events, events_rx) = broadcast::channel(8);
         let mut pv_task = played_task(
@@ -8053,7 +8088,6 @@ ASG(NewGroup) {
             .expect("upstream connects");
         let pv = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(0.0)))
-            .await
             .expect("shadow PV");
         let subscribe = |mask| channel.subscribe_with_mask_autosize(0.0, mask);
         let value = subscribe(DBE_VALUE | DBE_ALARM)
@@ -8158,7 +8192,6 @@ ASG(NewGroup) {
             .expect("upstream connects");
         let pv = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
-            .await
             .expect("shadow PV");
         let mut task = played_task(
             Arc::downgrade(&channel),
@@ -8220,7 +8253,6 @@ ASG(NewGroup) {
             .expect("upstream connects");
         let pv = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
-            .await
             .expect("shadow PV");
         let mut task = played_task(
             Arc::downgrade(&channel),
@@ -8276,7 +8308,6 @@ ASG(NewGroup) {
             .expect("upstream connects");
         let pv = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
-            .await
             .expect("shadow PV");
         let mut task = played_task(
             Arc::downgrade(&channel),
@@ -8290,7 +8321,6 @@ ASG(NewGroup) {
         .await;
         task.death().await;
         db.add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(9.0)))
-            .await
             .expect("another PV takes the name");
         task.revive(&channel).await;
         assert_eq!(
@@ -8339,7 +8369,6 @@ ASG(NewGroup) {
             .expect("upstream connects");
         let pv = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(0.0)))
-            .await
             .expect("shadow PV");
         let mut task = played_task(
             Arc::downgrade(&channel),
@@ -8500,6 +8529,125 @@ ASG(NewGroup) {
             [1.0],
             "the event after the error was dropped"
         );
+        mgr.shutdown().await;
+    }
+
+    /// The value and time of each event `rx` has taken so far.
+    #[cfg(tokio_backend)]
+    fn taken_stamped(
+        rx: &mut epics_base_rs::server::event_queue::EventReader,
+    ) -> Vec<(f64, epics_base_rs::types::WallTime)> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|ev| match ev.value().as_value() {
+                Some(EpicsValue::Double(v)) => (*v, ev.time()),
+                other => panic!("a double, got {other:?}"),
+            })
+            .collect()
+    }
+
+    /// A downstream `DBE_LOG | DBE_PROPERTY` monitor on the archiving
+    /// task's PV, counted as the attach hook counts it, having taken the
+    /// stored snapshot.
+    #[cfg(tokio_backend)]
+    fn log_property_monitor(
+        task: &PvTask,
+        name: &str,
+        sid: u32,
+    ) -> (
+        epics_base_rs::server::event_queue::EventReader,
+        epics_base_rs::server::pv::Attached,
+    ) {
+        use epics_ca_rs::protocol::{DBE_LOG, DBE_PROPERTY};
+        let mask = DBE_LOG | DBE_PROPERTY;
+        let open = task
+            .wants
+            .as_ref()
+            .expect("archiving")
+            .attach(epics_base_rs::server::pv::Attach::Monitor { mask });
+        let mut both = shadow_monitor(&task.db, name, sid, mask);
+        let stored = task.life.shadow().expect("alive").snapshot();
+        assert_eq!(taken_stamped(&mut both), [(0.0, stored.timestamp)]);
+        (both, open)
+    }
+
+    /// A property post gives a `DBE_LOG | DBE_PROPERTY` monitor the control
+    /// snapshot, whose time is not the stored one, so a log subscription's
+    /// first event, the stored value and time, reaches it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_property_post_leaves_a_log_property_monitor_out_of_step() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (mut task, _log, _channel, _open, mgr) = archiving_task("LOG:prop").await;
+        let (mut both, _both) = log_property_monitor(&task, "LOG:prop", 2);
+        let undefined = std::time::SystemTime::UNIX_EPOCH;
+        let ctrl = Snapshot::new(EpicsValue::Double(0.0), 0, 0, undefined);
+        task.property_refreshed((Ok(ctrl), false)).await;
+        task.log_event(Some(Ok(stamped(0))), true).await;
+        assert_eq!(
+            taken_stamped(&mut both),
+            [(0.0, undefined.into()), (0.0, stamped(0).timestamp)],
+            "the log event was dropped as held"
+        );
+        mgr.shutdown().await;
+    }
+
+    /// A value store passes by a `DBE_LOG | DBE_PROPERTY` monitor with no
+    /// `DBE_LOG` one open, so the first event of a log subscription opened
+    /// after it, the stored value, reaches it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_passing_only_a_log_property_monitor_leaves_it_out_of_step() {
+        use epics_ca_rs::protocol::DBE_LOG;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (mut task, log, _channel, open, mgr) = archiving_task("LOG:pass").await;
+        let (mut both, _both) = log_property_monitor(&task, "LOG:pass", 2);
+        drop((open, log));
+        task.follow_wants().await;
+        assert!(task.log.monitor.is_none(), "the log monitor is released");
+
+        task.post_value(stamped(1), false);
+        let wants = task.wants.clone().expect("archiving");
+        let _open = wants.attach(epics_base_rs::server::pv::Attach::Monitor { mask: DBE_LOG });
+        task.follow_wants().await;
+        assert!(
+            task.log.monitor.is_some(),
+            "the log monitor subscribes anew"
+        );
+        task.log_event(Some(Ok(stamped(1))), true).await;
+        assert_eq!(taken(&mut both), [1.0], "the log event was dropped as held");
+        mgr.shutdown().await;
+    }
+
+    /// Releasing the log monitor leaves a `DBE_LOG | DBE_PROPERTY` monitor
+    /// a store passed by out of step, so the next log subscription's first
+    /// event, the stored value, reaches it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_log_release_leaves_a_log_property_monitor_out_of_step() {
+        use epics_ca_rs::protocol::DBE_LOG;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (mut task, log, _channel, open, mgr) = archiving_task("LOG:release").await;
+        let (mut both, _both) = log_property_monitor(&task, "LOG:release", 2);
+        task.post_value(stamped(1), false);
+        drop((open, log));
+        task.follow_wants().await;
+        assert!(task.log.monitor.is_none(), "the log monitor is released");
+
+        let wants = task.wants.clone().expect("archiving");
+        let _open = wants.attach(epics_base_rs::server::pv::Attach::Monitor { mask: DBE_LOG });
+        task.follow_wants().await;
+        assert!(
+            task.log.monitor.is_some(),
+            "the log monitor subscribes anew"
+        );
+        task.log_event(Some(Ok(stamped(1))), true).await;
+        assert_eq!(taken(&mut both), [1.0], "the log event was dropped as held");
         mgr.shutdown().await;
     }
 
@@ -8746,7 +8894,6 @@ ASG(NewGroup) {
                 name,
                 major(7.0),
             ))
-            .await
             .expect("upstream back");
         let upstream = upstream_db.find_pv(name).expect("upstream PV");
         until("the PV revives", || {
@@ -9005,15 +9152,6 @@ ASG(NewGroup) {
             }
         }
 
-        /// A registration or removal completes in the poll that starts it.
-        fn now<F: std::future::Future>(f: F) -> F::Output {
-            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-            match std::pin::pin!(f).poll(&mut cx) {
-                Poll::Ready(out) => out,
-                Poll::Pending => panic!("a shadow database call awaited"),
-            }
-        }
-
         #[derive(Clone, Copy, Debug)]
         enum Op {
             /// A create from an upstream, whose connect succeeds or misses.
@@ -9160,7 +9298,7 @@ ASG(NewGroup) {
                     }
                     (Role::Create { .. }, At::Register(turn, channel)) => {
                         let fresh = ProcessVariable::new(NAME, EpicsValue::Double(0.0));
-                        let registered = now(turn.shadow.register(&self.db, fresh));
+                        let registered = turn.shadow.register(&self.db, fresh);
                         prop_assert!(
                             registered.is_ok(),
                             "a connected create found the name registered"
@@ -9208,7 +9346,7 @@ ASG(NewGroup) {
                             Leaving::Sub(sub) => &sub.shadow,
                             Leaving::Registered(shadow) => shadow,
                         };
-                        now(shadow.withdraw(&self.db));
+                        shadow.withdraw(&self.db);
                         At::Finish(turn, leaving)
                     }
                     (&Role::Release { then, .. }, At::Finish(turn, leaving)) => {
@@ -9241,7 +9379,7 @@ ASG(NewGroup) {
                     && !task.stopped
                     && !task.dead
                 {
-                    now(task.shadow.withdraw(&self.db));
+                    task.shadow.withdraw(&self.db);
                     task.dead = true;
                     self.lived(Told::Died)?;
                 }
@@ -9254,7 +9392,7 @@ ASG(NewGroup) {
                     && task.dead
                 {
                     let fresh = ProcessVariable::new(NAME, EpicsValue::Double(0.0));
-                    let revived = now(task.shadow.register(&self.db, fresh));
+                    let revived = task.shadow.register(&self.db, fresh);
                     prop_assert!(revived.is_ok(), "a revival found the name registered");
                     task.dead = false;
                     self.lived(Told::Revived)?;

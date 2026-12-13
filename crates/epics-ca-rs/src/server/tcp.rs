@@ -366,8 +366,8 @@ use epics_base_rs::server::database::channel_io::{
 use epics_base_rs::runtime::accept::AcceptBackoff;
 use epics_base_rs::runtime::time::deadline_after;
 use epics_base_rs::server::access_security::{AccessLevel, AccessSecurityConfig};
-use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::filters::ChannelCreateError;
+use epics_base_rs::server::database::{Lookup, PvDatabase};
 use epics_base_rs::server::pv::{IoBlocked, WriteEnd};
 use epics_base_rs::types::{DbFieldType, EpicsValue, encode_dbr_into, native_type_for_dbr};
 
@@ -4118,16 +4118,15 @@ pub(crate) async fn dispatch_message(
             // PV the pvlist forbids — parity with C `pvExistTest` passing
             // the client host to `gateAs::findEntry`.
             let (tcp_port, minor) = (state.tcp_port, state.client_minor_version());
-            let found = match crate::server::udp::answer_now(db.has_name_from(pv_name, Some(peer)))
-            {
+            let mut lookup = db.search(pv_name, Some(peer));
+            let found = match crate::server::udp::answer_now(&mut lookup) {
                 Some(found) => found,
                 None => {
                     #[cfg(tokio_backend)]
                     if let Some(reactor) = delivery.spawn_on() {
-                        let (db, outbox, name, hdr) =
-                            (db.clone(), writer.clone(), pv_name.to_vec(), *hdr);
+                        let (outbox, hdr) = (writer.clone(), *hdr);
                         state.searches.spawn(reactor, async move {
-                            let found = db.has_name_from(&name, Some(peer)).await;
+                            let found = lookup.await;
                             if let Some(frame) = search_answer_tcp(&hdr, found, tcp_port, minor) {
                                 let credit = outbox.reserve().await;
                                 outbox.push_with(frame, credit);
@@ -4136,7 +4135,7 @@ pub(crate) async fn dispatch_message(
                         });
                         return Ok(Dispatched::Done);
                     }
-                    db.has_name_from(pv_name, Some(peer)).await
+                    lookup.await
                 }
             };
             if let Some(frame) = search_answer_tcp(hdr, found, tcp_port, minor) {
@@ -9133,7 +9132,7 @@ async fn still_served(
         return false;
     }
     match db.existence_gate_for(pv_name) {
-        Some((gate, record_path)) => gate(record_path, Some(peer)).await,
+        Some((gate, record_path)) => gate(record_path, Some(peer), Lookup::Create).await,
         None => true,
     }
 }
@@ -15485,7 +15484,6 @@ mod destroyed_channel_teardown_tests {
             epics_base_rs::server::pv::ProcessVariable::new("BR3:pending", EpicsValue::Double(1.0))
                 .pending(),
         )
-        .await
         .expect("add pv");
         let peer: SocketAddr = "127.0.0.1:55303".parse().unwrap();
         let (mut client, _conn_rx, _acf_tx, handle) = spawn_server(db.clone(), peer);
@@ -15567,7 +15565,6 @@ mod destroyed_channel_teardown_tests {
             epics_base_rs::server::pv::ProcessVariable::new("AR4:pending", EpicsValue::Double(1.0))
                 .pending(),
         )
-        .await
         .expect("add pv");
         db.add_pv("AR4:val", EpicsValue::Double(2.0))
             .await
@@ -19072,7 +19069,7 @@ mod attach_hook_tests {
         });
         db.set_existence_gate({
             let withdrawn = withdrawn.clone();
-            Arc::new(move |_, _| {
+            Arc::new(move |_, _, _| {
                 let served = !withdrawn.load(Ordering::SeqCst);
                 Box::pin(async move { served })
             })

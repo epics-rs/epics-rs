@@ -1260,7 +1260,7 @@ fn handle_udp_search_blocking(
                 flush_held_batch(reply, &mut batch, &mut batch_addr);
             }
             for search in deferred {
-                if let Some((peer, dg)) = park.block_on(search.resolve(&db)) {
+                if let Some((peer, dg)) = park.block_on(search.resolve()) {
                     send_udp_reply(reply, peer, &dg);
                 }
             }

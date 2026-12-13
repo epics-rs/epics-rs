@@ -835,7 +835,6 @@ impl GatewayServer {
         let matching = self.matching;
         let upstream = self.upstream.clone();
         let stats = self.stats.clone();
-        let beacon_anomaly = self.beacon_anomaly.clone();
         let reactor = Reactor::current().expect("the CA gateway is built on its reactor");
         let admitting = Arc::new(Admitting::new(matching, reactor.clone()));
         let connecting = Arc::new(Joined::<Listed, Option<Arc<PvList>>>::default());
@@ -852,7 +851,6 @@ impl GatewayServer {
                 }
                 let pvlist = pvlist.clone();
                 let upstream = upstream.clone();
-                let beacon_anomaly = beacon_anomaly.clone();
                 let reactor = reactor.clone();
                 let admitting = admitting.clone();
                 let connecting = connecting.clone();
@@ -904,18 +902,10 @@ impl GatewayServer {
                         };
                         matching.match_name(served, &name, peer).await.is_some()
                     };
-                    if !admitting.admit(key, peer, connected).await {
-                        return false;
-                    }
-
-                    // 3. trigger a beacon anomaly so other
-                    //    gateway-aware downstream clients re-search
-                    //    and discover this gateway as the server for
-                    //    the just-added PV. Mirrors C++ ca-gateway
-                    //    `gateServer::generateBeaconAnomaly` on the
-                    //    add-PV path.
-                    beacon_anomaly.request();
-                    true
+                    // No beacon anomaly for a name connected here: C raises
+                    // one only on a reconnect and a reload (gatePv.cc:545,
+                    // gateServer.cc:686).
+                    admitting.admit(key, peer, connected).await
                 })
             },
         );
@@ -2671,6 +2661,54 @@ mod tests {
             tested + 1
         );
         assert!(gw.beacon_anomaly.elapsed().is_none(), "raised an anomaly");
+    }
+
+    /// A name a search connects for the first time raises no beacon
+    /// anomaly: C raises one only on a reconnect and a reload.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lazy_connect_raises_no_beacon_anomaly() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (gw, _upstream) = gateway_over(&[("GW:a", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+        gw.beacon_anomaly.reset();
+        until_served(&gw, "GW:a", 1.0).await;
+        assert!(gw.beacon_anomaly.elapsed().is_none(), "raised an anomaly");
+    }
+
+    /// A PV whose upstream went down and comes back raises a beacon
+    /// anomaly, as C `gatePvData::life` on a `gatePvDisconnect` PV
+    /// (gatePv.cc:532-545).
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reconnect_after_a_disconnect_raises_a_beacon_anomaly() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (gw, upstream) = gateway_over(&[("GW:a", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+        until_served(&gw, "GW:a", 1.0).await;
+        upstream
+            .database()
+            .remove_simple_pv("GW:a")
+            .await
+            .expect("the upstream hosts it");
+        until("the death withdraws the shadow PV", async || {
+            gw.shadow_db.find_pv("GW:a").is_none()
+        })
+        .await;
+        gw.beacon_anomaly.reset();
+
+        upstream
+            .database()
+            .add_pv("GW:a", epics_base_rs::types::EpicsValue::Double(2.0))
+            .await
+            .expect("the upstream hosts it again");
+        until("the reconnect raises a beacon anomaly", async || {
+            gw.beacon_anomaly.elapsed().is_some()
+        })
+        .await;
+        until_serving(&gw, "GW:a", 2.0, false).await;
     }
 
     /// Each search is one exist test whatever it answers, as C

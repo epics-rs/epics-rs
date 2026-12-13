@@ -294,16 +294,14 @@ impl NexusWriter {
         self.template.store().update(|t| *t = None);
     }
 
-    /// Write the NeXus `NX_class` group marker as a true HDF5 group attribute.
-    ///
-    /// NeXus requires `NX_class` to be an HDF5 *group attribute*. rust-hdf5
-    /// 0.2.15 exposes `H5Group::set_attr_string`, so the class name is written
-    /// as a real attribute on the group itself — NeXus-aware readers (nexpy,
-    /// DAWN, h5py NeXus) recognise the group class.
-    fn write_nx_class(group: &rust_hdf5::H5Group, class_name: &str) -> ADResult<()> {
-        group.set_attr_string("NX_class", class_name).map_err(|e| {
-            ADError::UnsupportedConversion(format!("NX_class group attr error: {}", e))
-        })
+    /// NX5makegroup's `NX_class`: an H5T_C_S1 as long as the class name
+    /// (napi5.c:524-534).
+    fn write_nx_class(mut group: &rust_hdf5::H5Group, class_name: &str) -> ADResult<()> {
+        NxValue::Char(class_name.into())
+            .write_attr(&mut group, "NX_class")
+            .map_err(|e| {
+                ADError::UnsupportedConversion(format!("NX_class group attr error: {}", e))
+            })
     }
 
     /// The root's attributes as C's file has them: NXopen's NeXus_version,
@@ -2237,10 +2235,15 @@ mod tests {
             ("entry/data", "NXdata"),
         ] {
             let g = h5.root_group().group(group).expect("group exists");
-            let got = g
-                .attr_string("NX_class")
+            let attr = g
+                .attr("NX_class")
                 .unwrap_or_else(|_| panic!("{} must have NX_class group attribute", group));
-            assert_eq!(got, class, "{} NX_class", group);
+            // A fixed-length string as long as the class (napi5.c:524-534).
+            assert!(
+                matches!(attr.datatype().unwrap(), DatatypeMessage::FixedString { size, .. } if size as usize == class.len()),
+                "{group} NX_class type"
+            );
+            assert_eq!(attr.read_string().unwrap(), class, "{} NX_class", group);
         }
         // No child `NX_class` dataset (the old workaround) anywhere.
         assert!(h5.dataset("entry/NX_class").is_err());

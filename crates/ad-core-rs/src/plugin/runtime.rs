@@ -2804,6 +2804,14 @@ impl PluginPortDriver {
         // output partner) is never.
         base.set_string_param(plugin_params.nd_array_port, 0, &source.port)?;
         base.set_int32_param(plugin_params.nd_array_addr, 0, source.addr)?;
+        // Every other source slot starts empty, as the data loop's does: a
+        // write's check reads the slot's other half (`connect_pair`), which
+        // unset refuses the slot's first write either way. C reads it unset
+        // and connects with an uninitialized address (NDPluginGather.cpp:147).
+        for slot in 1..processor.num_array_sources() as i32 {
+            base.set_string_param(plugin_params.nd_array_port, slot, "")?;
+            base.set_int32_param(plugin_params.nd_array_addr, slot, 0)?;
+        }
         base.set_int32_param(plugin_params.dropped_arrays, 0, 0)?;
         base.set_int32_param(plugin_params.dropped_output_arrays, 0, 0)?;
         // Unfloored: the floor is `createCallbackThreads`' (`:989-995`).
@@ -9378,7 +9386,7 @@ mod tests {
         // at address 1 leaves only slot 0.
         struct Gathering;
         impl NDPluginProcess for Gathering {
-            const ASYN_FLAGS: PortFlags = ASYN_CANBLOCK;
+            const ASYN_FLAGS: PortFlags = ASYN_MULTIDEVICE;
             const INTERFACE_MASK: InterfaceMask = InterfaceMask::NONE;
             const INTERRUPT_MASK: InterfaceMask = InterfaceMask::NONE;
             fn max_addr(&self) -> usize {
@@ -9427,18 +9435,16 @@ mod tests {
 
         let port_reason = handle.plugin_params.nd_array_port;
         let write_port = |addr: i32, port: &str| {
-            // Past the port's checks: numbered as the last change it sent,
-            // so no array waits on it.
-            let seq = handle.array_sender().admission().params_stamp();
-            handle
-                .param_tx
-                .send(PluginParamMsg::Change(
-                    seq,
-                    port_reason,
-                    addr,
-                    ParamChangeValue::Octet(port.to_string()),
-                ))
-                .unwrap();
+            let written = block(handle.port_runtime().port_handle().write_octet(
+                port_reason,
+                addr,
+                port.as_bytes().to_vec(),
+            ));
+            assert_eq!(
+                written.is_ok(),
+                port != "NOPE",
+                "NDArrayPort {port} at {addr}: {written:?}"
+            );
             params_applied(&handle);
         };
         write_port(1, "UP_B");

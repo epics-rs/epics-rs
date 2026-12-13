@@ -2301,13 +2301,37 @@ impl GroupChannel {
         // through the canonical classifier rather than a member-name
         // heuristic (a name list re-opens the bypass for any record that
         // spells a link field outside it).
-        for (m, &action) in self.def.channels.iter().zip(&actions) {
-            // A Structure/Const member has no backing dbChannel — pvxs's
-            // prep pass gates each check on `field.value` being non-null
-            // (groupsource.cpp:599), so skip those members here.
-            if !m.has_channel() {
-                continue;
+        //
+        // Each written member's value is converted first; a member that fails
+        // to convert is refused at its turn.
+        let mut converted: HashMap<&str, epics_base_rs::types::EpicsValue> = HashMap::new();
+        for (member, &action) in self.def.channels.iter().zip(&actions) {
+            if action == MemberPutAction::Write {
+                let pv_field = value
+                    .field(member.path())
+                    .expect("classifier returned Write only for a supplied field");
+                if let Some(v) = self.convert_member_value(member, &pv_field) {
+                    converted.insert(member.def.field_name.as_str(), v);
+                }
             }
+        }
+        // pvxs's prep pass walks `group.fields`, in put order, and opens each
+        // member's `SecurityLogger` between its `doPreProcessing` and its link
+        // check (groupsource.cpp:597-609, iocsource.cpp:370-379); a refusal
+        // ends the loggers already open, before anything is written.
+        // A Structure/Const member has no backing dbChannel — pvxs's prep pass
+        // gates each check on `field.value` being non-null (groupsource.cpp:599).
+        let mut by_put_order: Vec<(&MemberChannel, MemberPutAction)> = self
+            .def
+            .channels
+            .iter()
+            .zip(actions.iter().copied())
+            .filter(|(m, _)| m.has_channel())
+            .collect();
+        by_put_order.sort_by_key(|(m, _)| m.def.put_order.unwrap_or(i64::MIN));
+        let mut grants: HashMap<&str, super::provider::WriteGrant> = HashMap::new();
+        let mut traps = MemberTraps(Vec::new());
+        for (m, action) in by_put_order {
             let (record_name, field_name) = m.names();
             // pvxs runs `IOCSource::doPreProcessing` (iocsource.cpp:365-369)
             // on every channeled member in this prep pass
@@ -2322,6 +2346,16 @@ impl GroupChannel {
             // the `Force`/`Inhibit` group routes go through `put_pv`, which
             // does not itself gate DISP.
             super::put_status::check_preconditions(&self.db, record_name, field_name).await?;
+            let field = m.def.field_name.as_str();
+            let grant = self.access.write_grant(&m.pv_name).await;
+            grants.insert(field, grant);
+            if let Some(guard) = self.open_member_trap(m, grant, converted.get(field)) {
+                traps.0.push(MemberTrap {
+                    field: field.to_owned(),
+                    guard,
+                    status: None,
+                });
+            }
             if action == MemberPutAction::Write && self.member_targets_link_field(m).await {
                 return Err(super::put_status::links_not_supported(&format!(
                     "group {} PUT: member '{}' targets link field '{}'",
@@ -2344,14 +2378,9 @@ impl GroupChannel {
         // changed fields, so an unmarked, unwritable member must not
         // reject a partial PUT to an unrelated marked one.
         //
-        // The grant per member also carries the matched rule's
-        // TRAPWRITE flag (`WriteGrant::rule_was_trap`), the single
-        // source the member write below uses to gate `asTrapWrite`
-        // put-logging — pvxs builds one `SecurityLogger` per group
-        // field (groupsource.cpp:594-602). Resolve it once here and key
-        // it by the member's own field name — unique per member, unlike
-        // the backing channel, which two members may share — so the write
-        // phase emits without re-deriving the trap flag.
+        // The grant is the one the prep pass resolved for the member's trap,
+        // keyed by the member's own field name — unique per member, unlike
+        // the backing channel, which two members may share.
         //
         // Which members get the check is the classifier's call, not a second
         // hand-rolled predicate: C runs `doFieldPreProcessing` inside
@@ -2361,7 +2390,6 @@ impl GroupChannel {
         // `dbPutField`, so gating it on write access is a category error). A
         // proc member's DISP prep gate (`doPreProcessing`) still ran in the
         // precondition pass above.
-        let mut member_grants: HashMap<String, super::provider::WriteGrant> = HashMap::new();
         for &(m, action, _) in &ordered {
             let acf_checked = match action {
                 MemberPutAction::Write => true,
@@ -2373,7 +2401,10 @@ impl GroupChannel {
             }
             // The PEELED name: ACF matches a record's ASG, and a
             // `REC.VAL{"dbnd":…}` string names no record.
-            let grant = self.access.write_grant(&m.pv_name).await;
+            let grant = match grants.get(m.def.field_name.as_str()) {
+                Some(&grant) => grant,
+                None => self.access.write_grant(&m.pv_name).await,
+            };
             if !grant.allowed {
                 return Err(super::put_status::put_not_permitted(&format!(
                     "group {} PUT: member '{}' field '{}' write denied for \
@@ -2384,47 +2415,6 @@ impl GroupChannel {
                     self.access.creds.user,
                     self.access.creds.host
                 )));
-            }
-            member_grants.insert(m.def.field_name.clone(), grant);
-        }
-
-        // Each written member's value, converted before any member is
-        // touched; a member that fails to convert is refused at its turn.
-        let mut converted: HashMap<&str, epics_base_rs::types::EpicsValue> = HashMap::new();
-        for &(member, action, _) in &ordered {
-            if action == MemberPutAction::Write {
-                let pv_field = value
-                    .field(member.path())
-                    .expect("classifier returned Write only for a supplied field");
-                if let Some(v) = self.convert_member_value(member, &pv_field) {
-                    converted.insert(member.def.field_name.as_str(), v);
-                }
-            }
-        }
-
-        // pvxs's prep pass opens a `SecurityLogger` for every member with a
-        // channel, in its put order, before the lock and any write
-        // (groupsource.cpp:594-602).
-        let mut by_put_order: Vec<&MemberChannel> = self
-            .def
-            .channels
-            .iter()
-            .filter(|m| m.has_channel())
-            .collect();
-        by_put_order.sort_by_key(|m| m.def.put_order.unwrap_or(i64::MIN));
-        let mut traps = MemberTraps(Vec::new());
-        for member in by_put_order {
-            let field = member.def.field_name.as_str();
-            let grant = match member_grants.get(field) {
-                Some(&grant) => grant,
-                None => self.access.write_grant(&member.pv_name).await,
-            };
-            if let Some(guard) = self.open_member_trap(member, grant, converted.get(field)) {
-                traps.0.push(MemberTrap {
-                    field: field.to_owned(),
-                    guard,
-                    status: None,
-                });
             }
         }
 
@@ -2555,9 +2545,7 @@ impl GroupChannel {
                             }
                             MemberPutAction::Write => {
                                 // `_already_locked` — this atomic PUT owns every
-                                // member-record gate via `lock_records`. The member's
-                                // trap grant (resolved in the per-member ACF pass)
-                                // gates `asTrapWrite` emission for this write.
+                                // member-record gate via `lock_records`.
                                 let (slot, epics_val) = val
                                     .expect("classifier returned Write, so a value was converted");
                                 let record = puts.record(slot).expect(

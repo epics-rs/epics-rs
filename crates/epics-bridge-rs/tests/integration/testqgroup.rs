@@ -11,7 +11,7 @@
 //! the target's own selection for no reason.
 #![cfg(feature = "qsrv-core")]
 
-// RTEMS-EXEC-MODEL-ALLOW(42): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(43): checked - these run and pass in the exec-backend
 // suite.
 
 use std::sync::Arc;
@@ -1901,6 +1901,88 @@ async fn trapped_group_put_logs_every_members_field_type() {
             (b"TR:FTAI".to_vec(), double),
             (b"TR:FTAO".to_vec(), double),
             (b"TR:FTAI".to_vec(), double),
+        ]
+    );
+}
+
+/// pvxs's prep pass opens each member's `SecurityLogger` right after that
+/// member's `doPreProcessing`, in put order (`ioc/groupsource.cpp:597-602`,
+/// `ioc/iocsource.cpp:370-379`): a disabled member refuses the put after the
+/// members before it opened their brackets, which close as the put unwinds.
+#[tokio::test]
+async fn a_disabled_group_member_refuses_the_put_after_the_brackets_before_it() {
+    use std::sync::Mutex;
+
+    use epics_base_rs::server::access_security::{
+        TrapWriteMessage, TrapWriteOp, register_trap_write_listener,
+    };
+    use epics_bridge_rs::qsrv::{AccessContext, AccessControl, ClientCreds, WriteGrant};
+
+    struct TrapAll;
+    #[async_trait::async_trait]
+    impl AccessControl for TrapAll {
+        async fn write_grant(&self, _channel: &[u8], _creds: &ClientCreds) -> WriteGrant {
+            WriteGrant {
+                allowed: true,
+                rule_was_trap: true,
+            }
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let _handle = register_trap_write_listener(Arc::new(move |msg: &TrapWriteMessage<'_>| {
+        if msg.pv_name.starts_with(b"TR:DP") {
+            sink.lock().unwrap().push((
+                msg.op,
+                msg.pv_name.to_vec(),
+                msg.status.map(str::to_owned),
+            ));
+        }
+    }));
+    let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+        .db_string(
+            r#"record(ao, "TR:DPA") {}
+               record(ao, "TR:DPB") { field(DISP, "1") }"#,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let provider = Arc::new(BridgeProvider::new(db.clone()));
+    provider
+        .load_group_config(
+            r#"{ "TEST:grpdp": {
+                "b": { "+channel": "TR:DPB", "+type": "plain", "+putorder": 1 },
+                "a": { "+channel": "TR:DPA", "+type": "plain", "+putorder": 0 }
+            } }"#,
+        )
+        .expect("load");
+    let def = provider.groups().get("TEST:grpdp").cloned().expect("grp");
+    let ch = GroupChannel::new(db.clone(), def).with_access(AccessContext::with_identity(
+        Arc::new(TrapAll),
+        "op".into(),
+        "h1".into(),
+    ));
+    let mut put = PvStructure::new("epics:nt/NTGroup:1.0");
+    put.fields
+        .push(("a".into(), PvField::Scalar(ScalarValue::Double(1.5))));
+    let refused = ch
+        .put(&put)
+        .await
+        .expect_err("a disabled member refuses the put");
+    assert!(refused.to_string().contains("Disabled"), "{refused}");
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (TrapWriteOp::BeforeWrite, b"TR:DPA".to_vec(), None),
+            (
+                TrapWriteOp::AfterWrite,
+                b"TR:DPA".to_vec(),
+                Some("cancel".to_owned())
+            ),
         ]
     );
 }

@@ -104,8 +104,11 @@ impl MagickWriter {
     /// asynError (:90-95). Inferring the layout from the dimensions instead made
     /// such an array look like RGB1 and write a file.
     ///
-    /// C takes the mode from the branch it took, not from the attribute: the 2-D
-    /// branch is grayscale whatever the attribute says (:71-75). And unlike
+    /// A 2-D frame is gray whatever the attribute says, as C's 2-D branch is
+    /// (:71-75). C's writeFile then reads a Bayer or RGB1 one as red only,
+    /// without the `channel(RedChannel)` that makes Mono gray (:131), so its
+    /// green and blue stay 0, and an RGB2 or RGB3 one not at all (:136-139);
+    /// those C bugs are not copied. And unlike
     /// NDFileTIFF.cpp:180 there is no ndims == 1 branch — a 1-D array is an error.
     fn color_mode(array: &NDArray) -> ADResult<NDColorMode> {
         let attr_mode = array.info().color_mode;
@@ -252,6 +255,9 @@ impl Pixels {
         let info = array.info();
         let color = MagickWriter::color_mode(array)?;
         let rgb = color != NDColorMode::Mono;
+        // C's writeFile reads no pixels for RGB2 or RGB3 (NDFileMagick.cpp:136-139)
+        // and writes GraphicsMagick's empty default image; that C bug is not
+        // copied: the frame is converted to RGB1 and written.
         // The scratch comes from the frame's own pool (C `pArray->pNDArrayPool`),
         // or a throwaway one for a frame that has none.
         let rgb1;

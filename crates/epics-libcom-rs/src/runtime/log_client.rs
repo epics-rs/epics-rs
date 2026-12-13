@@ -154,6 +154,9 @@ struct LogClientState {
     /// C `nextMsgIndex` bytes of `msgBuf`.
     msg_buf: Vec<u8>,
     connect_count: u32,
+    /// C `connFailStatus`: the errno of the connect failure last reported,
+    /// 0 since the last connect.
+    conn_fail: i32,
     lifecycle: Lifecycle,
     flushes: Flushes,
 }
@@ -247,6 +250,7 @@ impl LogClient {
                 conn: None,
                 msg_buf: Vec::with_capacity(MSG_BUF_SIZE),
                 connect_count: 0,
+                conn_fail: 0,
                 lifecycle: Lifecycle::Running,
                 flushes: Flushes {
                     asked: 0,
@@ -485,13 +489,28 @@ impl LogClient {
     /// is ended at exit by `logClientDestroy` closing or shutting the socket
     /// (`:118-133`); here the connect is non-blocking and polled for one
     /// restart period, looking up at the client's lifecycle between slices.
-    /// A failure is silent: C prints one only once per distinct errno
-    /// (`connFailStatus`), so a log server that is not running does not
-    /// fill the console every 5 seconds.
+    /// A connect still under way when the period ends is given up without a
+    /// word, where C's blocking one waits for the kernel's timeout and
+    /// reports that errno.
     fn connect(&self) {
-        use crate::runtime::socket::{Readiness, poll_ready, tcp_connect_nonblocking};
-        let Ok(sock) = tcp_connect_nonblocking(self.addr) else {
-            return;
+        use crate::runtime::socket::{
+            Readiness, SetupStep, TcpConnectError, poll_ready, tcp_connect_nonblocking,
+        };
+        let sock = match tcp_connect_nonblocking(self.addr) {
+            Ok(sock) => sock,
+            // C `logClientMakeSock` (`logClient.c:289-296`).
+            Err(TcpConnectError::Setup(e)) => {
+                if e.step == SetupStep::Create {
+                    report!(
+                        "log client: no socket error {}",
+                        crate::net::sock_err_string(&e.error)
+                    );
+                }
+                return;
+            }
+            Err(TcpConnectError::Connect(e) | TcpConnectError::Deferred { cause: e, .. }) => {
+                return self.connect_failed(&e);
+            }
         };
         let give_up = Instant::now() + RESTART_DELAY;
         loop {
@@ -508,7 +527,12 @@ impl LogClient {
                 Err(_) => return,
             }
         }
-        if !matches!(sock.take_error(), Ok(None)) || sock.set_nonblocking(false).is_err() {
+        match sock.take_error() {
+            Ok(None) => {}
+            Ok(Some(e)) => return self.connect_failed(&e),
+            Err(_) => return,
+        }
+        if sock.set_nonblocking(false).is_err() {
             return;
         }
         // A dead peer is noticed, and with it what its kernel never sent.
@@ -535,8 +559,29 @@ impl LogClient {
             backlog: 0,
         });
         state.connect_count += 1;
+        state.conn_fail = 0;
         drop(state);
         report!("log client: connected to log server at '{}'", self.name);
+    }
+
+    /// C `logClientConnect`'s failure (`logClient.c:340-352`): reported once
+    /// per distinct errno, so a log server that is not running does not fill
+    /// the console every restart period, and not while the client stops.
+    fn connect_failed(&self, e: &std::io::Error) {
+        let errno = e.raw_os_error().unwrap_or(-1);
+        let mut state = lock(&self.state);
+        let new = state.conn_fail != errno && state.lifecycle.runs();
+        if new {
+            state.conn_fail = errno;
+        }
+        drop(state);
+        if new {
+            report!(
+                "log client: failed to connect to server '{}' because '{}'",
+                self.name,
+                crate::net::sock_err_string(e)
+            );
+        }
     }
 }
 
@@ -1779,6 +1824,36 @@ mod tests {
             "runtime::log_client::tests::a_connect_under_way_does_not_hold_the_exit_when_the_log_client_stops_first",
             FirstAtExit::Errlog,
         );
+    }
+
+    /// C `logClientConnect` (`logClient.c:340-352`) reports a failed connect
+    /// once per distinct errno: a refused server, tried twice across a restart
+    /// period, is reported once, in C's words.
+    #[cfg(all(unix, not(target_os = "rtems")))]
+    #[test]
+    #[serial(ioc_log)]
+    fn a_refused_connect_is_reported_once_per_errno() {
+        const TEST: &str =
+            "runtime::log_client::tests::a_refused_connect_is_reported_once_per_errno";
+        const SERVER: &str = "EPICS_RS_LOG_CLIENT_TEST_SERVER";
+        // Privileged port 1: no test can bind it, where a freed ephemeral
+        // port can be taken by a concurrent test's listener.
+        let refusing = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
+        let Some(child) = exiting_child(TEST, &[(SERVER, refusing.to_string())]) else {
+            let addr = std::env::var(SERVER)
+                .expect("server")
+                .parse()
+                .expect("addr");
+            let _client = LogClient::create(addr).expect("the client must start");
+            std::thread::sleep(RESTART_DELAY + Duration::from_secs(1));
+            println!("EXITING");
+            std::process::exit(0);
+        };
+        let (_, stderr) = timed_exit(child);
+        let line = format!(
+            "log client: failed to connect to server '{refusing}' because 'Connection refused'\n"
+        );
+        assert_eq!(stderr.matches(&line).count(), 1, "{stderr}");
     }
 
     /// C `iocLogInit` keeps no client whose `logClientCreate` failed

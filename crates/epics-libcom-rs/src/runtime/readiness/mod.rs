@@ -1026,7 +1026,14 @@ impl Poller {
         self: &Arc<Self>,
         remote: std::net::SocketAddr,
     ) -> Result<ReadyStream, crate::runtime::socket::ConnectError> {
-        let socket = crate::runtime::socket::tcp_connect_nonblocking(remote)?;
+        use crate::runtime::socket::{ConnectError, TcpConnectError};
+        let socket =
+            crate::runtime::socket::tcp_connect_nonblocking(remote).map_err(|e| match e {
+                TcpConnectError::Setup(e) => ConnectError::Local(e.error),
+                TcpConnectError::Connect(e) | TcpConnectError::Deferred { cause: e, .. } => {
+                    ConnectError::of_connect(e)
+                }
+            })?;
         let stream = self
             .stream(socket)
             .map_err(crate::runtime::socket::ConnectError::Local)?;

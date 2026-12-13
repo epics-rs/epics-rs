@@ -510,23 +510,29 @@ pub fn tcp_connect(
 /// libevent's `evutil_socket_connect_`, which pvxs's
 /// `bufferevent_socket_connect` runs (clientconn.cpp:74). Returned connected
 /// or still connecting (`EINPROGRESS`, or `EINTR`, after which the connect
-/// goes on); any other `connect()` failure, a refusal included, is the error.
-/// The caller learns the outcome from writability and `SO_ERROR`, as
+/// goes on); a failed setup call, or any other `connect()` failure, a refusal
+/// included, is the error, never [`TcpConnectError::Deferred`]. The caller
+/// learns the outcome from writability and `SO_ERROR`, as
 /// `readiness::Poller::connect` does.
 #[cfg(unix)]
-pub fn tcp_connect_nonblocking(remote: SocketAddr) -> Result<TcpStream, ConnectError> {
+pub fn tcp_connect_nonblocking(remote: SocketAddr) -> Result<TcpStream, TcpConnectError> {
     let family = if remote.is_ipv6() {
         libc::AF_INET6
     } else {
         libc::AF_INET
     };
     let socket = TcpStream::from(
-        os_socket(family, libc::SOCK_STREAM, libc::IPPROTO_TCP).map_err(ConnectError::Local)?,
+        os_socket(family, libc::SOCK_STREAM, libc::IPPROTO_TCP)
+            .map_err(SetupError::at(SetupStep::Create))
+            .map_err(TcpConnectError::Setup)?,
     );
-    socket.set_nonblocking(true).map_err(ConnectError::Local)?;
+    socket
+        .set_nonblocking(true)
+        .map_err(SetupError::at(SetupStep::NonBlocking))
+        .map_err(TcpConnectError::Setup)?;
     match sys::connect(&socket, remote) {
         Err(e) if !matches!(e.raw_os_error(), Some(libc::EINPROGRESS | libc::EINTR)) => {
-            Err(ConnectError::of_connect(e))
+            Err(TcpConnectError::Connect(e))
         }
         _ => Ok(socket),
     }
@@ -535,16 +541,20 @@ pub fn tcp_connect_nonblocking(remote: SocketAddr) -> Result<TcpStream, ConnectE
 /// [`tcp_connect_nonblocking`] on WIN32, where a connect under way is
 /// `WSAEWOULDBLOCK`.
 #[cfg(windows)]
-pub fn tcp_connect_nonblocking(remote: SocketAddr) -> Result<TcpStream, ConnectError> {
+pub fn tcp_connect_nonblocking(remote: SocketAddr) -> Result<TcpStream, TcpConnectError> {
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(remote),
         socket2::Type::STREAM,
         Some(socket2::Protocol::TCP),
     )
-    .map_err(ConnectError::Local)?;
-    socket.set_nonblocking(true).map_err(ConnectError::Local)?;
+    .map_err(SetupError::at(SetupStep::Create))
+    .map_err(TcpConnectError::Setup)?;
+    socket
+        .set_nonblocking(true)
+        .map_err(SetupError::at(SetupStep::NonBlocking))
+        .map_err(TcpConnectError::Setup)?;
     match socket.connect(&remote.into()) {
-        Err(e) if e.kind() != io::ErrorKind::WouldBlock => Err(ConnectError::of_connect(e)),
+        Err(e) if e.kind() != io::ErrorKind::WouldBlock => Err(TcpConnectError::Connect(e)),
         _ => Ok(socket.into()),
     }
 }

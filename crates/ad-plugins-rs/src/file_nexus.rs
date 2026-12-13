@@ -387,14 +387,10 @@ impl NexusWriter {
                 }
             };
             let group = match parent_group.create_group(&group_name) {
+                // A UserGroup's class is its element name as well
+                // (NDFileNexus.cpp:254).
                 Ok(group) => {
-                    let class_name = if NEXUS_GROUP_CLASSES.contains(&node.name.as_str()) {
-                        node.name.clone()
-                    } else {
-                        // UserGroup: NX_class taken from an explicit attr if present.
-                        node.attr("type").unwrap_or("NXcollection").to_string()
-                    };
-                    Self::write_nx_class(&group, &class_name)?;
+                    Self::write_nx_class(&group, &node.name)?;
                     Some(group)
                 }
                 // NXmakegroup refuses a name in use and NXopengroup opens
@@ -1803,6 +1799,24 @@ mod tests {
             [None]
         );
         assert!(h5.dataset("entry/data/unset").is_err());
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// NXmakegroup classes every group by its element name, a UserGroup too
+    /// (NDFileNexus.cpp:254).
+    #[test]
+    fn a_user_group_is_classed_by_its_element_name() {
+        let template = r#"<NXroot>
+              <Facility type="UserGroup"><name type="CONST">APS</name></Facility>
+              <NXentry name="entry"><NXdata name="data"><frames type="pArray"/></NXdata></NXentry>
+            </NXroot>"#;
+        let path = write_one_frame(template, "nexus_user_group", vec![]);
+        let h5 = H5File::open(&path).unwrap();
+        let facility = h5.root_group().group("Facility").unwrap();
+        assert_eq!(
+            facility.attr("NX_class").unwrap().read_string().unwrap(),
+            "Facility"
+        );
         std::fs::remove_file(&path).ok();
     }
 

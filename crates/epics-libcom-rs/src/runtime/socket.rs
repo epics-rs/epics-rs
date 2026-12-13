@@ -532,6 +532,23 @@ pub fn tcp_connect_nonblocking(remote: SocketAddr) -> Result<TcpStream, ConnectE
     }
 }
 
+/// [`tcp_connect_nonblocking`] on WIN32, where a connect under way is
+/// `WSAEWOULDBLOCK`.
+#[cfg(windows)]
+pub fn tcp_connect_nonblocking(remote: SocketAddr) -> Result<TcpStream, ConnectError> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(remote),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .map_err(ConnectError::Local)?;
+    socket.set_nonblocking(true).map_err(ConnectError::Local)?;
+    match socket.connect(&remote.into()) {
+        Err(e) if e.kind() != io::ErrorKind::WouldBlock => Err(ConnectError::of_connect(e)),
+        _ => Ok(socket.into()),
+    }
+}
+
 /// A dial held ready to wake an `accept()` blocked on one listener, the
 /// self-connect a server's stop wakes its accept loop with.
 ///

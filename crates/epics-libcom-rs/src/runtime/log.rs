@@ -1272,6 +1272,7 @@ static WORKER: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 /// torn down (`thread::current`, `park`, a `thread_local!` with a destructor):
 /// see [`Errlog::stopped`]. The queue lock's holder count is neither.
 pub(crate) fn errlog_exit_handler() {
+    crate::runtime::exit::begin();
     let Some(errlog) = ERRLOG.get() else {
         return;
     };

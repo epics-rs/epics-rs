@@ -35,7 +35,8 @@
 //! no caller here and is not ported: Rust's thread-local `Drop` already runs
 //! at thread exit, which is the service that half exists to provide.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 /// One registered callback, with the name that identifies it in diagnostics —
 /// C's `exitNode` (`epicsExit.c:38-43`), whose `name[]` exists for the same
@@ -75,6 +76,22 @@ where
         .push(node);
 }
 
+/// When the process began to exit: the first run of the exit list or of an
+/// `atexit` handler that drains to the network. A teardown bounded by a
+/// deadline counts it from here, so the order those handlers run in cannot
+/// add their deadlines up.
+static BEGAN: OnceLock<Instant> = OnceLock::new();
+
+/// Mark the process exiting, once, and return when it began.
+pub(crate) fn begin() -> Instant {
+    *BEGAN.get_or_init(Instant::now)
+}
+
+/// When the process began to exit, if it has.
+pub(crate) fn began() -> Option<Instant> {
+    BEGAN.get().copied()
+}
+
 /// Run every registered callback, most recent first, and clear the list — C
 /// `epicsExitCallAtExits` (`epicsExit.c:100-115`).
 ///
@@ -86,6 +103,7 @@ where
 /// This is the IOC's shutdown, not the process's `exit()`: it returns, and the
 /// caller decides what happens next. [`exit`] is the pairing C's `main` uses.
 pub fn call_at_exits() {
+    begin();
     let nodes = {
         let mut list = EXIT_LIST.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *list)

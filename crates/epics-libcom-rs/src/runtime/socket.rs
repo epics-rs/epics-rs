@@ -605,6 +605,12 @@ pub fn enable_keepalive(sock: &TcpStream) -> io::Result<()> {
     sys::enable_keepalive(sock)
 }
 
+/// `SO_LINGER` on a connected TCP socket: `Some` makes its `close` wait up
+/// to that long for what it still holds to be sent.
+pub fn set_linger(sock: &TcpStream, linger: Option<Duration>) -> io::Result<()> {
+    sys::set_linger(sock, linger)
+}
+
 /// C `hostToIPAddr`: the first IPv4 address of `name`. The error is the
 /// `errno` the resolver leaves, which is all a C caller's
 /// `epicsSocketConvertErrnoToString` can print; `getaddrinfo` does not promise
@@ -1049,6 +1055,10 @@ mod sys {
         socket2::SockRef::from(sock).set_keepalive(true)
     }
 
+    pub(super) fn set_linger(sock: &TcpStream, linger: Option<Duration>) -> io::Result<()> {
+        socket2::SockRef::from(sock).set_linger(linger)
+    }
+
     #[cfg(unix)]
     pub(super) fn connect(socket: &TcpStream, remote: SocketAddr) -> io::Result<()> {
         socket2::SockRef::from(socket).connect(&remote.into())
@@ -1342,6 +1352,31 @@ mod sys {
     pub(super) fn enable_keepalive(sock: &TcpStream) -> io::Result<()> {
         use std::os::fd::AsRawFd;
         set_bool_opt(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_KEEPALIVE)
+    }
+
+    pub(super) fn set_linger(sock: &TcpStream, linger: Option<Duration>) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let linger = libc::linger {
+            l_onoff: libc::c_int::from(linger.is_some()),
+            l_linger: linger.map_or(0, |d| {
+                d.as_secs().min(libc::c_int::MAX as u64) as libc::c_int
+            }),
+        };
+        // SAFETY: the socket is open; `linger` outlives the call and its
+        // size is the one passed.
+        let rc = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                &linger as *const libc::linger as *const libc::c_void,
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(last_error());
+        }
+        Ok(())
     }
 
     pub(super) fn tcp_connect_blocking(remote: SocketAddr) -> Result<TcpStream, ConnectError> {

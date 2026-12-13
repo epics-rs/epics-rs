@@ -359,7 +359,24 @@ impl LogClient {
         if !matches!(sock.take_error(), Ok(None)) || sock.set_nonblocking(false).is_err() {
             return;
         }
-        let _ = sock.set_nodelay(true);
+        // A dead peer is noticed, and with it what its kernel never sent.
+        if let Err(e) = crate::runtime::socket::enable_keepalive(&sock) {
+            crate::stderr_println!("log client: unable to enable SO_KEEPALIVE\n because '{e}'");
+        }
+        // The client only writes.
+        if let Err(e) = sock.shutdown(std::net::Shutdown::Read) {
+            crate::stderr_println!(
+                "{}:{} shutdown(sock,SHUT_RD) error was '{e}'",
+                file!(),
+                line!()
+            );
+        }
+        // A close waits for what was sent to go, so connections follow one
+        // another in order (`logClient.c:388-393`).
+        if let Err(e) = crate::runtime::socket::set_linger(&sock, Some(Duration::from_secs(60 * 5)))
+        {
+            crate::stderr_println!("log client: unable to set SO_LINGER\n because '{e}'");
+        }
         let mut state = self.state.lock().expect("log client");
         state.conn = Some(Connection {
             sock: Arc::new(sock),
@@ -456,9 +473,12 @@ fn restart_thread(client: Arc<LogClient>) {
     }
     client.flush_pass();
     let mut state = client.state.lock().expect("log client");
-    state.conn = None;
+    // Its close lingers, so not under the lock, and not before exit is told.
+    let conn = state.conn.take();
     state.lifecycle = Lifecycle::Stopped;
     client.wake.notify_all();
+    drop(state);
+    drop(conn);
 }
 
 /// Arm [`exit_all`] on every way the process ends: C's `epicsExit` list,
@@ -1236,6 +1256,62 @@ mod tests {
         stalled_servers_hold_the_exit_for_one_shared_deadline(
             "runtime::log_client::tests::stalled_servers_hold_epics_exit_for_one_shared_deadline",
             || crate::runtime::exit::exit(0),
+        );
+    }
+
+    /// C `logClientConnect` (`logClient.c:358-404`): keepalive on, so a dead
+    /// server is noticed, the read side shut, a five-minute linger, and no
+    /// `TCP_NODELAY`, which C never sets.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial(ioc_log)]
+    fn a_connection_carries_cs_socket_options() {
+        with_a_process_of_its_own(
+            "runtime::log_client::tests::a_connection_carries_cs_socket_options",
+            || {
+                use std::os::fd::AsRawFd as _;
+                /// `getsockopt` into a `T` the option fills whole.
+                fn get<T>(fd: i32, level: libc::c_int, opt: libc::c_int, mut value: T) -> T {
+                    let mut len = std::mem::size_of::<T>() as libc::socklen_t;
+                    // SAFETY: `value` is a `T` of the size passed in `len`.
+                    let rc = unsafe {
+                        libc::getsockopt(fd, level, opt, (&mut value as *mut T).cast(), &mut len)
+                    };
+                    assert_eq!(rc, 0, "getsockopt");
+                    value
+                }
+                let server = TcpListener::bind("127.0.0.1:0").expect("log server");
+                let client = LogClient::create(server.local_addr().expect("addr"))
+                    .expect("the client must start");
+                let _peer = accept_within(&server, fact_budget::FACT_BUDGET);
+                let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+                let fd = loop {
+                    if let Some(conn) = client.state.lock().unwrap().conn.as_ref() {
+                        break conn.sock.as_raw_fd();
+                    }
+                    assert!(std::time::Instant::now() < deadline, "never connected");
+                    std::thread::yield_now();
+                };
+                let keepalive = get(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 0 as libc::c_int);
+                let nodelay = get(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 0 as libc::c_int);
+                let linger = get(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_LINGER,
+                    libc::linger {
+                        l_onoff: 0,
+                        l_linger: 0,
+                    },
+                );
+                let mut byte = 0u8;
+                // SAFETY: one byte into `byte`; a shut read side answers at once.
+                let read =
+                    unsafe { libc::recv(fd, (&mut byte as *mut u8).cast(), 1, libc::MSG_DONTWAIT) };
+                assert_eq!(
+                    (keepalive, nodelay, linger.l_onoff, linger.l_linger, read),
+                    (1, 0, 1, 300, 0)
+                );
+            },
         );
     }
 

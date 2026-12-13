@@ -16,7 +16,7 @@
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::runtime::env_table::{EPICS_IOC_LOG_INET, EPICS_IOC_LOG_PORT};
@@ -44,6 +44,30 @@ impl std::fmt::Display for IocLogError {
 }
 
 impl std::error::Error for IocLogError {}
+
+/// C's `fprintf(stderr, ...)`, whose failure, like C's, is not looked at:
+/// no diagnostic of a log client may panic, on the exit path least of all.
+macro_rules! report {
+    ($($arg:tt)*) => {{
+        let _ = std::io::Write::write_fmt(
+            &mut crate::runtime::log::StagedStderr,
+            format_args!("{}\n", format_args!($($arg)*)),
+        );
+    }};
+}
+
+/// Every lock here is taken through this: a thread that panicked holding
+/// one leaves state each user copes with, and must not make a later exit
+/// panic in turn.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn wait_timeout<'a, T>(cv: &Condvar, guard: MutexGuard<'a, T>, d: Duration) -> MutexGuard<'a, T> {
+    cv.wait_timeout(guard, d)
+        .unwrap_or_else(PoisonError::into_inner)
+        .0
+}
 
 /// C `logClient::msgBuf[0x4000]` (`logClient.c:42`).
 const MSG_BUF_SIZE: usize = 0x4000;
@@ -180,12 +204,13 @@ pub struct LogClient {
 
 impl LogClient {
     /// C `sendMessageChunk` (`logClient.c:171-196`): fill the buffer, flushing
-    /// when it is full, and report the overflow exactly once per chunk.
+    /// when it is full; `true` where the chunk overflowed, which C reports
+    /// once per chunk.
     fn send_chunk<'a>(
         &'a self,
         mut state: MutexGuard<'a, LogClientState>,
         text: &[u8],
-    ) -> MutexGuard<'a, LogClientState> {
+    ) -> (MutexGuard<'a, LogClientState>, bool) {
         let mut rest = text;
         while !rest.is_empty() {
             let mut left = MSG_BUF_SIZE - state.msg_buf.len();
@@ -194,14 +219,13 @@ impl LogClient {
                 left = MSG_BUF_SIZE - state.msg_buf.len();
             }
             if left == 0 {
-                crate::stderr_println!("log client: messages to \"{}\" are lost", self.name);
-                break;
+                return (state, true);
             }
             let take = left.min(rest.len());
             state.msg_buf.extend_from_slice(&rest[..take]);
             rest = &rest[take..];
         }
-        state
+        (state, false)
     }
 
     /// C `logClientCreate` (`logClient.c:455-513`): the client and its
@@ -246,11 +270,9 @@ impl LogClient {
             move || restart_thread(worker),
         )
         .map_err(|_| {
-            crate::stderr_println!("log client: unable to start reconnection thread");
+            report!("log client: unable to start reconnection thread");
         })?;
-        LIVE.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(Arc::clone(self));
+        lock(&LIVE).push(Arc::clone(self));
         let client = Arc::clone(self);
         crate::runtime::exit::at_exit(format!("logClient {}", self.name), move || {
             if client.claim() {
@@ -264,17 +286,14 @@ impl LogClient {
     /// Take this client out of [`LIVE`]: `true` for the one caller that
     /// then tears it down.
     fn claim(self: &Arc<Self>) -> bool {
-        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = lock(&LIVE);
         let before = live.len();
         live.retain(|c| !Arc::ptr_eq(c, self));
         live.len() != before
     }
 
     fn is_live(self: &Arc<Self>) -> bool {
-        LIVE.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|c| Arc::ptr_eq(c, self))
+        lock(&LIVE).iter().any(|c| Arc::ptr_eq(c, self))
     }
 
     /// C `logClientDestroy` (`logClient.c:105-166`), by the caller that
@@ -292,7 +311,7 @@ impl LogClient {
     fn tear_down(&self, path: ExitPath) {
         let until = Instant::now() + EXIT_DEADLINE;
         {
-            let mut state = self.state.lock().expect("log client");
+            let mut state = lock(&self.state);
             if state.lifecycle.runs() {
                 state.lifecycle = Lifecycle::Draining { until };
             }
@@ -308,7 +327,7 @@ impl LogClient {
                 ExitPath::Process => crate::runtime::log::errlog_exit_handler(),
             }
         }
-        let mut state = self.state.lock().expect("log client");
+        let mut state = lock(&self.state);
         if state.lifecycle.runs() {
             state.lifecycle = Lifecycle::Stopping { until };
         }
@@ -322,13 +341,15 @@ impl LogClient {
             if left.is_zero() {
                 break;
             }
-            state = self.wake.wait_timeout(state, left).expect("log client").0;
+            state = wait_timeout(&self.wake, state, left);
         }
-        if state.lifecycle != Lifecycle::Stopped {
-            if let Some(conn) = &state.conn {
-                let _ = conn.sock.shutdown(std::net::Shutdown::Both);
-            }
-            crate::stderr_println!(
+        let stuck = state.lifecycle != Lifecycle::Stopped;
+        if stuck && let Some(conn) = &state.conn {
+            let _ = conn.sock.shutdown(std::net::Shutdown::Both);
+        }
+        drop(state);
+        if stuck {
+            report!(
                 "log client shutdown: timed out stopping reconnect\n thread for '{}' after {:.1} seconds - cleanup aborted",
                 self.name,
                 EXIT_DEADLINE.as_secs_f64()
@@ -340,12 +361,20 @@ impl LogClient {
     /// message, in one turn so the two cannot interleave with another
     /// thread's pair.
     pub fn send(&self, message: &[u8]) {
-        let _order = self.send_order.lock().unwrap_or_else(|e| e.into_inner());
-        let mut state = self.state.lock().expect("log client");
-        if let Some(prefix) = PREFIX.lock().expect("log client prefix").as_deref() {
-            state = self.send_chunk(state, prefix.as_bytes());
+        let _order = lock(&self.send_order);
+        let mut state = lock(&self.state);
+        let mut lost = 0;
+        if let Some(prefix) = lock(&PREFIX).as_deref() {
+            let overflowed;
+            (state, overflowed) = self.send_chunk(state, prefix.as_bytes());
+            lost += usize::from(overflowed);
         }
-        drop(self.send_chunk(state, message));
+        let (state, overflowed) = self.send_chunk(state, message);
+        lost += usize::from(overflowed);
+        drop(state);
+        for _ in 0..lost {
+            report!("log client: messages to \"{}\" are lost", self.name);
+        }
     }
 
     /// C `logClientFlush` (`logClient.c:221-273`): what is buffered is
@@ -374,7 +403,7 @@ impl LogClient {
             if left.is_zero() {
                 break;
             }
-            state = self.wake.wait_timeout(state, left).expect("log client").0;
+            state = wait_timeout(&self.wake, state, left);
         }
         state
     }
@@ -386,7 +415,7 @@ impl LogClient {
     /// connection, as C does.
     fn flush_pass(&self) {
         let (asked, conn, bytes) = {
-            let state = self.state.lock().expect("log client");
+            let state = lock(&self.state);
             (
                 state.flushes.asked,
                 state
@@ -397,7 +426,7 @@ impl LogClient {
             )
         };
         let Some((sock, backlog)) = conn else {
-            self.flush_done(self.state.lock().expect("log client"), asked);
+            self.flush_done(lock(&self.state), asked);
             return;
         };
         let mut sent = Ok(());
@@ -415,16 +444,14 @@ impl LogClient {
                 sent = Err(e);
             }
         }
-        let mut guard = self.state.lock().expect("log client");
+        let mut guard = lock(&self.state);
         let state = &mut *guard;
         let current = state.conn.as_mut().filter(|c| Arc::ptr_eq(&c.sock, &sock));
+        let mut lost_contact = None;
         match sent {
             Err(e) => {
                 if state.lifecycle.runs() {
-                    crate::stderr_println!(
-                        "log client: lost contact with log server at '{}'\n because \"{e}\"",
-                        self.name
-                    );
+                    lost_contact = Some(e);
                 }
                 if current.is_some() {
                     state.conn = None;
@@ -441,6 +468,12 @@ impl LogClient {
             }
         }
         self.flush_done(guard, asked);
+        if let Some(e) = lost_contact {
+            report!(
+                "log client: lost contact with log server at '{}'\n because \"{e}\"",
+                self.name
+            );
+        }
     }
 
     fn flush_done(&self, mut state: MutexGuard<'_, LogClientState>, asked: u64) {
@@ -462,7 +495,7 @@ impl LogClient {
         };
         let give_up = Instant::now() + RESTART_DELAY;
         loop {
-            if !self.state.lock().expect("log client").lifecycle.runs() {
+            if !lock(&self.state).lifecycle.runs() {
                 return;
             }
             let left = give_up.saturating_duration_since(Instant::now());
@@ -480,11 +513,11 @@ impl LogClient {
         }
         // A dead peer is noticed, and with it what its kernel never sent.
         if let Err(e) = crate::runtime::socket::enable_keepalive(&sock) {
-            crate::stderr_println!("log client: unable to enable SO_KEEPALIVE\n because '{e}'");
+            report!("log client: unable to enable SO_KEEPALIVE\n because '{e}'");
         }
         // The client only writes.
         if let Err(e) = sock.shutdown(std::net::Shutdown::Read) {
-            crate::stderr_println!(
+            report!(
                 "{}:{} shutdown(sock,SHUT_RD) error was '{e}'",
                 file!(),
                 line!()
@@ -494,15 +527,16 @@ impl LogClient {
         // another in order (`logClient.c:388-393`).
         if let Err(e) = crate::runtime::socket::set_linger(&sock, Some(Duration::from_secs(60 * 5)))
         {
-            crate::stderr_println!("log client: unable to set SO_LINGER\n because '{e}'");
+            report!("log client: unable to set SO_LINGER\n because '{e}'");
         }
-        let mut state = self.state.lock().expect("log client");
+        let mut state = lock(&self.state);
         state.conn = Some(Connection {
             sock: Arc::new(sock),
             backlog: 0,
         });
         state.connect_count += 1;
-        crate::stderr_println!("log client: connected to log server at '{}'", self.name);
+        drop(state);
+        report!("log client: connected to log server at '{}'", self.name);
     }
 }
 
@@ -575,7 +609,7 @@ fn socket_unsent_count(sock: &TcpStream) -> Option<usize> {
 fn restart_thread(client: Arc<LogClient>) {
     loop {
         let connected = {
-            let state = client.state.lock().expect("log client");
+            let state = lock(&client.state);
             if !state.lifecycle.runs() {
                 break;
             }
@@ -585,13 +619,13 @@ fn restart_thread(client: Arc<LogClient>) {
             client.connect();
         }
         client.flush_pass();
-        let state = client.state.lock().expect("log client");
+        let state = lock(&client.state);
         let _ = client.wake.wait_timeout_while(state, RESTART_DELAY, |s| {
             s.lifecycle.runs() && s.flushes.asked == s.flushes.done
         });
     }
     client.flush_pass();
-    let mut state = client.state.lock().expect("log client");
+    let mut state = lock(&client.state);
     // Its close lingers, so not under the lock, and not before exit is told.
     let conn = state.conn.take();
     state.lifecycle = Lifecycle::Stopped;
@@ -620,7 +654,7 @@ fn arm_process_exit() {
 #[cfg(unix)]
 fn tear_down_the_rest() {
     loop {
-        let Some(client) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
+        let Some(client) = lock(&LIVE).pop() else {
             return;
         };
         client.tear_down(ExitPath::Process);
@@ -630,14 +664,14 @@ fn tear_down_the_rest() {
 /// C `getConfig` (`iocLog.c:37-66`) — both variables, both diagnostics.
 fn get_config() -> Result<SocketAddr, IocLogError> {
     let Some(port) = EPICS_IOC_LOG_PORT.long() else {
-        crate::stderr_println!(
+        report!(
             "iocLog: EPICS environment variable \"{}\" undefined",
             EPICS_IOC_LOG_PORT.name()
         );
         return Err(IocLogError::NoServerConfigured);
     };
     let Ok(port) = u16::try_from(port) else {
-        crate::stderr_println!(
+        report!(
             "iocLog: EPICS environment variable \"{}\" out of range",
             EPICS_IOC_LOG_PORT.name()
         );
@@ -647,7 +681,7 @@ fn get_config() -> Result<SocketAddr, IocLogError> {
     // never told where its log server is reports the variable undefined rather
     // than connecting somewhere.
     let Some(addr) = EPICS_IOC_LOG_INET.inet_addr() else {
-        crate::stderr_println!(
+        report!(
             "iocLog: EPICS environment variable \"{}\" undefined",
             EPICS_IOC_LOG_INET.name()
         );
@@ -670,7 +704,7 @@ pub fn ioc_log_init() -> Result<(), IocLogError> {
     if IOC_LOG_DISABLE.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let mut current = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut current = lock(&CLIENT);
     if current.as_ref().is_some_and(LogClient::is_live) {
         return Ok(());
     }
@@ -698,7 +732,7 @@ pub fn ioc_log_init() -> Result<(), IocLogError> {
 
 /// iocLog's client, if one was made.
 fn ioc_log_client() -> Option<Arc<LogClient>> {
-    CLIENT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    lock(&CLIENT).clone()
 }
 
 /// C `iocLogPrefix` (`logClient.c:551-576`) — write-once.
@@ -708,24 +742,27 @@ fn ioc_log_client() -> Option<Arc<LogClient>> {
 /// A repeat of the SAME prefix is silent, which is what makes a startup script
 /// that is sourced twice harmless.
 pub fn ioc_log_prefix(prefix: &str) {
-    let mut current = PREFIX.lock().expect("log client prefix");
-    match current.as_deref() {
-        Some(existing) => {
-            if existing != prefix {
-                println!(
-                    "{} iocLogPrefix: The prefix was already set to \"{existing}\" and can't be changed.",
-                    crate::runtime::log::erl_warning()
-                );
-            }
+    let mut current = lock(&PREFIX);
+    let refused = match current.as_deref() {
+        Some(existing) => (existing != prefix).then(|| existing.to_string()),
+        None => {
+            *current = Some(prefix.to_string());
+            None
         }
-        None => *current = Some(prefix.to_string()),
+    };
+    drop(current);
+    if let Some(existing) = refused {
+        println!(
+            "{} iocLogPrefix: The prefix was already set to \"{existing}\" and can't be changed.",
+            crate::runtime::log::erl_warning()
+        );
     }
 }
 
 /// The prefix in force, if one was set.
 #[must_use]
 pub fn ioc_log_prefix_get() -> Option<String> {
-    PREFIX.lock().expect("log client prefix").clone()
+    lock(&PREFIX).clone()
 }
 
 /// C `setIocLogDisable` (`libComRegister.c:226-229`).
@@ -757,13 +794,13 @@ pub fn ioc_log_show(level: u32) -> Vec<u8> {
 impl LogClient {
     /// C `logClientFlush` (`logClient.c:221-273`).
     pub fn flush(&self) {
-        drop(self.flush_wait(self.state.lock().expect("log client")));
+        drop(self.flush_wait(lock(&self.state)));
     }
 
     /// C `logClientShow` (`logClient.c:513-545`). The buffer goes out as
     /// `"%.*s"` writes it: its own bytes, with no newline added.
     pub fn show(&self, level: u32) -> Vec<u8> {
-        let state = self.state.lock().expect("log client");
+        let state = lock(&self.state);
         let mut out = Vec::new();
         let _ = writeln!(
             out,
@@ -775,7 +812,7 @@ impl LogClient {
             },
             self.name
         );
-        if let Some(prefix) = PREFIX.lock().expect("log client prefix").as_deref() {
+        if let Some(prefix) = lock(&PREFIX).as_deref() {
             let _ = writeln!(out, "log client: prefix is \"{prefix}\"");
         }
         if level > 0 {
@@ -1260,6 +1297,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A process whose stderr is gone, as under a closed pipe: C's `fprintf`
+    /// diagnostics fail quietly, so the client still connects, sends, and is
+    /// torn down by the process's `atexit` without a panic, which there
+    /// would abort the process.
+    #[cfg(all(unix, not(target_os = "rtems")))]
+    #[test]
+    #[serial(ioc_log)]
+    fn a_closed_stderr_neither_poisons_the_client_nor_aborts_the_exit() {
+        const TEST: &str = "runtime::log_client::tests::a_closed_stderr_neither_poisons_the_client_nor_aborts_the_exit";
+        const SERVER: &str = "EPICS_RS_LOG_CLIENT_TEST_SERVER";
+        let server = TcpListener::bind("127.0.0.1:0").expect("log server");
+        let addr = server.local_addr().expect("addr");
+        let Some(mut child) = exiting_child(TEST, &[(SERVER, addr.to_string())]) else {
+            let addr = std::env::var(SERVER)
+                .expect("server")
+                .parse()
+                .expect("addr");
+            wait_for_go();
+            let client = LogClient::create(addr).expect("the client must start");
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while lock(&client.state).conn.is_none() {
+                assert!(std::time::Instant::now() < deadline, "never connected");
+                std::thread::yield_now();
+            }
+            client.send(b"last put\n");
+            std::process::exit(0);
+        };
+        drop(child.stderr.take());
+        go(&mut child);
+        let mut peer = accept_within(&server, fact_budget::FACT_BUDGET);
+        peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("read timeout");
+        let mut got = Vec::new();
+        let read = peer.read_to_end(&mut got);
+        let out = exit_of(child);
+        assert!(out.status.success(), "the child ended {:?}", out.status);
+        read.expect("the client must close as the process ends");
+        assert_eq!(got, b"last put\n");
     }
 
     /// An IOC whose `main` returns runs no `epicsExit` list, only the

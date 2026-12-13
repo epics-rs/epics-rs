@@ -471,7 +471,7 @@ mod tests {
 
     fn line(d: &LogData) -> String {
         let v = Value::default();
-        let (l, _) = log_msg(&d.old_value, d, 0, &v, &v, 1, "T").unwrap();
+        let (l, _) = log_msg(&d.old_value, d, 0, &v, &v, 1, b"T").unwrap();
         String::from_utf8(l).unwrap()
     }
 

@@ -212,7 +212,7 @@ pub(crate) mod tests {
         assert_eq!(status, CA_PUT_LOG_SUCCESS);
         assert_eq!(out.take(), "caPutLogInit config: All\n");
         assert!(pl.initialized());
-        pl.task().set_time_fmt(Some("T"));
+        pl.task().set_time_fmt(Some(b"T"));
 
         let channel = || {
             TrapWriteChannel::record_field((*db).clone(), db.get_record("CPL:INIT")?, "VAL", false)

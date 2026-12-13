@@ -7,7 +7,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
-use epics_base_rs::server::builtin_devices::timestamp::epics_time_to_strftime_in;
+use epics_base_rs::server::builtin_devices::timestamp::{
+    epics_time_to_strftime_bytes, epics_time_to_strftime_in,
+};
 use epics_base_rs::server::database::{DbNameParts, PvDatabase};
 use epics_base_rs::types::{DbfCode, EpicsValue, WallTime};
 use epics_libcom_rs::cfmt::CFloat;
@@ -34,7 +36,7 @@ pub const MAX_STRING_SIZE: usize = 40;
 /// `caPutLogTask.h:18`.
 pub const DEFAULT_BURST_TIMEOUT: f64 = 5.0;
 /// `caPutLogTask.c:87`.
-pub const DEFAULT_TIME_FMT: &str = "%d-%b-%y %H:%M:%S";
+pub const DEFAULT_TIME_FMT: &[u8] = b"%d-%b-%y %H:%M:%S";
 
 /// `caPutLogTask.c:84`.
 const MAX_BUF_SIZE: usize = 256;
@@ -372,7 +374,7 @@ pub(crate) fn log_msg(
     min: &Value,
     max: &Value,
     config: i32,
-    time_format: &str,
+    time_format: &[u8],
 ) -> Option<Line> {
     let t = data.dbr_type;
     if burst == 0
@@ -386,8 +388,8 @@ pub(crate) fn log_msg(
         len: 0,
     };
     // C asserts this is not empty (`caPutLogTask.c:387`).
-    let time = epics_time_to_strftime_in(SPACE, time_format, data.new_time);
-    m.buf[..time.len()].copy_from_slice(time.as_bytes());
+    let time = epics_time_to_strftime_bytes(SPACE, time_format, data.new_time);
+    m.buf[..time.len()].copy_from_slice(&time);
     m.len = time.len();
 
     let truncated = |m: &MsgBuf| Some((m.buf[..SPACE - 1].to_vec(), true));
@@ -479,7 +481,7 @@ impl Burst {
         b
     }
 
-    fn log(&self, config: i32, time_format: &str) -> Option<Line> {
+    fn log(&self, config: i32, time_format: &[u8]) -> Option<Line> {
         log_msg(
             &self.old,
             &self.current,
@@ -492,7 +494,7 @@ impl Burst {
     }
 
     /// The receive timed out (`caPutLogTask.c:272-279`).
-    fn timeout(&mut self, config: i32, time_format: &str) -> Option<Line> {
+    fn timeout(&mut self, config: i32, time_format: &[u8]) -> Option<Line> {
         if self.sent {
             return None;
         }
@@ -513,7 +515,7 @@ impl Burst {
         next: Box<LogData>,
         config: i32,
         total: &AtomicI32,
-        time_format: &str,
+        time_format: &[u8],
     ) -> Option<Line> {
         if next.pfield == self.current.pfield && config != CA_PUT_LOG_ALL_NO_FILTER {
             if debug() {
@@ -576,7 +578,7 @@ struct Shared {
     /// C `burstTimeout`, as `f64` bits.
     burst_timeout: AtomicU64,
     /// C `timeFormat`.
-    time_format: Mutex<String>,
+    time_format: Mutex<Vec<u8>>,
     /// C `caPutLogQ`, made by the first start.
     queue: OnceLock<Queue>,
     /// `caPutLogTaskSend`'s `overflow`.
@@ -597,7 +599,7 @@ impl Shared {
         f64::from_bits(self.burst_timeout.load(Ordering::Relaxed))
     }
 
-    fn time_format(&self) -> String {
+    fn time_format(&self) -> Vec<u8> {
         lock(&self.time_format).clone()
     }
 
@@ -834,7 +836,7 @@ impl Task {
     }
 
     /// C `caPutLogSetTimeFmt` (`caPutLogTask.c:221-225`).
-    pub fn set_time_fmt(&self, format: Option<&str>) {
+    pub fn set_time_fmt(&self, format: Option<&[u8]>) {
         if let Some(format) = format {
             *lock(&self.shared.time_format) = format.to_owned();
         }
@@ -906,7 +908,8 @@ mod tests {
     /// the zone, and no burst.
     fn line(d: &LogData, config: i32) -> Option<String> {
         let v = Value::default();
-        log_msg(&d.old_value, d, 0, &v, &v, config, "T").map(|(l, _)| String::from_utf8(l).unwrap())
+        log_msg(&d.old_value, d, 0, &v, &v, config, b"T")
+            .map(|(l, _)| String::from_utf8(l).unwrap())
     }
 
     #[test]
@@ -1003,22 +1006,35 @@ mod tests {
         let d = put("pv", DbfCode::Double, double(1.0), double(2.0));
         let v = Value::default();
         let (l, truncated) = log_msg(&d.old_value, &d, 0, &v, &v, 1, DEFAULT_TIME_FMT).unwrap();
-        let time = epics_time_to_strftime_in(SPACE, "%d-%b-%y %H:%M:%S", d.new_time);
-        assert_eq!(
-            String::from_utf8(l).unwrap(),
-            format!("{time} h u pv new=2 old=1")
-        );
+        let mut want = epics_time_to_strftime_bytes(SPACE, b"%d-%b-%y %H:%M:%S", d.new_time);
+        want.extend_from_slice(b" h u pv new=2 old=1");
+        assert_eq!(l, want);
         assert!(!truncated);
+    }
+
+    /// C keeps the format `caPutLogSetTimeFmt` was given (`caPutLogTask.c:221-225`)
+    /// and `epicsTimeToStrftime` copies its bytes into the line (:384).
+    #[test]
+    fn the_time_format_keeps_bytes_that_are_not_utf8() {
+        let d = put("pv", DbfCode::Double, double(1.0), double(2.0));
+        let v = Value::default();
+        let (l, _) = log_msg(&d.old_value, &d, 0, &v, &v, 1, b"\xff\xfeT").unwrap();
+        assert_eq!(l, b"\xff\xfeT h u pv new=2 old=1");
+
+        // A format 85 such bytes long: 85 bytes of time, as C writes it.
+        let format = [0xffu8; 85];
+        let (l, _) = log_msg(&d.old_value, &d, 0, &v, &v, 1, &format).unwrap();
+        assert_eq!(&l[..86], [&format[..], b" "].concat());
     }
 
     #[test]
     fn a_burst_adds_min_and_max_to_a_number_only() {
         // caPutLogTask.c:406-418.
         let d = put("pv", DbfCode::Double, double(0.0), double(3.0));
-        let (l, _) = log_msg(&double(0.0), &d, 2, &double(1.0), &double(5.0), 1, "T").unwrap();
+        let (l, _) = log_msg(&double(0.0), &d, 2, &double(1.0), &double(5.0), 1, b"T").unwrap();
         assert_eq!(l, b"T h u pv new=3 old=0 min=1 max=5");
         let d = put("pv", DbfCode::String, string(b"a"), string(b"b"));
-        let (l, _) = log_msg(&string(b"a"), &d, 2, &string(b"x"), &string(b"y"), 1, "T").unwrap();
+        let (l, _) = log_msg(&string(b"a"), &d, 2, &string(b"x"), &string(b"y"), 1, b"T").unwrap();
         assert_eq!(l, br#"T h u pv new="b" old="a""#);
     }
 
@@ -1029,7 +1045,7 @@ mod tests {
         assert_eq!(line(&same, CA_PUT_LOG_ON_CHANGE), None);
         assert!(line(&same, CA_PUT_LOG_ALL).is_some());
         let v = Value::default();
-        assert!(log_msg(&same.old_value, &same, 1, &v, &v, 0, "T").is_some());
+        assert!(log_msg(&same.old_value, &same, 1, &v, &v, 0, b"T").is_some());
         let text = put("pv", DbfCode::String, string(b"abc"), string(b"abc"));
         assert_eq!(line(&text, CA_PUT_LOG_ON_CHANGE), None);
         // val_equal compares with ==, which a NaN never is.
@@ -1043,7 +1059,7 @@ mod tests {
         let mut d = put("pv", DbfCode::Double, double(1.0), double(2.0));
         d.hostid = vec![b'H'; 255];
         let v = Value::default();
-        let (l, truncated) = log_msg(&d.old_value, &d, 0, &v, &v, 1, "T").unwrap();
+        let (l, truncated) = log_msg(&d.old_value, &d, 0, &v, &v, 1, b"T").unwrap();
         assert_eq!(l, [&b"T "[..], &[b'H'; 252]].concat());
         assert!(truncated);
 
@@ -1053,7 +1069,7 @@ mod tests {
         let mut long = d.clone();
         long.new_value = Value([b'a'; MAX_ARRAY_SIZE_BYTES]);
         long.new_value.0[300] = 0;
-        let (l, truncated) = log_msg(&d.old_value, &long, 0, &v, &v, 1, "T").unwrap();
+        let (l, truncated) = log_msg(&d.old_value, &long, 0, &v, &v, 1, b"T").unwrap();
         let mut want = b"T h u pv new=\"".to_vec();
         want.resize(253, b'a');
         want.push(b'"');
@@ -1069,7 +1085,7 @@ mod tests {
         d.old_value = Value([b'a'; MAX_ARRAY_SIZE_BYTES]);
         d.old_value.0[300] = 0;
         let v = Value::default();
-        let (l, truncated) = log_msg(&d.old_value, &d, 0, &v, &v, 1, "T").unwrap();
+        let (l, truncated) = log_msg(&d.old_value, &d, 0, &v, &v, 1, b"T").unwrap();
         let mut want = b"T h u pv new=\"x\" old=\"".to_vec();
         want.resize(253, b'a');
         want.push(b'"');
@@ -1085,7 +1101,7 @@ mod tests {
         d.new_value = Value([b'\n'; MAX_ARRAY_SIZE_BYTES]);
         d.new_value.0[300] = 0;
         let v = Value::default();
-        let (l, truncated) = log_msg(&d.old_value, &d, 0, &v, &v, 1, "T").unwrap();
+        let (l, truncated) = log_msg(&d.old_value, &d, 0, &v, &v, 1, b"T").unwrap();
         // "T h u pvx new=" is 14 bytes: the escape gets 255-14-2-1 = 238
         // bytes of the 600 it needs, 119 pairs.
         let mut want = b"T h u pvx new=\"".to_vec();
@@ -1098,7 +1114,7 @@ mod tests {
         let mut d = put("pvxy", DbfCode::String, string(b""), string(b""));
         d.new_value = Value([b'\n'; MAX_ARRAY_SIZE_BYTES]);
         d.new_value.0[300] = 0;
-        let (l, _) = log_msg(&d.old_value, &d, 0, &v, &v, 1, "T").unwrap();
+        let (l, _) = log_msg(&d.old_value, &d, 0, &v, &v, 1, b"T").unwrap();
         let mut want = b"T h u pvxy new=\"".to_vec();
         want.extend(b"\\n".repeat(118));
         want.extend(b"\\\"");
@@ -1110,17 +1126,17 @@ mod tests {
         let total = AtomicI32::new(0);
         let at = |old, new| put("A", DbfCode::Double, double(old), double(new));
         let mut b = Burst::new(at(0.0, 1.0));
-        assert_eq!(b.next(at(1.0, 5.0), 0, &total, "T"), None);
-        assert_eq!(b.next(at(5.0, 3.0), 0, &total, "T"), None);
+        assert_eq!(b.next(at(1.0, 5.0), 0, &total, b"T"), None);
+        assert_eq!(b.next(at(5.0, 3.0), 0, &total, b"T"), None);
         // caPutLogTask.c:272-279: the timeout logs the first old value and
         // the burst's range.
-        let (l, _) = b.timeout(0, "T").unwrap();
+        let (l, _) = b.timeout(0, b"T").unwrap();
         assert_eq!(l, b"T h u A new=3 old=0 min=1 max=5");
-        assert_eq!(b.timeout(0, "T"), None);
+        assert_eq!(b.timeout(0, b"T"), None);
         // :295-302: after a log, the next put of the PV starts a new burst
         // whose old value is the last one logged.
-        assert_eq!(b.next(at(3.0, 7.0), 0, &total, "T"), None);
-        let (l, _) = b.timeout(0, "T").unwrap();
+        assert_eq!(b.next(at(3.0, 7.0), 0, &total, b"T"), None);
+        let (l, _) = b.timeout(0, b"T").unwrap();
         assert_eq!(l, b"T h u A new=7 old=3");
         // :293: only a put of the same PV is counted.
         assert_eq!(total.load(Ordering::Relaxed), 3);
@@ -1136,11 +1152,11 @@ mod tests {
                 put("BB", DbfCode::Long, Value::default(), Value::default()),
                 1,
                 &total,
-                "T",
+                b"T",
             )
             .unwrap();
         assert_eq!(l, b"T h u A new=1 old=0");
-        let (l, _) = b.timeout(1, "T").unwrap();
+        let (l, _) = b.timeout(1, b"T").unwrap();
         assert_eq!(l, b"T h u BB new=0 old=0");
         assert_eq!(total.load(Ordering::Relaxed), 0);
     }
@@ -1151,9 +1167,9 @@ mod tests {
         let total = AtomicI32::new(0);
         let at = |old, new| put("A", DbfCode::Double, double(old), double(new));
         let mut b = Burst::new(at(0.0, 1.0));
-        let (l, _) = b.next(at(1.0, 2.0), 2, &total, "T").unwrap();
+        let (l, _) = b.next(at(1.0, 2.0), 2, &total, b"T").unwrap();
         assert_eq!(l, b"T h u A new=1 old=0");
-        let (l, _) = b.next(at(2.0, 2.0), 2, &total, "T").unwrap();
+        let (l, _) = b.next(at(2.0, 2.0), 2, &total, b"T").unwrap();
         assert_eq!(l, b"T h u A new=2 old=1");
         assert_eq!(total.load(Ordering::Relaxed), 0);
     }
@@ -1163,13 +1179,13 @@ mod tests {
         let total = AtomicI32::new(0);
         let at = |old: &[u8], new: &[u8]| put("S", DbfCode::String, string(old), string(new));
         let mut b = Burst::new(at(b"a", b"b"));
-        assert_eq!(b.next(at(b"b", b"b"), 0, &total, "T"), None);
+        assert_eq!(b.next(at(b"b", b"b"), 0, &total, b"T"), None);
         // :304-308: no burst for a string, so log_msg's on-change test runs
         // on the last put, which changed nothing.
-        assert_eq!(b.timeout(0, "T"), None);
+        assert_eq!(b.timeout(0, b"T"), None);
         let mut b = Burst::new(at(b"a", b"b"));
-        assert_eq!(b.next(at(b"b", b"c"), 0, &total, "T"), None);
-        let (l, _) = b.timeout(0, "T").unwrap();
+        assert_eq!(b.next(at(b"b", b"c"), 0, &total, b"T"), None);
+        let (l, _) = b.timeout(0, b"T").unwrap();
         assert_eq!(l, br#"T h u S new="c" old="a""#);
     }
 
@@ -1222,7 +1238,7 @@ mod tests {
             .join()
             .unwrap();
         assert_eq!(status, CA_PUT_LOG_SUCCESS);
-        task.set_time_fmt(Some("T"));
+        task.set_time_fmt(Some(b"T"));
         task.send(put("REC", DbfCode::Double, double(1.0), double(2.5)));
 
         let (s, _) = server.accept().expect("accept");

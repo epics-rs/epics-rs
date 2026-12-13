@@ -109,8 +109,8 @@ pub(crate) fn epics_time_parts(ts: WallTime) -> (u32, u32) {
 /// Deliberately not replicated — matching `strtoul`'s sign/whitespace/64-bit
 /// quirks for a malformed fractional-width token is complexity against
 /// inputs that never occur.
-fn frac_format_find(fmt: &str) -> (&str, Option<u32>, Option<&str>) {
-    let bytes = fmt.as_bytes();
+fn frac_format_find(fmt: &[u8]) -> (&[u8], Option<u32>, Option<&[u8]>) {
+    let bytes = fmt;
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
@@ -128,7 +128,10 @@ fn frac_format_find(fmt: &str) -> (&str, Option<u32>, Option<&str>) {
                     j += 1;
                 }
                 if j > i + 1 && j < bytes.len() && bytes[j] == b'f' {
-                    if let Ok(w) = fmt[i + 1..j].parse::<u32>() {
+                    if let Some(w) = std::str::from_utf8(&fmt[i + 1..j])
+                        .ok()
+                        .and_then(|digits| digits.parse::<u32>().ok())
+                    {
                         if w > 0 {
                             return (&fmt[..i], Some(w), Some(&fmt[j + 1..]));
                         }
@@ -582,11 +585,23 @@ pub fn epics_time_to_strftime(format: &str, ts: WallTime) -> String {
 /// callers with another buffer (NDPluginOverlay passes 63): the result is
 /// at most `buf_length - 1` bytes.
 pub fn epics_time_to_strftime_in(buf_length: usize, format: &str, ts: WallTime) -> String {
+    String::from_utf8_lossy(&epics_time_to_strftime_bytes(
+        buf_length,
+        format.as_bytes(),
+        ts,
+    ))
+    .into_owned()
+}
+
+/// [`epics_time_to_strftime_in`] on C's bytes: the format's bytes are
+/// copied as they are, as C's are, and the result is at most
+/// `buf_length - 1` bytes.
+pub fn epics_time_to_strftime_bytes(buf_length: usize, format: &[u8], ts: WallTime) -> Vec<u8> {
     let (sec_past_epoch, nsec) = epics_time_parts(ts);
     let mut out = Vec::new();
     // C `epicsTime.cpp:171`.
     if buf_length == 0 {
-        return String::new();
+        return out;
     }
     // `bufLenLeft` counts the NUL slot.
     let mut buf_len_left = buf_length;
@@ -595,7 +610,7 @@ pub fn epics_time_to_strftime_in(buf_length: usize, format: &str, ts: WallTime) 
     // literal sentinel.
     if sec_past_epoch == 0 && nsec == 0 {
         push_truncated(&mut out, "<undefined>", buf_len_left);
-        return String::from_utf8_lossy(&out).into_owned();
+        return out;
     }
 
     // C `epicsTimeToTM` (epicsTime.cpp:295-312): the time_t of
@@ -603,7 +618,7 @@ pub fn epics_time_to_strftime_in(buf_length: usize, format: &str, ts: WallTime) 
     let t = i64::from(sec_past_epoch) + EPICS_EPOCH_OFFSET_SECS as i64;
     let tm = ctime::localtime(t);
     // C's format ends at its NUL.
-    let mut rest = format.split('\0').next().unwrap_or_default();
+    let mut rest = format.split(|&b| b == 0).next().unwrap_or_default();
     // C `epicsTime.cpp:185`: `while (*pFmt != '\0' && bufLenLeft > 1)`.
     while !rest.is_empty() && buf_len_left > 1 {
         let (raw_prefix, mut frac, after) = frac_format_find(rest);
@@ -619,7 +634,7 @@ pub fn epics_time_to_strftime_in(buf_length: usize, format: &str, ts: WallTime) 
         let prefix;
         let stop;
         if raw_prefix.len() >= STRFTIME_PREFIX_BUF {
-            prefix = "<invalid format>";
+            prefix = &b"<invalid format>"[..];
             frac = None;
             stop = true;
         } else {
@@ -638,7 +653,7 @@ pub fn epics_time_to_strftime_in(buf_length: usize, format: &str, ts: WallTime) 
         // cut mid-field.
         if !prefix.is_empty() {
             let mut c_prefix = [0u8; STRFTIME_PREFIX_BUF];
-            c_prefix[..prefix.len()].copy_from_slice(prefix.as_bytes());
+            c_prefix[..prefix.len()].copy_from_slice(prefix);
             let c_prefix = std::ffi::CStr::from_bytes_until_nul(&c_prefix)
                 .expect("a prefix is shorter than its buffer");
             buf_len_left -= ctime::strftime_into(&mut out, buf_len_left, c_prefix, &tm, t);
@@ -679,9 +694,9 @@ pub fn epics_time_to_strftime_in(buf_length: usize, format: &str, ts: WallTime) 
         if stop {
             break;
         }
-        rest = after.unwrap_or("");
+        rest = after.unwrap_or_default();
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 /// `Soft Timestamp` device support (`devTimestamp.c`), serving `ai` and
@@ -1063,25 +1078,25 @@ mod tests {
     #[test]
     fn frac_format_find_splits_fractional_token() {
         // %03f → width 3, prefix "%S.", rest "".
-        let (p, w, r) = frac_format_find("%S.%03f");
-        assert_eq!(p, "%S.");
+        let (p, w, r) = frac_format_find(b"%S.%03f");
+        assert_eq!(p, b"%S.");
         assert_eq!(w, Some(3));
-        assert_eq!(r, Some(""));
+        assert_eq!(r, Some(&b""[..]));
 
         // bare %f → sentinel width, prefix "%S.".
-        let (p, w, _) = frac_format_find("%S.%f");
-        assert_eq!(p, "%S.");
+        let (p, w, _) = frac_format_find(b"%S.%f");
+        assert_eq!(p, b"%S.");
         assert_eq!(w, Some(u32::MAX));
 
         // No fractional token → whole string as prefix.
-        let (p, w, r) = frac_format_find("%Y-%m-%d %H:%M:%S");
-        assert_eq!(p, "%Y-%m-%d %H:%M:%S");
+        let (p, w, r) = frac_format_find(b"%Y-%m-%d %H:%M:%S");
+        assert_eq!(p, b"%Y-%m-%d %H:%M:%S");
         assert_eq!(w, None);
         assert_eq!(r, None);
 
         // %% is literal, not a token boundary.
-        let (p, w, _) = frac_format_find("100%%%2f");
-        assert_eq!(p, "100%%");
+        let (p, w, _) = frac_format_find(b"100%%%2f");
+        assert_eq!(p, b"100%%");
         assert_eq!(w, Some(2));
     }
 

@@ -98,8 +98,9 @@ fn ca_put_log_register() {
         vec![arg("format", ArgType::String)],
         "",
         |args: &[ArgValue], _: &CommandContext| -> CommandResult {
-            let format = sval(args, 0).map(|s| s.to_str_lossy());
-            ca_put_log().task().set_time_fmt(format.as_deref());
+            ca_put_log()
+                .task()
+                .set_time_fmt(sval(args, 0).map(|s| s.as_bytes()));
             Ok(CommandOutcome::Continue)
         },
     ));

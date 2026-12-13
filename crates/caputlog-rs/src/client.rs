@@ -14,7 +14,8 @@ use crate::{CA_PUT_LOG_ERROR, CA_PUT_LOG_SUCCESS};
 /// C `EPICS_CA_PUT_LOG_ADDR` (`caPutLogClient.c:46`), default empty.
 pub const EPICS_CA_PUT_LOG_ADDR: &str = "EPICS_CA_PUT_LOG_ADDR";
 
-/// `caPutLogClientInit`'s `default_port` (`caPutLogClient.c:88`).
+/// `caPutLogClientInit`'s `default_port` (`caPutLogClient.c:88`), which is
+/// also `CaPutJsonLogTask::default_port` (`caPutJsonLogTask.h:72`).
 const DEFAULT_PORT: u16 = 7011;
 
 struct ClientItem {
@@ -76,37 +77,55 @@ impl Clients {
             return CA_PUT_LOG_ERROR;
         };
 
-        let mut list = self.list();
-        for token in addr_str
-            .split(|b| b" \t\n\r".contains(b))
-            .filter(|t| !t.is_empty())
-        {
+        for token in tokens(addr_str) {
             let shown = String::from_utf8_lossy(token);
-            if list.iter().any(|c| c.addr == token) {
-                stderr_line(format!("caPutLog: address {shown} already configured\n"));
-                continue;
+            match self.add(token) {
+                Added::New => {}
+                Added::Repeated => {
+                    stderr_line(format!("caPutLog: address {shown} already configured\n"))
+                }
+                Added::BadAddress => {
+                    stderr_line(format!("caPutLog: bad address or host name {shown}\n"))
+                }
+                Added::NoClient => {
+                    stderr_line(format!("caPutLog: cannot create logClient {shown}\n"))
+                }
             }
-            let Some((addr, _)) = std::str::from_utf8(token)
-                .ok()
-                .and_then(|t| a_to_ip_addr(t, DEFAULT_PORT))
-            else {
-                stderr_line(format!("caPutLog: bad address or host name {shown}\n"));
-                continue;
-            };
-            let Some(client) = LogClient::create(SocketAddr::V4(addr)) else {
-                stderr_line(format!("caPutLog: cannot create logClient {shown}\n"));
-                continue;
-            };
-            list.push(ClientItem {
-                addr: token.to_vec(),
-                client,
-            });
         }
-        if list.is_empty() {
+        if self.is_empty() {
             CA_PUT_LOG_ERROR
         } else {
             CA_PUT_LOG_SUCCESS
         }
+    }
+
+    /// A client for one address token, unless one is configured already:
+    /// the part of `caPutLogClientInit` (`caPutLogClient.c:112-138`) and of
+    /// `configureServerLogging` (`caPutJsonLogTask.cpp:253-285`) that each
+    /// reports in words of its own.
+    pub(crate) fn add(&self, token: &[u8]) -> Added {
+        let mut list = self.list();
+        if list.iter().any(|c| c.addr == token) {
+            return Added::Repeated;
+        }
+        let Some((addr, _)) = std::str::from_utf8(token)
+            .ok()
+            .and_then(|t| a_to_ip_addr(t, DEFAULT_PORT))
+        else {
+            return Added::BadAddress;
+        };
+        let Some(client) = LogClient::create(SocketAddr::V4(addr)) else {
+            return Added::NoClient;
+        };
+        list.push(ClientItem {
+            addr: token.to_vec(),
+            client,
+        });
+        Added::New
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list().is_empty()
     }
 
     /// C `caPutLogClientSend` (`caPutLogClient.c:149-157`).
@@ -133,8 +152,24 @@ impl Clients {
     }
 }
 
+/// What [`Clients::add`] did with an address.
+pub(crate) enum Added {
+    New,
+    Repeated,
+    /// `aToIPAddr` failed.
+    BadAddress,
+    /// `logClientCreate` failed.
+    NoClient,
+}
+
+/// The address tokens of a list, split as `strtok_r(.., " \t\n\r", ..)`.
+pub(crate) fn tokens(list: &[u8]) -> impl Iterator<Item = &[u8]> {
+    list.split(|b| b" \t\n\r".contains(b))
+        .filter(|t| !t.is_empty())
+}
+
 /// C `fprintf(stderr, ...)` under `epicsStdio.h`: the thread's stderr.
-fn stderr_line(line: String) {
+pub(crate) fn stderr_line(line: String) {
     with_stderr(|e| {
         let _ = e.write_all(line.as_bytes());
     });

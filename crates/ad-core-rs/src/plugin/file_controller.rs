@@ -79,8 +79,6 @@ pub struct FilePluginController<W: NDFileWriter> {
     /// C's `fileMutexId`: held for file I/O, which runs with the port lock
     /// released. Never locked from inside it.
     pub writer: Arc<Mutex<W>>,
-    /// `supportsMultipleArrays`, a constructor constant in C.
-    multiple_arrays: bool,
     pub params: FileParamIndices,
     pub auto_save: bool,
     /// Capture/stream-in-progress flag. INVARIANT: only `start_capture` /
@@ -121,10 +119,9 @@ impl<W: NDFileWriter> FilePluginController<W> {
 
     pub fn new(writer: W) -> Self {
         let mut file_base = NDPluginFileBase::new();
-        file_base.set_writes_incrementally(writer.writes_incrementally());
+        file_base.set_writer(&writer);
         Self {
             file_base,
-            multiple_arrays: writer.supports_multiple_arrays(),
             writer: Arc::new(Mutex::new(writer)),
             params: FileParamIndices::default(),
             auto_save: false,
@@ -1088,7 +1085,8 @@ fn start_capture<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     // C clears NDFullFileName as a capture starts (NDPluginFile.cpp:847).
     c.file_base.clear_full_file_name();
 
-    if c.file_base.mode() == NDFileMode::Stream && !c.lazy_open && c.multiple_arrays {
+    if c.file_base.mode() == NDFileMode::Stream && !c.lazy_open && !c.file_base.one_frame_per_file()
+    {
         // B9: eager open — needs a frame to know the layout.
         if let Some(array) = c.latest_array.clone() {
             let opened = NDPluginFileBase::open_stream_io(&mut PortIo::new(port), &array);
@@ -3010,6 +3008,11 @@ mod tests {
     /// A controller wired to a port with the NDFile params, at the given
     /// LazyOpen and FileWriteMode.
     fn write_port(lazy: i32, mode: i32) -> FilePluginController<MockWriter> {
+        port_with(MockWriter::new(true), lazy, mode)
+    }
+
+    /// [`write_port`] with `writer`.
+    fn port_with(writer: MockWriter, lazy: i32, mode: i32) -> FilePluginController<MockWriter> {
         let mut base = asyn_rs::port::PortDriverBase::new(
             "F",
             1,
@@ -3018,7 +3021,7 @@ mod tests {
             asyn_rs::port::InterfaceMask::NONE,
         );
         crate::params::ndarray_driver::NDArrayDriverParams::create(&mut base).unwrap();
-        let mut c = FilePluginController::new(MockWriter::new(true));
+        let mut c = FilePluginController::new(writer);
         c.register_params(&mut base).unwrap();
         c.store_int32(
             c.params.lazy_open.unwrap(),
@@ -3107,6 +3110,57 @@ mod tests {
             ])
         );
         untouched(&c, "ReadFile");
+    }
+
+    /// A Stream of a writer that holds one frame opens no file at the start
+    /// and leaves none open: each frame's file is opened, written and closed
+    /// with it, and its name posted with it (NDPluginFile.cpp:334-361, :478,
+    /// :484).
+    #[test]
+    fn a_one_frame_writer_streams_a_file_per_frame() {
+        let mut c = port_with(MockWriter::new(false), 0, NDFileMode::Stream as i32);
+        let name = c.params.full_file_name.unwrap();
+        c.file_base.file_name = b"s".to_vec();
+        c.file_base.file_template = b"%s%s_%d.tif".to_vec();
+        c.file_base.auto_increment = true;
+        c.file_base.set_num_capture(3);
+        c.latest_array = Some(Arc::new(array(0)));
+        capture_on(&mut c);
+        assert_eq!(c.writer.lock().opens, 0, "no file at the start");
+        let mut names = Vec::new();
+        for id in 1..=3 {
+            let r = c.process_array(&Arc::new(array(id)), &mut ());
+            names.extend(r.param_updates.iter().filter_map(|u| match u {
+                ParamUpdate::Octet { reason, value, .. } if *reason == name => {
+                    Some(String::from_utf8(value.clone()).unwrap())
+                }
+                _ => None,
+            }));
+        }
+        let w = c.writer.lock();
+        assert_eq!((w.opens, w.writes, w.closes), (3, 3, 3));
+        assert_eq!(names, ["s_0.tif", "s_1.tif", "s_2.tif"]);
+        assert!(!c.capture_active);
+        assert!(!c.file_base.is_open());
+    }
+
+    /// C's supportsMultipleArrays is a constructor constant, so a capture
+    /// flush goes by the shape the writer stated at construction: a file per
+    /// frame for a one-frame writer, whatever it would answer now.
+    #[test]
+    fn a_capture_flush_goes_by_the_writers_stated_shape() {
+        let mut c = port_with(MockWriter::new(false), 0, NDFileMode::Capture as i32);
+        c.file_base.file_template = b"%s%s_%d.tif".to_vec();
+        c.file_base.auto_increment = true;
+        c.file_base.set_num_capture(2);
+        c.auto_save = true;
+        c.latest_array = Some(Arc::new(array(0)));
+        c.writer.lock().multi = true;
+        capture_on(&mut c);
+        for id in 1..=2 {
+            c.process_array(&Arc::new(array(id)), &mut ());
+        }
+        assert_eq!(c.writer.lock().opened, ["_0.tif", "_1.tif"]);
     }
 
     /// A Single write refused beside an open stream sets nothing first, so
@@ -4306,7 +4360,7 @@ mod tests {
         assert!(c.file_base.is_open());
     }
 
-    /// The controller states its writer's writes_incrementally to the base
+    /// The controller states its writer to the base
     /// as it is made, so a writer that writes only on close is refused a
     /// stream for what it is.
     #[test]

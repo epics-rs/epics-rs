@@ -110,10 +110,8 @@ pub trait NDFileWriter: Send + Sync {
     /// `close_file`; see [`NDPluginFileBase::open_stream`] for what that rules
     /// out. The default is `true`.
     ///
-    /// Read once, not per file: by
-    /// [`FilePluginController::new`](super::file_controller::FilePluginController::new),
-    /// and by each in-place call of [`NDPluginFileBase`] from the writer it
-    /// is given.
+    /// Read once, with [`supports_multiple_arrays`](Self::supports_multiple_arrays),
+    /// by [`NDPluginFileBase::set_writer`]; neither is asked again.
     fn writes_incrementally(&self) -> bool {
         true
     }
@@ -370,10 +368,8 @@ pub(crate) fn read_file_base<W: NDFileWriter + ?Sized>(
 /// prints when its DeleteDriverFile `remove` fails (NDPluginFile.cpp:376-391).
 pub(crate) type Deleted = Result<(), Option<String>>;
 
-/// An implementation states its writer's
-/// [`NDFileWriter::writes_incrementally`] to the base with
-/// [`NDPluginFileBase::set_writes_incrementally`]; a base never told refuses
-/// to stream.
+/// An implementation states its writer to the base with
+/// [`NDPluginFileBase::set_writer`]; a base never told refuses to stream.
 pub trait FileIo {
     fn base(&mut self) -> &mut NDPluginFileBase;
     fn io<R>(&mut self, f: impl FnOnce(&mut dyn NDFileWriter) -> R) -> R;
@@ -387,7 +383,7 @@ struct InPlace<'a> {
 
 impl<'a> InPlace<'a> {
     fn new(base: &'a mut NDPluginFileBase, writer: &'a mut dyn NDFileWriter) -> Self {
-        base.set_writes_incrementally(writer.writes_incrementally());
+        base.set_writer(&*writer);
         Self { base, writer }
     }
 }
@@ -506,10 +502,10 @@ pub struct NDPluginFileBase {
     /// start makes a new one, and a step that ran with the port lock let go
     /// changes them only if it is unchanged.
     capture_id: u64,
-    /// The writer's [`NDFileWriter::writes_incrementally`], as whoever built
-    /// the base stated it, rather than asked through `FileIo::io`, which
-    /// lets the port lock go; `None` until stated.
-    incremental: Option<bool>,
+    /// The writer as whoever built the base stated it, rather than asked
+    /// through `FileIo::io`, which lets the port lock go; `None` until
+    /// stated.
+    writer: Option<WriterShape>,
     is_open: bool,
     mode: NDFileMode,
     full_file_name: Vec<u8>,
@@ -520,6 +516,14 @@ pub struct NDPluginFileBase {
     file_path_exists: Option<bool>,
     /// C `ndArrayInfoInit`: what `isFrameValid` compares a frame against.
     init_frame: Option<InitFrame>,
+}
+
+/// What the base reads of its writer once, at [`NDPluginFileBase::set_writer`].
+#[derive(Debug, Clone, Copy)]
+struct WriterShape {
+    /// C `supportsMultipleArrays`, a constructor constant.
+    multiple: bool,
+    incremental: bool,
 }
 
 /// The part of C's `NDArrayInfo_t` that `isFrameValid` compares.
@@ -557,7 +561,7 @@ impl NDPluginFileBase {
             num_capture: 1,
             num_captured: 0,
             capture_id: 0,
-            incremental: None,
+            writer: None,
             is_open: false,
             mode: NDFileMode::Single,
             full_file_name: Vec::new(),
@@ -860,22 +864,7 @@ impl NDPluginFileBase {
         match base.mode {
             NDFileMode::Single => {
                 base.refuse_beside_stream("writeFileBase")?;
-                let (write_path, final_path) = base.write_path(&array);
-                lock.io(|w| {
-                    write_one_file(
-                        w,
-                        num_capture,
-                        NDFileOpenMode::WRITE,
-                        &write_path,
-                        final_path.as_deref(),
-                        std::slice::from_ref(&array),
-                        &mut |_, frame, _| {
-                            if let Some(frame) = frame {
-                                handed_on(frame);
-                            }
-                        },
-                    )
-                })?;
+                Self::write_own_file(lock, NDFileOpenMode::WRITE, &array, handed_on)?;
                 Ok(lock.base().delete_driver_file(&array))
             }
             NDFileMode::Capture => {
@@ -901,6 +890,20 @@ impl NDPluginFileBase {
                     return Ok(deleted);
                 }
                 Ok(Ok(()))
+            }
+            // C opens, writes and closes a file per frame for a writer that
+            // holds one frame (NDPluginFile.cpp:334-361); the open registers
+            // the frame it is checked against, so it is always valid.
+            NDFileMode::Stream if base.one_frame_per_file() => {
+                let capture = base.capture_id;
+                let mode = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+                Self::write_own_file(lock, mode, &array, handed_on)?;
+                let base = lock.base();
+                let deleted = base.delete_driver_file(&array);
+                if base.capture_id == capture {
+                    base.num_captured += 1;
+                }
+                Ok(deleted)
             }
             NDFileMode::Stream => {
                 // The open and the write share one I/O window, so a close
@@ -952,6 +955,35 @@ impl NDPluginFileBase {
                 Ok(deleted)
             }
         }
+    }
+
+    /// `array` alone into a file of its own, opened with `mode`, closed, and
+    /// renamed from TempSuffix: a Single file, or a Stream frame of a writer
+    /// that holds one (NDPluginFile.cpp:245-263, :334-361).
+    fn write_own_file(
+        lock: &mut impl FileIo,
+        mode: NDFileOpenMode,
+        array: &Arc<NDArray>,
+        handed_on: &mut dyn FnMut(&Arc<NDArray>),
+    ) -> ADResult<()> {
+        let base = lock.base();
+        let num_capture = base.num_capture;
+        let (write_path, final_path) = base.write_path(array);
+        lock.io(|w| {
+            write_one_file(
+                w,
+                num_capture,
+                mode,
+                &write_path,
+                final_path.as_deref(),
+                std::slice::from_ref(array),
+                &mut |_, frame, _| {
+                    if let Some(frame) = frame {
+                        handed_on(frame);
+                    }
+                },
+            )
+        })
     }
 
     /// Flush capture buffer: open file, write all buffered arrays, close.
@@ -1061,7 +1093,7 @@ impl NDPluginFileBase {
                 });
             };
         let named = |base: &mut Self| (base.file_number, base.file_path_exists);
-        if lock.io(|w| w.supports_multiple_arrays()) {
+        if !lock.base().one_frame_per_file() {
             // Multi-array format: open once, write all, close once.
             let (write_path, final_path) = lock.base().write_path(out);
             let (number, exists) = named(lock.base());
@@ -1164,20 +1196,28 @@ impl NDPluginFileBase {
 
     /// The decision half of [`Self::open_stream_io`], under the port lock:
     /// the path to open, with `is_open` claimed for it, or `None` when a file
-    /// is already open.
+    /// is already open or the writer holds one frame per file, which C never
+    /// opens a stream file for (NDPluginFile.cpp:334, :478).
     fn claim_stream(lock: &mut impl FileIo, array: &NDArray) -> ADResult<Option<PathBuf>> {
         if lock.base().is_open {
             return Ok(None);
         }
-        let cannot_stream = match lock.base().incremental {
-            Some(true) => None,
-            Some(false) => Some(
+        let cannot_stream = match lock.base().writer {
+            Some(WriterShape {
+                multiple: false, ..
+            }) => return Ok(None),
+            Some(WriterShape {
+                incremental: true, ..
+            }) => None,
+            Some(WriterShape {
+                incremental: false, ..
+            }) => Some(
                 "this file format writes the whole file when it is closed and \
                  cannot stream; use FileWriteMode=Capture",
             ),
             None => Some(
-                "the file base was not told whether its writer writes \
-                 incrementally (NDPluginFileBase::set_writes_incrementally)",
+                "the file base was not told what its writer is \
+                 (NDPluginFileBase::set_writer)",
             ),
         };
         if let Some(why) = cannot_stream {
@@ -1291,11 +1331,27 @@ impl NDPluginFileBase {
         self.clear_capture();
     }
 
-    /// State the answer of the writer this base writes through to
-    /// [`NDFileWriter::writes_incrementally`]; a stream is refused until it
+    /// State the writer this base writes through: its
+    /// [`NDFileWriter::supports_multiple_arrays`] and
+    /// [`NDFileWriter::writes_incrementally`]. A stream is refused until it
     /// is stated.
-    pub fn set_writes_incrementally(&mut self, incremental: bool) {
-        self.incremental = Some(incremental);
+    pub fn set_writer(&mut self, writer: &dyn NDFileWriter) {
+        self.writer = Some(WriterShape {
+            multiple: writer.supports_multiple_arrays(),
+            incremental: writer.writes_incrementally(),
+        });
+    }
+
+    /// The stated writer holds one frame per file, so a Stream frame gets a
+    /// file of its own and no stream file is ever open.
+    pub(crate) fn one_frame_per_file(&self) -> bool {
+        matches!(
+            self.writer,
+            Some(WriterShape {
+                multiple: false,
+                ..
+            })
+        )
     }
 
     /// The capture the last [`Self::begin_capture`] started.
@@ -1645,6 +1701,46 @@ mod tests {
 
         fb.close_stream(&mut writer).unwrap();
         assert_eq!(writer.closes, 1);
+    }
+
+    /// C opens, writes and closes a file per Stream frame for a writer that
+    /// holds one frame, each under its own FileNumber and renamed from its
+    /// TempSuffix name, and opens none at the start (NDPluginFile.cpp:334-361,
+    /// :478).
+    #[test]
+    fn a_stream_of_a_one_frame_writer_writes_a_file_per_frame() {
+        let dir = std::env::temp_dir().join(format!("fb-stream1-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut fb = NDPluginFileBase::new();
+        fb.file_path = format!("{}/", dir.display()).into();
+        fb.file_name = "s".into();
+        fb.file_template = "%s%s_%d.tif".into();
+        fb.file_number = 1;
+        fb.auto_increment = true;
+        fb.temp_suffix = ".tmp".into();
+        fb.set_mode(NDFileMode::Stream);
+        fb.set_num_capture(3);
+        let mut writer = Touch(MockWriter::new(false));
+        fb.open_stream(&mut writer, &make_array(0)).unwrap();
+        for id in 1..=3 {
+            fb.process_array(make_array(id), &mut writer).unwrap();
+        }
+        fb.close_stream(&mut writer).unwrap();
+        let opened: Vec<_> = writer
+            .0
+            .opens
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(opened, ["s_1.tif.tmp", "s_2.tif.tmp", "s_3.tif.tmp"]);
+        assert_eq!((writer.0.writes, writer.0.closes), (3, 3));
+        assert_eq!(fb.file_number, 4);
+        assert_eq!(fb.num_captured(), 3);
+        for n in 1..=3 {
+            assert!(dir.join(format!("s_{n}.tif")).is_file(), "s_{n}.tif");
+            assert!(!dir.join(format!("s_{n}.tif.tmp")).exists());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2048,9 +2144,8 @@ mod tests {
         );
     }
 
-    /// A `FileIo` whose base was never told its writer's
-    /// `writes_incrementally` is refused a stream, not taken for one that
-    /// writes as it goes.
+    /// A `FileIo` whose base was never told its writer is refused a
+    /// stream, not taken for one that writes as it goes.
     #[test]
     fn a_base_never_told_how_its_writer_writes_refuses_a_stream() {
         struct Unstated<'a> {
@@ -2076,10 +2171,7 @@ mod tests {
             writer: &mut writer,
         };
         let err = NDPluginFileBase::open_stream_io(&mut io, &make_array(1)).unwrap_err();
-        assert!(
-            err.to_string().contains("set_writes_incrementally"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("set_writer"), "{err}");
         assert!(writer.opens.is_empty());
         assert!(!fb.is_open());
     }

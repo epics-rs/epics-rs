@@ -1631,6 +1631,10 @@ impl AcalcoutRecord {
 
 #[record_impl]
 impl Record for AcalcoutRecord {
+    fn has_array_info(&self) -> bool {
+        true
+    }
+
     crate::slot_map!(crate::server::record::dbd_generated::slots::acalcout;
         fields:
         VERS => vers;

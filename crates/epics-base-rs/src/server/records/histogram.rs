@@ -363,6 +363,10 @@ impl HistogramRecord {
 
 #[record_impl]
 impl Record for HistogramRecord {
+    fn has_array_info(&self) -> bool {
+        true
+    }
+
     crate::slot_map!(crate::server::record::dbd_generated::slots::histogram;
         fields:;
         custom: VAL, NELM, CSTA, CMD, ULIM, LLIM, WDTH, SGNL, SVL, MDEL, MCNT, SDEL, SIOL, SVAL,

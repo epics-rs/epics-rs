@@ -4579,6 +4579,10 @@ impl AsynRecord {
 
 #[record_impl(crate_path = "epics_base_rs")]
 impl Record for AsynRecord {
+    fn has_array_info(&self) -> bool {
+        true
+    }
+
     fn record_type(&self) -> &'static str {
         "asyn"
     }

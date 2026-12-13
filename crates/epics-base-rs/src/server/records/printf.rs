@@ -825,6 +825,10 @@ impl PrintfRecord {
 
 #[record_impl]
 impl Record for PrintfRecord {
+    fn has_array_info(&self) -> bool {
+        true
+    }
+
     // FMT recompiles on put and LEN is VAL's length, so neither maps.
     crate::slot_map!(crate::server::record::dbd_generated::slots::printf;
         fields:

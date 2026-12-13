@@ -129,9 +129,20 @@ struct Addr {
     pfield: FieldId,
     /// A `$` read of a `DBF_STRING` field: its chars.
     chars: bool,
-    /// For an `lsi`/`lso`/`printf` string, the `LEN` or `OLEN` its
-    /// `get_array_info` gives (`lsoRecord.c:190-205`).
-    len_field: Option<String>,
+    array_info: ArrayInfo,
+}
+
+/// What `caPutLogActualArraySize` counts for an address of more than one
+/// element (`caPutLogAs.c:215-228`).
+enum ArrayInfo {
+    /// The type has no `get_array_info`: `no_elements`.
+    None,
+    /// The `LEN` or `OLEN` lsi, lso and printf report (`lsoRecord.c:190-205`).
+    Len(String),
+    /// The count of the channel's own read.
+    Read,
+    /// The count of another field's value, VAL's for most types.
+    Field(String),
 }
 
 fn addr_of(channel: &TrapWriteChannel) -> Option<Addr> {
@@ -143,14 +154,15 @@ fn addr_of(channel: &TrapWriteChannel) -> Option<Addr> {
                 no_elements: addr.no_elements as usize,
                 pfield: FieldId::new(Arc::as_ptr(record) as *const () as usize, Arc::clone(field)),
                 chars: addr.char_view && addr.field_type == DbfCode::Char,
-                len_field: record.field_is_long_string(field).then(|| {
-                    let len = if field.eq_ignore_ascii_case("OVAL") {
-                        "OLEN"
-                    } else {
-                        "LEN"
-                    };
-                    format!("{}.{len}", record.name())
-                }),
+                array_info: match record.array_info_field(field) {
+                    None => ArrayInfo::None,
+                    Some(counted) if record.field_is_long_string(counted) => {
+                        let len = if counted == "OVAL" { "OLEN" } else { "LEN" };
+                        ArrayInfo::Len(format!("{}.{len}", record.name()))
+                    }
+                    Some(counted) if counted == &**field && !addr.char_view => ArrayInfo::Read,
+                    Some(counted) => ArrayInfo::Field(format!("{}.{counted}", record.name())),
+                },
             })
         }
         ChannelTarget::SimplePv(pv) => Some(Addr {
@@ -158,7 +170,7 @@ fn addr_of(channel: &TrapWriteChannel) -> Option<Addr> {
             no_elements: pv.no_elements() as usize,
             pfield: FieldId::new(Arc::as_ptr(pv) as *const () as usize, Arc::from("")),
             chars: false,
-            len_field: None,
+            array_info: ArrayInfo::Read,
         }),
     }
 }
@@ -288,22 +300,24 @@ fn dbr_image(snap: &Snapshot, t: DbfCode, addr: &Addr) -> (Value, i64) {
 }
 
 /// C `caPutLogActualArraySize` (`caPutLogAs.c:215-228`): what
-/// `get_array_info` gives for a field of more than one element, else
-/// `no_elements`; a record type without one gives `no_elements`.
+/// `get_array_info` gives for a field of more than one element where the
+/// type has one, else `no_elements`.
 fn actual_array_size(db: &PvDatabase, snap: Option<&Snapshot>, addr: &Addr) -> i64 {
+    let no_elements = addr.no_elements as i64;
     if addr.no_elements <= 1 {
-        return addr.no_elements as i64;
+        return no_elements;
     }
-    if let Some(len) = &addr.len_field {
-        return match db.get_pv(len).ok().as_ref().map(numbers).as_deref() {
+    match &addr.array_info {
+        ArrayInfo::None => no_elements,
+        ArrayInfo::Len(len) => match db.get_pv(len).ok().as_ref().map(numbers).as_deref() {
             Some([Num::I(n), ..]) => *n,
             Some([Num::U(n), ..]) => *n as i64,
-            _ => addr.no_elements as i64,
-        };
-    }
-    match snap {
-        Some(snap) if !addr.chars => i64::from(snap.value.count()),
-        _ => addr.no_elements as i64,
+            _ => no_elements,
+        },
+        ArrayInfo::Read => snap.map_or(no_elements, |s| i64::from(s.value.count())),
+        ArrayInfo::Field(name) => db
+            .get_pv(name)
+            .map_or(no_elements, |v| i64::from(v.count())),
     }
 }
 
@@ -688,6 +702,56 @@ mod tests {
         assert_eq!((d.new_size, d.new_log_size), (51, 51));
         assert_eq!(&d.old_value.0[..4], b"old\0");
         assert_eq!(&d.new_value.0[..51], [text.as_bytes(), b"\0"].concat());
+    }
+
+    /// `caPutLogActualArraySize` asks `get_array_info` only where the record
+    /// type has one: an ai has none, so its `INP$` counts `PVLINK_STRINGSZ`;
+    /// a waveform's counts NORD for any field (`waveformRecord.c:191-199`).
+    #[epics_base_rs::epics_test]
+    async fn a_link_channel_counts_by_its_record_types_array_info() {
+        let db = ioc(r#"record(ai, "CPL:AIL") {}
+               record(waveform, "CPL:WFL") { field(NELM, "10") field(FTVL, "DOUBLE") }"#)
+        .await;
+        db.put_record_field_from_ca_no_notify(
+            "CPL:WFL",
+            "VAL",
+            EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0].into()),
+        )
+        .await
+        .expect("put");
+        // `dbGetString`'s `pvname NPP NMS`, 43 chars.
+        let link = format!("CPL:{}", "L".repeat(31));
+        let pa = PutLogAs::default();
+        let seen = collector(&pa, &db);
+        for (opened, record) in [
+            (&b"CPL:AIL.INP$"[..], "CPL:AIL"),
+            (b"CPL:WFL.INP$", "CPL:WFL"),
+        ] {
+            trapped_put(
+                &db,
+                opened,
+                record,
+                "INP",
+                b"u",
+                "h",
+                EpicsValue::String(link.as_str().into()),
+            )
+            .await;
+        }
+        let seen = seen.lock().unwrap();
+        let [ai, wf] = &seen[..] else {
+            panic!("{seen:?}")
+        };
+        for d in [ai, wf] {
+            assert_eq!(d.dbr_type, DbfCode::String);
+            assert!(d.is_array);
+            // `getLinkValue`: one string, cut to 39 chars (`dbAccess.c:831-858`).
+            assert_eq!(d.old_value.c_str(0), b"");
+            assert_eq!(d.new_value.c_str(0), format!("{link} NPP").as_bytes());
+            assert_eq!((d.old_log_size, d.new_log_size), (1, 1));
+        }
+        assert_eq!((ai.old_size, ai.new_size), (1024, 1024));
+        assert_eq!((wf.old_size, wf.new_size), (3, 3));
     }
 
     /// A second `caPutLogAsInit` registers another listener and leaves the

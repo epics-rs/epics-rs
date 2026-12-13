@@ -5030,6 +5030,13 @@ pub trait Record: RecordAny + Send + Sync + 'static {
         None
     }
 
+    /// Whether the type's rset has a `get_array_info`
+    /// (`prset->get_array_info != NULL`). A `special(SPC_DBADDR)` field does
+    /// not say so: mbbo, scalcout and table declare one and have none.
+    fn has_array_info(&self) -> bool {
+        false
+    }
+
     /// What C's `cvt_dbaddr` DOES to the record before answering — acalcout
     /// `calloc`s and charges the buffer it hands out (`aCalcoutRecord.c:589-617`).
     /// Run only when a channel or address resolves on the `SPC_DBADDR` field

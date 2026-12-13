@@ -891,6 +891,10 @@ impl WaveformRecord {
 }
 
 impl Record for WaveformRecord {
+    fn has_array_info(&self) -> bool {
+        true
+    }
+
     fn acts_before_process(&self) -> bool {
         false
     }

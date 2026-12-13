@@ -258,6 +258,10 @@ impl LsoRecord {
 
 #[record_impl]
 impl Record for LsoRecord {
+    fn has_array_info(&self) -> bool {
+        true
+    }
+
     // LEN/OLEN are VAL's and OVAL's lengths, not members.
     crate::slot_map!(crate::server::record::dbd_generated::slots::lso;
         fields:

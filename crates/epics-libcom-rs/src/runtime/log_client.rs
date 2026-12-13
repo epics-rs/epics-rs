@@ -70,7 +70,10 @@ struct LogClientState {
     shutdown: bool,
 }
 
-struct LogClient {
+/// C `logClientId`: one connection to one log server, buffered and kept up
+/// by its own `logRestart` thread. iocLog holds one; caPutLog holds one per
+/// address it is given.
+pub struct LogClient {
     addr: SocketAddr,
     /// C `pClient->name`, the dotted address the diagnostics quote.
     name: String,
@@ -100,10 +103,47 @@ impl LogClient {
         }
     }
 
+    /// C `logClientCreate` (`logClient.c:455-513`): the client and its
+    /// restart thread, which connects in the background. `None`, after C's
+    /// diagnostic, when the thread cannot be created.
+    pub fn create(addr: SocketAddr) -> Option<Arc<Self>> {
+        let client = Self::new(addr);
+        client.start().ok()?;
+        Some(client)
+    }
+
+    fn new(addr: SocketAddr) -> Arc<Self> {
+        Arc::new(Self {
+            addr,
+            name: addr.to_string(),
+            state: Mutex::new(LogClientState {
+                sock: None,
+                msg_buf: Vec::with_capacity(MSG_BUF_SIZE),
+                connect_count: 0,
+                shutdown: false,
+            }),
+            wake: Condvar::new(),
+        })
+    }
+
+    fn start(self: &Arc<Self>) -> Result<(), ()> {
+        let worker = Arc::clone(self);
+        crate::runtime::task::spawn_dedicated_thread(
+            "logRestart".to_string(),
+            crate::runtime::task::ThreadPriority::Low,
+            crate::runtime::task::StackSizeClass::Small,
+            move || restart_thread(worker),
+        )
+        .map(drop)
+        .map_err(|_| {
+            crate::stderr_println!("log client: unable to start reconnection thread");
+        })
+    }
+
     /// C `logClientSend` (`logClient.c:202-221`) — the prefix, then the
     /// message, under one lock so the two cannot interleave with another
     /// thread's pair.
-    fn send(&self, message: &[u8]) {
+    pub fn send(&self, message: &[u8]) {
         let mut state = self.state.lock().expect("log client");
         if let Some(prefix) = PREFIX.lock().expect("log client prefix").as_deref() {
             self.send_chunk(&mut state, prefix.as_bytes());
@@ -228,32 +268,12 @@ pub fn ioc_log_init() -> Result<(), IocLogError> {
         return Ok(());
     }
     let addr = get_config()?;
-    let client = Arc::new(LogClient {
-        addr,
-        name: addr.to_string(),
-        state: Mutex::new(LogClientState {
-            sock: None,
-            msg_buf: Vec::with_capacity(MSG_BUF_SIZE),
-            connect_count: 0,
-            shutdown: false,
-        }),
-        wake: Condvar::new(),
-    });
+    let client = LogClient::new(addr);
     if CLIENT.set(Arc::clone(&client)).is_err() {
         // Another thread won the race; its client is the one registered.
         return Ok(());
     }
-
-    let worker = Arc::clone(&client);
-    if crate::runtime::task::spawn_dedicated_thread(
-        "logRestart".to_string(),
-        crate::runtime::task::ThreadPriority::Low,
-        crate::runtime::task::StackSizeClass::Small,
-        move || restart_thread(worker),
-    )
-    .is_err()
-    {
-        crate::stderr_println!("log client: unable to start reconnection thread");
+    if client.start().is_err() {
         return Err(IocLogError::NoServerConfigured);
     }
 
@@ -310,8 +330,7 @@ pub fn ioc_log_disabled() -> bool {
 /// C `iocLogFlush` (`iocLog.c:70-75`) — push whatever is buffered now.
 pub fn ioc_log_flush() {
     if let Some(client) = CLIENT.get() {
-        let mut state = client.state.lock().expect("log client");
-        client.flush_locked(&mut state);
+        client.flush();
     }
 }
 
@@ -326,9 +345,15 @@ pub fn ioc_log_show(level: u32) -> Vec<u8> {
 }
 
 impl LogClient {
+    /// C `logClientFlush` (`logClient.c:221-273`).
+    pub fn flush(&self) {
+        let mut state = self.state.lock().expect("log client");
+        self.flush_locked(&mut state);
+    }
+
     /// C `logClientShow` (`logClient.c:513-545`). The buffer goes out as
     /// `"%.*s"` writes it: its own bytes, with no newline added.
-    fn show(&self, level: u32) -> Vec<u8> {
+    pub fn show(&self, level: u32) -> Vec<u8> {
         let state = self.state.lock().expect("log client");
         let mut out = Vec::new();
         let _ = writeln!(

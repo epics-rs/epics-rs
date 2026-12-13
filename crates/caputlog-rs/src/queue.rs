@@ -194,7 +194,7 @@ mod tests {
     use std::thread;
 
     fn until(q: &MessageQueue<u32>, ready: impl Fn(&State<u32>) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while !ready(&lock(&q.state)) {
             assert!(Instant::now() < deadline, "the queue never got there");
             thread::yield_now();
@@ -225,7 +225,7 @@ mod tests {
         assert_eq!(q.try_send(4), Err(4));
         let got: Vec<_> = (0..4).map(|_| q.receive()).collect();
         assert_eq!(got, [0, 1, 2, 3]);
-        assert_eq!(q.receive_timeout(Duration::from_millis(10)), None);
+        assert_eq!(q.receive_timeout(Duration::ZERO), None);
     }
 
     #[test]

@@ -180,7 +180,7 @@ struct Flushes {
 impl Flushes {
     fn ask(&mut self) -> u64 {
         if self.asked == self.done {
-            self.owed_until = Some(Instant::now() + RESTART_DELAY);
+            self.owed_until = Some(crate::runtime::time::deadline_from_now(RESTART_DELAY));
         }
         self.asked += 1;
         self.asked
@@ -188,7 +188,8 @@ impl Flushes {
 
     fn made(&mut self, upto: u64) {
         self.done = self.done.max(upto);
-        self.owed_until = (self.asked > self.done).then(|| Instant::now() + RESTART_DELAY);
+        self.owed_until = (self.asked > self.done)
+            .then(|| crate::runtime::time::deadline_from_now(RESTART_DELAY));
     }
 }
 
@@ -318,7 +319,7 @@ impl LogClient {
     /// lazily made or torn-down thread-local state, as errlog's handler does
     /// not.
     fn tear_down(&self, path: ExitPath) {
-        let until = Instant::now() + EXIT_DEADLINE;
+        let until = crate::runtime::time::deadline_from_now(EXIT_DEADLINE);
         {
             let mut state = lock(&self.state);
             if state.lifecycle.runs() {
@@ -361,7 +362,7 @@ impl LogClient {
             report!(
                 "log client shutdown: timed out stopping reconnect\n thread for '{}' after {:.1} seconds - cleanup aborted",
                 self.name,
-                EXIT_DEADLINE.as_secs_f64()
+                crate::cfmt::CFloat(EXIT_DEADLINE.as_secs_f64())
             );
         }
     }
@@ -519,7 +520,7 @@ impl LogClient {
                 return self.connect_failed(&e);
             }
         };
-        let give_up = Instant::now() + RESTART_DELAY;
+        let give_up = crate::runtime::time::deadline_from_now(RESTART_DELAY);
         loop {
             if !lock(&self.state).lifecycle.runs() {
                 return;
@@ -1272,8 +1273,10 @@ mod tests {
     }
 
     /// A callback that runs before the client's teardown and takes longer
-    /// than [`EXIT_DEADLINE`] leaves the teardown its whole deadline: the
-    /// line it sends last still goes out in the last pass.
+    /// than [`EXIT_DEADLINE`], here a stalled client's own teardown, leaves
+    /// the teardown its whole deadline: the line sent after it still goes
+    /// out in the last pass.
+    #[cfg(all(unix, not(target_os = "rtems")))]
     #[test]
     #[serial(ioc_log)]
     fn a_slow_exit_callback_leaves_the_teardown_its_deadline() {
@@ -1285,10 +1288,8 @@ mod tests {
                     .expect("the client must start");
                 let mut peer = accept_within(&server, fact_budget::FACT_BUDGET);
                 let late = Arc::clone(&client);
-                crate::runtime::exit::at_exit("slow", move || {
-                    std::thread::sleep(EXIT_DEADLINE + Duration::from_secs(1));
-                    late.send(b"late\n");
-                });
+                crate::runtime::exit::at_exit("late", move || late.send(b"late\n"));
+                let (_slow, _held) = stalled_client();
                 crate::runtime::exit::call_at_exits();
                 peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
                     .expect("read timeout");
@@ -1339,43 +1340,50 @@ mod tests {
         assert_eq!(rc, 0, "setsockopt");
     }
 
+    /// A client of a server that takes nothing, its socket and its buffer
+    /// full, so its next flush waits until it is owed.
+    #[cfg(all(unix, not(target_os = "rtems")))]
+    fn stalled_client() -> (Arc<LogClient>, std::net::TcpStream) {
+        use std::os::fd::AsRawFd as _;
+        let server = TcpListener::bind("127.0.0.1:0").expect("log server");
+        smallest(server.as_raw_fd(), libc::SO_RCVBUF);
+        let client =
+            LogClient::create(server.local_addr().expect("addr")).expect("the client must start");
+        let peer = accept_within(&server, fact_budget::FACT_BUDGET);
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let fd = loop {
+            if let Some(conn) = client.state.lock().unwrap().conn.as_ref() {
+                break conn.sock.as_raw_fd();
+            }
+            assert!(std::time::Instant::now() < deadline, "never connected");
+            std::thread::yield_now();
+        };
+        smallest(fd, libc::SO_SNDBUF);
+        let fill = [b'x'; 1024];
+        // SAFETY: a send without waiting on the client's own socket.
+        while unsafe { libc::send(fd, fill.as_ptr().cast(), fill.len(), libc::MSG_DONTWAIT) } > 0 {}
+        client
+            .state
+            .lock()
+            .unwrap()
+            .msg_buf
+            .resize(MSG_BUF_SIZE, b'x');
+        (client, peer)
+    }
+
     /// A send waiting on its flush holds no lock `show` takes: C's
     /// `logClientShow` reads `logClientPrefix` with no lock at all.
     #[cfg(all(unix, not(target_os = "rtems")))]
     #[test]
     #[serial(ioc_log)]
     fn show_answers_while_a_send_waits_on_its_flush() {
-        use std::os::fd::AsRawFd as _;
         const TEST: &str =
             "runtime::log_client::tests::show_answers_while_a_send_waits_on_its_flush";
         let Some(child) = exiting_child(TEST, &[]) else {
             *PREFIX.lock().expect("prefix") = None;
             ioc_log_prefix("pre ");
-            let server = TcpListener::bind("127.0.0.1:0").expect("log server");
-            smallest(server.as_raw_fd(), libc::SO_RCVBUF);
-            let client = LogClient::create(server.local_addr().expect("addr"))
-                .expect("the client must start");
-            let _peer = accept_within(&server, fact_budget::FACT_BUDGET);
+            let (client, _peer) = stalled_client();
             let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-            let fd = loop {
-                if let Some(conn) = client.state.lock().unwrap().conn.as_ref() {
-                    break conn.sock.as_raw_fd();
-                }
-                assert!(std::time::Instant::now() < deadline, "never connected");
-                std::thread::yield_now();
-            };
-            smallest(fd, libc::SO_SNDBUF);
-            let fill = [b'x'; 1024];
-            // SAFETY: a send without waiting on the client's own socket.
-            while unsafe { libc::send(fd, fill.as_ptr().cast(), fill.len(), libc::MSG_DONTWAIT) }
-                > 0
-            {}
-            client
-                .state
-                .lock()
-                .unwrap()
-                .msg_buf
-                .resize(MSG_BUF_SIZE, b'x');
             let sender = Arc::clone(&client);
             std::thread::spawn(move || sender.send(b"x\n"));
             loop {
@@ -2006,8 +2014,23 @@ mod tests {
                 .expect("server")
                 .parse()
                 .expect("addr");
-            let _client = LogClient::create(addr).expect("the client must start");
-            std::thread::sleep(RESTART_DELAY + Duration::from_secs(1));
+            let client = LogClient::create(addr).expect("the client must start");
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while lock(&client.state).conn_fail == 0 {
+                assert!(std::time::Instant::now() < deadline, "never refused");
+                std::thread::yield_now();
+            }
+            // The restart thread makes one flush pass after each connect it
+            // tries, so a flush asked after the last one was made is made
+            // after another try: two of them, two more refused connects.
+            for _ in 0..2 {
+                let ticket = lock(&client.state).flushes.ask();
+                client.wake.notify_all();
+                while lock(&client.state).flushes.done < ticket {
+                    assert!(std::time::Instant::now() < deadline, "never tried again");
+                    std::thread::yield_now();
+                }
+            }
             println!("EXITING");
             std::process::exit(0);
         };

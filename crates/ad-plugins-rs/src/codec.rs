@@ -1371,6 +1371,9 @@ fn bshuf_frames(buf: &[u8], image: usize, elem_size: usize) -> Option<(Vec<&[u8]
     (tail.len() == image - blocked).then_some((frames, tail))
 }
 
+/// C seeds `JPEG_QUALITY` with 85 (NDPluginCodec.cpp:1108).
+const JPEG_DEFAULT_QUALITY: u8 = 85;
+
 /// Compress an NDArray to JPEG.
 ///
 /// Mirrors C `compressJPEG` (NDPluginCodec.cpp:109-266), which decides the JPEG
@@ -1451,7 +1454,11 @@ pub fn compress_jpeg(src: &NDArray, quality: u8) -> Result<NDArray, JpegCompress
         .map_or_else(|| src.data().as_u8_slice(), |a| a.data().as_u8_slice());
 
     let mut jpeg_buf = Vec::new();
-    let encoder = jpeg_encoder::Encoder::new(&mut jpeg_buf, quality);
+    let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg_buf, quality);
+    // `jpeg_set_defaults` (NDPluginCodec.cpp:171) subsamples chroma 4:2:0 at
+    // every quality (jcparam.c:484-486); the encoder's own default turns
+    // it off from quality 90.
+    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);
     if encoder.encode(pixels, width, height, color_type).is_err() {
         return Err(JpegCompressError::EncodeFailed);
     }
@@ -1881,12 +1888,20 @@ fn decompress_as_stored(
     })
 }
 
-/// Codec operation mode.
+/// Codec operation mode, with the settings a processor starts from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodecMode {
     /// Compress using the specified codec. `quality` is used for JPEG (1-100).
     Compress { codec: CodecName, quality: u8 },
     /// Decompress: auto-detect codec from the array's codec field.
+    Decompress,
+}
+
+/// C `NDCodecMode_t`: the direction alone. The codec Compress uses is the
+/// COMPRESSOR setting, [`CodecState::compressor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Compress,
     Decompress,
 }
 
@@ -1911,10 +1926,13 @@ struct CodecParamIndices {
 }
 
 /// The operator-selected codec settings plus the ratio the last frame
-/// produced. `on_param_change` rebuilds `mode` from `jpeg_quality`, so the two
-/// must move together.
+/// produced.
 struct CodecState {
-    mode: CodecMode,
+    direction: Direction,
+    /// COMPRESSOR, written in either mode by the operator and by every
+    /// decompressed frame (NDPluginCodec.cpp:931-966); C reads it on every
+    /// frame (:844-845).
+    compressor: CodecName,
     compression_ratio: f64,
     jpeg_quality: u8,
     zlib_clevel: i32,
@@ -1930,13 +1948,14 @@ pub struct CodecProcessor {
 
 impl CodecProcessor {
     pub fn new(mode: CodecMode) -> Self {
-        let quality = match mode {
-            CodecMode::Compress { quality, .. } => quality,
-            _ => 85,
+        let (direction, compressor, quality) = match mode {
+            CodecMode::Compress { codec, quality } => (Direction::Compress, codec, quality),
+            CodecMode::Decompress => (Direction::Decompress, CodecName::None, JPEG_DEFAULT_QUALITY),
         };
         Self {
             state: Mutex::new(CodecState {
-                mode,
+                direction,
+                compressor,
                 compression_ratio: 1.0,
                 jpeg_quality: quality,
                 zlib_clevel: ZLIB_DEFAULT_LEVEL,
@@ -2028,13 +2047,23 @@ impl NDPluginProcess for CodecProcessor {
     fn process_array(&self, array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
         // C reads the codec selection under the port lock and releases it
         // around every codec call (`NDPluginCodec.cpp:689-756`), so the
-        // compression itself never holds it. `mode`, `jpeg_quality` and
-        // `blosc_config` are the selection; `compression_ratio` is this
-        // frame's result and goes back under the lock at the end.
-        let (mode, jpeg_quality, zlib_clevel, blosc_config, zstd_clevel, lz4hdf5_block_size) = {
+        // compression itself never holds it. `direction`, `compressor`,
+        // `jpeg_quality` and `blosc_config` are the selection;
+        // `compression_ratio` is this frame's result and goes back under the
+        // lock at the end.
+        let (
+            direction,
+            algo,
+            jpeg_quality,
+            zlib_clevel,
+            blosc_config,
+            zstd_clevel,
+            lz4hdf5_block_size,
+        ) = {
             let state = self.state.lock();
             (
-                state.mode.clone(),
+                state.direction,
+                state.compressor.clone(),
                 state.jpeg_quality,
                 state.zlib_clevel,
                 state.blosc_config,
@@ -2051,16 +2080,13 @@ impl NDPluginProcess for CodecProcessor {
         let mut compressor: Option<i32> = None;
         let mut decoded_block_size: Option<usize> = None;
 
-        let outcome = match &mode {
+        let outcome = match (direction, &algo) {
             // C: `algo` NONE short-circuits both the already-compressed check
             // (:671, gated on `algo`) and the codec switch (:680-683
             // `case NDCODEC_NONE: default: result = pArray`) — a pass-through,
             // never a failure.
-            CodecMode::Compress {
-                codec: CodecName::None,
-                ..
-            } => CodecOutcome::PassThrough,
-            CodecMode::Compress { .. } if array.codec.is_some() => {
+            (Direction::Compress, CodecName::None) => CodecOutcome::PassThrough,
+            (Direction::Compress, _) if array.codec.is_some() => {
                 // Already compressed — C passes the input through, but reports it
                 // as a benign WARNING with an error string (:671-676).
                 CodecOutcome::Skipped("Array already compressed")
@@ -2068,7 +2094,7 @@ impl NDPluginProcess for CodecProcessor {
             // The codec names its own failure (C writes a different
             // errorMessage at each rejection, NDPluginCodec.cpp:140, :166,
             // :201, :235); the caller must not invent one.
-            CodecMode::Compress { codec, .. } => match codec {
+            (Direction::Compress, codec) => match codec {
                 CodecName::LZ4 => CodecOutcome::from(compress_lz4(array)),
                 CodecName::JPEG => match compress_jpeg(array, jpeg_quality) {
                     Ok(out) => CodecOutcome::Converted(out),
@@ -2086,7 +2112,7 @@ impl NDPluginProcess for CodecProcessor {
                 // `from_ordinal` never selects an `Other` name.
                 CodecName::None | CodecName::Other(_) => CodecOutcome::PassThrough,
             },
-            CodecMode::Decompress => {
+            (Direction::Decompress, _) => {
                 // C keys the decompress dispatch on the input's codec *name*, so
                 // an empty name is simply "not compressed" (`codec.empty()`,
                 // Codec.h:37-39) — the Rust `Option` and a `CodecName::None`
@@ -2136,17 +2162,21 @@ impl NDPluginProcess for CodecProcessor {
         let output = match outcome {
             CodecOutcome::Converted(out) => {
                 let output_bytes = out.data().as_u8_slice().len();
-                compression_ratio = match mode {
-                    CodecMode::Compress { .. } => {
-                        original_bytes as f64 / output_bytes.max(1) as f64
-                    }
-                    CodecMode::Decompress => output_bytes as f64 / original_bytes.max(1) as f64,
+                compression_ratio = match direction {
+                    Direction::Compress => original_bytes as f64 / output_bytes.max(1) as f64,
+                    Direction::Decompress => output_bytes as f64 / original_bytes.max(1) as f64,
                 };
                 Some(out)
             }
             CodecOutcome::PassThrough | CodecOutcome::Skipped(_) | CodecOutcome::Failed(_) => None,
         };
-        self.state.lock().compression_ratio = compression_ratio;
+        {
+            let mut state = self.state.lock();
+            state.compression_ratio = compression_ratio;
+            if let Some(value) = compressor {
+                state.compressor = CodecName::from_ordinal(value);
+            }
+        }
 
         let mut updates = Vec::new();
         if let Some(idx) = self.params.comp_factor {
@@ -2222,11 +2252,16 @@ impl NDPluginProcess for CodecProcessor {
 
         // NDPluginCodec.cpp:1104-1113: Compressor None, CompFactor 1, status
         // Success, JPEG 85, Blosc BloscLZ level 5 on 1 thread.
+        {
+            let mut state = self.state.lock();
+            state.compressor = CodecName::None;
+            state.jpeg_quality = JPEG_DEFAULT_QUALITY;
+        }
         base.set_int32_param(compressor, 0, 0)?;
         base.set_float64_param(comp_factor, 0, 1.0)?;
         base.set_int32_param(codec_status, 0, 0)?;
         base.set_string_param(codec_error, 0, "")?;
-        base.set_int32_param(jpeg_quality, 0, 85)?;
+        base.set_int32_param(jpeg_quality, 0, JPEG_DEFAULT_QUALITY as i32)?;
         base.set_int32_param(zlib_clevel, 0, ZLIB_DEFAULT_LEVEL)?;
         base.set_int32_param(blosc_compressor, 0, 0)?;
         base.set_int32_param(blosc_clevel, 0, 5)?;
@@ -2267,6 +2302,8 @@ impl NDPluginProcess for CodecProcessor {
         let r = Some(reason);
         let kept = if r == p.jpeg_quality {
             value.clamp(1, 100)
+        } else if r == p.zlib_clevel {
+            value.clamp(0, 9)
         } else if r == p.blosc_compressor {
             // NDCODEC_BLOSC_BLOSCLZ..=NDCODEC_BLOSC_ZSTD (NDCodec.h:21-28)
             value.clamp(0, 5)
@@ -2295,45 +2332,21 @@ impl NDPluginProcess for CodecProcessor {
     ) -> ad_core_rs::plugin::runtime::ParamChangeResult {
         let mut state = self.state.lock();
         if Some(reason) == self.params.mode {
-            let v = params.value.as_i32();
-            if v == 0 {
-                // Compress — keep current codec
-                let codec = match &state.mode {
-                    CodecMode::Compress { codec, .. } => codec.clone(),
-                    _ => CodecName::LZ4,
-                };
-                state.mode = CodecMode::Compress {
-                    codec,
-                    quality: state.jpeg_quality,
-                };
+            // C `mode == NDCODEC_COMPRESS` (NDPluginCodec.cpp:854).
+            state.direction = if params.value.as_i32() == 0 {
+                Direction::Compress
             } else {
-                state.mode = CodecMode::Decompress;
-            }
+                Direction::Decompress
+            };
         } else if Some(reason) == self.params.compressor {
             // C `NDCodecCompressor_t` (Codec.h:12-18) — the ordinal mapping lives
             // in `CodecName::from_ordinal`, shared with the COMPRESSOR value the
             // decompress path reports back.
-            let codec = CodecName::from_ordinal(params.value.as_i32());
-            if let CodecMode::Compress { .. } = state.mode {
-                state.mode = CodecMode::Compress {
-                    codec,
-                    quality: state.jpeg_quality,
-                };
-            }
+            state.compressor = CodecName::from_ordinal(params.value.as_i32());
         } else if Some(reason) == self.params.jpeg_quality {
             state.jpeg_quality = params.value.as_i32().clamp(1, 100) as u8;
-            if let CodecMode::Compress { codec, .. } = &state.mode {
-                state.mode = CodecMode::Compress {
-                    codec: codec.clone(),
-                    quality: state.jpeg_quality,
-                };
-            }
         } else if Some(reason) == self.params.zlib_clevel {
-            // C stores the clamped level, so the readback shows it (:1007-1011).
-            state.zlib_clevel = params.value.as_i32().clamp(0, 9);
-            return ad_core_rs::plugin::runtime::ParamChangeResult::updates(vec![
-                ParamUpdate::int32(reason, state.zlib_clevel),
-            ]);
+            state.zlib_clevel = params.value.as_i32();
         } else if Some(reason) == self.params.lz4hdf5_block_size {
             state.lz4hdf5_block_size = params.value.as_i32().max(0) as usize;
         } else if Some(reason) == self.params.blosc_compressor {
@@ -3877,6 +3890,8 @@ mod tests {
         };
         assert_eq!(v(p.jpeg_quality, 0), Accept(1));
         assert_eq!(v(p.jpeg_quality, 101), Accept(100));
+        assert_eq!(v(p.zlib_clevel, -1), Accept(0));
+        assert_eq!(v(p.zlib_clevel, 12), Accept(9));
         assert_eq!(v(p.blosc_compressor, -1), Accept(0));
         assert_eq!(v(p.blosc_compressor, 6), Accept(5));
         assert_eq!(v(p.blosc_clevel, -3), Accept(0));
@@ -3934,6 +3949,26 @@ mod tests {
             high_size,
             low_size,
         );
+    }
+
+    /// libjpeg's `jpeg_set_defaults` gives luma 2x2 and each chroma 1x1,
+    /// 4:2:0, whatever the quality (NDPluginCodec.cpp:171, jcparam.c:484-486).
+    #[test]
+    fn jpeg_subsamples_chroma_at_every_quality() {
+        let arr = make_rgb_array(64, 48);
+        for quality in [10, 89, 90, 100] {
+            let out = compress_jpeg(&arr, quality).unwrap();
+            let bytes = out.data().as_u8_slice();
+            let sof = bytes
+                .windows(2)
+                .position(|m| m == [0xFF, 0xC0])
+                .expect("a baseline SOF");
+            // Marker, length, precision, height, width, component count,
+            // then (id, sampling, table) per component.
+            assert_eq!(bytes[sof + 9], 3, "q{quality}: three components");
+            let sampling: Vec<u8> = (0..3).map(|c| bytes[sof + 11 + 3 * c]).collect();
+            assert_eq!(sampling, [0x22, 0x11, 0x11], "q{quality}");
+        }
     }
 
     // ---- Zlib tests ----
@@ -4226,7 +4261,7 @@ mod tests {
     }
 
     #[test]
-    fn zlib_clevel_is_clamped_stored_and_used() {
+    fn zlib_clevel_is_stored_and_used() {
         use ad_core_rs::plugin::runtime::{ParamChangeValue, PluginParamSnapshot};
         let proc = {
             let mut p = CodecProcessor::new(CodecMode::Compress {
@@ -4236,15 +4271,15 @@ mod tests {
             p.params.zlib_clevel = Some(3);
             p
         };
-        for (write, stored) in [(-4, 0), (12, 9), (1, 1)] {
+        for stored in [0, 9, 1] {
             let snapshot = PluginParamSnapshot {
                 enable_callbacks: true,
                 reason: 3,
                 addr: 0,
-                value: ParamChangeValue::Int32(write),
+                value: ParamChangeValue::Int32(stored),
             };
             let result = proc.on_param_change(3, &snapshot);
-            assert_eq!(int32_update(&result.param_updates, 3), Some(stored));
+            assert!(result.param_updates.is_empty());
             assert_eq!(proc.state.lock().zlib_clevel, stored);
         }
         let mut arr = NDArray::new(vec![NDDimension::new(65536)], NDDataType::UInt8);
@@ -4501,6 +4536,85 @@ mod tests {
         }
     }
 
+    // ---- COMPRESSOR across Mode changes ----
+
+    /// The processor NDCodecConfigure builds, registered on its port.
+    fn registered_codec() -> CodecProcessor {
+        let mut base = asyn_rs::port::PortDriverBase::new(
+            "CODEC_MODES",
+            1,
+            Default::default(),
+            asyn_rs::port::InterfaceMask::NONE,
+            asyn_rs::port::InterfaceMask::NONE,
+        );
+        let mut proc = CodecProcessor::new(CodecMode::Compress {
+            codec: CodecName::LZ4,
+            quality: 90,
+        });
+        proc.register_params(&mut base).unwrap();
+        proc
+    }
+
+    fn write_int(proc: &CodecProcessor, reason: Option<usize>, value: i32) {
+        use ad_core_rs::plugin::runtime::{ParamChangeValue, PluginParamSnapshot};
+        let reason = reason.unwrap();
+        proc.on_param_change(
+            reason,
+            &PluginParamSnapshot {
+                enable_callbacks: true,
+                reason,
+                addr: 0,
+                value: ParamChangeValue::Int32(value),
+            },
+        );
+    }
+
+    /// The codec of the frame `proc` sends on for an uncompressed input.
+    fn compressed_with(proc: &CodecProcessor) -> Option<CodecName> {
+        let out = proc.process_array(
+            &Arc::new(make_u8_array(32, 32)),
+            &NDArrayPool::new(1_000_000),
+        );
+        out.output_arrays[0].codec.as_ref().map(|c| c.name.clone())
+    }
+
+    /// C reads COMPRESSOR on every frame (NDPluginCodec.cpp:844-845), so a
+    /// trip through Decompress keeps the operator's compressor, the seeded
+    /// None included, and a write made while decompressing takes effect.
+    #[test]
+    fn compress_after_decompress_uses_the_compressor_setting() {
+        let proc = registered_codec();
+        let (m, c) = (proc.params.mode, proc.params.compressor);
+        write_int(&proc, m, 0);
+        assert_eq!(compressed_with(&proc), None, "seeded None");
+        write_int(&proc, m, 1);
+        write_int(&proc, m, 0);
+        assert_eq!(compressed_with(&proc), None, "None round trip");
+
+        write_int(&proc, c, 6);
+        write_int(&proc, m, 1);
+        write_int(&proc, m, 0);
+        assert_eq!(compressed_with(&proc), Some(CodecName::BSLZ4));
+
+        write_int(&proc, m, 1);
+        write_int(&proc, c, 3);
+        write_int(&proc, m, 0);
+        assert_eq!(compressed_with(&proc), Some(CodecName::Blosc));
+    }
+
+    /// Decompressing sets COMPRESSOR to the input's codec (NDPluginCodec.cpp:
+    /// 931-966), and Compress then uses that value.
+    #[test]
+    fn compress_uses_the_codec_decompress_found() {
+        let proc = registered_codec();
+        let m = proc.params.mode;
+        write_int(&proc, m, 1);
+        let zlib = compress_zlib(&make_u8_array(32, 32), 6).unwrap();
+        proc.process_array(&Arc::new(zlib), &NDArrayPool::new(1_000_000));
+        write_int(&proc, m, 0);
+        assert_eq!(compressed_with(&proc), Some(CodecName::Zlib));
+    }
+
     // ---- COMPRESSOR ordinal mapping ----
 
     #[test]
@@ -4534,13 +4648,11 @@ mod tests {
                 value: ParamChangeValue::Int32(ordinal),
             };
             proc.on_param_change(0, &snapshot);
-            match proc.state.lock().mode.clone() {
-                CodecMode::Compress { codec, .. } => assert_eq!(
-                    codec, expected,
-                    "ordinal {ordinal} should select {expected:?}"
-                ),
-                other => panic!("expected Compress mode, got {other:?}"),
-            }
+            assert_eq!(
+                proc.state.lock().compressor,
+                expected,
+                "ordinal {ordinal} should select {expected:?}"
+            );
         }
     }
 

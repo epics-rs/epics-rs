@@ -47,11 +47,26 @@ const FROM_ARRAY: [&str; 12] = [
     "attribute",
 ];
 
+/// The timestamp leaves NDPluginPva's `PVTimeStamp::set` puts only when the
+/// new stamp differs from the one the record holds (pvTimeStamp.cpp:70-95).
+const STAMP_LEAVES: [&str; 6] = [
+    "dataTimeStamp.secondsPastEpoch",
+    "dataTimeStamp.nanoseconds",
+    "dataTimeStamp.userTag",
+    "timeStamp.secondsPastEpoch",
+    "timeStamp.nanoseconds",
+    "timeStamp.userTag",
+];
+
 /// Which fields of the served value a frame assigns, as the C server has it.
 enum Marking {
-    /// NDPluginPva's pvDatabase record answers a GET with bit 0, every field
-    /// (channelLocal.cpp:353-356).
-    Whole,
+    /// NDPluginPva's pvDatabase record: it answers a GET with bit 0, every
+    /// field (channelLocal.cpp:353-356), and a monitor with what `fromArray`
+    /// put, `puts` on every frame and each of `stamps` that changed.
+    Record {
+        puts: BitSet,
+        stamps: [(&'static str, usize); 6],
+    },
     /// NDPluginPvxs's SharedPV, opened on an unmarked `create()`: each post
     /// assigns these bits, [`FROM_ARRAY`]'s.
     FromArray(BitSet),
@@ -61,10 +76,18 @@ impl Marking {
     /// NDPluginPva builds on normativeTypesCPP, NDPluginPvxs on pvxs.
     fn layout(&self) -> NtNdArrayLayout {
         match self {
-            Self::Whole => NtNdArrayLayout::NormativeTypes,
+            Self::Record { .. } => NtNdArrayLayout::NormativeTypes,
             Self::FromArray(_) => NtNdArrayLayout::Pvxs,
         }
     }
+}
+
+/// The leaf of `value` at the dotted `path`.
+fn leaf<'a>(value: &'a PvField, path: &str) -> Option<&'a PvField> {
+    path.split('.').try_fold(value, |field, name| match field {
+        PvField::Structure(s) => s.get_field(name),
+        _ => None,
+    })
 }
 
 /// PVA plugin processor: captures the latest NDArray, converts it to an
@@ -101,10 +124,16 @@ impl PvaProcessor {
         } else {
             // NDPluginPva.cpp:49-50.
             let desc = NtNdArrayLayout::NormativeTypes.desc();
+            let bit = |path| desc.bit_for_path(path).expect("an NTNDArray field");
+            let mut puts = BitSet::new();
+            for path in FROM_ARRAY.iter().filter(|p| !STAMP_LEAVES.contains(p)) {
+                puts.set(bit(path));
+            }
+            let stamps = STAMP_LEAVES.map(|path| (path, bit(path)));
             let empty = default_value_for(&desc);
             pv.open(desc, empty)
                 .expect("an empty NTNDArray fits its descriptor");
-            Marking::Whole
+            Marking::Record { puts, stamps }
         };
         Self {
             pv_name,
@@ -152,7 +181,17 @@ impl NDPluginProcess for PvaProcessor {
         // A frame that does not fit the NTNDArray descriptor keeps the last
         // good value and reaches no monitor (pvxs `SharedPV::post`).
         let posted = match &self.marking {
-            Marking::Whole => self.pv.try_post_checked(payload),
+            Marking::Record { puts, stamps } => {
+                let mut marks = puts.clone();
+                self.pv.with_current(|_, held| {
+                    for (path, bit) in stamps {
+                        if leaf(held, path) != leaf(&payload, path) {
+                            marks.set(*bit);
+                        }
+                    }
+                });
+                self.pv.post_delta(&marks, &payload)
+            }
             Marking::FromArray(marks) => self.pv.post_delta(marks, &payload),
         };
         if let Err(err) = posted {
@@ -290,13 +329,9 @@ fn ndarray_to_pv_field(array: &Arc<NDArray>, layout: NtNdArrayLayout) -> PvField
         unique_id: array.unique_id,
         data_time_stamp,
         attribute,
-        alarm: NdAlarm {
-            severity: 0,
-            status: 0,
-            message: "NO_ALARM".into(),
-        },
         time_stamp,
         // `fromArray` never writes these (ntndArrayConverter.cpp:221-233).
+        alarm: NdAlarm::default(),
         descriptor: String::new(),
         display: NdDisplay::default(),
     };
@@ -843,6 +878,84 @@ mod tests {
         let arr = NDArray::new(vec![NDDimension::new(8)], NDDataType::Float64);
         proc.process_array(&Arc::new(arr), &NDArrayPool::new(1_000_000));
         assert_eq!(served_marks(proc.pv()), None);
+    }
+
+    /// `fromArray` never writes `alarm` (ntndArrayConverter.cpp:221-233), so
+    /// a frame leaves it at the empty default the record opened with.
+    #[test]
+    fn a_frame_leaves_the_alarm_at_its_default() {
+        for plugin_type in ["NDPluginPva", "NDPluginPvxs"] {
+            let proc = PvaProcessor::with_plugin_type("M".into(), plugin_type);
+            let arr = NDArray::new(vec![NDDimension::new(8)], NDDataType::Float64);
+            proc.process_array(&Arc::new(arr), &NDArrayPool::new(1_000_000));
+            let Some(PvField::Structure(s)) = proc.pv().current() else {
+                panic!("an open PV");
+            };
+            let Some(PvField::Structure(alarm)) = s.get_field("alarm") else {
+                panic!("an alarm structure");
+            };
+            assert!(
+                matches!(alarm.get_field("message"), Some(PvField::Scalar(ScalarValue::String(m))) if m.is_empty()),
+                "{plugin_type}: {alarm:?}"
+            );
+        }
+    }
+
+    /// A monitor of NDPluginPva's record sees the fields `fromArray` put:
+    /// every frame's value, codec, sizes, dims, uniqueId and attributes,
+    /// and a timestamp leaf only when `PVTimeStamp::set` changed it
+    /// (pvTimeStamp.cpp:70-95). Alarm, display and descriptor are never put.
+    #[test]
+    fn an_ndpva_monitor_sees_what_from_array_put() {
+        let proc = PvaProcessor::new("M".into());
+        let (_, mut ring) = proc.pv().subscribe_seeded(8).expect("an open PV");
+        let pool = NDArrayPool::new(1_000_000);
+        let frame = |sec: u32, nsec: u32| {
+            let mut arr = NDArray::new(vec![NDDimension::new(8)], NDDataType::Float64);
+            arr.timestamp = ad_core_rs::timestamp::EpicsTimestamp { sec, nsec };
+            arr.time_stamp = sec as f64 + nsec as f64 * 1e-9;
+            Arc::new(arr)
+        };
+        proc.process_array(&frame(1000, 250_000_000), &pool);
+        proc.process_array(&frame(1000, 500_000_000), &pool);
+        let mut marks = || {
+            let mut got = ring
+                .try_recv()
+                .expect("a posted frame")
+                .marked
+                .expect("a field subset")
+                .into_vec();
+            got.sort();
+            got
+        };
+        let puts = [
+            "attribute",
+            "codec.name",
+            "codec.parameters",
+            "compressedSize",
+            "dimension",
+            "uncompressedSize",
+            "uniqueId",
+            "value",
+        ];
+        let with = |stamps: &[&'static str]| {
+            let mut want: Vec<String> = puts.iter().chain(stamps).map(|p| p.to_string()).collect();
+            want.sort();
+            want
+        };
+        assert_eq!(
+            marks(),
+            with(&[
+                "dataTimeStamp.nanoseconds",
+                "dataTimeStamp.secondsPastEpoch",
+                "timeStamp.nanoseconds",
+                "timeStamp.secondsPastEpoch",
+            ])
+        );
+        assert_eq!(
+            marks(),
+            with(&["dataTimeStamp.nanoseconds", "timeStamp.nanoseconds"])
+        );
     }
 
     /// A real NDArray frame must fit the NTNDArray descriptor the PV is

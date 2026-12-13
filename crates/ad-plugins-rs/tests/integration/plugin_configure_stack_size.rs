@@ -89,9 +89,10 @@ const C_STACK_INDEX: [(&str, Option<usize>); 27] = [
 ];
 
 /// A `name(...)` line for the registered command, `port` first, every other
-/// string the upstream port, `queueSize` 20, `priority` and `stackSize` at
-/// `stack.0 - 1` and `stack.0`, and every other integer 0 — so a handler
-/// reading any other index sees 0.
+/// string the upstream port, `queueSize` 20, `cacheSize` 1 (the least
+/// NDAttrPlotConfig takes), `priority` and `stackSize` at `stack.0 - 1` and
+/// `stack.0`, and every other integer 0 — so a handler reading any other
+/// index sees 0.
 fn configure_line(ioc: &AdIoc, name: &str, port: &str, stack: Option<(usize, i64, i64)>) -> String {
     let def = ioc
         .app()
@@ -108,6 +109,7 @@ fn configure_line(ioc: &AdIoc, name: &str, port: &str, stack: Option<(usize, i64
             _ if stack.is_some_and(|(idx, _, _)| idx == i) => stack.unwrap().2.to_string(),
             _ if stack.is_some_and(|(idx, _, _)| idx == i + 1) => stack.unwrap().1.to_string(),
             (_, ArgType::Int) if a.name == "queueSize" => "20".into(),
+            (_, ArgType::Int) if a.name == "cacheSize" => "1".into(),
             (_, ArgType::Int) => "0".into(),
             (_, ArgType::Double) => "0".into(),
             // NDPva and NDPvxs both add theirs to pvxs's `__builtin`.

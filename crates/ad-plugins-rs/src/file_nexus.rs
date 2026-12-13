@@ -356,20 +356,49 @@ impl NexusWriter {
             // Group node: HDF5 group named by `name` attr or the tag itself,
             // NX_class = the tag.
             let group_name = node.attr("name").unwrap_or(&node.name).to_string();
-            let group = match parent {
-                Some(p) => p.create_group(&group_name),
-                None => h5file.create_group(&group_name),
-            }
-            .map_err(|e| {
-                ADError::UnsupportedConversion(format!("NeXus group '{}': {}", group_name, e))
-            })?;
-            let class_name = if NEXUS_GROUP_CLASSES.contains(&node.name.as_str()) {
-                node.name.clone()
-            } else {
-                // UserGroup: NX_class taken from an explicit attr if present.
-                node.attr("type").unwrap_or("NXcollection").to_string()
+            let root;
+            let parent_group = match parent {
+                Some(p) => p,
+                None => {
+                    root = h5file.root_group();
+                    &root
+                }
             };
-            Self::write_nx_class(&group, &class_name)?;
+            let group = match parent_group.create_group(&group_name) {
+                Ok(group) => {
+                    let class_name = if NEXUS_GROUP_CLASSES.contains(&node.name.as_str()) {
+                        node.name.clone()
+                    } else {
+                        // UserGroup: NX_class taken from an explicit attr if present.
+                        node.attr("type").unwrap_or("NXcollection").to_string()
+                    };
+                    Self::write_nx_class(&group, &class_name)?;
+                    Some(group)
+                }
+                // NXmakegroup refuses a name in use and NXopengroup opens
+                // the group that holds it, so a repeated group merges into
+                // the first (NDFileNexus.cpp:254-255). Where that open fails
+                // (a dataset's name, or another class), C then closes the
+                // group it is in as well (:262), moving every later sibling
+                // up a level; that close is not copied.
+                Err(_) => {
+                    epics_base_rs::stderr_println!("ERROR: could not create Group");
+                    let opened = parent_group.group(&group_name).ok();
+                    if opened.is_none() {
+                        epics_base_rs::stderr_println!(
+                            "NDFileNexus:processNode Error creating group {group_name} {}",
+                            node.name
+                        );
+                    }
+                    opened
+                }
+            };
+            let Some(group) = group else {
+                for child in &node.children {
+                    Self::process_node(h5file, parent, parent_path, child, attributes, data)?;
+                }
+                return Ok(());
+            };
             let child_path = if parent_path.is_empty() {
                 group_name.clone()
             } else {
@@ -406,8 +435,9 @@ impl NexusWriter {
                 if let (Some(parent), Some(value)) =
                     (parent, NxValue::constant(node.attr("outtype"), &node.text))
                 {
-                    let ds = value.write_dataset(parent, &node.name)?;
-                    AttrNode::write_all(&AttrNode::children(node, attributes), &ds)?;
+                    if let Some(ds) = value.write_dataset(parent, &node.name)? {
+                        AttrNode::write_all(&AttrNode::children(node, attributes), &ds)?;
+                    }
                 }
             }
             Some("ND_ATTR") => {
@@ -417,8 +447,9 @@ impl NexusWriter {
                         .get(source)
                         .and_then(|a| NxValue::attribute(&a.value))
                     {
-                        let ds = value.write_dataset(parent, &node.name)?;
-                        AttrNode::write_all(&AttrNode::children(node, attributes), &ds)?;
+                        if let Some(ds) = value.write_dataset(parent, &node.name)? {
+                            AttrNode::write_all(&AttrNode::children(node, attributes), &ds)?;
+                        }
                     }
                 }
             }
@@ -432,8 +463,11 @@ impl NexusWriter {
                     } else {
                         &node.text
                     };
-                    let ds = NxValue::Char(text.into()).write_dataset(parent, &node.name)?;
-                    AttrNode::write_all(&AttrNode::children(node, attributes), &ds)?;
+                    if let Some(ds) =
+                        NxValue::Char(text.into()).write_dataset(parent, &node.name)?
+                    {
+                        AttrNode::write_all(&AttrNode::children(node, attributes), &ds)?;
+                    }
                 }
             }
         }
@@ -600,43 +634,53 @@ impl NxValue {
         }
     }
 
+    /// The NX type and little-endian bytes NXputdata stores for this value.
+    fn stored(&self) -> (DatatypeMessage, Vec<u8>) {
+        match self {
+            Self::Int8(v) => (i8::hdf5_type(), v.to_le_bytes().to_vec()),
+            Self::UInt8(v) => (u8::hdf5_type(), v.to_le_bytes().to_vec()),
+            Self::Int16(v) => (i16::hdf5_type(), v.to_le_bytes().to_vec()),
+            Self::UInt16(v) => (u16::hdf5_type(), v.to_le_bytes().to_vec()),
+            Self::Int32(v) => (i32::hdf5_type(), v.to_le_bytes().to_vec()),
+            Self::UInt32(v) => (u32::hdf5_type(), v.to_le_bytes().to_vec()),
+            Self::Int64(v) => (i64::hdf5_type(), v.to_le_bytes().to_vec()),
+            Self::UInt64(v) => (u64::hdf5_type(), v.to_le_bytes().to_vec()),
+            Self::Float32(v) => (f32::hdf5_type(), v.to_le_bytes().to_vec()),
+            Self::Float64(v) => (f64::hdf5_type(), v.to_le_bytes().to_vec()),
+            Self::Char(text) => Self::char_type(text),
+        }
+    }
+
     /// NXmakedata with rank 1 and NXputdata: one element, a string being one
     /// element of its length. A length of 0 is an unlimited dimension, which
-    /// napi5 chunks by one.
-    fn write_dataset(&self, group: &rust_hdf5::H5Group, name: &str) -> ADResult<H5Dataset> {
-        fn one<T: H5Type>(
-            group: &rust_hdf5::H5Group,
-            name: &str,
-            value: T,
-        ) -> rust_hdf5::Result<H5Dataset> {
-            let ds = group.new_dataset::<T>().shape([1]).create(name)?;
-            ds.write_raw(&[value])?;
-            Ok(ds)
+    /// napi5 chunks by one. A name in use is the dataset NXopendata opens
+    /// after NXmakedata refuses it, which NXputdata fills from this value's
+    /// bytes in that dataset's own type (NDFileNexus.cpp:444-446); `None`
+    /// where no dataset holds the name.
+    fn write_dataset(&self, group: &rust_hdf5::H5Group, name: &str) -> ADResult<Option<H5Dataset>> {
+        let err = |e| ADError::UnsupportedConversion(format!("NeXus dataset '{name}': {e}"));
+        let (datatype, bytes) = self.stored();
+        let mut builder = group.new_dataset::<u8>().datatype(datatype).shape([1]);
+        if matches!(self, Self::Char(text) if text.is_empty()) {
+            builder = builder.max_shape(&[None]).chunk(&[1]);
         }
-        match self {
-            Self::Int8(v) => one(group, name, *v),
-            Self::UInt8(v) => one(group, name, *v),
-            Self::Int16(v) => one(group, name, *v),
-            Self::UInt16(v) => one(group, name, *v),
-            Self::Int32(v) => one(group, name, *v),
-            Self::UInt32(v) => one(group, name, *v),
-            Self::Int64(v) => one(group, name, *v),
-            Self::UInt64(v) => one(group, name, *v),
-            Self::Float32(v) => one(group, name, *v),
-            Self::Float64(v) => one(group, name, *v),
-            Self::Char(text) => {
-                let (datatype, bytes) = Self::char_type(text);
-                let mut builder = group.new_dataset::<u8>().datatype(datatype).shape([1]);
-                if text.is_empty() {
-                    builder = builder.max_shape(&[None]).chunk(&[1]);
+        let ds = match builder.create(name) {
+            Ok(ds) => ds,
+            Err(_) => {
+                epics_base_rs::stderr_println!("ERROR: creating chunked dataset failed");
+                match group.dataset_writer(name) {
+                    Ok(ds) => ds,
+                    Err(_) => return Ok(None),
                 }
-                builder.create(name).and_then(|ds| {
-                    ds.write_raw_bytes(&bytes)?;
-                    Ok(ds)
-                })
             }
+        };
+        let size = ds.shape().map_err(err)?.iter().product::<u64>() as usize * ds.element_size();
+        // H5Dwrite reads the dataset's size from the value; C reads past a
+        // shorter one, so that one leaves the dataset as it was.
+        if let Some(bytes) = bytes.get(..size) {
+            ds.write_raw_bytes(bytes).map_err(err)?;
         }
-        .map_err(|e| ADError::UnsupportedConversion(format!("NeXus dataset '{name}': {e}")))
+        Ok(Some(ds))
     }
 }
 
@@ -1738,6 +1782,64 @@ mod tests {
             [None]
         );
         assert!(h5.dataset("entry/data/unset").is_err());
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A repeated group merges into the first, also one of another class,
+    /// and a group named like a dataset leaves its children where it is
+    /// (NDFileNexus.cpp:254-262). A repeated dataset is the first, filled
+    /// from the next value's bytes in its own type, as far as that value
+    /// reaches (:444-446).
+    #[test]
+    fn a_repeated_name_merges_or_overwrites_as_c() {
+        let template = r#"<NXroot>
+              <NXentry><a type="CONST" outtype="NX_INT32">1</a></NXentry>
+              <NXentry>
+                <NXdata name="d"><b type="CONST" outtype="NX_INT32">2</b></NXdata>
+                <NXcollection name="d"><c type="CONST" outtype="NX_INT32">3</c></NXcollection>
+                <x type="CONST" outtype="NX_INT32">4</x>
+                <NXdata name="x"><y type="CONST" outtype="NX_INT32">5</y></NXdata>
+                <NXdata name="data">
+                  <t type="CONST">abc</t>
+                  <t type="CONST">abcdef</t>
+                  <u type="CONST">abcdef</u>
+                  <u type="CONST">xy</u>
+                  <n type="CONST" outtype="NX_INT32">1</n>
+                  <n type="CONST" outtype="NX_FLOAT64">2.5</n>
+                  <m type="CONST" outtype="NX_INT32">3</m>
+                  <m type="CONST" outtype="NX_INT32">6<Attr name="unit" type="CONST">mm</Attr></m>
+                  <frames type="pArray"/>
+                </NXdata>
+              </NXentry>
+            </NXroot>"#;
+        let path = write_one_frame(template, "nexus_repeats", vec![]);
+        let h5 = H5File::open(&path).unwrap();
+        let int = |p: &str| h5.dataset(p).unwrap().read_raw::<i32>().unwrap();
+        assert_eq!(int("NXentry/a"), [1]);
+        let mut d = h5
+            .root_group()
+            .group("NXentry")
+            .unwrap()
+            .group("d")
+            .unwrap()
+            .dataset_names()
+            .unwrap();
+        d.sort();
+        assert_eq!(d, ["b", "c"]);
+        assert_eq!(int("NXentry/x"), [4]);
+        assert_eq!(int("NXentry/y"), [5]);
+        let text = |p: &str| h5.dataset(p).unwrap().read_strings().unwrap();
+        assert_eq!(text("NXentry/data/t"), ["abc"]);
+        assert_eq!(text("NXentry/data/u"), ["abcdef"]);
+        // The low four bytes of 2.5f64.
+        assert_eq!(int("NXentry/data/n"), [0]);
+        let m = h5.dataset("NXentry/data/m").unwrap();
+        assert_eq!(m.read_raw::<i32>().unwrap(), [6]);
+        assert_eq!(m.attr("unit").unwrap().read_string().unwrap(), "mm");
+        assert_eq!(
+            h5.dataset("NXentry/data/frames").unwrap().shape().unwrap(),
+            [4]
+        );
         std::fs::remove_file(&path).ok();
     }
 

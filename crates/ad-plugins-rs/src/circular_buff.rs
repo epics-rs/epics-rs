@@ -45,8 +45,12 @@ impl CalcExpression {
     /// `vars` is indexed 0=A, 1=B, 2=C, ... up to `CALC_NARGS - 1` = U.
     /// `None` is C `calcPerform` failing.
     pub fn evaluate_vars(&self, vars: &[f64; calc::CALC_NARGS]) -> Option<f64> {
-        let mut inputs = calc::NumericInputs::with_vars(*vars);
-        calc::eval(&self.compiled, &mut inputs).ok()
+        self.perform(&mut vars.clone())
+    }
+
+    /// C `calcPerform(args, ...)`: the expression's stores land in `args`.
+    pub fn perform(&self, args: &mut [f64; calc::CALC_NARGS]) -> Option<f64> {
+        calc::eval_in_place(&self.compiled, args, 0.0).ok()
     }
 }
 
@@ -169,16 +173,24 @@ pub struct CircularBuffer {
     /// defaults to 0, so nothing is recorded before a `Control = 1` write.
     control: bool,
     pub(crate) pre_count: usize,
-    pub(crate) post_count: usize,
+    /// C `NDCircBuffPostTrigger`, held raw: the calc's D reads it as set
+    /// (NDPluginCircularBuff.cpp:46), and a negative count completes a
+    /// sequence on every recorded frame, as 0 does (:178).
+    pub(crate) post_count: i32,
     buffer: VecDeque<Arc<NDArray>>,
     pub(crate) trigger_condition: TriggerCondition,
+    /// C `triggerCalcArgs_`: each evaluation sets A..F, and what the
+    /// expression stores into G..U is there for the next one.
+    calc_args: [f64; calc::CALC_NARGS],
     triggered: bool,
     /// Number of post-trigger frames forwarded so far for the current trigger.
     post_done: usize,
     /// True once the pre-buffer has been flushed for the current trigger.
     pre_flushed: bool,
-    /// Maximum number of triggers before stopping (0 = unlimited).
-    preset_trigger_count: usize,
+    /// C `NDCircBuffPresetTriggerCount`, held raw: 0 is unlimited, and a
+    /// negative count ends acquisition after one sequence, as C's test
+    /// does (NDPluginCircularBuff.cpp:181-195).
+    preset_trigger_count: i32,
     /// C `actualTriggerCount`: capture sequences *completed* so far — bumped
     /// when the post-trigger count is reached (NDPluginCircularBuff.cpp:179),
     /// not when the trigger fires.
@@ -194,7 +206,7 @@ pub struct CircularBuffer {
 }
 
 impl CircularBuffer {
-    pub fn new(pre_count: usize, post_count: usize, condition: TriggerCondition) -> Self {
+    pub fn new(pre_count: usize, post_count: i32, condition: TriggerCondition) -> Self {
         Self {
             // C's NDCircBuffControl param defaults to 0 — the plugin records
             // nothing until a `Control = 1` write. Call `start()`.
@@ -203,6 +215,7 @@ impl CircularBuffer {
             post_count,
             buffer: VecDeque::with_capacity(pre_count + 1),
             trigger_condition: condition,
+            calc_args: [0.0; calc::CALC_NARGS],
             triggered: false,
             post_done: 0,
             pre_flushed: false,
@@ -215,7 +228,7 @@ impl CircularBuffer {
     }
 
     /// Set the preset trigger count (0 = unlimited).
-    pub fn set_preset_trigger_count(&mut self, count: usize) {
+    pub fn set_preset_trigger_count(&mut self, count: i32) {
         self.preset_trigger_count = count;
     }
 
@@ -359,7 +372,7 @@ impl CircularBuffer {
         // sequence (bumping ActualTriggerCount and re-arming) once per *running*
         // frame, triggered or not. Evaluating it only after a post-trigger push
         // is the R8-71 divergence.
-        if self.post_done >= self.post_count {
+        if self.post_done as i64 >= i64::from(self.post_count) {
             self.complete_sequence(&mut result);
         }
 
@@ -370,7 +383,7 @@ impl CircularBuffer {
     /// Records the calc inputs and result in `result` as a side effect, exactly
     /// as C posts TriggerAVal/BVal/CalcVal on every evaluated frame
     /// (NDPluginCircularBuff.cpp:67-78), regardless of the outcome.
-    fn evaluate_trigger(&self, array: &NDArray, result: &mut PushResult) -> bool {
+    fn evaluate_trigger(&mut self, array: &NDArray, result: &mut PushResult) -> bool {
         let t = &self.trigger_condition;
         let attr = |name: &str| {
             array
@@ -382,14 +395,18 @@ impl CircularBuffer {
         let (a, b) = (attr(&t.attr_a), attr(&t.attr_b));
         // A=attrValueA, B=attrValueB, C=preTrigger, D=postTrigger,
         // E=currentImage, F=triggered (:43-48).
-        let mut vars = [0.0f64; calc::CALC_NARGS];
+        let vars = &mut self.calc_args;
         vars[0] = a;
         vars[1] = b;
         vars[2] = self.pre_count as f64;
-        vars[3] = self.post_count as f64;
+        vars[3] = f64::from(self.post_count);
+        // C reads the CurrentImage param (:40), which only a pre-trigger
+        // frame sets (:151): after a flush or a re-arm it still holds the
+        // emptied ring's old size. That C bug is not copied; E is the ring
+        // size now.
         vars[4] = self.buffer.len() as f64;
         vars[5] = if self.triggered { 1.0 } else { 0.0 };
-        let calc = t.calc.as_ref().and_then(|e| e.evaluate_vars(&vars));
+        let calc = t.calc.as_ref().and_then(|e| e.perform(vars));
         result.trigger_values = Some(TriggerValues { a, b, calc });
         // C fires only when the result is a finite non-zero (:77 `!isnan &&
         // !isinf && != 0`); a missing attribute is epicsNAN and never fires.
@@ -426,8 +443,10 @@ impl CircularBuffer {
         // count still reads the number of *completed* sequences.
         self.trigger_count += 1;
         result.params.actual_trigger_count = Some(self.trigger_count as i32);
-        if self.preset_trigger_count > 0 && self.trigger_count >= self.preset_trigger_count {
-            // C `:193-195`: preset reached — clear the trigger and turn
+        let preset = i64::from(self.preset_trigger_count);
+        let rearms = preset == 0 || (preset > 0 && (self.trigger_count as i64) < preset);
+        if !rearms {
+            // C `:193-195`: preset reached, or negative — clear the trigger and turn
             // acquisition off (NDCircBuffControl = 0). Turning it off here is
             // what stops the NEXT frame: the gate at the top of `push` is the
             // same one a user stop clears, so completion needs no separate
@@ -454,7 +473,9 @@ impl CircularBuffer {
         result.sequence_done = true;
     }
 
-    /// External trigger.
+    /// External trigger: latch `triggered`. A trigger during a capture
+    /// leaves its post count and flush alone; C resets them only on re-arm
+    /// and on `Control = 1` (NDPluginCircularBuff.cpp:184-189, :245-250).
     pub fn trigger(&mut self) {
         // The trigger only means anything while acquiring — C evaluates and
         // latches `triggered` inside `if (scopeControl)`, so a soft trigger
@@ -465,10 +486,6 @@ impl CircularBuffer {
         }
 
         self.triggered = true;
-        self.post_done = 0;
-        // The pre-buffer is flushed lazily on the first post-trigger push so
-        // the frames stream out in order with the post-trigger frames.
-        self.pre_flushed = false;
         self.status = BufferStatus::Flushing;
     }
 
@@ -535,7 +552,7 @@ pub struct CircularBuffProcessor {
 impl CircularBuffProcessor {
     pub fn new(
         pre_count: usize,
-        post_count: usize,
+        post_count: i32,
         condition: TriggerCondition,
         max_buffers: i32,
     ) -> Self {
@@ -841,8 +858,8 @@ impl NDPluginProcess for CircularBuffProcessor {
             (p.post_count, b.post_done as i32),
             (p.control, b.control as i32),
             (p.pre_trigger, b.pre_count as i32),
-            (p.post_trigger, b.post_count as i32),
-            (p.preset_trigger_count, b.preset_trigger_count as i32),
+            (p.post_trigger, b.post_count),
+            (p.preset_trigger_count, b.preset_trigger_count),
             (p.actual_trigger_count, b.trigger_count as i32),
             (p.flush_on_soft_trigger, b.flush_on_soft_trigger),
         ] {
@@ -874,11 +891,9 @@ impl NDPluginProcess for CircularBuffProcessor {
             // Only a pre-count `validate_int32` accepted reaches the ring.
             state.buffer.pre_count = params.value.as_i32() as usize;
         } else if Some(reason) == self.params.post_trigger {
-            state.buffer.post_count = params.value.as_i32().max(0) as usize;
+            state.buffer.post_count = params.value.as_i32();
         } else if Some(reason) == self.params.preset_trigger_count {
-            state
-                .buffer
-                .set_preset_trigger_count(params.value.as_i32().max(0) as usize);
+            state.buffer.set_preset_trigger_count(params.value.as_i32());
         } else if Some(reason) == self.params.flush_on_soft_trigger {
             state
                 .buffer
@@ -1147,6 +1162,87 @@ mod tests {
         assert!(r2.sequence_done);
         let ids2: Vec<_> = r2.forward.iter().map(|a| a.unique_id).collect();
         assert_eq!(ids2, vec![5]);
+    }
+
+    /// A second soft trigger during a capture (NDPluginCircularBuff.cpp:266-278)
+    /// touches neither the post count nor the flush: the capture still ends
+    /// after PostCount frames.
+    #[test]
+    fn a_trigger_during_a_capture_keeps_its_post_count() {
+        let mut cb = CircularBuffer::new(2, 3, TriggerCondition::default());
+        cb.start();
+        let mut forwarded = Vec::new();
+        let mut push = |cb: &mut CircularBuffer, id| {
+            let r = cb.push(make_array(id));
+            forwarded.extend(r.forward.iter().map(|a| a.unique_id));
+            r.params.post_count
+        };
+        push(&mut cb, 1);
+        push(&mut cb, 2);
+        cb.trigger();
+        push(&mut cb, 3);
+        assert_eq!(push(&mut cb, 4), Some(2));
+        cb.trigger();
+        for id in 5..=7 {
+            push(&mut cb, id);
+        }
+        assert_eq!(forwarded, vec![1, 2, 3, 4, 5]);
+    }
+
+    /// C re-arms only for a preset of 0 or above the completed count
+    /// (NDPluginCircularBuff.cpp:181-182); a negative one ends acquisition
+    /// after the first sequence (:192-195).
+    #[test]
+    fn a_negative_preset_trigger_count_stops_after_one_sequence() {
+        let mut cb = CircularBuffer::new(1, 1, TriggerCondition::default());
+        cb.start();
+        cb.set_preset_trigger_count(-1);
+        cb.trigger();
+        let done = cb.push(make_array(1));
+        assert!(done.sequence_done);
+        assert_eq!(done.params.control, Some(0));
+        assert!(!cb.is_running());
+    }
+
+    /// C hands the calc the PostTrigger param as set (NDPluginCircularBuff.cpp:
+    /// 39, :46), a negative one included.
+    #[test]
+    fn the_calc_s_d_is_the_post_count_as_written() {
+        use ad_core_rs::plugin::runtime::{ParamChangeValue, PluginParamSnapshot};
+        let condition = TriggerCondition {
+            calc: CalcExpression::parse("D"),
+            ..TriggerCondition::default()
+        };
+        let mut p = CircularBuffProcessor::new(2, 1, condition, 100);
+        p.params.post_trigger = Some(30);
+        p.on_param_change(
+            30,
+            &PluginParamSnapshot {
+                enable_callbacks: true,
+                reason: 30,
+                addr: 0,
+                value: ParamChangeValue::Int32(-1),
+            },
+        );
+        p.buffer().start();
+        let r = p.buffer().push(make_array(1));
+        assert_eq!(r.trigger_values.unwrap().calc, Some(-1.0));
+    }
+
+    /// C keeps `triggerCalcArgs_` between frames and sets only A..F
+    /// (NDPluginCircularBuff.cpp:43-48), so a store into G counts frames.
+    #[test]
+    fn calc_stores_carry_over_to_the_next_frame() {
+        let condition = TriggerCondition {
+            calc: CalcExpression::parse("G:=G+1;G>=3"),
+            ..TriggerCondition::default()
+        };
+        let mut cb = CircularBuffer::new(2, 1, condition);
+        cb.start();
+        let results: Vec<_> = (1..=3)
+            .map(|id| cb.push(make_array(id)).trigger_values.unwrap().calc)
+            .collect();
+        assert_eq!(results, vec![Some(0.0), Some(0.0), Some(1.0)]);
     }
 
     #[test]

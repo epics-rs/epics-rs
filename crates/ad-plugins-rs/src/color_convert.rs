@@ -28,7 +28,7 @@ impl<T: Copy> LaneVec for T {}
 /// divided by 4 or 2, truncating. Only the pixels not touching a border are
 /// interpolated (`:267`); a border pixel keeps its native channel and zero
 /// in the other two. Mono is `(r + g + b) / 3` of those (`:291`). See
-/// [`BayerPixel`] for values `unsigned int` cannot hold.
+/// `BayerPixel` for values `unsigned int` cannot hold.
 pub fn convert_bayer(
     pool: &NDArrayPool,
     src: &NDArray,

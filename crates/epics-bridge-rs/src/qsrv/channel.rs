@@ -179,8 +179,8 @@ pub struct MemberChannel {
     pub pv_name: RecordName,
     /// The `+channel` asked for the `$` view.
     pub string_view: bool,
-    /// [`Self::put_field`].
-    put_field: String,
+    /// `FIELD$`, the name the database resolves to the char address.
+    char_field: String,
     path: Vec<super::group::FieldNameComponent>,
     /// The value channel's filter chain — pvxs's `Field::value` filters.
     pub value_filters: Arc<epics_base_rs::server::database::filters::FilterChain>,
@@ -207,7 +207,7 @@ impl MemberChannel {
                 field: String::new(),
                 pv_name: RecordName::from(&b""[..]),
                 string_view: false,
-                put_field: String::new(),
+                char_field: String::new(),
                 value_filters: Arc::new(f::FilterChain::new()),
                 property_filters: Arc::new(f::FilterChain::new()),
             };
@@ -225,11 +225,7 @@ impl MemberChannel {
             )
         };
         let (value_filters, property_filters) = (parse(), parse());
-        let put_field = if cn.string_view {
-            format!("{}$", cn.field)
-        } else {
-            cn.field.clone()
-        };
+        let char_field = format!("{}$", cn.field);
         Self {
             def,
             path,
@@ -237,7 +233,7 @@ impl MemberChannel {
             field: cn.field,
             pv_name: RecordName::from(cn.record_path),
             string_view: cn.string_view,
-            put_field,
+            char_field,
             value_filters,
             property_filters,
         }
@@ -259,10 +255,15 @@ impl MemberChannel {
         &self.path
     }
 
-    /// The field a put to this member names: `field`, `$` kept, so the
-    /// database resolves the address the channel was bound with.
-    pub fn put_field(&self) -> &str {
-        &self.put_field
+    /// The field a put to this member names, the address its channel was
+    /// bound with, and whether that is the char address: `$`, or the plain
+    /// channel pvxs re-views as `DBF_CHAR` (`ioc/channel.cpp:58-71`).
+    pub(super) fn put_address(&self, addr: Option<&ChannelAddr>) -> (&str, bool) {
+        if self.string_view || addr.is_some_and(|addr| addr.re_view().is_some()) {
+            (&self.char_field, true)
+        } else {
+            (&self.field, false)
+        }
     }
 
     /// The address of this member's field on `rec`, `None` where no channel
@@ -697,13 +698,7 @@ impl BridgeChannel {
                 // which is capped at MAX_STRING_SIZE.
                 pvif::long_string_put_image(&text)
             } else {
-                // pvxs `putScalar`'s DBR_STRING buffer: `strncpy` of
-                // `MAX_STRING_SIZE - 1` (iocsource.cpp:499-500) before the
-                // `dbPut`, whose own bound is the field's SIZV.
-                let bytes = text.as_bytes();
-                EpicsValue::String(epics_base_rs::types::PvString::from_bytes(
-                    &bytes[..bytes.len().min(39)],
-                ))
+                pvif::put_scalar_string(&text)
             }
         } else {
             // Use typed conversion to match the bound field's actual DBF

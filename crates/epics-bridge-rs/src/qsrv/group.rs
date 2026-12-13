@@ -1775,18 +1775,22 @@ impl GroupChannel {
         Ok((nt_type, dbf_to_scalar_type(value_dbf)))
     }
 
-    /// Look up a member's DBF field type for the PUT conversion target —
-    /// pvxs converts the incoming leaf to `dbChannelFinalFieldType`, the
-    /// field's DECLARED type, so this must be the type the descriptor
-    /// advertised, not the variant the record happens to store: the same
-    /// [`View::served_type`](pvif::View::served_type) the descriptor path above takes, and `Double`
-    /// only when the record/field is unknown.
-    fn member_dbf_type(&self, member: &MemberChannel) -> DbFieldType {
+    /// The address of a member's field, `None` where the record or field is
+    /// unknown.
+    fn member_addr(&self, member: &MemberChannel) -> Option<ChannelAddr> {
         self.db
             .get_record(&member.record)
             .and_then(|rec| member.addr(&self.db, &rec))
-            .and_then(|addr| Some(member.view_in(&addr)?.served_type(&addr)))
-            .unwrap_or(DbFieldType::Double)
+    }
+
+    /// A member's PUT conversion target: pvxs's `dbChannelFinalFieldType`
+    /// (`iocsource.cpp:487`), the declared type, not the variant the record
+    /// happens to store nor the type a read serves, and `Double` only when
+    /// the record/field is unknown.
+    fn member_dbf_type(member: &MemberChannel, addr: Option<&ChannelAddr>) -> DbFieldType {
+        addr.map_or(DbFieldType::Double, |addr| {
+            addr.channel_field_type(member.string_view)
+        })
     }
 
     /// True iff this member's backing field is a dbStatic link class
@@ -1870,64 +1874,59 @@ impl GroupChannel {
         }
     }
 
-    /// True iff the member's backing field stores a `DBF_CHAR` array — the
-    /// storage pvxs writes with `putLongString` when the incoming leaf is a
-    /// string (`dbChannelFinalFieldType == DBR_CHAR && value is String`,
-    /// iocsource.cpp:603-604).
-    fn member_is_char_array(&self, member: &MemberChannel) -> bool {
-        self.db
-            .get_record(&member.record)
-            .and_then(|rec| member.addr(&self.db, &rec))
-            .is_some_and(|addr| addr.value_type() == DbFieldType::Char)
-    }
-
     /// Convert an incoming PvField to an EpicsValue typed against the
     /// member's actual DBF field. This avoids context-free fallback
     /// conversions (e.g. ScalarValue::Long → EpicsValue::Double).
     ///
     /// For arrays and structures, falls back to `pv_field_to_epics`.
-    fn convert_member_value(
+    fn convert_member_value<'m>(
         &self,
-        member: &MemberChannel,
+        member: &'m MemberChannel,
         pv_field: &epics_pva_rs::pvdata::PvField,
-    ) -> Option<epics_base_rs::types::EpicsValue> {
+    ) -> Option<MemberWrite<'m>> {
+        use epics_base_rs::types::EpicsValue;
         use epics_pva_rs::pvdata::PvField;
         // Select the writable leaf from the MEMBER'S MAPPING, exactly as
         // `IOCSource::put` does; the incoming node's own shape never
         // decides this.
         let pv_field = Self::put_leaf(member.def.mapping, pv_field)?;
-        if member.string_view {
+        let addr = self.member_addr(member);
+        let (field, chars) = member.put_address(addr.as_ref());
+        let value = if chars {
             // `dbPut(DBR_CHAR)` through the char address, as the
-            // single-record `$` channel puts.
-            return epics_base_rs::server::database::char_view::pva_char_request(
+            // single-record channel puts.
+            epics_base_rs::server::database::char_view::pva_char_request(
                 &crate::convert::pv_field_to_epics(pv_field)?,
-            );
-        }
-        match pv_field {
-            // A string into a `DBF_CHAR` array member is pvxs's
-            // `putLongString`: `dbPut(DBR_CHAR, str, strlen+1)`, the same
-            // NUL-terminated char image the single-record path writes. The
-            // typed scalar conversion below would instead try to parse the
-            // whole string as one integer and reject the PUT.
-            PvField::Scalar(epics_pva_rs::pvdata::ScalarValue::String(s))
-                if self.member_is_char_array(member) =>
-            {
-                Some(pvif::long_string_put_image(s))
-            }
-            PvField::Scalar(sv) => {
-                let target = self.member_dbf_type(member);
+            )?
+        } else {
+            let target = Self::member_dbf_type(member, addr.as_ref());
+            match pv_field {
+                // A string into a `DBF_CHAR` array member is pvxs's
+                // `putLongString`: `dbPut(DBR_CHAR, str, strlen+1)`, the same
+                // NUL-terminated char image the single-record path writes.
+                // The typed scalar conversion below would instead try to
+                // parse the whole string as one integer and reject the PUT.
+                PvField::Scalar(epics_pva_rs::pvdata::ScalarValue::String(s))
+                    if target == DbFieldType::Char =>
+                {
+                    pvif::long_string_put_image(s)
+                }
                 // A non-numeric string bound for a numeric member yields
                 // `None` here, which the caller treats as an unconvertible
                 // member and rejects the whole group PUT (pvxs `parseTo<T>`
                 // → `NoConvert`), rather than silently writing 0.
-                crate::convert::scalar_to_epics_typed(sv, target).ok()
+                PvField::Scalar(sv) => match crate::convert::scalar_to_epics_typed(sv, target) {
+                    Ok(EpicsValue::String(s)) => pvif::put_scalar_string(&s),
+                    v => v.ok()?,
+                },
+                // Arrays and structures: defer to the fallback array
+                // converter. C++ QSRV uses dbChannelFinalNoElements + DBR
+                // types for arrays; for now we delegate to pv_field_to_epics
+                // which preserves element types.
+                _ => crate::convert::pv_field_to_epics(pv_field)?,
             }
-            // Arrays and structures: defer to the fallback array converter.
-            // C++ QSRV uses dbChannelFinalNoElements + DBR types for arrays;
-            // for now we delegate to pv_field_to_epics which preserves
-            // element types.
-            _ => crate::convert::pv_field_to_epics(pv_field),
-        }
+        };
+        Some(MemberWrite { field, value })
     }
 
     /// `IOCSource::doPostProcessing` (`iocsource.cpp:397-403`) — the single
@@ -2064,13 +2063,16 @@ impl GroupChannel {
         &self,
         record: epics_base_rs::server::database::LockedRecord<'m, 'h>,
         member: &'m MemberChannel,
-        value: epics_base_rs::types::EpicsValue,
+        write: MemberWrite<'m>,
         process: super::channel::ProcessMode,
         puts: &mut epics_base_rs::server::database::HeldPuts<'m, 'h>,
     ) -> BridgeResult<()> {
         use super::channel::ProcessMode;
         let (record_name, _) = member.names();
-        let field_name = member.put_field();
+        let MemberWrite {
+            field: field_name,
+            value,
+        } = write;
         {
             let to_err = super::put_status::db_put_refused;
             match process {
@@ -2304,7 +2306,7 @@ impl GroupChannel {
         //
         // Each written member's value is converted first; a member that fails
         // to convert is refused at its turn.
-        let mut converted: HashMap<&str, epics_base_rs::types::EpicsValue> = HashMap::new();
+        let mut converted: HashMap<&str, MemberWrite<'_>> = HashMap::new();
         for (member, &action) in self.def.channels.iter().zip(&actions) {
             if action == MemberPutAction::Write {
                 let pv_field = value
@@ -2351,7 +2353,8 @@ impl GroupChannel {
                 let field = m.def.field_name.as_str();
                 let grant = self.access.write_grant(&m.pv_name).await;
                 grants.insert(field, grant);
-                if let Some(guard) = self.open_member_trap(m, grant, converted.get(field)) {
+                let value = converted.get(field).map(|write| &write.value);
+                if let Some(guard) = self.open_member_trap(m, grant, value) {
                     traps.0.push(MemberTrap {
                         field: field.to_owned(),
                         guard,
@@ -2454,7 +2457,7 @@ impl GroupChannel {
             // actual writes in order. A member that only post-processes
             // (`proc` trigger, or a changing member with no writable leaf)
             // carries no value. Synchronous: `convert_member_value` and its
-            // callees (`member_is_char_array`, `member_dbf_type`) do not
+            // callees (`member_addr`, `member_dbf_type`) do not
             // await anything, so this whole phase runs, and can fail,
             // before any member-record gate is even requested.
             // A written member carries its record's index in the group's
@@ -2462,7 +2465,7 @@ impl GroupChannel {
             let mut writes: Vec<(
                 &MemberChannel,
                 MemberPutAction,
-                Option<(usize, epics_base_rs::types::EpicsValue)>,
+                Option<(usize, MemberWrite<'_>)>,
             )> = Vec::new();
 
             for &(member, action, slot) in &ordered {
@@ -2660,6 +2663,12 @@ impl GroupChannel {
 
         Ok(())
     }
+}
+
+/// A member's converted put: the field it names and the value it writes.
+struct MemberWrite<'m> {
+    field: &'m str,
+    value: epics_base_rs::types::EpicsValue,
 }
 
 /// pvxs's `securityLoggers` (groupsource.cpp:594-602): each member's
@@ -7553,7 +7562,7 @@ record(calcout, "T") { field(ODLY, "0.5") field(CALC, "1") }
         let group = GroupChannel::new(db, def);
         for m in group.def.channels.iter() {
             assert_eq!(
-                group.member_dbf_type(m),
+                GroupChannel::member_dbf_type(m, group.member_addr(m).as_ref()),
                 DbFieldType::String,
                 "{:?}",
                 m.names()

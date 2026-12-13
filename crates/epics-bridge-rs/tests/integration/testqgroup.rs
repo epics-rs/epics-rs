@@ -2043,7 +2043,10 @@ async fn an_unlogged_group_put_resolves_only_the_grants_it_checks() {
 
 /// A group member on a long string, its `+channel` without `$`, is the
 /// channel pvxs re-views as `DBF_CHAR[SIZV]` (`ioc/channel.cpp:58-65`), and
-/// the member's `SecurityLogger` hands the listeners that channel.
+/// the member's `SecurityLogger` hands the listeners that channel. The put
+/// goes through that channel as `putLongString`; one at SIZV 41 is not
+/// re-viewed and takes `putScalar`'s 39-char `DBR_STRING`
+/// (`iocsource.cpp:502-508`).
 #[tokio::test]
 async fn trapped_group_put_on_a_long_string_member_hands_its_char_address() {
     use std::sync::Mutex;
@@ -2077,7 +2080,8 @@ async fn trapped_group_put_on_a_long_string_member_hands_its_char_address() {
     }));
     let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
         .db_string(
-            r#"record(lso, "TR:GLS") { field(SIZV, "64") }"#,
+            r#"record(lso, "TR:GLS") { field(SIZV, "64") }
+               record(lso, "TR:GSS") { field(SIZV, "41") }"#,
             &std::collections::HashMap::new(),
         )
         .unwrap()
@@ -2088,7 +2092,8 @@ async fn trapped_group_put_on_a_long_string_member_hands_its_char_address() {
     provider
         .load_group_config(
             r#"{ "TEST:grpls2": {
-                "txt": { "+channel": "TR:GLS", "+type": "plain", "+putorder": 0 }
+                "txt": { "+channel": "TR:GLS", "+type": "plain", "+putorder": 0 },
+                "short": { "+channel": "TR:GSS", "+type": "plain", "+putorder": 1 }
             } }"#,
         )
         .expect("load");
@@ -2107,7 +2112,21 @@ async fn trapped_group_put_on_a_long_string_member_hands_its_char_address() {
         "txt".into(),
         PvField::Scalar(ScalarValue::String("x".repeat(50).into())),
     ));
+    put.fields.push((
+        "short".into(),
+        PvField::Scalar(ScalarValue::String("y".repeat(50).into())),
+    ));
     ch.put(&put).await.expect("trapped group put");
+    let text = |pv: &str| match db.get_pv(pv).unwrap() {
+        EpicsValue::CharArray(b) => {
+            String::from_utf8(b.split(|&c| c == 0).next().unwrap().to_vec()).unwrap()
+        }
+        other => panic!("{pv}: {other:?}"),
+    };
+    assert_eq!(
+        (text("TR:GLS"), text("TR:GSS")),
+        ("x".repeat(50), "y".repeat(39))
+    );
     let chars = Some((epics_base_rs::types::DbfCode::Char, 64, true));
     assert_eq!(
         *seen.lock().unwrap(),

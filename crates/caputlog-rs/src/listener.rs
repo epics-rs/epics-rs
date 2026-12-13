@@ -9,7 +9,7 @@ use epics_base_rs::server::access_security::{
     register_trap_write_listener,
 };
 use epics_base_rs::server::database::PvDatabase;
-use epics_base_rs::server::database::channel_io::{ChannelTarget, LongStringMode};
+use epics_base_rs::server::database::channel_io::ChannelTarget;
 use epics_base_rs::server::snapshot::{EnumInfo, Snapshot};
 use epics_base_rs::types::{DbfCode, EpicsValue, WallTime};
 use epics_libcom_rs::runtime::log::{ErrlogSevEnum, errlog_printf, errlog_sev_printf};
@@ -135,15 +135,9 @@ struct Addr {
 }
 
 fn addr_of(channel: &TrapWriteChannel) -> Option<Addr> {
-    match &channel.target {
+    match channel.target() {
         ChannelTarget::RecordField { record, field } => {
-            let mut name = record.name().as_bytes().to_vec();
-            name.push(b'.');
-            name.extend_from_slice(field.as_bytes());
-            if matches!(channel.long_string_mode, LongStringMode::DollarChar { .. }) {
-                name.push(b'$');
-            }
-            let addr = channel.db.async_handle().name_to_dbaddr(&name, None)?;
+            let addr = channel.dbaddr()?;
             Some(Addr {
                 field_type: addr.field_type,
                 no_elements: addr.no_elements as usize,
@@ -362,7 +356,7 @@ fn on_trap_write(shared: &Shared, pending: &Pending, msg: &TrapWriteMessage<'_>)
             });
             let snap = read();
             if let (Some(a), Some(c)) = (&addr, channel) {
-                data.old_size = actual_array_size(&c.db, snap.as_ref(), a);
+                data.old_size = actual_array_size(c.db(), snap.as_ref(), a);
             }
             match (&addr, &snap) {
                 (Some(a), Some(snap)) => {
@@ -384,7 +378,7 @@ fn on_trap_write(shared: &Shared, pending: &Pending, msg: &TrapWriteMessage<'_>)
             };
             let snap = read();
             if let (Some(a), Some(c)) = (&addr, channel) {
-                data.new_size = actual_array_size(&c.db, snap.as_ref(), a);
+                data.new_size = actual_array_size(c.db(), snap.as_ref(), a);
                 data.is_array |= a.no_elements > 1;
             }
             match (&addr, &snap) {
@@ -416,6 +410,7 @@ mod tests {
     use super::*;
     use crate::task::log_msg;
     use epics_base_rs::server::access_security::{TrapWriteMeta, parse_acf, put_with_trap};
+    use epics_base_rs::server::database::channel_io::channel_create;
 
     async fn ioc(db: &str) -> Arc<PvDatabase> {
         let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
@@ -449,10 +444,11 @@ mod tests {
         host: &str,
         value: EpicsValue,
     ) {
-        let string_view = opened.ends_with(b"$");
-        let channel = || {
-            TrapWriteChannel::record_field(db.clone(), db.get_record(record)?, field, string_view)
-        };
+        let opened_channel = channel_create(db, opened, None)
+            .await
+            .ok()
+            .map(|c| TrapWriteChannel::of_db_channel(db, &c));
+        let channel = || opened_channel.clone();
         let meta = TrapWriteMeta {
             pv_name: opened,
             user,
@@ -599,7 +595,7 @@ mod tests {
         let text = "verylongstring1_12345678901234567890123456789012345678901234567890";
         trapped_put(
             &db,
-            b"CPL:LSO.$",
+            b"CPL:LSO.VAL$",
             "CPL:LSO",
             "VAL",
             b"u",
@@ -645,6 +641,53 @@ mod tests {
         assert!(!d.is_array);
         // caPutLogTask.c:614-617 quotes every DBR_STRING.
         assert_eq!(line(d), r#"T h u CPL:LSOS new="new" old="old""#);
+    }
+
+    /// pvxs re-views a long string opened without `$` as `DBF_CHAR[SIZV]`
+    /// (`ioc/channel.cpp:58-65`), so what caPutLog reads through its put
+    /// channel is the text's chars: `DBR_CHAR`, an array, `LEN` of them.
+    #[epics_base_rs::epics_test]
+    async fn a_pvxs_long_string_without_dollar_logs_its_chars() {
+        let db = ioc(r#"record(lso, "CPL:LSOP") { field(SIZV, "64") }"#).await;
+        db.put_record_field_from_ca_no_notify("CPL:LSOP", "VAL", EpicsValue::String("old".into()))
+            .await
+            .expect("put");
+        let pa = PutLogAs::default();
+        let seen = collector(&pa, &db);
+        let text = "x".repeat(50);
+        let channel = || {
+            TrapWriteChannel::of_pvxs_channel(
+                (*db).clone(),
+                db.get_record("CPL:LSOP")?,
+                "VAL",
+                false,
+            )
+        };
+        let meta = TrapWriteMeta {
+            pv_name: b"CPL:LSOP",
+            user: b"u",
+            host: "h",
+            peer: "h",
+            dbr_type: 0,
+            channel: &channel,
+        };
+        put_with_trap(true, meta, EpicsValue::String(text.as_str().into()), |v| {
+            let db = &db;
+            async move {
+                db.put_record_field_from_ca_no_notify("CPL:LSOP", "VAL", v)
+                    .await
+            }
+        })
+        .await
+        .expect("put");
+        let seen = seen.lock().unwrap();
+        let [d] = &seen[..] else { panic!("{seen:?}") };
+        assert_eq!(d.dbr_type, DbfCode::Char);
+        assert!(d.is_array);
+        assert_eq!((d.old_size, d.old_log_size), (4, 4));
+        assert_eq!((d.new_size, d.new_log_size), (51, 51));
+        assert_eq!(&d.old_value.0[..4], b"old\0");
+        assert_eq!(&d.new_value.0[..51], [text.as_bytes(), b"\0"].concat());
     }
 
     /// A second `caPutLogAsInit` registers another listener and leaves the

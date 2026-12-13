@@ -2078,7 +2078,7 @@ impl GroupChannel {
         let (record_name, field) = member.names();
         let field_name = member.put_field();
         let channel = || {
-            epics_base_rs::server::access_security::TrapWriteChannel::record_field(
+            epics_base_rs::server::access_security::TrapWriteChannel::of_pvxs_channel(
                 PvDatabase::clone(&self.db),
                 self.db.get_record(record_name)?,
                 field,

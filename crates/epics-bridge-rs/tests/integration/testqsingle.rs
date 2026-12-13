@@ -17,7 +17,7 @@
 //! the target's own selection for no reason.
 #![cfg(feature = "qsrv-core")]
 
-// RTEMS-EXEC-MODEL-ALLOW(44): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(45): checked - these run and pass in the exec-backend
 // suite.
 
 use std::sync::Arc;
@@ -1251,6 +1251,57 @@ async fn trapped_put_hands_the_listener_the_channel_named_as_opened() {
                 b"TR:CHSO.VAL$".to_vec(),
                 Some(EpicsValue::String("new".into()))
             ),
+        ]
+    );
+}
+
+/// pvxs re-views a long string wider than `MAX_STRING_SIZE + 1`, opened
+/// without `$`, as `DBF_CHAR[SIZV]` (`ioc/channel.cpp:58-65`), and hands the
+/// listeners that channel: a put-logger reads the text's chars through it.
+#[tokio::test]
+async fn trapped_put_on_a_long_string_hands_the_listener_its_char_address() {
+    let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+        .db_string(
+            r#"record(lso, "TR:QLS") { field(SIZV, "64") }"#,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let _handle = register_trap_write_listener(Arc::new(move |msg: &TrapWriteMessage<'_>| {
+        if msg.pv_name == b"TR:QLS" {
+            let addr = msg
+                .channel
+                .and_then(|c| c.dbaddr())
+                .map(|a| (a.field_type, a.no_elements, a.char_view));
+            sink.lock().unwrap().push((msg.op, addr));
+        }
+    }));
+    let ch = BridgeChannel::new(db.clone(), b"TR:QLS")
+        .await
+        .expect("TR:QLS")
+        .with_access(AccessContext::with_identity(
+            Arc::new(TrapStub {
+                rule_was_trap: true,
+            }),
+            "operator".into(),
+            "host.acme".into(),
+        ));
+    let mut put = PvStructure::new("epics:nt/NTScalar:1.0");
+    put.fields.push((
+        "value".into(),
+        PvField::Scalar(ScalarValue::String("x".repeat(50).into())),
+    ));
+    ch.put(&put).await.expect("TR:QLS");
+    let chars = Some((epics_base_rs::types::DbfCode::Char, 64, true));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (TrapWriteOp::BeforeWrite, chars),
+            (TrapWriteOp::AfterWrite, chars)
         ]
     );
 }

@@ -6173,6 +6173,81 @@ mod tests {
         );
     }
 
+    /// rsrv's `dbChannel_create` leaves a long string opened without `$` the
+    /// scalar `DBF_STRING` `cvt_dbaddr` makes it (lsoRecord.c:183-185), and
+    /// hands the listeners that channel: pvxs's char re-view is not CA's.
+    #[test]
+    fn the_put_log_reads_a_long_string_as_rsrv_addressed_it() {
+        use epics_base_rs::server::access_security::{TrapWriteOp, register_trap_write_listener};
+        use epics_base_rs::types::{DbfCode, EpicsValue};
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let _handle = register_trap_write_listener(Arc::new(move |msg| {
+            if msg.pv_name == b"BLK:TRAPLS" {
+                let addr = msg
+                    .channel
+                    .and_then(|c| c.dbaddr())
+                    .map(|a| (a.field_type, a.no_elements, a.char_view));
+                let read = msg.channel.and_then(|c| c.read()).map(|s| s.value);
+                sink.lock().unwrap().push((msg.op, addr, read));
+            }
+        }));
+
+        let db = Arc::new(PvDatabase::new());
+        let mut lso = epics_base_rs::server::records::lso::LsoRecord::new("");
+        lso.sizv = 64;
+        block_on_sync(db.add_record("BLK:TRAPLS", Box::new(lso)))
+            .expect("no runtime on test thread")
+            .expect("add_record");
+        block_on_sync(db.put_record_field_from_ca_no_notify(
+            "BLK:TRAPLS",
+            "VAL",
+            EpicsValue::String("old".into()),
+        ))
+        .expect("no runtime on test thread")
+        .expect("put");
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
+        let addr = server.local_addr().unwrap();
+        let srv = server.clone();
+        let accept = thread::spawn(move || srv.serve());
+
+        let (mut c, sid) = connected_client(addr, "BLK:TRAPLS");
+        let mut body = b"new".to_vec();
+        body.resize(40, 0);
+        let mut h = CaHeader::new(CA_PROTO_WRITE_NOTIFY);
+        h.data_type = epics_base_rs::types::DBR_STRING;
+        h.cid = sid;
+        h.available = 1;
+        h.set_payload_size(body.len(), 1, CA_MINOR_VERSION)
+            .expect("modern peer");
+        let mut f = h.to_bytes().to_vec();
+        f.extend_from_slice(&body);
+        c.write_all(&f).unwrap();
+        read_until_cmmd(&mut c, CA_PROTO_WRITE_NOTIFY);
+        drop(c);
+
+        server.shutdown();
+        accept.join().unwrap().unwrap();
+
+        let string = Some((DbfCode::String, 1, false));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                (
+                    TrapWriteOp::BeforeWrite,
+                    string,
+                    Some(EpicsValue::String("old".into()))
+                ),
+                (
+                    TrapWriteOp::AfterWrite,
+                    string,
+                    Some(EpicsValue::String("new".into()))
+                ),
+            ]
+        );
+    }
+
     /// rsrv hands the listeners `pciu->dbch` (`camessage.c:1795-1800`): the
     /// channel named as the client opened it, `$` included, through which a
     /// put-logger reads the field before the put and again after it.

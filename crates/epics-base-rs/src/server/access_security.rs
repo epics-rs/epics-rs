@@ -2203,15 +2203,13 @@ pub struct TrapWriteMessage<'a> {
 /// The database channel a trapped write goes through — what rsrv
 /// (`camessage.c:799-802`) and pvxs (`securitylogger.h:46-58`) pass as
 /// `serverSpecific`, and what caPutLog reads with `dbGetField` before and
-/// after the write (`caPutLogAs.c:116-148`).
+/// after the write (`caPutLogAs.c:116-148`). Each server makes it from its
+/// own channel, so its address is the one that server opened.
 #[derive(Clone)]
 pub struct TrapWriteChannel {
-    pub db: crate::server::database::PvDatabase,
-    pub target: crate::server::database::channel_io::ChannelTarget,
-    /// How the channel addresses a string field: `$`'s `DBF_CHAR` image,
-    /// or for a long string the one `DBF_STRING` `cvt_dbaddr` makes of it
-    /// (`dbChannel.c:486-505`).
-    pub long_string_mode: crate::server::database::channel_io::LongStringMode,
+    db: crate::server::database::PvDatabase,
+    target: crate::server::database::channel_io::ChannelTarget,
+    long_string_mode: crate::server::database::channel_io::LongStringMode,
 }
 
 impl std::fmt::Debug for TrapWriteChannel {
@@ -2227,21 +2225,45 @@ impl std::fmt::Debug for TrapWriteChannel {
 }
 
 impl TrapWriteChannel {
-    /// The channel a server opened on `record`'s `field`, with `$` or not,
-    /// addressed as `dbChannelCreate` addresses it; `None` where that
-    /// refuses the channel.
-    pub fn record_field(
+    /// rsrv's `pciu->dbch`: the channel `dbChannel_create` opened.
+    pub fn of_db_channel(
+        db: &crate::server::database::PvDatabase,
+        channel: &crate::server::database::channel_io::DbAccessChannel,
+    ) -> Self {
+        Self {
+            db: db.clone(),
+            target: channel.target.clone(),
+            long_string_mode: channel.long_string_mode,
+        }
+    }
+
+    /// pvxs's put `dbChannel` on `record`'s `field`, opened with `$` or not:
+    /// without it, a link or a string wider than `MAX_STRING_SIZE + 1` is
+    /// re-viewed as the char array `$` gives (`ioc/channel.cpp:56-73`).
+    /// `None` where the channel does not open.
+    pub fn of_pvxs_channel(
         db: crate::server::database::PvDatabase,
         record: std::sync::Arc<crate::server::record::RecordCell>,
         field: &str,
         string_view: bool,
     ) -> Option<Self> {
-        let long_string_mode = crate::server::database::channel_io::record_channel_mode(
-            &db,
-            &record,
-            field,
-            string_view,
-        )?;
+        use crate::server::database::channel_io::{LongStringMode, record_channel_mode};
+        use crate::server::database::char_view::{ChannelAddr, DollarView};
+        use crate::server::database::filters::FilterChain;
+        let re_view = (!string_view)
+            .then(|| ChannelAddr::of(&db, &record, field))
+            .flatten()
+            .and_then(|addr| addr.re_view().copied());
+        let long_string_mode = match re_view {
+            Some(view) => LongStringMode::DollarChar {
+                view: DollarView::of_text_channel(
+                    Some(&view),
+                    view.no_elements(),
+                    &FilterChain::new(),
+                ),
+            },
+            None => record_channel_mode(&db, &record, field, string_view)?,
+        };
         Some(Self {
             db,
             target: crate::server::database::channel_io::ChannelTarget::RecordField {
@@ -2250,6 +2272,31 @@ impl TrapWriteChannel {
             },
             long_string_mode,
         })
+    }
+
+    pub fn db(&self) -> &crate::server::database::PvDatabase {
+        &self.db
+    }
+
+    pub fn target(&self) -> &crate::server::database::channel_io::ChannelTarget {
+        &self.target
+    }
+
+    /// `pchan->addr`: the record field's address as the channel holds it,
+    /// a char address where it reads the field's characters. `None` for a
+    /// PV no record holds, or a record gone since.
+    pub fn dbaddr(&self) -> Option<crate::server::database::DbAddr> {
+        use crate::server::database::channel_io::{ChannelTarget, LongStringMode};
+        let ChannelTarget::RecordField { record, field } = &self.target else {
+            return None;
+        };
+        let mut name = record.name().as_bytes().to_vec();
+        name.push(b'.');
+        name.extend_from_slice(field.as_bytes());
+        if matches!(self.long_string_mode, LongStringMode::DollarChar { .. }) {
+            name.push(b'$');
+        }
+        self.db.async_handle().name_to_dbaddr(&name, None)
     }
 
     /// The field as it stands, with its time stamp: `dbGetField` on the

@@ -75,7 +75,8 @@ impl ChannelTarget {
 pub enum LongStringMode {
     /// Ordinary field: deliver the value verbatim.
     Plain,
-    /// Client appended `$`: the field is delivered as C's `DBR_CHAR`
+    /// Client appended `$`, or pvxs re-viewed the channel without it
+    /// (`ioc/channel.cpp:56-73`): the field is delivered as C's `DBR_CHAR`
     /// address of it (`dbAccess.c:682-701`).
     DollarChar {
         /// The `DBR_CHAR` image the channel's post chain runs on, and the

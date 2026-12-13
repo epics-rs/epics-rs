@@ -214,9 +214,12 @@ pub(crate) mod tests {
         assert!(pl.initialized());
         pl.task().set_time_fmt(Some(b"T"));
 
-        let channel = || {
-            TrapWriteChannel::record_field((*db).clone(), db.get_record("CPL:INIT")?, "VAL", false)
-        };
+        let opened =
+            epics_base_rs::server::database::channel_io::channel_create(&db, b"CPL:INIT", None)
+                .await
+                .ok()
+                .map(|c| TrapWriteChannel::of_db_channel(&db, &c));
+        let channel = || opened.clone();
         let meta = TrapWriteMeta {
             pv_name: b"CPL:INIT",
             user: b"u",

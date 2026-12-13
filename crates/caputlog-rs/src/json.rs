@@ -1311,6 +1311,7 @@ mod tests {
         use epics_base_rs::server::access_security::{
             TrapWriteChannel, TrapWriteMeta, parse_acf, put_with_trap,
         };
+        use epics_base_rs::server::database::channel_io::channel_create;
         use std::io::{BufRead, BufReader};
 
         let server = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -1341,8 +1342,11 @@ mod tests {
         .unwrap();
         assert_eq!(status, CA_PUT_LOG_SUCCESS);
 
-        let channel =
-            || TrapWriteChannel::record_field((*db).clone(), db.get_record("CPJ:L")?, "VAL", false);
+        let opened = channel_create(&db, b"CPJ:L", None)
+            .await
+            .ok()
+            .map(|c| TrapWriteChannel::of_db_channel(&db, &c));
+        let channel = || opened.clone();
         let meta = TrapWriteMeta {
             pv_name: b"CPJ:L",
             user: b"u",

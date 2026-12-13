@@ -2714,7 +2714,7 @@ where
     };
     let peer = ctx.peer.to_string();
     let channel = || {
-        acs::TrapWriteChannel::record_field(
+        acs::TrapWriteChannel::of_pvxs_channel(
             db.clone(),
             db.get_record(&cn.record)?,
             &cn.field,
@@ -7454,6 +7454,55 @@ ASG(AUDIT) {
                     b"TR:NLS.VAL$".to_vec(),
                     Some(EpicsValue::String("new".into()))
                 ),
+            ]
+        );
+    }
+
+    /// pvxs re-views a long string opened without `$` as `DBF_CHAR[SIZV]`
+    /// (`ioc/channel.cpp:58-65`) and hands the listeners that channel.
+    #[epics_macros_rs::epics_test]
+    async fn native_put_on_a_long_string_hands_the_listener_its_char_address() {
+        use epics_base_rs::server::access_security::{TrapWriteOp, register_trap_write_listener};
+        use std::sync::Mutex;
+
+        let acf =
+            parse_acf("ASG(AUDIT) {\n RULE(1, READ)\n RULE(1, WRITE, TRAPWRITE)\n}\n").unwrap();
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                r#"record(lso, "TR:NLSP") { field(SIZV, "64") field(ASG, "AUDIT") }"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.acf().store(Some(Arc::new(acf)));
+        let source = PvDatabaseSource::new(db);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let _handle = register_trap_write_listener(Arc::new(move |msg| {
+            if msg.pv_name == b"TR:NLSP" {
+                let addr = msg
+                    .channel
+                    .and_then(|c| c.dbaddr())
+                    .map(|a| (a.field_type, a.no_elements, a.char_view));
+                sink.lock().unwrap().push((msg.op, addr));
+            }
+        }));
+        source
+            .put_value_ctx(
+                "TR:NLSP",
+                PvField::Scalar(ScalarValue::String("x".repeat(50).into())),
+                make_ctx("lab-pc1", "op", "ca"),
+            )
+            .await
+            .expect("TR:NLSP");
+        let chars = Some((epics_base_rs::types::DbfCode::Char, 64, true));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (TrapWriteOp::BeforeWrite, chars),
+                (TrapWriteOp::AfterWrite, chars)
             ]
         );
     }

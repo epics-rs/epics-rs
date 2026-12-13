@@ -11,7 +11,7 @@
 //! the target's own selection for no reason.
 #![cfg(feature = "qsrv-core")]
 
-// RTEMS-EXEC-MODEL-ALLOW(40): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(41): checked - these run and pass in the exec-backend
 // suite.
 
 use std::sync::Arc;
@@ -1816,6 +1816,83 @@ async fn trapped_group_put_hands_the_listener_each_member_channel() {
             "atomic={atomic}"
         );
     }
+}
+
+/// A group member on a long string, its `+channel` without `$`, is the
+/// channel pvxs re-views as `DBF_CHAR[SIZV]` (`ioc/channel.cpp:58-65`), and
+/// the member's `SecurityLogger` hands the listeners that channel.
+#[tokio::test]
+async fn trapped_group_put_on_a_long_string_member_hands_its_char_address() {
+    use std::sync::Mutex;
+
+    use epics_base_rs::server::access_security::{
+        TrapWriteMessage, TrapWriteOp, register_trap_write_listener,
+    };
+    use epics_bridge_rs::qsrv::{AccessContext, AccessControl, ClientCreds, WriteGrant};
+
+    struct TrapAll;
+    #[async_trait::async_trait]
+    impl AccessControl for TrapAll {
+        async fn write_grant(&self, _channel: &[u8], _creds: &ClientCreds) -> WriteGrant {
+            WriteGrant {
+                allowed: true,
+                rule_was_trap: true,
+            }
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let _handle = register_trap_write_listener(Arc::new(move |msg: &TrapWriteMessage<'_>| {
+        if msg.pv_name == b"TR:GLS" {
+            let addr = msg
+                .channel
+                .and_then(|c| c.dbaddr())
+                .map(|a| (a.field_type, a.no_elements, a.char_view));
+            sink.lock().unwrap().push((msg.op, addr));
+        }
+    }));
+    let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+        .db_string(
+            r#"record(lso, "TR:GLS") { field(SIZV, "64") }"#,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let provider = Arc::new(BridgeProvider::new(db.clone()));
+    provider
+        .load_group_config(
+            r#"{ "TEST:grpls2": {
+                "txt": { "+channel": "TR:GLS", "+type": "plain", "+putorder": 0 }
+            } }"#,
+        )
+        .expect("load");
+    let def = provider
+        .groups()
+        .get("TEST:grpls2")
+        .cloned()
+        .expect("grp registered");
+    let ch = GroupChannel::new(db.clone(), def).with_access(AccessContext::with_identity(
+        Arc::new(TrapAll),
+        "op".into(),
+        "h1".into(),
+    ));
+    let mut put = PvStructure::new("epics:nt/NTGroup:1.0");
+    put.fields.push((
+        "txt".into(),
+        PvField::Scalar(ScalarValue::String("x".repeat(50).into())),
+    ));
+    ch.put(&put).await.expect("trapped group put");
+    let chars = Some((epics_base_rs::types::DbfCode::Char, 64, true));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (TrapWriteOp::BeforeWrite, chars),
+            (TrapWriteOp::AfterWrite, chars)
+        ]
+    );
 }
 
 /// R17-31 (group surface): the long-string NT choice is made by the shared

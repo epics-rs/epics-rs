@@ -542,14 +542,19 @@ pub fn json_log() -> Option<&'static JsonLog> {
     Some(INSTANCE.get_or_init(|| log))
 }
 
+fn queue_capacity(size: i32) -> usize {
+    size as u32 as usize
+}
+
 impl JsonLog {
     /// A logger writing to `clients`, with a queue of
-    /// [`CA_PUT_LOG_JSON_MSG_QUEUE_SIZE`] puts; `None` where
-    /// `epicsMessageQueueCreate` makes no queue of that size, which C's
-    /// `unsigned int` capacity reads as it reads the `int`.
+    /// [`CA_PUT_LOG_JSON_MSG_QUEUE_SIZE`] puts, read as the `unsigned int`
+    /// capacity C's `epicsMessageQueue` takes, so -1 asks for 4294967295;
+    /// `None` where `epicsMessageQueueCreate` makes no queue of that size.
     pub fn new(clients: &'static Clients) -> Option<Self> {
-        let queue =
-            MessageQueue::new(CA_PUT_LOG_JSON_MSG_QUEUE_SIZE.load(Ordering::Relaxed) as usize)?;
+        let queue = MessageQueue::new(queue_capacity(
+            CA_PUT_LOG_JSON_MSG_QUEUE_SIZE.load(Ordering::Relaxed),
+        ))?;
         Some(Self {
             clients,
             config: AtomicI32::new(CA_PUT_LOG_ON_CHANGE),
@@ -1357,6 +1362,15 @@ mod tests {
             &errlog,
             "caPutJsonLog: Failed to construct CA put JSON logger\n",
         );
+    }
+
+    /// `caPutJsonLogTask`'s `epicsMessageQueue(caPutLogJsonMsgQueueSize, ...)`
+    /// passes the `int` to an `unsigned int` (`caPutJsonLogTask.cpp:73`).
+    #[test]
+    fn a_negative_queue_size_is_the_unsigned_capacity_c_asks_for() {
+        assert_eq!(queue_capacity(-1), 4_294_967_295);
+        assert_eq!(queue_capacity(i32::MIN), 2_147_483_648);
+        assert_eq!(queue_capacity(1000), 1000);
     }
 
     fn errlog_flush_and_check(errlog: &Mutex<String>, want: &str) {

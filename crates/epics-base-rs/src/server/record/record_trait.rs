@@ -5030,11 +5030,13 @@ pub trait Record: RecordAny + Send + Sync + 'static {
         None
     }
 
-    /// Whether the type's rset has a `get_array_info`
-    /// (`prset->get_array_info != NULL`). A `special(SPC_DBADDR)` field does
-    /// not say so: mbbo, scalcout and table declare one and have none.
-    fn has_array_info(&self) -> bool {
-        false
+    /// C `prset->get_array_info(paddr, &no_elements, &offset)`'s
+    /// `no_elements` for an address on `field`. `None` where the type's rset
+    /// has none, as most have not (a `special(SPC_DBADDR)` field does not
+    /// imply one: mbbo, scalcout and table have none), or where its own
+    /// leaves the count unset for `field`.
+    fn get_array_info(&self, _field: &str) -> Option<i64> {
+        None
     }
 
     /// What C's `cvt_dbaddr` DOES to the record before answering — acalcout

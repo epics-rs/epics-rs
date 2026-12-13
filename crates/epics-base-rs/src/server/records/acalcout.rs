@@ -1631,8 +1631,15 @@ impl AcalcoutRecord {
 
 #[record_impl]
 impl Record for AcalcoutRecord {
-    fn has_array_info(&self) -> bool {
-        true
+    /// `aCalcoutRecord.c:639-675`: `acalcGetNumElements` (`:160-168`), NUSE
+    /// within NELM, else NELM, for any field.
+    fn get_array_info(&self, _field: &str) -> Option<i64> {
+        let n = if self.nuse > 0 && self.nuse < self.nelm {
+            self.nuse
+        } else {
+            self.nelm
+        };
+        Some(i64::from(n))
     }
 
     crate::slot_map!(crate::server::record::dbd_generated::slots::acalcout;

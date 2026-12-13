@@ -760,8 +760,13 @@ impl McaRecord {
 
 #[record_impl(crate_path = "epics_base_rs")]
 impl Record for McaRecord {
-    fn has_array_info(&self) -> bool {
-        true
+    /// `mcaRecord.c:865-873`: NORD, or 1 while it is 0, for any field.
+    fn get_array_info(&self, _field: &str) -> Option<i64> {
+        Some(if self.nord == 0 {
+            1
+        } else {
+            i64::from(self.nord)
+        })
     }
 
     fn record_type(&self) -> &'static str {

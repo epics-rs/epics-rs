@@ -129,20 +129,6 @@ struct Addr {
     pfield: FieldId,
     /// A `$` read of a `DBF_STRING` field: its chars.
     chars: bool,
-    array_info: ArrayInfo,
-}
-
-/// What `caPutLogActualArraySize` counts for an address of more than one
-/// element (`caPutLogAs.c:215-228`).
-enum ArrayInfo {
-    /// The type has no `get_array_info`: `no_elements`.
-    None,
-    /// The `LEN` or `OLEN` lsi, lso and printf report (`lsoRecord.c:190-205`).
-    Len(String),
-    /// The count of the channel's own read.
-    Read,
-    /// The count of another field's value, VAL's for most types.
-    Field(String),
 }
 
 fn addr_of(channel: &TrapWriteChannel) -> Option<Addr> {
@@ -154,15 +140,6 @@ fn addr_of(channel: &TrapWriteChannel) -> Option<Addr> {
                 no_elements: addr.no_elements as usize,
                 pfield: FieldId::new(Arc::as_ptr(record) as *const () as usize, Arc::clone(field)),
                 chars: addr.char_view && addr.field_type == DbfCode::Char,
-                array_info: match record.array_info_field(field) {
-                    None => ArrayInfo::None,
-                    Some(counted) if record.field_is_long_string(counted) => {
-                        let len = if counted == "OVAL" { "OLEN" } else { "LEN" };
-                        ArrayInfo::Len(format!("{}.{len}", record.name()))
-                    }
-                    Some(counted) if counted == &**field && !addr.char_view => ArrayInfo::Read,
-                    Some(counted) => ArrayInfo::Field(format!("{}.{counted}", record.name())),
-                },
             })
         }
         ChannelTarget::SimplePv(pv) => Some(Addr {
@@ -170,7 +147,6 @@ fn addr_of(channel: &TrapWriteChannel) -> Option<Addr> {
             no_elements: pv.no_elements() as usize,
             pfield: FieldId::new(Arc::as_ptr(pv) as *const () as usize, Arc::from("")),
             chars: false,
-            array_info: ArrayInfo::Read,
         }),
     }
 }
@@ -299,25 +275,22 @@ fn dbr_image(snap: &Snapshot, t: DbfCode, addr: &Addr) -> (Value, i64) {
     (image, n as i64)
 }
 
-/// C `caPutLogActualArraySize` (`caPutLogAs.c:215-228`): what
-/// `get_array_info` gives for a field of more than one element where the
-/// type has one, else `no_elements`.
-fn actual_array_size(db: &PvDatabase, snap: Option<&Snapshot>, addr: &Addr) -> i64 {
+/// C `caPutLogActualArraySize` (`caPutLogAs.c:215-228`), which asks the
+/// record and not the read. Where the type's `get_array_info` leaves the
+/// count unset, C returns an uninitialised `long`; this returns
+/// `no_elements`. A simple PV has no record type and counts its value.
+fn actual_array_size(channel: &TrapWriteChannel, addr: &Addr) -> i64 {
     let no_elements = addr.no_elements as i64;
     if addr.no_elements <= 1 {
         return no_elements;
     }
-    match &addr.array_info {
-        ArrayInfo::None => no_elements,
-        ArrayInfo::Len(len) => match db.get_pv(len).ok().as_ref().map(numbers).as_deref() {
-            Some([Num::I(n), ..]) => *n,
-            Some([Num::U(n), ..]) => *n as i64,
-            _ => no_elements,
-        },
-        ArrayInfo::Read => snap.map_or(no_elements, |s| i64::from(s.value.count())),
-        ArrayInfo::Field(name) => db
-            .get_pv(name)
-            .map_or(no_elements, |v| i64::from(v.count())),
+    match channel.target() {
+        ChannelTarget::RecordField { record, field } => record
+            .read()
+            .record
+            .get_array_info(field)
+            .unwrap_or(no_elements),
+        ChannelTarget::SimplePv(pv) => i64::from(pv.element_count()),
     }
 }
 
@@ -370,7 +343,7 @@ fn on_trap_write(shared: &Shared, pending: &Pending, msg: &TrapWriteMessage<'_>)
             });
             let snap = read();
             if let (Some(a), Some(c)) = (&addr, channel) {
-                data.old_size = actual_array_size(c.db(), snap.as_ref(), a);
+                data.old_size = actual_array_size(c, a);
             }
             match (&addr, &snap) {
                 (Some(a), Some(snap)) => {
@@ -392,7 +365,7 @@ fn on_trap_write(shared: &Shared, pending: &Pending, msg: &TrapWriteMessage<'_>)
             };
             let snap = read();
             if let (Some(a), Some(c)) = (&addr, channel) {
-                data.new_size = actual_array_size(c.db(), snap.as_ref(), a);
+                data.new_size = actual_array_size(c, a);
                 data.is_array |= a.no_elements > 1;
             }
             match (&addr, &snap) {
@@ -752,6 +725,85 @@ mod tests {
         }
         assert_eq!((ai.old_size, ai.new_size), (1024, 1024));
         assert_eq!((wf.old_size, wf.new_size), (3, 3));
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn the_size_is_the_count_the_record_types_get_array_info_gives_its_field() {
+        use epics_base_rs::server::records::acalcout::AcalcoutRecord;
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .register_record_type("acalcout", || Box::new(AcalcoutRecord::new()))
+            .db_string(
+                r#"record(acalcout, "CPL:AC") { field(NELM, "10") field(NUSE, "4") }"#,
+                &Default::default(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.acf().store(Some(Arc::new(
+            parse_acf("ASG(DEFAULT) { RULE(1, WRITE, TRAPWRITE) }").unwrap(),
+        )));
+        let pa = PutLogAs::default();
+        let seen = collector(&pa, &db);
+        for (opened, field) in [(&b"CPL:AC.INPA$"[..], "INPA"), (b"CPL:AC.DESC$", "DESC")] {
+            trapped_put(
+                &db,
+                opened,
+                "CPL:AC",
+                field,
+                b"u",
+                "h",
+                EpicsValue::String("CPL:X".into()),
+            )
+            .await;
+        }
+        let seen = seen.lock().unwrap();
+        let [inpa, desc] = &seen[..] else {
+            panic!("{seen:?}")
+        };
+        // aCalcoutRecord.c:639-675: acalcGetNumElements, NUSE inside NELM,
+        // whatever the field.
+        assert_eq!((inpa.old_size, inpa.new_size), (4, 4));
+        assert_eq!((desc.old_size, desc.new_size), (4, 4));
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn a_failed_read_does_not_size_the_put() {
+        use epics_base_rs::server::pv::ProcessVariable;
+        let db = ioc("").await;
+        let pv = db
+            .add_simple_pv(
+                ProcessVariable::new("CPL:PEND", EpicsValue::DoubleArray(vec![1.0; 3].into()))
+                    .with_no_elements(10)
+                    .pending(),
+            )
+            .expect("add");
+        let pa = PutLogAs::default();
+        let seen = collector(&pa, &db);
+        let opened = channel_create(&db, b"CPL:PEND", None)
+            .await
+            .ok()
+            .map(|c| TrapWriteChannel::of_db_channel(&db, &c));
+        let channel = || opened.clone();
+        let meta = TrapWriteMeta {
+            pv_name: b"CPL:PEND",
+            user: b"u",
+            host: "h",
+            peer: "h",
+            dbr_type: 0,
+            channel: &channel,
+        };
+        put_with_trap(true, meta, EpicsValue::Double(1.0), |_| async {
+            Ok::<_, ()>(())
+        })
+        .await
+        .unwrap();
+        assert!(pv.read_snapshot_local().is_none());
+        let seen = seen.lock().unwrap();
+        let [d] = &seen[..] else { panic!("{seen:?}") };
+        assert_eq!(d.new_value.c_str(0), b"Not Accessible");
+        // caPutLogAs.c:153, :172 count before checking the read's status.
+        assert_eq!((d.old_size, d.new_size), (3, 3));
     }
 
     /// A second `caPutLogAsInit` registers another listener and leaves the

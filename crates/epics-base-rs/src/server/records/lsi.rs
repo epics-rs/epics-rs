@@ -417,8 +417,14 @@ impl LsiRecord {
 
 #[record_impl]
 impl Record for LsiRecord {
-    fn has_array_info(&self) -> bool {
-        true
+    /// `lsiRecord.c:148-162`: LEN for VAL, OLEN for OVAL; any other field
+    /// returns -1 with the count unset.
+    fn get_array_info(&self, field: &str) -> Option<i64> {
+        match field {
+            "VAL" => Some(i64::from(self.val.len())),
+            "OVAL" => Some(i64::from(self.oval.len())),
+            _ => None,
+        }
     }
 
     crate::slot_map!(crate::server::record::dbd_generated::slots::lsi;

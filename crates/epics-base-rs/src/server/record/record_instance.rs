@@ -2669,8 +2669,6 @@ pub(crate) struct RecordDesc {
     process_status: crate::server::record::ProcessStatusRule,
     /// [`Record::string_input_links`].
     string_input_links: &'static [(&'static str, &'static str)],
-    /// [`Record::has_array_info`].
-    has_array_info: bool,
     /// [`MetaFields::of`], for a read from inside the record's own
     /// processing, which has no borrow of the instance's.
     pub(crate) meta: &'static MetaFields,
@@ -2764,7 +2762,6 @@ impl RecordDesc {
             raw_soft_read_failure_skips_convert: record.raw_soft_read_failure_skips_convert(),
             process_status: record.process_status_rule(),
             string_input_links: record.string_input_links(),
-            has_array_info: record.has_array_info(),
             meta: MetaFields::of(record),
         }
     }
@@ -3734,23 +3731,6 @@ impl RecordCell {
     /// [`FieldDesc::long_string`] of `field`, without taking the lock set.
     pub fn field_is_long_string(&self, field: &str) -> bool {
         super::record_trait::long_string_in(self.rdes.fields, field)
-    }
-
-    /// The field whose element count the type's `get_array_info` reports
-    /// for an address on `field`, without taking the lock set; `None` where
-    /// the type has none ([`Record::has_array_info`]). That is `field` where
-    /// it is `special(SPC_DBADDR)`, else VAL, which every `get_array_info`
-    /// that does not test the field counts; lsi, lso, aSub and asyn leave
-    /// the count unset for any other field.
-    pub fn array_info_field(&self, field: &str) -> Option<&'static str> {
-        if !self.rdes.has_array_info {
-            return None;
-        }
-        Some(
-            field_desc_in(self.rdes.fields, field)
-                .filter(|d| d.declared_special == super::record_trait::Special::DbAddr)
-                .map_or("VAL", |d| d.name),
-        )
     }
 
     /// The record's name — C `precord->name` — without taking its lock set.

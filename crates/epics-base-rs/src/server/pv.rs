@@ -1457,6 +1457,11 @@ impl ProcessVariable {
         self.declared_elements.max(self.value.read().count() as u32)
     }
 
+    /// The elements the value holds now.
+    pub fn element_count(&self) -> u32 {
+        self.value.read().count() as u32
+    }
+
     /// This PV with no value to serve yet: a GET parks and a monitor gets its
     /// first event when [`Self::make_ready`] supplies one — pcas's server-tool
     /// `read` returning `S_casApp_asyncCompletion` while the ca-gateway vc is

@@ -805,8 +805,9 @@ impl CompressRecord {
 
 #[record_impl]
 impl Record for CompressRecord {
-    fn has_array_info(&self) -> bool {
-        true
+    /// `compressRecord.c:409-431`: NUSE, for any field.
+    fn get_array_info(&self, _field: &str) -> Option<i64> {
+        Some(i64::from(self.nuse))
     }
 
     crate::slot_map!(crate::server::record::dbd_generated::slots::compress;

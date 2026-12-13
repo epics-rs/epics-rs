@@ -113,91 +113,19 @@ impl Lifecycle {
     }
 }
 
-/// A connection's socket. On WIN32 C's `logClientDestroy` closes it to end
-/// a send blocked in it, which a shutdown does not
-/// (`esscimqi_socketCloseRequired`, `logClient.c:122-124`).
-struct Sock {
-    stream: std::mem::ManuallyDrop<TcpStream>,
-    #[cfg(windows)]
-    closed: AtomicBool,
-}
-
-impl Sock {
-    fn new(stream: TcpStream) -> Self {
-        Self {
-            stream: std::mem::ManuallyDrop::new(stream),
-            #[cfg(windows)]
-            closed: AtomicBool::new(false),
-        }
-    }
-
-    /// `send`, which on WIN32 fails once `close` began rather than reach a
-    /// handle that may name another socket by then.
-    fn send(&self, bytes: &[u8]) -> std::io::Result<usize> {
-        #[cfg(windows)]
-        if self.closed.load(Ordering::Acquire) {
-            return Err(std::io::ErrorKind::NotConnected.into());
-        }
-        (&*self.stream).write(bytes)
-    }
-
-    fn send_all(&self, mut bytes: &[u8]) -> std::io::Result<()> {
-        while !bytes.is_empty() {
-            match self.send(bytes) {
-                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
-                Ok(n) => bytes = &bytes[n..],
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    fn close(&self) {
-        use std::os::windows::io::AsRawSocket as _;
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            // SAFETY: this socket's own handle, closed once; `drop` then
-            // leaves it.
-            unsafe {
-                windows_sys::Win32::Networking::WinSock::closesocket(
-                    self.stream.as_raw_socket() as _
-                )
-            };
-        }
-    }
-}
-
-impl std::ops::Deref for Sock {
-    type Target = TcpStream;
-
-    fn deref(&self) -> &TcpStream {
-        &self.stream
-    }
-}
-
-impl Drop for Sock {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        if *self.closed.get_mut() {
-            return;
-        }
-        // SAFETY: the stream is dropped here only.
-        unsafe { std::mem::ManuallyDrop::drop(&mut self.stream) };
-    }
-}
-
 /// A connection and C's `backlog` on it: how many bytes at the front of
 /// `msg_buf` its socket took that its kernel still held when last counted.
 /// Those are written to no later pass and go again on the next connection.
 struct Connection {
-    sock: Arc<Sock>,
+    /// Closed only as its last holder lets go, so no thread can send on a
+    /// handle the system has given to another socket.
+    sock: Arc<TcpStream>,
     backlog: usize,
 }
 
 struct LogClientState {
     /// Set and cleared by the restart thread while it runs; taken by
-    /// `destroy`, on WIN32 at once and elsewhere once the thread stopped.
+    /// `destroy` once that thread stopped.
     conn: Option<Connection>,
     /// C `nextMsgIndex` bytes of `msgBuf`.
     msg_buf: Vec<u8>,
@@ -340,6 +268,11 @@ impl LogClient {
     /// for as long as C waits, and the socket closed. Nothing is flushed, so
     /// what the thread had not sent is lost, as in C. A connect under way
     /// looks up at the lifecycle between its slices.
+    ///
+    /// WIN32's C closes the socket instead of shutting it
+    /// (`esscimqi_socketCloseRequired`), under a thread that may still be
+    /// sending on it; here every platform shuts it, and a thread that does
+    /// not stop within C's timeout keeps its socket open.
     fn destroy(&self) {
         let sock = {
             let mut state = lock(&self.state);
@@ -347,17 +280,9 @@ impl LogClient {
                 state.lifecycle = Lifecycle::Stopping;
             }
             self.wake.notify_all();
-            // WIN32's `logClientClose`, the others' `shutdown(SHUT_WR)`.
-            #[cfg(windows)]
-            let sock = state.conn.take().map(|c| c.sock);
-            #[cfg(not(windows))]
-            let sock = state.conn.as_ref().map(|c| Arc::clone(&c.sock));
-            sock
+            state.conn.as_ref().map(|c| Arc::clone(&c.sock))
         };
         if let Some(sock) = sock {
-            #[cfg(windows)]
-            sock.close();
-            #[cfg(not(windows))]
             let _ = sock.shutdown(std::net::Shutdown::Write);
         }
         let begin = Instant::now();
@@ -450,11 +375,11 @@ impl LogClient {
         };
         let mut sent = Ok(());
         if backlog < bytes.len() {
-            sent = sock.send_all(&bytes[backlog..]);
+            sent = (&*sock).write_all(&bytes[backlog..]);
         }
         if backlog > 0 && sent.is_ok() {
             // On Linux a send of no bytes finds a peer that is gone.
-            if let Err(e) = sock.send(&[])
+            if let Err(e) = (&*sock).write(&[])
                 && matches!(
                     e.kind(),
                     std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
@@ -581,7 +506,7 @@ impl LogClient {
             return;
         }
         state.conn = Some(Connection {
-            sock: Arc::new(Sock::new(sock)),
+            sock: Arc::new(sock),
             backlog: 0,
         });
         state.connect_count += 1;

@@ -142,6 +142,13 @@ fn addr_of(channel: &TrapWriteChannel) -> Option<Addr> {
                 chars: addr.char_view && addr.field_type == DbfCode::Char,
             })
         }
+        // `$` on a string: `DBF_CHAR` of its `field_size` (`dbChannel.c:486-494`).
+        ChannelTarget::SimplePv(pv) if channel.char_view() => Some(Addr {
+            field_type: DbfCode::Char,
+            no_elements: MAX_STRING_SIZE,
+            pfield: FieldId::pv(Arc::clone(pv)),
+            chars: true,
+        }),
         ChannelTarget::SimplePv(pv) => Some(Addr {
             field_type: pv.db_field_type().dbf_code(),
             no_elements: pv.no_elements() as usize,
@@ -305,8 +312,8 @@ fn dbr_image(
     };
     if addr.chars {
         // `$` on a string or link field: at most `nRequest - 1` chars and
-        // their NUL, `nRequest` cut to that (`dbAccess.c:842-858`, :1037-1045).
-        // The string field's own size caps nothing its text can reach.
+        // their NUL, `nRequest` cut first to the address's elements and then
+        // to that (`dbAccess.c:842-858`, :996-998, :1037-1045).
         let text: &[u8] = match &snap.value {
             EpicsValue::String(s) => s.as_bytes(),
             EpicsValue::CharArray(a) | EpicsValue::UCharArray(a) => a.as_slice(),
@@ -323,7 +330,9 @@ fn dbr_image(
             }
             return (image, n as i64);
         }
-        let len = text.len().min(request - 1);
+        let len = text
+            .len()
+            .min(request.min(addr.no_elements).saturating_sub(1));
         image.0[..len].copy_from_slice(&text[..len]);
         return (image, len as i64 + 1);
     }
@@ -358,7 +367,9 @@ fn dbr_image(
 /// C `caPutLogActualArraySize` (`caPutLogAs.c:215-228`), which asks the
 /// record and not the read. Where the type's `get_array_info` leaves the
 /// count unset, C returns an uninitialised `long`; this returns
-/// `no_elements`. A simple PV has no record type and counts its value.
+/// `no_elements`. A simple PV has no record type: its `$` address is
+/// `no_elements` as C's is without `get_array_info`, the PV itself counts
+/// its value.
 fn actual_array_size(channel: &TrapWriteChannel, addr: &Addr) -> i64 {
     let no_elements = addr.no_elements as i64;
     if addr.no_elements <= 1 {
@@ -370,6 +381,7 @@ fn actual_array_size(channel: &TrapWriteChannel, addr: &Addr) -> i64 {
             .record
             .get_array_info(field)
             .unwrap_or(no_elements),
+        ChannelTarget::SimplePv(_) if addr.chars => no_elements,
         ChannelTarget::SimplePv(pv) => i64::from(pv.element_count()),
     }
 }
@@ -622,6 +634,126 @@ mod tests {
         assert_eq!((d.old_log_size, d.new_log_size), (4, 4));
         assert!(d.is_array);
         assert_eq!(line(d), "T h u CPL:SO.VAL$ new=110 old=111");
+    }
+
+    /// `$` on a string simple PV is the channel the CA server serves as
+    /// `DBR_CHAR[40]`, so it is logged as a record's `VAL$` is.
+    #[epics_base_rs::epics_test]
+    async fn a_dollar_channel_on_a_simple_pv_is_logged_as_a_records() {
+        let db = ioc(r#"record(stringout, "CPL:SO") { field(VAL, "old") }"#).await;
+        db.add_pv("CPL:SP", EpicsValue::String("old".into()))
+            .await
+            .expect("add");
+        let pa = PutLogAs::default();
+        let seen = collector(&pa, &db);
+        trapped_put(
+            &db,
+            b"CPL:SO.VAL$",
+            "CPL:SO",
+            "VAL",
+            b"u",
+            "h",
+            EpicsValue::String("new".into()),
+        )
+        .await;
+        let opened = channel_create(&db, b"CPL:SP$", None)
+            .await
+            .ok()
+            .map(|c| TrapWriteChannel::of_db_channel(&db, &c));
+        let channel = || opened.clone();
+        let meta = TrapWriteMeta {
+            pv_name: b"CPL:SP$",
+            user: b"u",
+            host: "h",
+            peer: "h",
+            dbr_type: 0,
+            channel: &channel,
+        };
+        put_with_trap(
+            true,
+            meta,
+            EpicsValue::String("new".into()),
+            |v| async move { db.put_pv("CPL:SP", v).await },
+        )
+        .await
+        .expect("put");
+        let seen = seen.lock().unwrap();
+        let [record, pv] = &seen[..] else {
+            panic!("{seen:?}")
+        };
+        let logged = |d: &LogData| {
+            (
+                d.dbr_type,
+                d.old_value.c_str(0).to_vec(),
+                d.new_value.c_str(0).to_vec(),
+                (d.old_log_size, d.new_log_size),
+                (d.old_size, d.new_size),
+                d.is_array,
+            )
+        };
+        assert_eq!(logged(pv), logged(record));
+        assert_eq!(line(pv), "T h u CPL:SP$ new=110 old=111");
+    }
+
+    /// `dbGet` cuts `nRequest` to the `DBR_CHAR[40]` address and ends the
+    /// chars at its last element (`dbAccess.c:996-998`, :1037-1045).
+    #[epics_base_rs::epics_test]
+    async fn a_dollar_channel_on_a_long_simple_pv_logs_its_first_39_chars() {
+        let db = ioc("").await;
+        db.add_pv("CPL:SP", EpicsValue::String("o".repeat(100).into()))
+            .await
+            .expect("add");
+        let pa = PutLogAs::default();
+        let seen = collector(&pa, &db);
+        let opened = channel_create(&db, b"CPL:SP$", None)
+            .await
+            .ok()
+            .map(|c| TrapWriteChannel::of_db_channel(&db, &c));
+        let channel = || opened.clone();
+        let meta = TrapWriteMeta {
+            pv_name: b"CPL:SP$",
+            user: b"u",
+            host: "h",
+            peer: "h",
+            dbr_type: 0,
+            channel: &channel,
+        };
+        put_with_trap(
+            true,
+            meta,
+            EpicsValue::String("n".repeat(100).into()),
+            |v| async move { db.put_pv("CPL:SP", v).await },
+        )
+        .await
+        .expect("put");
+        let seen = seen.lock().unwrap();
+        let [d] = &seen[..] else { panic!("{seen:?}") };
+        assert_eq!(d.old_value.c_str(0), "o".repeat(39).as_bytes());
+        assert_eq!(d.new_value.c_str(0), "n".repeat(39).as_bytes());
+        assert_eq!((d.old_log_size, d.new_log_size), (40, 40));
+    }
+
+    /// A `$` address of no elements: `dbGet` converts nothing and, for
+    /// `DBR_CHAR`, counts the zeroed buffer's string and its NUL
+    /// (`dbAccess.c:998-1019`, :1037-1045); `DBR_STRING` gets no element.
+    #[test]
+    fn a_dollar_address_of_no_elements_reads_an_empty_string() {
+        let snap = Snapshot::new(
+            EpicsValue::String("abc".into()),
+            0,
+            0,
+            std::time::SystemTime::now(),
+        );
+        let addr = Addr {
+            field_type: DbfCode::Char,
+            no_elements: 0,
+            pfield: FieldId::named(b"CPL:LS.VAL".as_slice().into()),
+            chars: true,
+        };
+        let (image, n) = dbr_image(&snap, DbfCode::Char, &addr, || 0);
+        assert_eq!((image.c_str(0), n), (&b""[..], 1));
+        let (image, n) = dbr_image(&snap, DbfCode::String, &addr, || 0);
+        assert_eq!((image.c_str(0), n), (&b""[..], 0));
     }
 
     #[epics_base_rs::epics_test]

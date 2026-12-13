@@ -2307,18 +2307,25 @@ impl TrapWriteChannel {
         self.0.target()
     }
 
+    /// Whether the channel's address is its field's characters: `$`, or
+    /// the plain channel pvxs re-views as them.
+    pub fn char_view(&self) -> bool {
+        use crate::server::database::channel_io::LongStringMode;
+        matches!(self.0.long_string_mode(), LongStringMode::DollarChar { .. })
+    }
+
     /// `pchan->addr`: the record field's address as the channel holds it,
     /// a char address where it reads the field's characters. `None` for a
     /// PV no record holds, or a record gone since.
     pub fn dbaddr(&self) -> Option<crate::server::database::DbAddr> {
-        use crate::server::database::channel_io::{ChannelTarget, LongStringMode};
+        use crate::server::database::channel_io::ChannelTarget;
         let ChannelTarget::RecordField { record, field } = self.target() else {
             return None;
         };
         let mut name = record.name().as_bytes().to_vec();
         name.push(b'.');
         name.extend_from_slice(field.as_bytes());
-        if matches!(self.0.long_string_mode(), LongStringMode::DollarChar { .. }) {
+        if self.char_view() {
             name.push(b'$');
         }
         self.db().async_handle().name_to_dbaddr(&name, None)
@@ -2330,12 +2337,20 @@ impl TrapWriteChannel {
     /// channel has no synchronous read (a gateway PV whose read goes
     /// upstream) or the field is gone.
     pub fn read(&self) -> Option<crate::server::snapshot::Snapshot> {
-        use crate::server::database::channel_io::{ChannelTarget, record_channel_read};
+        use crate::server::database::channel_io::{
+            ChannelTarget, LongStringMode, record_channel_read,
+        };
         match self.target() {
             ChannelTarget::RecordField { record, field } => {
                 record_channel_read(self.db(), record, field, self.0.long_string_mode())
             }
-            ChannelTarget::SimplePv(pv) => pv.read_snapshot_local(),
+            ChannelTarget::SimplePv(pv) => {
+                let mut snap = pv.read_snapshot_local()?;
+                if let LongStringMode::DollarChar { view } = self.0.long_string_mode() {
+                    snap.value = view.render(snap.value);
+                }
+                Some(snap)
+            }
         }
     }
 }

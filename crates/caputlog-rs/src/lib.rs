@@ -14,8 +14,19 @@
 //! | `epics-base` | `R7.0.10` |
 
 pub mod client;
+pub mod iocsh;
 pub mod listener;
+pub mod put_log;
 pub mod task;
+
+use std::sync::atomic::AtomicI32;
+
+pub use iocsh::register_caputlog_dbd;
+pub use put_log::{CaPutLog, ca_put_log};
+
+/// C `caPutLogRegisterDone` (`caPutLogAs.c:60`): 0 before any registrar ran,
+/// 1 once caPutLog's commands are registered, 2 once caPutJsonLog's are.
+pub(crate) static REGISTER_DONE: AtomicI32 = AtomicI32::new(0);
 
 /// C `caPutLogSuccess` (`caPutLog.h:11`).
 pub const CA_PUT_LOG_SUCCESS: i32 = 0;

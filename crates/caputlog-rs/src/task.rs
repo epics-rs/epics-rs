@@ -3,7 +3,6 @@
 //! becomes.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
@@ -18,6 +17,7 @@ use epics_libcom_rs::runtime::time::duration_from_secs;
 use epics_libcom_rs::{epics_print, epics_println};
 
 use crate::client::Clients;
+use crate::queue::MessageQueue;
 use crate::{
     CA_PUT_LOG_ALL, CA_PUT_LOG_ALL_NO_FILTER, CA_PUT_LOG_ERROR, CA_PUT_LOG_NONE,
     CA_PUT_LOG_ON_CHANGE, CA_PUT_LOG_SUCCESS,
@@ -566,11 +566,6 @@ struct LogPv {
     field: String,
 }
 
-struct Queue {
-    tx: SyncSender<Box<LogData>>,
-    rx: Mutex<Receiver<Box<LogData>>>,
-}
-
 struct Shared {
     clients: &'static Clients,
     /// C `caPutLogConfig`.
@@ -580,7 +575,7 @@ struct Shared {
     /// C `timeFormat`.
     time_format: Mutex<Vec<u8>>,
     /// C `caPutLogQ`, made by the first start.
-    queue: OnceLock<Queue>,
+    queue: OnceLock<MessageQueue<Box<LogData>>>,
     /// `caPutLogTaskSend`'s `overflow`.
     overflow: AtomicBool,
     /// C `caPutLogTotalCount`.
@@ -638,18 +633,13 @@ impl Shared {
 /// C `caPutLogTask` (`caPutLogTask.c:237-338`).
 fn task(shared: Arc<Shared>) {
     let queue = shared.queue.get().expect("queue made before the thread");
-    let rx = lock(&queue.rx);
     let running = || shared.config.load(Ordering::Relaxed) != CA_PUT_LOG_NONE;
 
     let mut first = None;
     while running() {
-        match rx.recv_timeout(duration_from_secs(FIRST_RECEIVE_TIMEOUT)) {
-            Ok(msg) => {
-                first = Some(msg);
-                break;
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+        if let Some(msg) = queue.receive_timeout(duration_from_secs(FIRST_RECEIVE_TIMEOUT)) {
+            first = Some(msg);
+            break;
         }
     }
     let Some(first) = first.filter(|_| running()) else {
@@ -661,12 +651,11 @@ fn task(shared: Arc<Shared>) {
     }
     let mut state = Burst::new(first);
     while running() {
-        let received = rx.recv_timeout(duration_from_secs(shared.burst_timeout()));
+        let received = queue.receive_timeout(duration_from_secs(shared.burst_timeout()));
         let config = shared.config.load(Ordering::Relaxed);
         let line = match received {
-            Ok(next) => state.next(next, config, &shared.total_count, &shared.time_format()),
-            Err(RecvTimeoutError::Timeout) => state.timeout(config, &shared.time_format()),
-            Err(RecvTimeoutError::Disconnected) => break,
+            Some(next) => state.next(next, config, &shared.total_count, &shared.time_format()),
+            None => state.timeout(config, &shared.time_format()),
         };
         if let Some(line) = line {
             shared.do_log(line);
@@ -711,13 +700,16 @@ impl Task {
             );
             return CA_PUT_LOG_ERROR;
         }
-        s.queue.get_or_init(|| {
-            let (tx, rx) = sync_channel(MAX_MSGS);
-            Queue {
-                tx,
-                rx: Mutex::new(rx),
-            }
-        });
+        if s.queue.get().is_none() {
+            let Some(queue) = MessageQueue::new(MAX_MSGS) else {
+                errlog_sev_printf(
+                    ErrlogSevEnum::Fatal,
+                    "caPutLog: message queue creation failed\n",
+                );
+                return CA_PUT_LOG_ERROR;
+            };
+            let _ = s.queue.set(queue);
+        }
 
         let name = epics_libcom_rs::runtime::env::get("EPICS_AS_PUT_LOG_PV")
             .map(|v| v.to_string_lossy().into_owned().into_bytes())
@@ -804,9 +796,9 @@ impl Task {
         let Some(queue) = s.queue.get() else {
             return;
         };
-        match queue.tx.try_send(data) {
+        match queue.try_send(data) {
             Ok(()) => s.overflow.store(false, Ordering::Relaxed),
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+            Err(_) => {
                 if !s.overflow.swap(true, Ordering::Relaxed) {
                     errlog_sev_printf(ErrlogSevEnum::Minor, "caPutLog: message queue overflow\n");
                 }

@@ -20,6 +20,7 @@ pub mod json;
 pub mod json_iocsh;
 pub mod listener;
 pub mod put_log;
+pub mod queue;
 pub mod task;
 
 use std::sync::atomic::AtomicI32;

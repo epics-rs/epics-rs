@@ -1,11 +1,10 @@
 //! C `caPutJsonLogTask.cpp`: the JSON put logger, which logs each put as one
 //! yajl-generated object to its own servers and an optional PV.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use epics_base_rs::server::builtin_devices::timestamp::epics_time_to_strftime_in;
 use epics_base_rs::server::database::PvDatabase;
@@ -19,6 +18,7 @@ use epics_libcom_rs::runtime::time::duration_from_secs;
 
 use crate::client::{Added, Clients, stderr_line, tokens};
 use crate::listener::PutLogAs;
+use crate::queue::MessageQueue;
 use crate::task::{LogData, MAX_ARRAY_SIZE_BYTES, MAX_STRING_SIZE, Value, is_dbr_numeric};
 use crate::{
     CA_PUT_LOG_ALL, CA_PUT_LOG_ALL_NO_FILTER, CA_PUT_LOG_ERROR, CA_PUT_LOG_NONE,
@@ -506,91 +506,14 @@ struct LogPv {
     chars: bool,
 }
 
-/// C `caPutJsonLogQ`, an `epicsMessageQueue` of `LOGDATA *`: its room is
-/// reserved when it is made, as `epicsMessageQueueCreate` callocs it
-/// (`osdMessageQueue.cpp`), and written only as puts arrive.
-struct PutQueue {
-    capacity: usize,
-    puts: Mutex<VecDeque<Box<LogData>>>,
-    arrived: Condvar,
-    receiver: Mutex<()>,
-}
-
-impl PutQueue {
-    /// `None` where `epicsMessageQueueCreate` returns NULL: no capacity, or
-    /// room the process cannot reserve.
-    fn new(capacity: u32) -> Option<Self> {
-        let capacity = capacity as usize;
-        if capacity == 0 {
-            return None;
-        }
-        let mut puts = VecDeque::new();
-        puts.try_reserve_exact(capacity).ok()?;
-        Some(Self {
-            capacity,
-            puts: Mutex::new(puts),
-            arrived: Condvar::new(),
-            receiver: Mutex::new(()),
-        })
-    }
-
-    /// `trySend`: the put comes back when the queue is full.
-    fn try_send(&self, put: Box<LogData>) -> Result<(), Box<LogData>> {
-        let mut puts = lock(&self.puts);
-        if puts.len() >= self.capacity {
-            return Err(put);
-        }
-        puts.push_back(put);
-        drop(puts);
-        self.arrived.notify_one();
-        Ok(())
-    }
-
-    /// The queue's one receiver, for as long as it is held.
-    fn receiver(&self) -> Receiving<'_> {
-        Receiving {
-            queue: self,
-            _one: lock(&self.receiver),
-        }
-    }
-}
-
-struct Receiving<'a> {
-    queue: &'a PutQueue,
-    _one: MutexGuard<'a, ()>,
-}
-
-impl Receiving<'_> {
-    /// `receive`.
-    fn recv(&self) -> Box<LogData> {
-        let puts = lock(&self.queue.puts);
-        let mut puts = self
-            .queue
-            .arrived
-            .wait_while(puts, |puts| puts.is_empty())
-            .unwrap_or_else(|e| e.into_inner());
-        puts.pop_front().expect("woken with a put")
-    }
-
-    /// `receive` with a timeout: `None` when it passed with no put.
-    fn recv_timeout(&self, timeout: Duration) -> Option<Box<LogData>> {
-        let puts = lock(&self.queue.puts);
-        let (mut puts, _) = self
-            .queue
-            .arrived
-            .wait_timeout_while(puts, timeout, |puts| puts.is_empty())
-            .unwrap_or_else(|e| e.into_inner());
-        puts.pop_front()
-    }
-}
-
 /// C `CaPutJsonLogTask`.
 pub struct JsonLog {
     clients: &'static Clients,
     config: AtomicI32,
     /// `burstTimeout`, as `f64` bits.
     burst_timeout: AtomicU64,
-    queue: PutQueue,
+    /// C `caPutJsonLogQ`.
+    queue: MessageQueue<Box<LogData>>,
     /// `threadId`, never cleared.
     thread: Mutex<Option<JoinHandle<()>>>,
     task_stopper: AtomicBool,
@@ -625,7 +548,8 @@ impl JsonLog {
     /// `epicsMessageQueueCreate` makes no queue of that size, which C's
     /// `unsigned int` capacity reads as it reads the `int`.
     pub fn new(clients: &'static Clients) -> Option<Self> {
-        let queue = PutQueue::new(CA_PUT_LOG_JSON_MSG_QUEUE_SIZE.load(Ordering::Relaxed) as u32)?;
+        let queue =
+            MessageQueue::new(CA_PUT_LOG_JSON_MSG_QUEUE_SIZE.load(Ordering::Relaxed) as usize)?;
         Some(Self {
             clients,
             config: AtomicI32::new(CA_PUT_LOG_ON_CHANGE),
@@ -868,12 +792,13 @@ impl JsonLog {
     /// C `caPutJsonLogTask` (`caPutJsonLogTask.cpp:324-428`).
     fn task(&self) {
         self.total_count.store(0, Ordering::Relaxed);
-        let rx = self.queue.receiver();
-        let mut state = Burst::new(rx.recv());
+        let mut state = Burst::new(self.queue.receive());
         while !self.task_stopper.load(Ordering::Relaxed) {
-            let received = rx.recv_timeout(duration_from_secs(f64::from_bits(
-                self.burst_timeout.load(Ordering::Relaxed),
-            )));
+            let received = self
+                .queue
+                .receive_timeout(duration_from_secs(f64::from_bits(
+                    self.burst_timeout.load(Ordering::Relaxed),
+                )));
             let config = self.config.load(Ordering::Relaxed);
             if config == CA_PUT_LOG_NONE {
                 continue;

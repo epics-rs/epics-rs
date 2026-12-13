@@ -258,14 +258,17 @@ impl AttrPlotState {
             })
             .collect();
 
-        let mut names: Vec<String> = Vec::new();
-        for attr in array.attributes.iter() {
-            if attr.value.as_f64().is_some() {
-                names.push(attr.name.clone());
-            }
-        }
+        // The first n numeric attributes in list order, then sorted
+        // (NDPluginAttrPlot.cpp:155-176). C's `<=` lets n+1 through and writes
+        // past `data_`; not copied.
+        let mut names: Vec<String> = array
+            .attributes
+            .iter()
+            .filter(|attr| attr.value.as_f64().is_some())
+            .map(|attr| attr.name.clone())
+            .take(self.n_attributes)
+            .collect();
         names.sort();
-        names.truncate(self.n_attributes);
 
         self.buffers = vec![VecDeque::new(); names.len()];
         self.attributes = names;
@@ -832,15 +835,23 @@ mod tests {
         assert_eq!(proc.attributes()[1], "Temp");
     }
 
+    /// n_attributes = 2 keeps the first two numeric attributes in list
+    /// order, then sorts them (NDPluginAttrPlot.cpp:155-176).
     #[test]
     fn test_n_attributes_caps_tracked_count() {
-        // n_attributes = 2: only the first 2 (sorted) attributes are tracked.
         let proc = AttrPlotProcessor::new(2, 100, 1);
         let pool = NDArrayPool::new(1_000_000);
-        let arr = make_array_with_attrs(1, &[("D", 4.0), ("A", 1.0), ("C", 3.0), ("B", 2.0)]);
+        let arr = make_array_with_attrs(
+            1,
+            &[
+                ("Temp", 4.0),
+                ("Pressure", 1.0),
+                ("Aux1", 3.0),
+                ("Aux2", 2.0),
+            ],
+        );
         proc.process_array(&Arc::new(arr), &pool);
-        assert_eq!(proc.num_attributes(), 2);
-        assert_eq!(proc.attributes(), vec!["A", "B"]);
+        assert_eq!(proc.attributes(), vec!["Pressure", "Temp"]);
     }
 
     #[test]

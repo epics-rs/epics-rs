@@ -122,7 +122,12 @@ mod tests {
         let start = t.last_refill;
         assert!(t.try_take_at(1000.0, start)); // empty
         let passed: f64 = (1..=2000)
-            .map(|i| start + Duration::from_micros(1500 * i))
+            .map(|i| {
+                epics_libcom_rs::runtime::time::deadline_after(
+                    start,
+                    Duration::from_micros(1500 * i),
+                )
+            })
             .filter(|&at| t.try_take_at(2.0, at))
             .map(|_| 2.0)
             .sum();

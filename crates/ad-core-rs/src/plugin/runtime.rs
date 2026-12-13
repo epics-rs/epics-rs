@@ -13199,7 +13199,10 @@ mod tests {
             .unwrap();
         let start = std::time::Instant::now();
         for id in 1..=FRAMES {
-            let due = start + std::time::Duration::from_millis(id.unsigned_abs().into());
+            let due = epics_libcom_rs::runtime::time::deadline_after(
+                start,
+                std::time::Duration::from_millis(id.unsigned_abs().into()),
+            );
             if let Some(gap) = due.checked_duration_since(std::time::Instant::now()) {
                 // not-a-wait: frames at 1 kHz.
                 std::thread::sleep(gap);

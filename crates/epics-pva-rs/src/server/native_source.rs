@@ -23,7 +23,7 @@ use epics_base_rs::server::database::char_view::{
 
 use crate::server_native::source::{MonitorStream, UpstreamMonitor};
 use epics_base_rs::server::database::filters::{ChannelName, FilterChain, db_channel_create};
-use epics_base_rs::server::database::{ExistenceGate, PvDatabase, PvEntry, SearchResolver};
+use epics_base_rs::server::database::{ExistenceGate, Lookup, PvDatabase, PvEntry, SearchResolver};
 use epics_base_rs::server::pv::MonitorEvent;
 use epics_base_rs::server::recgbl::{alarm_condition_string, alarm_status};
 use epics_base_rs::server::snapshot::Snapshot;
@@ -196,7 +196,7 @@ impl DatabaseSearches {
         let requester = search.requester();
         let key = (Installed(Arc::clone(&resolver)), path.clone(), requester);
         self.resolving.start(search, key, async move {
-            resolver(path, Some(requester)).await;
+            resolver(path, Some(requester), Lookup::Search).await;
         });
     }
 }
@@ -282,7 +282,7 @@ impl GateAnswers {
                 .copied()
                 .unwrap_or(false);
         };
-        let mut answer = gate(asked.0.clone(), Some(requester));
+        let mut answer = gate(asked.0.clone(), Some(requester), Lookup::Search);
         let ready = poll_now(&mut answer);
         let gate = installed;
         let latest = {
@@ -4459,7 +4459,7 @@ mod tests {
         let asked = Arc::new(AtomicUsize::new(0));
         let resolver: SearchResolver = {
             let (db, asked) = (db.clone(), asked.clone());
-            Arc::new(move |name, _peer| {
+            Arc::new(move |name, _peer, _| {
                 let db = db.clone();
                 asked.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async move {
@@ -4552,7 +4552,7 @@ mod tests {
         db.add_pv("GATED:PV", EpicsValue::Double(1.0))
             .await
             .unwrap();
-        db.set_existence_gate(Arc::new(move |_, peer| {
+        db.set_existence_gate(Arc::new(move |_, peer, _| {
             Box::pin(async move {
                 epics_base_rs::runtime::task::yield_now().await;
                 peer == Some(allowed)
@@ -4561,7 +4561,7 @@ mod tests {
         .await;
         let resolver: SearchResolver = {
             let db = db.clone();
-            Arc::new(move |name, peer| {
+            Arc::new(move |name, peer, _| {
                 let db = db.clone();
                 Box::pin(async move {
                     peer == Some(allowed) && db.add_pv(name, EpicsValue::Double(1.0)).await.is_ok()
@@ -4584,7 +4584,7 @@ mod tests {
 
     /// An existence gate that answers after a yield.
     fn yielding_gate() -> epics_base_rs::server::database::ExistenceGate {
-        Arc::new(|_, _| {
+        Arc::new(|_, _, _| {
             Box::pin(async {
                 epics_base_rs::runtime::task::yield_now().await;
                 true
@@ -4623,7 +4623,7 @@ mod tests {
         let asks = Arc::new(AtomicUsize::new(0));
         db.set_existence_gate({
             let asks = asks.clone();
-            Arc::new(move |_, _| {
+            Arc::new(move |_, _, _| {
                 if asks.fetch_add(1, Ordering::SeqCst) == 0 {
                     Box::pin(std::future::ready(true))
                 } else {
@@ -4655,7 +4655,7 @@ mod tests {
         let released = Arc::new(parking_lot::Mutex::new(Some(released)));
         db.set_existence_gate({
             let asks = asks.clone();
-            Arc::new(move |_, _| match asks.fetch_add(1, Ordering::SeqCst) {
+            Arc::new(move |_, _, _| match asks.fetch_add(1, Ordering::SeqCst) {
                 0 => {
                     let released = released.lock().take().unwrap();
                     Box::pin(async move { released.await.is_ok() })
@@ -4733,7 +4733,7 @@ mod tests {
 
     /// An existence gate that never answers.
     fn silent_gate() -> epics_base_rs::server::database::ExistenceGate {
-        Arc::new(|_, _| Box::pin(std::future::pending()))
+        Arc::new(|_, _, _| Box::pin(std::future::pending()))
     }
 
     /// A SEARCH whose ask of the gate is lost unrun, its future dropped
@@ -4803,7 +4803,7 @@ mod tests {
         let asked = Arc::new(AtomicUsize::new(0));
         let resolver: SearchResolver = {
             let asked = asked.clone();
-            Arc::new(move |_, _| {
+            Arc::new(move |_, _, _| {
                 asked.fetch_add(1, Ordering::SeqCst);
                 Box::pin(std::future::pending())
             })
@@ -4843,7 +4843,7 @@ mod tests {
         let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let resolver: SearchResolver = {
             let asked = asked.clone();
-            Arc::new(move |name, _| {
+            Arc::new(move |name, _, _| {
                 asked.lock().push(name);
                 Box::pin(std::future::pending())
             })
@@ -4886,7 +4886,7 @@ mod tests {
         rt.block_on(async {
             let resolver: SearchResolver = {
                 let db = db.clone();
-                Arc::new(move |name, _| {
+                Arc::new(move |name, _, _| {
                     let db = db.clone();
                     Box::pin(async move { db.add_pv(name, EpicsValue::Double(1.0)).await.is_ok() })
                 })

@@ -164,7 +164,8 @@ pub struct Stats {
     pub loop_count: AtomicU64,
     /// The circuits open from each downstream client host.
     per_host: Mutex<HashMap<String, usize>>,
-    /// Cumulative `pvExistTest` count (downstream search resolutions).
+    /// Cumulative `pvExistTest` count: one per downstream search, whatever
+    /// it answers.
     /// C ca-gateway tracks this separately as `exist_count` and exposes
     /// it as the `existTestRate` stat (`gateServer.cc:1497,1991`); it is
     /// NOT an upstream event and must not feed `total_events` /
@@ -252,10 +253,10 @@ impl Stats {
         self.total_events.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Record a downstream `pvExistTest` (search resolution). C
-    /// ca-gateway bumps a separate `exist_count` here
-    /// (`gateServer.cc:1497`), feeding the `existTestRate` stat — it does
-    /// not touch the upstream event counters.
+    /// Record a downstream search. C ca-gateway bumps a separate
+    /// `exist_count` first thing in `pvExistTest` (`gateServer.cc:1497`),
+    /// feeding the `existTestRate` stat — it does not touch the upstream
+    /// event counters.
     pub fn record_exist_test(&self) {
         self.exist_count.fetch_add(1, Ordering::Relaxed);
     }

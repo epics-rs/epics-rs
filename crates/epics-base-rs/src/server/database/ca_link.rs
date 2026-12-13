@@ -1978,7 +1978,7 @@ record(ao, "OUT") { field(OUT, "SRC CA") }
         let go = Arc::new(crate::runtime::sync::Notify::new());
         let resolver: super::super::SearchResolver = Arc::new({
             let go = go.clone();
-            move |_, _| {
+            move |_, _, _| {
                 let (entered_tx, go) = (entered_tx.clone(), go.clone());
                 Box::pin(async move {
                     let _ = entered_tx.send(());

@@ -776,7 +776,7 @@ impl NDFileWriter for NexusWriter {
         // 0.2.15 records LE datatypes and copies write_chunk bytes verbatim).
         let frame_bytes = nd_buffer_to_le_bytes(array.data());
 
-        if self.frame_count == 0 {
+        let Some(ds) = self.dataset.as_ref() else {
             type NewData =
                 fn(&rust_hdf5::H5Group, &str, &[u64], bool) -> rust_hdf5::Result<H5Dataset>;
             let new_data: NewData = match array.data().data_type() {
@@ -801,8 +801,11 @@ impl NDFileWriter for NexusWriter {
                 ds.write_chunk(0, &frame_bytes)
             }
             .map_err(|e| ADError::UnsupportedConversion(format!("NeXus write error: {}", e)))?;
-            AttrNode::write_all(&self.data_attrs, &ds)?;
-            self.dataset = Some(ds);
+            // Counted once its data has landed: what fails after this leaves
+            // later frames extending the dataset, never recreating it.
+            let ds = self.dataset.insert(ds);
+            self.frame_count = 1;
+            AttrNode::write_all(&self.data_attrs, ds)?;
 
             // Built-in hierarchy: also place the image data inside the
             // NXdata group so a NeXus reader can locate the signal there.
@@ -816,92 +819,85 @@ impl NDFileWriter for NexusWriter {
                 nxdata_group.link("data", &target).map_err(|e| {
                     ADError::UnsupportedConversion(format!("NeXus NXdata link error: {}", e))
                 })?;
-            }
 
-            // Per-frame uniqueId / timeStamp are proper resizable 1-D
-            // datasets (C++ writes them as datasets, not as N numbered
-            // attributes). Created here on the first frame.
-            let uid = data_group
-                .new_dataset::<i32>()
-                .shape([1])
-                .chunk(&[1])
-                .resizable()
-                .create("uniqueId")
-                .map_err(|e| {
-                    ADError::UnsupportedConversion(format!("NeXus uniqueId dataset: {}", e))
-                })?;
-            uid.write_chunk(0, &array.unique_id.to_le_bytes())
-                .map_err(|e| {
-                    ADError::UnsupportedConversion(format!("NeXus uniqueId write: {}", e))
-                })?;
-            self.uid_dataset = Some(uid);
-
-            let ts = data_group
-                .new_dataset::<f64>()
-                .shape([1])
-                .chunk(&[1])
-                .resizable()
-                .create("timeStamp")
-                .map_err(|e| {
-                    ADError::UnsupportedConversion(format!("NeXus timeStamp dataset: {}", e))
-                })?;
-            ts.write_chunk(0, &array.time_stamp.to_le_bytes())
-                .map_err(|e| {
-                    ADError::UnsupportedConversion(format!("NeXus timeStamp write: {}", e))
-                })?;
-            self.ts_dataset = Some(ts);
-        } else {
-            // Subsequent frames: extend dataset and write new chunk.
-            let ds = self.dataset.as_ref().ok_or_else(|| {
-                ADError::UnsupportedConversion("no dataset for multi-frame write".into())
-            })?;
-
-            // `extend` keeps an axis a smaller frame would shrink, so a frame
-            // of another shape is refused before the dataset grows.
-            let shape = ds.shape().map_err(|e| {
-                ADError::UnsupportedConversion(format!("NeXus dataset shape: {}", e))
-            })?;
-            if shape[1..] != frame_shape[..] {
-                return Err(ADError::UnsupportedConversion(format!(
-                    "NeXus frame of shape {frame_shape:?} into a dataset of frames {:?}",
-                    &shape[1..]
-                )));
-            }
-            let frame = self.frame_count as u64;
-            let new_frame_count = frame + 1;
-            let mut new_shape = vec![new_frame_count];
-            new_shape.extend_from_slice(&frame_shape);
-            ds.extend(&new_shape).map_err(|e| {
-                ADError::UnsupportedConversion(format!("NeXus extend error: {}", e))
-            })?;
-            ds.write_chunk(frame, &frame_bytes)
-                .map_err(|e| ADError::UnsupportedConversion(format!("NeXus write error: {}", e)))?;
-
-            // The NXdata-group `data` is a hard link to this same dataset, so
-            // the extension above is already visible there — no separate copy.
-
-            // Extend the per-frame metadata datasets and append this frame.
-            if let Some(uid) = self.uid_dataset.as_ref() {
-                uid.extend(&[new_frame_count]).map_err(|e| {
-                    ADError::UnsupportedConversion(format!("NeXus uniqueId extend: {}", e))
-                })?;
-                uid.write_chunk(frame, &array.unique_id.to_le_bytes())
+                // The built-in layout's own per-frame uniqueId / timeStamp.
+                // C writes neither, so a template's file has none.
+                let uid = data_group
+                    .new_dataset::<i32>()
+                    .shape([1])
+                    .chunk(&[1])
+                    .resizable()
+                    .create("uniqueId")
+                    .map_err(|e| {
+                        ADError::UnsupportedConversion(format!("NeXus uniqueId dataset: {}", e))
+                    })?;
+                uid.write_chunk(0, &array.unique_id.to_le_bytes())
                     .map_err(|e| {
                         ADError::UnsupportedConversion(format!("NeXus uniqueId write: {}", e))
                     })?;
-            }
-            if let Some(ts) = self.ts_dataset.as_ref() {
-                ts.extend(&[new_frame_count]).map_err(|e| {
-                    ADError::UnsupportedConversion(format!("NeXus timeStamp extend: {}", e))
-                })?;
-                ts.write_chunk(frame, &array.time_stamp.to_le_bytes())
+                self.uid_dataset = Some(uid);
+
+                let ts = data_group
+                    .new_dataset::<f64>()
+                    .shape([1])
+                    .chunk(&[1])
+                    .resizable()
+                    .create("timeStamp")
+                    .map_err(|e| {
+                        ADError::UnsupportedConversion(format!("NeXus timeStamp dataset: {}", e))
+                    })?;
+                ts.write_chunk(0, &array.time_stamp.to_le_bytes())
                     .map_err(|e| {
                         ADError::UnsupportedConversion(format!("NeXus timeStamp write: {}", e))
                     })?;
+                self.ts_dataset = Some(ts);
             }
+            return Ok(());
+        };
+        // Subsequent frames: extend dataset and write new chunk.
+        // `extend` keeps an axis a smaller frame would shrink, so a frame
+        // of another shape is refused before the dataset grows.
+        let shape = ds
+            .shape()
+            .map_err(|e| ADError::UnsupportedConversion(format!("NeXus dataset shape: {}", e)))?;
+        if shape[1..] != frame_shape[..] {
+            return Err(ADError::UnsupportedConversion(format!(
+                "NeXus frame of shape {frame_shape:?} into a dataset of frames {:?}",
+                &shape[1..]
+            )));
         }
-
+        let frame = self.frame_count as u64;
+        let new_frame_count = frame + 1;
+        let mut new_shape = vec![new_frame_count];
+        new_shape.extend_from_slice(&frame_shape);
+        ds.extend(&new_shape)
+            .map_err(|e| ADError::UnsupportedConversion(format!("NeXus extend error: {}", e)))?;
+        ds.write_chunk(frame, &frame_bytes)
+            .map_err(|e| ADError::UnsupportedConversion(format!("NeXus write error: {}", e)))?;
         self.frame_count += 1;
+
+        // The NXdata-group `data` is a hard link to this same dataset, so
+        // the extension above is already visible there — no separate copy.
+
+        // Extend the per-frame metadata datasets and append this frame.
+        if let Some(uid) = self.uid_dataset.as_ref() {
+            uid.extend(&[new_frame_count]).map_err(|e| {
+                ADError::UnsupportedConversion(format!("NeXus uniqueId extend: {}", e))
+            })?;
+            uid.write_chunk(frame, &array.unique_id.to_le_bytes())
+                .map_err(|e| {
+                    ADError::UnsupportedConversion(format!("NeXus uniqueId write: {}", e))
+                })?;
+        }
+        if let Some(ts) = self.ts_dataset.as_ref() {
+            ts.extend(&[new_frame_count]).map_err(|e| {
+                ADError::UnsupportedConversion(format!("NeXus timeStamp extend: {}", e))
+            })?;
+            ts.write_chunk(frame, &array.time_stamp.to_le_bytes())
+                .map_err(|e| {
+                    ADError::UnsupportedConversion(format!("NeXus timeStamp write: {}", e))
+                })?;
+        }
         Ok(())
     }
 
@@ -1619,7 +1615,7 @@ mod tests {
             .unwrap();
         let mut datasets = group.dataset_names().unwrap();
         datasets.sort();
-        assert_eq!(datasets, ["energy", "frames", "timeStamp", "uniqueId"]);
+        assert_eq!(datasets, ["energy", "frames"]);
         assert_eq!(
             group.attr("units").unwrap().read_numeric::<i32>().unwrap(),
             7
@@ -1687,10 +1683,7 @@ mod tests {
 
         let mut datasets = group.dataset_names().unwrap();
         datasets.sort();
-        assert_eq!(
-            datasets,
-            ["big", "count", "frames", "pi", "timeStamp", "uniqueId"]
-        );
+        assert_eq!(datasets, ["big", "count", "frames", "pi"]);
         let one = |name: &str| {
             let ds = h5.dataset(&format!("entry/data/{name}")).unwrap();
             assert_eq!(ds.shape().unwrap(), [1]);
@@ -1745,6 +1738,58 @@ mod tests {
             [None]
         );
         assert!(h5.dataset("entry/data/unset").is_err());
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A template file holds what the template names and nothing else, so a
+    /// template's own `timeStamp` beside the data takes every frame as C's
+    /// does.
+    #[test]
+    fn a_template_file_has_only_the_template_datasets() {
+        let template = r#"<NXroot><NXentry name="entry"><NXdata name="data">
+              <timeStamp type="ND_ATTR" source="TS"/>
+              <frames type="pArray"/>
+            </NXdata></NXentry></NXroot>"#;
+        let path = temp_path("nexus_template_only");
+        let mut writer = NexusWriter::new();
+        assert!(writer.load_template(template));
+        let frame = || {
+            let mut arr = NDArray::new(vec![NDDimension::new(4)], NDDataType::UInt8);
+            arr.attributes
+                .add(attribute("TS", NDAttrValue::Float64(1.5)));
+            Arc::new(arr)
+        };
+        writer
+            .open_file(
+                &path,
+                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                &frame(),
+            )
+            .unwrap();
+        writer.write_file(&frame()).unwrap();
+        writer.write_file(&frame()).unwrap();
+        writer.close_file().unwrap();
+        let h5 = H5File::open(&path).unwrap();
+        let group = h5
+            .root_group()
+            .group("entry")
+            .unwrap()
+            .group("data")
+            .unwrap();
+        let mut datasets = group.dataset_names().unwrap();
+        datasets.sort();
+        assert_eq!(datasets, ["frames", "timeStamp"]);
+        assert_eq!(
+            h5.dataset("entry/data/frames").unwrap().shape().unwrap(),
+            [2, 4]
+        );
+        assert_eq!(
+            h5.dataset("entry/data/timeStamp")
+                .unwrap()
+                .read_raw::<f64>()
+                .unwrap(),
+            [1.5]
+        );
         std::fs::remove_file(&path).ok();
     }
 

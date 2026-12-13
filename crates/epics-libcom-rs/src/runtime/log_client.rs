@@ -1102,7 +1102,10 @@ mod tests {
     }
 
     /// iocLog's client is torn down with its IOC, so the next IOC's
-    /// `iocLogInit` makes it again, to the server that IOC names.
+    /// `iocLogInit` makes it again, to the server that IOC names. Unix only:
+    /// elsewhere errlog's exit handler is on the exit list, as C's is
+    /// (`errlog.c:609`), and after the run no message reaches a listener.
+    #[cfg(unix)]
     #[test]
     #[serial(ioc_log)]
     fn ioc_log_init_after_an_exit_run_logs_to_the_next_server() {

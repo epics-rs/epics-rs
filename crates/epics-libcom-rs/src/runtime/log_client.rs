@@ -1218,9 +1218,21 @@ mod tests {
             std::thread::yield_now();
         };
         smallest(fd, libc::SO_SNDBUF);
+        // XNU ignores a send's MSG_DONTWAIT: only the socket's mode stops it.
+        let nonblocking = |on| {
+            lock(&client.state)
+                .conn
+                .as_ref()
+                .expect("connected")
+                .sock
+                .set_nonblocking(on)
+                .expect("socket mode");
+        };
+        nonblocking(true);
         let fill = [b'x'; 1024];
-        // SAFETY: a send without waiting on the client's own socket.
-        while unsafe { libc::send(fd, fill.as_ptr().cast(), fill.len(), libc::MSG_DONTWAIT) } > 0 {}
+        // SAFETY: a send from a live buffer on the client's own socket.
+        while unsafe { libc::send(fd, fill.as_ptr().cast(), fill.len(), 0) } > 0 {}
+        nonblocking(false);
         client
             .state
             .lock()

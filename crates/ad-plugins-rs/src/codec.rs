@@ -1384,16 +1384,17 @@ const JPEG_DEFAULT_QUALITY: u8 = 85;
 /// - 3-D RGB2 `[x, 3, y]` and RGB3 `[x, y, 3]`: C walks the three colour planes
 ///   (`pRed`/`pGreen`/`pBlue`, plane step `sizeX*3` for RGB2 and `sizeX` for
 ///   RGB3) and re-interleaves each scanline into an RGB row before encoding.
-///   The port reaches the same pixel order through `convert_rgb_layout`, the
-///   single owner of RGB layout conversion (also used by the JPEG/TIFF/Magick
-///   file writers), so the interleave rule is not re-implemented here.
+///
+/// The libjpeg calls are NDFileJPEG's (jpeg_set_defaults, jpeg_set_quality),
+/// so the image goes through the JPEG file writer's encoder, which takes the
+/// three RGB layouts as they lie.
 ///
 /// Both 8-bit types are accepted, as in C (`case NDInt8: case NDUInt8:`,
 /// :135-143). Returns `None` for anything C rejects: a non-8-bit type, a
 /// dimension count other than 2 or 3, or a 3-D array whose `ColorMode` is not
 /// one of the three RGB layouts.
 pub fn compress_jpeg(src: &NDArray, quality: u8) -> Result<NDArray, JpegCompressError> {
-    use ad_core_rs::color::{NDColorMode, convert_rgb_layout};
+    use ad_core_rs::color::NDColorMode;
 
     // C `:135-143` — the dataType switch comes first.
     match src.data().data_type() {
@@ -1418,50 +1419,25 @@ pub fn compress_jpeg(src: &NDArray, quality: u8) -> Result<NDArray, JpegCompress
         mode => return Err(JpegCompressError::UnknownColorMode(mode as i32)),
     }
 
-    // JPEG dimensions must fit in u16 — see `JpegCompressError::EncodeFailed`.
-    if info.x_size > u16::MAX as usize || info.y_size > u16::MAX as usize {
-        return Err(JpegCompressError::EncodeFailed);
-    }
-
-    // RGB2/RGB3 are re-interleaved to RGB1 first; every other accepted layout
-    // encodes straight out of the input buffer. The scratch comes from the
-    // frame's own pool (C `input->pNDArrayPool`, NDPluginCodec.cpp:67), or a
-    // throwaway one for a frame that has none.
-    let (color_type, interleaved) = match (src.dims.len(), info.color_mode) {
-        (2, NDColorMode::Mono | NDColorMode::RGB1) => (jpeg_encoder::ColorType::Luma, None),
-        (3, NDColorMode::RGB1) if info.color_size == 3 => (jpeg_encoder::ColorType::Rgb, None),
-        (3, mode @ (NDColorMode::RGB2 | NDColorMode::RGB3)) if info.color_size == 3 => (
-            jpeg_encoder::ColorType::Rgb,
-            Some(
-                convert_rgb_layout(
-                    &src.pool().unwrap_or_else(|| NDArrayPool::new(0)),
-                    src,
-                    mode,
-                    NDColorMode::RGB1,
-                )
-                .map_err(|_| JpegCompressError::EncodeFailed)?,
-            ),
-        ),
+    let layout = match (src.dims.len(), info.color_mode) {
+        (2, NDColorMode::Mono | NDColorMode::RGB1) => NDColorMode::Mono,
+        (3, mode @ (NDColorMode::RGB1 | NDColorMode::RGB2 | NDColorMode::RGB3))
+            if info.color_size == 3 =>
+        {
+            mode
+        }
         // Layouts C leaves `image_width`/`image_height` unset for, or reads out
         // of bounds on — see `JpegCompressError::EncodeFailed`.
         _ => return Err(JpegCompressError::EncodeFailed),
     };
-
-    let width = info.x_size as u16;
-    let height = info.y_size as u16;
-    let pixels = interleaved
-        .as_ref()
-        .map_or_else(|| src.data().as_u8_slice(), |a| a.data().as_u8_slice());
-
-    let mut jpeg_buf = Vec::new();
-    let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg_buf, quality);
-    // `jpeg_set_defaults` (NDPluginCodec.cpp:171) subsamples chroma 4:2:0 at
-    // every quality (jcparam.c:484-486); the encoder's own default turns
-    // it off from quality 90.
-    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);
-    if encoder.encode(pixels, width, height, color_type).is_err() {
-        return Err(JpegCompressError::EncodeFailed);
-    }
+    let jpeg_buf = crate::jpeg_encode::encode(
+        src.data().as_u8_slice(),
+        info.x_size,
+        info.y_size,
+        layout,
+        quality,
+    )
+    .map_err(|_| JpegCompressError::EncodeFailed)?;
 
     let compressed_size = jpeg_buf.len();
     let original_size = src.data().as_u8_slice().len();
@@ -3968,6 +3944,57 @@ mod tests {
             assert_eq!(bytes[sof + 9], 3, "q{quality}: three components");
             let sampling: Vec<u8> = (0..3).map(|c| bytes[sof + 11 + 3 * c]).collect();
             assert_eq!(sampling, [0x22, 0x11, 0x11], "q{quality}");
+        }
+    }
+
+    /// compressJPEG makes NDFileJPEG's libjpeg calls (NDPluginCodec.cpp:171-174,
+    /// NDFileJPEG.cpp:94-103), so a frame compresses to the bytes the JPEG file
+    /// writer writes for it, in every layout and across partial blocks.
+    #[test]
+    fn jpeg_bytes_are_the_jpeg_file_writer_s() {
+        use crate::file_jpeg::JpegWriter;
+        use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute};
+        use ad_core_rs::color::NDColorMode;
+        use ad_core_rs::plugin::file_base::{NDFileOpenMode, NDFileWriter};
+        let cases = [
+            (vec![33, 17], NDColorMode::Mono),
+            (vec![3, 33, 17], NDColorMode::RGB1),
+            (vec![33, 3, 17], NDColorMode::RGB2),
+            (vec![33, 17, 3], NDColorMode::RGB3),
+        ];
+        for (dims, mode) in cases {
+            let len: usize = dims.iter().product();
+            let data: Vec<u8> = (0..len)
+                .map(|i| ((i * 37 + i / 7 * 11) % 256) as u8)
+                .collect();
+            let mut arr = NDArray::with_data(
+                dims.into_iter().map(NDDimension::new).collect(),
+                NDDataBuffer::from_vec(data),
+            );
+            arr.attributes.add(NDAttribute::new_static(
+                "ColorMode",
+                "",
+                NDAttrSource::Driver,
+                NDAttrValue::Int32(mode as i32),
+            ));
+            let arr = Arc::new(arr);
+            for quality in [10, 75, 90] {
+                let path = std::env::temp_dir().join(format!(
+                    "codec_jpeg_{}_{}_{quality}.jpg",
+                    std::process::id(),
+                    mode as i32
+                ));
+                let mut writer = JpegWriter::new(quality);
+                writer
+                    .open_file(&path, NDFileOpenMode::WRITE, &arr)
+                    .unwrap();
+                writer.write_file(&arr).unwrap();
+                writer.close_file().unwrap();
+                let file = std::fs::read(&path).unwrap();
+                std::fs::remove_file(&path).ok();
+                let out = compress_jpeg(&arr, quality).unwrap();
+                assert_eq!(out.data().as_u8_slice(), file, "{mode:?} q{quality}");
+            }
         }
     }
 

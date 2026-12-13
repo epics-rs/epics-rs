@@ -1138,7 +1138,6 @@ mod tests {
         );
     }
 
-    /// A child of the test binary that runs `test` alone and ends by
     /// C keeps a prefix only when it has characters (`logClient.c:568-575`),
     /// so `iocLogPrefix ""` leaves the prefix unset for a later one.
     #[test]
@@ -1152,6 +1151,7 @@ mod tests {
         *PREFIX.lock().expect("prefix") = None;
     }
 
+    /// A child of the test binary that runs `test` alone and ends by
     /// `std::process::exit`, as an IOC whose `main` returns ends: the
     /// process's `atexit` handlers run and no `epicsExit` list does. `None`
     /// in that child; in the parent, the child with its stdio piped.

@@ -490,8 +490,10 @@ impl NDPluginProcess for AttrPlotProcessor {
         Ok(())
     }
 
-    /// C `NDPluginAttrPlot::writeInt32` (NDPluginAttrPlot.cpp:270-296)
-    /// returns `asynError` for a selection it cannot bind and stores nothing.
+    /// C `NDPluginAttrPlot::writeInt32` (NDPluginAttrPlot.cpp:270-296): a
+    /// selection it cannot bind returns `asynError` and stores nothing; one it
+    /// can is applied and posted inside the write, under the lock a frame
+    /// takes too.
     fn validate_int32(
         &self,
         reason: usize,
@@ -500,31 +502,29 @@ impl NDPluginProcess for AttrPlotProcessor {
         verdict: WriteVerdict<i32>,
         params: &mut WritePort<'_>,
     ) -> WriteOutcome<i32> {
-        let state = self.state.lock();
-        if Some(reason) == state.params.data_select
-            && (addr < 0 || state.check_data_select(addr as usize, value).is_err())
-        {
-            return WriteOutcome::from(WriteVerdict::Refuse {
-                keep: params.get_int32_param(reason, addr).unwrap_or(0),
-                message: String::new(),
-            })
-            .settled();
+        let mut state = self.state.lock();
+        if Some(reason) == state.params.data_select {
+            if addr < 0 || state.check_data_select(addr as usize, value).is_err() {
+                return WriteOutcome::from(WriteVerdict::Refuse {
+                    keep: params.get_int32_param(reason, addr).unwrap_or(0),
+                    message: String::new(),
+                })
+                .settled();
+            }
+            if matches!(verdict, WriteVerdict::Accept(_)) {
+                state.data_selections[addr as usize] = value;
+                // C `callback_selected` then `callback_data` (:286-287).
+                let mut updates = state.selected_updates();
+                updates.extend(state.data_updates());
+                return WriteOutcome::from(verdict).set_updates(updates).settled();
+            }
         }
         verdict.into()
     }
 
-    fn on_param_change(&self, reason: usize, params: &PluginParamSnapshot) -> ParamChangeResult {
+    fn on_param_change(&self, reason: usize, _params: &PluginParamSnapshot) -> ParamChangeResult {
         let mut state = self.state.lock();
-        if Some(reason) == state.params.data_select {
-            let block = params.addr as usize;
-            let value = params.value.as_i32();
-            if state.set_data_select(block, value).is_ok() {
-                // C `callback_selected` then `callback_data` (:286-287).
-                let mut updates = state.selected_updates();
-                updates.extend(state.data_updates());
-                return ParamChangeResult::updates(updates);
-            }
-        } else if Some(reason) == state.params.reset {
+        if Some(reason) == state.params.reset {
             // C calls reset_data() on ANY write to the reset param — there is no
             // value test (NDPluginAttrPlot.cpp:290-292).
             state.reset();
@@ -541,6 +541,7 @@ mod tests {
     use super::*;
     use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute};
     use ad_core_rs::ndarray::{NDDataType, NDDimension};
+    use ad_core_rs::plugin::runtime::{ParamChangeValue, SideParam};
 
     /// NDPluginAttrPlot.cpp:48 passes max(n_attributes, n_data_blocks)
     /// whoever builds the plugin.
@@ -606,6 +607,35 @@ mod tests {
             .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("the next one");
         assert!(second - first >= ATTRPLOT_DATA_EXPOSURE_PERIOD.get());
+    }
+
+    /// C checks a selection and applies it under the port lock a frame also
+    /// holds (NDPluginAttrPlot.cpp:280-287): a frame that rebuilds the list
+    /// after the write remaps the selection by name.
+    #[test]
+    fn a_data_select_write_binds_by_the_list_it_was_checked_against() {
+        let proc = proc_with_params(4, 100, 1);
+        let pool = NDArrayPool::new(1_000_000);
+        let select = proc.state.lock().params.data_select.unwrap();
+        proc.process_array(
+            &Arc::new(make_array_with_attrs(5, &[("A", 1.0), ("B", 2.0)])),
+            &pool,
+        );
+        let out = select_write(&proc, 0, 1);
+        // A uniqueId drop: the next frame starts a new list.
+        proc.process_array(&Arc::new(make_array_with_attrs(1, &[("B", 3.0)])), &pool);
+        if !out.settled {
+            proc.on_param_change(
+                select,
+                &PluginParamSnapshot {
+                    enable_callbacks: true,
+                    reason: select,
+                    addr: 0,
+                    value: ParamChangeValue::Int32(1),
+                },
+            );
+        }
+        assert_eq!(proc.data_label(0), "B");
     }
 
     fn make_array_with_attrs(uid: i32, attrs: &[(&str, f64)]) -> NDArray {
@@ -675,34 +705,40 @@ mod tests {
         assert_eq!(exposures, 0, "no frame posts AP_Data");
     }
 
-    /// ADP-53: a `DataSelect` write posts `AP_Data` regardless of the clock —
-    /// C++ `writeInt32` calls `callback_selected()` then `callback_data()`
+    /// A `DataSelect` write of `value` at `block`, through the write hook.
+    fn select_write(proc: &AttrPlotProcessor, block: i32, value: i32) -> WriteOutcome<i32> {
+        let select = proc.state.lock().params.data_select.unwrap();
+        let mut base = asyn_rs::port::PortDriverBase::new(
+            "ATTRPLOT_SEL",
+            1,
+            asyn_rs::port::PortFlags::default(),
+            asyn_rs::port::InterfaceMask::NONE,
+            asyn_rs::port::InterfaceMask::NONE,
+        );
+        proc.validate_int32(
+            select,
+            block,
+            value,
+            WriteVerdict::Accept(value),
+            &mut WritePort::new(&mut base),
+        )
+    }
+
+    /// ADP-53: a `DataSelect` write posts `AP_Data` from the write — C++
+    /// `writeInt32` calls `callback_selected()` then `callback_data()`
     /// (`NDPluginAttrPlot.cpp:283-289`).
     #[test]
     fn test_adp53_data_select_write_exposes_immediately() {
         let proc = proc_with_params(8, 100, 4);
         let data_reason = proc.state.lock().params.data.expect("AP_Data registered");
-        let select_reason = proc
-            .state
-            .lock()
-            .params
-            .data_select
-            .expect("AP_DataSelect registered");
-        let pool = NDArrayPool::new(1_000_000);
-
         let arr = make_array_with_attrs(1, &[("Temp", 25.0)]);
-        proc.process_array(&Arc::new(arr), &pool);
+        proc.process_array(&Arc::new(arr), &NDArrayPool::new(1_000_000));
 
-        let snapshot = PluginParamSnapshot {
-            enable_callbacks: true,
-            reason: select_reason,
-            addr: 0,
-            value: ad_core_rs::plugin::runtime::ParamChangeValue::Int32(0),
-        };
-        let result = proc.on_param_change(select_reason, &snapshot);
+        let out = select_write(&proc, 0, 0);
+        assert!(out.settled);
         assert!(
-            result.param_updates.iter().any(|u| {
-                matches!(u, ParamUpdate::Float64Array { reason: r, .. } if *r == data_reason)
+            out.side.iter().any(|u| {
+                matches!(u, SideParam::Float64Array { reason: r, .. } if *r == data_reason)
             }),
             "a DataSelect write must post AP_Data",
         );
@@ -713,25 +749,18 @@ mod tests {
     #[test]
     fn a_data_select_write_posts_the_labels_before_the_data() {
         let proc = proc_with_params(8, 100, 2);
-        let select_reason = proc.state.lock().params.data_select.unwrap();
         let arr = make_array_with_attrs(1, &[("Temp", 25.0)]);
         proc.process_array(&Arc::new(arr), &NDArrayPool::new(1_000_000));
-        let snapshot = PluginParamSnapshot {
-            enable_callbacks: true,
-            reason: select_reason,
-            addr: 0,
-            value: ad_core_rs::plugin::runtime::ParamChangeValue::Int32(0),
-        };
-        let result = proc.on_param_change(select_reason, &snapshot);
-        let mut seq: Vec<(&str, i32)> = result
-            .param_updates
+        let out = select_write(&proc, 0, 0);
+        let mut seq: Vec<(&str, i32)> = out
+            .side
             .iter()
             .map(|u| match u {
-                ParamUpdate::Int32 { addr, .. }
-                | ParamUpdate::Float64 { addr, .. }
-                | ParamUpdate::Octet { addr, .. } => ("set", *addr),
-                ParamUpdate::Float64Array { addr, .. } => ("array", *addr),
-                ParamUpdate::Callbacks { addr } => ("flush", *addr),
+                SideParam::Int32 { addr, .. }
+                | SideParam::Float64 { addr, .. }
+                | SideParam::Octet { addr, .. } => ("set", *addr),
+                SideParam::Float64Array { addr, .. } => ("array", *addr),
+                SideParam::Callbacks { addr } => ("flush", *addr),
             })
             .collect();
         seq.dedup();

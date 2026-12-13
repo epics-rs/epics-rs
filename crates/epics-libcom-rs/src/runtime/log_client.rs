@@ -764,13 +764,20 @@ pub fn ioc_log_init() -> Result<(), IocLogError> {
     if IOC_LOG_DISABLE.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let mut current = lock(&CLIENT);
-    if current.as_ref().is_some_and(LogClient::is_live) {
-        return Ok(());
-    }
-    let addr = get_config()?;
-    let client = LogClient::new(addr);
-    client.start().map_err(|()| IocLogError::NoRestartThread)?;
+    let client = {
+        let mut current = lock(&CLIENT);
+        if current.as_ref().is_some_and(LogClient::is_live) {
+            return Ok(());
+        }
+        let addr = get_config()?;
+        let client = LogClient::new(addr);
+        client.start().map_err(|()| IocLogError::NoRestartThread)?;
+        *current = Some(Arc::clone(&client));
+        client
+    };
+    // Added with `CLIENT` let go: the errlog worker calls listeners holding
+    // its listeners lock, and a listener may take `CLIENT`.
+    //
     // C `logClientSendMessage` (`iocLog.c:79-84`) reads `iocLogDisable` on
     // every message, not once at init, so `setIocLogDisable 1` silences a
     // client that is already running. C's `iocLogClientDestroy` removes it
@@ -786,7 +793,6 @@ pub fn ioc_log_init() -> Result<(), IocLogError> {
         // Torn down before the teardown could find the listener.
         crate::runtime::log::errlog_remove_listener(listener);
     }
-    *current = Some(client);
     Ok(())
 }
 
@@ -1409,6 +1415,51 @@ mod tests {
             stdout.contains("SHOWN log client: connected to")
                 && stdout.contains("prefix is \"pre \""),
             "{stdout}"
+        );
+    }
+
+    /// The errlog worker calls listeners holding the listeners lock, and a
+    /// listener may take `CLIENT`, as `iocLogShow` does; `iocLogInit` adds
+    /// its listener with `CLIENT` let go, or the two wait on each other.
+    #[cfg(all(unix, not(target_os = "rtems")))]
+    #[test]
+    #[serial(ioc_log)]
+    fn ioc_log_init_adds_its_listener_while_a_listener_takes_the_client() {
+        const TEST: &str = "runtime::log_client::tests::ioc_log_init_adds_its_listener_while_a_listener_takes_the_client";
+        let Some(child) = exiting_child(TEST, &[]) else {
+            let server = TcpListener::bind("127.0.0.1:0").expect("log server");
+            let port = server.local_addr().expect("addr").port();
+            // SAFETY: the child sets its environment before any thread reads it.
+            unsafe {
+                std::env::set_var("EPICS_IOC_LOG_INET", "127.0.0.1");
+                std::env::set_var("EPICS_IOC_LOG_PORT", port.to_string());
+            }
+            set_ioc_log_disable(false);
+            let (inside, held) = std::sync::mpsc::channel();
+            let (proceed, go_on) = std::sync::mpsc::channel::<()>();
+            let go_on = Mutex::new(go_on);
+            crate::runtime::log::errlog_add_listener_bytes(move |message| {
+                if message.starts_with(b"hold the listeners") {
+                    let _ = inside.send(());
+                    let _ = go_on.lock().unwrap().recv();
+                    let _ = ioc_log_show(0);
+                }
+            });
+            crate::runtime::log::errlog_printf("hold the listeners\n");
+            held.recv_timeout(fact_budget::FACT_BUDGET)
+                .expect("the worker calls the listener");
+            let init = std::thread::spawn(ioc_log_init);
+            let _peer = accept_within(&server, fact_budget::FACT_BUDGET);
+            proceed.send(()).expect("proceed");
+            init.join().expect("init").expect("the client must start");
+            println!("INITIALISED");
+            // SAFETY: ends the child without its exit run.
+            unsafe { libc::_exit(0) };
+        };
+        let out = exit_of(child);
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("INITIALISED"),
+            "{out:?}"
         );
     }
 

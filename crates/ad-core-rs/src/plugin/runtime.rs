@@ -1614,6 +1614,19 @@ pub trait NDPluginProcess: Send + Sync + 'static {
     /// `asynReport`/`dbior` on the plugin's port.
     fn report(&self, _out: &mut dyn std::fmt::Write, _details: i32) {}
 
+    /// The period of [`Self::on_tick`], for a C plugin with a thread of its
+    /// own that posts, then sleeps (NDPluginAttrPlot's ExposeDataTask,
+    /// NDPluginAttrPlot.cpp:26-33). The first tick comes at once.
+    fn tick_period(&self) -> Option<epics_libcom_rs::runtime::task::Period> {
+        None
+    }
+
+    /// One tick's posts, run on the data loop and posted as an
+    /// [`Self::on_param_change`] result is.
+    fn on_tick(&self) -> ParamChangeResult {
+        ParamChangeResult::empty()
+    }
+
     /// Called when a param changes. Reason is the param index.
     /// Return param updates to be written back to the port driver.
     fn on_param_change(&self, _reason: usize, _params: &PluginParamSnapshot) -> ParamChangeResult {
@@ -1867,6 +1880,37 @@ struct SharedProcessorInner {
 }
 
 impl SharedProcessorInner {
+    /// What an `on_param_change` or `on_tick` result posts and hands on;
+    /// `None` when it has nothing.
+    fn change_output(
+        &mut self,
+        gate: &CallbacksGate,
+        result: ParamChangeResult,
+    ) -> Option<ProcessOutput> {
+        if result.output_arrays.is_empty()
+            && result.param_updates.is_empty()
+            && result.addressed.is_empty()
+        {
+            return None;
+        }
+        let deliver = self.array_callbacks.get();
+        let arrays = self.delivery.publishable(
+            Frame::from_vec(result.output_arrays),
+            None,
+            CopyArray::Never,
+        );
+        let mut output = self.build_publish_batch(
+            ParamBatch::new(gate),
+            Routed::ready(arrays),
+            &result.param_updates,
+            None,
+            None,
+            deliver,
+        );
+        output.addressed = self.delivery.publishable_addressed(result.addressed);
+        Some(output)
+    }
+
     /// C `pPrevInputArray_`, set in `beginProcessCallbacks`
     /// (NDPluginDriver.cpp:231-234) — so only an array that got past the
     /// admission gate and is about to be processed is ever cached, and
@@ -4461,6 +4505,13 @@ fn plugin_data_loop<P: NDPluginProcess>(
         // Sort flush timer — starts disabled (very long interval).
         // Re-created when sort_time changes.
         let mut sort_flush_interval = epics_libcom_rs::runtime::task::interval(SORT_FLUSH_IDLE);
+        let mut tick = processor.tick_period().map(|period| {
+            let now = epics_libcom_rs::runtime::task::deadline_from_now(std::time::Duration::ZERO);
+            (
+                period,
+                Box::pin(epics_libcom_rs::runtime::task::Sleep::until(now)),
+            )
+        });
         let mut sort_flush_active = false;
         // Last published QueueFree value — only flush the queue params when it
         // changes, so a steady queue depth does not spam param callbacks.
@@ -4911,18 +4962,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                             let process_output = {
                                 let mut guard = shared.lock();
                                 let result = processor.on_param_change(reason, &snapshot);
-                                if !result.output_arrays.is_empty()
-                                    || !result.param_updates.is_empty()
-                                    || !result.addressed.is_empty()
-                                {
-                                    let deliver = guard.array_callbacks.get();
-                                    let arrays = guard.delivery.publishable(Frame::from_vec(result.output_arrays), None, CopyArray::Never);
-                                    let mut output = guard.build_publish_batch(ParamBatch::new(&callbacks_gate), Routed::ready(arrays), &result.param_updates, None, None, deliver);
-                                    output.addressed = guard.delivery.publishable_addressed(result.addressed);
-                                    Some(output)
-                                } else {
-                                    None
-                                }
+                                guard.change_output(&callbacks_gate, result)
                             };
                             if let Some(po) = process_output {
                                 po.complete(
@@ -5055,6 +5095,28 @@ fn plugin_data_loop<P: NDPluginProcess>(
                             )
                             .flush(&mut callbacks_gate);
                         }
+                    }
+                }
+                _ = async { tick.as_mut().unwrap().1.as_mut().await }, if tick.is_some() => {
+                    let output = {
+                        let mut guard = shared.lock();
+                        guard.change_output(&callbacks_gate, processor.on_tick())
+                    };
+                    if let Some(output) = output {
+                        output
+                            .complete(
+                                &shared,
+                                &mut callbacks_gate,
+                                &delivery,
+                                &mut scatter_cursor,
+                                SectionScope::default(),
+                            )
+                            .await;
+                    }
+                    if let Some((period, sleep)) = tick.as_mut() {
+                        sleep
+                            .as_mut()
+                            .reset(epics_libcom_rs::runtime::task::deadline_from_now(period.get()));
                     }
                 }
                 _ = sort_flush_interval.tick(), if sort_flush_active => {
@@ -12338,6 +12400,112 @@ mod tests {
         );
     }
 
+    struct Ticking {
+        ticks: std::sync::atomic::AtomicI32,
+        reason: std::sync::OnceLock<usize>,
+        /// When each `on_tick` ran.
+        at: Arc<parking_lot::Mutex<Vec<std::time::Instant>>>,
+    }
+
+    const TICK: epics_libcom_rs::runtime::task::Period =
+        epics_libcom_rs::runtime::task::Period::from_millis(std::num::NonZeroU64::new(20).unwrap());
+
+    impl NDPluginProcess for Ticking {
+        const ASYN_FLAGS: PortFlags = ASYN_CANBLOCK;
+        const INTERFACE_MASK: InterfaceMask = InterfaceMask::NONE;
+        const INTERRUPT_MASK: InterfaceMask = InterfaceMask::NONE;
+        fn process_array(&self, _array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
+            ProcessResult::empty()
+        }
+        fn plugin_type(&self) -> &str {
+            "Ticking"
+        }
+        fn register_params(&mut self, base: &mut PortDriverBase) -> Result<(), AsynError> {
+            let reason = base.create_param("TICKS", asyn_rs::param::ParamType::Int32)?;
+            self.reason.set(reason).ok();
+            Ok(())
+        }
+        fn tick_period(&self) -> Option<epics_libcom_rs::runtime::task::Period> {
+            Some(TICK)
+        }
+        fn on_tick(&self) -> ParamChangeResult {
+            self.at.lock().push(std::time::Instant::now());
+            let n = self.ticks.fetch_add(1, Ordering::Relaxed) + 1;
+            ParamChangeResult::updates(vec![ParamUpdate::int32(
+                self.reason.get().copied().unwrap(),
+                n,
+            )])
+        }
+    }
+
+    /// A plugin's own posting thread (NDPluginAttrPlot.cpp:26-33) posts with
+    /// no frame and callbacks off, then sleeps its period before the next.
+    /// The gap is taken where the tick runs: a post's arrival at a
+    /// subscriber carries that thread's scheduling, not the period.
+    #[test]
+    fn a_tick_posts_every_period_without_frames() {
+        let claim = asyn_rs::asyn_record::claim_port("TICKING").unwrap();
+        let at = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (handle, _jh) = create_plugin_runtime(
+            &claim,
+            Ticking {
+                ticks: std::sync::atomic::AtomicI32::new(0),
+                reason: std::sync::OnceLock::new(),
+                at: Arc::clone(&at),
+            },
+            1_000_000,
+            10,
+            0,
+            "",
+            test_wiring(),
+            DEFAULT_PLUGIN_THREADS,
+        );
+        let port = handle.port_runtime().port_handle().clone();
+        claim
+            .publish(
+                port.clone(),
+                &epics_libcom_rs::runtime::interrupt_accept::InterruptGate::opened(),
+            )
+            .unwrap();
+        let ticks = port
+            .drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new("TICKS", 0))
+            .unwrap()
+            .reason;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _sync = port
+            .interrupts()
+            .register_sync_callback(
+                asyn_rs::interrupt::InterruptFilter {
+                    reason: Some(ticks),
+                    ..Default::default()
+                },
+                move |iv| {
+                    if let ParamValue::Int32(v) = iv.value {
+                        let _ = tx.send(v);
+                    }
+                },
+            )
+            .unwrap();
+        let posts: Vec<i32> = (0..3)
+            .map(|_| {
+                rx.recv_timeout(fact_budget::FACT_BUDGET)
+                    .expect("a tick post")
+            })
+            .collect();
+        let at = at.lock().clone();
+        assert!(
+            posts.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "{posts:?}"
+        );
+        let ran: Vec<_> = posts
+            .iter()
+            .map(|&n| at[usize::try_from(n - 1).unwrap()])
+            .collect();
+        for pair in ran.windows(2) {
+            assert!(pair[1] - pair[0] >= TICK.get(), "{ran:?}");
+        }
+    }
+
     struct GatedProcessor {
         open: Arc<parking_lot::Mutex<bool>>,
         gate: Arc<parking_lot::Condvar>,
@@ -12849,12 +13017,14 @@ mod tests {
         }
     }
 
-    /// Counts the frames it processes; a STORM write costs the data loop 10 us
-    /// of `on_param_change`, more than four unpaced writers leave it, so its
-    /// param channel never runs empty.
+    /// Counts the frames it processes and the ticks it runs; a STORM write
+    /// costs the data loop 10 us of `on_param_change`, more than four unpaced
+    /// writers leave it, so its param channel never runs empty.
     struct StormProbe {
         storm: Arc<std::sync::atomic::AtomicUsize>,
         processed: Arc<std::sync::atomic::AtomicUsize>,
+        ticks: Arc<std::sync::atomic::AtomicUsize>,
+        tick: Option<epics_libcom_rs::runtime::task::Period>,
     }
 
     impl NDPluginProcess for StormProbe {
@@ -12885,6 +13055,13 @@ mod tests {
                     std::hint::spin_loop();
                 }
             }
+            ParamChangeResult::empty()
+        }
+        fn tick_period(&self) -> Option<epics_libcom_rs::runtime::task::Period> {
+            self.tick
+        }
+        fn on_tick(&self) -> ParamChangeResult {
+            self.ticks.fetch_add(1, Ordering::AcqRel);
             ParamChangeResult::empty()
         }
     }
@@ -12927,14 +13104,19 @@ mod tests {
     fn storm_runtime(
         name: &str,
         queue_size: i32,
+        tick: Option<epics_libcom_rs::runtime::task::Period>,
     ) -> (PluginRuntimeHandle, thread::JoinHandle<()>, StormProbe) {
         let probe = StormProbe {
             storm: Arc::default(),
             processed: Arc::default(),
+            ticks: Arc::default(),
+            tick,
         };
         let counters = StormProbe {
             storm: Arc::clone(&probe.storm),
             processed: Arc::clone(&probe.processed),
+            ticks: Arc::clone(&probe.ticks),
+            tick,
         };
         let (handle, jh) = create_plugin_runtime(
             &asyn_rs::asyn_record::claim_port(name).unwrap(),
@@ -12968,7 +13150,7 @@ mod tests {
     #[test]
     fn a_write_storm_starves_no_frame() {
         const FRAMES: i32 = 2000;
-        let (handle, _jh, probe) = storm_runtime("STORM_FRAMES", FRAMES);
+        let (handle, _jh, probe) = storm_runtime("STORM_FRAMES", FRAMES, None);
         enable_callbacks(&handle);
         let storm = WriteStorm::start(&handle, probe.storm.load(Ordering::Acquire));
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -12985,6 +13167,16 @@ mod tests {
             rt.block_on(handle.array_sender().publish(make_test_array(id)));
         }
         storm_until(&probe.processed, FRAMES.unsigned_abs() as usize);
+        drop(storm);
+    }
+
+    /// The tick arm is polled with the param arm, not behind it.
+    #[test]
+    fn a_tick_runs_under_a_write_storm() {
+        let (handle, _jh, probe) = storm_runtime("STORM_TICKS", 10, Some(TICK));
+        let storm = WriteStorm::start(&handle, probe.storm.load(Ordering::Acquire));
+        let before = probe.ticks.load(Ordering::Acquire);
+        storm_until(&probe.ticks, before + 3);
         drop(storm);
     }
 }

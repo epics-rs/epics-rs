@@ -555,6 +555,7 @@ dependencies = [
 name = "caputlog-rs"
 version = "0.38.0"
 dependencies = [
+ "alloc-count",
  "epics-base-rs",
  "epics-libcom-rs",
  "fact-budget",

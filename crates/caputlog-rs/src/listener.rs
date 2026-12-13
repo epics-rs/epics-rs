@@ -143,7 +143,7 @@ fn addr_of(channel: &TrapWriteChannel) -> Option<Addr> {
             })
         }
         ChannelTarget::SimplePv(pv) => Some(Addr {
-            field_type: pv.snapshot().value.db_field_type().dbf_code(),
+            field_type: pv.db_field_type().dbf_code(),
             no_elements: pv.no_elements() as usize,
             pfield: FieldId::new(Arc::as_ptr(pv) as *const () as usize, Arc::from("")),
             chars: false,
@@ -151,22 +151,43 @@ fn addr_of(channel: &TrapWriteChannel) -> Option<Addr> {
     }
 }
 
-/// The text of one element as a `DBR_STRING` get gives it: a menu or
-/// device index as its choice.
-fn string_elements(value: &EpicsValue, enums: Option<&EnumInfo>) -> Vec<Vec<u8>> {
-    let label = |i: u16| match enums {
-        Some(e) => e.string_form.render(i).as_bytes().to_vec(),
-        None => i.to_string().into_bytes(),
+/// How many elements a `DBR_STRING` get of `value` reads: a field read so is
+/// a string, menu, device or link.
+fn string_count(value: &EpicsValue) -> usize {
+    use EpicsValue as V;
+    match value {
+        V::String(_) | V::Enum(_) | V::EnumWithChoices { .. } | V::Short(_) => 1,
+        V::StringArray(a) => a.len(),
+        V::EnumArray(a) => a.len(),
+        _ => 0,
+    }
+}
+
+/// The first `n` elements of `value` as a `DBR_STRING` get gives them, one at
+/// a time: a menu or device index as its choice.
+fn each_string(
+    value: &EpicsValue,
+    enums: Option<&EnumInfo>,
+    n: usize,
+    mut f: impl FnMut(usize, &[u8]),
+) {
+    use EpicsValue as V;
+    let mut label = |i: usize, index: u16| match enums {
+        Some(e) => f(i, e.string_form.render(index).as_bytes()),
+        None => f(i, index.to_string().as_bytes()),
     };
     match value {
-        EpicsValue::String(s) => vec![s.as_bytes().to_vec()],
-        EpicsValue::StringArray(a) => a.iter().map(|s| s.as_bytes().to_vec()).collect(),
-        EpicsValue::Enum(i) => vec![label(*i)],
-        EpicsValue::EnumWithChoices { index, .. } => vec![label(*index)],
-        EpicsValue::Short(i) => vec![label(*i as u16)],
-        EpicsValue::EnumArray(a) => a.iter().map(|i| label(*i)).collect(),
-        // A field read as DBR_STRING is a string, menu, device or link.
-        _ => Vec::new(),
+        _ if n == 0 => {}
+        V::String(s) => f(0, s.as_bytes()),
+        V::StringArray(a) => a
+            .iter()
+            .take(n)
+            .enumerate()
+            .for_each(|(i, s)| f(i, s.as_bytes())),
+        V::Enum(i) | V::EnumWithChoices { index: i, .. } => label(0, *i),
+        V::Short(i) => label(0, *i as u16),
+        V::EnumArray(a) => a.iter().take(n).enumerate().for_each(|(i, x)| label(i, *x)),
+        _ => {}
     }
 }
 
@@ -178,32 +199,50 @@ enum Num {
     F(f64),
 }
 
-fn numbers(value: &EpicsValue) -> Vec<Num> {
-    use EpicsValue as V;
+/// How many numeric elements `value` holds.
+fn number_count(value: &EpicsValue) -> usize {
     match value {
-        V::Char(v) => vec![Num::I(i64::from(*v as i8))],
-        V::UChar(v) => vec![Num::U(u64::from(*v))],
-        V::Short(v) => vec![Num::I(i64::from(*v))],
-        V::UShort(v) | V::Enum(v) => vec![Num::U(u64::from(*v))],
-        V::EnumWithChoices { index, .. } => vec![Num::U(u64::from(*index))],
-        V::Long(v) => vec![Num::I(i64::from(*v))],
-        V::ULong(v) => vec![Num::U(u64::from(*v))],
-        V::Int64(v) => vec![Num::I(*v)],
-        V::UInt64(v) => vec![Num::U(*v)],
-        V::Float(v) => vec![Num::F(f64::from(*v))],
-        V::Double(v) => vec![Num::F(*v)],
-        V::CharArray(a) => a.iter().map(|v| Num::I(i64::from(*v as i8))).collect(),
-        V::UCharArray(a) => a.iter().map(|v| Num::U(u64::from(*v))).collect(),
-        V::ShortArray(a) => a.iter().map(|v| Num::I(i64::from(*v))).collect(),
-        V::UShortArray(a) | V::EnumArray(a) => a.iter().map(|v| Num::U(u64::from(*v))).collect(),
-        V::LongArray(a) => a.iter().map(|v| Num::I(i64::from(*v))).collect(),
-        V::ULongArray(a) => a.iter().map(|v| Num::U(u64::from(*v))).collect(),
-        V::Int64Array(a) => a.iter().map(|v| Num::I(*v)).collect(),
-        V::UInt64Array(a) => a.iter().map(|v| Num::U(*v)).collect(),
-        V::FloatArray(a) => a.iter().map(|v| Num::F(f64::from(*v))).collect(),
-        V::DoubleArray(a) => a.iter().map(|v| Num::F(*v)).collect(),
-        V::String(_) | V::StringArray(_) => Vec::new(),
+        EpicsValue::String(_) | EpicsValue::StringArray(_) => 0,
+        v => v.count() as usize,
     }
+}
+
+/// The first `n` numeric elements of `value`, one at a time.
+fn each_number(value: &EpicsValue, n: usize, mut f: impl FnMut(usize, Num)) {
+    use EpicsValue as V;
+    macro_rules! each {
+        ($a:expr, $num:expr) => {
+            for (i, v) in $a.iter().take(n).enumerate() {
+                f(i, $num(*v));
+            }
+        };
+    }
+    let one = match value {
+        _ if n == 0 => return,
+        V::Char(v) => Num::I(i64::from(*v as i8)),
+        V::UChar(v) => Num::U(u64::from(*v)),
+        V::Short(v) => Num::I(i64::from(*v)),
+        V::UShort(v) | V::Enum(v) => Num::U(u64::from(*v)),
+        V::EnumWithChoices { index, .. } => Num::U(u64::from(*index)),
+        V::Long(v) => Num::I(i64::from(*v)),
+        V::ULong(v) => Num::U(u64::from(*v)),
+        V::Int64(v) => Num::I(*v),
+        V::UInt64(v) => Num::U(*v),
+        V::Float(v) => Num::F(f64::from(*v)),
+        V::Double(v) => Num::F(*v),
+        V::CharArray(a) => return each!(a, |v: u8| Num::I(i64::from(v as i8))),
+        V::UCharArray(a) => return each!(a, |v: u8| Num::U(u64::from(v))),
+        V::ShortArray(a) => return each!(a, |v: i16| Num::I(i64::from(v))),
+        V::UShortArray(a) | V::EnumArray(a) => return each!(a, |v: u16| Num::U(u64::from(v))),
+        V::LongArray(a) => return each!(a, |v: i32| Num::I(i64::from(v))),
+        V::ULongArray(a) => return each!(a, |v: u32| Num::U(u64::from(v))),
+        V::Int64Array(a) => return each!(a, Num::I),
+        V::UInt64Array(a) => return each!(a, Num::U),
+        V::FloatArray(a) => return each!(a, |v: f32| Num::F(f64::from(v))),
+        V::DoubleArray(a) => return each!(a, Num::F),
+        V::String(_) | V::StringArray(_) => return,
+    };
+    f(0, one);
 }
 
 fn store(v: &mut Value, i: usize, t: DbfCode, n: Num) {
@@ -249,10 +288,10 @@ fn dbr_image(snap: &Snapshot, t: DbfCode, addr: &Addr) -> (Value, i64) {
         // `$` on a string or link field: at most `nRequest - 1` chars and
         // their NUL, `nRequest` cut to that (`dbAccess.c:842-858`, :1037-1045).
         // The string field's own size caps nothing its text can reach.
-        let text = match &snap.value {
-            EpicsValue::String(s) => s.as_bytes().to_vec(),
-            EpicsValue::CharArray(a) | EpicsValue::UCharArray(a) => a.to_vec(),
-            _ => Vec::new(),
+        let text: &[u8] = match &snap.value {
+            EpicsValue::String(s) => s.as_bytes(),
+            EpicsValue::CharArray(a) | EpicsValue::UCharArray(a) => a.as_slice(),
+            _ => &[],
         };
         let text = &text[..text.iter().position(|&b| b == 0).unwrap_or(text.len())];
         let len = text.len().min(request - 1);
@@ -260,18 +299,14 @@ fn dbr_image(snap: &Snapshot, t: DbfCode, addr: &Addr) -> (Value, i64) {
         return (image, len as i64 + 1);
     }
     if t == DbfCode::String {
-        let strings = string_elements(&snap.value, snap.enums.as_ref());
-        let n = counted(strings.len());
-        for (i, s) in strings.iter().take(n).enumerate() {
+        let n = counted(string_count(&snap.value));
+        each_string(&snap.value, snap.enums.as_ref(), n, |i, s| {
             image.set_string(i, s);
-        }
+        });
         return (image, n as i64);
     }
-    let nums = numbers(&snap.value);
-    let n = counted(nums.len());
-    for (i, x) in nums.into_iter().take(n).enumerate() {
-        store(&mut image, i, t, x);
-    }
+    let n = counted(number_count(&snap.value));
+    each_number(&snap.value, n, |i, x| store(&mut image, i, t, x));
     (image, n as i64)
 }
 

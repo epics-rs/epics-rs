@@ -12,6 +12,8 @@ epics-base-rs = { workspace = true }
 epics-libcom-rs = { workspace = true }
 
 [dev-dependencies]
+# Dev-only and path-only: the counting allocator of the `alloc` binary.
+alloc-count = { path = "../alloc-count" }
 fact-budget = { path = "../fact-budget" }
 own-process = { path = "../own-process" }
 

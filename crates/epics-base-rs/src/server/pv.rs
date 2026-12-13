@@ -1462,6 +1462,11 @@ impl ProcessVariable {
         self.value.read().count() as u32
     }
 
+    /// The type of the value it holds now.
+    pub fn db_field_type(&self) -> crate::types::DbFieldType {
+        self.value.read().db_field_type()
+    }
+
     /// This PV with no value to serve yet: a GET parks and a monitor gets its
     /// first event when [`Self::make_ready`] supplies one — pcas's server-tool
     /// `read` returning `S_casApp_asyncCompletion` while the ca-gateway vc is

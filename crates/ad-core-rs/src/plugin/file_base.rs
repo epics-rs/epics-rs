@@ -496,7 +496,7 @@ pub enum FrameStatus<'a> {
 /// WriteFile runs (:812-813), which opens a stream file only for a running
 /// capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FrameFrom {
+pub(crate) enum FrameFrom {
     Callback,
     WriteFile { capturing: bool },
 }
@@ -1256,7 +1256,8 @@ impl NDPluginFileBase {
         Ok(Some(write_path))
     }
 
-    /// Force a file close (used by the FilePluginClose attribute, G9).
+    /// Force a file close (used by a FilePluginFileName or
+    /// FilePluginFileNumber that renames the open stream, G9).
     /// Safe to call when no file is open.
     pub fn force_close_io(lock: &mut impl FileIo) -> ADResult<()> {
         Self::close_stream_io(lock)

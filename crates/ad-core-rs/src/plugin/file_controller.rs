@@ -10,7 +10,7 @@ use crate::ndarray::{NDArray, NDDataType, NDDimension};
 use crate::ndarray_pool::DriverPool;
 
 use super::file_base::{
-    Deleted, FileIo, FlushStep, FrameStatus, NDFileMode, NDFileWriter, NDPluginFileBase,
+    Deleted, FileIo, FlushStep, FrameFrom, FrameStatus, NDFileMode, NDFileWriter, NDPluginFileBase,
     read_file_base,
 };
 use super::runtime::{
@@ -57,7 +57,7 @@ pub struct FileParamIndices {
 /// MUST: `capture_active`, `file_base.capture_buffer` / `file_base.is_open`,
 /// `file_base.num_captured` and the `CAPTURE` PV are only mutated together,
 /// and only through `start_capture()` and `end_capture_state()`, which
-/// `stop_capture()`, `close_capture()` and `abort_capture()` end through.
+/// `stop_capture()` and `abort_capture()` end through.
 /// No other method may
 /// flip `capture_active` directly. This makes capture start/stop a single
 /// owned transition so a mode switch or buffer-full event cannot leave the
@@ -783,26 +783,6 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FrameCycle<W> for P 
             NDFileMode::Stream => c.capture_active,
         };
 
-        // G9: FilePluginClose attribute forces an immediate file close.
-        let force_close = array
-            .attributes
-            .get("FilePluginClose")
-            .and_then(|a| a.value.as_i64())
-            .map(|v| v != 0)
-            .unwrap_or(false);
-        if force_close {
-            // C acts on FilePluginClose only after writing a Stream frame
-            // (NDPluginFile.cpp:359), then clears NDFileCapture whatever the
-            // close returned (:509-512), leaving NDWriteFile 1. rs acts on it
-            // in any mode, without writing the frame, and sets WriteFile 0:
-            // a deviation.
-            let (ended, closed) = close_capture(self);
-            if let Err(e) = closed {
-                self.controller().fail_cycle(&mut proc_result, &e);
-            }
-            return (proc_result, Some(ended));
-        }
-
         // `Ok(true)` only where C calls writeFileBase, which alone sets
         // WriteStatus/WriteMessage (NDPluginFile.cpp:745-785).
         let c = self.controller();
@@ -908,13 +888,11 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FrameCycle<W> for P 
                         return (proc_result, end);
                     }
                     c.record(&proc_result.param_updates);
-                    c.record(write_ok(c.params));
-                    let r;
-                    (r, deleted) = NDPluginFileBase::process_array_status_io(
-                        &mut PortIo::new(self),
-                        array,
-                        &mut |a| post.hand_on(a),
-                    );
+                    let (r, close);
+                    (r, deleted, close) =
+                        write_stream_frame(self, array, capture, FrameFrom::Callback, &mut |a| {
+                            post.hand_on(a)
+                        });
                     let current = !self.controller().superseded(capture);
                     if current {
                         end = abort_on_writer_abort(self, &r);
@@ -928,10 +906,12 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FrameCycle<W> for P 
                         c.push_num_captured_update(&mut proc_result.param_updates);
                     }
                     let target = c.file_base.num_capture_target();
-                    if current
-                        && r.is_ok()
-                        && target > 0
-                        && c.file_base.num_captured() as i64 >= i64::from(target)
+                    // Or at the frame that reaches NumCapture (:780-782).
+                    if close
+                        || current
+                            && r.is_ok()
+                            && target > 0
+                            && c.file_base.num_captured() as i64 >= i64::from(target)
                     {
                         let (ended, stopped) = stop_capture(self);
                         end = Some(ended);
@@ -1137,18 +1117,39 @@ fn stop_capture<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     )
 }
 
-/// FilePluginClose: [`stop_capture`] with the close of whatever file is
-/// open, in any mode, claimed in the same section, so no lock is let go
-/// between the end and its one close.
-fn close_capture<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
+/// C writeFileBase's Stream arm (NDPluginFile.cpp:333-361), which the
+/// callback and a WriteFile both run: the frame is written, and whether its
+/// FilePluginClose then ends the stream (attrFileCloseCheck, :359,
+/// :496-519), for the caller to end it.
+fn write_stream_frame<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     port: &mut P,
-) -> (CaptureEnd, ADResult<()>) {
+    array: Arc<NDArray>,
+    capture: u64,
+    from: FrameFrom,
+    hand_on: &mut dyn FnMut(&Arc<NDArray>),
+) -> (ADResult<()>, Deleted, bool) {
+    let close = array
+        .attributes
+        .get("FilePluginClose")
+        .and_then(|a| a.value.as_i64())
+        .is_some_and(|v| v != 0);
     let c = port.controller();
-    let end = c.end_capture_state(c.file_base.mode() == NDFileMode::Stream);
-    (
-        end,
-        NDPluginFileBase::force_close_io(&mut PortIo::new(port)),
-    )
+    c.record(write_ok(c.params));
+    let lock = &mut PortIo::new(port);
+    let (written, deleted) = match from {
+        FrameFrom::Callback => NDPluginFileBase::process_array_status_io(lock, array, hand_on),
+        FrameFrom::WriteFile { capturing } => {
+            NDPluginFileBase::write_file_status_io(lock, array, hand_on, capturing)
+        }
+    };
+    // C ends the stream here leaving WriteFile 1 unless a WriteFile wrote
+    // the frame (:508-512, :820), and for a writer that holds one frame then
+    // closes the frame's file a second time (:510, :361): TIFF fails that
+    // with "NULL TIFF file", leaving the frame uncounted, and JPEG finishes
+    // its file twice. Neither defect is copied: the frame's file is closed
+    // once, and no stream file is open.
+    let close = close && written.is_ok() && !port.controller().superseded(capture);
+    (written, deleted, close)
 }
 
 /// The one owner that ends a capture after its flush, whatever the flush
@@ -1224,14 +1225,25 @@ fn act_int32<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
                 )
             }
             NDFileMode::Stream => {
-                c.record(write_ok(c.params));
+                let capture = c.file_base.capture_id();
                 let capturing = c.capture_active;
-                NDPluginFileBase::write_file_status_io(
-                    &mut PortIo::new(port),
+                let (written, deleted, close) = write_stream_frame(
+                    port,
                     array,
+                    capture,
+                    FrameFrom::WriteFile { capturing },
                     &mut |a| post.hand_on(a),
-                    capturing,
-                )
+                );
+                let written = if close {
+                    let (ended, stopped) = stop_capture(port);
+                    if !port.controller().superseded(ended.capture) {
+                        updates.extend(ended.posts);
+                    }
+                    written.and(stopped)
+                } else {
+                    written
+                };
+                (written, deleted)
             }
         };
         let c = port.controller();
@@ -4442,14 +4454,64 @@ mod tests {
             drop(held);
             let r = frame.join().unwrap();
 
-            let written: &[&str] = if close_attr { &[] } else { &["write"] };
-            let expected = [&["open"][..], written, &["close", "open"]].concat();
+            let expected = ["open", "write", "close", "open"];
             assert_eq!(*log.lock(), expected, "FilePluginClose {close_attr}");
             assert!(port.lock().capture_active, "FilePluginClose {close_attr}");
             let capture = int_update(&r.param_updates, CAPTURE);
             assert_eq!(capture, None, "FilePluginClose {close_attr}");
             let write_file = int_update(&r.param_updates, WRITE_FILE);
             assert_eq!(write_file, None, "FilePluginClose {close_attr}");
+        }
+    }
+
+    /// C acts on FilePluginClose only in Stream mode, after writing the
+    /// frame that carries it (NDPluginFile.cpp:359, :496-519), so that frame
+    /// is its file's last; a saved or buffered frame ignores it.
+    #[test]
+    fn a_close_attr_frame_is_written_into_the_file_it_closes() {
+        let close = || Arc::new(with_i32_attr(array(1), "FilePluginClose", 1));
+        let (port, log) = streaming(false);
+        FileControl::process_array(&mut port.lock(), &close(), &mut ());
+        assert_eq!(*log.lock(), ["open", "write", "close"]);
+        assert!(!port.lock().capture_active);
+        assert_eq!(port.lock().file_base.num_captured(), 1);
+
+        let mut c = FilePluginController::new(MockWriter::new(true));
+        c.set_port_name("F");
+        c.auto_save = true;
+        c.process_array(&close(), &mut ());
+        let w = c.writer.lock();
+        assert_eq!((w.opens, w.writes, w.closes), (1, 1, 1), "Single");
+        drop(w);
+
+        let mut c = FilePluginController::new(MockWriter::new(true));
+        c.set_port_name("F");
+        c.params.capture = Some(CAPTURE);
+        c.file_base.set_mode(NDFileMode::Capture);
+        c.file_base.set_num_capture(10);
+        c.latest_array = Some(Arc::new(array(0)));
+        c.write_int32(CAPTURE, 1, WriteVerdict::Accept(1), &mut ());
+        c.process_array(&close(), &mut ());
+        assert!(c.capture_active, "Capture");
+        assert_eq!(c.file_base.num_captured(), 1, "Capture");
+
+        // A WriteFile into the stream writes through the same check, and
+        // sets WriteFile back to 0 (:359, :508-512, :820).
+        for lazy in [0, 1] {
+            let mut c = write_port(lazy, NDFileMode::Stream as i32);
+            let capture = c.params.capture.unwrap();
+            c.file_base.set_num_capture(10);
+            c.latest_array = Some(close());
+            capture_on(&mut c);
+            let out = write_file(&mut c);
+            assert!(
+                matches!(out.verdict, WriteVerdict::Accept(0)),
+                "lazy {lazy}"
+            );
+            assert!(!c.capture_active, "lazy {lazy}");
+            assert_eq!(side_int(&out, capture), Some(0), "lazy {lazy}");
+            let w = c.writer.lock();
+            assert_eq!((w.opens, w.writes, w.closes), (1, 1, 1), "lazy {lazy}");
         }
     }
 
@@ -4470,7 +4532,7 @@ mod tests {
 
         let c = port.lock();
         assert!(c.capture_active);
-        assert_eq!(*log.lock(), ["open", "close", "open"]);
+        assert_eq!(*log.lock(), ["open", "write", "close", "open"]);
         assert!(c.file_base.is_open());
     }
 
@@ -4497,7 +4559,7 @@ mod tests {
 
         let c = port.lock();
         assert!(c.capture_active);
-        assert_eq!(*log.lock(), ["open", "close", "open"]);
+        assert_eq!(*log.lock(), ["open", "write", "close", "open"]);
         assert!(c.file_base.is_open());
     }
 
@@ -4736,9 +4798,8 @@ mod tests {
     }
 
     /// Capture 0 outside Stream mode closes no file, as C's doCapture(0)
-    /// closes only a stream (NDPluginFile.cpp:482-485). FilePluginClose
-    /// closes it: C acts on that attribute only after a Stream write (:359),
-    /// and rs acting on it in any mode is a deviation.
+    /// closes only a stream (NDPluginFile.cpp:482-485), and neither does
+    /// FilePluginClose, which C acts on only after a Stream write (:359).
     #[test]
     fn a_stop_outside_stream_mode_closes_nothing() {
         let writer = HeldWriter::default();
@@ -4759,8 +4820,8 @@ mod tests {
 
         let close = with_i32_attr(array(1), "FilePluginClose", 1);
         c.process_array(&Arc::new(close), &mut ());
-        assert_eq!(*log.lock(), ["open", "close"]);
-        assert!(!c.file_base.is_open());
+        assert_eq!(*log.lock(), ["open"]);
+        assert!(c.file_base.is_open());
     }
 
     /// A Stream ended by a frame, on NumCapture or FilePluginClose, sets
@@ -4833,8 +4894,8 @@ mod tests {
         assert_eq!(side_int(&out, WRITE_FILE), None);
     }
 
-    /// A FilePluginClose frame outside Stream mode ends the capture with no
-    /// WriteFile 0, as no Stream ends.
+    /// A FilePluginClose frame outside Stream mode leaves the capture and
+    /// WriteFile alone (NDPluginFile.cpp:359).
     #[test]
     fn a_close_attr_outside_stream_mode_posts_no_write_file() {
         let mut c = FilePluginController::new(MockWriter::new(true));
@@ -4848,8 +4909,8 @@ mod tests {
 
         let close = with_i32_attr(array(1), "FilePluginClose", 1);
         let r = c.process_array(&Arc::new(close), &mut ());
-        assert!(!c.capture_active);
-        assert_eq!(int_update(&r.param_updates, CAPTURE), Some(0));
+        assert!(c.capture_active);
+        assert_eq!(int_update(&r.param_updates, CAPTURE), None);
         assert_eq!(int_update(&r.param_updates, WRITE_FILE), None);
     }
 }

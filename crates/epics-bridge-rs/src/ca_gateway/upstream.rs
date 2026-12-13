@@ -1158,9 +1158,11 @@ struct PvTask {
     value: Follower,
     property: Follower,
     log: Follower,
-    /// Every downstream `DBE_LOG` monitor holds the snapshot the shadow
-    /// stores: each took it at its `EVENT_ADD`, from the readying, or from
-    /// the last post that reached it, and no store has passed them by since.
+    /// Every downstream monitor selecting `DBE_LOG`, `DBE_PROPERTY` too or
+    /// not, holds the snapshot the shadow stores: each took it at its
+    /// `EVENT_ADD`, from the readying, or from the last post that reached
+    /// it, and no store or property post has moved them apart since.
+    /// Written only by [`Self::step_log`].
     log_in_step: bool,
     /// The control get the last property event triggered; the property
     /// monitor is not read again until it ends.
@@ -1586,7 +1588,7 @@ impl PvTask {
                 match monitor {
                     Monitor::Value => {}
                     Monitor::Property => self.refresh = None,
-                    Monitor::Log => self.log_in_step = true,
+                    Monitor::Log => self.step_log(self.log_in_step),
                 }
                 continue;
             }
@@ -1654,18 +1656,28 @@ impl PvTask {
         let stored = pv.snapshot();
         let unmoved = snapshot.value == stored.value && snapshot.timestamp == stored.timestamp;
         pv.set_snapshot_as(snapshot, post);
-        self.log_in_step = post.contains(EventMask::LOG)
-            || (self.log_in_step && unmoved)
-            || self
-                .wants
-                .as_ref()
-                .is_none_or(|wants| wants.open().log == 0);
+        self.step_log(post.contains(EventMask::LOG) || (self.log_in_step && unmoved));
     }
 
     /// Ready the life's PV with `snapshot`, which every monitor takes.
     fn make_ready(&mut self, pv: &ProcessVariable, snapshot: Snapshot) {
         pv.make_ready(snapshot, &self.reactor);
-        self.log_in_step = true;
+        self.step_log(true);
+    }
+
+    /// Set [`Self::log_in_step`] to whether the monitors a post reached or
+    /// passed by hold the stored snapshot, or to true with none open that a
+    /// `DBE_LOG` post reaches.
+    fn step_log(&mut self, in_step: bool) {
+        self.log_in_step = in_step || self.open().log_selecting() == 0;
+    }
+
+    /// What downstream clients have open on the PV, as far as the task
+    /// follows it.
+    fn open(&self) -> Open {
+        self.wants
+            .as_ref()
+            .map_or_else(Open::default, |wants| wants.open())
     }
 
     /// C `logEventCB` (gatePv.cc:1467-1530): a `DBE_LOG` event is stored as
@@ -1761,10 +1773,19 @@ impl PvTask {
                     self.offer(meta, true)
                 };
                 if let Some(meta) = meta {
-                    match self.life.shadow() {
+                    match self.life.shadow().cloned() {
                         Some(pv) => {
+                            // The post moves the `DBE_LOG | DBE_PROPERTY`
+                            // monitors to the control snapshot, whose time
+                            // is undefined, while the store keeps its own.
+                            let stored = pv.snapshot();
+                            let held =
+                                meta.value == stored.value && meta.timestamp == stored.timestamp;
                             pv.set_metadata(ctrl_metadata(&meta));
                             pv.post_property(meta).await;
+                            self.step_log(
+                                self.log_in_step && (held || self.open().log_property == 0),
+                            );
                         }
                         None => tracing::debug!(
                             pv = %self.name,
@@ -8508,6 +8529,125 @@ ASG(NewGroup) {
             [1.0],
             "the event after the error was dropped"
         );
+        mgr.shutdown().await;
+    }
+
+    /// The value and time of each event `rx` has taken so far.
+    #[cfg(tokio_backend)]
+    fn taken_stamped(
+        rx: &mut epics_base_rs::server::event_queue::EventReader,
+    ) -> Vec<(f64, epics_base_rs::types::WallTime)> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|ev| match ev.value().as_value() {
+                Some(EpicsValue::Double(v)) => (*v, ev.time()),
+                other => panic!("a double, got {other:?}"),
+            })
+            .collect()
+    }
+
+    /// A downstream `DBE_LOG | DBE_PROPERTY` monitor on the archiving
+    /// task's PV, counted as the attach hook counts it, having taken the
+    /// stored snapshot.
+    #[cfg(tokio_backend)]
+    fn log_property_monitor(
+        task: &PvTask,
+        name: &str,
+        sid: u32,
+    ) -> (
+        epics_base_rs::server::event_queue::EventReader,
+        epics_base_rs::server::pv::Attached,
+    ) {
+        use epics_ca_rs::protocol::{DBE_LOG, DBE_PROPERTY};
+        let mask = DBE_LOG | DBE_PROPERTY;
+        let open = task
+            .wants
+            .as_ref()
+            .expect("archiving")
+            .attach(epics_base_rs::server::pv::Attach::Monitor { mask });
+        let mut both = shadow_monitor(&task.db, name, sid, mask);
+        let stored = task.life.shadow().expect("alive").snapshot();
+        assert_eq!(taken_stamped(&mut both), [(0.0, stored.timestamp)]);
+        (both, open)
+    }
+
+    /// A property post gives a `DBE_LOG | DBE_PROPERTY` monitor the control
+    /// snapshot, whose time is not the stored one, so a log subscription's
+    /// first event, the stored value and time, reaches it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_property_post_leaves_a_log_property_monitor_out_of_step() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (mut task, _log, _channel, _open, mgr) = archiving_task("LOG:prop").await;
+        let (mut both, _both) = log_property_monitor(&task, "LOG:prop", 2);
+        let undefined = std::time::SystemTime::UNIX_EPOCH;
+        let ctrl = Snapshot::new(EpicsValue::Double(0.0), 0, 0, undefined);
+        task.property_refreshed((Ok(ctrl), false)).await;
+        task.log_event(Some(Ok(stamped(0))), true).await;
+        assert_eq!(
+            taken_stamped(&mut both),
+            [(0.0, undefined.into()), (0.0, stamped(0).timestamp)],
+            "the log event was dropped as held"
+        );
+        mgr.shutdown().await;
+    }
+
+    /// A value store passes by a `DBE_LOG | DBE_PROPERTY` monitor with no
+    /// `DBE_LOG` one open, so the first event of a log subscription opened
+    /// after it, the stored value, reaches it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_passing_only_a_log_property_monitor_leaves_it_out_of_step() {
+        use epics_ca_rs::protocol::DBE_LOG;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (mut task, log, _channel, open, mgr) = archiving_task("LOG:pass").await;
+        let (mut both, _both) = log_property_monitor(&task, "LOG:pass", 2);
+        drop((open, log));
+        task.follow_wants().await;
+        assert!(task.log.monitor.is_none(), "the log monitor is released");
+
+        task.post_value(stamped(1), false);
+        let wants = task.wants.clone().expect("archiving");
+        let _open = wants.attach(epics_base_rs::server::pv::Attach::Monitor { mask: DBE_LOG });
+        task.follow_wants().await;
+        assert!(
+            task.log.monitor.is_some(),
+            "the log monitor subscribes anew"
+        );
+        task.log_event(Some(Ok(stamped(1))), true).await;
+        assert_eq!(taken(&mut both), [1.0], "the log event was dropped as held");
+        mgr.shutdown().await;
+    }
+
+    /// Releasing the log monitor leaves a `DBE_LOG | DBE_PROPERTY` monitor
+    /// a store passed by out of step, so the next log subscription's first
+    /// event, the stored value, reaches it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_log_release_leaves_a_log_property_monitor_out_of_step() {
+        use epics_ca_rs::protocol::DBE_LOG;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (mut task, log, _channel, open, mgr) = archiving_task("LOG:release").await;
+        let (mut both, _both) = log_property_monitor(&task, "LOG:release", 2);
+        task.post_value(stamped(1), false);
+        drop((open, log));
+        task.follow_wants().await;
+        assert!(task.log.monitor.is_none(), "the log monitor is released");
+
+        let wants = task.wants.clone().expect("archiving");
+        let _open = wants.attach(epics_base_rs::server::pv::Attach::Monitor { mask: DBE_LOG });
+        task.follow_wants().await;
+        assert!(
+            task.log.monitor.is_some(),
+            "the log monitor subscribes anew"
+        );
+        task.log_event(Some(Ok(stamped(1))), true).await;
+        assert_eq!(taken(&mut both), [1.0], "the log event was dropped as held");
         mgr.shutdown().await;
     }
 

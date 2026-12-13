@@ -96,6 +96,9 @@ pub struct Open {
     /// with both as property-only (gateVc.cc:1219-1223) and opens the log
     /// monitor only for a log client (gatePv.cc:1707-1712).
     pub log: usize,
+    /// Monitors selecting both: not log monitors to C, but each log post
+    /// reaches them as it reaches those.
+    pub log_property: usize,
     /// When the last channel closed.
     pub idle_since: Option<Instant>,
 }
@@ -149,6 +152,7 @@ struct Counted {
     monitor: bool,
     property: bool,
     log: bool,
+    log_property: bool,
 }
 
 impl Counted {
@@ -159,18 +163,25 @@ impl Counted {
                 monitor: false,
                 property: false,
                 log: false,
+                log_property: false,
             },
             Attach::Monitor { mask } => Self {
                 channel: false,
                 monitor: true,
                 property: mask & DBE_PROPERTY != 0,
                 log: mask & DBE_LOG != 0 && mask & DBE_PROPERTY == 0,
+                log_property: mask & DBE_LOG != 0 && mask & DBE_PROPERTY != 0,
             },
         }
     }
 }
 
 impl Open {
+    /// Monitors a `DBE_LOG` post reaches.
+    pub fn log_selecting(&self) -> usize {
+        self.log + self.log_property
+    }
+
     fn interest(&self) -> [bool; 3] {
         [self.monitors > 0, self.property > 0, self.log > 0]
     }
@@ -180,6 +191,7 @@ impl Open {
         self.monitors += usize::from(c.monitor);
         self.property += usize::from(c.property);
         self.log += usize::from(c.log);
+        self.log_property += usize::from(c.log_property);
     }
 
     fn remove(&mut self, c: Counted) {
@@ -187,6 +199,7 @@ impl Open {
         self.monitors -= usize::from(c.monitor);
         self.property -= usize::from(c.property);
         self.log -= usize::from(c.log);
+        self.log_property -= usize::from(c.log_property);
         if c.channel && self.channels == 0 {
             self.idle_since = Some(Instant::now());
         }
@@ -586,14 +599,26 @@ mod tests {
         ];
         let open = a.open();
         assert_eq!(
-            (open.channels, open.monitors, open.property, open.log),
-            (1, 4, 2, 1)
+            (
+                open.channels,
+                open.monitors,
+                open.property,
+                open.log,
+                open.log_property
+            ),
+            (1, 4, 2, 1, 1)
         );
         drop(held);
         let open = a.open();
         assert_eq!(
-            (open.channels, open.monitors, open.property, open.log),
-            (0, 0, 0, 0)
+            (
+                open.channels,
+                open.monitors,
+                open.property,
+                open.log,
+                open.log_property
+            ),
+            (0, 0, 0, 0, 0)
         );
     }
 

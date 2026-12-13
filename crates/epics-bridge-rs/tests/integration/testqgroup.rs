@@ -11,7 +11,7 @@
 //! the target's own selection for no reason.
 #![cfg(feature = "qsrv-core")]
 
-// RTEMS-EXEC-MODEL-ALLOW(41): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(42): checked - these run and pass in the exec-backend
 // suite.
 
 use std::sync::Arc;
@@ -1830,6 +1830,79 @@ async fn trapped_group_put_hands_the_listener_each_member_channel() {
             "atomic={atomic}"
         );
     }
+}
+
+/// pvxs's member `SecurityLogger` logs `dbChannelFinalFieldType` for every
+/// member (`ioc/securitylogger.h:46-58`), a member the put does not write
+/// included, in the numbering every other put-log producer uses.
+#[tokio::test]
+async fn trapped_group_put_logs_every_members_field_type() {
+    use std::sync::Mutex;
+
+    use epics_base_rs::server::access_security::{TrapWriteMessage, register_trap_write_listener};
+    use epics_base_rs::types::DbFieldType;
+    use epics_bridge_rs::qsrv::{AccessContext, AccessControl, ClientCreds, WriteGrant};
+
+    struct TrapAll;
+    #[async_trait::async_trait]
+    impl AccessControl for TrapAll {
+        async fn write_grant(&self, _channel: &[u8], _creds: &ClientCreds) -> WriteGrant {
+            WriteGrant {
+                allowed: true,
+                rule_was_trap: true,
+            }
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let _handle = register_trap_write_listener(Arc::new(move |msg: &TrapWriteMessage<'_>| {
+        if msg.pv_name.starts_with(b"TR:FT") {
+            sink.lock()
+                .unwrap()
+                .push((msg.pv_name.to_vec(), msg.dbr_type));
+        }
+    }));
+    let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+        .db_string(
+            r#"record(ao, "TR:FTAO") {}
+               record(ai, "TR:FTAI") {}"#,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let provider = Arc::new(BridgeProvider::new(db.clone()));
+    provider
+        .load_group_config(
+            r#"{ "TEST:grpft": {
+                "num": { "+channel": "TR:FTAO", "+type": "plain", "+putorder": 0 },
+                "idle": { "+channel": "TR:FTAI", "+type": "plain", "+putorder": 1 }
+            } }"#,
+        )
+        .expect("load");
+    let def = provider.groups().get("TEST:grpft").cloned().expect("grp");
+    let ch = GroupChannel::new(db.clone(), def).with_access(AccessContext::with_identity(
+        Arc::new(TrapAll),
+        "op".into(),
+        "h1".into(),
+    ));
+    let mut put = PvStructure::new("epics:nt/NTGroup:1.0");
+    put.fields
+        .push(("num".into(), PvField::Scalar(ScalarValue::Double(1.5))));
+    ch.put(&put).await.expect("trapped group put");
+
+    let double = DbFieldType::Double as u16;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (b"TR:FTAO".to_vec(), double),
+            (b"TR:FTAI".to_vec(), double),
+            (b"TR:FTAO".to_vec(), double),
+            (b"TR:FTAI".to_vec(), double),
+        ]
+    );
 }
 
 /// A group member on a long string, its `+channel` without `$`, is the

@@ -2126,7 +2126,13 @@ impl GroupChannel {
             return None;
         }
         let (record_name, field) = member.names();
-        let channel = self.db.get_record(record_name).and_then(|record| {
+        let record = self.db.get_record(record_name);
+        // `dbChannelFinalFieldType`, for every member (`securitylogger.h:55`).
+        let dbr_type = record
+            .as_ref()
+            .and_then(|record| ChannelAddr::of(&self.db, record, field))
+            .map_or(0, |addr| addr.channel_field_type(member.string_view) as u16);
+        let channel = record.and_then(|record| {
             TrapWriteChannel::of_pvxs_channel(
                 PvDatabase::clone(&self.db),
                 record,
@@ -2134,13 +2140,6 @@ impl GroupChannel {
                 member.string_view,
             )
         });
-        let dbr_type = match value {
-            Some(v) => v.dbr_type() as u16,
-            None => channel
-                .as_ref()
-                .and_then(TrapWriteChannel::dbaddr)
-                .map_or(0, |a| a.field_type as u16),
-        };
         let meta = super::trap_write::TrapWriteMeta {
             pv_name: &member.def.channel,
             user: self.access.creds.user.as_bytes(),

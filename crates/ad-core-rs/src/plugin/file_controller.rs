@@ -240,9 +240,14 @@ impl<W: NDFileWriter> FilePluginController<W> {
         if let Some(attr) = array.attributes.get("FilePluginFileNumber") {
             if let Some(num) = attr.value.as_i64() {
                 let num = num as i32;
+                // C's attrFileNameSet, whether or not the number changes
+                // (NDPluginFile.cpp:613-616).
+                if self.file_base.auto_increment {
+                    self.file_base.auto_increment = false;
+                    updates.extend(self.params.auto_increment.map(|r| ParamUpdate::int32(r, 0)));
+                }
                 if num != self.file_base.file_number {
                     self.file_base.file_number = num;
-                    self.file_base.auto_increment = false; // C parity
                     reopen = true;
                     if let Some(idx) = self.params.file_number {
                         updates.push(ParamUpdate::Int32 {
@@ -3246,6 +3251,32 @@ mod tests {
         let out = capture_on(&mut c);
         assert!(matches!(out.verdict, WriteVerdict::Accept(1)));
         assert_eq!(side_int(&out, write_file), Some(1));
+    }
+
+    /// A FilePluginFileNumber turns AutoIncrement off and says so, as C's
+    /// attrFileNameSet sets NDAutoIncrement 0 (NDPluginFile.cpp:613-616),
+    /// whether or not it renumbers the file, so the open does not move
+    /// FileNumber past the number the next frame names.
+    #[test]
+    fn a_file_number_attribute_posts_auto_increment_0() {
+        for number in [0, 7] {
+            let mut c = write_port(1, NDFileMode::Stream as i32);
+            let auto = c.params.auto_increment.unwrap();
+            c.store_int32(auto, WriteVerdict::Accept(1).into());
+            c.file_base.set_num_capture(10);
+            capture_on(&mut c);
+            let frame = || Arc::new(with_i32_attr(array(1), "FilePluginFileNumber", number));
+            let r = c.process_array(&frame(), &mut ());
+            assert!(!c.file_base.auto_increment, "number {number}");
+            assert_eq!(
+                int_update(&r.param_updates, auto),
+                Some(0),
+                "number {number}"
+            );
+            c.process_array(&frame(), &mut ());
+            assert_eq!(c.writer.lock().opens, 1, "number {number}");
+            assert_eq!(c.file_base.file_number, number, "number {number}");
+        }
     }
 
     /// C latches LazyOpen at every Capture=1 write, before doCapture can

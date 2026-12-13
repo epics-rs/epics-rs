@@ -307,12 +307,7 @@ impl<W: NDFileWriter> FilePluginController<W> {
         };
         let has_array = self.latest_array.is_some();
         let out = WriteOutcome::from(verdict);
-        // C latches LazyOpen when a capture starts (:843).
-        let lazy = if value != 0 {
-            self.lazy_open
-        } else {
-            self.file_base.lazy_open
-        };
+        let lazy = self.file_base.lazy_open;
         let mut out = out;
         if value != 0 {
             out = set_int(out, p.write_status, 0);
@@ -1080,11 +1075,12 @@ fn start_capture<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
         // NDPluginFile.cpp:470.
         c.file_base.register_init_frame(c.latest_array.as_deref());
     }
-    c.file_base.lazy_open = c.lazy_open;
     // C clears NDFullFileName as a capture starts (NDPluginFile.cpp:847).
     c.file_base.clear_full_file_name();
 
-    if c.file_base.mode() == NDFileMode::Stream && !c.lazy_open && !c.file_base.one_frame_per_file()
+    if c.file_base.mode() == NDFileMode::Stream
+        && !c.file_base.lazy_open
+        && !c.file_base.one_frame_per_file()
     {
         // B9: eager open — needs a frame to know the layout.
         if let Some(array) = c.latest_array.clone() {
@@ -1301,6 +1297,10 @@ fn act_int32<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     }
     if Some(reason) != p.capture {
         return verdict.into();
+    }
+    if value != 0 {
+        // C latches it at every start, before doCapture (:839-843).
+        c.file_base.lazy_open = c.lazy_open;
     }
     let mut out = c.check_capture(value, verdict);
     if out.settled {
@@ -1636,7 +1636,7 @@ mod tests {
         c.set_port_name("F");
         c.file_base.set_mode(NDFileMode::Stream);
         c.file_base.set_num_capture(10);
-        c.lazy_open = true;
+        c.file_base.lazy_open = true;
         let mut updates = Vec::new();
         c.process_array(&Arc::new(array(1)), &mut ()); // cache an array
         start_capture(&mut c, &mut updates).unwrap();
@@ -1696,7 +1696,7 @@ mod tests {
         c.set_port_name("F");
         c.file_base.set_mode(NDFileMode::Stream);
         c.file_base.set_num_capture(10);
-        c.lazy_open = true;
+        c.file_base.lazy_open = true;
         c.process_array(&Arc::new(array(1)), &mut ());
         let mut updates = Vec::new();
         start_capture(&mut c, &mut updates).unwrap();
@@ -2940,7 +2940,7 @@ mod tests {
         c.file_base.temp_suffix = ".tmp".into();
         c.file_base.set_num_capture(10);
         c.capture_active = false;
-        c.lazy_open = true;
+        c.file_base.lazy_open = true;
         c.process_array(&Arc::new(array(1)), &mut ());
         start_capture(&mut c, &mut Vec::new()).unwrap();
         c.process_array(&Arc::new(array(2)), &mut ());
@@ -3210,6 +3210,20 @@ mod tests {
         assert!(matches!(out.verdict, WriteVerdict::Refuse { .. }));
         assert_eq!(c.file_base.num_captured(), 0);
         assert_eq!(side_int(&out, nc), Some(0));
+    }
+
+    /// C latches LazyOpen at every Capture=1 write, before doCapture can
+    /// refuse it (NDPluginFile.cpp:839-843), so a stop after a refused lazy
+    /// start runs, and says "Lazy Open...", as that latch says (:429, :852).
+    #[test]
+    fn a_refused_start_latches_lazy_open() {
+        let mut c = write_port(1, NDFileMode::Capture as i32);
+        let capture = c.params.capture.unwrap();
+        let out = capture_on(&mut c);
+        assert!(matches!(out.verdict, WriteVerdict::Refuse { .. }));
+        let out = c.write_int32(capture, 0, WriteVerdict::Accept(0), &mut ());
+        assert!(matches!(out.verdict, WriteVerdict::Accept(0)));
+        assert_eq!(message(&c, &out).as_deref(), Some("Lazy Open..."));
     }
 
     /// A Single write refused beside an open stream sets nothing first, so

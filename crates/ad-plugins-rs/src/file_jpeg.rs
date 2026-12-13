@@ -115,6 +115,7 @@ impl NDFileWriter for JpegWriter {
                 path.display()
             )],
             message: e.to_string(),
+            cause: Some(e.to_string()),
         })?;
         self.open = Some((file, layout));
         Ok(())

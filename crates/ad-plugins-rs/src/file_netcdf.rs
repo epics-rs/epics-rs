@@ -75,6 +75,7 @@ fn define_refused(error: &str, what: &str) -> ADError {
     ADError::Reported {
         lines: vec![format!("NDFileNetCDF:openFile error={error}\n")],
         message: format!("{error}: {what}"),
+        cause: None,
     }
 }
 
@@ -913,7 +914,7 @@ mod tests {
         // Every name of the attribute is refused; C's first is the DataType.
         assert!(matches!(
             open("tab\tin"),
-            Err(ADError::Reported { lines, message })
+            Err(ADError::Reported { lines, message, .. })
                 if lines == bad && message.ends_with(": Attr_tab\tin_DataType")
         ));
         // Only the variable, `Attr_<name>`, ends in the space.

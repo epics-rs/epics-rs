@@ -657,6 +657,7 @@ fn open_failed(path: &Path, cause: impl std::fmt::Display) -> ADError {
             path.display()
         )],
         message: cause.to_string(),
+        cause: Some(cause.to_string()),
     }
 }
 

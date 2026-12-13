@@ -3341,6 +3341,42 @@ mod tests {
         assert_eq!(c.writer.lock().opened, ["pv_0.h5"]);
     }
 
+    /// A Single file is named by its frame's FilePluginFileName and
+    /// FilePluginFileNumber, frame by frame, from AutoSave as from WriteFile,
+    /// as a Capture or Stream file is. C applies them at an open only once a
+    /// capture start has seen a FilePluginFileName (NDPluginFile.cpp:38-39,
+    /// :245, :444); that flag is not copied.
+    #[test]
+    fn a_single_file_is_named_by_its_frame() {
+        let mut c = write_port(0, NDFileMode::Single as i32);
+        let p = c.params;
+        c.file_base.file_name = b"pv".to_vec();
+        c.file_base.file_template = b"%s%s_%d.h5".to_vec();
+        c.file_base.auto_increment = true;
+        c.auto_save = true;
+        let named = with_str_attr(array(1), "FilePluginFileName", "attr");
+        let r = c.process_array(&Arc::new(named), &mut ());
+        assert!(r.param_updates.iter().any(|u| matches!(
+            u,
+            ParamUpdate::Octet { reason, value, .. }
+                if Some(*reason) == p.file_name && value == b"attr"
+        )));
+        let numbered = with_i32_attr(array(2), "FilePluginFileNumber", 7);
+        let r = c.process_array(&Arc::new(numbered), &mut ());
+        assert_eq!(
+            int_update(&r.param_updates, p.auto_increment.unwrap()),
+            Some(0)
+        );
+        c.process_array(&Arc::new(array(3)), &mut ());
+        c.latest_array = Some(Arc::new(with_i32_attr(array(4), "FilePluginFileNumber", 9)));
+        let out = write_file(&mut c);
+        assert!(matches!(out.verdict, WriteVerdict::Accept(0)));
+        assert_eq!(
+            c.writer.lock().opened,
+            ["attr_0.h5", "attr_7.h5", "attr_7.h5", "attr_9.h5"]
+        );
+    }
+
     /// A Capture file is named by the FilePluginFileName/FilePluginFileNumber
     /// of the first frame written into it, a capture at a time: a capture
     /// whose first frame names nothing uses the PVs, whatever a later frame

@@ -1082,7 +1082,6 @@ impl NDPluginFileBase {
             // the frame it is checked against, so it is always valid.
             NDFileMode::Stream if base.one_frame_per_file() => {
                 let capture = base.capture_id;
-                base.name_from_attributes(&array);
                 let mode = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
                 Self::write_own_file(lock, mode, &array, handed_on)?;
                 let base = lock.base();
@@ -1172,9 +1171,12 @@ impl NDPluginFileBase {
         }
     }
 
-    /// `array` alone into a file of its own, opened with `mode`, closed, and
-    /// renamed from TempSuffix: a Single file, or a Stream frame of a writer
-    /// that holds one (NDPluginFile.cpp:245-263, :334-361).
+    /// `array` alone into a file of its own, named by its attributes,
+    /// opened with `mode`, closed, and renamed from TempSuffix: a Single
+    /// file, or a Stream frame of a writer that holds one
+    /// (NDPluginFile.cpp:245-263, :334-361). C names a Single file by its
+    /// frame only once a capture start has seen a FilePluginFileName
+    /// (:38-39, :444); that flag is not copied.
     fn write_own_file(
         lock: &mut impl FileIo,
         mode: NDFileOpenMode,
@@ -1183,6 +1185,7 @@ impl NDPluginFileBase {
     ) -> ADResult<()> {
         let base = lock.base();
         let num_capture = base.num_capture;
+        base.name_from_attributes(array);
         let (write_path, final_path) = base.write_path(array);
         lock.io(|w| {
             write_one_file(

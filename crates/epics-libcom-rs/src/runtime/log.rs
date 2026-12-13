@@ -1271,7 +1271,7 @@ static WORKER: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 /// Nothing here may touch `std` thread-local state that is set up lazily or
 /// torn down (`thread::current`, `park`, a `thread_local!` with a destructor):
 /// see [`Errlog::stopped`]. The queue lock's holder count is neither.
-fn errlog_exit_handler() {
+pub(crate) fn errlog_exit_handler() {
     let Some(errlog) = ERRLOG.get() else {
         return;
     };

@@ -153,6 +153,20 @@ impl MagickWriter {
         let mut cursor = std::io::Cursor::new(&mut buf);
         let encoded = match coder {
             Coder::Pnm(kind) => return pnm_bytes(px, kind, depth, quality),
+            // Below quality 90 GraphicsMagick keeps jpeg_set_defaults' 2x2
+            // chroma (jpeg.c:2353-2358), libjpeg's own; from 90 it samples
+            // 1x1, which stays with the image crate's encoder, as mono does.
+            Coder::Jpeg if px.rgb && quality < 90 => {
+                let img = px.image(depth)?;
+                let (w, h) = (px.width as usize, px.height as usize);
+                return crate::jpeg_encode::encode(
+                    img.as_bytes(),
+                    w,
+                    h,
+                    NDColorMode::RGB1,
+                    quality,
+                );
+            }
             Coder::Jpeg => px.image(depth)?.write_with_encoder(
                 image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, quality),
             ),
@@ -1775,6 +1789,32 @@ mod tests {
     /// The Quality record's range is 0 to 100 (NDFileMagick.template) and
     /// C hands the value to GraphicsMagick as it is: Quality 0 writes PNG
     /// rows unfiltered (png.c:6953-6965), where 1 would filter them Sub.
+    /// GraphicsMagick's JPEG keeps jpeg_set_defaults' 2x2 chroma below
+    /// quality 90 and samples 1x1 from 90 (jpeg.c:2353-2358); mono has one
+    /// component.
+    #[test]
+    fn jpeg_chroma_is_halved_below_quality_90() {
+        use ad_core_rs::ndarray::NDDataBuffer;
+        let sampling = |bytes: Vec<u8>| {
+            let sof = bytes.windows(2).position(|m| m == [0xFF, 0xC0]).unwrap();
+            let n = usize::from(bytes[sof + 9]);
+            (0..n).map(|c| bytes[sof + 11 + 3 * c]).collect::<Vec<u8>>()
+        };
+        let rgb = || rgb1_row(NDDataBuffer::from_vec::<u8>((0..96).collect()));
+        let mono = || {
+            NDArray::with_data(
+                vec![NDDimension::new(8), NDDimension::new(4)],
+                NDDataBuffer::from_vec::<u8>((0..32).collect()),
+            )
+        };
+        for (quality, want) in [(0, 0x22), (75, 0x22), (89, 0x22), (90, 0x11), (100, 0x11)] {
+            let bytes = written_bytes(rgb(), "jpg", 8, quality).unwrap();
+            assert_eq!(sampling(bytes), [want, 0x11, 0x11], "q{quality}");
+            let bytes = written_bytes(mono(), "jpg", 8, quality).unwrap();
+            assert_eq!(sampling(bytes), [0x11], "mono q{quality}");
+        }
+    }
+
     #[test]
     fn quality_zero_reaches_the_writer() {
         use ad_core_rs::plugin::runtime::{WritePort, WriteVerdict};

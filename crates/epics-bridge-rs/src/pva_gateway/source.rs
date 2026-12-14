@@ -3457,10 +3457,8 @@ ASG(LOCKED) {
     /// name's hold is made once the lock is free.
     #[epics_base_rs::epics_test]
     async fn the_lane_matches_while_the_cache_lock_is_held_elsewhere() {
-        let unserved = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let closed = named_port::HeldPort::closed_tcp();
+        let unserved = SocketAddr::from(([127, 0, 0, 1], closed.port));
         let client = PvaClient::builder()
             .server_addr(unserved)
             .timeout(fact_budget::FACT_BUDGET)
@@ -3506,10 +3504,8 @@ ASG(LOCKED) {
     /// not cost the hold.
     #[epics_base_rs::epics_test]
     async fn a_reload_after_the_lanes_match_leaves_its_hold() {
-        let unserved = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let closed = named_port::HeldPort::closed_tcp();
+        let unserved = SocketAddr::from(([127, 0, 0, 1], closed.port));
         let client = PvaClient::builder()
             .server_addr(unserved)
             .timeout(fact_budget::FACT_BUDGET)

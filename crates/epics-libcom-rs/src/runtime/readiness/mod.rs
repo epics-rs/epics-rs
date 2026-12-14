@@ -2907,9 +2907,25 @@ mod tests {
     #[tokio::test]
     async fn t_a_refused_connect_fails_with_the_refusal() {
         let poller = Poller::new("RDTB", ThreadPriority::CaServerHigh).expect("poller");
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
-        let addr = listener.local_addr().expect("local_addr");
-        drop(listener);
+        // Bound, never listening: connect's autobind skips a number bind()
+        // took, so the dial cannot land on it and reach itself.
+        let hold = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .expect("socket");
+        hold.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .expect("bind");
+        let addr = hold
+            .local_addr()
+            .expect("local_addr")
+            .as_socket()
+            .expect("inet");
+        // Darwin and the BSDs drop a SYN to a bound, unconnected socket; a
+        // connected hold is skipped, so the dial is refused.
+        let _peer = (!cfg!(target_os = "linux")).then(|| {
+            let peer = TcpListener::bind(("127.0.0.1", 0)).expect("bind the peer");
+            hold.connect(&peer.local_addr().expect("local_addr").into())
+                .expect("connect the hold");
+            peer
+        });
         let got = tokio::time::timeout(fact_budget::FACT_BUDGET, poller.connect(addr))
             .await
             .expect("the connect resolves");

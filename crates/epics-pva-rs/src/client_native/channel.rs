@@ -2798,13 +2798,9 @@ mod tests {
     async fn a_client_close_ends_the_holdoff_wait() {
         use fact_budget::FACT_BUDGET;
 
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let closed = named_port::HeldPort::closed_tcp();
         let client = crate::client_native::context::PvaClient::builder()
-            .server_addr(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)))
+            .server_addr(SocketAddr::from(([127, 0, 0, 1], closed.port)))
             .timeout(FACT_BUDGET)
             .build();
         let ch = client.channel("HOLD:PV").await.unwrap();
@@ -3810,10 +3806,8 @@ mod tests {
     async fn a_failed_connect_puts_a_connect_back_in_the_ring() {
         const NAME: &str = "REFUSED:CONNECT:PV";
         let (_server, mut hit) = serve_one(NAME);
-        hit.server = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let closed = named_port::HeldPort::closed_tcp();
+        hit.server = SocketAddr::from(([127, 0, 0, 1], closed.port));
         let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let client = quiet_client(&sink);
         let ch = client.channel(NAME).await.unwrap();
@@ -3941,10 +3935,8 @@ mod tests {
     async fn a_request_during_a_holdoff_joins_the_search_its_failure_placed() {
         const NAME: &str = "HELDOFF:OP:PV";
         let (_server, mut hit) = serve_one(NAME);
-        hit.server = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let closed = named_port::HeldPort::closed_tcp();
+        hit.server = SocketAddr::from(([127, 0, 0, 1], closed.port));
         let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let client = quiet_client(&sink);
         let ch = client.channel(NAME).await.unwrap();

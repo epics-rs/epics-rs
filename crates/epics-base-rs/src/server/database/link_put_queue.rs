@@ -524,7 +524,17 @@ impl LinkPutQueue {
         };
         let wake = {
             let mut inner = self.inner.lock();
-            // Empty unless a put was dropped: no hashing on the hot path.
+            let state = inner.links.remove(&key);
+            if state.is_none() {
+                // Only a staged link, an unsent idle one, or this one can insert a slot.
+                let could_insert = inner.links.len() + inner.unsent.len() + 1;
+                if inner.coalesced.capacity() - inner.coalesced.len() < could_insert
+                    && !inner.coalesced.contains_key(&site(&key))
+                {
+                    inner.coalesced.reserve(could_insert);
+                }
+            }
+            // Empty unless a put was dropped, so the hot path skips this lookup.
             if !inner.unsent.is_empty()
                 && inner
                     .unsent
@@ -533,7 +543,7 @@ impl LinkPutQueue {
             {
                 Self::supersede(&mut inner, &key, None);
             }
-            match inner.links.remove(&key) {
+            match state {
                 None => {
                     inner.links.insert(key.clone(), LinkState::Queued(staged));
                     inner.ready.push_back(key);
@@ -1411,6 +1421,135 @@ mod tests {
         // Never staged at all — C's `pca == NULL`, zero rather than absent.
         assert_eq!(coalesced(&q, &key("C")), 0);
         assert_eq!(q.coalesced_count(), 2, "the total is still the sum");
+    }
+
+    fn table(q: &LinkPutQueue) -> (usize, usize) {
+        let inner = q.inner.lock();
+        (inner.coalesced.len(), inner.coalesced.capacity())
+    }
+
+    fn put(q: &LinkPutQueue, name: &str, v: i32) {
+        q.stage_put(key(name), EpicsValue::Long(v), PutWaiter::None);
+    }
+
+    /// Give `name` its count slot and leave it idle.
+    fn slot_idle(q: &LinkPutQueue, name: &str) {
+        put(q, name, 1);
+        put(q, name, 2);
+        let (k, _) = q.take_ready().expect("ready");
+        q.finish(k, written(false));
+    }
+
+    /// Boundary: a link's first overwrite inserts its count slot, which
+    /// allocates in a table with no room, so the stage before it makes room
+    /// for every link staged at once.
+    #[test]
+    fn the_first_overwrite_finds_room_for_its_count() {
+        let q = LinkPutQueue::default();
+        put(&q, "A", 1);
+        let (_, room) = table(&q);
+        assert!(room > 0, "a stage leaves room");
+        put(&q, "A", 2);
+        assert_eq!(table(&q), (1, room), "the overwrite grew nothing");
+
+        // C and D both staged when each has its first overwrite.
+        put(&q, "B", 1);
+        put(&q, "B", 2);
+        put(&q, "C", 1);
+        put(&q, "D", 1);
+        let (_, room) = table(&q);
+        put(&q, "C", 2);
+        put(&q, "D", 2);
+        assert_eq!(table(&q), (4, room), "two first overwrites grew nothing");
+    }
+
+    /// The same for two first overwrites behind writes in flight.
+    #[test]
+    fn a_first_overwrite_behind_a_write_in_flight_finds_room() {
+        let q = LinkPutQueue::default();
+        slot_idle(&q, "A");
+        slot_idle(&q, "B");
+        put(&q, "C", 1);
+        put(&q, "D", 1);
+        let (len, room) = table(&q);
+        q.take_ready().expect("C in flight");
+        q.take_ready().expect("D in flight");
+        for v in [2, 3] {
+            put(&q, "C", v);
+            put(&q, "D", v);
+        }
+        assert_eq!(
+            table(&q),
+            (len + 2, room),
+            "two first overwrites grew nothing"
+        );
+    }
+
+    /// The same for two unsent writes that a restaged put supersedes.
+    #[test]
+    fn an_unsent_write_behind_a_restaged_put_finds_room() {
+        let q = LinkPutQueue::default();
+        slot_idle(&q, "A");
+        slot_idle(&q, "B");
+        put(&q, "C", 1);
+        put(&q, "D", 1);
+        let (len, room) = table(&q);
+        let (c, _) = q.take_ready().expect("C in flight");
+        let (d, _) = q.take_ready().expect("D in flight");
+        put(&q, "C", 2);
+        put(&q, "D", 2);
+        q.finish(c, written(true));
+        q.finish(d, written(true));
+        assert_eq!(
+            table(&q),
+            (len + 2, room),
+            "two unsent supersedes grew nothing"
+        );
+    }
+
+    /// Boundary: a link whose write went unsent while it had no other put
+    /// inserts its slot on its next put, so other links leave it room.
+    #[test]
+    fn an_unsent_idle_links_next_put_finds_room() {
+        let q = LinkPutQueue::default();
+        put(&q, "C", 1);
+        let (_, capacity) = table(&q);
+        let (c, _) = q.take_ready().expect("C in flight");
+        q.finish(c, written(true));
+        // As many links as `capacity` take the room and go idle, then the
+        // snapshot is taken before C's next stage.
+        for name in ["A", "B", "D", "E", "F", "G", "H"]
+            .into_iter()
+            .take(capacity)
+        {
+            slot_idle(&q, name);
+        }
+        let (len, room) = table(&q);
+        put(&q, "C", 2);
+        assert_eq!(coalesced(&q, &key("C")), 1, "the unsent write is counted");
+        assert_eq!(table(&q), (len + 1, room), "C's insert grew nothing");
+    }
+
+    /// Boundary: a link that holds its slot inserts none, so its stage grows
+    /// nothing, even with the table full.
+    #[test]
+    fn a_slotted_links_stage_leaves_a_full_table_alone() {
+        let q = LinkPutQueue::default();
+        let mut slotted = Vec::new();
+        for name in ["A", "B", "C", "D", "E", "F", "G", "H"] {
+            slot_idle(&q, name);
+            slotted.push(name);
+            let (len, room) = table(&q);
+            if len == room {
+                break;
+            }
+        }
+        let full = table(&q);
+        assert_eq!(full.0, full.1, "the table is full");
+        for name in &slotted {
+            put(&q, name, 3);
+        }
+        assert_eq!(table(&q), full, "the stages grew nothing");
     }
 
     /// Boundary: two link fields naming ONE channel. C gives each `DBLINK` its

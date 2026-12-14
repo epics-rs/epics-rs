@@ -2086,12 +2086,43 @@ mod tests {
         let ready = |sock: &UdpSocket| {
             poll_ready(sock, Readiness::Readable, Some(fact_budget::FACT_BUDGET)).unwrap()
         };
-        let nobody = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        failing.connect(nobody).await.unwrap();
+        // In the IANA dynamic range outside `ip_local_port_range` and free
+        // when bound here, so no `bind(0)` is handed the number before the
+        // send; a test that draws its numbers there (named_port does) still
+        // can. With nothing free there, or no range to read, the kernel's
+        // pick.
+        fn bound_for_nobody() -> std::net::UdpSocket {
+            use std::hash::BuildHasher;
+            const RANGE: &str = "/proc/sys/net/ipv4/ip_local_port_range";
+            let range = std::fs::read_to_string(RANGE).ok().and_then(|text| {
+                let fields: Result<Vec<u16>, _> = text.split_whitespace().map(str::parse).collect();
+                match fields.as_deref() {
+                    Ok(&[lo, hi]) if lo <= hi => Some(lo..=hi),
+                    _ => None,
+                }
+            });
+            let mut outside: Vec<u16> = match range {
+                Some(range) => (49152..=u16::MAX).filter(|p| !range.contains(p)).collect(),
+                None => Vec::new(),
+            };
+            let hash = std::collections::hash_map::RandomState::new().hash_one(());
+            let start = hash % outside.len().max(1) as u64;
+            outside.rotate_left(start as usize);
+            outside
+                .into_iter()
+                .find_map(
+                    |p| match std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, p)) {
+                        Ok(sock) => Some(sock),
+                        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => None,
+                        Err(e) => panic!("bind 127.0.0.1:{p}: {e}"),
+                    },
+                )
+                .unwrap_or_else(|| std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
+        }
         let refused = || async {
+            let nobody = bound_for_nobody();
+            failing.connect(nobody.local_addr().unwrap()).await.unwrap();
+            drop(nobody);
             failing.send(b"to nobody").await.unwrap();
             assert!(ready(failing), "no ICMP error came back");
         };

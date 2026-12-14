@@ -6579,10 +6579,8 @@ mod tests {
         opens_no_other(&cache, "US:HELD", &link).await;
         drop((cache, server));
 
-        let refused = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let closed = named_port::HeldPort::closed_tcp();
+        let refused = std::net::SocketAddr::from(([127, 0, 0, 1], closed.port));
         let client = PvaClient::builder()
             .server_addr(refused)
             .timeout(FACT_BUDGET)
@@ -6613,10 +6611,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn an_admission_returns_once_its_hold_is_dropped() {
         use fact_budget::FACT_BUDGET;
-        let refused = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let closed = named_port::HeldPort::closed_tcp();
+        let refused = std::net::SocketAddr::from(([127, 0, 0, 1], closed.port));
         let client = PvaClient::builder()
             .server_addr(refused)
             .timeout(FACT_BUDGET)
@@ -6645,10 +6641,8 @@ mod tests {
     #[epics_base_rs::epics_test]
     async fn nothing_spawns_under_the_cache_lock() {
         use fact_budget::FACT_BUDGET;
-        let refused = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let closed = named_port::HeldPort::closed_tcp();
+        let refused = std::net::SocketAddr::from(([127, 0, 0, 1], closed.port));
         let client = PvaClient::builder()
             .server_addr(refused)
             .timeout(FACT_BUDGET)
@@ -6722,10 +6716,8 @@ mod tests {
     /// than finding its hold gone. Once it leaves, the hold yields again.
     #[epics_base_rs::epics_test]
     async fn a_new_name_evicts_no_hold_an_admission_waits_on() {
-        let refused = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let closed = named_port::HeldPort::closed_tcp();
+        let refused = std::net::SocketAddr::from(([127, 0, 0, 1], closed.port));
         let cache = ChannelCache::with_max_entries(
             crate::test_reactor(),
             Arc::new(PvaClient::builder().server_addr(refused).build()),
@@ -6790,10 +6782,8 @@ mod tests {
     #[epics_base_rs::epics_test]
     async fn a_sweep_after_an_asker_finds_a_hold_keeps_it() {
         use fact_budget::FACT_BUDGET;
-        let refused = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let closed = named_port::HeldPort::closed_tcp();
+        let refused = std::net::SocketAddr::from(([127, 0, 0, 1], closed.port));
         let client = PvaClient::builder()
             .server_addr(refused)
             .timeout(FACT_BUDGET)

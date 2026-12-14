@@ -3130,10 +3130,8 @@ ASG(LOCKED) {
         use epics_pva_rs::pvdata::{PvStructure, ScalarType, ScalarValue};
         use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
 
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let held = named_port::HeldPort::tcp();
+        let addr = SocketAddr::from(([127, 0, 0, 1], held.port));
         let src = source_pinned_at(addr);
         let peer: SocketAddr = "127.0.0.1:5000".parse().unwrap();
         assert!(
@@ -3160,7 +3158,12 @@ ASG(LOCKED) {
             tcp_port: addr.port(),
             ..PvaServerConfig::isolated()
         };
-        let _server = PvaServer::start(Arc::new(upstream), config).unwrap();
+        let server = PvaServer::start(Arc::new(upstream), config).unwrap();
+        assert_eq!(
+            server.report().tcp_port,
+            held.port,
+            "the upstream lost the held number"
+        );
 
         assert!(
             found_by_searching(&src, b"US:LATE", peer).await,
@@ -3457,10 +3460,8 @@ ASG(LOCKED) {
     /// name's hold is made once the lock is free.
     #[epics_base_rs::epics_test]
     async fn the_lane_matches_while_the_cache_lock_is_held_elsewhere() {
-        let unserved = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let closed = named_port::HeldPort::closed_tcp();
+        let unserved = SocketAddr::from(([127, 0, 0, 1], closed.port));
         let client = PvaClient::builder()
             .server_addr(unserved)
             .timeout(fact_budget::FACT_BUDGET)
@@ -3506,10 +3507,8 @@ ASG(LOCKED) {
     /// not cost the hold.
     #[epics_base_rs::epics_test]
     async fn a_reload_after_the_lanes_match_leaves_its_hold() {
-        let unserved = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let closed = named_port::HeldPort::closed_tcp();
+        let unserved = SocketAddr::from(([127, 0, 0, 1], closed.port));
         let client = PvaClient::builder()
             .server_addr(unserved)
             .timeout(fact_budget::FACT_BUDGET)

@@ -1775,18 +1775,22 @@ impl GroupChannel {
         Ok((nt_type, dbf_to_scalar_type(value_dbf)))
     }
 
-    /// Look up a member's DBF field type for the PUT conversion target —
-    /// pvxs converts the incoming leaf to `dbChannelFinalFieldType`, the
-    /// field's DECLARED type, so this must be the type the descriptor
-    /// advertised, not the variant the record happens to store: the same
-    /// [`View::served_type`](pvif::View::served_type) the descriptor path above takes, and `Double`
-    /// only when the record/field is unknown.
-    fn member_dbf_type(&self, member: &MemberChannel) -> DbFieldType {
+    /// The address of a member's field, `None` where the record or field is
+    /// unknown.
+    fn member_addr(&self, member: &MemberChannel) -> Option<ChannelAddr> {
         self.db
             .get_record(&member.record)
             .and_then(|rec| member.addr(&self.db, &rec))
-            .and_then(|addr| Some(member.view_in(&addr)?.served_type(&addr)))
-            .unwrap_or(DbFieldType::Double)
+    }
+
+    /// A member's PUT conversion target: pvxs's `dbChannelFinalFieldType`
+    /// (`iocsource.cpp:487`), the declared type, not the variant the record
+    /// happens to store nor the type a read serves, and `Double` only when
+    /// the record/field is unknown.
+    fn member_dbf_type(member: &MemberChannel, addr: Option<&ChannelAddr>) -> DbFieldType {
+        addr.map_or(DbFieldType::Double, |addr| {
+            addr.channel_field_type(member.string_view)
+        })
     }
 
     /// True iff this member's backing field is a dbStatic link class
@@ -1870,64 +1874,59 @@ impl GroupChannel {
         }
     }
 
-    /// True iff the member's backing field stores a `DBF_CHAR` array — the
-    /// storage pvxs writes with `putLongString` when the incoming leaf is a
-    /// string (`dbChannelFinalFieldType == DBR_CHAR && value is String`,
-    /// iocsource.cpp:603-604).
-    fn member_is_char_array(&self, member: &MemberChannel) -> bool {
-        self.db
-            .get_record(&member.record)
-            .and_then(|rec| member.addr(&self.db, &rec))
-            .is_some_and(|addr| addr.value_type() == DbFieldType::Char)
-    }
-
     /// Convert an incoming PvField to an EpicsValue typed against the
     /// member's actual DBF field. This avoids context-free fallback
     /// conversions (e.g. ScalarValue::Long → EpicsValue::Double).
     ///
     /// For arrays and structures, falls back to `pv_field_to_epics`.
-    fn convert_member_value(
+    fn convert_member_value<'m>(
         &self,
-        member: &MemberChannel,
+        member: &'m MemberChannel,
         pv_field: &epics_pva_rs::pvdata::PvField,
-    ) -> Option<epics_base_rs::types::EpicsValue> {
+    ) -> Option<MemberWrite<'m>> {
+        use epics_base_rs::types::EpicsValue;
         use epics_pva_rs::pvdata::PvField;
         // Select the writable leaf from the MEMBER'S MAPPING, exactly as
         // `IOCSource::put` does; the incoming node's own shape never
         // decides this.
         let pv_field = Self::put_leaf(member.def.mapping, pv_field)?;
-        if member.string_view {
+        let addr = self.member_addr(member);
+        let (field, chars) = member.put_address(addr.as_ref());
+        let value = if chars {
             // `dbPut(DBR_CHAR)` through the char address, as the
-            // single-record `$` channel puts.
-            return epics_base_rs::server::database::char_view::pva_char_request(
+            // single-record channel puts.
+            epics_base_rs::server::database::char_view::pva_char_request(
                 &crate::convert::pv_field_to_epics(pv_field)?,
-            );
-        }
-        match pv_field {
-            // A string into a `DBF_CHAR` array member is pvxs's
-            // `putLongString`: `dbPut(DBR_CHAR, str, strlen+1)`, the same
-            // NUL-terminated char image the single-record path writes. The
-            // typed scalar conversion below would instead try to parse the
-            // whole string as one integer and reject the PUT.
-            PvField::Scalar(epics_pva_rs::pvdata::ScalarValue::String(s))
-                if self.member_is_char_array(member) =>
-            {
-                Some(pvif::long_string_put_image(s))
-            }
-            PvField::Scalar(sv) => {
-                let target = self.member_dbf_type(member);
+            )?
+        } else {
+            let target = Self::member_dbf_type(member, addr.as_ref());
+            match pv_field {
+                // A string into a `DBF_CHAR` array member is pvxs's
+                // `putLongString`: `dbPut(DBR_CHAR, str, strlen+1)`, the same
+                // NUL-terminated char image the single-record path writes.
+                // The typed scalar conversion below would instead try to
+                // parse the whole string as one integer and reject the PUT.
+                PvField::Scalar(epics_pva_rs::pvdata::ScalarValue::String(s))
+                    if target == DbFieldType::Char =>
+                {
+                    pvif::long_string_put_image(s)
+                }
                 // A non-numeric string bound for a numeric member yields
                 // `None` here, which the caller treats as an unconvertible
                 // member and rejects the whole group PUT (pvxs `parseTo<T>`
                 // → `NoConvert`), rather than silently writing 0.
-                crate::convert::scalar_to_epics_typed(sv, target).ok()
+                PvField::Scalar(sv) => match crate::convert::scalar_to_epics_typed(sv, target) {
+                    Ok(EpicsValue::String(s)) => pvif::put_scalar_string(&s),
+                    v => v.ok()?,
+                },
+                // Arrays and structures: defer to the fallback array
+                // converter. C++ QSRV uses dbChannelFinalNoElements + DBR
+                // types for arrays; for now we delegate to pv_field_to_epics
+                // which preserves element types.
+                _ => crate::convert::pv_field_to_epics(pv_field)?,
             }
-            // Arrays and structures: defer to the fallback array converter.
-            // C++ QSRV uses dbChannelFinalNoElements + DBR types for arrays;
-            // for now we delegate to pv_field_to_epics which preserves
-            // element types.
-            _ => crate::convert::pv_field_to_epics(pv_field),
-        }
+        };
+        Some(MemberWrite { field, value })
     }
 
     /// `IOCSource::doPostProcessing` (`iocsource.cpp:397-403`) — the single
@@ -2055,13 +2054,8 @@ impl GroupChannel {
     /// reentrant) and a gate-acquiring entry (non-atomic per-member path) —
     /// same tri-state mapping, different lock discipline.
     ///
-    /// Bracket this member's backing write with the EPICS `asTrapWrite`
-    /// put-logging hook. pvxs builds one `SecurityLogger` per group field
-    /// (groupsource.cpp:594-602), so each member value write emits its own
-    /// Before/After pair (a `proc` hook writes no value and is not routed
-    /// here). The member `grant` gates emission; `dbr_type` is the value's
-    /// final field type — `convert_member_value` already typed it to the
-    /// member DBF.
+    /// The member's `asTrapWrite` bracket is the put's [`MemberTraps`],
+    /// opened before and closed after every member's write.
     ///
     /// The member's put goes through `puts`, which settles it once the
     /// caller's gate drops.
@@ -2069,26 +2063,17 @@ impl GroupChannel {
         &self,
         record: epics_base_rs::server::database::LockedRecord<'m, 'h>,
         member: &'m MemberChannel,
-        value: epics_base_rs::types::EpicsValue,
+        write: MemberWrite<'m>,
         process: super::channel::ProcessMode,
-        grant: super::provider::WriteGrant,
         puts: &mut epics_base_rs::server::database::HeldPuts<'m, 'h>,
     ) -> BridgeResult<()> {
         use super::channel::ProcessMode;
-        let (record_name, field_name) = member.names();
-        let pv_name = [record_name, b".", field_name.as_bytes()].concat();
-        let field_name = member.put_field();
-        let meta = super::trap_write::TrapWriteMeta {
-            pv_name: &pv_name,
-            user: self.access.creds.user.as_bytes(),
-            host: &self.access.creds.host,
-            peer: &self.access.creds.host,
-            dbr_type: value.dbr_type() as u16,
-        };
-        // Synchronous bracket: after H6 every `_already_locked` callee below
-        // is a plain `fn`, so this reaches the end of the atomic PUT's
-        // `lock_records` window with zero `.await`s.
-        super::trap_write::put_with_trap_already_locked(grant, meta, value, |value| {
+        let (record_name, _) = member.names();
+        let MemberWrite {
+            field: field_name,
+            value,
+        } = write;
+        {
             let to_err = super::put_status::db_put_refused;
             match process {
                 ProcessMode::Inhibit => {
@@ -2123,7 +2108,49 @@ impl GroupChannel {
                 }
             }
             Ok(())
-        })
+        }
+    }
+
+    /// The BeforeWrite of `member` for this put's caller, or `None` where
+    /// its grant does not trap. pvxs's member `dbChannel` is
+    /// `Channel(def.channel)`, named as the group's `+channel` spells it
+    /// (`dbChannel.c:467-472`); `value` is already typed to the member DBF.
+    fn open_member_trap(
+        &self,
+        member: &MemberChannel,
+        grant: super::provider::WriteGrant,
+        value: Option<&epics_base_rs::types::EpicsValue>,
+    ) -> Option<epics_base_rs::server::access_security::TrapWriteGuard> {
+        use epics_base_rs::server::access_security::{
+            TrapWriteChannel, trap_write_armed, trap_write_open,
+        };
+        if !trap_write_armed(grant.rule_was_trap) {
+            return None;
+        }
+        let (record_name, field) = member.names();
+        let record = self.db.get_record(record_name);
+        // `dbChannelFinalFieldType`, for every member (`securitylogger.h:55`).
+        let dbr_type = record
+            .as_ref()
+            .and_then(|record| ChannelAddr::of(&self.db, record, field))
+            .map_or(0, |addr| addr.channel_field_type(member.string_view) as u16);
+        let channel = record.and_then(|record| {
+            TrapWriteChannel::of_pvxs_channel(
+                PvDatabase::clone(&self.db),
+                record,
+                field,
+                member.string_view,
+            )
+        });
+        let meta = super::trap_write::TrapWriteMeta {
+            pv_name: &member.def.channel,
+            user: self.access.creds.user.as_bytes(),
+            host: &self.access.creds.host,
+            peer: &self.access.creds.host,
+            dbr_type,
+            channel: &|| channel.clone(),
+        };
+        trap_write_open(grant.rule_was_trap, &meta, value)
     }
 
     /// group PUT with explicit per-operation options.
@@ -2276,13 +2303,38 @@ impl GroupChannel {
         // through the canonical classifier rather than a member-name
         // heuristic (a name list re-opens the bypass for any record that
         // spells a link field outside it).
-        for (m, &action) in self.def.channels.iter().zip(&actions) {
-            // A Structure/Const member has no backing dbChannel — pvxs's
-            // prep pass gates each check on `field.value` being non-null
-            // (groupsource.cpp:599), so skip those members here.
-            if !m.has_channel() {
-                continue;
+        //
+        // Each written member's value is converted first; a member that fails
+        // to convert is refused at its turn.
+        let mut converted: HashMap<&str, MemberWrite<'_>> = HashMap::new();
+        for (member, &action) in self.def.channels.iter().zip(&actions) {
+            if action == MemberPutAction::Write {
+                let pv_field = value
+                    .field(member.path())
+                    .expect("classifier returned Write only for a supplied field");
+                if let Some(v) = self.convert_member_value(member, &pv_field) {
+                    converted.insert(member.def.field_name.as_str(), v);
+                }
             }
+        }
+        // pvxs's prep pass walks `group.fields`, in put order, and opens each
+        // member's `SecurityLogger` between its `doPreProcessing` and its link
+        // check (groupsource.cpp:597-609, iocsource.cpp:370-379); a refusal
+        // ends the loggers already open, before anything is written.
+        // A Structure/Const member has no backing dbChannel — pvxs's prep pass
+        // gates each check on `field.value` being non-null (groupsource.cpp:599).
+        let mut by_put_order: Vec<(&MemberChannel, MemberPutAction)> = self
+            .def
+            .channels
+            .iter()
+            .zip(actions.iter().copied())
+            .filter(|(m, _)| m.has_channel())
+            .collect();
+        by_put_order.sort_by_key(|(m, _)| m.def.put_order.unwrap_or(i64::MIN));
+        let mut grants: HashMap<&str, super::provider::WriteGrant> = HashMap::new();
+        let mut traps = MemberTraps(Vec::new());
+        let logged = epics_base_rs::server::access_security::has_trap_write_listeners();
+        for (m, action) in by_put_order {
             let (record_name, field_name) = m.names();
             // pvxs runs `IOCSource::doPreProcessing` (iocsource.cpp:365-369)
             // on every channeled member in this prep pass
@@ -2297,6 +2349,19 @@ impl GroupChannel {
             // the `Force`/`Inhibit` group routes go through `put_pv`, which
             // does not itself gate DISP.
             super::put_status::check_preconditions(&self.db, record_name, field_name).await?;
+            if logged {
+                let field = m.def.field_name.as_str();
+                let grant = self.access.write_grant(&m.pv_name).await;
+                grants.insert(field, grant);
+                let value = converted.get(field).map(|write| &write.value);
+                if let Some(guard) = self.open_member_trap(m, grant, value) {
+                    traps.0.push(MemberTrap {
+                        field: field.to_owned(),
+                        guard,
+                        status: None,
+                    });
+                }
+            }
             if action == MemberPutAction::Write && self.member_targets_link_field(m).await {
                 return Err(super::put_status::links_not_supported(&format!(
                     "group {} PUT: member '{}' targets link field '{}'",
@@ -2319,14 +2384,9 @@ impl GroupChannel {
         // changed fields, so an unmarked, unwritable member must not
         // reject a partial PUT to an unrelated marked one.
         //
-        // The grant per member also carries the matched rule's
-        // TRAPWRITE flag (`WriteGrant::rule_was_trap`), the single
-        // source the member write below uses to gate `asTrapWrite`
-        // put-logging — pvxs builds one `SecurityLogger` per group
-        // field (groupsource.cpp:594-602). Resolve it once here and key
-        // it by the member's own field name — unique per member, unlike
-        // the backing channel, which two members may share — so the write
-        // phase emits without re-deriving the trap flag.
+        // The grant is the one the prep pass resolved for the member's trap,
+        // keyed by the member's own field name — unique per member, unlike
+        // the backing channel, which two members may share.
         //
         // Which members get the check is the classifier's call, not a second
         // hand-rolled predicate: C runs `doFieldPreProcessing` inside
@@ -2336,7 +2396,6 @@ impl GroupChannel {
         // `dbPutField`, so gating it on write access is a category error). A
         // proc member's DISP prep gate (`doPreProcessing`) still ran in the
         // precondition pass above.
-        let mut member_grants: HashMap<String, super::provider::WriteGrant> = HashMap::new();
         for &(m, action, _) in &ordered {
             let acf_checked = match action {
                 MemberPutAction::Write => true,
@@ -2348,7 +2407,10 @@ impl GroupChannel {
             }
             // The PEELED name: ACF matches a record's ASG, and a
             // `REC.VAL{"dbnd":…}` string names no record.
-            let grant = self.access.write_grant(&m.pv_name).await;
+            let grant = match grants.get(m.def.field_name.as_str()) {
+                Some(&grant) => grant,
+                None => self.access.write_grant(&m.pv_name).await,
+            };
             if !grant.allowed {
                 return Err(super::put_status::put_not_permitted(&format!(
                     "group {} PUT: member '{}' field '{}' write denied for \
@@ -2360,7 +2422,6 @@ impl GroupChannel {
                     self.access.creds.host
                 )));
             }
-            member_grants.insert(m.def.field_name.clone(), grant);
         }
 
         // track whether any member write/proc actually fired so a
@@ -2396,7 +2457,7 @@ impl GroupChannel {
             // actual writes in order. A member that only post-processes
             // (`proc` trigger, or a changing member with no writable leaf)
             // carries no value. Synchronous: `convert_member_value` and its
-            // callees (`member_is_char_array`, `member_dbf_type`) do not
+            // callees (`member_addr`, `member_dbf_type`) do not
             // await anything, so this whole phase runs, and can fail,
             // before any member-record gate is even requested.
             // A written member carries its record's index in the group's
@@ -2404,7 +2465,7 @@ impl GroupChannel {
             let mut writes: Vec<(
                 &MemberChannel,
                 MemberPutAction,
-                Option<(usize, epics_base_rs::types::EpicsValue)>,
+                Option<(usize, MemberWrite<'_>)>,
             )> = Vec::new();
 
             for &(member, action, slot) in &ordered {
@@ -2426,11 +2487,8 @@ impl GroupChannel {
                         // in the pre-write conversion phase, before any member
                         // record is touched — nothing has been applied yet, so
                         // the all-or-nothing guarantee holds.
-                        let pv_field = value
-                            .field(member.path())
-                            .expect("classifier returned Write only for a supplied field");
                         let slot = slot.expect("a written member has a channel");
-                        match self.convert_member_value(member, &pv_field) {
+                        match converted.remove(member.def.field_name.as_str()) {
                             Some(v) => Some((slot, v)),
                             None => {
                                 return Err(BridgeError::PutRejected(format!(
@@ -2486,29 +2544,28 @@ impl GroupChannel {
                                 // straight to `doPostProcessing` (groupsource.cpp:568),
                                 // which decides whether the record actually processes.
                                 // The gate lives in one owner — never inline here.
-                                self.post_process_member_already_locked(member, opts.process)?;
+                                let done =
+                                    self.post_process_member_already_locked(member, opts.process);
+                                traps.settle(member, &done);
+                                done?;
                             }
                             MemberPutAction::Write => {
                                 // `_already_locked` — this atomic PUT owns every
-                                // member-record gate via `lock_records`. The member's
-                                // trap grant (resolved in the per-member ACF pass)
-                                // gates `asTrapWrite` emission for this write.
+                                // member-record gate via `lock_records`.
                                 let (slot, epics_val) = val
                                     .expect("classifier returned Write, so a value was converted");
                                 let record = puts.record(slot).expect(
                                     "slot indexes the group's record_locks, the locked set",
                                 );
-                                self.apply_member_value_already_locked(
+                                let done = self.apply_member_value_already_locked(
                                     record,
                                     member,
                                     epics_val,
                                     opts.process,
-                                    member_grants
-                                        .get(member.def.field_name.as_str())
-                                        .copied()
-                                        .unwrap_or_default(),
                                     puts,
-                                )?;
+                                );
+                                traps.settle(member, &done);
+                                done?;
                             }
                             MemberPutAction::Skip => continue,
                         }
@@ -2539,16 +2596,11 @@ impl GroupChannel {
                         // member always processes". The non-atomic path holds no
                         // member gate, so the owner takes the gate-acquiring
                         // entry.
-                        self.post_process_member(member, opts.process).await?;
+                        let done = self.post_process_member(member, opts.process).await;
+                        traps.settle(member, &done);
+                        done?;
                     }
                     MemberPutAction::Write => {
-                        // Nested-aware lookup (matches read-side
-                        // set_nested_field); the classifier proved the field is
-                        // present.
-                        let pv_field = value
-                            .field(member.path())
-                            .expect("classifier returned Write only for a supplied field");
-
                         // The field WAS supplied by the client; failing to
                         // convert it is a conversion error, not a no-op. pvxs's
                         // `IOCSource::put` throws on an unsupported conversion
@@ -2556,7 +2608,7 @@ impl GroupChannel {
                         // that into a remote error (groupsource.cpp:666),
                         // distinct from the "No fields changed" reply (:658)
                         // which fires only when nothing putable was marked.
-                        let epics_val = match self.convert_member_value(member, &pv_field) {
+                        let epics_val = match converted.remove(member.def.field_name.as_str()) {
                             Some(v) => v,
                             None => {
                                 return Err(BridgeError::PutRejected(format!(
@@ -2573,11 +2625,7 @@ impl GroupChannel {
                         // groupsource.cpp:640-649) around the same
                         // `putGroupField` the atomic loop runs, so the write
                         // and its post-processing share one hold here too.
-                        let grant = member_grants
-                            .get(member.def.field_name.as_str())
-                            .copied()
-                            .unwrap_or_default();
-                        self.db.put_many_locked_with(
+                        let done = self.db.put_many_locked_with(
                             self.def
                                 .record_locks
                                 .one(slot.expect("a written member has a channel")),
@@ -2590,11 +2638,12 @@ impl GroupChannel {
                                     member,
                                     epics_val,
                                     opts.process,
-                                    grant,
                                     puts,
                                 )
                             },
-                        )?;
+                        );
+                        traps.settle(member, &done);
+                        done?;
                     }
                 }
                 did_something = true;
@@ -2613,6 +2662,42 @@ impl GroupChannel {
         }
 
         Ok(())
+    }
+}
+
+/// A member's converted put: the field it names and the value it writes.
+struct MemberWrite<'m> {
+    field: &'m str,
+    value: epics_base_rs::types::EpicsValue,
+}
+
+/// pvxs's `securityLoggers` (groupsource.cpp:594-602): each member's
+/// BeforeWrite before the lock and every write, its AfterWrite when this
+/// drops, after every put and the unlock, in put order, an error's
+/// unwinding included.
+struct MemberTraps(Vec<MemberTrap>);
+
+struct MemberTrap {
+    field: String,
+    guard: epics_base_rs::server::access_security::TrapWriteGuard,
+    /// The member's own put, once made; a member never reached closes as
+    /// cancelled.
+    status: Option<&'static str>,
+}
+
+impl MemberTraps {
+    fn settle<T>(&mut self, member: &MemberChannel, result: &BridgeResult<T>) {
+        if let Some(trap) = self.0.iter_mut().find(|t| t.field == member.def.field_name) {
+            trap.status = Some(if result.is_ok() { "ok" } else { "fail" });
+        }
+    }
+}
+
+impl Drop for MemberTrap {
+    fn drop(&mut self) {
+        if let Some(status) = self.status {
+            self.guard.complete(status);
+        }
     }
 }
 
@@ -7477,7 +7562,7 @@ record(calcout, "T") { field(ODLY, "0.5") field(CALC, "1") }
         let group = GroupChannel::new(db, def);
         for m in group.def.channels.iter() {
             assert_eq!(
-                group.member_dbf_type(m),
+                GroupChannel::member_dbf_type(m, group.member_addr(m).as_ref()),
                 DbFieldType::String,
                 "{:?}",
                 m.names()

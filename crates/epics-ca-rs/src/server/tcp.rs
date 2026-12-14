@@ -949,6 +949,8 @@ struct ChannelEntry {
     /// which C `cvt_dbaddr` presents as a scalar `DBF_STRING`. `Plain`
     /// for every other channel.
     long_string_mode: LongStringMode,
+    /// `pciu->dbch` as a trapped put's listeners get it.
+    trap_channel: epics_base_rs::server::access_security::TrapWriteChannel,
     /// Final (post-filter) element count announced to the client at
     /// `CA_PROTO_CREATE_CHAN` — the port's `dbChannelFinalElements`
     /// equivalent. Every request's wire element count is clamped to this
@@ -3790,14 +3792,7 @@ pub(crate) async fn dispatch_message(
                 Some(peer),
             )
             .await;
-            let epics_base_rs::server::database::channel_io::DbAccessChannel {
-                target,
-                filter_suffix,
-                native_type: dbr_type,
-                final_element_count: element_count,
-                field_element_count,
-                long_string_mode,
-            } = match created {
+            let created = match created {
                 Ok(channel) => channel,
                 Err(refusal) => {
                     let reason = match refusal {
@@ -3812,6 +3807,18 @@ pub(crate) async fn dispatch_message(
                     return Ok(Dispatched::Done);
                 }
             };
+            let trap_channel =
+                epics_base_rs::server::access_security::TrapWriteChannel::of_db_channel(
+                    db, &created,
+                );
+            let epics_base_rs::server::database::channel_io::DbAccessChannel {
+                target,
+                filter_suffix,
+                native_type: dbr_type,
+                final_element_count: element_count,
+                field_element_count,
+                long_string_mode,
+            } = created;
 
             // DoS guard: refuse new channels once an opt-in per-client
             // cap is hit, where C's `casCreateChannel` fails: after
@@ -3909,6 +3916,7 @@ pub(crate) async fn dispatch_message(
                     filter_suffix: filter_suffix.clone(),
                     put_notify_slot: PutNotifySlot::default(),
                     long_string_mode,
+                    trap_channel,
                     // The post-filter capacity computed above and
                     // announced in the CREATE_CHAN reply — the ceiling
                     // a later request's element count is clamped to.
@@ -5242,13 +5250,12 @@ async fn write_admitted(
     // function) without a deeper refactor.
     let mut trap_guard = trap_listeners_active.then(|| {
         let id = state.identity();
+        let entry = state.channels.get(&sid);
         epics_base_rs::server::access_security::TrapWriteGuard::begin(
             epics_base_rs::server::access_security::TrapWriteFields {
-                pv_name: state
-                    .channels
-                    .get(&sid)
-                    .map(|e| e.target.audit_name())
-                    .unwrap_or_default(),
+                // C passes `pciu->dbch`, whose name is the one the client
+                // opened (`dbChannel.c:467-472`).
+                pv_name: entry.map(|e| e.pv_name.to_vec()).unwrap_or_default(),
                 user: id.username.clone(),
                 host: id.hostname.as_bytes().to_vec(),
                 peer: state.peer.clone(),
@@ -5265,6 +5272,7 @@ async fn write_admitted(
                 // the supersede / teardown tail so listeners can
                 // tell it from a clean completion.
                 cancel_status: "cancel".to_string(),
+                channel: entry.map(|e| e.trap_channel.clone()),
             },
         )
     });
@@ -10623,6 +10631,7 @@ mod put_notify_serialize_tests {
             event_id: next_trap_write_event_id(),
             rule_was_trap: true,
             cancel_status: "cancel".to_string(),
+            channel: None,
         });
         let (completion, settled) = PutNotifyCompletion::new(Some(guard));
         let slot = PutNotifySlot::default();

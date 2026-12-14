@@ -83,6 +83,7 @@ epics-ca-rs   = "0.38"  # just Channel Access
 | `ad-core-rs` | areaDetector core (NDArray, NDArrayPool, driver base) |
 | `ad-plugins-rs` | 26 NDPlugins (Stats, ROI, FFT, TIFF, JPEG, HDF5, NeXus, PVA, …) |
 | `std-rs` | std module (epid, throttle, timestamp) |
+| `caputlog-rs` | caPutLog R4.2 (trapped-put logging) |
 | `scaler-rs` | Scaler record (64-channel counter) |
 | `optics-rs` | Optics (table, monochromator, slit, filter, BPM) |
 | `mca-rs` | Multichannel analyzer record |

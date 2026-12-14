@@ -552,6 +552,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "caputlog-rs"
+version = "0.38.0"
+dependencies = [
+ "alloc-count",
+ "epics-base-rs",
+ "epics-libcom-rs",
+ "fact-budget",
+ "libc",
+ "own-process",
+]
+
+[[package]]
 name = "cast"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1376,6 +1388,7 @@ dependencies = [
  "ad-core-rs",
  "ad-plugins-rs",
  "asyn-rs",
+ "caputlog-rs",
  "epics-base-rs",
  "epics-bridge-rs",
  "epics-ca-rs",

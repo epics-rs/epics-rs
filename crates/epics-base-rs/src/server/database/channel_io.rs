@@ -41,7 +41,7 @@ impl ChannelTarget {
         }
     }
 
-    /// The name the audit log and the trap-write listeners record: `REC.FIELD`.
+    /// The name the audit log records: `REC.FIELD`.
     pub fn audit_name(&self) -> Vec<u8> {
         match self {
             ChannelTarget::SimplePv(pv) => pv.name.to_vec(),
@@ -75,7 +75,8 @@ impl ChannelTarget {
 pub enum LongStringMode {
     /// Ordinary field: deliver the value verbatim.
     Plain,
-    /// Client appended `$`: the field is delivered as C's `DBR_CHAR`
+    /// Client appended `$`, or pvxs re-viewed the channel without it
+    /// (`ioc/channel.cpp:56-73`): the field is delivered as C's `DBR_CHAR`
     /// address of it (`dbAccess.c:682-701`).
     DollarChar {
         /// The `DBR_CHAR` image the channel's post chain runs on, and the
@@ -357,6 +358,34 @@ pub fn record_field_snapshot_scan_locked(
 ) -> Option<crate::server::snapshot::Snapshot> {
     let _scan_lock = db.lock_instance(record);
     db.channel_snapshot_for_field(record, field, string_view)
+}
+
+/// The [`LongStringMode`] `dbChannelCreate` gives a channel on `rec`'s
+/// `field`, opened with `$` or not; `None` where it refuses the channel.
+pub fn record_channel_mode(
+    db: &PvDatabase,
+    rec: &Arc<RecordCell>,
+    field: &str,
+    string_view: bool,
+) -> Option<LongStringMode> {
+    record_channel_shape(db, rec, field, string_view, &FilterChain::new()).map(|(_, _, mode)| mode)
+}
+
+/// `dbGet` of the whole field through a channel addressed in `mode`, under
+/// the record's scan lock: a long-string field read without `$` is the one
+/// `DBF_STRING` `cvt_dbaddr` makes of it, as the CA delivery stage serves it.
+pub fn record_channel_read(
+    db: &PvDatabase,
+    rec: &Arc<RecordCell>,
+    field: &str,
+    mode: LongStringMode,
+) -> Option<crate::server::snapshot::Snapshot> {
+    let string_view = matches!(mode, LongStringMode::DollarChar { .. });
+    let mut snap = record_field_snapshot_scan_locked(db, rec, field, string_view)?;
+    if mode == LongStringMode::NativeString {
+        snap.value = crate::server::database::dbr_delivery::apply_native_long_string(snap.value);
+    }
+    Some(snap)
 }
 
 pub fn get_full_snapshot(

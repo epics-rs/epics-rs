@@ -363,6 +363,11 @@ impl HistogramRecord {
 
 #[record_impl]
 impl Record for HistogramRecord {
+    /// `histogramRecord.c:310-318`: NELM, for any field.
+    fn get_array_info(&self, _field: &str) -> Option<i64> {
+        Some(i64::from(self.nelm))
+    }
+
     crate::slot_map!(crate::server::record::dbd_generated::slots::histogram;
         fields:;
         custom: VAL, NELM, CSTA, CMD, ULIM, LLIM, WDTH, SGNL, SVL, MDEL, MCNT, SDEL, SIOL, SVAL,

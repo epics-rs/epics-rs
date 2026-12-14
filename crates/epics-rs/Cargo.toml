@@ -17,6 +17,7 @@ motor-rs = { workspace = true, optional = true }
 ad-core-rs = { workspace = true, optional = true }
 ad-plugins-rs = { workspace = true, optional = true }
 std-rs = { workspace = true, optional = true }
+caputlog-rs = { workspace = true, optional = true }
 scaler-rs = { workspace = true, optional = true }
 optics-rs = { workspace = true, optional = true }
 mca-rs = { workspace = true, optional = true }
@@ -35,10 +36,11 @@ calc = []
 autosave = []
 busy = []
 std = ["dep:std-rs"]
+caputlog = ["dep:caputlog-rs"]
 scaler = ["dep:scaler-rs"]
 optics = ["dep:optics-rs"]
 mca = ["dep:mca-rs"]
-full = ["ca", "pva", "bridge", "asyn", "motor", "ad", "ioc", "calc", "autosave", "busy", "std", "scaler", "optics", "mca"]
+full = ["ca", "pva", "bridge", "asyn", "motor", "ad", "ioc", "calc", "autosave", "busy", "std", "caputlog", "scaler", "optics", "mca"]
 
 [dev-dependencies]
 asyn-rs = { workspace = true }

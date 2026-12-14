@@ -505,7 +505,7 @@ async fn lsi_val_native_type_is_scalar_dbr_string_and_clips() {
     server
         .database()
         .put_pv(
-            "R3C2:LSI:VAL",
+            "R3C2:LSI:VAL.VAL$",
             EpicsValue::CharArray(long.as_bytes().into()),
         )
         .await

@@ -4579,6 +4579,17 @@ impl AsynRecord {
 
 #[record_impl(crate_path = "epics_base_rs")]
 impl Record for AsynRecord {
+    /// `asynRecord.c:966-982`: NOWT for BOUT, NORD for BINP, `ERR_SIZE` for
+    /// ERRS; any other field leaves the count unset.
+    fn get_array_info(&self, field: &str) -> Option<i64> {
+        match field {
+            "BOUT" => Some(i64::from(self.nowt)),
+            "BINP" => Some(i64::from(self.nord)),
+            "ERRS" => Some(ERR_SIZE as i64),
+            _ => None,
+        }
+    }
+
     fn record_type(&self) -> &'static str {
         "asyn"
     }

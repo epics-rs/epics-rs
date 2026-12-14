@@ -11,7 +11,7 @@
 //! the target's own selection for no reason.
 #![cfg(feature = "qsrv-core")]
 
-// RTEMS-EXEC-MODEL-ALLOW(39): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(44): checked - these run and pass in the exec-backend
 // suite.
 
 use std::sync::Arc;
@@ -1713,6 +1713,428 @@ async fn trapped_group_put_emits_per_member_astrapwrite() {
         assert_eq!(pairs[1].0, TrapWriteOp::AfterWrite);
         assert_eq!(pairs[1].2, Some("ok".to_string()));
     }
+}
+
+/// pvxs's member `SecurityLogger` gets the member's `dbChannel`, which
+/// `Channel(def.channel)` named as the `+channel` spells it
+/// (`ioc/groupsource.cpp:594-602`). Every member's is made before the lock
+/// and any write, and every one ends after all the puts and the unlock, so a
+/// put-logger reads each field before and after the whole group put, a
+/// member the put does not write included.
+#[tokio::test]
+async fn trapped_group_put_hands_the_listener_each_member_channel() {
+    use std::sync::Mutex;
+
+    use epics_base_rs::server::access_security::{
+        TrapWriteMessage, TrapWriteOp, register_trap_write_listener,
+    };
+    use epics_bridge_rs::qsrv::{AccessContext, AccessControl, ClientCreds, WriteGrant};
+
+    struct TrapAll;
+    #[async_trait::async_trait]
+    impl AccessControl for TrapAll {
+        async fn write_grant(&self, _channel: &[u8], _creds: &ClientCreds) -> WriteGrant {
+            WriteGrant {
+                allowed: true,
+                rule_was_trap: true,
+            }
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let _handle = register_trap_write_listener(Arc::new(move |msg: &TrapWriteMessage<'_>| {
+        if msg.pv_name.starts_with(b"TR:G") {
+            let read = msg.channel.and_then(|c| c.read()).map(|s| s.value);
+            sink.lock()
+                .unwrap()
+                .push((msg.op, msg.pv_name.to_vec(), read));
+        }
+    }));
+
+    for atomic in [true, false] {
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                r#"record(ao, "TR:GAO") {}
+                   record(stringout, "TR:GSO") { field(VAL, "old") }
+                   record(longout, "TR:GLO") { field(VAL, "3") }"#,
+                &std::collections::HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let json = format!(
+            r#"{{ "TEST:grpch": {{
+                "+atomic": {atomic},
+                "num": {{ "+channel": "TR:GAO", "+type": "plain", "+putorder": 0 }},
+                "txt": {{ "+channel": "TR:GSO.VAL$", "+type": "plain", "+putorder": 1 }},
+                "idle": {{ "+channel": "TR:GLO", "+type": "plain", "+putorder": 2 }}
+            }} }}"#
+        );
+        let provider = Arc::new(BridgeProvider::new(db.clone()));
+        provider.load_group_config(&json).expect("load");
+        let def = provider
+            .groups()
+            .get("TEST:grpch")
+            .cloned()
+            .expect("grp registered");
+        let ch = GroupChannel::new(db.clone(), def).with_access(AccessContext::with_identity(
+            Arc::new(TrapAll),
+            "op".into(),
+            "h1".into(),
+        ));
+        let mut put = PvStructure::new("epics:nt/NTGroup:1.0");
+        put.fields
+            .push(("num".into(), PvField::Scalar(ScalarValue::Double(7.5))));
+        put.fields.push((
+            "txt".into(),
+            PvField::Scalar(ScalarValue::String("new".into())),
+        ));
+        ch.put(&put).await.expect("trapped group put");
+
+        assert_eq!(
+            std::mem::take(&mut *seen.lock().unwrap()),
+            vec![
+                (
+                    TrapWriteOp::BeforeWrite,
+                    b"TR:GAO".to_vec(),
+                    Some(EpicsValue::Double(0.0))
+                ),
+                (
+                    TrapWriteOp::BeforeWrite,
+                    b"TR:GSO.VAL$".to_vec(),
+                    Some(EpicsValue::String("old".into()))
+                ),
+                (
+                    TrapWriteOp::BeforeWrite,
+                    b"TR:GLO".to_vec(),
+                    Some(EpicsValue::Long(3))
+                ),
+                (
+                    TrapWriteOp::AfterWrite,
+                    b"TR:GAO".to_vec(),
+                    Some(EpicsValue::Double(7.5))
+                ),
+                (
+                    TrapWriteOp::AfterWrite,
+                    b"TR:GSO.VAL$".to_vec(),
+                    Some(EpicsValue::String("new".into()))
+                ),
+                (
+                    TrapWriteOp::AfterWrite,
+                    b"TR:GLO".to_vec(),
+                    Some(EpicsValue::Long(3))
+                ),
+            ],
+            "atomic={atomic}"
+        );
+    }
+}
+
+/// pvxs's member `SecurityLogger` logs `dbChannelFinalFieldType` for every
+/// member (`ioc/securitylogger.h:46-58`), a member the put does not write
+/// included, in the numbering every other put-log producer uses.
+#[tokio::test]
+async fn trapped_group_put_logs_every_members_field_type() {
+    use std::sync::Mutex;
+
+    use epics_base_rs::server::access_security::{TrapWriteMessage, register_trap_write_listener};
+    use epics_base_rs::types::DbFieldType;
+    use epics_bridge_rs::qsrv::{AccessContext, AccessControl, ClientCreds, WriteGrant};
+
+    struct TrapAll;
+    #[async_trait::async_trait]
+    impl AccessControl for TrapAll {
+        async fn write_grant(&self, _channel: &[u8], _creds: &ClientCreds) -> WriteGrant {
+            WriteGrant {
+                allowed: true,
+                rule_was_trap: true,
+            }
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let _handle = register_trap_write_listener(Arc::new(move |msg: &TrapWriteMessage<'_>| {
+        if msg.pv_name.starts_with(b"TR:FT") {
+            sink.lock()
+                .unwrap()
+                .push((msg.pv_name.to_vec(), msg.dbr_type));
+        }
+    }));
+    let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+        .db_string(
+            r#"record(ao, "TR:FTAO") {}
+               record(ai, "TR:FTAI") {}"#,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let provider = Arc::new(BridgeProvider::new(db.clone()));
+    provider
+        .load_group_config(
+            r#"{ "TEST:grpft": {
+                "num": { "+channel": "TR:FTAO", "+type": "plain", "+putorder": 0 },
+                "idle": { "+channel": "TR:FTAI", "+type": "plain", "+putorder": 1 }
+            } }"#,
+        )
+        .expect("load");
+    let def = provider.groups().get("TEST:grpft").cloned().expect("grp");
+    let ch = GroupChannel::new(db.clone(), def).with_access(AccessContext::with_identity(
+        Arc::new(TrapAll),
+        "op".into(),
+        "h1".into(),
+    ));
+    let mut put = PvStructure::new("epics:nt/NTGroup:1.0");
+    put.fields
+        .push(("num".into(), PvField::Scalar(ScalarValue::Double(1.5))));
+    ch.put(&put).await.expect("trapped group put");
+
+    let double = DbFieldType::Double as u16;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (b"TR:FTAO".to_vec(), double),
+            (b"TR:FTAI".to_vec(), double),
+            (b"TR:FTAO".to_vec(), double),
+            (b"TR:FTAI".to_vec(), double),
+        ]
+    );
+}
+
+/// pvxs's prep pass opens each member's `SecurityLogger` right after that
+/// member's `doPreProcessing`, in put order (`ioc/groupsource.cpp:597-602`,
+/// `ioc/iocsource.cpp:370-379`): a disabled member refuses the put after the
+/// members before it opened their brackets, which close as the put unwinds.
+#[tokio::test]
+async fn a_disabled_group_member_refuses_the_put_after_the_brackets_before_it() {
+    use std::sync::Mutex;
+
+    use epics_base_rs::server::access_security::{
+        TrapWriteMessage, TrapWriteOp, register_trap_write_listener,
+    };
+    use epics_bridge_rs::qsrv::{AccessContext, AccessControl, ClientCreds, WriteGrant};
+
+    struct TrapAll;
+    #[async_trait::async_trait]
+    impl AccessControl for TrapAll {
+        async fn write_grant(&self, _channel: &[u8], _creds: &ClientCreds) -> WriteGrant {
+            WriteGrant {
+                allowed: true,
+                rule_was_trap: true,
+            }
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let _handle = register_trap_write_listener(Arc::new(move |msg: &TrapWriteMessage<'_>| {
+        if msg.pv_name.starts_with(b"TR:DP") {
+            sink.lock().unwrap().push((
+                msg.op,
+                msg.pv_name.to_vec(),
+                msg.status.map(str::to_owned),
+            ));
+        }
+    }));
+    let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+        .db_string(
+            r#"record(ao, "TR:DPA") {}
+               record(ao, "TR:DPB") { field(DISP, "1") }"#,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let provider = Arc::new(BridgeProvider::new(db.clone()));
+    provider
+        .load_group_config(
+            r#"{ "TEST:grpdp": {
+                "b": { "+channel": "TR:DPB", "+type": "plain", "+putorder": 1 },
+                "a": { "+channel": "TR:DPA", "+type": "plain", "+putorder": 0 }
+            } }"#,
+        )
+        .expect("load");
+    let def = provider.groups().get("TEST:grpdp").cloned().expect("grp");
+    let ch = GroupChannel::new(db.clone(), def).with_access(AccessContext::with_identity(
+        Arc::new(TrapAll),
+        "op".into(),
+        "h1".into(),
+    ));
+    let mut put = PvStructure::new("epics:nt/NTGroup:1.0");
+    put.fields
+        .push(("a".into(), PvField::Scalar(ScalarValue::Double(1.5))));
+    let refused = ch
+        .put(&put)
+        .await
+        .expect_err("a disabled member refuses the put");
+    assert!(refused.to_string().contains("Disabled"), "{refused}");
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (TrapWriteOp::BeforeWrite, b"TR:DPA".to_vec(), None),
+            (
+                TrapWriteOp::AfterWrite,
+                b"TR:DPA".to_vec(),
+                Some("cancel".to_owned())
+            ),
+        ]
+    );
+}
+
+/// With no put-log listener there is no trap to open, so a group put asks
+/// for no member's grant beyond the ones its write checks need.
+#[tokio::test]
+async fn an_unlogged_group_put_resolves_only_the_grants_it_checks() {
+    use std::sync::Mutex;
+
+    use epics_bridge_rs::qsrv::{AccessContext, AccessControl, ClientCreds, WriteGrant};
+
+    struct Counting(Arc<Mutex<Vec<Vec<u8>>>>);
+    #[async_trait::async_trait]
+    impl AccessControl for Counting {
+        async fn write_grant(&self, channel: &[u8], _creds: &ClientCreds) -> WriteGrant {
+            self.0.lock().unwrap().push(channel.to_vec());
+            WriteGrant {
+                allowed: true,
+                rule_was_trap: true,
+            }
+        }
+    }
+
+    let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+        .db_string(
+            r#"record(ao, "TR:AGA") {}
+               record(ao, "TR:AGB") {}"#,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let provider = Arc::new(BridgeProvider::new(db.clone()));
+    provider
+        .load_group_config(
+            r#"{ "TEST:grpag": {
+                "a": { "+channel": "TR:AGA", "+type": "plain", "+putorder": 0 },
+                "b": { "+channel": "TR:AGB", "+type": "plain", "+putorder": 1 }
+            } }"#,
+        )
+        .expect("load");
+    let def = provider.groups().get("TEST:grpag").cloned().expect("grp");
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let ch = GroupChannel::new(db.clone(), def).with_access(AccessContext::with_identity(
+        Arc::new(Counting(asked.clone())),
+        "op".into(),
+        "h1".into(),
+    ));
+    let mut put = PvStructure::new("epics:nt/NTGroup:1.0");
+    put.fields
+        .push(("a".into(), PvField::Scalar(ScalarValue::Double(1.5))));
+    ch.put(&put).await.expect("group put");
+
+    assert_eq!(*asked.lock().unwrap(), vec![b"TR:AGA".to_vec()]);
+}
+
+/// A group member on a long string, its `+channel` without `$`, is the
+/// channel pvxs re-views as `DBF_CHAR[SIZV]` (`ioc/channel.cpp:58-65`), and
+/// the member's `SecurityLogger` hands the listeners that channel. The put
+/// goes through that channel as `putLongString`; one at SIZV 41 is not
+/// re-viewed and takes `putScalar`'s 39-char `DBR_STRING`
+/// (`iocsource.cpp:502-508`).
+#[tokio::test]
+async fn trapped_group_put_on_a_long_string_member_hands_its_char_address() {
+    use std::sync::Mutex;
+
+    use epics_base_rs::server::access_security::{
+        TrapWriteMessage, TrapWriteOp, register_trap_write_listener,
+    };
+    use epics_bridge_rs::qsrv::{AccessContext, AccessControl, ClientCreds, WriteGrant};
+
+    struct TrapAll;
+    #[async_trait::async_trait]
+    impl AccessControl for TrapAll {
+        async fn write_grant(&self, _channel: &[u8], _creds: &ClientCreds) -> WriteGrant {
+            WriteGrant {
+                allowed: true,
+                rule_was_trap: true,
+            }
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let _handle = register_trap_write_listener(Arc::new(move |msg: &TrapWriteMessage<'_>| {
+        if msg.pv_name == b"TR:GLS" {
+            let addr = msg
+                .channel
+                .and_then(|c| c.dbaddr())
+                .map(|a| (a.field_type, a.no_elements, a.char_view));
+            sink.lock().unwrap().push((msg.op, addr));
+        }
+    }));
+    let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+        .db_string(
+            r#"record(lso, "TR:GLS") { field(SIZV, "64") }
+               record(lso, "TR:GSS") { field(SIZV, "41") }"#,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let provider = Arc::new(BridgeProvider::new(db.clone()));
+    provider
+        .load_group_config(
+            r#"{ "TEST:grpls2": {
+                "txt": { "+channel": "TR:GLS", "+type": "plain", "+putorder": 0 },
+                "short": { "+channel": "TR:GSS", "+type": "plain", "+putorder": 1 }
+            } }"#,
+        )
+        .expect("load");
+    let def = provider
+        .groups()
+        .get("TEST:grpls2")
+        .cloned()
+        .expect("grp registered");
+    let ch = GroupChannel::new(db.clone(), def).with_access(AccessContext::with_identity(
+        Arc::new(TrapAll),
+        "op".into(),
+        "h1".into(),
+    ));
+    let mut put = PvStructure::new("epics:nt/NTGroup:1.0");
+    put.fields.push((
+        "txt".into(),
+        PvField::Scalar(ScalarValue::String("x".repeat(50).into())),
+    ));
+    put.fields.push((
+        "short".into(),
+        PvField::Scalar(ScalarValue::String("y".repeat(50).into())),
+    ));
+    ch.put(&put).await.expect("trapped group put");
+    let text = |pv: &str| match db.get_pv(pv).unwrap() {
+        EpicsValue::CharArray(b) => {
+            String::from_utf8(b.split(|&c| c == 0).next().unwrap().to_vec()).unwrap()
+        }
+        other => panic!("{pv}: {other:?}"),
+    };
+    assert_eq!(
+        (text("TR:GLS"), text("TR:GSS")),
+        ("x".repeat(50), "y".repeat(39))
+    );
+    let chars = Some((epics_base_rs::types::DbfCode::Char, 64, true));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (TrapWriteOp::BeforeWrite, chars),
+            (TrapWriteOp::AfterWrite, chars)
+        ]
+    );
 }
 
 /// R17-31 (group surface): the long-string NT choice is made by the shared

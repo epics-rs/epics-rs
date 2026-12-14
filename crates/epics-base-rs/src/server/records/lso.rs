@@ -258,6 +258,16 @@ impl LsoRecord {
 
 #[record_impl]
 impl Record for LsoRecord {
+    /// `lsoRecord.c:190-204`: LEN for VAL, OLEN for OVAL; any other field
+    /// returns -1 with the count unset.
+    fn get_array_info(&self, field: &str) -> Option<i64> {
+        match field {
+            "VAL" => Some(i64::from(self.val.len())),
+            "OVAL" => Some(i64::from(self.oval.len())),
+            _ => None,
+        }
+    }
+
     // LEN/OLEN are VAL's and OVAL's lengths, not members.
     crate::slot_map!(crate::server::record::dbd_generated::slots::lso;
         fields:

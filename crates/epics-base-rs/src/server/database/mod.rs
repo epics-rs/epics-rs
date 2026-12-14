@@ -36,7 +36,8 @@ pub use ca_client::{
 pub use ca_link::CA_LINK_EVENT_MASK;
 pub use ca_link_core::{CaLinkGet, LinkEventStore, LinkStamp};
 pub use field_io::{
-    HeldPuts, HeldRecord, LockedRecord, ProcessMode, PutSplit, RestoreTarget, UnheldLinkPut,
+    ClientPutStarted, HeldPuts, HeldRecord, LockedRecord, ProcessMode, PutSplit, RestoreTarget,
+    UnheldLinkPut,
 };
 pub(crate) use field_io::{
     PutSrc, db_access_debug_putf, render_for_string_target, set_db_access_debug_putf,

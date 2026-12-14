@@ -891,6 +891,12 @@ impl WaveformRecord {
 }
 
 impl Record for WaveformRecord {
+    /// `waveformRecord.c:191-200`, `aaiRecord.c:222-230`, `aaoRecord.c:226-234`
+    /// (NORD) and `subArrayRecord.c:176-188` (0 while UDF), for any field.
+    fn get_array_info(&self, _field: &str) -> Option<i64> {
+        Some(self.served_element_count() as i64)
+    }
+
     fn acts_before_process(&self) -> bool {
         false
     }

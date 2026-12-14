@@ -1331,6 +1331,13 @@ pub(crate) fn with_sscan(
 }
 
 impl Record for SscanRecord {
+    /// `sscanRecord.c:1896-1997`: MPTS for a detector array, for any other
+    /// field outside P1PA..P4PA, and for those too through the positioner
+    /// array branch: for every field.
+    fn get_array_info(&self, _field: &str) -> Option<i64> {
+        Some(i64::from(self.mpts))
+    }
+
     fn record_type(&self) -> &'static str {
         "sscan"
     }

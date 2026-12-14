@@ -199,6 +199,14 @@ pub(crate) fn dbr_string_precision(written: Option<i16>) -> u16 {
     written.map_or(6, |p| p as u16)
 }
 
+/// [`crate::server::snapshot::Snapshot::dbr_string_head`].
+pub(crate) fn dbr_string_head(
+    snapshot: &crate::server::snapshot::Snapshot,
+    n: usize,
+) -> CaResult<EpicsValue> {
+    convert_value_to_dbr_string(&snapshot.value.head(n), snapshot).map(cap_dbr_strings)
+}
+
 /// C `dbGet` of a channel's value as `target`: the `DBR_STRING` column
 /// through the field's own string source and precision, as the wire encode
 /// renders it, cut as `getStringString` copies; any other column the plain

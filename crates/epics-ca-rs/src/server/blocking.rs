@@ -6094,7 +6094,7 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = events.clone();
         let _handle = register_trap_write_listener(Arc::new(move |msg| {
-            if msg.pv_name == b"BLK:TRAPREF.VAL" {
+            if msg.pv_name == b"BLK:TRAPREF" {
                 sink.lock().unwrap().push((
                     msg.op,
                     msg.status.map(str::to_owned),
@@ -6170,6 +6170,175 @@ mod tests {
             ],
             "every refused put is bracketed, and the log carries the type the \
              client sent plus whatever value the buffer held"
+        );
+    }
+
+    /// rsrv's `dbChannel_create` leaves a long string opened without `$` the
+    /// scalar `DBF_STRING` `cvt_dbaddr` makes it (lsoRecord.c:183-185), and
+    /// hands the listeners that channel: pvxs's char re-view is not CA's.
+    #[test]
+    fn the_put_log_reads_a_long_string_as_rsrv_addressed_it() {
+        use epics_base_rs::server::access_security::{TrapWriteOp, register_trap_write_listener};
+        use epics_base_rs::types::{DbfCode, EpicsValue};
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let _handle = register_trap_write_listener(Arc::new(move |msg| {
+            if msg.pv_name == b"BLK:TRAPLS" {
+                let addr = msg
+                    .channel
+                    .and_then(|c| c.dbaddr())
+                    .map(|a| (a.field_type, a.no_elements, a.char_view));
+                let read = msg.channel.and_then(|c| c.read()).map(|s| s.value);
+                sink.lock().unwrap().push((msg.op, addr, read));
+            }
+        }));
+
+        let db = Arc::new(PvDatabase::new());
+        let mut lso = epics_base_rs::server::records::lso::LsoRecord::new("");
+        lso.sizv = 64;
+        block_on_sync(db.add_record("BLK:TRAPLS", Box::new(lso)))
+            .expect("no runtime on test thread")
+            .expect("add_record");
+        block_on_sync(db.put_record_field_from_ca_no_notify(
+            "BLK:TRAPLS",
+            "VAL",
+            EpicsValue::String("old".into()),
+        ))
+        .expect("no runtime on test thread")
+        .expect("put");
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
+        let addr = server.local_addr().unwrap();
+        let srv = server.clone();
+        let accept = thread::spawn(move || srv.serve());
+
+        let (mut c, sid) = connected_client(addr, "BLK:TRAPLS");
+        let mut body = b"new".to_vec();
+        body.resize(40, 0);
+        let mut h = CaHeader::new(CA_PROTO_WRITE_NOTIFY);
+        h.data_type = epics_base_rs::types::DBR_STRING;
+        h.cid = sid;
+        h.available = 1;
+        h.set_payload_size(body.len(), 1, CA_MINOR_VERSION)
+            .expect("modern peer");
+        let mut f = h.to_bytes().to_vec();
+        f.extend_from_slice(&body);
+        c.write_all(&f).unwrap();
+        read_until_cmmd(&mut c, CA_PROTO_WRITE_NOTIFY);
+        drop(c);
+
+        server.shutdown();
+        accept.join().unwrap().unwrap();
+
+        let string = Some((DbfCode::String, 1, false));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                (
+                    TrapWriteOp::BeforeWrite,
+                    string,
+                    Some(EpicsValue::String("old".into()))
+                ),
+                (
+                    TrapWriteOp::AfterWrite,
+                    string,
+                    Some(EpicsValue::String("new".into()))
+                ),
+            ]
+        );
+    }
+
+    /// rsrv hands the listeners `pciu->dbch` (`camessage.c:1795-1800`): the
+    /// channel named as the client opened it, `$` included, through which a
+    /// put-logger reads the field before the put and again after it.
+    #[test]
+    fn the_put_log_reads_the_channel_named_as_opened() {
+        use epics_base_rs::server::access_security::{TrapWriteOp, register_trap_write_listener};
+        use epics_base_rs::types::EpicsValue;
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let _handle = register_trap_write_listener(Arc::new(move |msg| {
+            if msg.pv_name.starts_with(b"BLK:TRAPCH") {
+                let read = msg.channel.and_then(|c| c.read()).map(|s| s.value);
+                sink.lock()
+                    .unwrap()
+                    .push((msg.op, msg.pv_name.to_vec(), read));
+            }
+        }));
+
+        let db = seed_ao_db("BLK:TRAPCH");
+        block_on_sync(db.add_record(
+            "BLK:TRAPCHSO",
+            Box::new(epics_base_rs::server::records::stringout::StringoutRecord::new("old")),
+        ))
+        .expect("no runtime on test thread")
+        .expect("add_record");
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
+        let addr = server.local_addr().unwrap();
+        let srv = server.clone();
+        let accept = thread::spawn(move || srv.serve());
+
+        let notify = |sid: u32, ioid: u32, dbr_type: u16, count: u32, body: &[u8]| {
+            let mut padded = body.to_vec();
+            padded.resize(body.len().div_ceil(8) * 8, 0);
+            let mut h = CaHeader::new(CA_PROTO_WRITE_NOTIFY);
+            h.data_type = dbr_type;
+            h.cid = sid;
+            h.available = ioid;
+            h.set_payload_size(padded.len(), count, CA_MINOR_VERSION)
+                .expect("modern peer");
+            let mut f = h.to_bytes().to_vec();
+            f.extend_from_slice(&padded);
+            f
+        };
+
+        let (mut c, sid) = connected_client(addr, "BLK:TRAPCH");
+        c.write_all(&notify(
+            sid,
+            1,
+            epics_base_rs::types::DBR_DOUBLE,
+            1,
+            &7.5f64.to_be_bytes(),
+        ))
+        .unwrap();
+        read_until_cmmd(&mut c, CA_PROTO_WRITE_NOTIFY);
+        drop(c);
+
+        let (mut c, sid) = connected_client(addr, "BLK:TRAPCHSO.VAL$");
+        c.write_all(&notify(sid, 2, epics_base_rs::types::DBR_CHAR, 4, b"new\0"))
+            .unwrap();
+        read_until_cmmd(&mut c, CA_PROTO_WRITE_NOTIFY);
+        drop(c);
+
+        server.shutdown();
+        accept.join().unwrap().unwrap();
+
+        let got = events.lock().unwrap().clone();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    TrapWriteOp::BeforeWrite,
+                    b"BLK:TRAPCH".to_vec(),
+                    Some(EpicsValue::Double(0.0))
+                ),
+                (
+                    TrapWriteOp::AfterWrite,
+                    b"BLK:TRAPCH".to_vec(),
+                    Some(EpicsValue::Double(7.5))
+                ),
+                (
+                    TrapWriteOp::BeforeWrite,
+                    b"BLK:TRAPCHSO.VAL$".to_vec(),
+                    Some(EpicsValue::String("old".into()))
+                ),
+                (
+                    TrapWriteOp::AfterWrite,
+                    b"BLK:TRAPCHSO.VAL$".to_vec(),
+                    Some(EpicsValue::String("new".into()))
+                ),
+            ]
         );
     }
 

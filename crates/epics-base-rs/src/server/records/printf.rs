@@ -825,6 +825,11 @@ impl PrintfRecord {
 
 #[record_impl]
 impl Record for PrintfRecord {
+    /// `printfRecord.c:428-435`: LEN, for any field.
+    fn get_array_info(&self, _field: &str) -> Option<i64> {
+        Some(i64::from(self.val.len()))
+    }
+
     // FMT recompiles on put and LEN is VAL's length, so neither maps.
     crate::slot_map!(crate::server::record::dbd_generated::slots::printf;
         fields:

@@ -727,6 +727,14 @@ pub(crate) fn long_string_put_image(s: &PvString) -> EpicsValue {
     EpicsValue::CharArray(bytes.into())
 }
 
+/// pvxs `putScalar`'s `DBR_STRING` buffer: `strncpy` of
+/// `MAX_STRING_SIZE - 1` (`iocsource.cpp:502-508`) before the `dbPut`,
+/// whose own bound is the field's size.
+pub(crate) fn put_scalar_string(s: &PvString) -> EpicsValue {
+    let bytes = s.as_bytes();
+    EpicsValue::String(PvString::from_bytes(&bytes[..bytes.len().min(39)]))
+}
+
 // ---------------------------------------------------------------------------
 // Scalar-type classification
 // ---------------------------------------------------------------------------

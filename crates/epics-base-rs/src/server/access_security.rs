@@ -2160,7 +2160,9 @@ pub enum TrapWriteOp {
 #[derive(Debug, Clone, Copy)]
 pub struct TrapWriteMessage<'a> {
     pub op: TrapWriteOp,
-    /// C `asTrapWriteMessage::serverSpecific` channel name: bytes, never decoded.
+    /// C `asTrapWriteMessage::serverSpecific` channel name — `dbChannelName`,
+    /// the name exactly as the client opened the channel (`dbChannel.c:467-472`),
+    /// `$` and `{filter}` suffix included: bytes, never decoded.
     pub pv_name: &'a [u8],
     /// C `asTrapWriteMessage::userid`: the client's bytes, never decoded.
     pub user: &'a [u8],
@@ -2193,6 +2195,164 @@ pub struct TrapWriteMessage<'a> {
     /// skip events with this `false` (mirrors C `pclient->trapMask`
     /// gate inside `asTrapWriteWithData`).
     pub rule_was_trap: bool,
+    /// C `asTrapWriteMessage::serverSpecific` itself: the channel the write
+    /// goes through. `None` from a producer that writes no database channel.
+    pub channel: Option<&'a TrapWriteChannel>,
+}
+
+/// The database channel a trapped write goes through — what rsrv
+/// (`camessage.c:799-802`) and pvxs (`securitylogger.h:46-58`) pass as
+/// `serverSpecific`, and what caPutLog reads with `dbGetField` before and
+/// after the write (`caPutLogAs.c:116-148`). Each server makes it from its
+/// own channel, so its address is the one that server opened.
+#[derive(Clone)]
+pub struct TrapWriteChannel(std::sync::Arc<dyn ChannelParts>);
+
+/// Behind a trait object, so a future that holds a trap guard is `Send`
+/// without the compiler walking the database's whole type from it, which
+/// overflows its recursion limit under a CA client's dispatch.
+trait ChannelParts: Send + Sync {
+    fn db(&self) -> &crate::server::database::PvDatabase;
+    fn target(&self) -> &crate::server::database::channel_io::ChannelTarget;
+    fn long_string_mode(&self) -> crate::server::database::channel_io::LongStringMode;
+}
+
+struct Parts {
+    db: crate::server::database::PvDatabase,
+    target: crate::server::database::channel_io::ChannelTarget,
+    long_string_mode: crate::server::database::channel_io::LongStringMode,
+}
+
+impl ChannelParts for Parts {
+    fn db(&self) -> &crate::server::database::PvDatabase {
+        &self.db
+    }
+
+    fn target(&self) -> &crate::server::database::channel_io::ChannelTarget {
+        &self.target
+    }
+
+    fn long_string_mode(&self) -> crate::server::database::channel_io::LongStringMode {
+        self.long_string_mode
+    }
+}
+
+impl std::fmt::Debug for TrapWriteChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrapWriteChannel")
+            .field(
+                "target",
+                &String::from_utf8_lossy(&self.0.target().audit_name()),
+            )
+            .field("long_string_mode", &self.0.long_string_mode())
+            .finish_non_exhaustive()
+    }
+}
+
+impl TrapWriteChannel {
+    /// rsrv's `pciu->dbch`: the channel `dbChannel_create` opened.
+    pub fn of_db_channel(
+        db: &crate::server::database::PvDatabase,
+        channel: &crate::server::database::channel_io::DbAccessChannel,
+    ) -> Self {
+        Self(std::sync::Arc::new(Parts {
+            db: db.clone(),
+            target: channel.target.clone(),
+            long_string_mode: channel.long_string_mode,
+        }))
+    }
+
+    /// pvxs's put `dbChannel` on `record`'s `field`, opened with `$` or not:
+    /// without it, a link or a string wider than `MAX_STRING_SIZE + 1` is
+    /// re-viewed as the char array `$` gives (`ioc/channel.cpp:56-73`).
+    /// `None` where the channel does not open.
+    pub fn of_pvxs_channel(
+        db: crate::server::database::PvDatabase,
+        record: std::sync::Arc<crate::server::record::RecordCell>,
+        field: &str,
+        string_view: bool,
+    ) -> Option<Self> {
+        use crate::server::database::channel_io::{LongStringMode, record_channel_mode};
+        use crate::server::database::char_view::{ChannelAddr, DollarView};
+        use crate::server::database::filters::FilterChain;
+        let re_view = (!string_view)
+            .then(|| ChannelAddr::of(&db, &record, field))
+            .flatten()
+            .and_then(|addr| addr.re_view().copied());
+        let long_string_mode = match re_view {
+            Some(view) => LongStringMode::DollarChar {
+                view: DollarView::of_text_channel(
+                    Some(&view),
+                    view.no_elements(),
+                    &FilterChain::new(),
+                ),
+            },
+            None => record_channel_mode(&db, &record, field, string_view)?,
+        };
+        Some(Self(std::sync::Arc::new(Parts {
+            db,
+            target: crate::server::database::channel_io::ChannelTarget::RecordField {
+                record,
+                field: field.into(),
+            },
+            long_string_mode,
+        })))
+    }
+
+    pub fn db(&self) -> &crate::server::database::PvDatabase {
+        self.0.db()
+    }
+
+    pub fn target(&self) -> &crate::server::database::channel_io::ChannelTarget {
+        self.0.target()
+    }
+
+    /// Whether the channel's address is its field's characters: `$`, or
+    /// the plain channel pvxs re-views as them.
+    pub fn char_view(&self) -> bool {
+        use crate::server::database::channel_io::LongStringMode;
+        matches!(self.0.long_string_mode(), LongStringMode::DollarChar { .. })
+    }
+
+    /// `pchan->addr`: the record field's address as the channel holds it,
+    /// a char address where it reads the field's characters. `None` for a
+    /// PV no record holds, or a record gone since.
+    pub fn dbaddr(&self) -> Option<crate::server::database::DbAddr> {
+        use crate::server::database::channel_io::ChannelTarget;
+        let ChannelTarget::RecordField { record, field } = self.target() else {
+            return None;
+        };
+        let mut name = record.name().as_bytes().to_vec();
+        name.push(b'.');
+        name.extend_from_slice(field.as_bytes());
+        if self.char_view() {
+            name.push(b'$');
+        }
+        self.db().async_handle().name_to_dbaddr(&name, None)
+    }
+
+    /// The field as it stands, with its time stamp: `dbGetField` on the
+    /// channel's address, under the record's scan lock. That lock is
+    /// recursive, so a writer already holding it may call. `None` where the
+    /// channel has no synchronous read (a gateway PV whose read goes
+    /// upstream) or the field is gone.
+    pub fn read(&self) -> Option<crate::server::snapshot::Snapshot> {
+        use crate::server::database::channel_io::{
+            ChannelTarget, LongStringMode, record_channel_read,
+        };
+        match self.target() {
+            ChannelTarget::RecordField { record, field } => {
+                record_channel_read(self.db(), record, field, self.0.long_string_mode())
+            }
+            ChannelTarget::SimplePv(pv) => {
+                let mut snap = pv.read_snapshot_local()?;
+                if let LongStringMode::DollarChar { view } = self.0.long_string_mode() {
+                    snap.value = view.render(snap.value);
+                }
+                Some(snap)
+            }
+        }
+    }
 }
 
 /// monotonic id allocator for `TrapWriteMessage::event_id`.
@@ -2346,6 +2506,8 @@ pub struct TrapWriteFields {
     /// field lets listeners distinguish a cancelled tail from a clean
     /// completion.
     pub cancel_status: String,
+    /// [`TrapWriteMessage::channel`].
+    pub channel: Option<TrapWriteChannel>,
 }
 
 impl TrapWriteFields {
@@ -2362,6 +2524,7 @@ impl TrapWriteFields {
             event_id: self.event_id,
             status,
             rule_was_trap: self.rule_was_trap,
+            channel: self.channel.as_ref(),
         }
     }
 }
@@ -2460,6 +2623,10 @@ pub struct TrapWriteMeta<'a> {
     /// Final field DBF type of the channel (pvxs
     /// `dbChannelFinalFieldType`).
     pub dbr_type: u16,
+    /// Makes the [`TrapWriteChannel`] the write goes through. Called only
+    /// once the write is armed, so an unaudited put builds and clones nothing
+    /// for it.
+    pub channel: &'a (dyn Fn() -> Option<TrapWriteChannel> + Sync),
 }
 
 /// The C `asActive && trapMask` gate (`asLib.h:57-60`), as one function.
@@ -2510,10 +2677,35 @@ where
         return write(value).await;
     }
 
-    let mut guard = TrapWriteGuard::begin(trap_fields(&meta, &value));
+    let mut guard = TrapWriteGuard::begin(trap_fields(&meta, Some(&value)));
     let result = write(value).await;
     guard.complete(if result.is_ok() { "ok" } else { "fail" });
     result
+}
+
+/// [`put_with_trap`] for a put whose bracket closes once it has started:
+/// pvxs's `SecurityLogger` ends when `dbProcessNotify` returns, before a
+/// blocking put completes (`ioc/singlesource.cpp:354-368`). The caller
+/// awaits [`ClientPutStarted::settled`] after.
+///
+/// [`ClientPutStarted::settled`]: crate::server::database::ClientPutStarted::settled
+pub async fn start_with_trap<'a, F, Fut>(
+    rule_was_trap: bool,
+    meta: TrapWriteMeta<'_>,
+    value: crate::types::EpicsValue,
+    start: F,
+) -> crate::server::database::ClientPutStarted<'a>
+where
+    F: FnOnce(crate::types::EpicsValue) -> Fut,
+    Fut: std::future::Future<Output = crate::server::database::ClientPutStarted<'a>>,
+{
+    if !trap_write_armed(rule_was_trap) {
+        return start(value).await;
+    }
+    let mut guard = TrapWriteGuard::begin(trap_fields(&meta, Some(&value)));
+    let started = start(value).await;
+    guard.complete(if started.is_ok() { "ok" } else { "fail" });
+    started
 }
 
 /// [`put_with_trap`]'s synchronous twin, for a write already holding the
@@ -2535,24 +2727,53 @@ where
         return write(value);
     }
 
-    let mut guard = TrapWriteGuard::begin(trap_fields(&meta, &value));
+    let mut guard = TrapWriteGuard::begin(trap_fields(&meta, Some(&value)));
     let result = write(value);
     guard.complete(if result.is_ok() { "ok" } else { "fail" });
     result
 }
 
-fn trap_fields(meta: &TrapWriteMeta<'_>, value: &crate::types::EpicsValue) -> TrapWriteFields {
+/// The BeforeWrite of a write `meta` describes, and the guard owing its
+/// AfterWrite; `None` where the write is not audited. For a bracket opened
+/// apart from its write, as pvxs's group `SecurityLogger`s are
+/// (`ioc/groupsource.cpp:594-602`). `value` is what will be written, if
+/// known; without one the count is the channel's, as pvxs passes
+/// `dbChannelFinalElements`.
+pub fn trap_write_open(
+    rule_was_trap: bool,
+    meta: &TrapWriteMeta<'_>,
+    value: Option<&crate::types::EpicsValue>,
+) -> Option<TrapWriteGuard> {
+    trap_write_armed(rule_was_trap).then(|| TrapWriteGuard::begin(trap_fields(meta, value)))
+}
+
+fn trap_fields(
+    meta: &TrapWriteMeta<'_>,
+    value: Option<&crate::types::EpicsValue>,
+) -> TrapWriteFields {
+    let channel = (meta.channel)();
+    let (value_str, no_elements) = match value {
+        Some(value) => (value.display_truncated(64), value.count()),
+        None => (
+            String::new(),
+            channel
+                .as_ref()
+                .and_then(TrapWriteChannel::dbaddr)
+                .map_or(0, |a| a.no_elements),
+        ),
+    };
     TrapWriteFields {
         pv_name: meta.pv_name.to_vec(),
         user: meta.user.to_vec(),
         host: meta.host.as_bytes().to_vec(),
         peer: meta.peer.to_string(),
-        value_str: value.display_truncated(64),
+        value_str,
         dbr_type: meta.dbr_type,
-        no_elements: value.count(),
+        no_elements,
         event_id: next_trap_write_event_id(),
         rule_was_trap: true,
         cancel_status: "cancel".to_string(),
+        channel,
     }
 }
 
@@ -6041,6 +6262,7 @@ ASG(G) {
             event_id: next_trap_write_event_id(),
             rule_was_trap: true,
             cancel_status: "superseded".to_string(),
+            channel: None,
         }
     }
 
@@ -6101,12 +6323,37 @@ ASG(G) {
             host: "h",
             peer: "h:5064",
             dbr_type: 5,
+            channel: &|| None,
         };
         put_with_trap_blocking(true, meta, crate::types::EpicsValue::Long(1), |_| {
             Ok::<(), ()>(())
         })
         .unwrap();
         assert_eq!(*users.lock().unwrap(), vec![b"op\xff".to_vec(); 2]);
+    }
+
+    /// An unaudited put builds no [`TrapWriteChannel`]: the builder runs only
+    /// once the write is armed.
+    #[test]
+    fn an_untrapped_put_never_builds_the_channel() {
+        let built = std::sync::atomic::AtomicBool::new(false);
+        let channel = || {
+            built.store(true, std::sync::atomic::Ordering::Relaxed);
+            None
+        };
+        let meta = TrapWriteMeta {
+            pv_name: b"trap:unarmed",
+            user: b"op",
+            host: "h",
+            peer: "h:5064",
+            dbr_type: 5,
+            channel: &channel,
+        };
+        put_with_trap_blocking(false, meta, crate::types::EpicsValue::Long(1), |_| {
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        assert!(!built.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     /// C `asTrapWriteMessage` hands listeners the channel name as stored;
@@ -6126,6 +6373,7 @@ ASG(G) {
             host: "h",
             peer: "h:5064",
             dbr_type: 5,
+            channel: &|| None,
         };
         put_with_trap_blocking(true, meta, crate::types::EpicsValue::Long(1), |_| {
             Ok::<(), ()>(())

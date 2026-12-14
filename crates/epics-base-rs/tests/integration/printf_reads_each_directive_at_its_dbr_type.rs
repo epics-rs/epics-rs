@@ -66,7 +66,7 @@ async fn check(rows: &[(&str, &str, &[u8], f64)]) {
         .0;
     db.put_record_field_from_ca(
         "W",
-        "VAL",
+        "VAL$",
         EpicsValue::CharArray(b"hello_world".as_slice().into()),
     )
     .await

@@ -1413,7 +1413,7 @@ fn dbput_request_unnamed(
     at: &crate::server::record::record_instance::PutAddr,
     value: EpicsValue,
 ) -> CaResult<PutRequest> {
-    let shape = crate::server::record::StoredShape::of(record, field);
+    let shape = crate::server::record::StoredShape::put_at(record, field, at.field().char_view());
     // C `no_elements` for this destination: the count the ARRAY arm clamps to.
     let dest_is_array = shape.is_array();
     if value.is_empty_array() {
@@ -1627,6 +1627,84 @@ struct ClientAwaitingNotify<'a> {
     /// Set once the await returns, which disarms the release: the completion
     /// path owns the slot from that point.
     answered: bool,
+}
+
+impl<'a> ClientAwaitingNotify<'a> {
+    fn new(
+        db: &'a PvDatabase,
+        record: &'a [u8],
+        rx: crate::runtime::sync::oneshot::Receiver<()>,
+    ) -> Self {
+        Self {
+            db,
+            record,
+            rx,
+            answered: false,
+        }
+    }
+
+    /// A completion that fires failed (`ppn->status = notifyError`) is the
+    /// put's error, as pvxs `doneCallback` answers it (`singlesource.cpp:262`).
+    async fn answer(mut self) -> CaResult<()> {
+        // Either outcome ends the wait. `Err` means the sender was dropped
+        // without sending, and only the completion path does that — for a
+        // failed set — taking the sender out of the set first, so the sweep
+        // would no-op anyway.
+        let done = (&mut self.rx).await;
+        self.answered = true;
+        done.map_err(|_| CaError::ProcessStatus(crate::error::DbStatus::FAILED))
+    }
+}
+
+/// An external put as pvxs's `dbProcessNotify` leaves it when it returns,
+/// where its `SecurityLogger` ends (`ioc/singlesource.cpp:354-368`): written
+/// and its processing started. A blocking put's completion is
+/// [`Self::settled`]'s; dropped first, the record's notify is handed back,
+/// so a client that goes away mid-put wedges no put queued behind it.
+pub struct ClientPutStarted<'a> {
+    settling: Settling<'a>,
+    /// The put's own outcome, known when it started.
+    status: CaResult<()>,
+}
+
+enum Settling<'a> {
+    Nothing,
+    /// A blocking put's processing; a failed completion fails the put.
+    Processing(ClientAwaitingNotify<'a>),
+    /// A blocking put of no value, waiting for the record to be free; a
+    /// wait writes nothing, so nothing can mark it failed.
+    Waiting(ClientAwaitingNotify<'a>),
+}
+
+impl ClientPutStarted<'_> {
+    /// A put with nothing left to settle.
+    pub fn finished(status: CaResult<()>) -> Self {
+        Self {
+            settling: Settling::Nothing,
+            status,
+        }
+    }
+
+    /// Whether the put itself was not refused: the outcome a put-log
+    /// bracket closes with.
+    pub fn is_ok(&self) -> bool {
+        self.status.is_ok()
+    }
+
+    /// The put's answer once its processing settled. A refusal that still
+    /// processed is answered when that settles, as pvxs `doneCallback`
+    /// answers `notifyError`.
+    pub async fn settled(self) -> CaResult<()> {
+        let settled = match self.settling {
+            Settling::Nothing => Ok(()),
+            Settling::Processing(pending) => pending.answer().await,
+            Settling::Waiting(pending) => {
+                let _ = pending.answer().await;
+                Ok(())
+            }
+        };
+        self.status.and(settled)
+    }
 }
 
 impl Drop for ClientAwaitingNotify<'_> {
@@ -3982,14 +4060,34 @@ impl PvDatabase {
         process: ProcessMode,
         block: bool,
     ) -> CaResult<()> {
-        let record_name = record_name.as_ref();
+        self.start_put_field_from_client(record_name.as_ref(), field, value, process, block)
+            .await
+            .settled()
+            .await
+    }
+
+    /// [`Self::put_field_from_client`] up to where pvxs's `dbProcessNotify`
+    /// returns (`ioc/singlesource.cpp:361-368`): written, its processing
+    /// started, a blocking put's completion still to await.
+    pub async fn start_put_field_from_client<'a>(
+        &'a self,
+        record_name: &'a [u8],
+        field: &str,
+        value: EpicsValue,
+        process: ProcessMode,
+        block: bool,
+    ) -> ClientPutStarted<'a> {
         let process = if self.is_dbf_link_field(record_name, field) {
             ProcessMode::Passive
         } else {
             process
         };
-        self.check_external_put_preconditions(record_name, field)
-            .await?;
+        if let Err(e) = self
+            .check_external_put_preconditions(record_name, field)
+            .await
+        {
+            return ClientPutStarted::finished(Err(e));
+        }
         if block && process != ProcessMode::Inhibit {
             // pvxs hands every blocking put that may process to
             // `dbProcessNotify` as `putProcessRequest`
@@ -4002,10 +4100,15 @@ impl PvDatabase {
                 self.put_record_field_notify(record_name, field, value)
                     .await,
             );
-            let settled = self.await_completion(record_name, completion).await;
-            return status.and(settled);
+            let settling = match completion {
+                crate::server::record::ProcessCompletion::Async(rx) => {
+                    Settling::Processing(ClientAwaitingNotify::new(self, record_name, rx))
+                }
+                _ => Settling::Nothing,
+            };
+            return ClientPutStarted { settling, status };
         }
-        match process {
+        ClientPutStarted::finished(match process {
             ProcessMode::Inhibit => {
                 self.put_pv([record_name, b".", field.as_bytes()].concat(), value)
                     .await
@@ -4014,9 +4117,13 @@ impl PvDatabase {
                 let held = self.lock_for_put(record_name, field, &value);
                 self.put_no_notify_under(held, (), value, PutSplit::PvxsPostProcessing)
             }
-            ProcessMode::Force => {
-                self.put_pv([record_name, b".", field.as_bytes()].concat(), value)
-                    .await?;
+            ProcessMode::Force => 'force: {
+                if let Err(e) = self
+                    .put_pv([record_name, b".", field.as_bytes()].concat(), value)
+                    .await
+                {
+                    break 'force Err(e);
+                }
                 // `doPostProcessing(forceProcessing == True)`
                 // (`iocsource.cpp:404-419`) splits on PACT: an
                 // async-active record takes `rpro = TRUE` and does not
@@ -4025,7 +4132,7 @@ impl PvDatabase {
                 self.put_driven_process(record_name, PutSplit::PvxsPostProcessing)
                     .await
             }
-        }
+        })
     }
 
     /// A blocking external put that marked no value: pvxs sends it to
@@ -4037,30 +4144,41 @@ impl PvDatabase {
         record_name: impl AsRef<[u8]>,
         field: &str,
     ) -> CaResult<()> {
-        let record_name = record_name.as_ref();
-        self.check_external_put_preconditions(record_name, field)
-            .await?;
-        let rx = {
-            let held = self
-                .gate_record(record_name, "", None)
-                .ok_or_else(|| channel_not_found(record_name, field))?;
-            self.cancel_unanswerable_notify_of(&held.rec);
-            let mut guard = held.rec.write();
-            if !guard.notify_put_is_owned() {
-                return Ok(());
-            }
-            let (tx, rx) = crate::runtime::sync::oneshot::channel();
-            guard.queue_notify_put(crate::server::record::DeferredNotify::Wait { completion: tx });
-            rx
+        self.start_notify_unwritten_from_client(record_name.as_ref(), field)
+            .await
+            .settled()
+            .await
+    }
+
+    /// [`Self::notify_unwritten_from_client`] up to where pvxs's
+    /// `dbProcessNotify` returns: the wait queued, its answer still to await.
+    pub async fn start_notify_unwritten_from_client<'a>(
+        &'a self,
+        record_name: &'a [u8],
+        field: &str,
+    ) -> ClientPutStarted<'a> {
+        if let Err(e) = self
+            .check_external_put_preconditions(record_name, field)
+            .await
+        {
+            return ClientPutStarted::finished(Err(e));
+        }
+        let Some(held) = self.gate_record(record_name, "", None) else {
+            return ClientPutStarted::finished(Err(channel_not_found(record_name, field)));
         };
-        // A wait writes nothing, so nothing can mark it failed.
-        let _ = self
-            .await_completion(
-                record_name,
-                crate::server::record::ProcessCompletion::Async(rx),
-            )
-            .await;
-        Ok(())
+        self.cancel_unanswerable_notify_of(&held.rec);
+        let mut guard = held.rec.write();
+        if !guard.notify_put_is_owned() {
+            return ClientPutStarted::finished(Ok(()));
+        }
+        let (tx, rx) = crate::runtime::sync::oneshot::channel();
+        guard.queue_notify_put(crate::server::record::DeferredNotify::Wait { completion: tx });
+        drop(guard);
+        drop(held);
+        ClientPutStarted {
+            settling: Settling::Waiting(ClientAwaitingNotify::new(self, record_name, rx)),
+            status: Ok(()),
+        }
     }
 
     /// An external non-blocking put that writes nothing but still owes its
@@ -4089,35 +4207,6 @@ impl PvDatabase {
         } else {
             Ok(())
         }
-    }
-
-    /// Await a blocking external PUT's completion under
-    /// [`ClientAwaitingNotify`], so a client that goes away mid-put hands the
-    /// record back instead of wedging every put queued behind it.
-    ///
-    /// A completion that fires failed (`ppn->status = notifyError`) is the
-    /// put's error, as pvxs `doneCallback` answers it (`singlesource.cpp:262`).
-    async fn await_completion(
-        &self,
-        record_name: &[u8],
-        completion: crate::server::record::ProcessCompletion,
-    ) -> CaResult<()> {
-        let crate::server::record::ProcessCompletion::Async(rx) = completion else {
-            return Ok(());
-        };
-        let mut pending = ClientAwaitingNotify {
-            db: self,
-            record: record_name,
-            rx,
-            answered: false,
-        };
-        // Either outcome ends the wait. `Err` means the sender was dropped
-        // without sending, and only the completion path does that — for a
-        // failed set — taking the sender out of the set first, so the sweep
-        // would no-op anyway.
-        let done = (&mut pending.rx).await;
-        pending.answered = true;
-        done.map_err(|_| CaError::ProcessStatus(crate::error::DbStatus::FAILED))
     }
 
     /// C `dbPut`'s alarm-acknowledge interception (`dbAccess.c:1331-1335`) —

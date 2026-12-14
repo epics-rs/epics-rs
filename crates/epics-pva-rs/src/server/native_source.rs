@@ -23,7 +23,9 @@ use epics_base_rs::server::database::char_view::{
 
 use crate::server_native::source::{MonitorStream, UpstreamMonitor};
 use epics_base_rs::server::database::filters::{ChannelName, FilterChain, db_channel_create};
-use epics_base_rs::server::database::{ExistenceGate, Lookup, PvDatabase, PvEntry, SearchResolver};
+use epics_base_rs::server::database::{
+    ClientPutStarted, ExistenceGate, Lookup, PvDatabase, PvEntry, SearchResolver,
+};
 use epics_base_rs::server::pv::MonitorEvent;
 use epics_base_rs::server::recgbl::{alarm_condition_string, alarm_status};
 use epics_base_rs::server::snapshot::Snapshot;
@@ -1825,7 +1827,11 @@ impl ChannelSource for PvDatabaseSource {
                 // `RecordInstance::notify` until the record's async work ends.
                 Some(PvEntry::Record(rec)) => {
                     let epics = record_put_value(&db, &rec, &cn, &value, &filters)?;
-                    let result = put_record_field(&db, &cn, epics, &PutOptions::default()).await;
+                    let result = start_record_field(&db, &cn, epics, &PutOptions::default())
+                        .await
+                        .settled()
+                        .await
+                        .map_err(|e| OpError::failed(e.db_put_message()));
                     db.events_delivered().await;
                     result
                 }
@@ -1852,7 +1858,7 @@ impl ChannelSource for PvDatabaseSource {
     /// write over CA — or over PVA through the QSRV bridge — logged.
     ///
     /// The bracket itself is not written here: it is the workspace's one
-    /// put-log owner, [`epics_base_rs::server::access_security::put_with_trap`],
+    /// put-log owner, [`epics_base_rs::server::access_security::start_with_trap`],
     /// which the QSRV bridge also calls. Only a record-backed channel is
     /// audited — a mailbox `SharedPV` has no `dbChannel` and no ASG, and
     /// pvxs opens no `SecurityLogger` for one either.
@@ -2685,19 +2691,19 @@ fn scalar_shaped(
 // ── PvField → EpicsValue (PUT path) ────────────────────────────────────
 
 /// `write` inside the `asTrapWrite` put-log bracket pvxs's `SecurityLogger`
-/// opens for every record put ([`epics_base_rs::server::access_security::put_with_trap`]).
-async fn trapped_put<F, Fut>(
+/// opens for every record put ([`epics_base_rs::server::access_security::start_with_trap`]).
+async fn trapped_put<'a, F, Fut>(
     db: &PvDatabase,
     checked: &epics_base_rs::server::access_security::AccessChecked,
     ctx: &crate::server_native::ChannelContext,
     cn: &ChannelName,
     rec: &epics_base_rs::server::record::RecordCell,
     epics: EpicsValue,
-    write: F,
+    start: F,
 ) -> Result<(), OpError>
 where
     F: FnOnce(EpicsValue) -> Fut,
-    Fut: std::future::Future<Output = Result<(), OpError>>,
+    Fut: std::future::Future<Output = ClientPutStarted<'a>>,
 {
     use epics_base_rs::server::access_security as acs;
     // pvxs logs `dbChannelFinalFieldType(pChan)`, i.e. the DBF of the
@@ -2713,14 +2719,27 @@ where
         0
     };
     let peer = ctx.peer.to_string();
+    let channel = || {
+        acs::TrapWriteChannel::of_pvxs_channel(
+            db.clone(),
+            db.get_record(&cn.record)?,
+            &cn.field,
+            cn.string_view,
+        )
+    };
     let meta = acs::TrapWriteMeta {
         pv_name: checked.pv_name(),
         user: ctx.creds.account.as_bytes(),
         host: &ctx.creds.host,
         peer: &peer,
         dbr_type,
+        channel: &channel,
     };
-    acs::put_with_trap(checked.rule_was_trap(), meta, epics, write).await
+    acs::start_with_trap(checked.rule_was_trap(), meta, epics, start)
+        .await
+        .settled()
+        .await
+        .map_err(|e| OpError::failed(e.db_put_message()))
 }
 
 /// What a record channel's PUT does to the record.
@@ -2746,7 +2765,6 @@ async fn put_record(
     put: RecordPut<'_>,
     opts: &PutOptions,
 ) -> Result<(), OpError> {
-    let failed = |e: epics_base_rs::error::CaError| OpError::failed(e.db_put_message());
     let current = || {
         let value = rec.read().client_field_value(&cn.field);
         value.unwrap_or(EpicsValue::Long(0))
@@ -2756,23 +2774,22 @@ async fn put_record(
             RecordPut::Write(value) => {
                 let (epics, char_address) = record_put_value(db, rec, cn, value, filters)?;
                 trapped_put(db, checked, ctx, cn, rec, epics, |v| {
-                    put_record_field(db, cn, (v, char_address), opts)
+                    start_record_field(db, cn, (v, char_address), opts)
                 })
                 .await
             }
             RecordPut::PostProcess => {
                 trapped_put(db, checked, ctx, cn, rec, current(), |_| async {
-                    db.process_field_from_client(&cn.record, &cn.field, opts.process)
-                        .await
-                        .map_err(failed)
+                    ClientPutStarted::finished(
+                        db.process_field_from_client(&cn.record, &cn.field, opts.process)
+                            .await,
+                    )
                 })
                 .await
             }
             RecordPut::Nothing => {
-                trapped_put(db, checked, ctx, cn, rec, current(), |_| async {
-                    db.notify_unwritten_from_client(&cn.record, &cn.field)
-                        .await
-                        .map_err(failed)
+                trapped_put(db, checked, ctx, cn, rec, current(), |_| {
+                    db.start_notify_unwritten_from_client(cn.record.as_bytes(), &cn.field)
                 })
                 .await
             }
@@ -2796,25 +2813,32 @@ async fn put_record(
 /// `dbPutField` (`dbAccess.c:1242-1282`), not `dbPut`: the DISP/no-mod
 /// gates, the field write, the device write, the process the client's
 /// `record._options.process` asked for and the monitor post.
-/// [`PvDatabase::put_field_from_client`] is the one owner of that routing
+/// [`PvDatabase::start_put_field_from_client`] is the one owner of that routing
 /// — the QSRV bridge channel reaches the same entry — so the two PVA
 /// servers cannot disagree about what `process=false` or `block=true`
 /// means.
-async fn put_record_field(
-    db: &PvDatabase,
-    cn: &ChannelName,
+/// The put begun, as far as pvxs's `dbProcessNotify` takes it before its
+/// `SecurityLogger` ends (`ioc/singlesource.cpp:354-368`).
+async fn start_record_field<'a>(
+    db: &'a PvDatabase,
+    cn: &'a ChannelName,
     (epics, char_address): (EpicsValue, bool),
     opts: &PutOptions,
-) -> Result<(), OpError> {
+) -> ClientPutStarted<'a> {
     // The char address is the `$` name's.
     let field = if char_address {
         std::borrow::Cow::Owned(format!("{}$", cn.field))
     } else {
         std::borrow::Cow::Borrowed(cn.field.as_str())
     };
-    db.put_field_from_client(&cn.record, &field, epics, opts.process, opts.block)
-        .await
-        .map_err(|e| OpError::failed(e.db_put_message()))
+    db.start_put_field_from_client(
+        cn.record.as_bytes(),
+        &field,
+        epics,
+        opts.process,
+        opts.block,
+    )
+    .await
 }
 
 /// Read the PUT INIT pvRequest's `record._options.process` / `.block`.
@@ -7378,6 +7402,126 @@ ASG(AUDIT) {
         );
     }
 
+    /// pvxs's `SecurityLogger` hands the listeners the put's `dbChannel`
+    /// (`ioc/securitylogger.h:46-58`), named as the client opened it, `$`
+    /// included: a put-logger reads the field through it before and after.
+    #[epics_macros_rs::epics_test]
+    async fn native_put_hands_the_listener_the_channel_named_as_opened() {
+        use epics_base_rs::server::access_security::{TrapWriteOp, register_trap_write_listener};
+        use std::sync::Mutex;
+
+        let acf =
+            parse_acf("ASG(AUDIT) {\n RULE(1, READ)\n RULE(1, WRITE, TRAPWRITE)\n}\n").unwrap();
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                r#"record(ao, "TR:NAO") { field(ASG, "AUDIT") }
+                   record(lso, "TR:NLS") { field(SIZV, "64") field(ASG, "AUDIT") }"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.acf().store(Some(Arc::new(acf)));
+        let source = PvDatabaseSource::new(db);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let _handle = register_trap_write_listener(Arc::new(move |msg| {
+            if msg.pv_name.starts_with(b"TR:N") {
+                let read = msg.channel.and_then(|c| c.read()).map(|s| s.value);
+                sink.lock()
+                    .unwrap()
+                    .push((msg.op, msg.pv_name.to_vec(), read));
+            }
+        }));
+        for (name, value) in [
+            ("TR:NAO", pv_double(7.5)),
+            (
+                "TR:NLS.VAL$",
+                PvField::Scalar(ScalarValue::String("new".into())),
+            ),
+        ] {
+            source
+                .put_value_ctx(name, value, make_ctx("lab-pc1", "op", "ca"))
+                .await
+                .expect(name);
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (
+                    TrapWriteOp::BeforeWrite,
+                    b"TR:NAO".to_vec(),
+                    Some(EpicsValue::Double(0.0))
+                ),
+                (
+                    TrapWriteOp::AfterWrite,
+                    b"TR:NAO".to_vec(),
+                    Some(EpicsValue::Double(7.5))
+                ),
+                (
+                    TrapWriteOp::BeforeWrite,
+                    b"TR:NLS.VAL$".to_vec(),
+                    Some(EpicsValue::String("".into()))
+                ),
+                (
+                    TrapWriteOp::AfterWrite,
+                    b"TR:NLS.VAL$".to_vec(),
+                    Some(EpicsValue::String("new".into()))
+                ),
+            ]
+        );
+    }
+
+    /// pvxs re-views a long string opened without `$` as `DBF_CHAR[SIZV]`
+    /// (`ioc/channel.cpp:58-65`) and hands the listeners that channel.
+    #[epics_macros_rs::epics_test]
+    async fn native_put_on_a_long_string_hands_the_listener_its_char_address() {
+        use epics_base_rs::server::access_security::{TrapWriteOp, register_trap_write_listener};
+        use std::sync::Mutex;
+
+        let acf =
+            parse_acf("ASG(AUDIT) {\n RULE(1, READ)\n RULE(1, WRITE, TRAPWRITE)\n}\n").unwrap();
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                r#"record(lso, "TR:NLSP") { field(SIZV, "64") field(ASG, "AUDIT") }"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.acf().store(Some(Arc::new(acf)));
+        let source = PvDatabaseSource::new(db);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let _handle = register_trap_write_listener(Arc::new(move |msg| {
+            if msg.pv_name == b"TR:NLSP" {
+                let addr = msg
+                    .channel
+                    .and_then(|c| c.dbaddr())
+                    .map(|a| (a.field_type, a.no_elements, a.char_view));
+                sink.lock().unwrap().push((msg.op, addr));
+            }
+        }));
+        source
+            .put_value_ctx(
+                "TR:NLSP",
+                PvField::Scalar(ScalarValue::String("x".repeat(50).into())),
+                make_ctx("lab-pc1", "op", "ca"),
+            )
+            .await
+            .expect("TR:NLSP");
+        let chars = Some((epics_base_rs::types::DbfCode::Char, 64, true));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (TrapWriteOp::BeforeWrite, chars),
+                (TrapWriteOp::AfterWrite, chars)
+            ]
+        );
+    }
+
     /// The gate half: a rule with no `TRAPWRITE` option dispatches
     /// nothing, and the write still lands (C `asActive && trapMask`,
     /// `asLib.h:57-60`).
@@ -8940,7 +9084,7 @@ ASG(PLAIN) {
             .unwrap();
         db.put_record_field_from_ca_no_notify(
             "LS:G",
-            "VAL",
+            "VAL$",
             EpicsValue::CharArray(
                 b"a string past forty characters, served whole\0"
                     .to_vec()

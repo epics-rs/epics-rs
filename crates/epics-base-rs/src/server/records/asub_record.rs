@@ -709,6 +709,17 @@ impl ASubRecord {
 
 #[record_impl]
 impl Record for ASubRecord {
+    /// `aSubRecord.c:508-528`: NEA..NEU for A..U, NEVA..NEVU for VALA..VALU.
+    /// Any other field leaves the count unset, after an errlog line naming
+    /// the record, whose name this record does not hold.
+    fn get_array_info(&self, field: &str) -> Option<i64> {
+        match parse_channel(field)? {
+            (Chan::Value, idx) => Some(i64::from(self.nea[idx])),
+            (Chan::Val, idx) => Some(i64::from(self.neva[idx])),
+            _ => None,
+        }
+    }
+
     crate::slot_map!(crate::server::record::dbd_generated::slots::aSub;
         fields:
         VAL => val,

@@ -54,7 +54,7 @@ async fn a_dollar_link_reads_the_long_string_up_to_sizv_like_softioc() {
     for n in [70usize, 40, 39] {
         db.put_record_field_from_ca(
             &format!("S{n}"),
-            "VAL",
+            "VAL$",
             EpicsValue::CharArray(X.as_bytes()[..n].into()),
         )
         .await
@@ -97,7 +97,7 @@ async fn every_reader_of_a_dollar_link_sees_a_char_array_like_softioc() {
         .await
         .unwrap()
         .0;
-    db.put_record_field_from_ca("S70", "VAL", EpicsValue::CharArray(X.as_bytes().into()))
+    db.put_record_field_from_ca("S70", "VAL$", EpicsValue::CharArray(X.as_bytes().into()))
         .await
         .unwrap();
     let num = |pv: &str| db.get_pv(pv).unwrap().to_f64().unwrap();

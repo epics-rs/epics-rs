@@ -28,13 +28,12 @@ impl DbChannel {
     pub fn get(&self, db: &PvDatabase) -> Option<EpicsValue> {
         let read = match db.get_record(&self.name.record) {
             Some(rec) => {
+                use crate::server::database::channel_io::{
+                    record_channel_mode, record_channel_read,
+                };
                 let field = rec.canonical_field(&self.name.field);
-                crate::server::database::channel_io::record_field_snapshot_scan_locked(
-                    db,
-                    &rec,
-                    &field,
-                    self.name.string_view,
-                )?
+                let mode = record_channel_mode(db, &rec, &field, self.name.string_view)?;
+                record_channel_read(db, &rec, &field, mode)?
             }
             None => db.simple_pv_bytes(&self.name.record_path)?.snapshot(),
         };
@@ -125,4 +124,30 @@ pub(crate) fn db_channel_create_unreported(
         None => FilterChain::new(),
     };
     Ok(DbChannel { name, chain })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::ioc_builder::IocBuilder;
+    use std::collections::HashMap;
+
+    /// Without `$`, `cvt_dbaddr` addresses an lso VAL as one `DBF_STRING`
+    /// (lsoRecord.c:183-185), so `dbChannelGet` reads its text as a string;
+    /// with `$` it is the chars.
+    #[epics_macros_rs::epics_test]
+    async fn a_long_string_reads_as_one_string_without_dollar() {
+        let (db, _) = IocBuilder::new()
+            .db_string(r#"record(lso, "DCG:LSO") {}"#, &HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.put_record_field_from_ca_no_notify("DCG:LSO", "VAL", EpicsValue::String("abc".into()))
+            .await
+            .unwrap();
+        let get = |name: &[u8]| db_channel_create(&db, name).unwrap().get(&db);
+        assert_eq!(get(b"DCG:LSO.VAL"), Some(EpicsValue::String("abc".into())));
+        assert_eq!(get(b"DCG:LSO.VAL$"), Some(EpicsValue::String("abc".into())));
+    }
 }

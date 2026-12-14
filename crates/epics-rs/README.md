@@ -21,6 +21,7 @@ Umbrella crate that re-exports the epics-rs sub-crates. Use feature flags to sel
 | `autosave` | PV save/restore | always |
 | `busy` | Busy record | always |
 | `std` | Standard records (epid, throttle, timestamp) | no |
+| `caputlog` | caPutLog: trapped puts logged to log servers | no |
 | `scaler` | Scaler record (64-channel counter) | no |
 | `optics` | Beamline optics (table, monochromator, filters) | no |
 | `mca` | mca record (multichannel analyzer) | no |

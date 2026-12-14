@@ -1231,3 +1231,18 @@ async fn a_pdly_expiry_waits_for_the_client_while_the_ioc_runs() {
 async fn a_pdly_expiry_after_shutdown_never_runs() {
     assert_eq!(wtng_after_a_wait_put_in_pdly(true).await, 0.0);
 }
+
+/// C `get_array_info` (`sscanRecord.c:1896-1997`) answers MPTS for a
+/// detector array, for every field outside P1PA..P4PA, and for those through
+/// its positioner-array branch: whatever the field, never VAL's count.
+#[test]
+fn every_field_counts_mpts() {
+    use epics_base_rs::server::record::Record;
+    let mut rec = sscan_rs::records::sscan::SscanRecord::default();
+    rec.put_field("MPTS", EpicsValue::Long(7)).unwrap();
+    for field in [
+        "VAL", "P1PA", "P4PA", "P1RA", "P1CA", "D01DA", "D70CA", "P1PV", "DESC",
+    ] {
+        assert_eq!(rec.get_array_info(field), Some(7), "{field}");
+    }
+}

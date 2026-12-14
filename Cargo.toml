@@ -74,7 +74,7 @@ libraries = [
 
 [workspace.package]
 edition = "2024"
-version = "0.38.0"
+version = "0.38.1"
 authors = ["Sang Woo Kim <sngwkim915@gmail.com>"]
 license = "EPICS"
 repository = "https://github.com/epics-rs/epics-rs"

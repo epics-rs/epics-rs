@@ -399,15 +399,25 @@ impl LogClient {
                 sent = Err(e);
             }
         }
+        // Out before the connection is cleared and its flush waiters let go,
+        // as C's (`logClient.c:250-259`), but with the state unlocked, so a
+        // stderr that stalls holds a sender in `flush_wait` no later than
+        // its `owed_until`.
+        if let Err(e) = &sent {
+            let runs = lock(&self.state).lifecycle.runs();
+            if runs {
+                report!(
+                    "log client: lost contact with log server at '{}'\n because \"{}\"",
+                    self.name,
+                    crate::net::sock_err_string(e)
+                );
+            }
+        }
         let mut guard = lock(&self.state);
         let state = &mut *guard;
         let current = state.conn.as_mut().filter(|c| Arc::ptr_eq(&c.sock, &sock));
-        let mut lost_contact = None;
         match sent {
-            Err(e) => {
-                if state.lifecycle.runs() {
-                    lost_contact = Some(e);
-                }
+            Err(_) => {
                 if current.is_some() {
                     state.conn = None;
                 }
@@ -423,13 +433,6 @@ impl LogClient {
             }
         }
         self.flush_done(guard, asked);
-        if let Some(e) = lost_contact {
-            report!(
-                "log client: lost contact with log server at '{}'\n because \"{}\"",
-                self.name,
-                crate::net::sock_err_string(&e)
-            );
-        }
     }
 
     fn flush_done(&self, mut state: MutexGuard<'_, LogClientState>, asked: u64) {
@@ -1163,10 +1166,11 @@ mod tests {
         *PREFIX.lock().expect("prefix") = None;
     }
 
-    /// A child of the test binary that runs `test` alone and ends by
-    /// `std::process::exit`, as an IOC whose `main` returns ends: the
-    /// process's `atexit` handlers run and no `epicsExit` list does. `None`
-    /// in that child; in the parent, the child with its stdio piped.
+    /// A child of the test binary that runs `test` alone, which ends it as
+    /// the test chooses: `std::process::exit` is an IOC whose `main`
+    /// returns, running the process's `atexit` handlers and no `epicsExit`
+    /// list. `None` in that child; in the parent, the child with its stdio
+    /// piped.
     #[cfg(all(unix, not(target_os = "rtems")))]
     fn exiting_child(test: &str, env: &[(&str, String)]) -> Option<std::process::Child> {
         const ROLE: &str = "EPICS_RS_LOG_CLIENT_EXIT_CHILD";

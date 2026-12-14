@@ -1,5 +1,56 @@
 # Changelog
 
+## v0.38.1 — 2026-12-14
+
+Patch release; the pinned toolchain stays at 1.99.1. It adds caputlog-rs,
+a port of caPutLog and caPutJsonLog R4.2, and brings the areaDetector
+plugins in line with ADCore after a file-by-file review against the C
+sources, the HDF5 and NeXus writers included. The CA gateway counts
+searches as C does, and rust-hdf5 moves to 0.8.5. The public API changes
+below are measured against v0.38.0 from the rustdoc of every changed
+crate; none is used by epics-rs-iocs, repics, bsrs, rsplot, archiver-rs or
+ophyd-epicsrs. A 10,000-PV connect storm and an IOC restart under 100 and
+10,000 held monitors, the cases a site reported against v0.37.0, pass on
+both gateways at 1, 2, 4 and 12 workers.
+
+### Breaking
+
+- Database: `PvDatabase::add_simple_pv` and `remove_this_simple_pv` are synchronous, where they were `async`.
+- Database: `SearchResolver` and `ExistenceGate` take a third argument, the `Lookup` they answer (a search or a create).
+- Access security: `TrapWriteFields`, `TrapWriteMessage` and `TrapWriteMeta` gain a pub `channel` field, the `TrapWriteChannel` a listener reads the field through, as C caPutLog reads `serverSpecific`; their `pv_name` is the name the client opened, `$` and filter suffix included, as `dbChannelName` gives it. The three are no longer `UnwindSafe` or `RefUnwindSafe`.
+- libcom: `runtime::socket::tcp_connect_nonblocking` returns `TcpConnectError` in place of `ConnectError`.
+- QSRV: `MemberChannel::put_field` is removed.
+- CA gateway: `Open` (`ca_gateway::Open`, `cache::Open`) gains a pub `log_property` field, the DBE_LOG|DBE_PROPERTY monitors open on the PV.
+- optics: `seq_runner::seq_start` returns `Result<Option<SeqThreadId>, String>`, the sequencer thread it started, where it returned `Result<(), String>`.
+- ad-core: `color::mono_to_rgb1` and `rgb1_to_mono` are replaced by `mono_to_rgb` and `rgb_to_mono`, which take the RGB layout (`NDColorMode`). `NDPluginFileBase` loses `ensure_directory` and its pub `create_dir` field, and `FileParamIndices` its `create_dir`; `NDPluginFileBase::set_writes_incrementally` is replaced by `set_writer`, which takes the writer. `ADError::Reported` gains a `cause` field and `FlushStep::Frame` gains `auto_increment` and `file_name`.
+- ad-plugins: `fft::FFTDirection` and `FFTConfig::direction` are removed, as C's NDPluginFFT never reads FFTDirection. `color_convert::bayer_to_rgb1` is replaced by `convert_bayer`, which takes the pattern and the target mode, and `roi::extract_roi_2d` and `extract_roi_3d` by `extract_roi_with`, which takes a `RoiGeometry`. `stats::compute_stats` takes the `NDArray` and the background width. `OverlayShape::Text`'s `text` and `timestamp_format` are `Vec<u8>`. `CircularBuffer::new`, `CircularBuffProcessor::new` and `CircularBuffer::set_preset_trigger_count` take the post count as `i32`, a negative preset stopping after one sequence as in C. `ProcessState::auto_offset_scale` takes the output type and returns what it armed. `TransformType::from_u8` is replaced by `from_i32`.
+
+### New
+
+- caputlog-rs: caPutLog (`caPutLogInit`, `caPutLogReconf`, `caPutLogShow`, `caPutLogSetTimeFmt`, `caPutLogSetBurstTimeout`, the `caPutLogDebug` variable and the `EPICS_AS_PUT_LOG_PV` record) and caPutJsonLog (`caPutJsonLogInit`, `caPutJsonLogReconf`, `caPutJsonLogShow`, `caPutJsonLogAddMetadata`, `caPutJsonLogSetBurstTimeout`, `caPutLogJsonMsgQueueSize` and `EPICS_AS_PUT_JSON_LOG_PV`), taking their puts from the trap-write hooks of the CA server, QSRV and the native PVA source and sending them to every address in `EPICS_CA_PUT_LOG_ADDR` and `EPICS_CA_JSON_PUT_LOG_ADDR`; `epics-rs` re-exports it as `caputlog` under the `caputlog` feature.
+- Database: `PvDatabase::search`, one lookup (`NameSearch`) a CA responder keeps while it pends; `start_put_field_from_client` and `start_notify_unwritten_from_client`, which return a `ClientPutStarted`; `ProcessVariable::db_field_type` and `element_count`; `Snapshot::dbr_string_head`; and the provided `Record::get_array_info`, a record type's `get_array_info`.
+- libcom: `log_client::LogClient` is public, with `create`, `send`, `flush` and `show`, as C's `logClientCreate` makes any number of clients; `runtime::socket::set_linger`.
+- seq: `seq_idle_state`, the state a state set waits in while no `when` is true and no delay is armed.
+- asyn: `CallbacksGate::keep_spares`.
+- ad-core: `NDPluginProcess::on_tick` and `tick_period`, a plugin's own posting thread, as AttrPlot's; `NDPluginProcess::report`; `NDAttributeList::append`; `NDArrayPool::convert_f64`; `count_dropped_array`; `color::rgb_dims` and `rgb_strides`; `file_base::held_files`, the files a writer holds open, which NDFileNexus and NDFileHDF5 refuse to open twice, as libhdf5's shared-file list does.
+
+### Fixed
+
+- CA gateway: every search counts once in `exist_count`, before admission, as C's `pvExistTest` counts denied, missed and gate-refused ones; only admitted searches counted. A beacon anomaly is raised on a reconnect and on every access reload, as C raises one, and not on a lazy connect. A shadow PV is registered and recorded in one step, so an abort between them no longer leaves a name blocked. A DBE_LOG|DBE_PROPERTY monitor counts in `log_in_step`, so a log subscription's first event it lacked is no longer dropped as held.
+- Database: a `dbPut` of a char value to a plain long-string VAL stores the first char's decimal, as C's `cvt_dbaddr` makes that address a one-element DBF_STRING; it stored the whole text. QSRV puts a group's long-string member through the channel pvxs binds.
+- Database: `LinkPutQueue` reserves its coalesced-put room when a link stages, so the first overwrite on a link no longer allocates on the scan thread.
+- libcom: a log client tears down at exit as `logClientDestroy` does, with no final flush, and reports a lost connection before it clears it, so a process that exits after `ioc_log_flush` keeps the line. Its socket errors are worded as C's `strerror`, a failed connect is reported once per errno, and the connection takes `logClientConnect`'s socket options.
+- libcom: `epics_time_to_strftime` formats with the platform `strftime`, as C does, so `%Z` prints the zone name.
+- asyn: a `CallbacksGate` keeps a caller's peak of spare updates ready, so a peak first reached after warm-up no longer allocates.
+- ad-core: a write to EnableCallbacks, BlockingCallbacks or MinCallbackTime takes effect before it returns, as NDPluginDriver applies it, so a frame sent right after enabling is no longer dropped as disabled. File plugins name, open, rename and close Single, Capture and Stream files as NDPluginFile does, `FilePluginClose` and `FilePluginFileNumber` included; StdArrays, scatter, throttling, SortBuffer and DroppedArrays follow ADCore.
+- ad-plugins: the HDF5 writer decides an open before the file exists, so a refused open leaves no file, reads its file-shaping settings once per open and refuses them while a file is held, and flushes SWMRFlushNow off the port lock. The NeXus writer writes NDFileNexus's layout. ColorConvert, BadPixel, Process, ROI, ROIStat, Stats, Overlay, Attribute, AttrPlot, PosPlugin, FFT, CircularBuff, TimeSeries, Transform, Codec, PVA and the JPEG, TIFF, netCDF and Magick writers match ADCore, each fix tested against the C behaviour; C bugs are not copied, and each departure names the C line.
+- optics: kohzuCtl, kohzuCtl_soft, hrCtl and ml_monoCtl no longer signal Done or take an operator ack before `waitForCmndEnter`'s delayed `efClear`, which discarded a move put right after Done; upstream kohzuCtl.st has the same window.
+
+### Other
+
+- ad-plugins builds against rust-hdf5 0.8.5.
+- Tests no longer rely on a freed port staying free.
+
 ## v0.38.0 — 2026-12-12
 
 Minor release; the pinned toolchain stays at 1.99.1. It fixes what a

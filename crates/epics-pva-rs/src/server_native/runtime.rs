@@ -1067,12 +1067,9 @@ mod tcp_fallback_tests {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let errno = std::net::TcpListener::bind(("192.0.2.1", port))
+        let held = named_port::HeldPort::tcp();
+        let port = held.port;
+        let errno = std::net::TcpListener::bind(("192.0.2.1", 6000))
             .unwrap_err()
             .raw_os_error()
             .unwrap();

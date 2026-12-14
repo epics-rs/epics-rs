@@ -4129,11 +4129,8 @@ mod tests {
         use std::time::Duration;
 
         const NAME: &str = "DRV:PV";
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let held = named_port::HeldPort::tcp();
+        let port = held.port;
         let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
         let client = crate::client_native::context::PvaClient::builder()
             .server_addr(addr)
@@ -4174,7 +4171,7 @@ mod tests {
         .unwrap();
         let source = SharedSource::new();
         source.add(NAME, pv);
-        let _server = PvaServer::start(
+        let server = PvaServer::start(
             Arc::new(source),
             PvaServerConfig {
                 tcp_port: port,
@@ -4182,6 +4179,11 @@ mod tests {
             },
         )
         .expect("the server binds the refusing port");
+        assert_eq!(
+            server.report().tcp_port,
+            port,
+            "the server lost the held number"
+        );
 
         assert!(
             epics_base_rs::runtime::task::timeout(FACT_BUDGET, connected.recv())

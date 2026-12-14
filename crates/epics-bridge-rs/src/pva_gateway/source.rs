@@ -3130,10 +3130,8 @@ ASG(LOCKED) {
         use epics_pva_rs::pvdata::{PvStructure, ScalarType, ScalarValue};
         use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
 
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let held = named_port::HeldPort::tcp();
+        let addr = SocketAddr::from(([127, 0, 0, 1], held.port));
         let src = source_pinned_at(addr);
         let peer: SocketAddr = "127.0.0.1:5000".parse().unwrap();
         assert!(
@@ -3160,7 +3158,12 @@ ASG(LOCKED) {
             tcp_port: addr.port(),
             ..PvaServerConfig::isolated()
         };
-        let _server = PvaServer::start(Arc::new(upstream), config).unwrap();
+        let server = PvaServer::start(Arc::new(upstream), config).unwrap();
+        assert_eq!(
+            server.report().tcp_port,
+            held.port,
+            "the upstream lost the held number"
+        );
 
         assert!(
             found_by_searching(&src, b"US:LATE", peer).await,

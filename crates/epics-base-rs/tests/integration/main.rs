@@ -1093,6 +1093,7 @@ mod transform_la_lp_readback;
 mod transform_monitor_mask;
 mod transform_monitor_posts_from_its_own_copies;
 mod transform_non_finite_result_is_kept;
+mod transform_own_output_does_not_mark_new;
 mod transform_scalc_engine;
 mod transform_vers_precision_is_a_literal;
 mod ts_filter_reads_the_record_time;

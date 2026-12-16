@@ -8619,7 +8619,8 @@ pub(crate) mod tests {
                 .union(CycleHooks::CONTEXT)
                 .union(CycleHooks::PUT_REPORT)
                 .union(CycleHooks::INPUT_FETCH)
-                .union(CycleHooks::LINK_CHECK),
+                .union(CycleHooks::LINK_CHECK)
+                .union(CycleHooks::OWN_FRAME),
             "printf" => CycleHooks::INPUT_FETCH
                 .union(CycleHooks::CONTINUATION)
                 .union(CycleHooks::STAMP_REQUEST),

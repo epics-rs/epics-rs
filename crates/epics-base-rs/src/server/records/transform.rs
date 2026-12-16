@@ -506,6 +506,49 @@ impl TransformRecord {
         })
     }
 
+    /// C `special(paddr, after)` with `ptran->pact` passed in.
+    fn special_put(&mut self, field: &str, after: bool, pact: bool) -> CaResult<()> {
+        // C refuses a put to a value field whose input link is not CONSTANT,
+        // valid or not, with status 1 (`transformRecord.c:651-660`).
+        if !after
+            && let Some(i) = Self::channel_index(field)
+            && !self.no_inlink(i)
+        {
+            return Err(CaError::SpecialRefused {
+                field: field.to_string(),
+                status: const { crate::error::DbStatus::of(1) },
+            });
+        }
+        if after {
+            // C `transformRecord.c:699-705` marks the bitmap only for a field
+            // in the `A..P` range (`i = fieldIndex - transformRecordA; if ((i
+            // >= 0) && (i < MAX_FIELDS))`). VAL sits below `transformRecordA`,
+            // so a put to VAL marks nothing — it is not a channel. And only
+            // when `ptran->pact == 0`: a value this record's own processing
+            // writes back through an OUTx loop is not new.
+            if !pact && let Some(i) = Self::channel_index(field) {
+                self.map[i] = true;
+            }
+            if let Some(i) = Self::calc_field_index(field)
+                && self.recompile(i, "transform:special: Illegal CALC field")
+            {
+                self.posts |= 1 << (NUM_CHANNELS + i);
+            }
+            // C `transformRecord.c:709-742` re-classifies the link a put just
+            // re-pointed, over the whole INPA..OUTP range, and posts that
+            // link's status alone.
+            let status = match (Self::inp_field_index(field), Self::out_field_index(field)) {
+                (Some(i), _) => Some(IAV_FIELD_NAMES[i]),
+                (_, Some(i)) => Some(OAV_FIELD_NAMES[i]),
+                _ => None,
+            };
+            if let Some(status) = status {
+                self.refresh_link_status(LinkStatusPosts::Put(status));
+            }
+        }
+        Ok(())
+    }
+
     /// Classify all 32 links and publish `IAV..IPV` / `OAV..OPV`, mirroring C
     /// `transformRecord.c::init_record` (444-473) and the `special()`
     /// re-classification (709-742). No-op without an async context.
@@ -824,6 +867,7 @@ impl Record for TransformRecord {
             .union(crate::server::record::CycleHooks::PUT_REPORT)
             .union(crate::server::record::CycleHooks::INPUT_FETCH)
             .union(crate::server::record::CycleHooks::LINK_CHECK)
+            .union(crate::server::record::CycleHooks::OWN_FRAME)
     }
 
     fn link_check(&mut self) -> Option<LinkCheck<'_>> {
@@ -1137,43 +1181,17 @@ impl Record for TransformRecord {
         after: bool,
         _common: &crate::server::record::CommonFields,
     ) -> CaResult<()> {
-        // C refuses a put to a value field whose input link is not CONSTANT,
-        // valid or not, with status 1 (`transformRecord.c:651-660`).
-        if !after
-            && let Some(i) = Self::channel_index(field)
-            && !self.no_inlink(i)
-        {
-            return Err(CaError::SpecialRefused {
-                field: field.to_string(),
-                status: const { crate::error::DbStatus::of(1) },
-            });
-        }
-        if after {
-            // C `transformRecord.c:699-705` marks the bitmap only for a field
-            // in the `A..P` range (`i = fieldIndex - transformRecordA; if ((i
-            // >= 0) && (i < MAX_FIELDS))`). VAL sits below `transformRecordA`,
-            // so a put to VAL marks nothing — it is not a channel.
-            if let Some(i) = Self::channel_index(field) {
-                self.map[i] = true;
-            }
-            if let Some(i) = Self::calc_field_index(field)
-                && self.recompile(i, "transform:special: Illegal CALC field")
-            {
-                self.posts |= 1 << (NUM_CHANNELS + i);
-            }
-            // C `transformRecord.c:709-742` re-classifies the link a put just
-            // re-pointed, over the whole INPA..OUTP range, and posts that
-            // link's status alone.
-            let status = match (Self::inp_field_index(field), Self::out_field_index(field)) {
-                (Some(i), _) => Some(IAV_FIELD_NAMES[i]),
-                (_, Some(i)) => Some(OAV_FIELD_NAMES[i]),
-                _ => None,
-            };
-            if let Some(status) = status {
-                self.refresh_link_status(LinkStatusPosts::Put(status));
-            }
-        }
-        Ok(())
+        self.special_put(field, after, false)
+    }
+
+    fn special_own(
+        &mut self,
+        field: &str,
+        after: bool,
+        own: crate::server::record::OwnFrame<'_>,
+    ) -> CaResult<()> {
+        let pact = own.of(self).pact();
+        self.special_put(field, after, pact)
     }
 
     /// C's `init_record` TAIL for this record: `*plvalue = *pvalue`

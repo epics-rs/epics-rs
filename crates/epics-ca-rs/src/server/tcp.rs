@@ -26,10 +26,6 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
-/// `EPICS_CAS_INACTIVITY_TMO` when unset or unparseable
-/// (`doc/08-environment.md`).
-const DEFAULT_INACTIVITY_TMO: Duration = Duration::from_secs(600);
-
 /// The floor a positive `EPICS_CAS_INACTIVITY_TMO` is raised to.
 const MIN_INACTIVITY_TMO_SECS: f64 = 30.0;
 
@@ -45,7 +41,7 @@ const MIN_INACTIVITY_TMO_SECS: f64 = 30.0;
 /// produces false-positive disconnects on healthy connections; the cap runs
 /// from the last byte read or written instead ([`CircuitActivity`]).
 ///
-/// `None` means the cap is off, which only a value of 0 or below asks for.
+/// `None`, the cap off as in C, unless a positive value is set.
 pub(crate) fn inactivity_timeout() -> Option<Duration> {
     static RESOLVED: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *RESOLVED.get_or_init(resolve_inactivity_timeout)
@@ -54,12 +50,10 @@ pub(crate) fn inactivity_timeout() -> Option<Duration> {
 /// The uncached resolution behind [`inactivity_timeout`].
 fn resolve_inactivity_timeout() -> Option<Duration> {
     match crate::estdlib::env_double("EPICS_CAS_INACTIVITY_TMO") {
-        Ok(v) if v <= 0.0 => None,
         Ok(v) if v > 0.0 => Some(crate::estdlib::duration_from_secs(
             v.max(MIN_INACTIVITY_TMO_SECS),
         )),
-        // Unset, unreadable, or NaN (which fails both comparisons above).
-        _ => Some(DEFAULT_INACTIVITY_TMO),
+        _ => None,
     }
 }
 
@@ -14944,8 +14938,8 @@ mod send_tmo_env_tests {
         send_tmo_is(Some("nan"), SEND_FLOOR);
     }
 
-    // `doc/08-environment.md`: default 600, minimum 30, 0 disables.
-    const INACTIVITY_DEFAULT: Option<Duration> = Some(Duration::from_secs(600));
+    // `doc/08-environment.md`: off by default, minimum 30, 0 disables.
+    const INACTIVITY_DEFAULT: Option<Duration> = None;
     const INACTIVITY_FLOOR: Option<Duration> = Some(Duration::from_secs(30));
 
     fn inactivity_tmo_is(raw: Option<&str>, want: Option<Duration>) {
@@ -15013,7 +15007,7 @@ mod send_tmo_env_tests {
     }
 
     #[test]
-    fn inactivity_tmo_of_the_default_value_is_honoured() {
+    fn inactivity_tmo_of_600_is_honoured() {
         inactivity_tmo_is(Some("600"), Some(Duration::from_secs(600)));
     }
 

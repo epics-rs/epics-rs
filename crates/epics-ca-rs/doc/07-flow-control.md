@@ -218,7 +218,7 @@ unresponsive ends can pin resources:
 | Client TCP | echo idle timeout | 30 s (`EPICS_CA_CONN_TMO`) |
 | Client TCP | echo response timeout | 5 s |
 | Client TCP | send watchdog (marks unresponsive, does not close) | 30 s (`EPICS_CA_CONN_TMO`) |
-| Server TCP | inactivity timeout | 600 s (`EPICS_CAS_INACTIVITY_TMO`; 0 disables) |
+| Server TCP | inactivity timeout | off (`EPICS_CAS_INACTIVITY_TMO` opts in) |
 | Server TCP | OS keepalive | 15 s idle / 5 s probe |
 | Beacon monitor | re-register interval | 5 min |
 
@@ -239,7 +239,7 @@ For a server expecting many slow clients:
 
 ```bash
 EPICS_CAS_MAX_CHANNELS=16384          # opt into a per-client channel cap (default: unbounded)
-EPICS_CAS_INACTIVITY_TMO=300          # tighter idle cap
+EPICS_CAS_INACTIVITY_TMO=300          # opt into an idle cap (default: off)
 EPICS_CAS_BEACON_PERIOD=15            # default
 ```
 

@@ -201,13 +201,11 @@ neither mode applies; see `11-tls-design.md`.
 ### `EPICS_CAS_INACTIVITY_TMO` (rust-only)
 
 Force a TCP client disconnect after this many seconds with no byte read
-or written on the circuit. Default: 600. Minimum: 30.
-0 (or a negative value) disables it.
+or written on the circuit. Default: off, as C rsrv has no such cap.
+Minimum: 30. 0 (or a negative value) disables it.
 
-This is a belt-and-suspenders cap — OS-level keepalive (15 s/5 s)
-should detect half-open connections within ~30 s, but on
-environments where keepalive is disabled or unreliable, this
-guarantees clients don't pin server resources indefinitely.
+OS-level keepalive (15 s/5 s) detects half-open connections within
+~30 s; set this only where keepalive is disabled or unreliable.
 
 ### `EPICS_CAS_MAX_CHANNELS` (rust-only)
 

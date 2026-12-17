@@ -1551,7 +1551,8 @@ fn handle_client_blocking(
     // `write` under the send lock until the peer reads or resets. C parks in
     // `send` under `SEND_LOCK` for exactly as long, so the BEHAVIOUR here is
     // C-faithful and is deliberately left alone; only the rationale was wrong.
-    // The bound is `EPICS_CAS_INACTIVITY_TMO` below, which C does not have.
+    // The only bound is `EPICS_CAS_INACTIVITY_TMO` below, off unless set, as C
+    // has none.
     // (Measured on rtems-libbsd.)
     stream.set_nodelay(true).map_err(CaError::Io)?;
     epics_base_rs::runtime::socket::enable_keepalive(&stream).map_err(CaError::Io)?;

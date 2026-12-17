@@ -341,7 +341,7 @@ TCP listener.accept()
      ▼
 spawn handle_client(stream, peer)
      │
-     │  inactivity timeout: read with EPICS_CAS_INACTIVITY_TMO
+     │  inactivity timeout: read with EPICS_CAS_INACTIVITY_TMO (only when set)
      │  accumulated buffer: capped at 1 MB
      │
      │  CREATE_CHAN check: < EPICS_CAS_MAX_CHANNELS    (only when set)

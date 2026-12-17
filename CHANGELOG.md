@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.38.2 — 2026-12-17
+
+Patch release with one fix; the pinned toolchain stays at 1.99.1 and no
+public API changes. Since v0.35.0 the CA server, the CA gateway's client
+side included, closed any circuit that moved no byte for 600 s. A C client
+watching a PV that never changes sends nothing while the server's beacons
+reach it, so it was disconnected and reconnected every ten minutes.
+
+### Fixed
+
+- CA server: `EPICS_CAS_INACTIVITY_TMO` is off unless set, as C rsrv has no such cap. An unset value closed a circuit after 600 s with no byte either way, which cut healthy libca clients on static PVs, because `tcpRecvWatchdog` restarts on every normal beacon and sends no echo. A positive value still turns the cap on, raised to 30 s.
+
 ## v0.38.1 — 2026-12-14
 
 Patch release; the pinned toolchain stays at 1.99.1. It adds caputlog-rs,

@@ -180,8 +180,8 @@ bytes drained with the circuit kept, as C does. `body_ceiling` is
 header room with `EPICS_CA_AUTO_ARRAY_BYTES` off, and
 `MAX_FRAME_BODY_BYTES` (16 MiB) with it on, C's default.
 
-`inactivity_timeout()` reads `EPICS_CAS_INACTIVITY_TMO` (default
-600 s, minimum 30 s). 0 disables it.
+`inactivity_timeout()` reads `EPICS_CAS_INACTIVITY_TMO` (off by
+default, minimum 30 s when set). 0 disables it.
 
 ### Cleanup on exit
 
@@ -359,7 +359,7 @@ on the current value. `07-flow-control.md` gives both rules.
 
 | Guard | Default | Variable |
 |-------|---------|----------|
-| Inactivity timeout | 600 s (0 disables) | `EPICS_CAS_INACTIVITY_TMO` |
+| Inactivity timeout | off (opt-in) | `EPICS_CAS_INACTIVITY_TMO` |
 | Accumulated buffer cap | `RecvAccumulator::accumulation_ceiling` (16 MiB + 24 B + 64 KiB) | `EPICS_CA_AUTO_ARRAY_BYTES`, `EPICS_CA_MAX_ARRAY_BYTES` |
 | Max channels per client | unbounded (opt-in) | `EPICS_CAS_MAX_CHANNELS` |
 | Max subscriptions per channel | unbounded (opt-in) | `EPICS_CAS_MAX_SUBS_PER_CHAN` |

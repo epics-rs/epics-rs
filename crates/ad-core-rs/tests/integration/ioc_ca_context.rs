@@ -15,6 +15,7 @@ use named_port::HeldPort;
 /// only `N` UDP numbers, held in the parent for the child's servers to bind,
 /// and returns them in the child; `None` in the parent, once the child
 /// passed.
+#[must_use = "the test returns on None: its body already ran in the child"]
 pub fn rerun_serving_ca<const N: usize>() -> Option<[u16; N]> {
     named_port::rerun_holding_ports([HeldPort::udp; N], own_process::ca_search)
 }

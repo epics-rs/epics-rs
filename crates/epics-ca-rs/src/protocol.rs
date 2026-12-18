@@ -1163,6 +1163,7 @@ mod tests {
 
     /// [`own_process::rerun_with_env`] with `EPICS_CA_AUTO_ARRAY_BYTES` and
     /// `EPICS_CA_MAX_ARRAY_BYTES`; `None` leaves one unset.
+    #[must_use = "the test returns when this is true: its body already ran in the child"]
     fn rerun_with_array_bytes(auto: Option<&str>, max: Option<&str>) -> bool {
         own_process::rerun_with_env(&[
             ("EPICS_CA_AUTO_ARRAY_BYTES", auto),

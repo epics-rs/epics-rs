@@ -35,6 +35,7 @@ const POST_EVERY: Duration = Duration::from_secs(1);
 
 /// Runs the calling test in a process of its own started with
 /// `EPICS_CAS_INACTIVITY_TMO` at `CAP`; `true` in the parent, which returns.
+#[must_use = "the test returns when this is true: its body already ran in the child"]
 fn rerun_with_inactivity_cap() -> bool {
     let cap = CAP.as_secs().to_string();
     own_process::rerun_with_env(&[("EPICS_CAS_INACTIVITY_TMO", cap.as_str())])

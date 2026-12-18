@@ -149,6 +149,7 @@ fn against_async(script: &[Vec<u8>]) -> Outcome {
 
 /// Runs the calling test in a process of its own started with this policy;
 /// `true` in the parent, which returns. `None` leaves the rate unset.
+#[must_use = "the test returns when this is true: its body already ran in the child"]
 fn rerun_with_policy(msgs_per_sec: Option<&str>, burst: &str, strikes: &str) -> bool {
     own_process::rerun_with_env(&[
         ("EPICS_CAS_RATE_LIMIT_MSGS_PER_SEC", msgs_per_sec),

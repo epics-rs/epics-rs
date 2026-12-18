@@ -12,6 +12,7 @@ pub struct OwnProcess(());
 impl OwnProcess {
     /// The token in the rerun child; `None` in the parent, once the child
     /// passed. Call it first, on the test's own thread.
+    #[must_use = "the test returns on None: its body already ran in the child"]
     pub fn rerun() -> Option<OwnProcess> {
         (!own_process::rerun_with_env::<&str>(&[])).then_some(OwnProcess(()))
     }

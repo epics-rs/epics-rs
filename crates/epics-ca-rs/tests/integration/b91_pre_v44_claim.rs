@@ -52,6 +52,7 @@ async fn answer_searches(udp: UdpSocket, minor: u16, data_type: u16, count: u16,
 /// The child's `search` and `server` ports, which the parent held for it,
 /// with its client's searches pointed at `search` and its server port at
 /// `server`; `None` in the parent.
+#[must_use = "the test returns on None: its body already ran in the child"]
 fn rerun_on_held_ports() -> Option<[u16; 2]> {
     named_port::rerun_holding_ports(
         [named_port::HeldPort::udp, named_port::HeldPort::tcp],

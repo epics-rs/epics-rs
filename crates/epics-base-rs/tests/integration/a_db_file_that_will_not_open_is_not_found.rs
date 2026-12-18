@@ -32,6 +32,7 @@ fn strip_ansi(s: &str) -> String {
 
 /// Re-run in a process whose `EPICS_DB_INCLUDE_PATH` lists `entries` under a
 /// directory the parent holds; the child gets back the entries.
+#[must_use = "the test returns on None: its body already ran in the child"]
 fn rerun_on_path(entries: &'static [&'static str]) -> Option<Vec<PathBuf>> {
     if own_process::rerun_holding(|| {
         let dir = tempfile::tempdir().expect("tempdir");

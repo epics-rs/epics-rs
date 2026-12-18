@@ -86,6 +86,7 @@ const PVXS200_ENV: [(&str, &str); 4] = [
 /// deviation 2: the server reads its TCP port from `EPICS_PVA_SERVER_PORT`,
 /// not in the reporter's list. `Some((list, tcp, udp))` in the child, so the
 /// test can print what it measured; `None` in the parent.
+#[must_use = "the test returns on None: its body already ran in the child"]
 fn rerun_on_pvxs200_env() -> Option<(String, u16, u16)> {
     let [tcp, udp] = named_port::rerun_holding_ports(
         [

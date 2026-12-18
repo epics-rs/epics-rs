@@ -3843,6 +3843,7 @@ mod tests {
 
     impl OwnProcess {
         /// `None` in the parent, once the child passed. Call it first.
+        #[must_use = "the test returns on None: its body already ran in the child"]
         fn rerun() -> Option<Self> {
             (!own_process::rerun_with_env::<&str>(&[])).then_some(Self(()))
         }

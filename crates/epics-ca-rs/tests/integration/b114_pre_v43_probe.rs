@@ -174,6 +174,7 @@ fn serve(
 /// The child's search and circuit ports, which the parent held for it, with
 /// its clients' searches pointed at them and `conn_tmo` as
 /// `EPICS_CA_CONN_TMO`; `None` in the parent.
+#[must_use = "the test returns on None: its body already ran in the child"]
 fn rerun_on_held_ports(conn_tmo: Option<&'static str>) -> Option<[u16; 2]> {
     named_port::rerun_holding_ports(
         [named_port::HeldPort::udp, named_port::HeldPort::tcp],

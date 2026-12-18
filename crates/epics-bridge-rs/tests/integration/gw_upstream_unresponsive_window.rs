@@ -20,7 +20,7 @@ use epics_bridge_rs::ca_gateway::{
     resolve_event_mask,
 };
 use epics_oracle_rs::ioc::{
-    BootError, BootNames, LogPolicy, OutputTail, PORT_DIR_ENV, Side, boot_on_free_port_claiming,
+    BootError, BootNames, LogPolicy, OutputTail, Side, boot_on_free_port_claiming,
 };
 use fact_budget::FACT_BUDGET;
 use tokio::sync::RwLock;
@@ -52,16 +52,6 @@ async fn manager(db: Arc<PvDatabase>) -> UpstreamManager {
     })
     .await
     .expect("manager builds")
-}
-
-/// Reruns the test in a process of its own that finds the C tree
-/// [`base_bin`] does and claims ports where this process does.
-fn rerun_with_the_c_tree() -> bool {
-    own_process::rerun_inheriting(&[
-        ReferenceTree::Base.env_var(),
-        "EPICS_HOST_ARCH",
-        PORT_DIR_ENV,
-    ])
 }
 
 /// A base binary, from the reference tree: the gate's PATH has no
@@ -477,7 +467,7 @@ struct Back {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns the EPICS base softIoc from $EPICS_BASE; runs in --profile interop"]
 async fn a_write_right_is_held_through_an_unresponsive_window() {
-    if rerun_with_the_c_tree() {
+    if own_process::rerun_on_loopback() {
         return;
     }
     let granted = (true, true);
@@ -489,7 +479,7 @@ async fn a_write_right_is_held_through_an_unresponsive_window() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns the EPICS base softIoc from $EPICS_BASE; runs in --profile interop"]
 async fn a_read_only_right_is_held_through_an_unresponsive_window() {
-    if rerun_with_the_c_tree() {
+    if own_process::rerun_on_loopback() {
         return;
     }
     let read_only = (true, false);
@@ -504,7 +494,7 @@ async fn a_read_only_right_is_held_through_an_unresponsive_window() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns the EPICS base softIoc from $EPICS_BASE; runs in --profile interop"]
 async fn a_rights_change_inside_an_unresponsive_window_is_applied_after_it() {
-    if rerun_with_the_c_tree() {
+    if own_process::rerun_on_loopback() {
         return;
     }
     let acf = "ASG(DEFAULT) {\n INPA(\"GW:gate\")\n RULE(1, READ)\n \
@@ -528,7 +518,7 @@ async fn a_rights_change_inside_an_unresponsive_window_is_applied_after_it() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns the EPICS base softIoc from $EPICS_BASE; runs in --profile interop"]
 async fn an_event_held_across_an_unresponsive_window_does_not_revive_the_pv() {
-    if rerun_with_the_c_tree() {
+    if own_process::rerun_on_loopback() {
         return;
     }
     let granted = (true, true);

@@ -52,9 +52,8 @@ const CHILD: &str = "OWN_PROCESS_TEST";
 /// whose environment is this one with its `EPICS_*` variables but [`KEPT`]
 /// replaced by [`LOOPBACK`], and `vars` applied over that: `Some(value)` sets
 /// a variable, `None` removes it, so a test of a default names what it needs
-/// unset. A test that reads an `EPICS_*` variable from the shell names it in
-/// [`rerun_inheriting`]. Returns `true` in the parent once the child
-/// passed, and `false` in the child, where the test goes on with its body.
+/// unset. Returns `true` in the parent once the child passed, and `false` in
+/// the child, where the test goes on with its body.
 /// Panics with the child's output when it failed or ran no test.
 ///
 /// Call it first, on the test's own thread: libtest names that thread after
@@ -138,15 +137,6 @@ pub fn rerun_on_loopback() -> bool {
     rerun_with_env::<&str>(&[])
 }
 
-/// [`rerun_with_env`] whose child gets this process's value of each of
-/// `names`, and no value where this process has none: the `EPICS_*`
-/// variables a test reads from the shell on purpose, such as the path of a
-/// C tree.
-#[must_use = "the test returns when this is true: its body already ran in the child"]
-pub fn rerun_inheriting(names: &[&str]) -> bool {
-    rerun(|name| run_inheriting(name, names))
-}
-
 fn rerun(run: impl FnOnce(&str) -> Result<(), String>) -> bool {
     if in_own_process() {
         return false;
@@ -224,16 +214,6 @@ fn in_own_process() -> bool {
     };
     let mut args = std::env::args_os();
     args.any(|a| a == "--exact") && args.next() == Some(test)
-}
-
-fn run_inheriting(name: &str, names: &[&str]) -> Result<(), String> {
-    let values: Vec<_> = names.iter().map(std::env::var_os).collect();
-    let vars: Vec<_> = names
-        .iter()
-        .zip(&values)
-        .map(|(key, value)| (OsStr::new(*key), value.as_deref()))
-        .collect();
-    run_child(name, &vars)
 }
 
 fn run_child(name: &str, vars: &[(&OsStr, Option<&OsStr>)]) -> Result<(), String> {
@@ -393,38 +373,6 @@ mod tests {
             stdout.contains(&format!("inherited {want:?} None")),
             "{stdout}"
         );
-    }
-
-    /// What [`a_rerun_child_inherits_only_the_epics_variables_it_names`]
-    /// runs as its child.
-    #[test]
-    fn sees_only_the_named_epics_variable() {
-        if in_own_process() {
-            assert!(std::env::var_os("EPICS_OWN_PROCESS_PROBE").is_none());
-            assert_eq!(
-                std::env::var("EPICS_OWN_PROCESS_NAMED").as_deref(),
-                Ok("exported")
-            );
-            assert_eq!(
-                std::env::var("EPICS_CA_ADDR_LIST").as_deref(),
-                Ok("127.0.0.1")
-            );
-        }
-    }
-
-    #[test]
-    fn a_rerun_child_inherits_only_the_epics_variables_it_names() {
-        if rerun_with_env(&[
-            ("EPICS_OWN_PROCESS_PROBE", "exported"),
-            ("EPICS_OWN_PROCESS_NAMED", "exported"),
-        ]) {
-            return;
-        }
-        run_inheriting(
-            "tests::sees_only_the_named_epics_variable",
-            &["EPICS_OWN_PROCESS_NAMED"],
-        )
-        .unwrap_or_else(|why| panic!("{why}"));
     }
 
     /// What [`a_rerun_child_keeps_the_kept_variables`] runs as its child.

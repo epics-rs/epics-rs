@@ -707,6 +707,29 @@ pub fn boot_on_free_port_claiming(
     boot_within(names, log, BOOT_TIMEOUT, claim, command)
 }
 
+/// A C IOC process on a number the process that started this one claimed:
+/// the child is the caller's to kill by its own pid, and `tail` goes on
+/// filling.
+pub struct HeldBoot {
+    pub child: Child,
+    pub tail: OutputTail,
+}
+
+/// [`boot_on_free_port`] on `port`, which [`claim_port`] reserved in the
+/// process that started this one and holds until it is done, so a client
+/// started pointed at it reaches the IOC. One attempt: a collision is an
+/// error, since no other number is known to that client.
+pub fn boot_on_claimed_port(
+    names: &BootNames,
+    log: LogPolicy,
+    port: u16,
+    mut cmd: Command,
+) -> Result<HeldBoot, BootError> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (child, tail) = watch_boot(names, log, BOOT_TIMEOUT, port, &mut cmd)?;
+    Ok(HeldBoot { child, tail })
+}
+
 /// The boot loop, with the time each attempt has to report ready.
 fn boot_within(
     names: &BootNames,
@@ -730,8 +753,15 @@ fn boot_within(
         }
         let mut cmd = command(port)?;
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        match watch_boot(names, log, timeout, held, &mut cmd) {
-            Ok(booted) => return Ok(booted),
+        match watch_boot(names, log, timeout, port, &mut cmd) {
+            Ok((child, tail)) => {
+                return Ok(BootedProcess {
+                    child,
+                    port,
+                    tail,
+                    claim: held,
+                });
+            }
             Err(e) if e.retryable => {
                 // Someone took the port between our probe and the child's
                 // bind. Discard it entirely; never re-use the losing number.
@@ -754,10 +784,9 @@ fn watch_boot(
     names: &BootNames,
     log: LogPolicy,
     timeout: Duration,
-    claim: PortClaim,
+    port: u16,
     cmd: &mut Command,
-) -> Result<BootedProcess, BootError> {
-    let port = claim.port();
+) -> Result<(Child, OutputTail), BootError> {
     let BootNames {
         what,
         spawn,
@@ -858,12 +887,7 @@ fn watch_boot(
             ),
         );
     }
-    Ok(BootedProcess {
-        child,
-        port,
-        tail,
-        claim,
-    })
+    Ok((child, tail))
 }
 
 /// Is process `pid` listening on TCP `port`? `None` where `/proc` or

@@ -74,17 +74,20 @@ where
     })
 }
 
-/// The EPICS network every process this crate starts begins with: CA and PVA
-/// clients search, and servers bind and beacon, on 127.0.0.1 only, with no
-/// automatic address list.
+/// The EPICS network every process this crate starts begins with: servers
+/// bind and beacon on 127.0.0.1 only, and clients search only 127.0.0.1:1,
+/// where nothing listens, so a client finds no server but one its test names.
+/// A search to 127.0.0.1's default port reaches whichever concurrent test's
+/// server answers first; an empty list instead makes the PVA client print
+/// pvxs's "no search destinations" error into consoles tests compare with C.
 pub const LOOPBACK: [(&str, &str); 10] = [
     ("EPICS_CA_AUTO_ADDR_LIST", "NO"),
-    ("EPICS_CA_ADDR_LIST", "127.0.0.1"),
+    ("EPICS_CA_ADDR_LIST", "127.0.0.1:1"),
     ("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1"),
     ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO"),
     ("EPICS_CAS_BEACON_ADDR_LIST", "127.0.0.1"),
     ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
-    ("EPICS_PVA_ADDR_LIST", "127.0.0.1"),
+    ("EPICS_PVA_ADDR_LIST", "127.0.0.1:1"),
     ("EPICS_PVAS_INTF_ADDR_LIST", "127.0.0.1"),
     ("EPICS_PVAS_AUTO_BEACON_ADDR_LIST", "NO"),
     ("EPICS_PVAS_BEACON_ADDR_LIST", "127.0.0.1"),
@@ -479,9 +482,10 @@ mod tests {
         if in_own_process() {
             assert_eq!(std::env::var("EPICS_BASE_BIN").as_deref(), Ok("/kept"));
             assert!(std::env::var_os("EPICS_OWN_PROCESS_PROBE").is_none());
+            let loopback = LOOPBACK.iter().find(|(k, _)| *k == "EPICS_CA_ADDR_LIST");
             assert_eq!(
-                std::env::var("EPICS_CA_ADDR_LIST").as_deref(),
-                Ok("127.0.0.1")
+                std::env::var("EPICS_CA_ADDR_LIST").ok().as_deref(),
+                loopback.map(|(_, v)| *v)
             );
         }
     }

@@ -71,18 +71,25 @@ use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSo
 const VALUE: f64 = 25.0;
 
 /// The environment pvxs#200 reports but its address lists, with the
-/// kernel-picked ports.
-const PVXS200_ENV: [(&str, &str); 5] = [
-    ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
-    ("EPICS_PVA_BROADCAST_PORT", "0"),
-    ("EPICS_PVA_CONN_TMO", "30"),
-    ("EPICS_PVAS_AUTO_BEACON_ADDR_LIST", "NO"),
+/// kernel-picked ports, and without the loopback network the child would
+/// otherwise start on: the reporter set nothing else.
+const PVXS200_ENV: [(&str, Option<&str>); 11] = [
+    ("EPICS_PVA_AUTO_ADDR_LIST", Some("NO")),
+    ("EPICS_PVA_BROADCAST_PORT", Some("0")),
+    ("EPICS_PVA_CONN_TMO", Some("30")),
+    ("EPICS_PVAS_AUTO_BEACON_ADDR_LIST", Some("NO")),
+    ("EPICS_PVAS_INTF_ADDR_LIST", None),
+    ("EPICS_CA_AUTO_ADDR_LIST", None),
+    ("EPICS_CA_ADDR_LIST", None),
+    ("EPICS_CAS_INTF_ADDR_LIST", None),
+    ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", None),
+    ("EPICS_CAS_BEACON_ADDR_LIST", None),
     // Not in the reporter's list: deviation 2. The server reads its TCP
     // bind port from here, and `0` is the kernel's "pick one" — the
     // number is then whatever the listener that actually came up holds,
     // published by [`name_the_bound_ports`] before any client is
     // built.
-    ("EPICS_PVA_SERVER_PORT", "0"),
+    ("EPICS_PVA_SERVER_PORT", Some("0")),
 ];
 
 /// Adds this host's broadcast addresses to [`PVXS200_ENV`] in the test's own

@@ -12,16 +12,19 @@
 //! [`rerun_with_env`] makes such a test its own process under `cargo test` as
 //! under nextest: the test binary runs again for that one test with the
 //! variables applied to the child, and the test returns in the parent. The
-//! child inherits no `EPICS_*` variable the test does not name, so what the
-//! shell exported cannot decide the outcome. A value
+//! child inherits no `EPICS_*` variable from the shell: it starts on
+//! [`LOOPBACK`], and what the test names goes over that, so neither the
+//! shell's settings nor the default broadcast on every NIC decides the
+//! outcome. A value
 //! only the child can know, such as the address of a socket it bound, the
 //! child sets with [`set_in_own_process`], which refuses any other process.
 //! A helper that changes or counts what every test of a process shares, such
 //! as its fds 1 and 2, refuses one with [`assert_alone`].
 //!
 //! A binary the test spawns reads the environment too, and inherits what the
-//! shell exported and any test of the process set. [`command`] starts it with
-//! no `EPICS_*` variable but those the test sets on it.
+//! shell exported and any test of the process set. [`command`] starts it on
+//! [`LOOPBACK`] too, with no other `EPICS_*` variable but those the test sets
+//! on it.
 //!
 //! Fds 1 and 2 are the process's too. On unix, [`FdRedirect`] points one at
 //! another descriptor and [`FdCapture`] at a temp file, each until it drops,
@@ -41,8 +44,9 @@ pub use fd::{FdCapture, FdRedirect, NoFdLeft};
 const CHILD: &str = "OWN_PROCESS_TEST";
 
 /// Runs the calling test again, alone, in a child process of the test binary
-/// whose environment is this one without any `EPICS_*` variable, with `vars`
-/// applied: `Some(value)` sets a variable, `None` removes it. A test that
+/// whose environment is this one with its `EPICS_*` variables replaced by
+/// [`LOOPBACK`], and `vars` applied over that: `Some(value)` sets a variable,
+/// `None` removes it, so a test of a default names what it needs unset. A test that
 /// reads an `EPICS_*` variable from the shell names it in
 /// [`rerun_inheriting`]. Returns `true` in the parent once the child
 /// passed, and `false` in the child, where the test goes on with its body.
@@ -64,10 +68,9 @@ where
     })
 }
 
-/// The EPICS network [`rerun_on_loopback`] gives a test's own process: CA and
-/// PVA clients search, and servers bind and beacon, on 127.0.0.1 only, with no
-/// automatic address list, so neither the shell's settings nor the default
-/// broadcast on every NIC reaches the test.
+/// The EPICS network every process this crate starts begins with: CA and PVA
+/// clients search, and servers bind and beacon, on 127.0.0.1 only, with no
+/// automatic address list.
 pub const LOOPBACK: [(&str, &str); 10] = [
     ("EPICS_CA_AUTO_ADDR_LIST", "NO"),
     ("EPICS_CA_ADDR_LIST", "127.0.0.1"),
@@ -81,10 +84,11 @@ pub const LOOPBACK: [(&str, &str); 10] = [
     ("EPICS_PVAS_BEACON_ADDR_LIST", "127.0.0.1"),
 ];
 
-/// [`rerun_with_env`] with [`LOOPBACK`].
+/// [`rerun_with_env`] with no variable of its own: the child's EPICS network
+/// is [`LOOPBACK`] alone.
 #[must_use = "the test returns when this is true: its body already ran in the child"]
 pub fn rerun_on_loopback() -> bool {
-    rerun_with_env(&LOOPBACK)
+    rerun_with_env::<&str>(&[])
 }
 
 /// [`rerun_with_env`] whose child gets this process's value of each of
@@ -93,14 +97,7 @@ pub fn rerun_on_loopback() -> bool {
 /// C tree.
 #[must_use = "the test returns when this is true: its body already ran in the child"]
 pub fn rerun_inheriting(names: &[&str]) -> bool {
-    rerun(|name| run_inheriting(name, &[], names))
-}
-
-/// [`rerun_on_loopback`] whose child also gets this process's value of each of
-/// `names`, as [`rerun_inheriting`]'s does.
-#[must_use = "the test returns when this is true: its body already ran in the child"]
-pub fn rerun_on_loopback_inheriting(names: &[&str]) -> bool {
-    rerun(|name| run_inheriting(name, &LOOPBACK, names))
+    rerun(|name| run_inheriting(name, names))
 }
 
 fn rerun(run: impl FnOnce(&str) -> Result<(), String>) -> bool {
@@ -144,22 +141,23 @@ pub fn assert_alone(what: &str) {
     );
 }
 
-/// A [`Command`] for `program` that inherits no `EPICS_*` variable, nor the
-/// mark of a [`rerun_with_env`] child: the child reads only what the caller
-/// sets on it.
+/// A [`Command`] for `program` whose `EPICS_*` variables are [`LOOPBACK`]
+/// and what the caller sets over it, without the mark of a
+/// [`rerun_with_env`] child.
 pub fn command(program: impl AsRef<OsStr>) -> Command {
-    let mut cmd = without_epics(program);
+    let mut cmd = on_loopback(program);
     cmd.env_remove(CHILD);
     cmd
 }
 
-fn without_epics(program: impl AsRef<OsStr>) -> Command {
+fn on_loopback(program: impl AsRef<OsStr>) -> Command {
     let mut cmd = Command::new(program);
     for (key, _) in std::env::vars_os() {
         if key.as_encoded_bytes().starts_with(b"EPICS_") {
             cmd.env_remove(key);
         }
     }
+    cmd.envs(LOOPBACK);
     cmd
 }
 
@@ -175,24 +173,19 @@ fn in_own_process() -> bool {
     args.any(|a| a == "--exact") && args.next() == Some(test)
 }
 
-fn run_inheriting(name: &str, set: &[(&str, &str)], names: &[&str]) -> Result<(), String> {
+fn run_inheriting(name: &str, names: &[&str]) -> Result<(), String> {
     let values: Vec<_> = names.iter().map(std::env::var_os).collect();
-    let vars: Vec<_> = set
+    let vars: Vec<_> = names
         .iter()
-        .map(|&(key, value)| (OsStr::new(key), Some(OsStr::new(value))))
-        .chain(
-            names
-                .iter()
-                .zip(&values)
-                .map(|(key, value)| (OsStr::new(*key), value.as_deref())),
-        )
+        .zip(&values)
+        .map(|(key, value)| (OsStr::new(*key), value.as_deref()))
         .collect();
     run_child(name, &vars)
 }
 
 fn run_child(name: &str, vars: &[(&OsStr, Option<&OsStr>)]) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("the test binary's path: {e}"))?;
-    let mut child = without_epics(&exe);
+    let mut child = on_loopback(&exe);
     // `--nocapture`: the parent holds the child's streams already, and a test
     // that reads its own fds 1 and 2 needs `print!` to reach them.
     child
@@ -313,7 +306,8 @@ mod tests {
         );
     }
 
-    /// What [`a_command_inherits_no_epics_variable`] reads from its child.
+    /// What [`a_command_starts_on_loopback_and_what_it_sets`] reads from its
+    /// child.
     #[test]
     fn prints_what_it_inherited() {
         let mut epics: Vec<_> = std::env::vars_os()
@@ -325,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn a_command_inherits_no_epics_variable() {
+    fn a_command_starts_on_loopback_and_what_it_sets() {
         if rerun_with_env(&[("EPICS_OWN_PROCESS_PROBE", "exported")]) {
             return;
         }
@@ -335,8 +329,11 @@ mod tests {
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut want: Vec<_> = LOOPBACK.iter().map(|(key, _)| *key).collect();
+        want.push("EPICS_OWN_PROCESS_SET");
+        want.sort();
         assert!(
-            stdout.contains(r#"inherited ["EPICS_OWN_PROCESS_SET"] None"#),
+            stdout.contains(&format!("inherited {want:?} None")),
             "{stdout}"
         );
     }
@@ -351,6 +348,10 @@ mod tests {
                 std::env::var("EPICS_OWN_PROCESS_NAMED").as_deref(),
                 Ok("exported")
             );
+            assert_eq!(
+                std::env::var("EPICS_CA_ADDR_LIST").as_deref(),
+                Ok("127.0.0.1")
+            );
         }
     }
 
@@ -364,38 +365,28 @@ mod tests {
         }
         run_inheriting(
             "tests::sees_only_the_named_epics_variable",
-            &[],
             &["EPICS_OWN_PROCESS_NAMED"],
         )
         .unwrap_or_else(|why| panic!("{why}"));
     }
 
-    /// What [`a_loopback_child_inherits_what_it_names`] runs as its child.
     #[test]
-    fn sees_the_loopback_network_and_the_named_variable() {
-        if in_own_process() {
-            assert_eq!(
-                std::env::var("EPICS_CA_ADDR_LIST").as_deref(),
-                Ok("127.0.0.1")
-            );
-            assert_eq!(
-                std::env::var("EPICS_OWN_PROCESS_NAMED").as_deref(),
-                Ok("exported")
-            );
-        }
-    }
-
-    #[test]
-    fn a_loopback_child_inherits_what_it_names() {
-        if rerun_with_env(&[("EPICS_OWN_PROCESS_NAMED", "exported")]) {
+    fn what_a_test_names_goes_over_loopback() {
+        if rerun_with_env(&[
+            ("EPICS_CA_ADDR_LIST", Some("192.0.2.1")),
+            ("EPICS_PVA_AUTO_ADDR_LIST", None),
+        ]) {
             return;
         }
-        run_inheriting(
-            "tests::sees_the_loopback_network_and_the_named_variable",
-            &LOOPBACK,
-            &["EPICS_OWN_PROCESS_NAMED"],
-        )
-        .unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!(
+            std::env::var("EPICS_CA_ADDR_LIST").as_deref(),
+            Ok("192.0.2.1")
+        );
+        assert!(std::env::var_os("EPICS_PVA_AUTO_ADDR_LIST").is_none());
+        assert_eq!(
+            std::env::var("EPICS_PVAS_INTF_ADDR_LIST").as_deref(),
+            Ok("127.0.0.1")
+        );
     }
 
     #[test]

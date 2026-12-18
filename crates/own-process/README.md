@@ -18,10 +18,10 @@ cap one test set was still in force for the next test in name order. A restore
 guard does not close it, since parallel tests read the one environment while
 it is set.
 
-## Every test program starts on loopback
+## Every lib, bin and test target's tests start on loopback
 
-The root source of every target with a test, as `cargo metadata` lists them,
-carries this hook, and
+The root source of every lib, bin and test target with a test, as `cargo
+metadata` lists them, carries this hook, and
 `every_target_with_a_test_installs_the_loopback_env_in_its_root` fails on one
 without it:
 
@@ -36,6 +36,10 @@ fn loopback_env() {
 Before `main`, `install_loopback_env` replaces the shell's `EPICS_*` variables
 with `LOOPBACK`, except the paths and build settings in `KEPT`. A program a
 test starts inherits the result and keeps what the test set on it.
+
+Doctests have no hook: rustdoc builds them without `cfg(test)`. Those that run
+use no network; `cargo test --doc --workspace --all-features` under a hook on
+`bind`, `connect` and `sendto` saw no call off loopback.
 
 ## Use
 

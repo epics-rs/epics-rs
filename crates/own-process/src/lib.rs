@@ -1,10 +1,12 @@
 //! A test whose subject reads the process environment gets that environment
 //! in a process of its own, never in one another test shares.
 //!
-//! Every test program starts on [`LOOPBACK`]: a `#[ctor::ctor]` in its root
-//! calls [`install_loopback_env`] before `main`, so no test reads the shell's
-//! EPICS network settings or broadcasts to the LAN by default. A test that
-//! needs other values gets them in a process of its own, as follows.
+//! The tests of every lib, bin and test target start on [`LOOPBACK`]: a
+//! `#[ctor::ctor]` in its root calls [`install_loopback_env`] before `main`,
+//! so no test reads the shell's EPICS network settings or broadcasts to the
+//! LAN by default. Doctests have no hook, since rustdoc builds them without
+//! `cfg(test)`. A test that needs other values gets them in a process of its
+//! own, as follows.
 //!
 //! C reads `EPICS_CAS_*` once per IOC process (`rsrv/caservertask.c:491-535`),
 //! and the server here reads them from the process environment too. A test

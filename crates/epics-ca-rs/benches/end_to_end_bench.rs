@@ -47,8 +47,9 @@ static SEARCH_PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
 
 #[cfg(tokio_backend)]
 /// Spin up a softioc populated with N PVs of the given type on the held
-/// search port. The server is bound and accepting by the time this
-/// returns; it runs until the bench drops its runtime.
+/// search port, bound on LOOPBACK's 127.0.0.1 so a search reaches it and
+/// not the hold on the wildcard. The server is bound and accepting by the
+/// time this returns; it runs until the bench drops its runtime.
 async fn boot_softioc(n_pvs: usize) -> tokio::task::JoinHandle<()> {
     let port = *SEARCH_PORT.get().expect("main holds the search port");
     let mut builder = CaServer::builder().port(port).tcp_port(0);
@@ -289,13 +290,13 @@ criterion_group! {
 }
 #[cfg(tokio_backend)]
 fn main() {
+    // SAFETY: no other thread has started yet.
+    unsafe { own_process::install_loopback_env() };
     let held = named_port::HeldPort::udp();
     let port = held.port;
-    // SAFETY: no other thread has started yet.
-    unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+    for (key, value) in own_process::ca_search([port]) {
+        // SAFETY: no other thread has started yet.
+        unsafe { std::env::set_var(key, value) };
     }
     SEARCH_PORT.set(port).expect("set once");
     e2e();

@@ -102,7 +102,7 @@ async fn a_pva_read_stamps_the_reader_as_pvxs_does() {
     };
     let served = WallTime::from_unix(src.unix_secs(), src.subsec_nanos() & !LSB);
     let tag = u64::from(src.subsec_nanos() & LSB);
-    let _server = PvaServer::start(
+    let server = PvaServer::start(
         Arc::new(PvDatabaseSource::new(remote)),
         PvaServerConfig {
             tcp_port: port,
@@ -110,6 +110,11 @@ async fn a_pva_read_stamps_the_reader_as_pvxs_does() {
         },
     )
     .expect("source PVA server starts");
+    assert_eq!(
+        server.tcp_addr().port(),
+        port,
+        "the server lost the held number"
+    );
 
     let (db, _) = IocBuilder::new()
         .register_link_type("pva", |db| async move {

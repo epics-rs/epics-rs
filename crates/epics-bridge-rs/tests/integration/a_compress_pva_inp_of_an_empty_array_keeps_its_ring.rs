@@ -103,7 +103,7 @@ async fn an_empty_pva_source_is_refused_before_the_ring() {
         }
     };
     put(vec![1.0, 2.0, 3.0]).await;
-    let _server = PvaServer::start(
+    let server = PvaServer::start(
         Arc::new(PvDatabaseSource::new(remote.clone())),
         PvaServerConfig {
             tcp_port: port,
@@ -111,6 +111,11 @@ async fn an_empty_pva_source_is_refused_before_the_ring() {
         },
     )
     .expect("source PVA server starts");
+    assert_eq!(
+        server.tcp_addr().port(),
+        port,
+        "the server lost the held number"
+    );
 
     let (db, _) = IocBuilder::new()
         .register_link_type("pva", |db| async move {

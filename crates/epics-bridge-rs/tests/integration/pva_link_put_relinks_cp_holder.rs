@@ -68,7 +68,7 @@ async fn a_cp_pvalink_put_scans_on_the_new_channel_only() {
         .build()
         .await
         .unwrap();
-    let _server = PvaServer::start(
+    let server = PvaServer::start(
         Arc::new(PvDatabaseSource::new(remote.clone())),
         PvaServerConfig {
             tcp_port: port,
@@ -76,6 +76,11 @@ async fn a_cp_pvalink_put_scans_on_the_new_channel_only() {
         },
     )
     .expect("target PVA server starts");
+    assert_eq!(
+        server.tcp_addr().port(),
+        port,
+        "the server lost the held number"
+    );
 
     let (db, _) = IocBuilder::new()
         .register_link_type("pva", |db| async move {

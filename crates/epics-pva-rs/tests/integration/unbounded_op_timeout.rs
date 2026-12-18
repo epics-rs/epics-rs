@@ -61,6 +61,11 @@ async fn a_link_wait_with_an_unbounded_timeout_sees_the_link_connect() {
         ..PvaServerConfig::isolated()
     };
     let server = PvaServer::start(Arc::new(source), config).expect("test server must start");
+    assert_eq!(
+        server.tcp_addr().port(),
+        port,
+        "the server lost the held number"
+    );
     let resolver = PvaLinkResolver::new(Reactor::current().expect("inside the runtime"));
 
     let connected = tokio::time::timeout(

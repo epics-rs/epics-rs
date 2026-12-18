@@ -95,14 +95,20 @@ fn connected_pva_link_lset_calls_allocate_nothing() {
             .build()
             .await
             .unwrap();
-        PvaServer::start(
+        let server = PvaServer::start(
             Arc::new(PvDatabaseSource::new(remote)),
             PvaServerConfig {
                 tcp_port: port,
                 ..PvaServerConfig::isolated()
             },
         )
-        .expect("target PVA server starts")
+        .expect("target PVA server starts");
+        assert_eq!(
+            server.tcp_addr().port(),
+            port,
+            "the server lost the held number"
+        );
+        server
     });
 
     let worker = MandatoryThread::new("scan-1", ThreadPriority::ScanLow, StackSizeClass::Big)

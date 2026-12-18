@@ -108,6 +108,11 @@ fn a_connected_pva_forward_allocates_nothing_on_the_processing_thread() {
             },
         )
         .expect("target PVA server starts");
+        assert_eq!(
+            server.tcp_addr().port(),
+            port,
+            "the server lost the held number"
+        );
         (remote, server)
     });
 

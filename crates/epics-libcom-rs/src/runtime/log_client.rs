@@ -1107,15 +1107,20 @@ mod tests {
         with_a_process_of_its_own(
             "runtime::log_client::tests::ioc_log_init_after_an_exit_run_logs_to_the_next_server",
             || {
-                let server = TcpListener::bind("127.0.0.1:0").expect("log server");
-                let port = server.local_addr().expect("addr").port();
-                unsafe {
-                    std::env::set_var("EPICS_IOC_LOG_INET", "127.0.0.1");
-                    std::env::set_var("EPICS_IOC_LOG_PORT", port.to_string());
-                }
                 *PREFIX.lock().expect("prefix") = None;
                 set_ioc_log_disable(false);
                 for line in ["first ioc\n", "second ioc\n"] {
+                    let server = TcpListener::bind("127.0.0.1:0").expect("log server");
+                    let port = server.local_addr().expect("addr").port();
+                    // SAFETY: the first pass runs before the subject starts a
+                    // thread. By the second the exit run has joined the first
+                    // client's restart thread, and the one thread it leaves,
+                    // errlog's worker, reads the environment (`TERM`) only
+                    // through `std::env`, whose lock orders it with this write.
+                    unsafe {
+                        std::env::set_var("EPICS_IOC_LOG_INET", "127.0.0.1");
+                        std::env::set_var("EPICS_IOC_LOG_PORT", port.to_string());
+                    }
                     ioc_log_init().expect("the client must start");
                     let mut peer = accept_within(&server, fact_budget::FACT_BUDGET);
                     // The accept returns at the handshake, before the restart

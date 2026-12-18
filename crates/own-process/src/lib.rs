@@ -11,7 +11,9 @@
 //!
 //! [`rerun_with_env`] makes such a test its own process under `cargo test` as
 //! under nextest: the test binary runs again for that one test with the
-//! variables applied to the child, and the test returns in the parent. A value
+//! variables applied to the child, and the test returns in the parent. The
+//! child inherits no `EPICS_*` variable the test does not name, so what the
+//! shell exported cannot decide the outcome. A value
 //! only the child can know, such as the address of a socket it bound, the
 //! child sets with [`set_in_own_process`], which refuses any other process.
 //! A helper that changes or counts what every test of a process shares, such
@@ -39,8 +41,10 @@ pub use fd::{FdCapture, FdRedirect, NoFdLeft};
 const CHILD: &str = "OWN_PROCESS_TEST";
 
 /// Runs the calling test again, alone, in a child process of the test binary
-/// whose environment is this one with `vars` applied: `Some(value)` sets a
-/// variable, `None` removes it. Returns `true` in the parent once the child
+/// whose environment is this one without any `EPICS_*` variable, with `vars`
+/// applied: `Some(value)` sets a variable, `None` removes it. A test that
+/// reads an `EPICS_*` variable from the shell names it in
+/// [`rerun_inheriting`]. Returns `true` in the parent once the child
 /// passed, and `false` in the child, where the test goes on with its body.
 /// Panics with the child's output when it failed or ran no test.
 ///
@@ -51,6 +55,25 @@ pub fn rerun_with_env<'a, V>(vars: &[(&str, V)]) -> bool
 where
     V: Copy + Into<Option<&'a str>>,
 {
+    rerun(|name| {
+        let vars: Vec<_> = vars
+            .iter()
+            .map(|&(key, value)| (OsStr::new(key), value.into().map(OsStr::new)))
+            .collect();
+        run_child(name, &vars)
+    })
+}
+
+/// [`rerun_with_env`] whose child gets this process's value of each of
+/// `names`, and no value where this process has none: the `EPICS_*`
+/// variables a test reads from the shell on purpose, such as the path of a
+/// C tree.
+#[must_use = "the test returns when this is true: its body already ran in the child"]
+pub fn rerun_inheriting(names: &[&str]) -> bool {
+    rerun(|name| run_inheriting(name, names))
+}
+
+fn rerun(run: impl FnOnce(&str) -> Result<(), String>) -> bool {
     if in_own_process() {
         return false;
     }
@@ -58,7 +81,7 @@ where
     let name = thread
         .name()
         .expect("libtest runs each test on a thread named after it");
-    run_child(name, vars).unwrap_or_else(|why| panic!("{why}"));
+    run(name).unwrap_or_else(|why| panic!("{why}"));
     true
 }
 
@@ -95,13 +118,18 @@ pub fn assert_alone(what: &str) {
 /// mark of a [`rerun_with_env`] child: the child reads only what the caller
 /// sets on it.
 pub fn command(program: impl AsRef<OsStr>) -> Command {
+    let mut cmd = without_epics(program);
+    cmd.env_remove(CHILD);
+    cmd
+}
+
+fn without_epics(program: impl AsRef<OsStr>) -> Command {
     let mut cmd = Command::new(program);
     for (key, _) in std::env::vars_os() {
         if key.as_encoded_bytes().starts_with(b"EPICS_") {
             cmd.env_remove(key);
         }
     }
-    cmd.env_remove(CHILD);
     cmd
 }
 
@@ -117,12 +145,19 @@ fn in_own_process() -> bool {
     args.any(|a| a == "--exact") && args.next() == Some(test)
 }
 
-fn run_child<'a, V>(name: &str, vars: &[(&str, V)]) -> Result<(), String>
-where
-    V: Copy + Into<Option<&'a str>>,
-{
+fn run_inheriting(name: &str, names: &[&str]) -> Result<(), String> {
+    let values: Vec<_> = names.iter().map(std::env::var_os).collect();
+    let vars: Vec<_> = names
+        .iter()
+        .zip(&values)
+        .map(|(key, value)| (OsStr::new(*key), value.as_deref()))
+        .collect();
+    run_child(name, &vars)
+}
+
+fn run_child(name: &str, vars: &[(&OsStr, Option<&OsStr>)]) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("the test binary's path: {e}"))?;
-    let mut child = Command::new(&exe);
+    let mut child = without_epics(&exe);
     // `--nocapture`: the parent holds the child's streams already, and a test
     // that reads its own fds 1 and 2 needs `print!` to reach them.
     child
@@ -135,7 +170,7 @@ where
         ])
         .env(CHILD, name);
     for &(key, value) in vars {
-        match value.into() {
+        match value {
             Some(value) => child.env(key, value),
             None => child.env_remove(key),
         };
@@ -271,6 +306,34 @@ mod tests {
         );
     }
 
+    /// What [`a_rerun_child_inherits_only_the_epics_variables_it_names`]
+    /// runs as its child.
+    #[test]
+    fn sees_only_the_named_epics_variable() {
+        if in_own_process() {
+            assert!(std::env::var_os("EPICS_OWN_PROCESS_PROBE").is_none());
+            assert_eq!(
+                std::env::var("EPICS_OWN_PROCESS_NAMED").as_deref(),
+                Ok("exported")
+            );
+        }
+    }
+
+    #[test]
+    fn a_rerun_child_inherits_only_the_epics_variables_it_names() {
+        if rerun_with_env(&[
+            ("EPICS_OWN_PROCESS_PROBE", "exported"),
+            ("EPICS_OWN_PROCESS_NAMED", "exported"),
+        ]) {
+            return;
+        }
+        run_inheriting(
+            "tests::sees_only_the_named_epics_variable",
+            &["EPICS_OWN_PROCESS_NAMED"],
+        )
+        .unwrap_or_else(|why| panic!("{why}"));
+    }
+
     /// Passes when run as itself, fails when run as a child.
     #[test]
     fn fails_only_as_a_child() {
@@ -279,13 +342,13 @@ mod tests {
 
     #[test]
     fn a_failing_child_is_reported_with_its_output() {
-        let why = run_child::<&str>("tests::fails_only_as_a_child", &[]).unwrap_err();
+        let why = run_child("tests::fails_only_as_a_child", &[]).unwrap_err();
         assert!(why.contains("the child's own failure"), "{why}");
     }
 
     #[test]
     fn a_child_that_ran_no_test_is_a_failure() {
-        let why = run_child::<&str>("tests::no_such_test", &[]).unwrap_err();
+        let why = run_child("tests::no_such_test", &[]).unwrap_err();
         assert!(why.contains(" 0 passed;"), "{why}");
     }
 }

@@ -229,9 +229,13 @@ impl PortClaim {
     }
 }
 
+/// The directory every claim on the host is made in; unset, a fixed one under
+/// the temp dir.
+pub const PORT_DIR_ENV: &str = "EPICS_ORACLE_PORT_DIR";
+
 /// Where the claim files live: one directory for the whole host.
 fn claim_dir() -> PathBuf {
-    std::env::var_os("EPICS_ORACLE_PORT_DIR")
+    std::env::var_os(PORT_DIR_ENV)
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("epics-oracle-ports"))
 }
@@ -2249,7 +2253,7 @@ time.sleep(60)
     /// the claim; each abandoned attempt must have collided.
     #[test]
     fn a_port_taken_after_the_probe_is_replaced_on_the_next_attempt() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        if own_process::rerun_inheriting(&[PORT_DIR_ENV]) {
             return;
         }
         let dir = crate::runner::workdir(None).expect("workdir");
@@ -2300,7 +2304,7 @@ time.sleep(60)
     /// the attempts and the last port.
     #[test]
     fn exhausted_attempts_name_the_last_port() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        if own_process::rerun_inheriting(&[PORT_DIR_ENV]) {
             return;
         }
         let mut calls = Vec::new();
@@ -2333,7 +2337,7 @@ time.sleep(60)
     /// kind, softIocPVX's says `UDP`.
     #[test]
     fn each_boot_keeps_its_own_collision_wording() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        if own_process::rerun_inheriting(&[PORT_DIR_ENV]) {
             return;
         }
         for (names, kind, expect_prefix) in [
@@ -2562,7 +2566,7 @@ time.sleep(60)
     /// on 127.0.0.1 and the IOC on 127.0.0.2.
     #[test]
     fn a_refused_claim_takes_the_next_port_and_the_claim_ends_on_the_iocs() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        if own_process::rerun_inheriting(&[PORT_DIR_ENV]) {
             return;
         }
         let mut claims = Vec::new();
@@ -2616,7 +2620,7 @@ time.sleep(60)
 
     #[test]
     fn a_claimed_port_is_in_the_oracle_range_and_free_on_both_protocols() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        if own_process::rerun_inheriting(&[PORT_DIR_ENV]) {
             return;
         }
         let c = claim_port().expect("claim");
@@ -2633,7 +2637,7 @@ time.sleep(60)
     /// process or another -- returns the same number; dropping it frees it.
     #[test]
     fn a_held_claim_is_never_handed_out_twice() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        if own_process::rerun_inheriting(&[PORT_DIR_ENV]) {
             return;
         }
         let held: Vec<PortClaim> = (0..200).map(|_| claim_port().unwrap()).collect();

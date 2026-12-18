@@ -157,7 +157,7 @@ impl StallRig {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
             .unwrap_or_else(|e| panic!("proxy listener on the claimed 127.0.0.1:{port}: {e}"));
-        let mut cmd = std::process::Command::new(base_bin("softIoc"));
+        let mut cmd = own_process::command(base_bin("softIoc"));
         cmd.arg("-S")
             .arg("-a")
             .arg(dir.path().join("t.acf"))

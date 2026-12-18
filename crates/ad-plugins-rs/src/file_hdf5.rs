@@ -699,18 +699,77 @@ unsafe impl rust_hdf5::types::H5Type for FixedStr256 {
 /// `detector_data_destination` routing can send frames to different datasets,
 /// each extending independently. The on-disk datatype/dataspace/frame shape are
 /// shared (set from the first frame) and live on `Hdf5Writer`.
-struct DetectorDataset {
-    /// Live dataset handle, retained across frames so the leading dimension can
-    /// be extended (`H5File::dataset` cannot re-open a dataset in write mode).
-    ds: rust_hdf5::H5Dataset,
+struct DetectorDataset<D> {
+    /// The dataset: a standard file's live handle, retained across frames so
+    /// the leading dimension can be extended (`H5File::dataset` cannot
+    /// re-open a dataset in write mode), or a SWMR writer's dataset index.
+    ds: D,
+    /// The leaf name C's messages give it (`name_`).
+    name: String,
     /// Frames routed to THIS dataset — its leading-axis index and final extent.
     frame_count: usize,
     /// Frames buffered for THIS dataset until a `nFramesChunks`-deep chunk
     /// band fills. With one frame per chunk this holds at most one frame.
     frame_band: FrameBand,
-    /// The leading axes' extent, C `dims_`: 1 each until a frame lands
-    /// further out.
+    /// The extent of the leading axes this port places frames on, C `dims_`:
+    /// 1 each until a frame lands further out. A SWMR stream has none; its
+    /// writer extends the frame axis.
     extent: Vec<u64>,
+}
+
+/// The file's detector datasets, C `detDataMap`: a frame reaches its own by
+/// the index [`Detectors::destination`] gives, and keys are looked up only
+/// there and at open and close.
+struct Detectors<D> {
+    datasets: Vec<DetectorDataset<D>>,
+    index: std::collections::HashMap<String, usize>,
+    /// `defDsetName`'s.
+    default: usize,
+}
+
+impl<D> Detectors<D> {
+    /// The datasets `created` made, by full name in creation order, each
+    /// placing frames on `lead_axes` leading axes; `default` indexes
+    /// `defDsetName`.
+    fn new(created: Vec<(String, D)>, default: usize, shape: &OpenShape, lead_axes: usize) -> Self {
+        let mut index = std::collections::HashMap::with_capacity(created.len());
+        let datasets = created
+            .into_iter()
+            .enumerate()
+            .map(|(i, (key, ds))| {
+                let name = key.rsplit('/').next().unwrap_or_default().to_owned();
+                index.insert(key, i);
+                DetectorDataset {
+                    ds,
+                    name,
+                    frame_count: 0,
+                    frame_band: FrameBand::new(shape),
+                    extent: vec![1; lead_axes],
+                }
+            })
+            .collect();
+        Self {
+            datasets,
+            index,
+            default,
+        }
+    }
+
+    /// C `writeFile`'s destination: the dataset `named` names, else
+    /// `defDsetName` (NDFileHDF5.cpp:1450-1464).
+    fn destination(&self, named: Option<&str>) -> Destination {
+        let index = named
+            .and_then(|key| self.index.get(key).copied())
+            .unwrap_or(self.default);
+        Destination {
+            index,
+            elsewhere: index != self.default,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&DetectorDataset<D>> {
+        self.index.get(key).map(|&i| &self.datasets[i])
+    }
 }
 
 /// The frames of one chunk band of a dataset, as the little-endian words of
@@ -944,7 +1003,7 @@ enum Hdf5Handle {
         /// Detector image datasets keyed by C full name (leading slash) — the
         /// C `detDataMap`. Created at open; one entry for the
         /// common single-`<dataset source="detector">` layout.
-        detectors: std::collections::HashMap<String, DetectorDataset>,
+        detectors: Detectors<rust_hdf5::H5Dataset>,
         /// The fixed leading axes the datasets were created with, outermost
         /// first, or `None` when the one frame axis extends: C's
         /// `virtualdims`, fixed from open until close.
@@ -955,21 +1014,19 @@ enum Hdf5Handle {
         _claim: FileClaim,
         // Boxed: `SwmrFileWriter` is much larger than the `Standard` variant.
         writer: OpenFile<Box<SwmrFileWriter>>,
-        ds_index: usize,
+        /// The writer's detector datasets, as the standard file's.
+        detectors: Detectors<usize>,
         /// True only when a compression type was requested but no filter
         /// pipeline could be built for it; false when compression is applied.
         compression_dropped: bool,
-        /// `Some` when the streaming dataset is a fixed multi-extra-dimension
-        /// grid (`HDF5_nExtraDims >= 1`): frames are placed at
+        /// `Some` when the detector datasets are fixed multi-extra-dimension
+        /// grids (`HDF5_nExtraDims >= 1`): frames are placed at
         /// odometer positions via `write_chunks_at`. `None` for the common
         /// single frame-axis case, which streams via `append_frame`.
         grid: Option<SwmrGridLayout>,
         /// The performance `timestamp` dataset, when StorePerform was set at
         /// open.
         perf: Option<usize>,
-        /// The frame being written, staged as the dataset stores it; each
-        /// frame clears it first, so it never holds more than one.
-        frame: FrameBand,
         shape: OpenShape,
     },
 }
@@ -980,6 +1037,21 @@ impl Hdf5Handle {
             Self::Standard { shape, .. } | Self::Swmr { shape, .. } => shape,
         }
     }
+
+    fn destination(&self, named: Option<&str>) -> Destination {
+        match self {
+            Self::Standard { detectors, .. } => detectors.destination(named),
+            Self::Swmr { detectors, .. } => detectors.destination(named),
+        }
+    }
+}
+
+/// Where a frame goes: C `writeFile`'s `destination`, as the index of its
+/// detector dataset, and whether that is not `defDsetName`.
+#[derive(Clone, Copy)]
+struct Destination {
+    index: usize,
+    elsewhere: bool,
 }
 
 /// What an open decides from its settings and first frame, all before the
@@ -992,8 +1064,10 @@ struct OpenPlan {
     dims: Vec<u64>,
     leading: Option<Vec<u64>>,
     max_shape: Vec<Option<u64>>,
-    /// The detector datasets' full names (C `detDataMap`).
+    /// The detector datasets' full names (C `detDataMap`), and which is
+    /// `defDsetName`.
     detector_keys: Vec<String>,
+    default_detector: usize,
     /// The detector datasets' stored type and filters.
     datatype: DatatypeMessage,
     pipeline: Option<FilterPipeline>,
@@ -1232,8 +1306,8 @@ fn layout_group_nodes(layout: &Hdf5Layout) -> Vec<(String, &crate::hdf5_layout::
     nodes
 }
 
-/// Fixed multi-extra-dimension grid layout for the SWMR write path. The
-/// streaming dataset is a `create_grid_dataset` of full shape
+/// Fixed multi-extra-dimension grid layout for the SWMR write path. Each
+/// detector dataset is a `create_grid_dataset` of full shape
 /// `[eds[N], …, eds[0], Y, X]`; each frame is written at its odometer chunk
 /// position with `SwmrFileWriter::write_chunks_at`, mirroring the standard
 /// path's [`Hdf5Writer::flush_band`].
@@ -1247,9 +1321,6 @@ struct SwmrGridLayout {
     chunk: Vec<u64>,
     /// Element size in bytes.
     elem_size: usize,
-    /// The leading axes' extent, C `dims_`: 1 each until a frame lands
-    /// further out.
-    extent: Vec<u64>,
 }
 
 /// The HDF5 settings as C keeps them in the param library: the port's write
@@ -2156,8 +2227,9 @@ impl Hdf5Writer {
     /// (NDFileHDF5.cpp:471-491), made after `createTree` built the rest (:463).
     /// A root detector dataset counts for none: C takes it as the default but
     /// never creates it, and its first `writeFile` dereferences the missing
-    /// `detDataMap` entry (:1501, a C defect not copied).
-    fn layout_detector_paths(layout: &Hdf5Layout) -> ADResult<Vec<String>> {
+    /// `detDataMap` entry (:1501, a C defect not copied). With them, the index
+    /// of `defDsetName`, the one [`Hdf5Layout::detector_dataset_path`] names.
+    fn layout_detector_paths(layout: &Hdf5Layout) -> ADResult<(Vec<String>, usize)> {
         let paths = layout.detector_dataset_paths();
         if paths.is_empty() {
             return Err(layout_failed(
@@ -2169,7 +2241,11 @@ impl Hdf5Writer {
                 None,
             ));
         }
-        Ok(paths)
+        let default = layout
+            .detector_dataset_path()
+            .and_then(|d| paths.iter().position(|p| *p == d))
+            .unwrap_or(0);
+        Ok((paths, default))
     }
 
     /// C `createNewFile`'s failure (NDFileHDF5.cpp:3846-3851) as `openFile`
@@ -2627,7 +2703,7 @@ impl Hdf5Writer {
         let (frame_dims, chunk, elem_size) = (&shape.frame_dims, &shape.chunk, shape.elem_size);
         let fc = Self::frames_per_chunk(chunk, chunk.len() - frame_dims.len());
         let mut ended = Ok(());
-        for det in detectors.values_mut() {
+        for det in &mut detectors.datasets {
             let last = det.frame_count.saturating_sub(1);
             // A partial band only survives the extensible single-axis layout
             // (the fixed multi-dim layout writes one frame per call, `fc == 1`).
@@ -2684,9 +2760,9 @@ impl Hdf5Writer {
         // `<attribute source="ndattribute">` element-attrs (ADP-79).
         self.seed_ndattr_element_values();
         let (shape, dims, leading) = self.shape_at_open(array, extra_dims, attr_chunk);
-        let detector_keys = match self.layout.as_ref() {
+        let (detector_keys, default_detector) = match self.layout.as_ref() {
             Some(l) => Self::layout_detector_paths(l)?,
-            None => vec![format!("/{}", self.resolved_dataset_path)],
+            None => (vec![format!("/{}", self.resolved_dataset_path)], 0),
         };
         let max_shape = self.detector_max_shape(&dims, leading.is_none());
         let deeper = shape
@@ -2740,6 +2816,7 @@ impl Hdf5Writer {
             leading,
             max_shape,
             detector_keys,
+            default_detector,
             datatype,
             pipeline,
         })
@@ -2783,19 +2860,16 @@ impl Hdf5Writer {
                 };
             }
         }
-        let made = if swmr {
-            links.create(&self.resolved_dataset_path, false)
-        } else {
-            // Each in the group its key names before the last '/'.
-            detector_keys.iter().try_for_each(|key| {
-                let key = key.trim_start_matches('/');
-                if key.ends_with('/') {
-                    Err(empty())
-                } else {
-                    links.create(key, false)
-                }
-            })
-        };
+        // The standard path makes each in the group its key names before the
+        // last '/'; the SWMR writer takes the whole key.
+        let made = detector_keys.iter().try_for_each(|key| {
+            let key = key.trim_start_matches('/');
+            if !swmr && key.ends_with('/') {
+                Err(empty())
+            } else {
+                links.create(key, false)
+            }
+        });
         made.map_err(|why| {
             ADError::UnsupportedConversion(if swmr {
                 format!("SWMR create dataset error: {why}")
@@ -2812,38 +2886,24 @@ impl Hdf5Writer {
         array: &NDArray,
         plan: OpenPlan,
     ) -> ADResult<()> {
-        let OpenPlan {
-            shape,
-            dims,
-            leading,
-            max_shape,
-            detector_keys,
-            datatype,
-            pipeline,
-        } = plan;
         let (h5file, held) =
             held_files::create(path, |p| H5File::create(p).map_err(|e| e.to_string()))
                 .map_err(|e| Self::create_failed(path, e))?;
+        let file = OpenFile::new(h5file, self.fsync_on_close, held);
+        // C `createFileLayout` from the open array (NDFileHDF5.cpp:278); a
+        // failure drops `file`, which finalizes it.
+        let detectors = self.create_detector_datasets(&file, &plan, array)?;
         self.handle = Some(Hdf5Handle::Standard {
             _claim: claim,
-            file: OpenFile::new(h5file, self.fsync_on_close, held),
-            detectors: std::collections::HashMap::new(),
-            leading,
-            shape,
+            file,
+            detectors,
+            leading: plan.leading,
+            shape: plan.shape,
         });
         let mut opening = Finalize::new(self, |w: &mut Self| w.handle = None);
-        // C `createFileLayout` from the open array, then
-        // `createAttributeDataset` and `writeAttributeDataset(OnFileOpen)`
-        // (NDFileHDF5.cpp:278, :297-299).
+        // C `createAttributeDataset` and `writeAttributeDataset(OnFileOpen)`
+        // (NDFileHDF5.cpp:297-299).
         opening.run(|w| {
-            w.create_detector_datasets(
-                array,
-                &dims,
-                &max_shape,
-                &detector_keys,
-                &datatype,
-                pipeline.as_ref(),
-            )?;
             w.attr_datasets = w.attribute_datasets(w.open_shape()?);
             write_attribute_datasets(
                 &mut w.attr_datasets,
@@ -2875,11 +2935,11 @@ impl Hdf5Writer {
     /// (`NDFileHDF5.cpp:323`-`325`). `SwmrFileWriter` exposes `create_group` /
     /// `create_hard_link` callable before `start_swmr()`; a group or link
     /// created before `start_swmr()` is visible to SWMR readers for the whole
-    /// streaming window. So here the image dataset is placed at the layout's
-    /// nested `resolved_dataset_path` and the layout `<hardlink>` elements are
-    /// materialised before SWMR mode is entered — not on the close path.
+    /// streaming window. So here each detector dataset is placed at its
+    /// layout path and the layout `<hardlink>` elements are materialised
+    /// before SWMR mode is entered — not on the close path.
     ///
-    /// The layout groups are built first because the dataset carries its full
+    /// The layout groups are built first because a dataset carries its full
     /// nested path as its name, and rust-hdf5 resolves that path against the
     /// groups that already exist (libhdf5's rule: the default link creation
     /// property list has `H5Pset_create_intermediate_group` off). The parent
@@ -2897,9 +2957,10 @@ impl Hdf5Writer {
             dims,
             leading,
             max_shape,
+            detector_keys,
+            default_detector,
             datatype,
             pipeline,
-            ..
         } = plan;
         let (swmr, held) = held_files::create(path, |p| {
             SwmrFileWriter::create(p).map_err(|e| e.to_string())
@@ -2915,8 +2976,6 @@ impl Hdf5Writer {
                 .string("hostname", &self.hostname);
         }
 
-        let ds_data_type = shape.data_type;
-
         // Full chunk geometry, `[fc, rc, cc]`: HDF5_nFramesChunks deep and
         // the row/column tile sizes. rust-hdf5 0.2.15
         // `create_streaming_dataset_chunked` band-buffers whole frames and
@@ -2924,52 +2983,58 @@ impl Hdf5Writer {
         // frame count exact.
         let (grid_leading, grid_dims) = swmr_grid(&shape, &dims, leading);
         let use_grid = grid_leading.is_some();
-
-        // The streaming dataset is created with its full nested layout path
-        // as the dataset name (default flat `data` without a layout). The
-        // `SwmrFileWriter` links it into the group that path names — built
-        // just above — under just the leaf, while keeping the full name
-        // addressable so a layout `<hardlink target="/entry/.../data">`
-        // resolves against it.
-        let ds_name = self.resolved_dataset_path.clone();
-
-        let created = if use_grid {
-            swmr.create_grid_dataset_with_max(
-                &ds_name,
-                datatype,
-                &grid_dims,
-                &max_shape,
-                &shape.chunk,
-                pipeline.clone(),
-            )
-        } else {
-            swmr.create_streaming_dataset_with_max_frames(
-                &ds_name,
-                datatype,
-                &shape.frame_dims,
-                &shape.chunk,
-                max_shape[0],
-                pipeline.clone(),
-            )
-        };
-        let ds_index = created.map_err(|e| {
-            ADError::UnsupportedConversion(format!("SWMR create dataset error: {}", e))
-        })?;
-        // C's SWMR dataset shares the dcpl H5Pset_fill_value set
+        // C's SWMR datasets share the dcpl H5Pset_fill_value set
         // (NDFileHDF5.cpp:3895).
-        let filled = match detector_fill(self.cfg.fill_value, ds_data_type, shape.elem_size) {
-            DetectorFill::Image(bytes) => swmr.set_dataset_fill_value_bytes(ds_index, &bytes),
-            DetectorFill::F32(v) => swmr.set_dataset_fill_value(ds_index, &v),
-            DetectorFill::F64(v) => swmr.set_dataset_fill_value(ds_index, &v),
-        };
-        filled
-            .map_err(|e| ADError::UnsupportedConversion(format!("SWMR fill value error: {}", e)))?;
-        // Materialise the image dataset's constant attributes and the layout
-        // `<hardlink>` elements — all BEFORE `start_swmr()` so SWMR readers
-        // see the nested paths and aliases for the whole streaming window.
+        let fill = detector_fill(self.cfg.fill_value, shape.data_type, shape.elem_size);
+
+        // Every detector dataset (C `detDataMap`), each created with its full
+        // nested layout path as the dataset name (default flat `data`
+        // without a layout). The `SwmrFileWriter` links it into the group
+        // that path names — built just above — under just the leaf, while
+        // keeping the full name addressable so a layout
+        // `<hardlink target="/entry/.../data">` resolves against it.
+        let mut created = Vec::with_capacity(detector_keys.len());
+        for key in detector_keys {
+            let name = key.trim_start_matches('/');
+            let made = if use_grid {
+                swmr.create_grid_dataset_with_max(
+                    name,
+                    datatype.clone(),
+                    &grid_dims,
+                    &max_shape,
+                    &shape.chunk,
+                    pipeline.clone(),
+                )
+            } else {
+                swmr.create_streaming_dataset_with_max_frames(
+                    name,
+                    datatype.clone(),
+                    &shape.frame_dims,
+                    &shape.chunk,
+                    max_shape[0],
+                    pipeline.clone(),
+                )
+            };
+            let ds_index = made.map_err(|e| {
+                ADError::UnsupportedConversion(format!("SWMR create dataset error: {}", e))
+            })?;
+            let filled = match &fill {
+                DetectorFill::Image(bytes) => swmr.set_dataset_fill_value_bytes(ds_index, bytes),
+                DetectorFill::F32(v) => swmr.set_dataset_fill_value(ds_index, v),
+                DetectorFill::F64(v) => swmr.set_dataset_fill_value(ds_index, v),
+            };
+            filled.map_err(|e| {
+                ADError::UnsupportedConversion(format!("SWMR fill value error: {}", e))
+            })?;
+            self.write_detector_attrs(&key, SwmrDataset(&mut swmr, ds_index), array);
+            created.push((key, ds_index));
+        }
+        let lead_axes = grid_leading.as_ref().map_or(0, Vec::len);
+        let detectors = Detectors::new(created, default_detector, &shape, lead_axes);
+        // The attribute datasets and the layout `<hardlink>` elements, all
+        // BEFORE `start_swmr()` so SWMR readers see the nested paths and
+        // aliases for the whole streaming window.
         // C `NDFileHDF5.cpp:319`-`325`: `createHardLinks` then `startSWMR`.
-        self.write_swmr_layout_dataset_attrs(&mut swmr, ds_index);
-        self.write_swmr_ndarray_default_attrs(&mut swmr, ds_index, array);
         self.create_swmr_attribute_datasets(&mut swmr, &shape);
         write_attribute_datasets(
             &mut self.attr_datasets,
@@ -3001,26 +3066,19 @@ impl Hdf5Writer {
             );
         }
 
-        let grid = if use_grid {
-            // `use_grid` implies `grid_leading.is_some()`.
-            grid_leading.map(|leading| SwmrGridLayout {
-                extent: vec![1; leading.len()],
-                leading,
-                frame_dims: shape.frame_dims.clone(),
-                chunk: shape.chunk.clone(),
-                elem_size: shape.elem_size,
-            })
-        } else {
-            None
-        };
+        let grid = grid_leading.map(|leading| SwmrGridLayout {
+            leading,
+            frame_dims: shape.frame_dims.clone(),
+            chunk: shape.chunk.clone(),
+            elem_size: shape.elem_size,
+        });
         self.handle = Some(Hdf5Handle::Swmr {
             _claim: claim,
             writer: swmr,
-            ds_index,
+            detectors,
             compression_dropped,
             grid,
             perf,
-            frame: FrameBand::new(&shape),
             shape,
         });
         self.open_posts
@@ -3138,20 +3196,21 @@ impl Hdf5Writer {
         attrs
     }
 
-    /// Materialise the loaded layout XML's `constant` HDF5 attributes attached
-    /// to the primary image dataset against a `SwmrFileWriter` (e.g. the NeXus
-    /// `signal=1` marker); `ndattribute`-sourced nodes carry per-frame values
-    /// and are written by [`Self::write_swmr_ndattr_element_attrs`].
-    fn write_swmr_layout_dataset_attrs(&self, swmr: &mut SwmrFileWriter, ds_index: usize) {
-        let attrs = self.layout_dataset_attrs(&self.resolved_dataset_path);
-        let mut target = self
-            .created_attrs
-            .on(&self.resolved_dataset_path, SwmrDataset(swmr, ds_index));
-        for a in attrs
+    /// The detector dataset `key`'s attributes as both opens write them: the
+    /// layout XML's `constant` ones (e.g. the NeXus `signal=1` marker), then
+    /// the NDArray geometry. `ndattribute`-sourced nodes carry per-frame
+    /// values and are written with the element attributes.
+    fn write_detector_attrs(&self, key: &str, target: impl AttrTarget, array: &NDArray) {
+        let layout_attrs = self.layout_dataset_attrs(key);
+        let mut target = self.created_attrs.on(key, target);
+        for a in layout_attrs
             .iter()
             .filter(|a| a.source == crate::hdf5_layout::LayoutSource::Constant)
         {
             let _ = target.layout_constant(a);
+        }
+        for (name, vals) in ndarray_default_attrs(array, &layout_attrs) {
+            let _ = target.numbers(name, &vals);
         }
     }
 
@@ -3325,23 +3384,21 @@ impl Hdf5Writer {
     /// among them; the common single-dataset layout produces exactly one. All
     /// datasets share the datatype/dataspace/frame shape of the open array.
     fn create_detector_datasets(
-        &mut self,
+        &self,
+        h5file: &H5File,
+        plan: &OpenPlan,
         array: &NDArray,
-        dims: &[u64],
-        max_shape: &[Option<u64>],
-        detector_keys: &[String],
-        datatype: &DatatypeMessage,
-        pipeline: Option<&FilterPipeline>,
-    ) -> ADResult<()> {
-        let Some(Hdf5Handle::Standard {
-            file: h5file,
-            leading,
+    ) -> ADResult<Detectors<rust_hdf5::H5Dataset>> {
+        let OpenPlan {
             shape,
-            ..
-        }) = &self.handle
-        else {
-            return Err(ADError::UnsupportedConversion("no HDF5 file open".into()));
-        };
+            dims,
+            leading,
+            max_shape,
+            detector_keys,
+            default_detector,
+            datatype,
+            pipeline,
+        } = plan;
         let ds_data_type = shape.data_type;
         let stored_elem_size = shape.elem_size;
 
@@ -3349,15 +3406,6 @@ impl Hdf5Writer {
         // placing the dataset. With no layout this is a no-op and the dataset
         // lands flat at the file root.
         self.build_layout_groups(h5file)?;
-
-        // Every detector-source dataset (C `detDataMap`), each with the
-        // `<attribute>` nodes the layout XML attaches to it (e.g. the NeXus
-        // `signal=1` marker). Keys are leading-slash full names so the
-        // `detector_data_destination` routing value matches C `detDataMap`.
-        let detector_specs: Vec<(String, Vec<crate::hdf5_layout::LayoutAttribute>)> = detector_keys
-            .iter()
-            .map(|key| (key.clone(), self.layout_dataset_attrs(key)))
-            .collect();
 
         let fill = detector_fill(self.cfg.fill_value, ds_data_type, stored_elem_size);
 
@@ -3397,9 +3445,11 @@ impl Hdf5Writer {
                 .string("hostname", &self.hostname);
         }
 
-        let mut detectors: std::collections::HashMap<String, DetectorDataset> =
-            std::collections::HashMap::with_capacity(detector_specs.len());
-        for (key, layout_attrs) in &detector_specs {
+        // Every detector-source dataset (C `detDataMap`). Keys are
+        // leading-slash full names so the `detector_data_destination` routing
+        // value matches C `detDataMap`.
+        let mut created = Vec::with_capacity(detector_keys.len());
+        for key in detector_keys {
             // Resolve each dataset's parent group and leaf name. A key is e.g.
             // `/entry/instrument/detector/data` with a layout, or `/data` flat.
             let stripped = key.trim_start_matches('/');
@@ -3427,73 +3477,50 @@ impl Hdf5Writer {
                 NDDataType::Float32 => create_ds!(f32, h5file, ds_group, ds_name),
                 NDDataType::Float64 => create_ds!(f64, h5file, ds_group, ds_name),
             };
-            // Materialise the layout XML's constant dataset attributes (e.g.
-            // NeXus `signal=1`), then the NDArray geometry.
-            let mut target = self.created_attrs.on(key, &ds);
-            for a in layout_attrs
-                .iter()
-                .filter(|a| a.source == crate::hdf5_layout::LayoutSource::Constant)
-            {
-                let _ = target.layout_constant(a);
-            }
-            for (name, vals) in ndarray_default_attrs(array, layout_attrs) {
-                let _ = target.numbers(name, &vals);
-            }
-            detectors.insert(
-                key.clone(),
-                DetectorDataset {
-                    ds,
-                    frame_count: 0,
-                    frame_band: FrameBand::new(shape),
-                    extent: vec![1; leading.as_ref().map_or(1, Vec::len)],
-                },
-            );
+            self.write_detector_attrs(key, &ds, array);
+            created.push((key.clone(), ds));
         }
-
-        if let Some(Hdf5Handle::Standard { detectors: d, .. }) = self.handle.as_mut() {
-            *d = detectors;
-        }
-        Ok(())
+        Ok(Detectors::new(
+            created,
+            *default_detector,
+            shape,
+            leading.as_ref().map_or(1, Vec::len),
+        ))
     }
 
     /// Resolve which detector dataset a frame is written to (C
-    /// `NDFileHDF5::writeFile`, NDFileHDF5.cpp:1449-1474). The default is
-    /// `defDsetName` — the leading-slash full name of the `det_default`/first
-    /// detector dataset (= `resolved_dataset_path`). When the layout's
-    /// `<global name="detector_data_destination" ndattribute="X"/>` names an
-    /// NDAttribute that the frame carries as a *string* whose value is an
-    /// existing detector-dataset key, that key is the destination; an unknown
-    /// value falls back to the default. A present-but-non-string attribute is
-    /// an error, matching C (`getValue(NDAttrString,…)` → `ND_ERROR`, which
-    /// aborts the write).
-    fn resolve_destination_key(&self, array: &NDArray) -> ADResult<String> {
-        let default = format!("/{}", self.resolved_dataset_path);
+    /// `NDFileHDF5::writeFile`, NDFileHDF5.cpp:1449-1474), standard or SWMR.
+    /// The default is `defDsetName`, the open's default detector dataset. When
+    /// the layout's `<global name="detector_data_destination" ndattribute="X"/>`
+    /// names an NDAttribute that the frame carries as a *string* whose value is
+    /// an existing detector-dataset key, that key is the destination; an
+    /// unknown value falls back to the default. A present-but-non-string
+    /// attribute is an error, matching C (`getValue(NDAttrString,…)` →
+    /// `ND_ERROR`, which aborts the write).
+    fn resolve_destination_key(&self, array: &NDArray) -> ADResult<Destination> {
         let attr_name = self
             .layout
             .as_ref()
             .and_then(|l| l.detector_data_destination.as_deref())
             .filter(|s| !s.is_empty());
-        let Some(attr_name) = attr_name else {
-            return Ok(default);
-        };
         // C 1451-1452: a missing destination attribute keeps the default with
         // no error (only a present-but-unreadable one aborts).
-        let Some(attr) = array.attributes.get(attr_name) else {
-            return Ok(default);
-        };
-        match attr.value.as_string_typed() {
-            Some(value) => {
-                let known = matches!(
-                    &self.handle,
-                    Some(Hdf5Handle::Standard { detectors, .. })
-                        if detectors.contains_key(value)
-                );
-                Ok(if known { value.to_string() } else { default })
+        let named = match attr_name.map(|n| (n, array.attributes.get(n))) {
+            Some((attr_name, Some(attr))) => {
+                Some(attr.value.as_string_typed().ok_or_else(|| {
+                    ADError::UnsupportedConversion(format!(
+                        "HDF5 detector_data_destination attribute '{}' is not a string",
+                        attr_name
+                    ))
+                })?)
             }
-            None => Err(ADError::UnsupportedConversion(format!(
-                "HDF5 detector_data_destination attribute '{}' is not a string",
-                attr_name
-            ))),
+            _ => None,
+        };
+        match &self.handle {
+            Some(handle) => Ok(handle.destination(named)),
+            None => Err(ADError::UnsupportedConversion(
+                "dataset not initialised".into(),
+            )),
         }
     }
 
@@ -3501,11 +3528,14 @@ impl Hdf5Writer {
     /// dataset (C `detector_data_destination`) and extending that dataset's
     /// leading dimension. Each detector dataset keeps its own frame counter and
     /// band; the file-wide `frame_count` is the total across all of them.
-    fn write_standard(&mut self, array: &NDArray, dest_key: String) -> Result<(), FrameError> {
-        let Some(Hdf5Handle::Standard { shape, .. }) = &self.handle else {
+    fn write_standard(&mut self, array: &NDArray, dest: Destination) -> Result<(), FrameError> {
+        let Some(Hdf5Handle::Standard {
+            shape, detectors, ..
+        }) = &self.handle
+        else {
             return Err(ADError::UnsupportedConversion("dataset not initialised".into()).into());
         };
-        let elsewhere = dest_key != format!("/{}", self.resolved_dataset_path);
+        let Destination { index, elsewhere } = dest;
         // Every frame needs its positions; only the default dataset's go
         // there (NDFileHDF5.cpp:1480-1517).
         let offsets = self
@@ -3513,10 +3543,9 @@ impl Hdf5Writer {
             .map_err(FrameError::Dataset)?;
         let positions = offsets.clone().filter(|_| self.multi_frame && !elsewhere);
         if let Some(offsets) = &positions {
-            let leaf = dest_key.rsplit('/').next().unwrap_or_default();
             shape
                 .extra_dims
-                .check_positions(offsets, leaf)
+                .check_positions(offsets, &detectors.datasets[index].name)
                 .map_err(FrameError::Dataset)?;
         }
         let chunk_bytes = self.direct_chunk(shape, array)?;
@@ -3538,12 +3567,7 @@ impl Hdf5Writer {
             };
             let (frame_dims, chunk) = (&shape.frame_dims, &shape.chunk);
             let fc = Self::frames_per_chunk(chunk, chunk.len() - frame_dims.len());
-            let det = detectors.get_mut(&dest_key).ok_or_else(|| {
-                ADError::UnsupportedConversion(format!(
-                    "HDF5 destination dataset '{}' not found",
-                    dest_key
-                ))
-            })?;
+            let det = &mut detectors.datasets[index];
 
             // The frame's leading-axis coordinates: its positions, or the
             // per-dataset odometer, which a fixed extra-dim layout bounds by
@@ -3813,7 +3837,7 @@ impl Hdf5Writer {
     fn flush_ndattr_element_attrs(
         &self,
         file: &H5File,
-        detectors: &std::collections::HashMap<String, DetectorDataset>,
+        detectors: &Detectors<rust_hdf5::H5Dataset>,
         phase: ElementPhase,
     ) {
         let Some(layout) = self.layout.as_ref() else {
@@ -3859,23 +3883,6 @@ impl Hdf5Writer {
                     value,
                 );
             }
-        }
-    }
-
-    /// [`ndarray_default_attrs`] on the single streaming dataset (addressed by
-    /// `ds_index`), before `start_swmr()` as C writes them at open.
-    fn write_swmr_ndarray_default_attrs(
-        &self,
-        swmr: &mut SwmrFileWriter,
-        ds_index: usize,
-        array: &NDArray,
-    ) {
-        let layout_attrs = self.layout_dataset_attrs(&self.resolved_dataset_path);
-        let mut target = self
-            .created_attrs
-            .on(&self.resolved_dataset_path, SwmrDataset(swmr, ds_index));
-        for (name, vals) in ndarray_default_attrs(array, &layout_attrs) {
-            let _ = target.numbers(name, &vals);
         }
     }
 
@@ -4288,65 +4295,73 @@ impl Hdf5Writer {
         )))
     }
 
-    /// Write a frame in SWMR mode.
-    fn write_swmr(&mut self, array: &NDArray) -> Result<(), FrameError> {
-        let Some(Hdf5Handle::Swmr { shape, .. }) = &self.handle else {
+    /// Write a frame in SWMR mode to its destination's dataset, as
+    /// [`Self::write_standard`] routes it.
+    fn write_swmr(&mut self, array: &NDArray, dest: Destination) -> Result<(), FrameError> {
+        let Some(Hdf5Handle::Swmr {
+            shape, detectors, ..
+        }) = &self.handle
+        else {
             return Err(FrameError::Before(ADError::UnsupportedConversion(
                 "no SWMR writer open".into(),
             )));
         };
+        // Every frame needs its positions; only the default dataset's go
+        // there (NDFileHDF5.cpp:1480-1517).
         let offsets = self
             .frame_positions(&shape.extra_dims, array)
             .map_err(FrameError::Dataset)?;
-        let positions = offsets.clone().filter(|_| self.multi_frame);
-        if let Some(offsets) = &positions {
-            let leaf = self.resolved_dataset_path.rsplit('/').next();
+        let positions = offsets
+            .as_deref()
+            .filter(|_| self.multi_frame && !dest.elsewhere);
+        if let Some(offsets) = positions {
             shape
                 .extra_dims
-                .check_positions(offsets, leaf.unwrap_or_default())
+                .check_positions(offsets, &detectors.datasets[dest.index].name)
                 .map_err(FrameError::Dataset)?;
         }
         let chunk_bytes = self.direct_chunk(shape, array)?;
 
-        // This frame's 0-based odometer index (`frame_count` increments only
-        // after `write_swmr` returns); read before the mutable handle borrow.
-        let frame_idx = self.frame_count as u64;
-
-        let (writer, ds_index, grid, frame) = match self.handle {
-            Some(Hdf5Handle::Swmr {
-                ref mut writer,
-                ds_index,
-                ref mut grid,
-                ref mut frame,
-                ..
-            }) => (writer, ds_index, grid, frame),
-            _ => {
-                return Err(FrameError::Before(ADError::UnsupportedConversion(
-                    "no SWMR writer open".into(),
-                )));
-            }
+        let Some(Hdf5Handle::Swmr {
+            ref mut writer,
+            ref mut detectors,
+            ref grid,
+            ..
+        }) = self.handle
+        else {
+            return Err(FrameError::Before(ADError::UnsupportedConversion(
+                "no SWMR writer open".into(),
+            )));
         };
+        let det = &mut detectors.datasets[dest.index];
+        let ds_index = det.ds;
 
-        // The grid frame's leading coordinates, and the extent they grow,
-        // which the grid takes once the frame is written; the frame is staged,
-        // so checked, before the dataset grows for it.
-        let leading_coords = grid
-            .as_ref()
-            .map(|g| positions.unwrap_or_else(|| Self::unravel(frame_idx, &g.leading)));
+        // A grid frame's leading coordinates: its positions, or this
+        // dataset's odometer (C `nextRecord_`).
+        let leading_coords = grid.as_ref().map(|g| match positions {
+            Some(p) => std::borrow::Cow::Borrowed(p),
+            None => std::borrow::Cow::Owned(Self::unravel(det.frame_count as u64, &g.leading)),
+        });
         let staged = match chunk_bytes {
             Some(_) => None,
-            None => Some(frame.one(array.data()).map_err(FrameError::Dataset)?),
+            None => Some(
+                det.frame_band
+                    .one(array.data())
+                    .map_err(FrameError::Dataset)?,
+            ),
         };
-        let extent: Option<Vec<u64>> = grid.as_ref().zip(leading_coords.as_ref()).map(|(g, c)| {
-            g.extent
+        // The grid's dims with this frame in, C `dims_` then the frame; the
+        // frame is staged, so checked, before the dataset grows for it.
+        let grown: Option<Vec<u64>> = grid.as_ref().zip(leading_coords.as_deref()).map(|(g, c)| {
+            det.extent
                 .iter()
                 .zip(c)
                 .map(|(&e, &c)| e.max(c + 1))
+                .chain(g.frame_dims.iter().copied())
                 .collect()
         });
-        if let (Some(g), Some(extent)) = (grid.as_ref(), &extent) {
-            let dims: Vec<u64> = extent.iter().chain(&g.frame_dims).copied().collect();
-            writer.set_extent(ds_index, &dims).map_err(|e| {
+        if let Some(dims) = &grown {
+            writer.set_extent(ds_index, dims).map_err(|e| {
                 FrameError::Dataset(ADError::UnsupportedConversion(format!(
                     "SWMR set_extent error: {}",
                     e
@@ -4358,9 +4373,10 @@ impl Hdf5Writer {
         // because the codec applied the whole pipeline.
         if let Some(cb) = chunk_bytes {
             let stored = match (grid.as_ref(), leading_coords) {
-                (Some(g), Some(mut coords)) => {
-                    coords.resize(g.chunk.len(), 0);
-                    writer.write_chunk_raw_at(ds_index, &coords, &cb, 0)
+                (Some(g), Some(coords)) => {
+                    let mut at = coords.into_owned();
+                    at.resize(g.chunk.len(), 0);
+                    writer.write_chunk_raw_at(ds_index, &at, &cb, 0)
                 }
                 _ => writer.append_frame_raw(ds_index, &cb, 0),
             };
@@ -4428,13 +4444,16 @@ impl Hdf5Writer {
                 }
             }
         }
-        if let (Some(g), Some(extent)) = (grid.as_mut(), extent) {
-            g.extent = extent;
+        if let Some(dims) = grown {
+            let lead = det.extent.len();
+            det.extent.copy_from_slice(&dims[..lead]);
         }
+        det.frame_count += 1;
 
-        // C `writeAttributeDataset(OnFrame)` follows the frame
+        // C `writeAttributeDataset(OnFrame)` follows the frame; a dataset that
+        // follows the default dataset's dimensions skips a frame sent elsewhere
         // (NDFileHDF5.cpp:1560-1570).
-        if self.cfg.store_attributes {
+        if self.cfg.store_attributes && !(self.cfg.dim_att_datasets && dest.elsewhere) {
             write_attribute_datasets(
                 &mut self.attr_datasets,
                 &self.file_attributes,
@@ -4449,13 +4468,14 @@ impl Hdf5Writer {
         let count = self.frame_count + 1; // will be incremented after return
         let flush = self.frame_cfg.flush_nth_frame();
         if flush > 0 && count % flush == 0 {
-            // C `NDFileHDF5Dataset::flushDataset` (NDFileHDF5Dataset.cpp:395-400).
+            // C flushes the destination's dataset
+            // (`NDFileHDF5Dataset::flushDataset`, NDFileHDF5.cpp:1597-1600,
+            // NDFileHDF5Dataset.cpp:395-400).
             flush_swmr_writer(&mut self.attr_datasets, writer).map_err(|e| {
-                let name = self.resolved_dataset_path.rsplit('/').next();
                 FrameError::Flush(ADError::Reported {
                     lines: vec![format!(
                         "NDFileHDF5Dataset::flushDataset ERROR Unable to flush the dataset [{}]\n",
-                        name.unwrap_or_default()
+                        det.name
                     )],
                     message: e.to_string(),
                     cause: Some(e.to_string()),
@@ -4597,7 +4617,7 @@ impl Hdf5Writer {
                     // see them for the whole streaming window.
                     if let Some(Hdf5Handle::Swmr {
                         mut writer,
-                        ds_index,
+                        detectors,
                         grid,
                         perf,
                         shape,
@@ -4629,7 +4649,7 @@ impl Hdf5Writer {
                         }
                         // C's detector dataset starts at extent 1 too
                         // (NDFileHDF5Dataset.cpp:89).
-                        if w.frame_count == 0 && grid.is_none() {
+                        if grid.is_none() {
                             let data_type = shape.data_type;
                             let fill = widen_le(
                                 ad_core_rs::convert::c_cast_f64_le(w.cfg.fill_value, data_type),
@@ -4637,14 +4657,16 @@ impl Hdf5Writer {
                                 shape.elem_size,
                             );
                             let elements = shape.frame_dims.iter().product::<u64>() as usize;
-                            let appended = writer
-                                .append_frame(ds_index, &fill.repeat(elements))
-                                .map_err(|e| {
-                                    ADError::UnsupportedConversion(format!(
-                                        "SWMR append error: {e}"
-                                    ))
-                                });
-                            ended = keep_first(ended, appended);
+                            for det in detectors.datasets.iter().filter(|d| d.frame_count == 0) {
+                                let appended = writer
+                                    .append_frame(det.ds, &fill.repeat(elements))
+                                    .map_err(|e| {
+                                        ADError::UnsupportedConversion(format!(
+                                            "SWMR append error: {e}"
+                                        ))
+                                    });
+                                ended = keep_first(ended, appended);
+                            }
                         }
                         // C `writePerformanceDataset` (NDFileHDF5.cpp:1666,
                         // :2689-2696): every row, then the extent to the rows,
@@ -5639,11 +5661,10 @@ impl NDFileWriter for Hdf5Writer {
         // C resolves every frame's destination before it writes; one it
         // cannot read refuses the frame without the abort
         // (NDFileHDF5.cpp:1449-1474).
-        let dest_key = self.resolve_destination_key(array)?;
+        let dest = self.resolve_destination_key(array)?;
         let written = match self.handle {
-            // The SWMR file holds the default dataset alone.
-            Some(Hdf5Handle::Swmr { .. }) => self.write_swmr(array),
-            _ => self.write_standard(array, dest_key),
+            Some(Hdf5Handle::Swmr { .. }) => self.write_swmr(array, dest),
+            _ => self.write_standard(array, dest),
         };
         match written {
             Ok(()) => {}
@@ -11910,11 +11931,11 @@ mod tests {
     }
 
     /// Under `HDF5_dimAttDatasets` a frame `detector_data_destination` sends
-    /// to another dataset writes no OnFrame element (NDFileHDF5.cpp:1561-1567).
-    #[test]
-    fn dim_att_datasets_skip_a_frame_sent_elsewhere() {
+    /// to another dataset writes no OnFrame element (NDFileHDF5.cpp:1561-1567),
+    /// so each attribute dataset is as long as the default dataset.
+    fn assert_dim_att_datasets_skip_a_frame_sent_elsewhere(swmr: bool) {
         let xml = std::env::temp_dir().join(format!(
-            "adcore_layout_dimatt_dest_{}.xml",
+            "adcore_layout_dimatt_dest_{swmr}_{}.xml",
             std::process::id()
         ));
         std::fs::write(
@@ -11930,8 +11951,9 @@ mod tests {
         )
         .unwrap();
         for (dim_att, want) in [(true, vec![1.0, 3.0]), (false, vec![1.0, 2.0, 3.0])] {
-            let path = temp_path(&format!("hdf5_dimatt_dest_{dim_att}"));
+            let path = temp_path(&format!("hdf5_dimatt_dest_{swmr}_{dim_att}"));
             let mut writer = Hdf5Writer::new();
+            writer.set_swmr_mode(swmr);
             writer.set_num_capture(3);
             writer.set_store_attributes(true);
             writer.set_dim_att_datasets(dim_att);
@@ -11965,10 +11987,27 @@ mod tests {
             writer.close_file().unwrap();
             let h5 = H5File::open(&path).unwrap();
             let ds = h5.dataset("entry/NDAttributes/AcqT").unwrap();
-            assert_eq!(ds.read_raw::<f64>().unwrap(), want, "dim_att={dim_att}");
+            let what = format!("swmr={swmr} dim_att={dim_att}");
+            assert_eq!(ds.read_raw::<f64>().unwrap(), want, "{what}");
+            let frames = |name: &str| h5.dataset(name).unwrap().shape().unwrap()[0];
+            assert_eq!(
+                (frames("entry/data1"), frames("entry/data2")),
+                (2, 1),
+                "{what}"
+            );
             std::fs::remove_file(&path).ok();
         }
         std::fs::remove_file(&xml).ok();
+    }
+
+    #[test]
+    fn dim_att_datasets_skip_a_frame_sent_elsewhere() {
+        assert_dim_att_datasets_skip_a_frame_sent_elsewhere(false);
+    }
+
+    #[test]
+    fn swmr_dim_att_datasets_skip_a_frame_sent_elsewhere() {
+        assert_dim_att_datasets_skip_a_frame_sent_elsewhere(true);
     }
 
     /// Write UInt8 4x4 frames `1, 2, …` carrying `PosX`/`PosN` Int32
@@ -16023,6 +16062,137 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         std::fs::remove_file(&layout).ok();
     }
 
+    /// APS tomoscan's layout: projections, flats and darks in three detector
+    /// datasets, a frame sent by its `SaveDest` NDAttribute.
+    const TOMO_LAYOUT: &str = r#"<?xml version="1.0"?><hdf5_layout>
+      <global name="detector_data_destination" ndattribute="SaveDest"/>
+      <group name="exchange">
+        <dataset name="data" source="detector" det_default="true"/>
+        <dataset name="data_white" source="detector"/>
+        <dataset name="data_dark" source="detector"/>
+        <hardlink name="dark" target="/exchange/data_dark"/>
+      </group>
+    </hdf5_layout>"#;
+
+    fn tomo_frame(v: u16, dest: Option<&str>) -> Arc<NDArray> {
+        let mut arr = NDArray::with_data(
+            vec![NDDimension::new(2), NDDimension::new(2)],
+            NDDataBuffer::from_vec(vec![v; 4]),
+        );
+        if let Some(dest) = dest {
+            arr.attributes.add(NDAttribute::new_static(
+                "SaveDest",
+                "",
+                NDAttrSource::Driver,
+                NDAttrValue::String(dest.into()),
+            ));
+        }
+        Arc::new(arr)
+    }
+
+    /// Write `frames` through [`TOMO_LAYOUT`] with fill value 7 and give
+    /// each detector dataset's shape and values, and the hardlink's values.
+    fn write_tomo(
+        swmr: bool,
+        configure: impl FnOnce(&mut Hdf5Writer),
+        frames: &[(u16, Option<&str>)],
+    ) -> Vec<(Vec<u64>, Vec<u16>)> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tomo.h5");
+        let mut w = Hdf5Writer::new();
+        w.set_swmr_mode(swmr);
+        w.set_store_attributes(false);
+        w.set_fill_value(7.0);
+        w.set_layout_filename(TOMO_LAYOUT);
+        configure(&mut w);
+        let multi = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+        w.open_file(&path, multi, &tomo_frame(0, None)).unwrap();
+        for &(v, dest) in frames {
+            w.write_file(&tomo_frame(v, dest)).unwrap();
+        }
+        w.close_file().unwrap();
+        let h5 = H5File::open(&path).unwrap();
+        ["data", "data_white", "data_dark", "dark"]
+            .iter()
+            .map(|name| {
+                let ds = h5.dataset(&format!("exchange/{name}")).unwrap();
+                (ds.shape().unwrap(), ds.read_raw::<u16>().unwrap())
+            })
+            .collect()
+    }
+
+    /// C routes each frame to `detDataMap[destination]`, SWMR or not
+    /// (NDFileHDF5.cpp:1449-1520): every dataset extends by the frames it
+    /// receives, an unknown destination takes the default (:1460-1464), a
+    /// dataset no frame reaches keeps the one fill frame its `dims_` start
+    /// at, and a hardlink names a non-default dataset.
+    fn assert_frames_go_to_their_destination(swmr: bool) {
+        let dark = Some("/exchange/data_dark");
+        let got = write_tomo(
+            swmr,
+            |w| w.set_num_capture(0),
+            &[
+                (4, None),
+                (1, dark),
+                (5, Some("/exchange/data")),
+                (2, dark),
+                (6, Some("/exchange/nonexistent")),
+            ],
+        );
+        let frames = |vs: &[u16]| vs.iter().flat_map(|&v| [v; 4]).collect::<Vec<_>>();
+        let want = [
+            (vec![3, 2, 2], frames(&[4, 5, 6])),
+            (vec![1, 2, 2], frames(&[7])),
+            (vec![2, 2, 2], frames(&[1, 2])),
+            (vec![2, 2, 2], frames(&[1, 2])),
+        ];
+        assert_eq!(got, want, "swmr={swmr}");
+    }
+
+    #[test]
+    fn frames_go_to_their_destination() {
+        assert_frames_go_to_their_destination(false);
+    }
+
+    #[test]
+    fn swmr_frames_go_to_their_destination() {
+        assert_frames_go_to_their_destination(true);
+    }
+
+    /// With extra dimensions each destination fills its own grid in C's
+    /// odometer order, from its own frame count (`nextRecord_`,
+    /// NDFileHDF5Dataset.cpp:118-157); `dims_` starts at 1 on each axis.
+    fn assert_routed_frames_fill_their_own_grid(swmr: bool) {
+        let white = Some("/exchange/data_white");
+        let got = write_tomo(
+            swmr,
+            |w| {
+                w.set_n_extra_dims(1);
+                w.set_extra_dim_size(0, 2);
+                w.set_extra_dim_size(1, 2);
+            },
+            &[(1, None), (9, white), (2, None), (3, None)],
+        );
+        let frames = |vs: &[u16]| vs.iter().flat_map(|&v| [v; 4]).collect::<Vec<_>>();
+        let want = [
+            (vec![2, 2, 2, 2], frames(&[1, 2, 3, 7])),
+            (vec![1, 1, 2, 2], frames(&[9])),
+            (vec![1, 1, 2, 2], frames(&[7])),
+            (vec![1, 1, 2, 2], frames(&[7])),
+        ];
+        assert_eq!(got, want, "swmr={swmr}");
+    }
+
+    #[test]
+    fn routed_frames_fill_their_own_grid() {
+        assert_routed_frames_fill_their_own_grid(false);
+    }
+
+    #[test]
+    fn swmr_routed_frames_fill_their_own_grid() {
+        assert_routed_frames_fill_their_own_grid(true);
+    }
+
     #[test]
     fn test_layout_hardlink_is_materialised() {
         // Regression for BUG 2: a `<hardlink>` declared in the layout XML must
@@ -16131,7 +16301,7 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         let Some(Hdf5Handle::Standard { detectors, .. }) = writer.handle.as_mut() else {
             unreachable!("a standard file is open");
         };
-        for det in detectors.values_mut() {
+        for det in &mut detectors.datasets {
             det.extent.push(1);
         }
         (writer, layout)
@@ -16183,7 +16353,7 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         let Some(Hdf5Handle::Standard { detectors, .. }) = w.handle.as_mut() else {
             unreachable!("a standard file is open");
         };
-        for det in detectors.values_mut() {
+        for det in &mut detectors.datasets {
             det.extent.push(1);
         }
         assert!(w.close_file().is_err());
@@ -16236,7 +16406,7 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
             let Some(Hdf5Handle::Standard { detectors, .. }) = w.handle.as_mut() else {
                 unreachable!("a standard file is open");
             };
-            for det in detectors.values_mut() {
+            for det in &mut detectors.datasets {
                 if band_fails {
                     // The pending band's place falls past the fixed axis.
                     det.frame_count = 99;

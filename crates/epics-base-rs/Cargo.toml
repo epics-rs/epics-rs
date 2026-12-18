@@ -126,6 +126,8 @@ alloc-count = { path = "../alloc-count" }
 # Dev-only, path-only: the re-run that gives a test of process-wide state a
 # process of its own, under `cargo test` as under nextest.
 own-process = { path = "../own-process" }
+# Dev-only, path-only: ports the parent holds for a server its child binds.
+named-port = { path = "../named-port" }
 
 [features]
 default = ["simd"]

@@ -121,7 +121,7 @@ async fn every_db_diagnostic_names_its_file_and_line() {
     // A BARE name resolved through the search path, which is how an `st.cmd`
     // names a file and the only way C's `inputFile.path` is ever set — the
     // ` in path "…" ` half of `dbIncludePrint` exists for exactly this shape.
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
     let got = stderr_of(
         "dbLoadRecords(\"compressTest.db\")",
@@ -195,7 +195,7 @@ async fn quiet_macro_warnings_drops_maclibs_notice_and_keeps_the_loaders() {
     std::fs::write(dir.path().join("compressTest.db"), COMPRESS_TEST_DB).expect("write the .db");
     let found_under = dir.path().display().to_string();
 
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
     epics_base_rs::server::db_loader::set_db_quiet_macro_warnings(true);
     let got = stderr_of(
@@ -310,7 +310,7 @@ async fn a_syntax_error_names_its_file_line_and_source() {
     .expect("write the .db");
     let found_under = dir.path().display().to_string();
 
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
     let got = stderr_of("dbLoadRecords(\"syn.db\")", Arc::new(PvDatabase::new()));
 
@@ -340,7 +340,7 @@ fn stderr_with_adbase(parent: &str) -> (String, String) {
     std::fs::write(dir.path().join("p.db"), parent).expect("write p.db");
     let found_under = dir.path().display().to_string();
 
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: each caller's process runs this once, before any thread but libtest's waiting one.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
     let got = stderr_of("dbLoadRecords(\"p.db\")", Arc::new(PvDatabase::new()));
     (got, found_under)
@@ -418,7 +418,7 @@ async fn an_abort_with_no_line_prints_the_message_and_no_position() {
     std::fs::write(dir.path().join("b.db"), "include \"a.db\"\n").expect("write b.db");
     let found_under = dir.path().display().to_string();
 
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
     let got = stderr_of("dbLoadRecords(\"a.db\")", Arc::new(PvDatabase::new()));
 
@@ -505,7 +505,7 @@ async fn a_recursive_macro_is_refused_and_said_out_loud() {
     .expect("write the .substitutions");
     let found_under = dir.path().display().to_string();
 
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
     let got = stderr_of("dbLoadTemplate(\"rec.sub\")", Arc::new(PvDatabase::new()));
 
@@ -531,22 +531,19 @@ line 2: '}}'
     assert_eq!(got, want, "\n--- got ---\n{got}\n--- want ---\n{want}");
 }
 
-/// Run `dbLoadRecords("<name>")` over `db` in a directory of its own that
-/// is the include path, prepared by `setup`; return what it wrote, the
+/// Run `dbLoadRecords("<name>")` over `db` in `dir`, the include path the
+/// parent named, prepared by `setup`; return what it wrote, the
 /// directory, and the records it left, sorted.
 async fn load_in_dir(
+    dir: &std::path::Path,
     name: &str,
     db: &[u8],
     setup: impl FnOnce(&std::path::Path),
 ) -> (String, String, Vec<String>) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(dir.path().join(name), db).expect("write the .db");
-    setup(dir.path());
-    let found_under = dir.path().display().to_string();
+    std::fs::write(dir.join(name), db).expect("write the .db");
+    setup(dir);
+    let found_under = dir.display().to_string();
     let pvdb = Arc::new(PvDatabase::new());
-
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
-    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
     let got = stderr_of(&format!("dbLoadRecords(\"{name}\")"), pvdb.clone());
     let mut records: Vec<String> = pvdb
         .all_record_names()
@@ -565,9 +562,9 @@ async fn load_in_dir(
 /// for the records), with its `"."` search path for the test's directory.
 #[epics_macros_rs::epics_test]
 async fn an_initial_state_refusal_ends_the_load_after_its_line() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(include) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
         return;
-    }
+    };
     let cases: &[(&str, &[u8], &str, &[&str])] = &[
         // Alone on a line, at file scope: EOF follows, which the grammar
         // accepts there.
@@ -758,7 +755,7 @@ ERROR: Failed to load 'c11.db'
         ),
     ];
     for (name, db, want, records) in cases {
-        let (got, dir, loaded) = load_in_dir(name, db, |_| {}).await;
+        let (got, dir, loaded) = load_in_dir(&include, name, db, |_| {}).await;
         let want = want.replace("{dir}", &dir);
         assert_eq!(
             got, want,
@@ -774,11 +771,11 @@ ERROR: Failed to load 'c11.db'
 /// opens and the first read finds empty.
 #[epics_macros_rs::epics_test]
 async fn a_slash_after_an_include_name_is_refused() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(include) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
         return;
-    }
+    };
     let db = b"record(ai, \"A\") {}\ninclude sub/S.template\nrecord(ai, \"B\") {}\n";
-    let (got, dir, loaded) = load_in_dir("n2.db", db, |_| {}).await;
+    let (got, dir, loaded) = load_in_dir(&include, "n2.db", db, |_| {}).await;
     let want = format!(
         "\
 ERROR: Can't open include file 'sub'
@@ -801,7 +798,7 @@ ERROR: Failed to load 'n2.db'
     assert_eq!(loaded, ["A"]);
 
     let db = b"include sub/S.template\nrecord(ai, \"B\") {}\n";
-    let (got, dir, loaded) = load_in_dir("c2.db", db, |dir| {
+    let (got, dir, loaded) = load_in_dir(&include, "c2.db", db, |dir| {
         std::fs::create_dir(dir.join("sub")).expect("mkdir sub");
         std::fs::write(dir.join("sub/S.template"), "record(ai, \"S\") {}\n").expect("write S");
     })
@@ -829,11 +826,11 @@ ERROR: Failed to load 'c2.db'
 /// `record.x` is refused as one token. Measured on `softIoc` R7.0.10.
 #[epics_macros_rs::epics_test]
 async fn a_keyword_is_the_whole_bareword_run() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(include) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
         return;
-    }
+    };
     let db = b"record(ai, \"A\") {}\nrecord.x(ai, \"B\") {}\n";
-    let (got, dir, loaded) = load_in_dir("kw.db", db, |_| {}).await;
+    let (got, dir, loaded) = load_in_dir(&include, "kw.db", db, |_| {}).await;
     let want = format!(
         "\
 ERROR: syntax error

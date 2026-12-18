@@ -1181,6 +1181,7 @@ dependencies = [
  "fearless_simd_macros",
  "libc",
  "memchr",
+ "named-port",
  "own-process",
  "parking_lot",
  "record-seam-gate",

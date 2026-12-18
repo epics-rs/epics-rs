@@ -375,7 +375,7 @@ mod tests {
             return;
         }
         assert!(!ignored_by_env("rsrv"));
-        // SAFETY: nothing else in this test's process reads the env meanwhile;
+        // SAFETY: the only other thread is libtest's, waiting for this test;
         // the two cases below are the boundaries C's strstr walk exists to
         // separate.
         unsafe { own_process::set_in_own_process("EPICS_IOC_IGNORE_SERVERS", "qsrv2") };

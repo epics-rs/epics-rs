@@ -10,6 +10,7 @@
 #![cfg(unix)]
 
 use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use epics_base_rs::server::database::PvDatabase;
@@ -29,16 +30,30 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-#[epics_macros_rs::epics_test]
-async fn a_db_file_that_will_not_open_is_not_found() {
-    if own_process::rerun_with_env::<&str>(&[]) {
-        return;
+/// Re-run in a process whose `EPICS_DB_INCLUDE_PATH` lists `entries` under a
+/// directory the parent holds; the child gets back the entries.
+fn rerun_on_path(entries: &'static [&'static str]) -> Option<Vec<PathBuf>> {
+    if own_process::rerun_holding(|| {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = std::env::join_paths(entries.iter().map(|e| dir.path().join(e)))
+            .expect("path list")
+            .into_string()
+            .expect("a UTF-8 path list");
+        (dir, vec![("EPICS_DB_INCLUDE_PATH", path)])
+    }) {
+        return None;
     }
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (d1, d2) = (dir.path().join("d1"), dir.path().join("d2"));
-    std::fs::create_dir(&d1).expect("d1");
-    std::fs::create_dir(&d2).expect("d2");
-    let _sockets =
+    let path = std::env::var_os("EPICS_DB_INCLUDE_PATH").expect("the parent names the path");
+    Some(std::env::split_paths(&path).collect())
+}
+
+/// The files both tests load: `d1` holds the tops and two sockets, `d2` a
+/// `locked.db` that opens. The sockets go with what this returns.
+fn fixture(d1: &Path) -> [UnixListener; 2] {
+    let d2 = d1.with_file_name("d2");
+    std::fs::create_dir_all(d1).expect("d1");
+    std::fs::create_dir_all(&d2).expect("d2");
+    let sockets =
         [d1.join("locked.db"), d1.join("sock.db")].map(|p| UnixListener::bind(p).expect("socket"));
     for n in [1, 2] {
         std::fs::write(
@@ -48,29 +63,48 @@ async fn a_db_file_that_will_not_open_is_not_found() {
         .expect("write top.db");
     }
     std::fs::write(d2.join("locked.db"), "record(ai, \"L2\") {}\n").expect("write locked.db");
-    let both = std::env::join_paths([&d1, &d2]).expect("path list");
+    sockets
+}
+
+/// Run `lines` in a shell over a fresh database; give back the database and
+/// what the shell wrote on stderr.
+fn load(lines: &'static [&'static str]) -> (Arc<PvDatabase>, String) {
     let err_sink = own_process::FdCapture::new(2);
     let db = Arc::new(PvDatabase::new());
-    let load = |lines: &'static [&'static str]| {
-        let shell_db = Arc::clone(&db);
-        let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
-        std::thread::spawn(move || {
-            let shell = IocShell::new(shell_db, bridge);
-            for line in lines {
-                let _ = shell.execute_line(line);
-            }
-        })
-        .join()
-        .expect("the shell thread");
+    let shell_db = Arc::clone(&db);
+    let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
+    std::thread::spawn(move || {
+        let shell = IocShell::new(shell_db, bridge);
+        for line in lines {
+            let _ = shell.execute_line(line);
+        }
+    })
+    .join()
+    .expect("the shell thread");
+    (db, strip_ansi(&err_sink.finish()))
+}
+
+#[epics_macros_rs::epics_test]
+async fn an_include_that_will_not_open_walks_on_to_the_next_entry() {
+    let Some(path) = rerun_on_path(&["d1", "d2"]) else {
+        return;
     };
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
-    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &both) };
-    load(&["dbLoadRecords(\"top1.db\")"]);
-    // SAFETY: as above.
-    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &d1) };
-    load(&["dbLoadRecords(\"top2.db\")", "dbLoadRecords(\"sock.db\")"]);
-    let err = strip_ansi(&err_sink.finish());
-    let d1 = d1.display();
+    let _sockets = fixture(&path[0]);
+    let (db, err) = load(&["dbLoadRecords(\"top1.db\")"]);
+    assert_eq!(err, "");
+    for name in ["TOP1", "L2", "AFTER1"] {
+        assert!(db.get_record(name).is_some(), "{name} is loaded");
+    }
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_db_file_that_will_not_open_is_not_found() {
+    let Some(path) = rerun_on_path(&["d1"]) else {
+        return;
+    };
+    let _sockets = fixture(&path[0]);
+    let (db, err) = load(&["dbLoadRecords(\"top2.db\")", "dbLoadRecords(\"sock.db\")"]);
+    let d1 = path[0].display();
     let want = format!(
         "\
 ERROR: Can't open include file 'locked.db'
@@ -84,7 +118,7 @@ ERROR: Failed to load 'sock.db'
 "
     );
     assert_eq!(err, want);
-    for name in ["TOP1", "L2", "AFTER1", "TOP2", "AFTER2"] {
+    for name in ["TOP2", "AFTER2"] {
         assert!(db.get_record(name).is_some(), "{name} is loaded");
     }
 }

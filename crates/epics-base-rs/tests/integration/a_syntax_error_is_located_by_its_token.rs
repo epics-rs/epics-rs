@@ -110,7 +110,7 @@ async fn every_rejection_says_syntax_error_and_names_its_token() {
         std::fs::write(dir.path().join(name), body).expect("write the .db");
     }
     let found_under = dir.path().display().to_string();
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
 
     for (name, body, token, line) in CASES {
@@ -162,7 +162,7 @@ async fn the_arity_boundaries_themselves_still_load() {
         "record(ai, \"OK1\") {\n    alias(\"OK1:A\")\n}\nalias(\"OK1\", \"OK1:B\")\n",
     )
     .expect("write the .db");
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe {
         own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
     };

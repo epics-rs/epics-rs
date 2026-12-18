@@ -4372,7 +4372,7 @@ mod tests {
         }
         assert!(use_ansi_color());
 
-        // SAFETY: nothing else in this test's process reads the env meanwhile.
+        // SAFETY: the only other thread is libtest's, waiting for this test.
         unsafe { own_process::set_in_own_process("NO_COLOR", "1") };
         assert!(!use_ansi_color(), "NO_COLOR=1 must disable color");
         // SAFETY: as above.

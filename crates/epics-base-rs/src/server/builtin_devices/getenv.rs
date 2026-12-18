@@ -189,7 +189,7 @@ mod tests {
         use crate::server::records::stringin::StringinRecord;
         use std::os::unix::ffi::OsStrExt;
         let key = "EPICS_RS_TEST_DEVENVIRON_BYTES";
-        // SAFETY: nothing else in this test's process reads the env meanwhile.
+        // SAFETY: the only other thread is libtest's, waiting for this test.
         unsafe { own_process::set_in_own_process(key, std::ffi::OsStr::from_bytes(b"a\xffb")) };
         let mut dev = GetenvDeviceSupport::new(&format!("@{key}"));
         let mut rec = StringinRecord::new("");

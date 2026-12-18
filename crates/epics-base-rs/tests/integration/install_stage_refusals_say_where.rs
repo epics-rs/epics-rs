@@ -134,7 +134,7 @@ async fn dbloadrecords_locates_install_stage_refusals() {
         std::fs::write(dir.path().join(name), text).expect("write the .db");
     }
     let found_under = dir.path().display().to_string();
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
     for (name, _, diagnostics, abort) in CASES {
         let line = format!("dbLoadRecords(\"{name}\")");

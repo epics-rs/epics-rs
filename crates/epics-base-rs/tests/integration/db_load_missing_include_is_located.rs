@@ -45,7 +45,7 @@ async fn a_missing_include_names_its_line_and_stack() {
     )
     .expect("write outer.db");
     let path = dir.path().display().to_string();
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
     let err_sink = own_process::FdCapture::new(2);
     let db = Arc::new(PvDatabase::new());

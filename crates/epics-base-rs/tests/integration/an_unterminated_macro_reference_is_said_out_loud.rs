@@ -120,7 +120,7 @@ async fn an_unterminated_reference_names_the_string_and_the_line() {
         return;
     }
     let dir = family_db_dir();
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe {
         own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
     };
@@ -160,7 +160,7 @@ async fn suppressing_the_notice_does_not_clear_the_error_flag() {
         return;
     }
     let dir = family_db_dir();
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe {
         own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
     };

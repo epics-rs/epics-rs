@@ -104,7 +104,7 @@ async fn a_missing_substitutions_file_gets_cs_open_diagnostic() {
         return;
     }
     let dir = tempfile::tempdir().expect("tempdir");
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe {
         own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
     };
@@ -150,7 +150,7 @@ async fn a_broken_substitutions_file_gets_cs_grammar_diagnostic() {
         "file good.db {\n{ N=1 = 2 }\n}\n",
     )
     .expect("write the .substitutions");
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe {
         own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
     };
@@ -209,7 +209,7 @@ async fn a_row_whose_db_is_missing_reports_it_as_the_dbloadrecords_it_is() {
         "file good.db {\n{ N=1 }\n}\nfile missing.db {\n{ N=2 }\n}\n",
     )
     .expect("write the .substitutions");
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe {
         own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
     };
@@ -260,7 +260,7 @@ async fn a_template_row_after_iocinit_names_the_rows_db() {
     std::fs::write(dir.path().join("good.db"), "record(ai, \"A1\") {}\n").expect("write the .db");
     std::fs::write(dir.path().join("ok.sub"), "file good.db {\n{ N=1 }\n}\n")
         .expect("write the .substitutions");
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe {
         own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
     };
@@ -303,7 +303,7 @@ async fn a_stray_character_is_reported_and_the_row_still_loads() {
     std::fs::write(dir.path().join("rec.db"), "record(ai, \"$(N)\") {}\n").expect("write the .db");
     std::fs::write(dir.path().join("pct.sub"), "file rec.db {\n{ N=A1 } %\n}\n")
         .expect("write the .substitutions");
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe {
         own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
     };
@@ -349,7 +349,7 @@ async fn a_stray_character_inside_a_row_reports_twice_in_cs_order() {
     std::fs::write(dir.path().join("rec.db"), "record(ai, \"$(N)\") {}\n").expect("write the .db");
     std::fs::write(dir.path().join("mid.sub"), "file rec.db {\n{ N=A%1 }\n}\n")
         .expect("write the .substitutions");
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe {
         own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
     };
@@ -397,7 +397,7 @@ async fn a_row_before_a_syntax_error_stays_loaded() {
         "file rec.db {\n{ N=A1 }\n}\nfile rec.db {\n{ N=B1 = 2 }\n}\n",
     )
     .expect("write the .substitutions");
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe {
         own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
     };
@@ -450,7 +450,7 @@ async fn a_quoted_value_echoes_with_the_quotes_c_gives_it() {
         "file nope.db {\n{ N=\"1\", M=2, P=\"a b\" }\n}\n",
     )
     .expect("write the .substitutions");
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe {
         own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
     };
@@ -484,7 +484,7 @@ async fn a_quoted_pattern_value_echoes_with_the_quotes_c_gives_it() {
         "file nope.db {\npattern { N, M }\n{ \"1\", 2 }\n}\n",
     )
     .expect("write the .substitutions");
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe {
         own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
     };
@@ -524,7 +524,7 @@ async fn a_multiline_rows_frame_names_its_closing_brace() {
         "file nope.db {\n{ N=P2,\n  M=q }\n}\n",
     )
     .expect("write the .substitutions");
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe {
         own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
     };
@@ -571,7 +571,7 @@ async fn a_surplus_pattern_value_is_reported_on_stderr() {
         "file nope.db {\npattern { A, B }\n{ \"1\", \"2\", \"3\"\n}\n}\n",
     )
     .expect("write the .substitutions");
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe {
         own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
     };
@@ -616,7 +616,7 @@ async fn a_deprecated_row_is_accepted_and_reported() {
         "file good.db {\npattern { N }\nrowname\n{ A1 }\n}\n",
     )
     .expect("write the .substitutions");
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe {
         own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
     };
@@ -666,7 +666,7 @@ async fn a_quoted_name_is_refused_the_way_c_refuses_it() {
         "file nope.db {\n{ \"N\"=1 }\n}\n",
     )
     .expect("write the macro-name file");
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe {
         own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
     };
@@ -718,7 +718,7 @@ async fn end_of_input_matches_cs_sentence_and_line() {
     std::fs::write(dir.path().join("rec.db"), "record(ai, \"$(N)\") {}\n").expect("write the .db");
     std::fs::write(dir.path().join("eof.sub"), "file rec.db {\n{ N=A1 \n")
         .expect("write the .substitutions");
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe {
         own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
     };
@@ -785,7 +785,7 @@ async fn a_pattern_name_past_dbtemplatemaxvars_is_reported_and_dropped() {
         format!("file n0.db {{\npattern {{ {names} }}\n{{ {values} }}\n}}\n"),
     )
     .expect("write the .substitutions");
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe {
         own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
     };
@@ -836,7 +836,7 @@ async fn var_db_template_max_vars_raises_the_ceiling() {
         format!("file n0.db {{\npattern {{ {names} }}\n{{ {values} }}\n}}\n"),
     )
     .expect("write the .substitutions");
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe {
         own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
     };

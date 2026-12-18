@@ -31,21 +31,21 @@ fn strip_ansi(s: &str) -> String {
 /// Write `body` as `name` in a fresh directory, load it into a fresh
 /// database, and give back that database, the load's stderr, and the
 /// directory C would have echoed in its ` in path "…"` clause.
-fn load(name: &str, body: &str) -> (Arc<PvDatabase>, String, String) {
-    let (db, err, dir, _) = load_status(name, body);
+fn load(dir: &std::path::Path, name: &str, body: &str) -> (Arc<PvDatabase>, String, String) {
+    let (db, err, dir, _) = load_status(dir, name, body);
     (db, err, dir)
 }
 
 /// [`load`], plus whether `dbLoadRecords` failed, the status C's
 /// `iocshSetError` hands `on error` (`dbIocRegister.c:73`).
-fn load_status(name: &str, body: &str) -> (Arc<PvDatabase>, String, String, bool) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(dir.path().join(name), body).expect("write the .db");
-    let found_under = dir.path().display().to_string();
+fn load_status(
+    dir: &std::path::Path,
+    name: &str,
+    body: &str,
+) -> (Arc<PvDatabase>, String, String, bool) {
+    std::fs::write(dir.join(name), body).expect("write the .db");
+    let found_under = dir.display().to_string();
     let db = Arc::new(PvDatabase::new());
-
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
-    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
     let err_sink = own_process::FdCapture::new(2);
 
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
@@ -80,10 +80,11 @@ async fn listed(db: &PvDatabase) -> Vec<String> {
 
 #[epics_macros_rs::epics_test]
 async fn an_unresolved_macro_in_a_record_name_is_a_bad_character() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(include) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
         return;
-    }
+    };
     let (db, err, dir) = load(
+        &include,
         "dollar.db",
         "record(ai,\"U:A0\"){ }\nrecord(stringin,\"U:S$(IDX)\"){ }\nrecord(ai,\"U:A9\"){ }\n",
     );
@@ -107,10 +108,11 @@ ERROR: Failed to load 'dollar.db'
 
 #[epics_macros_rs::epics_test]
 async fn an_empty_record_name_is_refused_with_its_own_error_text() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(include) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
         return;
-    }
+    };
     let (db, err, dir) = load(
+        &include,
         "empty.db",
         "record(ai,\"U:A0\"){ }\nrecord(ai,\"\")\nrecord(ai,\"U:A9\"){ }\n",
     );
@@ -131,10 +133,11 @@ ERROR: Failed to load 'empty.db'
 
 #[epics_macros_rs::epics_test]
 async fn a_bad_alias_name_keeps_the_record_it_is_in() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(include) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
         return;
-    }
+    };
     let (db, err, dir) = load(
+        &include,
         "alias.db",
         "record(ai,\"U:A0\"){ }\nrecord(ai,\"q\"){ alias(\"x.y\") }\nrecord(ai,\"U:A9\"){ }\n",
     );
@@ -155,10 +158,11 @@ ERROR: Failed to load 'alias.db'
 
 #[epics_macros_rs::epics_test]
 async fn a_name_c_warns_about_still_loads() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(include) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
         return;
-    }
+    };
     let (db, err, _) = load(
+        &include,
         "warn.db",
         "record(ai,\"-X\"){ }\nrecord(ai,\"A\u{1}B\"){ }\nrecord(ai,\"U:A9\"){ }\n",
     );
@@ -176,10 +180,11 @@ WARNING: Record/Alias name 'A\u{1}B' contains non-printable 0x01
 /// script after this load and exits 2.
 #[epics_macros_rs::epics_test]
 async fn a_file_alias_validates_its_target_after_its_new_name() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(include) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
         return;
-    }
+    };
     let (db, err, dir, failed) = load_status(
+        &include,
         "fa.db",
         "record(ai,\"U:A0\"){ }\nalias(\"a b\",\"Z\")\nrecord(ai,\"U:A9\"){ }\n",
     );
@@ -199,6 +204,7 @@ ERROR: Failed to load 'fa.db'
     assert_eq!(listed(&db).await, ["U:A0"]);
 
     let (db, err, dir, failed) = load_status(
+        &include,
         "fa2.db",
         "record(ai,\"-T\"){ }\nalias(\"-T\",\"+Z\")\nalias(\"x.y\",\"q z\")\n",
     );

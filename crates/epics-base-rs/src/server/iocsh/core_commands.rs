@@ -2083,14 +2083,15 @@ mod tests {
             return;
         }
         use std::os::unix::ffi::OsStrExt;
-        let ctx = make_ctx();
-        // SAFETY: nothing else in this test's process reads the env meanwhile.
+        // SAFETY: the only other thread is libtest's, waiting for this test;
+        // `make_ctx` starts the runtime's workers after this.
         unsafe {
             own_process::set_in_own_process(
                 "EPICS_RS_SHOW_BYTES",
                 std::ffi::OsStr::from_bytes(b"a\xffb"),
             )
         };
+        let ctx = make_ctx();
         assert_eq!(
             run_env_show(&ctx, &["EPICS_RS_SHOW_B*"]),
             b"EPICS_RS_SHOW_BYTES=a\xffb\n"

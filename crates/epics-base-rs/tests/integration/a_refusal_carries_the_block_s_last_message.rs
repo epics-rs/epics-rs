@@ -128,7 +128,7 @@ async fn a_refusal_prints_the_message_an_earlier_one_left() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("slot.db"), SLOT_DB).expect("write the .db");
     let dir_text = dir.path().display().to_string();
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &dir_text) };
     let got = stderr_of("dbLoadRecords(\"slot.db\")");
     let want = WANT.replace("{DIR}", &dir_text);

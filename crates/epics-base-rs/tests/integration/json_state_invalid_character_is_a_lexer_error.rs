@@ -241,7 +241,7 @@ async fn json_state_refusals_print_what_the_lexer_and_grammar_print() {
         std::fs::write(dir.path().join(name), file(value)).expect("write the .db");
     }
     let found_under = dir.path().display().to_string();
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
 
     for (name, value, diagnostics) in CASES {

@@ -2518,6 +2518,7 @@ dependencies = [
  "epics-ca-rs",
  "epics-libcom-rs",
  "epics-seq-rs",
+ "named-port",
  "own-process",
  "record-seam-gate",
  "tempfile",

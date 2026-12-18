@@ -15,23 +15,19 @@ use epics_ca_rs::server::CaServer;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_remote_siml_is_one_connected_ca_link() {
-    if own_process::rerun_with_env(&[("EPICS_CA_AUTO_ADDR_LIST", "NO")]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let remote = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .db_string(r#"record(bo, "RSM") { field(VAL, "1") }"#, &HashMap::new())
         .unwrap()
         .build()
         .await
         .unwrap();
-    let port = remote.udp_port();
-    // SAFETY: before either server runs and the CA link resolver starts, the
-    // only readers of these variables.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
     let _remote = tokio::spawn(async move { remote.run().await });
 
     let (name, factory) = mca_rs::mca_record_factory();

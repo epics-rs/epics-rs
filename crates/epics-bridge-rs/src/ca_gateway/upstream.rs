@@ -4000,9 +4000,8 @@ mod tests {
     #[cfg(tokio_backend)]
     const NO_CONNECT_DEADLINE: Duration = Duration::MAX;
 
-    /// Build an `UpstreamManager` whose internal `CaClient::new()` reads
-    /// the ambient `EPICS_CA_*` env — call [`pin_env`] first so the client
-    /// is pinned to the test server.
+    /// Build an `UpstreamManager` whose internal `CaClient::new()` searches
+    /// the `EPICS_CA_*` list of the test's process.
     #[cfg(tokio_backend)]
     async fn pinned_manager(db: Arc<PvDatabase>) -> UpstreamManager {
         pinned_manager_full(
@@ -8016,9 +8015,9 @@ ASG(NewGroup) {
         assert_eq!(log, every);
     }
 
-    /// An upstream `ai` named `name` whose value monitor takes a move of
-    /// more than 2 (MDEL) and whose log monitor every move (ADEL 0), its
-    /// port, and its database.
+    /// An upstream `ai` named `name` on `port` whose value monitor takes a
+    /// move of more than 2 (MDEL) and whose log monitor every move (ADEL 0),
+    /// and its database.
     #[cfg(tokio_backend)]
     async fn filtering_upstream(port: u16, name: &str) -> Arc<PvDatabase> {
         let server = CaServer::builder()

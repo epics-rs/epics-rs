@@ -17,9 +17,9 @@
 //! [`rerun_with_env`] makes such a test its own process under `cargo test` as
 //! under nextest: the test binary runs again for that one test with the
 //! variables applied to the child, and the test returns in the parent. The
-//! child inherits no `EPICS_*` variable from the shell: it starts on
-//! [`LOOPBACK`], and what the test names goes over that, so neither the
-//! shell's settings nor the default broadcast on every NIC decides the
+//! child inherits no `EPICS_*` variable from the shell but [`KEPT`]: it
+//! starts on [`LOOPBACK`], and what the test names goes over that, so neither
+//! the shell's settings nor the default broadcast on every NIC decides the
 //! outcome. A value
 //! only the child can know, such as the address of a socket it bound, the
 //! child sets with [`set_in_own_process`], which refuses any other process.
@@ -28,15 +28,15 @@
 //!
 //! A binary the test spawns reads the environment too, and inherits what the
 //! shell exported and any test of the process set. [`command`] starts it on
-//! [`LOOPBACK`] too, with no other `EPICS_*` variable but those the test sets
-//! on it.
+//! [`LOOPBACK`] too, with no other `EPICS_*` variable but [`KEPT`] and those
+//! the test sets on it.
 //!
 //! Fds 1 and 2 are the process's too. On unix, [`FdRedirect`] points one at
 //! another descriptor and [`FdCapture`] at a temp file, each until it drops,
 //! and both refuse any process but the child. So is the fd limit:
 //! [`NoFdLeft`] holds it where the next descriptor made fails `EMFILE`.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::process::Command;
 use std::thread;
 
@@ -49,10 +49,10 @@ pub use fd::{FdCapture, FdRedirect, NoFdLeft};
 const CHILD: &str = "OWN_PROCESS_TEST";
 
 /// Runs the calling test again, alone, in a child process of the test binary
-/// whose environment is this one with its `EPICS_*` variables replaced by
-/// [`LOOPBACK`], and `vars` applied over that: `Some(value)` sets a variable,
-/// `None` removes it, so a test of a default names what it needs unset. A test that
-/// reads an `EPICS_*` variable from the shell names it in
+/// whose environment is this one with its `EPICS_*` variables but [`KEPT`]
+/// replaced by [`LOOPBACK`], and `vars` applied over that: `Some(value)` sets
+/// a variable, `None` removes it, so a test of a default names what it needs
+/// unset. A test that reads an `EPICS_*` variable from the shell names it in
 /// [`rerun_inheriting`]. Returns `true` in the parent once the child
 /// passed, and `false` in the child, where the test goes on with its body.
 /// Panics with the child's output when it failed or ran no test.
@@ -90,9 +90,9 @@ pub const LOOPBACK: [(&str, &str); 10] = [
 ];
 
 /// The `EPICS_*` variables a test reads from the shell on purpose, which
-/// [`install_loopback_env`] keeps: the reference and C trees, the oracle's
-/// IOCs and port claims, and the backend the build scripts of a cargo that a
-/// test runs read.
+/// every process this crate sets up keeps: the reference and C trees, the
+/// oracle's IOCs and port claims, and the backend the build scripts of a
+/// cargo that a test runs read.
 pub const KEPT: [&str; 10] = [
     "EPICS_BASE",
     "EPICS_MODULES",
@@ -121,11 +121,9 @@ pub unsafe fn install_loopback_env() {
     if std::env::var_os(INSTALLED).is_some() {
         return;
     }
-    for (key, _) in std::env::vars_os() {
-        if key.as_encoded_bytes().starts_with(b"EPICS_") && !KEPT.iter().any(|kept| key == *kept) {
-            // SAFETY: the caller's.
-            unsafe { std::env::remove_var(key) };
-        }
+    for key in replaced_by_loopback() {
+        // SAFETY: the caller's.
+        unsafe { std::env::remove_var(key) };
     }
     for (key, value) in LOOPBACK.into_iter().chain([(INSTALLED, "1")]) {
         // SAFETY: the caller's.
@@ -190,8 +188,8 @@ pub fn assert_alone(what: &str) {
     );
 }
 
-/// A [`Command`] for `program` whose `EPICS_*` variables are [`LOOPBACK`]
-/// and what the caller sets over it, without the mark of a
+/// A [`Command`] for `program` whose `EPICS_*` variables are [`KEPT`],
+/// [`LOOPBACK`] and what the caller sets over it, without the mark of a
 /// [`rerun_with_env`] child.
 pub fn command(program: impl AsRef<OsStr>) -> Command {
     let mut cmd = on_loopback(program);
@@ -201,13 +199,19 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
 
 fn on_loopback(program: impl AsRef<OsStr>) -> Command {
     let mut cmd = Command::new(program);
-    for (key, _) in std::env::vars_os() {
-        if key.as_encoded_bytes().starts_with(b"EPICS_") {
-            cmd.env_remove(key);
-        }
+    for key in replaced_by_loopback() {
+        cmd.env_remove(key);
     }
     cmd.envs(LOOPBACK);
     cmd
+}
+
+/// This process's `EPICS_*` variables but [`KEPT`]: what every process this
+/// crate sets up drops before it takes [`LOOPBACK`].
+fn replaced_by_loopback() -> impl Iterator<Item = OsString> {
+    std::env::vars_os().map(|(key, _)| key).filter(|key| {
+        key.as_encoded_bytes().starts_with(b"EPICS_") && !KEPT.iter().any(|kept| key == *kept)
+    })
 }
 
 /// Whether this process is a child [`rerun_with_env`] started. The child runs
@@ -369,7 +373,10 @@ mod tests {
 
     #[test]
     fn a_command_starts_on_loopback_and_what_it_sets() {
-        if rerun_with_env(&[("EPICS_OWN_PROCESS_PROBE", "exported")]) {
+        if rerun_with_env(&[
+            ("EPICS_OWN_PROCESS_PROBE", "exported"),
+            ("EPICS_BASE_BIN", "/kept"),
+        ]) {
             return;
         }
         let out = command(std::env::current_exe().unwrap())
@@ -380,6 +387,7 @@ mod tests {
         let stdout = String::from_utf8_lossy(&out.stdout);
         let mut want: Vec<_> = LOOPBACK.iter().map(|(key, _)| *key).collect();
         want.push("EPICS_OWN_PROCESS_SET");
+        want.extend(KEPT.iter().filter(|key| std::env::var_os(key).is_some()));
         want.sort();
         assert!(
             stdout.contains(&format!("inherited {want:?} None")),
@@ -417,6 +425,32 @@ mod tests {
             &["EPICS_OWN_PROCESS_NAMED"],
         )
         .unwrap_or_else(|why| panic!("{why}"));
+    }
+
+    /// What [`a_rerun_child_keeps_the_kept_variables`] runs as its child.
+    #[test]
+    fn sees_the_kept_variable_on_loopback() {
+        if in_own_process() {
+            assert_eq!(std::env::var("EPICS_BASE_BIN").as_deref(), Ok("/kept"));
+            assert!(std::env::var_os("EPICS_OWN_PROCESS_PROBE").is_none());
+            assert_eq!(
+                std::env::var("EPICS_CA_ADDR_LIST").as_deref(),
+                Ok("127.0.0.1")
+            );
+        }
+    }
+
+    #[test]
+    fn a_rerun_child_keeps_the_kept_variables() {
+        if rerun_with_env(&[
+            ("EPICS_BASE_BIN", "/kept"),
+            ("EPICS_OWN_PROCESS_PROBE", "exported"),
+            ("EPICS_CA_ADDR_LIST", "192.0.2.1"),
+        ]) {
+            return;
+        }
+        run_child("tests::sees_the_kept_variable_on_loopback", &[])
+            .unwrap_or_else(|why| panic!("{why}"));
     }
 
     #[test]

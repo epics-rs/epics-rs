@@ -70,7 +70,7 @@ fn waveform(nelm: i32, ftvl: DbFieldType, val: EpicsValue) -> WaveformRecord {
 // its reactor is `#[tokio::test]`'s own, which the backend does not remove.
 #[tokio::test]
 async fn epics_pv_attributes_request_c_dbr_type_fixed_at_first_connect() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if own_process::rerun_on_loopback() {
         return;
     }
     let (sdb, _) = IocBuilder::new()

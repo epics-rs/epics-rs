@@ -60,7 +60,7 @@ async fn first_value(drv: &NDArrayDriverBase, name: &str) -> NDAttrValue {
 // its reactor is `#[tokio::test]`'s own, which the backend does not remove.
 #[tokio::test]
 async fn native_enum_and_char_pvs_publish_int16_attributes() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if own_process::rerun_on_loopback() {
         return;
     }
     // The byte 200 is -56 in a CHAR field and 200 in a UCHAR one.

@@ -48,7 +48,7 @@ async fn value_other_than(drv: &NDArrayDriverBase, old: &NDAttrValue) -> NDAttrV
 // reactor is `#[tokio::test]`'s own, which the exec backend does not remove.
 #[tokio::test]
 async fn an_epics_pv_attribute_is_undefined_from_disconnect_to_the_next_value() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if own_process::rerun_on_loopback() {
         return;
     }
     let (sdb, _) = IocBuilder::new()

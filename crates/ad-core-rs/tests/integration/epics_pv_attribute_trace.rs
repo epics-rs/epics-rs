@@ -72,7 +72,7 @@ fn chan_id(line: &str) -> &str {
 // its reactor is `#[tokio::test]`'s own, which the exec backend does not remove.
 #[tokio::test]
 async fn an_epics_pv_attribute_traces_connect_monitor_and_disconnect_on_the_global_trace() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if own_process::rerun_on_loopback() {
         return;
     }
     let log = std::env::temp_dir().join(format!("pv-attribute-trace-{}.log", std::process::id()));

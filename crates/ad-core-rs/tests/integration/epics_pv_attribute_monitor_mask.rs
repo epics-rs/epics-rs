@@ -77,7 +77,7 @@ fn deadbanded(mdel: i32, adel: i32) -> LonginRecord {
 // its reactor is `#[tokio::test]`'s own, which the backend does not remove.
 #[tokio::test]
 async fn log_only_and_alarm_only_posts_leave_the_attribute_alone() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if own_process::rerun_on_loopback() {
         return;
     }
     let log_file = std::env::temp_dir().join(format!(

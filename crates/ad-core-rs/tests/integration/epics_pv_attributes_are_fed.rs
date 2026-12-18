@@ -91,7 +91,7 @@ fn an_epics_pv_attribute_outside_an_ioc_stays_undefined_and_says_so() {
 #[cfg(tokio_backend)]
 #[tokio::test]
 async fn an_epics_pv_attribute_is_fed_from_another_ioc() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if own_process::rerun_on_loopback() {
         return;
     }
     let mut prec3 = AiRecord::new(42.5);

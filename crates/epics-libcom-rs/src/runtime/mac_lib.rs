@@ -1546,8 +1546,10 @@ mod tests {
     #[test]
     fn expand_macros_env_fallback_opt_in() {
         let var = "_EPICS_LIBCOM_RS_MACRO_ENV_TEST";
+        if own_process::rerun_with_env(&[(var, "FROM_ENV")]) {
+            return;
+        }
         // Off by default: unset macro stays undefined even with the env set.
-        unsafe { std::env::set_var(var, "FROM_ENV") };
         let macros = MacroDefs::new();
         let off = expand_macros(&format!("$({var})"), &macros, MacroExpandOptions::default());
         assert_eq!(off.text, format!("$({var},undefined)"));
@@ -1562,6 +1564,5 @@ mod tests {
         );
         assert_eq!(on.text, "FROM_ENV");
         assert!(on.faults.undefined.is_empty());
-        unsafe { std::env::remove_var(var) };
     }
 }

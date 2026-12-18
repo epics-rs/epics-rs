@@ -838,10 +838,9 @@ mod tests {
     /// returns `iocLogError` before `logClientCreate` is reached
     /// (`iocLog.c:56-63`).
     #[test]
-    #[serial(ioc_log)]
     fn with_no_inet_configured_init_declines_instead_of_connecting() {
-        unsafe {
-            std::env::remove_var("EPICS_IOC_LOG_INET");
+        if own_process::rerun_with_env(&[("EPICS_IOC_LOG_INET", None::<&str>)]) {
+            return;
         }
         assert_eq!(get_config(), Err(IocLogError::NoServerConfigured));
     }
@@ -850,46 +849,48 @@ mod tests {
     /// compiled default is 7004 (`envDefs`/`env_table`), and a value outside
     /// `0..=65535` is refused rather than truncated.
     #[test]
-    #[serial(ioc_log)]
-    fn the_port_defaults_to_7004_and_is_range_checked() {
-        unsafe {
-            std::env::set_var("EPICS_IOC_LOG_INET", "127.0.0.1");
-            std::env::remove_var("EPICS_IOC_LOG_PORT");
+    fn the_port_defaults_to_7004() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_IOC_LOG_INET", Some("127.0.0.1")),
+            ("EPICS_IOC_LOG_PORT", None),
+        ]) {
+            return;
         }
         assert_eq!(get_config().expect("configured").port(), 7004);
+    }
 
-        unsafe {
-            std::env::set_var("EPICS_IOC_LOG_PORT", "70000");
+    #[test]
+    fn a_port_past_65535_is_refused() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_IOC_LOG_INET", "127.0.0.1"),
+            ("EPICS_IOC_LOG_PORT", "70000"),
+        ]) {
+            return;
         }
         assert_eq!(get_config(), Err(IocLogError::NoServerConfigured));
-        unsafe {
-            std::env::remove_var("EPICS_IOC_LOG_PORT");
-        }
     }
 
     /// `envGetInetAddrConfigParam` reads the server through `aToIPAddr` and
     /// keeps only its address (`envSubr.c:257-262`).
     #[test]
-    #[serial(ioc_log)]
     fn the_inet_is_read_as_c_a_to_ip_addr() {
+        if own_process::rerun_with_env(&[("EPICS_IOC_LOG_PORT", None::<&str>)]) {
+            return;
+        }
         for (inet, want) in [
             ("010.0.0.1", "10.0.0.1:7004"),
             ("1.2.3.4:5", "1.2.3.4:7004"),
             ("16909060", "1.2.3.4:7004"),
             ("localhost", "127.0.0.1:7004"),
         ] {
-            unsafe {
-                std::env::set_var("EPICS_IOC_LOG_INET", inet);
-                std::env::remove_var("EPICS_IOC_LOG_PORT");
-            }
+            // SAFETY: `get_config` starts no thread; the only other one is
+            // libtest's, waiting for this test.
+            unsafe { own_process::set_in_own_process("EPICS_IOC_LOG_INET", inet) };
             assert_eq!(
                 get_config().map(|a| a.to_string()),
                 Ok(want.to_string()),
                 "{inet}"
             );
-        }
-        unsafe {
-            std::env::remove_var("EPICS_IOC_LOG_INET");
         }
     }
 
@@ -990,11 +991,6 @@ mod tests {
                     got, "ioc=TEST bind failed\n",
                     "the server must see the prefix then the message"
                 );
-
-                unsafe {
-                    std::env::remove_var("EPICS_IOC_LOG_INET");
-                    std::env::remove_var("EPICS_IOC_LOG_PORT");
-                }
             },
         );
     }
@@ -1042,10 +1038,6 @@ mod tests {
                     }
                 }
                 assert_eq!(got, b"rd a\xffb\n");
-                unsafe {
-                    std::env::remove_var("EPICS_IOC_LOG_INET");
-                    std::env::remove_var("EPICS_IOC_LOG_PORT");
-                }
             },
         );
     }
@@ -1115,15 +1107,15 @@ mod tests {
         with_a_process_of_its_own(
             "runtime::log_client::tests::ioc_log_init_after_an_exit_run_logs_to_the_next_server",
             || {
+                let server = TcpListener::bind("127.0.0.1:0").expect("log server");
+                let port = server.local_addr().expect("addr").port();
+                unsafe {
+                    std::env::set_var("EPICS_IOC_LOG_INET", "127.0.0.1");
+                    std::env::set_var("EPICS_IOC_LOG_PORT", port.to_string());
+                }
                 *PREFIX.lock().expect("prefix") = None;
                 set_ioc_log_disable(false);
                 for line in ["first ioc\n", "second ioc\n"] {
-                    let server = TcpListener::bind("127.0.0.1:0").expect("log server");
-                    let port = server.local_addr().expect("addr").port();
-                    unsafe {
-                        std::env::set_var("EPICS_IOC_LOG_INET", "127.0.0.1");
-                        std::env::set_var("EPICS_IOC_LOG_PORT", port.to_string());
-                    }
                     ioc_log_init().expect("the client must start");
                     let mut peer = accept_within(&server, fact_budget::FACT_BUDGET);
                     // The accept returns at the handshake, before the restart
@@ -1144,10 +1136,6 @@ mod tests {
                     peer.read_to_end(&mut got)
                         .expect("the client must have closed at exit");
                     assert_eq!(got, line.as_bytes());
-                }
-                unsafe {
-                    std::env::remove_var("EPICS_IOC_LOG_INET");
-                    std::env::remove_var("EPICS_IOC_LOG_PORT");
                 }
             },
         );
@@ -1946,10 +1934,6 @@ mod tests {
                 assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &was) }, 0);
                 assert_eq!(ioc_log_init(), Ok(()));
                 let _peer = accept_within(&server, fact_budget::FACT_BUDGET);
-                unsafe {
-                    std::env::remove_var("EPICS_IOC_LOG_INET");
-                    std::env::remove_var("EPICS_IOC_LOG_PORT");
-                }
             },
         );
     }
@@ -2101,10 +2085,6 @@ mod tests {
                     String::from_utf8_lossy(&buf[..n])
                 );
                 set_ioc_log_disable(false);
-                unsafe {
-                    std::env::remove_var("EPICS_IOC_LOG_INET");
-                    std::env::remove_var("EPICS_IOC_LOG_PORT");
-                }
             },
         );
     }

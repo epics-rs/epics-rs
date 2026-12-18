@@ -89,7 +89,7 @@ async fn subscribe(
 /// the target's processing does — here after the calcout's ODLY.
 #[epics_macros_rs::epics_test]
 async fn a_served_name_is_an_in_process_channel() {
-    if own_process::rerun_with_env(&[("EPICS_CA_ADDR_LIST", "192.0.2.1")]) {
+    if own_process::rerun_on_loopback() {
         return;
     }
     with_ioc(

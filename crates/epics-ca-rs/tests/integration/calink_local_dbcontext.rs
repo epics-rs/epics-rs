@@ -13,13 +13,6 @@ use epics_base_rs::server::record::{OpenLatch, ParsedLink};
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::calink::{CaLinkResolver, install_calink_resolver, register_calink_commands};
 
-/// The CA address list a test reruns with: TEST-NET-1, where nothing
-/// answers.
-const NOBODY: &[(&str, &str)] = &[
-    ("EPICS_CA_AUTO_ADDR_LIST", "NO"),
-    ("EPICS_CA_ADDR_LIST", "192.0.2.1"),
-];
-
 /// Run `db_text` through iocInit with the `ca` link set installed, then
 /// hand the database and the resolver to `body`. Only in a process of its
 /// own: the iocInit is the process's one, and the `iocShutdown` the run ends
@@ -96,7 +89,7 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 /// from `dbContext` and reads 5 with no alarm.
 #[epics_macros_rs::epics_test]
 async fn a_ca_link_to_a_local_record_connects_with_no_server_reachable() {
-    if own_process::rerun_with_env(NOBODY) {
+    if own_process::rerun_on_loopback() {
         return;
     }
     with_ioc(
@@ -130,7 +123,7 @@ async fn a_ca_link_to_a_local_record_connects_with_no_server_reachable() {
 /// would, the first event being the current value.
 #[epics_macros_rs::epics_test]
 async fn a_local_ca_link_follows_the_source_through_the_in_process_monitor() {
-    if own_process::rerun_with_env(NOBODY) {
+    if own_process::rerun_on_loopback() {
         return;
     }
     with_ioc(
@@ -158,7 +151,7 @@ async fn a_local_ca_link_follows_the_source_through_the_in_process_monitor() {
 /// completes only once the target's processing has (`dbPutNotifyBlocker`).
 #[epics_macros_rs::epics_test]
 async fn a_local_ca_put_writes_the_target_plain_and_with_callback() {
-    if own_process::rerun_with_env(NOBODY) {
+    if own_process::rerun_on_loopback() {
         return;
     }
     with_ioc(
@@ -191,7 +184,7 @@ async fn a_local_ca_put_writes_the_target_plain_and_with_callback() {
 /// processes `RL:H` once (`dbCa.c:958-962`).
 #[epics_macros_rs::epics_test]
 async fn a_cp_link_added_to_a_served_name_processes_its_holder_once() {
-    if own_process::rerun_with_env(NOBODY) {
+    if own_process::rerun_on_loopback() {
         return;
     }
     with_ioc(
@@ -230,7 +223,7 @@ async fn a_cp_link_added_to_a_served_name_processes_its_holder_once() {
 /// `RI:X` is opened by two `RI:X CP` links.
 #[epics_macros_rs::epics_test]
 async fn iocinit_completes_over_refused_and_shared_local_names() {
-    if own_process::rerun_with_env(NOBODY) {
+    if own_process::rerun_on_loopback() {
         return;
     }
     let ioc = with_ioc(

@@ -92,9 +92,6 @@ fn create(sys: &PvSystem, name: &str, events: &Events, tag: &'static str) -> PvV
 
 const NORMAL: &str = "Normal successful completion";
 
-/// A CA search that nobody answers: TEST-NET alone.
-const NO_SERVER: [(&str, &str); 1] = [("EPICS_CA_ADDR_LIST", "192.0.2.1")];
-
 /// Run `db_text` through iocInit with the `ca` link set installed, then hand
 /// the database to `body`. The IOC state is the process's, as C's `iocState`
 /// is: the test runs in a process of its own.
@@ -135,7 +132,7 @@ where
 /// refuses before queueing.
 #[epics_macros_rs::epics_test]
 async fn a_served_name_is_an_in_process_channel() {
-    if own_process::rerun_with_env(&NO_SERVER) {
+    if own_process::rerun_on_loopback() {
         return;
     }
     with_ioc(
@@ -273,7 +270,7 @@ async fn a_served_name_is_an_in_process_channel() {
 /// `ca_create_channel`.
 #[epics_macros_rs::epics_test]
 async fn an_in_process_channel_is_connected_when_created() {
-    if own_process::rerun_with_env(&NO_SERVER) {
+    if own_process::rerun_on_loopback() {
         return;
     }
     with_ioc("record(ao, \"SEQ:AO\") {}\n", |db| async move {
@@ -298,7 +295,7 @@ async fn an_in_process_channel_is_connected_when_created() {
 /// run.
 #[epics_macros_rs::epics_test]
 async fn an_in_process_request_completes_in_the_caller() {
-    if own_process::rerun_with_env(&NO_SERVER) {
+    if own_process::rerun_on_loopback() {
         return;
     }
     with_ioc(
@@ -364,7 +361,7 @@ async fn an_in_process_request_completes_in_the_caller() {
 /// `dbChannel_put` stores as DBR_UCHAR.
 #[epics_macros_rs::epics_test]
 async fn a_put_sends_the_variables_bits_as_its_put_type() {
-    if own_process::rerun_with_env(&NO_SERVER) {
+    if own_process::rerun_on_loopback() {
         return;
     }
     with_ioc(

@@ -4018,6 +4018,7 @@ dependencies = [
  "epics-base-rs",
  "epics-ca-rs",
  "epics-seq-rs",
+ "named-port",
  "own-process",
  "parking_lot",
  "serial_test",

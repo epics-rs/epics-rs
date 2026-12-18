@@ -396,24 +396,22 @@ mod ioc {
         golden: &str,
         timeout: Duration,
     ) {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], |[port]| {
+                vec![("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"))]
+            })
+        else {
             return;
-        }
+        };
         let ioc_db = ioc_init(stem).await;
         let server = CaServerBuilder::serving(ioc_db, None, None)
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .build()
             .await
             .expect("the IOC's CA server");
-        let port = server.udp_port();
         tokio::spawn(async move { server.run().await });
 
-        // SAFETY: nothing in the case's own process has read the CA
-        // environment yet.
-        unsafe {
-            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        }
         // The program's process: no records, no `iocInit`, every name remote.
         let db = Arc::new(PvDatabase::new());
         install_calink_resolver(&db, Reactor::current().expect("test runtime")).await;

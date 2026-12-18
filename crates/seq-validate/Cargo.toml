@@ -20,6 +20,7 @@ epics-seq-rs = { workspace = true, features = ["snc"] }
 ctor = { workspace = true }
 epics-ca-rs = { workspace = true }
 own-process = { path = "../own-process" }
+named-port = { path = "../named-port" }
 serial_test = "3"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }

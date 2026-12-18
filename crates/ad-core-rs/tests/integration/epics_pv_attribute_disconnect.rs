@@ -48,6 +48,9 @@ async fn value_other_than(drv: &NDArrayDriverBase, old: &NDAttrValue) -> NDAttrV
 // reactor is `#[tokio::test]`'s own, which the exec backend does not remove.
 #[tokio::test]
 async fn an_epics_pv_attribute_is_undefined_from_disconnect_to_the_next_value() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (sdb, _) = IocBuilder::new()
         .pv(PV, EpicsValue::Double(1.5))
         .build_served()
@@ -57,13 +60,12 @@ async fn an_epics_pv_attribute_is_undefined_from_disconnect_to_the_next_value() 
         .expect("serve CA");
     let port = server.udp_port();
 
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process, and this sets the environment before `CaClient::new`
-    // snapshots its resolver config.
+    // SAFETY: the child runs this test alone, and the server's threads read
+    // the environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
     let _ioc = crate::ioc_ca_context::ioc("").await;
 

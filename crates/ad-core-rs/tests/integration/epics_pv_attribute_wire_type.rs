@@ -70,6 +70,9 @@ fn waveform(nelm: i32, ftvl: DbFieldType, val: EpicsValue) -> WaveformRecord {
 // its reactor is `#[tokio::test]`'s own, which the backend does not remove.
 #[tokio::test]
 async fn epics_pv_attributes_request_c_dbr_type_fixed_at_first_connect() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (sdb, _) = IocBuilder::new()
         .record(
             TEXT_PV,
@@ -103,13 +106,12 @@ async fn epics_pv_attributes_request_c_dbr_type_fixed_at_first_connect() {
         .expect("serve CA");
     let port = server.udp_port();
 
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process, and this sets the environment before `CaClient::new`
-    // snapshots its resolver config.
+    // SAFETY: the child runs this test alone, and the server's threads read
+    // the environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
     let _ioc = crate::ioc_ca_context::ioc("").await;
     let client = Arc::new(CaClient::new().await.expect("CA client"));

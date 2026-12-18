@@ -16,15 +16,9 @@ use epics_base_rs::types::EpicsValue;
 /// 400 lines of 40 bytes: a one-page console four times over.
 const PUTS: usize = 400;
 
-use named_port::verdict as softioc_verdict;
-
-/// `PUTS` puts to `LS` on softioc-rs at `port`, its console unread from
-/// `iocRun` on: how many returned and what `LS` then read, or `None` when the
-/// IOC reports `port` taken.
-fn puts_past_a_stalled_console(
-    path: &std::path::Path,
-    port: u16,
-) -> Option<(usize, Option<EpicsValue>)> {
+/// `PUTS` puts to `LS` on softioc-rs at the held `port`, its console unread
+/// from `iocRun` on: how many returned and what `LS` then read.
+fn puts_past_a_stalled_console(path: &std::path::Path, port: u16) -> (usize, Option<EpicsValue>) {
     let (mut out, writer) = std::io::pipe().expect("pipe");
     // SAFETY: F_SETPIPE_SZ on a pipe this test owns.
     assert!(unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) } >= 4096);
@@ -50,20 +44,12 @@ fn puts_past_a_stalled_console(
             // RSRV binds in iocInit, so a taken port ends the IOC before iocRun.
             let _ = child.wait();
             let console = String::from_utf8_lossy(&seen);
-            if softioc_verdict::rs_ioc_port_was_taken(&console, port) {
-                return None;
-            }
             panic!("softioc-rs exited before iocRun:\n{console}");
         }
         seen.extend_from_slice(&chunk[..n]);
     }
     // From here nothing reads the console.
 
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -98,17 +84,17 @@ fn puts_past_a_stalled_console(
     out.read_to_end(&mut seen).expect("read console");
 
     let console = String::from_utf8_lossy(&seen);
-    if softioc_verdict::rs_ioc_port_was_taken(&console, port) {
-        return None;
-    }
-    Some(served.unwrap_or_else(|| panic!("LS never connected; console:\n{console}")))
+    served.unwrap_or_else(|| panic!("LS never connected; console:\n{console}"))
 }
 
 #[test]
 fn a_put_to_an_errlog_record_returns_while_the_console_is_stalled() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) = named_port::rerun_holding_ports(
+        [named_port::HeldPort::tcp_and_udp],
+        own_process::ca_search,
+    ) else {
         return;
-    }
+    };
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("ls.db");
     std::fs::write(
@@ -116,7 +102,7 @@ fn a_put_to_an_errlog_record_returns_while_the_console_is_stalled() {
         "record(lso, \"LS\") { field(DTYP, \"stdio\") field(OUT, \"@errlog\") }\n",
     )
     .expect("write db");
-    let (done, last) = named_port::on_a_named_port(|port| puts_past_a_stalled_console(&path, port));
+    let (done, last) = puts_past_a_stalled_console(&path, port);
 
     assert_eq!(
         done, PUTS,

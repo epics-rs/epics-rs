@@ -15,8 +15,8 @@
 //! * **Upstream**: a real record database ([`IocBuilder`], as
 //!   `blocking_real_record_e2e.rs` builds one) served by
 //!   [`BlockingCaServer`] — the blocking `std::net` driver the exec backend
-//!   uses — on an OS-assigned loopback port. Never 5064: `bind() ⟹
-//!   listening`, and an ephemeral port cannot collide with anything.
+//!   uses — on the loopback port the parent holds for it. Never 5064:
+//!   `bind() ⟹ listening`.
 //! * **Downstream**: a second database whose one record carries
 //!   `INP = UPSTREAM:VAL CP`, with the calink resolver installed and
 //!   iocInit's three link phases run in `realtime-ca-ioc`'s exact order.
@@ -105,36 +105,24 @@ fn build_db(db: &str) -> Arc<PvDatabase> {
 
 #[test]
 fn a_ca_link_resolves_end_to_end_on_the_exec_backend() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
+    };
     // C `callbackInit` first, as every exec-model fixture does: the resolver
     // and the client spawn onto this executor.
     background_init();
 
-    // Upstream first — its OS-assigned port is what EPICS_CA_NAME_SERVERS
-    // has to name, and `bind` returning IS it listening.
+    // Upstream first: `bind` returning IS it listening.
     let upstream = build_db(UPSTREAM_DB);
     let server = Arc::new(
-        BlockingCaServer::bind("127.0.0.1:0", upstream)
-            .expect("bind the upstream CA server on an ephemeral loopback port"),
+        BlockingCaServer::bind(("127.0.0.1", port), upstream)
+            .expect("bind the upstream CA server on the held loopback port"),
     );
     let addr = server.local_addr().expect("local_addr");
     let srv = server.clone();
     let accept = thread::spawn(move || srv.serve());
-
-    // The client the resolver lazily builds reads these once at
-    // construction, so they go in before the resolver exists.
-    //
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process(
-            "EPICS_CA_NAME_SERVERS",
-            format!("127.0.0.1:{}", addr.port()),
-        );
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "");
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-    }
 
     // Downstream: mount the resolver, then iocInit's link phases in
     // `realtime-ca-ioc`'s order — locality first (a no-op for the CA

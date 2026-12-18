@@ -8,6 +8,8 @@
 #![cfg(feature = "client-core")]
 
 use epics_ca_rs::DbFieldType;
+use std::net::Ipv4Addr;
+
 use epics_ca_rs::client::CaClient;
 use epics_ca_rs::protocol::{CA_PROTO_SEARCH, CaHeader};
 use tokio::io::AsyncReadExt;
@@ -47,27 +49,34 @@ async fn answer_searches(udp: UdpSocket, minor: u16, data_type: u16, count: u16,
     }
 }
 
-/// Point the next client's searches at `search` and its server port at
-/// `server`.
-fn point_client_at(search: u16, server: u16) {
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search}"));
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", server.to_string());
-    }
+/// The child's `search` and `server` ports, which the parent held for it,
+/// with its client's searches pointed at `search` and its server port at
+/// `server`; `None` in the parent.
+fn rerun_on_held_ports() -> Option<[u16; 2]> {
+    named_port::rerun_holding_ports(
+        [named_port::HeldPort::udp, named_port::HeldPort::tcp],
+        |[search, server]| {
+            vec![
+                ("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search}")),
+                ("EPICS_CA_SERVER_PORT", server.to_string()),
+            ]
+        },
+    )
 }
 
 /// A minor-1 reply naming a one-element DOUBLE connects its channel on the
 /// claim, from a server that never answers it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_minor_1_channel_connects_on_its_claim() {
-    if own_process::rerun_with_env(&[("EPICS_CA_AUTO_ADDR_LIST", "NO")]) {
+    let Some([search, server]) = rerun_on_held_ports() else {
         return;
-    }
-    let udp = UdpSocket::bind(("127.0.0.1", 0)).await.expect("bind UDP");
-    let tcp = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind TCP");
-    let search = udp.local_addr().unwrap().port();
-    let server = tcp.local_addr().unwrap().port();
+    };
+    let udp = named_port::bind_udp_beside(Ipv4Addr::LOCALHOST, search).expect("bind UDP");
+    udp.set_nonblocking(true).expect("nonblocking UDP");
+    let udp = UdpSocket::from_std(udp).expect("UDP");
+    let tcp = TcpListener::bind(("127.0.0.1", server))
+        .await
+        .expect("bind TCP");
     tokio::spawn(answer_searches(udp, 1, DbFieldType::Double as u16, 1, SID));
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = tcp.accept().await {
@@ -77,7 +86,6 @@ async fn a_minor_1_channel_connects_on_its_claim() {
             });
         }
     });
-    point_client_at(search, server);
 
     let client = CaClient::new().await.expect("CA client");
     let ch = client.create_channel("LEGACY:V41");

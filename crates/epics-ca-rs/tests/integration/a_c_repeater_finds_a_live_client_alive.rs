@@ -41,17 +41,19 @@ async fn registered_client(repeater: &UdpSocket) -> SocketAddr {
 
 #[tokio::test]
 async fn c_repeaters_liveness_probe_collides_with_a_live_client() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([repeater]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], |[port]| {
+            vec![("EPICS_CA_REPEATER_PORT", port.to_string())]
+        })
+    else {
         return;
-    }
-    let repeater = UdpSocket::bind("0.0.0.0:0").await.expect("bind repeater");
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process(
-            "EPICS_CA_REPEATER_PORT",
-            repeater.local_addr().unwrap().port().to_string(),
-        );
-    }
+    };
+    let repeater =
+        named_port::bind_udp_beside(Ipv4Addr::LOCALHOST, repeater).expect("bind repeater");
+    repeater
+        .set_nonblocking(true)
+        .expect("nonblocking repeater");
+    let repeater = UdpSocket::from_std(repeater).expect("repeater");
     let _client = CaClient::new().await.expect("client");
 
     let client = registered_client(&repeater).await;

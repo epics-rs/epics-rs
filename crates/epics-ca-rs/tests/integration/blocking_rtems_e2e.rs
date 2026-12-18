@@ -99,9 +99,11 @@ async fn build_real_db() -> Arc<PvDatabase> {
 /// (initial + post-`caput` update), and `caput_callback` (`WRITE_NOTIFY`).
 #[tokio::test(flavor = "multi_thread")]
 async fn blocking_rtems_server_serves_real_ca_client_end_to_end() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([udp_port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     // (1) Real record database.
     let db = build_real_db().await;
 
@@ -113,24 +115,16 @@ async fn blocking_rtems_server_serves_real_ca_client_end_to_end() {
     let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
     let tcp_port = server.tcp_port();
 
-    let udp_sock = bind_udp_search(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let udp_port = udp_sock.local_addr().unwrap().port();
+    let udp_sock = bind_udp_search(SocketAddrV4::new(Ipv4Addr::LOCALHOST, udp_port)).unwrap();
 
     let srv_tcp = server.clone();
     let tcp_thread = thread::spawn(move || srv_tcp.serve());
     let srv_udp = server.clone();
     let udp_thread = thread::spawn(move || srv_udp.serve_udp_search(udp_sock));
 
-    // (3) Real epics-ca-rs client, pinned to the responder's UDP port (the
-    //     search reply carries `tcp_port` for the circuit). Same env-pinning
-    //     pattern the async client/server integration tests use.
-    //
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{udp_port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", udp_port.to_string());
-    }
+    // (3) Real epics-ca-rs client, which started searching the responder's
+    //     held UDP port (the search reply carries `tcp_port` for the
+    //     circuit).
     let client = CaClient::new_with_config(CaClientConfig::default())
         .await
         .expect("CA client");

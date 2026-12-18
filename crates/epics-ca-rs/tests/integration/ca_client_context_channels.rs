@@ -23,22 +23,16 @@ use epics_ca_rs::server::CaServer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
-/// Run `db_text` through iocInit with the `ca` link set installed and the
-/// CA address list at `addr_list`, then hand the database to `body`. Only in
+/// Run `db_text` through iocInit with the `ca` link set installed, then hand
+/// the database to `body`. Only in
 /// a process of its own: the iocInit is the process's one, and the
 /// `iocShutdown` the run ends in stops the callback bands every other test of
 /// the process uses.
-async fn with_ioc<F, Fut>(db_text: &str, addr_list: String, body: F)
+async fn with_ioc<F, Fut>(db_text: &str, body: F)
 where
     F: FnOnce(Arc<PvDatabase>) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    // SAFETY: a server the test started reads the environment only through
-    // `std::env`, whose lock orders those reads with these writes.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", addr_list);
-    }
     let dir = tempfile::tempdir().expect("temp dir");
     let db_path = dir.path().join("client.db");
     std::fs::write(&db_path, db_text).expect("write db");
@@ -95,13 +89,12 @@ async fn subscribe(
 /// the target's processing does — here after the calcout's ODLY.
 #[epics_macros_rs::epics_test]
 async fn a_served_name_is_an_in_process_channel() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if own_process::rerun_with_env(&[("EPICS_CA_ADDR_LIST", "192.0.2.1")]) {
         return;
     }
     with_ioc(
         "record(ao, \"CC:AO\") { field(VAL, \"2\") field(DRVH, \"9\") field(PREC, \"3\") }\n\
          record(calcout, \"CC:CO\") { field(CALC, \"A\") field(ODLY, \"0.4\") }\n",
-        "192.0.2.1".into(),
         |db| async move {
             let ctx = db.ca_client();
             let ao = ctx.create_channel("CC:AO").await.expect("served name");
@@ -154,12 +147,14 @@ async fn a_served_name_is_an_in_process_channel() {
 /// when its server answers and reports the disconnect when it goes away.
 #[epics_macros_rs::epics_test]
 async fn an_unserved_name_goes_to_the_network_context() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     // The server runs on a runtime of its own, so dropping that runtime
     // closes its circuits: the disconnect the channel must report.
-    let (port_tx, port_rx) = std::sync::mpsc::channel();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let serving = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -168,68 +163,62 @@ async fn an_unserved_name_goes_to_the_network_context() {
             .expect("server runtime");
         rt.block_on(async move {
             let server = CaServer::builder()
-                .port(0)
+                .port(port)
+                .tcp_port(0)
                 .record("CCNET:AI", AiRecord::new(3.0))
                 .build()
                 .await
                 .expect("CA server");
-            port_tx.send(server.udp_port()).unwrap();
+            ready_tx.send(()).unwrap();
             tokio::spawn(async move { server.run().await });
             let _ = stop_rx.await;
         });
         rt.shutdown_timeout(Duration::from_secs(1));
     });
-    let port = port_rx.recv().expect("server port");
-    // SAFETY: the server reads the environment only through `std::env`,
-    // whose lock orders those reads with this write.
-    unsafe { own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string()) };
-    with_ioc(
-        "record(ao, \"CC:LOCAL\") {}\n",
-        format!("127.0.0.1:{port}"),
-        move |db| async move {
-            let ai = db
-                .ca_client()
-                .create_channel("CCNET:AI")
-                .await
-                .expect("a network half is registered");
-            let (changes, mut changed) = tokio::sync::mpsc::unbounded_channel();
-            let _handler = ai
-                .subscribe_connection(Box::new(move |c| {
-                    let _ = changes.send(c);
-                }))
-                .expect("a connection handler");
-            assert_eq!(
-                within("never connected", changed.recv()).await,
-                Some(Connection::Connected(Connect {
-                    native_type: DbFieldType::Double,
-                    element_count: 1,
-                    access: (true, true),
-                }))
-            );
-            let ctrl = ai.get(DBR_CTRL_DOUBLE, 1).await.expect("ctrl get");
-            assert_eq!(ctrl.value.to_f64(), Some(3.0));
-            let (_sub, mut monitor) = subscribe(&*ai).await;
-            let first = within("no first event", monitor.recv()).await.unwrap();
-            assert_eq!(first.value.to_f64(), Some(3.0));
+    ready_rx.recv().expect("the server is up");
+    with_ioc("record(ao, \"CC:LOCAL\") {}\n", move |db| async move {
+        let ai = db
+            .ca_client()
+            .create_channel("CCNET:AI")
+            .await
+            .expect("a network half is registered");
+        let (changes, mut changed) = tokio::sync::mpsc::unbounded_channel();
+        let _handler = ai
+            .subscribe_connection(Box::new(move |c| {
+                let _ = changes.send(c);
+            }))
+            .expect("a connection handler");
+        assert_eq!(
+            within("never connected", changed.recv()).await,
+            Some(Connection::Connected(Connect {
+                native_type: DbFieldType::Double,
+                element_count: 1,
+                access: (true, true),
+            }))
+        );
+        let ctrl = ai.get(DBR_CTRL_DOUBLE, 1).await.expect("ctrl get");
+        assert_eq!(ctrl.value.to_f64(), Some(3.0));
+        let (_sub, mut monitor) = subscribe(&*ai).await;
+        let first = within("no first event", monitor.recv()).await.unwrap();
+        assert_eq!(first.value.to_f64(), Some(3.0));
 
-            let done = ai
-                .put(EpicsValue::Double(6.0), true)
-                .await
-                .expect("issued")
-                .expect("a completion");
-            within("never completed", done).await.expect("completed");
-            let next = within("the put was not seen", monitor.recv())
-                .await
-                .unwrap();
-            assert_eq!(next.value.to_f64(), Some(6.0));
+        let done = ai
+            .put(EpicsValue::Double(6.0), true)
+            .await
+            .expect("issued")
+            .expect("a completion");
+        within("never completed", done).await.expect("completed");
+        let next = within("the put was not seen", monitor.recv())
+            .await
+            .unwrap();
+        assert_eq!(next.value.to_f64(), Some(6.0));
 
-            stop_tx.send(()).unwrap();
-            assert_eq!(
-                within("the disconnect was not reported", changed.recv()).await,
-                Some(Connection::Disconnected)
-            );
-        },
-    )
+        stop_tx.send(()).unwrap();
+        assert_eq!(
+            within("the disconnect was not reported", changed.recv()).await,
+            Some(Connection::Disconnected)
+        );
+    })
     .await;
     serving.join().unwrap();
 }
@@ -239,11 +228,14 @@ async fn an_unserved_name_goes_to_the_network_context() {
 /// monitor of an enum delivers the server's state string.
 #[epics_macros_rs::epics_test]
 async fn a_network_string_monitor_of_an_enum_delivers_its_state_string() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .db_string(
             "record(bi, \"CCNET:BI\") { field(ZNAM, \"Open\") field(ONAM, \"Closed\") field(VAL, \"1\") }\n",
             &std::collections::HashMap::new(),
@@ -252,51 +244,45 @@ async fn a_network_string_monitor_of_an_enum_delivers_its_state_string() {
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     let serving = tokio::spawn(async move { server.run().await });
-    // SAFETY: the server reads the environment only through `std::env`,
-    // whose lock orders those reads with this write.
-    unsafe { own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string()) };
-    with_ioc(
-        "record(ao, \"CC:LOCAL\") {}\n",
-        format!("127.0.0.1:{port}"),
-        move |db| async move {
-            let bi = db
-                .ca_client()
-                .create_channel("CCNET:BI")
-                .await
-                .expect("a network half is registered");
-            assert!(within("never connected", bi.connected()).await.is_some());
-            let (tx, mut monitor) = tokio::sync::mpsc::unbounded_channel();
-            let callback = Box::new(move |event: CaResult<Snapshot>| {
-                if let Ok(s) = event {
-                    let _ = tx.send(s.value);
-                }
-            });
-            let _sub = bi
-                .subscribe(DBR_STRING, 1, 5, callback)
-                .await
-                .expect("monitor");
-            assert_eq!(
-                within("no first event", monitor.recv()).await,
-                Some(EpicsValue::String("Closed".into()))
-            );
-        },
-    )
+    with_ioc("record(ao, \"CC:LOCAL\") {}\n", move |db| async move {
+        let bi = db
+            .ca_client()
+            .create_channel("CCNET:BI")
+            .await
+            .expect("a network half is registered");
+        assert!(within("never connected", bi.connected()).await.is_some());
+        let (tx, mut monitor) = tokio::sync::mpsc::unbounded_channel();
+        let callback = Box::new(move |event: CaResult<Snapshot>| {
+            if let Ok(s) = event {
+                let _ = tx.send(s.value);
+            }
+        });
+        let _sub = bi
+            .subscribe(DBR_STRING, 1, 5, callback)
+            .await
+            .expect("monitor");
+        assert_eq!(
+            within("no first event", monitor.recv()).await,
+            Some(EpicsValue::String("Closed".into()))
+        );
+    })
     .await;
     serving.abort();
 }
 
-/// A proxy in front of a server's search port `udp` and circuit port `tcp`
-/// that relays both but swallows every `CA_PROTO_READ_NOTIFY` the client
-/// sends, so a get on a connected channel is never answered. Returns the
-/// proxy's search port.
-async fn read_swallowing_proxy(udp: u16, tcp: u16) -> u16 {
-    let search = UdpSocket::bind(("127.0.0.1", 0)).await.expect("proxy UDP");
+/// A proxy searched on the held `search_port` in front of a server's search
+/// port `udp` and circuit port `tcp` that relays both but swallows every
+/// `CA_PROTO_READ_NOTIFY` the client sends, so a get on a connected channel
+/// is never answered.
+async fn read_swallowing_proxy(search_port: u16, udp: u16, tcp: u16) {
+    let search = named_port::bind_udp_beside(std::net::Ipv4Addr::LOCALHOST, search_port)
+        .expect("proxy UDP beside the hold");
+    search.set_nonblocking(true).expect("nonblocking proxy UDP");
+    let search = UdpSocket::from_std(search).expect("proxy UDP");
     let circuits = TcpListener::bind(("127.0.0.1", 0))
         .await
         .expect("proxy TCP");
-    let search_port = search.local_addr().unwrap().port();
     let circuit_port = circuits.local_addr().unwrap().port();
     let server: SocketAddr = ([127, 0, 0, 1], udp).into();
     tokio::spawn(async move {
@@ -351,7 +337,6 @@ async fn read_swallowing_proxy(udp: u16, tcp: u16) -> u16 {
             });
         }
     });
-    search_port
 }
 
 /// A get on a network channel is `ca_array_get_callback`, which has no
@@ -359,9 +344,11 @@ async fn read_swallowing_proxy(udp: u16, tcp: u16) -> u16 {
 /// ends with the disconnect.
 #[epics_macros_rs::epics_test]
 async fn a_network_get_waits_for_its_answer_with_no_deadline() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let (port_tx, port_rx) = std::sync::mpsc::channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let serving = std::thread::spawn(move || {
@@ -385,13 +372,7 @@ async fn a_network_get_waits_for_its_answer_with_no_deadline() {
         rt.shutdown_timeout(Duration::from_secs(1));
     });
     let (udp, tcp) = port_rx.recv().expect("server ports");
-    let port = read_swallowing_proxy(udp, tcp).await;
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
+    read_swallowing_proxy(port, udp, tcp).await;
     let db = Arc::new(PvDatabase::new());
     let reactor = epics_base_rs::runtime::task::Reactor::current().expect("test runtime");
     install_calink_resolver(&db, reactor).await;

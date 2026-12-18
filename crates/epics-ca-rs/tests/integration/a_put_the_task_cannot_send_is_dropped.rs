@@ -85,22 +85,19 @@ async fn until(budget: Duration, mut done: impl FnMut() -> bool) -> bool {
 /// server before the put is sent, then put it back. Returns the IOC database
 /// with its handle and the server's database, with `RMT` re-added at 0 and
 /// the link connected to it again.
-async fn put_across_an_outage(dtyp: &str) -> (Arc<PvDatabase>, impl Sized, Arc<PvDatabase>) {
+async fn put_across_an_outage(
+    port: u16,
+    dtyp: &str,
+) -> (Arc<PvDatabase>, impl Sized, Arc<PvDatabase>) {
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .pv("RMT", EpicsValue::Double(0.0))
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     let sdb = server.database().clone();
     tokio::spawn(async move { server.run().await });
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
 
     let db_text = format!(
         r#"
@@ -197,10 +194,12 @@ fn rmt(sdb: &PvDatabase) -> f64 {
 /// next put lands and counts the dropped one in `nNoWrite`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plain_put_not_sent_is_dropped() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (db, _h, sdb) = put_across_an_outage("Soft Channel").await;
+    };
+    let (db, _h, sdb) = put_across_an_outage(port, "Soft Channel").await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     db.sync_external_link_puts().await;
     assert_eq!(rmt(&sdb), 0.0, "the reconnect wrote the dropped put");
@@ -224,10 +223,12 @@ async fn a_plain_put_not_sent_is_dropped() {
 /// reconnect writes nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_put_callback_not_sent_completes_its_record() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (db, _h, sdb) = put_across_an_outage("Async Soft Channel").await;
+    };
+    let (db, _h, sdb) = put_across_an_outage(port, "Async Soft Channel").await;
     let src = db.get_record("SRC").unwrap();
     assert!(
         until(Duration::from_secs(5), || !src.read().is_processing()).await,

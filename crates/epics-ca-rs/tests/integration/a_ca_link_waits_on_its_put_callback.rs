@@ -17,11 +17,6 @@ use epics_ca_rs::calink::calink_link_set_install;
 use epics_ca_rs::server::CaServer;
 
 /// The client finds the target over its name server alone.
-const CLIENT_ENV: &[(&str, &str)] = &[
-    ("EPICS_CA_ADDR_LIST", ""),
-    ("EPICS_CA_AUTO_ADDR_LIST", "NO"),
-];
-
 const TARGET: &str = r#"
 record(ao, "T") { field(FLNK, "D") }
 record(calcout, "D") { field(ODLY, "1") field(CALC, "1") }
@@ -54,27 +49,22 @@ async fn wait_for(db: &PvDatabase, name: &str, want: f64, within: Duration) {
 /// The target IOC behind a CA server and the waiting records on a second
 /// IOC whose ca lset reaches it. Only in a process of its own: the build is
 /// the process's one `iocBuild`.
-async fn iocs() -> (Arc<PvDatabase>, Arc<PvDatabase>) {
+async fn iocs(port: u16) -> (Arc<PvDatabase>, Arc<PvDatabase>) {
     own_process::assert_alone("an IOC");
     let server = CaServer::builder()
         .port(0)
+        // Reached over a name server, not a UDP search: a later same-user fanout
+        // socket on 127.0.0.1 (pvxs `Config::isolated` binds 127.0.0.1:0 with
+        // SO_REUSEPORT set first) can take the search port and swallow every
+        // SEARCH, while the TCP listener cannot be shared.
+        .tcp_port(port)
         .db_string(TARGET, &HashMap::new())
         .unwrap()
         .build()
         .await
         .expect("target CA server");
-    let port = server.tcp_port();
     let remote = server.database().clone();
     tokio::spawn(async move { server.run().await });
-    // Reached over a name server, not a UDP search: a later same-user fanout
-    // socket on 127.0.0.1 (pvxs `Config::isolated` binds 127.0.0.1:0 with
-    // SO_REUSEPORT set first) can take the search port and swallow every
-    // SEARCH, while the TCP listener cannot be shared.
-    // SAFETY: the server reads the environment only through `std::env`,
-    // whose lock orders those reads with this write.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_NAME_SERVERS", format!("127.0.0.1:{port}"))
-    };
     let reactor = epics_base_rs::runtime::task::Reactor::current().expect("test runtime");
     let ioc = IocBuilder::new()
         .register_record_type("sseq", || Box::new(SseqRecord::default()))
@@ -93,8 +83,8 @@ async fn iocs() -> (Arc<PvDatabase>, Arc<PvDatabase>) {
 /// Processes `rec` once its link reports `Ext PV OK` in `valid`, sees
 /// `busy` raised while the target's chain runs, and sees it drop once the
 /// put callback lands `want` on T.
-async fn waits_and_completes(rec: &str, valid: &str, busy: &str, want: f64) {
-    let (remote, db) = iocs().await;
+async fn waits_and_completes(port: u16, rec: &str, valid: &str, busy: &str, want: f64) {
+    let (remote, db) = iocs(port).await;
     wait_for(&db, valid, 1.0, Duration::from_secs(20)).await;
     db.process_record_with_links(rec, &mut ProcStack::new())
         .await
@@ -107,16 +97,20 @@ async fn waits_and_completes(rec: &str, valid: &str, busy: &str, want: f64) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sseq_waits_on_a_ca_link_until_its_put_completes() {
-    if own_process::rerun_with_env(CLIENT_ENV) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
-    waits_and_completes("S", "S.LNK1V", "S.WTG1", 3.0).await;
+    };
+    waits_and_completes(port, "S", "S.LNK1V", "S.WTG1", 3.0).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn scalcout_waits_on_a_ca_link_until_its_put_completes() {
-    if own_process::rerun_with_env(CLIENT_ENV) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
-    waits_and_completes("W", "W.OUTV", "W.PACT", 7.0).await;
+    };
+    waits_and_completes(port, "W", "W.OUTV", "W.PACT", 7.0).await;
 }

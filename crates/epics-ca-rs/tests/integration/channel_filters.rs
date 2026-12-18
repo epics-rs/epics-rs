@@ -27,18 +27,6 @@ use epics_ca_rs::EpicsValue;
 use epics_ca_rs::client::{CaClient, MonitorHandle};
 use epics_ca_rs::server::CaServer;
 
-/// Point a soon-to-be-constructed `CaClient` at exactly this server so
-/// it skips UDP search.
-///
-/// SAFETY: the process reads its environment only through `std::env`.
-fn point_client_at(port: u16) {
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
-}
-
 /// `[start, start+1, …, start+len-1]` as `f64`s — a ramp whose every
 /// element equals its own index offset, so a slice's first element
 /// uniquely identifies the slice start.
@@ -87,19 +75,20 @@ async fn recv_value(mon: &mut MonitorHandle) -> EpicsValue {
 /// directly, never consulting `entry.filter_suffix`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ca_fr_8_record_field_read_notify_applies_arr() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record("CAFR8:WF:R1", WaveformRecord::new(10, DbFieldType::Double))
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
 
-    point_client_at(port);
     let client = CaClient::new().await.expect("client");
 
     // Seed VAL = [0,1,…,9] so element[0]=0.0 and element[5]=5.0 are
@@ -156,19 +145,20 @@ async fn ca_fr_8_record_field_read_notify_applies_arr() {
 /// same chain on updates, not only on the first `EVENT_ADD` frame.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ca_fr_8_record_field_monitor_applies_arr_on_updates() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record("CAFR8:WF:R2", WaveformRecord::new(10, DbFieldType::Double))
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
 
-    point_client_at(port);
     let client = CaClient::new().await.expect("client");
 
     // Seed [0..9] before subscribing so the initial frame is known.
@@ -217,19 +207,20 @@ async fn ca_fr_8_record_field_monitor_applies_arr_on_updates() {
 /// `SimplePv` subscriber an empty `FilterChain`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ca_fr_8_simplepv_monitor_applies_arr() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .pv("CAFR8:SP:R3", EpicsValue::DoubleArray(ramp(0.0, 10).into()))
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
 
-    point_client_at(port);
     let client = CaClient::new().await.expect("client");
 
     let channel = client.create_channel(r#"CAFR8:SP:R3.{"arr":{"s":5,"e":7}}"#);
@@ -280,19 +271,20 @@ async fn ca_fr_8_simplepv_monitor_applies_arr() {
 /// the read returns the scalar unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ca_fr_8_arr_on_scalar_channel_is_noop() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .pv("CAFR8:SP:SCALAR", EpicsValue::Double(42.0))
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
 
-    point_client_at(port);
     let client = CaClient::new().await.expect("client");
 
     // `s:5` past a scalar resolves to an empty slice under
@@ -324,19 +316,20 @@ async fn ca_fr_8_arr_on_scalar_channel_is_noop() {
 /// than return the unfiltered value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ca_fr_8_malformed_suffix_rejects_channel_create() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record("CAFR8:WF:R4", WaveformRecord::new(10, DbFieldType::Double))
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
 
-    point_client_at(port);
     let client = CaClient::new().await.expect("client");
 
     let seed = client.create_channel("CAFR8:WF:R4");
@@ -394,19 +387,20 @@ async fn ca_fr_8_malformed_suffix_rejects_channel_create() {
 /// value transform.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ca_fr_8_dotted_filter_suffix_resolves_at_search() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record("CAFR8:DOT:R5", WaveformRecord::new(10, DbFieldType::Double))
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
 
-    point_client_at(port);
     let client = CaClient::new().await.expect("client");
 
     let seed = client.create_channel("CAFR8:DOT:R5");

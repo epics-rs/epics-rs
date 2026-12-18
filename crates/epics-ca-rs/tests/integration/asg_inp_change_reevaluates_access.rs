@@ -68,29 +68,19 @@ ASG(GATED) {
 }
 "#;
 
-fn point_client_at(port: u16) {
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
-}
-
 /// Serve the database under `ACF` with `GATE` starting at `gate`, and return
 /// the port.
-async fn serve(gate: i32) -> u16 {
+async fn serve(port: u16, gate: i32) {
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .db_string(&db(gate), &std::collections::HashMap::new())
         .expect("load db")
         .acf(epics_base_rs::server::access_security::parse_acf(ACF).expect("parse acf"))
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     tokio::spawn(async move { server.run().await });
-    port
 }
 
 async fn connect(client: &CaClient, pv: &str) -> CaChannel {
@@ -124,11 +114,12 @@ async fn await_write_bit(ch: &CaChannel, want: bool, what: &str) {
 /// Shutting the interlock under a connected client must strip its WRITE.
 #[tokio::test(flavor = "multi_thread")]
 async fn closing_the_gate_revokes_a_live_write_grant() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let port = serve(1).await;
-    point_client_at(port);
+    };
+    serve(port, 1).await;
     let client = CaClient::new().await.expect("client");
 
     let iface = connect(&client, "IFACE").await;
@@ -161,11 +152,12 @@ async fn closing_the_gate_revokes_a_live_write_grant() {
 /// connected while it was shut.
 #[tokio::test(flavor = "multi_thread")]
 async fn opening_the_gate_grants_write_to_a_connected_client() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let port = serve(0).await;
-    point_client_at(port);
+    };
+    serve(port, 0).await;
     let client = CaClient::new().await.expect("client");
 
     let iface = connect(&client, "IFACE").await;

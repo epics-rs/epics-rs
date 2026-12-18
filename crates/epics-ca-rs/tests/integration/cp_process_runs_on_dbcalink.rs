@@ -97,9 +97,11 @@ record(calc, \"B\") { field(INPA, \"SRC CP\") field(TPRO, \"1\") field(CALC, \"A
 #[cfg(feature = "client-core")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_remote_cp_holder_processes_on_dbcalink() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
@@ -112,21 +114,15 @@ async fn a_remote_cp_holder_processes_on_dbcalink() {
 
     let server = Arc::new(
         CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv("REMOTE:SRC", EpicsValue::Double(0.0))
             .build()
             .await
             .expect("CA server"),
     );
-    let port = server.udp_port();
     let serving = server.clone();
     let _server = tokio::spawn(async move { serving.run().await });
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
 
     let (db, _h) = IocBuilder::new()
         .register_context_subroutine(

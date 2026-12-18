@@ -36,9 +36,9 @@ use epics_ca_rs::{CaError, CaResult};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::process::Command;
-/// Bind the proxy's UDP search socket and its TCP circuit listener, each on
-/// its own ephemeral number, holding both — a port is TAKEN by binding it,
-/// never probed and handed on.
+/// Bind the proxy's TCP circuit listener beside `udp`, its search socket, on
+/// an ephemeral number of its own — a port is TAKEN by binding it, never
+/// probed and handed on.
 ///
 /// The two numbers are deliberately unrelated. A CA client learns the data
 /// circuit's port from the SEARCH reply header's `data_type` field, never from
@@ -50,10 +50,7 @@ use tokio::process::Command;
 /// per-protocol and both ephemeral allocators are sequential, so an anchor
 /// that lands in a block excluded on the *other* protocol stays inside it for
 /// every retry — whichever protocol anchors the pair.
-async fn bind_proxy_sockets() -> (UdpSocket, TcpListener, u16, u16) {
-    let udp = UdpSocket::bind(("127.0.0.1", 0))
-        .await
-        .expect("bind proxy UDP");
+async fn bind_proxy_sockets(udp: UdpSocket) -> (UdpSocket, TcpListener, u16, u16) {
     let tcp = TcpListener::bind(("127.0.0.1", 0))
         .await
         .expect("bind proxy TCP");
@@ -101,7 +98,8 @@ async fn relay(
     }
 }
 
-/// Stand a UDP+TCP proxy in front of the server. The UDP half relays the
+/// Stand a UDP+TCP proxy searched on `udp` in front of the server. The UDP
+/// half relays the
 /// name search to `server_udp` and rewrites the TCP port the server
 /// advertises in its SEARCH reply (header `data_type`) to the proxy's own,
 /// so the client's data circuit lands here and is relayed to `server_tcp`.
@@ -111,8 +109,12 @@ async fn relay(
 /// The two server ports are distinct: the server bound them itself from
 /// `.port(0)`, so the UDP search port and the TCP data port are separate
 /// ephemerals.
-async fn read_dropping_proxy(server_udp: u16, server_tcp: u16) -> (u16, Arc<AtomicUsize>) {
-    let (udp, tcp, search_port, circuit_port) = bind_proxy_sockets().await;
+async fn read_dropping_proxy(
+    udp: UdpSocket,
+    server_udp: u16,
+    server_tcp: u16,
+) -> (u16, Arc<AtomicUsize>) {
+    let (udp, tcp, search_port, circuit_port) = bind_proxy_sockets(udp).await;
     let search: SocketAddr = format!("127.0.0.1:{server_udp}").parse().unwrap();
     let circuit: SocketAddr = format!("127.0.0.1:{server_tcp}").parse().unwrap();
 
@@ -182,7 +184,7 @@ async fn caput_readback_timeout_prints_the_new_line_and_exits_zero() {
     let (server_udp, server_tcp) = (server.udp_port(), server.tcp_port());
     tokio::spawn(async move { server.run().await });
 
-    let (search_port, _) = read_dropping_proxy(server_udp, server_tcp).await;
+    let (search_port, _) = read_dropping_proxy(proxy_udp().await, server_udp, server_tcp).await;
 
     // `-w` is the single pend_io window covering BOTH the connect (search +
     // data circuit, relayed through this test's UDP+TCP proxy) and the readback
@@ -245,7 +247,16 @@ async fn served_without_reads(
         .expect("build CA server");
     let (server_udp, server_tcp) = (server.udp_port(), server.tcp_port());
     tokio::spawn(async move { server.run().await });
-    read_dropping_proxy(server_udp, server_tcp).await.0
+    read_dropping_proxy(proxy_udp().await, server_udp, server_tcp)
+        .await
+        .0
+}
+
+/// The search socket of a proxy whose port is handed to a child process.
+async fn proxy_udp() -> UdpSocket {
+    UdpSocket::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind proxy UDP")
 }
 
 /// Run `caput-rs args` against the proxy: its output and how long it took.
@@ -326,9 +337,11 @@ async fn read_ends_at_its_bound<T: std::fmt::Debug>(
 /// `caget` read, and the ENUM menu read of `caput` and `caput_callback`.
 #[tokio::test(flavor = "multi_thread")]
 async fn ca_client_one_shot_reads_end_at_their_bound() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
         .port(0)
         .record("R918:CLI:AI", AiRecord::new(1.0))
@@ -338,13 +351,11 @@ async fn ca_client_one_shot_reads_end_at_their_bound() {
         .expect("build CA server");
     let (server_udp, server_tcp) = (server.udp_port(), server.tcp_port());
     tokio::spawn(async move { server.run().await });
-    let (search_port, swallowed) = read_dropping_proxy(server_udp, server_tcp).await;
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search_port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", search_port.to_string());
-    }
+    let udp = named_port::bind_udp_beside(std::net::Ipv4Addr::LOCALHOST, port)
+        .expect("bind proxy UDP beside the hold");
+    udp.set_nonblocking(true).expect("nonblocking proxy UDP");
+    let udp = UdpSocket::from_std(udp).expect("proxy UDP");
+    let (_, swallowed) = read_dropping_proxy(udp, server_udp, server_tcp).await;
     let client = CaClient::new().await.expect("CA client");
     // Held open so each one-shot connects over a circuit already up.
     let mut warm = Vec::new();

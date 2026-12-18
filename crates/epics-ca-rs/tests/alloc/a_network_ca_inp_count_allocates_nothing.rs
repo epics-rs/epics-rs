@@ -32,8 +32,8 @@ const DB: &str = r#"
 record(compress, "CN") { field(INP, "NET:SRC CA") field(ALG, "Circular Buffer") field(NSAM, "40") }
 "#;
 
-/// A CA server for [`SERVED`], its UDP port.
-async fn serve() -> u16 {
+/// A CA server for [`SERVED`] on the held `port`.
+async fn serve(port: u16) {
     let (db, _) = IocBuilder::new()
         .db_string(SERVED, &Default::default())
         .unwrap()
@@ -45,27 +45,22 @@ async fn serve() -> u16 {
         .await
         .unwrap();
     let server = CaServerBuilder::serving(db, None, None)
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     tokio::spawn(async move { server.run().await });
-    port
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_network_ca_inp_count_allocates_nothing() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let port = serve().await;
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
+    };
+    serve(port).await;
     let client = CaClient::new_with_config(CaClientConfig::default())
         .await
         .expect("CA client");

@@ -15,30 +15,22 @@ use epics_ca_rs::server::CaServer;
 
 const PV: &str = "CAPUT:LO";
 
-/// SAFETY: the process reads its environment only through `std::env`.
-fn point_client_at(port: u16) {
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rejected_caput_raises_its_exception_before_it_returns() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record(PV, LongoutRecord::new(200))
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
 
-    point_client_at(port);
     let client = CaClient::new().await.expect("client");
     let raised = Arc::new(Mutex::new(Vec::new()));
     client.set_exception_handler({

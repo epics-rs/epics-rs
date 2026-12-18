@@ -19,22 +19,11 @@
 
 use epics_ca_rs::client::CaClient;
 
-/// The address list points at loopback so the client never probes the live
-/// network.
-fn pin_env_to_loopback() {
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "127.0.0.1");
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-    }
-}
-
 #[test]
 fn client_drop_outside_runtime_does_not_panic() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    pin_env_to_loopback();
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     let client = rt.block_on(async { CaClient::new().await.expect("client") });
     // The dropping thread has no reactor context — `Handle::try_current`

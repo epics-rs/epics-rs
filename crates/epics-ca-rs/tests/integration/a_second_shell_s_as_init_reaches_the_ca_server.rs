@@ -53,9 +53,11 @@ async fn await_write_bit(ch: &CaChannel, want: bool) {
 /// In a process of its own: `build_ioc` is the process's one `iocBuild`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_shell_s_as_init_reaches_the_ca_server() {
-    if own_process::rerun_with_env(&[("EPICS_CA_AUTO_ADDR_LIST", "NO")]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let writable = acf_file("ASG(DEFAULT) { RULE(1, READ) RULE(1, WRITE) }\n");
     let read_only = acf_file("ASG(DEFAULT) { RULE(1, READ) }\n");
     let ioc = IocBuilder::new()
@@ -68,16 +70,13 @@ async fn a_second_shell_s_as_init_reaches_the_ca_server() {
     let db = Arc::clone(ioc.database());
     assert!(ioc.run().await, "iocRun");
     let server = CaServerBuilder::serving(db.clone(), None, None)
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .build()
         .await
         .expect("the IOC's CA server");
-    let port = server.udp_port();
     tokio::spawn(async move { server.run().await });
 
-    // SAFETY: the server reads the environment only through `std::env`,
-    // whose lock orders those reads with this write.
-    unsafe { own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}")) };
     let client = CaClient::new().await.expect("client");
     let x = client.create_channel("X");
     x.wait_connected(fact_budget::FACT_BUDGET)

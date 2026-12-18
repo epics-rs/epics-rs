@@ -32,11 +32,14 @@ async fn until_rmt(sdb: &PvDatabase, want: f64) -> bool {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_state_name_put_through_a_ca_link_selects_that_state() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .db_string(
             r#"record(mbbo, "RMT") { field(ZRST, "zero") field(ONST, "one") field(TWST, "two") }"#,
             &HashMap::new(),
@@ -45,15 +48,8 @@ async fn a_state_name_put_through_a_ca_link_selects_that_state() {
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     let sdb = server.database().clone();
     let _server = tokio::spawn(async move { server.run().await });
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
 
     let (db, _h) = IocBuilder::new()
         .db_string(

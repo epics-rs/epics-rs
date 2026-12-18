@@ -48,15 +48,18 @@ async fn read(client: &CaClient, name: &str) -> EpicsValue {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dollar_channels_serve_the_dbr_char_address() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let mut lso = LsoRecord::default();
     lso.sizv = 20;
     let mut li = LsiRecord::default();
     li.sizv = 50;
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record("LSO", lso)
         .record("LI", li)
         .record("SI", StringinRecord::new("hello"))
@@ -64,14 +67,7 @@ async fn dollar_channels_serve_the_dbr_char_address() {
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
     let client = CaClient::new().await.expect("client");
 
     let whole = connect(&client, "LSO").await;

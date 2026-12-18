@@ -26,34 +26,21 @@ use epics_ca_rs::EpicsValue;
 use epics_ca_rs::client::CaClient;
 use epics_ca_rs::server::CaServer;
 
-/// Point a soon-to-be-constructed `CaClient` at exactly this server so
-/// it skips UDP search.
-///
-/// SAFETY: the process reads its environment only through `std::env`.
-fn point_client_at(port: u16) {
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
-}
-
 /// Bring up a server holding one `bi` record (native ENUM, VAL=0),
 /// returning a connected client channel.
-async fn server_with_bi(pv: &'static str) -> (CaClient, epics_ca_rs::client::CaChannel) {
+async fn server_with_bi(port: u16, pv: &'static str) -> (CaClient, epics_ca_rs::client::CaChannel) {
     let mut rec = BiRecord::new(0);
     rec.znam = "Off".into();
     rec.onam = "On".into();
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record(pv, rec)
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
 
-    point_client_at(port);
     let client = CaClient::new().await.expect("client");
     let ch = client.create_channel(pv);
     ch.wait_connected(fact_budget::FACT_BUDGET)
@@ -79,10 +66,12 @@ async fn read_index(ch: &epics_ca_rs::client::CaChannel) -> i64 {
 /// verbatim — conversion is the identity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn matching_enum_put_lands_index() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (_client, ch) = server_with_bi("PNC:BI:ENUM").await;
+    };
+    let (_client, ch) = server_with_bi(port, "PNC:BI:ENUM").await;
     ch.put_with_timeout(&EpicsValue::Enum(1), fact_budget::FACT_BUDGET)
         .await
         .expect("put");
@@ -93,10 +82,12 @@ async fn matching_enum_put_lands_index() {
 /// as index 1. Pre-fix the DBR_ENUM header over Long bytes decoded to 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn long_put_on_enum_native_converts() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (_client, ch) = server_with_bi("PNC:BI:LONG").await;
+    };
+    let (_client, ch) = server_with_bi(port, "PNC:BI:LONG").await;
     ch.put_with_timeout(&EpicsValue::Long(1), fact_budget::FACT_BUDGET)
         .await
         .expect("put");
@@ -108,10 +99,12 @@ async fn long_put_on_enum_native_converts() {
 /// invariant, different coercion path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn double_put_on_enum_native_converts() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (_client, ch) = server_with_bi("PNC:BI:DBL").await;
+    };
+    let (_client, ch) = server_with_bi(port, "PNC:BI:DBL").await;
     ch.put_with_timeout(&EpicsValue::Double(1.0), fact_budget::FACT_BUDGET)
         .await
         .expect("put");
@@ -122,10 +115,12 @@ async fn double_put_on_enum_native_converts() {
 /// no completion callback, so poll the readback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nowait_long_put_on_enum_native_converts() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (_client, ch) = server_with_bi("PNC:BI:NOWAIT").await;
+    };
+    let (_client, ch) = server_with_bi(port, "PNC:BI:NOWAIT").await;
     ch.put_nowait(&EpicsValue::Long(1)).await.expect("put");
 
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);

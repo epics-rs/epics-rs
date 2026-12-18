@@ -84,7 +84,7 @@ struct Iocs {
 }
 
 impl Iocs {
-    fn start(gate: &Arc<Gate>) -> Self {
+    fn start(port: u16, gate: &Arc<Gate>) -> Self {
         background_init();
         let (upstream, _) = block_on_sync(
             IocBuilder::new()
@@ -95,18 +95,11 @@ impl Iocs {
         .expect("a plain test thread may block")
         .expect("iocInit");
         let server = Arc::new(
-            BlockingCaServer::bind("127.0.0.1:0", upstream.clone())
-                .expect("bind on an ephemeral loopback port"),
+            BlockingCaServer::bind(("127.0.0.1", port), upstream.clone())
+                .expect("bind the held loopback port"),
         );
-        let port = server.local_addr().expect("local_addr").port();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve().expect("the accept loop starts"));
-        // SAFETY: the process reads its environment only through `std::env`.
-        unsafe {
-            own_process::set_in_own_process("EPICS_CA_NAME_SERVERS", format!("127.0.0.1:{port}"));
-            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "");
-            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        }
         let held = gate.clone();
         let (downstream, _) = block_on_sync(
             IocBuilder::new()
@@ -220,15 +213,17 @@ fn monitor(
 /// context's network monitor.
 #[test]
 fn a_network_value_lands_while_an_in_process_put_is_held() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
-    on_a_blocking_thread(network_value_while_in_process_put_held);
+    };
+    on_a_blocking_thread(move || network_value_while_in_process_put_held(port));
 }
 
-fn network_value_while_in_process_put_held() {
+fn network_value_while_in_process_put_held(port: u16) {
     let gate = Arc::new(Gate::default());
-    let iocs = Iocs::start(&gate);
+    let iocs = Iocs::start(port, &gate);
     let ctx = iocs.downstream.ca_client();
 
     let (a_tx, a_rx) = mpsc::channel();
@@ -267,15 +262,17 @@ fn network_value_while_in_process_put_held() {
 /// `B` reaches the context's in-process monitor of `B`.
 #[test]
 fn an_in_process_value_lands_while_a_network_callback_is_held() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
-    on_a_blocking_thread(in_process_value_while_network_callback_held);
+    };
+    on_a_blocking_thread(move || in_process_value_while_network_callback_held(port));
 }
 
-fn in_process_value_while_network_callback_held() {
+fn in_process_value_while_network_callback_held(port: u16) {
     let gate = Arc::new(Gate::default());
-    let iocs = Iocs::start(&gate);
+    let iocs = Iocs::start(port, &gate);
     let ctx = iocs.downstream.ca_client();
 
     let net = connect(&ctx, "NETIND:AO");

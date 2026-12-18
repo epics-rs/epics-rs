@@ -722,11 +722,6 @@ mod tests {
             .set_read_timeout(Some(Duration::from_millis(200)))
             .expect("client read timeout");
         let client_port = client.local_addr().expect("client addr").port();
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("test runtime");
 
         for _ in 0..5 {
             let free_port = StdUdpSocket::bind("127.0.0.1:0")
@@ -737,11 +732,16 @@ mod tests {
             // `run_repeater_with_debug` binds `repeater_port()`, C
             // `envGetInetPortConfigParam(&EPICS_CA_REPEATER_PORT, …)`, so this
             // is the only way to keep the test off a host repeater on 5065.
-            // SAFETY: no task runs on `rt` between attempts, so nothing reads
-            // the environment meanwhile.
+            // SAFETY: no other thread runs: the last attempt's runtime was
+            // dropped, which joined its threads, and this one is built below.
             unsafe {
                 own_process::set_in_own_process("EPICS_CA_REPEATER_PORT", free_port.to_string())
             };
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("test runtime");
 
             let (attempt, out, err) = stream_capture::capture_streams(|| {
                 let client = Arc::clone(&client);
@@ -959,7 +959,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // SAFETY: the process reads its environment only through `std::env`.
+        // SAFETY: the only other thread is libtest's, waiting for this test.
         unsafe { own_process::set_in_own_process("PATH", dir.path()) };
 
         let held = StdUdpSocket::bind("127.0.0.1:0").expect("hold a port");
@@ -1005,20 +1005,12 @@ mod tests {
         );
         let path = tempfile::tempdir().unwrap();
         std::fs::write(path.path().join("ca-repeater-rs"), "#!/bin/sh\n").unwrap();
-        // SAFETY: the process reads its environment only through `std::env`.
+        // SAFETY: the only other thread is libtest's, waiting for this test.
         unsafe { own_process::set_in_own_process("PATH", path.path()) };
         assert_eq!(
             repeater_candidates(&exe, Some(path.path().as_os_str())).len(),
             1
         );
-        // RTEMS-EXEC-MODEL-ALLOW(1): the module is tokio_backend-only
-        // (lib.rs), so it never builds on the exec backend.
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("client runtime");
-
         // Another process can take, or answer on, a probed port before this
         // one's repeater binds it; a fresh port is a fresh attempt.
         for _ in 0..5 {
@@ -1026,8 +1018,17 @@ mod tests {
                 .and_then(|s| s.local_addr())
                 .expect("probe port")
                 .port();
-            // SAFETY: the process reads its environment only through `std::env`.
+            // SAFETY: no other thread runs: the last attempt's runtime was
+            // dropped, which joined its threads, and its repeater thread
+            // ended before this attempt began.
             unsafe { own_process::set_in_own_process("EPICS_CA_REPEATER_PORT", port.to_string()) };
+            // RTEMS-EXEC-MODEL-ALLOW(1): the module is tokio_backend-only
+            // (lib.rs), so it never builds on the exec backend.
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("client runtime");
 
             rt.block_on(ensure_repeater(port));
 
@@ -1040,6 +1041,16 @@ mod tests {
                     assert_eq!(row.epics_priority(), 10, "epicsThreadPriorityLow");
                     return;
                 }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(rt);
+            let deadline =
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while epics_base_rs::runtime::task::thread_by_name("CAC-repeater").is_some() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the last attempt's CAC-repeater thread still runs"
+                );
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
@@ -1093,7 +1104,7 @@ mod tests {
         std::fs::write(&daemon, format!("#!/bin/sh\n: > '{}'\n", started.display())).unwrap();
         std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = std::env::join_paths([empty.path(), dir.path()]).unwrap();
-        // SAFETY: the process reads its environment only through `std::env`.
+        // SAFETY: the only other thread is libtest's, waiting for this test.
         unsafe { own_process::set_in_own_process("PATH", &path) };
 
         assert!(spawn_daemon(), "the daemon on PATH did not start");
@@ -1221,7 +1232,7 @@ mod tests {
             .and_then(|s| s.local_addr())
             .expect("probe port")
             .port();
-        // SAFETY: the process reads its environment only through `std::env`.
+        // SAFETY: the only other thread is libtest's, waiting for this test.
         unsafe {
             own_process::set_in_own_process("EPICS_CA_REPEATER_PORT", port.to_string());
             own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "");

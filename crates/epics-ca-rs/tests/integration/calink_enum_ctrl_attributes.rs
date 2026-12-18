@@ -37,16 +37,6 @@ use epics_ca_rs::calink::CaLinkResolver;
 use epics_ca_rs::client::{CaClient, CaClientConfig};
 use epics_ca_rs::server::CaServer;
 
-/// Point the ambient `EPICS_CA_*` env at `127.0.0.1:port`.
-fn pin_env(port: u16) {
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
-}
-
 /// Connect a resolver to `pv` on `port` and poll until the detached
 /// attribute fetch has stored metadata satisfying `ready`.
 async fn metadata_when(
@@ -83,22 +73,23 @@ async fn metadata_when(
 /// rather than absent.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_enum_target_serves_the_converted_double_attributes() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let mut src = MbbiRecord::new(1);
     src.zrst = "off".into();
     src.onst = "on".into();
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record("CALINK:ENUMATTR:SRC", src)
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     let _server = tokio::spawn(async move { server.run().await });
 
-    pin_env(port);
     let client = Arc::new(
         CaClient::new_with_config(CaClientConfig::default())
             .await
@@ -143,24 +134,25 @@ async fn an_enum_target_serves_the_converted_double_attributes() {
 /// native DBR_CTRL_DOUBLE are the same request for a DBF_DOUBLE channel.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_numeric_target_keeps_its_real_attributes() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let mut src = AiRecord::new(50.0);
     src.egu = "degC".into();
     src.hopr = 100.0;
     src.lopr = -50.0;
     src.prec = 3;
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record("CALINK:ENUMATTR:AI", src)
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     let _server = tokio::spawn(async move { server.run().await });
 
-    pin_env(port);
     let client = Arc::new(
         CaClient::new_with_config(CaClientConfig::default())
             .await
@@ -188,19 +180,20 @@ async fn a_numeric_target_keeps_its_real_attributes() {
 /// as evidence of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_string_target_fetches_no_attributes() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .pv("CALINK:ENUMATTR:STR", EpicsValue::String("hello".into()))
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     let _server = tokio::spawn(async move { server.run().await });
 
-    pin_env(port);
     let client = Arc::new(
         CaClient::new_with_config(CaClientConfig::default())
             .await

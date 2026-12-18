@@ -214,28 +214,24 @@ async fn next_frame(sock: &mut tokio::net::TcpStream, acc: &mut Vec<u8>) -> (CaH
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_monitored_scan_cycle_allocates_nothing_on_its_scan_thread() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let scan = named::open(&SCAN);
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .db_string(&db(), &Default::default())
         .expect("load db")
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let tcp_port = server.tcp_port();
     let db = server.database().clone();
     let _h = tokio::spawn(async move { server.run().await });
     let _scan = epics_base_rs::server::scan::ScanOwner::start(db.clone());
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
     db.put_pv("WF", EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0].into()))
         .await
         .expect("seed WF");

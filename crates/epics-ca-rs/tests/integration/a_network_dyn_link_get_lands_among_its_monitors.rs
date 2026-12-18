@@ -86,9 +86,11 @@ fn logged(db: &PvDatabase, cb: Cb) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_get_asked_while_an_older_update_is_delivered_keeps_its_read() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let (served, _) = IocBuilder::new()
         .db_string(&format!(r#"record(ao, "{SRC}") {{}}"#), &HashMap::new())
         .unwrap()
@@ -97,18 +99,12 @@ async fn a_get_asked_while_an_older_update_is_delivered_keeps_its_read() {
         .unwrap();
     served.ioc_init().await;
     let server = CaServerBuilder::serving(served.clone(), None, None)
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     tokio::spawn(async move { server.run().await });
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
 
     let (db, _) = IocBuilder::new()
         .register_record_type("linked", || Box::new(Linked::default()))

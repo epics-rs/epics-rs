@@ -23,25 +23,21 @@ const OUT_PV: &str = "RMT:OUT";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_out_link_is_monitored_only_from_its_first_read() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .pv(IN_PV, EpicsValue::Double(1.0))
         .pv(OUT_PV, EpicsValue::Double(1.0))
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     let served = server.database().clone();
     tokio::spawn(async move { server.run().await });
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
     let client = CaClient::new_with_config(CaClientConfig::default())
         .await
         .expect("CA client");

@@ -41,9 +41,10 @@ fn eca_of(err: &CaError) -> u32 {
 
 /// Host one `ai` record on a CA server bound to port 0, and return a client
 /// pinned to the port the server actually bound.
-async fn serve_one_ai() -> (CaClient, tokio::task::JoinHandle<()>) {
+async fn serve_one_ai(port: u16) -> (CaClient, tokio::task::JoinHandle<()>) {
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .db_string(
             "record(ai, \"PUTSTAT:A\") {}",
             &std::collections::HashMap::new(),
@@ -52,17 +53,10 @@ async fn serve_one_ai() -> (CaClient, tokio::task::JoinHandle<()>) {
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     let handle = tokio::spawn(async move {
         let _ = server.run().await;
     });
 
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
     let client = CaClient::new_with_config(CaClientConfig::default())
         .await
         .expect("CA client");
@@ -78,10 +72,12 @@ async fn serve_one_ai() -> (CaClient, tokio::task::JoinHandle<()>) {
 /// not parse at all. C answers both with "Channel write request failed".
 #[tokio::test(flavor = "multi_thread")]
 async fn a_value_the_field_refuses_is_putfail_not_badtype() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (client, server) = serve_one_ai().await;
+    };
+    let (client, server) = serve_one_ai(port).await;
 
     for (field, value) in [("PHAS", "32768"), ("RVAL", "notanumber")] {
         let chan = client.create_channel(format!("PUTSTAT:A.{field}"));
@@ -122,10 +118,12 @@ async fn a_value_the_field_refuses_is_putfail_not_badtype() {
 /// pinned on `PutStatus` itself, in `server::tcp`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_field_the_channel_cannot_write_is_refused_before_the_put() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (client, server) = serve_one_ai().await;
+    };
+    let (client, server) = serve_one_ai(port).await;
 
     let chan = client.create_channel("PUTSTAT:A.STAT");
     chan.wait_connected(fact_budget::FACT_BUDGET)
@@ -151,10 +149,12 @@ async fn a_field_the_channel_cannot_write_is_refused_before_the_put() {
 /// rights, or the client's own string-length check.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_put_prints_cs_ca_message() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (client, server) = serve_one_ai().await;
+    };
+    let (client, server) = serve_one_ai(port).await;
 
     let long = "x".repeat(40);
     let mut wrong = Vec::new();
@@ -184,10 +184,12 @@ async fn a_refused_put_prints_cs_ca_message() {
 /// put into a failure status.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_value_the_field_accepts_still_succeeds() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (client, server) = serve_one_ai().await;
+    };
+    let (client, server) = serve_one_ai(port).await;
 
     let chan = client.create_channel("PUTSTAT:A.PHAS");
     chan.wait_connected(fact_budget::FACT_BUDGET)

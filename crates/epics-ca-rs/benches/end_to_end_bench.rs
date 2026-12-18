@@ -25,7 +25,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group};
 use tokio::runtime::Runtime;
 
 use epics_base_rs::types::EpicsValue;
@@ -41,42 +41,32 @@ fn make_runtime() -> Runtime {
         .expect("tokio runtime")
 }
 
+/// The search port `main` holds, which every client searches.
 #[cfg(tokio_backend)]
-/// Spin up a softioc populated with N PVs of the given type on a
-/// kernel-assigned port. Returns `(server_handle, udp_port)`. The
-/// server is bound and accepting by the time this returns; it runs
-/// forever, and the bench drops the handle when done so the runtime
-/// cleans up.
-async fn boot_softioc(n_pvs: usize) -> (tokio::task::JoinHandle<()>, u16) {
-    let mut builder = CaServer::builder().port(0);
+static SEARCH_PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+
+#[cfg(tokio_backend)]
+/// Spin up a softioc populated with N PVs of the given type on the held
+/// search port. The server is bound and accepting by the time this
+/// returns; it runs until the bench drops its runtime.
+async fn boot_softioc(n_pvs: usize) -> tokio::task::JoinHandle<()> {
+    let port = *SEARCH_PORT.get().expect("main holds the search port");
+    let mut builder = CaServer::builder().port(port).tcp_port(0);
     for i in 0..n_pvs {
         builder = builder.pv(&format!("BENCH:PV:{i}"), EpicsValue::Double(i as f64));
     }
     let server = builder.build().await.expect("server build");
-    let port = server.udp_port();
-    let handle = tokio::spawn(async move {
+    tokio::spawn(async move {
         if let Err(e) = server.run().await {
             epics_libcom_rs::stderr_println!("CA benchmark server exited: {e}");
         }
-    });
-    (handle, port)
-}
-
-fn point_addr_list_at(port: u16) {
-    // SAFETY: bench runs serially; we set env vars before any client
-    // is constructed.
-    unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
-    }
+    })
 }
 
 #[cfg(tokio_backend)]
 fn bench_caget(c: &mut Criterion) {
     let rt = make_runtime();
-    let (_server, port) = rt.block_on(boot_softioc(8));
-    point_addr_list_at(port);
+    let _server = rt.block_on(boot_softioc(8));
     let client = Arc::new(rt.block_on(async { CaClient::new().await.expect("client") }));
 
     // Warm up — establish channels before timing.
@@ -108,8 +98,7 @@ fn bench_caget(c: &mut Criterion) {
 /// this near the network round-trip floor.
 fn bench_bulk_caget(c: &mut Criterion) {
     let rt = make_runtime();
-    let (_server, port) = rt.block_on(boot_softioc(20));
-    point_addr_list_at(port);
+    let _server = rt.block_on(boot_softioc(20));
     let client = Arc::new(rt.block_on(async { CaClient::new().await.expect("client") }));
 
     // Warm up — establish channels before timing so we measure the
@@ -153,8 +142,7 @@ fn bench_bulk_caget(c: &mut Criterion) {
 /// reads, flush once, then collect completions" path.
 fn bench_bulk_get_many(c: &mut Criterion) {
     let rt = make_runtime();
-    let (_server, port) = rt.block_on(boot_softioc(100));
-    point_addr_list_at(port);
+    let _server = rt.block_on(boot_softioc(100));
     let client = Arc::new(rt.block_on(async { CaClient::new().await.expect("client") }));
 
     let channels = rt.block_on(async {
@@ -196,8 +184,7 @@ fn bench_bulk_get_many(c: &mut Criterion) {
 /// `bench_bulk_get_many` so the only difference is N.
 fn bench_bulk_get_many_scaling(c: &mut Criterion) {
     let rt = make_runtime();
-    let (_server, port) = rt.block_on(boot_softioc(100));
-    point_addr_list_at(port);
+    let _server = rt.block_on(boot_softioc(100));
     let client = Arc::new(rt.block_on(async { CaClient::new().await.expect("client") }));
 
     let channels = rt.block_on(async {
@@ -243,8 +230,7 @@ fn bench_bulk_get_many_scaling(c: &mut Criterion) {
 /// hot batched-read path as `get_many_with_timeout`.
 fn bench_bulk_caget_many(c: &mut Criterion) {
     let rt = make_runtime();
-    let (_server, port) = rt.block_on(boot_softioc(100));
-    point_addr_list_at(port);
+    let _server = rt.block_on(boot_softioc(100));
     let client = Arc::new(rt.block_on(async { CaClient::new().await.expect("client") }));
     let names: Vec<String> = (0..100).map(|i| format!("BENCH:PV:{i}")).collect();
 
@@ -273,8 +259,7 @@ fn bench_bulk_caget_many(c: &mut Criterion) {
 #[cfg(tokio_backend)]
 fn bench_caput(c: &mut Criterion) {
     let rt = make_runtime();
-    let (_server, port) = rt.block_on(boot_softioc(1));
-    point_addr_list_at(port);
+    let _server = rt.block_on(boot_softioc(1));
     let client = Arc::new(rt.block_on(async { CaClient::new().await.expect("client") }));
     rt.block_on(async {
         let _ = client.caput("BENCH:PV:0", "1.0").await;
@@ -303,7 +288,19 @@ criterion_group! {
     targets = bench_caget, bench_bulk_caget, bench_bulk_get_many, bench_bulk_get_many_scaling, bench_bulk_caget_many, bench_caput
 }
 #[cfg(tokio_backend)]
-criterion_main!(e2e);
+fn main() {
+    let held = named_port::HeldPort::udp();
+    let port = held.port;
+    // SAFETY: no other thread has started yet.
+    unsafe {
+        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+    }
+    SEARCH_PORT.set(port).expect("set once");
+    e2e();
+    Criterion::default().configure_from_args().final_summary();
+}
 
 /// The `exec_backend` arm. Every benchmark here drives a live in-process
 /// softIoc over the async CA front-end, which is `tokio_backend`-only, so on

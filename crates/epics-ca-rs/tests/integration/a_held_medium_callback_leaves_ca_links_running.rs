@@ -92,23 +92,19 @@ fn reaches(db: &PvDatabase, pv: &str, want: f64, deadline: Instant) -> bool {
 
 #[test]
 fn a_held_medium_callback_leaves_ca_links_running() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
+    };
     background_init();
     let upstream = build_db(UPSTREAM_DB);
     let server = Arc::new(
-        BlockingCaServer::bind("127.0.0.1:0", upstream.clone()).expect("bind the upstream server"),
+        BlockingCaServer::bind(("127.0.0.1", port), upstream.clone())
+            .expect("bind the upstream server"),
     );
-    let port = server.tcp_port();
     let srv = server.clone();
     let accept = thread::spawn(move || srv.serve());
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_NAME_SERVERS", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "");
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-    }
 
     let downstream = build_db(DOWNSTREAM_DB);
     let resolver = block_on_sync(install_calink_resolver(

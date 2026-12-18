@@ -19,15 +19,6 @@ use epics_ca_rs::server::CaServer;
 const PV: &str = "ORDER:X";
 const PUTS: u32 = 200;
 
-/// SAFETY: the process reads its environment only through `std::env`.
-fn point_client_at(port: u16) {
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
-}
-
 /// The latest value the subscription holds now, without waiting.
 async fn latest(monitor: &mut MonitorHandle) -> Option<f64> {
     let mut latest = None;
@@ -44,19 +35,20 @@ async fn latest(monitor: &mut MonitorHandle) -> Option<f64> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_put_callback_resolves_after_its_update() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record(PV, AoRecord::new(0.0))
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
 
-    point_client_at(port);
     let client = CaClient::new().await.expect("client");
     let ch = client.create_channel(PV);
     ch.wait_connected(fact_budget::FACT_BUDGET)

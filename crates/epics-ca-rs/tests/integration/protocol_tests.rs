@@ -393,27 +393,20 @@ async fn server_get_nonexistent_pv_returns_error() {
 #[cfg(tokio_backend)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_stats_bytes_in_out_track_real_traffic() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .pv("STATS:BYTES", EpicsValue::Double(7.5))
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let stats = server.stats();
     let _rs_handle = tokio::spawn(async move { server.run().await });
-
-    // Drive a real CA caget through the local TCP listener. Tell the
-    // client exactly where to find this server so it skips UDP search.
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
 
     let client = epics_ca_rs::client::CaClient::new().await.expect("client");
     let (_ty, val) = tokio::time::timeout(fact_budget::FACT_BUDGET, client.caget("STATS:BYTES"))
@@ -477,24 +470,20 @@ async fn counter_reaches(counter: &std::sync::atomic::AtomicU64, want: u64) -> u
 #[cfg(tokio_backend)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_stats_subscription_counters_track_camonitor_lifecycle() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .pv("STATS:SUB:PV", EpicsValue::Double(1.0))
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let stats = server.stats();
     let _rs_handle = tokio::spawn(async move { server.run().await });
-
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
 
     let client = epics_ca_rs::client::CaClient::new().await.expect("client");
     let channel = client.create_channel("STATS:SUB:PV");

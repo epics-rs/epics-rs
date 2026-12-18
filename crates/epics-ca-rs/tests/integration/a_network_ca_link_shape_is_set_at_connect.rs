@@ -118,16 +118,19 @@ async fn relay(mut from: tokio::net::tcp::OwnedReadHalf, mut to: tokio::net::tcp
     let _ = tokio::io::copy(&mut from, &mut to).await;
 }
 
-/// A UDP+TCP proxy in front of the server, rewriting the TCP port its
-/// SEARCH replies advertise (header `data_type`) to the proxy's own. The
-/// proxy's search port, the count of CTRL gets it holds, and their release.
+/// A UDP+TCP proxy in front of the server, searched on the held
+/// `search_port` and rewriting the TCP port its SEARCH replies advertise
+/// (header `data_type`) to the proxy's own. The count of CTRL gets it
+/// holds, and their release.
 async fn ctrl_holding_proxy(
+    search_port: u16,
     server_udp: u16,
     server_tcp: u16,
-) -> (u16, Arc<AtomicUsize>, watch::Sender<()>) {
-    let udp = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+) -> (Arc<AtomicUsize>, watch::Sender<()>) {
+    let udp = named_port::bind_udp_beside(std::net::Ipv4Addr::LOCALHOST, search_port).unwrap();
+    udp.set_nonblocking(true).unwrap();
+    let udp = UdpSocket::from_std(udp).unwrap();
     let tcp = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let search_port = udp.local_addr().unwrap().port();
     let circuit_port = tcp.local_addr().unwrap().port();
     let search: SocketAddr = format!("127.0.0.1:{server_udp}").parse().unwrap();
     let circuit: SocketAddr = format!("127.0.0.1:{server_tcp}").parse().unwrap();
@@ -179,22 +182,18 @@ async fn ctrl_holding_proxy(
         }
     });
 
-    (search_port, held, release)
+    (held, release)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_network_ca_link_shape_is_set_at_connect() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let (server_udp, server_tcp) = serve().await;
-    let (port, held, release) = ctrl_holding_proxy(server_udp, server_tcp).await;
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
+    let (held, release) = ctrl_holding_proxy(port, server_udp, server_tcp).await;
     let client = CaClient::new_with_config(CaClientConfig::default())
         .await
         .expect("CA client");
@@ -257,17 +256,13 @@ async fn a_network_ca_link_shape_is_set_at_connect() {
 /// which is `pca->nelements`, set by `connectionCallback`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cp_compress_latches_the_count_before_the_ctrl_reply() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let (server_udp, server_tcp) = serve().await;
-    let (port, held, release) = ctrl_holding_proxy(server_udp, server_tcp).await;
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
+    let (held, release) = ctrl_holding_proxy(port, server_udp, server_tcp).await;
     let (db, _) = IocBuilder::new()
         .db_string(CP_DB, &Default::default())
         .unwrap()

@@ -46,26 +46,16 @@ record(compress, "CMP") {
 }
 "#;
 
-fn point_client_at(port: u16) {
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
-}
-
-async fn serve() -> u16 {
+async fn serve(port: u16) {
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .db_string(DB, &std::collections::HashMap::new())
         .expect("load db")
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     tokio::spawn(async move { server.run().await });
-    port
 }
 
 /// `(read, write)` as the connected channel's ACCESS_RIGHTS reports them.
@@ -80,11 +70,12 @@ async fn access(client: &CaClient, pv: &str) -> (bool, bool) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn dbcommon_nomod_fields_advertise_no_write() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let port = serve().await;
-    point_client_at(port);
+    };
+    serve(port).await;
     let client = CaClient::new().await.expect("client");
 
     assert_eq!(
@@ -112,11 +103,12 @@ async fn dbcommon_nomod_fields_advertise_no_write() {
 /// paddr->special = SPC_NOMOD;`), which no static field table can express.
 #[tokio::test(flavor = "multi_thread")]
 async fn state_raised_nomod_advertises_no_write() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let port = serve().await;
-    point_client_at(port);
+    };
+    serve(port).await;
     let client = CaClient::new().await.expect("client");
 
     assert_eq!(
@@ -131,11 +123,12 @@ async fn state_raised_nomod_advertises_no_write() {
 /// bits still gets the put refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_put_to_a_nomod_field_is_still_refused() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let port = serve().await;
-    point_client_at(port);
+    };
+    serve(port).await;
     let client = CaClient::new().await.expect("client");
 
     let ch = client.create_channel("N1.SEVR");

@@ -122,20 +122,21 @@ struct Circuit {
     relays: [AbortHandle; 2],
 }
 
-/// A UDP+TCP proxy in front of whichever server `upstream` names, rewriting
-/// the TCP port its SEARCH replies advertise to the proxy's own, and
-/// holding the CTRL gets of each circuit until that circuit is released.
+/// A UDP+TCP proxy in front of whichever server `upstream` names, searched
+/// on a held port and rewriting the TCP port its SEARCH replies advertise to
+/// the proxy's own, and holding the CTRL gets of each circuit until that
+/// circuit is released.
 struct Proxy {
-    search_port: u16,
     upstream: Arc<Mutex<(SocketAddr, SocketAddr)>>,
     circuits: Arc<Mutex<Vec<Circuit>>>,
 }
 
 impl Proxy {
-    async fn start(upstream: (SocketAddr, SocketAddr)) -> Self {
-        let udp = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    async fn start(search_port: u16, upstream: (SocketAddr, SocketAddr)) -> Self {
+        let udp = named_port::bind_udp_beside(std::net::Ipv4Addr::LOCALHOST, search_port).unwrap();
+        udp.set_nonblocking(true).unwrap();
+        let udp = UdpSocket::from_std(udp).unwrap();
         let tcp = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let search_port = udp.local_addr().unwrap().port();
         let circuit_port = tcp.local_addr().unwrap().port();
         let upstream = Arc::new(Mutex::new(upstream));
         let circuits = Arc::new(Mutex::new(Vec::new()));
@@ -196,11 +197,7 @@ impl Proxy {
             }
         });
 
-        Self {
-            search_port,
-            upstream,
-            circuits,
-        }
+        Self { upstream, circuits }
     }
 
     /// CTRL gets held on circuit `n` (0 before it is accepted).
@@ -235,19 +232,14 @@ async fn until(what: &str, mut fact: impl FnMut() -> bool) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_between_reconnect_and_the_new_ctrl_reply_serves_no_attributes() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let wide = serve(16, "mm").await;
     let narrow = serve(8, "um").await;
-    let proxy = Proxy::start(wide).await;
-    let port = proxy.search_port;
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
+    let proxy = Proxy::start(port, wide).await;
     let client = CaClient::new_with_config(CaClientConfig::default())
         .await
         .expect("CA client");

@@ -40,9 +40,11 @@ fn fresh_cert_and_key() -> (
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rust_client_tls_to_rust_server() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     // Generate one self-signed cert; the server presents it, the client
     // trusts it. With CN=127.0.0.1, rustls will accept the connection
     // when we connect by IP.
@@ -56,10 +58,11 @@ async fn rust_client_tls_to_rust_server() {
     let roots = tls::load_root_store(cert_file.path()).unwrap();
     let client_tls = tls::TlsConfig::client_from_roots(roots);
 
-    // Bring up the IOC with TLS enabled on a kernel-assigned port.
+    // Bring up the IOC with TLS enabled on the held search port.
     let server = CaServer::builder()
         .pv("TLS:VAL", epics_base_rs::types::EpicsValue::Long(7777))
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .with_tls(server_tls)
         .build()
         .await
@@ -67,19 +70,11 @@ async fn rust_client_tls_to_rust_server() {
 
     // `build()` bound the listener, so the server is accepting TLS
     // connections already — nothing to wait for.
-    let port = server.udp_port();
     let server_arc = std::sync::Arc::new(server);
     let server_clone = server_arc.clone();
     let server_task = tokio::spawn(async move {
         let _ = server_clone.run().await;
     });
-
-    // Set up the client to talk to that port over TLS.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "127.0.0.1");
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
 
     let client = CaClient::new_with_config(CaClientConfig {
         tls: Some(client_tls),

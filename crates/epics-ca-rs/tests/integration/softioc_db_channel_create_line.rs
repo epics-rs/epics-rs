@@ -177,33 +177,30 @@ fn filter_lines(heard: &[String]) -> usize {
 
 #[test]
 fn ca_create_with_an_unknown_filter_prints_the_line_once() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) = named_port::rerun_holding_ports(
+        [named_port::HeldPort::tcp_and_udp],
+        own_process::ca_search,
+    ) else {
         return;
-    }
-    let heard = named_port::on_a_named_port(|port| {
-        let ioc = Ioc::start("record(ai, \"Y\") { field(VAL, \"2\") }\n", port)?;
-        // SAFETY: the process reads its environment only through `std::env`.
-        unsafe {
-            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        }
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        rt.block_on(async {
-            let client = epics_ca_rs::client::CaClient::new()
-                .await
-                .expect("CA client");
-            let ch = client.create_channel(r#"Y.VAL{"bad":{}}"#);
-            assert!(
-                ch.wait_connected(Duration::from_secs(1)).await.is_err(),
-                "a channel with an unknown filter connected"
-            );
-        });
-        drop(rt);
-        ioc.finish()
+    };
+    let held = "the IOC lost the held port";
+    let ioc = Ioc::start("record(ai, \"Y\") { field(VAL, \"2\") }\n", port).expect(held);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let client = epics_ca_rs::client::CaClient::new()
+            .await
+            .expect("CA client");
+        let ch = client.create_channel(r#"Y.VAL{"bad":{}}"#);
+        assert!(
+            ch.wait_connected(Duration::from_secs(1)).await.is_err(),
+            "a channel with an unknown filter connected"
+        );
     });
+    drop(rt);
+    let heard = ioc.finish().expect(held);
     assert_eq!(filter_lines(&heard), 1, "heard:\n{heard:#?}");
 }
 

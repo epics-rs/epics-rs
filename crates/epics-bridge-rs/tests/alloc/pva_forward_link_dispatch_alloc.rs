@@ -87,32 +87,29 @@ async fn connect(local: &PvDatabase, remote: &PvDatabase, rec: &str, target: &st
 
 #[test]
 fn a_connected_pva_forward_allocates_nothing_on_the_processing_thread() {
-    if own_process::rerun_with_env(&[
-        ("EPICS_PVA_ADDR_LIST", Some("")),
-        ("EPICS_PVA_AUTO_ADDR_LIST", Some("NO")),
-    ]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::pva_name_servers)
+    else {
         return;
-    }
+    };
     // The target IOC runs on its own runtime, off the counted thread.
     let server_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap();
-    let (remote, server) = server_rt.block_on(async {
+    let (remote, _server) = server_rt.block_on(async {
         let remote = db(TARGETS).await;
         let server = PvaServer::start(
             Arc::new(PvDatabaseSource::new(remote.clone())),
-            PvaServerConfig::isolated(),
+            PvaServerConfig {
+                tcp_port: port,
+                ..PvaServerConfig::isolated()
+            },
         )
         .expect("target PVA server starts");
         (remote, server)
     });
-    // SAFETY: the one test of its process, before the PVA client exists; the
-    // server's threads read the environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_PVA_NAME_SERVERS", server.tcp_addr().to_string());
-    }
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

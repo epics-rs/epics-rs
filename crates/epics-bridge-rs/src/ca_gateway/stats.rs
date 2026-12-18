@@ -897,9 +897,11 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_caput_to_a_stat_pv_fails_and_leaves_its_value() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         use epics_base_rs::error::CaError;
         use epics_ca_rs::client::CaClient;
         use epics_ca_rs::protocol::ECA_PUTFAIL;
@@ -910,17 +912,10 @@ mod tests {
         let db = Arc::new(PvDatabase::new());
         Stats::new("gw:".into()).publish_initial(&db).await;
         let server = Arc::new(
-            CaServer::from_parts(db.clone(), 0, None, None, None)
+            CaServer::from_parts(db.clone(), port, Some(0), None, None)
                 .await
                 .expect("CA server"),
         );
-        // SAFETY: the one test of its process, before the client it pins.
-        unsafe {
-            let port = server.udp_port();
-            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-            own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-        }
         let serving = tokio::spawn({
             let server = server.clone();
             async move {

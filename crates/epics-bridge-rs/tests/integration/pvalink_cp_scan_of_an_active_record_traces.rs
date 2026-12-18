@@ -29,28 +29,25 @@ record(ai, "T") { field(INP, {pva:{pv:"SRC", proc:"CP"}}) }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cp_update_of_an_active_record_prints_the_tpro_line() {
-    if own_process::rerun_with_env(&[
-        ("EPICS_PVA_ADDR_LIST", Some("")),
-        ("EPICS_PVA_AUTO_ADDR_LIST", Some("NO")),
-    ]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::pva_name_servers)
+    else {
         return;
-    }
+    };
     let (remote, _) = IocBuilder::new()
         .db_string(REMOTE, &HashMap::new())
         .unwrap()
         .build()
         .await
         .unwrap();
-    let server = PvaServer::start(
+    let _server = PvaServer::start(
         Arc::new(PvDatabaseSource::new(remote.clone())),
-        PvaServerConfig::isolated(),
+        PvaServerConfig {
+            tcp_port: port,
+            ..PvaServerConfig::isolated()
+        },
     )
     .expect("source PVA server starts");
-    // SAFETY: the one test of its process, before the reader IOC builds its
-    // PVA client.
-    unsafe {
-        own_process::set_in_own_process("EPICS_PVA_NAME_SERVERS", server.tcp_addr().to_string());
-    }
     let (db, _) = IocBuilder::new()
         .register_link_type("pva", |db| async move {
             install_pvalink_resolver(&db).await;

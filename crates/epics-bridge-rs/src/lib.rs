@@ -218,3 +218,9 @@ pub(crate) fn logged(run: impl FnOnce()) -> String {
     tracing::subscriber::with_default(subscriber, run);
     String::from_utf8(lines.0.lock().clone()).unwrap()
 }
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

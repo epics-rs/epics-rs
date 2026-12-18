@@ -12,6 +12,8 @@ repository.workspace = true
 publish = false
 
 [dev-dependencies]
+ctor = { workspace = true }
+own-process = { path = "../own-process" }
 fact-budget = { path = "../fact-budget" }
 # The test's deadline_from_now. epics-libcom-rs takes this crate only as a
 # dev-dependency, so the edge back is not a cycle.

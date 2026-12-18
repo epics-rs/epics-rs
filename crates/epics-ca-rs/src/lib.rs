@@ -210,3 +210,9 @@ const _: () = assert!(
 pub use epics_base_rs::error::{CaError, CaOp, CaResult};
 pub use epics_base_rs::runtime;
 pub use epics_base_rs::types::{DbFieldType, EpicsValue, PvString};
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

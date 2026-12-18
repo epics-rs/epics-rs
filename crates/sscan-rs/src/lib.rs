@@ -94,3 +94,9 @@ pub fn scanparm_record_factory() -> (&'static str, epics_base_rs::server::Record
         Box::new(|| Box::new(records::scanparm::ScanparmRecord::default())),
     )
 }
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

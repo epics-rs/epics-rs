@@ -4,7 +4,8 @@
 //! of the `iocRun` line; the CP holder DST processes at `dbCaRun`
 //! (`iocInit.c:260`), before the line. Between YES and RUN, `rsrv_init` at
 //! `dbInitServers()` (`iocInit.c:222`) drops the beacon list's second
-//! `127.0.0.1`, the auto-beacon broadcast of the pinned interface. `oracleIoc st.cmd` with
+//! `127.0.0.1`, the auto-beacon broadcast of the pinned interface, under the
+//! default `EPICS_CAS_AUTO_BEACON_ADDR_LIST`. `oracleIoc st.cmd` with
 //! `DB=pini.db`, stdout unbuffered (`stdbuf -o0`) and merged with stderr:
 //!
 //! ```text
@@ -54,6 +55,7 @@ fn pini_passes_bracket_the_ioc_run_line_as_in_oracle_ioc() {
     let claim = epics_oracle_rs::ioc::claim_port().expect("claim a port");
     let (output, writer) = std::io::pipe().expect("pipe");
     let mut child = Command::new(env!("CARGO_BIN_EXE_oracle-ioc"))
+        .env_remove("EPICS_CAS_AUTO_BEACON_ADDR_LIST")
         .arg("--db")
         .arg(&db)
         .arg("--port")

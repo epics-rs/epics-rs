@@ -102,3 +102,9 @@
 
 #[cfg(all(feature = "procserv", procserv_host_platform))]
 pub mod procserv;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

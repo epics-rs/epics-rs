@@ -27,6 +27,8 @@ name = "demo"
 path = "examples/demo.rs"
 
 [dev-dependencies]
+ctor = { workspace = true }
+own-process = { path = "../../crates/own-process" }
 fact-budget = { path = "../../crates/fact-budget" }
 asyn-rs = { workspace = true, features = ["test-support"] }
 tokio = { version = "1", features = ["full"] }

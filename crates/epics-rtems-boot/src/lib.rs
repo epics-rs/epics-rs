@@ -489,6 +489,11 @@ mod tests {
     use super::UNLINKABLE_MARKER;
     use super::contract::*;
 
+    #[ctor::ctor(unsafe)]
+    fn loopback_env() {
+        unsafe { own_process::install_loopback_env() }
+    }
+
     /// This file, with the test module cut off.
     ///
     /// The layout guard is `#[cfg(target_os = "rtems")]`, so no host test can

@@ -544,3 +544,9 @@ mod tests {
         assert_eq!(u64::from(args.stats_interval), 1);
     }
 }
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

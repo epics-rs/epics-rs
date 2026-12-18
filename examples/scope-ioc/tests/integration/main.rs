@@ -12,3 +12,9 @@ mod selects_are_c_s;
 mod sim_task_posts_the_waveform;
 mod statistics_are_unscaled;
 mod write_float64_is_cs;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

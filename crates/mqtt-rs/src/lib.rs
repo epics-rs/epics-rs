@@ -56,3 +56,9 @@ pub mod ioc;
 pub mod payload;
 #[cfg(feature = "ioc")]
 pub mod z2m;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

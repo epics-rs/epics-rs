@@ -7,3 +7,7 @@ license = "EPICS"
 description = "Offline generator: EPICS CONFIG_ENV/CONFIG_SITE_ENV -> the Rust ENV_PARAM table and Base version for epics-libcom-rs"
 
 [dependencies]
+
+[dev-dependencies]
+ctor = { workspace = true }
+own-process = { path = "../../crates/own-process" }

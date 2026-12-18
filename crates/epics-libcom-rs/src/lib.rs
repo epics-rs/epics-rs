@@ -135,3 +135,9 @@ pub use shared_array::SharedArray;
 /// script that did not see the variable fails to compile instead of splitting
 /// the workspace across two backends.
 pub const EXEC_BACKEND: bool = cfg!(exec_backend);
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

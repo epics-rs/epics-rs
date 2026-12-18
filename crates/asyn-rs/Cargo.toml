@@ -81,6 +81,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+ctor = { workspace = true }
 fact-budget = { path = "../fact-budget" }
 # Itself, for the `tests/` fixtures that publish a prebuilt port.
 asyn-rs = { path = ".", features = ["test-support"] }

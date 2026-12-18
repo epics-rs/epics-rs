@@ -12,3 +12,9 @@ pub mod point_detector;
 pub mod random_waveform;
 #[cfg(feature = "ioc")]
 pub mod sequencer;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

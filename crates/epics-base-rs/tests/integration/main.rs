@@ -1121,3 +1121,9 @@ mod write_done_reenters_on_the_callback_band;
 mod write_or_return_pact;
 mod write_start_completed_runs_once;
 mod yyerror_echo_numbers_the_file_line;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

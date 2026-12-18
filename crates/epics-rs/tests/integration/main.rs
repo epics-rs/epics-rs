@@ -4,3 +4,9 @@
 
 mod every_declared_field_loads;
 mod motor_alarm_severity_fields_store;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

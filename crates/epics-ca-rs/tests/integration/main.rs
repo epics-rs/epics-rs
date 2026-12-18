@@ -174,3 +174,9 @@ mod tpro_names_the_ca_client;
 mod wire_golden;
 mod wire_golden_ext;
 mod zero_length_array_write_is_not_a_short_frame;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

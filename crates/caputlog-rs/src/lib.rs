@@ -48,3 +48,9 @@ pub const CA_PUT_LOG_ON_CHANGE: i32 = 0;
 pub const CA_PUT_LOG_ALL: i32 = 1;
 /// C `caPutLogAllNoFilter` (`caPutLog.h:18`): every put.
 pub const CA_PUT_LOG_ALL_NO_FILTER: i32 = 2;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

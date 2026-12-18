@@ -22,6 +22,8 @@ epics-bridge-rs = { workspace = true, optional = true }
 xrt-rs = "0.2"
 
 [dev-dependencies]
+ctor = { workspace = true }
+own-process = { path = "../../crates/own-process" }
 fact-budget = { path = "../../crates/fact-budget" }
 
 [[bin]]

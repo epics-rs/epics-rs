@@ -62,3 +62,9 @@ mod stream_init_after;
 mod stream_init_in_dev_sup_passes;
 mod stringout_posts;
 mod timestamp_converter;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

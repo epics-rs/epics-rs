@@ -15,6 +15,7 @@ tracing = "0.1"
 [features]
 
 [dev-dependencies]
+ctor = { workspace = true }
 own-process = { path = "../own-process" }
 record-seam-gate = { path = "../../tools/record-seam-gate" }
 epics-ca-rs = { workspace = true }

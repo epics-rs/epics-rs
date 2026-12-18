@@ -17,6 +17,7 @@ parking_lot = "0.12"
 epics-seq-rs = { workspace = true, features = ["snc"] }
 
 [dev-dependencies]
+ctor = { workspace = true }
 epics-ca-rs = { workspace = true }
 own-process = { path = "../own-process" }
 serial_test = "3"

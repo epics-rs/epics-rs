@@ -13,3 +13,9 @@ mod pva_oracle;
 mod runner_pair;
 mod scaler_oracle;
 mod sseq_atof_oracle;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

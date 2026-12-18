@@ -905,3 +905,9 @@ mod tests {
         assert_eq!(v.full(), "7.0.10.1-DEV");
     }
 }
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

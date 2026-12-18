@@ -2043,3 +2043,9 @@ mod tests {
         assert_eq!(stripped, "    \n     \n\"x\"");
     }
 }
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

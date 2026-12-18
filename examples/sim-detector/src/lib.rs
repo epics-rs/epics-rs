@@ -21,3 +21,9 @@ pub mod types;
 pub mod ioc_support;
 
 pub use driver::{SimDetector, SimDetectorRuntime, create_sim_detector};
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

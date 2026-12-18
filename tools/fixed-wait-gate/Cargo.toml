@@ -12,4 +12,6 @@ description = "Dev-only: fails a change that adds a fixed sleep or a literal tim
 source-guard = { path = "../../crates/source-guard" }
 
 [dev-dependencies]
+ctor = { workspace = true }
+own-process = { path = "../../crates/own-process" }
 tempfile = "3"

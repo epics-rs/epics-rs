@@ -311,3 +311,9 @@ mod tests {
         assert_eq!(args.pva_port, Some(0));
     }
 }
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

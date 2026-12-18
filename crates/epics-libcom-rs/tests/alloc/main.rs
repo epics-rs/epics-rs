@@ -14,3 +14,9 @@ mod ioc_thread_first_drive_allocates_nothing;
 mod ioc_thread_first_park_allocates_nothing;
 mod ioc_thread_first_tokio_wait_allocates_nothing;
 mod thread_loop_forced_yield_allocates_nothing;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

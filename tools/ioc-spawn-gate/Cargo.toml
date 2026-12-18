@@ -10,4 +10,6 @@ description = "Dev-only: derives, from the sources, which nextest binaries spawn
 toml = "0.8"
 
 [dev-dependencies]
+ctor = { workspace = true }
+own-process = { path = "../../crates/own-process" }
 tempfile = "3"

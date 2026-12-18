@@ -9,3 +9,9 @@ static GLOBAL: alloc_count::Counting = alloc_count::Counting;
 mod driver_thread_burst_allocates_nothing;
 mod file_plugin_path_allocates_nothing;
 mod plugin_path_allocates_nothing;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

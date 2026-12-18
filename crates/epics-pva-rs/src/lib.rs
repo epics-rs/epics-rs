@@ -184,3 +184,9 @@ pub(crate) fn test_reactor() -> epics_base_rs::runtime::task::Reactor {
 
 #[cfg(test)]
 mod test_alloc;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

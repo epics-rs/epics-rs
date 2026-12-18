@@ -26,3 +26,9 @@ mod sims_menu_carrier_is_honoured;
 mod simulation_reads_siol;
 mod sis38xx_snl_runs_the_c_states;
 mod time_moves_only_at_its_stamp_points;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

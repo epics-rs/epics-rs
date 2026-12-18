@@ -58,3 +58,9 @@ pub mod std_converters;
 pub mod timestamp_converter;
 
 pub use buffer::StreamBuffer;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

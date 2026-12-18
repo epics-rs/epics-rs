@@ -18,3 +18,9 @@ mod rt_priority_default;
 mod rtems_exec_model_gate;
 mod stdlib_strtol_base;
 mod stdlib_strtol_overflow;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

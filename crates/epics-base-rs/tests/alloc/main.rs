@@ -27,3 +27,9 @@ mod scan_cycle_link_reads_allocate_nothing;
 mod scan_overrun_report_allocates_nothing;
 mod soft_out_write_allocates_nothing;
 mod unconnected_external_link_cycle_allocates_nothing;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

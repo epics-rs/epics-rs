@@ -31,3 +31,9 @@ mod reference_snc_cli;
 mod reference_snc_parse;
 #[cfg(feature = "snc")]
 mod reference_snl_tables;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

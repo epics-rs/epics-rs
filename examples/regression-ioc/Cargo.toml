@@ -16,6 +16,8 @@ asyn-rs = { workspace = true }
 tokio = { version = "1", features = ["full"] }
 
 [dev-dependencies]
+ctor = { workspace = true }
+own-process = { path = "../../crates/own-process" }
 serial_test = "3"
 
 [[bin]]

@@ -349,3 +349,9 @@ mod tests {
         assert!(softioc_on(&db, None, held.port).is_none());
     }
 }
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

@@ -7,3 +7,7 @@ license = "EPICS"
 description = "Dev-only: the exec-backend test-gating census, shared by every crate in the RTEMS closure"
 
 [dependencies]
+
+[dev-dependencies]
+ctor = { workspace = true }
+own-process = { path = "../../crates/own-process" }

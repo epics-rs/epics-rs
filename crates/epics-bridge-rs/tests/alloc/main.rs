@@ -10,3 +10,9 @@ mod connected_pva_link_lset_calls_allocate_nothing;
 mod pva_forward_link_dispatch_alloc;
 mod pvalink_unconnected_cycle_allocates_nothing;
 mod unconnected_pva_link_lset_calls_allocate_nothing;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

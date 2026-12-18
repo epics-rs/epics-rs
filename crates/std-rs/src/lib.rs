@@ -177,3 +177,9 @@ pub fn std_device_supports() -> Vec<StdDeviceSupport> {
         fast_epid_device_factory(),
     ]
 }
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

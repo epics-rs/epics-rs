@@ -10,6 +10,7 @@ dependencies = [
  "asyn-rs",
  "async-trait",
  "bytemuck",
+ "ctor",
  "epics-base-rs",
  "epics-ca-rs",
  "epics-libcom-rs",
@@ -33,6 +34,7 @@ dependencies = [
  "ad-core-rs",
  "alloc-count",
  "asyn-rs",
+ "ctor",
  "epics-base-rs",
  "epics-bridge-rs",
  "epics-ca-rs",
@@ -129,8 +131,10 @@ dependencies = [
 name = "alloc-count"
 version = "0.38.2"
 dependencies = [
+ "ctor",
  "epics-libcom-rs",
  "fact-budget",
+ "own-process",
 ]
 
 [[package]]
@@ -279,6 +283,7 @@ dependencies = [
  "bitflags",
  "chrono",
  "criterion",
+ "ctor",
  "epics-base-rs",
  "epics-ca-rs",
  "epics-libcom-rs",
@@ -545,6 +550,7 @@ dependencies = [
 name = "c-ca-tools"
 version = "0.38.2"
 dependencies = [
+ "ctor",
  "fact-budget",
  "named-port",
  "own-process",
@@ -556,6 +562,7 @@ name = "caputlog-rs"
 version = "0.38.2"
 dependencies = [
  "alloc-count",
+ "ctor",
  "epics-base-rs",
  "epics-libcom-rs",
  "fact-budget",
@@ -613,6 +620,8 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 name = "cfloat-gate"
 version = "0.0.0"
 dependencies = [
+ "ctor",
+ "own-process",
  "source-guard",
 ]
 
@@ -901,6 +910,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ctor"
+version = "1.0.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "634fddd2efdd9320b175eef51a91fa8c787e76f8f848024daf372cf4fd286392"
+dependencies = [
+ "link-section",
+ "linktime-proc-macro",
+]
+
+[[package]]
 name = "ctr"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -968,6 +987,10 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 [[package]]
 name = "dbd-codegen"
 version = "0.0.0"
+dependencies = [
+ "ctor",
+ "own-process",
+]
 
 [[package]]
 name = "der"
@@ -1133,6 +1156,10 @@ dependencies = [
 [[package]]
 name = "env-codegen"
 version = "0.0.0"
+dependencies = [
+ "ctor",
+ "own-process",
+]
 
 [[package]]
 name = "epics-base-rs"
@@ -1143,6 +1170,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "criterion",
+ "ctor",
  "epics-ca-rs",
  "epics-libcom-rs",
  "epics-macros-rs",
@@ -1179,6 +1207,7 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
+ "ctor",
  "epics-base-rs",
  "epics-ca-rs",
  "epics-oracle-rs",
@@ -1221,6 +1250,7 @@ dependencies = [
  "chrono",
  "clap",
  "criterion",
+ "ctor",
  "dashmap",
  "ed25519-dalek",
  "epics-base-rs",
@@ -1273,6 +1303,7 @@ version = "0.38.2"
 dependencies = [
  "alloc-count",
  "chrono",
+ "ctor",
  "epics-macros-rs",
  "fact-budget",
  "hostname",
@@ -1294,7 +1325,9 @@ dependencies = [
 name = "epics-macros-rs"
 version = "0.38.2"
 dependencies = [
+ "ctor",
  "epics-base-rs",
+ "own-process",
  "proc-macro-crate",
  "proc-macro2",
  "quote",
@@ -1306,8 +1339,10 @@ name = "epics-modbus-rs"
 version = "0.38.2"
 dependencies = [
  "asyn-rs",
+ "ctor",
  "epics-base-rs",
  "epics-ca-rs",
+ "own-process",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -1318,6 +1353,7 @@ version = "0.38.2"
 dependencies = [
  "asyn-rs",
  "clap",
+ "ctor",
  "epics-base-rs",
  "epics-ca-rs",
  "epics-libcom-rs",
@@ -1340,6 +1376,7 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
+ "ctor",
  "dashmap",
  "der 0.8.3",
  "epics-base-rs",
@@ -1389,6 +1426,7 @@ dependencies = [
  "ad-plugins-rs",
  "asyn-rs",
  "caputlog-rs",
+ "ctor",
  "epics-base-rs",
  "epics-bridge-rs",
  "epics-ca-rs",
@@ -1396,6 +1434,7 @@ dependencies = [
  "mca-rs",
  "motor-rs",
  "optics-rs",
+ "own-process",
  "scaler-rs",
  "sscan-rs",
  "std-rs",
@@ -1407,7 +1446,9 @@ name = "epics-rtems-boot"
 version = "0.38.2"
 dependencies = [
  "cc",
+ "ctor",
  "libc",
+ "own-process",
  "source-guard",
 ]
 
@@ -1417,6 +1458,7 @@ version = "0.38.2"
 dependencies = [
  "async-trait",
  "chrono",
+ "ctor",
  "epics-base-rs",
  "epics-ca-rs",
  "epics-libcom-rs",
@@ -1437,6 +1479,7 @@ version = "0.38.2"
 dependencies = [
  "asyn-rs",
  "chrono",
+ "ctor",
  "epics-base-rs",
  "epics-libcom-rs",
  "fact-budget",
@@ -1454,9 +1497,11 @@ version = "0.38.2"
 dependencies = [
  "chrono",
  "clap",
+ "ctor",
  "epics-base-rs",
  "libc",
  "nix 0.29.0",
+ "own-process",
  "parking_lot",
  "tempfile",
  "thiserror 2.0.21",
@@ -1557,6 +1602,8 @@ checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 name = "fixed-wait-gate"
 version = "0.0.0"
 dependencies = [
+ "ctor",
+ "own-process",
  "source-guard",
  "tempfile",
 ]
@@ -2252,6 +2299,8 @@ dependencies = [
 name = "ioc-spawn-gate"
 version = "0.0.0"
 dependencies = [
+ "ctor",
+ "own-process",
  "tempfile",
  "toml",
 ]
@@ -2368,10 +2417,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "link-section"
+version = "0.19.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "91d3c7928816ab9ebef4682f0ade7e64c74f0ecd50428cef4eeaa5aa62155307"
+
+[[package]]
 name = "linked-hash-map"
 version = "0.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0717cef1bc8b636c6e1c1bbdefc09e6322da8a9321966e8928ef80d20f7f770f"
+
+[[package]]
+name = "linktime-proc-macro"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e57c38c1e860fd37c604281cdfb1dd2216977fd76a50f85ba2f388ef3219616"
 
 [[package]]
 name = "linux-raw-sys"
@@ -2449,6 +2510,7 @@ version = "0.38.2"
 dependencies = [
  "asyn-rs",
  "chrono",
+ "ctor",
  "epics-base-rs",
  "epics-ca-rs",
  "epics-libcom-rs",
@@ -2536,6 +2598,7 @@ dependencies = [
  "ad-core-rs",
  "ad-plugins-rs",
  "asyn-rs",
+ "ctor",
  "epics-base-rs",
  "epics-bridge-rs",
  "epics-ca-rs",
@@ -2546,6 +2609,7 @@ dependencies = [
  "libm",
  "motor-rs",
  "optics-rs",
+ "own-process",
  "parking_lot",
  "rand 0.9.5",
 ]
@@ -2607,6 +2671,7 @@ dependencies = [
  "asyn-rs",
  "bitflags",
  "criterion",
+ "ctor",
  "epics-base-rs",
  "epics-libcom-rs",
  "fact-budget",
@@ -2645,11 +2710,13 @@ name = "mqtt-rs"
 version = "0.38.2"
 dependencies = [
  "asyn-rs",
+ "ctor",
  "epics-base-rs",
  "epics-ca-rs",
  "epics-libcom-rs",
  "fact-budget",
  "libc",
+ "own-process",
  "rumqttc-v5-next",
  "serde_json",
  "socket2 0.6.5",
@@ -2672,9 +2739,11 @@ dependencies = [
 name = "named-port"
 version = "0.38.2"
 dependencies = [
+ "ctor",
  "epics-libcom-rs",
  "fact-budget",
  "libc",
+ "own-process",
  "socket2 0.5.10",
  "windows-sys 0.59.0",
 ]
@@ -2918,12 +2987,14 @@ dependencies = [
  "ad-core-rs",
  "ad-plugins-rs",
  "asyn-rs",
+ "ctor",
  "epics-base-rs",
  "epics-libcom-rs",
  "fact-budget",
  "libm",
  "motor-rs",
  "named-port",
+ "own-process",
  "parking_lot",
  "rand 0.9.5",
  "sim-detector",
@@ -2934,6 +3005,7 @@ name = "optics-rs"
 version = "0.38.2"
 dependencies = [
  "asyn-rs",
+ "ctor",
  "epics-base-rs",
  "epics-ca-rs",
  "epics-libcom-rs",
@@ -2949,7 +3021,9 @@ dependencies = [
 name = "own-process"
 version = "0.38.2"
 dependencies = [
+ "ctor",
  "libc",
+ "serde_json",
  "tempfile",
 ]
 
@@ -3324,12 +3398,14 @@ dependencies = [
 name = "qsrv-ioc"
 version = "0.38.2"
 dependencies = [
+ "ctor",
  "epics-base-rs",
  "epics-bridge-rs",
  "epics-ca-rs",
  "epics-libcom-rs",
  "epics-pva-rs",
  "named-port",
+ "own-process",
  "tempfile",
 ]
 
@@ -3565,6 +3641,8 @@ dependencies = [
 name = "record-seam-gate"
 version = "0.0.0"
 dependencies = [
+ "ctor",
+ "own-process",
  "source-guard",
  "tempfile",
 ]
@@ -3612,10 +3690,12 @@ name = "regression-ioc"
 version = "0.38.2"
 dependencies = [
  "asyn-rs",
+ "ctor",
  "epics-base-rs",
  "epics-ca-rs",
  "epics-pva-rs",
  "motor-rs",
+ "own-process",
  "serial_test",
  "tokio",
 ]
@@ -3656,6 +3736,10 @@ dependencies = [
 [[package]]
 name = "rtems-exec-gate"
 version = "0.0.0"
+dependencies = [
+ "ctor",
+ "own-process",
+]
 
 [[package]]
 name = "rumqttc-core-next"
@@ -3875,6 +3959,7 @@ dependencies = [
 name = "scaler-rs"
 version = "0.38.2"
 dependencies = [
+ "ctor",
  "epics-base-rs",
  "epics-ca-rs",
  "own-process",
@@ -3889,10 +3974,12 @@ name = "scope-ioc"
 version = "0.38.2"
 dependencies = [
  "asyn-rs",
+ "ctor",
  "epics-base-rs",
  "epics-bridge-rs",
  "epics-ca-rs",
  "epics-libcom-rs",
+ "own-process",
  "parking_lot",
 ]
 
@@ -3924,6 +4011,7 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 name = "seq-validate"
 version = "0.38.2"
 dependencies = [
+ "ctor",
  "epics-base-rs",
  "epics-ca-rs",
  "epics-seq-rs",
@@ -4098,10 +4186,12 @@ dependencies = [
  "ad-core-rs",
  "ad-plugins-rs",
  "asyn-rs",
+ "ctor",
  "epics-base-rs",
  "epics-libcom-rs",
  "fact-budget",
  "named-port",
+ "own-process",
  "parking_lot",
  "rand 0.9.5",
  "tempfile",
@@ -4161,6 +4251,10 @@ dependencies = [
 [[package]]
 name = "source-guard"
 version = "0.38.2"
+dependencies = [
+ "ctor",
+ "own-process",
+]
 
 [[package]]
 name = "spin"
@@ -4195,6 +4289,7 @@ dependencies = [
 name = "sscan-rs"
 version = "0.38.2"
 dependencies = [
+ "ctor",
  "epics-base-rs",
  "epics-ca-rs",
  "epics-libcom-rs",
@@ -4234,6 +4329,7 @@ version = "0.38.2"
 dependencies = [
  "asyn-rs",
  "chrono",
+ "ctor",
  "epics-base-rs",
  "epics-ca-rs",
  "epics-libcom-rs",
@@ -4252,6 +4348,8 @@ name = "stream-pcre-sys"
 version = "0.38.2"
 dependencies = [
  "cc",
+ "ctor",
+ "own-process",
 ]
 
 [[package]]
@@ -4326,6 +4424,8 @@ dependencies = [
 name = "target-cfg-gate"
 version = "0.0.0"
 dependencies = [
+ "ctor",
+ "own-process",
  "rtems-exec-gate",
 ]
 
@@ -5255,12 +5355,14 @@ dependencies = [
  "ad-core-rs",
  "ad-plugins-rs",
  "asyn-rs",
+ "ctor",
  "epics-base-rs",
  "epics-bridge-rs",
  "epics-ca-rs",
  "epics-libcom-rs",
  "fact-budget",
  "motor-rs",
+ "own-process",
  "parking_lot",
  "xrt-rs",
 ]

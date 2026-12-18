@@ -49,3 +49,5 @@ path = "src/bin/oracle.rs"
 name = "oracle-ioc"
 path = "src/bin/oracle_ioc.rs"
 
+[dev-dependencies]
+ctor = { workspace = true }

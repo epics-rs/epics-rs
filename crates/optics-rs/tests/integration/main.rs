@@ -40,3 +40,9 @@ mod table_set_posts_match_oracle;
 mod table_stops_each_read_loop_at_a_failed_read;
 mod xia_slit_runs_the_c_states;
 mod xiahsc_runs_the_c_states;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

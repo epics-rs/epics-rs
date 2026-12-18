@@ -148,3 +148,9 @@ const _: () = assert!(
 
 pub use epics_macros_rs::epics_main;
 pub use epics_macros_rs::epics_test;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

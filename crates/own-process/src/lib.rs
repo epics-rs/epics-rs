@@ -1,6 +1,11 @@
 //! A test whose subject reads the process environment gets that environment
 //! in a process of its own, never in one another test shares.
 //!
+//! Every test program starts on [`LOOPBACK`]: a `#[ctor::ctor]` in its root
+//! calls [`install_loopback_env`] before `main`, so no test reads the shell's
+//! EPICS network settings or broadcasts to the LAN by default. A test that
+//! needs other values gets them in a process of its own, as follows.
+//!
 //! C reads `EPICS_CAS_*` once per IOC process (`rsrv/caservertask.c:491-535`),
 //! and the server here reads them from the process environment too. A test
 //! that sets one with `set_var` changes it for every later test in its
@@ -83,6 +88,50 @@ pub const LOOPBACK: [(&str, &str); 10] = [
     ("EPICS_PVAS_AUTO_BEACON_ADDR_LIST", "NO"),
     ("EPICS_PVAS_BEACON_ADDR_LIST", "127.0.0.1"),
 ];
+
+/// The `EPICS_*` variables a test reads from the shell on purpose, which
+/// [`install_loopback_env`] keeps: the reference and C trees, the oracle's
+/// IOCs and port claims, and the backend the build scripts of a cargo that a
+/// test runs read.
+pub const KEPT: [&str; 10] = [
+    "EPICS_BASE",
+    "EPICS_MODULES",
+    "EPICS_HOST_ARCH",
+    "EPICS_BASE_BIN",
+    "EPICS_ORACLE_IOC_BIN",
+    "EPICS_ORACLE_DBD",
+    "EPICS_ORACLE_SCALER_IOC_BIN",
+    "EPICS_ORACLE_PVX_IOC_BIN",
+    "EPICS_ORACLE_PORT_DIR",
+    "EPICS_RS_BUILD_EXEC_BACKEND",
+];
+
+/// Set by [`install_loopback_env`] and inherited by every process the test
+/// program starts, so a test program a test runs keeps what the test gave it.
+const INSTALLED: &str = "OWN_PROCESS_LOOPBACK_ENV";
+
+/// Replaces this process's `EPICS_*` variables but [`KEPT`] with
+/// [`LOOPBACK`], unless the process that started it already did.
+///
+/// # Safety
+///
+/// No other thread may exist: call it from a `#[ctor::ctor]`, which runs
+/// before `main`.
+pub unsafe fn install_loopback_env() {
+    if std::env::var_os(INSTALLED).is_some() {
+        return;
+    }
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"EPICS_") && !KEPT.iter().any(|kept| key == *kept) {
+            // SAFETY: the caller's.
+            unsafe { std::env::remove_var(key) };
+        }
+    }
+    for (key, value) in LOOPBACK.into_iter().chain([(INSTALLED, "1")]) {
+        // SAFETY: the caller's.
+        unsafe { std::env::set_var(key, value) };
+    }
+}
 
 /// [`rerun_with_env`] with no variable of its own: the child's EPICS network
 /// is [`LOOPBACK`] alone.
@@ -399,6 +448,62 @@ mod tests {
         }
     }
 
+    /// What [`epics_env_of_a_test_program`] reads from its child.
+    #[test]
+    fn prints_its_epics_env() {
+        for (key, value) in std::env::vars() {
+            if key.starts_with("EPICS_") {
+                println!("env {key}={value}");
+            }
+        }
+    }
+
+    /// The `EPICS_*` variables a test program sees when started with a
+    /// shell's, as the program a test started when `started_by_a_test`.
+    fn epics_env_of_a_test_program(started_by_a_test: bool) -> Vec<String> {
+        let mut program = Command::new(std::env::current_exe().unwrap());
+        program
+            .args(["--exact", "tests::prints_its_epics_env", "--nocapture"])
+            .env("EPICS_CA_ADDR_LIST", "192.0.2.1")
+            .env("EPICS_BASE_BIN", "/kept")
+            .env("EPICS_OWN_PROCESS_PROBE", "shell");
+        if !started_by_a_test {
+            program.env_remove(INSTALLED);
+        }
+        let out = program.output().unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| line.strip_prefix("env "))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn a_test_program_started_from_a_shell_starts_on_loopback() {
+        let env = epics_env_of_a_test_program(false);
+        let mut want: Vec<_> = LOOPBACK.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        want.push("EPICS_BASE_BIN=/kept".into());
+        for var in want {
+            assert!(env.contains(&var), "{var} missing from {env:?}");
+        }
+        assert!(
+            !env.iter()
+                .any(|var| var.starts_with("EPICS_OWN_PROCESS_PROBE=")),
+            "{env:?}"
+        );
+    }
+
+    #[test]
+    fn a_test_program_a_test_started_keeps_what_it_was_given() {
+        let env = epics_env_of_a_test_program(true);
+        for var in [
+            "EPICS_CA_ADDR_LIST=192.0.2.1",
+            "EPICS_OWN_PROCESS_PROBE=shell",
+        ] {
+            assert!(env.contains(&var.to_owned()), "{var} missing from {env:?}");
+        }
+    }
+
     /// Passes when run as itself, fails when run as a child.
     #[test]
     fn fails_only_as_a_child() {
@@ -416,4 +521,10 @@ mod tests {
         let why = run_child("tests::no_such_test", &[]).unwrap_err();
         assert!(why.contains(" 0 passed;"), "{why}");
     }
+}
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { install_loopback_env() }
 }

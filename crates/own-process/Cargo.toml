@@ -13,3 +13,7 @@ publish = false
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 tempfile = "3"
+
+[dev-dependencies]
+ctor = { workspace = true }
+serde_json = { workspace = true }

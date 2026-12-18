@@ -43,9 +43,10 @@ cargo nextest run -p regression-ioc            # all families, ~1s
 cargo nextest run -p regression-ioc --retries 2  # absorb timing flakes under load
 ```
 
-Each test boots its own IOC on free loopback ports (CA + ephemeral PVA) and
-drives it with the real `CaClient` / `PvaClient`. CA tests are `#[serial]`
-because the `EPICS_CA_*` client env is process-global under `cargo test`.
+Each test runs in a process of its own and boots its own IOC on loopback
+ports: CA searched on a UDP port the parent process holds and names in the
+child's `EPICS_CA_ADDR_LIST`, PVA ephemeral. It drives the IOC with the real
+`CaClient` / `PvaClient`.
 
 ## Run the IOC by hand
 

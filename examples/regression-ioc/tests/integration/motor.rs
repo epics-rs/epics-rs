@@ -11,8 +11,6 @@
 use std::time::Duration;
 
 use epics_ca_rs::EpicsValue;
-use regression_ioc::RegressionIoc;
-use serial_test::serial;
 
 fn as_f64(v: &EpicsValue) -> Option<f64> {
     match v {
@@ -55,9 +53,10 @@ async fn await_value(
 /// on the target. Pins the v0.20.0 "caput-to-Passive-motor does not move"
 /// regression.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn d_motor_moves_on_caput_to_passive_val() {
-    let ioc = RegressionIoc::boot().await.expect("boot");
+    let Some(ioc) = crate::booted().await else {
+        return;
+    };
     let ca = ioc.ca_client().await;
 
     // Settle the initial readback (motor starts homed near 0).
@@ -79,9 +78,10 @@ async fn d_motor_moves_on_caput_to_passive_val() {
 /// A second commanded move in the opposite direction must also converge — the
 /// motor is not a one-shot. Guards the move state machine across re-commands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn d_motor_moves_again_on_second_caput() {
-    let ioc = RegressionIoc::boot().await.expect("boot");
+    let Some(ioc) = crate::booted().await else {
+        return;
+    };
     let ca = ioc.ca_client().await;
 
     await_value(&ca, "REG:D:MTR.RBV", 0.0, 0.5, 3000).await;

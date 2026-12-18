@@ -3699,8 +3699,8 @@ dependencies = [
  "epics-ca-rs",
  "epics-pva-rs",
  "motor-rs",
+ "named-port",
  "own-process",
- "serial_test",
  "tokio",
 ]
 

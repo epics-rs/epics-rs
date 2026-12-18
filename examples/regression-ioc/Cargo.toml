@@ -17,8 +17,8 @@ tokio = { version = "1", features = ["full"] }
 
 [dev-dependencies]
 ctor = { workspace = true }
+named-port = { path = "../../crates/named-port" }
 own-process = { path = "../../crates/own-process" }
-serial_test = "3"
 
 [[bin]]
 name = "regression-ioc"

@@ -90,6 +90,35 @@ pub const LOOPBACK: [(&str, &str); 10] = [
     ("EPICS_PVAS_BEACON_ADDR_LIST", "127.0.0.1"),
 ];
 
+/// What points a CA client's search at `ports` on 127.0.0.1 alone: their
+/// `EPICS_CA_ADDR_LIST`, and the first as `EPICS_CA_SERVER_PORT`, the port
+/// a reply from a server older than CA 4.5 is dialled on.
+pub fn ca_search<const N: usize>(ports: [u16; N]) -> Vec<(&'static str, String)> {
+    let list: Vec<_> = ports
+        .iter()
+        .map(|port| format!("127.0.0.1:{port}"))
+        .collect();
+    let mut vars = vec![("EPICS_CA_ADDR_LIST", list.join(" "))];
+    if let Some(first) = ports.first() {
+        vars.push(("EPICS_CA_SERVER_PORT", first.to_string()));
+    }
+    vars
+}
+
+/// What points a CA client at `ports` on 127.0.0.1 alone as TCP name
+/// servers: their `EPICS_CA_NAME_SERVERS`, with an empty
+/// `EPICS_CA_ADDR_LIST` so it sends no UDP search.
+pub fn ca_name_servers<const N: usize>(ports: [u16; N]) -> Vec<(&'static str, String)> {
+    let list: Vec<_> = ports
+        .iter()
+        .map(|port| format!("127.0.0.1:{port}"))
+        .collect();
+    vec![
+        ("EPICS_CA_NAME_SERVERS", list.join(" ")),
+        ("EPICS_CA_ADDR_LIST", String::new()),
+    ]
+}
+
 /// The `EPICS_*` variables a test reads from the shell on purpose, which
 /// every process this crate sets up keeps: the reference and C trees, the
 /// oracle's IOCs and port claims, and the backend the build scripts of a

@@ -804,6 +804,48 @@ fn exclusive_address_use_is_set(sock: &Socket) -> bool {
     on != 0
 }
 
+/// Carries [`rerun_holding_ports`]' numbers from the parent to the child.
+const HELD: &str = "NAMED_PORT_HELD";
+
+/// Reruns the calling test in a process of its own, as
+/// [`own_process::rerun_holding`] does, on a port of each kind `holds` names:
+/// the parent makes them and keeps them until the child is done, and the
+/// child starts with `vars` of their numbers in its environment, so nothing
+/// in it sets a variable once its subject runs. Returns the numbers in the
+/// child, and `None` in the parent once the child passed.
+#[must_use = "the test returns on None: its body already ran in the child"]
+pub fn rerun_holding_ports<const N: usize>(
+    holds: [fn() -> HeldPort; N],
+    vars: impl FnOnce([u16; N]) -> Vec<(&'static str, String)>,
+) -> Option<[u16; N]> {
+    let in_parent = own_process::rerun_holding(|| {
+        let held = holds.map(|hold| hold());
+        let ports = held.each_ref().map(|held| held.port);
+        let mut vars = vars(ports);
+        vars.push((HELD, ports.map(|port| port.to_string()).join(" ")));
+        (held, vars)
+    });
+    if in_parent {
+        return None;
+    }
+    let held = std::env::var(HELD).expect("a child rerun_holding_ports started");
+    let ports: Vec<u16> = held
+        .split_whitespace()
+        .map(|port| port.parse().expect("a held number"))
+        .collect();
+    Some(ports.try_into().expect("one number per hold"))
+}
+
+/// A UDP socket on `ip:port` that shares the number with a [`HeldPort::udp`]
+/// hold, as a fanout subject does: the hold's reuse options, then the bind.
+/// Unicast to `ip:port` reaches it, not the hold on the wildcard.
+pub fn bind_udp_beside(ip: Ipv4Addr, port: u16) -> std::io::Result<std::net::UdpSocket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
+    fanout_options(&sock)?;
+    sock.bind(&SocketAddr::from((ip, port)).into())?;
+    Ok(sock.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1205,6 +1247,29 @@ mod tests {
     #[should_panic(expected = "returned only already-tried ports")]
     fn a_pick_stuck_on_one_number_is_reached_loudly() {
         on_a_named_port_from(|| 5, |_| -> Option<()> { None });
+    }
+
+    #[test]
+    fn a_child_starts_with_the_numbers_held_for_it() {
+        let Some([udp, tcp]) = rerun_holding_ports([HeldPort::udp, HeldPort::tcp], |[udp, _]| {
+            vec![("NAMED_PORT_PROBE", udp.to_string())]
+        }) else {
+            return;
+        };
+        assert_eq!(std::env::var("NAMED_PORT_PROBE"), Ok(udp.to_string()));
+        assert!(udp_port_is_held(udp));
+        TcpListener::bind((Ipv4Addr::LOCALHOST, tcp)).expect("listen beside the TCP hold");
+        let subject = bind_udp_beside(Ipv4Addr::LOCALHOST, udp).expect("bind beside the hold");
+        subject
+            .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        peer.send_to(b"held", (Ipv4Addr::LOCALHOST, udp)).unwrap();
+        let mut buf = [0; 8];
+        let (n, _) = subject
+            .recv_from(&mut buf)
+            .expect("the subject gets the datagram");
+        assert_eq!(&buf[..n], b"held");
     }
 
     /// A subject that never wins is a failure, not an infinite loop — and the

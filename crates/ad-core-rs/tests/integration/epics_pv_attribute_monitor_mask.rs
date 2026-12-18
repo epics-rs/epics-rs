@@ -77,9 +77,9 @@ fn deadbanded(mdel: i32, adel: i32) -> LonginRecord {
 // its reactor is `#[tokio::test]`'s own, which the backend does not remove.
 #[tokio::test]
 async fn log_only_and_alarm_only_posts_leave_the_attribute_alone() {
-    if own_process::rerun_on_loopback() {
+    let Some([port]) = crate::ioc_ca_context::rerun_serving_ca() else {
         return;
-    }
+    };
     let log_file = std::env::temp_dir().join(format!(
         "pv-attribute-monitor-mask-{}.log",
         std::process::id()
@@ -100,18 +100,8 @@ async fn log_only_and_alarm_only_posts_leave_the_attribute_alone() {
         .build_served()
         .await
         .expect("build the database");
-    let server =
-        BlockingCaServing::start(0, 0, db, Arc::new(ServerStats::default())).expect("serve CA");
-    let port = server.udp_port();
-
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process, and this sets the environment before `CaClient::new`
-    // snapshots its resolver config.
-    unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
-    }
+    let _server =
+        BlockingCaServing::start(port, 0, db, Arc::new(ServerStats::default())).expect("serve CA");
     let _ioc = crate::ioc_ca_context::ioc("").await;
     let client = Arc::new(CaClient::new().await.expect("CA client"));
 

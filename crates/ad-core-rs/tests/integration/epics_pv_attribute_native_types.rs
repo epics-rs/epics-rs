@@ -60,9 +60,9 @@ async fn first_value(drv: &NDArrayDriverBase, name: &str) -> NDAttrValue {
 // its reactor is `#[tokio::test]`'s own, which the backend does not remove.
 #[tokio::test]
 async fn native_enum_and_char_pvs_publish_int16_attributes() {
-    if own_process::rerun_on_loopback() {
+    let Some([port]) = crate::ioc_ca_context::rerun_serving_ca() else {
         return;
-    }
+    };
     // The byte 200 is -56 in a CHAR field and 200 in a UCHAR one.
     let mut chars = WaveformRecord::new(1, DbFieldType::Char);
     chars
@@ -79,17 +79,9 @@ async fn native_enum_and_char_pvs_publish_int16_attributes() {
         .build_served()
         .await
         .expect("build the database");
-    let server =
-        BlockingCaServing::start(0, 0, db, Arc::new(ServerStats::default())).expect("serve CA");
-    let port = server.udp_port();
+    let _server =
+        BlockingCaServing::start(port, 0, db, Arc::new(ServerStats::default())).expect("serve CA");
 
-    // SAFETY: the child runs this test alone, and the server's threads read
-    // the environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
     let _ioc = crate::ioc_ca_context::ioc("").await;
 
     let mut drv = NDArrayDriverBase::new(

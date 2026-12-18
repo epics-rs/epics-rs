@@ -18,6 +18,7 @@ dependencies = [
  "fearless_simd",
  "fearless_simd_macros",
  "libc",
+ "named-port",
  "own-process",
  "parking_lot",
  "smallvec",

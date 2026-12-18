@@ -137,6 +137,22 @@ pub fn rerun_on_loopback() -> bool {
     rerun_with_env::<&str>(&[])
 }
 
+/// [`rerun_with_env`] with variables only the parent works out, such as the
+/// number of a port it holds for a server the child binds: `hold` runs in
+/// the parent alone, and what it returns besides them stays held until the
+/// child is done.
+#[must_use = "the test returns when this is true: its body already ran in the child"]
+pub fn rerun_holding<H>(hold: impl FnOnce() -> (H, Vec<(&'static str, String)>)) -> bool {
+    rerun(|name| {
+        let (_held, vars) = hold();
+        let vars: Vec<_> = vars
+            .iter()
+            .map(|(key, value)| (OsStr::new(*key), Some(OsStr::new(value))))
+            .collect();
+        run_child(name, &vars)
+    })
+}
+
 fn rerun(run: impl FnOnce(&str) -> Result<(), String>) -> bool {
     if in_own_process() {
         return false;
@@ -283,6 +299,23 @@ mod tests {
         // SAFETY: no other thread of the child reads the environment.
         unsafe { set_in_own_process(PROBE, "known in the child") };
         assert_eq!(std::env::var(PROBE).as_deref(), Ok("known in the child"));
+    }
+
+    #[test]
+    fn what_the_parent_holds_stays_held_for_the_child() {
+        if rerun_holding(|| {
+            let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = held.local_addr().unwrap().port().to_string();
+            (held, vec![(PROBE, port)])
+        }) {
+            return;
+        }
+        let port: u16 = std::env::var(PROBE).unwrap().parse().unwrap();
+        let again = std::net::UdpSocket::bind(("127.0.0.1", port));
+        assert_eq!(
+            again.map(|_| ()).unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
     }
 
     #[test]

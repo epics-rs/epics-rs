@@ -20,11 +20,11 @@ let ioc = spawn_softioc(TEST_DB); // .db text; killed when `ioc` drops
 // point the client at it: ioc.ca_addr_list(), ioc.udp_port
 ```
 
-- `spawn_softioc`, `spawn_softioc_with_acf` (`softIoc -a`) and
-  `spawn_softioc_on` (one fixed port) start `softIoc -S` bound to loopback and
-  return once it reports it is serving. The first two retry on a fresh port
-  when another process took the candidate (`named-port`); every other failure
-  panics with the IOC's console.
+- `spawn_softioc`, `spawn_softioc_with_acf` (`softIoc -a`),
+  `spawn_softioc_on` and `spawn_softioc_with_acf_on` (one port the caller
+  holds) start `softIoc -S` bound to loopback and return once it reports it is
+  serving. The first two retry on a fresh port when another process took the
+  candidate (`named-port`); every other failure panics with the IOC's console.
 - `run_caget` / `run_caput` run one `caget -w 3` / `caput -w 3`.
 - `LineCollector` waits on a child's output line instead of a fixed sleep.
 

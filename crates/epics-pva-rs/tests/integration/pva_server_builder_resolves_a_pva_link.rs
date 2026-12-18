@@ -22,16 +22,17 @@ fn number(db: &PvDatabase, name: &str) -> f64 {
 // suite.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pva_link_loads_and_reads_through_the_builder() {
-    if own_process::rerun_with_env(&[
-        ("EPICS_PVAS_INTF_ADDR_LIST", "127.0.0.1"),
-        ("EPICS_PVAS_BROADCAST_PORT", "0"),
-        ("EPICS_PVA_ADDR_LIST", ""),
-        ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
-    ]) {
+    // The link's client is built at link-set install, inside `build`, and
+    // finds the source by name server only.
+    let Some([tcp]) = named_port::rerun_holding_ports([named_port::HeldPort::tcp], |[tcp]| {
+        let mut vars = own_process::pva_name_servers([tcp]);
+        vars.push(("EPICS_PVAS_BROADCAST_PORT", "0".into()));
+        vars
+    }) else {
         return;
-    }
+    };
     let source = PvaServer::builder()
-        .port(0)
+        .port(tcp)
         .db_string(
             r#"record(ao, "PL:SRC") { field(VAL, "4") }"#,
             &HashMap::new(),
@@ -42,19 +43,13 @@ async fn a_pva_link_loads_and_reads_through_the_builder() {
         .unwrap();
     let (tx, mut rx) = watch::channel(None);
     let run = tokio::spawn(async move { source.run_reporting(Some(tx)).await });
-    let tcp = loop {
+    let bound = loop {
         if let Some(h) = rx.borrow_and_update().clone() {
             break h.report().tcp_port;
         }
         rx.changed().await.expect("server reports its ports");
     };
-    // The link's client is built at link-set install, inside `build`, and
-    // finds the source by name server only.
-    // SAFETY: no other thread of the child reads the environment: the source
-    // read it when it bound, before it reported the port.
-    unsafe {
-        own_process::set_in_own_process("EPICS_PVA_NAME_SERVERS", format!("127.0.0.1:{tcp}"))
-    };
+    assert_eq!(bound, tcp, "the source serves on the held port");
 
     let ioc = PvaServer::builder()
         .db_string(

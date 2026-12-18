@@ -6420,8 +6420,8 @@ mod tests {
     // `SearchUdpSocketV6` binds on both backends. The exec arm's v6 socket
     // is covered at the primitive instead, by `search_udp`'s own tests.
     #[cfg(tokio_backend)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn v6_beacon_arriving_at_engine_is_observed_by_tracker() {
+    #[test]
+    fn v6_beacon_arriving_at_engine_is_observed_by_tracker() {
         use crate::proto::{ByteOrder, Command, PvaHeader, WriteExt};
         use std::net::Ipv6Addr;
 
@@ -6435,88 +6435,102 @@ mod tests {
         }
 
         // The engine's v6 beacon socket and our sender both target this
-        // port.
+        // port. The holder is dropped once the engine binds beside it, so
+        // the parent cannot keep it, and the port is named before the
+        // runtime starts any thread.
         let (holder, port) = hold_v6_beacon_port();
-        // SAFETY: no other thread of the child reads the environment.
+        // SAFETY: the only other thread is libtest's, waiting for this test.
         unsafe { own_process::set_in_own_process("EPICS_PVA_BROADCAST_PORT", port.to_string()) };
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(async move {
+                let engine = SearchEngine::spawn(&crate::test_reactor(), Vec::new(), Vec::new())
+                    .await
+                    .expect("spawn engine");
+                // The engine holds the number now; the holder would take a share of
+                // the beacons.
+                drop(holder);
+                // Give the engine a moment to bind sockets and enter its
+                // select loop.
+                tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let engine = SearchEngine::spawn(&crate::test_reactor(), Vec::new(), Vec::new())
-            .await
-            .expect("spawn engine");
-        // The engine holds the number now; the holder would take a share of
-        // the beacons.
-        drop(holder);
-        // Give the engine a moment to bind sockets and enter its
-        // select loop.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+                // Hand-roll a beacon frame: PVA header + 12B GUID + flags +
+                // seq + change_count + 16B server addr (IPv4-mapped ::FFFF:0)
+                // + tcp_port + protocol("tcp") + 0xFF status marker.
+                let guid: [u8; 12] = [0x42; 12];
+                let tcp_port: u16 = 5099;
+                let order = ByteOrder::Little;
+                let mut payload = Vec::new();
+                payload.extend_from_slice(&guid);
+                payload.put_u8(0); // flags
+                payload.put_u8(7); // seq
+                payload.put_u16(0, order); // change_count
+                // 16-byte server addr = ::FFFF:0.0.0.0 (unspecified)
+                payload.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0, 0]);
+                payload.put_u16(tcp_port, order);
+                // protocol string "tcp" (size-prefixed)
+                crate::proto::encode_string_into("tcp", order, &mut payload);
+                payload.put_u8(0xFF); // null serverStatus marker
+                let header = PvaHeader::application(
+                    true,
+                    order,
+                    Command::Beacon.code(),
+                    payload.len() as u32,
+                );
+                let mut frame = Vec::new();
+                header.write_into(&mut frame);
+                frame.extend_from_slice(&payload);
 
-        // Hand-roll a beacon frame: PVA header + 12B GUID + flags +
-        // seq + change_count + 16B server addr (IPv4-mapped ::FFFF:0)
-        // + tcp_port + protocol("tcp") + 0xFF status marker.
-        let guid: [u8; 12] = [0x42; 12];
-        let tcp_port: u16 = 5099;
-        let order = ByteOrder::Little;
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&guid);
-        payload.put_u8(0); // flags
-        payload.put_u8(7); // seq
-        payload.put_u16(0, order); // change_count
-        // 16-byte server addr = ::FFFF:0.0.0.0 (unspecified)
-        payload.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0, 0]);
-        payload.put_u16(tcp_port, order);
-        // protocol string "tcp" (size-prefixed)
-        crate::proto::encode_string_into("tcp", order, &mut payload);
-        payload.put_u8(0xFF); // null serverStatus marker
-        let header =
-            PvaHeader::application(true, order, Command::Beacon.code(), payload.len() as u32);
-        let mut frame = Vec::new();
-        header.write_into(&mut frame);
-        frame.extend_from_slice(&payload);
+                // Send the beacon from an ephemeral v6 socket to the
+                // engine's listener on `[::1]:port`.
+                let tx = tokio::net::UdpSocket::bind("[::1]:0")
+                    .await
+                    .expect("tx bind");
+                let dest =
+                    SocketAddr::V6(std::net::SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0));
 
-        // Send the beacon from an ephemeral v6 socket to the
-        // engine's listener on `[::1]:port`.
-        let tx = tokio::net::UdpSocket::bind("[::1]:0")
-            .await
-            .expect("tx bind");
-        let dest = SocketAddr::V6(std::net::SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0));
+                // Poll the tracker for up to ~2s — the engine processes the
+                // beacon asynchronously. The tracker keys on the resolved
+                // server addr (peer IP + advertised tcp_port). For an
+                // unspecified wire address with a loopback peer, rewriter
+                // logic resolves to `[::1]:tcp_port`.
+                let resolved_server = SocketAddr::V6(std::net::SocketAddrV6::new(
+                    Ipv6Addr::LOCALHOST,
+                    tcp_port,
+                    0,
+                    0,
+                ));
+                // Re-transmit the beacon on every poll iteration instead of once up
+                // front. A single UDP datagram over the v6 loopback is not
+                // guaranteed to arrive: CI runners drop occasional v6 loopback
+                // packets even when bind + multicast-group-join succeed (the sibling
+                // v6_beacon_socket_binds_and_joins_default_group test passes on the
+                // same runner where a one-shot send here timed out). Periodic re-send
+                // mirrors the real PVA beacon cadence and makes the recv-decode-track
+                // chain this test guards deterministic without masking a recv bug —
+                // if the v6 arm were broken, no number of re-sends would be observed.
+                let deadline =
+                    epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(2));
+                let found_guid = loop {
+                    tx.send_to(&frame, dest).await.expect("send beacon");
+                    if let Some(g) = engine.beacon_guid_for(resolved_server) {
+                        break Some(g);
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break None;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                };
 
-        // Poll the tracker for up to ~2s — the engine processes the
-        // beacon asynchronously. The tracker keys on the resolved
-        // server addr (peer IP + advertised tcp_port). For an
-        // unspecified wire address with a loopback peer, rewriter
-        // logic resolves to `[::1]:tcp_port`.
-        let resolved_server = SocketAddr::V6(std::net::SocketAddrV6::new(
-            Ipv6Addr::LOCALHOST,
-            tcp_port,
-            0,
-            0,
-        ));
-        // Re-transmit the beacon on every poll iteration instead of once up
-        // front. A single UDP datagram over the v6 loopback is not
-        // guaranteed to arrive: CI runners drop occasional v6 loopback
-        // packets even when bind + multicast-group-join succeed (the sibling
-        // v6_beacon_socket_binds_and_joins_default_group test passes on the
-        // same runner where a one-shot send here timed out). Periodic re-send
-        // mirrors the real PVA beacon cadence and makes the recv-decode-track
-        // chain this test guards deterministic without masking a recv bug —
-        // if the v6 arm were broken, no number of re-sends would be observed.
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(2));
-        let found_guid = loop {
-            tx.send_to(&frame, dest).await.expect("send beacon");
-            if let Some(g) = engine.beacon_guid_for(resolved_server) {
-                break Some(g);
-            }
-            if std::time::Instant::now() >= deadline {
-                break None;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
-
-        let observed = found_guid.expect(
-            "BeaconTracker must observe a beacon arriving on the v6 beacon socket; \
-             v6 recv arm in run_engine may be broken",
-        );
-        assert_eq!(observed, guid, "tracker must record the exact GUID");
+                let observed = found_guid.expect(
+                    "BeaconTracker must observe a beacon arriving on the v6 beacon socket; \
+                 v6 recv arm in run_engine may be broken",
+                );
+                assert_eq!(observed, guid, "tracker must record the exact GUID");
+            });
     }
 
     /// A mock TCP name server: performs the full PVA handshake

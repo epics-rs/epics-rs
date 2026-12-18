@@ -119,6 +119,20 @@ pub fn ca_name_servers<const N: usize>(ports: [u16; N]) -> Vec<(&'static str, St
     ]
 }
 
+/// What points a PVA client at `ports` on 127.0.0.1 alone as TCP name
+/// servers: their `EPICS_PVA_NAME_SERVERS`, with an empty
+/// `EPICS_PVA_ADDR_LIST` so it sends no UDP search.
+pub fn pva_name_servers<const N: usize>(ports: [u16; N]) -> Vec<(&'static str, String)> {
+    let list: Vec<_> = ports
+        .iter()
+        .map(|port| format!("127.0.0.1:{port}"))
+        .collect();
+    vec![
+        ("EPICS_PVA_NAME_SERVERS", list.join(" ")),
+        ("EPICS_PVA_ADDR_LIST", String::new()),
+    ]
+}
+
 /// The `EPICS_*` variables a test reads from the shell on purpose, which
 /// every process this crate sets up keeps: the reference and C trees, the
 /// oracle's IOCs and port claims, and the backend the build scripts of a

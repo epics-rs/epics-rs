@@ -25,11 +25,18 @@ const SIM_REPORT: &str = "SIM multiDevice:No canBlock:No autoConnect:Yes";
 
 /// The IOC's own report that `port` was held on UDP: it names the CA search
 /// responder's bind and exits after `iocRun` (main's `Err`, Debug form).
+/// The address is EPICS_CAS_INTF_ADDR_LIST's, which the caller sets.
 fn ca_port_was_taken(stderr: &str, port: u16) -> bool {
-    let what = format!("what: \"CA server UDP search responder bind 0.0.0.0:{port}\"");
-    stderr
-        .lines()
-        .any(|l| l.contains(&what) && l.contains("kind: AddrInUse"))
+    let port = format!(":{port}");
+    stderr.lines().any(|l| {
+        l.contains("kind: AddrInUse")
+            && l.split("what: \"CA server UDP search responder bind ")
+                .skip(1)
+                .any(|bind| {
+                    bind.split_once('"')
+                        .is_some_and(|(a, _)| a.ends_with(&port))
+                })
+    })
 }
 
 /// Boot on CA port `port`; `None` only when the IOC says the port was taken.

@@ -1018,9 +1018,12 @@ mod tests {
                 .and_then(|s| s.local_addr())
                 .expect("probe port")
                 .port();
-            // SAFETY: no other thread runs: the last attempt's runtime was
-            // dropped, which joined its threads, and its repeater thread
-            // ended before this attempt began.
+            // SAFETY: besides libtest's, the only threads are ones an earlier
+            // attempt left, which read no environment: taskwd's watchdog,
+            // from its CAC-repeater, and the callback bands and cbTimer, from
+            // the wall-clock leg of ensure_repeater's sleep. The last
+            // attempt's runtime was dropped, which joined its threads, and
+            // its repeater thread ended.
             unsafe { own_process::set_in_own_process("EPICS_CA_REPEATER_PORT", port.to_string()) };
             // RTEMS-EXEC-MODEL-ALLOW(1): the module is tokio_backend-only
             // (lib.rs), so it never builds on the exec backend.

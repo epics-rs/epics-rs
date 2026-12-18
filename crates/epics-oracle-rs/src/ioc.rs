@@ -574,7 +574,7 @@ impl CIoc {
             tail,
             claim,
         } = boot_on_free_port(&BootNames::C_SOFTIOC, LogPolicy::Tail, |port| {
-            let mut cmd = Command::new(&tools.ioc_bin);
+            let mut cmd = own_process::command(&tools.ioc_bin);
             cmd.arg("-S"); // no interactive shell
             load_db_into(&mut cmd, db)?;
             cmd.env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
@@ -1149,7 +1149,7 @@ impl RustIoc {
 
     fn boot_on(db: &Path, mode: RustMode, claim: PortClaim) -> Result<Self, BootError> {
         let bin = Self::binary()?;
-        let mut cmd = Command::new(&bin);
+        let mut cmd = own_process::command(&bin);
         cmd.arg("--db")
             .arg(db)
             .arg("--port")
@@ -1558,7 +1558,7 @@ impl PvxIoc {
             tail,
             claim,
         } = boot_on_free_port(&BootNames::SOFTIOC_PVX, LogPolicy::Tail, |udp| {
-            let mut cmd = Command::new(&tools.ioc_bin);
+            let mut cmd = own_process::command(&tools.ioc_bin);
             cmd.arg("-S"); // no interactive shell
             // The same load route as the CA side, from the same owner: the fat
             // `softIocPVX` is a `softMain` too, so an asyn db needs its port

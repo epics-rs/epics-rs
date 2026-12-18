@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use crate::ioc::{CTools, Side};
@@ -172,7 +172,7 @@ impl CaTools {
     /// a put nobody ever confirmed into an accepted one. For `caget`, see
     /// [`Self::run_caget`].
     fn run_with_stderr(&self, tool: &str, args: &[String]) -> Result<(String, String), ToolError> {
-        let mut cmd = Command::new(self.bin.join(tool));
+        let mut cmd = own_process::command(self.bin.join(tool));
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -538,7 +538,7 @@ impl CaTools {
 
         let terr = |m: String| self.err("camonitor", m);
 
-        let mut cmd = Command::new(self.bin.join("camonitor"));
+        let mut cmd = own_process::command(self.bin.join("camonitor"));
         cmd.args(pvs)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1025,7 +1025,7 @@ mod tests {
     }
 
     fn sh(script: &str) -> std::process::Child {
-        Command::new("sh")
+        std::process::Command::new("sh")
             .arg("-c")
             .arg(script)
             .stdin(Stdio::null())

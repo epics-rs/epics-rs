@@ -198,6 +198,26 @@ pub fn rerun_holding<H>(hold: impl FnOnce() -> (H, Vec<(&'static str, String)>))
     })
 }
 
+/// [`rerun_holding`] for a child that works in a directory of its own named
+/// by `var`, such as a load's `EPICS_DB_INCLUDE_PATH`: the parent makes the
+/// directory and removes it once the child is done. `Some(dir)` in the
+/// child, `None` in the parent.
+pub fn rerun_in_temp_dir(var: &'static str) -> Option<std::path::PathBuf> {
+    if rerun_holding(|| {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().to_str().expect("a UTF-8 temporary path");
+        let vars = vec![(var, path.to_string())];
+        (dir, vars)
+    }) {
+        return None;
+    }
+    Some(
+        std::env::var_os(var)
+            .expect("the parent names the directory")
+            .into(),
+    )
+}
+
 fn rerun(run: impl FnOnce(&str) -> Result<(), String>) -> bool {
     if in_own_process() {
         return false;

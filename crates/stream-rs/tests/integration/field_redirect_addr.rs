@@ -8,7 +8,7 @@ use redirect::{ioc, process};
 
 #[test]
 fn field_formats_compile_and_their_protocols_run() {
-    if crate::common::ran_in_own_process() {
+    if redirect::ran_in_own_process() {
         return;
     }
     epics_base_rs::runtime::task::test_block_on(async {
@@ -29,7 +29,7 @@ record(ao, "c") { field(DTYP, "stream") field(OUT, "@redirect.proto bare R") }
 /// it through `prec`, as C's does.
 #[test]
 fn a_format_of_its_own_dbcommon_field_prints_it() {
-    if crate::common::ran_in_own_process() {
+    if redirect::ran_in_own_process() {
         return;
     }
     epics_base_rs::runtime::task::test_block_on(async {

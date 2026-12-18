@@ -64,13 +64,43 @@ where
     })
 }
 
+/// The EPICS network [`rerun_on_loopback`] gives a test's own process: CA and
+/// PVA clients search, and servers bind and beacon, on 127.0.0.1 only, with no
+/// automatic address list, so neither the shell's settings nor the default
+/// broadcast on every NIC reaches the test.
+pub const LOOPBACK: [(&str, &str); 10] = [
+    ("EPICS_CA_AUTO_ADDR_LIST", "NO"),
+    ("EPICS_CA_ADDR_LIST", "127.0.0.1"),
+    ("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1"),
+    ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO"),
+    ("EPICS_CAS_BEACON_ADDR_LIST", "127.0.0.1"),
+    ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
+    ("EPICS_PVA_ADDR_LIST", "127.0.0.1"),
+    ("EPICS_PVAS_INTF_ADDR_LIST", "127.0.0.1"),
+    ("EPICS_PVAS_AUTO_BEACON_ADDR_LIST", "NO"),
+    ("EPICS_PVAS_BEACON_ADDR_LIST", "127.0.0.1"),
+];
+
+/// [`rerun_with_env`] with [`LOOPBACK`].
+#[must_use = "the test returns when this is true: its body already ran in the child"]
+pub fn rerun_on_loopback() -> bool {
+    rerun_with_env(&LOOPBACK)
+}
+
 /// [`rerun_with_env`] whose child gets this process's value of each of
 /// `names`, and no value where this process has none: the `EPICS_*`
 /// variables a test reads from the shell on purpose, such as the path of a
 /// C tree.
 #[must_use = "the test returns when this is true: its body already ran in the child"]
 pub fn rerun_inheriting(names: &[&str]) -> bool {
-    rerun(|name| run_inheriting(name, names))
+    rerun(|name| run_inheriting(name, &[], names))
+}
+
+/// [`rerun_on_loopback`] whose child also gets this process's value of each of
+/// `names`, as [`rerun_inheriting`]'s does.
+#[must_use = "the test returns when this is true: its body already ran in the child"]
+pub fn rerun_on_loopback_inheriting(names: &[&str]) -> bool {
+    rerun(|name| run_inheriting(name, &LOOPBACK, names))
 }
 
 fn rerun(run: impl FnOnce(&str) -> Result<(), String>) -> bool {
@@ -145,12 +175,17 @@ fn in_own_process() -> bool {
     args.any(|a| a == "--exact") && args.next() == Some(test)
 }
 
-fn run_inheriting(name: &str, names: &[&str]) -> Result<(), String> {
+fn run_inheriting(name: &str, set: &[(&str, &str)], names: &[&str]) -> Result<(), String> {
     let values: Vec<_> = names.iter().map(std::env::var_os).collect();
-    let vars: Vec<_> = names
+    let vars: Vec<_> = set
         .iter()
-        .zip(&values)
-        .map(|(key, value)| (OsStr::new(*key), value.as_deref()))
+        .map(|&(key, value)| (OsStr::new(key), Some(OsStr::new(value))))
+        .chain(
+            names
+                .iter()
+                .zip(&values)
+                .map(|(key, value)| (OsStr::new(*key), value.as_deref())),
+        )
         .collect();
     run_child(name, &vars)
 }
@@ -329,9 +364,48 @@ mod tests {
         }
         run_inheriting(
             "tests::sees_only_the_named_epics_variable",
+            &[],
             &["EPICS_OWN_PROCESS_NAMED"],
         )
         .unwrap_or_else(|why| panic!("{why}"));
+    }
+
+    /// What [`a_loopback_child_inherits_what_it_names`] runs as its child.
+    #[test]
+    fn sees_the_loopback_network_and_the_named_variable() {
+        if in_own_process() {
+            assert_eq!(
+                std::env::var("EPICS_CA_ADDR_LIST").as_deref(),
+                Ok("127.0.0.1")
+            );
+            assert_eq!(
+                std::env::var("EPICS_OWN_PROCESS_NAMED").as_deref(),
+                Ok("exported")
+            );
+        }
+    }
+
+    #[test]
+    fn a_loopback_child_inherits_what_it_names() {
+        if rerun_with_env(&[("EPICS_OWN_PROCESS_NAMED", "exported")]) {
+            return;
+        }
+        run_inheriting(
+            "tests::sees_the_loopback_network_and_the_named_variable",
+            &LOOPBACK,
+            &["EPICS_OWN_PROCESS_NAMED"],
+        )
+        .unwrap_or_else(|why| panic!("{why}"));
+    }
+
+    #[test]
+    fn a_loopback_child_gets_the_loopback_network() {
+        if rerun_on_loopback() {
+            return;
+        }
+        for (key, value) in LOOPBACK {
+            assert_eq!(std::env::var(key).as_deref(), Ok(value), "{key}");
+        }
     }
 
     /// Passes when run as itself, fails when run as a child.

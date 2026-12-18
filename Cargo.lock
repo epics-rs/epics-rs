@@ -1467,6 +1467,7 @@ dependencies = [
  "epics-macros-rs",
  "fact-budget",
  "libc",
+ "named-port",
  "own-process",
  "parking_lot",
  "record-seam-gate",

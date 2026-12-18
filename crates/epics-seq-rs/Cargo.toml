@@ -49,6 +49,7 @@ epics-macros-rs = { workspace = true }
 fact-budget = { path = "../fact-budget" }
 libc = "0.2"
 own-process = { path = "../own-process" }
+named-port = { path = "../named-port" }
 # Reads the corpus check's compiler-artifact and compiler-message lines.
 serde_json = { workspace = true }
 tempfile = "3"

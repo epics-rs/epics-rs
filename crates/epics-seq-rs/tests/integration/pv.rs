@@ -92,15 +92,8 @@ fn create(sys: &PvSystem, name: &str, events: &Events, tag: &'static str) -> PvV
 
 const NORMAL: &str = "Normal successful completion";
 
-/// Point CA searches at `addr_list` alone, before the test starts anything
-/// that reads the environment.
-fn ca_addr_list(addr_list: &str) {
-    // SAFETY: the test's own process, before its IOC or a server serves.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", addr_list);
-    }
-}
+/// A CA search that nobody answers: TEST-NET alone.
+const NO_SERVER: [(&str, &str); 1] = [("EPICS_CA_ADDR_LIST", "192.0.2.1")];
 
 /// Run `db_text` through iocInit with the `ca` link set installed, then hand
 /// the database to `body`. The IOC state is the process's, as C's `iocState`
@@ -142,10 +135,9 @@ where
 /// refuses before queueing.
 #[epics_macros_rs::epics_test]
 async fn a_served_name_is_an_in_process_channel() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if own_process::rerun_with_env(&NO_SERVER) {
         return;
     }
-    ca_addr_list("192.0.2.1");
     with_ioc(
         "record(ao, \"SEQ:AO\") { field(VAL, \"2\") field(DRVH, \"9\") }\n\
          record(calcout, \"SEQ:CO\") { field(CALC, \"A\") field(ODLY, \"0.4\") }\n\
@@ -281,10 +273,9 @@ async fn a_served_name_is_an_in_process_channel() {
 /// `ca_create_channel`.
 #[epics_macros_rs::epics_test]
 async fn an_in_process_channel_is_connected_when_created() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if own_process::rerun_with_env(&NO_SERVER) {
         return;
     }
-    ca_addr_list("192.0.2.1");
     with_ioc("record(ao, \"SEQ:AO\") {}\n", |db| async move {
         let sys = PvSystem::create(&db);
         let mut events = Events::new();
@@ -307,10 +298,9 @@ async fn an_in_process_channel_is_connected_when_created() {
 /// run.
 #[epics_macros_rs::epics_test]
 async fn an_in_process_request_completes_in_the_caller() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if own_process::rerun_with_env(&NO_SERVER) {
         return;
     }
-    ca_addr_list("192.0.2.1");
     with_ioc(
         "record(ao, \"SEQ:AO\") { field(VAL, \"9.95\") field(DRVH, \"226\") field(DRVL, \"-229\") }\n",
         |db| async move {
@@ -374,10 +364,9 @@ async fn an_in_process_request_completes_in_the_caller() {
 /// `dbChannel_put` stores as DBR_UCHAR.
 #[epics_macros_rs::epics_test]
 async fn a_put_sends_the_variables_bits_as_its_put_type() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if own_process::rerun_with_env(&NO_SERVER) {
         return;
     }
-    ca_addr_list("192.0.2.1");
     with_ioc(
         "record(ao, \"SEQ:AO\") {}\n\
          record(waveform, \"SEQ:WF\") { field(FTVL, \"SHORT\") field(NELM, \"4\") }\n",
@@ -434,9 +423,11 @@ async fn a_put_sends_the_variables_bits_as_its_put_type() {
 #[cfg(tokio_backend)]
 #[epics_macros_rs::epics_test]
 async fn a_disconnect_fails_what_is_in_flight_then_tells_the_handler() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) = named_port::rerun_holding_ports([named_port::HeldPort::udp], |[port]| {
+        vec![("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"))]
+    }) else {
         return;
-    }
+    };
     use epics_base_rs::server::records::ai::AiRecord;
     use epics_ca_rs::server::CaServer;
 
@@ -444,8 +435,7 @@ async fn a_disconnect_fails_what_is_in_flight_then_tells_the_handler() {
 
     // The server runs on a runtime of its own, so dropping that runtime
     // closes its circuits: the disconnect the channels must report.
-    let (port_tx, port_rx) = std::sync::mpsc::channel();
-    let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+    let (bound_tx, bound_rx) = std::sync::mpsc::channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let serving = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -454,7 +444,8 @@ async fn a_disconnect_fails_what_is_in_flight_then_tells_the_handler() {
             .expect("server runtime");
         rt.block_on(async move {
             let server = CaServer::builder()
-                .port(0)
+                .port(port)
+                .tcp_port(0)
                 .record("SEQNET:AI", AiRecord::new(3.0))
                 .db_string(
                     "record(calcout, \"SEQNET:CO\") { field(CALC, \"A\") field(ODLY, \"300\") }\n",
@@ -464,17 +455,13 @@ async fn a_disconnect_fails_what_is_in_flight_then_tells_the_handler() {
                 .build()
                 .await
                 .expect("CA server");
-            port_tx.send(server.udp_port()).unwrap();
-            // Serving reads the environment, which the test is setting.
-            go_rx.await.unwrap();
             tokio::spawn(async move { server.run().await });
+            bound_tx.send(()).unwrap();
             let _ = stop_rx.await;
         });
         rt.shutdown_timeout(Duration::from_secs(1));
     });
-    let port = port_rx.recv().expect("server port");
-    ca_addr_list(&format!("127.0.0.1:{port}"));
-    go_tx.send(()).unwrap();
+    bound_rx.recv().expect("the server is bound");
     with_ioc("record(ao, \"SEQ:LOCAL\") {}\n", move |db| async move {
         let sys = PvSystem::create(&db);
         let mut events = Events::new();

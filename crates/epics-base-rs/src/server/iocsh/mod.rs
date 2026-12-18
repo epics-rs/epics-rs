@@ -3048,9 +3048,7 @@ mod tests {
     /// epics-base#469 (as fixed upstream in 48eed22f3): the first
     /// loaded script — and only the first — lands in
     /// `IOCSH_STARTUP_SCRIPT`; a nested `iocshLoad` does not overwrite
-    /// it, a `<` include (the `iocshBody` path) never sets it, and an
-    /// inherited value from the parent environment is kept. One test fn
-    /// so the process-global variable has a single owner.
+    /// it, and a `<` include (the `iocshBody` path) never sets it.
     #[test]
     fn startup_script_env_is_first_load_only() {
         if own_process::rerun_with_env(&[("IOCSH_STARTUP_SCRIPT", None::<&str>)]) {
@@ -3078,9 +3076,23 @@ mod tests {
             Ok(outer_path.as_str()),
             "the outer script wins; the nested iocshLoad must not overwrite"
         );
+    }
 
-        // SAFETY: nothing else in this test's process reads the env meanwhile.
-        unsafe { own_process::set_in_own_process("IOCSH_STARTUP_SCRIPT", "inherited.cmd") };
+    /// epics-base#469: a value inherited from the parent environment is
+    /// kept.
+    #[test]
+    fn an_inherited_startup_script_env_is_kept() {
+        if own_process::rerun_with_env(&[("IOCSH_STARTUP_SCRIPT", "inherited.cmd")]) {
+            return;
+        }
+        let shell = make_shell();
+        let dir = tempfile::tempdir().unwrap();
+        let inner = dir.path().join("inner.cmd");
+        std::fs::write(&inner, "#- inner\n").unwrap();
+        let outer = dir.path().join("outer.cmd");
+        std::fs::write(&outer, format!("iocshLoad {}\n", script_token(&inner))).unwrap();
+        let outer_path = outer.display().to_string();
+
         shell
             .execute_script_with_macros(&outer_path, &HashMap::new())
             .unwrap();

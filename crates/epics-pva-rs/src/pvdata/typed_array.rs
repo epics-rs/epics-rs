@@ -24,14 +24,14 @@
 //!   other `Arc` owns can be borrowed as it is
 //!   ([`PvArray::from_owner`]), which is how a detector frame is
 //!   published without being copied.
-//! - **`bytemuck::cast_slice`-friendly**: `T: Pod` for every numeric
-//!   variant, so encode can take `&[T]` → `&[u8]` and call
+//! - **One memcpy**: `T: Pod` for every numeric variant, so encode views
+//!   `&[T]` as `&[u8]` (`epics_base_rs::pod_bytes`) and calls
 //!   `Vec::extend_from_slice` once. LLVM lowers that to SIMD memcpy.
 //! - **Endian round-trip**: when wire endian == host endian we emit
 //!   the bytes directly. When they differ we still avoid the
-//!   `Vec<ScalarValue>` intermediate — we walk the typed slice with
-//!   `to_be_bytes` / `to_le_bytes` (one byte-swap per element, no
-//!   enum match).
+//!   `Vec<ScalarValue>` intermediate — one
+//!   `epics_base_rs::copy_byte_reversed` over the whole slice, no enum
+//!   match.
 //!
 //! Backwards compat: [`PvField::ScalarArray`](crate::pvdata::PvField::ScalarArray) still exists as the
 //! generic catch-all. New code should prefer the typed constructors

@@ -170,9 +170,7 @@ impl CSrc for CharPtr {
 }
 
 fn char_bytes(s: &[c_char]) -> &[u8] {
-    // SAFETY: `c_char` is `i8` or `u8`, the size and alignment of `u8`, and
-    // every bit pattern is a valid `u8`.
-    unsafe { std::slice::from_raw_parts(s.as_ptr().cast(), s.len()) }
+    bytemuck::cast_slice(s)
 }
 
 impl<const N: usize> CSrc for [c_char; N] {
@@ -236,9 +234,7 @@ impl<const N: usize> CBuf for [c_char; N] {
 }
 
 fn char_bytes_mut(s: &mut [c_char]) -> &mut [u8] {
-    // SAFETY: as in `char_bytes`; the slice borrows `s` mutably for its
-    // whole life.
-    unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr().cast(), s.len()) }
+    bytemuck::cast_slice_mut(s)
 }
 
 /// A C string written as a destination: a character buffer variable or
@@ -1110,8 +1106,7 @@ mod tests {
             assert_eq!(n, c_n, "{input:?} {fmt:?}");
             for (i, v) in vars.iter().enumerate() {
                 let b = v.bytes();
-                // SAFETY: `c_bufs[i]` is 64 bytes, and `b` no longer.
-                let c = unsafe { std::slice::from_raw_parts(c_bufs[i].as_ptr().cast::<u8>(), b.len()) };
+                let c = &bytemuck::cast_slice::<u64, u8>(&c_bufs[i])[..b.len()];
                 assert_eq!(b, c, "{input:?} {fmt:?} destination {i}");
             }
         }};

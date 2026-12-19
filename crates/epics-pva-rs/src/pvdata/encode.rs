@@ -61,11 +61,7 @@ pub(crate) fn encode_typed_scalar_array(
         }
         TypedScalarArray::Byte(a) => {
             // 1-byte primitive: endian doesn't apply. Single memcpy.
-            // SAFETY: Arc<[i8]> is contiguous; cast to &[u8] is sound
-            // because i8 and u8 share repr.
-            let bytes: &[u8] =
-                unsafe { std::slice::from_raw_parts(a.as_ptr() as *const u8, a.len()) };
-            out.extend_from_slice(bytes);
+            out.extend_from_slice(pod_bytes::<i8>(a));
         }
         TypedScalarArray::UByte(a) => {
             out.extend_from_slice(a);
@@ -175,12 +171,7 @@ fn read_pod_array<T: Pod + Send + Sync + 'static, const N: usize>(
     let mut arc = std::sync::Arc::<[T]>::new_uninit_slice(n);
     let slots = std::sync::Arc::get_mut(&mut arc).expect("a fresh Arc has no other holder");
     if same_endian {
-        // SAFETY: T is a fixed-size POD primitive (i16/i32/i64/u*/f32/f64);
-        // the slice holds n aligned slots of N bytes each and `bytes` is
-        // exactly n*N bytes, so copy_nonoverlapping initialises every slot.
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), slots.as_mut_ptr() as *mut u8, nbytes);
-        }
+        copy_native(bytes, slots);
     } else {
         copy_byte_reversed::<N, _, _>(bytes, slots);
     }
@@ -194,14 +185,7 @@ fn read_pod_array<T: Pod + Send + Sync + 'static, const N: usize>(
 fn emit_pod<T: Pod, const N: usize>(a: &[T], same_endian: bool, out: &mut Vec<u8>) {
     const { assert!(std::mem::size_of::<T>() == N) };
     if same_endian {
-        // Single memcpy: pointer-cast to &[u8] then extend.
-        // SAFETY: T is a fixed-size POD primitive; `a` is a
-        // contiguous slice owned by the caller's Arc, alive for
-        // this function's scope.
-        let bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(a.as_ptr() as *const u8, std::mem::size_of_val(a))
-        };
-        out.extend_from_slice(bytes);
+        out.extend_from_slice(pod_bytes(a));
     } else {
         let len = std::mem::size_of_val(a);
         out.reserve(len);
@@ -215,7 +199,7 @@ use crate::proto::{
     ByteOrder, DecodeError, ReadExt, WriteExt, decode_size, decode_size_nonnull, decode_string,
     decode_string_value, encode_size_into, encode_string_bytes_into, encode_string_into,
 };
-use epics_base_rs::{Pod, copy_byte_reversed};
+use epics_base_rs::{Pod, copy_byte_reversed, copy_native, pod_bytes};
 
 const TAG_STRUCTURE: u8 = 0x80;
 const TAG_UNION: u8 = 0x81;

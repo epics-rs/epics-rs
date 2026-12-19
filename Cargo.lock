@@ -1169,6 +1169,7 @@ dependencies = [
  "alloc-count",
  "arc-swap",
  "async-trait",
+ "bytemuck",
  "chrono",
  "criterion",
  "ctor",
@@ -1459,6 +1460,7 @@ name = "epics-seq-rs"
 version = "0.38.2"
 dependencies = [
  "async-trait",
+ "bytemuck",
  "chrono",
  "ctor",
  "epics-base-rs",

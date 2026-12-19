@@ -34,20 +34,19 @@ record(ai, \"COUNTER\") { field(VAL, \"0\") }
 ";
 
 /// The port of the child's softIoc, which the parent holds for it, with the
-/// child's client pointed there and `vars` beside; `None` in the parent.
-fn rerun_on_held_ioc_port(vars: &[(&'static str, &str)]) -> Option<u16> {
-    let [port] = named_port::rerun_holding_ports([named_port::HeldPort::tcp_and_udp], |ports| {
-        let mut all = own_process::ca_search(ports);
-        all.extend(vars.iter().map(|&(key, value)| (key, value.to_string())));
-        all
-    })?;
+/// child's client pointed there; `None` in the parent.
+fn rerun_on_held_ioc_port() -> Option<u16> {
+    let [port] = named_port::rerun_holding_ports(
+        [named_port::HeldPort::tcp_and_udp],
+        own_process::ca_search,
+    )?;
     Some(port)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns external libca softIoc; run with --include-ignored"]
 async fn many_concurrent_channels_connect() {
-    let Some(port) = rerun_on_held_ioc_port(&[]) else {
+    let Some(port) = rerun_on_held_ioc_port() else {
         return;
     };
     require_tool("softIoc");
@@ -75,7 +74,7 @@ async fn many_concurrent_channels_connect() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns external libca softIoc; run with --include-ignored"]
 async fn rapid_create_drop_cycles() {
-    let Some(port) = rerun_on_held_ioc_port(&[]) else {
+    let Some(port) = rerun_on_held_ioc_port() else {
         return;
     };
     require_tool("softIoc");
@@ -101,7 +100,7 @@ async fn rapid_create_drop_cycles() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns external libca softIoc; run with --include-ignored"]
 async fn burst_of_writes_completes() {
-    let Some(port) = rerun_on_held_ioc_port(&[]) else {
+    let Some(port) = rerun_on_held_ioc_port() else {
         return;
     };
     require_tool("softIoc");
@@ -133,7 +132,7 @@ async fn burst_of_writes_completes() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns external libca softIoc; run with --include-ignored"]
 async fn monitor_keeps_up_with_high_update_rate() {
-    let Some(port) = rerun_on_held_ioc_port(&[]) else {
+    let Some(port) = rerun_on_held_ioc_port() else {
         return;
     };
     require_tool("softIoc");

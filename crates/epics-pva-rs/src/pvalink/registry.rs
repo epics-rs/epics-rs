@@ -230,7 +230,7 @@ impl PvaLinkRegistry {
         };
         if let Some(at) = links
             .iter()
-            .position(|l| l.record == *record && *l.field == *field)
+            .position(|l| l.record == *record && *l.field == *field && *l.config == *config)
         {
             links.remove(at);
         }

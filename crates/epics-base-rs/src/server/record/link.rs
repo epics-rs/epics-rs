@@ -1252,15 +1252,18 @@ pub(crate) enum ReportLine {
 impl CalcLink {
     /// C `clink->inp[i]` of each link argument, then `clink->out`: the
     /// children `lnkCalc_open`, `lnkCalc_remove` and `lnkCalc_isConn` walk
-    /// (`lnkCalc.c:449-519`).
-    pub(crate) fn children(&self) -> impl Iterator<Item = &ParsedLink> {
+    /// (`lnkCalc.c:449-519`), each with the link class it was parsed as.
+    pub(crate) fn children(
+        &self,
+    ) -> impl Iterator<Item = (crate::types::DbfLinkClass, &ParsedLink)> {
+        use crate::types::DbfLinkClass;
         self.args
             .iter()
             .filter_map(|arg| match arg {
-                CalcArg::Link(child) => Some(&**child),
+                CalcArg::Link(child) => Some((DbfLinkClass::InLink, &**child)),
                 CalcArg::Literal(_) => None,
             })
-            .chain(self.out.as_deref())
+            .chain(self.out.as_deref().map(|out| (DbfLinkClass::OutLink, out)))
     }
 
     /// C `lnkCalc_report` (`lnkCalc.c:377-425`): the expression and the last
@@ -2802,22 +2805,26 @@ impl ParsedLink {
         }
     }
 
-    /// Every external link this one can hand an lset, as `dbRemoveLink`
-    /// removes them: its own [`Self::external`], a DB link's CA view (the
-    /// `caLink` C makes of a DB link whose target is not here,
-    /// `dbLink.c:118-128`), and each child of a `{calc:…}` link
+    /// Every external link this one can hand an lset, with the holder it is
+    /// a link of, as `dbRemoveLink` removes them: its own [`Self::external`],
+    /// a DB link's CA view (the `caLink` C makes of a DB link whose target is
+    /// not here, `dbLink.c:118-128`), and each child of a `{calc:…}` link
     /// (`lnkCalc_remove`, `lnkCalc.c:468-482`).
-    pub(crate) fn externals<'a>(&'a self, f: &mut impl FnMut(ExternalRef<'a>)) {
+    pub(crate) fn externals<'a, 'h>(
+        &'a self,
+        holder: crate::server::database::LinkHolder<'h>,
+        f: &mut impl FnMut(crate::server::database::LinkHolder<'h>, ExternalRef<'a>),
+    ) {
         match self {
-            ParsedLink::Db(db) => f(db.external()),
+            ParsedLink::Db(db) => f(holder, db.external()),
             ParsedLink::Calc(calc) => {
-                for child in calc.children() {
-                    child.externals(f);
+                for (class, child) in calc.children() {
+                    child.externals(holder.child(class), f);
                 }
             }
             other => {
                 if let Some(external) = other.external() {
-                    f(external);
+                    f(holder, external);
                 }
             }
         }

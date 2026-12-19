@@ -2203,6 +2203,10 @@ impl PvDatabase {
         if crate::server::recgbl::simm::has_const_lset(link) {
             return (LinkFetch::NoData, None);
         }
+        // A child with no lset: `dbGetLink`'s silent -1 (`dbLink.c:334-337`).
+        if link.external().is_some() && self.external_view(link).is_none() {
+            return (LinkFetch::Failed, None);
+        }
         let (value, alarm, _) = self.read_link_value_and_alarm(link, reader, false);
         let fetch = match value.map(link_value_as_f64) {
             Some(Some(value)) => LinkFetch::Value(EpicsValue::Double(value)),
@@ -2588,17 +2592,31 @@ impl PvDatabase {
         link: &'a crate::server::record::ParsedLink,
     ) -> Option<crate::server::record::ExternalRef<'a>> {
         use crate::server::record::{DbLinkAnswer, ParsedLink};
-        match link {
+        let external = match link {
             ParsedLink::Db(db) => {
                 matches!(self.db_link_answer(db), DbLinkAnswer::External).then(|| db.external())
             }
             other => other.external(),
-        }
+        };
+        external.filter(|external| !external.open.is_removed())
+    }
+
+    /// C `dbLinkIsVolatile`: lnkCalc's lset is volatile (`lnkCalc.c:772-773`),
+    /// as dbCa's and pvxs's are.
+    pub(crate) fn link_is_volatile(&self, link: &crate::server::record::ParsedLink) -> bool {
+        matches!(link, crate::server::record::ParsedLink::Calc(_))
+            || self.external_view(link).is_some()
     }
 
     /// C `dbIsLinkConnected`: only an external link can be down, and its
-    /// lset says whether it is.
+    /// lset says whether it is; a calc link is down while a volatile child is
+    /// (`lnkCalc_isConn`, `lnkCalc.c:495-519`).
     pub(crate) fn link_connected(&self, link: &crate::server::record::ParsedLink) -> bool {
+        if let crate::server::record::ParsedLink::Calc(calc) = link {
+            return calc
+                .children()
+                .all(|(_, child)| !self.link_is_volatile(child) || self.link_connected(child));
+        }
         let Some(external) = self.external_view(link) else {
             return true;
         };
@@ -2725,7 +2743,9 @@ impl PvDatabase {
             instance.name.as_bytes(),
             field,
         );
-        before.externals(&mut |external| self.remove_external_link(holder, external));
+        before.externals(holder, &mut |holder, external| {
+            self.remove_external_link(holder, external)
+        });
     }
 
     /// C `dbRemoveLink`'s `removeLink` of an external link
@@ -2796,7 +2816,9 @@ impl PvDatabase {
                 locked = true;
                 let holder =
                     super::LinkHolder::new(inst.record.record_type(), inst.name.as_bytes(), &field);
-                link.externals(&mut |external| self.remove_external_link(holder, external));
+                link.externals(holder, &mut |holder, external| {
+                    self.remove_external_link(holder, external)
+                });
                 inst.bind_no_lset(&field);
             }
             locked |= inst.close_device();
@@ -2831,16 +2853,22 @@ impl PvDatabase {
         holder: super::LinkHolder<'_>,
         link: &crate::server::record::ParsedLink,
     ) -> Option<super::LinkOpen> {
-        self.open_json_link(link);
+        self.open_json_link(holder, link);
         self.open_external_link(holder, link)
     }
 
     /// The `openLink` of a JSON link whose lset is base's own:
     /// `lnkState_open`'s `dbStateCreate` (`lnkState.c:110-116`), and
-    /// `lnkCalc_open` (`lnkCalc.c:449-466`), which opens each child,
-    /// `dbLoadLink`s it into `arg[i]` and opens `out`. Only `lnkConst` has a
-    /// `loadScalar`, so no other child, and no failed load, changes `arg[i]`.
-    fn open_json_link(&self, link: &crate::server::record::ParsedLink) {
+    /// `lnkCalc_open` (`lnkCalc.c:449-466`), which opens each child as a link
+    /// of `holder` of the child's own class (`dbJLinkInit`,
+    /// `dbJLink.c:448-460`), `dbLoadLink`s it into `arg[i]` and opens `out`.
+    /// Only `lnkConst` has a `loadScalar`, so no other child, and no failed
+    /// load, changes `arg[i]`.
+    fn open_json_link(
+        &self,
+        holder: super::LinkHolder<'_>,
+        link: &crate::server::record::ParsedLink,
+    ) {
         use crate::server::record::{CalcArg, ParsedLink, constant_load_scalar};
         use crate::types::c_parse::Converted;
         match link {
@@ -2848,12 +2876,12 @@ impl PvDatabase {
                 self.db_state(&st.name);
             }
             ParsedLink::Calc(calc) => {
+                for (class, child) in calc.children() {
+                    self.open_child_link(holder.child(class), child);
+                }
                 for (i, arg) in calc.args.iter().enumerate() {
-                    let CalcArg::Link(child) = arg else {
-                        continue;
-                    };
-                    self.open_json_link(child);
-                    if let ParsedLink::Constant(c) = &**child
+                    if let CalcArg::Link(child) = arg
+                        && let ParsedLink::Constant(c) = &**child
                         && let Some(Converted::Stored(value)) =
                             constant_load_scalar(c, DbFieldType::Double)
                         && let Some(value) = value.to_f64()
@@ -2861,11 +2889,25 @@ impl PvDatabase {
                         calc.val.set_arg(i, value);
                     }
                 }
-                if let Some(out) = &calc.out {
-                    self.open_json_link(out);
-                }
             }
             _ => {}
+        }
+    }
+
+    /// A calc link's child opened as [`Self::open_link`] opens a field's
+    /// link; one its lset leaves with no lset cannot be rebound to
+    /// [`ParsedLink::Removed`](crate::server::record::ParsedLink::Removed),
+    /// so its latch says so, as pvxs's `plink->lset = NULL` does
+    /// (`pvalink_lset.cpp:70-75`).
+    fn open_child_link(
+        &self,
+        holder: super::LinkHolder<'_>,
+        child: &crate::server::record::ParsedLink,
+    ) {
+        if self.open_link(holder, child) == Some(super::LinkOpen::NoLset)
+            && let Some(external) = child.external()
+        {
+            external.open.remove();
         }
     }
 
@@ -4771,9 +4813,9 @@ impl PvDatabase {
             crate::server::record::ParsedLink::Ca(_)
             | crate::server::record::ParsedLink::Pva(_)
             | crate::server::record::ParsedLink::PvaJson(_) => {
-                let external = link
-                    .external()
-                    .expect("Ca/Pva/PvaJson link carries a PV name");
+                let Some(external) = self.external_view(&link) else {
+                    return Err(DbStatus::NO_LSET);
+                };
                 match self.external_put_value(external, value) {
                     None => Ok(()),
                     Some(value) => {
@@ -8894,7 +8936,9 @@ mod an_lset_holds_only_live_links {
                 let Some(link) = inst.stored_link_shared(&field) else {
                     continue;
                 };
-                link.externals(&mut |external| {
+                let holder =
+                    LinkHolder::new(inst.record.record_type(), inst.name.as_bytes(), &field);
+                link.externals(holder, &mut |_, external| {
                     let open = external.open;
                     latches.insert(open.serial(), (open.is_set(), open.is_removed()));
                 });

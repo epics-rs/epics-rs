@@ -492,6 +492,15 @@ impl<'a> LinkHolder<'a> {
     pub fn class(&self) -> Option<crate::types::DbfLinkClass> {
         self.class
     }
+
+    /// The holder of a calc link's child of `class`, the type its parse was
+    /// given (`jlif_key_child_inlink`/`_outlink`, `lnkCalc.c:234-237`).
+    pub(crate) fn child(self, class: crate::types::DbfLinkClass) -> Self {
+        Self {
+            class: Some(class),
+            ..self
+        }
+    }
 }
 
 /// Which link an lset call is for: one per installed parse, shared by its

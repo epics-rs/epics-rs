@@ -1551,6 +1551,10 @@ impl AsyncDbHandle {
         self.db()?.parsed_link_target_field_type(link)
     }
 
+    pub(crate) fn link_connected(&self, link: &crate::server::record::ParsedLink) -> bool {
+        self.db().is_some_and(|db| db.link_connected(link))
+    }
+
     /// `PvDatabase::db_link_answer`: `db`'s cached answer. `None` if the
     /// database is gone.
     pub(crate) fn db_link_answer(

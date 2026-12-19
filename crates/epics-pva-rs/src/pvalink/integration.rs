@@ -99,12 +99,13 @@ pub struct PvaLinkResolver {
     /// and never on the client's reactor. Started by the first bind.
     link_worker:
         Arc<parking_lot::Mutex<Option<epics_base_rs::runtime::background::DedicatedExecutor>>>,
-    /// The link each record field carries — pvxs's `pvaLink` on its
-    /// channel's `links`. The one owner of a holder's back-index entry and
-    /// CP/CPP scan target: [`Self::attach`] replaces whatever the holder
-    /// carried, [`Self::detach`] removes it, so no open can leave a holder
-    /// scanned by a channel it no longer links.
-    holders: Arc<parking_lot::Mutex<std::collections::HashMap<Holder, Attached>>>,
+    /// Each link a record field carries — pvxs's `pvaLink` on its
+    /// channel's `links`, one per link, so a calc link's children each keep
+    /// their own (`lnkCalc.c:449-466`). The one owner of a link's back-index
+    /// entry and CP/CPP scan target: [`Self::attach`] adds it,
+    /// [`Self::detach`] removes it, so no open can leave a holder scanned by
+    /// a channel it no longer links.
+    holders: Arc<parking_lot::Mutex<std::collections::HashMap<HeldLink, Attached>>>,
     /// Source of [`Attached::id`].
     next_attach: Arc<std::sync::atomic::AtomicU64>,
     /// Every channel open goes through it.
@@ -165,11 +166,29 @@ impl Holder {
     }
 }
 
-/// The link a [`Holder`] carries, on its channel's back-index and fan-out.
+/// One link of a [`Holder`], by its serial: two children of one calc link
+/// are two links whatever their text, as pvxs has a `pvaLink` for each.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct HeldLink {
+    holder: Holder,
+    link: epics_base_rs::server::database::LinkSerial,
+}
+
+impl HeldLink {
+    fn new(holder: &Holder, link: LinkRef<'_>) -> Self {
+        Self {
+            holder: holder.clone(),
+            link: link.serial(),
+        }
+    }
+}
+
+/// The link a [`HeldLink`] names, on its channel's back-index and fan-out.
 struct Attached {
     cfg: LinkCfg,
-    /// Tells this attachment from a later one of the same holder, for an
-    /// open that finishes after the holder moved on.
+    /// Tells this attachment from a later one of the same link, for an
+    /// open that finishes after the link was removed, and its scan target
+    /// from a sibling's.
     id: u64,
 }
 
@@ -196,9 +215,9 @@ struct ScanFanout {
 /// One record bound to a CP/CPP pvalink (B3).
 struct ScanTarget {
     record: RecordName,
-    /// The holder field, so [`PvaLinkResolver::detach`] removes this link's
-    /// target and no sibling field's.
-    field: Box<str>,
+    /// The [`Attached::id`] of the link, so [`PvaLinkResolver::detach`]
+    /// removes this link's target and no sibling's.
+    attach: u64,
     /// pvxs `pvaLinkConfig::monorder` — lower scans first within one
     /// monitor batch.
     monorder: i32,
@@ -289,19 +308,22 @@ impl PvaLinkResolver {
     /// `scan_on_update` (i.e. `proc=CP` / `CPP`), every monitor event
     /// on the remote PV processes `record` through the database —
     /// the INP-monitor record-notification path that pvxs
-    /// `pvaLinkChannel::run` drives via `scanOnUpdate`.
+    /// `pvaLinkChannel::run` drives via `scanOnUpdate`. `link` is the
+    /// holder's link this binds, which its [`LinkSet::remove_link`] unbinds.
     pub async fn open_link_for_record(
         &self,
         link_string: &str,
         holder: LinkHolder<'_>,
+        link: LinkRef<'_>,
     ) -> PvaLinkResult<Arc<PvaLink>> {
-        self.open_link_inner(link_string, Some(holder.into())).await
+        self.open_link_inner(link_string, Some((holder.into(), link)))
+            .await
     }
 
     async fn open_link_inner(
         &self,
         link_string: &str,
-        holder: Option<Holder>,
+        holder: Option<(Holder, LinkRef<'_>)>,
     ) -> PvaLinkResult<Arc<PvaLink>> {
         let cfg = PvaLinkConfig::parse(link_string, LinkDirection::Inp)?;
         // Convenience-URI path: key the per-link options by the full
@@ -334,10 +356,11 @@ impl PvaLinkResolver {
         pv: &str,
         options: &[(String, JlinkValue)],
         holder: LinkHolder<'_>,
+        link: LinkRef<'_>,
     ) -> PvaLinkResult<Arc<PvaLink>> {
         let cfg = PvaLinkConfig::from_jlink_options(pv, options, LinkDirection::Inp)?;
         let options_key = pvajson_identity_key(pv, options);
-        self.open_inp_cfg(cfg, options_key, Some(holder.into()))
+        self.open_inp_cfg(cfg, options_key, Some((holder.into(), link)))
             .await
     }
 
@@ -352,7 +375,7 @@ impl PvaLinkResolver {
         &self,
         cfg: PvaLinkConfig,
         options_key: String,
-        holder: Option<Holder>,
+        holder: Option<(Holder, LinkRef<'_>)>,
     ) -> PvaLinkResult<Arc<PvaLink>> {
         // An INP link that is meaningful for the resolver must keep a
         // monitor open; force it on (pvxs treats `proc=CP/CPP` and the
@@ -361,9 +384,10 @@ impl PvaLinkResolver {
         // A refused `local` link attaches nothing; the iocInit open
         // ([`LinkSet::open_link`]) prints its line.
         self.opener.check_local_admission(&cfg)?;
-        let attached = holder
-            .as_ref()
-            .and_then(|h| self.attach(h, &cfg).map(|id| (h, id)));
+        let attached = holder.and_then(|(holder, link)| {
+            let held = HeldLink::new(&holder, link);
+            self.attach(&held, &cfg, link).map(|id| (held, id))
+        });
         // Register the per-link options under the caller-chosen key:
         // the full scheme-stripped link string for the convenience-URI
         // path (two links to the same PV with different options each keep
@@ -377,8 +401,8 @@ impl PvaLinkResolver {
         // by (pv_name, pipeline, queue_size) per `pvxs/ioc/pvalink.h:116`.
         self.link_options.write().insert(options_key, cfg.clone());
         let link = self.opener.open(&cfg).await?;
-        if let Some((holder, id)) = attached {
-            self.finish_inp_attach(holder, &cfg, id, &link).await;
+        if let Some((held, id)) = attached {
+            self.finish_inp_attach(&held, &cfg, id, &link).await;
         } else {
             self.bind_scan_pass(MonitorKey::from_config(&cfg), &link);
         }
@@ -386,19 +410,25 @@ impl PvaLinkResolver {
     }
 
     /// pvxs `pvaOpenLink`'s attach (`pvxs/ioc/pvalink_lset.cpp:139-171`)
-    /// for `holder`: whatever link it carried is [`Self::detach`]ed, then
+    /// of `held`: a config it carried before is [`Self::detach`]ed, then
     /// `cfg`'s channel gets the record on its back-index and, for an INP
-    /// `proc=CP`/`CPP` link, as a scan target. `None` when the holder
-    /// already carries this very link — the iocInit open of a link the
-    /// install scan attached — so nothing is attached twice.
-    fn attach(&self, holder: &Holder, cfg: &LinkCfg) -> Option<u64> {
+    /// `proc=CP`/`CPP` link, as a scan target. `None` when it already
+    /// carries this config — the iocInit open of a link the install scan
+    /// attached — so nothing is attached twice, and when the link is
+    /// `removed`, whose [`LinkSet::remove_link`] may already have run.
+    fn attach(&self, held: &HeldLink, cfg: &LinkCfg, link: LinkRef<'_>) -> Option<u64> {
+        let holder = &held.holder;
         let mut holders = self.holders.lock();
-        if holders.get(holder).is_some_and(|a| *a.cfg == **cfg) {
+        // Under the lock a removal takes after it marks the link removed.
+        if link.is_removed() || holders.get(held).is_some_and(|a| *a.cfg == **cfg) {
             return None;
         }
-        if let Some(old) = holders.remove(holder) {
+        if let Some(old) = holders.remove(held) {
             self.unregister(holder, &old);
         }
+        let id = self
+            .next_attach
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.registry
             .attach_link(cfg, &holder.record, &holder.field);
         // B3: keyed by the monitor variant identity, NOT bare PV name, so
@@ -413,17 +443,14 @@ impl PvaLinkResolver {
                 .records
                 .push(ScanTarget {
                     record: holder.record.clone(),
-                    field: holder.field.clone(),
+                    attach: id,
                     monorder: cfg.monorder,
                     atomic: cfg.atomic,
                     passive_only: cfg.scan_on_passive,
                 });
         }
-        let id = self
-            .next_attach
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         holders.insert(
-            holder.clone(),
+            held.clone(),
             Attached {
                 cfg: cfg.clone(),
                 id,
@@ -433,15 +460,15 @@ impl PvaLinkResolver {
     }
 
     /// pvxs `pvaRemoveLink` → `~pvaLink` (`pvxs/ioc/pvalink_link.cpp:27-35`):
-    /// `holder` leaves its channel's `links`, so that channel's monitor no
-    /// longer scans it. `cfg` names the link being removed; a holder that
-    /// has since moved to another link keeps it.
-    fn detach(&self, holder: &Holder, cfg: &PvaLinkConfig) {
+    /// `held` leaves its channel's `links`, so that channel's monitor no
+    /// longer scans it for this link. `cfg` names the config being removed;
+    /// one attached since keeps it.
+    fn detach(&self, held: &HeldLink, cfg: &PvaLinkConfig) {
         let mut holders = self.holders.lock();
-        if holders.get(holder).is_some_and(|a| *a.cfg == *cfg)
-            && let Some(old) = holders.remove(holder)
+        if holders.get(held).is_some_and(|a| *a.cfg == *cfg)
+            && let Some(old) = holders.remove(held)
         {
-            self.unregister(holder, &old);
+            self.unregister(&held.holder, &old);
         }
     }
 
@@ -456,15 +483,13 @@ impl PvaLinkResolver {
             .write()
             .get_mut(&MonitorKey::from_config(cfg))
         {
-            fanout
-                .records
-                .retain(|t| !(t.record == holder.record && t.field == holder.field));
+            fanout.records.retain(|t| t.attach != attached.id);
         }
     }
 
-    /// Whether `holder` still carries attachment `id`.
-    fn is_attached(&self, holder: &Holder, id: u64) -> bool {
-        self.holders.lock().get(holder).is_some_and(|a| a.id == id)
+    /// Whether `held` still carries attachment `id`.
+    fn is_attached(&self, held: &HeldLink, id: u64) -> bool {
+        self.holders.lock().get(held).is_some_and(|a| a.id == id)
     }
 
     /// The rest of an INP attach once its channel is open: the link's scan
@@ -476,13 +501,14 @@ impl PvaLinkResolver {
     /// monitor task's `on_event`.
     async fn finish_inp_attach(
         &self,
-        holder: &Holder,
+        held: &HeldLink,
         cfg: &PvaLinkConfig,
         id: u64,
         link: &Arc<PvaLink>,
     ) {
         self.bind_scan_pass(MonitorKey::from_config(cfg), link);
-        if holder.scans_on_update(cfg) && link.is_connected() && self.is_attached(holder, id) {
+        let holder = &held.holder;
+        if holder.scans_on_update(cfg) && link.is_connected() && self.is_attached(held, id) {
             self.scan_attached_record(&holder.record, cfg.scan_on_passive);
         }
     }
@@ -490,12 +516,12 @@ impl PvaLinkResolver {
     /// The open [`LinkSet::open_link`] stages for attachment `id`, on the
     /// reactor: the channel, and for an INP link the rest of
     /// [`Self::finish_inp_attach`].
-    async fn open_attached(&self, holder: Holder, cfg: LinkCfg, id: u64) {
+    async fn open_attached(&self, held: HeldLink, cfg: LinkCfg, id: u64) {
         let Ok(link) = self.opener.open(&cfg).await else {
             return;
         };
         if cfg.direction == LinkDirection::Inp {
-            self.finish_inp_attach(&holder, &cfg, id, &link).await;
+            self.finish_inp_attach(&held, &cfg, id, &link).await;
         }
     }
 
@@ -570,7 +596,7 @@ impl PvaLinkResolver {
     pub async fn open_out_link(
         &self,
         link_string: &str,
-        holder: Option<LinkHolder<'_>>,
+        holder: Option<(LinkHolder<'_>, LinkRef<'_>)>,
     ) -> PvaLinkResult<Arc<PvaLink>> {
         let cfg = PvaLinkConfig::parse(link_string, LinkDirection::Out)?;
         // key by full link string (same rationale as open_link_inner).
@@ -594,7 +620,7 @@ impl PvaLinkResolver {
         &self,
         pv: &str,
         options: &[(String, JlinkValue)],
-        holder: Option<LinkHolder<'_>>,
+        holder: Option<(LinkHolder<'_>, LinkRef<'_>)>,
     ) -> PvaLinkResult<Arc<PvaLink>> {
         let cfg = PvaLinkConfig::from_jlink_options(pv, options, LinkDirection::Out)?;
         let options_key = pvajson_identity_key(pv, options);
@@ -610,7 +636,7 @@ impl PvaLinkResolver {
         &self,
         cfg: PvaLinkConfig,
         options_key: String,
-        holder: Option<LinkHolder<'_>>,
+        holder: Option<(LinkHolder<'_>, LinkRef<'_>)>,
     ) -> PvaLinkResult<Arc<PvaLink>> {
         // `local`-admission gate before any registration or open, so a
         // rejected `local=true` OUT link leaves no stale option entry and
@@ -620,8 +646,9 @@ impl PvaLinkResolver {
         self.opener.check_local_admission(&cfg)?;
         // Back-index the owning record for `dbpvar`'s record-name glob
         // filter (pvxs `pvaLinkChannel::links`).
-        if let Some(holder) = holder.map(Holder::from) {
-            self.attach(&holder, &cfg);
+        if let Some((holder, link)) = holder {
+            let held = HeldLink::new(&holder.into(), link);
+            self.attach(&held, &cfg, link);
         }
         self.out_link_options
             .write()
@@ -797,6 +824,10 @@ pub async fn install_pvalink_resolver(db: &Arc<PvDatabase>) -> PvaLinkResolver {
         };
         for (field_name, _raw, parsed) in db.record_link_fields(&record_name) {
             let holder = LinkHolder::new(record_type, record_name.as_bytes(), &field_name);
+            let Some(external) = parsed.external() else {
+                continue;
+            };
+            let link = LinkRef::new(external.name, external.open);
             match &parsed {
                 // Convenience-URI / legacy-suffix form: the verbatim
                 // channel-name string may carry options in the
@@ -823,9 +854,13 @@ pub async fn install_pvalink_resolver(db: &Arc<PvDatabase>) -> PvaLinkResolver {
                 ParsedLink::Pva(s) => {
                     let link_str = format!("pva://{s}");
                     let opened = match holder_direction(holder.class()) {
-                        LinkDirection::Out => resolver.open_out_link(&link_str, Some(holder)).await,
+                        LinkDirection::Out => {
+                            resolver
+                                .open_out_link(&link_str, Some((holder, link)))
+                                .await
+                        }
                         LinkDirection::Inp => {
-                            resolver.open_link_for_record(&link_str, holder).await
+                            resolver.open_link_for_record(&link_str, holder, link).await
                         }
                     };
                     report_open_failure(record_name.as_bytes(), &field_name, &link_str, opened);
@@ -840,12 +875,12 @@ pub async fn install_pvalink_resolver(db: &Arc<PvDatabase>) -> PvaLinkResolver {
                     let opened = match holder_direction(holder.class()) {
                         LinkDirection::Out => {
                             resolver
-                                .open_json_out_link(&j.pv, &j.options, Some(holder))
+                                .open_json_out_link(&j.pv, &j.options, Some((holder, link)))
                                 .await
                         }
                         LinkDirection::Inp => {
                             resolver
-                                .open_json_link_for_record(&j.pv, &j.options, holder)
+                                .open_json_link_for_record(&j.pv, &j.options, holder, link)
                                 .await
                         }
                     };
@@ -1140,11 +1175,11 @@ impl LinkSet for PvaLinkResolver {
             );
             return LinkOpen::NoLset;
         }
-        let holder = Holder::from(holder);
-        if let Some(id) = self.attach(&holder, &cfg) {
+        let held = HeldLink::new(&Holder::from(holder), link);
+        if let Some(id) = self.attach(&held, &cfg, link) {
             let this = self.clone();
             self.reactor
-                .spawn(async move { this.open_attached(holder, cfg, id).await });
+                .spawn(async move { this.open_attached(held, cfg, id).await });
         }
         LinkOpen::Lset
     }
@@ -1211,7 +1246,7 @@ impl LinkSet for PvaLinkResolver {
             LinkDirection::Inp => self.inp_cfg_for(full),
             LinkDirection::Out => self.out_cfg_for(full),
         };
-        self.detach(&holder.into(), &cfg);
+        self.detach(&HeldLink::new(&holder.into(), link), &cfg);
     }
 
     /// C `dbCaAddLink`'s `CA_CONNECT` (`dbCa.c:393`): open the monitor so
@@ -2060,11 +2095,23 @@ fn scalar_to_epics(sv: &ScalarValue) -> EpicsValue {
 mod tests {
     use super::*;
 
-    /// A link named `name`; this lset keys its links by name.
+    /// The link named `name`: one per name, so an open and a remove of a
+    /// name are one link.
     fn lref(name: &[u8]) -> LinkRef<'_> {
-        static ANY: std::sync::LazyLock<epics_base_rs::server::record::OpenLatch> =
+        type Latches =
+            std::collections::HashMap<Vec<u8>, &'static epics_base_rs::server::record::OpenLatch>;
+        static LATCHES: std::sync::LazyLock<parking_lot::Mutex<Latches>> =
             std::sync::LazyLock::new(Default::default);
-        LinkRef::new(name, &ANY)
+        let latch = *LATCHES
+            .lock()
+            .entry(name.to_vec())
+            .or_insert_with(|| Box::leak(Box::default()));
+        LinkRef::new(name, latch)
+    }
+
+    /// A link of its own, for an open nothing removes.
+    fn new_link() -> LinkRef<'static> {
+        LinkRef::new(b"", Box::leak(Box::default()))
     }
 
     /// `record`'s `INP` as a link holder.
@@ -2442,7 +2489,7 @@ mod tests {
         // CP target: scans on every event.
         let mut fanout = ScanFanout::default();
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "DEST".into(),
             monorder: 0,
             atomic: false,
@@ -2492,7 +2539,7 @@ mod tests {
         // CP target: scans on every event.
         let mut fanout = ScanFanout::default();
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "DEST".into(),
             monorder: 0,
             atomic: false,
@@ -2548,7 +2595,7 @@ mod tests {
 
         let mut fanout = ScanFanout::default();
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "DEST".into(),
             monorder: 0,
             atomic: false,
@@ -2621,7 +2668,11 @@ mod tests {
         resolver.registry.insert_for_test(&cfg, Arc::new(link));
 
         resolver
-            .open_inp_cfg(cfg, "SRC".to_string(), Some(inp("DEST").into()))
+            .open_inp_cfg(
+                cfg,
+                "SRC".to_string(),
+                Some((inp("DEST").into(), new_link())),
+            )
             .await
             .unwrap();
 
@@ -2669,7 +2720,11 @@ mod tests {
         resolver.registry.insert_for_test(&cfg, Arc::new(link));
 
         resolver
-            .open_inp_cfg(cfg, "SRC".to_string(), Some(inp("DEST").into()))
+            .open_inp_cfg(
+                cfg,
+                "SRC".to_string(),
+                Some((inp("DEST").into(), new_link())),
+            )
             .await
             .unwrap();
 
@@ -2703,7 +2758,7 @@ mod tests {
 
         let mut fanout = ScanFanout::default();
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "DEST".into(),
             monorder: 0,
             atomic: false,
@@ -2765,7 +2820,7 @@ mod tests {
 
         let mut fanout = ScanFanout::default();
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "DEST".into(),
             monorder: 0,
             atomic: false,
@@ -2830,7 +2885,7 @@ mod tests {
         let mut fanout = ScanFanout::default();
         // CP: scans on every event, not passive-restricted.
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "CP_REC".into(),
             monorder: 0,
             atomic: false,
@@ -2838,7 +2893,7 @@ mod tests {
         });
         // CPP: passive-restricted; owner is Passive so it is eligible.
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "CPP_REC".into(),
             monorder: 1,
             atomic: false,
@@ -2907,7 +2962,7 @@ mod tests {
 
         let mut fanout = ScanFanout::default();
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "DEST".into(),
             monorder: 0,
             atomic: false,
@@ -2940,7 +2995,7 @@ mod tests {
         let resolver = PvaLinkResolver::new(crate::test_reactor());
         // proc=CP → scan_on_update; sevr=MS exercised together.
         let _ = resolver
-            .open_link_for_record("pva://SRC:PV?proc=CP&sevr=MS", inp("MY:REC"))
+            .open_link_for_record("pva://SRC:PV?proc=CP&sevr=MS", inp("MY:REC"), new_link())
             .await;
         // Scan target registered under the bare PV name.
         let targets = resolver.scan_targets.read();
@@ -2957,13 +3012,112 @@ mod tests {
         assert!(cfg.scan_on_update);
     }
 
+    /// A calc link's CP children are links of one field, each on its own
+    /// channel (`lnkCalc.c:449-466`): opening one leaves its sibling
+    /// scanning the record, and removing one leaves the other.
+    #[epics_base_rs::epics_test]
+    async fn a_calc_links_cp_children_keep_their_own_scan_targets() {
+        let resolver = PvaLinkResolver::new(crate::test_reactor());
+        let holder = LinkHolder::new("calcout", b"CO", "INPA");
+        for child in ["X?proc=CP", "Y?proc=CP"] {
+            let opened = LinkSet::open_link(&resolver, holder, lref(child.as_bytes()));
+            assert_eq!(opened, LinkOpen::Lset);
+        }
+        let scans = |pv| {
+            let targets = resolver.scan_targets.read();
+            targets.get(&mk(pv)).map_or(0, |f| f.records.len())
+        };
+        assert_eq!((scans("X"), scans("Y")), (1, 1));
+        LinkSet::remove_link(&resolver, holder, lref(b"Y?proc=CP"));
+        assert_eq!((scans("X"), scans("Y")), (1, 0));
+    }
+
+    /// Two CP children of one calc link with the same text are two links,
+    /// as pvxs has a `pvaLink` for each: each scans the record, and removing
+    /// one leaves the other's.
+    #[epics_base_rs::epics_test]
+    async fn a_calc_links_children_of_one_text_are_two_links() {
+        let resolver = PvaLinkResolver::new(crate::test_reactor());
+        let holder = LinkHolder::new("calcout", b"CO", "INPA");
+        let latches: [epics_base_rs::server::record::OpenLatch; 2] = Default::default();
+        let child = |i: usize| LinkRef::new(b"X?proc=CP", &latches[i]);
+        for i in 0..2 {
+            assert_eq!(
+                LinkSet::open_link(&resolver, holder, child(i)),
+                LinkOpen::Lset
+            );
+        }
+        let scans = || {
+            let targets = resolver.scan_targets.read();
+            targets.get(&mk("X")).map_or(0, |f| f.records.len())
+        };
+        assert_eq!(scans(), 2);
+        LinkSet::remove_link(&resolver, holder, child(0));
+        assert_eq!(scans(), 1);
+        LinkSet::remove_link(&resolver, holder, child(1));
+        assert_eq!(scans(), 0);
+    }
+
+    /// The resolver, opening each link again as soon as it is removed: an
+    /// open that was in flight across its removal.
+    struct ReopensOnRemove(PvaLinkResolver);
+
+    #[epics_base_rs::async_trait]
+    impl LinkSet for ReopensOnRemove {
+        fn is_connected(&self, link: LinkRef<'_>) -> bool {
+            self.0.is_connected(link)
+        }
+        async fn get_value(&self, link: LinkRef<'_>) -> Option<EpicsValue> {
+            self.0.get_value(link).await
+        }
+        fn open_link(&self, holder: LinkHolder<'_>, link: LinkRef<'_>) -> LinkOpen {
+            LinkSet::open_link(&self.0, holder, link)
+        }
+        fn remove_link(&self, holder: LinkHolder<'_>, link: LinkRef<'_>) {
+            LinkSet::remove_link(&self.0, holder, link);
+            LinkSet::open_link(&self.0, holder, link);
+        }
+    }
+
+    /// An open of a link the database has removed attaches nothing, as
+    /// `LinkRef::is_removed` requires of an lset keeping state per link.
+    #[epics_base_rs::epics_test]
+    async fn a_removed_link_takes_no_late_attach() {
+        let resolver = PvaLinkResolver::new(crate::test_reactor());
+        let lset = Arc::new(ReopensOnRemove(resolver.clone()));
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .register_link_type("pva", move |db| async move {
+                db.register_link_set("pva", lset).await;
+                Vec::new()
+            })
+            .db_string(
+                r#"record(ai, "R") { field(INP, {pva:{pv:"X", proc:"CP"}}) }"#,
+                &std::collections::HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.ioc_init().await;
+        let scans = || {
+            let targets = resolver.scan_targets.read();
+            targets.get(&mk("X")).map_or(0, |f| f.records.len())
+        };
+        assert_eq!(scans(), 1);
+        db.put_pv_no_process("R.INP", EpicsValue::String("".into()))
+            .await
+            .unwrap();
+        assert_eq!(scans(), 0);
+        assert!(resolver.holders.lock().is_empty());
+    }
+
     /// B3: a non-CP link (`proc=NPP`) opened with a record does NOT
     /// register a scan target — only CP/CPP fan out.
     #[tokio::test]
     async fn b3_non_cp_link_registers_no_scan_target() {
         let resolver = PvaLinkResolver::new(crate::test_reactor());
         let _ = resolver
-            .open_link_for_record("pva://OTHER:PV?proc=NPP", inp("REC2"))
+            .open_link_for_record("pva://OTHER:PV?proc=NPP", inp("REC2"), new_link())
             .await;
         assert!(resolver.scan_targets.read().get(&mk("OTHER:PV")).is_none());
     }
@@ -3090,14 +3244,14 @@ mod tests {
         let mut fanout = ScanFanout::default();
         // Non-atomic, monorder 1 / -1.
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "C".into(),
             monorder: 1,
             atomic: false,
             passive_only: false,
         });
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "D".into(),
             monorder: -1,
             atomic: false,
@@ -3105,14 +3259,14 @@ mod tests {
         });
         // Atomic, monorder 5 / 0.
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "A".into(),
             monorder: 5,
             atomic: true,
             passive_only: false,
         });
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "B".into(),
             monorder: 0,
             atomic: true,
@@ -3153,7 +3307,7 @@ mod tests {
         .unwrap();
         let mut fanout = ScanFanout::default();
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "DEST".into(),
             monorder: 0,
             atomic: true, // but atomic → scans anyway
@@ -3518,7 +3672,7 @@ mod tests {
         // loaded record carrying this PvaJson link.
         let resolver = PvaLinkResolver::new(crate::test_reactor());
         let _ = resolver
-            .open_json_link_for_record(&j.pv, &j.options, inp("MY:RECORD"))
+            .open_json_link_for_record(&j.pv, &j.options, inp("MY:RECORD"), new_link())
             .await;
 
         // options are registered under the per-link IDENTITY KEY — the
@@ -3596,7 +3750,7 @@ mod tests {
         // for a suffix link exactly as it does for a query-bearing one.
         let resolver = PvaLinkResolver::new(crate::test_reactor());
         let _ = resolver
-            .open_link_for_record(&format!("pva://{stored}"), inp("MY:RECORD"))
+            .open_link_for_record(&format!("pva://{stored}"), inp("MY:RECORD"), new_link())
             .await;
 
         // inp_cfg_for keyed by the full suffix string returns the parsed
@@ -3647,11 +3801,15 @@ mod tests {
 
         // Link A: read sub-field "alarm.severity", CPP (scan on passive).
         let link_a = "pva://TARGET:PV?field=alarm.severity&proc=CPP";
-        let _ = resolver.open_link_for_record(link_a, inp("RECORD:A")).await;
+        let _ = resolver
+            .open_link_for_record(link_a, inp("RECORD:A"), new_link())
+            .await;
 
         // Link B: read sub-field "value", CP (always scan).
         let link_b = "pva://TARGET:PV?field=value&proc=CP";
-        let _ = resolver.open_link_for_record(link_b, inp("RECORD:B")).await;
+        let _ = resolver
+            .open_link_for_record(link_b, inp("RECORD:B"), new_link())
+            .await;
 
         // Each link must have its own config — no cross-contamination.
         let cfg_a = resolver.inp_cfg_for("TARGET:PV?field=alarm.severity&proc=CPP");
@@ -3737,10 +3895,10 @@ mod tests {
             ("proc".to_string(), JlinkValue::Str("CP".to_string())),
         ];
         let _ = resolver
-            .open_json_link_for_record("TARGET:PV", &opts_a, inp("RECORD:A"))
+            .open_json_link_for_record("TARGET:PV", &opts_a, inp("RECORD:A"), new_link())
             .await;
         let _ = resolver
-            .open_json_link_for_record("TARGET:PV", &opts_b, inp("RECORD:B"))
+            .open_json_link_for_record("TARGET:PV", &opts_b, inp("RECORD:B"), new_link())
             .await;
 
         // Each link resolves its own config by its identity key — the same
@@ -3810,10 +3968,10 @@ mod tests {
             ("Q".to_string(), JlinkValue::Int(64)),
         ];
         let _ = resolver
-            .open_json_link_for_record("VAR:PV", &opts_q1, inp("REC:Q1"))
+            .open_json_link_for_record("VAR:PV", &opts_q1, inp("REC:Q1"), new_link())
             .await;
         let _ = resolver
-            .open_json_link_for_record("VAR:PV", &opts_q64, inp("REC:Q64"))
+            .open_json_link_for_record("VAR:PV", &opts_q64, inp("REC:Q64"), new_link())
             .await;
 
         let targets = resolver.scan_targets.read();
@@ -3860,10 +4018,10 @@ mod tests {
         let opts_b: Vec<(String, JlinkValue)> =
             vec![("field".to_string(), JlinkValue::Str("c.d".to_string()))];
         let _ = resolver
-            .open_json_out_link("OUT:PV", &opts_a, Some(out(b"WRITER:A")))
+            .open_json_out_link("OUT:PV", &opts_a, Some((out(b"WRITER:A"), new_link())))
             .await;
         let _ = resolver
-            .open_json_out_link("OUT:PV", &opts_b, Some(out(b"WRITER:B")))
+            .open_json_out_link("OUT:PV", &opts_b, Some((out(b"WRITER:B"), new_link())))
             .await;
 
         let key_a = pvajson_identity_key("OUT:PV", &opts_a);
@@ -3890,10 +4048,10 @@ mod tests {
 
         // Same PV, CP scan, but different queue depths → two variants.
         let _ = resolver
-            .open_link_for_record("pva://VAR:PV?proc=CP&Q=1", inp("REC:Q1"))
+            .open_link_for_record("pva://VAR:PV?proc=CP&Q=1", inp("REC:Q1"), new_link())
             .await;
         let _ = resolver
-            .open_link_for_record("pva://VAR:PV?proc=CP&Q=64", inp("REC:Q64"))
+            .open_link_for_record("pva://VAR:PV?proc=CP&Q=64", inp("REC:Q64"), new_link())
             .await;
 
         {
@@ -3959,10 +4117,14 @@ mod tests {
         // Default variant (no query options) and a pipelined Q=1 variant
         // of the SAME PV, both CP so each registers a scan target.
         let _ = resolver
-            .open_link_for_record("pva://PIPE:PV?proc=CP", inp("REC:DEF"))
+            .open_link_for_record("pva://PIPE:PV?proc=CP", inp("REC:DEF"), new_link())
             .await;
         let _ = resolver
-            .open_link_for_record("pva://PIPE:PV?proc=CP&Q=1&pipeline=true", inp("REC:PIPE"))
+            .open_link_for_record(
+                "pva://PIPE:PV?proc=CP&Q=1&pipeline=true",
+                inp("REC:PIPE"),
+                new_link(),
+            )
             .await;
 
         let default_q = PvaLinkConfig::defaults_for("", LinkDirection::Inp).queue_size;
@@ -4091,14 +4253,14 @@ mod tests {
         // Atomic group: A (monorder 0) then B (monorder 1).
         let mut fanout = ScanFanout::default();
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "AT:A".into(),
             monorder: 0,
             atomic: true,
             passive_only: false,
         });
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "AT:B".into(),
             monorder: 1,
             atomic: true,

@@ -2316,43 +2316,46 @@ impl PvDatabase {
         // this is the only place that would otherwise hold an instance lock
         // across it.
         for (entry, stored) in out.iter_mut().zip(stored) {
-            entry.2 = self.db_init_link_locality(std::mem::replace(
-                &mut entry.2,
-                crate::server::record::ParsedLink::None,
-            ));
-            let held = stored.and_then(|link| self.held_view(link));
-            // A held external link stays external, as C decides locality
-            // once (`dbLink.c:96-100`); a removed one replaces only an
-            // external view, since a removed local link keeps its parse here
-            // for the lock-set walk.
-            if let Some(held) = held
-                && (held.external().is_some() || entry.2.external().is_some())
-            {
-                entry.2 = held;
-            }
+            use crate::server::record::ParsedLink;
+            let fresh = std::mem::replace(&mut entry.2, ParsedLink::None);
+            entry.2 = match stored {
+                // A removed local link keeps its parse here for the lock-set
+                // walk.
+                Some(removed @ ParsedLink::Removed(_)) => {
+                    let next = self.db_init_link_locality(fresh);
+                    if next.external().is_some() {
+                        removed
+                    } else {
+                        next
+                    }
+                }
+                // The stored parse is the `caLink`: a copy of its text would
+                // be another link to its lset.
+                Some(stored)
+                    if stored == fresh
+                        || stored.external().is_some()
+                        || matches!(stored, ParsedLink::Calc(_)) =>
+                {
+                    self.held_view(stored)
+                }
+                _ => self.db_init_link_locality(fresh),
+            };
         }
         out
     }
 
-    /// `link` as [`Self::record_link_fields`] reports a held link: a CA or
-    /// PVA link and a removed one as stored, a DB link whose target is not
-    /// here as the CA view it is serviced through ([`Self::external_view`]);
-    /// `None` for any other.
+    /// `link` as [`Self::record_link_fields`] reports a stored link: a DB
+    /// link [`Self::relink`] makes CA as the view of its own latch, any
+    /// other as stored.
     fn held_view(
         &self,
         link: crate::server::record::ParsedLink,
-    ) -> Option<crate::server::record::ParsedLink> {
+    ) -> crate::server::record::ParsedLink {
         use crate::server::record::ParsedLink;
-        let held = match &link {
-            ParsedLink::Db(db) => {
-                return self
-                    .external_view(&link)
-                    .map(|_| ParsedLink::Ca(db.ca_view()));
-            }
-            ParsedLink::Removed(_) => true,
-            other => other.external().is_some(),
-        };
-        held.then_some(link)
+        match &link {
+            ParsedLink::Db(db) if self.db_link_is_external(db) => ParsedLink::Ca(db.ca_view()),
+            _ => link,
+        }
     }
 
     /// Resolve an external PV name through the one lset the link is

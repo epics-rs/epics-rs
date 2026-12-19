@@ -43,7 +43,7 @@ impl PvDatabase {
             // sseq reads every named link's `dbGetLinkDBFtype`
             // (sseqRecord.c:884, :941), so a CA link `special()` called
             // `Local PV` too; the calcs ask only an `Ext PV` one.
-            if !spec.rule.visits(parsed) || !typed && external & 1 << i == 0 {
+            if !spec.rule.visits(self, parsed) || !typed && external & 1 << i == 0 {
                 continue;
             }
             visited |= 1 << i;

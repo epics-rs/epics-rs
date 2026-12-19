@@ -1602,6 +1602,21 @@ mod tests {
         (server, client)
     }
 
+    /// Blocks until `fd` has bytes to read. Loopback TCP is delivered late on
+    /// Darwin, so a peer's byte need not be readable when its `write`
+    /// returns; a test whose wait does not block for it waits here first.
+    pub(super) fn wait_readable(fd: RawFd) {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = i32::try_from(fact_budget::FACT_BUDGET.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: `pfd` backs the pointer for the whole call.
+        let n = unsafe { libc::poll(&mut pfd, 1, ms) };
+        assert_eq!(n, 1, "fd {fd} never became readable");
+    }
+
     /// A socket by its inode as well as its fd number: once closed, the
     /// number goes to the process's next `socket` or `accept`, under `cargo
     /// test` often another test's.
@@ -2657,6 +2672,7 @@ mod tests {
         assert!(wait_broken(), "the next interrupt breaks the wait");
 
         client.write_all(b"x").expect("write");
+        wait_readable(server.as_raw_fd());
         assert!(matches!(inner.turn(&mut Turn::default()), Turned::Waited));
         parked_rx
             .try_recv()

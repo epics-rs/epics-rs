@@ -262,10 +262,11 @@ async fn a_later_client_probes_on_its_own_conn_tmo() {
     let first = CaClient::new().await.expect("CA client");
     first.shutdown().await;
     drop(first);
-    // SAFETY: the first client's tasks are aborted, and neither the mock nor
-    // the second client has started yet. The threads the first may leave
-    // running, taskwd's watchdog, a CAC-repeater that won its port and a
-    // CAC-cb still ending, read the environment only through std::env.
+    // SAFETY: neither the mock nor the second client has started. Every
+    // thread alive here, the first client's among them while its teardown
+    // ends, reads the environment only through std::env, and none resolves
+    // a name, which libc does by reading it: the search list is an IP
+    // literal and the first client opened no circuit.
     unsafe { own_process::set_in_own_process("EPICS_CA_CONN_TMO", "1") };
     let mock = Mock::start(ports);
     let client = CaClient::new().await.expect("CA client");

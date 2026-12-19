@@ -39,8 +39,9 @@ fn eca_of(err: &CaError) -> u32 {
     }
 }
 
-/// Host one `ai` record on a CA server bound to port 0, and return a client
-/// pinned to the port the server actually bound.
+/// Host one `ai` record on a CA server that searches on the held `port`,
+/// its TCP listener on port 0, and return a client, which the child's
+/// environment `rerun_holding_ports` named aims at `port`.
 async fn serve_one_ai(port: u16) -> (CaClient, tokio::task::JoinHandle<()>) {
     let server = CaServer::builder()
         .port(port)

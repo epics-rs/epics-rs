@@ -5881,9 +5881,7 @@ impl PvDatabase {
         link: &crate::server::record::ParsedLink,
     ) -> Option<(crate::types::WallTime, u64)> {
         match link {
-            crate::server::record::ParsedLink::Db(l) => {
-                self.record_time_stamp_tag(l.target().record.as_bytes(), l.external().open)
-            }
+            crate::server::record::ParsedLink::Db(l) => self.db_link_time_stamp_tag(l),
             crate::server::record::ParsedLink::Ca(_) => {
                 self.external_link_time(link.external()?).map(ext_time_pair)
             }
@@ -5962,19 +5960,17 @@ impl PvDatabase {
         }
     }
 
-    /// The locality half of [`Self::db_get_time_stamp_tag`], shared by every
-    /// link class that names a record: `dbInitLink` (`dbLink.c:115-128`)
-    /// makes a DB-style link naming a record this IOC does not hold a CA
-    /// link, so its timestamp comes from the CA lset's cached monitor and
-    /// carries no userTag. `open` is that CA link's: the one the record
-    /// holds, never a channel opened for the lookup. It is addressed by the
-    /// bare record, as C `TSEL_modified` cuts a `.TIME` TSEL's name.
-    fn record_time_stamp_tag(
+    /// The locality half of [`Self::db_get_time_stamp_tag`] for a DB link,
+    /// decided by its answer: `dbInitLink` (`dbLink.c:115-128`) makes a DB
+    /// link this IOC does not serve a CA link, so its timestamp comes from
+    /// the CA lset's cached monitor and carries no userTag. The latch is the
+    /// link's own, never a channel opened for the lookup. It is addressed by
+    /// the bare record, as C `TSEL_modified` cuts a `.TIME` TSEL's name.
+    fn db_link_time_stamp_tag(
         &self,
-        record: &[u8],
-        open: &crate::server::record::OpenLatch,
+        db: &crate::server::record::DbLink,
     ) -> Option<(crate::types::WallTime, u64)> {
-        match self.link_target(record) {
+        match self.db_link_target(db) {
             super::links::LinkTarget::Local(src) => {
                 let g = src.read();
                 Some((g.common.time, g.common.utag))
@@ -5983,8 +5979,8 @@ impl PvDatabase {
             super::links::LinkTarget::External => self
                 .external_link_time(crate::server::record::ExternalRef {
                     lset: crate::server::record::LinkSetTarget::Ca,
-                    name: record,
-                    open,
+                    name: db.target().record.as_bytes(),
+                    open: db.external().open,
                 })
                 .map(ext_time_pair),
         }

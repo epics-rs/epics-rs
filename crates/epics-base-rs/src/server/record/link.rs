@@ -1535,8 +1535,9 @@ pub(crate) enum DbLinkAnswer {
         /// As [`ResolvedTarget::chain`](super::record_instance::ResolvedTarget::chain).
         chain: Option<std::sync::Arc<FilterChain>>,
     },
-    /// Not served here: C `dbInitLink` hands it to `dbCaAddLink`
-    /// (`dbLink.c:118-128`), and so is settled like an address.
+    /// A CA link: no local record names the field, or its filter chain is
+    /// refused (`PvDatabase::db_link_is_external`). C `dbInitLink` hands it
+    /// to `dbCaAddLink` (`dbLink.c:118-128`); settled like an address.
     External,
 }
 
@@ -1966,6 +1967,20 @@ impl DbLink {
             lset: LinkSetTarget::Ca,
             name: &self.pvname,
             open: &self.open,
+        }
+    }
+
+    /// The CA link C's `dbInitLink` makes of this one in a field of `ftype`
+    /// when its target is not here (`dbLink.c:118-138`), over this link's
+    /// own latch, so it is the channel [`Self::external`] opened.
+    pub(crate) fn ca_view(&self, ftype: LinkFieldType) -> CaLink {
+        CaLink {
+            fwd: ca_forward_flag(ftype, &self.pvname),
+            open: self.open.clone(),
+            pv: self.pvname.clone(),
+            monitor_switch: self.monitor_switch,
+            policy: self.policy,
+            json: false,
         }
     }
 

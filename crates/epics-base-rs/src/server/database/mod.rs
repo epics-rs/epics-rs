@@ -2286,32 +2286,25 @@ impl PvDatabase {
         // The texts leave the hold before any is parsed. An external link
         // the record holds is reported as held: the parse is the `caLink`,
         // and a copy of the text would be another link to its lset.
-        let (texts, held) = {
+        let (texts, stored) = {
             let inst = rec.read();
             let texts = Self::link_field_texts(&inst);
-            let held: Vec<_> = texts
+            let stored: Vec<_> = texts
                 .iter()
-                .map(|(field, _, _)| {
-                    inst.stored_link(field)
-                        .filter(|l| {
-                            l.external().is_some()
-                                || matches!(l, crate::server::record::ParsedLink::Removed(_))
-                        })
-                        .cloned()
-                })
+                .map(|(field, _, _)| inst.stored_link(field).cloned())
                 .collect();
-            (texts, held)
+            (texts, stored)
         };
         let (mut out, ftypes): (
             Vec<(String, PvString, crate::server::record::ParsedLink)>,
             Vec<_>,
         ) = texts
             .into_iter()
-            .zip(held)
+            .zip(stored)
             .filter(|((_, raw, _), _)| !raw.is_empty())
-            .map(|((field, raw, ftype), held)| {
+            .map(|((field, raw, ftype), stored)| {
                 let parsed = crate::server::record::parse_link_field(&raw, ftype);
-                ((field, raw, parsed), (ftype, held))
+                ((field, raw, parsed), (ftype, stored))
             })
             .filter(|((_, _, parsed), _)| {
                 !matches!(parsed, crate::server::record::ParsedLink::None)
@@ -2322,11 +2315,12 @@ impl PvDatabase {
         // guard: the locality query reads the database's record map, and
         // this is the only place that would otherwise hold an instance lock
         // across it.
-        for (entry, (ftype, held)) in out.iter_mut().zip(ftypes) {
+        for (entry, (ftype, stored)) in out.iter_mut().zip(ftypes) {
             entry.2 = self.db_init_link_locality(
                 std::mem::replace(&mut entry.2, crate::server::record::ParsedLink::None),
                 ftype,
             );
+            let held = stored.and_then(|link| self.held_view(link, ftype));
             // A held external link stays external, as C decides locality
             // once (`dbLink.c:96-100`); a removed one replaces only an
             // external view, since a removed local link keeps its parse here
@@ -2338,6 +2332,28 @@ impl PvDatabase {
             }
         }
         out
+    }
+
+    /// `link`, stored in a field of `ftype`, as [`Self::record_link_fields`]
+    /// reports a held link: a CA or PVA link and a removed one as stored, a
+    /// DB link whose target is not here as the CA view it is serviced
+    /// through ([`Self::external_view`]); `None` for any other.
+    fn held_view(
+        &self,
+        link: crate::server::record::ParsedLink,
+        ftype: crate::server::record::LinkFieldType,
+    ) -> Option<crate::server::record::ParsedLink> {
+        use crate::server::record::ParsedLink;
+        let held = match &link {
+            ParsedLink::Db(db) => {
+                return self
+                    .external_view(&link)
+                    .map(|_| ParsedLink::Ca(db.ca_view(ftype)));
+            }
+            ParsedLink::Removed(_) => true,
+            other => other.external().is_some(),
+        };
+        held.then_some(link)
     }
 
     /// Resolve an external PV name through the one lset the link is
@@ -4181,15 +4197,19 @@ impl PvDatabase {
     }
 
     /// C `dbDbInitLink`'s `dbChannelCreate` succeeding (`dbDbLink.c:94`): a
-    /// local record that names `field`. Otherwise `dbInitLink` falls through
-    /// to CA (`dbLink.c:128`), `SRC.desc` and `SRC.NOSUCH` alike. Registry
-    /// facts only, as the holder may be held while this is asked.
-    pub(crate) fn has_db_link_target(&self, record: &[u8], field: &str) -> bool {
-        if self.simple_pv_named(record) {
-            return true;
-        }
-        self.record_or_alias(record)
-            .is_some_and(|rec| self.names_field(&rec, field))
+    /// local record that names the link's field, or a simple PV that serves
+    /// its name, the full `REC.FLD` one shadowing included. Otherwise
+    /// `dbInitLink` falls through to CA (`dbLink.c:128`), `SRC.desc` and
+    /// `SRC.NOSUCH` alike. Registry facts only, as the holder may be held
+    /// while this is asked.
+    pub(crate) fn has_db_link_target(&self, db: &crate::server::record::DbLink) -> bool {
+        let target = db.target();
+        let record = target.record.as_bytes();
+        self.simple_pv_named(record)
+            || self.simple_pv_named(&links::local_name(record, &target.field))
+            || self
+                .record_or_alias(record)
+                .is_some_and(|rec| self.names_field(&rec, db.field_as_written()))
     }
 
     /// `dbChannelCreate`'s field half for `rec`: `pvNameLookup` finds `field`

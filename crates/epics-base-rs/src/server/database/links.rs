@@ -1318,6 +1318,9 @@ impl PvDatabase {
         db: &crate::server::record::DbLink,
     ) -> crate::server::record::DbLinkAnswer {
         use crate::server::record::DbLinkAnswer;
+        if self.db_link_is_external(db) {
+            return DbLinkAnswer::External;
+        }
         // The one parse of the link's filters: every read through this
         // answer runs it, and it settles the count and the type they leave.
         let chain = db
@@ -1347,11 +1350,7 @@ impl PvDatabase {
             };
         }
         let Some((name, rec)) = self.lookup_record(&db.target().record) else {
-            return if self.has_name_no_resolve(&db.target().record) {
-                DbLinkAnswer::Absent { chain }
-            } else {
-                DbLinkAnswer::External
-            };
+            return DbLinkAnswer::Absent { chain };
         };
         if !self.names_field(&rec, db.field_as_written()) {
             return DbLinkAnswer::Absent { chain };
@@ -1413,14 +1412,16 @@ impl PvDatabase {
     }
 
     /// [`Self::link_target`] for a DB link, through its cached answer.
-    fn db_link_target(&self, db: &crate::server::record::DbLink) -> LinkTarget {
+    pub(super) fn db_link_target(&self, db: &crate::server::record::DbLink) -> LinkTarget {
         use crate::server::record::DbLinkAnswer;
         match self.db_link_answer(db) {
             DbLinkAnswer::Local(at) => LinkTarget::Local(at.rec),
             DbLinkAnswer::External => LinkTarget::External,
-            DbLinkAnswer::Shadowed { .. } | DbLinkAnswer::Absent { .. } => {
-                self.link_target(&db.target().record)
-            }
+            DbLinkAnswer::Shadowed { field, .. } => field
+                .map_or(LinkTarget::LocalNotRecord, |field| {
+                    LinkTarget::Local(field.rec)
+                }),
+            DbLinkAnswer::Absent { .. } => self.link_target(&db.target().record),
         }
     }
 
@@ -1636,7 +1637,7 @@ impl PvDatabase {
         read_as: crate::server::record::LinkReadAs,
     ) -> crate::server::record::InitRead {
         use crate::server::recgbl::simm::LinkFetch;
-        use crate::server::record::{InitGetFailure, InitRead, ParsedLink};
+        use crate::server::record::{InitGetFailure, InitRead};
         let failed = |failure| InitRead {
             fetch: LinkFetch::Failed,
             inherit: None,
@@ -1644,18 +1645,11 @@ impl PvDatabase {
         };
         match link {
             _ if crate::server::recgbl::simm::has_no_lset(link) => failed(InitGetFailure::NoLset),
-            ParsedLink::Ca(_) | ParsedLink::Pva(_) | ParsedLink::PvaJson(_) => {
-                failed(if self.get_failure_disconn(link) {
-                    InitGetFailure::Disconn
-                } else {
-                    InitGetFailure::LinkAlarm
-                })
-            }
-            ParsedLink::Db(db)
-                if matches!(self.link_target(&db.target().record), LinkTarget::External) =>
-            {
-                failed(InitGetFailure::LinkAlarm)
-            }
+            _ if self.external_view(link).is_some() => failed(if self.get_failure_disconn(link) {
+                InitGetFailure::Disconn
+            } else {
+                InitGetFailure::LinkAlarm
+            }),
             _ => {
                 // A PP source processes as C `dbDbGetValue`'s `dbScanPassive`
                 // does from `init_record`, holding the reader's PACT.
@@ -2062,7 +2056,7 @@ impl PvDatabase {
         // until that monitor's first event (`dbCa.c:436-454`). An lset with
         // no such monitor leaves the index digits.
         if let EpicsValue::Enum(_) = value
-            && let Some(external) = link.external()
+            && let Some(external) = self.external_view(link)
         {
             match self.external_enum_string(external) {
                 super::EnumString::Got(s) => return Some(s),
@@ -2577,7 +2571,7 @@ impl PvDatabase {
     /// of the lset `link` names by scheme. A bare name (a CA link) is
     /// `dbCa`'s, which raises nothing.
     pub(crate) fn get_failure_disconn(&self, link: &crate::server::record::ParsedLink) -> bool {
-        let Some(external) = link.external() else {
+        let Some(external) = self.external_view(link) else {
             return false;
         };
         let (scheme, lref) = Self::external_link_ref(external);
@@ -2587,10 +2581,25 @@ impl PvDatabase {
         .is_some()
     }
 
+    /// The external link servicing `link`: a DB link's CA view while its
+    /// target is not here (`dbLink.c:118-130`); none once its lset is gone.
+    pub(crate) fn external_view<'a>(
+        &self,
+        link: &'a crate::server::record::ParsedLink,
+    ) -> Option<crate::server::record::ExternalRef<'a>> {
+        use crate::server::record::{DbLinkAnswer, ParsedLink};
+        match link {
+            ParsedLink::Db(db) => {
+                matches!(self.db_link_answer(db), DbLinkAnswer::External).then(|| db.external())
+            }
+            other => other.external(),
+        }
+    }
+
     /// C `dbIsLinkConnected`: only an external link can be down, and its
     /// lset says whether it is.
     pub(crate) fn link_connected(&self, link: &crate::server::record::ParsedLink) -> bool {
-        let Some(external) = link.external() else {
+        let Some(external) = self.external_view(link) else {
             return true;
         };
         let (target, lref) = Self::external_link_ref(external);
@@ -2606,7 +2615,7 @@ impl PvDatabase {
         &self,
         link: &crate::server::record::ParsedLink,
     ) -> Option<DbFieldType> {
-        self.external_link_shape(link.external()?)?
+        self.external_link_shape(self.external_view(link)?)?
             .dbf_type
             .map(link_dbf_to_field_type)
     }
@@ -2749,9 +2758,10 @@ impl PvDatabase {
     /// [`ParsedLink::Removed`](crate::server::record::ParsedLink::Removed)
     /// the record keeps), its dsxt device is closed, and a record either
     /// touched is left PACT, so nothing processes it again. A DB link whose
-    /// CA view was opened is such a CA link, and an `isolated` build's DB
-    /// links are removed too (`iocInit.c:680`); the lock sets are not split,
-    /// as C's `dbDbRemoveLink` splits them (`dbDbLink.c:141`).
+    /// target is not here, or whose CA view was opened, is such a CA link,
+    /// and an `isolated` build's DB links are removed too (`iocInit.c:680`);
+    /// the lock sets are not split, as C's `dbDbRemoveLink` splits them
+    /// (`dbDbLink.c:141`).
     pub(crate) fn close_links(&self, isolated: bool) {
         use crate::server::record::{DbLinkType, ParsedLink};
         let cells: Vec<Arc<super::RecordCell>> =
@@ -2770,7 +2780,11 @@ impl PvDatabase {
                     continue;
                 };
                 let closes = match &*link {
-                    ParsedLink::Db(db) => isolated || db.external().open.is_set(),
+                    ParsedLink::Db(db) => {
+                        isolated
+                            || db.external().open.is_set()
+                            || self.external_view(&link).is_some()
+                    }
                     link => matches!(
                         link.link_type_after_init(),
                         DbLinkType::CaLink | DbLinkType::JsonLink
@@ -4464,7 +4478,7 @@ impl PvDatabase {
                     DbLinkAnswer::External => return external(db.external(), LinkType::Ca),
                     DbLinkAnswer::Shadowed { field, .. } => match field {
                         Some(field) => (Some(field.rec), 1, field.final_field_type),
-                        None => (None, 1, None),
+                        None => return UNADDRESSED,
                     },
                     DbLinkAnswer::Absent { .. } => (None, 1, None),
                 };
@@ -4839,19 +4853,13 @@ impl PvDatabase {
         rec: InFrame<'_>,
         instance: &mut crate::server::record::RecordInstance,
     ) -> AsyncPutStatus {
-        use crate::server::record::{DbLinkAnswer, ParsedLink};
         let link = Arc::clone(instance.parsed_out.shared());
-        let external = match &*link {
-            ParsedLink::Ca(_) | ParsedLink::Pva(_) | ParsedLink::PvaJson(_) => link.external(),
-            ParsedLink::Db(db) if matches!(self.db_link_answer(db), DbLinkAnswer::External) => {
-                self.stage_external_link_open(db.external());
-                Some(db.external())
-            }
-            _ => None,
-        };
-        let Some(external) = external else {
+        let Some(external) = self.external_view(&link) else {
             return AsyncPutStatus::NoLset;
         };
+        if let crate::server::record::ParsedLink::Db(_) = &*link {
+            self.stage_external_link_open(external);
+        }
         let value = super::field_io::PutSrc::of_output_held(instance, true)
             .and_then(|src| self.external_put_value(external, src));
         let Some(value) = value else {
@@ -5852,9 +5860,7 @@ impl PvDatabase {
         let crate::server::record::ParsedLink::Db(db) = parsed else {
             return None;
         };
-        if self.has_db_link_target(db.target().record.as_bytes(), db.field_as_written())
-            && Self::db_link_filter_refusal(db).is_none()
-        {
+        if !self.db_link_is_external(db) {
             return None;
         }
         Some(crate::server::record::ParsedLink::Ca(
@@ -5870,6 +5876,16 @@ impl PvDatabase {
                 json: false,
             },
         ))
+    }
+
+    /// Whether `db` is the CA link C's `dbInitLink` makes of a DB link whose
+    /// `dbDbInitLink` fails (`dbLink.c:118-128`): no local name serves it
+    /// ([`Self::has_db_link_target`]), or `dbChannelCreate` refuses its
+    /// filter chain (`dbDbLink.c:89-102`).
+    /// [`DbLinkAnswer::External`](crate::server::record::DbLinkAnswer::External)
+    /// is exactly this.
+    pub(crate) fn db_link_is_external(&self, db: &crate::server::record::DbLink) -> bool {
+        !self.has_db_link_target(db) || Self::db_link_filter_refusal(db).is_some()
     }
 
     /// Why `dbDbInitLink`/`dbDbAddLink`'s `dbChannelCreate` refuses a local
@@ -6060,7 +6076,7 @@ impl PvDatabase {
                 // `dbDbInitLink`'s `dbChannelCreate` line; a put printed its
                 // own in `dbPutFieldLink`, which `dbAddLink` reuses.
                 if let ParsedLink::Db(db) = &parsed
-                    && self.has_db_link_target(db.target().record.as_bytes(), db.field_as_written())
+                    && self.has_db_link_target(db)
                     && let Some(refusal) = Self::db_link_filter_refusal(db)
                 {
                     refusal.report();
@@ -8536,6 +8552,117 @@ mod a_dropped_link_takes_no_late_open {
         );
     }
 
+    /// A `.TIME` TSEL to a simple PV that spells it is a DB link with no
+    /// record to take a stamp from, so no CA lset is asked; one to a name
+    /// nothing here serves is a CA link, stamped by its lset.
+    #[epics_macros_rs::epics_test]
+    async fn a_tsel_to_a_simple_pv_asks_no_ca_lset_for_its_stamp() {
+        struct Stamps;
+        #[async_trait::async_trait]
+        impl LinkSet for Stamps {
+            fn is_connected(&self, _: LinkRef<'_>) -> bool {
+                true
+            }
+            async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+                None
+            }
+            fn time_stamp(&self, _: LinkRef<'_>) -> Option<(i64, i32, u64)> {
+                Some((1_000_000_000, 0, 7))
+            }
+        }
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("SP:X.TIME", EpicsValue::Double(1.0))
+            .await
+            .unwrap();
+        db.register_link_set("ca", Arc::new(Stamps)).await;
+        db.ca_link_init();
+        crate::server::ioc_builder::IocBuilder::new()
+            .with_database(db.clone())
+            .db_string(
+                r#"record(ai, "R1") {field(TSEL, "SP:X.TIME")}
+                   record(ai, "R2") {field(TSEL, "OTHER.TIME")}"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        crate::server::ioc_app::init_links(&db).await;
+        db.process_cp_links_on_connect().await;
+        for rec in ["R1", "R2"] {
+            let _ = db.process_record(rec).await;
+        }
+        assert_eq!(db.get_pv("R1.UTAG").unwrap(), EpicsValue::UInt64(0));
+        assert_eq!(db.get_pv("R2.UTAG").unwrap(), EpicsValue::UInt64(7));
+    }
+
+    /// A simple PV spelling `REC.FLD` serves a DB link to that name with no
+    /// record `REC`, as it shadows a record's field: the link stays a DB
+    /// link, reads the PV and is a Local PV to calcout. A spelling no PV
+    /// serves is a CA link.
+    #[epics_macros_rs::epics_test]
+    async fn a_simple_pv_spelling_a_field_serves_a_db_link() {
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("SP:X.FOO", EpicsValue::Double(4.5))
+            .await
+            .unwrap();
+        crate::server::ioc_builder::IocBuilder::new()
+            .with_database(db.clone())
+            .db_string(
+                r#"record(calcout, "C") {field(CALC, "A")
+                    field(INPA, "SP:X.FOO") field(INPB, "SP:X.BAR")}"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.initialize_link_locality().await;
+        let rec = db.get_record("C").unwrap();
+        let stored = |field| rec.read().stored_link_shared(field).cloned().unwrap();
+        assert!(matches!(*stored("INPA"), ParsedLink::Db(_)));
+        assert!(matches!(*stored("INPB"), ParsedLink::Ca(_)));
+        let status = |field| db.get_pv(field).unwrap().to_f64().unwrap();
+        assert_eq!(status("C.INAV"), 2.0, "Local PV");
+        assert_eq!(status("C.INBV"), 0.0, "Ext PV NC");
+        let _ = db.process_record("C").await;
+        assert_eq!(status("C.A"), 4.5);
+    }
+
+    /// A DB link whose record does not have its field is a CA link, as
+    /// `dbDbInitLink`'s `dbChannelCreate` fails for it (`dbLink.c:118-128`),
+    /// serviced through its own latch: every report of it is one link.
+    #[epics_macros_rs::epics_test]
+    async fn a_db_link_to_a_missing_field_is_one_ca_link() {
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                r#"record(ai, "T") {} record(ai, "R") {field(INP, "T.NOSUCH")}"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        let serial = || {
+            let ParsedLink::Ca(view) = db
+                .record_link_fields("R")
+                .into_iter()
+                .find(|(f, _, _)| f == "INP")
+                .unwrap()
+                .2
+            else {
+                panic!("R.INP is not a CA link");
+            };
+            view.open.serial()
+        };
+        assert_eq!(serial(), serial());
+        let rec = db.get_record("R").unwrap();
+        let inst = rec.read();
+        let stored = inst.stored_link_shared("INP").unwrap();
+        assert!(db.external_view(stored).is_some());
+    }
+
     /// A network CA half that opens a link from its first put, as
     /// `CaLinkResolver::put_value_done` does, and records its removals.
     #[derive(Default)]
@@ -8596,9 +8723,11 @@ mod a_dropped_link_takes_no_late_open {
     }
 }
 
-/// Generated sequences of target adds and removals, processing and link
-/// puts, checked after every step against the rule that an lset holds a
-/// link only while a record holds it opened, and nothing after shutdown.
+/// Generated lifecycles of `R.INP`: target and simple-PV adds and removals,
+/// processing and link puts, then iocShutdown and the passes that may run
+/// after it. After every step an lset holds a link only while a record
+/// holds it opened, and `R.INP` is external exactly when a reference model
+/// says; after shutdown nothing is held.
 #[cfg(test)]
 mod an_lset_holds_only_live_links {
     use std::collections::{HashMap, HashSet};
@@ -8607,6 +8736,7 @@ mod an_lset_holds_only_live_links {
     use crate::server::database::{
         CaLinkInit, LinkHolder, LinkPutOp, LinkRef, LinkSerial, LinkSet, PvDatabase,
     };
+    use crate::server::record::ParsedLink;
     use crate::server::records::ai::AiRecord;
     use crate::server::records::bo::BoRecord;
     use crate::types::EpicsValue;
@@ -8651,6 +8781,10 @@ mod an_lset_holds_only_live_links {
         }
     }
 
+    /// A simple PV spelling a field of `SP:X`, a record nobody adds.
+    const SP: &str = "SP:X.FOO";
+    const TEXTS: [&str; 6] = ["T", "T.EGU", "T CP", "OTHER", SP, ""];
+
     #[derive(Clone, Copy, Debug)]
     enum Step {
         /// An `ai` named `T`, or a `bo`, which has no `EGU`.
@@ -8658,11 +8792,11 @@ mod an_lset_holds_only_live_links {
             ai: bool,
         },
         RemoveT,
+        AddSp,
+        RemoveSp,
         ProcessR,
         PutInp(&'static str),
     }
-
-    const TEXTS: [&str; 5] = ["T", "T.EGU", "T CP", "OTHER", ""];
 
     /// xorshift64: the sequences are the same on every run.
     fn steps(mut seed: u64, len: usize) -> Vec<Step> {
@@ -8673,18 +8807,56 @@ mod an_lset_holds_only_live_links {
             seed
         };
         (0..len)
-            .map(|_| match next() % 5 {
+            .map(|_| match next() % 6 {
                 0 => Step::AddT {
                     ai: next() % 2 == 0,
                 },
                 1 => Step::RemoveT,
-                2 => Step::ProcessR,
+                2 => Step::AddSp,
+                3 => Step::RemoveSp,
+                4 => Step::ProcessR,
                 _ => Step::PutInp(TEXTS[(next() % TEXTS.len() as u64) as usize]),
             })
             .collect()
     }
 
-    async fn apply(db: &PvDatabase, step: Step) {
+    /// What `R.INP` should be: its text, and whether the link last installed
+    /// from it is CA, as `dbInitLink` and `dbAddLink` make a DB link no local
+    /// name serves.
+    struct Model {
+        t: Option<bool>,
+        sp: bool,
+        text: &'static str,
+        made_ca: bool,
+    }
+
+    impl Model {
+        /// Whether a local name serves `text`'s DB link now; `None` for a
+        /// text that is not one.
+        fn local(&self, text: &str) -> Option<bool> {
+            Some(match text {
+                "T" => self.t.is_some(),
+                "T.EGU" => self.t == Some(true),
+                "OTHER" => false,
+                SP => self.sp,
+                _ => return None,
+            })
+        }
+
+        fn install(&mut self) {
+            self.made_ca = self.local(self.text) == Some(false);
+        }
+
+        /// Whether `R.INP` is serviced as an external link now.
+        fn external(&self) -> Option<bool> {
+            match self.text {
+                "T CP" => Some(true),
+                text => self.local(text).map(|local| self.made_ca || !local),
+            }
+        }
+    }
+
+    async fn apply(db: &PvDatabase, model: &mut Model, step: Step) {
         match step {
             Step::AddT { ai } => {
                 let record: Box<dyn crate::server::record::Record> = if ai {
@@ -8692,18 +8864,32 @@ mod an_lset_holds_only_live_links {
                 } else {
                     Box::new(BoRecord::new(0))
                 };
-                let _ = db.add_record("T", record).await;
+                if db.add_record("T", record).await.is_ok() {
+                    model.t = Some(ai);
+                }
             }
             Step::RemoveT => {
                 db.remove_record("T").await;
+                model.t = None;
+            }
+            Step::AddSp => {
+                if db.add_pv(SP, EpicsValue::Double(1.0)).await.is_ok() {
+                    model.sp = true;
+                }
+            }
+            Step::RemoveSp => {
+                db.remove_simple_pv(SP).await;
+                model.sp = false;
             }
             Step::ProcessR => {
                 let _ = db.process_record("R").await;
             }
             Step::PutInp(text) => {
-                let _ = db
-                    .put_pv_no_process("R.INP", EpicsValue::String(text.into()))
-                    .await;
+                let put = db.put_pv_no_process("R.INP", EpicsValue::String(text.into()));
+                if put.await.is_ok() {
+                    model.text = text;
+                    model.install();
+                }
             }
         }
         db.sync_external_link_puts().await;
@@ -8735,7 +8921,14 @@ mod an_lset_holds_only_live_links {
         held
     }
 
-    fn check(db: &PvDatabase, net: &Channels) -> Result<(), String> {
+    fn stored_inp(db: &PvDatabase) -> Option<Arc<ParsedLink>> {
+        db.get_record("R")?
+            .read()
+            .stored_link_shared("INP")
+            .cloned()
+    }
+
+    fn check(db: &PvDatabase, net: &Channels, model: &Model) -> Result<(), String> {
         let latches = held_latches(db);
         for serial in lset_held(db, net) {
             match latches.get(&serial) {
@@ -8744,7 +8937,8 @@ mod an_lset_holds_only_live_links {
             }
         }
         // What the iocInit and relink passes stage: the record's own latch.
-        for (field, _, parsed) in db.record_link_fields("R") {
+        let reported = db.record_link_fields("R");
+        for (field, _, parsed) in &reported {
             if let Some(external) = parsed.external()
                 && !latches.contains_key(&external.open.serial())
             {
@@ -8753,11 +8947,28 @@ mod an_lset_holds_only_live_links {
                 ));
             }
         }
+        if let Some(external) = model.external() {
+            let stored = stored_inp(db);
+            let now = stored
+                .as_deref()
+                .is_some_and(|l| db.external_view(l).is_some());
+            if now != external {
+                return Err(format!(
+                    "R.INP {:?} is external: {now}, the model says {external}",
+                    model.text
+                ));
+            }
+        }
         Ok(())
     }
 
     async fn run(steps: &[Step]) -> Result<(), String> {
-        let db = crate::server::ioc_builder::IocBuilder::new()
+        let db = Arc::new(PvDatabase::new());
+        let net = Arc::new(Channels::default());
+        db.register_link_set("ca", net.clone()).await;
+        db.ca_link_init();
+        crate::server::ioc_builder::IocBuilder::new()
+            .with_database(db.clone())
             .db_string(
                 r#"record(ai, "T") {} record(ai, "R") {field(INP, "T")}"#,
                 &HashMap::new(),
@@ -8765,21 +8976,30 @@ mod an_lset_holds_only_live_links {
             .unwrap()
             .build()
             .await
-            .unwrap()
-            .0;
-        db.ca_link_init();
-        let net = Arc::new(Channels::default());
-        db.register_link_set("ca", net.clone()).await;
-        db.initialize_link_locality().await;
-        db.setup_cp_links().await;
-        db.setup_external_link_opens().await;
+            .unwrap();
+        let mut model = Model {
+            t: Some(true),
+            sp: false,
+            text: "T",
+            made_ca: false,
+        };
+        model.install();
+        crate::server::ioc_app::init_links(&db).await;
         db.process_cp_links_on_connect().await;
-        check(&db, &net).map_err(|e| format!("at init: {e}"))?;
+        db.sync_external_link_puts().await;
+        db.ca_sync().await;
+        check(&db, &net, &model).map_err(|e| format!("at init: {e}"))?;
         for (i, step) in steps.iter().enumerate() {
-            apply(&db, *step).await;
-            check(&db, &net).map_err(|e| format!("after step {i} {step:?}: {e}"))?;
+            apply(&db, &mut model, *step).await;
+            check(&db, &net, &model).map_err(|e| format!("after step {i} {step:?}: {e}"))?;
         }
         db.close_links(false);
+        let _ = db.record_link_fields("R");
+        db.setup_cp_links().await;
+        db.setup_external_link_opens().await;
+        db.relink_cp_link(b"R", "INP");
+        db.sync_external_link_puts().await;
+        db.ca_sync().await;
         let left = lset_held(&db, &net);
         if !left.is_empty() {
             return Err(format!("after iocShutdown: {left:?} still held"));
@@ -8790,7 +9010,7 @@ mod an_lset_holds_only_live_links {
     #[epics_macros_rs::epics_test]
     async fn every_generated_sequence_leaves_no_link_behind() {
         let mut failed = Vec::new();
-        for seed in 1..=300u64 {
+        for seed in 1..=400u64 {
             let steps = steps(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), 8);
             if let Err(why) = run(&steps).await {
                 failed.push(format!("seed {seed} {steps:?}: {why}"));

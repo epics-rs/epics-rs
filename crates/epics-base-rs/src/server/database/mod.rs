@@ -2519,12 +2519,15 @@ impl PvDatabase {
             && filters::split_channel_name(body)
                 .json_suffix
                 .is_none_or(|json| filters::try_parse_filter_chain(&json).is_ok());
-        let staged = self.inner.link_puts.stage_open(
+        // Claimed before it is queued: a removal that finds it claimed tells
+        // the lset and retires the queue, one that wins first refuses it.
+        if !link.open.claim_open() {
+            return false;
+        }
+        self.inner.link_puts.stage_open(
             link_put_queue::Channel::new(scheme, body, link.open),
             || local_ca.then(|| self.inner.ca_run.register()).flatten(),
-        );
-        link.open.set();
-        staged
+        )
     }
 
     /// Number of external-link opens the work owner has completed —

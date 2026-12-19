@@ -2682,16 +2682,13 @@ impl PvDatabase {
         }
     }
 
-    /// `field`'s stored link ahead of a put that may replace it, when an lset
-    /// holds it: what [`Self::remove_put_link`] compares the put's result to.
+    /// `field`'s stored link ahead of a put that may replace it: what
+    /// [`Self::remove_put_link`] compares the put's result to.
     pub(crate) fn link_before_put(
         instance: &crate::server::record::RecordInstance,
         field: &str,
     ) -> Option<Arc<crate::server::record::ParsedLink>> {
-        instance
-            .stored_link_shared(field)
-            .filter(|link| link.external().is_some())
-            .cloned()
+        instance.stored_link_shared(field).cloned()
     }
 
     /// `dbPutFieldLink`'s `dbRemoveLink` (`dbAccess.c:1167`) → the lset's
@@ -2714,15 +2711,12 @@ impl PvDatabase {
         if !replaced && !instance.link_unadded(field) {
             return;
         }
-        let Some(external) = before.external() else {
-            return;
-        };
         let holder = super::LinkHolder::new(
             instance.record.record_type(),
             instance.name.as_bytes(),
             field,
         );
-        self.remove_external_link(holder, external);
+        before.externals(&mut |external| self.remove_external_link(holder, external));
     }
 
     /// C `dbRemoveLink`'s `removeLink` of an external link
@@ -2730,12 +2724,16 @@ impl PvDatabase {
     /// (`dbCa.c:403-417`). The link reads as removed before its lset hears
     /// of it, and the queue forgets it, so an open in flight leaves nothing
     /// behind: `dbCaTask` serves `CA_CLEAR_CHANNEL` first (`dbCa.c:1135`).
+    /// The lset hears of every link the database drops, opened or not: one
+    /// can hold a link it opened from a read or a put alone.
     fn remove_external_link(
         &self,
         holder: super::LinkHolder<'_>,
         link: crate::server::record::ExternalRef<'_>,
     ) {
-        link.open.remove();
+        if !link.open.remove() {
+            return;
+        }
         self.inner.link_puts.retire(link.open.serial());
         let (scheme, lref) = Self::external_link_ref(link);
         super::link_put_queue::find_lset(&self.inner, scheme, |lset| {
@@ -2750,11 +2748,12 @@ impl PvDatabase {
     /// ([`Self::remove_put_link`]'s lset call, then the
     /// [`ParsedLink::Removed`](crate::server::record::ParsedLink::Removed)
     /// the record keeps), its dsxt device is closed, and a record either
-    /// touched is left PACT, so nothing processes it again. An `isolated`
-    /// build's DB links are removed too (`iocInit.c:680`); the lock sets
-    /// are not split, as C's `dbDbRemoveLink` splits them (`dbDbLink.c:141`).
+    /// touched is left PACT, so nothing processes it again. A DB link whose
+    /// CA view was opened is such a CA link, and an `isolated` build's DB
+    /// links are removed too (`iocInit.c:680`); the lock sets are not split,
+    /// as C's `dbDbRemoveLink` splits them (`dbDbLink.c:141`).
     pub(crate) fn close_links(&self, isolated: bool) {
-        use crate::server::record::DbLinkType;
+        use crate::server::record::{DbLinkType, ParsedLink};
         let cells: Vec<Arc<super::RecordCell>> =
             self.inner.records.read().values().cloned().collect();
         for rec in cells {
@@ -2770,20 +2769,20 @@ impl PvDatabase {
                 let Some(link) = inst.stored_link_shared(&field).cloned() else {
                     continue;
                 };
-                match link.link_type_after_init() {
-                    DbLinkType::CaLink | DbLinkType::JsonLink => {}
-                    DbLinkType::DbLink if isolated => {}
-                    _ => continue,
+                let closes = match &*link {
+                    ParsedLink::Db(db) => isolated || db.external().open.is_set(),
+                    link => matches!(
+                        link.link_type_after_init(),
+                        DbLinkType::CaLink | DbLinkType::JsonLink
+                    ),
+                };
+                if !closes {
+                    continue;
                 }
                 locked = true;
-                if let Some(external) = link.external() {
-                    let holder = super::LinkHolder::new(
-                        inst.record.record_type(),
-                        inst.name.as_bytes(),
-                        &field,
-                    );
-                    self.remove_external_link(holder, external);
-                }
+                let holder =
+                    super::LinkHolder::new(inst.record.record_type(), inst.name.as_bytes(), &field);
+                link.externals(&mut |external| self.remove_external_link(holder, external));
                 inst.bind_no_lset(&field);
             }
             locked |= inst.close_device();
@@ -3758,6 +3757,9 @@ impl PvDatabase {
         src_out: &OutLinkSrc<'_>,
     ) -> DbLinkWrite {
         let external = db.external();
+        // C's CA link is opened before any put reaches it (`dbCaAddLink`,
+        // `dbCa.c:389-405`); this one opens at its first read or put.
+        self.stage_external_link_open(external);
         let failed = match self.external_put_value(external, src) {
             None => false,
             Some(value) => {
@@ -4842,6 +4844,7 @@ impl PvDatabase {
         let external = match &*link {
             ParsedLink::Ca(_) | ParsedLink::Pva(_) | ParsedLink::PvaJson(_) => link.external(),
             ParsedLink::Db(db) if matches!(self.db_link_answer(db), DbLinkAnswer::External) => {
+                self.stage_external_link_open(db.external());
                 Some(db.external())
             }
             _ => None,
@@ -8456,5 +8459,348 @@ record(fanout, "F") { field(LNK1, "T") }
             .await
             .unwrap();
         assert_eq!(db.get_pv("LATE").unwrap().to_f64(), Some(1.0));
+    }
+}
+
+#[cfg(test)]
+mod a_dropped_link_takes_no_late_open {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use crate::server::database::{CaLinkInit, LinkRef, LinkSerial, LinkSet, PvDatabase};
+    use crate::server::record::{ParsedLink, parse_link_v2};
+    use crate::types::EpicsValue;
+
+    /// A network CA half recording the opens it is asked for.
+    #[derive(Default)]
+    struct Opens(Mutex<Vec<LinkSerial>>);
+
+    #[async_trait::async_trait]
+    impl LinkSet for Opens {
+        fn is_connected(&self, _: LinkRef<'_>) -> bool {
+            false
+        }
+        async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+            None
+        }
+        async fn connect_link(&self, link: LinkRef<'_>, _: Option<CaLinkInit>) {
+            self.0.lock().unwrap().push(link.serial());
+        }
+    }
+
+    fn inp_of_h(db: &PvDatabase) -> ParsedLink {
+        db.record_link_fields("H")
+            .into_iter()
+            .find(|(f, _, _)| f == "INP")
+            .unwrap()
+            .2
+    }
+
+    /// A put replacing a DB link that no one has opened yet removes it all
+    /// the same, so the relink of the put that installed it, staging its
+    /// open after, opens nothing (`dbAccess.c:1167`, `dbLink.c:200-211`).
+    #[epics_macros_rs::epics_test]
+    async fn a_put_removes_a_db_link_before_its_late_open() {
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .db_string(r#"record(ai, "H") {}"#, &HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        db.ca_link_init();
+        let opens = Arc::new(Opens::default());
+        db.register_link_set("ca", opens.clone()).await;
+        db.initialize_link_locality().await;
+        db.setup_external_link_opens().await;
+        db.process_cp_links_on_connect().await;
+        {
+            let rec = db.get_record("H").unwrap();
+            let mut inst = rec.write();
+            inst.common.text.inp = "GONE".into();
+            inst.install_link_cache("INP", Arc::new(parse_link_v2("GONE")))
+                .unwrap();
+        }
+        let installed = inp_of_h(&db);
+        let ParsedLink::Ca(view) = &installed else {
+            panic!("H.INP is {installed:?}");
+        };
+        db.put_pv_no_process("H.INP", EpicsValue::String("ELSEWHERE".into()))
+            .await
+            .unwrap();
+        assert!(!db.stage_external_link_open(installed.external().unwrap()));
+        db.ca_sync().await;
+        assert!(
+            !opens.0.lock().unwrap().contains(&view.open.serial()),
+            "the dropped link was opened"
+        );
+    }
+
+    /// A network CA half that opens a link from its first put, as
+    /// `CaLinkResolver::put_value_done` does, and records its removals.
+    #[derive(Default)]
+    struct LazyPuts {
+        held: Mutex<Vec<LinkSerial>>,
+        removed: Mutex<Vec<LinkSerial>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LinkSet for LazyPuts {
+        fn is_connected(&self, _: LinkRef<'_>) -> bool {
+            true
+        }
+        async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+            None
+        }
+        async fn put_value(
+            &self,
+            link: LinkRef<'_>,
+            _: EpicsValue,
+            _: crate::server::database::LinkPutOp,
+        ) -> Result<(), String> {
+            self.held.lock().unwrap().push(link.serial());
+            Ok(())
+        }
+        fn remove_link(&self, _: crate::server::database::LinkHolder<'_>, link: LinkRef<'_>) {
+            self.removed.lock().unwrap().push(link.serial());
+        }
+    }
+
+    /// A DB link whose open was never staged still reaches its lset's
+    /// `removeLink` when a put replaces it: relinked to CA before its lset
+    /// could address it, it is opened by its first put alone
+    /// (`dbAccess.c:1167`, `dbCa.c:403-417`).
+    #[epics_macros_rs::epics_test]
+    async fn a_put_removes_a_db_link_its_lset_opened_from_a_put() {
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .db_string(r#"record(ao, "O") {field(OUT, "GONE")}"#, &HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        db.ca_link_init();
+        db.initialize_link_locality().await;
+        db.setup_external_link_opens().await;
+        db.process_cp_links_on_connect().await;
+        let lazy = Arc::new(LazyPuts::default());
+        db.register_link_set("ca", lazy.clone()).await;
+        db.process_record("O").await.unwrap();
+        db.sync_external_link_puts().await;
+        let held = lazy.held.lock().unwrap().clone();
+        assert_eq!(held.len(), 1, "the put opened no link");
+        db.put_pv_no_process("O.OUT", EpicsValue::String("ELSEWHERE".into()))
+            .await
+            .unwrap();
+        assert_eq!(*lazy.removed.lock().unwrap(), held);
+    }
+}
+
+/// Generated sequences of target adds and removals, processing and link
+/// puts, checked after every step against the rule that an lset holds a
+/// link only while a record holds it opened, and nothing after shutdown.
+#[cfg(test)]
+mod an_lset_holds_only_live_links {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Arc, Mutex};
+
+    use crate::server::database::{
+        CaLinkInit, LinkHolder, LinkPutOp, LinkRef, LinkSerial, LinkSet, PvDatabase,
+    };
+    use crate::server::records::ai::AiRecord;
+    use crate::server::records::bo::BoRecord;
+    use crate::types::EpicsValue;
+
+    /// A network CA half holding a channel per link from its connect, its
+    /// first read or its first put, as `CaLinkResolver` does.
+    #[derive(Default)]
+    struct Channels(Mutex<HashSet<LinkSerial>>);
+
+    impl Channels {
+        fn open(&self, link: LinkRef<'_>) {
+            let mut held = self.0.lock().unwrap();
+            if !link.is_removed() {
+                held.insert(link.serial());
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LinkSet for Channels {
+        fn is_connected(&self, link: LinkRef<'_>) -> bool {
+            self.0.lock().unwrap().contains(&link.serial())
+        }
+        async fn get_value(&self, link: LinkRef<'_>) -> Option<EpicsValue> {
+            self.open(link);
+            None
+        }
+        async fn connect_link(&self, link: LinkRef<'_>, _: Option<CaLinkInit>) {
+            self.open(link);
+        }
+        async fn put_value(
+            &self,
+            link: LinkRef<'_>,
+            _: EpicsValue,
+            _: LinkPutOp,
+        ) -> Result<(), String> {
+            self.open(link);
+            Ok(())
+        }
+        fn remove_link(&self, _: LinkHolder<'_>, link: LinkRef<'_>) {
+            self.0.lock().unwrap().remove(&link.serial());
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        /// An `ai` named `T`, or a `bo`, which has no `EGU`.
+        AddT {
+            ai: bool,
+        },
+        RemoveT,
+        ProcessR,
+        PutInp(&'static str),
+    }
+
+    const TEXTS: [&str; 5] = ["T", "T.EGU", "T CP", "OTHER", ""];
+
+    /// xorshift64: the sequences are the same on every run.
+    fn steps(mut seed: u64, len: usize) -> Vec<Step> {
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        (0..len)
+            .map(|_| match next() % 5 {
+                0 => Step::AddT {
+                    ai: next() % 2 == 0,
+                },
+                1 => Step::RemoveT,
+                2 => Step::ProcessR,
+                _ => Step::PutInp(TEXTS[(next() % TEXTS.len() as u64) as usize]),
+            })
+            .collect()
+    }
+
+    async fn apply(db: &PvDatabase, step: Step) {
+        match step {
+            Step::AddT { ai } => {
+                let record: Box<dyn crate::server::record::Record> = if ai {
+                    Box::new(AiRecord::new(0.0))
+                } else {
+                    Box::new(BoRecord::new(0))
+                };
+                let _ = db.add_record("T", record).await;
+            }
+            Step::RemoveT => {
+                db.remove_record("T").await;
+            }
+            Step::ProcessR => {
+                let _ = db.process_record("R").await;
+            }
+            Step::PutInp(text) => {
+                let _ = db
+                    .put_pv_no_process("R.INP", EpicsValue::String(text.into()))
+                    .await;
+            }
+        }
+        db.sync_external_link_puts().await;
+        db.ca_sync().await;
+    }
+
+    /// Every latch a record holds, by serial: whether it is opened, and
+    /// whether it is removed.
+    fn held_latches(db: &PvDatabase) -> HashMap<LinkSerial, (bool, bool)> {
+        let mut latches = HashMap::new();
+        for (_, rec) in db.iterate_records() {
+            let inst = rec.read();
+            for (field, _, _) in PvDatabase::link_field_texts(&inst) {
+                let Some(link) = inst.stored_link_shared(&field) else {
+                    continue;
+                };
+                link.externals(&mut |external| {
+                    let open = external.open;
+                    latches.insert(open.serial(), (open.is_set(), open.is_removed()));
+                });
+            }
+        }
+        latches
+    }
+
+    fn lset_held(db: &PvDatabase, net: &Channels) -> HashSet<LinkSerial> {
+        let mut held = net.0.lock().unwrap().clone();
+        held.extend(db.inner.ca_links.routed());
+        held
+    }
+
+    fn check(db: &PvDatabase, net: &Channels) -> Result<(), String> {
+        let latches = held_latches(db);
+        for serial in lset_held(db, net) {
+            match latches.get(&serial) {
+                Some((true, false)) => {}
+                state => return Err(format!("{serial:?} is held for {state:?}")),
+            }
+        }
+        // What the iocInit and relink passes stage: the record's own latch.
+        for (field, _, parsed) in db.record_link_fields("R") {
+            if let Some(external) = parsed.external()
+                && !latches.contains_key(&external.open.serial())
+            {
+                return Err(format!(
+                    "R.{field} is reported through a latch R does not hold"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn run(steps: &[Step]) -> Result<(), String> {
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                r#"record(ai, "T") {} record(ai, "R") {field(INP, "T")}"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        db.ca_link_init();
+        let net = Arc::new(Channels::default());
+        db.register_link_set("ca", net.clone()).await;
+        db.initialize_link_locality().await;
+        db.setup_cp_links().await;
+        db.setup_external_link_opens().await;
+        db.process_cp_links_on_connect().await;
+        check(&db, &net).map_err(|e| format!("at init: {e}"))?;
+        for (i, step) in steps.iter().enumerate() {
+            apply(&db, *step).await;
+            check(&db, &net).map_err(|e| format!("after step {i} {step:?}: {e}"))?;
+        }
+        db.close_links(false);
+        let left = lset_held(&db, &net);
+        if !left.is_empty() {
+            return Err(format!("after iocShutdown: {left:?} still held"));
+        }
+        Ok(())
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn every_generated_sequence_leaves_no_link_behind() {
+        let mut failed = Vec::new();
+        for seed in 1..=300u64 {
+            let steps = steps(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), 8);
+            if let Err(why) = run(&steps).await {
+                failed.push(format!("seed {seed} {steps:?}: {why}"));
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "{} failed:\n{}",
+            failed.len(),
+            failed.join("\n")
+        );
     }
 }

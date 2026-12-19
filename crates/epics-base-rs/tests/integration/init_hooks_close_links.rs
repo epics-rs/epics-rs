@@ -137,6 +137,52 @@ async fn close_links_removes_a_json_link_from_its_lset() {
     );
 }
 
+/// The shutdown removes the CA link a DB link opened once its target left,
+/// and leaves that record PACT as it leaves a CA link's; a local DB link
+/// opened none, so its lset hears nothing.
+#[epics_macros_rs::epics_test]
+async fn close_links_removes_the_ca_link_a_departed_db_link_opened() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let db = std::sync::Arc::new(epics_base_rs::server::database::PvDatabase::new());
+    let lset = std::sync::Arc::new(Removals(std::sync::Mutex::new(Vec::new())));
+    db.register_link_set("ca", lset.clone()).await;
+    let ioc = IocBuilder::new()
+        .with_database(db.clone())
+        .db_string(
+            r#"record(ai,"CL:gone"){}
+record(ai,"CL:here"){}
+record(dfanout,"CL:departed"){field(OUTA,"CL:gone")}
+record(dfanout,"CL:local"){field(OUTA,"CL:here")}"#,
+            &HashMap::new(),
+        )
+        .unwrap()
+        .build_ioc()
+        .await
+        .unwrap();
+    assert!(ioc.run().await);
+    assert!(db.remove_record("CL:gone").await);
+    for name in ["CL:departed", "CL:local"] {
+        db.process_record(name)
+            .await
+            .or_else(epics_base_rs::error::CaError::unless_process_status)
+            .unwrap();
+    }
+    epics_base_rs::runtime::exit::call_at_exits();
+    assert_eq!(
+        *lset.0.lock().unwrap(),
+        [(
+            "CL:departed".to_string(),
+            "OUTA".to_string(),
+            "CL:gone".to_string()
+        )]
+    );
+    let pact = |name: &str| db.get_record(name).unwrap().read().is_processing();
+    assert!(pact("CL:departed"));
+    assert!(!pact("CL:local"));
+}
+
 /// An `epicsExit` from inside a record's processing reaches `doCloseLinks`
 /// on the thread that holds that record. The shutdown completes and closes
 /// every other record.

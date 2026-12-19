@@ -940,13 +940,21 @@ pub struct OpenLatch(std::sync::Arc<LinkCell>);
 #[derive(Debug, Default)]
 struct LinkCell {
     serial: LinkSerial,
-    opened: std::sync::atomic::AtomicBool,
-    removed: std::sync::atomic::AtomicBool,
+    /// [`LinkCell::OPENED`], [`LinkCell::REMOVED`]: one word, so an open
+    /// and a removal cannot both win.
+    state: std::sync::atomic::AtomicU8,
     /// `pvlOptCP | pvlOptCPP` in C's `pv_link.pvlMask`.
     processes_holder: bool,
     /// The `pvlOptInpNative` `dbInitLink`/`dbAddLink` set (`dbLink.c:125-126`,
     /// `:180-181`): a `DBF_INLINK`.
     input: bool,
+}
+
+impl LinkCell {
+    const OPENED: u8 = 1;
+    /// `dbRemoveLink` ran, or `openLink` left it with no lset: C's
+    /// `plink->lset == NULL`.
+    const REMOVED: u8 = 2;
 }
 
 impl OpenLatch {
@@ -957,6 +965,10 @@ impl OpenLatch {
             input: ftype == LinkFieldType::In,
             ..LinkCell::default()
         }))
+    }
+
+    fn state(&self) -> u8 {
+        self.0.state.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// A CP or CPP link: its events may process its holder.
@@ -971,13 +983,23 @@ impl OpenLatch {
     }
 
     pub(crate) fn is_set(&self) -> bool {
-        self.0.opened.load(std::sync::atomic::Ordering::Relaxed)
+        self.state() & LinkCell::OPENED != 0
     }
 
-    pub(crate) fn set(&self) {
+    /// Takes the one open this link gets; `false` once it is opened or
+    /// removed.
+    pub(crate) fn claim_open(&self) -> bool {
         self.0
-            .opened
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .state
+            .try_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |s| {
+                    (s & (LinkCell::OPENED | LinkCell::REMOVED) == 0)
+                        .then_some(s | LinkCell::OPENED)
+                },
+            )
+            .is_ok()
     }
 
     pub fn serial(&self) -> LinkSerial {
@@ -987,13 +1009,17 @@ impl OpenLatch {
     /// `dbCaRemoveLink` ran: an lset that keeps state per link must not
     /// create any for it from here on.
     pub fn is_removed(&self) -> bool {
-        self.0.removed.load(std::sync::atomic::Ordering::Acquire)
+        self.state() & LinkCell::REMOVED != 0
     }
 
-    pub(crate) fn remove(&self) {
+    /// Leaves it with no lset, so no open is claimed after; `true` for the
+    /// one call that removed it, whose caller tells its lset.
+    pub(crate) fn remove(&self) -> bool {
         self.0
-            .removed
-            .store(true, std::sync::atomic::Ordering::Release);
+            .state
+            .fetch_or(LinkCell::REMOVED, std::sync::atomic::Ordering::AcqRel)
+            & LinkCell::REMOVED
+            == 0
     }
 }
 
@@ -1224,6 +1250,19 @@ pub(crate) enum ReportLine {
 }
 
 impl CalcLink {
+    /// C `clink->inp[i]` of each link argument, then `clink->out`: the
+    /// children `lnkCalc_open`, `lnkCalc_remove` and `lnkCalc_isConn` walk
+    /// (`lnkCalc.c:449-519`).
+    pub(crate) fn children(&self) -> impl Iterator<Item = &ParsedLink> {
+        self.args
+            .iter()
+            .filter_map(|arg| match arg {
+                CalcArg::Link(child) => Some(&**child),
+                CalcArg::Literal(_) => None,
+            })
+            .chain(self.out.as_deref())
+    }
+
     /// C `lnkCalc_report` (`lnkCalc.c:377-425`): the expression and the last
     /// result; from level 1 the alarm the last evaluation raised, the alarm
     /// expressions, the timestamp input, each argument with its child link's
@@ -2719,6 +2758,27 @@ impl ParsedLink {
                 open: &j.open,
             }),
             _ => None,
+        }
+    }
+
+    /// Every external link this one can hand an lset, as `dbRemoveLink`
+    /// removes them: its own [`Self::external`], a DB link's CA view (the
+    /// `caLink` C makes of a DB link whose target is not here,
+    /// `dbLink.c:118-128`), and each child of a `{calc:…}` link
+    /// (`lnkCalc_remove`, `lnkCalc.c:468-482`).
+    pub(crate) fn externals<'a>(&'a self, f: &mut impl FnMut(ExternalRef<'a>)) {
+        match self {
+            ParsedLink::Db(db) => f(db.external()),
+            ParsedLink::Calc(calc) => {
+                for child in calc.children() {
+                    child.externals(f);
+                }
+            }
+            other => {
+                if let Some(external) = other.external() {
+                    f(external);
+                }
+            }
         }
     }
 

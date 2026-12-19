@@ -701,8 +701,9 @@ pub trait LinkSet: Send + Sync {
     /// a `ca` link, which `dbCaAddLink` added with no open, and which
     /// `dbCaRemoveLink` clears (`dbCa.c:403-417`). Asked under the put's hold,
     /// once the put has replaced or removed the link, before the open of
-    /// whatever replaced it; `link` already reads as removed. MUST NOT perform
-    /// I/O.
+    /// whatever replaced it; `link` already reads as removed. Asked of every
+    /// link the database drops, so also of one this lset never opened. MUST
+    /// NOT perform I/O.
     fn remove_link(&self, holder: LinkHolder<'_>, link: LinkRef<'_>) {
         let _ = (holder, link);
     }

@@ -78,6 +78,7 @@ mod a_refused_common_field_fails_the_load;
 mod a_refused_read_keeps_val;
 mod a_refused_subl_put_drops_its_cp_subscription;
 mod a_relink_completes_the_put_callback_in_flight;
+mod a_relink_removes_every_channel_the_link_held;
 mod a_rights_change_flips_the_shared_entry;
 mod a_script_without_ioc_init_serves_nothing;
 mod a_server_init_failure_stops_ioc_init;

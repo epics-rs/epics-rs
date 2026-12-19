@@ -260,6 +260,11 @@ impl CaLinks {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn routed(&self) -> Vec<LinkSerial> {
+        self.routes.read().keys().copied().collect()
+    }
+
     /// C `dbCaSync`: return once every event queued to a local link before
     /// the call has been handed to its worker and processed. Events posted
     /// after the call are not waited for, so a CP cycle does not hold it.

@@ -33,9 +33,12 @@ use epics_ca_rs::server::CaServer;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mdns_server_announce_to_client_discover() {
     let Some([port]) = named_port::rerun_holding_ports([named_port::HeldPort::udp], |[port]| {
+        // The announcer names this host's interface addresses, so the
+        // server must answer there, not on LOOPBACK's 127.0.0.1 alone.
         vec![
             ("EPICS_CA_ADDR_LIST", String::new()),
             ("EPICS_CA_SERVER_PORT", port.to_string()),
+            ("EPICS_CAS_INTF_ADDR_LIST", "0.0.0.0".to_string()),
         ]
     }) else {
         return;

@@ -106,3 +106,9 @@ mod time_series_busy_post_mask;
 mod trace_prints_reach_the_trace_file;
 mod two_trip_read_on_both_port_kinds;
 mod udp_server_fanout_refusal_is_logged;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

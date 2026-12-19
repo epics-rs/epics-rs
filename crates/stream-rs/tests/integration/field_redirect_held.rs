@@ -42,7 +42,7 @@ record(ai, "a") {{ field(DTYP, "stream") field(INP, "@redirect.proto put_then_pr
 
 #[test]
 fn a_bus_thread_put_answers_before_the_protocol_goes_on() {
-    if crate::common::ran_in_own_process() {
+    if redirect::ran_in_own_process() {
         return;
     }
     epics_base_rs::runtime::task::test_block_on(put_then_print("R"));
@@ -50,7 +50,7 @@ fn a_bus_thread_put_answers_before_the_protocol_goes_on() {
 
 #[test]
 fn an_inline_answer_puts_from_inside_the_dset_call() {
-    if crate::common::ran_in_own_process() {
+    if redirect::ran_in_own_process() {
         return;
     }
     epics_base_rs::runtime::task::test_block_on(put_then_print("RI"));
@@ -58,7 +58,7 @@ fn an_inline_answer_puts_from_inside_the_dset_call() {
 
 #[test]
 fn a_refused_put_fails_the_protocol() {
-    if crate::common::ran_in_own_process() {
+    if redirect::ran_in_own_process() {
         return;
     }
     REPLIES.lock().push(("H2", "3"));
@@ -77,7 +77,7 @@ record(ai, "a") { field(DTYP, "stream") field(INP, "@redirect.proto put_refused 
 
 #[test]
 fn the_record_s_own_dbcommon_field() {
-    if crate::common::ran_in_own_process() {
+    if redirect::ran_in_own_process() {
         return;
     }
     REPLIES.lock().push(("H3", "own"));
@@ -99,7 +99,7 @@ record(ai, "a") { field(DTYP, "stream") field(INP, "@redirect.proto put_own_desc
 /// answers; the second run here gets no reply, times out and puts nothing.
 #[test]
 fn a_flnk_chain_back_into_the_stream_record() {
-    if crate::common::ran_in_own_process() {
+    if redirect::ran_in_own_process() {
         return;
     }
     REPLIES_ONCE.lock().push(("H4", "9"));
@@ -128,7 +128,7 @@ record(ai, "sl") { field(DTYP, "stream") field(INP, "@redirect.proto put_loop R"
 /// the entries, and inline, the dset call.
 #[test]
 fn init_puts_through_the_hold() {
-    if crate::common::ran_in_own_process() {
+    if redirect::ran_in_own_process() {
         return;
     }
     REPLIES.lock().push(("H5", "init 17"));
@@ -177,7 +177,7 @@ fn scan(db: &PvDatabase, rec: &str) -> ScanType {
 /// posted once, after the Add (dbAccess.c:1416-1418).
 #[test]
 fn a_scan_put_s_add_answers_inline_and_puts() {
-    if crate::common::ran_in_own_process() {
+    if redirect::ran_in_own_process() {
         return;
     }
     REPLIES.lock().push(("H6", "x"));

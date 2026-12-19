@@ -61,7 +61,7 @@ async fn a_flooded_monitor_keeps_delivering_beside_a_get() {
         PvaServerConfig {
             tcp_port: 0,
             udp_port: 0,
-            ..Default::default()
+            ..PvaServerConfig::isolated()
         },
     )
     .expect("the server starts");

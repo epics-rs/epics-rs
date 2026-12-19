@@ -19,30 +19,26 @@ use epics_ca_rs::server::CaServer;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn caput_leaves_the_parse_to_the_server() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let mut mbbo = MbboRecord::new(0);
     mbbo.zrst = "a".into();
     mbbo.onst = "b".into();
     mbbo.zrvl = 0;
     mbbo.onvl = 1;
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record("LO", LongoutRecord::new(0))
         .record("I64O", Int64outRecord::new(0))
         .record("MBBO", mbbo)
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
     let client = CaClient::new().await.expect("client");
 
     let get = |pv: &'static str| {

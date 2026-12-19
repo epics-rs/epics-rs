@@ -15,24 +15,20 @@ use epics_ca_rs::server::CaServer;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_put_before_the_link_opens_alarms_and_sends_nothing() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .pv("RMT", EpicsValue::Double(7.0))
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     let sdb = server.database().clone();
     let _server = tokio::spawn(async move { server.run().await });
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
     let (db, _h) = IocBuilder::new()
         .db_string(
             r#"record(ao, "SRC") { field(OUT, "RMT CA") }"#,

@@ -199,7 +199,7 @@ impl PvaTools {
     /// so [`Self::run_raw`] and [`Self::subscribe`] cannot drift into aiming at
     /// different servers or binding beacons by different rules.
     fn command(&self, tool: &str, args: &[String], beacon: u16) -> Command {
-        let mut cmd = Command::new(self.bin.join(tool));
+        let mut cmd = own_process::command(self.bin.join(tool));
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

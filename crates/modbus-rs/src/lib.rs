@@ -81,3 +81,9 @@ pub use driver::{
 pub use error::{ExceptionCode, IoStatus, ModbusError, ModbusResult};
 pub use interpose::{LinkType, ModbusFramer, UnwrappedResponse};
 pub use protocol::{FunctionCode, MbapHeader, RequestPdu, ResponsePdu};
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

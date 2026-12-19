@@ -341,3 +341,9 @@ mod tests {
         assert!(!Args::parse_from(["pvcall-rs", "svc"]).debug);
     }
 }
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

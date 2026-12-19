@@ -45,9 +45,6 @@ impl Ioc {
             .arg(db)
             .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
             .env("EPICS_CAS_BEACON_ADDR_LIST", "127.0.0.1")
-            // Nothing answers there: a local link must not need a server.
-            .env("EPICS_CA_ADDR_LIST", "192.0.2.1")
-            .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

@@ -87,7 +87,7 @@ async fn db_load_records_runs_each_file_alias_at_its_line() {
     let shell_db = Arc::clone(&db);
     let path = dir.path().to_path_buf();
     let (ran, err) = capture_stderr(move || {
-        // SAFETY: nothing else in this test's process reads the env meanwhile.
+        // SAFETY: the only other thread is libtest's, waiting for this test.
         unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &path) };
         std::thread::spawn(move || {
             IocShell::new(shell_db, bridge).execute_line("dbLoadRecords(\"al.db\")")
@@ -120,7 +120,7 @@ async fn ioc_builder_runs_each_file_alias_at_its_line() {
     )
     .expect("write");
     let none = HashMap::new();
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
     let err_sink = own_process::FdCapture::new(2);
     let built = match IocBuilder::new()

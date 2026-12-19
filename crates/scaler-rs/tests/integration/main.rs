@@ -31,3 +31,9 @@ mod soft_port_inputs;
 mod special_posts_on_a_link_put;
 mod special_scan_once;
 mod special_side_effect_posts;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

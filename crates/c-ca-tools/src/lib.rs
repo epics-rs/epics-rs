@@ -284,15 +284,26 @@ pub fn spawn_softioc_with_acf(db_content: &str, acf_content: &str) -> ManagedIoc
 
 /// Spawn a `softIoc` on exactly `port`.
 ///
-/// For a caller whose subject is the number itself — an IOC restarting
-/// where the first one was — so a fresh candidate would be a different test.
-/// The caller holds the number ([`named_port::HeldPort::tcp_and_udp`]), which
-/// is otherwise any socket's while no IOC has it. A steal is a failure here
-/// rather than a retry, and it fails saying so instead of leaving a client to
-/// time out against a stranger's socket.
+/// For a caller that named the number before the IOC ran — a client whose
+/// process started pointed at it, an IOC restarting where the first one was
+/// — so a fresh candidate would be a different test. The caller holds the
+/// number ([`named_port::HeldPort::tcp_and_udp`]), which is otherwise any
+/// socket's while no IOC has it. A steal is a failure here rather than a
+/// retry, and it fails saying so instead of leaving a client to time out
+/// against a stranger's socket.
 pub fn spawn_softioc_on(db_content: &str, port: u16) -> ManagedIoc {
-    let db_path = db_file(db_content);
-    softioc_on(&db_path, None, port).unwrap_or_else(|| {
+    held_softioc(&db_file(db_content), None, port)
+}
+
+/// [`spawn_softioc_on`] with `acf_content` loaded as the IOC's access
+/// security file (`softIoc -a`).
+pub fn spawn_softioc_with_acf_on(db_content: &str, acf_content: &str, port: u16) -> ManagedIoc {
+    let acf_path = child_file("test.acf", acf_content);
+    held_softioc(&db_file(db_content), Some(&acf_path), port)
+}
+
+fn held_softioc(db_path: &Path, acf_path: Option<&Path>, port: u16) -> ManagedIoc {
+    softioc_on(db_path, acf_path, port).unwrap_or_else(|| {
         panic!("port {port} was taken before `softIoc` could re-bind it");
     })
 }
@@ -348,4 +359,10 @@ mod tests {
         let db = db_file("record(ai, \"T:AI\") {}\n");
         assert!(softioc_on(&db, None, held.port).is_none());
     }
+}
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
 }

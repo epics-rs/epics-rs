@@ -3,3 +3,9 @@
 //! `binary(integration) & test(/^X::/)` selects what `X` ran.
 
 mod ioc_spawn_gate;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

@@ -67,7 +67,7 @@ async fn a_string_outside_its_states_refuses_the_field() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("ls.db"), DB).expect("write the .db");
     let db = Arc::new(PvDatabase::new());
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
     let err_sink = own_process::FdCapture::new(2);
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();

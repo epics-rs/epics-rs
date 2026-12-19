@@ -14,7 +14,7 @@
 
 use std::future::Future;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -58,8 +58,6 @@ enum Ask {
 /// `SCALAR_VALUE`), which reads nothing while `answering` is clear, as a
 /// stopped IOC does, and counts the writes and reads it reads.
 struct Mock {
-    search_port: u16,
-    circuit_port: u16,
     answering: Arc<AtomicBool>,
     writes: Arc<AtomicUsize>,
     reads: Arc<AtomicUsize>,
@@ -69,11 +67,10 @@ struct Mock {
 }
 
 impl Mock {
-    fn start() -> Self {
-        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind UDP");
-        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind TCP");
-        let search_port = udp.local_addr().unwrap().port();
-        let circuit_port = tcp.local_addr().unwrap().port();
+    fn start([search_port, circuit_port]: [u16; 2]) -> Self {
+        let udp = named_port::bind_udp_beside(Ipv4Addr::LOCALHOST, search_port)
+            .expect("bind UDP beside the hold");
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, circuit_port)).expect("bind TCP");
         let stop = Arc::new(AtomicBool::new(false));
         let answering = Arc::new(AtomicBool::new(true));
         let writes = Arc::new(AtomicUsize::new(0));
@@ -145,8 +142,6 @@ impl Mock {
         }));
 
         Mock {
-            search_port,
-            circuit_port,
             answering,
             writes,
             reads,
@@ -413,15 +408,7 @@ async fn overfill(ch: &CaChannel, value: &EpicsValue) -> usize {
     .await
 }
 
-async fn connected(mock: &Mock) -> (CaClient, CaChannel) {
-    // SAFETY: nothing reads the environment before `CaClient::new` below.
-    unsafe {
-        own_process::set_in_own_process(
-            "EPICS_CA_ADDR_LIST",
-            format!("127.0.0.1:{}", mock.search_port),
-        );
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", mock.circuit_port.to_string());
-    }
+async fn connected() -> (CaClient, CaChannel) {
     let client = CaClient::new().await.expect("CA client");
     let ch = client.create_channel(ARRAY);
     ch.wait_connected(FACT_BUDGET)
@@ -430,24 +417,34 @@ async fn connected(mock: &Mock) -> (CaClient, CaChannel) {
     (client, ch)
 }
 
-fn rerun() -> bool {
-    let max_array_bytes = kernel_holds_at_most().to_string();
-    own_process::rerun_with_env(&[
-        ("EPICS_CA_AUTO_ADDR_LIST", Some("NO")),
-        // Longer than the test, so the stalled circuit stays connected.
-        ("EPICS_CA_CONN_TMO", Some("300")),
-        ("EPICS_CA_NAME_SERVERS", None),
-        ("EPICS_CA_MAX_ARRAY_BYTES", Some(&max_array_bytes)),
-    ])
+/// The child's search and circuit ports, `None` in the parent, which held
+/// them for it.
+#[must_use = "the test returns on None: its body already ran in the child"]
+fn rerun() -> Option<[u16; 2]> {
+    named_port::rerun_holding_ports(
+        [named_port::HeldPort::udp, named_port::HeldPort::tcp],
+        |[search, circuit]| {
+            vec![
+                ("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search}")),
+                ("EPICS_CA_SERVER_PORT", circuit.to_string()),
+                // Longer than the test, so the stalled circuit stays connected.
+                ("EPICS_CA_CONN_TMO", "300".into()),
+                (
+                    "EPICS_CA_MAX_ARRAY_BYTES",
+                    kernel_holds_at_most().to_string(),
+                ),
+            ]
+        },
+    )
 }
 
 #[epics_macros_rs::epics_test]
 async fn async_puts_to_a_stopped_server_wait_with_the_backlog_bounded() {
-    if rerun() {
+    let Some(ports) = rerun() else {
         return;
-    }
-    let mock = Mock::start();
-    let (client, ch) = connected(&mock).await;
+    };
+    let mock = Mock::start(ports);
+    let (client, ch) = connected().await;
     mock.answering.store(false, Ordering::SeqCst);
     // The mock reads what is already in flight before it stops.
     let _ = mock.unread().await;
@@ -482,11 +479,11 @@ async fn async_puts_to_a_stopped_server_wait_with_the_backlog_bounded() {
 
 #[epics_macros_rs::epics_test]
 async fn a_put_from_a_callback_does_not_wait_for_the_backlog() {
-    if rerun() {
+    let Some(ports) = rerun() else {
         return;
-    }
-    let mock = Mock::start();
-    let (client, ch) = connected(&mock).await;
+    };
+    let mock = Mock::start(ports);
+    let (client, ch) = connected().await;
     let scalar = client.create_channel(SCALAR);
     scalar
         .wait_connected(FACT_BUDGET)
@@ -557,11 +554,11 @@ async fn a_put_from_a_callback_does_not_wait_for_the_backlog() {
 
 #[epics_macros_rs::epics_test]
 async fn an_async_put_callback_waits_for_the_backlog_and_completes_when_it_lands() {
-    if rerun() {
+    let Some(ports) = rerun() else {
         return;
-    }
-    let mock = Mock::start();
-    let (client, ch) = connected(&mock).await;
+    };
+    let mock = Mock::start(ports);
+    let (client, ch) = connected().await;
     mock.answering.store(false, Ordering::SeqCst);
     let _ = mock.unread().await;
 
@@ -606,11 +603,11 @@ type Call<'a> = Pin<Box<dyn Future<Output = CaResult<()>> + 'a>>;
 async fn a_timeout_bounds_the_backlog_wait_and_what_outlasts_it_is_never_sent() {
     // not-a-wait: the callers' deadline under test, which the stopped server outlasts.
     const BOUND: Duration = Duration::from_millis(100);
-    if rerun() {
+    let Some(ports) = rerun() else {
         return;
-    }
-    let mock = Mock::start();
-    let (client, ch) = connected(&mock).await;
+    };
+    let mock = Mock::start(ports);
+    let (client, ch) = connected().await;
     let scalar = client.create_channel(SCALAR);
     scalar
         .wait_connected(FACT_BUDGET)
@@ -736,11 +733,11 @@ async fn a_timeout_bounds_the_backlog_wait_and_what_outlasts_it_is_never_sent() 
 #[epics_macros_rs::epics_test]
 async fn ten_thousand_reads_issued_at_once_are_all_answered() {
     const READS: usize = 10_000;
-    if rerun() {
+    let Some(ports) = rerun() else {
         return;
-    }
-    let mock = Mock::start();
-    let (client, ch) = connected(&mock).await;
+    };
+    let mock = Mock::start(ports);
+    let (client, ch) = connected().await;
     let scalar = client.create_channel(SCALAR);
     scalar
         .wait_connected(FACT_BUDGET)

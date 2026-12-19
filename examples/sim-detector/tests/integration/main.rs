@@ -5,3 +5,9 @@
 mod acquire_readback;
 mod attributes_file_over_ca;
 mod integration;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

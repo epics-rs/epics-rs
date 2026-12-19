@@ -12,3 +12,9 @@ mod scanparm_debug;
 mod sscan_connect_wait;
 mod sscan_link_event_past_a_full_band;
 mod sscan_record;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

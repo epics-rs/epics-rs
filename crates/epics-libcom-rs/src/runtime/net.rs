@@ -125,47 +125,60 @@ pub fn parse_socket_addr(s: &str) -> Result<SocketAddr, std::net::AddrParseError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
+
+    /// `name` set to `value`, or removed for `None`, in this test's process.
+    fn set(name: &str, value: Option<&str>) {
+        own_process::assert_alone(name);
+        // SAFETY: these tests start no thread; the only other one is
+        // libtest's, waiting for the test.
+        unsafe {
+            match value {
+                Some(v) => std::env::set_var(name, v),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
 
     #[test]
-    #[serial(epics_env)]
     fn test_default_ca_server_port() {
-        // Remove env var to ensure default
-        unsafe { std::env::remove_var("EPICS_CA_SERVER_PORT") };
+        if own_process::rerun_with_env(&[("EPICS_CA_SERVER_PORT", None::<&str>)]) {
+            return;
+        }
         assert_eq!(ca_server_port(), 5064);
     }
 
     #[test]
-    #[serial(epics_env)]
     fn test_default_ca_repeater_port() {
-        unsafe { std::env::remove_var("EPICS_CA_REPEATER_PORT") };
+        if own_process::rerun_with_env(&[("EPICS_CA_REPEATER_PORT", None::<&str>)]) {
+            return;
+        }
         assert_eq!(ca_repeater_port(), 5065);
     }
 
     #[test]
-    #[serial(epics_env)]
     fn test_ca_server_port_env_override() {
-        unsafe { std::env::set_var("EPICS_CA_SERVER_PORT", "9064") };
+        if own_process::rerun_with_env(&[("EPICS_CA_SERVER_PORT", "9064")]) {
+            return;
+        }
         assert_eq!(ca_server_port(), 9064);
-        unsafe { std::env::remove_var("EPICS_CA_SERVER_PORT") };
     }
 
     #[test]
-    #[serial(epics_env)]
     fn test_cas_server_port_defaults_to_ca_server_port() {
-        unsafe {
-            std::env::remove_var("EPICS_CAS_SERVER_PORT");
-            std::env::remove_var("EPICS_CA_SERVER_PORT");
+        if own_process::rerun_with_env(&[
+            ("EPICS_CAS_SERVER_PORT", None::<&str>),
+            ("EPICS_CA_SERVER_PORT", None),
+        ]) {
+            return;
         }
         assert_eq!(cas_server_port(), CA_SERVER_PORT);
 
-        unsafe { std::env::set_var("EPICS_CA_SERVER_PORT", "9064") };
+        set("EPICS_CA_SERVER_PORT", Some("9064"));
         assert_eq!(
             cas_server_port(),
             9064,
             "cas_server_port falls back to EPICS_CA_SERVER_PORT when CAS-specific unset"
         );
-        unsafe { std::env::remove_var("EPICS_CA_SERVER_PORT") };
     }
 
     /// The CAS/CA selection is a *presence* test against the compiled
@@ -173,11 +186,12 @@ mod tests {
     /// `EPICS_CAS_SERVER_PORT` lands on 5064, it does NOT fall through to
     /// `EPICS_CA_SERVER_PORT`. Same rule for the beacon port.
     #[test]
-    #[serial(epics_env)]
     fn test_cas_port_selection_is_presence_gated() {
-        unsafe {
-            std::env::set_var("EPICS_CA_SERVER_PORT", "6064");
-            std::env::set_var("EPICS_CAS_SERVER_PORT", "3000");
+        if own_process::rerun_with_env(&[
+            ("EPICS_CA_SERVER_PORT", "6064"),
+            ("EPICS_CAS_SERVER_PORT", "3000"),
+        ]) {
+            return;
         }
         assert_eq!(
             cas_server_port(),
@@ -185,61 +199,54 @@ mod tests {
             "rejected EPICS_CAS_SERVER_PORT falls back to the compiled default, not to EPICS_CA_SERVER_PORT"
         );
         // Empty is "not configured" — the generic variable is resolved.
-        unsafe { std::env::set_var("EPICS_CAS_SERVER_PORT", "") };
+        set("EPICS_CAS_SERVER_PORT", Some(""));
         assert_eq!(cas_server_port(), 6064);
 
-        unsafe {
-            std::env::set_var("EPICS_CA_REPEATER_PORT", "6065");
-            std::env::set_var("EPICS_CAS_BEACON_PORT", "70000");
-        }
+        set("EPICS_CA_REPEATER_PORT", Some("6065"));
+        set("EPICS_CAS_BEACON_PORT", Some("70000"));
         assert_eq!(
             cas_beacon_port(),
             CA_REPEATER_PORT,
             "rejected EPICS_CAS_BEACON_PORT falls back to the compiled default"
         );
-        unsafe { std::env::set_var("EPICS_CAS_BEACON_PORT", "6165") };
+        set("EPICS_CAS_BEACON_PORT", Some("6165"));
         assert_eq!(cas_beacon_port(), 6165);
-        unsafe { std::env::remove_var("EPICS_CAS_BEACON_PORT") };
+        set("EPICS_CAS_BEACON_PORT", None);
         assert_eq!(cas_beacon_port(), 6065);
-
-        unsafe {
-            std::env::remove_var("EPICS_CA_SERVER_PORT");
-            std::env::remove_var("EPICS_CAS_SERVER_PORT");
-            std::env::remove_var("EPICS_CA_REPEATER_PORT");
-        }
     }
 
     #[test]
-    #[serial(epics_env)]
     fn test_ca_mcast_ttl_default() {
-        unsafe { std::env::remove_var("EPICS_CA_MCAST_TTL") };
+        if own_process::rerun_with_env(&[("EPICS_CA_MCAST_TTL", None::<&str>)]) {
+            return;
+        }
         assert_eq!(ca_mcast_ttl(), 1);
     }
 
     #[test]
-    #[serial(epics_env)]
     fn test_ca_mcast_ttl_override() {
-        unsafe { std::env::set_var("EPICS_CA_MCAST_TTL", "32") };
+        if own_process::rerun_with_env(&[("EPICS_CA_MCAST_TTL", "32")]) {
+            return;
+        }
         assert_eq!(ca_mcast_ttl(), 32);
-        unsafe { std::env::remove_var("EPICS_CA_MCAST_TTL") };
     }
 
     #[test]
-    #[serial(epics_env)]
     fn test_ca_mcast_ttl_clamps_invalid_to_default() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         for bad in ["0", "256", "abc", ""] {
-            unsafe { std::env::set_var("EPICS_CA_MCAST_TTL", bad) };
+            set("EPICS_CA_MCAST_TTL", Some(bad));
             assert_eq!(
                 ca_mcast_ttl(),
                 1,
                 "invalid EPICS_CA_MCAST_TTL={bad:?} must fall back to default 1"
             );
         }
-        unsafe { std::env::remove_var("EPICS_CA_MCAST_TTL") };
     }
 
     #[test]
-    #[serial(epics_env)]
     fn test_cas_server_port_overrides_ca_server_port() {
         // C parity regression (caservertask.c:492-500):
         //   ca_server_port = EPICS_CAS_SERVER_PORT (if set) else
@@ -250,9 +257,11 @@ mod tests {
         // a "TCP-only" override with UDP staying at 5064 — that
         // diverged from C and broke startup scripts that set
         // EPICS_CAS_SERVER_PORT expecting both ports to follow.
-        unsafe {
-            std::env::set_var("EPICS_CA_SERVER_PORT", "5064");
-            std::env::set_var("EPICS_CAS_SERVER_PORT", "9064");
+        if own_process::rerun_with_env(&[
+            ("EPICS_CA_SERVER_PORT", "5064"),
+            ("EPICS_CAS_SERVER_PORT", "9064"),
+        ]) {
+            return;
         }
         // C parity: client semantic only honours EPICS_CA_SERVER_PORT
         // (`envGetInetPortConfigParam(&EPICS_CA_SERVER_PORT, ...)`).
@@ -269,66 +278,62 @@ mod tests {
             9064,
             "server-side bind picks up EPICS_CAS_SERVER_PORT"
         );
-        unsafe {
-            std::env::remove_var("EPICS_CAS_SERVER_PORT");
-            std::env::remove_var("EPICS_CA_SERVER_PORT");
-        }
     }
 
     #[test]
-    #[serial(epics_env)]
     fn test_ca_server_port_rejects_privileged_port() {
         // H2 C-parity: a port <= IPPORT_USERRESERVED (5000) is rejected
         // by `envGetInetPortConfigParam` and falls back to the
         // compiled default — `EPICS_CA_SERVER_PORT=80` must NOT be
         // honoured.
-        unsafe { std::env::set_var("EPICS_CA_SERVER_PORT", "80") };
+        if own_process::rerun_with_env(&[("EPICS_CA_SERVER_PORT", "80")]) {
+            return;
+        }
         assert_eq!(
             ca_server_port(),
             CA_SERVER_PORT,
             "privileged port 80 must fall back to the default 5064"
         );
-        unsafe { std::env::set_var("EPICS_CA_SERVER_PORT", "5000") };
+        set("EPICS_CA_SERVER_PORT", Some("5000"));
         assert_eq!(
             ca_server_port(),
             CA_SERVER_PORT,
             "port 5000 (== IPPORT_USERRESERVED) must fall back to default"
         );
-        unsafe { std::env::set_var("EPICS_CA_SERVER_PORT", "0") };
+        set("EPICS_CA_SERVER_PORT", Some("0"));
         assert_eq!(ca_server_port(), CA_SERVER_PORT, "port 0 must fall back");
-        unsafe { std::env::remove_var("EPICS_CA_SERVER_PORT") };
     }
 
     #[test]
-    #[serial(epics_env)]
     fn test_ca_server_port_accepts_valid_high_port() {
         // 5001 is the first acceptable port (> IPPORT_USERRESERVED).
-        unsafe { std::env::set_var("EPICS_CA_SERVER_PORT", "5001") };
+        if own_process::rerun_with_env(&[("EPICS_CA_SERVER_PORT", "5001")]) {
+            return;
+        }
         assert_eq!(ca_server_port(), 5001);
-        unsafe { std::env::set_var("EPICS_CA_SERVER_PORT", "6064") };
+        set("EPICS_CA_SERVER_PORT", Some("6064"));
         assert_eq!(ca_server_port(), 6064);
-        unsafe { std::env::remove_var("EPICS_CA_SERVER_PORT") };
     }
 
     #[test]
-    #[serial(epics_env)]
     fn test_ca_repeater_port_rejects_out_of_range() {
         // H2 applies to every port reader, not just CA server.
-        unsafe { std::env::set_var("EPICS_CA_REPEATER_PORT", "443") };
+        if own_process::rerun_with_env(&[("EPICS_CA_REPEATER_PORT", "443")]) {
+            return;
+        }
         assert_eq!(ca_repeater_port(), CA_REPEATER_PORT);
-        unsafe { std::env::remove_var("EPICS_CA_REPEATER_PORT") };
     }
 
     #[test]
-    #[serial(epics_env)]
     fn test_port_reader_lenient_parse() {
         // H3 C-parity: `sscanf("%ld")` tolerates leading whitespace and
         // a trailing garbage suffix that `u16::parse` would reject.
-        unsafe { std::env::set_var("EPICS_CA_SERVER_PORT", " 6064") };
+        if own_process::rerun_with_env(&[("EPICS_CA_SERVER_PORT", " 6064")]) {
+            return;
+        }
         assert_eq!(ca_server_port(), 6064);
-        unsafe { std::env::set_var("EPICS_CA_SERVER_PORT", "6064xyz") };
+        set("EPICS_CA_SERVER_PORT", Some("6064xyz"));
         assert_eq!(ca_server_port(), 6064);
-        unsafe { std::env::remove_var("EPICS_CA_SERVER_PORT") };
     }
 
     #[test]

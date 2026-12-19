@@ -11,10 +11,9 @@ use std::time::Duration;
 use epics_base_rs::types::EpicsValue;
 use named_port::verdict as softioc_verdict;
 
-/// What a CA client read from `PR` at `port`, or `None` when the IOC reports
-/// `port` taken. The prompt stays open until the read is done, then EOF ends
-/// the process.
-fn read_after_prompt_ioc_init(db: &std::path::Path, port: u16) -> Option<Option<EpicsValue>> {
+/// What a CA client read from `PR` at the held `port`. The prompt stays open
+/// until the read is done, then EOF ends the process.
+fn read_after_prompt_ioc_init(db: &std::path::Path, port: u16) -> Option<EpicsValue> {
     let mut child = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .env("EPICS_CA_SERVER_PORT", port.to_string())
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
@@ -41,14 +40,9 @@ fn read_after_prompt_ioc_init(db: &std::path::Path, port: u16) -> Option<Option<
     if softioc_verdict::rs_ioc_port_was_taken(&console, port) {
         let _ = child.kill();
         let _ = child.wait();
-        return None;
+        panic!("the held port {port} was taken:\n{console}");
     }
 
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -69,17 +63,20 @@ fn read_after_prompt_ioc_init(db: &std::path::Path, port: u16) -> Option<Option<
     drop(stdin);
     let status = child.wait().expect("softioc-rs exits on EOF");
     assert!(status.success(), "EOF at the prompt exits 0: {status:?}");
-    Some(read)
+    read
 }
 
 #[test]
 fn ioc_init_at_the_prompt_serves_ca() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) = named_port::rerun_holding_ports(
+        [named_port::HeldPort::tcp_and_udp],
+        own_process::ca_search,
+    ) else {
         return;
-    }
+    };
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("pr.db");
     std::fs::write(&db, "record(ao, \"PR\") { field(VAL, \"4.5\") }\n").expect("write db");
-    let read = named_port::on_a_named_port(|port| read_after_prompt_ioc_init(&db, port));
+    let read = read_after_prompt_ioc_init(&db, port);
     assert_eq!(read, Some(EpicsValue::Double(4.5)), "PR was not served");
 }

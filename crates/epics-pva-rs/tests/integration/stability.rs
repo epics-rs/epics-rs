@@ -319,7 +319,7 @@ async fn spawn_server(source: Arc<MemSource>) -> (u16, u16, tokio::task::JoinHan
         idle_timeout: Duration::from_secs(60),
         max_connections: 16,
         monitor_queue_depth: 8,
-        ..Default::default()
+        ..PvaServerConfig::isolated()
     };
     let server = PvaServer::start(source, cfg).expect("test server must start");
     let report = server.report();
@@ -376,7 +376,7 @@ async fn spawn_server_capped(
         max_connections: 16,
         monitor_queue_depth: 8,
         max_message_size: Some(cap),
-        ..Default::default()
+        ..PvaServerConfig::isolated()
     };
     let server = PvaServer::start(source, cfg).expect("test server must start");
     let report = server.report();
@@ -432,7 +432,7 @@ async fn reconnects_across_a_restart(
         idle_timeout: Duration::from_secs(60),
         max_connections: 16,
         monitor_queue_depth: 8,
-        ..Default::default()
+        ..PvaServerConfig::isolated()
     };
     let server1 = start_on_named_ports(source, &config)?;
     // The post-restart GET waits out the reconnect holdoff pvxs starts at the
@@ -539,7 +539,7 @@ async fn monitor_events_across_a_restart(
         idle_timeout: Duration::from_secs(60),
         max_connections: 16,
         monitor_queue_depth: 8,
-        ..Default::default()
+        ..PvaServerConfig::isolated()
     };
     let server1 = start_on_named_ports(source, &config)?;
     let client = client_for(config.tcp_port);
@@ -971,7 +971,7 @@ async fn the_clients_ca_credential_arrives_filled_at_the_server() {
                 cred.host.clone(),
             ));
         })),
-        ..Default::default()
+        ..PvaServerConfig::isolated()
     };
     let server = PvaServer::start(source, cfg).expect("test server must start");
     let tcp = server.report().tcp_port;
@@ -2182,7 +2182,7 @@ async fn ex_r7_unadvertised_auth_reverts_credential_to_anonymous() {
         auth_complete: Some(Arc::new(move |_peer, cred| {
             *captured_hook.lock().unwrap() = Some((cred.method.clone(), cred.account.to_string()));
         })),
-        ..Default::default()
+        ..PvaServerConfig::isolated()
     };
     let server = PvaServer::start(source, cfg).expect("test server must start");
     let tcp = server.report().tcp_port;
@@ -2288,7 +2288,7 @@ async fn r70_anonymous_method_yields_account_anonymous() {
         auth_complete: Some(Arc::new(move |_peer, cred| {
             *captured_hook.lock().unwrap() = Some((cred.method.clone(), cred.account.to_string()));
         })),
-        ..Default::default()
+        ..PvaServerConfig::isolated()
     };
     let server = PvaServer::start(source, cfg).expect("test server must start");
     let tcp = server.report().tcp_port;
@@ -2374,7 +2374,7 @@ async fn r70_ca_without_user_falls_back_to_anonymous() {
         auth_complete: Some(Arc::new(move |_peer, cred| {
             *captured_hook.lock().unwrap() = Some((cred.method.clone(), cred.account.to_string()));
         })),
-        ..Default::default()
+        ..PvaServerConfig::isolated()
     };
     let server = PvaServer::start(source, cfg).expect("test server must start");
     let tcp = server.report().tcp_port;
@@ -2546,7 +2546,7 @@ async fn ignore_addr_list_does_not_block_direct_tcp_connect() {
         monitor_queue_depth: 8,
         // Loopback is on the UDP-search ignore list…
         ignore_addrs: vec![(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0)],
-        ..Default::default()
+        ..PvaServerConfig::isolated()
     };
     let server = PvaServer::start(source, cfg).expect("test server must start");
     let tcp = server.report().tcp_port;

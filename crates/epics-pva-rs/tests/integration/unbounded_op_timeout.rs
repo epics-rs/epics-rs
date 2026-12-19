@@ -15,8 +15,7 @@ use epics_base_rs::runtime::task::Reactor;
 use epics_pva_rs::client_native::context::PvaClient;
 use epics_pva_rs::nt::typed::TypedNT;
 use epics_pva_rs::pvalink::PvaLinkResolver;
-use epics_pva_rs::server_native::PvaServer;
-use epics_pva_rs::server_native::{SharedPV, SharedSource};
+use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_get_with_an_unbounded_timeout_returns_the_value() {
@@ -46,24 +45,27 @@ async fn a_get_with_an_unbounded_timeout_returns_the_value() {
 /// clock's range returns once the link connects.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_wait_with_an_unbounded_timeout_sees_the_link_connect() {
-    if own_process::rerun_with_env(&[
-        ("EPICS_PVA_ADDR_LIST", ""),
-        ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
-    ]) {
+    // The link registry's client, built by the resolver, finds the server
+    // by name server only.
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::pva_name_servers)
+    else {
         return;
-    }
+    };
     let pv = SharedPV::new();
     pv.open(f64::descriptor(), f64::to_pv_field(&7.25)).unwrap();
     let source = SharedSource::new();
     source.add("test:link", pv);
-    let server = PvaServer::isolated(Arc::new(source)).expect("isolated test server must start");
-    // The link registry's client, built by the resolver, finds the server
-    // by name server only.
-    // SAFETY: no other thread of the child reads the environment: the server
-    // read it when it bound.
-    unsafe {
-        own_process::set_in_own_process("EPICS_PVA_NAME_SERVERS", server.tcp_addr().to_string())
+    let config = PvaServerConfig {
+        tcp_port: port,
+        ..PvaServerConfig::isolated()
     };
+    let server = PvaServer::start(Arc::new(source), config).expect("test server must start");
+    assert_eq!(
+        server.tcp_addr().port(),
+        port,
+        "the server lost the held number"
+    );
     let resolver = PvaLinkResolver::new(Reactor::current().expect("inside the runtime"));
 
     let connected = tokio::time::timeout(

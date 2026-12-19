@@ -1692,7 +1692,7 @@ mod tests {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        // SAFETY: the process reads its environment only through `std::env`.
+        // SAFETY: the only other thread is libtest's, waiting for this test.
         unsafe { own_process::set_in_own_process("EPICS_CLI_TIMEOUT", "NaN") };
         assert_eq!(env_default_timeout(), DEFAULT_CLI_TIMEOUT_SECS);
         unsafe { own_process::set_in_own_process("EPICS_CLI_TIMEOUT", "inf") };
@@ -1723,7 +1723,7 @@ mod tests {
             return;
         }
         let env = |v: &str| {
-            // SAFETY: the process reads its environment only through `std::env`.
+            // SAFETY: the only other thread is libtest's, waiting for this test.
             unsafe { own_process::set_in_own_process("EPICS_CLI_TIMEOUT", v) };
             env_default_timeout()
         };

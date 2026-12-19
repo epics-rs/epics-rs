@@ -2212,3 +2212,9 @@ mod fixtures {
         assert!(audit.collateral.is_empty(), "{:?}", audit.collateral);
     }
 }
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

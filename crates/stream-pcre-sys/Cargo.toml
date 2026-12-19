@@ -12,3 +12,7 @@ links = "pcre"
 
 [build-dependencies]
 cc = "1"
+
+[dev-dependencies]
+ctor = { workspace = true }
+own-process = { path = "../own-process" }

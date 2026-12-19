@@ -91,26 +91,21 @@ fn an_epics_pv_attribute_outside_an_ioc_stays_undefined_and_says_so() {
 #[cfg(tokio_backend)]
 #[tokio::test]
 async fn an_epics_pv_attribute_is_fed_from_another_ioc() {
+    let Some([port]) = crate::ioc_ca_context::rerun_serving_ca() else {
+        return;
+    };
     let mut prec3 = AiRecord::new(42.5);
     prec3.prec = 3;
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record(PV, AiRecord::new(42.5))
         .record(PREC_PV, prec3)
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     tokio::spawn(async move { server.run().await });
 
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process, and this is before the IOC's CA client snapshots its resolver
-    // config.
-    unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
-    }
     let _ioc = crate::ioc_ca_context::ioc("").await;
 
     let mut drv = NDArrayDriverBase::new(

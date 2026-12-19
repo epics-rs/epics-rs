@@ -12,4 +12,6 @@ description = "Dev-only: the record-processing runtime-seam census, shared by ev
 source-guard = { path = "../../crates/source-guard" }
 
 [dev-dependencies]
+ctor = { workspace = true }
+own-process = { path = "../../crates/own-process" }
 tempfile = "3"

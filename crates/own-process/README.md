@@ -4,9 +4,9 @@ Test-only. `rerun_with_env`, the way a test whose subject reads the process
 environment gets that environment: at the spawn of a process of its own, never
 from `std::env::set_var`. It ports no C module.
 
-Never published (`publish = false`). `epics-ca-rs` and `epics-bridge-rs` take
-it as a `path`-only dev-dependency, which `cargo package` drops from the
-uploaded manifest. No feature flags; on unix it depends on `libc` and
+Never published (`publish = false`). Every crate with a test takes it as a
+`path`-only dev-dependency, which `cargo package` drops from the uploaded
+manifest. No feature flags; on unix it depends on `libc` and
 `tempfile` for the fd guards.
 
 ## Why
@@ -17,6 +17,29 @@ process, and `cargo test` runs a whole binary in one process: a subscription
 cap one test set was still in force for the next test in name order. A restore
 guard does not close it, since parallel tests read the one environment while
 it is set.
+
+## Every lib, bin and test target's tests start on loopback
+
+The root source of every lib, bin and test target with a test, as `cargo
+metadata` lists them, carries this hook, and
+`every_target_with_a_test_installs_the_loopback_env_in_its_root` fails on one
+without it:
+
+```rust
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}
+```
+
+Before `main`, `install_loopback_env` replaces the shell's `EPICS_*` variables
+with `LOOPBACK`, except the paths and build settings in `KEPT`. A program a
+test starts inherits the result and keeps what the test set on it.
+
+Doctests have no hook: rustdoc builds them without `cfg(test)`. Those that run
+use no network; `cargo test --doc --workspace --all-features` under a hook on
+`bind`, `connect` and `sendto` saw no call off loopback.
 
 ## Use
 

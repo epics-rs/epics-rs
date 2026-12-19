@@ -77,7 +77,7 @@ fn load(name: &str, body: &str) -> (String, String, String) {
     std::fs::write(dir.path().join(name), body).expect("write the .db");
     let found_under = dir.path().display().to_string();
 
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: each caller's process runs this once, before any thread but libtest's waiting one.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
     let (out, err) = streams_of(
         &format!("dbLoadRecords(\"{name}\")"),

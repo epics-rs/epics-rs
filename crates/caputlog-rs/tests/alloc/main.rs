@@ -5,3 +5,9 @@
 static GLOBAL: alloc_count::Counting = alloc_count::Counting;
 
 mod a_large_array_put_converts_only_what_it_logs;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

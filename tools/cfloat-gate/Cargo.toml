@@ -9,3 +9,7 @@ description = "Dev-only: checks that every precision or exponent float placehold
 [dependencies]
 # Dev-only and `publish = false`, as in record-seam-gate.
 source-guard = { path = "../../crates/source-guard" }
+
+[dev-dependencies]
+ctor = { workspace = true }
+own-process = { path = "../../crates/own-process" }

@@ -30,35 +30,23 @@ use epics_ca_rs::EpicsValue;
 use epics_ca_rs::client::{CaClient, EnumReadback};
 use epics_ca_rs::server::CaServer;
 
-/// Point a soon-to-be-constructed `CaClient` at exactly this server so
-/// it skips UDP search.
-///
-/// SAFETY: the process reads its environment only through `std::env`.
-fn point_client_at(port: u16) {
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
-}
-
 /// Bring up a server holding one DOUBLE waveform seeded with the given
 /// ramp, returning a connected client channel ready to read.
 async fn server_with_double_waveform(
+    port: u16,
     pv: &'static str,
     seed: Vec<f64>,
 ) -> (CaClient, epics_ca_rs::client::CaChannel) {
     let len = seed.len() as i32;
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record(pv, WaveformRecord::new(len, DbFieldType::Double))
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
 
-    point_client_at(port);
     let client = CaClient::new().await.expect("client");
     let ch = client.create_channel(pv);
     ch.wait_connected(fact_budget::FACT_BUDGET)
@@ -76,6 +64,7 @@ async fn server_with_double_waveform(
 /// Bring up a server holding one `bi` record with the given VAL index
 /// and ZNAM/ONAM state labels, returning a connected client channel.
 async fn server_with_bi(
+    port: u16,
     pv: &'static str,
     val: u16,
     znam: &str,
@@ -85,15 +74,14 @@ async fn server_with_bi(
     rec.znam = znam.into();
     rec.onam = onam.into();
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record(pv, rec)
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
 
-    point_client_at(port);
     let client = CaClient::new().await.expect("client");
     let ch = client.create_channel(pv);
     ch.wait_connected(fact_budget::FACT_BUDGET)
@@ -108,10 +96,12 @@ async fn server_with_bi(
 /// server-side `getEnumString`). `bi` VAL=1 with ONAM="On" → "On".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn enum_default_readback_is_state_label() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (_client, ch) = server_with_bi("A5R2:BI:LBL", 1, "Off", "On").await;
+    };
+    let (_client, ch) = server_with_bi(port, "A5R2:BI:LBL", 1, "Off", "On").await;
 
     // What the default (no -d, no -n) caget path requests for an enum.
     let snap = ch
@@ -134,10 +124,12 @@ async fn enum_default_readback_is_state_label() {
 /// `enum_cli_readback_dbr` unit tests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn enum_native_readback_is_numeric_index() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (_client, ch) = server_with_bi("A5R2:BI:NUM", 1, "Off", "On").await;
+    };
+    let (_client, ch) = server_with_bi(port, "A5R2:BI:NUM", 1, "Off", "On").await;
 
     // The native GET is the plain library API building block.
     let (dbf, value) = ch
@@ -159,10 +151,12 @@ async fn enum_native_readback_is_numeric_index() {
 /// `bi` VAL=1 → short `1`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn enum_numeric_readback_via_time_int() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (_client, ch) = server_with_bi("A5R2:BI:TINT", 1, "Off", "On").await;
+    };
+    let (_client, ch) = server_with_bi(port, "A5R2:BI:TINT", 1, "Off", "On").await;
 
     // What the `-n` caget/camonitor path requests for an enum.
     let snap = ch
@@ -181,10 +175,12 @@ async fn enum_numeric_readback_via_time_int() {
 /// LABEL string (C `camonitor.c:156-160` requests `DBR_TIME_STRING`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn enum_monitor_as_string_delivers_label() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (_client, ch) = server_with_bi("A5R2:BI:MONS", 1, "Off", "On").await;
+    };
+    let (_client, ch) = server_with_bi(port, "A5R2:BI:MONS", 1, "Off", "On").await;
 
     let mut mon = ch
         .subscribe_with_mask_enum_as_string(0.0, epics_ca_rs::protocol::DBE_VALUE, true)
@@ -208,10 +204,12 @@ async fn enum_monitor_as_string_delivers_label() {
 /// behaviour change).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn enum_monitor_native_delivers_index() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (_client, ch) = server_with_bi("A5R2:BI:MONN", 1, "Off", "On").await;
+    };
+    let (_client, ch) = server_with_bi(port, "A5R2:BI:MONN", 1, "Off", "On").await;
 
     let mut mon = ch
         .subscribe_with_mask(0.0, epics_ca_rs::protocol::DBE_VALUE)
@@ -240,10 +238,12 @@ async fn enum_monitor_native_delivers_index() {
 /// `subscription_readback_dbr` chain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn enum_monitor_numeric_delivers_index() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (_client, ch) = server_with_bi("A5R2:BI:MONI", 1, "Off", "On").await;
+    };
+    let (_client, ch) = server_with_bi(port, "A5R2:BI:MONI", 1, "Off", "On").await;
 
     let mut mon = ch
         .subscribe_with_mask_readback_count(
@@ -274,12 +274,15 @@ async fn enum_monitor_numeric_delivers_index() {
 /// interchangeable — the type travels to the wire verbatim.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn caget_dbr_type_honors_exact_value_type() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     // 1.5/2.5/3.5 are exactly representable in both f32 and f64, so the
     // FLOAT round-trip is bit-exact and the assertion is not lossy.
-    let (_client, ch) = server_with_double_waveform("CAFR4:WF:FLT", vec![1.5, 2.5, 3.5]).await;
+    let (_client, ch) =
+        server_with_double_waveform(port, "CAFR4:WF:FLT", vec![1.5, 2.5, 3.5]).await;
 
     let as_float = ch
         .get_with_dbr_type(DBR_TIME_FLOAT, 0, fact_budget::FACT_BUDGET)
@@ -306,10 +309,12 @@ async fn caget_dbr_type_honors_exact_value_type() {
 /// server's `DBR_CLASS_NAME` handler.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn caget_dbr_type_reaches_class_name() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (_client, ch) = server_with_double_waveform("CAFR4:WF:CLS", vec![0.0, 0.0]).await;
+    };
+    let (_client, ch) = server_with_double_waveform(port, "CAFR4:WF:CLS", vec![0.0, 0.0]).await;
 
     let snap = ch
         .get_with_dbr_type(DBR_CLASS_NAME, 0, fact_budget::FACT_BUDGET)
@@ -330,19 +335,20 @@ async fn caget_dbr_type_reaches_class_name() {
 /// `caget PV.VAL$` returned 6 bytes instead of 40 for "hello".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn long_string_autosize_returns_40_nul_padded() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record("R55:LS:AUTO", StringinRecord::new("hello"))
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
 
-    point_client_at(port);
     let client = CaClient::new().await.expect("client");
     // The `$` suffix requests the VAL field as a DBR_CHAR array.
     let ch = client.create_channel("R55:LS:AUTO.VAL$");
@@ -384,19 +390,20 @@ async fn long_string_autosize_returns_40_nul_padded() {
 /// was always false — `caget -# 3 PV.VAL$` returned 40 bytes, not 3.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn long_string_count_clamp_trims_char_array() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record("R55:LS:CLAMP", StringinRecord::new("hello"))
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
 
-    point_client_at(port);
     let client = CaClient::new().await.expect("client");
     let ch = client.create_channel("R55:LS:CLAMP.VAL$");
     ch.wait_connected(fact_budget::FACT_BUDGET)
@@ -434,11 +441,14 @@ async fn long_string_count_clamp_trims_char_array() {
 /// as a CHAR array, so the CA boundary decodes it to a scalar string.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn printf_val_native_type_is_scalar_dbr_string() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record("R3C2:PF:VAL", PrintfRecord::default())
         .build()
         .await
@@ -449,10 +459,8 @@ async fn printf_val_native_type_is_scalar_dbr_string() {
         .await
         .unwrap();
     db.process_record("R3C2:PF:VAL").await.unwrap();
-    let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
 
-    point_client_at(port);
     let client = CaClient::new().await.expect("client");
     let ch = client.create_channel("R3C2:PF:VAL");
     ch.wait_connected(fact_budget::FACT_BUDGET)
@@ -490,13 +498,16 @@ async fn printf_val_native_type_is_scalar_dbr_string() {
 /// does (the full value is reachable only via the `$` modifier).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lsi_val_native_type_is_scalar_dbr_string_and_clips() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     // 45 chars: longer than MAX_STRING_SIZE (40) so the DBR_STRING slot clips.
     let long = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHI";
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record("R3C2:LSI:VAL", LsiRecord::new(""))
         .build()
         .await
@@ -510,10 +521,8 @@ async fn lsi_val_native_type_is_scalar_dbr_string_and_clips() {
         )
         .await
         .unwrap();
-    let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
 
-    point_client_at(port);
     let client = CaClient::new().await.expect("client");
     let ch = client.create_channel("R3C2:LSI:VAL");
     ch.wait_connected(fact_budget::FACT_BUDGET)
@@ -561,13 +570,15 @@ async fn lsi_val_native_type_is_scalar_dbr_string_and_clips() {
 /// returned early for `count == 1`, ahead of the type check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dbr_type_past_the_protocol_bound_never_leaves_the_client() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     use epics_base_rs::error::CaError;
     use epics_base_rs::types::LAST_BUFFER_TYPE;
 
-    let (_client, ch) = server_with_bi("R7C1:BI:BOUND", 1, "Off", "On").await;
+    let (_client, ch) = server_with_bi(port, "R7C1:BI:BOUND", 1, "Off", "On").await;
     let over = LAST_BUFFER_TYPE + 1;
 
     assert!(

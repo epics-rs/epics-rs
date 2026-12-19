@@ -45,33 +45,20 @@ const UNSIGNED: [i32; 2] = [200, 201];
 const BYTES_PV: &str = "CLI:BYTES";
 const LONGS_PV: &str = "CLI:LONGS";
 
-/// Point a soon-to-be-constructed `CaClient` at exactly this server so it
-/// skips UDP search.
-///
-/// SAFETY: the process reads its environment only through `std::env`.
-fn point_client_at(port: u16) {
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
-}
-
 /// A CHAR waveform seeded with [`WIRE`] and an empty LONG waveform, with a
 /// connected channel to each. The server binds an ephemeral port.
-async fn pair() -> (CaClient, CaChannel, CaChannel) {
+async fn pair(port: u16) -> (CaClient, CaChannel, CaChannel) {
     let len = WIRE.len() as i32;
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record(BYTES_PV, WaveformRecord::new(len, DbFieldType::Char))
         .record(LONGS_PV, WaveformRecord::new(len, DbFieldType::Long))
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
 
-    point_client_at(port);
     let client = CaClient::new().await.expect("client");
     let src = client.create_channel(BYTES_PV);
     let dst = client.create_channel(LONGS_PV);
@@ -111,10 +98,12 @@ async fn round_trip(dst: &CaChannel, value: &EpicsValue) -> Vec<i32> {
 
 #[tokio::test]
 async fn a_plain_get_of_a_char_waveform_re_puts_unsigned() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (_client, src, dst) = pair().await;
+    };
+    let (_client, src, dst) = pair(port).await;
     let (_, value) = src
         .get_with_timeout(fact_budget::FACT_BUDGET)
         .await
@@ -130,10 +119,12 @@ async fn a_plain_get_of_a_char_waveform_re_puts_unsigned() {
 /// `count == 1` fast path, a different line from the array decode above.
 #[tokio::test]
 async fn a_single_element_get_takes_the_same_carrier() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (_client, src, _dst) = pair().await;
+    };
+    let (_client, src, _dst) = pair(port).await;
     let (_, value) = src
         .get_with_timeout_count(fact_budget::FACT_BUDGET, 1u32)
         .await
@@ -147,10 +138,12 @@ async fn a_single_element_get_takes_the_same_carrier() {
 
 #[tokio::test]
 async fn a_monitor_of_a_char_waveform_re_puts_unsigned() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (_client, src, dst) = pair().await;
+    };
+    let (_client, src, dst) = pair(port).await;
     let mut mon = src.subscribe().await.expect("subscribe");
     let snap = tokio::time::timeout(fact_budget::FACT_BUDGET, mon.recv())
         .await
@@ -168,10 +161,12 @@ async fn a_monitor_of_a_char_waveform_re_puts_unsigned() {
 /// then decode the same value member, so they must answer identically.
 #[tokio::test]
 async fn a_compound_char_get_re_puts_unsigned() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (_client, src, dst) = pair().await;
+    };
+    let (_client, src, dst) = pair(port).await;
     let snap = src
         .get_with_metadata(DbrClass::Time, fact_budget::FACT_BUDGET)
         .await
@@ -186,12 +181,14 @@ async fn a_compound_char_get_re_puts_unsigned() {
 /// The half that must NOT move: C's tools print the signed reading.
 #[tokio::test]
 async fn caget_still_renders_the_signed_reading() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     use epics_ca_rs::cli::{CountPrefix, ValueFormat, format_value};
 
-    let (_client, src, _dst) = pair().await;
+    let (_client, src, _dst) = pair(port).await;
     let (_, value) = src
         .get_with_timeout(fact_budget::FACT_BUDGET)
         .await

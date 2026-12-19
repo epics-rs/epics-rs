@@ -27,3 +27,9 @@ mod review_c3_r3_layout;
 mod std_arrays_configure_queue_size;
 mod time_series_array_callbacks;
 mod time_series_pool_buffer;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

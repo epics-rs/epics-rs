@@ -7,7 +7,7 @@
 #![cfg(feature = "client-core")]
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+use std::net::{Ipv4Addr, TcpListener};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
@@ -27,19 +27,16 @@ const SID: u32 = 0x7F00_0001;
 /// A minor-2 server that answers searches and claims and nothing else,
 /// counting the READ_SYNCs it reads.
 struct Mock {
-    search_port: u16,
-    circuit_port: u16,
     read_syncs: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl Mock {
-    fn start() -> Self {
-        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind UDP");
-        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind TCP");
-        let search_port = udp.local_addr().unwrap().port();
-        let circuit_port = tcp.local_addr().unwrap().port();
+    fn start([search_port, circuit_port]: [u16; 2]) -> Self {
+        let udp = named_port::bind_udp_beside(Ipv4Addr::LOCALHOST, search_port)
+            .expect("bind UDP beside the hold");
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, circuit_port)).expect("bind TCP");
         let stop = Arc::new(AtomicBool::new(false));
         let read_syncs = Arc::new(AtomicUsize::new(0));
         let cid = Arc::new(AtomicU32::new(0));
@@ -104,8 +101,6 @@ impl Mock {
         }));
 
         Mock {
-            search_port,
-            circuit_port,
             read_syncs,
             stop,
             threads,
@@ -176,26 +171,32 @@ fn serve(
     }
 }
 
+/// The child's search and circuit ports, which the parent held for it, with
+/// its clients' searches pointed at them and `conn_tmo` as
+/// `EPICS_CA_CONN_TMO`; `None` in the parent.
+#[must_use = "the test returns on None: its body already ran in the child"]
+fn rerun_on_held_ports(conn_tmo: Option<&'static str>) -> Option<[u16; 2]> {
+    named_port::rerun_holding_ports(
+        [named_port::HeldPort::udp, named_port::HeldPort::tcp],
+        |[search, circuit]| {
+            let mut vars = vec![
+                ("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search}")),
+                ("EPICS_CA_SERVER_PORT", circuit.to_string()),
+            ];
+            vars.extend(conn_tmo.map(|tmo| ("EPICS_CA_CONN_TMO", tmo.to_string())));
+            vars
+        },
+    )
+}
+
 /// A minor-2 circuit whose server never answers its READ_SYNC probe keeps
 /// its channel through two echo windows past the idle period.
 #[epics_macros_rs::epics_test]
 async fn a_minor_2_circuit_outlives_its_unanswered_probe() {
-    if own_process::rerun_with_env(&[
-        ("EPICS_CA_AUTO_ADDR_LIST", Some("NO")),
-        ("EPICS_CA_CONN_TMO", Some("1")),
-        ("EPICS_CA_NAME_SERVERS", None),
-    ]) {
+    let Some(ports) = rerun_on_held_ports(Some("1")) else {
         return;
-    }
-    let mock = Mock::start();
-    // SAFETY: nothing reads the environment before `CaClient::new` below.
-    unsafe {
-        own_process::set_in_own_process(
-            "EPICS_CA_ADDR_LIST",
-            format!("127.0.0.1:{}", mock.search_port),
-        );
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", mock.circuit_port.to_string());
-    }
+    };
+    let mock = Mock::start(ports);
     let client = CaClient::new().await.expect("CA client");
     let ch = client.create_channel("LEGACY:V42");
     ch.wait_connected(fact_budget::FACT_BUDGET)
@@ -255,28 +256,19 @@ async fn next_seen(
 /// C context reads its own `connTMO` (`cac.cpp:189`), not on an earlier one's.
 #[epics_macros_rs::epics_test]
 async fn a_later_client_probes_on_its_own_conn_tmo() {
-    if own_process::rerun_with_env(&[
-        ("EPICS_CA_ADDR_LIST", None),
-        ("EPICS_CA_AUTO_ADDR_LIST", Some("NO")),
-        ("EPICS_CA_CONN_TMO", None),
-        ("EPICS_CA_NAME_SERVERS", None),
-    ]) {
+    let Some(ports) = rerun_on_held_ports(None) else {
         return;
-    }
+    };
     let first = CaClient::new().await.expect("CA client");
     first.shutdown().await;
     drop(first);
-    let mock = Mock::start();
-    // SAFETY: the first client's tasks are aborted, the second client is not
-    // built yet, and the mock's threads read no environment.
-    unsafe {
-        own_process::set_in_own_process(
-            "EPICS_CA_ADDR_LIST",
-            format!("127.0.0.1:{}", mock.search_port),
-        );
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", mock.circuit_port.to_string());
-        own_process::set_in_own_process("EPICS_CA_CONN_TMO", "1");
-    }
+    // SAFETY: neither the mock nor the second client has started. Every
+    // thread alive here, the first client's among them while its teardown
+    // ends, reads the environment only through std::env, and none resolves
+    // a name, which libc does by reading it: the search list is an IP
+    // literal and the first client opened no circuit.
+    unsafe { own_process::set_in_own_process("EPICS_CA_CONN_TMO", "1") };
+    let mock = Mock::start(ports);
     let client = CaClient::new().await.expect("CA client");
     let created = Instant::now();
     let ch = client.create_channel("LEGACY:V42");

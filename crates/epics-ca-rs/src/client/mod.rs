@@ -5416,7 +5416,7 @@ mod expand_shell_vars_tests {
             return;
         }
         let key = "EPICS_RS_TEST_SHELL_VAR_BYTES";
-        // SAFETY: the process reads its environment only through `std::env`.
+        // SAFETY: the only other thread is libtest's, waiting for this test.
         unsafe { own_process::set_in_own_process(key, std::ffi::OsStr::from_bytes(b"\xffb")) };
         let out = expand_shell_vars(format!("é:${{{key}}}:$({key})").as_bytes());
         assert_eq!(out, b"\xc3\xa9:\xffb:\xffb");
@@ -5428,7 +5428,7 @@ mod expand_shell_vars_tests {
             return;
         }
         let key = std::ffi::OsStr::from_bytes(b"EPICS_RS_TEST_SHELL_VAR_\xff");
-        // SAFETY: the process reads its environment only through `std::env`.
+        // SAFETY: the only other thread is libtest's, waiting for this test.
         unsafe { own_process::set_in_own_process(key, "v") };
         let out = expand_shell_vars(b"a\xfe:${EPICS_RS_TEST_SHELL_VAR_\xff}");
         assert_eq!(out, b"a\xfe:v");

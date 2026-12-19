@@ -1802,11 +1802,12 @@ mod tests {
     /// any of them yet.
     #[cfg(tokio_backend)]
     async fn gateway_subscribed(
+        port: u16,
         pvlist: &str,
         names: &[&str],
     ) -> (GatewayServer, Arc<epics_ca_rs::server::CaServer>) {
         let hosted: Vec<(&str, f64)> = names.iter().map(|name| (*name, 0.0)).collect();
-        let (gw, upstream) = gateway_over(&hosted, pvlist, Duration::MAX).await;
+        let (gw, upstream) = gateway_over(port, &hosted, pvlist, Duration::MAX).await;
         for name in names {
             gw.upstream
                 .ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
@@ -1932,10 +1933,12 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_match_in_flight_across_a_reload_hands_out_no_pv_the_reload_pruned() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let (server, _upstream) = gateway_subscribed("PV.* ALLOW\n", &["PV:x"]).await;
+        };
+        let (server, _upstream) = gateway_subscribed(port, "PV.* ALLOW\n", &["PV:x"]).await;
         let peer = "192.0.2.5:5064".parse().ok();
 
         let lane = MatchLane::ca_gateway().hold();
@@ -1970,10 +1973,12 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_lookup_admitted_before_a_reload_judges_the_cache_after_its_prune() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let (server, _upstream) = gateway_subscribed("PV.* ALLOW\n", &["PV:x"]).await;
+        };
+        let (server, _upstream) = gateway_subscribed(port, "PV.* ALLOW\n", &["PV:x"]).await;
         let peer = "192.0.2.5:5064".parse().ok();
         let (admitted, resume) = super::super::upstream::Pause::arm(&server.lookup_gates.admitted);
         let mut create = tokio::spawn({
@@ -2076,10 +2081,13 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_reload_denying_a_cached_name_destroys_its_pv() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let (server, _upstream) = gateway_subscribed("PV.* ALLOW\n", &["PV:x", "PV:kept"]).await;
+        };
+        let (server, _upstream) =
+            gateway_subscribed(port, "PV.* ALLOW\n", &["PV:x", "PV:kept"]).await;
         let peer = "192.0.2.5:5064".parse().ok();
         let Some(epics_base_rs::server::database::PvEntry::Simple(pv)) =
             server.shadow_db.find_entry_from("PV:x", peer).await
@@ -2193,8 +2201,8 @@ mod tests {
     /// allowing `GW:.*`, and waiting on an upstream connect without end, so a
     /// name upstream lacks stays connecting. Its process is the test's own.
     #[cfg(tokio_backend)]
-    async fn gateway_over_upstream_hosting_present() -> GatewayServer {
-        gateway_over(&[("GW:present", 1.0)], "GW:.* ALLOW\n", Duration::MAX)
+    async fn gateway_over_upstream_hosting_present(port: u16) -> GatewayServer {
+        gateway_over(port, &[("GW:present", 1.0)], "GW:.* ALLOW\n", Duration::MAX)
             .await
             .0
     }
@@ -2204,26 +2212,22 @@ mod tests {
     /// Its process is the test's own.
     #[cfg(tokio_backend)]
     async fn gateway_over(
+        port: u16,
         hosted: &[(&str, f64)],
         pvlist: &str,
         connect_timeout: Duration,
     ) -> (GatewayServer, Arc<epics_ca_rs::server::CaServer>) {
-        let mut upstream = epics_ca_rs::server::CaServer::builder().port(0);
+        let mut upstream = epics_ca_rs::server::CaServer::builder()
+            .port(port)
+            .tcp_port(0);
         for (name, value) in hosted {
             upstream = upstream.pv(name, epics_base_rs::types::EpicsValue::Double(*value));
         }
         let upstream = Arc::new(upstream.build().await.expect("CA server"));
-        let port = upstream.udp_port();
         tokio::spawn({
             let upstream = upstream.clone();
             async move { upstream.run().await }
         });
-        // SAFETY: the one test of its process, before the client it pins.
-        unsafe {
-            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-            own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-        }
         let gw = GatewayServer::build(GatewayConfig {
             pvlist_content: Some(pvlist.to_string()),
             server_port: Some(0),
@@ -2293,10 +2297,12 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_search_matching_across_a_reload_subscribes_nothing_it_denies() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let gw = gateway_over_upstream_hosting_present().await;
+        };
+        let gw = gateway_over_upstream_hosting_present(port).await;
         let lane = MatchLane::ca_gateway().hold();
         let search = tokio::spawn({
             let db = gw.shadow_db.clone();
@@ -2322,10 +2328,12 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_search_subscribing_across_a_reload_keeps_nothing_it_pruned() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let gw = gateway_over_upstream_hosting_present().await;
+        };
+        let gw = gateway_over_upstream_hosting_present(port).await;
         let (reached, release) = gw.upstream.hold_watcher();
         let search = tokio::spawn({
             let db = gw.shadow_db.clone();
@@ -2348,10 +2356,12 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_search_subscribing_across_a_reload_takes_the_new_access_group() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let gw = gateway_over_upstream_hosting_present().await;
+        };
+        let gw = gateway_over_upstream_hosting_present(port).await;
         let (reached, release) = gw.upstream.hold_watcher();
         let search = tokio::spawn({
             let db = gw.shadow_db.clone();
@@ -2378,10 +2388,13 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reload_moving_a_parked_alias_serves_its_new_target() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let (gw, upstream) = gateway_over(
+            port,
             &[("GW:new", 2.0)],
             "GW:.* ALLOW\nGW:alias ALIAS GW:old\n",
             Duration::from_millis(500),
@@ -2402,10 +2415,13 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reload_moving_a_subscribed_alias_serves_its_new_target() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let (gw, _upstream) = gateway_over(
+            port,
             &[("GW:old", 1.0), ("GW:new", 2.0)],
             "GW:.* ALLOW\nGW:alias ALIAS GW:old\n",
             Duration::MAX,
@@ -2472,10 +2488,13 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_name_pruned_and_readmitted_while_its_create_runs_keeps_its_entry() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let (gw, _upstream) = gateway_over(&[("GW:x", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+        };
+        let (gw, _upstream) =
+            gateway_over(port, &[("GW:x", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
         let (held, release) = gw.upstream.hold_watcher();
         let search = tokio::spawn({
             let db = gw.shadow_db.clone();
@@ -2496,10 +2515,12 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_channel_opened_during_a_cleanup_pass_keeps_its_pv() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let (gw, _upstream) = gateway_subscribed("GW:.* ALLOW\n", &["GW:a", "GW:b"]).await;
+        };
+        let (gw, _upstream) = gateway_subscribed(port, "GW:.* ALLOW\n", &["GW:a", "GW:b"]).await;
         let (name, opened, busy) = {
             let cache = gw.cache.read().await;
             let order = cache.names();
@@ -2544,10 +2565,13 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_evicted_name_is_refused_while_its_pv_is_withdrawn() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let (gw, _upstream) = gateway_over(&[("GW:x", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+        };
+        let (gw, _upstream) =
+            gateway_over(port, &[("GW:x", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
         until_served(&gw, "GW:x", 1.0).await;
         let (arrived, release) = gw.upstream.hold_next_end();
         let reaper = tokio::spawn({
@@ -2584,10 +2608,13 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reload_counts_only_served_names_as_pruned() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let (gw, _upstream) = gateway_over(
+            port,
             &[("GW:a", 1.0)],
             "GW:.* ALLOW\n",
             Duration::from_millis(300),
@@ -2605,10 +2632,13 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_preload_name_that_misses_is_skipped() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let (mut gw, _upstream) = gateway_over(
+            port,
             &[("GW:a", 1.0)],
             "GW:.* ALLOW\n",
             Duration::from_millis(300),
@@ -2633,10 +2663,13 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_search_for_a_disconnected_name_raises_no_beacon_anomaly() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let (gw, upstream) = gateway_over(&[("GW:a", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+        };
+        let (gw, upstream) =
+            gateway_over(port, &[("GW:a", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
         until_served(&gw, "GW:a", 1.0).await;
         upstream
             .database()
@@ -2668,10 +2701,13 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lazy_connect_raises_no_beacon_anomaly() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let (gw, _upstream) = gateway_over(&[("GW:a", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+        };
+        let (gw, _upstream) =
+            gateway_over(port, &[("GW:a", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
         gw.beacon_anomaly.reset();
         until_served(&gw, "GW:a", 1.0).await;
         assert!(gw.beacon_anomaly.elapsed().is_none(), "raised an anomaly");
@@ -2683,10 +2719,13 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reconnect_after_a_disconnect_raises_a_beacon_anomaly() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let (gw, upstream) = gateway_over(&[("GW:a", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+        };
+        let (gw, upstream) =
+            gateway_over(port, &[("GW:a", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
         until_served(&gw, "GW:a", 1.0).await;
         upstream
             .database()
@@ -2724,10 +2763,13 @@ mod tests {
             CA_MINOR_VERSION, CA_PROTO_NOT_FOUND, CA_PROTO_VERSION, CaHeader,
         };
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let (gw, _upstream) = gateway_over(
+            port,
             &[("GW:a", 1.0)],
             "GW:.* ALLOW\nGW:denied DENY\nGW:a DENY FROM 127.0.0.1\n",
             Duration::from_millis(300),
@@ -2791,11 +2833,13 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_preload_matches_its_names_on_the_match_lane() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let (mut gw, _upstream) =
-            gateway_over(&[("GW:a", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+            gateway_over(port, &[("GW:a", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
         let dir = tempfile::tempdir().expect("temp");
         let preload = dir.path().join("preload");
         std::fs::write(&preload, "GW:a\n").expect("preload file");
@@ -2813,10 +2857,13 @@ mod tests {
     async fn a_put_through_an_alias_is_judged_on_the_name_served() {
         use epics_base_rs::error::DbStatus;
         use epics_base_rs::server::pv::WriteContext;
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let (gw, _upstream) = gateway_over(
+            port,
             &[("UP:a", 1.0), ("UP:b", 2.0)],
             "GW:a ALIAS UP:a\nGW:b ALIAS UP:b\n\
              UP:.* DENY FROM 127.0.0.1\nGW:b DENY FROM 127.0.0.1\n",
@@ -2849,10 +2896,13 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_search_subscribing_across_a_reload_moving_its_alias_serves_the_new_target() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let (gw, _upstream) = gateway_over(
+            port,
             &[("GW:old", 1.0), ("GW:new", 2.0)],
             "GW:.* ALLOW\nGW:alias ALIAS GW:old\n",
             Duration::MAX,
@@ -2879,10 +2929,12 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_search_conforming_across_two_reloads_keeps_the_later_access_group() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let gw = gateway_over_upstream_hosting_present().await;
+        };
+        let gw = gateway_over_upstream_hosting_present(port).await;
         let until_waiting = async |lane: &crate::match_lane::Held, what: &str| {
             epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
                 while lane.waiting() == 0 {
@@ -2917,10 +2969,12 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_reports_read_the_pvlist_a_reload_stored() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let gw = gateway_over_upstream_hosting_present().await;
+        };
+        let gw = gateway_over_upstream_hosting_present(port).await;
         until_served(&gw, "GW:present", 1.0).await;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gw.pvlist");
@@ -2955,10 +3009,12 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_search_from_a_host_denied_in_flight_is_not_answered() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let gw = gateway_over_upstream_hosting_present().await;
+        };
+        let gw = gateway_over_upstream_hosting_present(port).await;
         let peer = "192.0.2.5:5064".parse().ok();
         let lane = MatchLane::ca_gateway().hold();
         let search = tokio::spawn({
@@ -2985,10 +3041,13 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_host_a_reload_admits_is_answered_beside_a_connect_on_the_old_list() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let (gw, _upstream) = gateway_over(
+            port,
             &[("GW:present", 1.0)],
             "GW:.* ALLOW\nGW:present DENY FROM 192.0.2.5\n",
             Duration::MAX,
@@ -3068,25 +3127,21 @@ mod tests {
             event_cancel_frame, payload_double,
         };
         use tokio::task::block_in_place;
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "GW:archived";
         let upstream = epics_ca_rs::server::CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, epics_base_rs::types::EpicsValue::Double(0.0))
             .build()
             .await
             .expect("CA server");
-        let port = upstream.udp_port();
         let upstream_pv = upstream.database().find_pv(name).expect("upstream PV");
         tokio::spawn(async move { upstream.run().await });
-        // SAFETY: the one test of its process, before the client it pins.
-        unsafe {
-            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-            own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-        }
         let gw = GatewayServer::build(GatewayConfig {
             pvlist_content: Some("GW:.* ALLOW\n".to_string()),
             server_port: Some(0),
@@ -3220,7 +3275,7 @@ mod tests {
     /// them (gateVc.cc `addChan` / `removeChan`); the connection-event
     /// broadcast these counts came from lost thousands of events a storm.
     #[cfg(tokio_backend)]
-    async fn a_channel_storm_is_counted_exactly() {
+    async fn a_channel_storm_is_counted_exactly(port: u16) {
         use super::super::cache::PvState;
         use raw_ca::clear_channel_frame;
         const PVS: usize = 100;
@@ -3229,23 +3284,18 @@ mod tests {
         let per_pv = |circuits: u32| circuits as usize * PER_CIRCUIT as usize / PVS;
 
         let names: Vec<String> = (0..PVS).map(|i| format!("GW:storm{i}")).collect();
-        let mut builder = epics_ca_rs::server::CaServer::builder().port(0);
+        let mut builder = epics_ca_rs::server::CaServer::builder()
+            .port(port)
+            .tcp_port(0);
         for name in &names {
             builder = builder.pv(name, epics_base_rs::types::EpicsValue::Double(0.0));
         }
         let upstream = builder.build().await.expect("CA server");
-        let port = upstream.udp_port();
         let upstream_pvs: Vec<_> = names
             .iter()
             .map(|name| upstream.database().find_pv(name).expect("upstream PV"))
             .collect();
         tokio::spawn(async move { upstream.run().await });
-        // SAFETY: the one test of its process, before the client it pins.
-        unsafe {
-            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-            own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-        }
         let gw = GatewayServer::build(GatewayConfig {
             pvlist_content: Some("GW:.* ALLOW\n".to_string()),
             server_port: Some(0),
@@ -3347,19 +3397,23 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_channel_storm_is_counted_exactly_on_one_worker() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        a_channel_storm_is_counted_exactly().await;
+        };
+        a_channel_storm_is_counted_exactly(port).await;
     }
 
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_channel_storm_is_counted_exactly_on_four_workers() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        a_channel_storm_is_counted_exactly().await;
+        };
+        a_channel_storm_is_counted_exactly(port).await;
     }
 
     /// A SEARCH asking for an answer either way.
@@ -3385,10 +3439,12 @@ mod tests {
         use epics_ca_rs::protocol::{
             CA_MINOR_VERSION, CA_PROTO_SEARCH, CA_PROTO_VERSION, CaHeader,
         };
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let gw = gateway_over_upstream_hosting_present().await;
+        };
+        let gw = gateway_over_upstream_hosting_present(port).await;
         let (search_port, _) = serve_downstream(&gw).await;
 
         let mut version = CaHeader::new(CA_PROTO_VERSION);
@@ -3434,10 +3490,12 @@ mod tests {
             CA_MINOR_VERSION, CA_PROTO_SEARCH, CA_PROTO_VERSION, CaHeader,
         };
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let gw = gateway_over_upstream_hosting_present().await;
+        };
+        let gw = gateway_over_upstream_hosting_present(port).await;
         let (_, circuit_port) = serve_downstream(&gw).await;
 
         let mut version = CaHeader::new(CA_PROTO_VERSION);
@@ -3560,10 +3618,13 @@ mod tests {
         use epics_ca_rs::protocol::{
             CA_MINOR_VERSION, CA_PROTO_SEARCH, CA_PROTO_VERSION, CaHeader,
         };
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let (gw, _upstream) = gateway_over(
+            port,
             &[("GW:a", 1.0), ("GW:b", 2.0)],
             "GW:.* ALLOW\nGW:refused DENY\n",
             Duration::MAX,
@@ -3626,10 +3687,12 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_lookup_given_up_leaves_its_upstream_connect_running() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let gw = gateway_over_upstream_hosting_present().await;
+        };
+        let gw = gateway_over_upstream_hosting_present(port).await;
         {
             let lookup = gw.shadow_db.has_name_from("GW:present", None);
             let mut lookup = std::pin::pin!(lookup);

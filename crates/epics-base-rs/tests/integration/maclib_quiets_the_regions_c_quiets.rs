@@ -111,7 +111,7 @@ async fn only_the_regions_c_quiets_are_quiet() {
     }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("regions.db"), REGIONS_DB).expect("write the .db");
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe {
         own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
     };

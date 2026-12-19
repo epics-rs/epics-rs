@@ -7,21 +7,10 @@
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::types::EpicsValue;
 use epics_pva_rs::server::PvaServer;
+use named_port::{tcp_port_is_held, udp_port_is_held};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
-
-// Probe the wildcard the listener binds: Windows lets a specific address
-// bind beside a wildcard listener.
-fn tcp_is_held(port: u16) -> bool {
-    std::net::TcpListener::bind(("0.0.0.0", port)).is_err()
-}
-
-// The search socket is pvxs's wildcard collector; a plain loopback bind
-// beside it succeeds on Windows.
-fn udp_is_held(port: u16) -> bool {
-    named_port::udp_port_is_held(port)
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_aborted_run_task_releases_both_ports() {
@@ -43,15 +32,15 @@ async fn an_aborted_run_task_releases_both_ports() {
         rx.changed().await.expect("server reports its ports");
     };
     let (tcp, udp) = (report.tcp_port, report.udp_port);
-    assert!(tcp_is_held(tcp), "listener not bound");
-    assert!(udp_is_held(udp), "responder not bound");
+    assert!(tcp_port_is_held(tcp), "listener not bound");
+    assert!(udp_port_is_held(udp), "responder not bound");
 
     run.abort();
     let _ = run.await;
     // The listener tasks are cancelled at their next poll, not inside
     // `abort`; give them a bounded time to drop their sockets.
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
-    while tcp_is_held(tcp) || udp_is_held(udp) {
+    while tcp_port_is_held(tcp) || udp_port_is_held(udp) {
         assert!(
             Instant::now() < deadline,
             "ports {tcp}/{udp} still bound after the run task was aborted"

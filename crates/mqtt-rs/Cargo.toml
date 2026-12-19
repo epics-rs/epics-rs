@@ -28,6 +28,8 @@ ioc = ["dep:epics-base-rs", "dep:epics-ca-rs", "asyn-rs/epics"]
 libc = "0.2"
 
 [dev-dependencies]
+ctor = { workspace = true }
+own-process = { path = "../own-process" }
 asyn-rs = { workspace = true, features = ["test-support"] }
 fact-budget = { path = "../fact-budget" }
 tokio = { version = "1", features = ["full", "test-util"] }

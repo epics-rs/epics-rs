@@ -41,3 +41,9 @@ mod timestamp_cycle_posts_val_and_rval_alone;
 mod timestamp_monitor_gate;
 mod timestamp_tests;
 mod tod_linconv_moves_eoff_to_egul;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

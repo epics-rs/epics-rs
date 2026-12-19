@@ -517,28 +517,29 @@ mod tests {
     /// `1e300`, so the old guard passed them to `Duration::from_secs_f64`,
     /// which panics above `u64::MAX` seconds — the gateway aborted at
     /// startup. The shared pvxs `parse_timeout` resolver rejects the value
-    /// and the default stands; a whitespace-padded value is accepted, as
-    /// pvxs's `stod`/`parseTo` do.
+    /// and the default stands.
     #[test]
     fn gw_timeout_env_out_of_range_keeps_default() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_GW_CLEANUP_INTERVAL", "1e300"),
+            ("EPICS_PVA_GW_CONNECT_TMO", "1e300"),
+        ]) {
             return;
-        }
-        let names = ["EPICS_PVA_GW_CLEANUP_INTERVAL", "EPICS_PVA_GW_CONNECT_TMO"];
-        // SAFETY: the one test of its process; no other thread exists.
-        unsafe {
-            for n in names {
-                own_process::set_in_own_process(n, "1e300");
-            }
         }
         let cfg = PvaGatewayConfig::default().with_env();
         assert_eq!(cfg.cleanup_interval, DEFAULT_CLEANUP_INTERVAL);
         assert_eq!(cfg.connect_timeout, Duration::from_secs(5));
-        // SAFETY: as above.
-        unsafe {
-            for n in names {
-                own_process::set_in_own_process(n, " 7 ");
-            }
+    }
+
+    /// A whitespace-padded `EPICS_PVA_GW_*` timeout is accepted, as pvxs's
+    /// `stod`/`parseTo` do.
+    #[test]
+    fn gw_timeout_env_padded_with_whitespace_is_accepted() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_GW_CLEANUP_INTERVAL", " 7 "),
+            ("EPICS_PVA_GW_CONNECT_TMO", " 7 "),
+        ]) {
+            return;
         }
         let cfg = PvaGatewayConfig::default().with_env();
         assert_eq!(cfg.cleanup_interval.get(), Duration::from_secs(7));

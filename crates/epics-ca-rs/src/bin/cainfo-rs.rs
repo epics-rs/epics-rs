@@ -403,3 +403,9 @@ mod tests {
         assert_ne!(stat_level("+3abc"), 0, "-s +3abc must enter status mode");
     }
 }
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

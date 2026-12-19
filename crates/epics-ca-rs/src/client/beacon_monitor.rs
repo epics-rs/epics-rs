@@ -1027,16 +1027,9 @@ mod repeater_registration_tests {
             .expect("bind fake repeater on INADDR_ANY");
         let port = repeater.local_addr().unwrap().port();
 
-        // SAFETY: the process reads its environment only through `std::env`.
-        unsafe { own_process::set_in_own_process("EPICS_CA_REPEATER_PORT", port.to_string()) };
-
         let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
         let (_ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
-        let monitor = tokio::spawn(run_beacon_monitor(
-            coord_tx,
-            ctrl_rx,
-            crate::protocol::repeater_port(),
-        ));
+        let monitor = tokio::spawn(run_beacon_monitor(coord_tx, ctrl_rx, port));
 
         // ~3.5 s of an unresponsive repeater: C would have sent one
         // registration per second, so at least 4 (t ≈ 0, 1, 2, 3). The old
@@ -1067,11 +1060,7 @@ mod repeater_registration_tests {
         // keys on (C `identicalPort`, `repeater.cpp:418`).
         let (pacer_coord_tx, _pacer_coord_rx) = mpsc::unbounded_channel();
         let (_pacer_ctrl_tx, pacer_ctrl_rx) = mpsc::unbounded_channel();
-        let pacer = tokio::spawn(run_beacon_monitor(
-            pacer_coord_tx,
-            pacer_ctrl_rx,
-            crate::protocol::repeater_port(),
-        ));
+        let pacer = tokio::spawn(run_beacon_monitor(pacer_coord_tx, pacer_ctrl_rx, port));
 
         // One registration may still be in flight from a tick that fired
         // before the CONFIRM was processed, so the confirmed port is denied
@@ -1137,16 +1126,9 @@ mod repeater_registration_tests {
             .expect("bind fake repeater on INADDR_ANY");
         let port = repeater.local_addr().unwrap().port();
 
-        // SAFETY: the process reads its environment only through `std::env`.
-        unsafe { own_process::set_in_own_process("EPICS_CA_REPEATER_PORT", port.to_string()) };
-
         let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
         let (_ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
-        let monitor = tokio::spawn(run_beacon_monitor(
-            coord_tx,
-            ctrl_rx,
-            crate::protocol::repeater_port(),
-        ));
+        let monitor = tokio::spawn(run_beacon_monitor(coord_tx, ctrl_rx, port));
 
         // Attempts 0..=3 at ~1 s apart (the repeater never CONFIRMs).
         let mut announced: Vec<Ipv4Addr> = Vec::new();

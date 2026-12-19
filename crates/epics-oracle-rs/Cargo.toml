@@ -12,6 +12,8 @@ publish = false
 # Path-only and unpublished, as this crate is: the one exact reader of who
 # holds a port (`foreign_udp_holders`, `listens_on_tcp`).
 named-port = { path = "../named-port" }
+# Every process the harness starts begins on its loopback network.
+own-process = { path = "../own-process" }
 epics-base-rs = { workspace = true }
 epics-ca-rs = { workspace = true }
 epics-libcom-rs = { workspace = true }
@@ -48,4 +50,4 @@ name = "oracle-ioc"
 path = "src/bin/oracle_ioc.rs"
 
 [dev-dependencies]
-own-process = { path = "../own-process" }
+ctor = { workspace = true }

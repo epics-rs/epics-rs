@@ -15,3 +15,6 @@ named-port = { path = "../named-port" }
 fact-budget = { path = "../fact-budget" }
 own-process = { path = "../own-process" }
 tempfile = "3"
+
+[dev-dependencies]
+ctor = { workspace = true }

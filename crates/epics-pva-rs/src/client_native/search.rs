@@ -195,6 +195,9 @@ mod tests {
 
     #[test]
     fn parse_simple_list() {
+        if own_process::rerun_with_env(&[("EPICS_PVA_BROADCAST_PORT", None::<&str>)]) {
+            return;
+        }
         // Whitespace-separated (pvxs `split_addr_into`): plain IPs get the
         // default broadcast port, `host:port` keeps its explicit port.
         let v = parse_addr_list("127.0.0.1 192.168.1.1:5076 10.0.0.1");

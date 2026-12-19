@@ -271,3 +271,9 @@ fn a_thread_is_matched_by_its_name_again_under_the_next_window() {
     let [elsewhere, again] = window.close().map(|c| c.allocs);
     assert_eq!((first, elsewhere, again), (1, 0, 1));
 }
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

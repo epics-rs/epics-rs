@@ -5,3 +5,9 @@
 mod every_backend_deriving_crate_is_accounted_for;
 mod mod_gate_resolution;
 mod pin_maintenance;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

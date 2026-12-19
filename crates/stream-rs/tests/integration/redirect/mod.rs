@@ -157,14 +157,20 @@ pub fn db_path(file: &std::path::Path) -> String {
     file.display().to_string().replace('\\', "\\\\")
 }
 
-/// An IOC running `db_text`, its protocols from `tests/integration/redirect`.
+/// `common::ran_in_own_process` for a test of [`ioc`]: the child starts with
+/// `STREAM_PROTOCOL_PATH` on `tests/integration/redirect`.
+#[must_use]
+pub fn ran_in_own_process() -> bool {
+    own_process::rerun_with_env(&[(
+        "STREAM_PROTOCOL_PATH",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/integration/redirect"),
+    )])
+}
+
+/// An IOC running `db_text` in a child [`ran_in_own_process`] started.
 pub async fn ioc(db_text: &str) -> Arc<PvDatabase> {
     bus::register_stream_bus_interface("Redirect", dev);
     stream_rs::error::set_stream_msg_time_stamped(0);
-    let dir =
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/integration/redirect");
-    // SAFETY: set before any of the test's threads reads it.
-    unsafe { own_process::set_in_own_process("STREAM_PROTOCOL_PATH", dir) };
     let ioc = stream_rs::dev::register(IocBuilder::new())
         .db_string(db_text, &HashMap::new())
         .unwrap()

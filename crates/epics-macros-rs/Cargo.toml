@@ -20,4 +20,6 @@ proc-macro-crate = "3"
 # the uploaded manifest. Tests against the live workspace tree work
 # locally; the published .crate doesn't carry tests anyway.
 [dev-dependencies]
+ctor = { workspace = true }
+own-process = { path = "../own-process" }
 epics-base-rs = { path = "../epics-base-rs" }

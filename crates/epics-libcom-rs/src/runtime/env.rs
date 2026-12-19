@@ -556,7 +556,6 @@ pub unsafe fn nss_entry<E, R>(
 mod tests {
     use super::super::env_table::*;
     use super::*;
-    use serial_test::serial;
 
     /// Setting a non-UTF-8 host name needs root, so the conversion is tested
     /// on its own.
@@ -583,19 +582,24 @@ mod tests {
     const SCRATCH: EnvParam = EnvParam::new("_EPICS_RT_TEST_VAR", "");
     const SCRATCH_PORT: EnvParam = EnvParam::new("_EPICS_RT_TEST_PORT", "5064");
 
+    /// `p` removed, in a test's own process.
     fn clear(p: EnvParam) {
-        // SAFETY: every test that mutates env is `#[serial(epics_env)]`.
+        own_process::assert_alone(p.name());
+        // SAFETY: these tests start no thread; the only other one is
+        // libtest's, waiting for the test.
         unsafe { std::env::remove_var(p.name()) };
     }
-    fn set(p: EnvParam, v: &str) {
+    /// `p` set to `v`, in a test's own process.
+    fn set(p: EnvParam, v: impl AsRef<std::ffi::OsStr>) {
+        own_process::assert_alone(p.name());
         // SAFETY: see `clear`.
         unsafe { std::env::set_var(p.name(), v) };
     }
 
-    /// The state every compiled-default assertion needs: nothing the generated
-    /// table knows about is set in the process environment. Restored on drop.
+    /// What a child that asserts compiled defaults starts with: nothing the
+    /// generated table knows about is set.
     ///
-    /// Hand-picked `clear` calls cannot establish it, because the list that is
+    /// Hand-picked names cannot establish it, because the list that is
     /// cleared and the list that is asserted on are then maintained apart:
     /// `unset_resolves_to_the_compiled_default` cleared three parameters and
     /// asserted on five, so a developer shell exporting
@@ -603,29 +607,8 @@ mod tests {
     /// `EPICS_CA_ADDR_LIST` normally does — failed it, on a table the test
     /// never doubted. Walking `ENV_PARAM_LIST` deletes the second list:
     /// whatever a test asserts on, the table has already covered.
-    #[must_use]
-    struct SilentEnv(Vec<(&'static str, std::ffi::OsString)>);
-
-    impl SilentEnv {
-        fn take() -> Self {
-            let saved = ENV_PARAM_LIST
-                .iter()
-                .filter_map(|p| std::env::var_os(p.name()).map(|v| (p.name(), v)))
-                .collect();
-            for p in ENV_PARAM_LIST {
-                clear(*p);
-            }
-            Self(saved)
-        }
-    }
-
-    impl Drop for SilentEnv {
-        fn drop(&mut self) {
-            for (name, value) in &self.0 {
-                // SAFETY: see `clear`.
-                unsafe { std::env::set_var(name, value) };
-            }
-        }
+    fn silent_table() -> Vec<(&'static str, Option<&'static str>)> {
+        ENV_PARAM_LIST.iter().map(|p| (p.name(), None)).collect()
     }
 
     #[test]
@@ -635,15 +618,15 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial(epics_env)]
     fn get_returns_a_non_utf8_value_s_bytes() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use std::os::unix::ffi::OsStrExt;
         let raw = std::ffi::OsStr::from_bytes(b"a\xffb");
-        // SAFETY: see `clear`.
-        unsafe { std::env::set_var(SCRATCH.name(), raw) };
+        set(SCRATCH, raw);
         assert_eq!(get(SCRATCH.name()).as_deref(), Some(raw));
         assert_eq!(get_lossy(SCRATCH.name()).as_deref(), Some("a\u{fffd}b"));
-        clear(SCRATCH);
     }
 
     #[test]
@@ -680,9 +663,10 @@ mod tests {
     /// The compiled default resolves when the environment is silent — the whole
     /// point of the table.
     #[test]
-    #[serial(epics_env)]
     fn unset_resolves_to_the_compiled_default() {
-        let _silent = SilentEnv::take();
+        if own_process::rerun_with_env(&silent_table()) {
+            return;
+        }
         assert_eq!(EPICS_CA_CONN_TMO.double(), Ok(30.0));
         assert_eq!(EPICS_CA_SERVER_PORT.long(), Some(5064));
         assert_eq!(EPICS_CA_AUTO_ADDR_LIST.bool(), Some(true));
@@ -702,17 +686,18 @@ mod tests {
     }
 
     #[test]
-    #[serial(epics_env)]
     fn test_env_inet_port_valid() {
-        set(SCRATCH_PORT, "8080");
+        if own_process::rerun_with_env(&[(SCRATCH_PORT.name(), "8080")]) {
+            return;
+        }
         assert_eq!(SCRATCH_PORT.inet_port(5064), 8080);
-        clear(SCRATCH_PORT);
     }
 
     #[test]
-    #[serial(epics_env)]
     fn test_env_inet_port_invalid_and_missing() {
-        set(SCRATCH_PORT, "not_a_number");
+        if own_process::rerun_with_env(&[(SCRATCH_PORT.name(), "not_a_number")]) {
+            return;
+        }
         assert_eq!(SCRATCH_PORT.inet_port(5064), 5064);
         clear(SCRATCH_PORT);
         // Unset: the compiled "5064" default parses, silently.
@@ -722,42 +707,46 @@ mod tests {
     /// An empty value is "not configured" for `envGetConfigParamPtr`, so
     /// `envGetLongConfigParam` fails and the port falls back to `fallback`.
     #[test]
-    #[serial(epics_env)]
     fn test_env_inet_port_empty_value_is_a_failed_fetch() {
-        set(SCRATCH, "");
+        if own_process::rerun_with_env(&[(SCRATCH.name(), "")]) {
+            return;
+        }
         assert_eq!(SCRATCH.get(), None);
         assert_eq!(SCRATCH.inet_port(5064), 5064);
-        clear(SCRATCH);
     }
 
     #[test]
-    #[serial(epics_env)]
     fn test_env_inet_port_lenient_whitespace_and_suffix() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         // C `sscanf("%ld")` accepts leading whitespace + trailing junk;
         // `u16::parse` would reject both.
         set(SCRATCH_PORT, " 6064");
         assert_eq!(SCRATCH_PORT.inet_port(5064), 6064);
         set(SCRATCH_PORT, "6064abc");
         assert_eq!(SCRATCH_PORT.inet_port(5064), 6064);
-        clear(SCRATCH_PORT);
     }
 
     /// C copies the value into `char text[128]`, so a digit run that only
     /// starts past byte 127 is invisible to `sscanf`.
     #[test]
-    #[serial(epics_env)]
     fn test_env_inet_port_truncates_at_the_c_buffer_length() {
-        set(SCRATCH_PORT, &format!("{}6064", " ".repeat(130)));
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        set(SCRATCH_PORT, format!("{}6064", " ".repeat(130)));
         assert_eq!(SCRATCH_PORT.inet_port(5064), 5064);
         // The same digits inside the first 127 bytes are seen.
-        set(SCRATCH_PORT, &format!("{}6064", " ".repeat(100)));
+        set(SCRATCH_PORT, format!("{}6064", " ".repeat(100)));
         assert_eq!(SCRATCH_PORT.inet_port(5064), 6064);
-        clear(SCRATCH_PORT);
     }
 
     #[test]
-    #[serial(epics_env)]
     fn test_env_inet_port_rejects_reserved_and_out_of_range_ports() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         // C `envGetInetPortConfigParam` rejects port <= IPPORT_USERRESERVED
         // (5000) or > USHRT_MAX, falling back to the compiled default.
         for bad in [
@@ -775,12 +764,13 @@ mod tests {
         assert_eq!(SCRATCH_PORT.inet_port(5064), 5001);
         set(SCRATCH_PORT, "65535");
         assert_eq!(SCRATCH_PORT.inet_port(5064), 65535);
-        clear(SCRATCH_PORT);
     }
 
     #[test]
-    #[serial(epics_env)]
     fn test_get_bool_only_yes_case_insensitive() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         // C `envGetBoolConfigParam`: true iff epicsStrCaseCmp(text,"yes")==0.
         for truthy in &["yes", "YES", "Yes", "yEs", "yeS"] {
             set(SCRATCH, truthy);
@@ -803,34 +793,33 @@ mod tests {
         {
             use std::os::unix::ffi::OsStrExt;
             let yes = EnvParam::new(SCRATCH.name(), "YES");
-            // SAFETY: see `clear`.
-            unsafe { std::env::set_var(yes.name(), std::ffi::OsStr::from_bytes(b"y\xffes")) };
+            set(yes, std::ffi::OsStr::from_bytes(b"y\xffes"));
             assert_eq!(yes.bool(), Some(false));
-            clear(SCRATCH);
         }
     }
 
     /// `long_or_default` is C's `long i = <default>; envGetLongConfigParam(...)`
     /// — a rejected value leaves the compiled default standing.
     #[test]
-    #[serial(epics_env)]
     fn test_long_or_default_keeps_the_table_default_on_garbage() {
-        clear(IOCSH_HISTSIZE);
+        if own_process::rerun_with_env(&[(IOCSH_HISTSIZE.name(), None::<&str>)]) {
+            return;
+        }
         assert_eq!(IOCSH_HISTSIZE.long_or_default(), 50);
         set(IOCSH_HISTSIZE, "garbage");
         assert_eq!(IOCSH_HISTSIZE.long_or_default(), 50);
         set(IOCSH_HISTSIZE, "1000");
         assert_eq!(IOCSH_HISTSIZE.long_or_default(), 1000);
-        clear(IOCSH_HISTSIZE);
     }
 
     /// `envPrtConfigParam`: `NAME: value`, or `NAME is undefined` when the
     /// resolved value is empty. Both forms verified against compiled C
     /// (`env -i softIoc <<< epicsPrtEnvParams`).
     #[test]
-    #[serial(epics_env)]
     fn describe_matches_env_prt_config_param() {
-        let _silent = SilentEnv::take();
+        if own_process::rerun_with_env(&silent_table()) {
+            return;
+        }
         assert_eq!(
             EPICS_CA_ADDR_LIST.describe(),
             "EPICS_CA_ADDR_LIST is undefined"
@@ -915,13 +904,16 @@ mod tests {
     /// `epicsEnvSet` value is still a variable, and `$(EPICS_VERSION_SITE)`
     /// expands to nothing rather than failing.
     #[test]
-    #[serial(epics_env)]
     #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
     fn iocsh_registers_the_version_env_vars_c_does() {
         let expected = include_str!("testdata/iocshRegisterCommon.txt");
-        for name in expected.lines().filter_map(|l| l.split_once('=')) {
-            // SAFETY: `#[serial(epics_env)]`.
-            unsafe { std::env::remove_var(name.0) };
+        let unset: Vec<(&str, Option<&str>)> = expected
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(name, _)| (name, None))
+            .collect();
+        if own_process::rerun_with_env(&unset) {
+            return;
         }
 
         register_iocsh_env_vars();
@@ -938,20 +930,14 @@ mod tests {
 
     #[cfg(all(unix, not(epics_embedded_target)))]
     #[test]
-    #[serial(epics_env)]
     fn user_name_is_the_passwd_name_not_user() {
-        use std::os::unix::ffi::OsStrExt;
-        let saved = std::env::var_os("USER");
-        // SAFETY: every test that mutates env is `#[serial(epics_env)]`.
-        unsafe { std::env::set_var("USER", std::ffi::OsStr::from_bytes(b"op\xff")) };
-        let got = user_name();
-        // SAFETY: same serial group.
-        unsafe {
-            match saved {
-                Some(v) => std::env::set_var("USER", v),
-                None => std::env::remove_var("USER"),
-            }
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
         }
+        use std::os::unix::ffi::OsStrExt;
+        // SAFETY: the only other thread is libtest's, waiting for this test.
+        unsafe { own_process::set_in_own_process("USER", std::ffi::OsStr::from_bytes(b"op\xff")) };
+        let got = user_name();
         // SAFETY: getpwuid on the test thread; fields are copied before return.
         let want = unsafe {
             let pw = libc::getpwuid(libc::getuid());

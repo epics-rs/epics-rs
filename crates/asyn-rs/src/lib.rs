@@ -148,3 +148,9 @@ pub mod snl;
 pub fn register_test_ip_server_dbd() {
     snl::ip_snc_server::ipSNCServerRegistrar();
 }
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

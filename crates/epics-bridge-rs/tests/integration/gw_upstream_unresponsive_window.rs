@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use epics_base_rs::reference::{ReferenceTree, reference_path};
 use epics_base_rs::server::database::PvDatabase;
 use epics_bridge_rs::ca_gateway::pvlist::{PvListSyntax, parse_pvlist};
 use epics_bridge_rs::ca_gateway::upstream::{UpstreamManager, UpstreamManagerConfig};
@@ -18,9 +19,7 @@ use epics_bridge_rs::ca_gateway::{
     AccessConfig, AccessSlot, BeaconAnomaly, CacheMode, PutLogScope, PvCache, Stats,
     resolve_event_mask,
 };
-use epics_oracle_rs::ioc::{
-    BootError, BootNames, LogPolicy, OutputTail, Side, boot_on_free_port_claiming,
-};
+use epics_oracle_rs::ioc::{BootNames, LogPolicy, OutputTail, boot_on_claimed_port, claim_port};
 use fact_budget::FACT_BUDGET;
 use tokio::sync::RwLock;
 
@@ -56,7 +55,6 @@ async fn manager(db: Arc<PvDatabase>) -> UpstreamManager {
 /// A base binary, from the reference tree: the gate's PATH has no
 /// softIoc, and a missing tree fails rather than skips.
 fn base_bin(name: &str) -> std::path::PathBuf {
-    use epics_base_rs::reference::{ReferenceTree, reference_path};
     let arch = std::env::var("EPICS_HOST_ARCH").unwrap_or_else(|_| "linux-x86_64".into());
     reference_path(ReferenceTree::Base, &format!("bin/{arch}/{name}"))
 }
@@ -149,50 +147,32 @@ impl Drop for StallRig {
 impl StallRig {
     const IOC: std::net::Ipv4Addr = std::net::Ipv4Addr::new(127, 0, 0, 2);
 
-    /// The proxy and the softIoc need one number. The owner's candidate is
-    /// handed to the claim hook first, which binds the proxy listener on
-    /// 127.0.0.1, so a lost number is replaced with the proxy already bound
-    /// to the one the softIoc then gets on 127.0.0.2.
-    async fn start(db: &str, acf: &str) -> Self {
+    /// The proxy and the softIoc share `port`, which the parent claimed and
+    /// named to this process's CA client: the proxy on 127.0.0.1, the
+    /// softIoc on 127.0.0.2.
+    async fn start(port: u16, db: &str, acf: &str) -> Self {
         let dir = tempfile::tempdir().expect("temp");
         std::fs::write(dir.path().join("t.db"), db).expect("write db");
         std::fs::write(dir.path().join("t.acf"), acf).expect("write acf");
-        let mut bound = None;
-        let booted = boot_on_free_port_claiming(
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap_or_else(|e| panic!("proxy listener on the claimed 127.0.0.1:{port}: {e}"));
+        let mut cmd = own_process::command(base_bin("softIoc"));
+        cmd.arg("-S")
+            .arg("-a")
+            .arg(dir.path().join("t.acf"))
+            .arg("-d")
+            .arg(dir.path().join("t.db"))
+            .envs(Self::ioc_env(port))
+            .stdin(std::process::Stdio::null());
+        let booted = boot_on_claimed_port(
             &BootNames::new("softIoc", "port"),
             LogPolicy::All,
-            |port| {
-                // A taken number is a lost port; any other failure is not one
-                // a fresh port can fix.
-                let l = std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|e| {
-                    let msg = format!("proxy listener on 127.0.0.1:{port}: {e}");
-                    if e.kind() == std::io::ErrorKind::AddrInUse {
-                        BootError::retryable(Side::C, msg)
-                    } else {
-                        BootError::new(Side::C, msg)
-                    }
-                })?;
-                l.set_nonblocking(true)
-                    .map_err(|e| BootError::new(Side::C, e.to_string()))?;
-                bound = Some(l);
-                Ok(())
-            },
-            |port| {
-                let mut cmd = std::process::Command::new(base_bin("softIoc"));
-                cmd.arg("-S")
-                    .arg("-a")
-                    .arg(dir.path().join("t.acf"))
-                    .arg("-d")
-                    .arg(dir.path().join("t.db"))
-                    .envs(Self::ioc_env(port))
-                    .stdin(std::process::Stdio::null());
-                Ok(cmd)
-            },
+            port,
+            cmd,
         )
         .unwrap_or_else(|e| panic!("softIoc: {e:?}"));
-        let (ioc, port, said) = (booted.child, booted.port, booted.tail);
-        let listener =
-            tokio::net::TcpListener::from_std(bound.expect("claimed")).expect("proxy listener");
+        let (ioc, said) = (booted.child, booted.tail);
         let (frozen, frozen_rx) = tokio::sync::watch::channel(false);
         let wire = Arc::new(std::sync::Mutex::new(Wire::default()));
         let seen = wire.clone();
@@ -228,15 +208,6 @@ impl StallRig {
                 rig.console()
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        // SAFETY: the one test of its process, before its CA client exists.
-        unsafe {
-            own_process::set_in_own_process("EPICS_CA_NAME_SERVERS", format!("127.0.0.1:{port}"));
-            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "");
-            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-            own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-            // The echo watchdog arms after this much silence.
-            own_process::set_in_own_process("EPICS_CA_CONN_TMO", "1");
         }
         rig
     }
@@ -339,6 +310,24 @@ async fn until<F: std::future::Future<Output = bool>>(
     }
 }
 
+/// The test's child, pointed at an oracle port its parent claimed and holds
+/// until the child is done; `None` in the parent.
+fn on_a_claimed_port() -> Option<u16> {
+    if own_process::rerun_holding(|| {
+        let claim = claim_port().unwrap_or_else(|e| panic!("an oracle port: {e:?}"));
+        let port = claim.port();
+        let mut vars = own_process::ca_name_servers([port]);
+        vars.push(("EPICS_CA_SERVER_PORT", port.to_string()));
+        // The echo watchdog arms after this much silence.
+        vars.push(("EPICS_CA_CONN_TMO", "1".into()));
+        (claim, vars)
+    }) {
+        return None;
+    }
+    let port = std::env::var("EPICS_CA_SERVER_PORT").expect("the parent names the port");
+    Some(port.parse().expect("a port number"))
+}
+
 /// One unresponsive window on the gateway's upstream circuit, `during`
 /// run inside it. C deletes the VC on the window's `CA_OP_CONN_DOWN`
 /// (`gatePvData::death`, gatePv.cc:1315-1319) and the recovered PV takes
@@ -351,6 +340,7 @@ async fn until<F: std::future::Future<Output = bool>>(
 /// to the PV right after the freeze, and its event waits in the proxy
 /// across the death.
 async fn after_an_unresponsive_window(
+    port: u16,
     acf: &str,
     before: (bool, bool),
     held: Option<&str>,
@@ -360,6 +350,7 @@ async fn after_an_unresponsive_window(
     let bound = Duration::from_secs(20);
     let name = "GW:stall";
     let rig = StallRig::start(
+        port,
         "record(ao, \"GW:stall\") {}\nrecord(ao, \"GW:gate\") { field(VAL, \"1\") }\n",
         acf,
     )
@@ -467,24 +458,24 @@ struct Back {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns the EPICS base softIoc from $EPICS_BASE; runs in --profile interop"]
 async fn a_write_right_is_held_through_an_unresponsive_window() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(port) = on_a_claimed_port() else {
         return;
-    }
+    };
     let granted = (true, true);
     let acf = "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE)\n}\n";
-    let back = after_an_unresponsive_window(acf, granted, None, |_| {}, granted).await;
+    let back = after_an_unresponsive_window(port, acf, granted, None, |_| {}, granted).await;
     assert_eq!(back.rights, granted, "{}", back.console);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns the EPICS base softIoc from $EPICS_BASE; runs in --profile interop"]
 async fn a_read_only_right_is_held_through_an_unresponsive_window() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(port) = on_a_claimed_port() else {
         return;
-    }
+    };
     let read_only = (true, false);
     let acf = "ASG(DEFAULT) {\n RULE(1, READ)\n}\n";
-    let back = after_an_unresponsive_window(acf, read_only, None, |_| {}, read_only).await;
+    let back = after_an_unresponsive_window(port, acf, read_only, None, |_| {}, read_only).await;
     assert_eq!(back.rights, read_only, "{}", back.console);
 }
 
@@ -494,13 +485,14 @@ async fn a_read_only_right_is_held_through_an_unresponsive_window() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns the EPICS base softIoc from $EPICS_BASE; runs in --profile interop"]
 async fn a_rights_change_inside_an_unresponsive_window_is_applied_after_it() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(port) = on_a_claimed_port() else {
         return;
-    }
+    };
     let acf = "ASG(DEFAULT) {\n INPA(\"GW:gate\")\n RULE(1, READ)\n \
                RULE(1, WRITE) {\n  CALC(\"A=1\")\n }\n}\n";
     let (granted, read_only) = ((true, true), (true, false));
     let back = after_an_unresponsive_window(
+        port,
         acf,
         granted,
         None,
@@ -518,12 +510,13 @@ async fn a_rights_change_inside_an_unresponsive_window_is_applied_after_it() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns the EPICS base softIoc from $EPICS_BASE; runs in --profile interop"]
 async fn an_event_held_across_an_unresponsive_window_does_not_revive_the_pv() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(port) = on_a_claimed_port() else {
         return;
-    }
+    };
     let granted = (true, true);
     let acf = "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE)\n}\n";
     let back = after_an_unresponsive_window(
+        port,
         acf,
         granted,
         Some("5"),

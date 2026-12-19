@@ -55,23 +55,16 @@ enum Hold {
     OrderedGet,
 }
 
-async fn another_client_answers_while(hold: Hold) {
+async fn another_client_answers_while(port: u16, hold: Hold) {
     let (db, _autosave) = IocBuilder::new()
         .db_string(DB, &HashMap::new())
         .expect("load db string")
         .build()
         .await
         .expect("iocInit");
-    let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).expect("bind server"));
-    let port = server.tcp_port();
+    let server = Arc::new(BlockingCaServer::bind(("127.0.0.1", port), db).expect("bind server"));
     let srv = server.clone();
     let accept = std::thread::spawn(move || srv.serve());
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_NAME_SERVERS", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "");
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-    }
 
     let held_client = CaClient::new().await.expect("client");
     let other = CaClient::new().await.expect("client");
@@ -157,24 +150,30 @@ async fn another_client_answers_while(hold: Hold) {
 /// client's sockets and timers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_blocked_subscription_callback_leaves_another_client_answering() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
-    another_client_answers_while(Hold::Subscription).await;
+    };
+    another_client_answers_while(port, Hold::Subscription).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_blocked_exception_handler_leaves_another_client_answering() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
-    another_client_answers_while(Hold::ExceptionHandler).await;
+    };
+    another_client_answers_while(port, Hold::ExceptionHandler).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_blocked_ordered_get_callback_leaves_another_client_answering() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
-    another_client_answers_while(Hold::OrderedGet).await;
+    };
+    another_client_answers_while(port, Hold::OrderedGet).await;
 }

@@ -25,7 +25,7 @@ const PV: &str = "ALLOC:AO";
 const WARM: u64 = 20;
 const COUNTED: u64 = 200;
 
-async fn serve() -> (Arc<PvDatabase>, u16) {
+async fn serve(port: u16) -> Arc<PvDatabase> {
     let (db, _) = IocBuilder::new()
         .db_string(
             r#"record(ao, "ALLOC:AO") { field(VAL, "0") }"#,
@@ -37,13 +37,13 @@ async fn serve() -> (Arc<PvDatabase>, u16) {
         .unwrap();
     db.ioc_init().await;
     let server = CaServerBuilder::serving(db.clone(), None, None)
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     tokio::spawn(async move { server.run().await });
-    (db, port)
+    db
 }
 
 /// Take updates until the one carrying `value`.
@@ -62,26 +62,22 @@ async fn take_until(monitor: &mut MonitorHandle, value: u64) {
 
 #[test]
 fn a_monitor_update_allocates_nothing_on_the_client() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port, _]) = named_port::rerun_holding_ports(
+        [named_port::HeldPort::udp, named_port::HeldPort::closed_udp],
+        |[port, repeater]| {
+            let mut vars = own_process::ca_search([port]);
+            vars.push(("EPICS_CA_REPEATER_PORT", repeater.to_string()));
+            vars
+        },
+    ) else {
         return;
-    }
+    };
     let server = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()
         .unwrap();
-    let (db, port) = server.block_on(serve());
-    let repeater = std::net::UdpSocket::bind("0.0.0.0:0").expect("a stand-in repeater");
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-        own_process::set_in_own_process(
-            "EPICS_CA_REPEATER_PORT",
-            repeater.local_addr().unwrap().port().to_string(),
-        );
-    }
+    let db = server.block_on(serve(port));
 
     let taken = Arc::new(AtomicU64::new(u64::MAX));
     let poster = {

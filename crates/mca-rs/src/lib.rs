@@ -83,3 +83,9 @@ pub fn register_mca_record_type() {
     let (name, factory) = mca_record_factory();
     epics_base_rs::server::db_loader::register_record_type(name, factory);
 }
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

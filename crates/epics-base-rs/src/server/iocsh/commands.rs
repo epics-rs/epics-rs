@@ -10962,14 +10962,13 @@ BO_REC
     /// file itself (`dbLoadTemplate.y:362-368`).
     #[test]
     fn db_load_template_third_argument_finds_the_subs_file() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some(tpl_dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
             return;
-        }
+        };
         let (db, ctx) = make_ctx();
         let subs_dir = tempfile::tempdir().unwrap();
-        let tpl_dir = tempfile::tempdir().unwrap();
         std::fs::write(
-            tpl_dir.path().join("t.template"),
+            tpl_dir.join("t.template"),
             "record(ai,\"SIM:FROM_ARG\") { }\n",
         )
         .unwrap();
@@ -10981,7 +10980,6 @@ BO_REC
 
         // The templates still come from EPICS_DB_INCLUDE_PATH: C's
         // dbLoadRecords resets the path list from the environment.
-        db_include_path(tpl_dir.path());
         let mut reg = CommandRegistry::new();
         register_builtins(&mut reg);
         let cmd = reg.get("dbLoadTemplate").unwrap();
@@ -11000,19 +10998,17 @@ BO_REC
     /// A `.substitutions` that is not UTF-8 loads: C reads it as bytes.
     #[test]
     fn db_load_template_reads_a_latin1_substitutions_file() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
             return;
-        }
+        };
         let (db, ctx) = make_ctx();
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("t.template"), "record(ai,\"$(P)\") { }\n").unwrap();
+        std::fs::write(dir.join("t.template"), "record(ai,\"$(P)\") { }\n").unwrap();
         std::fs::write(
-            dir.path().join("t.substitutions"),
+            dir.join("t.substitutions"),
             b"file \"t.template\" { pattern { P } { \"caf\xe9\" } }\n",
         )
         .unwrap();
-        db_include_path(dir.path());
-        let subs = dir.path().join("t.substitutions");
+        let subs = dir.join("t.substitutions");
         let (_, failed) = run_cmd_outcome(&ctx, "dbLoadTemplate", &[subs.to_str().unwrap()]);
         assert!(!failed);
         assert!(db.get_record(&b"caf\xe9"[..]).is_some());
@@ -14025,18 +14021,12 @@ record(ai, "SIM:C") { field(VAL, "1") }
     /// process CWD.
     #[test]
     fn db_load_records_does_not_search_the_path_list_for_a_name_with_a_separator() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
             return;
-        }
+        };
         let (db, ctx) = make_ctx();
-        let dir = tempfile::tempdir().unwrap();
-        db_include_path(dir.path());
-        std::fs::create_dir(dir.path().join("sub")).unwrap();
-        write_file(
-            &dir.path().join("sub"),
-            "sep.db",
-            r#"record(ai, "SEP") { }"#,
-        );
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        write_file(&dir.join("sub"), "sep.db", r#"record(ai, "SEP") { }"#);
 
         let (_out, err, result) = run_capturing(&ctx, "dbLoadRecords", &["sub/sep.db"]);
         assert!(
@@ -14047,7 +14037,7 @@ record(ai, "SIM:C") { field(VAL, "1") }
         assert!(!exists(&db, &ctx, "SEP"));
 
         // Control: the same file under a bare name IS found on the list.
-        write_file(dir.path(), "bare.db", r#"record(ai, "BARE") { }"#);
+        write_file(&dir, "bare.db", r#"record(ai, "BARE") { }"#);
         let (_out, _err, result) = run_capturing(&ctx, "dbLoadRecords", &["bare.db"]);
         assert!(
             matches!(result, Ok(CommandOutcome::Continue)),
@@ -14062,19 +14052,17 @@ record(ai, "SIM:C") { field(VAL, "1") }
     /// not in the file being parsed.
     #[test]
     fn db_load_records_alias_resolves_against_an_earlier_load() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
             return;
-        }
+        };
         let (db, ctx) = make_ctx();
-        let dir = tempfile::tempdir().unwrap();
-        db_include_path(dir.path());
         write_file(
-            dir.path(),
+            &dir,
             "a.db",
             "record(ai, \"BASE:TEMP\") { field(DESC, \"t\") }\n",
         );
         write_file(
-            dir.path(),
+            &dir,
             "b.db",
             "alias(\"BASE:TEMP\", \"OLD:TEMP\")\nrecord(ai, \"B:X\") { }\n",
         );
@@ -14103,14 +14091,12 @@ record(ai, "SIM:C") { field(VAL, "1") }
     /// runs to the end and `dbReadCOM` still reports the failure.
     #[test]
     fn db_load_records_unknown_alias_target_fails_status_but_keeps_records() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
             return;
-        }
+        };
         let (db, ctx) = make_ctx();
-        let dir = tempfile::tempdir().unwrap();
-        db_include_path(dir.path());
         write_file(
-            dir.path(),
+            &dir,
             "c.db",
             "alias(\"NOPE\", \"BAD\")\nrecord(ai, \"C:Y\") { }\n",
         );
@@ -14899,14 +14885,12 @@ record(ai, "R4") { field(SCAN, "1 second") }
     /// case-sensitive). Every record still loads, the one after them too.
     #[test]
     fn every_refused_field_class_prints_c_text_from_one_formatter() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
             return;
-        }
+        };
         let (db, ctx) = make_ctx();
-        let dir = tempfile::tempdir().unwrap();
-        db_include_path(dir.path());
         write_file(
-            dir.path(),
+            &dir,
             "all.db",
             r#"record(ai, "C1") { field(PREC, "xyz") }
 record(ai, "C2") { field(SCAN, "Passiv") }
@@ -14919,7 +14903,7 @@ record(ai, "C6") { field(DESC, "ok") }
         let mut faults = db_loader::DbFaults::default();
         let read = db_read_database(
             &ctx,
-            &dir.path().join("all.db").to_string_lossy(),
+            &dir.join("all.db").to_string_lossy(),
             "",
             b"",
             &mut faults,
@@ -14955,13 +14939,11 @@ record(ai, "C6") { field(DESC, "ok") }
     /// lands on the same stdout a startup script's own output uses.
     #[test]
     fn a_successful_load_prints_nothing() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
             return;
-        }
+        };
         let (db, ctx) = make_ctx();
-        let dir = tempfile::tempdir().unwrap();
-        db_include_path(dir.path());
-        write_file(dir.path(), "quiet.db", "record(ai, \"Q1\") { }\n");
+        write_file(&dir, "quiet.db", "record(ai, \"Q1\") { }\n");
 
         let (out, err, result) = run_capturing(&ctx, "dbLoadRecords", &["quiet.db"]);
         assert_eq!(out, "", "C prints nothing on the success path");
@@ -14974,15 +14956,13 @@ record(ai, "C6") { field(DESC, "ok") }
     /// each row IS a `dbLoadRecords`, so silence must be the same.
     #[test]
     fn a_successful_template_load_prints_nothing() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
             return;
-        }
+        };
         let (db, ctx) = make_ctx();
-        let dir = tempfile::tempdir().unwrap();
-        db_include_path(dir.path());
-        write_file(dir.path(), "row.db", "record(ai, \"$(N)\") { }\n");
+        write_file(&dir, "row.db", "record(ai, \"$(N)\") { }\n");
         write_file(
-            dir.path(),
+            &dir,
             "quiet.substitutions",
             "file row.db { pattern { N }\n{ \"T1\" }\n{ \"T2\" }\n}\n",
         );
@@ -15004,14 +14984,12 @@ record(ai, "C6") { field(DESC, "ok") }
     /// again, a second copy of it lands here and this assertion fails.
     #[test]
     fn a_rejected_load_is_reported_once() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
             return;
-        }
+        };
         let (db, ctx) = make_ctx();
-        let dir = tempfile::tempdir().unwrap();
-        db_include_path(dir.path());
         write_file(
-            dir.path(),
+            &dir,
             "once.db",
             "alias(\"NOPE\", \"BAD\")\nrecord(ai, \"KEPT\") { }\n",
         );
@@ -15056,14 +15034,6 @@ record(ai, "C6") { field(DESC, "ok") }
         );
         assert!(matches!(result, Ok(CommandOutcome::Failed)));
         assert!(!exists(&db, &ctx, "R:LATE2"));
-    }
-
-    /// Put `dir` on `EPICS_DB_INCLUDE_PATH`. C `dbLoadRecords` resolves a
-    /// `.db` (and every template a `.substitutions` names) through
-    /// `dbOpenFile`, which searches only that list.
-    fn db_include_path(dir: &std::path::Path) {
-        // SAFETY: nothing else in this test's process reads the env meanwhile.
-        unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir) };
     }
 
     /// Drive the real `dbLoadTemplate` command over `sub_file`, optionally
@@ -15112,19 +15082,17 @@ record(ai, "C6") { field(DESC, "ok") }
     /// per row, each with its own macros substituted into name and fields.
     #[test]
     fn db_load_template_expands_rows_with_per_row_macros() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
             return;
-        }
+        };
         let (db, ctx) = make_ctx();
-        let dir = tempfile::tempdir().unwrap();
-        db_include_path(dir.path());
         write_file(
-            dir.path(),
+            &dir,
             "a.db",
             r#"record(ai, "$(P)AI$(N)") { field(VAL, "$(V)") }"#,
         );
         let subs = write_file(
-            dir.path(),
+            &dir,
             "a.substitutions",
             r#"
 file "a.db" {
@@ -15152,15 +15120,13 @@ file "a.db" {
     /// the rows that had already succeeded.
     #[test]
     fn db_load_template_keeps_the_rows_that_already_loaded() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
             return;
-        }
+        };
         let (db, ctx) = make_ctx();
-        let dir = tempfile::tempdir().unwrap();
-        db_include_path(dir.path());
-        write_file(dir.path(), "ok.db", r#"record(ai, "ROW:$(N)") { }"#);
+        write_file(&dir, "ok.db", r#"record(ai, "ROW:$(N)") { }"#);
         let subs = write_file(
-            dir.path(),
+            &dir,
             "partial.substitutions",
             r#"
 file "ok.db" {
@@ -15196,20 +15162,18 @@ file "ok.db" {
     /// `substitution_rows_caller_macros_overridden_by_row`).
     #[test]
     fn db_load_template_global_macros_apply_and_row_overrides() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
             return;
-        }
+        };
         let (db, ctx) = make_ctx();
-        let dir = tempfile::tempdir().unwrap();
-        db_include_path(dir.path());
         write_file(
-            dir.path(),
+            &dir,
             "b.db",
             r#"record(ai, "$(P)AI$(N)") { field(VAL, "$(V)") }"#,
         );
         // Row 1 overrides the global V; row 2 omits V and inherits the global.
         let subs = write_file(
-            dir.path(),
+            &dir,
             "b.substitutions",
             r#"
 file "b.db" {
@@ -15243,18 +15207,16 @@ file "b.db" {
     /// `dbLoadRecords`.
     #[test]
     fn db_load_template_parity_with_hand_written_db_load_records() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
             return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        db_include_path(dir.path());
+        };
         write_file(
-            dir.path(),
+            &dir,
             "p.db",
             r#"record(ai, "$(P)AI$(N)") { field(VAL, "$(V)") field(EGU, "$(EGU)") }"#,
         );
         let subs = write_file(
-            dir.path(),
+            &dir,
             "p.substitutions",
             r#"
 file "p.db" {
@@ -15344,18 +15306,16 @@ record(ai, "IOC:AI2") { field(VAL, "2.5") field(EGU, "amps") }
     #[cfg(unix)]
     #[test]
     fn db_load_template_passes_over_a_sub_file_that_will_not_open() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
             return;
-        }
+        };
         let (db, ctx) = make_ctx();
-        let dir = tempfile::tempdir().unwrap();
-        let (p1, p2) = (dir.path().join("p1"), dir.path().join("p2"));
+        let (p1, p2) = (dir.join("p1"), dir.join("p2"));
         std::fs::create_dir(&p1).unwrap();
         std::fs::create_dir(&p2).unwrap();
         let _socket = std::os::unix::net::UnixListener::bind(p1.join("s.subs")).unwrap();
         write_file(&p2, "s.subs", "file t.db { {N=1} }\n");
-        write_file(dir.path(), "t.db", "record(ai, \"T$(N)\") {}\n");
-        db_include_path(dir.path());
+        write_file(&dir, "t.db", "record(ai, \"T$(N)\") {}\n");
 
         let both = std::env::join_paths([&p1, &p2]).unwrap();
         let both = both.to_str().unwrap();
@@ -15793,9 +15753,9 @@ Total 3 records, 2 aliases
     /// other.
     #[test]
     fn db_dump_path_reports_the_path_the_last_load_installed() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
             return;
-        }
+        };
         let (_db, ctx) = make_ctx();
 
         // Boundary 1: nothing installed. C's `!ppathList` arm, which a
@@ -15809,9 +15769,7 @@ Total 3 records, 2 aliases
 
         // Boundary 2: a load installed one. The list is what the load
         // resolved, joined by OSI_PATH_LIST_SEPARATOR.
-        let dir = tempfile::tempdir().unwrap();
-        db_include_path(dir.path());
-        write_file(dir.path(), "one.db", r#"record(ai, "PATHONE") { }"#);
+        write_file(&dir, "one.db", r#"record(ai, "PATHONE") { }"#);
         let mut registry = CommandRegistry::new();
         register_builtins(&mut registry);
         let cmd = registry.get("dbLoadRecords").unwrap();
@@ -15822,7 +15780,7 @@ Total 3 records, 2 aliases
 
         assert_eq!(
             run_cmd(&ctx, "dbDumpPath", &["pdbbase"]).trim_end(),
-            dir.path().display().to_string(),
+            dir.display().to_string(),
             "after a load the report is the list that load installed"
         );
 

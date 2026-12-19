@@ -56,7 +56,7 @@ async fn yyerror_echo_numbers_the_file_line() {
     let script = dir.path().join("t.cmd");
     std::fs::write(&script, "dbLoadRecords(\"mix.db\")\n").expect("write the script");
 
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
     let err_sink = own_process::FdCapture::new(2);
     let db = Arc::new(PvDatabase::new());
@@ -100,7 +100,7 @@ async fn yyerror_null_writes_error_and_its_position_once() {
         );
         (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
     };
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
     let on_socket = own_process::FdRedirect::new(2, &tx);
     let db = Arc::new(PvDatabase::new());

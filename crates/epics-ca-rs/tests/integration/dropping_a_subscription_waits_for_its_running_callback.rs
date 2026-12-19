@@ -140,7 +140,7 @@ struct Iocs {
 }
 
 impl Iocs {
-    fn start(gate: &Arc<Gate>) -> Self {
+    fn start(port: u16, gate: &Arc<Gate>) -> Self {
         background_init();
         let (upstream, _) = block_on_sync(
             IocBuilder::new()
@@ -151,18 +151,11 @@ impl Iocs {
         .expect("a plain test thread may block")
         .expect("iocInit");
         let server = Arc::new(
-            BlockingCaServer::bind("127.0.0.1:0", upstream.clone())
-                .expect("bind on an ephemeral loopback port"),
+            BlockingCaServer::bind(("127.0.0.1", port), upstream.clone())
+                .expect("bind the held loopback port"),
         );
-        let port = server.local_addr().expect("local_addr").port();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve().expect("the accept loop starts"));
-        // SAFETY: the process reads its environment only through `std::env`.
-        unsafe {
-            own_process::set_in_own_process("EPICS_CA_NAME_SERVERS", format!("127.0.0.1:{port}"));
-            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "");
-            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        }
         let (downstream, _) = block_on_sync(
             IocBuilder::new()
                 .record(
@@ -546,11 +539,13 @@ const CALLER: &str = "caller";
 /// its running callback has.
 #[test]
 fn an_in_process_drop_waits_for_its_running_callback() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
-    on_a_blocking_thread(|| {
-        let iocs = Iocs::start(&Arc::new(Gate::default()));
+    };
+    on_a_blocking_thread(move || {
+        let iocs = Iocs::start(port, &Arc::new(Gate::default()));
         let ctx = iocs.downstream.ca_client();
         let held = Arc::new(Held::default());
         let (tx, values) = mpsc::channel();
@@ -572,11 +567,13 @@ fn an_in_process_drop_waits_for_its_running_callback() {
 /// running callback has.
 #[test]
 fn a_network_drop_waits_for_its_running_callback() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
-    on_a_blocking_thread(|| {
-        let iocs = Iocs::start(&Arc::new(Gate::default()));
+    };
+    on_a_blocking_thread(move || {
+        let iocs = Iocs::start(port, &Arc::new(Gate::default()));
         let ctx = iocs.downstream.ca_client();
         let net = connect(&ctx, "DROPWAIT:AO");
         let held = Arc::new(Held::default());
@@ -599,11 +596,13 @@ fn a_network_drop_waits_for_its_running_callback() {
 /// returns there.
 #[test]
 fn an_in_process_subscription_dropped_inside_its_callback_returns() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
-    on_a_blocking_thread(|| {
-        let iocs = Iocs::start(&Arc::new(Gate::default()));
+    };
+    on_a_blocking_thread(move || {
+        let iocs = Iocs::start(port, &Arc::new(Gate::default()));
         let ctx = iocs.downstream.ca_client();
         let slot = Arc::new(Mutex::new(None));
         let (tx, values) = mpsc::channel();
@@ -629,11 +628,13 @@ fn an_in_process_subscription_dropped_inside_its_callback_returns() {
 /// there.
 #[test]
 fn a_network_subscription_dropped_inside_its_callback_returns() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
-    on_a_blocking_thread(|| {
-        let iocs = Iocs::start(&Arc::new(Gate::default()));
+    };
+    on_a_blocking_thread(move || {
+        let iocs = Iocs::start(port, &Arc::new(Gate::default()));
         let ctx = iocs.downstream.ca_client();
         let net = connect(&ctx, "DROPWAIT:AO");
         let slot = Arc::new(Mutex::new(None));
@@ -660,12 +661,14 @@ fn a_network_subscription_dropped_inside_its_callback_returns() {
 /// a value already taken: that value reaches no callback.
 #[test]
 fn no_in_process_callback_runs_after_its_drop() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
-    on_a_blocking_thread(|| {
+    };
+    on_a_blocking_thread(move || {
         let gate = Arc::new(Gate::default());
-        let iocs = Iocs::start(&gate);
+        let iocs = Iocs::start(port, &gate);
         let ctx = iocs.downstream.ca_client();
         // One channel: `CAC-event` calls the two callbacks in post order.
         let (tx, seen) = mpsc::channel();
@@ -708,11 +711,13 @@ fn no_in_process_callback_runs_after_its_drop() {
 /// subscription's callback drops the in-process one: both drops return.
 #[test]
 fn callbacks_dropping_each_others_subscription_return() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
-    on_a_blocking_thread(|| {
-        let iocs = Iocs::start(&Arc::new(Gate::default()));
+    };
+    on_a_blocking_thread(move || {
+        let iocs = Iocs::start(port, &Arc::new(Gate::default()));
         let ctx = iocs.downstream.ca_client();
         let net = connect(&ctx, "DROPWAIT:AO");
         let crossing = Crossing::new(&ctx, &*net);
@@ -734,11 +739,13 @@ fn callbacks_dropping_each_others_subscription_return() {
 /// so there the two wait on each other for good.
 #[test]
 fn in_process_callbacks_of_two_contexts_dropping_each_others_subscription_return() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
-    on_a_blocking_thread(|| {
-        let iocs = Iocs::start(&Arc::new(Gate::default()));
+    };
+    on_a_blocking_thread(move || {
+        let iocs = Iocs::start(port, &Arc::new(Gate::default()));
         let ctxs = [iocs.downstream.ca_client(), iocs.downstream.ca_client()];
         let crossing = ContextsCrossing::new(&ctxs);
         iocs.post_downstream("B", 5.0);
@@ -758,11 +765,13 @@ fn in_process_callbacks_of_two_contexts_dropping_each_others_subscription_return
 /// each other's subscription, and both drops return.
 #[test]
 fn callers_delivering_two_contexts_dropping_each_others_subscription_return() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
-    on_a_blocking_thread(|| {
-        let iocs = Iocs::start(&Arc::new(Gate::default()));
+    };
+    on_a_blocking_thread(move || {
+        let iocs = Iocs::start(port, &Arc::new(Gate::default()));
         let ctxs = [iocs.downstream.ca_client(), iocs.downstream.ca_client()];
         let crossing = ContextsCrossing::new(&ctxs);
         let callers = [
@@ -788,11 +797,13 @@ fn callers_delivering_two_contexts_dropping_each_others_subscription_return() {
 /// when it drains the entry its own subscription had queued when dropped.
 #[test]
 fn a_drop_on_cac_event_outside_every_callback_waits_for_a_running_callback() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
-    on_a_blocking_thread(|| {
-        let iocs = Iocs::start(&Arc::new(Gate::default()));
+    };
+    on_a_blocking_thread(move || {
+        let iocs = Iocs::start(port, &Arc::new(Gate::default()));
         let (ctx, other) = (iocs.downstream.ca_client(), iocs.downstream.ca_client());
         let (y_held, z_held) = (Arc::new(Held::default()), Arc::new(Held::default()));
         let (tx, first) = mpsc::channel();
@@ -850,11 +861,13 @@ fn a_drop_on_cac_event_outside_every_callback_waits_for_a_running_callback() {
 /// The same with `I1` run by a caller's delivery in place of `CAC-event`.
 #[test]
 fn a_callers_delivery_and_a_network_callback_dropping_each_others_subscription_return() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
-    on_a_blocking_thread(|| {
-        let iocs = Iocs::start(&Arc::new(Gate::default()));
+    };
+    on_a_blocking_thread(move || {
+        let iocs = Iocs::start(port, &Arc::new(Gate::default()));
         let ctx = iocs.downstream.ca_client();
         let net = connect(&ctx, "DROPWAIT:AO");
         let crossing = Crossing::new(&ctx, &*net);
@@ -881,11 +894,13 @@ fn a_callers_delivery_and_a_network_callback_dropping_each_others_subscription_r
 /// in-process callback runs on.
 #[test]
 fn a_network_value_lands_while_a_network_callback_drops_a_running_in_process_one() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
-    on_a_blocking_thread(|| {
-        let iocs = Iocs::start(&Arc::new(Gate::default()));
+    };
+    on_a_blocking_thread(move || {
+        let iocs = Iocs::start(port, &Arc::new(Gate::default()));
         let ctx = iocs.downstream.ca_client();
         let net = connect(&ctx, "DROPWAIT:AO");
         let held = Arc::new(Held::default());
@@ -934,12 +949,14 @@ fn a_network_value_lands_while_a_network_callback_drops_a_running_in_process_one
 /// callback.
 #[test]
 fn no_in_process_callback_runs_after_a_network_callback_drops_it() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
-    on_a_blocking_thread(|| {
+    };
+    on_a_blocking_thread(move || {
         let gate = Arc::new(Gate::default());
-        let iocs = Iocs::start(&gate);
+        let iocs = Iocs::start(port, &gate);
         let ctx = iocs.downstream.ca_client();
         let net = connect(&ctx, "DROPWAIT:AO");
         let (tx, seen) = mpsc::channel();
@@ -993,11 +1010,13 @@ fn no_in_process_callback_runs_after_a_network_callback_drops_it() {
 /// whose callback is running: the drop returns while that callback runs on.
 #[test]
 fn an_in_process_callbacks_drop_returns_while_a_network_callback_runs() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
-    on_a_blocking_thread(|| {
-        let iocs = Iocs::start(&Arc::new(Gate::default()));
+    };
+    on_a_blocking_thread(move || {
+        let iocs = Iocs::start(port, &Arc::new(Gate::default()));
         let ctx = iocs.downstream.ca_client();
         let net = connect(&ctx, "DROPWAIT:AO");
         let held = Arc::new(Held::default());
@@ -1045,9 +1064,12 @@ enum LastOwner {
 /// closure owns N, another context's network subscription, while N's
 /// callback runs: N's drop waits for that callback, and meanwhile a
 /// caller's delivery of X's context, outside every callback, gets through.
-fn a_delivery_gets_through_while_cac_event_drops_a_running_subscription(last: LastOwner) {
+fn a_delivery_gets_through_while_cac_event_drops_a_running_subscription(
+    port: u16,
+    last: LastOwner,
+) {
     on_a_blocking_thread(move || {
-        let iocs = Iocs::start(&Arc::new(Gate::default()));
+        let iocs = Iocs::start(port, &Arc::new(Gate::default()));
         let (ctx, other) = (iocs.downstream.ca_client(), iocs.downstream.ca_client());
         let net = connect(&other, "DROPWAIT:AO");
         let (n_held, z_held) = (Arc::new(Held::default()), Arc::new(Held::default()));
@@ -1142,17 +1164,21 @@ fn a_delivery_gets_through_while_cac_event_drops_a_running_subscription(last: La
 /// The entry `CAC-event` delivered is the last owner of X's route.
 #[test]
 fn a_delivery_gets_through_while_cac_event_drops_the_last_entry_of_a_route() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
-    a_delivery_gets_through_while_cac_event_drops_a_running_subscription(LastOwner::Entry);
+    };
+    a_delivery_gets_through_while_cac_event_drops_a_running_subscription(port, LastOwner::Entry);
 }
 
 /// The queue slot `CAC-event` freed is the last owner of X's route.
 #[test]
 fn a_delivery_gets_through_while_cac_event_frees_the_last_slot_of_a_route() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
-    a_delivery_gets_through_while_cac_event_drops_a_running_subscription(LastOwner::Slot);
+    };
+    a_delivery_gets_through_while_cac_event_drops_a_running_subscription(port, LastOwner::Slot);
 }

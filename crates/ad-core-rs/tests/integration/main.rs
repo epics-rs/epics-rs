@@ -31,3 +31,9 @@ mod xml_attr_value_runs;
 mod xml_dtd_defaults;
 mod xml_front;
 mod xml_text;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

@@ -71,19 +71,18 @@ const CONNECTED_CALLS: &[(&str, fn(&dyn LinkSet, LinkRef<'_>))] = &[
 
 #[test]
 fn connected_pva_link_lset_calls_allocate_nothing() {
-    if own_process::rerun_with_env(&[
-        ("EPICS_PVA_ADDR_LIST", Some("")),
-        ("EPICS_PVA_AUTO_ADDR_LIST", Some("NO")),
-    ]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::pva_name_servers)
+    else {
         return;
-    }
+    };
     // The target IOC runs on its own runtime, off the counted thread.
     let server_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap();
-    let server = server_rt.block_on(async move {
+    let _server = server_rt.block_on(async move {
         let (remote, _) = IocBuilder::new()
             .db_string(
                 r#"
@@ -96,17 +95,21 @@ fn connected_pva_link_lset_calls_allocate_nothing() {
             .build()
             .await
             .unwrap();
-        PvaServer::start(
+        let server = PvaServer::start(
             Arc::new(PvDatabaseSource::new(remote)),
-            PvaServerConfig::isolated(),
+            PvaServerConfig {
+                tcp_port: port,
+                ..PvaServerConfig::isolated()
+            },
         )
-        .expect("target PVA server starts")
+        .expect("target PVA server starts");
+        assert_eq!(
+            server.tcp_addr().port(),
+            port,
+            "the server lost the held number"
+        );
+        server
     });
-    // SAFETY: the one test of its process, before the PVA client exists; the
-    // server's threads read the environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_PVA_NAME_SERVERS", server.tcp_addr().to_string());
-    }
 
     let worker = MandatoryThread::new("scan-1", ThreadPriority::ScanLow, StackSizeClass::Big)
         .spawn(|| {

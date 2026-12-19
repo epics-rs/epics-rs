@@ -51,12 +51,11 @@ async fn wait_for(db: &PvDatabase, name: &str, want: f64) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_an_input_pvalink_scans_on_update() {
-    if own_process::rerun_with_env(&[
-        ("EPICS_PVA_ADDR_LIST", Some("")),
-        ("EPICS_PVA_AUTO_ADDR_LIST", Some("NO")),
-    ]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::pva_name_servers)
+    else {
         return;
-    }
+    };
     let (remote, _) = IocBuilder::new()
         .db_string(
             r#"
@@ -73,14 +72,17 @@ async fn only_an_input_pvalink_scans_on_update() {
         .unwrap();
     let server = PvaServer::start(
         Arc::new(PvDatabaseSource::new(remote.clone())),
-        PvaServerConfig::isolated(),
+        PvaServerConfig {
+            tcp_port: port,
+            ..PvaServerConfig::isolated()
+        },
     )
     .expect("target PVA server starts");
-    // SAFETY: before the PVA client exists; the server's threads read the
-    // environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_PVA_NAME_SERVERS", server.tcp_addr().to_string());
-    }
+    assert_eq!(
+        server.tcp_addr().port(),
+        port,
+        "the server lost the held number"
+    );
 
     let (db, _) = IocBuilder::new()
         .register_link_type("pva", |db| async move {

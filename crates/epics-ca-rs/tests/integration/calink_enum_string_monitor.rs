@@ -26,16 +26,6 @@ use epics_ca_rs::calink::CaLinkResolver;
 use epics_ca_rs::client::{CaClient, CaClientConfig};
 use epics_ca_rs::server::CaServer;
 
-/// Point the ambient `EPICS_CA_*` env at `127.0.0.1:port`.
-fn pin_env(port: u16) {
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
-}
-
 fn text(db: &PvDatabase, pv: &str) -> String {
     match db.get_pv(pv).unwrap() {
         EpicsValue::String(s) => s.as_str_lossy().into_owned(),
@@ -57,22 +47,23 @@ async fn process(db: &PvDatabase, rec: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ca_link_reads_an_unnamed_mbbi_state_as_its_empty_string() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let mut src = MbbiRecord::new(2);
     src.zrst = "zero".into();
     src.onst = "one".into();
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record("CALINK:ENUMSTR:SRC", src)
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     let _server = tokio::spawn(async move { server.run().await });
 
-    pin_env(port);
     let client = Arc::new(
         CaClient::new_with_config(CaClientConfig::default())
             .await
@@ -140,8 +131,7 @@ async fn read_string(resolver: &CaLinkResolver, link: LinkRef<'_>) -> String {
     got.unwrap()
 }
 
-async fn client_resolver(port: u16) -> CaLinkResolver {
-    pin_env(port);
+async fn client_resolver() -> CaLinkResolver {
     let client = Arc::new(
         CaClient::new_with_config(CaClientConfig::default())
             .await
@@ -155,20 +145,22 @@ async fn client_resolver(port: u16) -> CaLinkResolver {
 /// input, so the string monitor is its only feed.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_string_monitors_event_is_the_links_alarm_and_time() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     const PV: &str = "CALINK:STRSTAMP:SRC";
     let mut src = BiRecord::new(0);
     src.znam = "off".into();
     src.zsv = 2;
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record(PV, src)
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     let sdb = server.database().clone();
     let _server = tokio::spawn(async move { server.run().await });
     let before = std::time::SystemTime::now()
@@ -180,7 +172,7 @@ async fn the_string_monitors_event_is_the_links_alarm_and_time() {
     let stat = num(&sdb, &format!("{PV}.STAT")) as i32;
     assert!(sevr > 0, "the source is in alarm");
 
-    let resolver = client_resolver(port).await;
+    let resolver = client_resolver().await;
     let open = OpenLatch::default();
     let link = LinkRef::new(PV.as_bytes(), &open);
     LinkSet::connect_link(&resolver, link, None).await;
@@ -198,21 +190,23 @@ async fn the_string_monitors_event_is_the_links_alarm_and_time() {
 /// fails until its first event.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_type_changing_reconnect_drops_the_string_monitor() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     const PV: &str = "CALINK:STRTYPE:SRC";
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .pv(PV, EpicsValue::Enum(0))
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     let sdb = server.database().clone();
     let _server = tokio::spawn(async move { server.run().await });
 
-    let resolver = client_resolver(port).await;
+    let resolver = client_resolver().await;
     let open = OpenLatch::default();
     let link = LinkRef::new(PV.as_bytes(), &open);
     LinkSet::connect_link(&resolver, link, None).await;

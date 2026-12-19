@@ -136,7 +136,7 @@ fn lock_many(
 
 #[test]
 fn a_reload_against_lock_records_of_a_lower_target() {
-    if crate::common::ran_in_own_process() {
+    if redirect::ran_in_own_process() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -165,7 +165,7 @@ record(ai, "sx") {{ field(DTYP, "stream") field(INP, "@{0} p R") }}
 /// `t0.FLNK = sx` takes both sets up front, as `dbPutFieldLink` does.
 #[test]
 fn a_reload_against_a_link_put_naming_it() {
-    if crate::common::ran_in_own_process() {
+    if redirect::ran_in_own_process() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -218,7 +218,7 @@ record(ai, "sx") {{ field(DTYP, "stream") field(INP, "@{0} p R") }}
 /// minted after every set `iocInit` built.
 #[test]
 fn a_record_created_after_ioc_init_against_lock_records() {
-    if crate::common::ran_in_own_process() {
+    if redirect::ran_in_own_process() {
         return;
     }
     const CREATES: usize = 200;

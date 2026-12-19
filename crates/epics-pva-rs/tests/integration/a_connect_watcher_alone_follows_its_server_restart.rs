@@ -71,7 +71,7 @@ async fn watch_across_a_restart(
     let config = PvaServerConfig {
         tcp_port: tcp.port,
         udp_port: udp.port,
-        ..Default::default()
+        ..PvaServerConfig::isolated()
     };
     let server1 = start_on_named_ports(source, &config)?;
     let client = PvaClient::builder()

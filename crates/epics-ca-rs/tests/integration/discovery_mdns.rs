@@ -32,9 +32,17 @@ use epics_ca_rs::server::CaServer;
 #[ignore = "needs --features discovery and a multicast-capable non-loopback IPv4 interface; run with --profile interop --run-ignored all"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mdns_server_announce_to_client_discover() {
-    if own_process::rerun_with_env(&[("EPICS_CA_ADDR_LIST", None)]) {
+    let Some([port]) = named_port::rerun_holding_ports([named_port::HeldPort::udp], |[port]| {
+        // The announcer names this host's interface addresses, so the
+        // server must answer there, not on LOOPBACK's 127.0.0.1 alone.
+        vec![
+            ("EPICS_CA_ADDR_LIST", String::new()),
+            ("EPICS_CA_SERVER_PORT", port.to_string()),
+            ("EPICS_CAS_INTF_ADDR_LIST", "0.0.0.0".to_string()),
+        ]
+    }) else {
         return;
-    }
+    };
     // Without one, the announcer registers no address and the browser
     // never resolves: a 60 s ChannelNotFound, as in ns-run's lo-only netns.
     assert!(
@@ -56,14 +64,14 @@ async fn mdns_server_announce_to_client_discover() {
     );
     let server = CaServer::builder()
         .pv("MDNS:VAL", epics_base_rs::types::EpicsValue::Long(7777))
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .announce_mdns(&instance)
         .announce_txt("version", "test")
         .build()
         .await
         .expect("build");
 
-    let port = server.udp_port();
     let server_arc = Arc::new(server);
     let server_clone = server_arc.clone();
     let server_task = tokio::spawn(async move {
@@ -73,12 +81,7 @@ async fn mdns_server_announce_to_client_discover() {
     // Wait for mDNS announce to propagate.
     tokio::time::sleep(Duration::from_millis(1500)).await;
 
-    // Client: ONLY use mDNS discovery, no EPICS_CA_ADDR_LIST.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
-
+    // Client: ONLY use mDNS discovery, with an empty EPICS_CA_ADDR_LIST.
     let client = CaClient::new_with_config(CaClientConfig {
         discovery: Some(DiscoveryConfig::Mdns),
         ..Default::default()

@@ -41,24 +41,20 @@ async fn settle(db: &PvDatabase, done: impl Fn(&PvDatabase) -> bool) {
 /// In a process of its own: `build_ioc` is the process's one `iocBuild`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_name_another_ioc_serves_is_an_input() {
-    if own_process::rerun_with_env(&[("EPICS_CA_AUTO_ADDR_LIST", "NO")]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .pv("RM:X", EpicsValue::Double(11.0))
         .pv("RM:Y", EpicsValue::Double(0.0))
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     let _server = tokio::spawn(async move { server.run().await });
-    // SAFETY: the server reads the environment only through `std::env`,
-    // whose lock orders those reads with these writes.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
     let reactor = epics_base_rs::runtime::task::Reactor::current().expect("test runtime");
     let ioc = IocBuilder::new()
         .register_record_type("swait", || Box::new(SwaitRecord::default()))

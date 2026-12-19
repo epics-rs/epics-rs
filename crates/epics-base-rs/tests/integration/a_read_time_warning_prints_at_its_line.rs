@@ -80,7 +80,7 @@ async fn each_line_s_macro_warning_prints_where_c_reads_the_line() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("sc.db"), SC_DB).expect("write the .db");
     let dir_text = dir.path().display().to_string();
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &dir_text) };
     let got = stderr_of("dbLoadRecords(\"sc.db\")");
     let want = WANT.replace("{DIR}", &dir_text);

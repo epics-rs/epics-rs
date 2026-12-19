@@ -740,3 +740,9 @@ mod tests {
         assert_eq!(dest.iface.as_deref(), Some("eth9"));
     }
 }
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

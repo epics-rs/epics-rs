@@ -68,7 +68,7 @@ impl Files {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("f1.db"), F1).expect("write f1.db");
         std::fs::write(dir.path().join("f3.db"), F3).expect("write f3.db");
-        // SAFETY: nothing else in this test's process reads the env meanwhile.
+        // SAFETY: each caller's process runs this once, before any thread but libtest's waiting one.
         unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
         Self(dir)
     }

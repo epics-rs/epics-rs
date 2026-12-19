@@ -39,29 +39,18 @@ use epics_ca_rs::client::{CaClient, CaClientConfig};
 use epics_ca_rs::protocol::ECA_BADCOUNT;
 use epics_ca_rs::server::CaServer;
 
-/// Point the ambient `EPICS_CA_*` env at `127.0.0.1:port`.
-fn pin_env(port: u16) {
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
-}
-
 /// A three-element DBF_DOUBLE waveform on its own CA server, plus a
 /// client and a resolver with the link already connected.
-async fn wf3(pv: &str) -> (Arc<CaClient>, CaLinkResolver, OpenLatch) {
+async fn wf3(port: u16, pv: &str) -> (Arc<CaClient>, CaLinkResolver, OpenLatch) {
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record(pv, WaveformRecord::new(3, DbFieldType::Double))
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     tokio::spawn(async move { server.run().await });
 
-    pin_env(port);
     let client = Arc::new(
         CaClient::new_with_config(CaClientConfig::default())
             .await
@@ -109,10 +98,12 @@ async fn readback_becomes(client: &CaClient, pv: &str, want: EpicsValue) {
 /// way to act on.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_oversized_array_put_truncates_instead_of_failing() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (client, resolver, open) = wf3("CALINK:CLAMP:WF").await;
+    };
+    let (client, resolver, open) = wf3(port, "CALINK:CLAMP:WF").await;
 
     LinkSet::put_value(
         &resolver,
@@ -137,10 +128,12 @@ async fn an_oversized_array_put_truncates_instead_of_failing() {
 /// semantics see the already-clamped request.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plain_put_takes_the_same_clamp() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (client, resolver, open) = wf3("CALINK:CLAMP:WFP").await;
+    };
+    let (client, resolver, open) = wf3(port, "CALINK:CLAMP:WFP").await;
 
     LinkSet::put_value(
         &resolver,
@@ -163,19 +156,20 @@ async fn a_plain_put_takes_the_same_clamp() {
 /// clamps the request to one element and `aConvert` copies element 0.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_oversized_put_to_a_scalar_target_keeps_the_first_element() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record("CALINK:CLAMP:AI", AiRecord::new(0.0))
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     tokio::spawn(async move { server.run().await });
 
-    pin_env(port);
     let client = Arc::new(
         CaClient::new_with_config(CaClientConfig::default())
             .await
@@ -210,10 +204,12 @@ async fn an_oversized_put_to_a_scalar_target_keeps_the_first_element() {
 /// refusal only from a direct `ca_array_put`, never from a link put.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_direct_client_put_is_still_refused() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (client, _resolver, _open) = wf3("CALINK:CLAMP:DIRECT").await;
+    };
+    let (client, _resolver, _open) = wf3(port, "CALINK:CLAMP:DIRECT").await;
 
     let ch = client.create_channel("CALINK:CLAMP:DIRECT");
     ch.wait_connected(fact_budget::FACT_BUDGET)

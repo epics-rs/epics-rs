@@ -15,7 +15,7 @@ fn f(v: EpicsValue) -> f64 {
 
 #[test]
 fn scanned_values_land_in_the_named_field() {
-    if crate::common::ran_in_own_process() {
+    if redirect::ran_in_own_process() {
         return;
     }
     REPLIES.lock().extend([

@@ -75,19 +75,16 @@ fn strip_ansi(s: &str) -> String {
 }
 
 /// Load the fixture, run one `dbl`, and give back only what it listed.
-fn dbl(fields: &str) -> String {
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(dir.path().join("t.db"), DB).expect("write the .db");
+fn dbl(dir: &std::path::Path, fields: &str) -> String {
+    std::fs::write(dir.join("t.db"), DB).expect("write the .db");
     let line = format!("dbl \"\" \"{fields}\"");
-    let script = dir.path().join("t.cmd");
+    let script = dir.join("t.cmd");
     std::fs::write(
         &script,
         format!("dbLoadRecords(\"t.db\")\niocInit\n{line}\n"),
     )
     .expect("write the script");
 
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
-    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
     let sink = own_process::FdCapture::new(1);
 
     let db = Arc::new(PvDatabase::new());
@@ -108,52 +105,52 @@ fn dbl(fields: &str) -> String {
 /// outcomes. Every block is `softIoc`'s own bytes.
 #[epics_macros_rs::epics_test]
 async fn every_field_list_shape_is_cs() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
         return;
-    }
+    };
     // A numeric VAL, an enum VAL rendered as its INDEX (C's `DBF_ENUM` arm
     // is the number, not the choice), and a DBF_NOACCESS array VAL as "".
     assert_eq!(
-        dbl("VAL"),
+        dbl(&dir, "VAL"),
         "T:AI, \"1.5\"\nT:BO, \"1\"\nT:MB, \"0\"\nT:WF, \"\"\n"
     );
     // A dbCommon string: present on every record type, empty where unset.
     assert_eq!(
-        dbl("DESC"),
+        dbl(&dir, "DESC"),
         "T:AI, \"an analog in\"\nT:BO, \"\"\nT:MB, \"\"\nT:WF, \"\"\n"
     );
     // A dbCommon MENU, rendered as its CHOICE (C's `DBF_MENU` arm).
     assert_eq!(
-        dbl("SCAN"),
+        dbl(&dir, "SCAN"),
         "T:AI, \"Passive\"\nT:BO, \"Passive\"\nT:MB, \"Passive\"\nT:WF, \"Passive\"\n"
     );
     // A link, rebuilt by `dbGetString`'s DB_LINK arm with its pp/ms words —
     // and `bo`, which declares no INP at all, taking the bare separator.
     assert_eq!(
-        dbl("INP"),
+        dbl(&dir, "INP"),
         "T:AI, \"T:BO NPP NMS\"\nT:BO, \nT:MB, \"\"\nT:WF, \"\"\n"
     );
     // The pseudo-field C answers from `dbGetRecordTypeName`.
     assert_eq!(
-        dbl("recordType"),
+        dbl(&dir, "recordType"),
         "T:AI, \"ai\"\nT:BO, \"bo\"\nT:MB, \"mbbi\"\nT:WF, \"waveform\"\n"
     );
     // A `dbCommon` DBF_NOACCESS pointer: declared, so `dbFindField` finds it
     // and `dbGetString`'s default arm answers NULL.
     assert_eq!(
-        dbl("RSET"),
+        dbl(&dir, "RSET"),
         "T:AI, \"\"\nT:BO, \"\"\nT:MB, \"\"\nT:WF, \"\"\n"
     );
     // Several fields at once, with one name nothing declares last so the
     // trailing bare separator is visible.
     assert_eq!(
-        dbl("VAL DESC NOSUCH"),
+        dbl(&dir, "VAL DESC NOSUCH"),
         "T:AI, \"1.5\", \"an analog in\", \nT:BO, \"1\", \"\", \n\
          T:MB, \"0\", \"\", \nT:WF, \"\", \"\", \n"
     );
     // Record-own fields, absent from two of the four types.
     assert_eq!(
-        dbl("EGU PREC"),
+        dbl(&dir, "EGU PREC"),
         "T:AI, \"V\", \"3\"\nT:BO, , \nT:MB, , \nT:WF, \"\", \"0\"\n"
     );
 }

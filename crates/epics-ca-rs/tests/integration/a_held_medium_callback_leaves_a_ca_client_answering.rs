@@ -45,25 +45,20 @@ impl Gate {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_medium_callback_leaves_a_ca_client_answering() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
+    };
     let (db, _autosave) = IocBuilder::new()
         .db_string("record(ao, \"MEDHOLD:A\") {}\n", &HashMap::new())
         .expect("load db string")
         .build()
         .await
         .expect("iocInit");
-    let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).expect("bind server"));
-    let port = server.tcp_port();
+    let server = Arc::new(BlockingCaServer::bind(("127.0.0.1", port), db).expect("bind server"));
     let srv = server.clone();
     let accept = std::thread::spawn(move || srv.serve());
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_NAME_SERVERS", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "");
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-    }
 
     let client = CaClient::new().await.expect("client");
     let ch = client.create_channel("MEDHOLD:A");

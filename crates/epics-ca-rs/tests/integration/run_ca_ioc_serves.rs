@@ -36,8 +36,8 @@ fn ioc_child() {
     }
 }
 
-/// A search port somebody else holds reads as that, so the named-port retry
-/// takes it: the child reports the error as softioc-rs does, in the text
+/// A search port somebody else holds reads as that: the child reports the
+/// error as softioc-rs does, in the text
 /// [`named_port::verdict::rs_ioc_port_was_taken`] reads.
 #[test]
 fn a_held_search_port_reads_as_taken() {
@@ -62,13 +62,20 @@ fn a_held_search_port_reads_as_taken() {
 
 #[test]
 fn run_ca_ioc_serves_records_links_and_casr() {
-    if own_process::rerun_with_env(&[("EPICS_CA_NAME_SERVERS", None)]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp_and_udp], |[port]| {
+            let client = ca_env(port).into_iter();
+            client
+                .filter(|(k, _)| !k.starts_with("EPICS_CAS_"))
+                .collect()
+        })
+    else {
         return;
-    }
+    };
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("e2e.db");
     std::fs::write(&db, DB).unwrap();
-    named_port::on_a_named_port(|port| serves_on(&db, port));
+    serves_on(&db, port);
 }
 
 /// `pv` once it reads 4.5, or `None` past `deadline`.
@@ -106,9 +113,8 @@ fn ioc_child_on(db: &std::path::Path, port: u16) -> Command {
     cmd
 }
 
-/// One run on `port`; `None` when the IOC reports that port taken.
-fn serves_on(db: &std::path::Path, port: u16) -> Option<()> {
-    let ca_env = ca_env(port);
+/// One run on the held `port`, which the client half of [`ca_env`] names.
+fn serves_on(db: &std::path::Path, port: u16) {
     let mut child = ioc_child_on(db, port)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -117,13 +123,6 @@ fn serves_on(db: &std::path::Path, port: u16) -> Option<()> {
         .expect("spawn the IOC child");
     let mut stdin = child.stdin.take().unwrap();
 
-    // SAFETY: the process reads its environment only through `std::env`. The
-    // server's half reaches only the IOC child, at its spawn.
-    unsafe {
-        for (k, v) in ca_env.iter().filter(|(k, _)| !k.starts_with("EPICS_CAS_")) {
-            own_process::set_in_own_process(k, v);
-        }
-    }
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(30));
     let got = test_block_on(async {
         let client = epics_ca_rs::client::CaClient::new()
@@ -154,9 +153,10 @@ fn serves_on(db: &std::path::Path, port: u16) -> Option<()> {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    if named_port::verdict::rs_ioc_port_was_taken(&log, port) {
-        return None;
-    }
+    assert!(
+        !named_port::verdict::rs_ioc_port_was_taken(&log, port),
+        "the IOC lost the held port\n{log}"
+    );
     assert_eq!(
         got,
         [Some(4.5), Some(4.5)],
@@ -170,5 +170,4 @@ fn serves_on(db: &std::path::Path, port: u16) -> Option<()> {
         log.contains(&format!("CAS-TCP server on 127.0.0.1:{port} with")),
         "casr did not name the served port\n{log}"
     );
-    Some(())
 }

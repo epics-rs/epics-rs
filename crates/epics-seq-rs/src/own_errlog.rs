@@ -9,6 +9,7 @@ pub(crate) struct OwnErrlog(());
 impl OwnErrlog {
     /// Runs the calling test again in a process of its own: `None` once it
     /// passed there, `Some` in that process. Call it first in the test.
+    #[must_use = "the test returns on None: its body already ran in the child"]
     pub(crate) fn rerun() -> Option<OwnErrlog> {
         (!own_process::rerun_with_env::<&str>(&[])).then_some(OwnErrlog(()))
     }

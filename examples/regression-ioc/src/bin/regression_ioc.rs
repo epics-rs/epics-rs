@@ -9,9 +9,21 @@
 use regression_ioc::RegressionIoc;
 
 #[cfg(tokio_backend)]
-#[epics_base_rs::epics_main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let ioc = RegressionIoc::boot().await?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Loopback only, so the IOC never answers or beacons to the network.
+    // SAFETY: before the runtime starts, on the process's only thread.
+    unsafe {
+        std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1");
+        std::env::set_var("EPICS_CAS_BEACON_ADDR_LIST", "127.0.0.1");
+    }
+    epics_base_rs::runtime::task::ioc_runtime_builder()
+        .build()?
+        .block_on(serve())
+}
+
+#[cfg(tokio_backend)]
+async fn serve() -> Result<(), Box<dyn std::error::Error>> {
+    let ioc = RegressionIoc::boot(0).await?;
     println!("regression IOC up:");
     println!("  CA  : 127.0.0.1:{}", ioc.ca_port);
     println!(

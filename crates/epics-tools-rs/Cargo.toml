@@ -42,6 +42,8 @@ nix = { version = "0.29", features = ["signal", "process", "term", "fs", "resour
 libc = "0.2"
 
 [dev-dependencies]
+ctor = { workspace = true }
+own-process = { path = "../own-process" }
 tempfile = "3"
 
 [[bin]]

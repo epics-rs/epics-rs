@@ -16,7 +16,9 @@ asyn-rs = { workspace = true }
 tokio = { version = "1", features = ["full"] }
 
 [dev-dependencies]
-serial_test = "3"
+ctor = { workspace = true }
+named-port = { path = "../../crates/named-port" }
+own-process = { path = "../../crates/own-process" }
 
 [[bin]]
 name = "regression-ioc"

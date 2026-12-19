@@ -16,7 +16,7 @@
 
 use std::time::Duration;
 
-use c_ca_tools::{require_tool, spawn_softioc};
+use c_ca_tools::{require_tool, spawn_softioc_on};
 use epics_base_rs::types::EpicsValue;
 
 const STRESS_DB: &str = "
@@ -33,23 +33,24 @@ record(longout, \"S:9\") { field(VAL, \"0\") }
 record(ai, \"COUNTER\") { field(VAL, \"0\") }
 ";
 
-fn set_client_env(addr_list: &str, port: u16) {
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", addr_list);
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
+/// The port of the child's softIoc, which the parent holds for it, with the
+/// child's client pointed there; `None` in the parent.
+fn rerun_on_held_ioc_port() -> Option<u16> {
+    let [port] = named_port::rerun_holding_ports(
+        [named_port::HeldPort::tcp_and_udp],
+        own_process::ca_search,
+    )?;
+    Some(port)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns external libca softIoc; run with --include-ignored"]
 async fn many_concurrent_channels_connect() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(port) = rerun_on_held_ioc_port() else {
         return;
-    }
+    };
     require_tool("softIoc");
-    let ioc = spawn_softioc(STRESS_DB);
-    set_client_env(&ioc.ca_addr_list(), ioc.udp_port);
+    let _ioc = spawn_softioc_on(STRESS_DB, port);
 
     let client = epics_ca_rs::client::CaClient::new()
         .await
@@ -73,12 +74,11 @@ async fn many_concurrent_channels_connect() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns external libca softIoc; run with --include-ignored"]
 async fn rapid_create_drop_cycles() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(port) = rerun_on_held_ioc_port() else {
         return;
-    }
+    };
     require_tool("softIoc");
-    let ioc = spawn_softioc(STRESS_DB);
-    set_client_env(&ioc.ca_addr_list(), ioc.udp_port);
+    let _ioc = spawn_softioc_on(STRESS_DB, port);
 
     let client = epics_ca_rs::client::CaClient::new()
         .await
@@ -100,12 +100,11 @@ async fn rapid_create_drop_cycles() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns external libca softIoc; run with --include-ignored"]
 async fn burst_of_writes_completes() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(port) = rerun_on_held_ioc_port() else {
         return;
-    }
+    };
     require_tool("softIoc");
-    let ioc = spawn_softioc(STRESS_DB);
-    set_client_env(&ioc.ca_addr_list(), ioc.udp_port);
+    let _ioc = spawn_softioc_on(STRESS_DB, port);
 
     let client = epics_ca_rs::client::CaClient::new()
         .await
@@ -133,12 +132,11 @@ async fn burst_of_writes_completes() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns external libca softIoc; run with --include-ignored"]
 async fn monitor_keeps_up_with_high_update_rate() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(port) = rerun_on_held_ioc_port() else {
         return;
-    }
+    };
     require_tool("softIoc");
-    let ioc = spawn_softioc(STRESS_DB);
-    set_client_env(&ioc.ca_addr_list(), ioc.udp_port);
+    let _ioc = spawn_softioc_on(STRESS_DB, port);
 
     let client = epics_ca_rs::client::CaClient::new()
         .await

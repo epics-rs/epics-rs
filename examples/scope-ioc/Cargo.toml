@@ -24,3 +24,7 @@ required-features = ["ioc"]
 [[example]]
 name = "scope_sim"
 path = "examples/scope_sim.rs"
+
+[dev-dependencies]
+ctor = { workspace = true }
+own-process = { path = "../../crates/own-process" }

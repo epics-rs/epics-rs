@@ -44,30 +44,37 @@ async fn answer_searches(udp: UdpSocket, minor: u16, data_type: u16, count: u16,
     }
 }
 
-/// Point the next client's searches at `search` and its server port at
-/// `server`.
-fn point_client_at(search: u16, server: u16) {
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search}"));
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", server.to_string());
-    }
+/// The child's `search` and `server` ports, which the parent held for it,
+/// with its client's searches pointed at `search` and its server port at
+/// `server`; `None` in the parent.
+#[must_use = "the test returns on None: its body already ran in the child"]
+fn rerun_on_held_ports() -> Option<[u16; 2]> {
+    named_port::rerun_holding_ports(
+        [named_port::HeldPort::udp, named_port::HeldPort::tcp],
+        |[search, server]| {
+            vec![
+                ("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search}")),
+                ("EPICS_CA_SERVER_PORT", server.to_string()),
+            ]
+        },
+    )
 }
 
 /// A minor-7 reply whose `m_cid` holds 127.0.0.2 is dialled at its source,
 /// 127.0.0.1, where the server listens.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_minor_7_search_reply_is_dialled_at_its_source() {
-    if own_process::rerun_with_env(&[("EPICS_CA_AUTO_ADDR_LIST", "NO")]) {
+    let Some([search, server]) = rerun_on_held_ports() else {
         return;
-    }
-    let udp = UdpSocket::bind(("127.0.0.1", 0)).await.expect("bind UDP");
-    let tcp = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind TCP");
-    let search = udp.local_addr().unwrap().port();
-    let server = tcp.local_addr().unwrap().port();
+    };
+    let udp = named_port::bind_udp_beside(Ipv4Addr::LOCALHOST, search).expect("bind UDP");
+    udp.set_nonblocking(true).expect("nonblocking UDP");
+    let udp = UdpSocket::from_std(udp).expect("UDP");
+    let tcp = TcpListener::bind(("127.0.0.1", server))
+        .await
+        .expect("bind TCP");
     let cid = u32::from(Ipv4Addr::new(127, 0, 0, 2));
     tokio::spawn(answer_searches(udp, 7, server, 0, cid));
-    point_client_at(search, server);
 
     let client = CaClient::new().await.expect("CA client");
     let _ch = client.create_channel("LEGACY:V47");

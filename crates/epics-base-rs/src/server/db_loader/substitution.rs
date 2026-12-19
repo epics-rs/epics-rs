@@ -1313,7 +1313,7 @@ file "b.db" { { Y=2 } }
         let mut f = std::fs::File::create(&subs).unwrap();
         writeln!(f, r#"file "$({key})/t.template" {{ {{ }} }}"#).unwrap();
 
-        // SAFETY: nothing else in this test's process reads the env meanwhile.
+        // SAFETY: the only other thread is libtest's, waiting for this test.
         unsafe {
             own_process::set_in_own_process(key, super::super::macro_safe_path(tpl_dir.path()))
         };

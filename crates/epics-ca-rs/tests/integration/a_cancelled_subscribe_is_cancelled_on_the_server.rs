@@ -19,15 +19,6 @@ use epics_ca_rs::server::CaServer;
 
 const PV: &str = "GONE:X";
 
-/// SAFETY: the process reads its environment only through `std::env`.
-fn point_client_at(port: u16) {
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
-}
-
 fn monitors_on_val(db: &PvDatabase) -> usize {
     db.get_record(PV)
         .expect("record")
@@ -37,20 +28,21 @@ fn monitors_on_val(db: &PvDatabase) -> usize {
 
 #[tokio::test]
 async fn a_cancelled_subscribe_is_cancelled_on_the_server() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record(PV, AoRecord::new(1.0))
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let db = server.database().clone();
     let _h = tokio::spawn(async move { server.run().await });
 
-    point_client_at(port);
     let client = CaClient::new().await.expect("client");
     let ch = client.create_channel(PV);
     ch.wait_connected(fact_budget::FACT_BUDGET)

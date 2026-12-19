@@ -86,7 +86,7 @@ async fn build(texts: &[(&str, &str)], files: &[&str]) -> (CaError, String, Stri
     for (name, text) in texts {
         std::fs::write(dir.path().join(name), text).expect("write");
     }
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: each caller's process runs this once, before any thread but libtest's waiting one.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
     let err_sink = own_process::FdCapture::new(2);
     let mut builder = IocBuilder::new();

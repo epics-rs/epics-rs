@@ -2,7 +2,8 @@
 //! before the database's `init_record` reports, with the `coreRelease`
 //! banner on stdout (C `iocBuild_1`, `iocInit.c:129` and `:147`).
 //! `oracleIoc st.cmd` with `DB=badsub.db` and the oracle's loopback CA
-//! lists, the two streams captured apart:
+//! lists under the default `EPICS_CAS_AUTO_BEACON_ADDR_LIST`, the two
+//! streams captured apart:
 //!
 //! ```text
 //! err: Starting iocInit
@@ -26,6 +27,7 @@ fn starting_ioc_init_precedes_the_init_record_report_as_in_oracle_ioc() {
     std::fs::write(&db, DB).expect("write db");
     let claim = epics_oracle_rs::ioc::claim_port().expect("claim a port");
     let mut child = Command::new(env!("CARGO_BIN_EXE_oracle-ioc"))
+        .env_remove("EPICS_CAS_AUTO_BEACON_ADDR_LIST")
         .arg("--db")
         .arg(&db)
         .arg("--port")

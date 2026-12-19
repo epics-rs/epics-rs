@@ -3979,45 +3979,6 @@ mod tests {
         assert_eq!(cached_old_for_audit(&env, b"GW:PV").await, "24.8");
     }
 
-    /// A held, silent UDP socket that OWNS a dead CA port for the test's
-    /// whole lifetime — for the dead-upstream tests.
-    ///
-    /// Ownership rule: a port is TAKEN by binding it, never probed and
-    /// handed on. The old `TcpListener::bind(:0)` + drop probe reserved
-    /// nothing after it returned — and never touched the UDP namespace at
-    /// all, so a parallel test's `CaServer` (which binds UDP `:0`) could
-    /// land on the very same number and answer the `EPICS_CA_SERVER_PORT`
-    /// searches, flaking the "dead upstream" false-alive. Binding UDP
-    /// `127.0.0.1:0` and keeping the socket (never reading it) instead
-    /// guarantees (a) no other socket in the process can take the number,
-    /// and (b) every search sent there lands in this socket's buffer and is
-    /// never answered — the upstream is deterministically dead. UDP-only
-    /// suffices: the CA client only opens a TCP circuit after a UDP search
-    /// *reply* names a server, which never comes.
-    ///
-    /// The caller must bind the returned guard for the test duration — the
-    /// port is dead only while the socket lives.
-    #[cfg(tokio_backend)]
-    fn dead_upstream() -> (std::net::UdpSocket, u16) {
-        let sock = std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("own a dead CA port");
-        let port = sock.local_addr().unwrap().port();
-        (sock, port)
-    }
-
-    /// Point the ambient `EPICS_CA_*` env at `127.0.0.1:port` so the
-    /// `UpstreamManager`'s internal env-driven `CaClient::new()` connects
-    /// to the test server. Callers run in a process of their own
-    /// (`own_process::rerun_with_env`).
-    #[cfg(tokio_backend)]
-    fn pin_env(port: u16) {
-        // SAFETY: the one test of its process, before the client it pins.
-        unsafe {
-            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-            own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-        }
-    }
-
     /// The connect budget for a manager whose upstream is a hosted server
     /// that answers: none, so `ensure_subscribed` waits on the connect itself.
     /// The 1 s policy deadline is a wall clock a loaded gate host outruns, and
@@ -4025,9 +3986,8 @@ mod tests {
     #[cfg(tokio_backend)]
     const NO_CONNECT_DEADLINE: Duration = Duration::MAX;
 
-    /// Build an `UpstreamManager` whose internal `CaClient::new()` reads
-    /// the ambient `EPICS_CA_*` env — call [`pin_env`] first so the client
-    /// is pinned to the test server.
+    /// Build an `UpstreamManager` whose internal `CaClient::new()` searches
+    /// the `EPICS_CA_*` list of the test's process.
     #[cfg(tokio_backend)]
     async fn pinned_manager(db: Arc<PvDatabase>) -> UpstreamManager {
         pinned_manager_full(
@@ -4355,20 +4315,21 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn br_2026_111_reload_updates_live_acl_on_admitted_pv() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "AS:reload:pv";
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(1.0))
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         let _server = tokio::spawn(async move { server.run().await });
 
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let mgr = pinned_manager(db.clone()).await;
 
@@ -4418,9 +4379,11 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn an_upstream_write_revoked_after_the_connect_reaches_the_access_hook() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let bound = fact_budget::FACT_BUDGET;
         let name = "AS:revoke:pv";
         let dir = tempfile::tempdir().expect("temp");
@@ -4429,7 +4392,8 @@ ASG(NewGroup) {
             .expect("write acf");
         let server = Arc::new(
             CaServer::builder()
-                .port(0)
+                .port(port)
+                .tcp_port(0)
                 .pv(name, EpicsValue::Double(1.0))
                 .acf_file(acf.to_str().unwrap())
                 .expect("load acf")
@@ -4437,13 +4401,11 @@ ASG(NewGroup) {
                 .await
                 .expect("CA server"),
         );
-        let port = server.udp_port();
         let _server = tokio::spawn({
             let server = server.clone();
             async move { server.run().await }
         });
 
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let mgr = Arc::new(pinned_manager(db.clone()).await);
         let (reached, reached_rx) = epics_base_rs::runtime::sync::oneshot::channel();
@@ -4509,25 +4471,26 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_read_only_gateway_grants_no_write() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "RO:gw:pv";
         let server = Arc::new(
             CaServer::builder()
-                .port(0)
+                .port(port)
+                .tcp_port(0)
                 .pv(name, EpicsValue::Double(1.0))
                 .build()
                 .await
                 .expect("CA server"),
         );
-        let port = server.udp_port();
         let _server = tokio::spawn({
             let server = server.clone();
             async move { server.run().await }
         });
 
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let env = dummy_env();
         let mgr = UpstreamManager::new(UpstreamManagerConfig {
@@ -4580,19 +4543,23 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn an_upstream_rights_change_reaches_a_downstream_client() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([up, down]) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
             return;
-        }
+        };
         use epics_ca_rs::client::ConnectionEvent;
         let bound = fact_budget::FACT_BUDGET;
-        let name = "AS:live:pv";
+        let (served, name) = ("GW:live:pv", "AS:live:pv");
         let dir = tempfile::tempdir().expect("temp");
         let acf = dir.path().join("rights.acf");
         std::fs::write(&acf, "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE)\n}\n")
             .expect("write acf");
         let upstream = Arc::new(
             CaServer::builder()
-                .port(0)
+                .port(up)
+                .tcp_port(0)
                 .pv(name, EpicsValue::Double(1.0))
                 .acf_file(acf.to_str().unwrap())
                 .expect("load acf")
@@ -4600,7 +4567,6 @@ ASG(NewGroup) {
                 .await
                 .expect("upstream CA server"),
         );
-        pin_env(upstream.udp_port());
         let _upstream = tokio::spawn({
             let server = upstream.clone();
             async move { server.run().await }
@@ -4609,27 +4575,24 @@ ASG(NewGroup) {
         let mgr = pinned_manager(db.clone()).await;
         tokio::time::timeout(
             bound,
-            mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0),
+            mgr.ensure_subscribed(served.as_bytes(), name.as_bytes(), None, 0),
         )
         .await
         .expect("ensure_subscribed returns")
         .expect("ensure_subscribed connects to the hosted upstream");
 
         let downstream = Arc::new(
-            CaServer::from_parts(db.clone(), 0, None, None, None)
+            CaServer::from_parts(db.clone(), down, Some(0), None, None)
                 .await
                 .expect("downstream CA server"),
         );
         mgr.install_access_notifier(downstream.access_rights_notifier());
-        // The upstream client already holds its address list; this one is
-        // the downstream client's.
-        pin_env(downstream.udp_port());
         let _downstream = tokio::spawn({
             let server = downstream.clone();
             async move { server.run().await }
         });
         let client = CaClient::new().await.expect("downstream client");
-        let (_ch, mut rx) = client.create_channel_with_events(name, 0);
+        let (_ch, mut rx) = client.create_channel_with_events(served, 0);
         let mut next = async || {
             tokio::time::timeout(bound, rx.recv())
                 .await
@@ -4659,15 +4622,17 @@ ASG(NewGroup) {
         mgr.shutdown().await;
     }
 
-    /// A gateway over an upstream serving `pvs`, enforcing `acf`, with a
-    /// downstream server for its shadow database and a client of that server
-    /// connected to `served`. Returns the client's channel events, read from
-    /// its first, and the upstream server for the test to drive.
+    /// A gateway over an upstream on UDP port `up` serving `pvs`, enforcing
+    /// `acf`, with a downstream server on `down` for its shadow database and
+    /// a client of that server connected to `pv` through the gateway, which
+    /// serves it as `GW:served`. Returns the client's channel events, read
+    /// from its first, and the upstream server for the test to drive.
     #[cfg(tokio_backend)]
     async fn gateway_enforcing(
+        [up, down]: [u16; 2],
         acf: &str,
         pvs: &[(&str, f64)],
-        served: &str,
+        pv: &str,
     ) -> (
         Arc<CaServer>,
         UpstreamManager,
@@ -4675,12 +4640,12 @@ ASG(NewGroup) {
         CaChannel,
         broadcast::Receiver<ConnectionEvent>,
     ) {
-        let mut builder = CaServer::builder().port(0);
+        let served = "GW:served";
+        let mut builder = CaServer::builder().port(up).tcp_port(0);
         for (name, value) in pvs {
             builder = builder.pv(name, EpicsValue::Double(*value));
         }
         let upstream = Arc::new(builder.build().await.expect("upstream CA server"));
-        pin_env(upstream.udp_port());
         tokio::spawn({
             let server = upstream.clone();
             async move { server.run().await }
@@ -4712,7 +4677,7 @@ ASG(NewGroup) {
         .expect("manager builds");
         tokio::time::timeout(
             fact_budget::FACT_BUDGET,
-            mgr.ensure_subscribed(served.as_bytes(), served.as_bytes(), None, 0),
+            mgr.ensure_subscribed(served.as_bytes(), pv.as_bytes(), None, 0),
         )
         .await
         .expect("ensure_subscribed returns")
@@ -4721,12 +4686,11 @@ ASG(NewGroup) {
             .await
             .expect("the ACF inputs are served");
         let downstream = Arc::new(
-            CaServer::from_parts(db, 0, None, None, None)
+            CaServer::from_parts(db, down, Some(0), None, None)
                 .await
                 .expect("downstream CA server"),
         );
         mgr.install_access_notifier(downstream.access_rights_notifier());
-        pin_env(downstream.udp_port());
         tokio::spawn(async move { downstream.run().await });
         let client = CaClient::new().await.expect("downstream client");
         let (channel, events) = client.create_channel_with_events(served, 0);
@@ -4741,17 +4705,20 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn an_acl_a_request_conforms_is_told_to_connected_clients() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([up, down]) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
             return;
-        }
+        };
         let upstream = CaServer::builder()
-            .port(0)
+            .port(up)
+            .tcp_port(0)
             .pv("GW:a", EpicsValue::Double(1.0))
             .pv("GW:b", EpicsValue::Double(2.0))
             .build()
             .await
             .expect("upstream CA server");
-        pin_env(upstream.udp_port());
         tokio::spawn(async move { upstream.run().await });
         let db = Arc::new(PvDatabase::new());
         let env = dummy_env();
@@ -4814,12 +4781,11 @@ ASG(NewGroup) {
             .expect("the L0 create subscribes");
 
         let downstream = Arc::new(
-            CaServer::from_parts(db, 0, None, None, None)
+            CaServer::from_parts(db, down, Some(0), None, None)
                 .await
                 .expect("downstream CA server"),
         );
         mgr.install_access_notifier(downstream.access_rights_notifier());
-        pin_env(downstream.udp_port());
         tokio::spawn(async move { downstream.run().await });
         let client = CaClient::new().await.expect("downstream client");
         let (_channel, mut events) = client.create_channel_with_events("GW:alias", 0);
@@ -4862,10 +4828,14 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn an_inp_update_opens_and_closes_a_calc_rule_for_a_connected_client() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([up, down]) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
             return;
-        }
+        };
         let (upstream, mgr, _client, _channel, mut events) = gateway_enforcing(
+            [up, down],
             r#"ASG(DEFAULT) { INPA(AS:gate) RULE(1,READ) RULE(1,WRITE) { CALC("A=1") } }"#,
             &[("AS:gate", 0.0), ("AS:pv", 1.0)],
             "AS:pv",
@@ -4901,10 +4871,14 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn an_inp_disconnect_disables_only_the_rules_that_read_it() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([up, down]) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
             return;
-        }
+        };
         let (upstream, mgr, _client, _channel, mut events) = gateway_enforcing(
+            [up, down],
             r#"ASG(DEFAULT) {
                 INPA(AS:a) INPB(AS:b)
                 RULE(1,READ) { CALC("A=1") }
@@ -4933,15 +4907,19 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn an_as_reload_keeps_a_calc_grant_while_the_new_inputs_connect() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([up, down]) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
             return;
-        }
+        };
         let acf = r#"ASG(DEFAULT) {
             INPA(AS:a) INPB(AS:b)
             RULE(1,READ) { CALC("A=1") }
             RULE(1,WRITE) { CALC("B=1") }
         }"#;
         let (upstream, mgr, _client, _channel, mut events) = gateway_enforcing(
+            [up, down],
             acf,
             &[("AS:a", 1.0), ("AS:b", 1.0), ("AS:pv", 1.0)],
             "AS:pv",
@@ -4974,14 +4952,18 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_fixed_count_monitor_of_an_unwritten_waveform_gets_every_element() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([up, down]) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
             return;
-        }
+        };
         let bound = fact_budget::FACT_BUDGET;
-        let name = "GW:wf";
+        let (served, name) = ("GW:wf", "AS:wf");
         let upstream = Arc::new(
             CaServer::builder()
-                .port(0)
+                .port(up)
+                .tcp_port(0)
                 .record(
                     name,
                     epics_base_rs::server::records::waveform::WaveformRecord::new(
@@ -4993,7 +4975,6 @@ ASG(NewGroup) {
                 .await
                 .expect("upstream CA server"),
         );
-        pin_env(upstream.udp_port());
         let _upstream = tokio::spawn({
             let server = upstream.clone();
             async move { server.run().await }
@@ -5002,12 +4983,12 @@ ASG(NewGroup) {
         let mgr = pinned_manager(db.clone()).await;
         tokio::time::timeout(
             bound,
-            mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0),
+            mgr.ensure_subscribed(served.as_bytes(), name.as_bytes(), None, 0),
         )
         .await
         .expect("ensure_subscribed returns")
         .expect("ensure_subscribed connects to the hosted upstream");
-        let shadow = db.find_pv(name).expect("shadow PV registered");
+        let shadow = db.find_pv(served).expect("shadow PV registered");
         let held = tokio::time::timeout(bound, shadow.read_snapshot())
             .await
             .expect("the first upstream event readies the shadow")
@@ -5015,17 +4996,16 @@ ASG(NewGroup) {
         assert_eq!(held.value.count(), 0, "the shadow holds the NORD-0 event");
 
         let downstream = Arc::new(
-            CaServer::from_parts(db.clone(), 0, None, None, None)
+            CaServer::from_parts(db.clone(), down, Some(0), None, None)
                 .await
                 .expect("downstream CA server"),
         );
-        pin_env(downstream.udp_port());
         let _downstream = tokio::spawn({
             let server = downstream.clone();
             async move { server.run().await }
         });
         let client = CaClient::new().await.expect("downstream client");
-        let ch = client.create_channel(name);
+        let ch = client.create_channel(served);
         ch.wait_connected(bound).await.expect("downstream connects");
         assert_eq!(ch.element_count().expect("connected"), 8);
         let mut monitor = ch
@@ -5048,11 +5028,14 @@ ASG(NewGroup) {
         mgr.shutdown().await;
     }
 
-    /// A gateway whose upstream PV `held` reports each write it receives:
+    /// A gateway over an upstream on UDP port `up`, serving on `down` the
+    /// PVs `held` and `other`, which the upstream names `UP:held` and
+    /// `UP:other`. The upstream's `held` reports each write it receives:
     /// `Some(done)` for a put callback, which completes when the test fires
     /// `done`, `None` for a plain write. `other` is a plain upstream PV.
     #[cfg(tokio_backend)]
     async fn gateway_over_a_held_upstream(
+        [up, down]: [u16; 2],
         held: &str,
         other: &str,
     ) -> (
@@ -5061,10 +5044,12 @@ ASG(NewGroup) {
         Vec<tokio::task::JoinHandle<()>>,
         UpstreamManager,
     ) {
+        let names = [(held, "UP:held"), (other, "UP:other")];
         let upstream = Arc::new(
             CaServer::builder()
-                .port(0)
-                .pv(other, EpicsValue::Double(2.0))
+                .port(up)
+                .tcp_port(0)
+                .pv("UP:other", EpicsValue::Double(2.0))
                 .build()
                 .await
                 .expect("upstream CA server"),
@@ -5083,10 +5068,9 @@ ASG(NewGroup) {
         });
         upstream
             .database()
-            .add_pv_with_hook(held, EpicsValue::Double(1.0), hook)
+            .add_pv_with_hook("UP:held", EpicsValue::Double(1.0), hook)
             .await
             .expect("held upstream PV");
-        pin_env(upstream.udp_port());
         let mut tasks = vec![tokio::spawn({
             let server = upstream.clone();
             async move {
@@ -5095,8 +5079,8 @@ ASG(NewGroup) {
         })];
         let db = Arc::new(PvDatabase::new());
         let mgr = pinned_manager(db.clone()).await;
-        for name in [held, other] {
-            mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+        for (name, upstream_name) in names {
+            mgr.ensure_subscribed(name.as_bytes(), upstream_name.as_bytes(), None, 0)
                 .await
                 .expect("upstream connects");
             let pv = db.find_pv(name).expect("registered");
@@ -5106,11 +5090,10 @@ ASG(NewGroup) {
             .await;
         }
         let downstream = Arc::new(
-            CaServer::from_parts(db.clone(), 0, None, None, None)
+            CaServer::from_parts(db.clone(), down, Some(0), None, None)
                 .await
                 .expect("downstream CA server"),
         );
-        pin_env(downstream.udp_port());
         tasks.push(tokio::spawn(async move {
             let _ = downstream.run().await;
         }));
@@ -5179,12 +5162,15 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_put_callback_held_upstream_leaves_the_circuit_serving() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([up, down]) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
             return;
-        }
+        };
         let bound = fact_budget::FACT_BUDGET;
         let (client, mut received, _tasks, mgr) =
-            gateway_over_a_held_upstream("WN:held", "WN:other").await;
+            gateway_over_a_held_upstream([up, down], "WN:held", "WN:other").await;
         let held = client.create_channel("WN:held");
         let other = client.create_channel("WN:other");
         held.wait_connected(bound).await.expect("held connects");
@@ -5226,12 +5212,15 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_plain_write_goes_upstream_as_a_plain_write() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([up, down]) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
             return;
-        }
+        };
         let bound = fact_budget::FACT_BUDGET;
         let (client, mut received, _tasks, mgr) =
-            gateway_over_a_held_upstream("WP:held", "WP:other").await;
+            gateway_over_a_held_upstream([up, down], "WP:held", "WP:other").await;
         let held = client.create_channel("WP:held");
         held.wait_connected(bound).await.expect("held connects");
 
@@ -5250,12 +5239,15 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn an_alarm_acknowledgement_goes_upstream_as_one() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([up, down]) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
             return;
-        }
+        };
         let bound = fact_budget::FACT_BUDGET;
         let (client, mut received, _tasks, mgr) =
-            gateway_over_a_held_upstream("AK:held", "AK:other").await;
+            gateway_over_a_held_upstream([up, down], "AK:held", "AK:other").await;
         let held = client.create_channel("AK:held");
         held.wait_connected(bound).await.expect("held connects");
 
@@ -5310,19 +5302,21 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn br_gw23_seed_miss_first_prop_event_seeds_metadata() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         use epics_base_rs::server::snapshot::{DisplayInfo, Snapshot};
 
         let name = "GW23:seed:pv";
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(1.0))
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
 
         // Grab the upstream db before `server` moves into the run task, so
         // we can give the UPSTREAM PV real display metadata (units="mm").
@@ -5347,7 +5341,6 @@ ASG(NewGroup) {
             .await
             .expect("upstream PV display metadata installed");
 
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let mut mgr = pinned_manager(db.clone()).await;
         // Force every connect-time CTRL seed to miss (private test seam) so
@@ -5418,23 +5411,24 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn br_fr2_alias_registers_shadow_pv_under_served_name() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         // Served (alias) name differs from the resolved real PV.
         let served = "Beam:current";
         let real = "SR:DCCT:current";
 
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(real, EpicsValue::Double(1.0))
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         let _server = tokio::spawn(async move { server.run().await });
 
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let mgr = pinned_manager(db.clone()).await;
 
@@ -5479,21 +5473,22 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn br_fr2_non_alias_keys_shadow_pv_by_same_name() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "Plain:pv";
 
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(2.0))
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         let _server = tokio::spawn(async move { server.run().await });
 
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let mgr = pinned_manager(db.clone()).await;
 
@@ -5522,18 +5517,20 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn br3_upstream_death_destroys_the_shadow_pv_and_reconnect_respawns_it() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "BR3:death";
 
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(1.0))
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         // The upstream IOC's own database, so the test can retire the PV the
         // gateway is subscribed to. Aborting `run()` would NOT do it: `run`
         // spawns its accept loop on a plain `tokio::task::JoinHandle`, which
@@ -5542,7 +5539,6 @@ ASG(NewGroup) {
         let upstream_db = server.database().clone();
         let _upstream = tokio::spawn(async move { server.run().await });
 
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let mgr = pinned_manager(db.clone()).await;
 
@@ -5620,20 +5616,21 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn br3_no_cache_dies_and_revives_with_no_downstream_monitor() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "BR3:nc";
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(1.0))
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         let upstream_db = server.database().clone();
         let _upstream = tokio::spawn(async move { server.run().await });
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let cache = Arc::new(RwLock::new(PvCache::new()));
         let mgr = pinned_manager_full(
@@ -5696,20 +5693,21 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_no_cache_revival_without_its_control_get_takes_the_new_native_type() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "C42:retyped";
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(1.5))
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         let upstream_db = server.database().clone();
         let _upstream = tokio::spawn(async move { server.run().await });
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let mut mgr = pinned_manager_full(
             db.clone(),
@@ -5756,10 +5754,12 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn br3_the_property_monitor_dies_with_the_pv_and_rearms_after_revival() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        property_monitor_follows_the_life(CacheMode::Cached, true).await;
+        };
+        property_monitor_follows_the_life(port, CacheMode::Cached, true).await;
     }
 
     /// The same with the property monitor on the wire in the first life, so
@@ -5767,10 +5767,12 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn br3_a_live_property_monitor_dies_with_the_pv() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        property_monitor_follows_the_life(CacheMode::Cached, false).await;
+        };
+        property_monitor_follows_the_life(port, CacheMode::Cached, false).await;
     }
 
     /// No-cache, a downstream property monitor: the upstream monitors it
@@ -5778,10 +5780,12 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn br3_no_cache_a_property_monitors_upstream_monitors_die_with_the_pv() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        property_monitor_follows_the_life(CacheMode::NoCache, false).await;
+        };
+        property_monitor_follows_the_life(port, CacheMode::NoCache, false).await;
     }
 
     /// No-cache, a property monitor opened after the last one closed takes
@@ -5793,9 +5797,11 @@ ASG(NewGroup) {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_reopened_no_cache_property_monitor_takes_the_metadata_changed_meanwhile() {
         use epics_base_rs::server::snapshot::{DisplayInfo, Snapshot};
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "PROP:reopen";
         let units_of = |units: &str| {
             let mut ctrl = Snapshot::new(
@@ -5811,12 +5817,12 @@ ASG(NewGroup) {
             ctrl
         };
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(1.0))
             .build()
             .await
             .expect("CA server");
-        pin_env(server.udp_port());
         let upstream_db = server.database().clone();
         tokio::spawn(async move { server.run().await });
         upstream_db
@@ -5878,7 +5884,7 @@ ASG(NewGroup) {
     }
 
     #[cfg(tokio_backend)]
-    async fn property_monitor_follows_the_life(mode: CacheMode, start_late: bool) {
+    async fn property_monitor_follows_the_life(port: u16, mode: CacheMode, start_late: bool) {
         use epics_base_rs::server::snapshot::{DisplayInfo, Snapshot};
 
         let name = "BR3:prop";
@@ -5902,12 +5908,12 @@ ASG(NewGroup) {
         };
 
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(1.0))
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         let upstream_db = server.database().clone();
         let _upstream = tokio::spawn(async move { server.run().await });
         upstream_db
@@ -5915,7 +5921,6 @@ ASG(NewGroup) {
             .await
             .expect("upstream metadata");
 
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let cache = Arc::new(RwLock::new(PvCache::new()));
         let mut mgr =
@@ -6131,18 +6136,20 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_death_during_a_revival_ends_that_life() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let bound = fact_budget::FACT_BUDGET;
         let name = "BR3:revive-death";
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(1.0))
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         let upstream_pv = server.database().find_pv(name).expect("upstream PV");
         let _upstream = tokio::spawn(async move { server.run().await });
         let monitors = |want: usize, what: &'static str| {
@@ -6150,7 +6157,6 @@ ASG(NewGroup) {
             until(what, move || pv.subscriber_count() == want)
         };
 
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let cache = Arc::new(RwLock::new(PvCache::new()));
         let mgr = pinned_manager_full(
@@ -6379,17 +6385,19 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_death_finding_its_pv_gone_still_revives() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "BR3:taken";
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(4.0))
             .build()
             .await
             .expect("CA server");
-        pin_env(server.udp_port());
         let _upstream = tokio::spawn(async move { server.run().await });
         let db = Arc::new(PvDatabase::new());
         let cache = Arc::new(RwLock::new(PvCache::new()));
@@ -6444,20 +6452,22 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_property_event_readies_a_pending_revival() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         use epics_base_rs::server::snapshot::DisplayInfo;
 
         let bound = fact_budget::FACT_BUDGET;
         let name = "BR3:pending-prop";
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(4.0))
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         let upstream = server.database().clone();
         let _upstream = tokio::spawn(async move { server.run().await });
         let mut ctrl = Snapshot::new(
@@ -6475,7 +6485,6 @@ ASG(NewGroup) {
             .await
             .expect("upstream metadata");
 
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let cache = Arc::new(RwLock::new(PvCache::new()));
         let mgr = pinned_manager_full(
@@ -6537,19 +6546,21 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_value_flood_does_not_starve_a_property_event() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         use epics_base_rs::server::snapshot::DisplayInfo;
 
         let name = "BR3:flood-prop";
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(4.0))
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         let upstream = server.database().clone();
         let _upstream = tokio::spawn(async move { server.run().await });
         let mut ctrl = Snapshot::new(
@@ -6567,7 +6578,6 @@ ASG(NewGroup) {
             .await
             .expect("upstream metadata");
 
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let cache = Arc::new(RwLock::new(PvCache::new()));
         let mgr = pinned_manager_full(
@@ -6642,9 +6652,11 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unreadable_upstream_is_visible_at_the_connect() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "L0:unreadable";
         let dir = tempfile::tempdir().expect("temp");
         let acf = dir.path().join("none.acf");
@@ -6654,17 +6666,16 @@ ASG(NewGroup) {
         )
         .expect("write acf");
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(1.0))
             .acf_file(acf.to_str().unwrap())
             .expect("load acf")
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         let _server = tokio::spawn(async move { server.run().await });
 
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let cache = Arc::new(RwLock::new(PvCache::new()));
         let mgr = pinned_manager_full(
@@ -6695,21 +6706,22 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn life_0_arms_the_property_monitor_with_the_value_monitor() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "L0:arm";
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(1.0))
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         let upstream = server.database().find_pv(name).expect("upstream PV");
         let _server = tokio::spawn(async move { server.run().await });
 
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let mgr = pinned_manager(db.clone()).await;
         let (release_prop, release) = epics_base_rs::runtime::sync::oneshot::channel();
@@ -6740,20 +6752,21 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_get_before_life_0_first_event_waits_for_it() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "L0:get";
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(6.0))
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         let _server = tokio::spawn(async move { server.run().await });
 
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let mgr = pinned_manager(db.clone()).await;
         let (release_value, release) = epics_base_rs::runtime::sync::oneshot::channel();
@@ -6796,19 +6809,21 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn life_0_initial_property_event_never_readies_the_pv() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         use epics_base_rs::server::snapshot::{DisplayInfo, Snapshot};
 
         let name = "L0:prop";
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(6.0))
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         let up_db = server.database().clone();
         let _server = tokio::spawn(async move { server.run().await });
         let mut ctrl = Snapshot::new(
@@ -6826,7 +6841,6 @@ ASG(NewGroup) {
             .await
             .expect("upstream metadata");
 
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let mut mgr = pinned_manager(db.clone()).await;
         mgr.metadata_seed_timeout = Duration::ZERO;
@@ -6881,15 +6895,16 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn br_r64_dead_upstream_not_registered() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        if named_port::rerun_holding_ports(
+            [named_port::HeldPort::closed_udp],
+            own_process::ca_search,
+        )
+        .is_none()
+        {
             return;
         }
-        // A held dead port with NO server bound: the upstream search never
-        // resolves and the configured connect_timeout expires. The guard
-        // stays alive for the whole test so no parallel `CaServer` can land
-        // on the number and answer.
-        let (_dead, port) = dead_upstream();
-        pin_env(port);
+        // The parent holds the dead port with NO server bound: the upstream
+        // search never resolves and the configured connect_timeout expires.
         let db = Arc::new(PvDatabase::new());
         let mgr = pinned_manager_full(
             db.clone(),
@@ -6929,15 +6944,16 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_missed_name_answers_from_the_channel_it_kept() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "Late:pv";
         let upstream_db = Arc::new(PvDatabase::new());
-        let upstream = CaServer::from_parts(upstream_db.clone(), 0, None, None, None)
+        let upstream = CaServer::from_parts(upstream_db.clone(), port, Some(0), None, None)
             .await
             .expect("upstream CA server");
-        pin_env(upstream.udp_port());
         tokio::spawn(async move { upstream.run().await });
         let db = Arc::new(PvDatabase::new());
         let cache = Arc::new(RwLock::new(PvCache::new()));
@@ -6995,15 +7011,16 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_kept_channel_rebooted_twice_keeps_the_pv_its_reuse_registers() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "Reboot:pv";
         let upstream_db = Arc::new(PvDatabase::new());
-        let upstream = CaServer::from_parts(upstream_db.clone(), 0, None, None, None)
+        let upstream = CaServer::from_parts(upstream_db.clone(), port, Some(0), None, None)
             .await
             .expect("upstream CA server");
-        pin_env(upstream.udp_port());
         tokio::spawn(async move { upstream.run().await });
         let db = Arc::new(PvDatabase::new());
         let mgr = pinned_manager_full(
@@ -7056,18 +7073,19 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_kept_channel_serves_only_the_upstream_it_searches() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let upstream_db = Arc::new(PvDatabase::new());
         upstream_db
             .add_pv("New:pv", EpicsValue::Double(2.0))
             .await
             .expect("upstream hosts the new target");
-        let upstream = CaServer::from_parts(upstream_db.clone(), 0, None, None, None)
+        let upstream = CaServer::from_parts(upstream_db.clone(), port, Some(0), None, None)
             .await
             .expect("upstream CA server");
-        pin_env(upstream.udp_port());
         tokio::spawn(async move { upstream.run().await });
         let db = Arc::new(PvDatabase::new());
         let cache = Arc::new(RwLock::new(PvCache::new()));
@@ -7116,9 +7134,11 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_create_during_a_release_subscribes_once_it_ends() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let upstream_db = Arc::new(PvDatabase::new());
         for (name, value) in [("Old:pv", 1.0), ("New:pv", 2.0)] {
             upstream_db
@@ -7126,10 +7146,9 @@ ASG(NewGroup) {
                 .await
                 .expect("upstream hosts both targets");
         }
-        let upstream = CaServer::from_parts(upstream_db, 0, None, None, None)
+        let upstream = CaServer::from_parts(upstream_db, port, Some(0), None, None)
             .await
             .expect("upstream CA server");
-        pin_env(upstream.udp_port());
         tokio::spawn(async move { upstream.run().await });
         let db = Arc::new(PvDatabase::new());
         let mgr = Arc::new(pinned_manager(db.clone()).await);
@@ -7174,18 +7193,19 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_create_dropped_after_registering_ends_its_pv() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let upstream_db = Arc::new(PvDatabase::new());
         upstream_db
             .add_pv("Up:pv", EpicsValue::Double(1.0))
             .await
             .expect("upstream hosts the PV");
-        let upstream = CaServer::from_parts(upstream_db, 0, None, None, None)
+        let upstream = CaServer::from_parts(upstream_db, port, Some(0), None, None)
             .await
             .expect("upstream CA server");
-        pin_env(upstream.udp_port());
         tokio::spawn(async move { upstream.run().await });
         let db = Arc::new(PvDatabase::new());
         let mgr = Arc::new(pinned_manager(db.clone()).await);
@@ -7217,9 +7237,11 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_name_another_upstream_serves_follows_the_served_list() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let upstream_db = Arc::new(PvDatabase::new());
         for (name, value) in [("GW:old", 1.0), ("GW:new", 2.0)] {
             upstream_db
@@ -7227,10 +7249,9 @@ ASG(NewGroup) {
                 .await
                 .expect("upstream hosts both targets");
         }
-        let upstream = CaServer::from_parts(upstream_db, 0, None, None, None)
+        let upstream = CaServer::from_parts(upstream_db, port, Some(0), None, None)
             .await
             .expect("upstream CA server");
-        pin_env(upstream.udp_port());
         tokio::spawn(async move { upstream.run().await });
         let db = Arc::new(PvDatabase::new());
         let mgr = pinned_manager(db.clone()).await;
@@ -7278,13 +7299,14 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_reload_moving_a_parked_name_subscribes_nothing() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let upstream = CaServer::from_parts(Arc::new(PvDatabase::new()), 0, None, None, None)
+        };
+        let upstream = CaServer::from_parts(Arc::new(PvDatabase::new()), port, Some(0), None, None)
             .await
             .expect("upstream CA server");
-        pin_env(upstream.udp_port());
         tokio::spawn(async move { upstream.run().await });
         let mgr = pinned_manager_full(
             Arc::new(PvDatabase::new()),
@@ -7328,17 +7350,19 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_monitor_on_the_pv_an_alias_moved_from_holds_nothing_of_the_new_target() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv("GW:old", EpicsValue::Double(1.0))
             .pv("GW:new", EpicsValue::Double(2.0))
             .build()
             .await
             .expect("CA server");
-        pin_env(server.udp_port());
         let (old, new) = (
             server.database().find_pv("GW:old").expect("hosted"),
             server.database().find_pv("GW:new").expect("hosted"),
@@ -7398,16 +7422,18 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_retargeted_name_leaves_the_cache_with_its_old_subscription() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv("GW:old", EpicsValue::Double(1.0))
             .build()
             .await
             .expect("CA server");
-        pin_env(server.udp_port());
         tokio::spawn(async move { server.run().await });
         let db = Arc::new(PvDatabase::new());
         let mgr = pinned_manager(db.clone()).await;
@@ -7437,17 +7463,19 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "current_thread")]
     async fn a_reload_moving_an_alias_subscribes_nothing_for_it() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv("GW:old", EpicsValue::Double(1.0))
             .pv("GW:new", EpicsValue::Double(2.0))
             .build()
             .await
             .expect("CA server");
-        pin_env(server.udp_port());
         tokio::spawn(async move { server.run().await });
         let db = Arc::new(PvDatabase::new());
         let mgr = Arc::new(pinned_manager(db.clone()).await);
@@ -7484,23 +7512,24 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn br24_no_cache_get_forwards_to_upstream() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "NC:get";
         const UPSTREAM: f64 = 3.0;
         const SENTINEL: f64 = 999.0;
 
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(UPSTREAM))
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         let _server = tokio::spawn(async move { server.run().await });
 
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let mgr = pinned_manager_full(
             db.clone(),
@@ -7546,18 +7575,20 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_no_cache_read_stores_what_it_read() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "NC:readback";
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(1.0))
             .build()
             .await
             .expect("CA server");
         let upstream_pv = server.database().find_pv(name).expect("upstream PV");
-        pin_env(server.udp_port());
         tokio::spawn(async move { server.run().await });
         let db = Arc::new(PvDatabase::new());
         let cache = Arc::new(RwLock::new(PvCache::new()));
@@ -7591,17 +7622,19 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_shutdown_withdraws_the_shadow_pvs() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "SHUT:pv";
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(1.0))
             .build()
             .await
             .expect("CA server");
-        pin_env(server.udp_port());
         tokio::spawn(async move { server.run().await });
         let db = Arc::new(PvDatabase::new());
         let mgr = pinned_manager(db.clone()).await;
@@ -7626,22 +7659,23 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn br24_cached_get_serves_shadow_value() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "C:get";
         const SENTINEL: f64 = 999.0;
 
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(3.0))
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         let _server = tokio::spawn(async move { server.run().await });
 
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let mgr = pinned_manager(db.clone()).await; // Cached
 
@@ -7686,15 +7720,15 @@ ASG(NewGroup) {
     /// answers the exist tests at connect (gatePv.cc:512-518) and
     /// `activate`'s `get(ctrlType)` follows (:398-401).
     #[cfg(tokio_backend)]
-    async fn a_name_is_answered_before_its_reads(mode: CacheMode) {
+    async fn a_name_is_answered_before_its_reads(port: u16, mode: CacheMode) {
         let name = "Slow:reads";
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(4.0))
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         let (release, released) = tokio::sync::watch::channel(false);
         let upstream = server.database().find_pv(name).expect("upstream PV");
         let held = Arc::downgrade(&upstream);
@@ -7710,7 +7744,6 @@ ASG(NewGroup) {
         }));
         let _server = tokio::spawn(async move { server.run().await });
 
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let cache = Arc::new(RwLock::new(PvCache::new()));
         let mut mgr =
@@ -7740,19 +7773,23 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cached_name_is_answered_before_its_reads() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        a_name_is_answered_before_its_reads(CacheMode::Cached).await;
+        };
+        a_name_is_answered_before_its_reads(port, CacheMode::Cached).await;
     }
 
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_no_cache_name_is_answered_before_its_reads() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        a_name_is_answered_before_its_reads(CacheMode::NoCache).await;
+        };
+        a_name_is_answered_before_its_reads(port, CacheMode::NoCache).await;
     }
 
     /// No-cache mode: the upstream monitor is lazy. After `ensure_subscribed`
@@ -7768,22 +7805,23 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn br24_no_cache_monitor_is_lazy() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "NC:mon";
 
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(1.0))
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         let upstream = server.database().find_pv(name).expect("upstream PV");
         let _server = tokio::spawn(async move { server.run().await });
 
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let mgr = pinned_manager_full(
             db.clone(),
@@ -7887,11 +7925,12 @@ ASG(NewGroup) {
     /// Returns what a VALUE monitor and a LOG monitor on the shadow PV take
     /// in cached mode, archiving or not, once both have taken 20.
     #[cfg(tokio_backend)]
-    async fn archived_counter(archive: bool) -> (Vec<f64>, Vec<f64>) {
+    async fn archived_counter(port: u16, archive: bool) -> (Vec<f64>, Vec<f64>) {
         use epics_ca_rs::protocol::{DBE_LOG, DBE_VALUE};
         let name = "AR:cnt";
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .db_string(
                 &format!("record(ai, \"{name}\") {{ field(ADEL, \"5\") field(MDEL, \"0\") }}"),
                 &HashMap::new(),
@@ -7900,7 +7939,6 @@ ASG(NewGroup) {
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         let upstream_db = server.database().clone();
         let _server = tokio::spawn(async move { server.run().await });
         let watchers = || {
@@ -7911,7 +7949,6 @@ ASG(NewGroup) {
                 .subscriber_count("VAL")
         };
 
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let mut mgr = pinned_manager(db.clone()).await;
         mgr.archive = archive;
@@ -7965,11 +8002,13 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn archive_mode_gives_a_log_monitor_the_archive_deadband() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let every: Vec<f64> = (0..=12).chain([20]).map(f64::from).collect();
-        let (value, log) = archived_counter(true).await;
+        let (value, log) = archived_counter(port, true).await;
         assert_eq!(value, every);
         assert_eq!(log, [0.0, 6.0, 12.0, 20.0]);
     }
@@ -7980,22 +8019,25 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn without_archive_mode_a_log_monitor_takes_every_change() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let every: Vec<f64> = (0..=12).chain([20]).map(f64::from).collect();
-        let (value, log) = archived_counter(false).await;
+        let (value, log) = archived_counter(port, false).await;
         assert_eq!(value, every);
         assert_eq!(log, every);
     }
 
-    /// An upstream `ai` named `name` whose value monitor takes a move of
-    /// more than 2 (MDEL) and whose log monitor every move (ADEL 0), its
-    /// port, and its database.
+    /// An upstream `ai` named `name` on `port` whose value monitor takes a
+    /// move of more than 2 (MDEL) and whose log monitor every move (ADEL 0),
+    /// and its database.
     #[cfg(tokio_backend)]
-    async fn filtering_upstream(name: &str) -> (u16, Arc<PvDatabase>) {
+    async fn filtering_upstream(port: u16, name: &str) -> Arc<PvDatabase> {
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .db_string(
                 &format!("record(ai, \"{name}\") {{ field(MDEL, \"2\") field(ADEL, \"0\") }}"),
                 &HashMap::new(),
@@ -8004,10 +8046,9 @@ ASG(NewGroup) {
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         let db = server.database().clone();
         tokio::spawn(async move { server.run().await });
-        (port, db)
+        db
     }
 
     /// Archive mode: a monitor opened after log events the value monitor
@@ -8018,12 +8059,13 @@ ASG(NewGroup) {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_monitor_opened_after_log_events_takes_the_last() {
         use epics_ca_rs::protocol::{DBE_LOG, DBE_VALUE};
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "AR:late";
-        let (port, upstream_db) = filtering_upstream(name).await;
-        pin_env(port);
+        let upstream_db = filtering_upstream(port, name).await;
         let db = Arc::new(PvDatabase::new());
         let mut mgr = pinned_manager(db.clone()).await;
         mgr.archive = true;
@@ -8066,12 +8108,13 @@ ASG(NewGroup) {
     #[tokio::test(flavor = "multi_thread")]
     async fn value_and_log_events_are_handled_in_arrival_order() {
         use epics_ca_rs::protocol::{DBE_ALARM, DBE_LOG, DBE_VALUE};
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "AR:order";
-        let (port, _upstream_db) = filtering_upstream(name).await;
-        pin_env(port);
+        let _upstream_db = filtering_upstream(port, name).await;
         let db = Arc::new(PvDatabase::new());
         let cache = Arc::new(RwLock::new(PvCache::new()));
         let mgr = pinned_manager_full(
@@ -8164,17 +8207,19 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_revival_arms_a_monitor_the_dead_life_was_backing_off() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "BACKOFF:pv";
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(1.0))
             .build()
             .await
             .expect("CA server");
-        pin_env(server.udp_port());
         tokio::spawn(async move { server.run().await });
         let db = Arc::new(PvDatabase::new());
         let cache = Arc::new(RwLock::new(PvCache::new()));
@@ -8225,17 +8270,19 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_death_and_a_revival_each_start_the_event_count_over() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "COUNT:pv";
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(1.0))
             .build()
             .await
             .expect("CA server");
-        pin_env(server.udp_port());
         tokio::spawn(async move { server.run().await });
         let db = Arc::new(PvDatabase::new());
         let cache = Arc::new(RwLock::new(PvCache::new()));
@@ -8280,17 +8327,19 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_revival_that_registers_no_pv_stays_disconnected() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "TAKEN:pv";
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(1.0))
             .build()
             .await
             .expect("CA server");
-        pin_env(server.udp_port());
         tokio::spawn(async move { server.run().await });
         let db = Arc::new(PvDatabase::new());
         let cache = Arc::new(RwLock::new(PvCache::new()));
@@ -8336,6 +8385,7 @@ ASG(NewGroup) {
     /// events. Returns what keeps it all open.
     #[cfg(tokio_backend)]
     async fn archiving_task(
+        port: u16,
         name: &'static str,
     ) -> (
         PvTask,
@@ -8346,12 +8396,12 @@ ASG(NewGroup) {
     ) {
         use epics_ca_rs::protocol::DBE_LOG;
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(0.0))
             .build()
             .await
             .expect("CA server");
-        pin_env(server.udp_port());
         tokio::spawn(async move { server.run().await });
         let db = Arc::new(PvDatabase::new());
         let cache = Arc::new(RwLock::new(PvCache::new()));
@@ -8398,10 +8448,12 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_log_event_the_log_monitors_hold_is_not_posted_again() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let (mut task, mut log, _channel, _open, mgr) = archiving_task("LOG:held").await;
+        };
+        let (mut task, mut log, _channel, _open, mgr) = archiving_task(port, "LOG:held").await;
         task.log_event(Some(Ok(stamped(0))), true).await;
         assert_eq!(taken(&mut log), [] as [f64; 0], "the held value came twice");
         mgr.shutdown().await;
@@ -8413,10 +8465,12 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_resubscribed_log_monitor_posts_the_value_that_moved_in_its_gap() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let (mut task, mut log, _channel, _open, mgr) = archiving_task("LOG:gap").await;
+        };
+        let (mut task, mut log, _channel, _open, mgr) = archiving_task(port, "LOG:gap").await;
         task.log_event(Some(Ok(stamped(0))), true).await;
         task.log_event(None, false).await;
         task.post_value(stamped(1), false);
@@ -8439,10 +8493,12 @@ ASG(NewGroup) {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_log_monitor_opened_after_the_last_closed_takes_its_value_once() {
         use epics_ca_rs::protocol::DBE_LOG;
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let (mut task, log, _channel, open, mgr) = archiving_task("LOG:reopen").await;
+        };
+        let (mut task, log, _channel, open, mgr) = archiving_task(port, "LOG:reopen").await;
         task.post_value(stamped(1), false);
         drop((open, log));
         task.follow_wants().await;
@@ -8467,10 +8523,12 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_log_event_counts_in_the_pv_event_count() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let (mut task, _log, _channel, _open, mgr) = archiving_task("LOG:count").await;
+        };
+        let (mut task, _log, _channel, _open, mgr) = archiving_task(port, "LOG:count").await;
         let before = task.entry.read().await.event_count;
         task.log_event(Some(Ok(stamped(1))), false).await;
         assert_eq!(task.entry.read().await.event_count, before + 1);
@@ -8484,10 +8542,12 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_repeated_log_event_reaches_the_log_monitors_each_time() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let (mut task, mut log, _channel, _open, mgr) = archiving_task("LOG:repeat").await;
+        };
+        let (mut task, mut log, _channel, _open, mgr) = archiving_task(port, "LOG:repeat").await;
         task.log_event(Some(Ok(stamped(0))), true).await;
         task.post_value(stamped(1), false);
         task.log_event(Some(Ok(stamped(1))), false).await;
@@ -8503,10 +8563,12 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_value_event_storing_the_held_value_keeps_the_log_monitors_in_step() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let (mut task, mut log, _channel, _open, mgr) = archiving_task("LOG:restore").await;
+        };
+        let (mut task, mut log, _channel, _open, mgr) = archiving_task(port, "LOG:restore").await;
         task.post_value(stamped(0), false);
         task.log_event(Some(Ok(stamped(0))), true).await;
         assert_eq!(taken(&mut log), [] as [f64; 0], "the held value came twice");
@@ -8518,10 +8580,12 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_log_event_after_an_errored_first_delivery_is_posted() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let (mut task, mut log, _channel, _open, mgr) = archiving_task("LOG:err").await;
+        };
+        let (mut task, mut log, _channel, _open, mgr) = archiving_task(port, "LOG:err").await;
         task.log_event(Some(Err(CaError::Disconnected)), true).await;
         task.log_event(Some(Ok(stamped(1))), false).await;
         assert_eq!(
@@ -8576,10 +8640,12 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_property_post_leaves_a_log_property_monitor_out_of_step() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let (mut task, _log, _channel, _open, mgr) = archiving_task("LOG:prop").await;
+        };
+        let (mut task, _log, _channel, _open, mgr) = archiving_task(port, "LOG:prop").await;
         let (mut both, _both) = log_property_monitor(&task, "LOG:prop", 2);
         let undefined = std::time::SystemTime::UNIX_EPOCH;
         let ctrl = Snapshot::new(EpicsValue::Double(0.0), 0, 0, undefined);
@@ -8600,10 +8666,12 @@ ASG(NewGroup) {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_store_passing_only_a_log_property_monitor_leaves_it_out_of_step() {
         use epics_ca_rs::protocol::DBE_LOG;
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let (mut task, log, _channel, open, mgr) = archiving_task("LOG:pass").await;
+        };
+        let (mut task, log, _channel, open, mgr) = archiving_task(port, "LOG:pass").await;
         let (mut both, _both) = log_property_monitor(&task, "LOG:pass", 2);
         drop((open, log));
         task.follow_wants().await;
@@ -8629,10 +8697,12 @@ ASG(NewGroup) {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_log_release_leaves_a_log_property_monitor_out_of_step() {
         use epics_ca_rs::protocol::DBE_LOG;
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
-        let (mut task, log, _channel, open, mgr) = archiving_task("LOG:release").await;
+        };
+        let (mut task, log, _channel, open, mgr) = archiving_task(port, "LOG:release").await;
         let (mut both, _both) = log_property_monitor(&task, "LOG:release", 2);
         task.post_value(stamped(1), false);
         drop((open, log));
@@ -8675,20 +8745,18 @@ ASG(NewGroup) {
     /// the upstream posts [`alarm_steps`], archiving or not. Each step waits
     /// for the value monitor to take it, so no upstream queue coalesces.
     #[cfg(tokio_backend)]
-    async fn alarm_monitor_takes(archive: bool) -> (Vec<f64>, Vec<f64>) {
+    async fn alarm_monitor_takes(port: u16, name: &str, archive: bool) -> (Vec<f64>, Vec<f64>) {
         use epics_ca_rs::protocol::{DBE_ALARM, DBE_VALUE};
-        let name = "AL:pv";
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(0.0))
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         let upstream = server.database().find_pv(name).expect("upstream PV");
         let _server = tokio::spawn(async move { server.run().await });
 
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let mut mgr = pinned_manager(db.clone()).await;
         mgr.archive = archive;
@@ -8728,13 +8796,18 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn an_alarm_monitor_takes_alarm_changes_alone() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([plain, archived]) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
             return;
-        }
+        };
         let every: Vec<f64> = (0..=10).map(f64::from).collect();
         let changes = [0.0, 3.0, 5.0, 7.0, 8.0, 9.0, 10.0];
-        for archive in [false, true] {
-            let (value, alarm) = alarm_monitor_takes(archive).await;
+        // The first server outlives its pass, so the second serves its own
+        // name on its own port.
+        for (port, name, archive) in [(plain, "AL:pv", false), (archived, "AL:archived", true)] {
+            let (value, alarm) = alarm_monitor_takes(port, name, archive).await;
             assert_eq!(value, every, "archive {archive}");
             assert_eq!(alarm, changes, "archive {archive}");
         }
@@ -8767,6 +8840,7 @@ ASG(NewGroup) {
     /// server's database, the shadow database, the cache and the manager.
     #[cfg(tokio_backend)]
     async fn no_cache_over_an_alarmed_pv(
+        port: u16,
         name: &str,
     ) -> (
         Arc<PvDatabase>,
@@ -8775,19 +8849,18 @@ ASG(NewGroup) {
         UpstreamManager,
     ) {
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(0.0))
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         let upstream_db = server.database().clone();
         tokio::spawn(async move { server.run().await });
         upstream_db
             .find_pv(name)
             .expect("upstream PV")
             .set_snapshot(major(0.0));
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let cache = Arc::new(RwLock::new(PvCache::new()));
         let mgr = pinned_manager_full(
@@ -8832,11 +8905,13 @@ ASG(NewGroup) {
     async fn a_no_cache_alarm_monitor_starts_from_the_connect_reads_alarm() {
         use epics_base_rs::server::record::AlarmSeverity::Major;
         use epics_ca_rs::protocol::{DBE_ALARM, DBE_VALUE};
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "NC:connect";
-        let (upstream_db, db, _cache, mgr) = no_cache_over_an_alarmed_pv(name).await;
+        let (upstream_db, db, _cache, mgr) = no_cache_over_an_alarmed_pv(port, name).await;
         let upstream = upstream_db.find_pv(name).expect("upstream PV");
 
         let mut alarm = shadow_monitor(&db, name, 1, DBE_ALARM);
@@ -8871,11 +8946,13 @@ ASG(NewGroup) {
     async fn a_no_cache_revival_starts_from_a_connect_read() {
         use epics_base_rs::server::record::AlarmSeverity::Major;
         use epics_ca_rs::protocol::{DBE_ALARM, DBE_VALUE};
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "NC:revival";
-        let (upstream_db, db, cache, mgr) = no_cache_over_an_alarmed_pv(name).await;
+        let (upstream_db, db, cache, mgr) = no_cache_over_an_alarmed_pv(port, name).await;
         let monitor = open_monitor(&db, name, DBE_VALUE);
         let entry = cache.read().await.get(name).expect("cache entry");
         until("the first life takes its first event", || {
@@ -8939,22 +9016,23 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn br24_cached_monitor_eager_ensure_release_noop() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
             return;
-        }
+        };
         let name = "C:mon";
 
         let server = CaServer::builder()
-            .port(0)
+            .port(port)
+            .tcp_port(0)
             .pv(name, EpicsValue::Double(1.0))
             .build()
             .await
             .expect("CA server");
-        let port = server.udp_port();
         let upstream = server.database().find_pv(name).expect("upstream PV");
         let _server = tokio::spawn(async move { server.run().await });
 
-        pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let mgr = pinned_manager(db.clone()).await; // Cached
 
@@ -8994,15 +9072,16 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn br_2026_22_lazy_connect_honors_configured_timeout() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        if named_port::rerun_holding_ports(
+            [named_port::HeldPort::closed_udp],
+            own_process::ca_search,
+        )
+        .is_none()
+        {
             return;
         }
-        // Deliberately a dead port: nothing is served here, so the
-        // configured connect timeout is what ends the search. Hold the
-        // guard for the whole test so a parallel `CaServer` cannot land on
-        // the number and resolve the search early.
-        let (_dead, port) = dead_upstream();
-        pin_env(port);
+        // The parent holds the dead port with NO server bound: the search
+        // never resolves, so the configured connect timeout ends it.
         let db = Arc::new(PvDatabase::new());
         let env = dummy_env();
         let mgr = UpstreamManager::new(UpstreamManagerConfig {
@@ -9515,11 +9594,14 @@ ASG(NewGroup) {
         #[cfg(tokio_backend)]
         #[tokio::test(flavor = "multi_thread")]
         async fn every_interleaving_follows_the_model() {
-            if own_process::rerun_with_env::<&str>(&[]) {
+            if named_port::rerun_holding_ports(
+                [named_port::HeldPort::closed_udp],
+                own_process::ca_search,
+            )
+            .is_none()
+            {
                 return;
             }
-            let (_dead, port) = dead_upstream();
-            pin_env(port);
             let mgr = pinned_manager(Arc::new(PvDatabase::new())).await;
             let mut runner = TestRunner::new(Config {
                 cases: 2048,
@@ -9545,11 +9627,14 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn a_create_joining_one_as_it_ends_sees_it_end() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        if named_port::rerun_holding_ports(
+            [named_port::HeldPort::closed_udp],
+            own_process::ca_search,
+        )
+        .is_none()
+        {
             return;
         }
-        let (_dead, port) = dead_upstream();
-        pin_env(port);
         let mgr = Arc::new(pinned_manager(Arc::new(PvDatabase::new())).await);
         let rt = tokio::runtime::Handle::current();
         let racers: Vec<_> = (0..8)

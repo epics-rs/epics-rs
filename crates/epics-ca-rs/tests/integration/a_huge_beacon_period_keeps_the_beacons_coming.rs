@@ -15,6 +15,7 @@ use fact_budget::FACT_BUDGET;
 
 /// Runs the calling test in a process of its own with `period` as the ramp's
 /// limit; `true` in the parent, which returns.
+#[must_use = "the test returns when this is true: its body already ran in the child"]
 fn rerun_with_period(period: &str) -> bool {
     own_process::rerun_with_env(&[
         ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO"),

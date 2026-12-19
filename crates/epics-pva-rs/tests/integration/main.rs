@@ -109,3 +109,9 @@ mod warm_get_reply_fault_resets_circuit;
 mod wire_golden_complex_types;
 mod wire_golden_decode_roundtrip;
 mod wire_golden_pvxs;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

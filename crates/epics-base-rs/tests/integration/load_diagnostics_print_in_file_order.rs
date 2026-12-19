@@ -91,7 +91,7 @@ async fn every_diagnostic_prints_in_file_order() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("po.db"), PO_DB).expect("write the .db");
     let dir_text = dir.path().display().to_string();
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &dir_text) };
     let got = stderr_of("dbLoadRecords(\"po.db\")");
     let want = WANT.replace("{DIR}", &dir_text);

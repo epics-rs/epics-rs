@@ -110,9 +110,12 @@ fn retype_bad_replies(frame: &mut Vec<u8>, retype: &Retype) {
     }
 }
 
-/// Serve the three PVs behind a proxy that retypes as `retype` says: the
-/// proxy's search port, and its record of retyped replies.
-async fn served_behind_retyping_proxy(retype: Retype) -> (u16, Arc<Retype>) {
+/// Serve the three PVs behind a proxy searched on `udp` that retypes as
+/// `retype` says: the proxy's search port, and its record of retyped replies.
+async fn served_behind_retyping_proxy(
+    udp: std::net::UdpSocket,
+    retype: Retype,
+) -> (u16, Arc<Retype>) {
     let server = CaServer::builder()
         .port(0)
         .record(GOOD, AiRecord::new(1.0))
@@ -125,9 +128,8 @@ async fn served_behind_retyping_proxy(retype: Retype) -> (u16, Arc<Retype>) {
     let circuit: SocketAddr = format!("127.0.0.1:{}", server.tcp_port()).parse().unwrap();
     tokio::spawn(async move { server.run().await });
 
-    let udp = UdpSocket::bind(("127.0.0.1", 0))
-        .await
-        .expect("bind proxy UDP");
+    udp.set_nonblocking(true).expect("nonblocking proxy UDP");
+    let udp = UdpSocket::from_std(udp).expect("proxy UDP");
     let tcp = TcpListener::bind(("127.0.0.1", 0))
         .await
         .expect("bind proxy TCP");
@@ -191,16 +193,13 @@ async fn served_behind_retyping_proxy(retype: Retype) -> (u16, Arc<Retype>) {
 /// beside it on the circuit connect and read.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bad_native_type_refuses_its_channel_and_spares_the_circuit() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (search_port, retype) = served_behind_retyping_proxy(Retype::default()).await;
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search_port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", search_port.to_string());
-    }
+    };
+    let udp = named_port::bind_udp_beside(Ipv4Addr::LOCALHOST, port).expect("bind beside the hold");
+    let (_, retype) = served_behind_retyping_proxy(udp, Retype::default()).await;
     let client = CaClient::new().await.expect("CA client");
 
     let good = client.create_channel(GOOD);
@@ -267,7 +266,8 @@ async fn a_bad_native_type_refuses_its_channel_and_spares_the_circuit() {
 /// searching at once, and times the PV's connect out.
 #[tokio::test(flavor = "multi_thread")]
 async fn caget_logs_each_refusal_once_and_reports_the_pv_unconnected() {
-    let (search_port, retype) = served_behind_retyping_proxy(Retype::default()).await;
+    let udp = std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("bind proxy UDP");
+    let (search_port, retype) = served_behind_retyping_proxy(udp, Retype::default()).await;
     let out = Command::from(own_process::command(env!("CARGO_BIN_EXE_caget-rs")))
         .args(["-w", "3", BAD])
         .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search_port}"))
@@ -360,25 +360,41 @@ async fn registered_client(repeater: &UdpSocket) -> SocketAddr {
     .expect("no port re-sent REPEATER_REGISTER")
 }
 
+/// The child's search and repeater ports, `None` in the parent, which held
+/// them for it.
+#[cfg(feature = "client")]
+fn held_for_refusals() -> Option<[u16; 2]> {
+    named_port::rerun_holding_ports(
+        [named_port::HeldPort::udp, named_port::HeldPort::udp],
+        |[search, repeater]| {
+            let mut vars = own_process::ca_search([search]);
+            vars.push(("EPICS_CA_REPEATER_PORT", repeater.to_string()));
+            vars.push(("EPICS_CA_MAX_SEARCH_PERIOD", "60".into()));
+            vars
+        },
+    )
+}
+
 /// When the proxy refused each of the first `n` creates of `BAD`, at the
 /// shortest normal search tick. With `beacons`, beacons from ever-new servers
 /// hold the client on its fast search tick from the first refusal on: every
 /// beacon wakes its searching channels.
 #[cfg(feature = "client")]
-async fn refusals(retype: Retype, n: usize, beacons: bool) -> Vec<Instant> {
-    let (search_port, retype) = served_behind_retyping_proxy(retype).await;
-    let repeater = UdpSocket::bind("0.0.0.0:0").await.expect("bind repeater");
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search_port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", search_port.to_string());
-        own_process::set_in_own_process(
-            "EPICS_CA_REPEATER_PORT",
-            repeater.local_addr().unwrap().port().to_string(),
-        );
-        own_process::set_in_own_process("EPICS_CA_MAX_SEARCH_PERIOD", "60");
-    }
+async fn refusals(
+    [search, repeater]: [u16; 2],
+    retype: Retype,
+    n: usize,
+    beacons: bool,
+) -> Vec<Instant> {
+    let udp =
+        named_port::bind_udp_beside(Ipv4Addr::LOCALHOST, search).expect("bind beside the hold");
+    let (_, retype) = served_behind_retyping_proxy(udp, retype).await;
+    let repeater =
+        named_port::bind_udp_beside(Ipv4Addr::LOCALHOST, repeater).expect("bind repeater");
+    repeater
+        .set_nonblocking(true)
+        .expect("nonblocking repeater");
+    let repeater = UdpSocket::from_std(repeater).expect("repeater");
     let client = CaClient::new().await.expect("CA client");
     let beacon_socket = registered_client(&repeater).await;
     repeater
@@ -418,10 +434,10 @@ async fn refusals(retype: Retype, n: usize, beacons: bool) -> Vec<Instant> {
 #[cfg(feature = "client")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_channel_searches_again_on_the_governors_tick() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(ports) = held_for_refusals() else {
         return;
-    }
-    assert_on_governor_ticks(&refusals(Retype::default(), 3, false).await);
+    };
+    assert_on_governor_ticks(&refusals(ports, Retype::default(), 3, false).await);
 }
 
 /// Beacons waking a refused channel do not bring its search before the
@@ -429,10 +445,10 @@ async fn a_refused_channel_searches_again_on_the_governors_tick() {
 #[cfg(feature = "client")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_beacon_burst_does_not_hasten_a_refused_channels_search() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(ports) = held_for_refusals() else {
         return;
-    }
-    assert_on_governor_ticks(&refusals(Retype::default(), 3, true).await);
+    };
+    assert_on_governor_ticks(&refusals(ports, Retype::default(), 3, true).await);
 }
 
 /// A server that retires the refused cid at once sends
@@ -441,12 +457,12 @@ async fn a_beacon_burst_does_not_hasten_a_refused_channels_search() {
 #[cfg(feature = "client")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_disconnect_does_not_hasten_a_refused_channels_search() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(ports) = held_for_refusals() else {
         return;
-    }
+    };
     let retype = Retype {
         disconnect: true,
         ..Retype::default()
     };
-    assert_on_governor_ticks(&refusals(retype, 3, true).await);
+    assert_on_governor_ticks(&refusals(ports, retype, 3, true).await);
 }

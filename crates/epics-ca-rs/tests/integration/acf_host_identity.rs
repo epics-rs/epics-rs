@@ -18,15 +18,6 @@ use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::client::CaClient;
 use epics_ca_rs::server::CaServer;
 
-fn point_client_at(port: u16) {
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
-}
-
 /// WRITE is granted only to the `ops` HAG, whose sole member is a host
 /// *name* — the shape of every real facility `.acf`.
 const ACF: &str = r#"
@@ -42,33 +33,33 @@ ASG(DEFAULT) {
 /// The port is taken by binding it (`.port(0)` → read back `udp_port()`),
 /// never by probing one and handing the number on: a probed port is free
 /// only until the next socket in the process claims it.
-async fn serve_with_acf(acf_path: &std::path::Path) -> u16 {
+async fn serve_with_acf(port: u16, acf_path: &std::path::Path) {
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .pv("SEC:VAL", EpicsValue::Long(0))
         .acf_file(acf_path.to_str().unwrap())
         .expect("load acf")
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     tokio::spawn(async move { server.run().await });
-    port
 }
 
 /// The client claims the hostname the HAG names → C grants WRITE, so the
 /// put must succeed.
 #[tokio::test(flavor = "multi_thread")]
 async fn claimed_host_name_matches_a_host_hag_and_grants_write() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let dir = tempfile::tempdir().expect("temp");
     let acf_path = dir.path().join("host.acf");
     std::fs::write(&acf_path, ACF).expect("write acf");
 
-    let port = serve_with_acf(&acf_path).await;
-    point_client_at(port);
+    serve_with_acf(port, &acf_path).await;
 
     let client = CaClient::new().await.expect("client");
     // The name libca sends in CA_PROTO_HOST_NAME. C's rsrv believes it;
@@ -100,15 +91,16 @@ async fn claimed_host_name_matches_a_host_hag_and_grants_write() {
 /// pass on a server that simply ignores the HAG.
 #[tokio::test(flavor = "multi_thread")]
 async fn unlisted_host_name_is_denied_write() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let dir = tempfile::tempdir().expect("temp");
     let acf_path = dir.path().join("host.acf");
     std::fs::write(&acf_path, ACF).expect("write acf");
 
-    let port = serve_with_acf(&acf_path).await;
-    point_client_at(port);
+    serve_with_acf(port, &acf_path).await;
 
     let client = CaClient::new().await.expect("client");
     client.set_host_name("intruder.example");

@@ -35,8 +35,6 @@ use epics_ca_rs::client::MonitorHandle;
 use epics_ca_rs::protocol::{DBE_LOG, DBE_PROPERTY, DBE_VALUE};
 use epics_ca_rs::{DbFieldType, EpicsValue};
 use epics_pva_rs::{PvField, ScalarValue};
-use regression_ioc::RegressionIoc;
-use serial_test::serial;
 
 // ---- helpers --------------------------------------------------------------
 
@@ -111,9 +109,10 @@ async fn caget_num_eq(ca: &epics_ca_rs::client::CaClient, pv: &str, want: f64, m
 /// which reads the source fresh through a DB input link. Pins the
 /// "FLNK chain runs on caput" / processTarget family.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn a_flnk_chain_runs_on_caput() {
-    let ioc = RegressionIoc::boot().await.expect("boot");
+    let Some(ioc) = crate::booted().await else {
+        return;
+    };
     let ca = ioc.ca_client().await;
 
     ca.caput("REG:A:SRC", "7").await.expect("caput SRC");
@@ -126,9 +125,10 @@ async fn a_flnk_chain_runs_on_caput() {
 /// A calcout result must be written through its PP OUT link to the target
 /// record on process. Pins the "OUT-link write happens" family.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn a_calcout_writes_out_link() {
-    let ioc = RegressionIoc::boot().await.expect("boot");
+    let Some(ioc) = crate::booted().await else {
+        return;
+    };
     let ca = ioc.ca_client().await;
 
     // Seed the A input, then force a process; CALC = A+1 -> OUT target = 6.
@@ -147,9 +147,10 @@ async fn a_calcout_writes_out_link() {
 /// A re-put of the same value must NOT produce a monitor event; only an actual
 /// change posts. Pins "post binary-record VAL monitor only on change".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn b_monitor_posts_only_on_change() {
-    let ioc = RegressionIoc::boot().await.expect("boot");
+    let Some(ioc) = crate::booted().await else {
+        return;
+    };
     let ca = ioc.ca_client().await;
 
     let ch = ca.create_channel("REG:B:BO");
@@ -190,9 +191,10 @@ async fn b_monitor_posts_only_on_change() {
 /// scan scheduler), mirroring its input. Pins the periodic-scan-runs family —
 /// the structural sibling of the v0.20.0 SCAN-gating regression.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn c_periodic_scan_runs() {
-    let ioc = RegressionIoc::boot().await.expect("boot");
+    let Some(ioc) = crate::booted().await else {
+        return;
+    };
     let ca = ioc.ca_client().await;
 
     ca.caput("REG:C:SRC", "42").await.expect("caput SRC");
@@ -208,9 +210,10 @@ async fn c_periodic_scan_runs() {
 /// index; over PVA the NTEnum must carry its choice labels inline. Pins the
 /// "serve mbb fields as DBR_ENUM with choice labels" family.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn e_enum_served_as_dbr_enum_with_choices() {
-    let ioc = RegressionIoc::boot().await.expect("boot");
+    let Some(ioc) = crate::booted().await else {
+        return;
+    };
     let ca = ioc.ca_client().await;
 
     ca.caput("REG:E:MBBO", "2").await.expect("caput index 2");
@@ -253,9 +256,10 @@ async fn e_enum_served_as_dbr_enum_with_choices() {
 /// A DBF_MENU record field (here `.SCAN`) must be served over CA as DBR_ENUM,
 /// not as a string or long. Pins "serve DBF_MENU record fields as DBR_ENUM".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn f_menu_field_served_as_dbr_enum() {
-    let ioc = RegressionIoc::boot().await.expect("boot");
+    let Some(ioc) = crate::booted().await else {
+        return;
+    };
     let ca = ioc.ca_client().await;
 
     let (dbf, val) = ca.caget("REG:H:AI.SCAN").await.expect("caget .SCAN");
@@ -275,9 +279,10 @@ async fn f_menu_field_served_as_dbr_enum() {
 /// Driving a value past HIHI must raise the record to MAJOR severity, observable
 /// in the monitor snapshot's alarm. Pins the alarm-severity family.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn g_alarm_severity_on_limit_violation() {
-    let ioc = RegressionIoc::boot().await.expect("boot");
+    let Some(ioc) = crate::booted().await else {
+        return;
+    };
     let ca = ioc.ca_client().await;
 
     let ch = ca.create_channel("REG:G:AI");
@@ -314,9 +319,10 @@ async fn g_alarm_severity_on_limit_violation() {
 /// Each process must stamp a real wall-clock timestamp that does not go
 /// backwards between successive puts. Pins the nsec-WallTime family.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn h_timestamp_advances_on_process() {
-    let ioc = RegressionIoc::boot().await.expect("boot");
+    let Some(ioc) = crate::booted().await else {
+        return;
+    };
     let ca = ioc.ca_client().await;
 
     let ch = ca.create_channel("REG:H:AI");
@@ -371,9 +377,10 @@ async fn h_timestamp_advances_on_process() {
 /// value-only change. Family B (post-only-on-change) does not cover the *class*
 /// of the post, so a field posting the wrong DBE class passes every other test.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn i_deadband_routes_value_vs_log_event_masks() {
-    let ioc = RegressionIoc::boot().await.expect("boot");
+    let Some(ioc) = crate::booted().await else {
+        return;
+    };
     let ca = ioc.ca_client().await;
 
     // Two independent subscriptions on the same PV, like two `camonitor`
@@ -447,9 +454,10 @@ async fn i_deadband_routes_value_vs_log_event_masks() {
 /// path are CLI-scoped — the library client puts strings as `&str` — so they
 /// live in caget-rs/caput-rs tests, like the Family E caput-by-label note.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn j_stringout_dbr_string_round_trip() {
-    let ioc = RegressionIoc::boot().await.expect("boot");
+    let Some(ioc) = crate::booted().await else {
+        return;
+    };
     let ca = ioc.ca_client().await;
 
     // 39 distinct printable-ASCII bytes ('!'..'G') — fills DBR_STRING to its
@@ -480,9 +488,10 @@ async fn j_stringout_dbr_string_round_trip() {
 /// and that the put waited for completion. Distinct from Family A, which forces
 /// with `.PROC=1` and then *polls* the OUT-link target.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn k_proc_zero_forces_process_and_put_completes() {
-    let ioc = RegressionIoc::boot().await.expect("boot");
+    let Some(ioc) = crate::booted().await else {
+        return;
+    };
     let ca = ioc.ca_client().await;
 
     // Seed the source. K:CALC is Passive with no link back from SRC, so this
@@ -520,9 +529,10 @@ async fn k_proc_zero_forces_process_and_put_completes() {
 /// reader is driven with a forced `.PROC` (the lightweight `IocBuilder` boot
 /// path used here does not wire CP auto-reprocessing).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn n_ms_link_propagates_source_severity() {
-    let ioc = RegressionIoc::boot().await.expect("boot");
+    let Some(ioc) = crate::booted().await else {
+        return;
+    };
     let ca = ioc.ca_client().await;
 
     let ch = ca.create_channel("REG:N:READER");
@@ -566,9 +576,10 @@ async fn n_ms_link_propagates_source_severity() {
 /// metadata-change event class reaches exactly the subscribers that asked for
 /// it, so a client's cached display/control metadata stays fresh.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn m_metadata_change_posts_dbe_property() {
-    let ioc = RegressionIoc::boot().await.expect("boot");
+    let Some(ioc) = crate::booted().await else {
+        return;
+    };
     let ca = ioc.ca_client().await;
 
     let ch_prop = ca.create_channel("REG:M:AI");
@@ -624,9 +635,10 @@ async fn m_metadata_change_posts_dbe_property() {
 /// caput* (write-path no-change); this is the PROCESS-path no-change on a
 /// seeded longout — the recurring MLST/ALST-sentinel family.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn o_seeded_record_suppresses_duplicate_post() {
-    let ioc = RegressionIoc::boot().await.expect("boot");
+    let Some(ioc) = crate::booted().await else {
+        return;
+    };
     let ca = ioc.ca_client().await;
 
     let ch = ca.create_channel("REG:O:LO");
@@ -672,9 +684,10 @@ async fn o_seeded_record_suppresses_duplicate_post() {
 /// regression is arrays dropping the control limits (served as 0/0), so a
 /// client's control range for an array channel collapses to `[0, 0]`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn p_array_exposes_gr_and_ctrl_limit_metadata() {
-    let ioc = RegressionIoc::boot().await.expect("boot");
+    let Some(ioc) = crate::booted().await else {
+        return;
+    };
     let ca = ioc.ca_client().await;
 
     let ch = ca.create_channel("REG:P:WF");
@@ -722,9 +735,10 @@ async fn p_array_exposes_gr_and_ctrl_limit_metadata() {
 /// shared `.SCAN` menu (`shared_menu_choices`) and asserts only the enum type,
 /// not the per-record choice table.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn r_record_specific_menu_field_served_as_dbr_enum() {
-    let ioc = RegressionIoc::boot().await.expect("boot");
+    let Some(ioc) = crate::booted().await else {
+        return;
+    };
     let ca = ioc.ca_client().await;
 
     // CA: SELM is DBR_ENUM and round-trips by index (seeded SELM=2 = "Mask").
@@ -763,9 +777,10 @@ async fn r_record_specific_menu_field_served_as_dbr_enum() {
 /// `0x80000000` (the i32-overflow boundary): a signed misread renders it
 /// negative, so the value alone discriminates `uint` from `int`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn l_unsigned_mask_field_keeps_native_pva_uint_type() {
-    let ioc = RegressionIoc::boot().await.expect("boot");
+    let Some(ioc) = crate::booted().await else {
+        return;
+    };
     let pva = ioc.pva_client();
 
     let field = tokio::time::timeout(Duration::from_secs(5), pva.pvget("REG:L:MBBO.MASK"))
@@ -798,9 +813,10 @@ async fn l_unsigned_mask_field_keeps_native_pva_uint_type() {
 /// `UTAG=0x12345678`; the low 32 bits land in the int32 `userTag` wire slot.
 /// CA has no userTag wire field, so this is a PVA-only family.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn q_record_utag_served_as_pva_usertag() {
-    let ioc = RegressionIoc::boot().await.expect("boot");
+    let Some(ioc) = crate::booted().await else {
+        return;
+    };
     let pva = ioc.pva_client();
 
     let field = tokio::time::timeout(Duration::from_secs(5), pva.pvget("REG:Q:AI"))

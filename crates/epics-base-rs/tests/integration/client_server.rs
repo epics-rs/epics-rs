@@ -31,7 +31,7 @@ use epics_base_rs::types::{DbFieldType, EpicsValue};
 
 /// Spin up an ephemeral-port server with the given PVs, return
 /// a connected `CaClient` whose ADDR_LIST points at that server.
-async fn setup(pvs: Vec<(&str, EpicsValue)>) -> CaResult<epics_ca_rs::client::CaClient> {
+async fn setup(port: u16, pvs: Vec<(&str, EpicsValue)>) -> CaResult<epics_ca_rs::client::CaClient> {
     let db = Arc::new(PvDatabase::new());
     for (name, val) in pvs {
         db.add_pv(name, val).await.unwrap();
@@ -61,18 +61,15 @@ async fn setup(pvs: Vec<(&str, EpicsValue)>) -> CaResult<epics_ca_rs::client::Ca
         .await;
     });
 
-    // Bind the UDP search responder on a kernel-assigned port and read the
-    // port back — never probe a port and re-bind the number, which races
-    // any other socket in this process. Bound here, so a SEARCH sent
-    // immediately below is queued by the kernel rather than lost — no
-    // sleep needed.
+    // Bind the UDP search responder on the held port, beside the parent's
+    // hold. Bound here, so a SEARCH sent immediately below is queued by the
+    // kernel rather than lost — no sleep needed.
     let responders = epics_ca_rs::server::udp::bind_udp_responders(
-        0,
-        vec![std::net::Ipv4Addr::UNSPECIFIED],
+        port,
+        vec![std::net::Ipv4Addr::LOCALHOST],
         &[],
     )
     .expect("UDP responder bound");
-    let udp_port = responders.port();
     let db_udp = db.clone();
     tokio::spawn(async move {
         let reactor = epics_base_rs::runtime::task::Reactor::current()
@@ -87,13 +84,6 @@ async fn setup(pvs: Vec<(&str, EpicsValue)>) -> CaResult<epics_ca_rs::client::Ca
         .await;
     });
 
-    // Point the client at our server's UDP port.
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{udp_port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-    }
-
     epics_ca_rs::client::CaClient::new().await
 }
 
@@ -103,10 +93,12 @@ async fn setup(pvs: Vec<(&str, EpicsValue)>) -> CaResult<epics_ca_rs::client::Ca
 
 #[tokio::test]
 async fn test_get_double() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let client = setup(vec![("TEST:VAL", EpicsValue::Double(42.0))])
+    };
+    let client = setup(port, vec![("TEST:VAL", EpicsValue::Double(42.0))])
         .await
         .unwrap();
 
@@ -120,10 +112,12 @@ async fn test_get_double() {
 
 #[tokio::test]
 async fn test_put_and_readback() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let client = setup(vec![("TEST:SP", EpicsValue::Double(0.0))])
+    };
+    let client = setup(port, vec![("TEST:SP", EpicsValue::Double(0.0))])
         .await
         .unwrap();
 
@@ -144,10 +138,12 @@ async fn test_put_and_readback() {
 
 #[tokio::test]
 async fn test_get_with_metadata_time_double() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let client = setup(vec![("TEST:TEMP", EpicsValue::Double(25.0))])
+    };
+    let client = setup(port, vec![("TEST:TEMP", EpicsValue::Double(25.0))])
         .await
         .unwrap();
 
@@ -165,10 +161,12 @@ async fn test_get_with_metadata_time_double() {
 
 #[tokio::test]
 async fn test_get_with_metadata_time_short() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let client = setup(vec![("TEST:INT", EpicsValue::Short(7))])
+    };
+    let client = setup(port, vec![("TEST:INT", EpicsValue::Short(7))])
         .await
         .unwrap();
 
@@ -184,10 +182,12 @@ async fn test_get_with_metadata_time_short() {
 
 #[tokio::test]
 async fn test_get_with_metadata_time_string() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let client = setup(vec![("TEST:STR", EpicsValue::String("hello".into()))])
+    };
+    let client = setup(port, vec![("TEST:STR", EpicsValue::String("hello".into()))])
         .await
         .unwrap();
 
@@ -207,10 +207,12 @@ async fn test_get_with_metadata_time_string() {
 
 #[tokio::test]
 async fn test_get_with_metadata_ctrl_double() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let client = setup(vec![("TEST:CTRL", EpicsValue::Double(PI))])
+    };
+    let client = setup(port, vec![("TEST:CTRL", EpicsValue::Double(PI))])
         .await
         .unwrap();
 
@@ -233,10 +235,12 @@ async fn test_get_with_metadata_ctrl_double() {
 
 #[tokio::test]
 async fn test_get_with_metadata_sts() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let client = setup(vec![("TEST:STS", EpicsValue::Double(1.0))])
+    };
+    let client = setup(port, vec![("TEST:STS", EpicsValue::Double(1.0))])
         .await
         .unwrap();
 
@@ -257,10 +261,12 @@ async fn test_get_with_metadata_sts() {
 
 #[tokio::test]
 async fn test_monitor_receives_updates() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let client = setup(vec![("TEST:MON", EpicsValue::Double(0.0))])
+    };
+    let client = setup(port, vec![("TEST:MON", EpicsValue::Double(0.0))])
         .await
         .unwrap();
 
@@ -296,10 +302,12 @@ async fn test_monitor_receives_updates() {
 
 #[tokio::test]
 async fn test_get_nonexistent_pv_times_out() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let client = setup(vec![("TEST:EXISTS", EpicsValue::Double(0.0))])
+    };
+    let client = setup(port, vec![("TEST:EXISTS", EpicsValue::Double(0.0))])
         .await
         .unwrap();
 
@@ -314,9 +322,11 @@ async fn test_get_nonexistent_pv_times_out() {
 
 #[tokio::test]
 async fn test_get_with_metadata_all_native_types() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let pvs = vec![
         ("T:DOUBLE", EpicsValue::Double(1.5)),
         ("T:FLOAT", EpicsValue::Float(2.5)),
@@ -326,7 +336,7 @@ async fn test_get_with_metadata_all_native_types() {
         ("T:ENUM", EpicsValue::Enum(3)),
         ("T:STRING", EpicsValue::String("test".into())),
     ];
-    let client = setup(pvs).await.unwrap();
+    let client = setup(port, pvs).await.unwrap();
 
     for (name, expected) in [
         ("T:DOUBLE", EpicsValue::Double(1.5)),

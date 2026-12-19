@@ -55,3 +55,9 @@ mod rtems_exec_model_gate;
 mod testqgroup;
 mod testqsingle;
 mod tpro_names_the_pva_client;
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

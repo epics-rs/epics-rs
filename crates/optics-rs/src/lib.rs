@@ -60,3 +60,9 @@ pub fn table_record_factory() -> (&'static str, epics_base_rs::server::RecordFac
         Box::new(|| Box::new(records::table::TableRecord::default())),
     )
 }
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

@@ -7,13 +7,12 @@
 use std::time::Duration;
 
 use epics_ca_rs::EpicsValue;
-use regression_ioc::RegressionIoc;
-use serial_test::serial;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn ioc_boots_and_answers_ca_and_pva() {
-    let ioc = RegressionIoc::boot().await.expect("boot regression IOC");
+    let Some(ioc) = crate::booted().await else {
+        return;
+    };
 
     // --- CA: caput then caget round-trips through the live server ---
     let ca = ioc.ca_client().await;

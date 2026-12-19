@@ -47,15 +47,15 @@ impl Drop for Ioc {
 
 impl Ioc {
     /// softioc-rs on `db` and `port`, returned once it printed `iocRun`, or
-    /// `None` when it lost the port first: RSRV binds in iocInit.
+    /// `None` when it lost the port first: RSRV binds in iocInit. Its CA
+    /// links search LOOPBACK's list, which no server answers, so a search
+    /// never reaches this IOC's server and creates the channel once more.
     fn start(db: &str, port: u16) -> Option<Ioc> {
-        // Nothing answers there, so a CA link's search never reaches this
-        // IOC's server and creates the channel once more.
-        Self::start_searching(db, port, "192.0.2.1")
+        Self::start_searching(db, port, None)
     }
 
-    /// [`Self::start`] with its CA links searching `addr_list`.
-    fn start_searching(db: &str, port: u16, addr_list: &str) -> Option<Ioc> {
+    /// [`Self::start`] with its CA links searching `addr_list` when given.
+    fn start_searching(db: &str, port: u16, addr_list: Option<&str>) -> Option<Ioc> {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("t.db");
         std::fs::write(&path, db).expect("write db");
@@ -68,8 +68,7 @@ impl Ioc {
             .arg("-d")
             .arg(&path)
             .env("EPICS_CA_SERVER_PORT", port.to_string())
-            .env("EPICS_CA_ADDR_LIST", addr_list)
-            .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
+            .envs(addr_list.map(|list| ("EPICS_CA_ADDR_LIST", list)))
             .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
             .stdin(Stdio::piped())
             .stdout(out_w.try_clone().expect("clone pipe"))
@@ -177,33 +176,30 @@ fn filter_lines(heard: &[String]) -> usize {
 
 #[test]
 fn ca_create_with_an_unknown_filter_prints_the_line_once() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) = named_port::rerun_holding_ports(
+        [named_port::HeldPort::tcp_and_udp],
+        own_process::ca_search,
+    ) else {
         return;
-    }
-    let heard = named_port::on_a_named_port(|port| {
-        let ioc = Ioc::start("record(ai, \"Y\") { field(VAL, \"2\") }\n", port)?;
-        // SAFETY: the process reads its environment only through `std::env`.
-        unsafe {
-            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        }
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        rt.block_on(async {
-            let client = epics_ca_rs::client::CaClient::new()
-                .await
-                .expect("CA client");
-            let ch = client.create_channel(r#"Y.VAL{"bad":{}}"#);
-            assert!(
-                ch.wait_connected(Duration::from_secs(1)).await.is_err(),
-                "a channel with an unknown filter connected"
-            );
-        });
-        drop(rt);
-        ioc.finish()
+    };
+    let held = "the IOC lost the held port";
+    let ioc = Ioc::start("record(ai, \"Y\") { field(VAL, \"2\") }\n", port).expect(held);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let client = epics_ca_rs::client::CaClient::new()
+            .await
+            .expect("CA client");
+        let ch = client.create_channel(r#"Y.VAL{"bad":{}}"#);
+        assert!(
+            ch.wait_connected(Duration::from_secs(1)).await.is_err(),
+            "a channel with an unknown filter connected"
+        );
     });
+    drop(rt);
+    let heard = ioc.finish().expect(held);
     assert_eq!(filter_lines(&heard), 1, "heard:\n{heard:#?}");
 }
 
@@ -267,7 +263,7 @@ record(ao, "A") { field(OUT, "Y.VAL{\"bad\":{}}") }
 record(ao, "B") { field(OUT, "Y.VAL{\"bad\":{}}") }
 "#,
             port,
-            &format!("127.0.0.1:{port}"),
+            Some(&format!("127.0.0.1:{port}")),
         )?;
         let mut heard = ioc.console.clone();
         while filter_lines(&heard) < 6 {

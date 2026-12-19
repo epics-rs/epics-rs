@@ -26,48 +26,12 @@ use epics_ca_rs::client::{CaClient, CaClientConfig};
 #[cfg(tokio_backend)]
 use epics_ca_rs::server::CaServer;
 
-/// A held, silent UDP socket that OWNS a dead CA port for the test's whole
-/// lifetime — for tests that want an unreachable upstream.
-///
-/// Ownership rule: a port is TAKEN by binding it, never probed and handed
-/// on. The old `TcpListener::bind(:0)` + drop probe reserved nothing after
-/// it returned — and it never touched the UDP namespace at all, so a
-/// parallel test's `CaServer` (which binds UDP `:0`) could land on the very
-/// same number and answer the `EPICS_CA_SERVER_PORT` searches, flaking the
-/// "dead upstream" false-alive. Binding UDP `127.0.0.1:0` and keeping the
-/// socket (never reading it) instead guarantees (a) no other socket in the
-/// process can take the number, and (b) every search sent there lands in
-/// this socket's buffer and is never answered — the upstream is
-/// deterministically dead. UDP-only suffices: the CA client only opens a
-/// TCP circuit after a UDP search *reply* names a server, which never comes.
-///
-/// The caller must bind the returned guard for the test duration — the port
-/// is dead only while the socket lives. A test that *hosts* a server must
-/// not use this: it asks the server for port 0 and reads back the port it
-/// bound.
-fn dead_upstream() -> (std::net::UdpSocket, u16) {
-    let sock = std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("own a dead CA port");
-    let port = sock.local_addr().unwrap().port();
-    (sock, port)
-}
-
-/// Build a `CaClient` pinned to `127.0.0.1:port` so a test does not
-/// depend on the ambient `EPICS_CA_ADDR_LIST`.
-async fn pinned_client(port: u16) -> CaClient {
-    pin_env(port);
+/// A `CaClient` of the env the child started with, which searches the
+/// held port alone.
+async fn pinned_client() -> CaClient {
     CaClient::new_with_config(CaClientConfig::default())
         .await
         .expect("CA client")
-}
-
-/// Point the ambient `EPICS_CA_*` env at `127.0.0.1:port`.
-fn pin_env(port: u16) {
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
 }
 
 #[cfg(tokio_backend)]
@@ -76,19 +40,21 @@ fn pin_env(port: u16) {
 /// return the value the upstream CA server hosts.
 #[tokio::test(flavor = "multi_thread")]
 async fn ca_link_resolves_remote_value() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .pv("CALINK:SRC", EpicsValue::Double(73.5))
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     let _server = tokio::spawn(async move { server.run().await });
 
-    let client = Arc::new(pinned_client(port).await);
+    let client = Arc::new(pinned_client().await);
     let resolver = CaLinkResolver::with_client(client);
 
     // Open the link + wait for the first monitor event to populate
@@ -125,24 +91,26 @@ async fn ca_link_resolves_remote_value() {
 /// the other four read the channel and not a default.
 #[tokio::test(flavor = "multi_thread")]
 async fn link_diagnostics_reads_a_live_channel() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     use epics_base_rs::server::database::LinkSet;
 
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .pv("CALINK:DIAG", EpicsValue::Double(4.5))
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     // `ca_host_name` names the peer of the CIRCUIT, so it carries the TCP
     // port, which this server picks independently of the search port.
     let tcp_port = server.tcp_port();
     let _server = tokio::spawn(async move { server.run().await });
 
-    let client = Arc::new(pinned_client(port).await);
+    let client = Arc::new(pinned_client().await);
     let resolver = CaLinkResolver::with_client(client);
 
     // A name the resolver has never opened is C's `pca == NULL`, which
@@ -203,19 +171,21 @@ async fn link_diagnostics_reads_a_live_channel() {
 /// sufficient.
 #[tokio::test(flavor = "multi_thread")]
 async fn ca_link_init_ready_flips_after_metadata_fetch() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .pv("CALINK:INITREADY", EpicsValue::Double(1.0))
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     let _server = tokio::spawn(async move { server.run().await });
 
-    let client = Arc::new(pinned_client(port).await);
+    let client = Arc::new(pinned_client().await);
     let resolver = CaLinkResolver::with_client(client);
 
     use epics_base_rs::server::database::LinkSet;
@@ -251,19 +221,21 @@ async fn ca_link_init_ready_flips_after_metadata_fetch() {
 /// `aiRecord::process` → `dbGetLink` → `dbCaGetLink`.
 #[tokio::test(flavor = "multi_thread")]
 async fn record_with_ca_inp_link_reads_remote_value() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .pv("CALINK:INP:SRC", EpicsValue::Double(19.25))
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     let _server = tokio::spawn(async move { server.run().await });
 
-    let client = Arc::new(pinned_client(port).await);
+    let client = Arc::new(pinned_client().await);
     let db = PvDatabase::new();
     // Register the CA link set on the database.
     let resolver = CaLinkResolver::with_client(client);
@@ -328,19 +300,20 @@ async fn record_with_ca_inp_link_reads_remote_value() {
 ///   2. an independent remote write to 42.0 drives VAL to 42.0.
 #[tokio::test(flavor = "multi_thread")]
 async fn ca_cp_holder_processes_on_remote_change() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .pv("CALINK:CP:SRC", EpicsValue::Double(5.0))
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     let _server = tokio::spawn(async move { server.run().await });
 
-    pin_env(port);
     let db = PvDatabase::new();
     // C `dbCaLinkInit`: no build starts the `dbCaLink` worker here.
     db.ca_link_init();
@@ -413,7 +386,7 @@ async fn ca_cp_holder_processes_on_remote_change() {
     // (2) An independent CA client changes the source to 42.0. The
     // steady-state monitor event must drive the holder to reprocess to
     // 42.0 — again with no explicit process_record call.
-    let writer = pinned_client(port).await;
+    let writer = pinned_client().await;
     let wch = writer.create_channel("CALINK:CP:SRC");
     wch.wait_connected(fact_budget::FACT_BUDGET)
         .await
@@ -452,19 +425,21 @@ async fn ca_cp_holder_processes_on_remote_change() {
 /// back — proving the write reached the server, not just the cache.
 #[tokio::test(flavor = "multi_thread")]
 async fn ca_link_out_write_updates_remote_pv() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .pv("CALINK:OUT:DST", EpicsValue::Double(1.0))
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     let _server = tokio::spawn(async move { server.run().await });
 
-    let client = Arc::new(pinned_client(port).await);
+    let client = Arc::new(pinned_client().await);
     let resolver = CaLinkResolver::with_client(client);
 
     // Open the link + wait for the first monitor event so the channel
@@ -505,7 +480,7 @@ async fn ca_link_out_write_updates_remote_pv() {
     // Independent confirmation: a fresh CA client GET against the
     // upstream server reads the written value — the write reached the
     // server, not merely the resolver's local cache.
-    let verify_client = pinned_client(port).await;
+    let verify_client = pinned_client().await;
     let ch = verify_client.create_channel("CALINK:OUT:DST");
     ch.wait_connected(fact_budget::FACT_BUDGET)
         .await
@@ -532,19 +507,21 @@ async fn ca_link_out_write_updates_remote_pv() {
 /// arms must route to the two distinct CA write opcodes.
 #[tokio::test(flavor = "multi_thread")]
 async fn ca_link_out_write_async_waits_for_completion() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .pv("CALINK:OUT:ASYNC", EpicsValue::Double(1.0))
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     let _server = tokio::spawn(async move { server.run().await });
 
-    let client = Arc::new(pinned_client(port).await);
+    let client = Arc::new(pinned_client().await);
     let resolver = CaLinkResolver::with_client(client);
 
     use epics_base_rs::server::database::{LinkPutOp, LinkSet};
@@ -565,7 +542,7 @@ async fn ca_link_out_write_async_waits_for_completion() {
 
     // An independent CA client GET reads the committed value back —
     // the WRITE_NOTIFY reached the server and completed.
-    let verify_client = pinned_client(port).await;
+    let verify_client = pinned_client().await;
     let ch = verify_client.create_channel("CALINK:OUT:ASYNC");
     ch.wait_connected(fact_budget::FACT_BUDGET)
         .await
@@ -589,9 +566,11 @@ async fn ca_link_out_write_async_waits_for_completion() {
 /// C `dbCa.c` `getAttribEventCallback` populating `pca->controlLimits` &c.
 #[tokio::test(flavor = "multi_thread")]
 async fn ca_link_exposes_remote_metadata() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     // ai record with real display/control metadata so the upstream CTRL
     // get returns non-default limits/precision/units.
     let mut src = AiRecord::new(50.0);
@@ -600,15 +579,15 @@ async fn ca_link_exposes_remote_metadata() {
     src.lopr = -50.0;
     src.prec = 3;
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record("CALINK:META:SRC", src)
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     let _server = tokio::spawn(async move { server.run().await });
 
-    let client = Arc::new(pinned_client(port).await);
+    let client = Arc::new(pinned_client().await);
     let resolver = CaLinkResolver::with_client(client);
 
     use epics_base_rs::server::database::{LinkDbfType, LinkSet};
@@ -666,15 +645,13 @@ async fn ca_link_exposes_remote_metadata() {
 /// database's `registered_link_schemes` reports it.
 #[tokio::test(flavor = "multi_thread")]
 async fn install_registers_ca_scheme() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([_]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::closed_udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     // No server needed — the resolver registers regardless of
-    // upstream connectivity. Own a dead port for the whole test so a
-    // parallel `CaServer` cannot land on the number mid-run.
-    let (_dead, port) = dead_upstream();
-    pin_env(port);
-
+    // upstream connectivity; the parent holds the dead port it searches.
     let db = PvDatabase::new();
     let _resolver = install_calink_resolver(
         &db,
@@ -726,21 +703,21 @@ fn ca_modifier_link_classifies_as_ca() {
 /// of the process uses.
 #[tokio::test(flavor = "multi_thread")]
 async fn calink_warms_cp_holder_via_iocapplication_run_seam() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     use epics_base_rs::server::ioc_app::{IocApplication, RunOutcome};
 
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .pv("CALINK:SEAM:SRC", EpicsValue::Double(5.0))
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     let _server = tokio::spawn(async move { server.run().await });
-
-    pin_env(port);
 
     // The Passive `ai` holder's INP is a bare ` CP` link to the remote PV.
     // `CP` is the whole modifier: C's process-class chain matches `CA` before

@@ -41,21 +41,13 @@ async fn connect(db: &PvDatabase, name: &str) -> Arc<dyn ClientChannel> {
 
 /// The first value of a `DBR_LONG` subscription of `count` elements to
 /// `NETCNT:WF` once `[7, 8]` is put to it.
-async fn first_value(count: u32) -> EpicsValue {
+async fn first_value(port: u16, count: u32) -> EpicsValue {
     let upstream = build_db(UPSTREAM_DB).await;
     let server = Arc::new(
-        BlockingCaServer::bind("127.0.0.1:0", upstream)
-            .expect("bind on an ephemeral loopback port"),
+        BlockingCaServer::bind(("127.0.0.1", port), upstream).expect("bind the held loopback port"),
     );
-    let port = server.local_addr().expect("local_addr").port();
     let srv = server.clone();
     let accept = thread::spawn(move || srv.serve());
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_NAME_SERVERS", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "");
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-    }
     let downstream = build_db("record(ao, \"NETCNT:LOCAL\") {}\n").await;
     install_calink_resolver(
         &downstream,
@@ -104,33 +96,39 @@ async fn first_value(count: u32) -> EpicsValue {
 
 #[epics_macros_rs::epics_test]
 async fn a_zero_count_gets_the_elements_the_record_holds() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
+    };
     assert_eq!(
-        first_value(0).await,
+        first_value(port, 0).await,
         EpicsValue::LongArray(vec![7, 8].into())
     );
 }
 
 #[epics_macros_rs::epics_test]
 async fn the_channels_count_gets_its_elements_zero_filled() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
+    };
     assert_eq!(
-        first_value(4).await,
+        first_value(port, 4).await,
         EpicsValue::LongArray(vec![7, 8, 0, 0].into())
     );
 }
 
 #[epics_macros_rs::epics_test]
 async fn a_count_past_the_channels_gets_the_channels_count() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
+    };
     assert_eq!(
-        first_value(6).await,
+        first_value(port, 6).await,
         EpicsValue::LongArray(vec![7, 8, 0, 0].into())
     );
 }

@@ -19,23 +19,19 @@ use epics_ca_rs::server::CaServer;
 /// completing pass runs on OUT's HIGH band regardless.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_remote_completion_does_not_wait_for_the_low_band() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .pv("REMOTE:TGT", EpicsValue::Double(0.0))
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     let _server = tokio::spawn(async move { server.run().await });
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
 
     let (db, _h) = IocBuilder::new()
         .db_string(

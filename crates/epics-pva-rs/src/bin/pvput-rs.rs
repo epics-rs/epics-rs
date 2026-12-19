@@ -378,3 +378,9 @@ mod tests {
         assert!(!Args::parse_from(["pvput-rs", "PV", "42"]).debug);
     }
 }
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

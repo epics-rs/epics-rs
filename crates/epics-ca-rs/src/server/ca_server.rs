@@ -1844,39 +1844,33 @@ mod listeners_need_the_tokio_runtime {
     #[cfg(exec_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_accepted_client_reads_a_value_on_the_exec_backend() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some([tcp_port]) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::tcp],
+            own_process::ca_name_servers,
+        ) else {
             return;
-        }
+        };
         let server = super::CaServer::builder()
             .port(0)
+            .tcp_port(tcp_port)
             .pv("EXEC:VAL", epics_base_rs::types::EpicsValue::Long(4242))
             .build()
             .await
             .expect("build");
 
         // `build()` bound both sockets, so there is no start-up race to wait
-        // out — the port below is already final.
+        // out.
         //
         // Reached over `EPICS_CA_NAME_SERVERS` rather than a UDP search, and
         // not for speed: this host runs other IOCs, and a broadcast search on
         // 127.0.0.1 can be answered — or drowned — by any of them. A
         // name-server entry dials one `host:port`, so the circuit under test
         // is the one this test built.
-        let tcp_port = server.tcp_port();
         let server = std::sync::Arc::new(server);
         let serving = server.clone();
         let server_task = tokio::spawn(async move {
             let _ = serving.run().await;
         });
-
-        unsafe {
-            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "");
-            own_process::set_in_own_process(
-                "EPICS_CA_NAME_SERVERS",
-                format!("127.0.0.1:{tcp_port}"),
-            );
-        }
 
         let client = crate::client::CaClient::new()
             .await

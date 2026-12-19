@@ -60,23 +60,19 @@ async fn put_until(db: &PvDatabase, src: &str, v: f64, pv: &str, want: f64) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ca_out_link_writes_a_local_target_and_alarms_on_an_unresolved_one() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .db_string(DB, &HashMap::new())
         .unwrap()
         .build()
         .await
         .unwrap();
-    let port = server.udp_port();
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
     let db = server.database().clone();
     let resolver = install_calink_resolver(
         &db,

@@ -22,15 +22,6 @@ const DBE_VALUE: u16 = 1;
 
 type Log = Arc<Mutex<Vec<(char, f64)>>>;
 
-/// SAFETY: the process reads its environment only through `std::env`.
-fn point_client_at(port: u16) {
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
-}
-
 async fn logged(ch: &CaChannel, name: char, log: &Log) -> CallbackMonitor {
     let log = log.clone();
     ch.subscribe_callback(DBE_VALUE, move |update| {
@@ -43,20 +34,21 @@ async fn logged(ch: &CaChannel, name: char, log: &Log) -> CallbackMonitor {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subscription_callbacks_run_in_wire_order() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .record("ORDER:A", AoRecord::new(0.0))
         .record("ORDER:B", AoRecord::new(0.0))
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
 
-    point_client_at(port);
     let client = CaClient::new().await.expect("client");
     let a = client.create_channel("ORDER:A");
     let b = client.create_channel("ORDER:B");

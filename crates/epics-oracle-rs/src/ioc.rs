@@ -229,9 +229,13 @@ impl PortClaim {
     }
 }
 
+/// The directory every claim on the host is made in; unset, a fixed one under
+/// the temp dir.
+pub const PORT_DIR_ENV: &str = "EPICS_ORACLE_PORT_DIR";
+
 /// Where the claim files live: one directory for the whole host.
 fn claim_dir() -> PathBuf {
-    std::env::var_os("EPICS_ORACLE_PORT_DIR")
+    std::env::var_os(PORT_DIR_ENV)
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("epics-oracle-ports"))
 }
@@ -570,7 +574,7 @@ impl CIoc {
             tail,
             claim,
         } = boot_on_free_port(&BootNames::C_SOFTIOC, LogPolicy::Tail, |port| {
-            let mut cmd = Command::new(&tools.ioc_bin);
+            let mut cmd = own_process::command(&tools.ioc_bin);
             cmd.arg("-S"); // no interactive shell
             load_db_into(&mut cmd, db)?;
             cmd.env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
@@ -703,6 +707,29 @@ pub fn boot_on_free_port_claiming(
     boot_within(names, log, BOOT_TIMEOUT, claim, command)
 }
 
+/// A C IOC process on a number the process that started this one claimed:
+/// the child is the caller's to kill by its own pid, and `tail` goes on
+/// filling.
+pub struct HeldBoot {
+    pub child: Child,
+    pub tail: OutputTail,
+}
+
+/// [`boot_on_free_port`] on `port`, which [`claim_port`] reserved in the
+/// process that started this one and holds until it is done, so a client
+/// started pointed at it reaches the IOC. One attempt: a collision is an
+/// error, since no other number is known to that client.
+pub fn boot_on_claimed_port(
+    names: &BootNames,
+    log: LogPolicy,
+    port: u16,
+    mut cmd: Command,
+) -> Result<HeldBoot, BootError> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (child, tail) = watch_boot(names, log, BOOT_TIMEOUT, port, &mut cmd)?;
+    Ok(HeldBoot { child, tail })
+}
+
 /// The boot loop, with the time each attempt has to report ready.
 fn boot_within(
     names: &BootNames,
@@ -726,8 +753,15 @@ fn boot_within(
         }
         let mut cmd = command(port)?;
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        match watch_boot(names, log, timeout, held, &mut cmd) {
-            Ok(booted) => return Ok(booted),
+        match watch_boot(names, log, timeout, port, &mut cmd) {
+            Ok((child, tail)) => {
+                return Ok(BootedProcess {
+                    child,
+                    port,
+                    tail,
+                    claim: held,
+                });
+            }
             Err(e) if e.retryable => {
                 // Someone took the port between our probe and the child's
                 // bind. Discard it entirely; never re-use the losing number.
@@ -750,10 +784,9 @@ fn watch_boot(
     names: &BootNames,
     log: LogPolicy,
     timeout: Duration,
-    claim: PortClaim,
+    port: u16,
     cmd: &mut Command,
-) -> Result<BootedProcess, BootError> {
-    let port = claim.port();
+) -> Result<(Child, OutputTail), BootError> {
     let BootNames {
         what,
         spawn,
@@ -854,12 +887,7 @@ fn watch_boot(
             ),
         );
     }
-    Ok(BootedProcess {
-        child,
-        port,
-        tail,
-        claim,
-    })
+    Ok((child, tail))
 }
 
 /// Is process `pid` listening on TCP `port`? `None` where `/proc` or
@@ -1145,7 +1173,7 @@ impl RustIoc {
 
     fn boot_on(db: &Path, mode: RustMode, claim: PortClaim) -> Result<Self, BootError> {
         let bin = Self::binary()?;
-        let mut cmd = Command::new(&bin);
+        let mut cmd = own_process::command(&bin);
         cmd.arg("--db")
             .arg(db)
             .arg("--port")
@@ -1554,7 +1582,7 @@ impl PvxIoc {
             tail,
             claim,
         } = boot_on_free_port(&BootNames::SOFTIOC_PVX, LogPolicy::Tail, |udp| {
-            let mut cmd = Command::new(&tools.ioc_bin);
+            let mut cmd = own_process::command(&tools.ioc_bin);
             cmd.arg("-S"); // no interactive shell
             // The same load route as the CA side, from the same owner: the fat
             // `softIocPVX` is a `softMain` too, so an asyn db needs its port
@@ -2249,7 +2277,7 @@ time.sleep(60)
     /// the claim; each abandoned attempt must have collided.
     #[test]
     fn a_port_taken_after_the_probe_is_replaced_on_the_next_attempt() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        if own_process::rerun_on_loopback() {
             return;
         }
         let dir = crate::runner::workdir(None).expect("workdir");
@@ -2300,7 +2328,7 @@ time.sleep(60)
     /// the attempts and the last port.
     #[test]
     fn exhausted_attempts_name_the_last_port() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        if own_process::rerun_on_loopback() {
             return;
         }
         let mut calls = Vec::new();
@@ -2333,7 +2361,7 @@ time.sleep(60)
     /// kind, softIocPVX's says `UDP`.
     #[test]
     fn each_boot_keeps_its_own_collision_wording() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        if own_process::rerun_on_loopback() {
             return;
         }
         for (names, kind, expect_prefix) in [
@@ -2562,7 +2590,7 @@ time.sleep(60)
     /// on 127.0.0.1 and the IOC on 127.0.0.2.
     #[test]
     fn a_refused_claim_takes_the_next_port_and_the_claim_ends_on_the_iocs() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        if own_process::rerun_on_loopback() {
             return;
         }
         let mut claims = Vec::new();
@@ -2616,7 +2644,7 @@ time.sleep(60)
 
     #[test]
     fn a_claimed_port_is_in_the_oracle_range_and_free_on_both_protocols() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        if own_process::rerun_on_loopback() {
             return;
         }
         let c = claim_port().expect("claim");
@@ -2633,7 +2661,7 @@ time.sleep(60)
     /// process or another -- returns the same number; dropping it frees it.
     #[test]
     fn a_held_claim_is_never_handed_out_twice() {
-        if own_process::rerun_with_env::<&str>(&[]) {
+        if own_process::rerun_on_loopback() {
             return;
         }
         let held: Vec<PortClaim> = (0..200).map(|_| claim_port().unwrap()).collect();

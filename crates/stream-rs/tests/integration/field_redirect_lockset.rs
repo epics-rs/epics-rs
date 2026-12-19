@@ -65,7 +65,7 @@ async fn put_proc(db: &PvDatabase, record: &str) {
 
 #[test]
 fn two_records_redirecting_into_each_other_from_bus_threads() {
-    if crate::common::ran_in_own_process() {
+    if redirect::ran_in_own_process() {
         return;
     }
     let words: &'static str = vec!["a"; 40].join(" ").leak();
@@ -100,7 +100,7 @@ record(ai, "cy") { field(DTYP, "stream") field(INP, "@redirect.proto cross_y R")
 /// The bus thread holds `ia` for each input while PROC puts process it.
 #[test]
 fn an_io_intr_input_during_proc_puts_of_the_same_record() {
-    if crate::common::ran_in_own_process() {
+    if redirect::ran_in_own_process() {
         return;
     }
     const INPUTS: usize = 300;
@@ -130,7 +130,7 @@ record(ai, "ia") { field(DTYP, "stream") field(INP, "@redirect.proto intr_feed R
 
 #[test]
 fn a_reload_merges_a_target_the_protocol_gains_and_splits_one_it_drops() {
-    if crate::common::ran_in_own_process() {
+    if redirect::ran_in_own_process() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();

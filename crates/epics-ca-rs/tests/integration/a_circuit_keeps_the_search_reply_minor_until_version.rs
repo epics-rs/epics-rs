@@ -78,7 +78,7 @@ struct Served {
 }
 
 impl Served {
-    async fn start() -> Self {
+    async fn start(search_port: u16) -> Self {
         let (db, _autosave) = IocBuilder::new()
             .db_string(
                 &format!(
@@ -111,9 +111,9 @@ impl Served {
                 .expect("the search responder exits cleanly")
         }));
 
-        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind proxy UDP");
+        let udp = named_port::bind_udp_beside(Ipv4Addr::LOCALHOST, search_port)
+            .expect("bind proxy UDP beside the hold");
         let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind proxy TCP");
-        let search_port = udp.local_addr().unwrap().port();
         let circuit_port = tcp.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -203,17 +203,12 @@ impl Served {
 /// minor and reads the whole 32 KiB waveform.
 #[epics_macros_rs::epics_test]
 async fn a_circuit_whose_version_is_lost_frames_by_the_search_reply_minor() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let served = Served::start().await;
-    let search_port = served.search_port;
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search_port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", search_port.to_string());
-    }
+    };
+    let served = Served::start(port).await;
     let client = CaClient::new().await.expect("CA client");
     let ch = client.create_channel(PV);
     ch.wait_connected(fact_budget::FACT_BUDGET)

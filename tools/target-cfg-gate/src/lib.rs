@@ -2042,3 +2042,9 @@ mod tests {
         assert_eq!(got, ["CARGO_BIN_EXE_c", "d"]);
     }
 }
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

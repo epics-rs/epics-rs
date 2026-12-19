@@ -16,25 +16,21 @@ record(ai, "QT") { info(Q:time:tag, "nsec:lsb:20") }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_qtime_tag_record_monitor_update_carries_the_raw_stamp() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .db_string(DB, &Default::default())
         .expect("load db")
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let db = server.database().clone();
     let _h = tokio::spawn(async move { server.run().await });
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
     let client = CaClient::new().await.expect("client");
     let ch = client.create_channel("QT");
     ch.wait_connected(fact_budget::FACT_BUDGET)

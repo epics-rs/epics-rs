@@ -76,3 +76,9 @@ macro_rules! include_program {
         include!(concat!(env!("OUT_DIR"), "/", $name, ".rs"));
     };
 }
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

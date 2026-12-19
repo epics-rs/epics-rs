@@ -840,7 +840,7 @@ mod db_open_file_tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("common.db"), "").unwrap();
         let key = "EPICS_RS_TEST_DB_TOP";
-        // SAFETY: nothing else in this test's process reads the env meanwhile.
+        // SAFETY: the only other thread is libtest's, waiting for this test.
         unsafe { own_process::set_in_own_process(key, super::super::macro_safe_path(dir.path())) };
 
         let raw = format!("$({key})/common.db");
@@ -876,7 +876,7 @@ mod db_open_file_tests {
         let main = dir.path().join("main.db");
         let key = "EPICS_RS_TEST_INC_TOP";
         std::fs::write(&main, format!("include \"$({key})/inc.db\"\n")).unwrap();
-        // SAFETY: nothing else in this test's process reads the env meanwhile.
+        // SAFETY: the only other thread is libtest's, waiting for this test.
         unsafe { own_process::set_in_own_process(key, super::super::macro_safe_path(dir.path())) };
 
         let out = expand_includes(

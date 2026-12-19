@@ -56,18 +56,15 @@ fn strip_ansi(s: &str) -> String {
 /// Load the fixture, run `line`, and give back what it put on stdout —
 /// without the shell's own echo of the line, which C prints too and which
 /// says nothing about the resolution.
-fn answer_to(line: &str) -> String {
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(dir.path().join("t.db"), DB).expect("write the .db");
-    let script = dir.path().join("t.cmd");
+fn answer_to(dir: &std::path::Path, line: &str) -> String {
+    std::fs::write(dir.join("t.db"), DB).expect("write the .db");
+    let script = dir.join("t.cmd");
     std::fs::write(
         &script,
         format!("dbLoadRecords(\"t.db\")\niocInit\n{line}\n"),
     )
     .expect("write the script");
 
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
-    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
     let sink = own_process::FdCapture::new(1);
 
     let db = Arc::new(PvDatabase::new());
@@ -99,9 +96,9 @@ fn not_found(pname: &str) -> String {
 /// splits the name from one that ignores everything after the dot.
 #[epics_macros_rs::epics_test]
 async fn a_served_field_resolves_for_every_command() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
         return;
-    }
+    };
     for line in [
         "dba T:AI.DESC",
         "dbgf T:AI.DESC",
@@ -111,7 +108,7 @@ async fn a_served_field_resolves_for_every_command() {
         "dbtgf T:AI.DESC",
         "dbtpf T:AI.DESC, \"x\"",
     ] {
-        let got = answer_to(line);
+        let got = answer_to(&dir, line);
         assert!(
             !got.contains("not found"),
             "`{line}` must resolve, as C's dbNameToAddr does; got:\n{got}"
@@ -130,11 +127,11 @@ async fn a_served_field_resolves_for_every_command() {
 /// same reason — it needs a readable snapshot to print its option block.
 #[epics_macros_rs::epics_test]
 async fn a_declared_but_unreadable_field_resolves_too() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
         return;
-    }
+    };
     for line in ["dbgf T:AI.RSET", "dbpf T:AI.RSET, \"1\"", "dbpr T:AI.RSET"] {
-        let got = answer_to(line);
+        let got = answer_to(&dir, line);
         assert!(
             !got.contains("not found"),
             "`{line}`: a declared DBF_NOACCESS field resolves in C; got:\n{got}"
@@ -146,9 +143,9 @@ async fn a_declared_but_unreadable_field_resolves_too() {
 /// command says so with C's one line and nothing else.
 #[epics_macros_rs::epics_test]
 async fn an_undeclared_field_is_not_found_for_every_command() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
         return;
-    }
+    };
     for (line, pname) in [
         ("dba T:AI.NOSUCHFLD", "T:AI.NOSUCHFLD"),
         ("dbgf T:AI.NOSUCHFLD", "T:AI.NOSUCHFLD"),
@@ -165,7 +162,7 @@ async fn an_undeclared_field_is_not_found_for_every_command() {
         ("dbtgf NOSUCH", "NOSUCH"),
         ("dbtpf NOSUCH, \"1\"", "NOSUCH"),
     ] {
-        assert_eq!(answer_to(line), not_found(pname), "`{line}`");
+        assert_eq!(answer_to(&dir, line), not_found(pname), "`{line}`");
     }
 }
 
@@ -176,9 +173,9 @@ async fn an_undeclared_field_is_not_found_for_every_command() {
 /// The block is `softIoc`'s own, measured at level 0 on the fixture above.
 #[epics_macros_rs::epics_test]
 async fn dbpr_ignores_the_field_the_name_selected() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
         return;
-    }
+    };
     const LEVEL0: &str = "\
 AMSG:               ASG :               DESC: an analog in  DISA: 0             
 DISV: 1             NAME: T:AI          NAMSG:              RVAL: 0             
@@ -186,6 +183,6 @@ SEVR: NO_ALARM      STAT: UDF           SVAL: 0             TPRO: 0
 VAL : 1.5           
 ";
     for line in ["dbpr T:AI", "dbpr T:AI.VAL", "dbpr T:AI.DESC"] {
-        assert_eq!(answer_to(line), LEVEL0, "`{line}`");
+        assert_eq!(answer_to(&dir, line), LEVEL0, "`{line}`");
     }
 }

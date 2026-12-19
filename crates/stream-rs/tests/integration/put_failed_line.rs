@@ -44,7 +44,7 @@ fn prints(record: &str, query: &'static str, reply: &'static str, line: &str) {
 /// Three elements, the last of three bytes: the first is cut to them.
 #[test]
 fn a_string_array_prints_its_first_element_to_the_last_scans_count() {
-    if crate::common::ran_in_own_process() {
+    if redirect::ran_in_own_process() {
         return;
     }
     prints(
@@ -58,7 +58,7 @@ fn a_string_array_prints_its_first_element_to_the_last_scans_count() {
 /// The last element scanned no input.
 #[test]
 fn a_last_element_of_no_input_prints_nothing() {
-    if crate::common::ran_in_own_process() {
+    if redirect::ran_in_own_process() {
         return;
     }
     prints(
@@ -73,7 +73,7 @@ fn a_last_element_of_no_input_prints_nothing() {
 /// loop answered -1, which as a precision prints the whole first element.
 #[test]
 fn a_failed_scan_after_the_first_prints_the_whole_first_element() {
-    if crate::common::ran_in_own_process() {
+    if redirect::ran_in_own_process() {
         return;
     }
     prints(
@@ -88,7 +88,7 @@ fn a_failed_scan_after_the_first_prints_the_whole_first_element() {
 /// put, the NUL among them.
 #[test]
 fn a_char_array_prints_to_its_scans_count() {
-    if crate::common::ran_in_own_process() {
+    if redirect::ran_in_own_process() {
         return;
     }
     prints(
@@ -102,7 +102,7 @@ fn a_char_array_prints_to_its_scans_count() {
 /// The link put refused under the lock, its line printed after the hold.
 #[test]
 fn an_owed_link_put_prints_to_its_scans_count() {
-    if crate::common::ran_in_own_process() {
+    if redirect::ran_in_own_process() {
         return;
     }
     prints(

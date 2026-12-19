@@ -43,6 +43,8 @@ mca = ["dep:mca-rs"]
 full = ["ca", "pva", "bridge", "asyn", "motor", "ad", "ioc", "calc", "autosave", "busy", "std", "caputlog", "scaler", "optics", "mca"]
 
 [dev-dependencies]
+ctor = { workspace = true }
+own-process = { path = "../own-process" }
 asyn-rs = { workspace = true }
 mca-rs = { workspace = true }
 motor-rs = { workspace = true }

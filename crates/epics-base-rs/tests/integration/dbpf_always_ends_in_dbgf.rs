@@ -60,7 +60,7 @@ fn answer_to(line: &str) -> (String, String) {
     )
     .expect("write the script");
 
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: each caller's process runs this once, before any thread but libtest's waiting one.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
     let out_sink = own_process::FdCapture::new(1);
     let err_sink = own_process::FdCapture::new(2);

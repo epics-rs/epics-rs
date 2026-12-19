@@ -79,42 +79,27 @@ const GRANTED_HOST: &str = "opi-01.lab";
 /// Any other name — READ granted, WRITE denied.
 const DENIED_HOST: &str = "intruder.example";
 
-/// Serve `PV` under [`ACF`] and return the port the server BOUND.
-///
-/// The port is taken by binding it (`.port(0)` → read back `udp_port()`),
-/// never by probing one and handing the number on.
-async fn serve_acf_pv() -> u16 {
+/// Serve `PV` under [`ACF`] on the held `port`.
+async fn serve_acf_pv(port: u16) {
     let dir = tempfile::tempdir().expect("temp");
     let acf_path = dir.path().join("write.acf");
     std::fs::write(&acf_path, ACF).expect("write acf");
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .pv(PV, EpicsValue::Double(REST))
         .acf_file(acf_path.to_str().unwrap())
         .expect("load acf")
         .build()
         .await
         .expect("CA server");
-    let port = server.udp_port();
     tokio::spawn(async move { server.run().await });
-    port
-}
-
-/// Point the ambient `EPICS_CA_*` env at `127.0.0.1:port`.
-fn pin_env(port: u16) {
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
 }
 
 /// A resolver whose client claims `host` in `CA_PROTO_HOST_NAME`, so the
 /// upstream ACF decides its rights. The claim is made before any channel
 /// exists, which is where libca makes it.
-async fn resolver_claiming(port: u16, host: &str) -> CaLinkResolver {
-    pin_env(port);
+async fn resolver_claiming(host: &str) -> CaLinkResolver {
     let client = CaClient::new_with_config(CaClientConfig::default())
         .await
         .expect("CA client");
@@ -187,9 +172,9 @@ async fn alarm_of(db: &PvDatabase, name: &str) -> (u16, AlarmSeverity) {
 }
 
 /// A database with the write-denied resolver mounted as the `ca` link set.
-async fn denied_db() -> (PvDatabase, CaLinkResolver) {
-    let port = serve_acf_pv().await;
-    let resolver = resolver_claiming(port, DENIED_HOST).await;
+async fn denied_db(port: u16) -> (PvDatabase, CaLinkResolver) {
+    serve_acf_pv(port).await;
+    let resolver = resolver_claiming(DENIED_HOST).await;
     let db = PvDatabase::new();
     db.register_link_set("ca", Arc::new(resolver.clone())).await;
     (db, resolver)
@@ -229,11 +214,13 @@ async fn open_out(db: &PvDatabase, resolver: &CaLinkResolver, name: &str) {
 /// separate in C.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connected_but_write_denied_link_is_refused() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let port = serve_acf_pv().await;
-    let resolver = resolver_claiming(port, DENIED_HOST).await;
+    };
+    serve_acf_pv(port).await;
+    let resolver = resolver_claiming(DENIED_HOST).await;
 
     assert_eq!(
         admission_settling_to(&resolver, link(), PutAdmission::Refused).await,
@@ -264,13 +251,14 @@ async fn a_connected_but_write_denied_link_is_refused() {
 /// at the default `true`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_receiver_taken_with_the_channel_keeps_a_connect_it_lost_the_race_to() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     use epics_base_rs::runtime::sync::broadcast::error::TryRecvError;
     use epics_ca_rs::client::ConnectionEvent;
-    let port = serve_acf_pv().await;
-    pin_env(port);
+    serve_acf_pv(port).await;
     let client = CaClient::new_with_config(CaClientConfig::default())
         .await
         .expect("CA client");
@@ -311,11 +299,13 @@ async fn a_receiver_taken_with_the_channel_keeps_a_connect_it_lost_the_race_to()
 /// resolver that refuses everything.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fully_granted_link_is_still_admitted_and_written() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let port = serve_acf_pv().await;
-    let resolver = resolver_claiming(port, GRANTED_HOST).await;
+    };
+    serve_acf_pv(port).await;
+    let resolver = resolver_claiming(GRANTED_HOST).await;
 
     // The rights frame arrives after connect; a link that is going to be
     // refused is refused by then, so settling on `Connected` is only
@@ -358,10 +348,12 @@ async fn a_fully_granted_link_is_still_admitted_and_written() {
 /// (`dbLink.c:441-444`), staging nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plain_out_write_to_a_write_denied_link_alarms_the_record() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (db, resolver) = denied_db().await;
+    };
+    let (db, resolver) = denied_db(port).await;
     add_ao(&db, "HOLD", 5.0, false).await;
     open_out(&db, &resolver, "HOLD").await;
 
@@ -395,10 +387,12 @@ async fn a_plain_out_write_to_a_write_denied_link_alarms_the_record() {
 /// success, still NO_ALARM.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_completion_out_write_to_a_write_denied_link_alarms_the_record() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
-    let (db, resolver) = denied_db().await;
+    };
+    let (db, resolver) = denied_db(port).await;
     add_ao(&db, "HOLD:CB", 5.0, true).await;
     open_out(&db, &resolver, "HOLD:CB").await;
 

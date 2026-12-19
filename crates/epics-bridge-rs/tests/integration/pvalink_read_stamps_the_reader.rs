@@ -82,12 +82,11 @@ async fn until_clean(db: &PvDatabase, rec: &str) -> (WallTime, u64) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pva_read_stamps_the_reader_as_pvxs_does() {
-    if own_process::rerun_with_env(&[
-        ("EPICS_PVA_ADDR_LIST", Some("")),
-        ("EPICS_PVA_AUTO_ADDR_LIST", Some("NO")),
-    ]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::pva_name_servers)
+    else {
         return;
-    }
+    };
     let (remote, _) = IocBuilder::new()
         .db_string(REMOTE, &HashMap::new())
         .unwrap()
@@ -105,14 +104,17 @@ async fn a_pva_read_stamps_the_reader_as_pvxs_does() {
     let tag = u64::from(src.subsec_nanos() & LSB);
     let server = PvaServer::start(
         Arc::new(PvDatabaseSource::new(remote)),
-        PvaServerConfig::isolated(),
+        PvaServerConfig {
+            tcp_port: port,
+            ..PvaServerConfig::isolated()
+        },
     )
     .expect("source PVA server starts");
-    // SAFETY: the one test of its process, before the reader IOC builds its
-    // PVA client.
-    unsafe {
-        own_process::set_in_own_process("EPICS_PVA_NAME_SERVERS", server.tcp_addr().to_string());
-    }
+    assert_eq!(
+        server.tcp_addr().port(),
+        port,
+        "the server lost the held number"
+    );
 
     let (db, _) = IocBuilder::new()
         .register_link_type("pva", |db| async move {

@@ -24,7 +24,7 @@ async fn db_file_resolves_its_includes_on_the_path_list() {
         "record(ai, \"OK\") { field(DESC, \"ok\") }\n",
     )
     .expect("write");
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
     let builder = IocBuilder::new().db_file("top2.db", &HashMap::new());
     let (db, _) = builder
@@ -42,7 +42,7 @@ async fn db_file_names_a_file_it_cannot_open() {
         return;
     }
     let dir = tempfile::tempdir().expect("tempdir");
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: the only other thread is libtest's, waiting for this test.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
     let err_sink = own_process::FdCapture::new(2);
     let built = IocBuilder::new()

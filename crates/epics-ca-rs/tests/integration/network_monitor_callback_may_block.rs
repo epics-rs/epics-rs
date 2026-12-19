@@ -56,27 +56,18 @@ fn value(s: &Snapshot) -> f64 {
 
 #[test]
 fn a_network_monitor_callback_may_wait_for_room() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
         return;
-    }
+    };
     background_init();
     let upstream = build_db(UPSTREAM_DB);
     let server = Arc::new(
-        BlockingCaServer::bind("127.0.0.1:0", upstream)
-            .expect("bind on an ephemeral loopback port"),
+        BlockingCaServer::bind(("127.0.0.1", port), upstream).expect("bind the held loopback port"),
     );
-    let addr = server.local_addr().expect("local_addr");
     let srv = server.clone();
     let accept = thread::spawn(move || srv.serve());
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process(
-            "EPICS_CA_NAME_SERVERS",
-            format!("127.0.0.1:{}", addr.port()),
-        );
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "");
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-    }
     let downstream = build_db("record(ao, \"NETBLK:LOCAL\") {}\n");
     block_on_sync(install_calink_resolver(
         &downstream,

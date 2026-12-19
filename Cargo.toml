@@ -105,6 +105,9 @@ modbus-rs = { path = "crates/modbus-rs", version = "0.38.0", package = "epics-mo
 # float_roundtrip makes the parser correctly rounded, as C's strtod is;
 # without it some doubles parse 1 ULP off.
 serde_json = { version = "1", features = ["float_roundtrip"] }
+# Test programs' loopback hook. Without `priority` each constructor goes
+# straight into the platform's initializer section, with no runner between.
+ctor = { version = "1.0.15", default-features = false, features = ["proc_macro"] }
 
 # Record processing is frontend-bound -- 44.4 % of issue slots lost to
 # instruction fetch against C softIoc's 36.5 %, with backend stalls under 1 % on

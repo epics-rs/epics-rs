@@ -80,24 +80,20 @@ async fn probe(client: &CaClient, name: &str) -> (DbFieldType, u32, EpicsValue, 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ts_value_mode_claims_its_probe_type_and_count() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
         return;
-    }
+    };
     let server = CaServer::builder()
-        .port(0)
+        .port(port)
+        .tcp_port(0)
         .db_string(DB, &Default::default())
         .expect("load db")
         .build()
         .await
         .expect("build CA server");
-    let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
-    // SAFETY: the process reads its environment only through `std::env`.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
     let client = CaClient::new().await.expect("client");
 
     let (ty, n, sec, _) = probe(&client, r#"T.VAL{"ts":{"num":"sec"}}"#).await;

@@ -21,6 +21,8 @@ epics-ca-rs = { workspace = true, optional = true }
 epics-bridge-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
+ctor = { workspace = true }
+own-process = { path = "../../crates/own-process" }
 # The tests' deadline_from_now: epics-base-rs is optional.
 epics-libcom-rs = { workspace = true }
 tempfile = "3"

@@ -53,7 +53,7 @@ fn load(name: &str, body: &str) -> (Arc<PvDatabase>, String, String) {
     let found_under = dir.path().display().to_string();
     let db = Arc::new(PvDatabase::new());
 
-    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    // SAFETY: each caller's process runs this once, before any thread but libtest's waiting one.
     unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
     let err_sink = own_process::FdCapture::new(2);
 

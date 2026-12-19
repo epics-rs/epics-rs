@@ -69,14 +69,23 @@ fn post_and_flush() {
     errlog_flush();
 }
 
+/// What a raw pty set as the console reads of [`POSTED`].
+fn on_a_pty() -> Vec<u8> {
+    errlog_init(0);
+    let (master, slave) = raw_pty();
+    errlog_set_console(slave);
+    post_and_flush();
+    let got = drain(&master);
+    errlog_set_console_to_stderr();
+    got
+}
+
 #[test]
-fn the_console_keeps_escapes_only_for_a_terminal_that_names_itself() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+fn a_piped_stderr_is_stripped_whatever_term_names() {
+    if own_process::rerun_with_env(&[("TERM", "xterm")]) {
         return;
     }
     errlog_init(0);
-
-    // The default console, stderr, piped.
     let (mut reader, writer) = std::io::pipe().unwrap();
     let fd2 = own_process::FdRedirect::new(2, &writer);
     drop(writer);
@@ -85,20 +94,20 @@ fn the_console_keeps_escapes_only_for_a_terminal_that_names_itself() {
     let mut piped = Vec::new();
     reader.read_to_end(&mut piped).unwrap();
     assert_eq!(piped, STRIPPED, "stderr a pipe");
+}
 
-    // SAFETY: this test is the only thread reading the environment here.
-    unsafe { own_process::set_in_own_process("TERM", "xterm") };
-    let (master, slave) = raw_pty();
-    errlog_set_console(slave);
-    post_and_flush();
-    assert_eq!(drain(&master), POSTED.as_bytes(), "a pty, TERM=xterm");
+#[test]
+fn a_terminal_that_names_itself_keeps_the_escapes() {
+    if own_process::rerun_with_env(&[("TERM", "xterm")]) {
+        return;
+    }
+    assert_eq!(on_a_pty(), POSTED.as_bytes(), "a pty, TERM=xterm");
+}
 
-    // SAFETY: as above.
-    unsafe { own_process::set_in_own_process("TERM", "") };
-    let (master, slave) = raw_pty();
-    errlog_set_console(slave);
-    post_and_flush();
-    assert_eq!(drain(&master), STRIPPED, "a pty, TERM empty");
-
-    errlog_set_console_to_stderr();
+#[test]
+fn a_terminal_with_an_empty_term_is_stripped() {
+    if own_process::rerun_with_env(&[("TERM", "")]) {
+        return;
+    }
+    assert_eq!(on_a_pty(), STRIPPED, "a pty, TERM empty");
 }

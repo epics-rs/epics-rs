@@ -195,7 +195,7 @@ async fn tls_client_to_tls_server_full_handshake() {
         max_connections: 16,
         monitor_queue_depth: 8,
         tls: Some(server_tls),
-        ..Default::default()
+        ..PvaServerConfig::isolated()
     };
     let server = PvaServer::start(source, cfg).expect("server start");
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -524,7 +524,7 @@ async fn mtls_client_cert_populates_x509_credentials() {
         monitor_queue_depth: 8,
         tls: Some(server_tls),
         auth_complete: Some(auth_complete),
-        ..Default::default()
+        ..PvaServerConfig::isolated()
     };
     let server = PvaServer::start(source, cfg).expect("server start");
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -636,7 +636,7 @@ async fn mtls_partial_chain_authority_resolved_from_trust_roots() {
         monitor_queue_depth: 8,
         tls: Some(server_tls),
         auth_complete: Some(auth_complete),
-        ..Default::default()
+        ..PvaServerConfig::isolated()
     };
     let server = PvaServer::start(source, cfg).expect("server start");
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -724,7 +724,7 @@ async fn client_extracts_server_x509_identity() {
         max_connections: 16,
         monitor_queue_depth: 8,
         tls: Some(server_tls),
-        ..Default::default()
+        ..PvaServerConfig::isolated()
     };
     let server = PvaServer::start(source, cfg).expect("server start");
     let tcp = server.report().tcp_port;
@@ -776,7 +776,7 @@ async fn plain_connection_has_no_server_identity() {
         max_connections: 16,
         monitor_queue_depth: 8,
         tls: None,
-        ..Default::default()
+        ..PvaServerConfig::isolated()
     };
     let server = PvaServer::start(source, cfg).expect("server start");
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -835,7 +835,7 @@ async fn pva_tls_nameserver_mixed_mode_listener() {
         max_connections: 16,
         monitor_queue_depth: 8,
         tls: Some(server_tls),
-        ..Default::default()
+        ..PvaServerConfig::isolated()
     };
     let server = PvaServer::start(source, cfg).expect("server start");
     tokio::time::sleep(Duration::from_millis(100)).await;

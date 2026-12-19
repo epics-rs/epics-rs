@@ -72,9 +72,9 @@ fn chan_id(line: &str) -> &str {
 // its reactor is `#[tokio::test]`'s own, which the exec backend does not remove.
 #[tokio::test]
 async fn an_epics_pv_attribute_traces_connect_monitor_and_disconnect_on_the_global_trace() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some([readable_port, denied_port]) = crate::ioc_ca_context::rerun_serving_ca() else {
         return;
-    }
+    };
     let log = std::env::temp_dir().join(format!("pv-attribute-trace-{}.log", std::process::id()));
     let services = PortServices::global();
     let trace = services.trace();
@@ -97,26 +97,16 @@ async fn an_epics_pv_attribute_traces_connect_monitor_and_disconnect_on_the_glob
     denied_db
         .acf()
         .store(Some(Arc::new(parse_acf(DENY_READ).unwrap())));
-    let readable =
-        BlockingCaServing::start(0, 0, readable_db.clone(), Arc::new(ServerStats::default()))
-            .expect("serve the readable PV");
-    let denied = BlockingCaServing::start(0, 0, denied_db, Arc::new(ServerStats::default()))
-        .expect("serve the read-denied PV");
-
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process, and this sets the environment before `CaClient::new`
-    // snapshots its resolver config.
-    unsafe {
-        std::env::set_var(
-            "EPICS_CA_ADDR_LIST",
-            format!(
-                "127.0.0.1:{} 127.0.0.1:{}",
-                readable.udp_port(),
-                denied.udp_port()
-            ),
-        );
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-    }
+    let _readable = BlockingCaServing::start(
+        readable_port,
+        0,
+        readable_db.clone(),
+        Arc::new(ServerStats::default()),
+    )
+    .expect("serve the readable PV");
+    let _denied =
+        BlockingCaServing::start(denied_port, 0, denied_db, Arc::new(ServerStats::default()))
+            .expect("serve the read-denied PV");
     let _ioc = crate::ioc_ca_context::ioc("").await;
 
     let mut drv = NDArrayDriverBase::new(

@@ -51,7 +51,7 @@ static MOTOR_PORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 pub struct RegressionIoc {
     /// The shared database both servers serve.
     pub db: Arc<PvDatabase>,
-    /// The CA UDP+TCP port (a reserved free loopback port).
+    /// The CA UDP search port.
     pub ca_port: u16,
     /// The PVA TCP endpoint (an OS-assigned ephemeral loopback addr).
     pub pva_addr: SocketAddr,
@@ -71,21 +71,18 @@ pub struct RegressionIoc {
 }
 
 impl RegressionIoc {
-    /// Boot the standard [`REGRESSION_DB`] record set.
-    pub async fn boot() -> Result<Self, Box<dyn std::error::Error>> {
-        Self::boot_from_db(REGRESSION_DB).await
+    /// Boot the standard [`REGRESSION_DB`] record set, its CA server
+    /// searched on UDP `ca_port` (0: the kernel's pick).
+    pub async fn boot(ca_port: u16) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::boot_from_db(REGRESSION_DB, ca_port).await
     }
 
     /// Boot a custom db string (same server topology) — used by focused tests
     /// that need a record the standard set does not carry.
-    pub async fn boot_from_db(db_text: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        // Bind the CA listeners to loopback only, so the IOC never answers a
-        // real network search while a test runs.
-        unsafe {
-            std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1");
-            std::env::set_var("EPICS_CAS_BEACON_ADDR_LIST", "127.0.0.1");
-        }
-
+    pub async fn boot_from_db(
+        db_text: &str,
+        ca_port: u16,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         // Motor device support: a sim driver + poll loop at axis 0 of
         // `$(MPORT)`, which the db's motor record (DTYP `asynMotor`) names
         // in its OUT.
@@ -146,10 +143,10 @@ impl RegressionIoc {
         // the shared database, whichever protocol serves it.
         let scan_owner = epics_base_rs::server::scan::ScanOwner::start(db.clone());
 
-        // CA server on a kernel-assigned port: `from_parts` binds the
-        // sockets and reports the port it got, so nothing can take the
-        // number in between.
-        let ca_server = CaServer::from_parts(db.clone(), 0, None, None, None).await?;
+        // CA server searched on `ca_port` and listening on a kernel-assigned
+        // TCP port: `from_parts` binds the sockets and reports the ports it
+        // got, so nothing can take a number in between.
+        let ca_server = CaServer::from_parts(db.clone(), ca_port, Some(0), None, None).await?;
         let ca_port = ca_server.udp_port();
         let _ca_task = tokio::spawn(async move { ca_server.run().await });
 
@@ -176,12 +173,9 @@ impl RegressionIoc {
         })
     }
 
-    /// A CA client pointed at this IOC (skips UDP broadcast search).
-    ///
-    /// Sets the process-global `EPICS_CA_*` env, so tests using this MUST be
-    /// `#[serial]` under the libtest (`cargo test`) runner.
+    /// A CA client searching what the process's environment names: in a
+    /// test, `ca_port`, named on its child before it started.
     pub async fn ca_client(&self) -> CaClient {
-        point_ca_client_at(self.ca_port);
         CaClient::new().await.expect("CaClient::new")
     }
 
@@ -191,14 +185,5 @@ impl RegressionIoc {
             .timeout(Duration::from_secs(5))
             .server_addr(self.pva_addr)
             .build()
-    }
-}
-
-/// Point the next `CaClient::new()` at exactly `127.0.0.1:port`.
-fn point_ca_client_at(port: u16) {
-    unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
     }
 }

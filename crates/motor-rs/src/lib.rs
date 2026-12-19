@@ -92,3 +92,9 @@ pub fn register_motor_record_type() {
     let (name, factory) = motor_record_factory();
     epics_base_rs::server::db_loader::register_record_type(name, factory);
 }
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}

@@ -8,3 +8,7 @@ description = "Dev-only: checks every test/bench/example/bin target declares the
 
 [dependencies]
 rtems-exec-gate = { path = "../rtems-exec-gate" }
+
+[dev-dependencies]
+ctor = { workspace = true }
+own-process = { path = "../../crates/own-process" }

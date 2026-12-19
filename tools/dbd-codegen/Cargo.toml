@@ -7,3 +7,7 @@ license = "EPICS"
 description = "Offline generator: EPICS .dbd record declarations -> Rust field tables for epics-base-rs"
 
 [dependencies]
+
+[dev-dependencies]
+ctor = { workspace = true }
+own-process = { path = "../../crates/own-process" }

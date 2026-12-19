@@ -134,7 +134,7 @@ fn st_cmd_reaches_ioc_run_with_sims_c_flags() {
 /// The retry's evidence is the IOC's real console, not a guess at it.
 #[test]
 fn a_ca_port_held_on_udp_is_read_as_taken() {
-    let held = std::net::UdpSocket::bind("0.0.0.0:0").expect("hold a UDP port");
+    let held = std::net::UdpSocket::bind("127.0.0.1:0").expect("hold a UDP port");
     let port = held.local_addr().expect("bound").port();
     assert_eq!(sim_report_on(port), None);
 }

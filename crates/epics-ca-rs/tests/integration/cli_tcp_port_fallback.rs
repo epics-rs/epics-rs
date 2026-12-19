@@ -57,7 +57,7 @@ fn a_taken_tcp_port_makes_the_server_print_cs_five_warning_lines() {
     // TAKE the port by binding it — the listener is held for the whole test, so
     // the IOC's TCP bind on it cannot succeed. Nothing here probes a port and
     // hands the number on.
-    let held = TcpListener::bind("0.0.0.0:0").expect("take a TCP port");
+    let held = TcpListener::bind("127.0.0.1:0").expect("take a TCP port");
     let port = held.local_addr().expect("bound addr").port();
 
     let mut ioc = Reaped(

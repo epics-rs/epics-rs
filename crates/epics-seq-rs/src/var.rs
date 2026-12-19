@@ -339,16 +339,11 @@ impl Indexed for SeqString {
     type Elem = c_char;
 
     fn elems(&self) -> &[c_char] {
-        let b = self.as_buffer();
-        // SAFETY: `c_char` is `i8` or `u8`, the size and alignment of `u8`,
-        // and every bit pattern is valid as either.
-        unsafe { std::slice::from_raw_parts(b.as_ptr().cast(), b.len()) }
+        bytemuck::cast_slice(self.as_buffer())
     }
 
     fn elems_mut(&mut self) -> &mut [c_char] {
-        let b = self.as_buffer_mut();
-        // SAFETY: as in `elems`; the slice borrows `self` mutably.
-        unsafe { std::slice::from_raw_parts_mut(b.as_mut_ptr().cast(), b.len()) }
+        bytemuck::cast_slice_mut(self.as_buffer_mut())
     }
 }
 

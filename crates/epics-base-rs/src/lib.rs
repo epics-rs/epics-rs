@@ -127,7 +127,7 @@ pub mod reference;
 pub use epics_libcom_rs::{epics_print, epics_println, net, runtime, stderr_print, stderr_println};
 pub mod server;
 mod simd;
-pub use simd::{Pod, copy_byte_reversed};
+pub use simd::{Pod, copy_byte_reversed, copy_native, pod_bytes};
 pub mod sync;
 pub mod types;
 

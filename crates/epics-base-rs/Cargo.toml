@@ -11,6 +11,7 @@ repository.workspace = true
 async-trait = "0.1"
 thiserror = "2"
 chrono = "0.4"
+bytemuck = "1.25"
 parking_lot = "0.12"
 # The record's inline subscriber list (C `mlis`): two monitors without a heap
 # buffer.

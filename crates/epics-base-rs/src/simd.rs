@@ -10,7 +10,13 @@
 use std::mem::MaybeUninit;
 
 mod sealed {
-    pub trait Sealed {}
+    /// Only `simd` can make one, so a crate that names `T: Pod` cannot call
+    /// [`Sealed::bytes`] through that bound.
+    pub struct Token(pub(super) ());
+
+    pub trait Sealed: Copy {
+        fn bytes(s: &[Self], _: Token) -> &[u8];
+    }
 }
 
 /// A primitive array element: no padding, and every bit pattern a value.
@@ -18,9 +24,30 @@ pub trait Pod: Copy + sealed::Sealed {}
 
 macro_rules! pod {
     ($($t:ty),*) => {$(
-        impl sealed::Sealed for $t {}
+        impl sealed::Sealed for $t {
+            #[inline]
+            fn bytes(s: &[Self], _: sealed::Token) -> &[u8] {
+                bytemuck::cast_slice(s)
+            }
+        }
         impl Pod for $t {}
     )*};
+}
+
+/// `s` as the bytes it holds, in host order.
+pub fn pod_bytes<T: Pod>(s: &[T]) -> &[u8] {
+    T::bytes(s, sealed::Token(()))
+}
+
+/// Copies `src` into `dst` byte for byte, in host order, so wire bytes go
+/// into typed slots and typed values into byte slots; every byte of `dst`
+/// is written.
+///
+/// # Panics
+///
+/// If `src` and `dst` differ in byte length.
+pub fn copy_native<A: Pod, B: Pod>(src: &[A], dst: &mut [MaybeUninit<B>]) {
+    copy_same::<1, A, B>(src, dst);
 }
 
 pod!(u8, i8, u16, i16, u32, i32, u64, i64, f32, f64);
@@ -52,9 +79,14 @@ pub(crate) fn copy_be<const N: usize, A: Pod, B: Pod>(src: &[A], dst: &mut [Mayb
     if cfg!(target_endian = "little") {
         copy_byte_reversed::<N, A, B>(src, dst);
     } else {
-        let (src, dst) = byte_regions::<N, A, B>(src, dst);
-        dst.write_copy_of_slice(src);
+        copy_same::<N, A, B>(src, dst);
     }
+}
+
+/// `src` into `dst` byte for byte, checked as [`byte_regions`] checks.
+fn copy_same<const N: usize, A: Pod, B: Pod>(src: &[A], dst: &mut [MaybeUninit<B>]) {
+    let (src, dst) = byte_regions::<N, A, B>(src, dst);
+    dst.write_copy_of_slice(src);
 }
 
 /// `src` and `dst` as bytes, checked to be one whole number of `N`-byte
@@ -63,10 +95,7 @@ fn byte_regions<'s, 'd, const N: usize, A: Pod, B: Pod>(
     src: &'s [A],
     dst: &'d mut [MaybeUninit<B>],
 ) -> (&'s [u8], &'d mut [MaybeUninit<u8>]) {
-    // SAFETY: a `Pod` has no padding, so all its bytes are initialized.
-    let src = unsafe {
-        std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), std::mem::size_of_val(src))
-    };
+    let src = A::bytes(src, sealed::Token(()));
     // SAFETY: the bytes stay `MaybeUninit`, so nothing uninitialized is
     // read, and any bytes written make a valid `B`.
     let dst = unsafe {
@@ -77,7 +106,7 @@ fn byte_regions<'s, 'd, const N: usize, A: Pod, B: Pod>(
     };
     assert!(
         src.len() == dst.len() && src.len().is_multiple_of(N),
-        "copy_byte_reversed: {} bytes into {}, {N}-byte elements",
+        "byte copy: {} bytes into {}, {N}-byte elements",
         src.len(),
         dst.len()
     );
@@ -311,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "copy_byte_reversed")]
+    #[should_panic(expected = "byte copy: ")]
     fn unequal_lengths_panic() {
         copy_byte_reversed::<4, u8, u32>(&[0; 8], &mut [MaybeUninit::new(0); 1]);
     }

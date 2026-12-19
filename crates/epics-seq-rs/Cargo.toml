@@ -20,7 +20,7 @@ required-features = ["snc"]
 [features]
 default = ["runtime"]
 # C `src/seq` and `src/pv`, which generated programs run on.
-runtime = ["dep:epics-base-rs", "dep:parking_lot"]
+runtime = ["dep:epics-base-rs", "dep:parking_lot", "dep:bytemuck"]
 # C `src/snc` and the cpp before it, for build scripts: a build-dependency
 # with `default-features = false` does not compile epics-base-rs.
 snc = ["dep:chrono"]
@@ -30,6 +30,7 @@ epics-base-rs = { workspace = true, optional = true }
 # Also snc's StagedStderr: diagnostics reach stderr one write per message.
 epics-libcom-rs = { workspace = true }
 parking_lot = { version = "0.12", optional = true }
+bytemuck = { version = "1.25", optional = true }
 
 [build-dependencies]
 # Perl's localtime for snc's SEQ_RELEASE build date.

@@ -1539,7 +1539,7 @@ impl AsyncDbHandle {
     ) -> Option<crate::server::record::LinkType> {
         let db = self.db()?;
         let parsed = crate::server::record::parse_link_v2(link.as_ref());
-        let parsed = db.db_init_link_locality(parsed, crate::server::record::LinkFieldType::In);
+        let parsed = db.db_init_link_locality(parsed);
         Some(parsed.link_type())
     }
 
@@ -3780,7 +3780,7 @@ enum InpRead {
 /// severity bits (`devAiSoftCallback.c:113-115`), so it is read and notified
 /// as a local NPP DB link. `None` for a link that is neither DB nor CA.
 fn pn_link(inp: &crate::server::record::ParsedLink) -> Option<crate::server::record::ParsedLink> {
-    use crate::server::record::{DbLink, LinkProcessPolicy, ParsedLink};
+    use crate::server::record::{DbLink, LinkFieldType, LinkProcessPolicy, ParsedLink};
     let (pv, ms) = match inp {
         ParsedLink::Db(db) => (db.pvname().clone(), db.monitor_switch),
         ParsedLink::Ca(ca) => (ca.pv.clone(), ca.monitor_switch),
@@ -3790,6 +3790,7 @@ fn pn_link(inp: &crate::server::record::ParsedLink) -> Option<crate::server::rec
         &pv,
         LinkProcessPolicy::NoProcess,
         ms,
+        LinkFieldType::In,
     )))
 }
 

@@ -42,6 +42,7 @@ mod a_db_array_read_keeps_the_elements_before_a_failed_convert;
 mod a_db_file_that_will_not_open_is_not_found;
 mod a_db_link_with_a_refused_filter_is_a_ca_link;
 mod a_departed_db_link_answers_as_its_ca_link;
+mod a_departed_db_link_opens_as_its_fields_ca_link;
 mod a_device_object_row_is_not_a_soft_channel;
 mod a_device_read_prec_is_served_live;
 mod a_dollar_link_put_opens_its_cp_link;

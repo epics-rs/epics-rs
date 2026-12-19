@@ -5820,7 +5820,6 @@ impl PvDatabase {
     pub(crate) fn db_init_link_locality(
         &self,
         parsed: crate::server::record::ParsedLink,
-        ftype: crate::server::record::LinkFieldType,
     ) -> crate::server::record::ParsedLink {
         // "Parsed" must not be able to mean "serviceable". A link naming a
         // scheme whose [`LinkSet`](super::LinkSet) was never installed is
@@ -5840,7 +5839,7 @@ impl PvDatabase {
         // refused link). The diagnostic is printed once, by
         // `initialize_link_locality`; this classification is silent because
         // `record_link_fields` runs it on every call.
-        self.relink(&parsed, ftype).unwrap_or(parsed)
+        self.relink(&parsed).unwrap_or(parsed)
     }
 
     /// [`Self::db_init_link_locality`]'s rule, `None` when the link stays as
@@ -5850,7 +5849,6 @@ impl PvDatabase {
     pub(crate) fn relink(
         &self,
         parsed: &crate::server::record::ParsedLink,
-        ftype: crate::server::record::LinkFieldType,
     ) -> Option<crate::server::record::ParsedLink> {
         if let Some(scheme) = parsed.required_link_set_scheme()
             && self.inner.link_sets.load().get(scheme).is_none()
@@ -5860,22 +5858,8 @@ impl PvDatabase {
         let crate::server::record::ParsedLink::Db(db) = parsed else {
             return None;
         };
-        if !self.db_link_is_external(db) {
-            return None;
-        }
-        Some(crate::server::record::ParsedLink::Ca(
-            crate::server::record::CaLink {
-                // `DbLink::channel_name` is the same string C keeps in
-                // `pv_link.pvname` across the `dbChannelCreate` → `dbCaAddLink`
-                // fallthrough, so the DB target and the CA channel cannot drift.
-                fwd: crate::server::record::ca_forward_flag(ftype, db.pvname()),
-                open: crate::server::record::OpenLatch::ca(db.policy, ftype),
-                pv: db.pvname().clone(),
-                monitor_switch: db.monitor_switch,
-                policy: db.policy,
-                json: false,
-            },
-        ))
+        self.db_link_is_external(db)
+            .then(|| crate::server::record::ParsedLink::Ca(db.ca_view()))
     }
 
     /// Whether `db` is the CA link C's `dbInitLink` makes of a DB link whose
@@ -5909,7 +5893,7 @@ impl PvDatabase {
         parsed: &crate::server::record::ParsedLink,
         ftype: crate::server::record::LinkFieldType,
     ) -> Option<crate::server::record::ParsedLink> {
-        let next = self.relink(parsed, ftype);
+        let next = self.relink(parsed);
         if next.is_none() && ftype == crate::server::record::LinkFieldType::Fwd {
             self.bind_forward(parsed, ftype);
         }
@@ -5987,7 +5971,7 @@ impl PvDatabase {
             if !matches!(*link, ParsedLink::Db(_)) {
                 continue;
             }
-            let Some(next) = self.relink(&link, LinkFieldType::Fwd) else {
+            let Some(next) = self.relink(&link) else {
                 self.bind_forward(&link, LinkFieldType::Fwd);
                 continue;
             };
@@ -6081,7 +6065,7 @@ impl PvDatabase {
                 {
                     refusal.report();
                 }
-                let next = self.db_init_link_locality(parsed, ftype);
+                let next = self.db_init_link_locality(parsed);
                 if let ParsedLink::Ca(ca) = &next
                     && ftype == LinkFieldType::Fwd
                 {
@@ -6505,6 +6489,7 @@ mod out_link_put_fail_tests {
             "TGT.PINI",
             LinkProcessPolicy::ProcessPassive, // ` PP` token
             MonitorSwitch::NoMaximize,
+            crate::server::record::LinkFieldType::Out,
         );
         let src = OutLinkSrc {
             putf: false,
@@ -6550,6 +6535,7 @@ mod out_link_put_fail_tests {
             "ETGT",
             LinkProcessPolicy::ProcessPassive, // ` PP` token
             MonitorSwitch::NoMaximize,
+            crate::server::record::LinkFieldType::Out,
         );
         let src = OutLinkSrc {
             putf: false,
@@ -6649,6 +6635,7 @@ mod nonlocal_db_link_write_tests {
             "OTHER:PV",
             LinkProcessPolicy::NoProcess,
             MonitorSwitch::NoMaximize,
+            crate::server::record::LinkFieldType::Out,
         );
         let mut visited = crate::server::database::ProcStack::new();
         db.write_db_link_value(&link, EpicsValue::Double(42.0), out_src(), &mut visited);
@@ -6684,6 +6671,7 @@ mod nonlocal_db_link_write_tests {
             "TGT",
             LinkProcessPolicy::NoProcess,
             MonitorSwitch::NoMaximize,
+            crate::server::record::LinkFieldType::Out,
         );
         let mut visited = crate::server::database::ProcStack::new();
         db.write_db_link_value(&link, EpicsValue::Double(7.0), out_src(), &mut visited);

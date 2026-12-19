@@ -759,6 +759,7 @@ fn test_parse_link_v2() {
             "TEMP",
             LinkProcessPolicy::NoProcess,
             MonitorSwitch::NoMaximize,
+            epics_base_rs::server::record::LinkFieldType::In,
         ))
     );
 
@@ -768,6 +769,7 @@ fn test_parse_link_v2() {
             "TEMP.EGU",
             LinkProcessPolicy::NoProcess,
             MonitorSwitch::NoMaximize,
+            epics_base_rs::server::record::LinkFieldType::In,
         ))
     );
 
@@ -777,6 +779,7 @@ fn test_parse_link_v2() {
             "TEMP.EGU",
             LinkProcessPolicy::NoProcess,
             MonitorSwitch::NoMaximize,
+            epics_base_rs::server::record::LinkFieldType::In,
         ))
     );
 
@@ -788,6 +791,7 @@ fn test_parse_link_v2() {
             "TEMP.VAL",
             LinkProcessPolicy::ProcessPassive,
             MonitorSwitch::NoMaximize,
+            epics_base_rs::server::record::LinkFieldType::In,
         ))
     );
     assert_eq!(
@@ -796,6 +800,7 @@ fn test_parse_link_v2() {
             "TEMP.VAL",
             LinkProcessPolicy::NoProcess,
             MonitorSwitch::NoMaximize,
+            epics_base_rs::server::record::LinkFieldType::In,
         ))
     );
 

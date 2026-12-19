@@ -1943,10 +1943,12 @@ fn render_dbpr_link(
         return [b"LINK ", raw.as_bytes()].concat();
     }
     let ftype = crate::server::record::LinkFieldType::for_class(class);
-    let parsed = ctx.db().db_init_link_locality(
-        crate::server::record::parse_link_field(raw.as_bytes(), ftype),
-        ftype,
-    );
+    let parsed = ctx
+        .db()
+        .db_init_link_locality(crate::server::record::parse_link_field(
+            raw.as_bytes(),
+            ftype,
+        ));
     let link_type = parsed.link_type_after_init().c_name();
     [link_type.as_bytes(), b" ", rendered].concat()
 }

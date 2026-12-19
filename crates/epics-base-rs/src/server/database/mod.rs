@@ -2295,7 +2295,7 @@ impl PvDatabase {
                 .collect();
             (texts, stored)
         };
-        let (mut out, ftypes): (
+        let (mut out, stored): (
             Vec<(String, PvString, crate::server::record::ParsedLink)>,
             Vec<_>,
         ) = texts
@@ -2304,7 +2304,7 @@ impl PvDatabase {
             .filter(|((_, raw, _), _)| !raw.is_empty())
             .map(|((field, raw, ftype), stored)| {
                 let parsed = crate::server::record::parse_link_field(&raw, ftype);
-                ((field, raw, parsed), (ftype, stored))
+                ((field, raw, parsed), stored)
             })
             .filter(|((_, _, parsed), _)| {
                 !matches!(parsed, crate::server::record::ParsedLink::None)
@@ -2315,12 +2315,12 @@ impl PvDatabase {
         // guard: the locality query reads the database's record map, and
         // this is the only place that would otherwise hold an instance lock
         // across it.
-        for (entry, (ftype, stored)) in out.iter_mut().zip(ftypes) {
-            entry.2 = self.db_init_link_locality(
-                std::mem::replace(&mut entry.2, crate::server::record::ParsedLink::None),
-                ftype,
-            );
-            let held = stored.and_then(|link| self.held_view(link, ftype));
+        for (entry, stored) in out.iter_mut().zip(stored) {
+            entry.2 = self.db_init_link_locality(std::mem::replace(
+                &mut entry.2,
+                crate::server::record::ParsedLink::None,
+            ));
+            let held = stored.and_then(|link| self.held_view(link));
             // A held external link stays external, as C decides locality
             // once (`dbLink.c:96-100`); a removed one replaces only an
             // external view, since a removed local link keeps its parse here
@@ -2334,21 +2334,20 @@ impl PvDatabase {
         out
     }
 
-    /// `link`, stored in a field of `ftype`, as [`Self::record_link_fields`]
-    /// reports a held link: a CA or PVA link and a removed one as stored, a
-    /// DB link whose target is not here as the CA view it is serviced
-    /// through ([`Self::external_view`]); `None` for any other.
+    /// `link` as [`Self::record_link_fields`] reports a held link: a CA or
+    /// PVA link and a removed one as stored, a DB link whose target is not
+    /// here as the CA view it is serviced through ([`Self::external_view`]);
+    /// `None` for any other.
     fn held_view(
         &self,
         link: crate::server::record::ParsedLink,
-        ftype: crate::server::record::LinkFieldType,
     ) -> Option<crate::server::record::ParsedLink> {
         use crate::server::record::ParsedLink;
         let held = match &link {
             ParsedLink::Db(db) => {
                 return self
                     .external_view(&link)
-                    .map(|_| ParsedLink::Ca(db.ca_view(ftype)));
+                    .map(|_| ParsedLink::Ca(db.ca_view()));
             }
             ParsedLink::Removed(_) => true,
             other => other.external().is_some(),

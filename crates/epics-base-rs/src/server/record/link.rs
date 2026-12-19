@@ -1469,7 +1469,7 @@ pub enum MonitorSwitch {
 /// "record" of `src.[2]` and a "field" of `VAL`, which is what made the
 /// local lookup miss, `dbInitLink` locality rewrite the link as CA and the
 /// link never connect. Callers now have to say which meaning they want.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct DbLink {
     /// The record half of the modifier-stripped link text, as
     /// [`split_record_field`] divided it — NOT the addressed record: a name
@@ -1500,7 +1500,12 @@ pub struct DbLink {
     /// [`Self::pvname`], assembled once: a target that is not local is read
     /// through it every cycle.
     pvname: crate::types::RecordName,
-    /// The latch of the external open a target that is not local takes.
+    /// The link field's type, which [`Self::ca_view`] takes its `pvlOptFWD`
+    /// from (`dbLink.c:131-136`). Not part of the link's identity: the same
+    /// text in an `INP` and an `OUT` names one target.
+    ftype: LinkFieldType,
+    /// The latch of the external open a target that is not local takes,
+    /// with the field's `pvlOptInpNative` (`dbLink.c:125-126`).
     open: OpenLatch,
     /// C's `dbAddr` from `dbDbInitLink`: the local record and field this
     /// link resolved to, so a read does no name work. Not part of the link's
@@ -1736,9 +1741,27 @@ impl Clone for DbAddrCell {
     }
 }
 
-impl PartialEq for DbAddrCell {
-    fn eq(&self, _: &Self) -> bool {
-        true
+impl PartialEq for DbLink {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            record,
+            field,
+            policy,
+            monitor_switch,
+            channel,
+            target_is_val,
+            pvname,
+            ftype: _,
+            open: _,
+            addr: _,
+        } = self;
+        *record == other.record
+            && *field == other.field
+            && *policy == other.policy
+            && *monitor_switch == other.monitor_switch
+            && *channel == other.channel
+            && *target_is_val == other.target_is_val
+            && *pvname == other.pvname
     }
 }
 
@@ -1911,11 +1934,13 @@ impl DbLink {
     /// The only way to make a `DbLink`, so the split and the fallback have
     /// one implementation rather than one per construction site, and a
     /// `record`/`field` pair that the split could never have produced is
-    /// not constructible.
+    /// not constructible. `ftype` is the type of the field holding the link,
+    /// as `dbInitLink` is handed it.
     pub fn new(
         pvname: impl AsRef<[u8]>,
         policy: LinkProcessPolicy,
         monitor_switch: MonitorSwitch,
+        ftype: LinkFieldType,
     ) -> Self {
         let pvname = pvname.as_ref();
         let (record, field) = match split_record_field(pvname) {
@@ -1940,7 +1965,8 @@ impl DbLink {
             channel,
             target_is_val,
             pvname,
-            open: OpenLatch::default(),
+            ftype,
+            open: OpenLatch::ca(policy, ftype),
             addr: DbAddrCell::default(),
         }
     }
@@ -1970,12 +1996,12 @@ impl DbLink {
         }
     }
 
-    /// The CA link C's `dbInitLink` makes of this one in a field of `ftype`
-    /// when its target is not here (`dbLink.c:118-138`), over this link's
-    /// own latch, so it is the channel [`Self::external`] opened.
-    pub(crate) fn ca_view(&self, ftype: LinkFieldType) -> CaLink {
+    /// The CA link C's `dbInitLink` makes of this one when its target is
+    /// not here (`dbLink.c:118-138`), over this link's own latch, so it is
+    /// the channel [`Self::external`] opens.
+    pub(crate) fn ca_view(&self) -> CaLink {
         CaLink {
-            fwd: ca_forward_flag(ftype, &self.pvname),
+            fwd: ca_forward_flag(self.ftype, &self.pvname),
             open: self.open.clone(),
             pv: self.pvname.clone(),
             monitor_switch: self.monitor_switch,
@@ -4842,7 +4868,7 @@ fn parse_name_link(s: &[u8], ftype: LinkFieldType) -> ParsedLink {
     // `dbFindFieldPart`'s "absent field name" branch,
     // `dbStaticLib.c:1802-1811`, which resolves to `pvalFldDes`). Both live
     // in `DbLink::new`.
-    ParsedLink::db(DbLink::new(link_part, policy, ms))
+    ParsedLink::db(DbLink::new(link_part, policy, ms, ftype))
 }
 
 /// Split a link target into `(record, FIELD)`, mirroring C `dbNameToAddr`
@@ -5619,6 +5645,7 @@ mod json_link_tests {
                 "REC",
                 LinkProcessPolicy::NoProcess,
                 MonitorSwitch::NoMaximize,
+                LinkFieldType::In,
             ))
         );
         // "OTHER:PV CP CA" → CA is matched BEFORE CP, so it is pvlOptCA alone:
@@ -5645,6 +5672,7 @@ mod json_link_tests {
                 "REC",
                 LinkProcessPolicy::ProcessPassive,
                 MonitorSwitch::NoMaximize,
+                LinkFieldType::In,
             ))
         );
         // CPP is matched before PP, and CP only after CA.
@@ -5890,6 +5918,13 @@ mod json_link_tests {
             result,
             ParsedLink::None | ParsedLink::Db(_) | ParsedLink::Constant(_)
         ));
+    }
+
+    /// A DB link names its target whatever field holds it: the field's type
+    /// sets only the CA view's options (`dbLink.c:125-136`).
+    #[test]
+    fn a_db_link_equals_the_same_link_in_another_field() {
+        assert_eq!(parse_link_v2("X"), parse_output_link_v2("X"));
     }
 
     /// BUG 2 — a bare OUT link defaults to NPP (`NoProcess`). C

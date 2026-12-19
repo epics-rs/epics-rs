@@ -5442,6 +5442,7 @@ async fn test_link_to_digit_bearing_field_is_a_local_db_link() {
             "DIRECT.B0",
             LinkProcessPolicy::NoProcess,
             MonitorSwitch::Maximize,
+            epics_base_rs::server::record::LinkFieldType::In,
         ))
     );
     for (link, field) in [

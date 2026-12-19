@@ -9080,10 +9080,8 @@ ASG(NewGroup) {
         {
             return;
         }
-        // Deliberately a dead port: nothing is served here, so the
-        // configured connect timeout is what ends the search. Hold the
-        // guard for the whole test so a parallel `CaServer` cannot land on
-        // the number and resolve the search early.
+        // The parent holds the dead port with NO server bound: the search
+        // never resolves, so the configured connect timeout ends it.
         let db = Arc::new(PvDatabase::new());
         let env = dummy_env();
         let mgr = UpstreamManager::new(UpstreamManagerConfig {

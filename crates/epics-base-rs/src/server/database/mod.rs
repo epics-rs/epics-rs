@@ -5910,9 +5910,7 @@ mod tests {
     /// link. An `ai`'s `INP` is a `DBF_INLINK` field stored in
     /// `common.text.inp` — it is not a `DbFieldType::String` entry in
     /// `field_list()` — so the earlier `field_list()` scan filtered by
-    /// `String` silently dropped it. The pvalink install scan walks this
-    /// method, so a Passive `ai` carrying a CP/CPP pvalink `INP` never had
-    /// its monitor opened at iocInit. Enumerating the canonical
+    /// `String` silently dropped it. Enumerating the canonical
     /// `common.text.inp` storage fixes it; C `dbpvar`/`dbcar` likewise dump
     /// every link field including device-support INP/OUT.
     #[epics_macros_rs::epics_test]

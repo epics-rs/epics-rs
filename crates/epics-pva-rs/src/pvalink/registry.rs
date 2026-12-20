@@ -16,10 +16,10 @@ use std::time::Duration;
 use crate::client::PvaClient;
 use epics_base_rs::types::RecordName;
 use parking_lot::RwLock;
-use tokio::sync::Notify;
 
 use super::config::PvaLinkConfig;
-use super::link::{PvaLink, PvaLinkResult};
+use super::link::PvaLink;
+use epics_base_rs::runtime::task::Reactor;
 
 mod opener;
 pub(crate) use opener::ChannelOpener;
@@ -147,16 +147,6 @@ pub struct PvaLinkRegistry {
     /// or direction.
     client: PvaClient,
     map: RwLock<HashMap<RegistryKey, Arc<PvaLink>>>,
-    /// In-flight open dedup. The original
-    /// `get_or_open` used a textbook DCL — read-lock → open →
-    /// write-lock → DCL drop loser. Two concurrent first-callers
-    /// both reached `PvaLink::open` (which spawns a monitor task);
-    /// the loser's resources cleaned up via Drop, but two upstream
-    /// search/connect round-trips and two monitor-task spawns were
-    /// spent for one user-visible result.
-    /// This map carries an `Arc<Notify>` per in-flight open; the
-    /// second caller awaits and then reads the cached entry.
-    pending: RwLock<HashMap<RegistryKey, Arc<Notify>>>,
     /// pvxs `pvaLinkChannel::links` of each channel, in attach order.
     /// [`Self::attach_link`] adds, [`Self::detach_link`] removes.
     channel_links: RwLock<HashMap<RegistryKey, Vec<ChannelLink>>>,
@@ -190,7 +180,6 @@ impl PvaLinkRegistry {
         Self {
             client,
             map: RwLock::new(HashMap::new()),
-            pending: RwLock::new(HashMap::new()),
             channel_links: RwLock::new(HashMap::new()),
         }
     }
@@ -267,129 +256,49 @@ impl PvaLinkRegistry {
         self.map.read().get(&key as &dyn KeyView).cloned()
     }
 
-    /// Get an existing link or open a new one; private so every open goes
-    /// through [`ChannelOpener::open`]'s `local` gate. Concurrent calls
-    /// for the same key share one [`PvaLink::open`] invocation;
-    /// the second caller awaits via `pending` and reads the
-    /// winner's cached entry.
-    async fn get_or_open(&self, config: PvaLinkConfig) -> PvaLinkResult<Arc<PvaLink>> {
+    /// Get an existing link or start a new one; private so every open goes
+    /// through [`ChannelOpener::open`]'s `local` gate. Synchronous, as pvxs
+    /// `pvaOpenLink` creates the channel under `linkGlobal->lock`
+    /// (`pvxs/ioc/pvalink_lset.cpp:100-128`): two first callers start one.
+    fn get_or_start(&self, config: PvaLinkConfig, reactor: &Reactor) -> Arc<PvaLink> {
         let key = key_of(&config);
-
-        // Fast path: already cached.
         if let Some(existing) = self.map.read().get(&key).cloned() {
-            return Ok(existing);
+            return existing;
         }
+        self.map
+            .write()
+            .entry(key)
+            .or_insert_with(|| {
+                Arc::new(PvaLink::start(config, self.client.clone(), reactor.clone()))
+            })
+            .clone()
+    }
 
-        // In-flight dedup. Either we claim the slot and open, or we
-        // grab a Notify and await another task's completion.
-        //
-        // re-check the cache UNDER the `pending.write()`
-        // lock. The fast path (line 56-58) reads `self.map` without
-        // any synchronization vs. the winner's publish-then-clear
-        // sequence: a late caller could see a fast-path miss, then
-        // by the time it reaches `pending.write()` the winner has
-        // already published to the map AND removed the pending slot.
-        // Without this re-check the late caller would find pending
-        // empty, claim the slot itself, and run `PvaLink::open` a
-        // second time — defeating the singleflight invariant. The
-        // map read is held inside the same critical section as the
-        // pending lookup, so the only path that can publish to the
-        // map between the two checks (winner publish at line ~155
-        // BEFORE clearing pending) is now observable.
-        let (claim, notify) = {
-            let mut pending = self.pending.write();
-            if let Some(existing) = self.map.read().get(&key).cloned() {
-                return Ok(existing);
-            }
-            if let Some(existing) = pending.get(&key).cloned() {
-                (false, existing)
-            } else {
-                let n = Arc::new(Notify::new());
-                pending.insert(key.clone(), n.clone());
-                (true, n)
-            }
-        };
-
-        if !claim {
-            // Loser path: wait for the winner to finish, then read
-            // the cached entry.
-            //
-            // must register as a waiter BEFORE re-checking
-            // the map. Tokio `Notify::notify_waiters()` does not
-            // buffer permits, so the winner's guard drop can wake
-            // every currently-registered waiter and then leave a
-            // late `.notified().await` first-poll permanently
-            // pending. The fix mirrors the
-            // `enable()`-then-recheck-then-await pattern in
-            // `epics-pva-rs/src/server_native/tcp.rs` (and the
-            // tokio Notify docs): pin the future, call
-            // `enable()` to register the waker synchronously, then
-            // re-read the map. A wake that fires between the pin
-            // and the await is now safely observed.
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if let Some(existing) = self.map.read().get(&key).cloned() {
-                return Ok(existing);
-            }
-            // Winner may have already finished + cleared the
-            // pending slot; in that case the map should hold the
-            // entry (just re-checked above). If we get here the
-            // winner errored and the entry is absent — recurse.
-            if !self.pending.read().contains_key(&key) {
-                return Box::pin(self.get_or_open(config)).await;
-            }
-            notified.await;
-            if let Some(existing) = self.map.read().get(&key).cloned() {
-                return Ok(existing);
-            }
-            // Winner errored — recurse so this caller now becomes
-            // the claimant.
-            return Box::pin(self.get_or_open(config)).await;
-        }
-
-        // Winner path: run the open with a drop-guard that always
-        // clears the pending slot and wakes waiters — even on
-        // panic / cancellation / error.
-        struct CompletionGuard<'a> {
-            owner: &'a PvaLinkRegistry,
-            key: RegistryKey,
-            notify: Arc<Notify>,
-            armed: bool,
-        }
-        impl<'a> CompletionGuard<'a> {
-            fn disarm(&mut self) {
-                self.armed = false;
-            }
-        }
-        impl<'a> Drop for CompletionGuard<'a> {
-            fn drop(&mut self) {
-                self.owner.pending.write().remove(&self.key);
-                self.notify.notify_waiters();
-                let _ = self.armed; // suppress unused warning
-            }
-        }
-        let mut guard = CompletionGuard {
-            owner: self,
-            key: key.clone(),
-            notify,
-            armed: true,
-        };
-
-        let result = PvaLink::open(config, self.client.clone()).await;
-        let link = Arc::new(result?);
-        // Publish to the cache before releasing the pending slot so
-        // waiters that wake up see the cached entry immediately.
-        self.map.write().insert(key.clone(), link.clone());
-        guard.disarm();
-        // Manually run cleanup now (guard's Drop also clears, but
-        // we want it deterministic on the success path).
-        Ok(link)
+    /// [`Self::attach_link`] and the channel the link joins, started if it
+    /// is not open: pvxs `pvaOpenLink` (`pvxs/ioc/pvalink_lset.cpp:100-139`).
+    /// Under the lock [`Self::detach_link`] closes the channel with, so the
+    /// channel lives exactly while a link is attached to it.
+    fn attach_started(
+        &self,
+        config: &Arc<PvaLinkConfig>,
+        record: &RecordName,
+        field: &str,
+        reactor: &Reactor,
+    ) -> Arc<PvaLink> {
+        let mut channels = self.channel_links.write();
+        channels
+            .entry(key_of(config))
+            .or_default()
+            .push(ChannelLink {
+                record: record.clone(),
+                field: field.into(),
+                config: config.clone(),
+            });
+        self.get_or_start((**config).clone(), reactor)
     }
 
     pub fn close_all(&self) {
         self.map.write().clear();
-        self.pending.write().clear();
         self.channel_links.write().clear();
     }
 
@@ -641,8 +550,8 @@ mod tests {
             ..PvaLinkConfig::defaults_for("MR_R14:PV", LinkDirection::Out)
         };
 
-        let link_a = reg.get_or_open(cfg_a).await.expect("open OUT link A");
-        let link_b = reg.get_or_open(cfg_b).await.expect("open OUT link B");
+        let link_a = reg.get_or_start(cfg_a, &crate::test_reactor());
+        let link_b = reg.get_or_start(cfg_b, &crate::test_reactor());
 
         assert!(
             Arc::ptr_eq(&link_a, &link_b),
@@ -657,7 +566,7 @@ mod tests {
         // An input link with the same pvRequest is the same channel too
         // (`pvxs/ioc/pvalink_lset.cpp:99-131` keys no direction).
         let cfg_inp = PvaLinkConfig::defaults_for("MR_R14:PV", LinkDirection::Inp);
-        let link_inp = reg.get_or_open(cfg_inp).await.expect("open INP link");
+        let link_inp = reg.get_or_start(cfg_inp, &crate::test_reactor());
         assert!(Arc::ptr_eq(&link_a, &link_inp));
         assert_eq!(reg.len(), 1);
         // A differing `pipeline` / `queue_size` IS a distinct channel
@@ -667,7 +576,7 @@ mod tests {
             pipeline: true,
             ..PvaLinkConfig::defaults_for("MR_R14:PV", LinkDirection::Out)
         };
-        let link_pipe = reg.get_or_open(cfg_pipe).await.expect("open piped owner");
+        let link_pipe = reg.get_or_start(cfg_pipe, &crate::test_reactor());
         assert!(
             !Arc::ptr_eq(&link_a, &link_pipe),
             "a different pvRequest (pipeline) is a different channel owner"
@@ -738,8 +647,8 @@ mod tests {
             ..PvaLinkConfig::defaults_for("STAGE0:SHARED:PV", LinkDirection::Inp)
         };
 
-        let link_q1 = reg.get_or_open(cfg_q1).await.expect("open the Q=1 link");
-        let link_q8 = reg.get_or_open(cfg_q8).await.expect("open the Q=8 link");
+        let link_q1 = reg.get_or_start(cfg_q1, &crate::test_reactor());
+        let link_q8 = reg.get_or_start(cfg_q8, &crate::test_reactor());
 
         assert!(
             !Arc::ptr_eq(&link_q1, &link_q8),

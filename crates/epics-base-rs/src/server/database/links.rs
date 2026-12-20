@@ -6184,9 +6184,8 @@ impl PvDatabase {
     ) -> Vec<(RecordName, String, CpEdge)> {
         let mut out = Vec::new();
         for holder in holders {
-            // Enumerated through the single shared owner (`record_link_fields`)
-            // so this and the pvalink install scan never diverge on which
-            // fields count as links. A CP/CPP link is `Ca` whatever its
+            // Enumerated through the single shared owner
+            // (`record_link_fields`). A CP/CPP link is `Ca` whatever its
             // target (`dbLink.c:118-127`).
             for (field, _raw, parsed) in self.record_link_fields(&holder) {
                 if let Some(edge) = Self::classify_cp_link(parsed) {

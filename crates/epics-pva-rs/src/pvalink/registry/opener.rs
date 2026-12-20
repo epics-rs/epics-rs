@@ -1,24 +1,28 @@
 //! [`ChannelOpener`], a child of the registry module so it alone reaches
-//! [`PvaLinkRegistry::get_or_open`].
+//! [`PvaLinkRegistry::get_or_start`].
 
 use std::sync::Arc;
 
+use epics_base_rs::runtime::task::Reactor;
 use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::types::RecordName;
 
 use super::PvaLinkRegistry;
 use crate::pvalink::config::{PvaLinkConfig, PvaLinkParseError};
 use crate::pvalink::link::{PvaLink, PvaLinkError, PvaLinkResult};
 
-/// The one place a channel is opened — [`PvaLinkRegistry::get_or_open`] is
+/// The one place a channel is opened — [`PvaLinkRegistry::get_or_start`] is
 /// private to the registry and this child module: pvxs `pvaOpenLink`'s
 /// `local` gate (`pvxs/ioc/pvalink_lset.cpp:70-76`) runs before every
-/// `registry.get_or_open`, so a `local:true` link this IOC cannot serve
+/// `registry.get_or_start`, so a `local:true` link this IOC cannot serve
 /// never opens or reuses a channel, whichever path asks. Clones share
 /// the resolver's registry and database handles.
 #[derive(Clone)]
 pub(crate) struct ChannelOpener {
     pub(crate) registry: Arc<PvaLinkRegistry>,
     pub(crate) db: Arc<parking_lot::RwLock<Option<PvDatabase>>>,
+    /// Runs each channel it starts.
+    pub(crate) reactor: Reactor,
 }
 
 impl ChannelOpener {
@@ -27,11 +31,39 @@ impl ChannelOpener {
     /// channel (`pvxs/ioc/pvalink_lset.cpp:97-98`), so the link reads as
     /// unconnected.
     pub(crate) async fn open(&self, cfg: &PvaLinkConfig) -> PvaLinkResult<Arc<PvaLink>> {
+        self.admit(cfg)?;
+        Ok(self.registry.get_or_start(cfg.clone(), &self.reactor))
+    }
+
+    /// The channel `cfg` names, after the `local` gate, if a link is
+    /// attached to it; opens none, so a put, a forward or a read through a
+    /// link removed meanwhile leaves no channel behind
+    /// ([`PvaLinkRegistry::detach_link`]).
+    pub(crate) fn attached(&self, cfg: &PvaLinkConfig) -> PvaLinkResult<Option<Arc<PvaLink>>> {
+        self.admit(cfg)?;
+        Ok(self.registry.try_get(cfg))
+    }
+
+    /// `record.field`'s link joins the channel `cfg` names, which [`Self::open`]
+    /// starts if it is not open, synchronously: a caller under a put's hold
+    /// leaves no open for later that could outlive the link's removal.
+    pub(crate) fn attach(
+        &self,
+        cfg: &Arc<PvaLinkConfig>,
+        record: &RecordName,
+        field: &str,
+    ) -> PvaLinkResult<Arc<PvaLink>> {
+        self.admit(cfg)?;
+        Ok(self
+            .registry
+            .attach_started(cfg, record, field, &self.reactor))
+    }
+
+    fn admit(&self, cfg: &PvaLinkConfig) -> PvaLinkResult<()> {
         if cfg.pv_name.is_empty() {
             return Err(PvaLinkParseError::EmptyPv.into());
         }
-        self.check_local_admission(cfg)?;
-        self.registry.get_or_open(cfg.clone()).await
+        self.check_local_admission(cfg)
     }
 
     /// The `local`-admission gate [`Self::open`] applies; callers that

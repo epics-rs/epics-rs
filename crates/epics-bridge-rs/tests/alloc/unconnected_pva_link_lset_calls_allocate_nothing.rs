@@ -84,7 +84,7 @@ fn unconnected_pva_link_lset_calls_allocate_nothing() {
                 ] {
                     let open = OpenLatch::default();
                     let link = LinkRef::new(name.as_bytes(), &open);
-                    resolver.connect_link(link, None).await;
+                    let _ = resolver.open(name).await;
                     let forward = resolver.forward_handle(link);
                     let n = allocs(|| unconnected_calls(&resolver, link, &*forward));
                     assert_eq!(n, 0, "{name}");

@@ -40,12 +40,10 @@ async fn pvalink_installs_at_iocinit_seam() {
     }
 
     // A Passive `calc` holder whose INPA is a CP pvalink in the canonical
-    // pvxs JSON longhand. The install scan walks `record_link_fields`,
-    // which surfaces every link-bearing field — the record-specific
-    // INPA–INPU used here as well as a device-support `ai`'s/`ao`'s
-    // `common.text.inp`/`common.text.out`. `proc: 'CP'` keeps it a `PvaJson` link,
-    // which the install scan always pre-opens (no bare-PV early-out) — so
-    // its monitor identity is in the registry when iocInit returns. PINI=NO / SCAN=Passive so the record never self-processes.
+    // pvxs JSON longhand. iocInit's link pass opens every link-bearing
+    // field — the record-specific INPA–INPU used here as well as a
+    // device-support `ai`'s/`ao`'s INP/OUT. `proc: 'CP'` keeps it a `PvaJson`
+    // link, so its monitor identity is in the registry when iocInit returns. PINI=NO / SCAN=Passive so the record never self-processes.
     let dir = tempfile::tempdir().expect("temp dir");
     let db_path = dir.path().join("seam.db");
     std::fs::write(

@@ -4187,19 +4187,20 @@ impl PvDatabase {
     }
 
     /// C `dbDbInitLink`'s `dbChannelCreate` succeeding (`dbDbLink.c:94`): a
-    /// local record that names the link's field, or a simple PV that serves
-    /// its name, the full `REC.FLD` one shadowing included. Otherwise
-    /// `dbInitLink` falls through to CA (`dbLink.c:128`), `SRC.desc` and
-    /// `SRC.NOSUCH` alike. Registry facts only, as the holder may be held
-    /// while this is asked.
+    /// local record that names the link's field, with the `$` modifier one
+    /// that takes it, or a simple PV that serves its name, the full
+    /// `REC.FLD` one shadowing included. Otherwise `dbInitLink` falls through
+    /// to CA (`dbLink.c:128`), `SRC.desc`, `SRC.NOSUCH` and `SRC.VAL$` of a
+    /// double alike. Registry facts only, as the holder may be held while
+    /// this is asked.
     pub(crate) fn has_db_link_target(&self, db: &crate::server::record::DbLink) -> bool {
         let target = db.target();
         let record = target.record.as_bytes();
         self.simple_pv_named(record)
             || self.simple_pv_named(&links::local_name(record, &target.field))
-            || self
-                .record_or_alias(record)
-                .is_some_and(|rec| self.names_field(&rec, db.field_as_written()))
+            || self.record_or_alias(record).is_some_and(|rec| {
+                self.channel_field_found(&rec, db.field_as_written(), db.target().string_view)
+            })
     }
 
     /// `dbChannelCreate`'s field half for `rec`: `pvNameLookup` finds `field`

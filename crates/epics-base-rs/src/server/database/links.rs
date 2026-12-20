@@ -2582,14 +2582,22 @@ impl PvDatabase {
         &self,
         link: &'a crate::server::record::ParsedLink,
     ) -> Option<crate::server::record::ExternalRef<'a>> {
+        self.serviced_external(link)
+            .filter(|external| !external.open.is_removed())
+    }
+
+    /// [`Self::external_view`], its lset gone or not.
+    fn serviced_external<'a>(
+        &self,
+        link: &'a crate::server::record::ParsedLink,
+    ) -> Option<crate::server::record::ExternalRef<'a>> {
         use crate::server::record::{DbLinkAnswer, ParsedLink};
-        let external = match link {
+        match link {
             ParsedLink::Db(db) => {
                 matches!(self.db_link_answer(db), DbLinkAnswer::External).then(|| db.external())
             }
             other => other.external(),
-        };
-        external.filter(|external| !external.open.is_removed())
+        }
     }
 
     /// Each [`Self::external_view`] of `link` and, for a calc link, of each
@@ -2621,23 +2629,66 @@ impl PvDatabase {
             || self.external_view(link).is_some()
     }
 
-    /// C `dbIsLinkConnected`: only an external link can be down, and its
-    /// lset says whether it is; a calc link is down while a volatile child is
-    /// (`lnkCalc_isConn`, `lnkCalc.c:495-519`).
+    /// C `dbIsLinkConnected` (`dbLink.c:266-285`): a link with no lset is
+    /// down, a removed or hardware one or an external one its lset refused;
+    /// an external link's lset says whether it is; a calc link is down while
+    /// a volatile child is (`lnkCalc_isConn`, `lnkCalc.c:495-519`).
     pub(crate) fn link_connected(&self, link: &crate::server::record::ParsedLink) -> bool {
         if let crate::server::record::ParsedLink::Calc(calc) = link {
             return calc
                 .children()
                 .all(|(_, child)| !self.link_is_volatile(child) || self.link_connected(child));
         }
-        let Some(external) = self.external_view(link) else {
-            return true;
+        let Some(external) = self.serviced_external(link) else {
+            return !crate::server::recgbl::simm::has_no_lset(link);
         };
+        if external.open.is_removed() {
+            return false;
+        }
         let (target, lref) = Self::external_link_ref(external);
         super::link_put_queue::find_lset(&self.inner, target, |lset| {
             lset.is_connected(lref).then_some(())
         })
         .is_some()
+    }
+
+    /// C `dbGetLinkDBFtype(plink) >= 0` (`dbLink.c:286-293`), the test
+    /// `dbGetLinkLS` and `dbPutLinkLS` make before they touch the link
+    /// (`dbLink.c:497-536`): a constant's lset has no `getDBFtype`, a calc
+    /// link is always `DBF_DOUBLE` (`lnkCalc.c:521-524`) and a state link
+    /// `DBF_SHORT`, a local DB link its channel's, and an external link's
+    /// lset answers only while it is connected.
+    pub(crate) fn link_has_dbf_type(&self, link: &crate::server::record::ParsedLink) -> bool {
+        use crate::server::record::{DbLinkAnswer, ParsedLink};
+        match link {
+            ParsedLink::Calc(_) | ParsedLink::State(_) => true,
+            ParsedLink::Db(db) => match self.db_link_answer(db) {
+                DbLinkAnswer::Local(_) | DbLinkAnswer::Shadowed { .. } => true,
+                // Read by name ([`Self::read_db_target_by_name`]): typed
+                // whenever that name serves a channel.
+                DbLinkAnswer::Absent { .. } => {
+                    let target = db.target();
+                    match self.link_target(target.record.as_bytes()) {
+                        LinkTarget::Local(_) => matches!(
+                            self.db_link_answer(db),
+                            DbLinkAnswer::Local(_) | DbLinkAnswer::Shadowed { .. }
+                        ),
+                        LinkTarget::LocalNotRecord => self
+                            .simple_pv_bytes(&local_name(&target.record, &target.field))
+                            .is_some(),
+                        LinkTarget::External => false,
+                    }
+                }
+                DbLinkAnswer::External => self.external_link_dbf_type(link).is_some(),
+            },
+            ParsedLink::Ca(_) | ParsedLink::Pva(_) | ParsedLink::PvaJson(_) => {
+                self.external_link_dbf_type(link).is_some()
+            }
+            ParsedLink::None
+            | ParsedLink::Constant(_)
+            | ParsedLink::Hw(_)
+            | ParsedLink::Removed(_) => false,
+        }
     }
 
     /// C `dbCaGetLinkDBFtype` (`dbCa.c:666-675`) of an external link: the
@@ -6502,6 +6553,79 @@ mod out_link_put_fail_tests {
         );
     }
 
+    /// C `dbDbGetDBFtype` (`dbDbLink.c:151-155`) answers for every DB link
+    /// with a channel, so `dbPutLinkLS` returns its status
+    /// (`dbLink.c:525-538`): a simple PV the link names by its bare name is
+    /// such a channel, and a name nothing serves is a CA link, down.
+    #[epics_macros_rs::epics_test]
+    async fn a_db_link_to_a_simple_pv_by_its_bare_name_has_a_dbf_type() {
+        let (db, _) = crate::server::ioc_builder::IocBuilder::new()
+            .pv("SP", EpicsValue::Double(1.0))
+            .db_string(
+                r#"record(lso, "R") {field(OUT, "SP")}
+                record(lso, "N") {field(OUT, "NOSUCH")}"#,
+                &std::collections::HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let typed = |rec: &str| {
+            let rec = db.get_record(rec).unwrap();
+            db.link_has_dbf_type(&rec.read().parsed_out)
+        };
+        assert!(typed("R"));
+        assert!(!typed("N"));
+    }
+
+    /// A DB link to a field of a record here that `dbChannelCreate` refuses
+    /// has no `dbDb_lset`: `dbInitLink` makes it a CA link
+    /// (`dbChannel.c:486-503`, `dbLink.c:118-128`), and one the link pass
+    /// never saw has no type either. A `$` a field takes stays local.
+    #[epics_macros_rs::epics_test]
+    async fn a_db_link_to_a_field_dbchannelcreate_refuses_is_not_local() {
+        use crate::server::record::ParsedLink;
+        let (db, _) = crate::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                r#"record(ai, "A") {}
+                record(lso, "F") {field(OUT, "A.VAL$")}
+                record(lso, "S") {field(OUT, "A.DESC$")}"#,
+                &std::collections::HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let out = |db: &PvDatabase, rec: &str| {
+            let rec = db.get_record(rec).unwrap();
+            let out = rec.read().parsed_out.shared().clone();
+            (
+                matches!(*out, ParsedLink::Ca(_)),
+                db.link_has_dbf_type(&out),
+            )
+        };
+        assert_eq!(out(&db, "F"), (true, false));
+        assert_eq!(out(&db, "S"), (false, true));
+
+        let unlinked = PvDatabase::new();
+        unlinked
+            .add_record(
+                "A",
+                Box::new(crate::server::records::ai::AiRecord::new(0.0)),
+            )
+            .await
+            .unwrap();
+        unlinked
+            .add_record(
+                "F",
+                Box::new(crate::server::records::lso::LsoRecord::default()),
+            )
+            .await
+            .unwrap();
+        unlinked.put_pv_static("F.OUT", "A.VAL$").await.unwrap();
+        assert_eq!(out(&unlinked, "F"), (false, false));
+    }
+
     /// R6-7 — an empty array into a scalar field is NOT a failed write. C
     /// `dbPut` (`dbAccess.c:1370-1372`) writes nothing, raises
     /// `LINK_ALARM`/`INVALID_ALARM` on the destination and returns 0, so
@@ -8647,6 +8771,27 @@ mod a_dropped_link_takes_no_late_open {
         assert_eq!(rec.read().common.text.inp().as_bytes(), br#"{pva:"Y"}"#);
     }
 
+    /// `dbPutLinkLS` returns 0 for a link with no `dbGetLinkDBFtype`, a CA
+    /// link that is down. A calc link is `DBF_DOUBLE` whatever its children,
+    /// so the failed put of its down `out` child is the record's status.
+    #[epics_macros_rs::epics_test]
+    async fn a_long_string_put_keeps_the_failure_of_a_typed_link() {
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                r#"record(lso, "C") {field(OUT, {calc:{expr:"A", out:{ca:"NOPE"}}})}
+                   record(lso, "N") {field(OUT, "NOPE")}"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        crate::server::ioc_app::init_links(&db).await;
+        assert!(db.process_record("C").await.is_err());
+        assert!(db.process_record("N").await.is_ok());
+    }
+
     /// A `.TIME` TSEL to a simple PV that spells it is a DB link with no
     /// record to take a stamp from, so no CA lset is asked; one to a name
     /// nothing here serves is a CA link, stamped by its lset.
@@ -8722,6 +8867,38 @@ mod a_dropped_link_takes_no_late_open {
         assert_eq!(status("C.INBV"), 0.0, "Ext PV NC");
         let _ = db.process_record("C").await;
         assert_eq!(status("C.A"), 4.5);
+    }
+
+    /// C `dbIsLinkConnected` is FALSE for a link with no lset
+    /// (`dbLink.c:270-271`): a removed one, a hardware one, and an external
+    /// one its lset refused. A constant and a local DB link have an lset
+    /// that is not volatile, so they are connected.
+    #[epics_macros_rs::epics_test]
+    async fn a_link_with_no_lset_reads_disconnected() {
+        use crate::server::record::{LinkFieldType, parse_link_field};
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .db_string(r#"record(ai, "T") {}"#, &HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        let refused = parse_link_field(r#"{pva:"X"}"#, LinkFieldType::In);
+        refused.external().unwrap().open.remove();
+        let link = |text| parse_link_field(text, LinkFieldType::In);
+        let cases = [
+            (
+                ParsedLink::Removed(crate::server::record::DbLinkType::PvLink),
+                false,
+            ),
+            (link("@instio parm"), false),
+            (refused, false),
+            (link("1.5"), true),
+            (link("T"), true),
+        ];
+        for (link, connected) in cases {
+            assert_eq!(db.link_connected(&link), connected, "{link:?}");
+        }
     }
 
     /// A calc link's CA child is opened with the link, at iocInit and at the
@@ -8856,7 +9033,7 @@ mod a_dropped_link_takes_no_late_open {
 /// its text, then iocShutdown and the passes that may run after it. After
 /// every step an lset holds a link only while a record holds it opened,
 /// `R.INP` is external exactly when a reference model says, and it is
-/// reported from its text; after shutdown nothing is held.
+/// reported from its text; after shutdown nothing is held or connected.
 #[cfg(test)]
 mod an_lset_holds_only_live_links {
     use std::collections::{HashMap, HashSet};
@@ -9239,6 +9416,12 @@ mod an_lset_holds_only_live_links {
         }
         each_channel_held_or_removed_once(&held_latches(&db), &net)
             .map_err(|e| format!("after iocShutdown: {e}"))?;
+        if let Some(stored) = stored_inp(&db)
+            && matches!(*stored, ParsedLink::Removed(_))
+            && db.link_connected(&stored)
+        {
+            return Err("after iocShutdown: the removed R.INP reads connected".into());
+        }
         Ok(())
     }
 

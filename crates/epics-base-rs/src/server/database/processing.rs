@@ -2227,8 +2227,9 @@ mod cycle_status {
         dol: DbResult,
         /// The soft dset's INP or OUT link.
         soft: DbResult,
-        /// That link is an external one that is not connected.
-        soft_unconnected: bool,
+        /// That link has no `dbGetLinkDBFtype`, for which `dbGetLinkLS` and
+        /// `dbPutLinkLS` return 0 (`dbLink.c:497-536`).
+        soft_untyped: bool,
         /// `readValue`/`writeValue`'s own: the device read or write, SIOL, SIMM.
         io: DbResult,
         /// IVOA "Don't drive outputs" skipped `writeValue`. Only read with a
@@ -2255,7 +2256,7 @@ mod cycle_status {
             self.0.get_or_insert(Failed {
                 dol: Ok(()),
                 soft: Ok(()),
-                soft_unconnected: false,
+                soft_untyped: false,
                 io: Ok(()),
                 write_skipped: false,
                 record: Ok(()),
@@ -2283,10 +2284,10 @@ mod cycle_status {
             }
         }
 
-        pub(super) fn soft_failed(&mut self, e: DbStatus, unconnected: bool) {
+        pub(super) fn soft_failed(&mut self, e: DbStatus, untyped: bool) {
             let failed = self.failed();
             keep(&mut failed.soft, e);
-            failed.soft_unconnected = unconnected;
+            failed.soft_untyped = untyped;
         }
 
         /// IVOA "Don't drive outputs" vetoed `writeValue`.
@@ -2322,7 +2323,7 @@ mod cycle_status {
                 None => ask(&guard.rec.read()),
             };
             let soft = match dtyp {
-                Some(d) if rule.soft.returns(d) && !(rule.ls && self.soft_unconnected) => self.soft,
+                Some(d) if rule.soft.returns(d) && !(rule.ls && self.soft_untyped) => self.soft,
                 _ => Ok(()),
             };
             let io = if rule.io { self.io.and(soft) } else { Ok(()) };
@@ -7897,8 +7898,10 @@ impl PvDatabase {
                     // see its own stale buffer and called itself defined.
                     instance.record.soft_input_read_failed();
                     read_produced_no_value = true;
-                    cycle_status
-                        .soft_failed(DbStatus::FAILED, !self.link_connected(&instance.parsed_inp));
+                    cycle_status.soft_failed(
+                        DbStatus::FAILED,
+                        !self.link_has_dbf_type(&instance.parsed_inp),
+                    );
                 }
 
                 // Apply multi-input values (INPA..INPL -> A..L).
@@ -9283,10 +9286,11 @@ impl PvDatabase {
                             }
                             Ok(None) => {}
                             Err(e) => cycle_status
-                                .soft_failed(e, !self.link_connected(&rec.read().parsed_out)),
+                                .soft_failed(e, !self.link_has_dbf_type(&rec.read().parsed_out)),
                         }
                     } else if let Err(e) = self.write_out(rec, out, out_val, src, visited) {
-                        cycle_status.soft_failed(e, !self.link_connected(&rec.read().parsed_out));
+                        cycle_status
+                            .soft_failed(e, !self.link_has_dbf_type(&rec.read().parsed_out));
                     }
                 }
                 match self.output_rest(
@@ -9628,7 +9632,7 @@ impl PvDatabase {
             super::links::set_out_link_alarm(rec, "OUT");
             status.soft_failed(
                 DbStatus::of_error(e),
-                !self.link_connected(&rec.read().parsed_out),
+                !self.link_has_dbf_type(&rec.read().parsed_out),
             );
         }
         let plan = rec.process_plan();

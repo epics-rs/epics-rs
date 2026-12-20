@@ -337,7 +337,7 @@ fn is_closed(fd: RawFd) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::readiness::tests::SocketId;
+    use crate::runtime::readiness::tests::{SocketId, wait_readable};
 
     #[test]
     fn fd_set_addresses_the_whole_capacity() {
@@ -368,6 +368,7 @@ mod tests {
         let backend = SelectBackend::new("test").expect("backend");
         let (mut client, server) = pair();
         client.write_all(b"x").expect("peer write");
+        wait_readable(server.as_raw_fd());
         let past = arm(FD_CAPACITY as RawFd + 1, Interest::Read);
         let (mut ready, mut refused) = (Vec::new(), Vec::new());
         backend
@@ -536,6 +537,7 @@ mod tests {
 
         drop(server);
         live_client.write_all(b"x").expect("peer write");
+        wait_readable(live.as_raw_fd());
         ready.clear();
         let mut refused = Vec::new();
         backend

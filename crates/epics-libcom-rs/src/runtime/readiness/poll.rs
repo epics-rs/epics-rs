@@ -189,6 +189,7 @@ mod tests {
         let mut client = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
         let (server, _) = listener.accept().expect("accept");
         client.write_all(b"x").expect("peer write");
+        crate::runtime::readiness::tests::wait_readable(server.as_raw_fd());
         (server, client)
     }
 

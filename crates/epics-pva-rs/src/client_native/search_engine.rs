@@ -4074,12 +4074,8 @@ mod tests {
     /// `maybe_poke_declines_within_holdoff_window` and
     /// `maybe_poke_declines_while_revolution_active` pin them — so the test
     /// is what has to stop sharing the port with the rest of the world.
-    fn quiet_beacon_port() -> u16 {
-        std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
-            .expect("a free UDP port")
-            .local_addr()
-            .expect("a bound socket has an address")
-            .port()
+    fn quiet_beacon_port() -> named_port::HeldPort {
+        named_port::HeldPort::udp()
     }
 
     /// Step tokio's paused clock 1 ms at a time for the rest of the test.
@@ -5873,12 +5869,10 @@ mod tests {
         step_the_paused_clock();
         // See `quiet_beacon_port`: on 5076 a stranger's BEACON can spend
         // this test's poke before `hurry_up()` asks for it.
+        let beacon = quiet_beacon_port();
         // SAFETY: no other thread of the child reads the environment.
         unsafe {
-            own_process::set_in_own_process(
-                "EPICS_PVA_BROADCAST_PORT",
-                quiet_beacon_port().to_string(),
-            )
+            own_process::set_in_own_process("EPICS_PVA_BROADCAST_PORT", beacon.port.to_string())
         };
         let sniffer = AsyncUdpV4::bind_single(
             Ipv4Addr::LOCALHOST,
@@ -5989,12 +5983,10 @@ mod tests {
         step_the_paused_clock();
         // See `quiet_beacon_port`: on 5076 a stranger's BEACON can put the
         // engine on the 200 ms cadence and collapse the gaps measured here.
+        let beacon = quiet_beacon_port();
         // SAFETY: no other thread of the child reads the environment.
         unsafe {
-            own_process::set_in_own_process(
-                "EPICS_PVA_BROADCAST_PORT",
-                quiet_beacon_port().to_string(),
-            )
+            own_process::set_in_own_process("EPICS_PVA_BROADCAST_PORT", beacon.port.to_string())
         };
         let sniffer = AsyncUdpV4::bind_single(
             Ipv4Addr::LOCALHOST,
@@ -6078,12 +6070,10 @@ mod tests {
         }
 
         step_the_paused_clock();
+        let beacon = quiet_beacon_port();
         // SAFETY: no other thread of the child reads the environment.
         unsafe {
-            own_process::set_in_own_process(
-                "EPICS_PVA_BROADCAST_PORT",
-                quiet_beacon_port().to_string(),
-            )
+            own_process::set_in_own_process("EPICS_PVA_BROADCAST_PORT", beacon.port.to_string())
         };
         let sniffer = AsyncUdpV4::bind_single(
             Ipv4Addr::LOCALHOST,
@@ -6167,12 +6157,10 @@ mod tests {
         }
 
         step_the_paused_clock();
+        let beacon = quiet_beacon_port();
         // SAFETY: no other thread of the child reads the environment.
         unsafe {
-            own_process::set_in_own_process(
-                "EPICS_PVA_BROADCAST_PORT",
-                quiet_beacon_port().to_string(),
-            )
+            own_process::set_in_own_process("EPICS_PVA_BROADCAST_PORT", beacon.port.to_string())
         };
         let sniffer = AsyncUdpV4::bind_single(
             Ipv4Addr::LOCALHOST,
@@ -6392,22 +6380,19 @@ mod tests {
         drop(engine);
     }
 
-    /// A v6 number this test owns on `[::]`, where the beacon socket binds:
-    /// picked by the kernel, then opened to the beacon socket's fanout
-    /// co-bind, so nobody else can take it while the test hands it over.
+    /// A leased number free on `[::]`, where the beacon socket binds it.
     #[cfg(tokio_backend)]
-    fn hold_v6_beacon_port() -> (socket2::Socket, u16) {
-        use epics_base_rs::net::{PortOrigin, PortUse};
+    fn lease_v6_beacon_port() -> named_port::HeldPort {
         use socket2::{Domain, Protocol, Socket, Type};
         use std::net::{Ipv6Addr, SocketAddrV6};
-        let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).expect("v6 socket");
-        s.set_only_v6(true).expect("v6 only");
-        let any = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0));
-        PortUse::Shared
-            .bind(&s, any, PortOrigin::Chosen)
-            .expect("v6 holder bind");
-        let port = s.local_addr().unwrap().as_socket().unwrap().port();
-        (s, port)
+        named_port::on_a_named_port_from(named_port::HeldPort::udp, |port| {
+            let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).expect("UDP6");
+            s.set_only_v6(true).expect("IPV6_V6ONLY");
+            s.bind(&SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0).into())
+                .map_err(|e| assert!(epics_base_rs::net::port_held(&e), "probe [::]:{port}: {e}"))
+                .ok()
+        })
+        .0
     }
 
     /// End to end: spawn a SearchEngine and emit
@@ -6435,10 +6420,9 @@ mod tests {
         }
 
         // The engine's v6 beacon socket and our sender both target this
-        // port. The holder is dropped once the engine binds beside it, so
-        // the parent cannot keep it, and the port is named before the
-        // runtime starts any thread.
-        let (holder, port) = hold_v6_beacon_port();
+        // port, named before the runtime starts any thread.
+        let lease = lease_v6_beacon_port();
+        let port = lease.port;
         // SAFETY: the only other thread is libtest's, waiting for this test.
         unsafe { own_process::set_in_own_process("EPICS_PVA_BROADCAST_PORT", port.to_string()) };
         tokio::runtime::Builder::new_multi_thread()
@@ -6450,9 +6434,6 @@ mod tests {
                 let engine = SearchEngine::spawn(&crate::test_reactor(), Vec::new(), Vec::new())
                     .await
                     .expect("spawn engine");
-                // The engine holds the number now; the holder would take a share of
-                // the beacons.
-                drop(holder);
                 // Give the engine a moment to bind sockets and enter its
                 // select loop.
                 tokio::time::sleep(Duration::from_millis(50)).await;

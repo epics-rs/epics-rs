@@ -14,7 +14,7 @@
 //!
 //! # clients, against the same private port
 //! export EPICS_CA_AUTO_ADDR_LIST=NO EPICS_CA_ADDR_LIST=127.0.0.1 \
-//!        EPICS_CA_SERVER_PORT=15764 LD_LIBRARY_PATH=$EPICS_BASE/lib/linux-x86_64
+//!        EPICS_CA_SERVER_PORT=30764 LD_LIBRARY_PATH=$EPICS_BASE/lib/linux-x86_64
 //! $EPICS_BASE/bin/linux-x86_64/camonitor -m p RIG:MBBI
 //! $EPICS_BASE/bin/linux-x86_64/camonitor -m va RIG:MBBI   # must NOT see it
 //! $EPICS_BASE/bin/linux-x86_64/caget -d DBR_GR_ENUM RIG:MBBI
@@ -26,7 +26,7 @@
 //! `DBR_GR_ENUM` + `DBE_PROPERTY` subscription, which is what base itself
 //! does for attribute re-reads (`dbCa.c`), in ~40 lines against `cadef.h`.
 //!
-//! `RIG_PORT` (default 15764) and `RIG_DELAY` seconds (default 5) tune it.
+//! `RIG_PORT` (default 30764) and `RIG_DELAY` seconds (default 5) tune it.
 // On `exec_backend` this program's `main` refuses instead of running, so
 // everything below it is unreachable in that configuration by construction.
 // The lint is reporting the intent, not dead code: the default build still
@@ -107,7 +107,7 @@ async fn main() -> CaResult<()> {
     let port: u16 = std::env::var("RIG_PORT")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(15764);
+        .unwrap_or(30764);
     let db = r#"
 record(mbbi, "RIG:MBBI") {
     field(DTYP, "enumProp")

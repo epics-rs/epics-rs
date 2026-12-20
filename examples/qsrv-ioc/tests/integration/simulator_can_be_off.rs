@@ -5,7 +5,6 @@
 #![cfg(tokio_backend)]
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -21,15 +20,11 @@ impl Drop for Reaped {
 #[test]
 fn no_simulator_leaves_demo_ai_at_its_database_value() {
     // CA's UDP responder must get this number or the IOC exits (a taken TCP
-    // number only moves CA to a dynamic one), so it is held for the child,
-    // whose fanout bind joins the hold.
+    // number only moves CA to a dynamic one).
     let ca_held = named_port::HeldPort::udp();
     let ca_port = ca_held.port;
-    let pva_port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let pva_held = named_port::HeldPort::tcp();
+    let pva_port = pva_held.port;
     let st_cmd = format!("{}/ioc/st.cmd", env!("CARGO_MANIFEST_DIR"));
     let mut ioc = Reaped(
         Command::new(env!("CARGO_BIN_EXE_qsrv-ioc"))

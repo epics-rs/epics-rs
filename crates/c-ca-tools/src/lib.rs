@@ -132,6 +132,7 @@ pub struct ManagedIoc {
     pub udp_port: u16,
     out: LineCollector,
     err: LineCollector,
+    lease: Option<named_port::HeldPort>,
 }
 
 impl Drop for ManagedIoc {
@@ -231,6 +232,7 @@ fn softioc_on(db_path: &Path, acf_path: Option<&Path>, port: u16) -> Option<Mana
         udp_port: port,
         out,
         err,
+        lease: None,
     };
     // Both lines go through errlog, which is stderr; stdout is collected for
     // the panic text, because an IOC that fails some other way may say so
@@ -271,7 +273,14 @@ fn softioc_on(db_path: &Path, acf_path: Option<&Path>, port: u16) -> Option<Mana
 /// never what the code did and could not have worked on this host.
 pub fn spawn_softioc(db_content: &str) -> ManagedIoc {
     let db_path = db_file(db_content);
-    named_port::on_a_named_port(|port| softioc_on(&db_path, None, port))
+    leased(named_port::on_a_named_port(|port| {
+        softioc_on(&db_path, None, port)
+    }))
+}
+
+fn leased((lease, mut ioc): (named_port::HeldPort, ManagedIoc)) -> ManagedIoc {
+    ioc.lease = Some(lease);
+    ioc
 }
 
 /// [`spawn_softioc`] with `acf_content` loaded as the IOC's access security
@@ -279,7 +288,9 @@ pub fn spawn_softioc(db_content: &str) -> ManagedIoc {
 pub fn spawn_softioc_with_acf(db_content: &str, acf_content: &str) -> ManagedIoc {
     let db_path = db_file(db_content);
     let acf_path = child_file("test.acf", acf_content);
-    named_port::on_a_named_port(|port| softioc_on(&db_path, Some(&acf_path), port))
+    leased(named_port::on_a_named_port(|port| {
+        softioc_on(&db_path, Some(&acf_path), port)
+    }))
 }
 
 /// Spawn a `softIoc` on exactly `port`.

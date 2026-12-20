@@ -58,7 +58,6 @@ fn entry_point_refuses_a_build_with_no_runtime_to_run_on() {
 mod exec_model {
     use named_port::verdict::rs_ioc_port_was_taken;
     use std::io::Read as _;
-    use std::net::TcpListener;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -76,6 +75,7 @@ mod exec_model {
         child: Killed,
         log_path: std::path::PathBuf,
         port: u16,
+        _lease: Option<named_port::HeldPort>,
     }
 
     impl Booted {
@@ -109,17 +109,17 @@ mod exec_model {
         argv: impl Fn(&mut Command, u16),
         ready: impl Fn(&str) -> bool,
     ) -> Booted {
-        boot_on_a_named_port_from(named_port::free_for_tcp_and_udp, dir, argv, ready)
+        boot_on_a_named_port_from(named_port::HeldPort::tcp_and_udp, dir, argv, ready)
     }
 
     /// [`boot_on_a_named_port`] with the candidates drawn by `pick`.
     fn boot_on_a_named_port_from(
-        pick: impl FnMut() -> u16,
+        pick: impl FnMut() -> named_port::HeldPort,
         dir: &std::path::Path,
         argv: impl Fn(&mut Command, u16),
         ready: impl Fn(&str) -> bool,
     ) -> Booted {
-        named_port::on_a_named_port_from(pick, |port| {
+        let (lease, mut booted) = named_port::on_a_named_port_from(pick, |port| {
             // A log per candidate: a previous attempt's steal must not be
             // readable as this attempt's console.
             let log_path = dir.join(format!("console-{port}.log"));
@@ -137,6 +137,7 @@ mod exec_model {
                 child: Killed(child),
                 log_path,
                 port,
+                _lease: None,
             };
 
             let deadline = epics_libcom_rs::runtime::time::deadline_from_now(INIT_BUDGET);
@@ -165,7 +166,9 @@ mod exec_model {
                 );
                 std::thread::sleep(Duration::from_millis(50));
             }
-        })
+        });
+        booted._lease = Some(lease);
+        booted
     }
 
     /// A port with nothing listening on it, for the name server the IOC is
@@ -341,7 +344,7 @@ mod exec_model {
         // being made at the first remote link (C: `dbContext.cpp:99-102`).
         let db = dir.path().join("plain.db");
         std::fs::write(&db, "record(ai, \"LOCAL:AI\") {}\n").expect("write the db");
-        let (port, stderr) = named_port::on_a_named_port(|port| {
+        let (_, (port, stderr)) = named_port::on_a_named_port(|port| {
             let err_path = dir.path().join(format!("stderr-{port}.log"));
             let err = std::fs::File::create(&err_path).expect("create the stderr log");
             let mut child = Killed(
@@ -634,11 +637,14 @@ mod exec_model {
 
     /// `realtime-ca-ioc` serving one record, booted for a raw client.
     fn boot_one_record(dir: &std::path::Path) -> Booted {
-        boot_one_record_from(named_port::free_for_tcp_and_udp, dir)
+        boot_one_record_from(named_port::HeldPort::tcp_and_udp, dir)
     }
 
     /// [`boot_one_record`] with the candidates drawn by `pick`.
-    fn boot_one_record_from(pick: impl FnMut() -> u16, dir: &std::path::Path) -> Booted {
+    fn boot_one_record_from(
+        pick: impl FnMut() -> named_port::HeldPort,
+        dir: &std::path::Path,
+    ) -> Booted {
         let db = dir.join("one.db");
         std::fs::write(&db, "record(ai, \"MIS:A\") {}\n").expect("write the db");
         boot_on_a_named_port_from(
@@ -664,23 +670,17 @@ mod exec_model {
     #[test]
     fn a_candidate_whose_tcp_port_is_held_is_retried() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let (held, thief) = loop {
-            let thief = TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral TCP port");
-            let port = thief.local_addr().unwrap().port();
-            if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
-                break (port, thief);
-            }
-        };
-        let mut first = Some(held);
+        let lease = named_port::HeldPort::listening_tcp();
+        let held = lease.port;
+        let mut first = Some(lease);
         let booted = boot_one_record_from(
             || {
                 first
                     .take()
-                    .unwrap_or_else(named_port::free_for_tcp_and_udp)
+                    .unwrap_or_else(named_port::HeldPort::tcp_and_udp)
             },
             dir.path(),
         );
-        drop(thief);
         assert_ne!(booted.port, held, "booted on the held candidate");
         let console = booted.console();
         assert_eq!(

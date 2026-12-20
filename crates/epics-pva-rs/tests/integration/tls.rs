@@ -323,18 +323,13 @@ async fn tls_listener_on_every_interface_uses_tls_port() {
     });
     // Explicit numbers on both: an entry on port 0 hands its TLS listener
     // `tls_port` anyway, so TLS bound on the entries' own port would pass.
-    // A number somebody takes before the server binds it fails the start or
-    // moves the listener, so the pair is retried with fresh numbers.
-    let pick = || {
-        std::net::TcpListener::bind(("127.0.0.1", 0))
-            .and_then(|l| l.local_addr())
-            .expect("pick a port")
-            .port()
-    };
+    // A leased number a program binds by name first fails the start or moves
+    // the listener, so the pair is retried with fresh numbers.
     let mut tries = 0;
-    let (server, report) = loop {
+    let (_leases, server, report) = loop {
         tries += 1;
-        let (tcp, tls) = (pick(), pick());
+        let leases = [named_port::HeldPort::tcp(), named_port::HeldPort::tcp()];
+        let [tcp, tls] = leases.each_ref().map(|held| held.port);
         let cfg = PvaServerConfig {
             interfaces: vec![
                 std::net::SocketAddr::from(([127, 0, 0, 1], tcp)).into(),
@@ -350,7 +345,7 @@ async fn tls_listener_on_every_interface_uses_tls_port() {
             Ok(server) => {
                 let report = server.report();
                 if tcp != tls && (report.tcp_port, report.tls_port) == (tcp, tls) {
-                    break (server, report);
+                    break (leases, server, report);
                 }
                 server.stop();
                 format!("tcp {} tls {}", report.tcp_port, report.tls_port)

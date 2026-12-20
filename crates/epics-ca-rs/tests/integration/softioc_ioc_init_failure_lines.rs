@@ -25,13 +25,14 @@ const REFUSED: &str =
 /// softioc-rs `args` then `script`, stdin `exit`: its stderr lines, sorted.
 /// A port taken before the IOC bound it is drawn again.
 fn stderr_lines(args: &[&str], script: &str) -> Vec<String> {
-    named_port::on_a_named_port(|port| stderr_lines_on(args, script, port))
+    named_port::on_a_named_port(|port| stderr_lines_on(args, script, port)).1
 }
 
 fn stderr_lines_on(args: &[&str], script: &str, port: u16) -> Option<Vec<String>> {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("a.db"), "record(ai, \"R1\") {\n}\n").unwrap();
     std::fs::write(dir.path().join("st.cmd"), script).unwrap();
+    let repeater = named_port::HeldPort::udp();
     let mut child = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .current_dir(dir.path())
         .args(args)
@@ -39,10 +40,7 @@ fn stderr_lines_on(args: &[&str], script: &str, port: u16) -> Option<Vec<String>
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
         .env("EPICS_CA_SERVER_PORT", port.to_string())
-        .env(
-            "EPICS_CA_REPEATER_PORT",
-            named_port::free_for_tcp_and_udp().to_string(),
-        )
+        .env("EPICS_CA_REPEATER_PORT", repeater.port.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

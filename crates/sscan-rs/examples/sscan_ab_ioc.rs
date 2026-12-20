@@ -3,10 +3,10 @@
 //!
 //! ```text
 //! export EPICS_CA_AUTO_ADDR_LIST=NO EPICS_CA_ADDR_LIST=127.0.0.1 \
-//!        EPICS_CA_SERVER_PORT=27364 EPICS_CAS_INTF_ADDR_LIST=127.0.0.1
-//! cargo run -p sscan-rs --example sscan_ab_ioc -- sscan_ab/ab.db 27364 &
+//!        EPICS_CA_SERVER_PORT=30364 EPICS_CAS_INTF_ADDR_LIST=127.0.0.1
+//! cargo run -p sscan-rs --example sscan_ab_ioc -- sscan_ab/ab.db 30364 &
 //! #  or: DB=sscan_ab/ab.db oracleSscanIoc st-sscan.cmd
-//! python sscan_ab/drive.py 27364 > rs.json
+//! python sscan_ab/drive.py 30364 > rs.json
 //! ```
 //!
 //! Both IOCs get the same `.db` and are driven by the same CA client, so a

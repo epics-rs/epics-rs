@@ -6,8 +6,8 @@
 // No exec-model census marker: the test is a plain `#[test]`.
 
 use super::interop_helpers::{
-    PvxsLogs, SOFT_IOC_PVX, ioc_ready, pick_localhost_port, port_collision, require_pvxs,
-    soft_ioc_pvx_command, start_pvxs,
+    PvxsLogs, SOFT_IOC_PVX, ioc_ready, port_collision, require_pvxs, soft_ioc_pvx_command,
+    start_pvxs,
 };
 
 #[test]
@@ -20,23 +20,23 @@ fn a_held_ca_port_is_rerun_on_a_fresh_one() {
 
     let logs = PvxsLogs::in_dir(dir.path(), "ioc");
     let mut ca_ports = Vec::new();
+    let mut leases = Vec::new();
     let build = || {
         let ca = if ca_ports.is_empty() {
             held.port
         } else {
-            named_port::free_for_tcp_and_udp()
+            leases.push(named_port::HeldPort::tcp_and_udp());
+            leases[leases.len() - 1].port
         };
         ca_ports.push(ca);
-        let tcp = pick_localhost_port();
-        (
-            soft_ioc_pvx_command(&ioc_bin, &db, tcp, ca),
-            std::net::SocketAddr::from(([127, 0, 0, 1], tcp)),
-        )
+        let (cmd, [tcp, search]) = soft_ioc_pvx_command(&ioc_bin, &db, ca);
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], tcp.port));
+        (cmd, (addr, [tcp, search]))
     };
-    let started = start_pvxs(&logs, build, ioc_ready);
+    let started = start_pvxs(&logs, build, |(addr, _), text| ioc_ready(addr, text));
     assert!(started.is_ok(), "{}", started.err().unwrap_or_default());
-    // A fresh port is a probe released before the IOC binds it, so a parallel
-    // test can take it too and cost another rerun: the count is not fixed.
+    // A fresh port is leased, but pvxs's own random UDP bind can still
+    // collide and cost another rerun: the count is not fixed.
     // What is fixed is that the first attempt ran on the held UDP port and
     // lost it, and that every later rerun was one `start_pvxs` itself
     // reruns on (`port_collision`): a UDP, TCP or PVA steal, not a whim.

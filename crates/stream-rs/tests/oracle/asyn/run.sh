@@ -52,14 +52,14 @@
 #     runs $STREAM_TOP/bin/$ARCH/streamEcho, streamApp's dbd files plus
 #     calcSupport.dbd and a `registrar(echoDriverRegister)` dbd, linked
 #     with asyn's testSupport library.
-# PORT sets the TCP port (default 27090), DEBUG the streamDebug level the
+# PORT sets the TCP port (default 30090), DEBUG the streamDebug level the
 # cases other than eos and eosrestore use (default 1). Arguments, if any, are the cases
 # to run.
 set -euo pipefail
 : "${STREAM_TOP:?set STREAM_TOP to a built StreamDevice}"
 ARCH=${EPICS_HOST_ARCH:-linux-x86_64}
 here=$(cd "$(dirname "$0")" && pwd)
-port=${PORT:-27090}
+port=${PORT:-30090}
 work=$(mktemp -d)
 dev=
 trap '[ -n "$dev" ] && kill "$dev" 2>/dev/null; rm -rf "$work"' EXIT

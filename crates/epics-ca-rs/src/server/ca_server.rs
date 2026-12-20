@@ -1902,20 +1902,15 @@ mod bind_sockets_tests {
             return;
         }
         let lo2 = std::net::Ipv4Addr::new(127, 0, 0, 2);
-        // A stranger may hold the picked number on 127.0.0.1 as well, which
-        // fails the start for a reason that says nothing about the rule.
-        let (_held, tcp, udp) = {
-            let mut tries = 0;
-            loop {
-                let held = std::net::UdpSocket::bind((lo2, 0)).expect("hold");
-                let port = held.local_addr().unwrap().port();
-                match bind_sockets(port, 0).await {
-                    Ok((tcp, udp)) => break (held, tcp, udp),
-                    Err(_) if tries < 8 => tries += 1,
-                    Err(e) => panic!("the free interface serves: {e}"),
-                }
-            }
-        };
+        // Leased, so 127.0.0.1 is free on it, and held on 127.0.0.2.
+        let (lease, _held) = named_port::on_a_named_port_from(named_port::HeldPort::udp, |port| {
+            std::net::UdpSocket::bind((lo2, port))
+                .map_err(|e| assert!(epics_base_rs::net::port_held(&e), "hold {lo2}:{port}: {e}"))
+                .ok()
+        });
+        let (tcp, udp) = bind_sockets(lease.port, 0)
+            .await
+            .expect("the free interface serves");
         assert_eq!(udp.interfaces(), [std::net::Ipv4Addr::LOCALHOST]);
         assert_eq!(tcp.interfaces(), [std::net::Ipv4Addr::LOCALHOST]);
     }

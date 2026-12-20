@@ -16,57 +16,66 @@
 //! Warning: Duplicate EPICS CA Address list entry "127.0.0.1:15264" discarded
 //! ```
 //!
-//! Both tools are driven at a dead address here: the diagnostic is emitted while
-//! the address list is being built, long before anything is searched for, so no
-//! IOC and no port of our own is needed.
+//! Both tools are driven at a leased address nothing answers on: the diagnostic
+//! is emitted while the address list is being built, long before anything is
+//! searched for, so no IOC is needed.
 
 /// The line, byte for byte, that C's `removeDuplicateAddresses` writes for a
-/// repeat of `127.0.0.1:15099`.
-const DUP: &str = "Warning: Duplicate EPICS CA Address list entry \"127.0.0.1:15099\" discarded\n";
+/// repeat of `127.0.0.1:{port}`.
+fn dup(port: u16) -> String {
+    format!("Warning: Duplicate EPICS CA Address list entry \"127.0.0.1:{port}\" discarded\n")
+}
 
 /// `EPICS_CA_ADDR_LIST` — C `iocinf.cpp:227`.
 #[test]
 fn a_repeated_ca_addr_list_entry_is_reported_once_per_repeat() {
+    let held = [
+        named_port::HeldPort::closed_udp(),
+        named_port::HeldPort::closed_udp(),
+    ];
+    let [a, b] = held.each_ref().map(|h| h.port);
     let out = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
         .arg("-w")
         .arg("0.2")
         .arg("TST:NOSUCHPV")
         .env(
             "EPICS_CA_ADDR_LIST",
-            "127.0.0.1:15099 127.0.0.1:15099 127.0.0.1:15098",
+            format!("127.0.0.1:{a} 127.0.0.1:{a} 127.0.0.1:{b}"),
         )
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
         .output()
         .expect("run caget-rs");
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     assert_eq!(
-        stderr.matches(DUP).count(),
+        stderr.matches(&dup(a)).count(),
         1,
         "one repeat of one address ⇒ exactly one warning; stderr: {stderr:?}"
     );
-    // `:15098` is a different port, so it is a different entry — C says nothing
+    // `b` is a different port, so it is a different entry — C says nothing
     // about it, and neither may we.
-    assert!(!stderr.contains("15098"), "stderr: {stderr:?}");
+    assert!(!stderr.contains(&b.to_string()), "stderr: {stderr:?}");
 }
 
 /// Three copies discard two, and C reports each discard — the warning is
 /// per-dropped-entry, not per-duplicated-address.
 #[test]
 fn every_repeat_after_the_first_is_reported() {
+    let held = named_port::HeldPort::closed_udp();
+    let a = held.port;
     let out = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
         .arg("-w")
         .arg("0.2")
         .arg("TST:NOSUCHPV")
         .env(
             "EPICS_CA_ADDR_LIST",
-            "127.0.0.1:15099 127.0.0.1:15099 127.0.0.1:15099",
+            format!("127.0.0.1:{a} 127.0.0.1:{a} 127.0.0.1:{a}"),
         )
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
         .output()
         .expect("run caget-rs");
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     assert_eq!(
-        stderr.matches(DUP).count(),
+        stderr.matches(&dup(a)).count(),
         2,
         "three copies discard two; stderr: {stderr:?}"
     );
@@ -77,17 +86,22 @@ fn every_repeat_after_the_first_is_reported() {
 /// parser was a second hand-rolled copy that had lost the dedup too.
 #[test]
 fn a_repeated_name_server_entry_is_reported() {
+    let held = named_port::HeldPort::closed_tcp();
+    let a = held.port;
     let out = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
         .arg("-w")
         .arg("0.2")
         .arg("TST:NOSUCHPV")
-        .env("EPICS_CA_NAME_SERVERS", "127.0.0.1:15099 127.0.0.1:15099")
+        .env(
+            "EPICS_CA_NAME_SERVERS",
+            format!("127.0.0.1:{a} 127.0.0.1:{a}"),
+        )
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
         .output()
         .expect("run caget-rs");
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     assert_eq!(
-        stderr.matches(DUP).count(),
+        stderr.matches(&dup(a)).count(),
         1,
         "the name-server list is deduped by the same helper; stderr: {stderr:?}"
     );
@@ -110,13 +124,14 @@ fn a_repeated_name_server_entry_is_reported() {
 /// client searching a shorter list than the operator wrote, with nothing said.
 #[test]
 fn a_bad_addr_list_token_prints_cs_two_lines() {
+    let held = named_port::HeldPort::closed_udp();
     let out = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
         .arg("-w")
         .arg("0.2")
         .arg("TST:NOSUCHPV")
         .env(
             "EPICS_CA_ADDR_LIST",
-            "no.such.host.invalid 127.0.0.1:15099 127.0.0.1:abc",
+            format!("no.such.host.invalid 127.0.0.1:{} 127.0.0.1:abc", held.port),
         )
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
         .output()
@@ -166,11 +181,16 @@ fn a_bad_name_server_token_prints_cs_two_lines() {
 /// "this list was processed" trace.
 #[test]
 fn a_clean_list_is_silent() {
+    let held = [
+        named_port::HeldPort::closed_udp(),
+        named_port::HeldPort::closed_udp(),
+    ];
+    let [a, b] = held.each_ref().map(|h| h.port);
     let out = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
         .arg("-w")
         .arg("0.2")
         .arg("TST:NOSUCHPV")
-        .env("EPICS_CA_ADDR_LIST", "127.0.0.1:15099 127.0.0.1:15098")
+        .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{a} 127.0.0.1:{b}"))
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
         .output()
         .expect("run caget-rs");

@@ -53,10 +53,8 @@ async fn an_identity_client_finds_a_pv_only_its_parents_addr_list_reaches() {
     std::thread::spawn(move || answering.serve_udp_search(search, &searching));
 
     // The server's own search port is the only route to it.
-    let beacon_port = std::net::UdpSocket::bind("127.0.0.1:0")
-        .and_then(|s| s.local_addr())
-        .expect("a free UDP port")
-        .port();
+    let beacon = named_port::HeldPort::udp();
+    let beacon_port = beacon.port;
     let parent = PvaClient::builder()
         .addr_list(vec![
             Endpoint::parse("127.0.0.1", search_port).expect("endpoint"),

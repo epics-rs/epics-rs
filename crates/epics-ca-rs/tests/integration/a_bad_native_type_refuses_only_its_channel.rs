@@ -198,7 +198,7 @@ async fn a_bad_native_type_refuses_its_channel_and_spares_the_circuit() {
     else {
         return;
     };
-    let udp = named_port::bind_udp_beside(Ipv4Addr::LOCALHOST, port).expect("bind beside the hold");
+    let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).expect("bind UDP");
     let (_, retype) = served_behind_retyping_proxy(udp, Retype::default()).await;
     let client = CaClient::new().await.expect("CA client");
 
@@ -386,11 +386,12 @@ async fn refusals(
     n: usize,
     beacons: bool,
 ) -> Vec<Instant> {
-    let udp =
-        named_port::bind_udp_beside(Ipv4Addr::LOCALHOST, search).expect("bind beside the hold");
+    let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, search)).expect("bind UDP");
     let (_, retype) = served_behind_retyping_proxy(udp, retype).await;
+    // C caRepeater's plain INADDR_ANY bind (repeater.cpp:115-117), which the
+    // client's own wildcard bind then finds taken, so it starts no repeater.
     let repeater =
-        named_port::bind_udp_beside(Ipv4Addr::LOCALHOST, repeater).expect("bind repeater");
+        std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, repeater)).expect("bind repeater");
     repeater
         .set_nonblocking(true)
         .expect("nonblocking repeater");

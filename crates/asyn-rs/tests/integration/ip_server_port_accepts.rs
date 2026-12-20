@@ -68,7 +68,7 @@ fn an_iocsh_configured_server_port_accepts_a_client() {
     // else. A fresh port NAME per attempt too, because asyn port names are a
     // global registry and a lost attempt has already spent one.
     let mut spent = 0;
-    let (name, port) = on_a_named_port(|port| {
+    let (_lease, (name, port)) = on_a_named_port(|port| {
         let name = format!("R1858_{spent}");
         spent += 1;
         configure
@@ -176,7 +176,8 @@ fn an_iocsh_server_port_with_zero_max_clients_is_not_created() {
     // No retry here, and none possible: maxClients=0 is refused at `with_config`
     // before registration and before any bind, so this number is never bound and
     // cannot be lost to anyone.
-    let port = named_port::free_for_tcp_and_udp();
+    let held = named_port::HeldPort::tcp();
+    let port = held.port;
     find(&cmds, "drvAsynIPServerPortConfigure")
         .handler
         .call(

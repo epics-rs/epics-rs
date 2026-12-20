@@ -62,7 +62,10 @@ fn first_leaves(pvxmonitor: &Path, tcp: u16, dir: &Path, n: usize) -> BTreeSet<S
                 .stderr(std::fs::File::create(&err).expect("err"))
                 .spawn()
                 .expect("spawn pvxmonitor");
-            let _mon = DropChild { child };
+            let _mon = DropChild {
+                child,
+                ports: Vec::new(),
+            };
             let deadline =
                 epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(8));
             while !read().lines().any(|l| l.starts_with("    ")) && Instant::now() < deadline {

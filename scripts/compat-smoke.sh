@@ -21,9 +21,10 @@ C_IOC=$BASE/bin/linux-x86_64/softIoc
 R_IOC=${R_IOC:-$PWD/target/debug/softioc-rs}
 
 # Never 5064. A test that binds the site default steals a real IOC's port and
-# makes every later measurement a split-brain result.
-export EPICS_CA_SERVER_PORT=15164 EPICS_CAS_SERVER_PORT=15164
-export EPICS_PVA_SERVER_PORT=15175 EPICS_PVAS_SERVER_PORT=15175
+# makes every later measurement a split-brain result. Never 10000-29999 either:
+# named-port and the oracle lease those numbers.
+export EPICS_CA_SERVER_PORT=30164 EPICS_CAS_SERVER_PORT=30164
+export EPICS_PVA_SERVER_PORT=30175 EPICS_PVAS_SERVER_PORT=30175
 export EPICS_CA_AUTO_ADDR_LIST=NO EPICS_CA_ADDR_LIST=127.0.0.1
 export TERM=
 

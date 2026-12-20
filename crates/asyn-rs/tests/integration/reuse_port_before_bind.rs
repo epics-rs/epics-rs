@@ -14,15 +14,6 @@ use asyn_rs::drivers::ip_port::DrvAsynIPPort;
 use asyn_rs::port::PortDriver;
 use asyn_rs::user::AsynUser;
 
-/// Take a local UDP port by binding one and dropping it: the two `udp` ports
-/// below both bind that number. Used only by the negative-control test, which
-/// cannot hold the number (the first plain bind must own it) and instead retries
-/// the whole scenario on a steal — see there.
-fn free_udp_port() -> u16 {
-    let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    s.local_addr().unwrap().port()
-}
-
 /// ```text
 /// drvAsynIPPortConfigure("A", "127.0.0.1:9000:5000 udp&", ...)
 /// drvAsynIPPortConfigure("B", "127.0.0.1:9000:5000 udp&", ...)
@@ -32,10 +23,10 @@ fn free_udp_port() -> u16 {
 /// only works if the option precedes the bind.
 #[test]
 fn two_udp_reuseport_ports_share_one_local_port() {
-    // `local` is what both ports re-bind, so it is held by a member of the
-    // REUSEPORT group the driver's binds join. `peer` is only a destination
-    // address (the driver never binds it, C :533 does not connect a datagram
-    // socket), so a closed hold keeps its number ours.
+    // `local` is what both ports bind, by name, so it is leased and left
+    // unbound. `peer` is only a destination address (the driver never binds
+    // it, C :533 does not connect a datagram socket), so a closed hold absorbs
+    // what is sent there.
     let hold_local = named_port::HeldPort::reuse_port_udp();
     let hold_peer = named_port::HeldPort::closed_udp();
     let (local, peer) = (hold_local.port, hold_peer.port);
@@ -62,24 +53,20 @@ fn two_udp_reuseport_ports_share_one_local_port() {
 /// `FLAG_SO_REUSEPORT`).
 #[test]
 fn plain_udp_still_refuses_a_second_bind_of_one_local_port() {
-    // This test cannot hold `local` — the whole point is that the FIRST plain
-    // bind must own it exclusively, which a held socket would itself block. So
-    // key the flake out with a bounded retry instead: a plain-`udp` first bind of
-    // a truly-free port always succeeds, so a first-bind failure can only be a
-    // neighbour stealing the number in the probe→bind window; retry with a fresh
-    // number. The SECOND bind's `EADDRINUSE` is the property under test — that is
-    // asserted, never retried.
+    // The lease binds nothing, so the FIRST plain bind owns `local`; one that
+    // fails can only lose it to a program binding it by name, and is retried on
+    // a fresh number. The SECOND bind's `EADDRINUSE` is the property under
+    // test — that is asserted, never retried.
     for _ in 0..50 {
-        let peer = free_udp_port();
-        let local = free_udp_port();
-        let spec = format!("127.0.0.1:{peer}:{local} udp");
+        let (peer, local) = (named_port::HeldPort::udp(), named_port::HeldPort::udp());
+        let spec = format!("127.0.0.1:{}:{} udp", peer.port, local.port);
 
         let mut first = DrvAsynIPPort::new("R1862C", &spec).unwrap();
         match first.connect(&AsynUser::default()) {
             Ok(()) => {}
             // A bind EADDRINUSE is C's "unable to bind to local port"
             // (drvAsynIPPort.c:500-505). On the first bind that can only be a
-            // steal of the just-probed number — try a fresh one.
+            // program binding the leased number by name — try a fresh one.
             Err(e) if e.message().starts_with("unable to bind to local port: ") => continue,
             Err(e) => panic!(
                 "first udp bind failed for a non-steal reason: {:?}",

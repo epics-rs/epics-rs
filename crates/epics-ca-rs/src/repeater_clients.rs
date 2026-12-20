@@ -719,7 +719,7 @@ mod tests {
         // A departed client: a number no socket holds — exactly what
         // `verify()`'s bind test detects. A socket that takes the number
         // before the sweep is a client alive there, so it is drawn again.
-        let (clients, departed_port, live, newcomer, _socks) =
+        let (_lease, (clients, departed_port, live, newcomer, _socks)) =
             named_port::on_a_named_port(|departed_port| {
                 let departed = src_v4(127, 0, 0, 1, departed_port);
 

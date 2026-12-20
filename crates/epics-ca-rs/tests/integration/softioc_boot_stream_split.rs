@@ -14,7 +14,6 @@
 #![cfg(all(unix, tokio_backend))]
 
 use std::io::Write;
-use std::net::TcpListener;
 use std::process::Stdio;
 
 use named_port::verdict as softioc_verdict;
@@ -45,6 +44,7 @@ fn mask_vcs_stamp(lines: &[&str]) -> Vec<String> {
 /// `softioc-rs -d <db>` on `port` fed `iocInit`, `exit`; its stdout and
 /// stderr, or `None` when it names `port` as taken by someone else.
 fn boot(db: &std::path::Path, port: u16) -> Option<(String, String)> {
+    let repeater = named_port::HeldPort::udp();
     let mut child = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .arg("-d")
         .arg(db)
@@ -53,10 +53,7 @@ fn boot(db: &std::path::Path, port: u16) -> Option<(String, String)> {
         // Port 0 is out of range to `envGetInetPortConfigParam`.
         .env("EPICS_CA_SERVER_PORT", port.to_string())
         // Beacons go to it; nothing here binds it.
-        .env(
-            "EPICS_CA_REPEATER_PORT",
-            named_port::free_for_tcp_and_udp().to_string(),
-        )
+        .env("EPICS_CA_REPEATER_PORT", repeater.port.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -79,7 +76,7 @@ fn stdout_carries_the_banner_and_stderr_only_cs_boot_lines() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("a.db");
     std::fs::write(&db, "record(ai, \"R1\") {\n}\n").expect("write the .db");
-    let (stdout, stderr) = named_port::on_a_named_port(|port| boot(&db, port));
+    let (_, (stdout, stderr)) = named_port::on_a_named_port(|port| boot(&db, port));
     // softIoc 8f5015b66's banner, its VCS stamp masked: each build carries its
     // own tree's describe and date, by the same genVersionHeader rule.
     let c_banner = "\
@@ -113,19 +110,21 @@ const CLEAN_STDERR: &str = "Starting iocInit\n\
 /// [`boot`] under `on_a_named_port_from` with the first candidate the number
 /// `hold` keeps from before softioc-rs starts: the ports tried and the
 /// winning stderr.
-fn boot_past_a_held_port<H>(hold: impl FnOnce() -> (H, u16)) -> (Vec<u16>, String) {
+fn boot_past_a_held_port<H>(
+    hold: impl FnOnce() -> (H, named_port::HeldPort),
+) -> (Vec<u16>, String) {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("a.db");
     std::fs::write(&db, "record(ai, \"R1\") {\n}\n").expect("write the .db");
-    let (_held, port) = hold();
-    let mut first = Some(port);
+    let (_held, lease) = hold();
+    let mut first = Some(lease);
     let pick = || {
         first
             .take()
-            .unwrap_or_else(named_port::free_for_tcp_and_udp)
+            .unwrap_or_else(named_port::HeldPort::tcp_and_udp)
     };
     let mut tried = Vec::new();
-    let (_, stderr) = named_port::on_a_named_port_from(pick, |port| {
+    let (_, (_, stderr)) = named_port::on_a_named_port_from(pick, |port| {
         tried.push(port);
         boot(&db, port)
     });
@@ -134,11 +133,7 @@ fn boot_past_a_held_port<H>(hold: impl FnOnce() -> (H, u16)) -> (Vec<u16>, Strin
 
 #[test]
 fn a_held_tcp_port_is_retried_on_a_new_one() {
-    let (tried, stderr) = boot_past_a_held_port(|| {
-        let held = TcpListener::bind("127.0.0.1:0").expect("hold a TCP port");
-        let port = held.local_addr().expect("read the held port").port();
-        (held, port)
-    });
+    let (tried, stderr) = boot_past_a_held_port(|| ((), named_port::HeldPort::listening_tcp()));
     // Another process on the box may take a later candidate too.
     assert!(
         tried.len() >= 2,
@@ -150,11 +145,7 @@ fn a_held_tcp_port_is_retried_on_a_new_one() {
 
 #[test]
 fn a_held_udp_port_is_retried_on_a_new_one() {
-    let (tried, stderr) = boot_past_a_held_port(|| {
-        let held = named_port::HeldPort::closed_udp();
-        let port = held.port;
-        (held, port)
-    });
+    let (tried, stderr) = boot_past_a_held_port(|| ((), named_port::HeldPort::closed_udp()));
     // Another process on the box may take a later candidate too.
     assert!(
         tried.len() >= 2,

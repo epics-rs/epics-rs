@@ -12,8 +12,7 @@ use std::time::Duration;
 use epics_pva_rs::proto::{Command, ReadExt, WriteExt, encode_string_into};
 
 use super::interop_helpers::{
-    PvxsLogs, SOFT_IOC_PVX, ioc_ready, pick_localhost_port, require_pvxs, soft_ioc_pvx_command,
-    start_pvxs,
+    PvxsLogs, SOFT_IOC_PVX, ioc_ready, require_pvxs, soft_ioc_pvx_command, start_pvxs,
 };
 use super::process_cmd16::{handshake, next_app_frame, send};
 
@@ -89,12 +88,16 @@ pub(super) fn on_pvxs(commands: &[Command]) -> (Vec<u8>, SocketAddr, String) {
     .expect("write db");
     let logs = PvxsLogs::in_dir(dir.path(), "ioc");
     let build = || {
-        let tcp = pick_localhost_port();
-        let mut cmd = soft_ioc_pvx_command(&ioc_bin, &db, tcp, named_port::free_for_tcp_and_udp());
+        let ca = named_port::HeldPort::tcp_and_udp();
+        let (mut cmd, [tcp, search]) = soft_ioc_pvx_command(&ioc_bin, &db, ca.port);
         cmd.env("PVXS_LOG", "pvxs.tcp.io=DEBUG");
-        (cmd, SocketAddr::from(([127, 0, 0, 1], tcp)))
+        let addr = SocketAddr::from(([127, 0, 0, 1], tcp.port));
+        (cmd, (addr, [tcp, search, ca]))
     };
-    let (_ioc, addr) = start_pvxs(&logs, build, ioc_ready).unwrap_or_else(|e| panic!("{e}"));
+    let (mut ioc, (addr, ports)) =
+        start_pvxs(&logs, build, |(addr, _), text| ioc_ready(addr, text))
+            .unwrap_or_else(|e| panic!("{e}"));
+    ioc.ports.extend(ports);
     let (replies, me) = replies_to_inits(addr, commands);
     let line = ignore_line(me, Command::Array);
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));

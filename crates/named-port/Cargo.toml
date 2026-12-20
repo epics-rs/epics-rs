@@ -2,7 +2,7 @@
 name = "named-port"
 version.workspace = true
 edition.workspace = true
-description = "Test-only: retry a test that must NAME a port when the number it named was taken between the probe and the bind"
+description = "Test-only: lease a port number to one test at a time across the user, for a test that must NAME a port"
 license-file = "LICENSE"
 authors.workspace = true
 repository.workspace = true
@@ -23,7 +23,7 @@ own-process = { path = "../own-process" }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Networking_WinSock"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]

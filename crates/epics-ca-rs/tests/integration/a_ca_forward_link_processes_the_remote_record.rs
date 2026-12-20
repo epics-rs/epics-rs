@@ -175,32 +175,25 @@ fn ca_forward_links_process_the_remote_record_once_per_source_process() {
 }
 
 /// One run with `a_port` as the target IOC's CA port, `None` when either IOC's
-/// console says its number belonged to somebody else. B's port comes from a
-/// dropped probe too, so B has its own search: a B that lost its number
-/// draws another while A stays up.
+/// console says its number belonged to somebody else. B's port is leased
+/// here too, so B has its own search: a B that lost its number draws another
+/// while A stays up.
 fn forward_links_on(tgt: &std::path::Path, src: &std::path::Path, a_port: u16) -> Option<()> {
     let mut a = Ioc::start(tgt, a_port, "127.0.0.1")?;
     // B's first number is held here, so every run takes the retry that a
-    // steal under a parallel suite forces.
-    let held = named_port::HeldPort::closed_udp();
-    let mut first = Some(held.port);
+    // program binding it by name forces.
+    let mut first = Some(named_port::HeldPort::closed_udp());
     let pick = || {
-        first.take().unwrap_or_else(|| {
-            loop {
-                let p = named_port::free_for_tcp_and_udp();
-                if p != a_port {
-                    break p;
-                }
-            }
-        })
+        first
+            .take()
+            .unwrap_or_else(named_port::HeldPort::tcp_and_udp)
     };
-    let (mut b, b_port) = named_port::on_a_named_port_from(pick, |b_port| {
+    let (_b_lease, (mut b, b_port)) = named_port::on_a_named_port_from(pick, |b_port| {
         Some((
             Ioc::start(src, b_port, &format!("127.0.0.1:{a_port}"))?,
             b_port,
         ))
     });
-    drop(held);
     // softIoc's iocInit, for LNK2 and LNK4; ERL_WARNING is uncoloured on a
     // pipe.
     let warning = "WARNING: Forward-link uses Channel Access without pointing to PROC field";

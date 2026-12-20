@@ -158,7 +158,7 @@ fn local_cp_and_cpp_links_are_ca_links_as_in_softioc() {
     let db = dir.path().join("local_cp.db");
     std::fs::write(&db, DB).expect("write the db");
 
-    let mut c = named_port::on_a_named_port(|port| {
+    let (_lease, mut c) = named_port::on_a_named_port(|port| {
         let mut cmd = own_process::command("softIoc");
         cmd.env("EPICS_CAS_SERVER_PORT", port.to_string());
         let ioc = Ioc::spawn(cmd, &db);

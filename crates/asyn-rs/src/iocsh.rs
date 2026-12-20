@@ -5708,8 +5708,8 @@ mod tests {
             );
             // A refused duplicate gives back the socket it bound (C
             // `ttyCleanup`, drvAsynIPServerPort.c:651-652).
-            // A rebind beside the hold is refused only by a listener left on
-            // the number.
+            // A rebind of the leased number is refused only by a listener
+            // left on it.
             let spare = named_port::HeldPort::tcp();
             let spare_addr = std::net::SocketAddr::from(([127, 0, 0, 1], spare.port));
             call_configure(

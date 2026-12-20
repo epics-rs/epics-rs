@@ -860,7 +860,7 @@ mod tcp_fallback_tests {
     async fn a_tcp_search_reply_names_the_port_it_arrived_on() {
         use crate::server_native::SharedPV;
         use crate::server_native::blocking::tests::{tcp_search_port, two_port_config};
-        let (server, other) = named_port::on_a_named_port(|other| {
+        let (_lease, (server, other)) = named_port::on_a_named_port(|other| {
             let config = PvaServerConfig {
                 udp_port: 0,
                 ..two_port_config(other)
@@ -1280,21 +1280,16 @@ mod tcp_fallback_tests {
         use socket2::{Domain, Protocol, Socket, Type};
         use std::net::{Ipv6Addr, SocketAddrV6};
 
-        // Take a port from the OS and hand the number back as a *configured*
-        // one, so the test never guesses at a free port. The server binds it
-        // on UDP4 and on UDP6, so it is taken where it is free on both.
-        let udp_port = (0..64)
-            .find_map(|_| {
-                // The v6 number, then the same number on v4: free on both.
-                let v6 = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).ok()?;
-                v6.set_only_v6(true).ok()?;
-                v6.bind(&SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0).into())
-                    .ok()?;
-                let p = v6.local_addr().ok()?.as_socket()?.port();
-                std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, p)).ok()?;
-                Some(p)
-            })
-            .expect("a udp port free on both families");
+        // A leased number, handed over as a *configured* one. The server
+        // binds it on UDP4 and on UDP6, so it is taken where v6 is free too.
+        let (held, ()) = named_port::on_a_named_port_from(named_port::HeldPort::udp, |port| {
+            let v6 = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).expect("UDP6");
+            v6.set_only_v6(true).expect("IPV6_V6ONLY");
+            v6.bind(&SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0).into())
+                .map_err(|e| assert!(epics_base_rs::net::port_held(&e), "probe [::]:{port}: {e}"))
+                .ok()
+        });
+        let udp_port = held.port;
 
         let pv = crate::server_native::SharedPV::new();
         pv.open(f64::descriptor(), f64::to_pv_field(&1.0)).unwrap();

@@ -40,10 +40,9 @@ fn env_key() -> &'static str {
 async fn interop_beacon_a_pvxlist_discovers_rust_server() {
     let pvxlist = require_pvxs("pvxlist");
 
-    // pvxlist must bind the beacon port itself, so it is picked by binding
-    // and releasing; another bind can take it in between, and pvxlist then
-    // exits with `Address already in use`. Such a run is retried on a fresh
-    // port, as the oracle's pvatool BEACON_ATTEMPTS does.
+    // pvxlist binds the beacon port itself, and a program that binds it by
+    // name makes it exit with `Address already in use`. Such a run is
+    // retried on a fresh port, as the oracle's pvatool BEACON_ATTEMPTS does.
     const BEACON_ATTEMPTS: usize = 8;
     let mut attempts = 0;
     let (out, tcp_addr) = loop {
@@ -78,12 +77,10 @@ async fn interop_beacon_a_pvxlist_discovers_rust_server() {
 async fn beacon_a_attempt(
     pvxlist: &std::path::Path,
 ) -> (std::process::Output, std::net::SocketAddr) {
-    // Pick an ephemeral UDP port. We tell BOTH pvxlist (via env)
-    // and the Rust server (via beacon_destinations) to use it. Held
-    // until pvxlist starts, so neither the server's search port nor
-    // any socket the server binds can take it.
-    let beacon_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let beacon_port = beacon_sock.local_addr().unwrap().port();
+    // We tell BOTH pvxlist (via env) and the Rust server (via
+    // beacon_destinations) to use it.
+    let beacon = named_port::HeldPort::udp();
+    let beacon_port = beacon.port;
 
     let source = SharedSource::new();
     // Empty source — beacon emission is independent of hosted PVs.
@@ -113,7 +110,6 @@ async fn beacon_a_attempt(
 
     let pvxlist_p = pvxlist.to_path_buf();
     let lib = pvxs_lib_dir().into_os_string();
-    drop(beacon_sock);
     let out = tokio::task::spawn_blocking(move || {
         pvxs_command(&pvxlist_p)
             .arg("-w")
@@ -159,17 +155,9 @@ async fn interop_beacon_b_rust_client_receives_pvxs_beacons() {
         .expect("no non-loopback IPv4 on this host; the pvxs beacon test needs one");
 
     // The agreed beacon / search broadcast port between pvxs and the Rust
-    // client, which binds it on the wildcard: owned there and opened to
-    // that fanout co-bind, so nobody else can take it before the client has.
-    let (beacon_holder, beacon_port) = {
-        use epics_base_rs::net::{PortOrigin, PortUse};
-        use socket2::{Domain, Protocol, Socket, Type};
-        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
-        let any = std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0));
-        PortUse::Shared.bind(&s, any, PortOrigin::Chosen).unwrap();
-        let p = s.local_addr().unwrap().as_socket().unwrap().port();
-        (s, p)
-    };
+    // client, which binds it on the wildcard.
+    let beacon = named_port::HeldPort::udp();
+    let beacon_port = beacon.port;
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("beacon.db");
     std::fs::write(
@@ -182,15 +170,9 @@ async fn interop_beacon_b_rust_client_receives_pvxs_beacons() {
         // The server's own search port: on the beacon port its wildcard UDP
         // collector would share a REUSEPORT group with the client's and take a
         // unicast beacon by hash.
-        let search_port: u16 = {
-            let s = std::net::UdpSocket::bind((local_v4, 0)).unwrap();
-            s.local_addr().unwrap().port()
-        };
-        let pva_port: u16 = {
-            let l = std::net::TcpListener::bind((local_v4, 0)).unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let ca = named_port::free_for_tcp_and_udp();
+        let (search, pva) = (named_port::HeldPort::udp(), named_port::HeldPort::tcp());
+        let (search_port, pva_port) = (search.port, pva.port);
+        let ca = named_port::HeldPort::tcp_and_udp();
         let mut cmd = pvxs_command(&softioc);
         cmd.arg("-D")
             .arg(&dbd_path)
@@ -208,9 +190,15 @@ async fn interop_beacon_b_rust_client_receives_pvxs_beacons() {
             // A named CA port: `0` falls back to 5064 (`envSubr.c:410`),
             // and a lost one is rerun through `port_collision`.
             .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
-            .env("EPICS_CAS_SERVER_PORT", ca.to_string())
-            .env("EPICS_CA_SERVER_PORT", ca.to_string());
-        (cmd, std::net::SocketAddr::from((local_v4, pva_port)))
+            .env("EPICS_CAS_SERVER_PORT", ca.port.to_string())
+            .env("EPICS_CA_SERVER_PORT", ca.port.to_string());
+        (
+            cmd,
+            (
+                std::net::SocketAddr::from((local_v4, pva_port)),
+                [search, pva, ca],
+            ),
+        )
     };
 
     // Rust client listening on the same broadcast port, so pvxs's beacons
@@ -241,18 +229,17 @@ async fn interop_beacon_b_rust_client_receives_pvxs_beacons() {
     // Listening before softIocPVX starts: pvxs sends one beacon at start
     // and the next 15 s later (server.cpp beaconIntervalShort).
     let mut rx = client.discover().await.expect("client.discover()");
-    // The client holds the number now; the holder would take a share of the
-    // beacons.
-    drop(beacon_holder);
 
-    let (ioc, tcp_addr) =
-        match super::interop_helpers::start_pvxs(&logs, build, super::interop_helpers::ioc_ready) {
-            Ok(started) => started,
-            Err(text) => panic!(
-                "softIocPVX did not come up. A spawned IOC that never comes up \
+    let ready = |(addr, _): &_, text: &str| super::interop_helpers::ioc_ready(addr, text);
+    let (mut ioc, (tcp_addr, ports)) = match super::interop_helpers::start_pvxs(&logs, build, ready)
+    {
+        Ok(started) => started,
+        Err(text) => panic!(
+            "softIocPVX did not come up. A spawned IOC that never comes up \
                  is a broken reference, not a missing one.\n{text}"
-            ),
-        };
+        ),
+    };
+    ioc.ports.extend(ports);
     let pva_port = tcp_addr.port();
 
     // Up to 4 s for pvxs's beacon, which carries its TCP server endpoint. An

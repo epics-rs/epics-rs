@@ -111,8 +111,8 @@ impl Served {
                 .expect("the search responder exits cleanly")
         }));
 
-        let udp = named_port::bind_udp_beside(Ipv4Addr::LOCALHOST, search_port)
-            .expect("bind proxy UDP beside the hold");
+        let udp =
+            std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, search_port)).expect("bind proxy UDP");
         let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind proxy TCP");
         let circuit_port = tcp.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));

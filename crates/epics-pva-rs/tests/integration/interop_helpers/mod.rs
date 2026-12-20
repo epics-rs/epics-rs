@@ -14,6 +14,8 @@ pub(crate) use crate::interop_helpers_pv_builders as pv_builders;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+use named_port::HeldPort;
+
 /// The pvxs checkout, via the shared resolver (`PVXS_HOME` overrides it).
 ///
 /// This used to fall back to `$HOME/codes/pvxs`, and before that to a
@@ -259,6 +261,9 @@ pub fn start_pvxs<T>(
     mut ready: impl FnMut(&T, &str) -> bool,
 ) -> Result<(DropChild, T), String> {
     let mut kept = Vec::new();
+    // A lost attempt's value, and the leases in it, outlive the search, so a
+    // rerun cannot redraw a number a killed attempt's beacons still name.
+    let mut lost = Vec::new();
     let mut last = String::new();
     let fail = |why: String, text: String, kept: &[PathBuf]| {
         Err(format!(
@@ -272,7 +277,10 @@ pub fn start_pvxs<T>(
             .stderr(std::fs::File::create(&logs.err).expect("create stderr log"))
             .spawn()
             .unwrap_or_else(|e| panic!("spawn {:?}: {e}", cmd.get_program()));
-        let mut proc = DropChild { child };
+        let mut proc = DropChild {
+            child,
+            ports: Vec::new(),
+        };
         let mut polls = 0;
         loop {
             // Exit first, so the text read after it is the whole output.
@@ -295,6 +303,7 @@ pub fn start_pvxs<T>(
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         drop(proc);
+        lost.push(value);
         let to = logs.kept(n);
         std::fs::rename(&logs.out, &to.out).expect("keep stdout log");
         std::fs::rename(&logs.err, &to.err).expect("keep stderr log");
@@ -305,6 +314,36 @@ pub fn start_pvxs<T>(
         last,
         &kept,
     )
+}
+
+/// A lost attempt's value is still alive when the next attempt is built.
+#[test]
+fn a_lost_attempts_value_lives_until_start_pvxs_returns() {
+    struct Alive(std::rc::Rc<std::cell::Cell<usize>>);
+    impl Drop for Alive {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() - 1);
+        }
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let alive = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut built = 0;
+    let build = || {
+        built += 1;
+        assert_eq!(alive.get(), built - 1, "a lost attempt's value was dropped");
+        alive.set(built);
+        let say = if built == 1 {
+            "Server unable to bind port"
+        } else {
+            "ready"
+        };
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &format!("echo '{say}'; exec sleep 30")]);
+        (cmd, Alive(alive.clone()))
+    };
+    let logs = PvxsLogs::in_dir(dir.path(), "fake");
+    let started = start_pvxs(&logs, build, |_, text| text.contains("ready"));
+    assert!(started.is_ok(), "{:?}", started.err());
 }
 
 /// An IOC is ready once iocInit has ended and `addr` accepts. The listen
@@ -344,54 +383,51 @@ pub fn pvxs_command(bin: &Path) -> Command {
     cmd
 }
 
-/// Bind a random localhost port via `TcpListener`, then close it.
-/// Caller passes the port to a subprocess that re-binds it.
-pub fn pick_localhost_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 0");
-    l.local_addr().unwrap().port()
-}
-
-/// softIocPVX on `db` with `-S`, serving PVA on `tcp` and CA on `ca`.
+/// softIocPVX on `db` with `-S`, serving CA on `ca`, and the leases of the
+/// PVA TCP and search numbers it names, TCP first.
 ///
 /// The CA port is named, because `0` is out of range and falls back to 5064
 /// (`envSubr.c:410`), where another IOC's steal suspends this one's iocInit.
-pub fn soft_ioc_pvx_command(ioc_bin: &Path, db: &Path, tcp: u16, ca: u16) -> Command {
+pub fn soft_ioc_pvx_command(ioc_bin: &Path, db: &Path, ca: u16) -> (Command, [HeldPort; 2]) {
+    let (tcp, search) = (HeldPort::tcp(), HeldPort::udp());
     let mut cmd = pvxs_command(ioc_bin);
     cmd.arg("-D")
         .arg(pvxs_dbd_dir().join("softIocPVX.dbd"))
         .arg("-d")
         .arg(db)
         .arg("-S")
-        .env("EPICS_PVAS_SERVER_PORT", tcp.to_string())
-        .env(
-            "EPICS_PVAS_BROADCAST_PORT",
-            pick_localhost_port().to_string(),
-        )
+        .env("EPICS_PVAS_SERVER_PORT", tcp.port.to_string())
+        .env("EPICS_PVAS_BROADCAST_PORT", search.port.to_string())
         .env("EPICS_PVAS_INTF_ADDR_LIST", "127.0.0.1")
         .env("EPICS_PVAS_AUTO_BEACON_ADDR_LIST", "NO")
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
         .env("EPICS_CAS_SERVER_PORT", ca.to_string())
         .env("EPICS_CA_SERVER_PORT", ca.to_string());
-    cmd
+    (cmd, [tcp, search])
 }
 
 /// softIocPVX on `db` with `-S`, its output in `dir`'s `ioc.out`/`ioc.err`,
-/// and the PVA TCP port it serves. A released port can be taken before the
-/// IOC binds it, so each attempt takes fresh ones and [`port_collision`]
-/// reruns a lost one.
+/// and the PVA TCP port it serves.
 #[cfg(tokio_backend)]
 pub fn spawn_soft_ioc_pvx(ioc_bin: &Path, db: &Path, dir: &Path) -> (DropChild, u16) {
     let logs = PvxsLogs::in_dir(dir, "ioc");
     let build = || {
-        let tcp = pick_localhost_port();
-        let ca = named_port::free_for_tcp_and_udp();
-        (
-            soft_ioc_pvx_command(ioc_bin, db, tcp, ca),
-            std::net::SocketAddr::from(([127, 0, 0, 1], tcp)),
+        let ca = HeldPort::tcp_and_udp();
+        let (cmd, [tcp, search]) = soft_ioc_pvx_command(ioc_bin, db, ca.port);
+        (cmd, [tcp, search, ca])
+    };
+    let ready = |ports: &[HeldPort; 3], text: &str| {
+        ioc_ready(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], ports[0].port)),
+            text,
         )
     };
-    match start_pvxs(&logs, build, ioc_ready) {
-        Ok((ioc, addr)) => (ioc, addr.port()),
+    match start_pvxs(&logs, build, ready) {
+        Ok((mut ioc, ports)) => {
+            let tcp = ports[0].port;
+            ioc.ports.extend(ports);
+            (ioc, tcp)
+        }
         Err(text) => panic!("softIocPVX did not come up:\n{text}"),
     }
 }
@@ -407,10 +443,10 @@ pub fn start_cpp_server(helper: &Path, ready: &ReadyFile, extra: &[&str]) -> (Dr
     let build = || {
         // A failed attempt's file would read as this one's.
         let _ = std::fs::remove_file(ready.path());
-        let port = pick_localhost_port();
+        let port = HeldPort::tcp();
         let mut cmd = pvxs_command(helper);
         cmd.arg("--port")
-            .arg(port.to_string())
+            .arg(port.port.to_string())
             .arg("--ready")
             .arg(ready.path())
             .args(extra);
@@ -421,7 +457,11 @@ pub fn start_cpp_server(helper: &Path, ready: &ReadyFile, extra: &[&str]) -> (Dr
         logs.remove_all();
     }
     match started {
-        Ok(started) => started,
+        Ok((mut srv, port)) => {
+            let n = port.port;
+            srv.ports.push(port);
+            (srv, n)
+        }
         Err(text) => panic!("{} did not become ready:\n{text}", helper.display()),
     }
 }
@@ -606,6 +646,8 @@ impl Drop for LogCapture {
 /// Spawn a child process the test will tear down when dropped.
 pub struct DropChild {
     pub child: Child,
+    /// The numbers the child was named, leased until it is gone.
+    pub ports: Vec<HeldPort>,
 }
 
 impl Drop for DropChild {

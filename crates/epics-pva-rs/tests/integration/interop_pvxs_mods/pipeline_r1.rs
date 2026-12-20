@@ -16,9 +16,7 @@
 
 // RTEMS-EXEC-MODEL-ALLOW(1): not run by the default nextest profile - this file is a module of `interop_pvxs` in the `integration` binary, whose tests `.config/nextest.toml`'s default-filter excludes.
 
-use super::interop_helpers::{
-    SOFT_IOC_PVX, pick_localhost_port, pvxs_command, pvxs_dbd_dir, require_pvxs,
-};
+use super::interop_helpers::{SOFT_IOC_PVX, pvxs_command, pvxs_dbd_dir, require_pvxs};
 
 use std::io::Write;
 use std::time::Duration;
@@ -51,11 +49,9 @@ async fn interop_r1_pipeline_option_visible_to_pvxs_server() {
         err: stderr_path.clone(),
     };
     let build = || {
-        // Fresh per attempt: a retry after `port_collision` must not name the
-        // number that was just lost.
-        let port = pick_localhost_port();
-        let server_addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-        let ca = named_port::free_for_tcp_and_udp();
+        let port = named_port::HeldPort::tcp();
+        let server_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port.port));
+        let ca = named_port::HeldPort::tcp_and_udp();
         let mut cmd = pvxs_command(&ioc_bin);
         cmd.arg("-D")
             .arg(&dbd)
@@ -63,14 +59,14 @@ async fn interop_r1_pipeline_option_visible_to_pvxs_server() {
             .arg(&db_path)
             .arg("-S")
             // PVA port — what we want to control.
-            .env("EPICS_PVAS_SERVER_PORT", port.to_string())
+            .env("EPICS_PVAS_SERVER_PORT", port.port.to_string())
             .env("EPICS_PVAS_INTF_ADDR_LIST", "127.0.0.1")
             .env("EPICS_PVAS_AUTO_BEACON_ADDR_LIST", "NO")
             // A named CA port: `0` falls back to 5064 (`envSubr.c:410`),
             // and a lost one is rerun through `port_collision`.
             .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
-            .env("EPICS_CAS_SERVER_PORT", ca.to_string())
-            .env("EPICS_CA_SERVER_PORT", ca.to_string())
+            .env("EPICS_CAS_SERVER_PORT", ca.port.to_string())
+            .env("EPICS_CA_SERVER_PORT", ca.port.to_string())
             // The signal we depend on. `pvxs.tcp.*` rather than
             // `pvxs.tcp.setup` alone so the failure path below also captures
             // the server's per-reply flow-control decisions from `connio`
@@ -78,16 +74,18 @@ async fn interop_r1_pipeline_option_visible_to_pvxs_server() {
             // credit window and a subscription that was never started look
             // identical from the client side.
             .env("PVXS_LOG", "pvxs.tcp.*=DEBUG");
-        (cmd, server_addr)
+        (cmd, (server_addr, [port, ca]))
     };
-    let (_ioc, server_addr) =
-        match super::interop_helpers::start_pvxs(&logs, build, super::interop_helpers::ioc_ready) {
+    let ready = |(addr, _): &_, text: &str| super::interop_helpers::ioc_ready(addr, text);
+    let (mut ioc, (server_addr, ports)) =
+        match super::interop_helpers::start_pvxs(&logs, build, ready) {
             Ok(up) => up,
             Err(text) => panic!(
                 "softIocPVX did not come up. A spawned IOC that \
              never comes up is a broken reference, not a missing one.\n{text}"
             ),
         };
+    ioc.ports.extend(ports);
 
     // Build a Rust client pinned to the IOC and ask for pipeline.
     let client = epics_pva_rs::client_native::PvaClient::builder()

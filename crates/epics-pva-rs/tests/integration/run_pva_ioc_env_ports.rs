@@ -45,10 +45,11 @@ fn run_pva_ioc_serves_on_the_pvas_env_ports() {
 /// One run with `tcp` as the PVA server port and a fresh UDP search port;
 /// `None` when it failed and the kernel says one of them is held.
 fn serves_on_the_env_ports(db: &std::path::Path, tcp: u16) -> Option<()> {
-    let (udp, cas) = (
-        named_port::free_for_tcp_and_udp(),
-        named_port::free_for_tcp_and_udp(),
+    let held = (
+        named_port::HeldPort::udp(),
+        named_port::HeldPort::tcp_and_udp(),
     );
+    let (udp, cas) = (held.0.port, held.1.port);
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["run_pva_ioc_env_ports::ioc_child", "--exact", "--nocapture"])
         .env(CHILD, db)

@@ -276,8 +276,8 @@ async fn a_network_string_monitor_of_an_enum_delivers_its_state_string() {
 /// `CA_PROTO_READ_NOTIFY` the client sends, so a get on a connected channel
 /// is never answered.
 async fn read_swallowing_proxy(search_port: u16, udp: u16, tcp: u16) {
-    let search = named_port::bind_udp_beside(std::net::Ipv4Addr::LOCALHOST, search_port)
-        .expect("proxy UDP beside the hold");
+    let search =
+        std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, search_port)).expect("proxy UDP");
     search.set_nonblocking(true).expect("nonblocking proxy UDP");
     let search = UdpSocket::from_std(search).expect("proxy UDP");
     let circuits = TcpListener::bind(("127.0.0.1", 0))

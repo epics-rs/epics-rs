@@ -54,7 +54,7 @@ async fn dual_ioc_rs_resolves_a_pva_link_as_soft_ioc_pva() {
             .timeout(Duration::from_secs(2))
             .build()
     };
-    let mut candidates = named_port::Candidates::new(named_port::free_for_tcp_and_udp);
+    let mut candidates = named_port::Candidates::new(named_port::HeldPort::tcp_and_udp);
     for tcp in candidates.by_ref() {
         // The link's client reaches this IOC's own server by name server
         // only, so the search port can be the kernel's.

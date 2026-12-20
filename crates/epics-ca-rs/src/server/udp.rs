@@ -1615,27 +1615,25 @@ mod responder_bind_tests {
         }
     }
 
+    /// A leased number, so 127.0.0.1 is free on it, held on `ip` by a socket
+    /// with no reuse option.
+    fn held_on(ip: Ipv4Addr) -> (named_port::HeldPort, std::net::UdpSocket) {
+        named_port::on_a_named_port_from(named_port::HeldPort::udp, |port| {
+            std::net::UdpSocket::bind((ip, port))
+                .map_err(|e| assert!(port_held(&e), "hold {ip}:{port}: {e}"))
+                .ok()
+        })
+    }
+
     /// `tryBind` drops one held interface and `rsrv_init` serves on the rest
     /// (`caservertask.c:136`, `:630`, `:745-752`); only an empty set fails.
     #[test]
     fn a_held_interface_is_dropped_and_the_others_serve() {
-        // A stranger may hold the picked number on 127.0.0.1 as well; that
-        // pick says nothing about the rule, so take another.
-        let (held, bound) = (0..8)
-            .find_map(|_| {
-                let held =
-                    std::net::UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).expect("hold");
-                let port = held.local_addr().expect("held addr").port();
-                bind_udp_responders(
-                    port,
-                    vec![Ipv4Addr::LOCALHOST, Ipv4Addr::new(127, 0, 0, 2)],
-                    &[],
-                )
-                .ok()
-                .map(|bound| (held, bound))
-            })
+        let lo2 = Ipv4Addr::new(127, 0, 0, 2);
+        let (lease, _held) = held_on(lo2);
+        let bound = bind_udp_responders(lease.port, vec![Ipv4Addr::LOCALHOST, lo2], &[])
             .expect("the free interface serves");
-        assert_eq!(bound.port(), held.local_addr().unwrap().port());
+        assert_eq!(bound.port(), lease.port);
         assert_eq!(bound.responders.len(), 1);
     }
 
@@ -1650,24 +1648,9 @@ mod responder_bind_tests {
         let (ip, bcast) = (Ipv4Addr::new(127, 0, 0, 4), Ipv4Addr::new(127, 0, 0, 2));
         let lookup = |i: Ipv4Addr| (i == ip).then_some(bcast);
 
-        // A stranger may hold the picked number on 127.0.0.1 as well; that
-        // pick says nothing about the rule, so take another, the failed hold
-        // parked so the kernel does not hand its number back.
-        let mut parked = Vec::new();
-        let (_held, port, bound) = (0..8)
-            .find_map(|_| {
-                let held =
-                    std::net::UdpSocket::bind((bcast, 0)).expect("hold the broadcast address");
-                let port = held.local_addr().unwrap().port();
-                match bind_udp_responders_with(port, vec![Ipv4Addr::LOCALHOST, ip], &[], 0, &lookup)
-                {
-                    Ok(bound) => Some((held, port, bound)),
-                    Err(_) => {
-                        parked.push(held);
-                        None
-                    }
-                }
-            })
+        let (lease, _held) = held_on(bcast);
+        let port = lease.port;
+        let bound = bind_udp_responders_with(port, vec![Ipv4Addr::LOCALHOST, ip], &[], 0, &lookup)
             .expect("the other interface serves");
         assert_eq!(bound.interfaces(), [Ipv4Addr::LOCALHOST]);
         assert!(bind_udp_responders_with(port, vec![ip], &[], 0, &lookup).is_err());

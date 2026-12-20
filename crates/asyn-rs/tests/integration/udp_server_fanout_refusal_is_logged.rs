@@ -53,9 +53,7 @@ fn a_refused_fanout_option_is_logged_and_the_udp_server_still_binds() {
         return;
     }
     let errlog = ErrlogCapture::start();
-    // Held for the server, which has no ephemeral-port getter: its
-    // SO_REUSEADDR bind on 127.0.0.1 joins the hold and outranks it for
-    // unicast.
+    // Leased for the server, which has no ephemeral-port getter.
     let held = named_port::HeldPort::udp();
     let port = held.port;
     refuse_reuse_port();

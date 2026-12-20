@@ -67,7 +67,7 @@ async fn a_minor_7_search_reply_is_dialled_at_its_source() {
     let Some([search, server]) = rerun_on_held_ports() else {
         return;
     };
-    let udp = named_port::bind_udp_beside(Ipv4Addr::LOCALHOST, search).expect("bind UDP");
+    let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, search)).expect("bind UDP");
     udp.set_nonblocking(true).expect("nonblocking UDP");
     let udp = UdpSocket::from_std(udp).expect("UDP");
     let tcp = TcpListener::bind(("127.0.0.1", server))

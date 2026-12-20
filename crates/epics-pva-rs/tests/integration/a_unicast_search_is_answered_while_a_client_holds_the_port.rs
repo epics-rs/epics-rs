@@ -121,25 +121,15 @@ async fn start_client(port: u16) -> PvaClient {
     client
 }
 
-/// A number no socket holds, held by a fanout socket of this test until
-/// dropped, so a client binds it first.
-fn hold_a_number() -> (socket2::Socket, u16) {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).expect("UDP socket");
-    epics_base_rs::net::PortUse::Shared
-        .bind(
-            &sock,
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-            epics_base_rs::net::PortOrigin::Chosen,
-        )
-        .expect("hold a number");
-    let port = sock
-        .local_addr()
-        .ok()
-        .and_then(|a| a.as_socket())
-        .expect("the held number")
-        .port();
-    (sock, port)
+/// A leased number free on v6 too, where the server binds it beside v4.
+fn a_dual_stack_number() -> named_port::HeldPort {
+    named_port::on_a_named_port_from(named_port::HeldPort::udp, |port| {
+        UdpSocket::bind((Ipv6Addr::UNSPECIFIED, port))
+            .map(drop)
+            .map_err(|e| assert!(epics_base_rs::net::port_held(&e), "probe [::]:{port}: {e}"))
+            .ok()
+    })
+    .0
 }
 
 /// The source ports of the unicast SEARCHes to `lo` on `port` that got no
@@ -193,6 +183,7 @@ async fn unanswered_off_the_runtime(lo: IpAddr, port: u16) -> Vec<u16> {
 }
 
 async fn every_search_answered(kind: Kind, order: Order) {
+    let mut lease = None;
     let (server, client, port) = match order {
         Order::ServerFirst => {
             let (server, port) = start_server(kind, 0);
@@ -200,9 +191,8 @@ async fn every_search_answered(kind: Kind, order: Order) {
             (server, client, port)
         }
         Order::ClientFirst => {
-            let (hold, port) = hold_a_number();
+            let port = lease.insert(a_dual_stack_number()).port;
             let client = start_client(port).await;
-            drop(hold);
             let (server, bound) = start_server(kind, port);
             assert_eq!(bound, port, "the server binds the client's number");
             (server, client, port)

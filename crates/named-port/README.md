@@ -1,6 +1,6 @@
 # named-port
 
-Test-only. A port number leased to one test at a time across the machine, for
+Test-only. A port number leased to one test at a time across the user, for
 every test that has to **name** the port its subject binds.
 
 Never published (`publish = false`). The published crates that use it take it
@@ -20,9 +20,9 @@ A few cannot, and they are the callers here: either the property under test
 takes its port from the environment and says nothing about what it bound.
 
 For those, every number this crate hands out is a `HeldPort`: a number from
-10000-19999 leased to that value alone, across every process on the machine
+10000-19999 leased to that value alone, across every process of the user
 (all worktrees, all test runs), until it drops. The lease is an exclusive
-`File::try_lock` on the number's file in `<temp_dir>/named-port-leases`, so it
+`File::try_lock` on the number's file in `<temp_dir>/named-port-leases-<uid>`, so it
 outlives the subject's sockets and its restarts, and the OS releases it when
 the holder dies. The range is below every CI OS's automatic port range (Linux
 32768-60999, macOS and Windows 49152-65535), so no `bind(0)` or `connect()`

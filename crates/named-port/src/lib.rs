@@ -11,7 +11,7 @@
 //! # The lease
 //!
 //! Every number this crate hands out is a [`HeldPort`]: a number from
-//! [`DRAWN`] leased to that value alone, across every process on the machine,
+//! [`DRAWN`] leased to that value alone, across every process of the user,
 //! until it drops. The lease is an exclusive lock on the number's file in one
 //! directory under [`std::env::temp_dir`], so it outlives the subject's
 //! sockets and its restarts, and the OS releases it when the holder dies. No
@@ -212,14 +212,22 @@ fn probe_bind(ty: Type, port: u16) -> io::Result<()> {
     sock.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())
 }
 
-/// Where every process on the machine keeps its leases, one file a number.
+/// Where every process of this user keeps its leases, one file a number.
+///
+/// Per user, as the temp dir already is on macOS and Windows: a directory
+/// another user made refuses this one's files.
 fn lease_dir() -> PathBuf {
-    std::env::temp_dir().join("named-port-leases")
+    #[cfg(unix)]
+    // SAFETY: getuid cannot fail.
+    let name = format!("named-port-leases-{}", unsafe { libc::getuid() });
+    #[cfg(not(unix))]
+    let name = "named-port-leases";
+    std::env::temp_dir().join(name)
 }
 
 /// The lease on `port`: an exclusive lock on its file, which no other open
 /// of the file, in this process or another, takes until this one closes.
-/// `None` while another holds it, or when the file is another user's.
+/// `None` while another holds it.
 fn try_lease(port: u16) -> Option<File> {
     let path = lease_dir().join(port.to_string());
     let file = match OpenOptions::new()
@@ -270,7 +278,7 @@ fn overlaps_drawn(lo: u16, hi: u16) -> bool {
 }
 
 /// A number from [`DRAWN`] leased to this value until it drops: no other
-/// `HeldPort`, in this process or any other on the machine, is given it
+/// `HeldPort`, in this process or any other of the user, is given it
 /// meanwhile, across the subject's restarts and after its sockets close.
 /// The lease binds nothing, so the subject binds the number with its own
 /// options; the constructors that say so also bind refusal holds on it.

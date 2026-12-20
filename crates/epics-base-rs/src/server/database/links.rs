@@ -2601,6 +2601,28 @@ impl PvDatabase {
         external.filter(|external| !external.open.is_removed())
     }
 
+    /// Each [`Self::external_view`] of `link` and, for a calc link, of each
+    /// child: every link `dbCaAddLink` or `openLink` is handed for it, a
+    /// child's by `lnkCalc_open` (`lnkCalc.c:449-466`).
+    pub(crate) fn each_external_view<'a>(
+        &self,
+        link: &'a crate::server::record::ParsedLink,
+        f: &mut impl FnMut(crate::server::record::ExternalRef<'a>),
+    ) {
+        match link {
+            crate::server::record::ParsedLink::Calc(calc) => {
+                for (_, child) in calc.children() {
+                    self.each_external_view(child, f);
+                }
+            }
+            link => {
+                if let Some(external) = self.external_view(link) {
+                    f(external);
+                }
+            }
+        }
+    }
+
     /// C `dbLinkIsVolatile`: lnkCalc's lset is volatile (`lnkCalc.c:772-773`),
     /// as dbCa's and pvxs's are.
     pub(crate) fn link_is_volatile(&self, link: &crate::server::record::ParsedLink) -> bool {
@@ -5814,12 +5836,11 @@ impl PvDatabase {
         let mut seen: Vec<RecordName> = Vec::new();
         for record_name in &self.all_record_names() {
             for (_field, _raw, parsed) in self.record_link_fields(record_name) {
-                let Some(pv) = parsed.external_pv_name() else {
-                    continue;
-                };
-                if !seen.iter().any(|s| *s == *pv) {
-                    seen.push(pv.as_ref().into());
-                }
+                self.each_external_view(&parsed, &mut |external| {
+                    if !seen.iter().any(|s| *s == *external.name) {
+                        seen.push(external.name.into());
+                    }
+                });
             }
         }
         seen.sort();
@@ -6314,8 +6335,10 @@ impl PvDatabase {
             .into_iter()
             .find(|(f, _, _)| !removed && f.eq_ignore_ascii_case(field))
             .map(|(_, _, parsed)| parsed);
-        if let Some(external) = link.as_ref().and_then(|l| l.external()) {
-            self.stage_external_link_open(external);
+        if let Some(link) = &link {
+            self.each_external_view(link, &mut |external| {
+                self.stage_external_link_open(external);
+            });
         }
         let edge = link.and_then(Self::classify_cp_link);
         let field = rec.as_ref().map_or_else(
@@ -6383,18 +6406,15 @@ impl PvDatabase {
         let mut staged = 0usize;
         for record_name in &names {
             for (_field, _raw, parsed) in self.record_link_fields(record_name) {
-                // `external_pv_name` is `Some` exactly for the external
-                // variants (`Ca` / `Pva` / `PvaJson`) and carries the key the
-                // link set is addressed with. A local `Db` link, a
-                // `Constant`, a hardware link and a `lnkCalc` link all report
-                // `None` — C's `dbDbInitLink` / `dbConstInitLink` /
-                // `dbJLinkInit` paths, none of which reach `dbCaAddLink`.
-                let Some(external) = parsed.external() else {
-                    continue;
-                };
-                if self.stage_external_link_open(external) {
-                    staged += 1;
-                }
+                // A local `Db` link, a `Constant` and a hardware link have
+                // none: C's `dbDbInitLink` and `dbConstInitLink` never reach
+                // `dbCaAddLink`. A `lnkCalc` link's children are opened as
+                // their own links.
+                self.each_external_view(&parsed, &mut |external| {
+                    if self.stage_external_link_open(external) {
+                        staged += 1;
+                    }
+                });
             }
         }
         if staged > 0 {
@@ -8657,6 +8677,39 @@ mod a_dropped_link_takes_no_late_open {
         assert_eq!(status("C.INBV"), 0.0, "Ext PV NC");
         let _ = db.process_record("C").await;
         assert_eq!(status("C.A"), 4.5);
+    }
+
+    /// A calc link's CA child is opened with the link, at iocInit and at the
+    /// put that installs it, as `lnkCalc_open` opens each child through
+    /// `dbJLinkInit` (`lnkCalc.c:449-466`), not at its first read.
+    #[epics_macros_rs::epics_test]
+    async fn a_calc_links_ca_child_opens_with_the_link() {
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                r#"record(calcout, "C") {field(CALC, "A")
+                    field(INPA, {calc:{expr:"A", args:[{ca:"X"}]}})}"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        db.ca_link_init();
+        let opens = Arc::new(Opens::default());
+        db.register_link_set("ca", opens.clone()).await;
+        db.initialize_link_locality().await;
+        db.setup_cp_links().await;
+        db.setup_external_link_opens().await;
+        db.process_cp_links_on_connect().await;
+        db.sync_external_link_puts().await;
+        assert_eq!(opens.0.lock().unwrap().len(), 1, "opened at iocInit");
+        let relinked = r#"{calc:{expr:"A", args:[{ca:"Y"}]}}"#;
+        db.put_pv_no_process("C.INPA", EpicsValue::String(relinked.into()))
+            .await
+            .unwrap();
+        db.sync_external_link_puts().await;
+        assert_eq!(opens.0.lock().unwrap().len(), 2, "opened at the put");
     }
 
     /// A DB link whose record does not have its field is a CA link, as

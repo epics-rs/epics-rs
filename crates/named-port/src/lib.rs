@@ -995,14 +995,26 @@ mod tests {
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args([name.as_str(), "--exact", "--nocapture"])
                 .env(HOLDER, "1")
+                .env("RUST_TEST_THREADS", "1")
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .expect("spawn the holder"),
         );
-        let port: u16 = std::io::BufReader::new(holder.0.stdout.take().unwrap())
-            .lines()
-            .map_while(Result::ok)
-            .find_map(|line| line.strip_prefix("leased ")?.parse().ok())
+        let stdout = holder.0.stdout.take().unwrap();
+        let (named, port) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // A one-thread harness prints "test <name> ... " with no newline
+            // ahead of the holder's line.
+            let port = std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+                .find_map(|line| line.split_once("leased ")?.1.trim().parse::<u16>().ok());
+            let _ = named.send(port);
+        });
+        let port = port
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .ok()
+            .flatten()
             .expect("the holder names its number");
         assert!(try_lease(port).is_none(), "{port} leased beside its holder");
         drop(holder);

@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use epics_base_rs::error::CaError;
 use epics_base_rs::server::database::{LinkRef, LinkSet, ProcStack, PvDatabase};
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_base_rs::server::record::{CalcArg, CalcLink, ParsedLink, parse_link_v2};
 use epics_base_rs::server::records::acalcout::AcalcoutRecord;
 use epics_base_rs::types::{DbFieldType, EpicsValue, PvString};
 
@@ -322,17 +321,18 @@ impl LinkSet for Remote {
 }
 
 /// A DB link to a name this IOC does not serve is a CA link
-/// (`dbLink.c:118-128`), so XW reads as WF2 does above. lnkCalc's child
-/// read passes `&nReq` (`lnkCalc.c:542`, `:585`), so a CA child keeps
-/// `arg[i]` when its string does not parse. No link text yields a CA or DB
-/// child, `lnkCalc_string` refusing a string `args` element
-/// (`lnkCalc.c:188-191`), so LCA's and LCD's are built.
+/// (`dbLink.c:118-128`), so XW reads as WF2 does above. A lnkCalc child
+/// whose read fails keeps `arg[i]` (`lnkCalc.c:585`), and its `dbGetLink`
+/// raises LINK/INVALID on the holder. No text yields a `CA_LINK` child,
+/// `lnkCalc_string` refusing a string `args` element (`lnkCalc.c:188-191`),
+/// so LCA's is a `{ca:…}` link in the string form and LCD's in the map form,
+/// each read as JC's is below.
 #[epics_macros_rs::epics_test]
-async fn an_external_db_link_and_a_calc_link_child_are_ca_reads() {
+async fn an_external_db_link_is_a_ca_read_and_a_failed_calc_child_keeps_its_arg() {
     const DB: &str = r#"
 record(waveform, "XW") { field(NELM, "4") field(FTVL, "DOUBLE") field(INP, "XSW") }
-record(ai, "LCA") {}
-record(ai, "LCD") {}
+record(ai, "LCA") { field(INP, {calc:{expr:"A+1", args:[{ca:"XSR"}]}}) }
+record(ai, "LCD") { field(INP, {calc:{expr:"A+1", args:[{ca:{pv:"XSR"}}]}}) }
 "#;
     let (db, _h) = IocBuilder::new()
         .db_string(DB, &HashMap::new())
@@ -340,22 +340,6 @@ record(ai, "LCD") {}
         .build()
         .await
         .unwrap();
-    for (rec, child) in [("LCA", "XSR CA"), ("LCD", "XSR")] {
-        let calc = CalcLink {
-            expr: Some("A+1".into()),
-            major: None,
-            minor: None,
-            out: None,
-            args: vec![CalcArg::Link(Box::new(parse_link_v2(child)))],
-            time_source: None,
-            val: Default::default(),
-            prec: 15,
-            units: None,
-        };
-        let link = Arc::new(ParsedLink::Calc(Box::new(calc)));
-        let cell = db.get_record(rec).unwrap();
-        cell.write().install_link_cache("INP", link).unwrap();
-    }
     let remote = Arc::new(Remote(Mutex::new(HashMap::from([
         ("XSW", strings(&["1", "2", "3"])),
         ("XSR", EpicsValue::String(PvString::from("5"))),
@@ -389,9 +373,11 @@ record(ai, "LCD") {}
             ("XW", &[7.0, 2.0, 3.0]),
             ("XW.SEVR", &[0.0]),
             ("LCA", &[6.0]),
-            ("LCA.SEVR", &[0.0]),
+            ("LCA.STAT", &[14.0]),
+            ("LCA.SEVR", &[3.0]),
             ("LCD", &[6.0]),
-            ("LCD.SEVR", &[0.0]),
+            ("LCD.STAT", &[14.0]),
+            ("LCD.SEVR", &[3.0]),
         ],
     ));
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));

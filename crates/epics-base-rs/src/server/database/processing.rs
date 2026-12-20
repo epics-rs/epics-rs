@@ -1539,7 +1539,7 @@ impl AsyncDbHandle {
     ) -> Option<crate::server::record::LinkType> {
         let db = self.db()?;
         let parsed = crate::server::record::parse_link_v2(link.as_ref());
-        let parsed = db.db_init_link_locality(parsed, crate::server::record::LinkFieldType::In);
+        let parsed = db.relink(&parsed).unwrap_or(parsed);
         Some(parsed.link_type())
     }
 
@@ -1549,6 +1549,10 @@ impl AsyncDbHandle {
         link: &crate::server::record::ParsedLink,
     ) -> Option<crate::types::DbfCode> {
         self.db()?.parsed_link_target_field_type(link)
+    }
+
+    pub(crate) fn link_connected(&self, link: &crate::server::record::ParsedLink) -> bool {
+        self.db().is_some_and(|db| db.link_connected(link))
     }
 
     /// `PvDatabase::db_link_answer`: `db`'s cached answer. `None` if the
@@ -2223,8 +2227,9 @@ mod cycle_status {
         dol: DbResult,
         /// The soft dset's INP or OUT link.
         soft: DbResult,
-        /// That link is an external one that is not connected.
-        soft_unconnected: bool,
+        /// That link has no `dbGetLinkDBFtype`, for which `dbGetLinkLS` and
+        /// `dbPutLinkLS` return 0 (`dbLink.c:497-536`).
+        soft_untyped: bool,
         /// `readValue`/`writeValue`'s own: the device read or write, SIOL, SIMM.
         io: DbResult,
         /// IVOA "Don't drive outputs" skipped `writeValue`. Only read with a
@@ -2251,7 +2256,7 @@ mod cycle_status {
             self.0.get_or_insert(Failed {
                 dol: Ok(()),
                 soft: Ok(()),
-                soft_unconnected: false,
+                soft_untyped: false,
                 io: Ok(()),
                 write_skipped: false,
                 record: Ok(()),
@@ -2279,10 +2284,10 @@ mod cycle_status {
             }
         }
 
-        pub(super) fn soft_failed(&mut self, e: DbStatus, unconnected: bool) {
+        pub(super) fn soft_failed(&mut self, e: DbStatus, untyped: bool) {
             let failed = self.failed();
             keep(&mut failed.soft, e);
-            failed.soft_unconnected = unconnected;
+            failed.soft_untyped = untyped;
         }
 
         /// IVOA "Don't drive outputs" vetoed `writeValue`.
@@ -2318,7 +2323,7 @@ mod cycle_status {
                 None => ask(&guard.rec.read()),
             };
             let soft = match dtyp {
-                Some(d) if rule.soft.returns(d) && !(rule.ls && self.soft_unconnected) => self.soft,
+                Some(d) if rule.soft.returns(d) && !(rule.ls && self.soft_untyped) => self.soft,
                 _ => Ok(()),
             };
             let io = if rule.io { self.io.and(soft) } else { Ok(()) };
@@ -3780,7 +3785,7 @@ enum InpRead {
 /// severity bits (`devAiSoftCallback.c:113-115`), so it is read and notified
 /// as a local NPP DB link. `None` for a link that is neither DB nor CA.
 fn pn_link(inp: &crate::server::record::ParsedLink) -> Option<crate::server::record::ParsedLink> {
-    use crate::server::record::{DbLink, LinkProcessPolicy, ParsedLink};
+    use crate::server::record::{DbLink, LinkFieldType, LinkProcessPolicy, ParsedLink};
     let (pv, ms) = match inp {
         ParsedLink::Db(db) => (db.pvname().clone(), db.monitor_switch),
         ParsedLink::Ca(ca) => (ca.pv.clone(), ca.monitor_switch),
@@ -3790,6 +3795,7 @@ fn pn_link(inp: &crate::server::record::ParsedLink) -> Option<crate::server::rec
         &pv,
         LinkProcessPolicy::NoProcess,
         ms,
+        LinkFieldType::In,
     )))
 }
 
@@ -5158,8 +5164,8 @@ impl PvDatabase {
         links: &mut crate::server::record::PreparedLinks,
     ) -> CaResult<Vec<String>> {
         let mut written = Vec::with_capacity(post.writes.len());
-        for (field, value) in post.writes {
-            self.put_internal_field_opening(inst, &field, value, links)?;
+        for (at, (field, value)) in post.writes.into_iter().enumerate() {
+            self.put_internal_field_opening(inst, at, &field, value, links)?;
             written.push(field);
         }
         inst.notify_field(&post.post_field, crate::server::recgbl::EventMask::PROPERTY);
@@ -5212,7 +5218,7 @@ impl PvDatabase {
             return Ok(Vec::new());
         }
         let mut posted = Vec::with_capacity(fields.len());
-        for item in fields {
+        for (at, item) in fields.into_iter().enumerate() {
             let rule = item.rule();
             let (field, value) = item.into_parts();
             if rule == PostRule::Skip
@@ -5220,7 +5226,7 @@ impl PvDatabase {
             {
                 continue;
             }
-            self.put_internal_field_opening(&mut inst, &field, value, &mut links)?;
+            self.put_internal_field_opening(&mut inst, at, &field, value, &mut links)?;
             if rule != PostRule::Silent {
                 inst.notify_field(&field, mask);
                 posted.push(field);
@@ -5881,9 +5887,7 @@ impl PvDatabase {
         link: &crate::server::record::ParsedLink,
     ) -> Option<(crate::types::WallTime, u64)> {
         match link {
-            crate::server::record::ParsedLink::Db(l) => {
-                self.record_time_stamp_tag(l.target().record.as_bytes(), l.external().open)
-            }
+            crate::server::record::ParsedLink::Db(l) => self.db_link_time_stamp_tag(l),
             crate::server::record::ParsedLink::Ca(_) => {
                 self.external_link_time(link.external()?).map(ext_time_pair)
             }
@@ -5962,19 +5966,17 @@ impl PvDatabase {
         }
     }
 
-    /// The locality half of [`Self::db_get_time_stamp_tag`], shared by every
-    /// link class that names a record: `dbInitLink` (`dbLink.c:115-128`)
-    /// makes a DB-style link naming a record this IOC does not hold a CA
-    /// link, so its timestamp comes from the CA lset's cached monitor and
-    /// carries no userTag. `open` is that CA link's: the one the record
-    /// holds, never a channel opened for the lookup. It is addressed by the
-    /// bare record, as C `TSEL_modified` cuts a `.TIME` TSEL's name.
-    fn record_time_stamp_tag(
+    /// The locality half of [`Self::db_get_time_stamp_tag`] for a DB link,
+    /// decided by its answer: `dbInitLink` (`dbLink.c:115-128`) makes a DB
+    /// link this IOC does not serve a CA link, so its timestamp comes from
+    /// the CA lset's cached monitor and carries no userTag. The latch is the
+    /// link's own, never a channel opened for the lookup. It is addressed by
+    /// the bare record, as C `TSEL_modified` cuts a `.TIME` TSEL's name.
+    fn db_link_time_stamp_tag(
         &self,
-        record: &[u8],
-        open: &crate::server::record::OpenLatch,
+        db: &crate::server::record::DbLink,
     ) -> Option<(crate::types::WallTime, u64)> {
-        match self.link_target(record) {
+        match self.db_link_target(db) {
             super::links::LinkTarget::Local(src) => {
                 let g = src.read();
                 Some((g.common.time, g.common.utag))
@@ -5983,8 +5985,8 @@ impl PvDatabase {
             super::links::LinkTarget::External => self
                 .external_link_time(crate::server::record::ExternalRef {
                     lset: crate::server::record::LinkSetTarget::Ca,
-                    name: record,
-                    open,
+                    name: db.target().record.as_bytes(),
+                    open: db.external().open,
                 })
                 .map(ext_time_pair),
         }
@@ -7896,8 +7898,10 @@ impl PvDatabase {
                     // see its own stale buffer and called itself defined.
                     instance.record.soft_input_read_failed();
                     read_produced_no_value = true;
-                    cycle_status
-                        .soft_failed(DbStatus::FAILED, !self.link_connected(&instance.parsed_inp));
+                    cycle_status.soft_failed(
+                        DbStatus::FAILED,
+                        !self.link_has_dbf_type(&instance.parsed_inp),
+                    );
                 }
 
                 // Apply multi-input values (INPA..INPL -> A..L).
@@ -9282,10 +9286,11 @@ impl PvDatabase {
                             }
                             Ok(None) => {}
                             Err(e) => cycle_status
-                                .soft_failed(e, !self.link_connected(&rec.read().parsed_out)),
+                                .soft_failed(e, !self.link_has_dbf_type(&rec.read().parsed_out)),
                         }
                     } else if let Err(e) = self.write_out(rec, out, out_val, src, visited) {
-                        cycle_status.soft_failed(e, !self.link_connected(&rec.read().parsed_out));
+                        cycle_status
+                            .soft_failed(e, !self.link_has_dbf_type(&rec.read().parsed_out));
                     }
                 }
                 match self.output_rest(
@@ -9627,7 +9632,7 @@ impl PvDatabase {
             super::links::set_out_link_alarm(rec, "OUT");
             status.soft_failed(
                 DbStatus::of_error(e),
-                !self.link_connected(&rec.read().parsed_out),
+                !self.link_has_dbf_type(&rec.read().parsed_out),
             );
         }
         let plan = rec.process_plan();
@@ -10085,7 +10090,6 @@ impl PvDatabase {
             let id = super::LinkId {
                 rec: rec.unframed().index(),
                 field,
-                install: super::LinkInstall::of_field(&instance, field),
             };
             link.external_forward()
                 .is_some_and(|fwd| self.scan_forward_external_pv(id, fwd).is_err())
@@ -12158,7 +12162,7 @@ pub(crate) fn seed_constant_links(instance: &mut RecordInstance) {
     //    load is the record's own, in `seed_record_constants`.
     if let Some(link_field) = instance.record.constant_ls_link() {
         if link_field == "INP" && instance.common.dtyp.is_soft() {
-            if let Some(load) = crate::server::record::load_link_ls(&instance.common.text.inp) {
+            if let Some(load) = crate::server::record::load_link_ls(instance.common.text.inp()) {
                 instance.record.apply_ls_load(load);
             }
         }
@@ -12184,7 +12188,7 @@ pub(crate) fn seed_constant_links(instance: &mut RecordInstance) {
     //    that reads its own INP (compress) gets no init load in C, and its
     //    constant therefore never reaches the record at all.
     if instance.common.dtyp.is_soft() && instance.record.input_read_by_device_support() {
-        let inp = crate::server::record::parse_link_v2(&instance.common.text.inp);
+        let inp = crate::server::record::parse_link_v2(instance.common.text.inp());
         let soft = instance.common.dtyp.soft();
         let raw_dset = soft == Some(crate::server::device_support::SoftDtyp::Raw);
         // An array dset's `dbLoadLinkArray`, the dset's own

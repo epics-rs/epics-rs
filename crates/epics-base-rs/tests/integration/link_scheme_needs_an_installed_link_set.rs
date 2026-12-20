@@ -28,12 +28,9 @@
 //! nothing said at boot.
 //!
 //! The installers fire at `initHookAfterCaLinkInit`, long after
-//! `dbLoadRecords`, so that refusal is at link init, which is
-//! `PvDatabase::db_init_link_locality` — the single owner of the
-//! post-`dbInitLink` view that both the parse cache
-//! (`initialize_link_locality`) and every re-parsing consumer
-//! (`record_link_fields` → `setup_cp_links`, `setup_external_link_opens`,
-//! `dbcaxr`) already route through.
+//! `dbLoadRecords`, so that refusal is at iocInit's `dbInitLink` of the
+//! stored link, which every consumer (`record_link_fields` →
+//! `setup_cp_links`, `setup_external_link_opens`, `dbcaxr`) reads.
 
 use epics_base_rs::server::database::{LinkRef, LinkSet, PvDatabase};
 use epics_base_rs::server::ioc_builder::IocBuilder;
@@ -123,20 +120,21 @@ record(calcout, "CO:CAURL")  { field(CALC, "A") field(INPA, "ca://SRC") }
 "#;
 
 async fn build(lsets: &[(&'static str, Arc<SpyLset>)]) -> Arc<PvDatabase> {
-    let db = IocBuilder::new()
+    let lsets = lsets.to_vec();
+    IocBuilder::new()
         // QSRV2 disabled: pvalink's installer installs nothing.
-        .register_link_type("pva", |_db| async { Vec::new() })
+        .register_link_type("pva", move |db| async move {
+            for (scheme, l) in lsets {
+                db.register_link_set(scheme, l).await;
+            }
+            Vec::new()
+        })
         .db_string(DB, &HashMap::new())
         .unwrap()
         .build()
         .await
         .unwrap()
-        .0;
-    for (scheme, l) in lsets {
-        db.register_link_set(scheme, l.clone()).await;
-    }
-    db.initialize_link_locality().await;
-    db
+        .0
 }
 
 /// The post-`dbInitLink` view of `REC.INP`, i.e. what every consumer sees.

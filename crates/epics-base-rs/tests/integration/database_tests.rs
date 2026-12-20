@@ -2832,14 +2832,11 @@ async fn test_bi_raw_soft_channel_inp_applies_mask() {
     if let Some(rec) = db.get_record("BI_RAW") {
         let mut inst = rec.write();
         inst.common.dtyp = "Raw Soft Channel".into();
-        inst.common.text.inp = "SRC_LI".into();
-        let inp = epics_base_rs::server::record::parse_link_v2(&inst.common.text.inp);
-        inst.install_link_cache("INP", std::sync::Arc::new(inp))
-            .expect("a common link");
         inst.record
             .put_field("MASK", EpicsValue::Long(0x0F))
             .unwrap();
     }
+    db.put_pv_static("BI_RAW.INP", "SRC_LI").await.unwrap();
     let mut visited = epics_base_rs::server::database::ProcStack::new();
     db.process_record_with_links("BI_RAW", &mut visited)
         .await
@@ -5442,6 +5439,7 @@ async fn test_link_to_digit_bearing_field_is_a_local_db_link() {
             "DIRECT.B0",
             LinkProcessPolicy::NoProcess,
             MonitorSwitch::Maximize,
+            epics_base_rs::server::record::LinkFieldType::In,
         ))
     );
     for (link, field) in [
@@ -6846,9 +6844,9 @@ async fn test_sdis_cp_link_registration() {
     db.add_record("GUARDED", Box::new(AoRecord::new(0.0)))
         .await
         .unwrap();
-    if let Some(rec_arc) = db.get_record("GUARDED") {
-        rec_arc.write().common.text.sdis = "DISABLE_SRC CP".into();
-    }
+    db.put_pv_static("GUARDED.SDIS", "DISABLE_SRC CP")
+        .await
+        .unwrap();
     db.setup_cp_links().await;
     db.process_cp_links_on_connect().await;
     let targets = db.get_external_cp_targets(b"DISABLE_SRC");
@@ -6978,13 +6976,7 @@ async fn test_tsel_cp_link_registration() {
     db.add_record("TARGET", Box::new(AiRecord::new(0.0)))
         .await
         .unwrap();
-    if let Some(rec_arc) = db.get_record("TARGET") {
-        let mut inst = rec_arc.write();
-        inst.common.text.tsel = "TSE_SRC CP".into();
-        let tsel = parse_link_v2(&inst.common.text.tsel);
-        inst.install_link_cache("TSEL", std::sync::Arc::new(tsel))
-            .expect("a common link");
-    }
+    db.put_pv_static("TARGET.TSEL", "TSE_SRC CP").await.unwrap();
     db.setup_cp_links().await;
     db.process_cp_links_on_connect().await;
     let targets = db.get_external_cp_targets(b"TSE_SRC");
@@ -7022,14 +7014,9 @@ async fn test_tsel_time_link_copies_source_time_and_utag() {
     }
 
     // Target's TSEL points at the source's `.TIME` field.
-    {
-        let rec = db.get_record("TS_DST").unwrap();
-        let mut inst = rec.write();
-        inst.common.text.tsel = "TSE_SRC.TIME".into();
-        let tsel = parse_link_v2(&inst.common.text.tsel);
-        inst.install_link_cache("TSEL", std::sync::Arc::new(tsel))
-            .expect("a common link");
-    }
+    db.put_pv_static("TS_DST.TSEL", "TSE_SRC.TIME")
+        .await
+        .unwrap();
 
     let mut visited = epics_base_rs::server::database::ProcStack::new();
     db.process_record_with_links("TS_DST", &mut visited)
@@ -7100,14 +7087,9 @@ async fn test_tsel_ca_time_link_copies_source_time() {
     db.add_record("TS_CADST", Box::new(AiRecord::new(0.0)))
         .await
         .unwrap();
-    {
-        let rec = db.get_record("TS_CADST").unwrap();
-        let mut inst = rec.write();
-        inst.common.text.tsel = "TSE_SRC.TIME CA".into();
-        let tsel = parse_link_v2(&inst.common.text.tsel);
-        inst.install_link_cache("TSEL", std::sync::Arc::new(tsel))
-            .expect("a common link");
-    }
+    db.put_pv_static("TS_CADST.TSEL", "TSE_SRC.TIME CA")
+        .await
+        .unwrap();
 
     let mut visited = epics_base_rs::server::database::ProcStack::new();
     db.process_record_with_links("TS_CADST", &mut visited)
@@ -7181,14 +7163,9 @@ async fn test_tsel_nonlocal_db_time_link_copies_remote_time() {
     db.add_record("TS_NLDST", Box::new(AiRecord::new(0.0)))
         .await
         .unwrap();
-    {
-        let rec = db.get_record("TS_NLDST").unwrap();
-        let mut inst = rec.write();
-        inst.common.text.tsel = "TSE_SRC.TIME".into();
-        let tsel = parse_link_v2(&inst.common.text.tsel);
-        inst.install_link_cache("TSEL", std::sync::Arc::new(tsel))
-            .expect("a common link");
-    }
+    db.put_pv_static("TS_NLDST.TSEL", "TSE_SRC.TIME")
+        .await
+        .unwrap();
 
     let mut visited = epics_base_rs::server::database::ProcStack::new();
     db.process_record_with_links("TS_NLDST", &mut visited)

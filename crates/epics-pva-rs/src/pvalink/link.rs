@@ -679,11 +679,18 @@ impl PvaLink {
     /// the single owner of that client and passes a clone here; that is why
     /// this signature takes one rather than calling `PvaClient::builder()`.
     pub async fn open(config: PvaLinkConfig, client: PvaClient) -> PvaLinkResult<Self> {
-        // The link owns its INP / OUT re-subscribe loops for as long as it
-        // lives, so the capability is taken here, at the one async entry
-        // point that builds the link.
         let reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("PvaLink::open is awaited on the IOC's reactor");
+        Ok(Self::start(config, client, reactor))
+    }
+
+    /// [`Self::open`] on `reactor`, which runs the link's INP / OUT
+    /// re-subscribe loops for as long as it lives.
+    pub(crate) fn start(
+        config: PvaLinkConfig,
+        client: PvaClient,
+        reactor: epics_base_rs::runtime::task::Reactor,
+    ) -> Self {
         let latest = Arc::new(Mutex::new(None));
         let snaps: Arc<Mutex<Snaps>> = Arc::default();
         let scans = OwedScans::cell(config.queue_size);
@@ -803,7 +810,7 @@ impl PvaLink {
         });
         let monitor_abort = MonitorAbort(join.abort_handle());
 
-        Ok(Self {
+        Self {
             config,
             client,
             latest,
@@ -811,7 +818,7 @@ impl PvaLink {
             scans,
             snaps,
             _monitor_abort: Some(monitor_abort),
-        })
+        }
     }
 
     /// Total monitor events that overran the bounded scan-trigger queue

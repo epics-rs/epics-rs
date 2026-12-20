@@ -281,11 +281,16 @@ pub(crate) async fn install_records<H: InstallHost>(
             // the record's own fields and the dbCommon ones applied later.
             let mut entry = super::EntryMessage::default();
             let is_merge = existing.is_some();
+            let mut merged_over = Vec::new();
             let rec_arc = if let Some(rec_arc) = existing {
                 // Merge: apply field overrides directly to the
                 // existing record instance.
                 {
                     let mut inst = rec_arc.write();
+                    merged_over = crate::server::database::PvDatabase::links_before_load_set(
+                        &inst,
+                        &def.fields,
+                    );
                     apply_fields_one_at_a_time(
                         &host.db().link_list(),
                         &mut *inst,
@@ -472,6 +477,8 @@ pub(crate) async fn install_records<H: InstallHost>(
                         }
                     }
                 }
+                host.db()
+                    .release_replaced_links(&rec_arc, merged_over);
                 // C `iocInit` calls init_record once per record AFTER all
                 // dbLoadRecords blocks, so init_record always sees the final
                 // merged field set. A merge into a record created during this

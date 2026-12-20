@@ -971,17 +971,10 @@ mod tests {
         let rec = db.get_record(from).expect("record");
         {
             let mut inst = rec.write();
-            inst.common.text.flnk = to.into();
-            inst.set_link_cache(
-                "FLNK",
-                crate::server::record::parse_link_field(
-                    to,
-                    crate::server::record::LinkFieldType::Fwd,
-                ),
-            );
+            assert!(inst.load_link("FLNK", to));
         }
-        // The poke stands in for a load, so it gets the load's `dbInitLink`.
-        db.init_record_forwards(&rec);
+        // The poke stands in for a load, so it gets iocInit's `dbInitLink`.
+        db.open_record_links(&rec);
         db.build_lock_sets();
     }
 
@@ -1691,7 +1684,6 @@ mod tests {
     // RTEMS-EXEC-MODEL-ALLOW(1): parks a real OS thread, the std-thread backend's own primitive; the runtime only awaits add_record and the puts; passes on the exec backend.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_out_write_parked_in_its_pp_outlives_its_link_and_its_target() {
-        use crate::server::record::{LinkFieldType, parse_link_field};
         use crate::server::records::ao::AoRecord;
 
         let db = PvDatabase::new();
@@ -1709,8 +1701,7 @@ mod tests {
         ] {
             let rec = db.get_record(from).expect("record");
             let mut inst = rec.write();
-            inst.common.text.out = to.into();
-            inst.set_link_cache("OUT", parse_link_field(to, LinkFieldType::Out));
+            assert!(inst.load_link("OUT", to));
         }
         db.build_lock_sets();
         let table = db.breakpoints_or_install();

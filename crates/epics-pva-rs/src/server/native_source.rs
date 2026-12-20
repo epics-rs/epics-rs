@@ -9159,12 +9159,10 @@ ASG(PLAIN) {
     #[epics_macros_rs::epics_test]
     async fn a_link_field_is_served_as_a_string_scalar() {
         let db = ai_db("AI:LNK").await;
-        {
-            let rec = db.get_record("AI:LNK").unwrap();
-            let mut inst = rec.write();
-            inst.common.text.inp = "OTHER:PV CP MS".into();
-            inst.common.text.flnk = "NEXT:REC".into();
-        }
+        db.put_pv_static("AI:LNK.INP", "OTHER:PV CP MS")
+            .await
+            .unwrap();
+        db.put_pv_static("AI:LNK.FLNK", "NEXT:REC").await.unwrap();
         let source = PvDatabaseSource::new(db.clone());
 
         for (field, expect) in [("INP", "OTHER:PV CP MS"), ("FLNK", "NEXT:REC")] {

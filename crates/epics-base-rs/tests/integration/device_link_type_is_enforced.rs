@@ -86,9 +86,9 @@ fn link_text(db: &PvDatabase, field: &str) -> String {
         .unwrap_or_else(|| panic!("{REC} must survive a refused link, as it does in C"));
     let inst = rec.read();
     match field {
-        "INP" => inst.common.text.inp.to_string(),
-        "SDIS" => inst.common.text.sdis.to_string(),
-        "FLNK" => inst.common.text.flnk.to_string(),
+        "INP" => inst.common.text.inp().to_string(),
+        "SDIS" => inst.common.text.sdis().to_string(),
+        "FLNK" => inst.common.text.flnk().to_string(),
         other => panic!("no accessor for {other}"),
     }
 }
@@ -260,7 +260,13 @@ async fn a_runtime_put_of_a_link_the_device_cannot_take_is_refused_too() {
         "{err}"
     );
     assert_eq!(
-        database.get_record("AI:RT").unwrap().read().common.text.inp,
+        database
+            .get_record("AI:RT")
+            .unwrap()
+            .read()
+            .common
+            .text
+            .inp(),
         "@instio parm",
         "a refused put must leave the link exactly as it was — C's does"
     );
@@ -342,7 +348,7 @@ async fn a_refused_link_leaves_no_stale_classification_behind() {
         inst.record.get_field("INPA"),
         Some(epics_base_rs::types::EpicsValue::String("".into()))
     );
-    assert_eq!(inst.common.text.out, "");
+    assert_eq!(inst.common.text.out(), "");
     // calcout's `INAV`/`OUTV` menu is `{Ext PV NC, Ext PV OK, Local PV,
     // Constant}` (`calcoutRecord.dbd`), so `Constant` is index 3.
     assert_eq!(
@@ -381,7 +387,7 @@ async fn a_device_link_of_a_type_without_device_support_is_held_to_constant() {
         .build()
         .await
         .unwrap();
-    assert_eq!(db.get_record("T:C1").unwrap().read().common.text.inp, "");
+    assert_eq!(db.get_record("T:C1").unwrap().read().common.text.inp(), "");
 }
 
 /// The ten-record transcript above, heard where C prints it: `iocInit`'s

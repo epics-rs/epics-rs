@@ -182,7 +182,7 @@ impl StreamRecordType for Mbbo {
         // more; 0 is the fully shifted-out mask, as MbboRecord's RVAL shift.
         m.mask = m.mask.checked_shl(m.shft as u32).unwrap_or(0);
         StreamInitArgs {
-            link: common.text.out.to_string(),
+            link: common.text.out().to_string(),
             read_data: Some(read_data),
             write_data: Some(write_data),
             // devmbboStream.c:167 returns streamInitRecord's status unmapped.

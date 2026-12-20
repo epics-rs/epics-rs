@@ -121,7 +121,7 @@ struct Longout;
 impl StreamRecordType for Longout {
     fn init_record(&self, _record: &mut dyn Record, common: &mut CommonFields) -> StreamInitArgs {
         StreamInitArgs {
-            link: common.text.out.to_string(),
+            link: common.text.out().to_string(),
             read_data: Some(read),
             write_data: None,
             map_error: false,

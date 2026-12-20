@@ -492,6 +492,15 @@ impl<'a> LinkHolder<'a> {
     pub fn class(&self) -> Option<crate::types::DbfLinkClass> {
         self.class
     }
+
+    /// The holder of a calc link's child of `class`, the type its parse was
+    /// given (`jlif_key_child_inlink`/`_outlink`, `lnkCalc.c:234-237`).
+    pub(crate) fn child(self, class: crate::types::DbfLinkClass) -> Self {
+        Self {
+            class: Some(class),
+            ..self
+        }
+    }
 }
 
 /// Which link an lset call is for: one per installed parse, shared by its
@@ -680,8 +689,10 @@ pub trait LinkSet: Send + Sync {
     /// `dbJLink.c:459`): where the lset settles what `name` is, asked of a
     /// link addressed to this lset (a CA name, `{pva:…}`), once per
     /// link at iocInit (`doResolveLinks`, ahead of `init_record` pass 1,
-    /// `iocInit.c:576-577`) and once per put of the link, under the put's
-    /// hold where `dbPutFieldLink` runs `dbAddLink` (`dbAccess.c:1208`).
+    /// `iocInit.c:576-577`) and once per put of the link (`dbPutFieldLink`'s
+    /// `dbAddLink`, `dbAccess.c:1208`), both under the holder's write hold:
+    /// C's iocInit is single-threaded and takes none, but here a put may run
+    /// beside the iocInit pass, and the hold orders the two.
     /// Synchronous and MUST NOT perform I/O; it may allocate and post to
     /// errlog, as pvalink's open does (`pvalink_lset.cpp:64-75`).
     /// [`LinkOpen::NoLset`] leaves the link [`ParsedLink::Removed`], which
@@ -701,8 +712,9 @@ pub trait LinkSet: Send + Sync {
     /// a `ca` link, which `dbCaAddLink` added with no open, and which
     /// `dbCaRemoveLink` clears (`dbCa.c:403-417`). Asked under the put's hold,
     /// once the put has replaced or removed the link, before the open of
-    /// whatever replaced it; `link` already reads as removed. MUST NOT perform
-    /// I/O.
+    /// whatever replaced it; `link` already reads as removed. Asked of every
+    /// link the database drops, so also of one this lset never opened. MUST
+    /// NOT perform I/O.
     fn remove_link(&self, holder: LinkHolder<'_>, link: LinkRef<'_>) {
         let _ = (holder, link);
     }

@@ -940,13 +940,23 @@ pub struct OpenLatch(std::sync::Arc<LinkCell>);
 #[derive(Debug, Default)]
 struct LinkCell {
     serial: LinkSerial,
-    opened: std::sync::atomic::AtomicBool,
-    removed: std::sync::atomic::AtomicBool,
+    /// [`LinkCell::OPENED`], [`LinkCell::REMOVED`]: one word, so an open
+    /// and a removal cannot both win.
+    state: std::sync::atomic::AtomicU8,
     /// `pvlOptCP | pvlOptCPP` in C's `pv_link.pvlMask`.
     processes_holder: bool,
     /// The `pvlOptInpNative` `dbInitLink`/`dbAddLink` set (`dbLink.c:125-126`,
     /// `:180-181`): a `DBF_INLINK`.
     input: bool,
+}
+
+impl LinkCell {
+    const OPENED: u8 = 1;
+    /// `dbRemoveLink` ran, or `openLink` left it with no lset: C's
+    /// `plink->lset == NULL`.
+    const REMOVED: u8 = 2;
+    /// Its lset's `openLink` ran (`dbLinkOpen`, `dbLink.c:192-198`).
+    const LSET_OPENED: u8 = 4;
 }
 
 impl OpenLatch {
@@ -957,6 +967,10 @@ impl OpenLatch {
             input: ftype == LinkFieldType::In,
             ..LinkCell::default()
         }))
+    }
+
+    fn state(&self) -> u8 {
+        self.0.state.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// A CP or CPP link: its events may process its holder.
@@ -971,13 +985,40 @@ impl OpenLatch {
     }
 
     pub(crate) fn is_set(&self) -> bool {
-        self.0.opened.load(std::sync::atomic::Ordering::Relaxed)
+        self.state() & LinkCell::OPENED != 0
     }
 
-    pub(crate) fn set(&self) {
+    /// Takes the one open this link gets; `false` once it is opened or
+    /// removed.
+    pub(crate) fn claim_open(&self) -> bool {
         self.0
-            .opened
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .state
+            .try_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |s| {
+                    (s & (LinkCell::OPENED | LinkCell::REMOVED) == 0)
+                        .then_some(s | LinkCell::OPENED)
+                },
+            )
+            .is_ok()
+    }
+
+    /// Takes the one `openLink` this link gets, whichever of its openers
+    /// reaches it first under its holder's hold; `false` once it is taken or
+    /// the link removed.
+    pub(crate) fn claim_lset_open(&self) -> bool {
+        self.0
+            .state
+            .try_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |s| {
+                    (s & (LinkCell::LSET_OPENED | LinkCell::REMOVED) == 0)
+                        .then_some(s | LinkCell::LSET_OPENED)
+                },
+            )
+            .is_ok()
     }
 
     pub fn serial(&self) -> LinkSerial {
@@ -987,13 +1028,17 @@ impl OpenLatch {
     /// `dbCaRemoveLink` ran: an lset that keeps state per link must not
     /// create any for it from here on.
     pub fn is_removed(&self) -> bool {
-        self.0.removed.load(std::sync::atomic::Ordering::Acquire)
+        self.state() & LinkCell::REMOVED != 0
     }
 
-    pub(crate) fn remove(&self) {
+    /// Leaves it with no lset, so no open is claimed after; `true` for the
+    /// one call that removed it, whose caller tells its lset.
+    pub(crate) fn remove(&self) -> bool {
         self.0
-            .removed
-            .store(true, std::sync::atomic::Ordering::Release);
+            .state
+            .fetch_or(LinkCell::REMOVED, std::sync::atomic::Ordering::AcqRel)
+            & LinkCell::REMOVED
+            == 0
     }
 }
 
@@ -1224,6 +1269,22 @@ pub(crate) enum ReportLine {
 }
 
 impl CalcLink {
+    /// C `clink->inp[i]` of each link argument, then `clink->out`: the
+    /// children `lnkCalc_open`, `lnkCalc_remove` and `lnkCalc_isConn` walk
+    /// (`lnkCalc.c:449-519`), each with the link class it was parsed as.
+    pub(crate) fn children(
+        &self,
+    ) -> impl Iterator<Item = (crate::types::DbfLinkClass, &ParsedLink)> {
+        use crate::types::DbfLinkClass;
+        self.args
+            .iter()
+            .filter_map(|arg| match arg {
+                CalcArg::Link(child) => Some((DbfLinkClass::InLink, &**child)),
+                CalcArg::Literal(_) => None,
+            })
+            .chain(self.out.as_deref().map(|out| (DbfLinkClass::OutLink, out)))
+    }
+
     /// C `lnkCalc_report` (`lnkCalc.c:377-425`): the expression and the last
     /// result; from level 1 the alarm the last evaluation raised, the alarm
     /// expressions, the timestamp input, each argument with its child link's
@@ -1430,7 +1491,7 @@ pub enum MonitorSwitch {
 /// "record" of `src.[2]` and a "field" of `VAL`, which is what made the
 /// local lookup miss, `dbInitLink` locality rewrite the link as CA and the
 /// link never connect. Callers now have to say which meaning they want.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct DbLink {
     /// The record half of the modifier-stripped link text, as
     /// [`split_record_field`] divided it — NOT the addressed record: a name
@@ -1461,7 +1522,12 @@ pub struct DbLink {
     /// [`Self::pvname`], assembled once: a target that is not local is read
     /// through it every cycle.
     pvname: crate::types::RecordName,
-    /// The latch of the external open a target that is not local takes.
+    /// The link field's type, which [`Self::ca_view`] takes its `pvlOptFWD`
+    /// from (`dbLink.c:131-136`). Not part of the link's identity: the same
+    /// text in an `INP` and an `OUT` names one target.
+    ftype: LinkFieldType,
+    /// The latch of the external open a target that is not local takes,
+    /// with the field's `pvlOptInpNative` (`dbLink.c:125-126`).
     open: OpenLatch,
     /// C's `dbAddr` from `dbDbInitLink`: the local record and field this
     /// link resolved to, so a read does no name work. Not part of the link's
@@ -1496,8 +1562,9 @@ pub(crate) enum DbLinkAnswer {
         /// As [`ResolvedTarget::chain`](super::record_instance::ResolvedTarget::chain).
         chain: Option<std::sync::Arc<FilterChain>>,
     },
-    /// Not served here: C `dbInitLink` hands it to `dbCaAddLink`
-    /// (`dbLink.c:118-128`), and so is settled like an address.
+    /// A CA link: no local record names the field, or its filter chain is
+    /// refused (`PvDatabase::db_link_is_external`). C `dbInitLink` hands it
+    /// to `dbCaAddLink` (`dbLink.c:118-128`); settled like an address.
     External,
 }
 
@@ -1696,9 +1763,27 @@ impl Clone for DbAddrCell {
     }
 }
 
-impl PartialEq for DbAddrCell {
-    fn eq(&self, _: &Self) -> bool {
-        true
+impl PartialEq for DbLink {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            record,
+            field,
+            policy,
+            monitor_switch,
+            channel,
+            target_is_val,
+            pvname,
+            ftype: _,
+            open: _,
+            addr: _,
+        } = self;
+        *record == other.record
+            && *field == other.field
+            && *policy == other.policy
+            && *monitor_switch == other.monitor_switch
+            && *channel == other.channel
+            && *target_is_val == other.target_is_val
+            && *pvname == other.pvname
     }
 }
 
@@ -1871,11 +1956,13 @@ impl DbLink {
     /// The only way to make a `DbLink`, so the split and the fallback have
     /// one implementation rather than one per construction site, and a
     /// `record`/`field` pair that the split could never have produced is
-    /// not constructible.
+    /// not constructible. `ftype` is the type of the field holding the link,
+    /// as `dbInitLink` is handed it.
     pub fn new(
         pvname: impl AsRef<[u8]>,
         policy: LinkProcessPolicy,
         monitor_switch: MonitorSwitch,
+        ftype: LinkFieldType,
     ) -> Self {
         let pvname = pvname.as_ref();
         let (record, field) = match split_record_field(pvname) {
@@ -1900,7 +1987,8 @@ impl DbLink {
             channel,
             target_is_val,
             pvname,
-            open: OpenLatch::default(),
+            ftype,
+            open: OpenLatch::ca(policy, ftype),
             addr: DbAddrCell::default(),
         }
     }
@@ -1927,6 +2015,20 @@ impl DbLink {
             lset: LinkSetTarget::Ca,
             name: &self.pvname,
             open: &self.open,
+        }
+    }
+
+    /// The CA link C's `dbInitLink` makes of this one when its target is
+    /// not here (`dbLink.c:118-138`), over this link's own latch, so it is
+    /// the channel [`Self::external`] opens.
+    pub(crate) fn ca_view(&self) -> CaLink {
+        CaLink {
+            fwd: ca_forward_flag(self.ftype, &self.pvname),
+            open: self.open.clone(),
+            pv: self.pvname.clone(),
+            monitor_switch: self.monitor_switch,
+            policy: self.policy,
+            json: false,
         }
     }
 
@@ -2722,6 +2824,32 @@ impl ParsedLink {
         }
     }
 
+    /// Every external link this one can hand an lset, with the holder it is
+    /// a link of and the link it is the external of, as `dbRemoveLink`
+    /// removes them: its own [`Self::external`], a DB link's CA view (the
+    /// `caLink` C makes of a DB link whose target is not here,
+    /// `dbLink.c:118-128`), and each child of a `{calc:…}` link
+    /// (`lnkCalc_remove`, `lnkCalc.c:468-482`).
+    pub(crate) fn externals<'a, 'h>(
+        &'a self,
+        holder: crate::server::database::LinkHolder<'h>,
+        f: &mut impl FnMut(crate::server::database::LinkHolder<'h>, &'a ParsedLink, ExternalRef<'a>),
+    ) {
+        match self {
+            ParsedLink::Db(db) => f(holder, self, db.external()),
+            ParsedLink::Calc(calc) => {
+                for (class, child) in calc.children() {
+                    child.externals(holder.child(class), f);
+                }
+            }
+            other => {
+                if let Some(external) = other.external() {
+                    f(holder, other, external);
+                }
+            }
+        }
+    }
+
     /// The link-set scheme that must be REGISTERED on the database before
     /// this link can be serviced at all, or `None` when nothing needs to be
     /// installed for it.
@@ -2730,9 +2858,9 @@ impl ParsedLink {
     /// and this is the second one. The first is `{pva:…}` loading at all,
     /// which needs the database to declare the type (`LinkList`) as C needs
     /// `pvxs7x.dbd`'s `link()` line. A declared type can still reach iocInit
-    /// with no link set installed; `PvDatabase::db_init_link_locality` asks
-    /// this and refuses it rather than letting the lset dispatch hand the
-    /// name to whatever OTHER lset is registered.
+    /// with no link set installed; `PvDatabase::relink` asks this and
+    /// refuses it rather than letting the lset dispatch hand the name to
+    /// whatever OTHER lset is registered.
     ///
     /// `Ca` deliberately answers `None`. The parse erases the difference
     /// between `{ca:{pv:"X"}}`, the `X CA` modifier and the `dbInitLink`
@@ -4767,7 +4895,7 @@ fn parse_name_link(s: &[u8], ftype: LinkFieldType) -> ParsedLink {
     // `dbFindFieldPart`'s "absent field name" branch,
     // `dbStaticLib.c:1802-1811`, which resolves to `pvalFldDes`). Both live
     // in `DbLink::new`.
-    ParsedLink::db(DbLink::new(link_part, policy, ms))
+    ParsedLink::db(DbLink::new(link_part, policy, ms, ftype))
 }
 
 /// Split a link target into `(record, FIELD)`, mirroring C `dbNameToAddr`
@@ -5544,6 +5672,7 @@ mod json_link_tests {
                 "REC",
                 LinkProcessPolicy::NoProcess,
                 MonitorSwitch::NoMaximize,
+                LinkFieldType::In,
             ))
         );
         // "OTHER:PV CP CA" → CA is matched BEFORE CP, so it is pvlOptCA alone:
@@ -5570,6 +5699,7 @@ mod json_link_tests {
                 "REC",
                 LinkProcessPolicy::ProcessPassive,
                 MonitorSwitch::NoMaximize,
+                LinkFieldType::In,
             ))
         );
         // CPP is matched before PP, and CP only after CA.
@@ -5815,6 +5945,13 @@ mod json_link_tests {
             result,
             ParsedLink::None | ParsedLink::Db(_) | ParsedLink::Constant(_)
         ));
+    }
+
+    /// A DB link names its target whatever field holds it: the field's type
+    /// sets only the CA view's options (`dbLink.c:125-136`).
+    #[test]
+    fn a_db_link_equals_the_same_link_in_another_field() {
+        assert_eq!(parse_link_v2("X"), parse_output_link_v2("X"));
     }
 
     /// BUG 2 — a bare OUT link defaults to NPP (`NoProcess`). C

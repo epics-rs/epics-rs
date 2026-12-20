@@ -296,9 +296,13 @@ impl LinkRule {
     /// Whether this rule's `checkLinks` visits `link`, the field's link after
     /// `dbInitLink`: `dbLinkIsVolatile` for base, `plink->type == CA_LINK`
     /// for synApps.
-    pub(crate) fn visits(self, link: &crate::server::record::ParsedLink) -> bool {
+    pub(crate) fn visits(
+        self,
+        db: &crate::server::database::PvDatabase,
+        link: &crate::server::record::ParsedLink,
+    ) -> bool {
         match self {
-            Self::Volatile => link.external().is_some(),
+            Self::Volatile => db.link_is_volatile(link),
             Self::Locality | Self::DbLink => {
                 link.link_type_after_init() == crate::server::record::DbLinkType::CaLink
             }
@@ -442,6 +446,11 @@ pub(crate) fn classify_parsed_link(
         match parsed {
             ParsedLink::Hw(_) => return (LINK_CON, DBF_UNKNOWN),
             ParsedLink::State(_) => return (LINK_LOC, DBF_UNKNOWN),
+            // lnkCalc's lset is volatile, and `lnkCalc_isConn` answers from
+            // its children, constants among them (`lnkCalc.c:495-519`).
+            ParsedLink::Calc(_) if handle.link_connected(parsed) => {
+                return (LINK_EXT_OK, DBF_UNKNOWN);
+            }
             _ => {}
         }
     }
@@ -449,7 +458,7 @@ pub(crate) fn classify_parsed_link(
     // channel delivers, through its filters.
     let local = |db: &crate::server::record::DbLink| match handle.db_link_answer(db)? {
         DbLinkAnswer::Local(at) => Some(at.final_field_type),
-        DbLinkAnswer::Shadowed { field, .. } => field.map(|f| f.final_field_type),
+        DbLinkAnswer::Shadowed { field, .. } => Some(field.and_then(|f| f.final_field_type)),
         DbLinkAnswer::Absent { .. } | DbLinkAnswer::External => None,
     };
     let local = match parsed {
@@ -547,7 +556,7 @@ pub fn post_link_status(
         && handle.classifies_links_at_once()
         && let Some(slot) = spec.links.iter().position(|&(_, s)| s == field)
         && let Some(&(_, _, status)) =
-            classify_links(&handle, &links, classified, spec.rule).first()
+            classify_links(&handle, &links, None, classified, spec.rule).first()
     {
         statuses[slot] = status;
         state.put_posts |= 1 << slot;
@@ -557,7 +566,17 @@ pub fn post_link_status(
         return;
     }
     sched.schedule_record_init(&init_key, async move {
-        let fields = classify_links(&handle, &links, classified, spec.rule)
+        let link_fields: Vec<&str> = links
+            .iter()
+            .map(|&(status, _, _)| {
+                spec.links
+                    .iter()
+                    .find(|&&(_, s)| s == status)
+                    .map_or("", |&(field, _)| field)
+            })
+            .collect();
+        let stored = handle.stored_links(&name, &link_fields);
+        let fields = classify_links(&handle, &links, stored.as_deref(), classified, spec.rule)
             .into_iter()
             .map(|(i, field, status)| {
                 (
@@ -575,10 +594,14 @@ pub fn post_link_status(
     });
 }
 
-/// `(i, field, status)` for each link `i` of `links` at a bit of `classified`.
+/// `(i, field, status)` for each link `i` of `links` at a bit of `classified`:
+/// of the link the record stores for it when `stored` has one, the one its
+/// open reached (`init_record` runs after `doResolveLinks`,
+/// `iocInit.c:576-577`).
 fn classify_links(
     handle: &AsyncDbHandle,
     links: &[(&'static str, PvString, LinkRole)],
+    stored: Option<&[Option<Arc<crate::server::record::ParsedLink>>]>,
     classified: u64,
     rule: LinkRule,
 ) -> Vec<(usize, &'static str, i16)> {
@@ -586,7 +609,13 @@ fn classify_links(
         .iter()
         .enumerate()
         .filter(|&(i, _)| classified & 1 << i != 0)
-        .map(|(i, (field, link, role))| (i, *field, classify_link(handle, link, *role, rule).0))
+        .map(|(i, (field, link, role))| {
+            let status = match stored.and_then(|s| s.get(i)?.as_deref()) {
+                Some(parsed) => classify_parsed_link(handle, parsed, rule),
+                None => classify_link(handle, link, *role, rule),
+            };
+            (i, *field, status.0)
+        })
         .collect()
 }
 

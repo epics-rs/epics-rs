@@ -233,7 +233,7 @@ record(histogram, "H:INP") {
         .read()
         .common
         .text
-        .inp
+        .inp()
         .clone();
     assert!(inp.is_empty(), "field(INP) must not land on a histogram");
 

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use epics_base_rs::runtime::log::errlog_flush;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_bridge_rs::pvalink::install_pvalink_resolver;
+use epics_bridge_rs::pvalink::register_pva_link;
 
 use own_process::FdCapture;
 
@@ -29,17 +29,15 @@ async fn ignored_pva_link_member_prints_pvxs_warning() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let db: Arc<PvDatabase> = IocBuilder::new()
-        .register_link_type("pva", |_db| async { Vec::new() })
+    let stderr = FdCapture::new(2);
+    let (builder, _resolver) = register_pva_link(IocBuilder::new());
+    let _db: Arc<PvDatabase> = builder
         .db_string(DB, &HashMap::new())
         .unwrap()
         .build()
         .await
         .unwrap()
         .0;
-
-    let stderr = FdCapture::new(2);
-    let _resolver = install_pvalink_resolver(&db).await;
     errlog_flush();
     let err = stderr.finish();
     // `YYYY-MM-DDTHH:MM:SS.nnnnnnnnn WARN …` → `<ts> WARN …`.

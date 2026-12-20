@@ -2916,8 +2916,8 @@ pub struct ProcessStatusRule {
     /// The Soft Channel dsets whose `read_xxx`/`write_xxx` return the INP or
     /// OUT link's status.
     pub soft: SoftStatus,
-    /// The soft dset is `dbGetLinkLS`/`dbPutLinkLS`'s, which return 0 for an
-    /// unconnected link (`dbLink.c:502-503`).
+    /// The soft dset is `dbGetLinkLS`/`dbPutLinkLS`'s, which return 0 for a
+    /// link `dbGetLinkDBFtype` has no type for (`dbLink.c:497-536`).
     pub ls: bool,
     pub dol: DolStatus,
     /// The links of the [`ProcessAction::WriteDbLink`]s that assign

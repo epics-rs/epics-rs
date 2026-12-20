@@ -1934,7 +1934,7 @@ enum LinkShape {
 
 fn render_dbpr_link(
     ctx: &CommandContext,
-    class: crate::types::DbfLinkClass,
+    link: Arc<crate::server::record::ParsedLink>,
     raw: &crate::types::PvString,
     rendered: &[u8],
     running: bool,
@@ -1942,12 +1942,8 @@ fn render_dbpr_link(
     if !running && !raw.is_empty() {
         return [b"LINK ", raw.as_bytes()].concat();
     }
-    let ftype = crate::server::record::LinkFieldType::for_class(class);
-    let parsed = ctx.db().db_init_link_locality(
-        crate::server::record::parse_link_field(raw.as_bytes(), ftype),
-        ftype,
-    );
-    let link_type = parsed.link_type_after_init().c_name();
+    let link = ctx.db().held_view(Arc::unwrap_or_clone(link));
+    let link_type = link.link_type_after_init().c_name();
     [link_type.as_bytes(), b" ", rendered].concat()
 }
 
@@ -2266,16 +2262,16 @@ pub(super) fn dbpr_report(ctx: &CommandContext, name: &[u8], level: i32) -> bool
 
         // A link field is `NAME: <type> <text>` where every other field is
         // `NAME: <text>` (`dbTest.c:1205-1224` against `:1198-1203`), and the
-        // type is C's `plink->type`. Collect the stored text alongside the
-        // rendered one here, while the record guard is held, and resolve the
-        // type below: the locality half of `dbInitLink` reads the database's
+        // type is C's `plink->type`. Collect the stored link alongside the
+        // rendered text here, while the record guard is held, and resolve the
+        // type below: the locality half of its view reads the database's
         // record map, which nothing in this crate does under a record lock.
         let rows: Vec<(
             String,
             Vec<u8>,
             Option<(
-                crate::types::DbfLinkClass,
                 crate::types::PvString,
+                Option<Arc<crate::server::record::ParsedLink>>,
                 LinkShape,
             )>,
         )> = descs
@@ -2292,7 +2288,7 @@ pub(super) fn dbpr_report(ctx: &CommandContext, name: &[u8], level: i32) -> bool
                         .map(|t| (d.name.to_string(), t.into_bytes(), None));
                 }
                 let value = inst.resolve_field(d.name)?;
-                let link = crate::types::link_class_of(d).map(|class| {
+                let link = crate::types::link_class_of(d).map(|_| {
                     let raw = match inst.resolve_field_stored(d.name) {
                         Some(EpicsValue::String(s)) => s,
                         _ => crate::types::PvString::new(),
@@ -2304,7 +2300,7 @@ pub(super) fn dbpr_report(ctx: &CommandContext, name: &[u8], level: i32) -> bool
                     } else {
                         LinkShape::Added
                     };
-                    (class, raw, shape)
+                    (raw, inst.stored_link_shared(d.name).cloned(), shape)
                 });
                 Some((d.name.to_string(), db_get_string(&inst, d, &value), link))
             })
@@ -2341,16 +2337,15 @@ pub(super) fn dbpr_report(ctx: &CommandContext, name: &[u8], level: i32) -> bool
                 Some((_, _, LinkShape::Pn)) if running => {
                     (name, [&b"PN_LINK "[..], &text].concat())
                 }
-                Some((class, raw, LinkShape::Unadded)) => {
-                    let ftype = crate::server::record::LinkFieldType::for_class(class);
-                    let parsed = crate::server::record::parse_link_field(raw.as_bytes(), ftype);
-                    let link_type = parsed.db_link_type().c_name();
+                Some((_, Some(link), LinkShape::Unadded)) => {
+                    let link_type = link.db_link_type().c_name();
                     (name, [link_type.as_bytes(), b" ", &text].concat())
                 }
-                Some((class, raw, _)) => {
-                    let text = render_dbpr_link(ctx, class, &raw, &text, running);
+                Some((raw, Some(link), _)) => {
+                    let text = render_dbpr_link(ctx, link, &raw, &text, running);
                     (name, text)
                 }
+                Some((_, None, _)) => (name, text),
             })
             .collect();
         (fields, extras)
@@ -7817,7 +7812,6 @@ mod tests {
         let inp = crate::server::database::LinkId {
             rec: db.get_record("L:UP").unwrap().index(),
             field: "INP",
-            install: crate::server::database::LinkInstall::Detached,
         };
         // The record's own link, whose channel the writes share.
         let held = db
@@ -11802,6 +11796,42 @@ record(waveform, "WD") { field(FTVL, "DOUBLE") }"#,
         assert!(!db.resolve_channel_create(b"WD.VAL$"));
     }
 
+    /// A load's second `record()` block over an installed record frees the
+    /// link it replaces, as `dbPutString` does: before the link pass a read
+    /// may have opened it, so its lset hears of the removal.
+    #[test]
+    fn a_merge_removes_the_link_it_replaces() {
+        use crate::server::database::{LinkHolder, LinkRef, LinkSerial, LinkSet};
+        #[derive(Default)]
+        struct Removals(std::sync::Mutex<Vec<LinkSerial>>);
+        #[async_trait::async_trait]
+        impl LinkSet for Removals {
+            fn is_connected(&self, _: LinkRef<'_>) -> bool {
+                false
+            }
+            async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+                None
+            }
+            fn remove_link(&self, _: LinkHolder<'_>, link: LinkRef<'_>) {
+                self.0.lock().unwrap().push(link.serial());
+            }
+        }
+        let (db, ctx) = make_ctx();
+        let lset = std::sync::Arc::new(Removals::default());
+        db.declare_link_type("pva");
+        ctx.block_on(db.register_link_set("pva", lset.clone()));
+        load_records(&ctx, r#"record(ai, "R") { field(INP, {pva:"A"}) }"#).expect("db must load");
+        let first = {
+            let rec = db.get_record("R").unwrap();
+            let link = rec.read().stored_link_shared("INP").cloned().unwrap();
+            link.external().unwrap().open.serial()
+        };
+        load_records(&ctx, r#"record(ai, "R") { field(DESC, "kept") }"#).expect("db must load");
+        assert_eq!(*lset.0.lock().unwrap(), vec![]);
+        load_records(&ctx, r#"record(ai, "R") { field(INP, {pva:"B"}) }"#).expect("db must load");
+        assert_eq!(*lset.0.lock().unwrap(), vec![first]);
+    }
+
     /// A device-link put drops the device private, as C `dbPutFieldLink`
     /// does (`dbAccess.c:1191`). `softIoc` R7.0.10-146 (8f5015b66) on the
     /// same database: `AIDB` reads `DPVT: PTR 0x...` after its read and
@@ -12519,7 +12549,7 @@ record(ai, "ACB") { field(DTYP, "Async Soft Channel") field(INP, "SRC") }"#,
             matches!(put, Err(crate::error::CaError::NoSupport)),
             "{put:?}"
         );
-        assert_eq!(rec.read().common.text.inp, "@st1");
+        assert_eq!(rec.read().common.text.inp(), "@st1");
     }
 
     /// `dbpr <rec> 4`'s `DSET` row on one record of every `softIoc.dbd`

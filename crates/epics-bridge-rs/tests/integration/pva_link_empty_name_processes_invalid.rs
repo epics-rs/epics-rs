@@ -16,7 +16,7 @@ use std::time::Duration;
 use epics_base_rs::server::database::{ProcStack, PvDatabase};
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
-use epics_bridge_rs::pvalink::install_pvalink_resolver;
+use epics_bridge_rs::pvalink::register_pva_link;
 
 const DB: &str = r#"
 record(ai, "E:L") { field(INP, {pva:""}) }
@@ -53,15 +53,15 @@ const LOADED: &[&str] = &["E:L", "E:M", "E:G", "E:H", "E:I", "E:K", "E:U", "E:S"
 
 #[tokio::test(flavor = "multi_thread")]
 async fn empty_pva_name_processes_link_invalid_and_opens_nothing() {
-    let db: Arc<PvDatabase> = IocBuilder::new()
-        .register_link_type("pva", |_db| async { Vec::new() })
+    let (builder, resolver) = register_pva_link(IocBuilder::new());
+    let db: Arc<PvDatabase> = builder
         .db_string(DB, &HashMap::new())
         .unwrap()
         .build()
         .await
         .unwrap()
         .0;
-    let resolver = install_pvalink_resolver(&db).await;
+    let resolver = resolver.get().expect("installed at the build").clone();
     for (rec, text) in PUTS {
         db.put_record_field_from_ca(rec, "INP", EpicsValue::String((*text).into()))
             .await

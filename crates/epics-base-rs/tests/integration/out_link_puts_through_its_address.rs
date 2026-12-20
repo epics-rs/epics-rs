@@ -20,15 +20,14 @@ record(longout, "TOSPV") { field(VAL, "5") field(OUT, "SPV NPP") }
 type Db = Arc<epics_base_rs::server::database::PvDatabase>;
 
 async fn build() -> Db {
-    let db = IocBuilder::new()
+    IocBuilder::new()
+        .pv("SPV", EpicsValue::Long(0))
         .db_string(DB, &HashMap::new())
         .unwrap()
         .build()
         .await
         .unwrap()
-        .0;
-    db.add_pv("SPV", EpicsValue::Long(0)).await.unwrap();
-    db
+        .0
 }
 
 fn f64_of(db: &Db, pv: &str) -> f64 {

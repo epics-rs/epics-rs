@@ -186,11 +186,40 @@ async fn live_dol_completes_the_cycle() {
     );
 }
 
+/// The CA server of `NO:SUCH:RECORD`, which is down until it serves a value.
+struct Source(std::sync::Mutex<Option<EpicsValue>>);
+
+#[async_trait::async_trait]
+impl epics_base_rs::server::database::LinkSet for Source {
+    fn is_connected(&self, link: epics_base_rs::server::database::LinkRef<'_>) -> bool {
+        self.get_cached_value(link).is_some()
+    }
+    async fn get_value(
+        &self,
+        link: epics_base_rs::server::database::LinkRef<'_>,
+    ) -> Option<EpicsValue> {
+        self.get_cached_value(link)
+    }
+    fn get_cached_value(
+        &self,
+        _: epics_base_rs::server::database::LinkRef<'_>,
+    ) -> Option<EpicsValue> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
 /// The abort is per-cycle state, not sticky: once the DOL source exists, the
-/// next cycle completes normally.
+/// next cycle completes normally. A DOL naming no record here is a CA link
+/// from iocInit on (`dbLink.c:118-128`), whose source is another IOC's.
 #[epics_macros_rs::epics_test]
 async fn cycle_resumes_when_the_dol_source_returns() {
     let db = build().await;
+    let source = std::sync::Arc::new(Source(std::sync::Mutex::new(None)));
+    db.register_link_set("ca", source.clone()).await;
+    db.scan_control().run();
+    db.process_cp_links_on_connect().await;
+    db.setup_external_link_opens().await;
+    db.sync_external_link_puts().await;
     process(&db, "AAO:DEAD").await;
     assert_eq!(
         db.get_pv("DEAD:OUT").unwrap(),
@@ -198,9 +227,7 @@ async fn cycle_resumes_when_the_dol_source_returns() {
     );
 
     // The DOL target appears (a soft IOC restarting the source record).
-    db.add_pv("NO:SUCH:RECORD", EpicsValue::Double(3.0))
-        .await
-        .unwrap();
+    *source.0.lock().unwrap() = Some(EpicsValue::Double(3.0));
     process(&db, "AAO:DEAD").await;
 
     assert_eq!(

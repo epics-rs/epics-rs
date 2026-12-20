@@ -150,7 +150,7 @@ record(ownsOut, "SCALER:1") {{
         instance.record.get_field("OUT"),
         Some(EpicsValue::String(OUT_LINK.into()))
     );
-    assert_eq!(instance.common.text.out, OUT_LINK);
+    assert_eq!(instance.common.text.out(), OUT_LINK);
 }
 
 /// The other half of the invariant: mirroring the link *text* must not arm the
@@ -187,7 +187,7 @@ record(ownsOut, "SCALER:2") {
     let instance = instance.read();
 
     // Link text: populated, so device support sees it.
-    assert_eq!(instance.common.text.out, "TARGET:PV PP");
+    assert_eq!(instance.common.text.out(), "TARGET:PV PP");
     // Framework dispatch: unarmed, because the record type owns the field.
     assert!(
         matches!(instance.parsed_out.link(), ParsedLink::None),

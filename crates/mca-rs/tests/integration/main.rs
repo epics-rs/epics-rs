@@ -9,6 +9,7 @@ mod a_nomod_inp_put_detaches_the_dset;
 mod a_refused_device_link_put_leaves_io_intr;
 mod a_remote_siml_is_a_ca_link;
 mod a_removed_siml_reads_nothing;
+mod a_static_siml_set_after_init_is_stored_and_read;
 mod an_acquiring_pass_consumes_rpro;
 mod buffer_width_is_the_capacity;
 mod channel_capacity_is_nmax;

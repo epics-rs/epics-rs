@@ -639,8 +639,9 @@ fn apply_or_warn<T>(
 /// pvxs's line for a member its callback for that value kind does not take
 /// (`pvxs/ioc/pvalink_jlif.cpp:81/:115/:134/:168/:185/:190`); the link keeps
 /// whatever the key held before. A boolean is reported as "integer", as
-/// pvxs's `pva_parse_bool` does. Printed once, at install: softIocPVX prints
-/// it twice only because C parses the text twice, at `dbLoadRecords`
+/// pvxs's `pva_parse_bool` does. Printed once, by the link's first config
+/// read, at its open: softIocPVX prints it twice only because C parses the
+/// text twice, at `dbLoadRecords`
 /// (`dbPutString` → `dbParseLink`) and again at iocInit (`dbStaticLib.c:2217`).
 fn warn_ignored_jlink(key: &str, val: &JlinkValue) {
     use crate::pvxs_log::{Level, log};

@@ -322,7 +322,7 @@ fn refuse_link_field(
 /// `dtyp` is the record's `DTYP` text, empty when the `.db` never spelled it;
 /// `field` must already be upper-cased. `links` is the database's `linkList`,
 /// which `dbParseLink` asks before `dbCanSetLink` runs.
-fn check_link_put(
+pub(super) fn check_link_put(
     links: &crate::server::record::LinkList,
     record_type: &str,
     dtyp: &str,
@@ -741,6 +741,8 @@ fn report_add_record_refusal(link: &mut Option<PreparedCommonLink>, record_name:
 pub(crate) struct PutTail {
     after: Option<AfterGate>,
     report: Option<PutReport>,
+    /// The put's change of its link field, begun by [`gate_link`].
+    link: Option<super::LinkChange>,
 }
 
 impl PutTail {
@@ -784,32 +786,37 @@ fn hold_for_link<'r>(
 /// C `dbPutFieldLink`'s gates on a link-field put, in its order, run once
 /// under the hold before `special(_, false)` and the store: for a device link
 /// the `dsxt` refusal ([`RecordInstance::gate_device_link_put`]), for another
-/// link `dbLinkIsDefined` ([`RecordInstance::link_put_slot`]), then
-/// `dbPutSpecial(paddr, 0)`'s SPC_NOMOD, which finds the link already
+/// link `dbLinkIsDefined`; then the old link's `dbRemoveLink`, whatever the
+/// text, which begins the put's [`LinkChange`](super::LinkChange)
+/// ([`PvDatabase::change_link`]), kept in `tail` to finish once the
+/// hold is down; and `dbPutSpecial(paddr, 0)`'s SPC_NOMOD, which leaves it
 /// removed (`dbAccess.c:1149`, `:1168-1176`).
 fn gate_link(
+    db: &PvDatabase,
     instance: &mut RecordInstance,
     field: &str,
+    changed: Option<&'static str>,
     link: &mut Option<PreparedCommonLink>,
     at: &crate::server::record::record_instance::PutAddr,
     tail: &mut PutTail,
 ) -> CaResult<()> {
     if let Some(link) = link.as_mut().filter(|l| instance.is_device_link(l.field())) {
         instance.gate_device_link_put(link)?;
+        tail.link = Some(db.change_link(instance, link.field()));
         let refused = check_no_mod_in_db_put(instance, link.field(), at, tail);
         if refused.is_err() {
             instance.detach_device_link(link);
         }
         return refused;
     }
-    let Some(slot) = instance.link_put_slot(field)? else {
-        return Ok(());
-    };
-    let refused = check_no_mod_in_db_put(instance, field, at, tail);
-    if refused.is_err() {
-        instance.remove_link_slot(slot);
+    let slot = instance.link_put_slot(field)?;
+    if let Some(field) = changed {
+        tail.link = Some(db.change_link(instance, field));
     }
-    refused
+    match slot {
+        Some(_) => check_no_mod_in_db_put(instance, field, at, tail),
+        None => Ok(()),
+    }
 }
 
 /// The scan-list move a device-link put left
@@ -1220,11 +1227,6 @@ fn dbput_request(
     dbput_request_unnamed(record, field, at, value).map_err(|e| report_refusal(e, tail))
 }
 
-/// The value shapes `dbPutFieldLink` takes a link's text from.
-fn is_link_text(value: &EpicsValue) -> bool {
-    matches!(value, EpicsValue::String(_) | EpicsValue::CharArray(_))
-}
-
 /// A converter's refusal leaves the report C prints with it in the put's
 /// tail, for the put's owner to print once the hold is down.
 #[cold]
@@ -1296,8 +1298,6 @@ struct OwedPut<'a> {
 /// down: the refusal it printed under the hold in C, the parses it replaced
 /// and its [`PutTail`].
 pub(crate) struct HeldPut {
-    link_text: bool,
-    ok: bool,
     report: Option<crate::error::LinkRefusal>,
     tail: PutTail,
     /// The parses the put replaced, dropped with the hold down.
@@ -1305,10 +1305,8 @@ pub(crate) struct HeldPut {
 }
 
 impl HeldPut {
-    fn new(link_text: bool, put: &mut CaResult<()>, tail: PutTail, parses: LinkPutParses) -> Self {
+    fn new(put: &mut CaResult<()>, tail: PutTail, parses: LinkPutParses) -> Self {
         Self {
-            link_text,
-            ok: put.is_ok(),
             report: put.as_mut().err().and_then(CaError::take_put_report),
             tail,
             parses,
@@ -1321,7 +1319,7 @@ impl HeldPut {
             report.emit();
         }
         drop(self.parses);
-        db.settle_put(record, field, self.link_text, self.ok, self.tail);
+        db.settle_put(record, field, self.tail);
     }
 }
 
@@ -1358,7 +1356,7 @@ impl<'a, 'h> HeldPuts<'a, 'h> {
             .db
             .put_record_pv_body(record, field, value, &mut chain)
             .unwrap_or_else(|| Err(channel_not_found(record, field)));
-        let owed = HeldPut::new(false, &mut put, chain.tail, LinkPutParses::default());
+        let owed = HeldPut::new(&mut put, chain.tail, LinkPutParses::default());
         self.owed.push(OwedPut {
             record,
             field,
@@ -2639,8 +2637,7 @@ impl PvDatabase {
                 String::from_utf8_lossy(name).into_owned(),
             )),
         };
-        // The body refuses every link field, so no link text lands.
-        self.settle_held(held, false, put, chain.tail)
+        self.settle_held(held, put, chain.tail)
     }
 
     /// `put_pv` variant for a caller already holding the
@@ -2658,7 +2655,7 @@ impl PvDatabase {
             }
             None => Err(held.not_found()),
         };
-        self.settle_held(held, false, put, chain.tail)
+        self.settle_held(held, put, chain.tail)
     }
 
     /// The gate a put of `value` to `record`.`field` takes — `dbScanLock`,
@@ -2705,7 +2702,6 @@ impl PvDatabase {
         value: EpicsValue,
         split: PutSplit,
     ) -> (CaResult<()>, HeldPut) {
-        let link_text = is_link_text(&value);
         let mut held = self.lock_for_put(record, field, &value);
         let mut tail = PutTail::default();
         let mut put = match &held.target {
@@ -2724,7 +2720,7 @@ impl PvDatabase {
         };
         let HeldRecord { target, parses, .. } = held;
         drop(target);
-        let owed = HeldPut::new(link_text, &mut put, tail, parses);
+        let owed = HeldPut::new(&mut put, tail, parses);
         (put, owed)
     }
 
@@ -2832,7 +2828,6 @@ impl PvDatabase {
     fn settle_held<T, E: AsRef<CaError>>(
         &self,
         held: HeldRecord<'_>,
-        link_text: bool,
         put: Result<T, E>,
         tail: PutTail,
     ) -> Result<T, E> {
@@ -2844,7 +2839,7 @@ impl PvDatabase {
         } = held;
         drop(target);
         drop(parses);
-        self.after_put_gate(record, field, link_text, put, tail)
+        self.after_put_gate(record, field, put, tail)
     }
 
     /// A transaction of puts under C `dbScanLockMany` over `records` (QSRV's
@@ -3388,26 +3383,25 @@ impl PvDatabase {
 
         let value = src.into_value();
         // `dbPutFieldLink`: the parses exist only for a link field's text.
-        let link_put = matches!(
-            &via,
-            PutVia::DbPutField { link, common, .. } if link.is_some() || common.is_some()
-        );
-        let before = link_put
-            .then(|| Self::link_before_put(&instance, field))
-            .flatten();
+        let changed = match &via {
+            PutVia::DbPutField { link, common, .. } => link
+                .as_ref()
+                .map(|l| l.field())
+                .or_else(|| common.as_ref().map(|c| c.field())),
+            PutVia::DbPut => None,
+        };
         // Refused before `dbPutSpecial(paddr, 0)` returns: neither pass runs.
         let pass0 = check_not_noaccess(field, at, &value, tail)
             .and_then(|()| match &mut via {
                 PutVia::DbPut => check_not_link_field(field, at.field().desc, &value, tail)
                     .and_then(|()| check_no_mod_in_db_put(&instance, field, at, tail)),
                 PutVia::DbPutField { common, .. } => {
-                    gate_link(&mut instance, field, common, at, tail)
+                    gate_link(self, &mut instance, field, changed, common, at, tail)
                 }
             })
             .and_then(|()| instance.special(field, false))
             .and_then(|()| linconv_special(&mut instance, field, false, &mut burst));
         if let Err(e) = pass0 {
-            self.remove_put_link(&instance, field, before);
             set_refused_processes(&mut via, rec, &instance, field);
             let link_scan = take_link_scan(&mut instance, &mut via);
             let (instance, link_scan) = self.settle_link_scan(rec, instance, link_scan);
@@ -3484,9 +3478,10 @@ impl PvDatabase {
         }
         // C's `cvt_dbaddr` answers from the record as each create finds it.
         rec.settle_after_put(&instance, at.settle());
-        self.remove_put_link(&instance, field, before);
-        if status.is_ok() && link_put {
-            self.open_put_link(&mut instance, field);
+        if status.is_ok()
+            && let Some(change) = &mut tail.link
+        {
+            change.add(self, &mut instance);
         }
         // What `special()` itself commits before any status diverts `dbPut`:
         // histogram SGNL's `add_count` alarm (`histogramRecord.c:329-334`,
@@ -3694,7 +3689,7 @@ impl PvDatabase {
         let put = self
             .put_pv_and_post_gated(name, value, origin, &mut tail)
             .await;
-        self.after_put_gate(base, field, false, put, tail)
+        self.after_put_gate(base, field, put, tail)
     }
 
     async fn put_pv_and_post_gated(
@@ -3880,7 +3875,6 @@ impl PvDatabase {
         mut held: HeldRecord<'_>,
         value: EpicsValue,
     ) -> Result<crate::server::record::ProcessCompletion, PutRefused> {
-        let link_text = is_link_text(&value);
         let mut tail = PutTail::default();
         let put = match &held.target {
             Some(target) => self.put_record_field_from_ca_body(
@@ -3893,7 +3887,7 @@ impl PvDatabase {
             ),
             None => Err(held.not_found().into()),
         };
-        self.settle_held(held, link_text, put, tail)
+        self.settle_held(held, put, tail)
     }
 
     /// Fire-and-forget variant — C `dbPutField` semantics: the put
@@ -3948,56 +3942,31 @@ impl PvDatabase {
     }
 
     /// What a put owes once its gate is down: the errlog line a refused put
-    /// still carries, a written link's CP connect
-    /// ([`Self::relink_cp_link`]), and the work its
-    /// `special()` left ([`AfterGate`]). `link_text` is whether the value
-    /// could be a link's text, so any other put asks no relink.
+    /// still carries, its link change ([`super::LinkChange::finish`]), and
+    /// the work its `special()` left ([`AfterGate`]).
     fn after_put_gate<T, E: AsRef<CaError>>(
         &self,
         record_name: &[u8],
         field: &str,
-        link_text: bool,
         put: Result<T, E>,
         tail: PutTail,
     ) -> Result<T, E> {
         if let Err(e) = &put {
             e.as_ref().emit_put_report();
         }
-        self.settle_put(record_name, field, link_text, put.is_ok(), tail);
+        self.settle_put(record_name, field, tail);
         put
     }
 
-    /// [`Self::after_put_gate`] past the report: what a put that `ok`
-    /// landed owes, and its `special()`'s work either way. A refused link
-    /// put that had already removed the link (`dbRemoveLink`,
-    /// `dbAccess.c:1167-1168`) owes the relink too, which drops its CP edge.
-    fn settle_put(
-        &self,
-        record_name: &[u8],
-        field: &str,
-        link_text: bool,
-        ok: bool,
-        tail: PutTail,
-    ) {
+    /// [`Self::after_put_gate`] past the report: the put's link change,
+    /// refused past its removal (`dbRemoveLink`, `dbAccess.c:1167-1168`) or
+    /// not, and its `special()`'s work.
+    fn settle_put(&self, record_name: &[u8], field: &str, tail: PutTail) {
         if let Some(report) = tail.report {
             self.emit_put_report(record_name, field, report);
         }
-        let rec = link_text.then(|| self.get_record(record_name)).flatten();
-        // The field the put addressed: `INP$` is a put to INP, whose dbfType
-        // `dbNameToAddr` keeps (`dbAccess.c:692-697`).
-        let field = rec
-            .as_ref()
-            .map_or(std::borrow::Cow::Borrowed(field), |rec| {
-                rec.put_name(field).0
-            });
-        let rec = rec
-            .filter(|rec| crate::types::dbf_link_class(rec.rdes().record_type, &field).is_some());
-        let removed = !ok
-            && rec
-                .as_ref()
-                .is_some_and(|rec| rec.read().link_unadded(&field));
-        if ok && rec.is_some() || removed {
-            self.relink_cp_link(record_name, &field);
+        if let Some(change) = tail.link {
+            change.finish(self, record_name);
         }
         if let Some(work) = tail.after {
             work.run(self);
@@ -4009,6 +3978,7 @@ impl PvDatabase {
     #[cold]
     #[inline(never)]
     pub(crate) fn emit_cycle_report(&self, record_name: &[u8], field: &str, tail: PutTail) {
+        debug_assert!(tail.link.is_none(), "a cycle's dbPut changed a link");
         if let Some(report) = tail.report {
             self.emit_put_report(record_name, field, report);
         }
@@ -4286,7 +4256,6 @@ impl PvDatabase {
         value: EpicsValue,
         split: PutSplit,
     ) -> CaResult<()> {
-        let link_text = is_link_text(&value);
         let mut tail = PutTail::default();
         let put = match &held.target {
             Some(target) => self
@@ -4303,7 +4272,7 @@ impl PvDatabase {
             None => Err(held.not_found()),
         };
         drop(scope);
-        self.settle_held(held, link_text, put, tail)
+        self.settle_held(held, put, tail)
     }
 
     /// C `dbProcessNotify` with `processGetRequest` (`dbtpn` with no value,
@@ -4485,7 +4454,6 @@ impl PvDatabase {
                     value,
                     completion,
                 }) => {
-                    let link_text = is_link_text(&value);
                     let mut tail = PutTail::default();
                     // No parses: a put to a DBF link field is never deferred
                     // (`is_dbf_link_field` in the body), so none replays.
@@ -4505,7 +4473,7 @@ impl PvDatabase {
                                 ..
                             })
                     );
-                    (rec, unprocessed, Some((field, link_text, put, tail)))
+                    (rec, unprocessed, Some((field, put, tail)))
                 }
                 // C `processRequest` on restart: no put, no process
                 // (`dbNotify.c:263-270`).
@@ -4534,8 +4502,8 @@ impl PvDatabase {
                 }
             }
         };
-        if let Some((field, link_text, put, tail)) = put {
-            let _ = self.after_put_gate(record_name, &field, link_text, put, tail);
+        if let Some((field, put, tail)) = put {
+            let _ = self.after_put_gate(record_name, &field, put, tail);
         }
         if hands_on {
             let exit = rec.read().pact_exit_without_release();
@@ -5151,10 +5119,9 @@ impl PvDatabase {
     ) -> CaResult<()> {
         let name = name.as_ref();
         let (base, field) = super::parse_pv_name(name);
-        let link_text = is_link_text(&value);
         let mut tail = PutTail::default();
         let put = self.put_pv_no_process_gated(name, value, &mut tail).await;
-        self.after_put_gate(base, field, link_text, put, tail)
+        self.after_put_gate(base, field, put, tail)
     }
 
     async fn put_pv_no_process_gated(
@@ -5410,34 +5377,96 @@ impl PvDatabase {
         let field = [def];
         let [crate::server::db_loader::DbFieldDef { name, value, .. }] = &field;
         let _relink = self.link_field_write(&held.name, name);
+        // C's set after init (`dbStaticLib.c:2636-2643`) leaves the old link
+        // with its lset and the new one unopened; here a link whose record's
+        // links are open is changed as a put's is ([`super::LinkChange`]),
+        // past `dbCanSetLink` alone, so one with no lset is stored over, its
+        // text stored as the load stores it and added in place. Any other
+        // is the load's set, past no refusal, but a link it replaces is
+        // released as a merge's is: a read or a put may have opened it.
+        // Whether the links are open is read under the hold that stores the
+        // link, so iocInit's link pass opens the link either way.
+        let link_field = crate::server::record::declared_field(rec.rdes().record_type, name)
+            .filter(|desc| crate::types::link_class_of(desc).is_some())
+            .map(|desc| desc.name);
         let mut common = Vec::new();
-        {
+        let mut change = None;
+        let mut replaces = Vec::new();
+        // Declared ahead of the hold, so what leaves the record is dropped
+        // after it on every exit.
+        let mut added = None;
+        // A dbCommon link's parse, made before the hold as a put's is.
+        let link_value = link_field.map(|field| (field, EpicsValue::String(value.clone())));
+        let mut common_link = link_value
+            .as_ref()
+            .and_then(|(field, value)| PreparedCommonLink::for_put(field, value));
+        // Refused before any link changes, as `dbPutString` refuses ahead of
+        // its field switch. A SPC_CALC text `postfix()` refuses is stored all
+        // the same.
+        let refusal = crate::server::db_loader::menu_value_refusal(
+            rec.rdes().record_type,
+            &record_name,
+            name,
+            value.as_bytes(),
+        )
+        .map(|refusal| {
+            if let Some(notice) = &refusal.notice {
+                notice.print();
+            }
+            (
+                refusal.stored,
+                CaError::InvalidValue(refusal.status().into()),
+            )
+        });
+        let refusal = match refusal {
+            Some((false, refused)) => return Err(refused),
+            Some((true, refused)) => Some(refused),
+            None => None,
+        };
+        let stored = (|| {
             let mut inst = rec.write();
-            let record_type = inst.record.record_type().to_string();
-            let refusal = crate::server::db_loader::menu_value_refusal(
-                &record_type,
-                &record_name,
-                name,
-                value.as_bytes(),
-            );
-            match refusal {
-                None => crate::server::db_loader::apply_fields(&mut *inst, &field, &mut common)?,
-                Some(refusal) => {
-                    if let Some(notice) = &refusal.notice {
-                        notice.print();
-                    }
-                    // A SPC_CALC text `postfix()` refuses is stored all the same.
-                    if refusal.stored {
-                        crate::server::db_loader::apply_fields(&mut *inst, &field, &mut common)?;
-                    }
-                    return Err(CaError::InvalidValue(refusal.status().into()));
+            let reopen = inst.links_opened();
+            match &link_value {
+                Some((link_field, link_value)) if reopen => {
+                    check_link_put(
+                        &self.link_list(),
+                        inst.record.record_type(),
+                        inst.common.dtyp.as_str(),
+                        link_field,
+                        link_value,
+                    )?;
+                    change = Some(self.change_link(&mut inst, link_field));
+                }
+                _ => replaces = PvDatabase::links_before_load_set(&inst, &field),
+            }
+            crate::server::db_loader::apply_fields(&mut *inst, &field, &mut common)?;
+            if let Some(refused) = refusal {
+                return Err(refused);
+            }
+            if link_field.is_some() {
+                for (field, value) in common.drain(..) {
+                    let moved =
+                        inst.put_common_field_db_load_prepared(&field, value, &mut common_link)?;
+                    let _ = moved.unlent(&mut inst);
                 }
             }
+            if let Some(change) = &mut change {
+                added = self.add_stored_link(&mut inst, name);
+                change.add(self, &mut inst);
+            }
+            Ok(())
+        })();
+        drop((added, common_link));
+        if let Some(change) = change {
+            change.finish(self, base);
         }
-        for (field, value) in common {
-            self.put_common_static(base, rec, &field, value)?;
-        }
-        Ok(())
+        let stored = stored.and_then(|()| {
+            common
+                .into_iter()
+                .try_for_each(|(field, value)| self.put_common_static(base, rec, &field, value))
+        });
+        self.release_replaced_links(rec, replaces);
+        stored
     }
 
     /// A static store of `value` into the dbCommon `field` of `rec`, its

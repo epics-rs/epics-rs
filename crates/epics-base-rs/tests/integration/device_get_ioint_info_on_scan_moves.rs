@@ -148,7 +148,7 @@ impl DeviceSupport for Relinked {
         cmd: IoIntrCmd,
     ) -> bool {
         self.calls.lock().unwrap().push((self.id, cmd, common.scan));
-        let inp = common.text.inp.as_str_lossy();
+        let inp = common.text.inp().as_str_lossy();
         if cmd == IoIntrCmd::Add {
             self.keep = inp.contains("keep");
         }
@@ -258,7 +258,7 @@ async fn a_del_record_refusal_puts_an_io_intr_record_back_on_its_list() {
     assert_eq!(take(), [(0, Delete, intr), (0, Add, intr)]);
     let rec = db.get_record("RL").unwrap();
     assert_eq!(rec.read().common.scan, intr);
-    assert_eq!(rec.read().common.text.inp.as_str_lossy(), "@keep");
+    assert_eq!(rec.read().common.text.inp().as_str_lossy(), "@keep");
     assert!(listed(&db).await);
 }
 

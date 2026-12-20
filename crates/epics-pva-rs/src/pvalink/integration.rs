@@ -99,12 +99,13 @@ pub struct PvaLinkResolver {
     /// and never on the client's reactor. Started by the first bind.
     link_worker:
         Arc<parking_lot::Mutex<Option<epics_base_rs::runtime::background::DedicatedExecutor>>>,
-    /// The link each record field carries — pvxs's `pvaLink` on its
-    /// channel's `links`. The one owner of a holder's back-index entry and
-    /// CP/CPP scan target: [`Self::attach`] replaces whatever the holder
-    /// carried, [`Self::detach`] removes it, so no open can leave a holder
-    /// scanned by a channel it no longer links.
-    holders: Arc<parking_lot::Mutex<std::collections::HashMap<Holder, Attached>>>,
+    /// Each link a record field carries — pvxs's `pvaLink` on its
+    /// channel's `links`, one per link, so a calc link's children each keep
+    /// their own (`lnkCalc.c:449-466`). The one owner of a link's back-index
+    /// entry and CP/CPP scan target: [`Self::attach`] adds it,
+    /// [`Self::detach`] removes it, so no open can leave a holder scanned by
+    /// a channel it no longer links.
+    holders: Arc<parking_lot::Mutex<std::collections::HashMap<HeldLink, Attached>>>,
     /// Source of [`Attached::id`].
     next_attach: Arc<std::sync::atomic::AtomicU64>,
     /// Every channel open goes through it.
@@ -165,12 +166,46 @@ impl Holder {
     }
 }
 
-/// The link a [`Holder`] carries, on its channel's back-index and fan-out.
+/// One link of a [`Holder`], by its serial: two children of one calc link
+/// are two links whatever their text, as pvxs has a `pvaLink` for each.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct HeldLink {
+    holder: Holder,
+    link: epics_base_rs::server::database::LinkSerial,
+}
+
+impl HeldLink {
+    fn new(holder: &Holder, link: LinkRef<'_>) -> Self {
+        Self {
+            holder: holder.clone(),
+            link: link.serial(),
+        }
+    }
+}
+
+/// The link a [`HeldLink`] names, on its channel's back-index and fan-out.
 struct Attached {
     cfg: LinkCfg,
-    /// Tells this attachment from a later one of the same holder, for an
-    /// open that finishes after the holder moved on.
+    /// Tells this attachment from a later one of the same link, for an
+    /// open that finishes after the link was removed, and its scan target
+    /// from a sibling's.
     id: u64,
+}
+
+/// What [`PvaLinkResolver::attach`] did with a link.
+enum Attach {
+    /// Attached: the attachment's id and the channel it joined.
+    New(u64, PvaLinkResult<Arc<PvaLink>>),
+    /// It already carries this config, so nothing is attached twice.
+    Held,
+    /// It is removed, and its [`LinkSet::remove_link`] may already have
+    /// run: nothing is attached, and no channel is opened for it.
+    Removed,
+}
+
+/// The answer to an open of a removed link, which gets no channel.
+fn removed_link(cfg: &PvaLinkConfig) -> PvaLinkError {
+    crate::error::PvaError::ChannelNotFound(cfg.pv_name.clone()).into()
 }
 
 /// The direction pvalink gives a link of `class`: a `DBF_OUTLINK` writes,
@@ -196,9 +231,9 @@ struct ScanFanout {
 /// One record bound to a CP/CPP pvalink (B3).
 struct ScanTarget {
     record: RecordName,
-    /// The holder field, so [`PvaLinkResolver::detach`] removes this link's
-    /// target and no sibling field's.
-    field: Box<str>,
+    /// The [`Attached::id`] of the link, so [`PvaLinkResolver::detach`]
+    /// removes this link's target and no sibling's.
+    attach: u64,
     /// pvxs `pvaLinkConfig::monorder` — lower scans first within one
     /// monitor batch.
     monorder: i32,
@@ -219,10 +254,11 @@ impl PvaLinkResolver {
         let registry = Arc::new(PvaLinkRegistry::new());
         let db = Arc::new(parking_lot::RwLock::new(None));
         Self {
-            reactor,
+            reactor: reactor.clone(),
             opener: ChannelOpener {
                 registry: registry.clone(),
                 db: db.clone(),
+                reactor,
             },
             registry,
             reads: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -289,19 +325,22 @@ impl PvaLinkResolver {
     /// `scan_on_update` (i.e. `proc=CP` / `CPP`), every monitor event
     /// on the remote PV processes `record` through the database —
     /// the INP-monitor record-notification path that pvxs
-    /// `pvaLinkChannel::run` drives via `scanOnUpdate`.
+    /// `pvaLinkChannel::run` drives via `scanOnUpdate`. `link` is the
+    /// holder's link this binds, which its [`LinkSet::remove_link`] unbinds.
     pub async fn open_link_for_record(
         &self,
         link_string: &str,
         holder: LinkHolder<'_>,
+        link: LinkRef<'_>,
     ) -> PvaLinkResult<Arc<PvaLink>> {
-        self.open_link_inner(link_string, Some(holder.into())).await
+        self.open_link_inner(link_string, Some((holder.into(), link)))
+            .await
     }
 
     async fn open_link_inner(
         &self,
         link_string: &str,
-        holder: Option<Holder>,
+        holder: Option<(Holder, LinkRef<'_>)>,
     ) -> PvaLinkResult<Arc<PvaLink>> {
         let cfg = PvaLinkConfig::parse(link_string, LinkDirection::Inp)?;
         // Convenience-URI path: key the per-link options by the full
@@ -334,10 +373,11 @@ impl PvaLinkResolver {
         pv: &str,
         options: &[(String, JlinkValue)],
         holder: LinkHolder<'_>,
+        link: LinkRef<'_>,
     ) -> PvaLinkResult<Arc<PvaLink>> {
         let cfg = PvaLinkConfig::from_jlink_options(pv, options, LinkDirection::Inp)?;
         let options_key = pvajson_identity_key(pv, options);
-        self.open_inp_cfg(cfg, options_key, Some(holder.into()))
+        self.open_inp_cfg(cfg, options_key, Some((holder.into(), link)))
             .await
     }
 
@@ -352,7 +392,7 @@ impl PvaLinkResolver {
         &self,
         cfg: PvaLinkConfig,
         options_key: String,
-        holder: Option<Holder>,
+        holder: Option<(Holder, LinkRef<'_>)>,
     ) -> PvaLinkResult<Arc<PvaLink>> {
         // An INP link that is meaningful for the resolver must keep a
         // monitor open; force it on (pvxs treats `proc=CP/CPP` and the
@@ -361,9 +401,13 @@ impl PvaLinkResolver {
         // A refused `local` link attaches nothing; the iocInit open
         // ([`LinkSet::open_link`]) prints its line.
         self.opener.check_local_admission(&cfg)?;
-        let attached = holder
-            .as_ref()
-            .and_then(|h| self.attach(h, &cfg).map(|id| (h, id)));
+        let attached = holder.map(|(holder, link)| {
+            let held = HeldLink::new(&holder, link);
+            (self.attach(&held, &cfg, link), held)
+        });
+        if let Some((Attach::Removed, _)) = attached {
+            return Err(removed_link(&cfg));
+        }
         // Register the per-link options under the caller-chosen key:
         // the full scheme-stripped link string for the convenience-URI
         // path (two links to the same PV with different options each keep
@@ -376,31 +420,37 @@ impl PvaLinkResolver {
         // (`pvxs/ioc/pvalink.h:65`). The registry key shares the channel
         // by (pv_name, pipeline, queue_size) per `pvxs/ioc/pvalink.h:116`.
         self.link_options.write().insert(options_key, cfg.clone());
-        let link = self.opener.open(&cfg).await?;
-        if let Some((holder, id)) = attached {
-            self.finish_inp_attach(holder, &cfg, id, &link).await;
-        } else {
+        let Some((Attach::New(id, opened), held)) = attached else {
+            let link = self.opener.open(&cfg).await?;
             self.bind_scan_pass(MonitorKey::from_config(&cfg), &link);
-        }
+            return Ok(link);
+        };
+        let link = opened?;
+        self.finish_inp_attach(&held, &cfg, id, &link).await;
         Ok(link)
     }
 
-    /// pvxs `pvaOpenLink`'s attach (`pvxs/ioc/pvalink_lset.cpp:139-171`)
-    /// for `holder`: whatever link it carried is [`Self::detach`]ed, then
-    /// `cfg`'s channel gets the record on its back-index and, for an INP
-    /// `proc=CP`/`CPP` link, as a scan target. `None` when the holder
-    /// already carries this very link — the iocInit open of a link the
-    /// install scan attached — so nothing is attached twice.
-    fn attach(&self, holder: &Holder, cfg: &LinkCfg) -> Option<u64> {
+    /// pvxs `pvaOpenLink`'s attach (`pvxs/ioc/pvalink_lset.cpp:100-171`)
+    /// of `held`: a config it carried before is [`Self::detach`]ed, then
+    /// `cfg`'s channel, opened here if it is not, gets the record on its
+    /// back-index and, for an INP `proc=CP`/`CPP` link, as a scan target.
+    fn attach(&self, held: &HeldLink, cfg: &LinkCfg, link: LinkRef<'_>) -> Attach {
+        let holder = &held.holder;
         let mut holders = self.holders.lock();
-        if holders.get(holder).is_some_and(|a| *a.cfg == **cfg) {
-            return None;
+        // Under the lock a removal takes after it marks the link removed.
+        if link.is_removed() {
+            return Attach::Removed;
         }
-        if let Some(old) = holders.remove(holder) {
+        if holders.get(held).is_some_and(|a| *a.cfg == **cfg) {
+            return Attach::Held;
+        }
+        if let Some(old) = holders.remove(held) {
             self.unregister(holder, &old);
         }
-        self.registry
-            .attach_link(cfg, &holder.record, &holder.field);
+        let id = self
+            .next_attach
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let opened = self.opener.attach(cfg, &holder.record, &holder.field);
         // B3: keyed by the monitor variant identity, NOT bare PV name, so
         // a `Q=1` record's scan targets are not merged with a `Q=64`
         // sibling's (pvxs keys links onto their channel by
@@ -413,35 +463,32 @@ impl PvaLinkResolver {
                 .records
                 .push(ScanTarget {
                     record: holder.record.clone(),
-                    field: holder.field.clone(),
+                    attach: id,
                     monorder: cfg.monorder,
                     atomic: cfg.atomic,
                     passive_only: cfg.scan_on_passive,
                 });
         }
-        let id = self
-            .next_attach
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         holders.insert(
-            holder.clone(),
+            held.clone(),
             Attached {
                 cfg: cfg.clone(),
                 id,
             },
         );
-        Some(id)
+        Attach::New(id, opened)
     }
 
     /// pvxs `pvaRemoveLink` → `~pvaLink` (`pvxs/ioc/pvalink_link.cpp:27-35`):
-    /// `holder` leaves its channel's `links`, so that channel's monitor no
-    /// longer scans it. `cfg` names the link being removed; a holder that
-    /// has since moved to another link keeps it.
-    fn detach(&self, holder: &Holder, cfg: &PvaLinkConfig) {
+    /// `held` leaves its channel's `links`, so that channel's monitor no
+    /// longer scans it for this link. `cfg` names the config being removed;
+    /// one attached since keeps it.
+    fn detach(&self, held: &HeldLink, cfg: &PvaLinkConfig) {
         let mut holders = self.holders.lock();
-        if holders.get(holder).is_some_and(|a| *a.cfg == *cfg)
-            && let Some(old) = holders.remove(holder)
+        if holders.get(held).is_some_and(|a| *a.cfg == *cfg)
+            && let Some(old) = holders.remove(held)
         {
-            self.unregister(holder, &old);
+            self.unregister(&held.holder, &old);
         }
     }
 
@@ -456,15 +503,13 @@ impl PvaLinkResolver {
             .write()
             .get_mut(&MonitorKey::from_config(cfg))
         {
-            fanout
-                .records
-                .retain(|t| !(t.record == holder.record && t.field == holder.field));
+            fanout.records.retain(|t| t.attach != attached.id);
         }
     }
 
-    /// Whether `holder` still carries attachment `id`.
-    fn is_attached(&self, holder: &Holder, id: u64) -> bool {
-        self.holders.lock().get(holder).is_some_and(|a| a.id == id)
+    /// Whether `held` still carries attachment `id`.
+    fn is_attached(&self, held: &HeldLink, id: u64) -> bool {
+        self.holders.lock().get(held).is_some_and(|a| a.id == id)
     }
 
     /// The rest of an INP attach once its channel is open: the link's scan
@@ -476,26 +521,15 @@ impl PvaLinkResolver {
     /// monitor task's `on_event`.
     async fn finish_inp_attach(
         &self,
-        holder: &Holder,
+        held: &HeldLink,
         cfg: &PvaLinkConfig,
         id: u64,
         link: &Arc<PvaLink>,
     ) {
         self.bind_scan_pass(MonitorKey::from_config(cfg), link);
-        if holder.scans_on_update(cfg) && link.is_connected() && self.is_attached(holder, id) {
+        let holder = &held.holder;
+        if holder.scans_on_update(cfg) && link.is_connected() && self.is_attached(held, id) {
             self.scan_attached_record(&holder.record, cfg.scan_on_passive);
-        }
-    }
-
-    /// The open [`LinkSet::open_link`] stages for attachment `id`, on the
-    /// reactor: the channel, and for an INP link the rest of
-    /// [`Self::finish_inp_attach`].
-    async fn open_attached(&self, holder: Holder, cfg: LinkCfg, id: u64) {
-        let Ok(link) = self.opener.open(&cfg).await else {
-            return;
-        };
-        if cfg.direction == LinkDirection::Inp {
-            self.finish_inp_attach(&holder, &cfg, id, &link).await;
         }
     }
 
@@ -570,7 +604,7 @@ impl PvaLinkResolver {
     pub async fn open_out_link(
         &self,
         link_string: &str,
-        holder: Option<LinkHolder<'_>>,
+        holder: Option<(LinkHolder<'_>, LinkRef<'_>)>,
     ) -> PvaLinkResult<Arc<PvaLink>> {
         let cfg = PvaLinkConfig::parse(link_string, LinkDirection::Out)?;
         // key by full link string (same rationale as open_link_inner).
@@ -594,7 +628,7 @@ impl PvaLinkResolver {
         &self,
         pv: &str,
         options: &[(String, JlinkValue)],
-        holder: Option<LinkHolder<'_>>,
+        holder: Option<(LinkHolder<'_>, LinkRef<'_>)>,
     ) -> PvaLinkResult<Arc<PvaLink>> {
         let cfg = PvaLinkConfig::from_jlink_options(pv, options, LinkDirection::Out)?;
         let options_key = pvajson_identity_key(pv, options);
@@ -610,7 +644,7 @@ impl PvaLinkResolver {
         &self,
         cfg: PvaLinkConfig,
         options_key: String,
-        holder: Option<LinkHolder<'_>>,
+        holder: Option<(LinkHolder<'_>, LinkRef<'_>)>,
     ) -> PvaLinkResult<Arc<PvaLink>> {
         // `local`-admission gate before any registration or open, so a
         // rejected `local=true` OUT link leaves no stale option entry and
@@ -620,13 +654,18 @@ impl PvaLinkResolver {
         self.opener.check_local_admission(&cfg)?;
         // Back-index the owning record for `dbpvar`'s record-name glob
         // filter (pvxs `pvaLinkChannel::links`).
-        if let Some(holder) = holder.map(Holder::from) {
-            self.attach(&holder, &cfg);
+        let attached = holder
+            .map(|(holder, link)| self.attach(&HeldLink::new(&holder.into(), link), &cfg, link));
+        if let Some(Attach::Removed) = attached {
+            return Err(removed_link(&cfg));
         }
         self.out_link_options
             .write()
             .insert(options_key, cfg.clone());
-        self.opener.open(&cfg).await
+        match attached {
+            Some(Attach::New(_, opened)) => opened,
+            _ => self.opener.open(&cfg).await,
+        }
     }
 
     /// Number of successful link reads since startup.
@@ -708,16 +747,9 @@ impl PvaLinkResolver {
     }
 }
 
-/// Report a link that the install scan could not open, on the one channel
-/// an IOC operator actually sees.
-///
-/// The scan used to discard every open result with `let _ =`, so a link
-/// rejected at init (bad options, `local=true` naming a PV this IOC does not
-/// hold) left NO trace: the record simply never linked, and the only visible
-/// difference was a link count one lower than the database implies. That cost
-/// a full cross-build / image-copy / qemu-boot cycle to notice on the RTEMS
-/// target, where the pre-open of `RTEMS:PVA:UPLNK` was believed to be failing
-/// (it was in fact never attempted — `44c4ef3e`).
+/// Report a link whose open failed, on the one channel an IOC operator
+/// actually sees: otherwise a link rejected at init (bad options) leaves no
+/// trace but a link count one lower than the database implies.
 ///
 /// Through errlog, as pvxs's `pvaOpenLink` reports a failed open
 /// (`ioc/pvalink_lset.cpp:47-48`), so `eltc` and an iocLog server see it;
@@ -727,7 +759,7 @@ fn report_open_failure(
     record: &[u8],
     field: &str,
     channel: &str,
-    result: PvaLinkResult<Arc<PvaLink>>,
+    result: &PvaLinkResult<Arc<PvaLink>>,
 ) {
     let record = String::from_utf8_lossy(record);
     match result {
@@ -747,12 +779,13 @@ fn report_open_failure(
 /// `pvalinkrefdiff` iocsh commands lean on this).
 ///
 /// Registers the resolver as the `"pva"` lset, the only route a pva link
-/// is read through.
-///
-/// also pre-registers pvalink options and CP/CPP scan targets
-/// for every loaded DB record that carries a JSON-object pvalink with
-/// options. pvxs equivalent: options live on the `jlink` struct for
-/// the lifetime of the link (pvxs/ioc/pvalink_jlif.cpp).
+/// is read through. Run it as the `pva` link set's installer —
+/// [`register_pva_link`](super::register_pva_link) on a builder,
+/// [`pvalink_link_set_install`](super::pvalink_link_set_install) in an IOC —
+/// so it lands before iocInit's link pass: that pass opens every link, and
+/// empties a pva link no lset serves (`dbJLinkInit: Link type 'pva' not
+/// found`). It opens and attaches no link itself: that pass's `openLink` does
+/// (`pvalink_lset.cpp:139-171`).
 pub async fn install_pvalink_resolver(db: &Arc<PvDatabase>) -> PvaLinkResolver {
     let resolver = PvaLinkResolver::new(
         epics_base_rs::runtime::task::Reactor::current()
@@ -766,95 +799,6 @@ pub async fn install_pvalink_resolver(db: &Arc<PvDatabase>) -> PvaLinkResolver {
     let _ = resolver.registry.client().start().await;
     db.register_link_set("pva", Arc::new(resolver.clone()))
         .await;
-
-    // scan all loaded records and pre-register any pvalink options —
-    // carried either as a `ParsedLink::Pva` convenience-URI/legacy-suffix
-    // string or as structured `ParsedLink::PvaJson` JLink members. This
-    // ensures CP/CPP scan targets are wired before the first monitor
-    // event and field/sevr/Q settings are effective from the first
-    // read/write without iocsh pre-warming.
-    use epics_base_rs::server::record::ParsedLink;
-    // `record_link_fields` also yields `FLNK`, and this scan must see it:
-    // pvxs installs a pvaLink on a forward link exactly as on an input or
-    // output one. `dbInitLink` hands a `JSON_LINK` to `dbJLinkInit`
-    // (`dbLink.c:107-110`) *before* any `dbfType` discrimination, `pva_lset`
-    // supplies the `DBF_FWDLINK` entry point `pvaScanForward`
-    // (`pvxs/ioc/pvalink_lset.cpp:672-688`), and pvxs' own test helper accepts
-    // `DBF_FWDLINK` as a pvalink field (`pvxs/ioc/pvalink.cpp:117-127`).
-    //
-    // An `FLNK` takes the INP arm below on purpose even though a pvxs
-    // forward link ends in a Put: [`PvaLinkResolver::forward_handle`] opens
-    // the target through `inp_cfg_for` / `get_or_open`, i.e. the INP config and
-    // registry entry this arm creates (pvxs' `pvaLinkChannel` always monitors).
-    // Routing `FLNK` to `open_out_link` would register its options under the
-    // OUT map, where the forward dispatch would never find them.
-    for record_name in db.all_record_names() {
-        let Some(record_type) = db
-            .get_record(&record_name)
-            .map(|rec| rec.read().record.record_type())
-        else {
-            continue;
-        };
-        for (field_name, _raw, parsed) in db.record_link_fields(&record_name) {
-            let holder = LinkHolder::new(record_type, record_name.as_bytes(), &field_name);
-            match &parsed {
-                // Convenience-URI / legacy-suffix form: the verbatim
-                // channel-name string may carry options in the
-                // `?key=value` query form OR the legacy whitespace suffix
-                // form (`TARGET MS`, `TARGET CPP`).
-                //
-                // A BARE PV (no query, no modifiers) is opened here too.
-                // `pvaOpenLink` (`pvxs/ioc/pvalink_lset.cpp:63-137`) creates and
-                // opens a `pvaLinkChannel` for EVERY pvalink at link-init —
-                // both directions, options or not; the one early-out is an
-                // empty channel name (`:96-97`). Skipping bare links because
-                // "there are no options to pre-register" conflated *carrying
-                // options* with *needing a channel*, and the missing channel
-                // is load-bearing on the OUT side: `PvaLink::open` starts the
-                // channel monitor, and the non-retry write
-                // gate refuses a put while `is_connected()` is false
-                // (`valid() == connected && root`, `pvxs/ioc/pvalink_link.cpp:69`).
-                // Opening lazily on the first put therefore DROPPED that put.
-                // Measured on the RTEMS target, stage 5:
-                // `record(ao,"RTEMS:PVA:UPLNK"){field(OUT,"{pva:{pv:'UPSTREAM:AO'}}")}`
-                // — a pv-only longhand parses to a plain `Pva`, so it took
-                // this arm — never appeared in `channel_diagnostics()` and the
-                // banner reported 1 link for 3 link-bearing records.
-                ParsedLink::Pva(s) => {
-                    let link_str = format!("pva://{s}");
-                    let opened = match holder_direction(holder.class()) {
-                        LinkDirection::Out => resolver.open_out_link(&link_str, Some(holder)).await,
-                        LinkDirection::Inp => {
-                            resolver.open_link_for_record(&link_str, holder).await
-                        }
-                    };
-                    report_open_failure(record_name.as_bytes(), &field_name, &link_str, opened);
-                }
-                // pvxs-parity JSON longhand `{pva:{pv,…}}`: the options
-                // are structured JLink members, read directly without a
-                // `?key=value` query round-trip.
-                // Always pre-registered — the longhand variant exists
-                // precisely to carry options (a pv-only longhand yields a
-                // plain `Pva`), so there is no bare-PV early-out here.
-                ParsedLink::PvaJson(j) => {
-                    let opened = match holder_direction(holder.class()) {
-                        LinkDirection::Out => {
-                            resolver
-                                .open_json_out_link(&j.pv, &j.options, Some(holder))
-                                .await
-                        }
-                        LinkDirection::Inp => {
-                            resolver
-                                .open_json_link_for_record(&j.pv, &j.options, holder)
-                                .await
-                        }
-                    };
-                    report_open_failure(record_name.as_bytes(), &field_name, &j.pv, opened);
-                }
-                _ => {}
-            }
-        }
-    }
 
     resolver
 }
@@ -1028,8 +972,7 @@ fn scan_once(
 #[epics_base_rs::async_trait]
 impl LinkSet for PvaLinkResolver {
     fn is_connected(&self, link: LinkRef<'_>) -> bool {
-        // A link that has not been opened reports "not connected"; the
-        // resolver hot path or `pvxr` opens it lazily.
+        // A link attached to no channel reports "not connected".
         let Some(full) = link_text(link.name) else {
             return false;
         };
@@ -1068,16 +1011,10 @@ impl LinkSet for PvaLinkResolver {
             return value;
         }
 
-        // Slow path: open the link / fall back to a fresh GET.
-        // B4: use `inp_cfg_for` so a link registered via `open_link`
-        // keeps its options (`sevr`, `Q`, `pipeline`, `monorder`);
-        // `default_inp_cfg` would discard them.
-        let field = cfg.field.clone();
-        let value = async {
-            let link = self.opener.open(&cfg).await.ok()?;
-            link.read_with_field(&field).await.ok()
-        }
-        .await?;
+        // Slow path: a fresh GET on the channel the link is attached to,
+        // which `pvaGetValue` reads through `self->lchan`; none is opened.
+        let link = self.opener.attached(&cfg).ok()??;
+        let value = link.read_with_field(&cfg.field).await.ok()?;
         self.reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         pvfield_to_epics_value(&value)
@@ -1085,7 +1022,7 @@ impl LinkSet for PvaLinkResolver {
 
     /// C `dbCaGetLink` (`dbCa.c:419-506`) — the monitor-fed cache only.
     /// This is [`Self::get_value`]'s fast path (`integration.rs:1155-1166`)
-    /// without the `get_or_open` + `read_with_field` slow path, so the
+    /// without the `get_or_start` + `read_with_field` slow path, so the
     /// record-processing read cannot suspend on a PVA connect or GET round
     /// trip. pvxs reads the same way: `pvaGetValue` serves the monitor
     /// snapshot the channel task refreshed (`pvxs/ioc/pvalink_lset.cpp:199-240`).
@@ -1122,8 +1059,8 @@ impl LinkSet for PvaLinkResolver {
 
     /// pvxs `pvaOpenLink` (`pvxs/ioc/pvalink_lset.cpp:63-171`), at iocInit
     /// and on every put of the link: the `local` gate and its line, then the
-    /// holder is attached under the caller's hold, and its channel opened on
-    /// the reactor.
+    /// holder is attached to its channel under the caller's hold, and an INP
+    /// link's attach-time scan staged on the reactor.
     fn open_link(&self, holder: LinkHolder<'_>, link: LinkRef<'_>) -> LinkOpen {
         let Some(full) = link_text(link.name) else {
             return LinkOpen::Lset;
@@ -1140,11 +1077,17 @@ impl LinkSet for PvaLinkResolver {
             );
             return LinkOpen::NoLset;
         }
-        let holder = Holder::from(holder);
-        if let Some(id) = self.attach(&holder, &cfg) {
+        let held = HeldLink::new(&Holder::from(holder), link);
+        let Attach::New(id, opened) = self.attach(&held, &cfg, link) else {
+            return LinkOpen::Lset;
+        };
+        report_open_failure(holder.record, holder.field, &cfg.pv_name, &opened);
+        if let Ok(channel) = opened
+            && cfg.direction == LinkDirection::Inp
+        {
             let this = self.clone();
             self.reactor
-                .spawn(async move { this.open_attached(holder, cfg, id).await });
+                .spawn(async move { this.finish_inp_attach(&held, &cfg, id, &channel).await });
         }
         LinkOpen::Lset
     }
@@ -1211,25 +1154,18 @@ impl LinkSet for PvaLinkResolver {
             LinkDirection::Inp => self.inp_cfg_for(full),
             LinkDirection::Out => self.out_cfg_for(full),
         };
-        self.detach(&holder.into(), &cfg);
+        self.detach(&HeldLink::new(&holder.into(), link), &cfg);
     }
 
-    /// C `dbCaAddLink`'s `CA_CONNECT` (`dbCa.c:393`): open the monitor so
-    /// later cached reads have something to serve. Runs on the database's
-    /// link work owner, never on a record-processing thread.
+    /// Opens nothing: pvxs has no connect step, [`LinkSet::open_link`]
+    /// opens the channel as it attaches the link
+    /// (`pvxs/ioc/pvalink_lset.cpp:100-139`), so a connect staged since
+    /// cannot reopen the channel of a link removed in between.
     async fn connect_link(
         &self,
-        link: LinkRef<'_>,
+        _: LinkRef<'_>,
         _: Option<epics_base_rs::server::database::CaLinkInit>,
     ) {
-        if !self.is_enabled() {
-            return;
-        }
-        let Some(full) = link_text(link.name) else {
-            return;
-        };
-        let cfg = self.inp_cfg_for(full);
-        let _ = self.opener.open(&cfg).await;
     }
 
     /// C `dbCaPutLinkCallback`'s `if (!pca->isConnected || !pca->hasWriteAccess)
@@ -1242,9 +1178,8 @@ impl LinkSet for PvaLinkResolver {
     /// (`pvxs/ioc/pvalink_channel.cpp:342-363`): pvxs gates the write on
     /// `valid() = connected && root` (`pvxs/ioc/pvalink_lset.cpp:609`).
     ///
-    /// A link never opened reports `Unopened` so the write is still staged
-    /// and `put_value`'s lazy `get_or_open` performs the open; pvxs opens at
-    /// link-init instead, so it never sees this state.
+    /// A link attached to no channel is refused, retry or not: `put_value`
+    /// opens none.
     fn put_admission(&self, link: LinkRef<'_>) -> PutAdmission {
         if !self.is_enabled() {
             // `put_value` would reject it — refuse at the gate so the owning
@@ -1260,17 +1195,14 @@ impl LinkSet for PvaLinkResolver {
         // pvxs gates the write on `if(!self->retry && !self->valid())`
         // (`pvxs/ioc/pvalink_lset.cpp:609`): a `retry` link deliberately skips the
         // connection gate, and its put waits for the connection. Refusing it
-        // here would delete that whole mechanism, so a retry link is always
+        // here would delete that whole mechanism, so a retry link is
         // admitted and `PvaLink::put` holds it.
-        if cfg.retry {
-            return PutAdmission::Connected;
-        }
         match self
             .registry
             .try_get_channel(&cfg.pv_name, cfg.pipeline, cfg.queue_size)
         {
-            None => PutAdmission::Unopened,
-            Some(link) if link.is_connected() => PutAdmission::Connected,
+            None => PutAdmission::Refused,
+            Some(link) if cfg.retry || link.is_connected() => PutAdmission::Connected,
             Some(_) => PutAdmission::Refused,
         }
     }
@@ -1301,24 +1233,28 @@ impl LinkSet for PvaLinkResolver {
         // `linkBuildPut` assigns it into the channel's field, which
         // converts it (`pvalink_lset.cpp:608`, `pvalink_channel.cpp:147-178`).
         let pv_field = crate::epics_convert::epics_to_pv_field(&value);
-        async {
-            // Resolve the SHARED channel owner for this PV (the
-            // registry no longer keys on the per-link OUT options),
-            // then stage THIS link's write with its own
-            // `field`/`proc`/`defer`/`retry` so sibling fields
-            // coalesce into one upstream PUT.
-            let link = self.opener.open(&cfg).await.map_err(|e| e.to_string())?;
-            link.put_out_field(&cfg, &pv_field, block)
-                .await
-                .map_err(|e| e.to_string())
-        }
-        .await
+        // The SHARED channel the link is attached to, as pvxs
+        // `pvaPutValueX` puts through `self->lchan`
+        // (`pvalink_lset.cpp:608-661`): one removed meanwhile is not
+        // reopened. THIS link's write is staged with its own
+        // `field`/`proc`/`defer`/`retry` so sibling fields coalesce into
+        // one upstream PUT.
+        let link = self
+            .opener
+            .attached(&cfg)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("pvalink: no link is attached to {}", cfg.pv_name))?;
+        link.put_out_field(&cfg, &pv_field, block)
+            .await
+            .map_err(|e| e.to_string())
     }
 
-    /// pvxs `pvaOpenLink` for a forward link: the options registered and
-    /// the config resolved once, and the channel open staged off the record
-    /// thread (C's `CA_CONNECT`), so a `PvaForward` dispatch only gates
-    /// and signals.
+    /// The forward of a link [`LinkSet::open_link`] attached: the config
+    /// resolved once and the channel it attached to held, as pvxs
+    /// `pvaScanForward` forwards through `self->lchan`
+    /// (`pvxs/ioc/pvalink_lset.cpp:683`), so a `PvaForward` dispatch only
+    /// gates and signals and its worker opens nothing. A link attached to
+    /// no channel forwards nothing.
     fn forward_handle(&self, link: LinkRef<'_>) -> Box<dyn LinkForward> {
         let Some(full) = link_text(link.name) else {
             epics_base_rs::runtime::log::errlog_vprintf(format_args!(
@@ -1332,25 +1268,24 @@ impl LinkSet for PvaLinkResolver {
         // `pvxs/ioc/pvalink_channel.cpp`), which is what `is_connected`
         // checks.
         let cfg = self.inp_cfg_for(full);
+        let Ok(Some(link)) = self.opener.attached(&cfg) else {
+            return Box::new(RefusedForward);
+        };
         let shared = Arc::new(ForwardShared {
             enabled: self.enabled.clone(),
             retry: cfg.retry,
-            link: arc_swap::ArcSwapOption::empty(),
+            link,
             pending: std::sync::atomic::AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
             closed: std::sync::atomic::AtomicBool::new(false),
         });
-        self.reactor.spawn(run_forward(
-            shared.clone(),
-            self.opener.clone(),
-            PvaLinkConfig::clone(&cfg),
-        ));
+        self.reactor.spawn(run_forward(shared.clone()));
         Box::new(PvaForward(shared))
     }
 
     fn alarm_message(&self, link: LinkRef<'_>) -> Option<Arc<str>> {
         // parse the caller's full link config and apply the
-        // caller's own `sevr` mode — `get_or_open` may return a
+        // caller's own `sevr` mode — `get_or_start` may return a
         // previously cached INP link whose `config.sevr` belongs to a
         // different caller, so `default_inp_cfg(bare)` would discard
         // this caller's `?sevr=` option. pvxs `pvaLinkConfig::sevr`
@@ -1558,8 +1493,7 @@ struct ForwardShared {
     /// This link's own, pvxs `self->retry`: the channel is shared by every
     /// link to the PV, so its config holds whichever opened it first.
     retry: bool,
-    /// Stored once by the worker when the channel opens.
-    link: arc_swap::ArcSwapOption<PvaLink>,
+    link: Arc<PvaLink>,
     pending: std::sync::atomic::AtomicBool,
     wake: tokio::sync::Notify,
     /// The handle dropped: the worker exits.
@@ -1573,15 +1507,9 @@ impl LinkForward for PvaForward {
         if !shared.enabled.load(Ordering::Relaxed) {
             return Err(LinkForwardRefused);
         }
-        let guard = shared.link.load();
-        let Some(link) = &*guard else {
-            // The open is still in flight or failed: the worker retries it.
-            shared.wake.notify_one();
-            return Err(LinkForwardRefused);
-        };
         // A retry link falls through and the client holds the put until the
         // channel connects.
-        if !shared.retry && !link.is_connected() {
+        if !shared.retry && !shared.link.is_connected() {
             return Err(LinkForwardRefused);
         }
         // A forward already pending has its wake on the way.
@@ -1610,32 +1538,17 @@ impl LinkForward for RefusedForward {
     }
 }
 
-/// [`PvaForward`]'s worker: opens the channel, then puts once per wake that
-/// found a forward staged.
-async fn run_forward(shared: Arc<ForwardShared>, opener: ChannelOpener, cfg: PvaLinkConfig) {
+/// [`PvaForward`]'s worker: puts once per wake that found a forward staged.
+async fn run_forward(shared: Arc<ForwardShared>) {
     use std::sync::atomic::Ordering;
     loop {
         if shared.closed.load(Ordering::Acquire) {
             return;
         }
-        let link = match shared.link.load_full() {
-            Some(link) => link,
-            None => match opener.open(&cfg).await {
-                Ok(link) => {
-                    shared.link.store(Some(link.clone()));
-                    link
-                }
-                // Retried on the next forward's wake.
-                Err(_) => {
-                    shared.wake.notified().await;
-                    continue;
-                }
-            },
-        };
         while shared.pending.swap(false, Ordering::AcqRel) {
             // A failed put is printed by the channel's put, as pvxs
             // `linkPutDone` prints it; a link that went down prints nothing.
-            let _ = link.scan_forward(cfg.retry).await;
+            let _ = shared.link.scan_forward(shared.retry).await;
         }
         shared.wake.notified().await;
     }
@@ -2060,11 +1973,23 @@ fn scalar_to_epics(sv: &ScalarValue) -> EpicsValue {
 mod tests {
     use super::*;
 
-    /// A link named `name`; this lset keys its links by name.
+    /// The link named `name`: one per name, so an open and a remove of a
+    /// name are one link.
     fn lref(name: &[u8]) -> LinkRef<'_> {
-        static ANY: std::sync::LazyLock<epics_base_rs::server::record::OpenLatch> =
+        type Latches =
+            std::collections::HashMap<Vec<u8>, &'static epics_base_rs::server::record::OpenLatch>;
+        static LATCHES: std::sync::LazyLock<parking_lot::Mutex<Latches>> =
             std::sync::LazyLock::new(Default::default);
-        LinkRef::new(name, &ANY)
+        let latch = *LATCHES
+            .lock()
+            .entry(name.to_vec())
+            .or_insert_with(|| Box::leak(Box::default()));
+        LinkRef::new(name, latch)
+    }
+
+    /// A link of its own, for an open nothing removes.
+    fn new_link() -> LinkRef<'static> {
+        LinkRef::new(b"", Box::leak(Box::default()))
     }
 
     /// `record`'s `INP` as a link holder.
@@ -2442,7 +2367,7 @@ mod tests {
         // CP target: scans on every event.
         let mut fanout = ScanFanout::default();
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "DEST".into(),
             monorder: 0,
             atomic: false,
@@ -2492,7 +2417,7 @@ mod tests {
         // CP target: scans on every event.
         let mut fanout = ScanFanout::default();
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "DEST".into(),
             monorder: 0,
             atomic: false,
@@ -2548,7 +2473,7 @@ mod tests {
 
         let mut fanout = ScanFanout::default();
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "DEST".into(),
             monorder: 0,
             atomic: false,
@@ -2621,7 +2546,11 @@ mod tests {
         resolver.registry.insert_for_test(&cfg, Arc::new(link));
 
         resolver
-            .open_inp_cfg(cfg, "SRC".to_string(), Some(inp("DEST").into()))
+            .open_inp_cfg(
+                cfg,
+                "SRC".to_string(),
+                Some((inp("DEST").into(), new_link())),
+            )
             .await
             .unwrap();
 
@@ -2669,7 +2598,11 @@ mod tests {
         resolver.registry.insert_for_test(&cfg, Arc::new(link));
 
         resolver
-            .open_inp_cfg(cfg, "SRC".to_string(), Some(inp("DEST").into()))
+            .open_inp_cfg(
+                cfg,
+                "SRC".to_string(),
+                Some((inp("DEST").into(), new_link())),
+            )
             .await
             .unwrap();
 
@@ -2703,7 +2636,7 @@ mod tests {
 
         let mut fanout = ScanFanout::default();
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "DEST".into(),
             monorder: 0,
             atomic: false,
@@ -2765,7 +2698,7 @@ mod tests {
 
         let mut fanout = ScanFanout::default();
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "DEST".into(),
             monorder: 0,
             atomic: false,
@@ -2830,7 +2763,7 @@ mod tests {
         let mut fanout = ScanFanout::default();
         // CP: scans on every event, not passive-restricted.
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "CP_REC".into(),
             monorder: 0,
             atomic: false,
@@ -2838,7 +2771,7 @@ mod tests {
         });
         // CPP: passive-restricted; owner is Passive so it is eligible.
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "CPP_REC".into(),
             monorder: 1,
             atomic: false,
@@ -2907,7 +2840,7 @@ mod tests {
 
         let mut fanout = ScanFanout::default();
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "DEST".into(),
             monorder: 0,
             atomic: false,
@@ -2940,7 +2873,7 @@ mod tests {
         let resolver = PvaLinkResolver::new(crate::test_reactor());
         // proc=CP → scan_on_update; sevr=MS exercised together.
         let _ = resolver
-            .open_link_for_record("pva://SRC:PV?proc=CP&sevr=MS", inp("MY:REC"))
+            .open_link_for_record("pva://SRC:PV?proc=CP&sevr=MS", inp("MY:REC"), new_link())
             .await;
         // Scan target registered under the bare PV name.
         let targets = resolver.scan_targets.read();
@@ -2957,13 +2890,322 @@ mod tests {
         assert!(cfg.scan_on_update);
     }
 
+    /// A calc link's CP children are links of one field, each on its own
+    /// channel (`lnkCalc.c:449-466`): opening one leaves its sibling
+    /// scanning the record, and removing one leaves the other.
+    #[epics_base_rs::epics_test]
+    async fn a_calc_links_cp_children_keep_their_own_scan_targets() {
+        let resolver = PvaLinkResolver::new(crate::test_reactor());
+        let holder = LinkHolder::new("calcout", b"CO", "INPA");
+        for child in ["X?proc=CP", "Y?proc=CP"] {
+            let opened = LinkSet::open_link(&resolver, holder, lref(child.as_bytes()));
+            assert_eq!(opened, LinkOpen::Lset);
+        }
+        let scans = |pv| {
+            let targets = resolver.scan_targets.read();
+            targets.get(&mk(pv)).map_or(0, |f| f.records.len())
+        };
+        assert_eq!((scans("X"), scans("Y")), (1, 1));
+        LinkSet::remove_link(&resolver, holder, lref(b"Y?proc=CP"));
+        assert_eq!((scans("X"), scans("Y")), (1, 0));
+    }
+
+    /// Two CP children of one calc link with the same text are two links,
+    /// as pvxs has a `pvaLink` for each: each scans the record, and removing
+    /// one leaves the other's.
+    #[epics_base_rs::epics_test]
+    async fn a_calc_links_children_of_one_text_are_two_links() {
+        let resolver = PvaLinkResolver::new(crate::test_reactor());
+        let holder = LinkHolder::new("calcout", b"CO", "INPA");
+        let latches: [epics_base_rs::server::record::OpenLatch; 2] = Default::default();
+        let child = |i: usize| LinkRef::new(b"X?proc=CP", &latches[i]);
+        for i in 0..2 {
+            assert_eq!(
+                LinkSet::open_link(&resolver, holder, child(i)),
+                LinkOpen::Lset
+            );
+        }
+        let scans = || {
+            let targets = resolver.scan_targets.read();
+            targets.get(&mk("X")).map_or(0, |f| f.records.len())
+        };
+        assert_eq!(scans(), 2);
+        LinkSet::remove_link(&resolver, holder, child(0));
+        assert_eq!(scans(), 1);
+        LinkSet::remove_link(&resolver, holder, child(1));
+        assert_eq!(scans(), 0);
+    }
+
+    /// `name` attached to `holder` and removed again, which closes its
+    /// channel.
+    fn attach_and_remove(resolver: &PvaLinkResolver, holder: LinkHolder<'_>, name: &[u8]) {
+        assert_eq!(
+            LinkSet::open_link(resolver, holder, lref(name)),
+            LinkOpen::Lset
+        );
+        assert_eq!(resolver.link_count(), 1);
+        LinkSet::remove_link(resolver, holder, lref(name));
+        assert_eq!(resolver.link_count(), 0);
+    }
+
+    /// A put dequeued before its link's removal reaches `put_value` after
+    /// it: pvxs `pvaPutValueX` puts through `self->lchan`
+    /// (`pvalink_lset.cpp:608-661`), so no channel is opened again.
+    #[epics_base_rs::epics_test]
+    async fn a_put_after_the_last_link_left_opens_no_channel() {
+        let resolver = PvaLinkResolver::new(crate::test_reactor());
+        attach_and_remove(&resolver, out(b"O"), b"GONE:PUT");
+        let put = LinkSet::put_value(
+            &resolver,
+            lref(b"GONE:PUT"),
+            EpicsValue::Double(1.0),
+            LinkPutOp::Plain,
+        )
+        .await;
+        assert!(put.is_err());
+        assert_eq!(resolver.link_count(), 0);
+    }
+
+    /// A forward bound before its link's removal and scanned after it puts
+    /// through the channel it holds and opens no other: `pvaScanForward`
+    /// uses `self->lchan` (`pvalink_lset.cpp:683`). A retry link's put is
+    /// held for the connection, so its worker stages it on that channel.
+    #[epics_base_rs::epics_test]
+    async fn a_forward_after_the_last_link_left_opens_no_channel() {
+        #[derive(Debug)]
+        struct Seen {
+            links: usize,
+            staged: bool,
+        }
+        let resolver = PvaLinkResolver::new(crate::test_reactor());
+        let holder = LinkHolder::new("ao", b"O", "FLNK");
+        let name = b"GONE:FWD?retry=true";
+        assert_eq!(
+            LinkSet::open_link(&resolver, holder, lref(name)),
+            LinkOpen::Lset
+        );
+        let cfg = resolver.inp_cfg_for("GONE:FWD?retry=true");
+        let held = resolver.opener.attached(&cfg).unwrap().unwrap();
+        let forward = resolver.forward_handle(lref(name));
+        LinkSet::remove_link(&resolver, holder, lref(name));
+        assert_eq!(resolver.link_count(), 0);
+        assert!(forward.scan_forward().is_ok());
+        fact_budget::barrier::until_async(
+            "a forward after its link left",
+            |seen: &Seen| seen.links > 0,
+            |seen: &Seen| seen.staged,
+            async |within| {
+                let deadline = task::deadline_from_now(within);
+                loop {
+                    let seen = Seen {
+                        links: resolver.link_count(),
+                        staged: held.put_in_flight(),
+                    };
+                    if seen.links > 0 || seen.staged {
+                        return Some(seen);
+                    }
+                    if task::Instant::now() >= deadline {
+                        return None;
+                    }
+                    task::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            },
+        )
+        .await;
+    }
+
+    /// An async read after its link's removal opens nothing either.
+    #[epics_base_rs::epics_test]
+    async fn a_read_after_the_last_link_left_opens_no_channel() {
+        let resolver = PvaLinkResolver::new(crate::test_reactor());
+        attach_and_remove(&resolver, inp("I"), b"GONE:GET");
+        assert_eq!(LinkSet::get_value(&resolver, lref(b"GONE:GET")).await, None);
+        assert_eq!(resolver.link_count(), 0);
+    }
+
+    /// An open of a removed link for its record attaches nothing and opens
+    /// no channel, which nothing would close.
+    #[epics_base_rs::epics_test]
+    async fn an_open_of_a_removed_link_opens_no_channel() {
+        let (builder, resolver) =
+            super::super::register_pva_link(epics_base_rs::server::ioc_builder::IocBuilder::new());
+        let (db, _) = builder
+            .db_string(
+                r#"record(ai, "R") {field(INP, {pva:"GONE:OPEN"})}"#,
+                &std::collections::HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let resolver = resolver.get().expect("installed at the build");
+        let (_, _, old) = db.record_link_fields("R").pop().unwrap();
+        db.put_pv_no_process("R.INP", EpicsValue::String("".into()))
+            .await
+            .unwrap();
+        assert_eq!(resolver.link_count(), 0);
+        let link = LinkRef::new(b"GONE:OPEN", old.external().unwrap().open);
+        let inp = resolver
+            .open_link_for_record("pva://GONE:OPEN", inp("R"), link)
+            .await;
+        let out = resolver
+            .open_out_link("pva://GONE:OPEN", Some((out(b"R"), link)))
+            .await;
+        assert!(inp.is_err() && out.is_err());
+        assert_eq!(resolver.link_count(), 0);
+    }
+
+    /// The resolver, opening each link again as soon as it is removed: an
+    /// open that was in flight across its removal.
+    struct ReopensOnRemove(PvaLinkResolver);
+
+    #[epics_base_rs::async_trait]
+    impl LinkSet for ReopensOnRemove {
+        fn is_connected(&self, link: LinkRef<'_>) -> bool {
+            self.0.is_connected(link)
+        }
+        async fn get_value(&self, link: LinkRef<'_>) -> Option<EpicsValue> {
+            self.0.get_value(link).await
+        }
+        fn open_link(&self, holder: LinkHolder<'_>, link: LinkRef<'_>) -> LinkOpen {
+            LinkSet::open_link(&self.0, holder, link)
+        }
+        fn remove_link(&self, holder: LinkHolder<'_>, link: LinkRef<'_>) {
+            LinkSet::remove_link(&self.0, holder, link);
+            LinkSet::open_link(&self.0, holder, link);
+        }
+    }
+
+    /// An open of a link the database has removed attaches nothing, as
+    /// `LinkRef::is_removed` requires of an lset keeping state per link.
+    #[epics_base_rs::epics_test]
+    async fn a_removed_link_takes_no_late_attach() {
+        let resolver = PvaLinkResolver::new(crate::test_reactor());
+        let lset = Arc::new(ReopensOnRemove(resolver.clone()));
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .register_link_type("pva", move |db| async move {
+                db.register_link_set("pva", lset).await;
+                Vec::new()
+            })
+            .db_string(
+                r#"record(ai, "R") { field(INP, {pva:{pv:"X", proc:"CP"}}) }"#,
+                &std::collections::HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.ioc_init().await;
+        let scans = || {
+            let targets = resolver.scan_targets.read();
+            targets.get(&mk("X")).map_or(0, |f| f.records.len())
+        };
+        assert_eq!(scans(), 1);
+        db.put_pv_no_process("R.INP", EpicsValue::String("".into()))
+            .await
+            .unwrap();
+        assert_eq!(scans(), 0);
+        assert!(resolver.holders.lock().is_empty());
+    }
+
+    /// pvxs `pvaOpenLink` creates the channel as it attaches the link, and
+    /// `~pvaLinkChannel` erases it with its last link
+    /// (`pvxs/ioc/pvalink_lset.cpp:100-139`, `pvalink_channel.cpp:95-99`):
+    /// a put of the link opens the channel before it returns, and a put
+    /// removing the link leaves no open behind to bring the channel back.
+    #[epics_base_rs::epics_test]
+    async fn a_link_s_channel_lives_while_the_link_does() {
+        let (builder, resolver) =
+            super::super::register_pva_link(epics_base_rs::server::ioc_builder::IocBuilder::new());
+        let (db, _) = builder
+            .db_string(r#"record(ai, "R") {}"#, &std::collections::HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.ioc_init().await;
+        let resolver = resolver.get().expect("installed at the build");
+        db.put_pv_no_process(
+            "R.INP",
+            EpicsValue::String(r#"{pva:{pv:"X", proc:"CP"}}"#.into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolver.link_count(), 1);
+        db.put_pv_no_process("R.INP", EpicsValue::String("".into()))
+            .await
+            .unwrap();
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(resolver.link_count(), 0);
+    }
+
+    /// A link set before the resolver is installed is attached by iocInit's
+    /// link pass alone: one scan target, which the field's next put removes.
+    #[epics_base_rs::epics_test]
+    async fn a_link_set_before_install_is_attached_once() {
+        use epics_base_rs::server::records::ai::AiRecord;
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("R", Box::new(AiRecord::new(0.0)))
+            .await
+            .unwrap();
+        db.put_pv_static("R.INP", r#"{pva:{pv:"Y", proc:"CP"}}"#)
+            .await
+            .unwrap();
+        let resolver = install_pvalink_resolver(&db).await;
+        db.initialize_link_locality().await;
+        let scans = || {
+            let targets = resolver.scan_targets.read();
+            targets.get(&mk("Y")).map_or(0, |f| f.records.len())
+        };
+        assert_eq!(scans(), 1);
+        db.put_pv_no_process("R.INP", EpicsValue::String("".into()))
+            .await
+            .unwrap();
+        assert_eq!(scans(), 0);
+        assert!(resolver.holders.lock().is_empty());
+    }
+
+    /// Autosave's pass 0 restores a link after the resolver is installed and
+    /// before iocInit's link pass (`dbrestore.c:271-282`): pvxs attaches only
+    /// in `pvaOpenLink` at `dbInitLink` (`pvalink_lset.cpp:139-171`), so the
+    /// restored link is attached once and the one it replaced never was.
+    #[epics_base_rs::epics_test]
+    async fn a_link_restored_before_the_link_pass_is_the_one_attached() {
+        use epics_base_rs::server::records::ai::AiRecord;
+        for restored in ["B", "A"] {
+            let db = Arc::new(PvDatabase::new());
+            db.add_record("R", Box::new(AiRecord::new(0.0)))
+                .await
+                .unwrap();
+            db.put_pv_static("R.INP", r#"{pva:{pv:"A", proc:"CP"}}"#)
+                .await
+                .unwrap();
+            let resolver = install_pvalink_resolver(&db).await;
+            db.put_pv_static(
+                "R.INP",
+                format!(r#"{{pva:{{pv:"{restored}", proc:"CP"}}}}"#),
+            )
+            .await
+            .unwrap();
+            db.initialize_link_locality().await;
+            let scans = |pv: &str| {
+                let targets = resolver.scan_targets.read();
+                targets.get(&mk(pv)).map_or(0, |f| f.records.len())
+            };
+            assert_eq!(scans(restored), 1, "{restored}");
+            assert_eq!(scans("A") + scans("B"), 1, "{restored}");
+        }
+    }
+
     /// B3: a non-CP link (`proc=NPP`) opened with a record does NOT
     /// register a scan target — only CP/CPP fan out.
     #[tokio::test]
     async fn b3_non_cp_link_registers_no_scan_target() {
         let resolver = PvaLinkResolver::new(crate::test_reactor());
         let _ = resolver
-            .open_link_for_record("pva://OTHER:PV?proc=NPP", inp("REC2"))
+            .open_link_for_record("pva://OTHER:PV?proc=NPP", inp("REC2"), new_link())
             .await;
         assert!(resolver.scan_targets.read().get(&mk("OTHER:PV")).is_none());
     }
@@ -3090,14 +3332,14 @@ mod tests {
         let mut fanout = ScanFanout::default();
         // Non-atomic, monorder 1 / -1.
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "C".into(),
             monorder: 1,
             atomic: false,
             passive_only: false,
         });
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "D".into(),
             monorder: -1,
             atomic: false,
@@ -3105,14 +3347,14 @@ mod tests {
         });
         // Atomic, monorder 5 / 0.
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "A".into(),
             monorder: 5,
             atomic: true,
             passive_only: false,
         });
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "B".into(),
             monorder: 0,
             atomic: true,
@@ -3153,7 +3395,7 @@ mod tests {
         .unwrap();
         let mut fanout = ScanFanout::default();
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "DEST".into(),
             monorder: 0,
             atomic: true, // but atomic → scans anyway
@@ -3197,15 +3439,14 @@ mod tests {
         assert!(r.is_ok(), "non-local link should open");
     }
 
-    /// The install scan opens a channel for a link that carries NO
+    /// iocInit's link pass opens a channel for a link that carries NO
     /// options, in both directions.
     ///
     /// pvxs `pvaOpenLink` (`pvxs/ioc/pvalink_lset.cpp:63-137`) creates and opens a
     /// `pvaLinkChannel` for every pvalink at link-init; the only early-out
-    /// is an empty channel name. This scan used to skip any link whose
-    /// verbatim string equalled its bare PV name, on the reasoning that
-    /// there were no options to pre-register — which left the channel
-    /// unopened. On the OUT side that is a dropped write, not just a
+    /// is an empty channel name. Skipping a link whose verbatim string
+    /// equals its bare PV name leaves the channel unopened.
+    /// On the OUT side that is a dropped write, not just a
     /// missing diagnostic: `PvaLink::open` is what starts the
     /// channel monitor, and the non-retry write gate refuses a
     /// put while `is_connected()` is false, so the first put through a
@@ -3215,21 +3456,21 @@ mod tests {
     /// `field(OUT,"{pva:{pv:'UPSTREAM:AO'}}")` — a pv-only longhand
     /// parses to a plain `Pva` — never appeared in `channel_diagnostics()`.
     #[tokio::test]
-    async fn install_scan_opens_option_less_links_in_both_directions() {
-        use epics_base_rs::server::records::ai::AiRecord;
-        use epics_base_rs::server::records::ao::AoRecord;
-
-        let db = Arc::new(PvDatabase::new());
-        db.add_record("DOWN", Box::new(AiRecord::new(0.0)))
+    async fn the_link_pass_opens_option_less_links_in_both_directions() {
+        let (builder, resolver) =
+            super::super::register_pva_link(epics_base_rs::server::ioc_builder::IocBuilder::new());
+        let _ioc = builder
+            .db_string(
+                r#"record(ai, "DOWN") { field(INP, {pva:"UP:AI"}) }
+                   record(ao, "UPLNK") { field(OUT, {pva:"UP:AO"}) }"#,
+                &std::collections::HashMap::new(),
+            )
+            .unwrap()
+            .build()
             .await
             .unwrap();
-        db.add_record("UPLNK", Box::new(AoRecord::new(0.0)))
-            .await
-            .unwrap();
-        db.get_record("DOWN").unwrap().write().common.text.inp = r#"{pva:"UP:AI"}"#.into();
-        db.get_record("UPLNK").unwrap().write().common.text.out = r#"{pva:"UP:AO"}"#.into();
 
-        let resolver = install_pvalink_resolver(&db).await;
+        let resolver = resolver.get().expect("installed at the build");
         assert_eq!(
             resolver.link_count(),
             2,
@@ -3375,10 +3616,8 @@ mod tests {
         );
     }
 
-    /// The lazy write path
-    /// (`LinkSet::put_value`, the hot path that opens an OUT link on first
-    /// write) must reject a `local=true` write to a remote PV before
-    /// opening/queuing, not send or stage a remote PUT. Asserts the error
+    /// The write path (`LinkSet::put_value`) must reject a `local=true`
+    /// write to a remote PV, not send a remote PUT. Asserts the error
     /// is the `local` gate (`NotLocal` Display) rather than an incidental
     /// disconnected-write failure, so removing the gate truly fails this.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3518,7 +3757,7 @@ mod tests {
         // loaded record carrying this PvaJson link.
         let resolver = PvaLinkResolver::new(crate::test_reactor());
         let _ = resolver
-            .open_json_link_for_record(&j.pv, &j.options, inp("MY:RECORD"))
+            .open_json_link_for_record(&j.pv, &j.options, inp("MY:RECORD"), new_link())
             .await;
 
         // options are registered under the per-link IDENTITY KEY — the
@@ -3596,7 +3835,7 @@ mod tests {
         // for a suffix link exactly as it does for a query-bearing one.
         let resolver = PvaLinkResolver::new(crate::test_reactor());
         let _ = resolver
-            .open_link_for_record(&format!("pva://{stored}"), inp("MY:RECORD"))
+            .open_link_for_record(&format!("pva://{stored}"), inp("MY:RECORD"), new_link())
             .await;
 
         // inp_cfg_for keyed by the full suffix string returns the parsed
@@ -3647,11 +3886,15 @@ mod tests {
 
         // Link A: read sub-field "alarm.severity", CPP (scan on passive).
         let link_a = "pva://TARGET:PV?field=alarm.severity&proc=CPP";
-        let _ = resolver.open_link_for_record(link_a, inp("RECORD:A")).await;
+        let _ = resolver
+            .open_link_for_record(link_a, inp("RECORD:A"), new_link())
+            .await;
 
         // Link B: read sub-field "value", CP (always scan).
         let link_b = "pva://TARGET:PV?field=value&proc=CP";
-        let _ = resolver.open_link_for_record(link_b, inp("RECORD:B")).await;
+        let _ = resolver
+            .open_link_for_record(link_b, inp("RECORD:B"), new_link())
+            .await;
 
         // Each link must have its own config — no cross-contamination.
         let cfg_a = resolver.inp_cfg_for("TARGET:PV?field=alarm.severity&proc=CPP");
@@ -3737,10 +3980,10 @@ mod tests {
             ("proc".to_string(), JlinkValue::Str("CP".to_string())),
         ];
         let _ = resolver
-            .open_json_link_for_record("TARGET:PV", &opts_a, inp("RECORD:A"))
+            .open_json_link_for_record("TARGET:PV", &opts_a, inp("RECORD:A"), new_link())
             .await;
         let _ = resolver
-            .open_json_link_for_record("TARGET:PV", &opts_b, inp("RECORD:B"))
+            .open_json_link_for_record("TARGET:PV", &opts_b, inp("RECORD:B"), new_link())
             .await;
 
         // Each link resolves its own config by its identity key — the same
@@ -3810,10 +4053,10 @@ mod tests {
             ("Q".to_string(), JlinkValue::Int(64)),
         ];
         let _ = resolver
-            .open_json_link_for_record("VAR:PV", &opts_q1, inp("REC:Q1"))
+            .open_json_link_for_record("VAR:PV", &opts_q1, inp("REC:Q1"), new_link())
             .await;
         let _ = resolver
-            .open_json_link_for_record("VAR:PV", &opts_q64, inp("REC:Q64"))
+            .open_json_link_for_record("VAR:PV", &opts_q64, inp("REC:Q64"), new_link())
             .await;
 
         let targets = resolver.scan_targets.read();
@@ -3860,10 +4103,10 @@ mod tests {
         let opts_b: Vec<(String, JlinkValue)> =
             vec![("field".to_string(), JlinkValue::Str("c.d".to_string()))];
         let _ = resolver
-            .open_json_out_link("OUT:PV", &opts_a, Some(out(b"WRITER:A")))
+            .open_json_out_link("OUT:PV", &opts_a, Some((out(b"WRITER:A"), new_link())))
             .await;
         let _ = resolver
-            .open_json_out_link("OUT:PV", &opts_b, Some(out(b"WRITER:B")))
+            .open_json_out_link("OUT:PV", &opts_b, Some((out(b"WRITER:B"), new_link())))
             .await;
 
         let key_a = pvajson_identity_key("OUT:PV", &opts_a);
@@ -3890,10 +4133,10 @@ mod tests {
 
         // Same PV, CP scan, but different queue depths → two variants.
         let _ = resolver
-            .open_link_for_record("pva://VAR:PV?proc=CP&Q=1", inp("REC:Q1"))
+            .open_link_for_record("pva://VAR:PV?proc=CP&Q=1", inp("REC:Q1"), new_link())
             .await;
         let _ = resolver
-            .open_link_for_record("pva://VAR:PV?proc=CP&Q=64", inp("REC:Q64"))
+            .open_link_for_record("pva://VAR:PV?proc=CP&Q=64", inp("REC:Q64"), new_link())
             .await;
 
         {
@@ -3959,10 +4202,14 @@ mod tests {
         // Default variant (no query options) and a pipelined Q=1 variant
         // of the SAME PV, both CP so each registers a scan target.
         let _ = resolver
-            .open_link_for_record("pva://PIPE:PV?proc=CP", inp("REC:DEF"))
+            .open_link_for_record("pva://PIPE:PV?proc=CP", inp("REC:DEF"), new_link())
             .await;
         let _ = resolver
-            .open_link_for_record("pva://PIPE:PV?proc=CP&Q=1&pipeline=true", inp("REC:PIPE"))
+            .open_link_for_record(
+                "pva://PIPE:PV?proc=CP&Q=1&pipeline=true",
+                inp("REC:PIPE"),
+                new_link(),
+            )
             .await;
 
         let default_q = PvaLinkConfig::defaults_for("", LinkDirection::Inp).queue_size;
@@ -4091,14 +4338,14 @@ mod tests {
         // Atomic group: A (monorder 0) then B (monorder 1).
         let mut fanout = ScanFanout::default();
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "AT:A".into(),
             monorder: 0,
             atomic: true,
             passive_only: false,
         });
         fanout.records.push(ScanTarget {
-            field: "INP".into(),
+            attach: 0,
             record: "AT:B".into(),
             monorder: 1,
             atomic: true,
@@ -4480,8 +4727,8 @@ mod tests {
                 format!("record(ao, \"{name}\") {{ field(FLNK, \"{flnk}\") }}\n")
             })
             .collect();
-        epics_base_rs::server::ioc_builder::IocBuilder::new()
-            .register_link_type("pva", |_db| async { Vec::new() })
+        super::super::register_pva_link(epics_base_rs::server::ioc_builder::IocBuilder::new())
+            .0
             .db_string(&text, &std::collections::HashMap::new())
             .unwrap()
             .build()
@@ -4495,7 +4742,6 @@ mod tests {
     /// open, so the refusal tested is the disconnected one.
     async fn forward_stat_toward_an_absent_pv(name: &str, flnk: &str) -> u16 {
         let db = db_with_flnks(&[(name, flnk)]).await;
-        let _resolver = install_pvalink_resolver(&db).await;
         db.ioc_init().await;
         let mut stat = 0;
         for _ in 0..20 {
@@ -4572,7 +4818,6 @@ mod tests {
             )
         });
         let db = db_with_flnks(&flnks.each_ref().map(|(n, f)| (*n, f.as_str()))).await;
-        let _resolver = install_pvalink_resolver(&db).await;
         db.ioc_init().await;
         for _ in 0..20 {
             task::sleep(std::time::Duration::from_millis(100)).await;
@@ -4790,7 +5035,7 @@ mod tests {
                 b"NOT_OPENED",
                 "INP",
                 "X",
-                Err(PvaLinkError::Config(PvaLinkParseError::BadOption(
+                &Err(PvaLinkError::Config(PvaLinkParseError::BadOption(
                     "q".into(),
                 ))),
             )

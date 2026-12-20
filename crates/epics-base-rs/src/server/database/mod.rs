@@ -43,7 +43,7 @@ pub(crate) use field_io::{
     PutSrc, db_access_debug_putf, render_for_string_target, set_db_access_debug_putf,
 };
 pub use link_put_queue::CpWorker;
-pub(crate) use link_put_queue::{LinkId, LinkInstall};
+pub(crate) use link_put_queue::LinkId;
 pub use link_set::{
     DynLinkSet, EnumString, LinkBacking, LinkDbfType, LinkDiagnostics, LinkForward,
     LinkForwardRefused, LinkHolder, LinkMetadata, LinkOpen, LinkPutDone, LinkPutOp, LinkRef,
@@ -53,8 +53,8 @@ pub use link_set::{
 #[cfg(test)]
 pub(crate) use links::ExternalDone;
 pub(crate) use links::{
-    LinkAlarm, ProcessTargetGate, inherit_sevr_msg, multi_out_rows, multi_output_dispatch_owned,
-    posts_software_event, reads_sell, resolves_subroutine_from_link,
+    LinkAlarm, LinkChange, ProcessTargetGate, inherit_sevr_msg, multi_out_rows,
+    multi_output_dispatch_owned, posts_software_event, reads_sell, resolves_subroutine_from_link,
 };
 pub use processing::{
     AsyncDbHandle, AsyncToken, CaLinkInit, DbAddr, DeviceDone, DeviceDoneSource, ExternalCpProcess,
@@ -1623,6 +1623,13 @@ pub(crate) fn debug_armed() -> bool {
     DEBUG_ARMED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A record's link texts and the links it stores, read under its hold by
+/// [`PvDatabase::read_held_links`] and filtered after it.
+pub(crate) struct HeldLinksRead(
+    Vec<(String, PvString, crate::server::record::LinkFieldType)>,
+    Vec<Option<Arc<crate::server::record::ParsedLink>>>,
+);
+
 impl PvDatabase {
     /// Acquire L46, `registration_mutex` — the ONE acquisition site.
     ///
@@ -2230,114 +2237,117 @@ impl PvDatabase {
         out
     }
 
-    /// The parse each link field of `inst` holds, for a field with text: the
-    /// one an lset is addressed through ([`LinkRef`]).
-    pub(crate) fn installed_links(
-        inst: &RecordInstance,
-    ) -> Vec<(String, Arc<crate::server::record::ParsedLink>)> {
-        Self::link_field_texts(inst)
+    /// The link each link field of `rec` holds, for a field with text, with
+    /// the field's link-field type: the one an lset is addressed through
+    /// ([`LinkRef`]). Read under the record's hold and filtered after it.
+    pub(crate) fn held_links(
+        rec: &RecordCell,
+    ) -> Vec<(
+        String,
+        crate::server::record::LinkFieldType,
+        Arc<crate::server::record::ParsedLink>,
+    )> {
+        let read = Self::read_held_links(&rec.read());
+        Self::filter_held_links(read)
+    }
+
+    /// [`Self::held_links`]' read, under the caller's hold.
+    pub(crate) fn read_held_links(inst: &RecordInstance) -> HeldLinksRead {
+        let texts = Self::link_field_texts(inst);
+        let links = texts
+            .iter()
+            .map(|(field, _, _)| inst.stored_link_shared(field).cloned())
+            .collect();
+        HeldLinksRead(texts, links)
+    }
+
+    /// [`Self::held_links`]' filter, after the hold.
+    pub(crate) fn filter_held_links(
+        HeldLinksRead(texts, links): HeldLinksRead,
+    ) -> Vec<(
+        String,
+        crate::server::record::LinkFieldType,
+        Arc<crate::server::record::ParsedLink>,
+    )> {
+        texts
             .into_iter()
-            .filter(|(_, raw, _)| !raw.is_empty())
-            .filter_map(|(field, _, _)| {
-                let link = inst.stored_link_shared(&field)?.clone();
-                Some((field, link))
-            })
+            .zip(links)
+            .filter(|((_, raw, _), _)| !raw.is_empty())
+            .filter_map(|((field, _, ftype), link)| Some((field, ftype, link?)))
             .collect()
     }
 
+    /// The link each link field of `record_name` holds now, its latch the
+    /// one an lset is addressed through ([`LinkRef`]): what a link set
+    /// registered after the record's links opened attaches.
+    pub fn record_held_links(
+        &self,
+        record_name: impl AsRef<[u8]>,
+    ) -> Vec<(String, Arc<crate::server::record::ParsedLink>)> {
+        self.get_record(record_name.as_ref())
+            .map(|rec| {
+                Self::held_links(&rec)
+                    .into_iter()
+                    .map(|(field, _, link)| (field, link))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Enumerate every link-shaped field on `record_name`. Returns
-    /// `(field_name, link_string, parsed)` tuples for fields whose
-    /// raw value parses as a non-trivial link via
-    /// [`crate::server::record::parse_link_v2`]. Used by `dbpvxr` to
-    /// dump per-record link state without hardcoding the field-name
-    /// list — works across record types as long as they expose link
-    /// strings via [`Record::get_field`].
+    /// `(field_name, link_string, parsed)` tuples for fields with text whose
+    /// link is not the empty one. Used by `dbpvxr` to dump per-record link
+    /// state without hardcoding the field-name list.
     ///
-    /// `parsed` is the **post-`dbInitLink`** view, not the bare parse: each
-    /// link is mapped through `db_init_link_locality`, so a
-    /// `Db` link naming a record this IOC does not have is reported as the
-    /// `Ca` link C's `dbDbInitLink` → `dbCaAddLink` fallthrough makes it
-    /// (`dbLink.c:118-128`, `dbDbLink.c:94-96`). Every consumer — the CP
-    /// setup, the init open pass, `dbcaxr`, the pvalink install scan — then
-    /// sees one consistent answer to "is this link local or external"
-    /// instead of each re-deriving it. `link_string` is still the verbatim
-    /// field text. An external link the record holds with no lset — removed,
+    /// `parsed` is the link the record holds (`held_view`): a `Db`
+    /// link naming a record this IOC does not have is the `Ca` link C's
+    /// `dbDbInitLink` → `dbCaAddLink` fallthrough makes it
+    /// (`dbLink.c:118-128`), with the latch its lset is addressed through. An external link the record holds with no lset — removed,
     /// or left so by its `openLink` — is the [`ParsedLink::Removed`] the
     /// record holds, which no consumer opens, scans or counts.
     ///
     /// [`ParsedLink::Removed`]: crate::server::record::ParsedLink::Removed
-    ///
-    /// Each field is parsed for ITS OWN link-field type: C `dbPutFieldLink`
-    /// passes `pfldDes->field_type` to `dbParseLink` (`dbAccess.c:1094`), which
-    /// then masks the modifiers by that type (`dbStaticLib.c:2380-2391`). `OUT`
-    /// is `DBF_OUTLINK`, so its CP/CPP is discarded here rather than reaching
-    /// `setup_cp_links` — an `OUT` link must never be registered as a CP holder.
     ///
     /// Returns an empty Vec when the record doesn't exist.
     pub fn record_link_fields(
         &self,
         record_name: impl AsRef<[u8]>,
     ) -> Vec<(String, PvString, crate::server::record::ParsedLink)> {
-        let record_name = record_name.as_ref();
-        let rec = match self.get_record(record_name) {
-            Some(r) => r,
-            None => return Vec::new(),
+        let Some(rec) = self.get_record(record_name.as_ref()) else {
+            return Vec::new();
         };
-        // The texts leave the hold before any is parsed. An external link
-        // the record holds is reported as held: the parse is the `caLink`,
-        // and a copy of the text would be another link to its lset.
-        let (texts, held) = {
+        // The links leave the hold before any is viewed: the locality query
+        // reads the database's record map, which no instance lock is held
+        // across.
+        let held: Vec<_> = {
             let inst = rec.read();
-            let texts = Self::link_field_texts(&inst);
-            let held: Vec<_> = texts
-                .iter()
-                .map(|(field, _, _)| {
-                    inst.stored_link(field)
-                        .filter(|l| {
-                            l.external().is_some()
-                                || matches!(l, crate::server::record::ParsedLink::Removed(_))
-                        })
-                        .cloned()
+            Self::link_field_texts(&inst)
+                .into_iter()
+                .filter(|(_, raw, _)| !raw.is_empty())
+                .filter_map(|(field, raw, _)| {
+                    let link = inst.stored_link(&field)?;
+                    (!matches!(link, crate::server::record::ParsedLink::None))
+                        .then(|| (field, raw, link.clone()))
                 })
-                .collect();
-            (texts, held)
+                .collect()
         };
-        let (mut out, ftypes): (
-            Vec<(String, PvString, crate::server::record::ParsedLink)>,
-            Vec<_>,
-        ) = texts
-            .into_iter()
-            .zip(held)
-            .filter(|((_, raw, _), _)| !raw.is_empty())
-            .map(|((field, raw, ftype), held)| {
-                let parsed = crate::server::record::parse_link_field(&raw, ftype);
-                ((field, raw, parsed), (ftype, held))
-            })
-            .filter(|((_, _, parsed), _)| {
-                !matches!(parsed, crate::server::record::ParsedLink::None)
-            })
-            .unzip();
-        // Apply C `dbInitLink`'s locality fallthrough once, here, so no
-        // consumer re-derives it. Done after dropping the record-instance
-        // guard: the locality query reads the database's record map, and
-        // this is the only place that would otherwise hold an instance lock
-        // across it.
-        for (entry, (ftype, held)) in out.iter_mut().zip(ftypes) {
-            entry.2 = self.db_init_link_locality(
-                std::mem::replace(&mut entry.2, crate::server::record::ParsedLink::None),
-                ftype,
-            );
-            // A held external link stays external, as C decides locality
-            // once (`dbLink.c:96-100`); a removed one replaces only an
-            // external view, since a removed local link keeps its parse here
-            // for the lock-set walk.
-            if let Some(held) = held
-                && (held.external().is_some() || entry.2.external().is_some())
-            {
-                entry.2 = held;
-            }
+        held.into_iter()
+            .map(|(field, raw, link)| (field, raw, self.held_view(link)))
+            .collect()
+    }
+
+    /// `link` as [`Self::record_link_fields`] reports a stored link: a DB
+    /// link whose target this IOC does not serve now as the CA view of its
+    /// own latch, which its reads go through, any other as stored.
+    pub(crate) fn held_view(
+        &self,
+        link: crate::server::record::ParsedLink,
+    ) -> crate::server::record::ParsedLink {
+        use crate::server::record::ParsedLink;
+        match &link {
+            ParsedLink::Db(db) if self.db_link_is_external(db) => ParsedLink::Ca(db.ca_view()),
+            _ => link,
         }
-        out
     }
 
     /// Resolve an external PV name through the one lset the link is
@@ -2519,12 +2529,15 @@ impl PvDatabase {
             && filters::split_channel_name(body)
                 .json_suffix
                 .is_none_or(|json| filters::try_parse_filter_chain(&json).is_ok());
-        let staged = self.inner.link_puts.stage_open(
+        // Claimed before it is queued: a removal that finds it claimed tells
+        // the lset and retires the queue, one that wins first refuses it.
+        if !link.open.claim_open() {
+            return false;
+        }
+        self.inner.link_puts.stage_open(
             link_put_queue::Channel::new(scheme, body, link.open),
             || local_ca.then(|| self.inner.ca_run.register()).flatten(),
-        );
-        link.open.set();
-        staged
+        )
     }
 
     /// Number of external-link opens the work owner has completed —
@@ -2961,9 +2974,6 @@ impl PvDatabase {
                 owed.extend(queued);
             }
         }
-        // Every link's text is final. After the switch, so a record added
-        // concurrently is either swept here or initialises its own forwards.
-        self.init_forward_links();
         // Sequential, in issue order: each classification is a short read of a
         // now-immutable record set, and C's `init_record` pass is a loop too.
         for init in owed {
@@ -3057,7 +3067,7 @@ impl PvDatabase {
                     let empty = declared_link_type(&record_type, Some(&dtyp), &field)
                         .map_or("", DbLinkType::empty_link_text);
                     if empty != text {
-                        let after = Self::set_link_text(&rec, &field, empty);
+                        let after = self.set_link_text(&rec, &field, empty);
                         if let Some(work) = after {
                             work.run(self);
                         }
@@ -3078,10 +3088,13 @@ impl PvDatabase {
     /// Write a link field's text back through whichever storage owns it — the
     /// same split [`Self::link_field_texts`] reads it from. Only ever used to
     /// install the empty link of a declared type, so a rejected put would mean
-    /// the two owners disagree about which fields are links.
+    /// the two owners disagree about which fields are links. The link it
+    /// replaces is released as a load's set releases it
+    /// ([`Self::release_replaced_links`]): a read may have opened it.
     ///
     /// Returns the work the field's `special()` left for after the hold.
     fn set_link_text(
+        &self,
         rec: &RecordCell,
         field: &str,
         text: &str,
@@ -3092,8 +3105,17 @@ impl PvDatabase {
         let mut common = crate::server::record::PreparedCommonLink::for_put(field, &value);
         let declared =
             crate::server::record::PreparedLink::for_put(rec.rdes().fields, field, &value);
-        let after = Self::set_link_text_held(&mut rec.write(), field, value, &mut common, declared);
+        let name =
+            crate::server::record::declared_field(rec.rdes().record_type, field).map(|d| d.name);
+        let (after, before) = {
+            let mut inst = rec.write();
+            let before =
+                name.and_then(|name| Some((name, Arc::clone(inst.stored_link_shared(name)?))));
+            let after = Self::set_link_text_held(&mut inst, field, value, &mut common, declared);
+            (after, before)
+        };
         drop(common);
+        self.release_replaced_links(rec, before);
         after
     }
 
@@ -3632,11 +3654,10 @@ impl PvDatabase {
         self.init_owed_records(vec![(name.clone(), rec_arc.clone())], &|line| {
             crate::stderr_println!("{line}")
         });
-        // A record added after `iocInit` initialises its own forward links;
-        // one added before is swept by the barrier.
+        // A record added after `iocInit` opens its own links; one added
+        // before is swept by the barrier.
         if self.ioc_is_running() {
             self.open_record_links(&rec_arc);
-            self.init_record_forwards(&rec_arc);
         }
         // The `init_record` tail: with no barrier to finish it, the record's
         // link statuses are final when this returns, as they are when
@@ -4178,15 +4199,20 @@ impl PvDatabase {
     }
 
     /// C `dbDbInitLink`'s `dbChannelCreate` succeeding (`dbDbLink.c:94`): a
-    /// local record that names `field`. Otherwise `dbInitLink` falls through
-    /// to CA (`dbLink.c:128`), `SRC.desc` and `SRC.NOSUCH` alike. Registry
-    /// facts only, as the holder may be held while this is asked.
-    pub(crate) fn has_db_link_target(&self, record: &[u8], field: &str) -> bool {
-        if self.simple_pv_named(record) {
-            return true;
-        }
-        self.record_or_alias(record)
-            .is_some_and(|rec| self.names_field(&rec, field))
+    /// local record that names the link's field, with the `$` modifier one
+    /// that takes it, or a simple PV that serves its name, the full
+    /// `REC.FLD` one shadowing included. Otherwise `dbInitLink` falls through
+    /// to CA (`dbLink.c:128`), `SRC.desc`, `SRC.NOSUCH` and `SRC.VAL$` of a
+    /// double alike. Registry facts only, as the holder may be held while
+    /// this is asked.
+    pub(crate) fn has_db_link_target(&self, db: &crate::server::record::DbLink) -> bool {
+        let target = db.target();
+        let record = target.record.as_bytes();
+        self.simple_pv_named(record)
+            || self.simple_pv_named(&links::local_name(record, &target.field))
+            || self.record_or_alias(record).is_some_and(|rec| {
+                self.channel_field_found(&rec, db.field_as_written(), db.target().string_view)
+            })
     }
 
     /// `dbChannelCreate`'s field half for `rec`: `pvNameLookup` finds `field`
@@ -5896,9 +5922,7 @@ mod tests {
     /// link. An `ai`'s `INP` is a `DBF_INLINK` field stored in
     /// `common.text.inp` — it is not a `DbFieldType::String` entry in
     /// `field_list()` — so the earlier `field_list()` scan filtered by
-    /// `String` silently dropped it. The pvalink install scan walks this
-    /// method, so a Passive `ai` carrying a CP/CPP pvalink `INP` never had
-    /// its monitor opened at iocInit. Enumerating the canonical
+    /// `String` silently dropped it. Enumerating the canonical
     /// `common.text.inp` storage fixes it; C `dbpvar`/`dbcar` likewise dump
     /// every link field including device-support INP/OUT.
     #[epics_macros_rs::epics_test]
@@ -5908,7 +5932,7 @@ mod tests {
 
         let db = PvDatabase::new();
         // A `pva` link set has to be installed for a pva link to survive
-        // `db_init_link_locality`, which refuses a link whose scheme nothing
+        // iocInit's `dbInitLink`, which refuses a link whose scheme nothing
         // can service. This test is about the ENUMERATION reaching
         // `common.text.inp`, so it installs the lset the link names rather than
         // asserting the refusal.
@@ -5927,7 +5951,10 @@ mod tests {
         // exact storage a `field_list()` String scan cannot reach.
         {
             let rec = db.get_record("AI").unwrap();
-            rec.write().common.text.inp = r#"{pva:"mini:current?proc=CP"}"#.into();
+            assert!(
+                rec.write()
+                    .load_link("INP", r#"{pva:"mini:current?proc=CP"}"#)
+            );
         }
 
         let links = db.record_link_fields("AI");

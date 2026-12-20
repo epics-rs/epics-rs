@@ -11796,6 +11796,42 @@ record(waveform, "WD") { field(FTVL, "DOUBLE") }"#,
         assert!(!db.resolve_channel_create(b"WD.VAL$"));
     }
 
+    /// A load's second `record()` block over an installed record frees the
+    /// link it replaces, as `dbPutString` does: before the link pass a read
+    /// may have opened it, so its lset hears of the removal.
+    #[test]
+    fn a_merge_removes_the_link_it_replaces() {
+        use crate::server::database::{LinkHolder, LinkRef, LinkSerial, LinkSet};
+        #[derive(Default)]
+        struct Removals(std::sync::Mutex<Vec<LinkSerial>>);
+        #[async_trait::async_trait]
+        impl LinkSet for Removals {
+            fn is_connected(&self, _: LinkRef<'_>) -> bool {
+                false
+            }
+            async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+                None
+            }
+            fn remove_link(&self, _: LinkHolder<'_>, link: LinkRef<'_>) {
+                self.0.lock().unwrap().push(link.serial());
+            }
+        }
+        let (db, ctx) = make_ctx();
+        let lset = std::sync::Arc::new(Removals::default());
+        db.declare_link_type("pva");
+        ctx.block_on(db.register_link_set("pva", lset.clone()));
+        load_records(&ctx, r#"record(ai, "R") { field(INP, {pva:"A"}) }"#).expect("db must load");
+        let first = {
+            let rec = db.get_record("R").unwrap();
+            let link = rec.read().stored_link_shared("INP").cloned().unwrap();
+            link.external().unwrap().open.serial()
+        };
+        load_records(&ctx, r#"record(ai, "R") { field(DESC, "kept") }"#).expect("db must load");
+        assert_eq!(*lset.0.lock().unwrap(), vec![]);
+        load_records(&ctx, r#"record(ai, "R") { field(INP, {pva:"B"}) }"#).expect("db must load");
+        assert_eq!(*lset.0.lock().unwrap(), vec![first]);
+    }
+
     /// A device-link put drops the device private, as C `dbPutFieldLink`
     /// does (`dbAccess.c:1191`). `softIoc` R7.0.10-146 (8f5015b66) on the
     /// same database: `AIDB` reads `DPVT: PTR 0x...` after its read and

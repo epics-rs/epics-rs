@@ -102,7 +102,9 @@ record(calc, "CALC") { field(INPA, "OLD:TARGET NPP") }
 record(ao, "OLD:TARGET") {}
 record(ao, "NEW:TARGET") {}
 record(ao, "PVA") { field(OUT, {pva:"A"}) }
+record(ao, "PVA2") { field(OUT, {pva:"A"}) }
 record(calc, "CALCPVA") { field(INPA, {pva:"A"}) }
+record(calc, "CALCPVA2") { field(INPA, {pva:"A"}) }
 "#,
             &HashMap::new(),
         )
@@ -162,8 +164,8 @@ fn a_link_change_frees_no_link_under_the_hold() {
 async fn a_link_change_frees_no_link_under_the_hold_body() {
     let db = relinked().await;
     for (post, rec, pva, field) in [
-        (false, "AO", "PVA", "OUT"),
-        (true, "CALC", "CALCPVA", "INPA"),
+        (false, "AO", ["PVA", "PVA2"], "OUT"),
+        (true, "CALC", ["CALCPVA", "CALCPVA2"], "INPA"),
     ] {
         let mut held = Vec::new();
         let mut frees = Vec::new();
@@ -184,18 +186,16 @@ async fn a_link_change_frees_no_link_under_the_hold_body() {
             "{rec}: the old link is freed in the window"
         );
 
+        // Off a device link a change over a link its lset left with none is
+        // refused (`dbLinkIsDefined`), so both are changed from a served one.
         let mut held = Vec::new();
-        for text in [
-            r#"{pva:"BB"}"#,
-            r#"{pva:"RB"}"#,
-            r#"{pva:"BB"}"#,
-            r#"{pva:"RB"}"#,
-        ] {
+        for (pva, text) in pva.into_iter().zip([r#"{pva:"CB"}"#, r#"{pva:"RB"}"#]) {
+            change(&db, pva, field, r#"{pva:"BB"}"#, post, false).await;
             held.push(change(&db, pva, field, text, post, false).await[3]);
         }
         assert_eq!(
-            held[2], held[3],
-            "{pva}: held frees, served vs left with no lset"
+            held[0], held[1],
+            "{rec}: held frees, served vs left with no lset"
         );
     }
     // A processed CALC holds INPA's multi-input entry, which leaves with the

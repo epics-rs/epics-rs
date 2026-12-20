@@ -2759,7 +2759,7 @@ impl PvDatabase {
                     converted += usize::from(
                         matches!(**was, ParsedLink::Db(_)) && matches!(*next, ParsedLink::Ca(_)),
                     );
-                    removed.push(inst.init_stored_link(field, next));
+                    removed.push(self.change_stored_link(&mut inst, field, next));
                 }
                 let Some(link) = inst.stored_link_shared(field).cloned() else {
                     continue;
@@ -2832,7 +2832,39 @@ impl PvDatabase {
         let class = crate::types::dbf_link_class(instance.record.record_type(), field)?;
         let ftype = crate::server::record::LinkFieldType::for_class(class);
         let next = self.add_link(instance.stored_link(field)?, ftype)?;
-        Some(instance.init_stored_link(field, Arc::new(next)))
+        Some(self.change_stored_link(instance, field, Arc::new(next)))
+    }
+
+    /// `next` stored in place of `field`'s link — `dbInitLink`'s or
+    /// `dbAddLink`'s change of it ([`RecordInstance::init_stored_link`]) —
+    /// with each external link the old one holds and `next` does not removed
+    /// as `dbRemoveLink` removes it: a link `dbJLinkInit` empties, children
+    /// and all. A DB link's CA view is its own latch, so it keeps it.
+    ///
+    /// [`RecordInstance::init_stored_link`]: crate::server::record::RecordInstance::init_stored_link
+    fn change_stored_link(
+        &self,
+        instance: &mut crate::server::record::RecordInstance,
+        field: &str,
+        next: Arc<crate::server::record::ParsedLink>,
+    ) -> crate::server::record::RemovedLink {
+        if let Some(was) = instance.stored_link_shared(field) {
+            let holder = super::LinkHolder::new(
+                instance.record.record_type(),
+                instance.name.as_bytes(),
+                field,
+            );
+            was.externals(holder, &mut |holder, owner, external| {
+                let mut kept = false;
+                next.externals(holder, &mut |_, _, carried| {
+                    kept |= carried.open.serial() == external.open.serial()
+                });
+                if !kept {
+                    self.remove_external_link(holder, external, self.tells_lset(owner));
+                }
+            });
+        }
+        instance.init_stored_link(field, next)
     }
 
     /// A record whose links [`Self::open_record_links`] has not claimed opens
@@ -2872,6 +2904,43 @@ impl PvDatabase {
         }
     }
 
+    /// [`LinkChange`]'s refusals of `value` for `field` under the hold —
+    /// `dbParseLink` and `dbCanSetLink` ([`check_link_put`](super::field_io::check_link_put)),
+    /// then `dbLinkIsDefined` — and the removal of the link it replaces
+    /// (`dbAccess.c:1128-1172`).
+    pub(crate) fn begin_link_change(
+        &self,
+        instance: &mut crate::server::record::RecordInstance,
+        field: &'static str,
+        value: &EpicsValue,
+    ) -> crate::error::CaResult<LinkChange> {
+        super::field_io::check_link_put(
+            &self.link_list(),
+            instance.record.record_type(),
+            instance.common.dtyp.as_str(),
+            field,
+            value,
+        )?;
+        if !instance.is_device_link(field) {
+            instance.link_put_slot(field)?;
+        }
+        Ok(self.change_link(instance, field))
+    }
+
+    /// A [`LinkChange`] of `field` whose refusals are passed: the old link's
+    /// `dbRemoveLink`.
+    pub(crate) fn change_link(
+        &self,
+        instance: &mut crate::server::record::RecordInstance,
+        field: &'static str,
+    ) -> LinkChange {
+        LinkChange {
+            field,
+            _removed: self.remove_link(instance, field),
+            _unbound: Default::default(),
+        }
+    }
+
     /// C `dbRemoveLink` (`dbLink.c:200-211`) of `field`'s stored link, the
     /// one remover: the lset's `removeLink` of each external link it holds
     /// ([`Self::remove_external_link`]), then the
@@ -2893,14 +2962,78 @@ impl PvDatabase {
                 instance.name.as_bytes(),
                 field,
             );
-            link.externals(holder, &mut |holder, owner, external| {
-                // `dbDbRemoveLink` tells no lset (`dbDbLink.c:127-144`).
-                let lset = !matches!(owner, crate::server::record::ParsedLink::Db(_))
-                    || self.db_link_is_ca(owner);
-                self.remove_external_link(holder, external, lset)
-            });
+            self.remove_link_externals(holder, link);
         }
         instance.remove_link(field)
+    }
+
+    /// [`Self::remove_link`]'s `removeLink` of each external link `link`
+    /// holds.
+    fn remove_link_externals(
+        &self,
+        holder: super::LinkHolder<'_>,
+        link: &crate::server::record::ParsedLink,
+    ) {
+        link.externals(holder, &mut |holder, owner, external| {
+            self.remove_external_link(holder, external, self.tells_lset(owner))
+        });
+    }
+
+    /// Whether the removal of an external link of `owner` tells its lset:
+    /// `dbDbRemoveLink` tells none (`dbDbLink.c:127-144`).
+    fn tells_lset(&self, owner: &crate::server::record::ParsedLink) -> bool {
+        !matches!(owner, crate::server::record::ParsedLink::Db(_)) || self.db_link_is_ca(owner)
+    }
+
+    /// The links a load's set of `fields` may replace on an installed
+    /// record — a `.db` merge, or a static set while the record's links are
+    /// not open — kept before it applies a field
+    /// ([`Self::release_replaced_links`]).
+    pub(crate) fn links_before_load_set(
+        instance: &crate::server::record::RecordInstance,
+        fields: &[crate::server::db_loader::DbFieldDef],
+    ) -> Vec<(&'static str, Arc<crate::server::record::ParsedLink>)> {
+        let record_type = instance.record.record_type();
+        fields
+            .iter()
+            .filter_map(|f| {
+                let desc = crate::server::record::declared_field(record_type, f.name.trim())?;
+                crate::types::link_class_of(desc)?;
+                Some((
+                    desc.name,
+                    Arc::clone(instance.stored_link_shared(desc.name)?),
+                ))
+            })
+            .collect()
+    }
+
+    /// Once a load's set onto installed `rec` is applied, each link of
+    /// `before` it replaced is removed as a put removes the link it replaces
+    /// ([`Self::remove_link`], [`LinkChange::finish`]): `dbPutString` frees
+    /// it, and before the link pass a read or a put may have opened it. One
+    /// the set refused stays, as `dbPutString` leaves it.
+    pub(crate) fn release_replaced_links(
+        &self,
+        rec: &super::RecordCell,
+        before: impl IntoIterator<Item = (&'static str, Arc<crate::server::record::ParsedLink>)>,
+    ) {
+        let replaced: Vec<_> = {
+            let instance = rec.read();
+            before
+                .into_iter()
+                .filter(|(field, old)| {
+                    instance
+                        .stored_link_shared(field)
+                        .is_none_or(|now| !Arc::ptr_eq(now, old))
+                })
+                .collect()
+        };
+        let name = rec.name().as_bytes();
+        for (field, old) in &replaced {
+            let holder = super::LinkHolder::new(rec.rdes().record_type, name, field);
+            self.remove_link_externals(holder, old);
+            self.relink_cp_link(name, field, false);
+        }
     }
 
     /// Whether `link`, a DB link, is the CA link C's `dbInitLink` makes of
@@ -2987,38 +3120,39 @@ impl PvDatabase {
             if locked {
                 inst.enter_pact();
             }
+            inst.close_link_opens();
             drop(inst);
             drop((removed, fields));
         }
     }
 
-    /// A record's own post of `field` under its hold: the refusals a put's
-    /// text takes ahead of the removal, the removal of the link it replaces,
-    /// the put, then the open of the link it installed. C's `dbPut` refuses a
+    /// A record's own post of `field` under its hold. C's `dbPut` refuses a
     /// link field (`dbAccess.c:1340`); only `dbPutFieldLink` changes one
-    /// (`dbAccess.c:1128-1208`), so a link this post installs is replaced as
-    /// a put's, and a store that fails past the removal leaves it removed.
+    /// (`dbAccess.c:1128-1208`), so a link this post installs is a
+    /// [`LinkChange`], kept in `links` to finish once the hold is down, and
+    /// a store that fails past the removal leaves it removed. The post is
+    /// the batch's put `at`, whose parse it takes.
     pub(crate) fn put_internal_field_opening(
         &self,
         instance: &mut crate::server::record::RecordInstance,
+        at: usize,
         field: &str,
         value: EpicsValue,
-        links: &mut crate::server::record::PreparedLinks,
+        links: &mut crate::server::record::PreparedLinks<'_>,
     ) -> crate::error::CaResult<()> {
-        if let Some(link_field) = links.prepared_field(field) {
-            super::field_io::check_link_put(
-                &self.link_list(),
-                instance.record.record_type(),
-                instance.common.dtyp.as_str(),
-                link_field,
-                &value,
-            )?;
-            links.retire(self.remove_link(instance, link_field));
+        let link = links.take(at);
+        let mut change = match &link {
+            Some(link) => Some(self.begin_link_change(instance, link.field(), &value)?),
+            None => None,
+        };
+        let stored = instance.put_internal_field_of(field, value, link);
+        if let Some(mut change) = change.take() {
+            if matches!(stored, Ok(Some(_))) {
+                change.add(self, instance);
+            }
+            links.change(change);
         }
-        if let Some(link_field) = instance.put_internal_field_of(field, value, links)? {
-            links.retire(self.open_put_link(instance, link_field));
-        }
-        Ok(())
+        stored.map(drop)
     }
 
     /// C `dbLinkOpen` (`dbLink.c:192-198`) of an init's or a put's `link`.
@@ -6113,8 +6247,10 @@ impl PvDatabase {
     }
 
     /// The open of every external forward link no lset was there to open, when
-    /// a link set registers after `iocInit`. Before it, the init open
-    /// ([`Self::open_record_links`]) is still to come and opens them itself.
+    /// a link set registers after `iocInit`, under the holder's hold as a
+    /// put's open is. Before it, the init open ([`Self::open_record_links`])
+    /// is still to come and opens them itself; after `doCloseLinks` none
+    /// opens.
     pub(super) fn open_unopened_forwards(&self) {
         use crate::server::record::ExternalForward;
         if !self.ioc_is_running() {
@@ -6129,10 +6265,15 @@ impl PvDatabase {
                 if !unopened {
                     continue;
                 }
+                let mut inst = rec.write();
+                if !inst.links_opened() {
+                    continue;
+                }
                 let holder =
                     super::LinkHolder::new(rec.rdes().record_type, rec.name().as_bytes(), field);
                 if let Some(open) = self.open_external_link(holder, &link) {
-                    let unbound = self.bind_opened(&mut rec.write(), field, open);
+                    let unbound = self.bind_opened(&mut inst, field, open);
+                    drop(inst);
                     drop(unbound);
                 }
             }
@@ -6307,26 +6448,28 @@ impl PvDatabase {
     /// and, once iocInit's link pass has run, opens a new one —
     /// `dbCaAddLink` stages its `CA_CONNECT`, as
     /// [`Self::setup_external_link_opens`] does, and `dbCaRun` services it —
-    /// whose first monitor event processes a CP holder. A link the put
-    /// removed and never added opens nothing. Called once the put's gate is
-    /// down.
-    pub(crate) fn relink_cp_link(&self, holder: &[u8], field: &str) {
+    /// whose first monitor event processes a CP holder. Called once the
+    /// put's gate is down ([`LinkChange::finish`]), so what it opens is the
+    /// link the record holds now: none once its links are closed or the
+    /// field is left removed (base reads `link_unadded` then), whichever
+    /// put stored it. `adds` is false for a load's set, which adds nothing.
+    pub(crate) fn relink_cp_link(&self, holder: &[u8], field: &str, adds: bool) {
         let holder = self.canonical_name(holder);
         let rec = self.get_record(&holder);
+        let mut added = false;
         if let Some(rec) = &rec {
             let field = rec.canonical_field(field);
             self.inner.link_puts.remove_link(rec.index(), &field);
+            let inst = rec.read();
+            added = adds && !inst.links_closed() && !inst.link_unadded(&field);
         }
         if !self.inner.external_cp_links.load().links_initialized() {
             return;
         }
-        let removed = rec
-            .as_ref()
-            .is_some_and(|rec| rec.read().link_unadded(field));
         let link = self
             .record_link_fields(&holder)
             .into_iter()
-            .find(|(f, _, _)| !removed && f.eq_ignore_ascii_case(field))
+            .find(|(f, _, _)| added && f.eq_ignore_ascii_case(field))
             .map(|(_, _, parsed)| parsed);
         if let Some(link) = &link {
             self.each_external_view(link, &mut |external| {
@@ -6414,6 +6557,39 @@ impl PvDatabase {
             tracing::debug!("iocInit: {staged} external link opens staged");
         }
         staged
+    }
+}
+
+/// One change of a record's link field, C `dbPutFieldLink`'s steps
+/// (`dbAccess.c:1128-1208`) whichever put makes it — a field put, a record's
+/// own post, a static set once the links are open: begun under the hold by
+/// the refusals and the old link's removal
+/// ([`PvDatabase::begin_link_change`]), the new link added once the caller
+/// set it ([`Self::add`]), and finished once the hold is down
+/// ([`Self::finish`]). What it took off the record is freed there.
+#[must_use = "a link change is finished once the hold is down"]
+pub(crate) struct LinkChange {
+    field: &'static str,
+    _removed: crate::server::record::RemovedLink,
+    _unbound: crate::server::record::RemovedLink,
+}
+
+impl LinkChange {
+    /// C `dbAddLink` of the link the caller set (`dbAccess.c:1208`); a
+    /// record whose links are not open opens nothing, and one whose links
+    /// are closed connects nothing either.
+    pub(crate) fn add(
+        &mut self,
+        db: &PvDatabase,
+        instance: &mut crate::server::record::RecordInstance,
+    ) {
+        self._unbound = db.open_put_link(instance, self.field);
+    }
+
+    /// The old link's queued puts dropped, and the CP edge and the connect
+    /// moved to the link the record holds ([`PvDatabase::relink_cp_link`]).
+    pub(crate) fn finish(self, db: &PvDatabase, holder: &[u8]) {
+        db.relink_cp_link(holder, self.field, true);
     }
 }
 
@@ -8787,6 +8963,34 @@ mod a_dropped_link_takes_no_late_open {
         assert_eq!(rec.read().common.text.inp().as_bytes(), br#"{pva:"Y"}"#);
     }
 
+    /// A put's change finishes with the link the record holds by then: one
+    /// that removed `INP` and added nothing, finishing after a later put
+    /// stored a CP link, leaves that link's CP edge.
+    #[epics_macros_rs::epics_test]
+    async fn a_late_finish_keeps_the_cp_edge_of_the_link_stored_since() {
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                r#"record(ai, "R") {}
+                   record(ai, "Y") {}"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        crate::server::ioc_app::init_links(&db).await;
+        let rec = db.get_record("R").unwrap();
+        let first = db.change_link(&mut rec.write(), "INP");
+        db.put_pv_no_process("R.INP", EpicsValue::String("Y CP".into()))
+            .await
+            .unwrap();
+        let edge = || db.inner.external_cp_links.load().targets(b"Y").is_some();
+        assert!(edge());
+        first.finish(&db, b"R");
+        assert!(edge());
+    }
+
     /// `dbPutLinkLS` returns 0 for a link with no `dbGetLinkDBFtype`, a CA
     /// link that is down. A calc link is `DBF_DOUBLE` whatever its children,
     /// so the failed put of its down `out` child is the record's status.
@@ -9423,7 +9627,7 @@ mod an_lset_holds_only_live_links {
         let _ = db.record_link_fields("R");
         db.setup_cp_links().await;
         db.setup_external_link_opens().await;
-        db.relink_cp_link(b"R", "INP");
+        db.relink_cp_link(b"R", "INP", true);
         db.sync_external_link_puts().await;
         db.ca_sync().await;
         let left = lset_held(&db, &net);
@@ -9560,6 +9764,125 @@ mod one_link_per_field {
         assert_eq!(missing, 2, "{lines:?}");
     }
 
+    /// A static set refused for an unexpanded macro leaves the link it would
+    /// have replaced, as `dbPutString` refuses it before anything
+    /// (`dbStaticLib.c:2579-2585`).
+    #[epics_macros_rs::epics_test]
+    async fn a_static_set_refused_for_a_macro_keeps_the_link() {
+        let lset = Arc::new(Ledger::default());
+        let db = ioc(lset.clone()).await;
+        let before = inp(&db);
+        assert!(db.put_pv_static("R.INP", "$(P)X").await.is_err());
+        assert!(Arc::ptr_eq(&inp(&db), &before));
+        assert_eq!(lset.calls().1, Vec::new());
+    }
+
+    /// No other thread takes R's lock set while a static set runs, from its
+    /// hold through the release of the link it replaced, so the link pass,
+    /// which takes it at each of its holds, cannot run between them. The
+    /// release's `removeLink` of the old link looks from another thread.
+    #[epics_macros_rs::epics_test]
+    async fn a_static_set_holds_the_record_through_its_release() {
+        #[derive(Default)]
+        struct Probe {
+            rec: std::sync::OnceLock<Arc<crate::server::record::RecordCell>>,
+            free: Mutex<Vec<bool>>,
+        }
+        #[async_trait::async_trait]
+        impl LinkSet for Probe {
+            fn is_connected(&self, _: LinkRef<'_>) -> bool {
+                false
+            }
+            fn open_link(&self, _: LinkHolder<'_>, _: LinkRef<'_>) -> LinkOpen {
+                LinkOpen::Lset
+            }
+            async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+                None
+            }
+            fn remove_link(&self, _: LinkHolder<'_>, _: LinkRef<'_>) {
+                let rec = Arc::clone(self.rec.get().unwrap());
+                let free = std::thread::spawn(move || rec.lock_record().try_acquire().is_some())
+                    .join()
+                    .unwrap();
+                self.free.lock().unwrap().push(free);
+            }
+        }
+        let db = PvDatabase::new();
+        db.add_record(
+            "R",
+            Box::new(crate::server::records::ai::AiRecord::new(0.0)),
+        )
+        .await
+        .unwrap();
+        let probe = Arc::new(Probe::default());
+        let _ = probe.rec.set(db.get_record("R").unwrap());
+        db.register_link_set("pva", probe.clone()).await;
+        db.put_pv_static("R.INP", r#"{pva:"OLD"}"#).await.unwrap();
+        db.put_pv_static("R.INP", r#"{pva:"NEW"}"#).await.unwrap();
+        assert_eq!(*probe.free.lock().unwrap(), [false]);
+    }
+
+    /// A post's write takes its own parse: one skipped as unchanged leaves
+    /// its parse to no later write of the field.
+    #[epics_macros_rs::epics_test]
+    async fn a_skipped_post_write_keeps_its_parse_from_the_next() {
+        use crate::server::database::PostRule;
+        let (db, _) = IocBuilder::new()
+            .db_string(
+                r#"record(calcout, "R") {field(INPA, "A")}
+                   record(ai, "A") {}
+                   record(ai, "B") {}"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let text = |t: &str| EpicsValue::String(t.into());
+        let posts = vec![
+            ("INPA".to_string(), text("A NPP NMS"), PostRule::OnChange),
+            ("INPA".to_string(), text("B"), PostRule::OnChange),
+        ];
+        db.post_fields_with_mask_if("R", posts, crate::server::recgbl::EventMask::VALUE, || true)
+            .unwrap();
+        let rec = db.get_record("R").unwrap();
+        let inst = rec.read();
+        let Some(ParsedLink::Db(link)) = inst.stored_link("INPA") else {
+            panic!("INPA holds a DB link");
+        };
+        assert_eq!(link.pvname().as_bytes(), b"B");
+    }
+
+    /// A link the link pass empties is removed, children and all, as
+    /// `dbRemoveLink` leaves it: a read that opened one before the pass
+    /// holds nothing after it.
+    #[epics_macros_rs::epics_test]
+    async fn a_link_the_link_pass_empties_is_removed() {
+        let loaded = Arc::new(Mutex::new(None));
+        let seen = loaded.clone();
+        // A link set's installer runs between the load and the link pass.
+        IocBuilder::new()
+            .register_link_type("pva", move |db| async move {
+                let rec = db.get_record("C").unwrap();
+                *seen.lock().unwrap() = rec.read().stored_link_shared("INP").cloned();
+                Vec::new()
+            })
+            .db_string(
+                r#"record(ai, "C") {field(INP, {calc:{expr:"A+B", args:[{pva:"X"}, {ca:"FAR"}]}})}"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let loaded = loaded.lock().unwrap().take().unwrap();
+        let mut removed = Vec::new();
+        loaded.externals(LinkHolder::new("ai", b"C", "INP"), &mut |_, _, external| {
+            removed.push(external.open.is_removed())
+        });
+        assert_eq!(removed, [true, true]);
+    }
+
     /// A put removes the link it replaces and opens the one it sets, the
     /// same text or another (`dbAccess.c:1168-1208`): no put compares them.
     #[epics_macros_rs::epics_test]
@@ -9641,6 +9964,81 @@ mod one_link_per_field {
         assert_eq!(lset.calls().0, vec![serial(&db)]);
     }
 
+    /// A static set before iocInit's link pass that its text refuses leaves
+    /// the link it would replace, as `dbPutString` leaves it on a parse it
+    /// refuses.
+    #[epics_macros_rs::epics_test]
+    async fn a_refused_static_set_before_the_link_pass_keeps_the_link() {
+        use crate::server::records::ai::AiRecord;
+        let lset = Arc::new(Ledger::default());
+        let db = Arc::new(PvDatabase::new());
+        db.declare_link_type("pva");
+        db.register_link_set("pva", lset.clone()).await;
+        db.add_record("R", Box::new(AiRecord::new(0.0)))
+            .await
+            .unwrap();
+        db.put_pv_no_process("R.INP", EpicsValue::String(r#"{pva:"A"}"#.into()))
+            .await
+            .unwrap();
+        let first = serial(&db);
+        assert!(db.put_pv_static("R.INP", r#"{nosuch:"X"}"#).await.is_err());
+        assert_eq!(serial(&db), first);
+        assert!(!inp(&db).external().unwrap().open.is_removed());
+        assert_eq!(lset.calls().1, vec![]);
+    }
+
+    /// Before iocInit's link pass a read opens a link by itself; a static set
+    /// over it removes it as a put does, so the lset drops what it opened.
+    #[epics_macros_rs::epics_test]
+    async fn a_static_set_before_the_link_pass_removes_the_link_it_replaces() {
+        use crate::server::records::ai::AiRecord;
+        let lset = Arc::new(Ledger::default());
+        let db = Arc::new(PvDatabase::new());
+        db.declare_link_type("pva");
+        db.register_link_set("pva", lset.clone()).await;
+        db.add_record("R", Box::new(AiRecord::new(0.0)))
+            .await
+            .unwrap();
+        db.put_pv_no_process("R.INP", EpicsValue::String(r#"{pva:"A"}"#.into()))
+            .await
+            .unwrap();
+        let first = serial(&db);
+        let _ = db.process_record("R").await;
+        assert!(
+            inp(&db).external().unwrap().open.is_set(),
+            "the read opened A"
+        );
+        db.put_pv_static("R.INP", r#"{pva:"B"}"#).await.unwrap();
+        assert_eq!(lset.calls().1, vec![first]);
+    }
+
+    /// iocInit's `prepareLinks` empties a link its device type refuses; one a
+    /// read opened before it is removed with it.
+    #[epics_macros_rs::epics_test]
+    async fn a_link_the_init_pass_empties_is_removed() {
+        use crate::server::records::ai::AiRecord;
+        let lset = Arc::new(Ledger::default());
+        let db = Arc::new(PvDatabase::new());
+        db.declare_link_type("pva");
+        db.register_link_set("pva", lset.clone()).await;
+        db.add_record("R", Box::new(AiRecord::new(0.0)))
+            .await
+            .unwrap();
+        db.put_pv_no_process("R.INP", EpicsValue::String(r#"{pva:"A"}"#.into()))
+            .await
+            .unwrap();
+        let first = serial(&db);
+        let _ = db.process_record("R").await;
+        assert!(
+            inp(&db).external().unwrap().open.is_set(),
+            "the read opened A"
+        );
+        db.put_pv_static("R.DTYP", "Soft Timestamp").await.unwrap();
+        db.initialize_link_locality().await;
+        assert!(inp(&db).external().is_none(), "{:?}", inp(&db));
+        assert_eq!(lset.calls().1, vec![first]);
+    }
+
     /// A record's own post of a link text is held to the refusals a put's
     /// text takes before its removal (`dbAccess.c:1128-1135`): a refused
     /// text leaves the link it would replace stored and open.
@@ -9674,6 +10072,94 @@ mod one_link_per_field {
         assert!(db.post_property("R", post).is_err());
         assert_eq!(lset.calls(), (vec![first], vec![]));
         assert_eq!(inpa(), first);
+    }
+
+    /// After `doCloseLinks` no link change opens what it sets: a put, a
+    /// record's own post and a static set each store a link the lset is never
+    /// asked to open.
+    #[epics_macros_rs::epics_test]
+    async fn no_link_change_opens_after_close_links() {
+        let lset = Arc::new(Ledger::default());
+        let installed = lset.clone();
+        let (db, _) = IocBuilder::new()
+            .register_link_type("pva", move |db| async move {
+                db.register_link_set("pva", installed).await;
+                Vec::new()
+            })
+            .db_string(
+                r#"record(ai, "X") {}
+                record(calc, "R") {field(INPA, "X") field(INPB, "X") field(INPC, "X")}"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.close_links(false);
+        let text = |name: &str| EpicsValue::String(format!(r#"{{pva:"{name}"}}"#).into());
+        db.put_pv_no_process("R.INPA", text("A")).await.unwrap();
+        let post = crate::server::device_support::PropertyPost {
+            writes: vec![("INPB".into(), text("B"))],
+            post_field: "VAL".into(),
+        };
+        db.post_property("R", post).unwrap();
+        db.put_pv_static("R.INPC", r#"{pva:"C"}"#).await.unwrap();
+        assert_eq!(lset.calls(), (vec![], vec![]));
+    }
+
+    /// A link its lset left undefined refuses a put and a record's own post
+    /// over it (`dbLinkIsDefined`, `dbAccess.c:1167-1172`), which keep its
+    /// text; a static set stores over it, as `dbPutString` runs only
+    /// `dbCanSetLink` and `dbSetLink` (`dbStaticLib.c:2636-2643`).
+    #[epics_macros_rs::epics_test]
+    async fn a_put_over_an_undefined_link_is_refused_and_a_static_set_stores() {
+        struct NoLset;
+        #[async_trait::async_trait]
+        impl LinkSet for NoLset {
+            fn is_connected(&self, _: LinkRef<'_>) -> bool {
+                false
+            }
+            fn open_link(&self, _: LinkHolder<'_>, _: LinkRef<'_>) -> LinkOpen {
+                LinkOpen::NoLset
+            }
+            async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+                None
+            }
+        }
+        let (db, _) = IocBuilder::new()
+            .register_link_type("pva", |db| async move {
+                db.register_link_set("pva", Arc::new(NoLset)).await;
+                Vec::new()
+            })
+            .db_string(
+                r#"record(calc, "R") {field(INPA, {pva:"A"})}"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let text = || db.get_pv("R.INPA").unwrap();
+        let before = text();
+        let post = crate::server::device_support::PropertyPost {
+            writes: vec![("INPA".into(), EpicsValue::String("1".into()))],
+            post_field: "VAL".into(),
+        };
+        let posted = db.post_property("R", post);
+        assert!(
+            matches!(posted, Err(crate::error::CaError::BadLink(_))),
+            "{posted:?}"
+        );
+        let put = db
+            .put_pv_no_process("R.INPA", EpicsValue::String("1".into()))
+            .await;
+        assert!(
+            matches!(put, Err(crate::error::CaError::BadLink(_))),
+            "{put:?}"
+        );
+        assert_eq!(text(), before);
+        db.put_pv_static("R.INPA", "1").await.unwrap();
+        assert_eq!(text(), EpicsValue::String("1".into()));
     }
 
     /// `iocShutdown` removes each link once (`iocInit.c:685`), and the

@@ -2519,7 +2519,7 @@ record(calc, "CNT") { field(CALC, "VAL+1") }
         };
         until(first_pass, "the first event's pass ran").await;
         assert_eq!(processes_of_h(&db), 0.0, "a pass with no edge");
-        db.relink_cp_link(b"H", "INP");
+        db.relink_cp_link(b"H", "INP", true);
         until(|| processes_of_h(&db) == 1.0, "the join processes H").await;
         db.ca_sync().await;
         assert_eq!(processes_of_h(&db), 1.0);
@@ -2539,7 +2539,7 @@ record(calc, "CNT") { field(CALC, "VAL+1") }
         let db = holder_with_new_inp("LATE CP").await;
         // LATE does not exist yet: the relink publishes the edge and joins
         // a link it could not open.
-        db.relink_cp_link(b"H", "INP");
+        db.relink_cp_link(b"H", "INP", true);
         db.add_record(
             "LATE",
             Box::new(crate::server::records::ai::AiRecord::new(2.0)),
@@ -2582,9 +2582,57 @@ record(calc, "CNT") { field(CALC, "VAL+1") }
         let db = holder_with_new_inp("FAR CP").await;
         let joins = Arc::new(Joins::default());
         db.register_link_set("ca", joins.clone()).await;
-        db.relink_cp_link(b"H", "INP");
+        db.relink_cp_link(b"H", "INP", true);
         let inp = inp_of_h(&db);
         assert_eq!(*joins.0.lock(), [inp.external().unwrap().open.serial()]);
+    }
+
+    /// `H` (FLNK `CNT`) a Passive calc after iocInit, its INPA unset.
+    async fn calc_holder() -> Arc<PvDatabase> {
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                r#"
+record(ao, "SRC") { field(VAL, "2") }
+record(calc, "H") { field(CALC, "A") field(FLNK, "CNT") }
+record(calc, "CNT") { field(CALC, "VAL+1") }
+"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        db.initialize_link_locality().await;
+        db.setup_cp_links().await;
+        db.setup_external_link_opens().await;
+        db.process_cp_links_on_connect().await;
+        db
+    }
+
+    /// A record's own post of a CP link changes it as a put does
+    /// (`dbPutFieldLink`): once the hold is down the link connects and its
+    /// CP edge is set, so its first event processes the Passive holder.
+    #[epics_macros_rs::epics_test]
+    async fn a_post_of_a_cp_link_processes_its_holder() {
+        let db = calc_holder().await;
+        let post = crate::server::device_support::PropertyPost {
+            writes: vec![("INPA".into(), EpicsValue::String("SRC CP".into()))],
+            post_field: "VAL".into(),
+        };
+        db.post_property("H", post).unwrap();
+        until(|| processes_of_h(&db) == 1.0, "the first event processes H").await;
+        assert_eq!(db.get_pv("H").ok(), Some(EpicsValue::Double(2.0)));
+    }
+
+    /// A static set of a CP link once the record's links are open changes it
+    /// as a put does.
+    #[epics_macros_rs::epics_test]
+    async fn a_static_set_of_a_cp_link_processes_its_holder() {
+        let db = calc_holder().await;
+        db.put_pv_static("H.INPA", "SRC CP").await.unwrap();
+        until(|| processes_of_h(&db) == 1.0, "the first event processes H").await;
+        assert_eq!(db.get_pv("H").ok(), Some(EpicsValue::Double(2.0)));
     }
 
     /// every CA native field type maps to its

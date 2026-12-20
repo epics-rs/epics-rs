@@ -53,8 +53,8 @@ pub use link_set::{
 #[cfg(test)]
 pub(crate) use links::ExternalDone;
 pub(crate) use links::{
-    LinkAlarm, ProcessTargetGate, inherit_sevr_msg, multi_out_rows, multi_output_dispatch_owned,
-    posts_software_event, reads_sell, resolves_subroutine_from_link,
+    LinkAlarm, LinkChange, ProcessTargetGate, inherit_sevr_msg, multi_out_rows,
+    multi_output_dispatch_owned, posts_software_event, reads_sell, resolves_subroutine_from_link,
 };
 pub use processing::{
     AsyncDbHandle, AsyncToken, CaLinkInit, DbAddr, DeviceDone, DeviceDoneSource, ExternalCpProcess,
@@ -3067,7 +3067,7 @@ impl PvDatabase {
                     let empty = declared_link_type(&record_type, Some(&dtyp), &field)
                         .map_or("", DbLinkType::empty_link_text);
                     if empty != text {
-                        let after = Self::set_link_text(&rec, &field, empty);
+                        let after = self.set_link_text(&rec, &field, empty);
                         if let Some(work) = after {
                             work.run(self);
                         }
@@ -3088,10 +3088,13 @@ impl PvDatabase {
     /// Write a link field's text back through whichever storage owns it — the
     /// same split [`Self::link_field_texts`] reads it from. Only ever used to
     /// install the empty link of a declared type, so a rejected put would mean
-    /// the two owners disagree about which fields are links.
+    /// the two owners disagree about which fields are links. The link it
+    /// replaces is released as a load's set releases it
+    /// ([`Self::release_replaced_links`]): a read may have opened it.
     ///
     /// Returns the work the field's `special()` left for after the hold.
     fn set_link_text(
+        &self,
         rec: &RecordCell,
         field: &str,
         text: &str,
@@ -3102,8 +3105,17 @@ impl PvDatabase {
         let mut common = crate::server::record::PreparedCommonLink::for_put(field, &value);
         let declared =
             crate::server::record::PreparedLink::for_put(rec.rdes().fields, field, &value);
-        let after = Self::set_link_text_held(&mut rec.write(), field, value, &mut common, declared);
+        let name =
+            crate::server::record::declared_field(rec.rdes().record_type, field).map(|d| d.name);
+        let (after, before) = {
+            let mut inst = rec.write();
+            let before =
+                name.and_then(|name| Some((name, Arc::clone(inst.stored_link_shared(name)?))));
+            let after = Self::set_link_text_held(&mut inst, field, value, &mut common, declared);
+            (after, before)
+        };
         drop(common);
+        self.release_replaced_links(rec, before);
         after
     }
 

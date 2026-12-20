@@ -5164,8 +5164,8 @@ impl PvDatabase {
         links: &mut crate::server::record::PreparedLinks,
     ) -> CaResult<Vec<String>> {
         let mut written = Vec::with_capacity(post.writes.len());
-        for (field, value) in post.writes {
-            self.put_internal_field_opening(inst, &field, value, links)?;
+        for (at, (field, value)) in post.writes.into_iter().enumerate() {
+            self.put_internal_field_opening(inst, at, &field, value, links)?;
             written.push(field);
         }
         inst.notify_field(&post.post_field, crate::server::recgbl::EventMask::PROPERTY);
@@ -5218,7 +5218,7 @@ impl PvDatabase {
             return Ok(Vec::new());
         }
         let mut posted = Vec::with_capacity(fields.len());
-        for item in fields {
+        for (at, item) in fields.into_iter().enumerate() {
             let rule = item.rule();
             let (field, value) = item.into_parts();
             if rule == PostRule::Skip
@@ -5226,7 +5226,7 @@ impl PvDatabase {
             {
                 continue;
             }
-            self.put_internal_field_opening(&mut inst, &field, value, &mut links)?;
+            self.put_internal_field_opening(&mut inst, at, &field, value, &mut links)?;
             if rule != PostRule::Silent {
                 inst.notify_field(&field, mask);
                 posted.push(field);

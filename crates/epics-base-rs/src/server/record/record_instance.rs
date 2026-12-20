@@ -1805,6 +1805,10 @@ mod link_cache {
     }
 
     impl PreparedLink {
+        pub(crate) fn field(&self) -> &'static str {
+            self.field
+        }
+
         /// `Some` when `field` of `rec` is a slotted link and `value` the
         /// string a record stores a link's text from; any other put leaves
         /// the slots, and a non-string one costs no lookup.
@@ -1888,55 +1892,58 @@ mod link_cache {
     }
 
     /// [`PreparedLink`]s for a batch of puts stored under one hold, and the
-    /// links the batch takes off the record, built before the hold and
-    /// dropped after it.
-    pub(crate) struct PreparedLinks {
-        links: Vec<PreparedLink>,
-        retired: Vec<super::RemovedLink>,
+    /// [`LinkChange`](crate::server::database::LinkChange)s the batch makes,
+    /// built before the hold and finished as the batch drops, after it.
+    pub(crate) struct PreparedLinks<'a> {
+        db: &'a crate::server::database::PvDatabase,
+        holder: &'a super::RecordCell,
+        /// One per put of the batch, in its order: the parse of a link put,
+        /// which only that put takes.
+        links: Vec<Option<PreparedLink>>,
+        changes: Vec<crate::server::database::LinkChange>,
     }
 
-    impl PreparedLinks {
+    impl<'a> PreparedLinks<'a> {
         /// Each link put of the batch parsed and relinked as a field put is
         /// ([`PvDatabase::add_link`](crate::server::database::PvDatabase)).
-        pub(crate) fn for_puts<'a>(
-            db: &crate::server::database::PvDatabase,
-            rec: &super::RecordCell,
-            puts: impl IntoIterator<Item = (&'a str, &'a crate::types::EpicsValue)>,
+        pub(crate) fn for_puts<'v>(
+            db: &'a crate::server::database::PvDatabase,
+            holder: &'a super::RecordCell,
+            puts: impl IntoIterator<Item = (&'v str, &'v crate::types::EpicsValue)>,
         ) -> Self {
             let links: Vec<_> = puts
                 .into_iter()
-                .filter_map(|(field, value)| {
-                    let mut link = PreparedLink::for_put(rec.rdes().fields, field, value)?;
+                .map(|(field, value)| {
+                    let mut link = PreparedLink::for_put(holder.rdes().fields, field, value)?;
                     link.relink(|parsed, ftype| db.add_link(parsed, ftype));
                     Some(link)
                 })
                 .collect();
-            // A put's removal, and the open's when its lset leaves none.
-            let retired = Vec::with_capacity(links.len() * 2);
-            PreparedLinks { links, retired }
+            let changes = Vec::with_capacity(links.iter().flatten().count());
+            PreparedLinks {
+                db,
+                holder,
+                links,
+                changes,
+            }
         }
 
-        /// The declared name of `field` when the batch prepared a parse of it.
-        pub(crate) fn prepared_field(&self, field: &str) -> Option<&'static str> {
-            self.links
-                .iter()
-                .find(|l| l.field.eq_ignore_ascii_case(field))
-                .map(|l| l.field)
+        /// The parse prepared for the batch's put `at`, if it puts a link.
+        pub(crate) fn take(&mut self, at: usize) -> Option<PreparedLink> {
+            self.links.get_mut(at)?.take()
         }
 
-        /// The first prepared parse of `field`, in batch order.
-        pub(crate) fn take(&mut self, field: &str) -> Option<PreparedLink> {
-            let i = self
-                .links
-                .iter()
-                .position(|l| l.field.eq_ignore_ascii_case(field))?;
-            Some(self.links.remove(i))
+        /// Keep one of the batch's link changes until the batch drops.
+        pub(crate) fn change(&mut self, change: crate::server::database::LinkChange) {
+            self.changes.push(change);
         }
+    }
 
-        /// Keep what one of the batch's puts took off the record until the
-        /// batch is dropped, after the hold.
-        pub(crate) fn retire(&mut self, removed: super::RemovedLink) {
-            self.retired.push(removed);
+    impl Drop for PreparedLinks<'_> {
+        fn drop(&mut self) {
+            for change in self.changes.drain(..) {
+                change.finish(self.db, self.holder.name().as_bytes());
+            }
         }
     }
 
@@ -2167,6 +2174,16 @@ pub(crate) use link_cache::{
     PreparedCommonLink, PreparedLink, PreparedLinks, SlotWrite,
 };
 pub use link_cache::{LinkCache, OutLinkCache};
+
+/// [`RecordInstance::link_phase`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkPhase {
+    /// Before `doResolveLinks`: a put stores a link that pass opens.
+    Unopened,
+    Opened,
+    /// After `doCloseLinks`.
+    Closed,
+}
 
 /// The link a store took off a record ([`RecordInstance::remove_link`],
 /// [`RecordInstance::init_stored_link`]) and the multi-input entry it left
@@ -5080,11 +5097,10 @@ pub struct RecordInstance {
     /// from the database* and *destroyed* are one event for both target
     /// kinds and a server can sweep them with one uniform test.
     destroyed: bool,
-    /// C `doResolveLinks` has claimed this record's links
-    /// (`iocInit.c:576-577`), once, under the write hold: a put that holds
-    /// the record before the claim stores a link the open pass opens, one
-    /// after it opens its own ([`Self::claim_link_opens`]).
-    links_opened: bool,
+    /// Where C's link passes have this record's links: `doResolveLinks`
+    /// claims them (`iocInit.c:576-577`) once, under the write hold, and
+    /// `doCloseLinks` closes them (`iocInit.c:665-704`).
+    link_phase: LinkPhase,
     /// PACT (C `precord->pact`) — the re-entrancy guard, and the record's
     /// "busy" state for every put that lands on it.
     ///
@@ -7865,17 +7881,17 @@ impl RecordInstance {
         Ok(())
     }
 
-    /// [`Self::put_internal_field`] for one put of a batch whose link parses
-    /// were made before the hold; the link field it installed, if any, which
+    /// [`Self::put_internal_field`] for one put of a batch, with `link`, its
+    /// parse made before the hold; the link field it installed, if any, which
     /// the caller opens
     /// ([`PvDatabase::put_internal_field_opening`](crate::server::database::PvDatabase)).
     pub(crate) fn put_internal_field_of(
         &mut self,
         field: &str,
         value: EpicsValue,
-        links: &mut PreparedLinks,
+        link: Option<PreparedLink>,
     ) -> CaResult<Option<&'static str>> {
-        let Some(link) = links.take(field) else {
+        let Some(link) = link else {
             return self.put_internal_field(field, value).map(|()| None);
         };
         let (field, mut parsed, from) = link.into_parts();
@@ -8291,7 +8307,7 @@ impl RecordInstance {
 
         Self {
             destroyed: false,
-            links_opened: false,
+            link_phase: LinkPhase::Unopened,
             device_done: crate::server::database::DeviceDone::detached(band.clone()),
             band,
             name: name.into(),
@@ -10680,14 +10696,29 @@ impl RecordInstance {
     }
 
     /// Claim the open of this record's links for C `doResolveLinks`' pass:
-    /// `true` to exactly one caller.
+    /// `true` to exactly one caller, none once they are closed.
     pub(crate) fn claim_link_opens(&mut self) -> bool {
-        !std::mem::replace(&mut self.links_opened, true)
+        let claimed = self.link_phase == LinkPhase::Unopened;
+        if claimed {
+            self.link_phase = LinkPhase::Opened;
+        }
+        claimed
     }
 
-    /// Whether [`Self::claim_link_opens`] has been claimed.
+    /// Whether [`Self::claim_link_opens`] has been claimed and the links not
+    /// closed since: a link a put sets is opened by the put.
     pub(crate) fn links_opened(&self) -> bool {
-        self.links_opened
+        self.link_phase == LinkPhase::Opened
+    }
+
+    /// Whether C `doCloseLinks` has closed this record's links.
+    pub(crate) fn links_closed(&self) -> bool {
+        self.link_phase == LinkPhase::Closed
+    }
+
+    /// C `doCloseLinks`' pass over this record: no link opens again.
+    pub(crate) fn close_link_opens(&mut self) {
+        self.link_phase = LinkPhase::Closed;
     }
 
     /// C `dbRemoveLink`'s record half (`dbLink.c:200-211`): `field`'s stored
@@ -12877,7 +12908,7 @@ mod record_cell_layout_tests {
             plan_rev,
             dol_mode,
             destroyed,
-            links_opened,
+            link_phase,
             pact,
             parsed_sdis,
             parsed_inp,

@@ -8,6 +8,11 @@
 //! which takes its port from the environment and says nothing about what it
 //! bound.
 //!
+//! So a new test whose server runs in the test's own process binds port `0`
+//! and reads the port the server bound, as pvxs's `server::Config::isolated`
+//! and `Server::clientConfig` do; a [`HeldPort`] is for a number that must be
+//! chosen before another process starts.
+//!
 //! # The lease
 //!
 //! Every number this crate hands out is a [`HeldPort`]: a number from

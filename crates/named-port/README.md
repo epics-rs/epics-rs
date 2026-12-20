@@ -19,6 +19,11 @@ A few cannot, and they are the callers here: either the property under test
 `EPICS_CAS_SERVER_PORT` boot assignment), or the child is C's `softIoc`, which
 takes its port from the environment and says nothing about what it bound.
 
+So a new test whose server runs in the test's own process binds port `0` and
+reads the port the server bound, as pvxs's `server::Config::isolated` and
+`Server::clientConfig` do; a `HeldPort` is for a number that must be chosen
+before another process starts.
+
 For those, every number this crate hands out is a `HeldPort`: a number from
 10000-19999 leased to that value alone, across every process of the user
 (all worktrees, all test runs), until it drops. The lease is an exclusive

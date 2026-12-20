@@ -124,7 +124,7 @@ fn sim_report_on(port: u16) -> Option<String> {
 /// number (see the `named-port` crate).
 #[test]
 fn st_cmd_reaches_ioc_run_with_sims_c_flags() {
-    let report = named_port::on_a_named_port(sim_report_on);
+    let (_, report) = named_port::on_a_named_port(sim_report_on);
     assert_eq!(report, SIM_REPORT);
 }
 

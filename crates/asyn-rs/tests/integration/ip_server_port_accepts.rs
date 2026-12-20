@@ -68,7 +68,7 @@ fn an_iocsh_configured_server_port_accepts_a_client() {
     // else. A fresh port NAME per attempt too, because asyn port names are a
     // global registry and a lost attempt has already spent one.
     let mut spent = 0;
-    let (name, port) = on_a_named_port(|port| {
+    let (_lease, (name, port)) = on_a_named_port(|port| {
         let name = format!("R1858_{spent}");
         spent += 1;
         configure

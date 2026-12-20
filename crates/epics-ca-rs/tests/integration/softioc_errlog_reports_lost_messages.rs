@@ -138,7 +138,7 @@ fn a_stalled_console_drops_and_counts_what_a_scan_thread_posts() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("once.db");
     std::fs::write(&path, once_db()).expect("write db");
-    let text = named_port::on_a_named_port(|port| console_of_a_stalled_pass(&path, port));
+    let (_, text) = named_port::on_a_named_port(|port| console_of_a_stalled_pass(&path, port));
 
     let (printed, lost, lost_lines) = tally(&text);
     assert_eq!(

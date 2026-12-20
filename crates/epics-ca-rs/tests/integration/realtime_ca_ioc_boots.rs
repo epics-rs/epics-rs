@@ -76,6 +76,7 @@ mod exec_model {
         child: Killed,
         log_path: std::path::PathBuf,
         port: u16,
+        _lease: Option<named_port::HeldPort>,
     }
 
     impl Booted {
@@ -119,7 +120,7 @@ mod exec_model {
         argv: impl Fn(&mut Command, u16),
         ready: impl Fn(&str) -> bool,
     ) -> Booted {
-        named_port::on_a_named_port_from(pick, |port| {
+        let (lease, mut booted) = named_port::on_a_named_port_from(pick, |port| {
             // A log per candidate: a previous attempt's steal must not be
             // readable as this attempt's console.
             let log_path = dir.join(format!("console-{port}.log"));
@@ -137,6 +138,7 @@ mod exec_model {
                 child: Killed(child),
                 log_path,
                 port,
+                _lease: None,
             };
 
             let deadline = epics_libcom_rs::runtime::time::deadline_from_now(INIT_BUDGET);
@@ -165,7 +167,9 @@ mod exec_model {
                 );
                 std::thread::sleep(Duration::from_millis(50));
             }
-        })
+        });
+        booted._lease = Some(lease);
+        booted
     }
 
     /// A port with nothing listening on it, for the name server the IOC is
@@ -341,7 +345,7 @@ mod exec_model {
         // being made at the first remote link (C: `dbContext.cpp:99-102`).
         let db = dir.path().join("plain.db");
         std::fs::write(&db, "record(ai, \"LOCAL:AI\") {}\n").expect("write the db");
-        let (port, stderr) = named_port::on_a_named_port(|port| {
+        let (_, (port, stderr)) = named_port::on_a_named_port(|port| {
             let err_path = dir.path().join(format!("stderr-{port}.log"));
             let err = std::fs::File::create(&err_path).expect("create the stderr log");
             let mut child = Killed(

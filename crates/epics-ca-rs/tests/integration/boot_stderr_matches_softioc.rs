@@ -106,7 +106,7 @@ fn boot_stderr_on(
 /// [`boot_stderr`] of `bin` on a port it is named, retried on a fresh one
 /// when the IOC reports that one taken.
 fn named_boot_stderr(bin: &str, args: &[&std::ffi::OsStr], dir: &std::path::Path) -> String {
-    named_port::on_a_named_port(|port| boot_stderr_on(bin, args, dir, port))
+    named_port::on_a_named_port(|port| boot_stderr_on(bin, args, dir, port)).1
 }
 
 /// [`named_boot_stderr`] with the first candidate the number this test keeps
@@ -125,7 +125,7 @@ fn boot_past_a_held_port<H>(
             .unwrap_or_else(named_port::HeldPort::tcp_and_udp)
     };
     let mut attempts = 0;
-    let stderr = named_port::on_a_named_port_from(pick, |port| {
+    let (_, stderr) = named_port::on_a_named_port_from(pick, |port| {
         attempts += 1;
         boot_stderr_on(bin, args, dir, port)
     });

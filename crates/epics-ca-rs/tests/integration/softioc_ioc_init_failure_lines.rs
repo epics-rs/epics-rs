@@ -25,7 +25,7 @@ const REFUSED: &str =
 /// softioc-rs `args` then `script`, stdin `exit`: its stderr lines, sorted.
 /// A port taken before the IOC bound it is drawn again.
 fn stderr_lines(args: &[&str], script: &str) -> Vec<String> {
-    named_port::on_a_named_port(|port| stderr_lines_on(args, script, port))
+    named_port::on_a_named_port(|port| stderr_lines_on(args, script, port)).1
 }
 
 fn stderr_lines_on(args: &[&str], script: &str, port: u16) -> Option<Vec<String>> {

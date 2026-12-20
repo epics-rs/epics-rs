@@ -207,7 +207,7 @@ fn ca_create_with_an_unknown_filter_prints_the_line_once() {
 /// prints it on its own clock, either side of the echo, in C as here.
 #[test]
 fn a_link_put_with_an_unknown_filter_prints_the_line_before_its_echo() {
-    let heard = named_port::on_a_named_port(|port| {
+    let (_, heard) = named_port::on_a_named_port(|port| {
         let mut ioc = Ioc::start(
             "record(ai, \"Y\") { field(VAL, \"2\") }\n\
              record(ao, \"Z\") { field(DTYP, \"Soft Channel\") field(OUT, \"Y\") }\n",
@@ -229,7 +229,7 @@ fn a_link_put_with_an_unknown_filter_prints_the_line_before_its_echo() {
 /// (`dbAccess.c:1107`, `:1196`).
 #[test]
 fn an_async_inp_put_with_an_unknown_filter_prints_two_lines_and_the_refusal() {
-    let heard = named_port::on_a_named_port(|port| {
+    let (_, heard) = named_port::on_a_named_port(|port| {
         let mut ioc = Ioc::start(
             "record(ai, \"Y\") { field(VAL, \"2\") }\n\
              record(ai, \"X\") { field(DTYP, \"Async Soft Channel\") field(INP, \"Y\") }\n",
@@ -256,7 +256,7 @@ fn an_async_inp_put_with_an_unknown_filter_prints_two_lines_and_the_refusal() {
 /// the search that reaches this IOC. softIoc R7.0.10 prints six.
 #[test]
 fn two_ca_links_on_one_refused_name_print_three_lines_each() {
-    let heard = named_port::on_a_named_port(|port| {
+    let (_, heard) = named_port::on_a_named_port(|port| {
         let mut ioc = Ioc::start_searching(
             r#"record(ai, "Y") {}
 record(ao, "A") { field(OUT, "Y.VAL{\"bad\":{}}") }

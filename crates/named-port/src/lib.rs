@@ -92,14 +92,16 @@ pub fn getsockname_einval_shim(dir: &std::path::Path) -> std::path::PathBuf {
 pub const ATTEMPTS: usize = 16;
 
 /// Run `attempt` on leased candidates until one of them survives to the
-/// bind ([`Candidates`]).
+/// bind ([`Candidates`]), and return the winner's lease with its value, for
+/// the caller to keep while the subject uses the number: a
+/// `let (_lease, subject)` drops the subject first.
 ///
 /// `attempt` returns `Some(value)` when the subject came up on the number it
 /// was given, and `None` **only** on evidence that this particular number was
 /// taken by somebody else — see the crate docs. Panics with the whole
 /// candidate list when [`ATTEMPTS`] have been lost, because at that point the
 /// number is not the problem.
-pub fn on_a_named_port<T>(attempt: impl FnMut(u16) -> Option<T>) -> T {
+pub fn on_a_named_port<T>(attempt: impl FnMut(u16) -> Option<T>) -> (HeldPort, T) {
     on_a_named_port_from(HeldPort::tcp_and_udp, attempt)
 }
 
@@ -109,11 +111,11 @@ pub fn on_a_named_port<T>(attempt: impl FnMut(u16) -> Option<T>) -> T {
 pub fn on_a_named_port_from<T>(
     pick: impl FnMut() -> HeldPort,
     mut attempt: impl FnMut(u16) -> Option<T>,
-) -> T {
+) -> (HeldPort, T) {
     let mut candidates = Candidates::new(pick);
-    for port in candidates.by_ref() {
+    while let Some(port) = candidates.next() {
         if let Some(won) = attempt(port) {
-            return won;
+            return (candidates.tried.pop().expect("the winner was drawn"), won);
         }
     }
     candidates.exhausted()
@@ -741,12 +743,35 @@ mod tests {
     #[test]
     fn a_win_ends_the_search() {
         let mut seen = Vec::new();
-        let port = on_a_named_port(|p| {
+        let (lease, port) = on_a_named_port(|p| {
             seen.push(p);
             (seen.len() == 2).then_some(p)
         });
         assert_eq!(seen.len(), 2, "the search stops at the first win");
-        assert_eq!(port, seen[1]);
+        assert_eq!((port, lease.port), (seen[1], seen[1]));
+    }
+
+    /// The winner's lease is the caller's once the search returns, and a
+    /// `let` that keeps both drops the subject before it.
+    #[test]
+    fn the_winners_lease_outlives_its_subject() {
+        struct Subject(u16, std::rc::Rc<std::cell::Cell<bool>>);
+        impl Drop for Subject {
+            fn drop(&mut self) {
+                self.1.set(try_lease(self.0).is_none());
+            }
+        }
+        let leased_at_drop = std::rc::Rc::new(std::cell::Cell::new(false));
+        {
+            let (_lease, subject) =
+                on_a_named_port(|port| Some(Subject(port, leased_at_drop.clone())));
+            assert!(
+                try_lease(subject.0).is_none(),
+                "{} unleased once the search returned",
+                subject.0
+            );
+        }
+        assert!(leased_at_drop.get(), "the lease ended before its subject");
     }
 
     /// A fanout `bind(0)` elsewhere on the host is never handed a leased

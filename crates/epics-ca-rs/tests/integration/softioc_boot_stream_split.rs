@@ -77,7 +77,7 @@ fn stdout_carries_the_banner_and_stderr_only_cs_boot_lines() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("a.db");
     std::fs::write(&db, "record(ai, \"R1\") {\n}\n").expect("write the .db");
-    let (stdout, stderr) = named_port::on_a_named_port(|port| boot(&db, port));
+    let (_, (stdout, stderr)) = named_port::on_a_named_port(|port| boot(&db, port));
     // softIoc 8f5015b66's banner, its VCS stamp masked: each build carries its
     // own tree's describe and date, by the same genVersionHeader rule.
     let c_banner = "\
@@ -125,7 +125,7 @@ fn boot_past_a_held_port<H>(
             .unwrap_or_else(named_port::HeldPort::tcp_and_udp)
     };
     let mut tried = Vec::new();
-    let (_, stderr) = named_port::on_a_named_port_from(pick, |port| {
+    let (_, (_, stderr)) = named_port::on_a_named_port_from(pick, |port| {
         tried.push(port);
         boot(&db, port)
     });

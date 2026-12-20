@@ -100,7 +100,7 @@ fn a_ca_link_to_a_served_record_reads_its_value() {
     )
     .expect("write db");
 
-    let attempt = named_port::on_a_named_port(|port| {
+    let (_, attempt) = named_port::on_a_named_port(|port| {
         let attempt = read_h_over_ca(&db, port);
         (!softioc_verdict::rs_ioc_port_was_taken(&attempt.heard.join("\n"), port))
             .then_some(attempt)

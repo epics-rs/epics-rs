@@ -77,7 +77,7 @@ fn strip_colour(text: &str) -> String {
 /// and its colour-stripped stderr. A port taken before the IOC bound it is
 /// drawn again.
 fn softioc(files: &[(&str, &str)]) -> (String, String) {
-    named_port::on_a_named_port(|port| softioc_on(files, port))
+    named_port::on_a_named_port(|port| softioc_on(files, port)).1
 }
 
 fn softioc_on(files: &[(&str, &str)], port: u16) -> Option<(String, String)> {

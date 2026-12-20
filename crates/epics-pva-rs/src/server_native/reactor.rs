@@ -791,7 +791,7 @@ mod tests {
     /// listener the connection came in on, not one server-wide number.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_tcp_search_reply_names_the_port_it_arrived_on() {
-        let (server, other) = named_port::on_a_named_port(|other| {
+        let (_lease, (server, other)) = named_port::on_a_named_port(|other| {
             match ReactorPvaServer::bind(
                 (Ipv4Addr::UNSPECIFIED, 0),
                 test_source(),

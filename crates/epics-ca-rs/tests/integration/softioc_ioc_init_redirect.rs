@@ -12,7 +12,7 @@ use std::process::Stdio;
 /// and the process's stdout. A port taken before the IOC bound it is drawn
 /// again.
 fn run(script: &str, target: &str) -> (String, String) {
-    named_port::on_a_named_port(|port| run_on(script, target, port))
+    named_port::on_a_named_port(|port| run_on(script, target, port)).1
 }
 
 fn run_on(script: &str, target: &str, port: u16) -> Option<(String, String)> {

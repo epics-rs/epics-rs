@@ -38,10 +38,12 @@ A test that needs a refusal takes `closed_tcp`, `closed_udp` or
 ## Retries
 
 `on_a_named_port` treats "the subject did not get the port it was told to
-use" as a retry with a fresh leased candidate, never as a failure:
+use" as a retry with a fresh leased candidate, never as a failure, and hands
+back the winner's lease ahead of the value, so the `let` below drops the
+subject first:
 
 ```rust
-let server = named_port::on_a_named_port(|port| {
+let (_lease, server) = named_port::on_a_named_port(|port| {
     // start the subject on `port`; return None ONLY on evidence that
     // this number was taken by somebody else
     boot(port).ok()

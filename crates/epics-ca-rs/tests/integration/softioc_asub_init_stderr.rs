@@ -15,7 +15,7 @@ record(sub, "C") { field(INAM, "noInitC") }
 fn asub_misses_go_to_the_thread_stderr() {
     // A port taken before the IOC bound it is drawn again; the verdict reads
     // both streams, as the redirect splits iocInit's stderr from errlog's.
-    let (file, console) = named_port::on_a_named_port(|port| {
+    let (_, (file, console)) = named_port::on_a_named_port(|port| {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("t.db"), DB).unwrap();
         std::fs::write(

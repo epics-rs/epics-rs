@@ -63,7 +63,7 @@ fn general_time_records_read_as_softioc_does() {
     std::fs::write(dir.path().join("t.db"), DB).unwrap();
     std::fs::write(dir.path().join("st.cmd"), SCRIPT).unwrap();
     // A port taken before the IOC bound it is drawn again.
-    let (stdout, stderr) = named_port::on_a_named_port(|port| {
+    let (_, (stdout, stderr)) = named_port::on_a_named_port(|port| {
         let repeater = named_port::HeldPort::udp();
         let out = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
             .current_dir(dir.path())

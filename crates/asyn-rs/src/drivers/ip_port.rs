@@ -4226,7 +4226,7 @@ mod tests {
 
         // A drawn number, not a `bind(0)` one: Windows hands those out in
         // sequence, through blocks other tests hold on UDP or `::1`.
-        let (port, tcp4, tcp6, udp4, udp6) = named_port::on_a_named_port(|port| {
+        let (_lease, (port, tcp4, tcp6, udp4, udp6)) = named_port::on_a_named_port(|port| {
             let bind = || -> std::io::Result<_> {
                 Ok((
                     TcpListener::bind(("127.0.0.1", port))?,
@@ -4565,7 +4565,7 @@ mod tests {
         use std::os::fd::AsRawFd;
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let remote = server.local_addr().unwrap().port();
-        let (stream, local) = named_port::on_a_named_port(|local| {
+        let (_lease, (stream, local)) = named_port::on_a_named_port(|local| {
             let mut drv =
                 DrvAsynIPPort::new("iptest", &format!("127.0.0.1:{remote}:{local}")).unwrap();
             match drv.connect_tcp() {

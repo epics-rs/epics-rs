@@ -860,7 +860,7 @@ mod tcp_fallback_tests {
     async fn a_tcp_search_reply_names_the_port_it_arrived_on() {
         use crate::server_native::SharedPV;
         use crate::server_native::blocking::tests::{tcp_search_port, two_port_config};
-        let (server, other) = named_port::on_a_named_port(|other| {
+        let (_lease, (server, other)) = named_port::on_a_named_port(|other| {
             let config = PvaServerConfig {
                 udp_port: 0,
                 ..two_port_config(other)

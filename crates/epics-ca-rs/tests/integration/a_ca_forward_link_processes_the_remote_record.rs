@@ -188,7 +188,7 @@ fn forward_links_on(tgt: &std::path::Path, src: &std::path::Path, a_port: u16) -
             .take()
             .unwrap_or_else(named_port::HeldPort::tcp_and_udp)
     };
-    let (mut b, b_port) = named_port::on_a_named_port_from(pick, |b_port| {
+    let (_b_lease, (mut b, b_port)) = named_port::on_a_named_port_from(pick, |b_port| {
         Some((
             Ioc::start(src, b_port, &format!("127.0.0.1:{a_port}"))?,
             b_port,

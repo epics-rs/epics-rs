@@ -48,7 +48,7 @@ async fn sh(db: &Arc<PvDatabase>, line: &str) {
 /// free: its listener port's name and the number it listens on. A lost bind
 /// unregisters the port rather than failing the command, so each attempt
 /// takes a fresh name.
-async fn serve(db: &Arc<PvDatabase>) -> (String, u16) {
+async fn serve(db: &Arc<PvDatabase>) -> (named_port::HeldPort, (String, u16)) {
     let (db, bridge) = (db.clone(), BlockingBridge::capture());
     task::spawn_blocking(move || {
         let shell = shell(db, bridge);
@@ -73,13 +73,14 @@ struct Ioc {
     db: Arc<PvDatabase>,
     port: u16,
     _scan: ScanOwner,
+    _lease: named_port::HeldPort,
 }
 
 /// The sequencer keeps one PV system per process, bound to the database of
 /// the first `seq`, so a test that boots runs in a process of its own.
 async fn boot() -> Ioc {
     let db = Arc::new(PvDatabase::new());
-    let (name, port) = serve(&db).await;
+    let (lease, (name, port)) = serve(&db).await;
     let macros: HashMap<String, String> = [("P".to_string(), "ipsnc:".to_string())].into();
     let (db, _) = IocBuilder::new()
         .with_database(db)
@@ -101,6 +102,7 @@ async fn boot() -> Ioc {
         db,
         port,
         _scan: scan,
+        _lease: lease,
     };
     // waitConnect's put follows initialize's registerInterruptUser, and the
     // listener announces a connection only to the users it has then

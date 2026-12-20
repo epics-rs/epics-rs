@@ -39,19 +39,33 @@ record(ao, "U:AOCA") { field(OUT, "U:NOPE CA") }
 record(ao, "U:AODB") { field(OUT, "U:NOT:HERE") }
 "#;
 
+/// The link sets are installed before the build's link pass, which empties
+/// a link whose type no lset serves.
 async fn ioc() -> Arc<PvDatabase> {
     let db = IocBuilder::new()
-        .register_link_type("pva", |_db| async { Vec::new() })
-        .register_link_type("ca", |_db| async { Vec::new() })
+        .register_link_type("pva", |db| async move {
+            db.register_link_set("pva", Arc::new(Down)).await;
+            Vec::new()
+        })
+        .register_link_type("ca", |db| async move {
+            db.register_link_set("ca", Arc::new(Down)).await;
+            Vec::new()
+        })
         .db_string(DB, &HashMap::new())
         .unwrap()
         .build()
         .await
         .unwrap()
         .0;
-    db.register_link_set("pva", Arc::new(Down)).await;
-    db.register_link_set("ca", Arc::new(Down)).await;
     db.ioc_init().await;
+    for rec in ["U:AI", "U:AIJSON", "U:AO", "U:AOJSON"] {
+        let held = db.record_held_links(rec);
+        assert!(
+            held.iter().all(|(_, link)| link.external().is_some()),
+            "{rec}: {held:?}"
+        );
+        assert_eq!(held.len(), 1, "{rec}");
+    }
     db
 }
 

@@ -76,17 +76,20 @@ async fn dbpf(db: &PvDatabase, rec: &str, value: f64) -> (f64, AlarmSeverity, u1
 }
 
 async fn ioc() -> (Arc<PvDatabase>, Arc<Remote>) {
+    let remote = Arc::new(Remote {
+        down: AtomicBool::new(false),
+    });
+    let lset = remote.clone();
     let (db, _) = IocBuilder::new()
-        .register_link_type("pva", |_db| async { Vec::new() })
+        .register_link_type("pva", |db| async move {
+            db.register_link_set("pva", lset).await;
+            Vec::new()
+        })
         .db_string(DB, &Default::default())
         .unwrap()
         .build()
         .await
         .unwrap();
-    let remote = Arc::new(Remote {
-        down: AtomicBool::new(false),
-    });
-    db.register_link_set("pva", remote.clone()).await;
     (db, remote)
 }
 

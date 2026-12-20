@@ -93,18 +93,21 @@ impl LinkSet for Sources {
 }
 
 async fn build(db_text: &str) -> (Db, Arc<Sources>) {
+    let sources = Arc::new(Sources {
+        down: AtomicBool::new(false),
+    });
+    let lset = sources.clone();
     let db = IocBuilder::new()
-        .register_link_type("pva", |_db| async { Vec::new() })
+        .register_link_type("pva", |db| async move {
+            db.register_link_set("pva", lset).await;
+            Vec::new()
+        })
         .db_string(db_text, &HashMap::new())
         .unwrap()
         .build()
         .await
         .unwrap()
         .0;
-    let sources = Arc::new(Sources {
-        down: AtomicBool::new(false),
-    });
-    db.register_link_set("pva", sources.clone()).await;
     (db, sources)
 }
 

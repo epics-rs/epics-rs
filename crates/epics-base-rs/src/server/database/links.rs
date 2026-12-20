@@ -2804,7 +2804,7 @@ impl PvDatabase {
             }
         }
         let next = self.add_link(link, ftype);
-        if let (Some(ParsedLink::None), Some(scheme)) = (&next, link.required_link_set_scheme()) {
+        if let (Some(ParsedLink::None), Some(scheme)) = (&next, self.unserved_link_type(link)) {
             crate::runtime::log::errlog_vprintf(format_args!(
                 "dbJLinkInit: Link type '{scheme}' not found\n"
             ));
@@ -6023,9 +6023,7 @@ impl PvDatabase {
         &self,
         parsed: &crate::server::record::ParsedLink,
     ) -> Option<crate::server::record::ParsedLink> {
-        if let Some(scheme) = parsed.required_link_set_scheme()
-            && self.inner.link_sets.load().get(scheme).is_none()
-        {
+        if self.unserved_link_type(parsed).is_some() {
             return Some(crate::server::record::ParsedLink::None);
         }
         let crate::server::record::ParsedLink::Db(db) = parsed else {
@@ -6033,6 +6031,25 @@ impl PvDatabase {
         };
         self.db_link_is_external(db)
             .then(|| crate::server::record::ParsedLink::Ca(db.ca_view()))
+    }
+
+    /// The scheme of a link type no lset serves that `parsed` or one of its
+    /// calc children names: C's `dbJLinkInit` fails a field's whole link on
+    /// a child of an unknown type as on the link itself (`dbJLink.c:262-266`).
+    fn unserved_link_type(
+        &self,
+        parsed: &crate::server::record::ParsedLink,
+    ) -> Option<&'static str> {
+        if let Some(scheme) = parsed.required_link_set_scheme()
+            && self.inner.link_sets.load().get(scheme).is_none()
+        {
+            return Some(scheme);
+        }
+        let crate::server::record::ParsedLink::Calc(calc) = parsed else {
+            return None;
+        };
+        calc.children()
+            .find_map(|(_, child)| self.unserved_link_type(child))
     }
 
     /// Whether `db` is the CA link C's `dbInitLink` makes of a DB link whose
@@ -9507,6 +9524,40 @@ mod one_link_per_field {
 
     fn serial(db: &PvDatabase) -> LinkSerial {
         inp(db).external().unwrap().open.serial()
+    }
+
+    /// A link type no lset serves empties the field's whole link, named at
+    /// the top or by a calc child, as `dbJLinkInit` fails either
+    /// (`dbJLink.c:262-266`).
+    #[epics_macros_rs::epics_test]
+    async fn a_calc_child_of_an_unserved_type_empties_the_whole_link() {
+        let errlog = crate::runtime::log::ErrlogCapture::start();
+        let db = IocBuilder::new()
+            .register_link_type("pva", |_db| async { Vec::new() })
+            .db_string(
+                r#"record(ai, "T") {field(INP, {pva:"X"})}
+                record(ai, "C") {field(INP, {calc:{expr:"A", args:[{pva:"X"}]}})}"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        let lines = errlog.finish();
+        for name in ["T", "C"] {
+            let rec = db.get_record(name).unwrap();
+            let held = rec.read().stored_link_shared("INP").cloned();
+            assert!(
+                matches!(held.as_deref(), Some(ParsedLink::None)),
+                "{name}: {held:?}"
+            );
+        }
+        let missing = lines
+            .iter()
+            .filter(|l| *l == "dbJLinkInit: Link type 'pva' not found\n")
+            .count();
+        assert_eq!(missing, 2, "{lines:?}");
     }
 
     /// A put removes the link it replaces and opens the one it sets, the

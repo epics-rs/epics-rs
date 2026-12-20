@@ -261,6 +261,9 @@ pub fn start_pvxs<T>(
     mut ready: impl FnMut(&T, &str) -> bool,
 ) -> Result<(DropChild, T), String> {
     let mut kept = Vec::new();
+    // A lost attempt's value, and the leases in it, outlive the search, so a
+    // rerun cannot redraw a number a killed attempt's beacons still name.
+    let mut lost = Vec::new();
     let mut last = String::new();
     let fail = |why: String, text: String, kept: &[PathBuf]| {
         Err(format!(
@@ -300,6 +303,7 @@ pub fn start_pvxs<T>(
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         drop(proc);
+        lost.push(value);
         let to = logs.kept(n);
         std::fs::rename(&logs.out, &to.out).expect("keep stdout log");
         std::fs::rename(&logs.err, &to.err).expect("keep stderr log");
@@ -310,6 +314,36 @@ pub fn start_pvxs<T>(
         last,
         &kept,
     )
+}
+
+/// A lost attempt's value is still alive when the next attempt is built.
+#[test]
+fn a_lost_attempts_value_lives_until_start_pvxs_returns() {
+    struct Alive(std::rc::Rc<std::cell::Cell<usize>>);
+    impl Drop for Alive {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() - 1);
+        }
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let alive = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut built = 0;
+    let build = || {
+        built += 1;
+        assert_eq!(alive.get(), built - 1, "a lost attempt's value was dropped");
+        alive.set(built);
+        let say = if built == 1 {
+            "Server unable to bind port"
+        } else {
+            "ready"
+        };
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &format!("echo '{say}'; exec sleep 30")]);
+        (cmd, Alive(alive.clone()))
+    };
+    let logs = PvxsLogs::in_dir(dir.path(), "fake");
+    let started = start_pvxs(&logs, build, |_, text| text.contains("ready"));
+    assert!(started.is_ok(), "{:?}", started.err());
 }
 
 /// An IOC is ready once iocInit has ended and `addr` accepts. The listen

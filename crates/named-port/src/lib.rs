@@ -239,7 +239,6 @@ fn try_lease(port: u16) -> Option<File> {
         .open(&path)
     {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return None,
         Err(e) => panic!("open {}: {e}", path.display()),
     };
     match file.try_lock() {
@@ -749,6 +748,32 @@ mod tests {
         });
         assert_eq!(seen.len(), 2, "the search stops at the first win");
         assert_eq!((port, lease.port), (seen[1], seen[1]));
+    }
+
+    /// A lease directory this user cannot write is a panic naming it, not
+    /// every number read as leased.
+    #[cfg(unix)]
+    #[test]
+    fn an_unusable_lease_dir_panics_naming_it() {
+        use std::os::unix::fs::PermissionsExt;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        // SAFETY: geteuid cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root writes a 0555 directory; nothing to check there.
+        }
+        let base = std::env::temp_dir().join(format!("named-port-unusable-{}", std::process::id()));
+        let dir = base.join(lease_dir().file_name().unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o555)).unwrap();
+        // SAFETY: the child runs this test alone, and nothing else reads TMPDIR.
+        unsafe { own_process::set_in_own_process("TMPDIR", &base) };
+        let caught = epics_libcom_rs::runtime::background::facility::contain(HeldPort::tcp);
+        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+        let text = *caught.err().unwrap().downcast::<String>().unwrap();
+        assert!(text.contains(&dir.display().to_string()), "{text}");
     }
 
     /// The winner's lease is the caller's once the search returns, and a

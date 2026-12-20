@@ -1805,7 +1805,12 @@ async fn every_monitor_resumes_after_an_upstream_restart() {
         }
         PvaServer::start(Arc::new(source), config).expect("upstream starts")
     };
-    let us = serve(PvaServerConfig::isolated(), 1.0);
+    let held = named_port::HeldPort::tcp();
+    let on_held = || PvaServerConfig {
+        tcp_port: held.port,
+        ..PvaServerConfig::isolated()
+    };
+    let us = serve(on_held(), 1.0);
     let us_addr = us.tcp_addr();
     let upstream_client = Arc::new(
         PvaClient::builder()
@@ -1857,13 +1862,7 @@ async fn every_monitor_resumes_after_an_upstream_restart() {
         .expect("the gateway source serves a monitor");
 
     drop(us);
-    let _us = serve(
-        PvaServerConfig {
-            tcp_port: us_addr.port(),
-            ..PvaServerConfig::isolated()
-        },
-        2.0,
-    );
+    let _us = serve(on_held(), 2.0);
 
     let first = tokio::time::timeout(FACT_BUDGET, stream.recv())
         .await
@@ -2598,7 +2597,21 @@ async fn r18_28_gateway_monitor_seed_declares_whole_structure() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upstream_restart_closes_a_put_session_and_a_reopened_one_reaches_it() {
     const PV: &str = "GW:RESTART:PV";
-    let (us, us_addr, _) = spawn_writable_upstream(PV, 1.0);
+    let held = named_port::HeldPort::tcp();
+    let start = || {
+        let pv = SharedPV::build_mailbox();
+        pv.open(nt_double_desc(), nt_double_value(1.0)).unwrap();
+        let source = SharedSource::new();
+        source.add(PV, pv.clone());
+        let config = PvaServerConfig {
+            tcp_port: held.port,
+            ..PvaServerConfig::isolated()
+        };
+        let us = PvaServer::start(Arc::new(source), config).expect("upstream starts");
+        (us, pv)
+    };
+    let (us, _) = start();
+    let us_addr = us.tcp_addr();
     let upstream_client = Arc::new(
         PvaClient::builder()
             .server_addr(us_addr)
@@ -2643,15 +2656,7 @@ async fn an_upstream_restart_closes_a_put_session_and_a_reopened_one_reaches_it(
     )
     .await;
 
-    let pv = SharedPV::build_mailbox();
-    pv.open(nt_double_desc(), nt_double_value(1.0)).unwrap();
-    let source = SharedSource::new();
-    source.add(PV, pv.clone());
-    let config = PvaServerConfig {
-        tcp_port: us_addr.port(),
-        ..PvaServerConfig::isolated()
-    };
-    let _us = PvaServer::start(Arc::new(source), config).expect("upstream restarts");
+    let (_us, pv) = start();
     edge(true, "the downstream channel never reconnected").await;
 
     let closed = session.put(&nt_double_value(4.0), &changed).await;

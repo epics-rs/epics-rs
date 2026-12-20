@@ -3223,18 +3223,24 @@ impl PvDatabase {
     /// external `link`; `None` when there is no lset to ask. Only a link
     /// naming its scheme has one: a bare CA name is C's `PV_LINK`, which
     /// `dbCaAddLink` takes with no `openLink` (`dbLink.c:128`). The one caller
-    /// of `open_link`, so every link is opened once per init and once per put.
+    /// of `open_link`, and the link's latch takes its one open, so the link
+    /// pass and a late forward's open never both open it; one no lset
+    /// answered is opened by the lset's registration.
     fn open_external_link(
         &self,
         holder: super::LinkHolder<'_>,
         link: &crate::server::record::ParsedLink,
     ) -> Option<super::LinkOpen> {
-        let (scheme, lref) = Self::external_link_ref(link.external()?);
+        let external = link.external()?;
+        let (scheme, lref) = Self::external_link_ref(external);
         if scheme == "ca" {
             return None;
         }
         super::link_put_queue::find_lset(&self.inner, scheme, |lset| {
-            Some(lset.open_link(holder, lref))
+            external
+                .open
+                .claim_lset_open()
+                .then(|| lset.open_link(holder, lref))
         })
     }
 
@@ -6252,31 +6258,48 @@ impl PvDatabase {
     /// is still to come and opens them itself; after `doCloseLinks` none
     /// opens.
     pub(super) fn open_unopened_forwards(&self) {
-        use crate::server::record::ExternalForward;
         if !self.ioc_is_running() {
             return;
         }
         for (_, rec) in self.iterate_records() {
             for (field, link) in forward_links(&rec) {
-                let unopened = matches!(
-                    link.external_forward(),
-                    Some(ExternalForward::Pva(slot)) if !slot.is_bound()
-                );
-                if !unopened {
-                    continue;
-                }
-                let mut inst = rec.write();
-                if !inst.links_opened() {
-                    continue;
-                }
-                let holder =
-                    super::LinkHolder::new(rec.rdes().record_type, rec.name().as_bytes(), field);
-                if let Some(open) = self.open_external_link(holder, &link) {
-                    let unbound = self.bind_opened(&mut inst, field, open);
-                    drop(inst);
-                    drop(unbound);
-                }
+                self.open_unopened_forward(&rec, field, &link);
             }
+        }
+    }
+
+    /// [`Self::open_unopened_forwards`] of `rec`'s forward `field`, read as
+    /// `link` before the hold: opened only if the record still stores it
+    /// once the hold is taken and no opener took its open
+    /// ([`Self::open_external_link`]).
+    fn open_unopened_forward(
+        &self,
+        rec: &super::RecordCell,
+        field: &str,
+        link: &Arc<crate::server::record::ParsedLink>,
+    ) {
+        use crate::server::record::ExternalForward;
+        let unopened = || {
+            matches!(
+                link.external_forward(),
+                Some(ExternalForward::Pva(slot)) if !slot.is_bound()
+            )
+        };
+        if !unopened() {
+            return;
+        }
+        let mut inst = rec.write();
+        let stored = inst
+            .stored_link_shared(field)
+            .is_some_and(|held| Arc::ptr_eq(held, link));
+        if !inst.links_opened() || !stored {
+            return;
+        }
+        let holder = super::LinkHolder::new(rec.rdes().record_type, rec.name().as_bytes(), field);
+        if let Some(open) = self.open_external_link(holder, link) {
+            let unbound = self.bind_opened(&mut inst, field, open);
+            drop(inst);
+            drop(unbound);
         }
     }
 
@@ -9764,6 +9787,32 @@ mod one_link_per_field {
         assert_eq!(missing, 2, "{lines:?}");
     }
 
+    /// A forward link read before the hold and replaced by then is not
+    /// opened: the open is of the link the record stores.
+    #[epics_macros_rs::epics_test]
+    async fn a_late_forward_open_opens_only_the_stored_link() {
+        use crate::server::record::{LinkFieldType, parse_link_field};
+        let lset = Arc::new(Ledger::default());
+        let installed = lset.clone();
+        let (db, _) = IocBuilder::new()
+            .register_link_type("pva", move |db| async move {
+                db.register_link_set("pva", installed).await;
+                Vec::new()
+            })
+            .db_string(
+                r#"record(ai, "R") {field(FLNK, {pva:"A"})}"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let before = lset.calls();
+        let replaced = Arc::new(parse_link_field(br#"{pva:"Z"}"#, LinkFieldType::Fwd));
+        db.open_unopened_forward(&db.get_record("R").unwrap(), "FLNK", &replaced);
+        assert_eq!(lset.calls(), before);
+    }
+
     /// A static set refused for an unexpanded macro leaves the link it would
     /// have replaced, as `dbPutString` refuses it before anything
     /// (`dbStaticLib.c:2579-2585`).
@@ -9851,6 +9900,38 @@ mod one_link_per_field {
             panic!("INPA holds a DB link");
         };
         assert_eq!(link.pvname().as_bytes(), b"B");
+    }
+
+    /// A forward the link pass claimed and has not yet reached its second
+    /// hold for is opened by a late forward open; the pass's open of it then
+    /// opens nothing: the link takes one `openLink`.
+    #[epics_macros_rs::epics_test]
+    async fn a_forward_the_link_pass_claimed_takes_one_open() {
+        let db = PvDatabase::new();
+        db.add_record(
+            "R",
+            Box::new(crate::server::records::ai::AiRecord::new(0.0)),
+        )
+        .await
+        .unwrap();
+        db.put_pv_static("R.FLNK", r#"{pva:"A"}"#).await.unwrap();
+        let lset = Arc::new(Ledger::default());
+        db.register_link_set("pva", lset.clone()).await;
+        let rec = db.get_record("R").unwrap();
+        let link = {
+            let mut inst = rec.write();
+            assert!(inst.claim_link_opens());
+            inst.stored_link_shared("FLNK").cloned().unwrap()
+        };
+        db.open_unopened_forward(&rec, "FLNK", &link);
+        assert_eq!(lset.calls().0.len(), 1);
+        let mut inst = rec.write();
+        let holder = LinkHolder::new("ai", b"R", "FLNK");
+        if let Some(open) = db.open_link(holder, &link) {
+            drop(db.bind_opened(&mut inst, "FLNK", open));
+        }
+        drop(inst);
+        assert_eq!(lset.calls().0.len(), 1);
     }
 
     /// A link the link pass empties is removed, children and all, as

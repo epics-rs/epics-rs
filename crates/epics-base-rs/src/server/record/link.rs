@@ -955,6 +955,8 @@ impl LinkCell {
     /// `dbRemoveLink` ran, or `openLink` left it with no lset: C's
     /// `plink->lset == NULL`.
     const REMOVED: u8 = 2;
+    /// Its lset's `openLink` ran (`dbLinkOpen`, `dbLink.c:192-198`).
+    const LSET_OPENED: u8 = 4;
 }
 
 impl OpenLatch {
@@ -997,6 +999,23 @@ impl OpenLatch {
                 |s| {
                     (s & (LinkCell::OPENED | LinkCell::REMOVED) == 0)
                         .then_some(s | LinkCell::OPENED)
+                },
+            )
+            .is_ok()
+    }
+
+    /// Takes the one `openLink` this link gets, whichever of its openers
+    /// reaches it first under its holder's hold; `false` once it is taken or
+    /// the link removed.
+    pub(crate) fn claim_lset_open(&self) -> bool {
+        self.0
+            .state
+            .try_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |s| {
+                    (s & (LinkCell::LSET_OPENED | LinkCell::REMOVED) == 0)
+                        .then_some(s | LinkCell::LSET_OPENED)
                 },
             )
             .is_ok()

@@ -48,8 +48,9 @@ async fn c_repeaters_liveness_probe_collides_with_a_live_client() {
     else {
         return;
     };
-    let repeater =
-        named_port::bind_udp_beside(Ipv4Addr::LOCALHOST, repeater).expect("bind repeater");
+    // C caRepeater's plain INADDR_ANY bind (repeater.cpp:115-117), which the
+    // client's own wildcard bind then finds taken, so it starts no repeater.
+    let repeater = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, repeater)).expect("bind repeater");
     repeater
         .set_nonblocking(true)
         .expect("nonblocking repeater");

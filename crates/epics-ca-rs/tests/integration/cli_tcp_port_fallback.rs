@@ -27,7 +27,6 @@
 #![cfg(tokio_backend)]
 
 use std::io::{BufRead, BufReader};
-use std::net::TcpListener;
 use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
@@ -55,10 +54,9 @@ fn stderr_lines(stderr: std::process::ChildStderr) -> Receiver<String> {
 #[test]
 fn a_taken_tcp_port_makes_the_server_print_cs_five_warning_lines() {
     // TAKE the port by binding it — the listener is held for the whole test, so
-    // the IOC's TCP bind on it cannot succeed. Nothing here probes a port and
-    // hands the number on.
-    let held = TcpListener::bind("127.0.0.1:0").expect("take a TCP port");
-    let port = held.local_addr().expect("bound addr").port();
+    // the IOC's TCP bind on it cannot succeed.
+    let held = named_port::HeldPort::listening_tcp();
+    let port = held.port;
 
     let mut ioc = Reaped(
         own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
@@ -82,9 +80,9 @@ fn a_taken_tcp_port_makes_the_server_print_cs_five_warning_lines() {
     // Read until the block under test is complete — NOT until some later
     // startup milestone. The five lines are written by `bind_tcp_listeners`,
     // and the UDP responders bind after it on the same configured port number:
-    // `--port` sets both. That port was reserved here for TCP only, so on a
-    // loaded host another process can hold the same number on UDP, and
-    // softioc-rs then exits with `AddrInUse` — *after* printing all five lines.
+    // `--port` sets both. A program that binds the leased number by name on
+    // UDP makes softioc-rs exit with `AddrInUse` — *after* printing all five
+    // lines.
     // EOF *before* the block is still a failure: the block is printed during
     // the TCP bind, so nothing that happens later can suppress it.
     let mut block: Vec<String> = Vec::new();
@@ -136,8 +134,6 @@ fn a_taken_tcp_port_makes_the_server_print_cs_five_warning_lines() {
         block[4],
         "cas WARNING: reachable with UDP unicast (a host's IP in EPICS_CA_ADDR_LIST)"
     );
-
-    drop(held);
 }
 
 /// The other half of C's block: an IOC that DID get the port it asked for says

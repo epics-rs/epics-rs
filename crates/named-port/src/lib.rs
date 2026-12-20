@@ -216,8 +216,8 @@ fn probe_bind(ty: Type, port: u16) -> io::Result<()> {
 
 /// Where every process of this user keeps its leases, one file a number.
 ///
-/// Per user, as the temp dir already is on macOS and Windows: a directory
-/// another user made refuses this one's files.
+/// Per user, as the temp dir already is on macOS and Windows: on unix the
+/// draw makes it 0700, so one another user made refuses this one's files.
 fn lease_dir() -> PathBuf {
     #[cfg(unix)]
     // SAFETY: getuid cannot fail.
@@ -421,7 +421,25 @@ impl HeldPort {
     fn draw(width: u16, hold: impl Fn(u16) -> io::Result<Vec<Socket>>) -> Self {
         assert_autobind_range_clear();
         let dir = lease_dir();
-        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("create {}: {e}", dir.display()));
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+            .create(&dir)
+            .unwrap_or_else(|e| panic!("create {}: {e}", dir.display()));
+        // One an earlier draw made under another umask is narrowed too.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::symlink_metadata(&dir)
+                .unwrap_or_else(|e| panic!("stat {}: {e}", dir.display()));
+            assert!(meta.is_dir(), "{} is not a directory", dir.display());
+            if meta.permissions().mode() & 0o077 != 0 {
+                std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700))
+                    .unwrap_or_else(|e| panic!("chmod 0700 {}: {e}", dir.display()));
+            }
+        }
         let starts = DRAWN.end() - DRAWN.start() + 2 - width;
         let first = (random() % u64::from(starts)) as u16;
         let order = (0..starts).map(|i| DRAWN.start() + (first + i) % starts);
@@ -783,12 +801,12 @@ mod tests {
         }
         // SAFETY: geteuid cannot fail.
         if unsafe { libc::geteuid() } == 0 {
-            return; // root writes a 0555 directory; nothing to check there.
+            return; // root writes a 0500 directory; nothing to check there.
         }
         let base = std::env::temp_dir().join(format!("named-port-unusable-{}", std::process::id()));
         let dir = base.join(lease_dir().file_name().unwrap());
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o500)).unwrap();
         // SAFETY: the child runs this test alone, and nothing else reads TMPDIR.
         unsafe { own_process::set_in_own_process("TMPDIR", &base) };
         let caught = epics_libcom_rs::runtime::background::facility::contain(HeldPort::tcp);
@@ -796,6 +814,29 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
         let text = *caught.err().unwrap().downcast::<String>().unwrap();
         assert!(text.contains(&dir.display().to_string()), "{text}");
+    }
+
+    /// The lease directory a draw makes, or finds looser, is this user's
+    /// alone, whatever the umask lets a plain one be.
+    #[cfg(unix)]
+    #[test]
+    fn a_draw_makes_the_lease_dir_this_users_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("named-port-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        // SAFETY: the child runs this test alone, and nothing else reads TMPDIR.
+        unsafe { own_process::set_in_own_process("TMPDIR", &base) };
+        let mode = || std::fs::metadata(lease_dir()).unwrap().permissions().mode() & 0o777;
+        drop(HeldPort::tcp());
+        let made = mode();
+        std::fs::set_permissions(lease_dir(), PermissionsExt::from_mode(0o775)).unwrap();
+        drop(HeldPort::tcp());
+        let found = mode();
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!((made, found), (0o700, 0o700), "{made:o} {found:o}");
     }
 
     /// A lease's file is no older than its draw, whatever age it had.

@@ -94,8 +94,10 @@ pub(super) fn on_pvxs(commands: &[Command]) -> (Vec<u8>, SocketAddr, String) {
         let addr = SocketAddr::from(([127, 0, 0, 1], tcp.port));
         (cmd, (addr, [tcp, search, ca]))
     };
-    let (_ioc, (addr, _ports)) = start_pvxs(&logs, build, |(addr, _), text| ioc_ready(addr, text))
-        .unwrap_or_else(|e| panic!("{e}"));
+    let (mut ioc, (addr, ports)) =
+        start_pvxs(&logs, build, |(addr, _), text| ioc_ready(addr, text))
+            .unwrap_or_else(|e| panic!("{e}"));
+    ioc.ports.extend(ports);
     let (replies, me) = replies_to_inits(addr, commands);
     let line = ignore_line(me, Command::Array);
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));

@@ -326,7 +326,7 @@ async fn tls_listener_on_every_interface_uses_tls_port() {
     // A leased number a program binds by name first fails the start or moves
     // the listener, so the pair is retried with fresh numbers.
     let mut tries = 0;
-    let (server, report, _leases) = loop {
+    let (_leases, server, report) = loop {
         tries += 1;
         let leases = [named_port::HeldPort::tcp(), named_port::HeldPort::tcp()];
         let [tcp, tls] = leases.each_ref().map(|held| held.port);
@@ -345,7 +345,7 @@ async fn tls_listener_on_every_interface_uses_tls_port() {
             Ok(server) => {
                 let report = server.report();
                 if tcp != tls && (report.tcp_port, report.tls_port) == (tcp, tls) {
-                    break (server, report, leases);
+                    break (leases, server, report);
                 }
                 server.stop();
                 format!("tcp {} tls {}", report.tcp_port, report.tls_port)

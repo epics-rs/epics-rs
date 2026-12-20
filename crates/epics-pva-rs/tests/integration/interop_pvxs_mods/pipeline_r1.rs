@@ -77,7 +77,7 @@ async fn interop_r1_pipeline_option_visible_to_pvxs_server() {
         (cmd, (server_addr, [port, ca]))
     };
     let ready = |(addr, _): &_, text: &str| super::interop_helpers::ioc_ready(addr, text);
-    let (_ioc, (server_addr, _ports)) =
+    let (mut ioc, (server_addr, ports)) =
         match super::interop_helpers::start_pvxs(&logs, build, ready) {
             Ok(up) => up,
             Err(text) => panic!(
@@ -85,6 +85,7 @@ async fn interop_r1_pipeline_option_visible_to_pvxs_server() {
              never comes up is a broken reference, not a missing one.\n{text}"
             ),
         };
+    ioc.ports.extend(ports);
 
     // Build a Rust client pinned to the IOC and ask for pipeline.
     let client = epics_pva_rs::client_native::PvaClient::builder()

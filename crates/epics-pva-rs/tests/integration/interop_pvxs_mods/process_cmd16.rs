@@ -153,8 +153,10 @@ fn pvxs_ignores_a_process_request() {
         let addr = SocketAddr::from(([127, 0, 0, 1], tcp.port));
         (cmd, (addr, [tcp, search, ca]))
     };
-    let (_ioc, (addr, _ports)) = start_pvxs(&logs, build, |(addr, _), text| ioc_ready(addr, text))
-        .unwrap_or_else(|e| panic!("{e}"));
+    let (mut ioc, (addr, ports)) =
+        start_pvxs(&logs, build, |(addr, _), text| ioc_ready(addr, text))
+            .unwrap_or_else(|e| panic!("{e}"));
+    ioc.ports.extend(ports);
     let (replies, me) = replies_to_cmd16(addr);
     assert_eq!(replies, Vec::<u8>::new());
     let lines = ignore_lines(me);

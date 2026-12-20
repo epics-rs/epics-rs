@@ -231,13 +231,15 @@ async fn interop_beacon_b_rust_client_receives_pvxs_beacons() {
     let mut rx = client.discover().await.expect("client.discover()");
 
     let ready = |(addr, _): &_, text: &str| super::interop_helpers::ioc_ready(addr, text);
-    let (ioc, (tcp_addr, _ports)) = match super::interop_helpers::start_pvxs(&logs, build, ready) {
+    let (mut ioc, (tcp_addr, ports)) = match super::interop_helpers::start_pvxs(&logs, build, ready)
+    {
         Ok(started) => started,
         Err(text) => panic!(
             "softIocPVX did not come up. A spawned IOC that never comes up \
                  is a broken reference, not a missing one.\n{text}"
         ),
     };
+    ioc.ports.extend(ports);
     let pva_port = tcp_addr.port();
 
     // Up to 4 s for pvxs's beacon, which carries its TCP server endpoint. An

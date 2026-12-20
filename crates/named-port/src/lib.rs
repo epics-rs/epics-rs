@@ -227,10 +227,20 @@ fn lease_dir() -> PathBuf {
     std::env::temp_dir().join(name)
 }
 
-/// The lease on `port`: an exclusive lock on its file, which no other open
-/// of the file, in this process or another, takes until this one closes.
-/// `None` while another holds it.
-fn try_lease(port: u16) -> Option<File> {
+/// An exclusive lock on a number's file, released when it drops.
+struct Lease(File);
+
+impl Drop for Lease {
+    /// Before the close: Windows frees a closed handle's lock only "depending
+    /// upon available system resources" (`LockFileEx`).
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// The lease on `port`, which no other open of the file, in this process or
+/// another, takes until it drops. `None` while another holds it.
+fn try_lease(port: u16) -> Option<Lease> {
     let path = lease_dir().join(port.to_string());
     let file = match OpenOptions::new()
         .create(true)
@@ -244,7 +254,7 @@ fn try_lease(port: u16) -> Option<File> {
     match file.try_lock() {
         // An age-based temp cleaner must not delete a held lease's file.
         Ok(()) => match file.set_modified(std::time::SystemTime::now()) {
-            Ok(()) => Some(file),
+            Ok(()) => Some(Lease(file)),
             Err(e) => panic!("touch {}: {e}", path.display()),
         },
         Err(TryLockError::WouldBlock) => None,
@@ -289,7 +299,7 @@ fn overlaps_drawn(lo: u16, hi: u16) -> bool {
 /// options; the constructors that say so also bind refusal holds on it.
 pub struct HeldPort {
     _holds: Vec<Socket>,
-    _leases: Vec<File>,
+    _leases: Vec<Lease>,
     pub port: u16,
 }
 
@@ -806,6 +816,18 @@ mod tests {
         let _lease = try_lease(port).expect("the number just released");
         let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
         assert!(modified >= drawn, "{path:?} still dated {modified:?}");
+    }
+
+    /// A dropped lease frees its number at once, whether or not its handle
+    /// is closed yet: a duplicate that outlives it keeps no lock.
+    #[test]
+    fn a_dropped_lease_frees_its_number_before_its_handle_closes() {
+        let held = HeldPort::tcp();
+        let port = held.port;
+        let open = held._leases[0].0.try_clone().unwrap();
+        drop(held);
+        assert!(try_lease(port).is_some(), "{port} still leased");
+        drop(open);
     }
 
     /// A listening hold is up when the draw returns: a connect reaches it

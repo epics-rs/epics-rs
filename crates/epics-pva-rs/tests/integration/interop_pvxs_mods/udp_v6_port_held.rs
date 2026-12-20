@@ -97,20 +97,22 @@ async fn a_search_port_held_on_v6_only_refuses_the_v6_start_as_softiocpvx() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("t.db");
     std::fs::write(&db, "record(ai, \"X\") {}\n").expect("write db");
-    // The number is the kernel's v6 pick, so another process may hold it on
-    // v4; the v4-only start says so, and a fresh pick is taken.
-    let mut picks = (0..4).map(|_| {
-        let holder = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).unwrap();
-        holder.set_only_v6(true).unwrap();
-        let any = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
-        holder.bind(&any.into()).expect("hold a v6 number");
-        let port = holder.local_addr().unwrap().as_socket().unwrap().port();
-        let v4 = soft_ioc_pvx(&ioc, &db, port, "0.0.0.0");
-        (holder, port, v4)
-    });
-    let (_holder, port, v4) = picks
-        .find(|(_, _, v4)| !v4.contains("Address already in use"))
-        .expect("no v6 pick was free on v4 in 4 tries");
+    // Leased, and held on v6 only for the whole test. Another user's draw
+    // probes v4, which that hold does not cover, so a v4 start refused on the
+    // number is a fresh draw.
+    let (lease, (_holder, v4)) =
+        named_port::on_a_named_port_from(named_port::HeldPort::udp, |port| {
+            let holder = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).expect("UDP6");
+            holder.set_only_v6(true).expect("IPV6_V6ONLY");
+            let any = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
+            holder
+                .bind(&any.into())
+                .map_err(|e| assert!(epics_base_rs::net::port_held(&e), "hold [::]:{port}: {e}"))
+                .ok()?;
+            let v4 = soft_ioc_pvx(&ioc, &db, port, "0.0.0.0");
+            (!v4.contains("Address already in use")).then_some((holder, v4))
+        });
+    let port = lease.port;
     assert!(
         v4.contains(&format!("EPICS_PVAS_BROADCAST_PORT={port}")),
         "softIocPVX on 0.0.0.0 did not start on {port}:\n{v4}"

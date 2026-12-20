@@ -482,8 +482,18 @@ mod tests {
     /// start on the first try, as in pvxs.
     #[test]
     fn a_requested_number_held_on_a_later_interface_fails_the_start() {
-        let held = TcpListener::bind("127.0.0.2:0").unwrap();
-        let port = held.local_addr().unwrap().port();
+        // Leased, so 127.0.0.1 is free on it, and held on 127.0.0.2.
+        let (lease, _held) = named_port::on_a_named_port_from(named_port::HeldPort::tcp, |port| {
+            TcpListener::bind(("127.0.0.2", port))
+                .map_err(|e| {
+                    assert!(
+                        epics_base_rs::net::port_held(&e),
+                        "hold 127.0.0.2:{port}: {e}"
+                    )
+                })
+                .ok()
+        });
+        let port = lease.port;
         let list = [format!("127.0.0.1:{port}"), format!("127.0.0.2:{port}")];
         let (r, tried) = bind_counting(&[&list[0], &list[1]], port, |_, _| {});
         assert_eq!(io_kind(r), io::ErrorKind::AddrInUse);

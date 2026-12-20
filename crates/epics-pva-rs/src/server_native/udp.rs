@@ -704,9 +704,18 @@ mod tests {
     #[tokio::test]
     async fn a_failed_origin_tag_bind_fails_the_start() {
         use crate::server_native::{PvaServer, SharedSource};
-        let holder = std::net::UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).unwrap();
+        // Leased, so the 127.0.0.1:P search bind is free, and held on .2.
+        let lo2 = Ipv4Addr::new(127, 0, 0, 2);
+        let (lease, _holder) =
+            named_port::on_a_named_port_from(named_port::HeldPort::udp, |port| {
+                std::net::UdpSocket::bind((lo2, port))
+                    .map_err(|e| {
+                        assert!(epics_base_rs::net::port_held(&e), "hold {lo2}:{port}: {e}")
+                    })
+                    .ok()
+            });
         let config = crate::server_native::PvaServerConfig {
-            udp_port: holder.local_addr().unwrap().port(),
+            udp_port: lease.port,
             ..lo_mcast_server()
         };
         let err = PvaServer::start(Arc::new(SharedSource::new()), config).err();

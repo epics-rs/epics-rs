@@ -136,10 +136,8 @@ fn hold_udp() -> ((), named_port::HeldPort) {
     ((), named_port::HeldPort::closed_udp())
 }
 
-fn hold_tcp() -> (std::net::TcpListener, named_port::HeldPort) {
-    let lease = named_port::HeldPort::tcp();
-    let held = std::net::TcpListener::bind(("127.0.0.1", lease.port)).expect("hold a TCP port");
-    (held, lease)
+fn hold_tcp() -> ((), named_port::HeldPort) {
+    ((), named_port::HeldPort::listening_tcp())
 }
 
 /// The retry path end to end on `bin`: whichever socket `hold` takes, the IOC

@@ -336,6 +336,14 @@ impl HeldPort {
         Self::draw(2, |_| Ok(Vec::new()))
     }
 
+    /// A TCP number a listener on 127.0.0.1 holds from the draw on, which
+    /// refuses a subject's bind there.
+    pub fn listening_tcp() -> Self {
+        Self::draw(1, |port| {
+            Ok(vec![TcpListener::bind((Ipv4Addr::LOCALHOST, port))?.into()])
+        })
+    }
+
     /// A TCP number nothing answers on: a connect is refused, and no plain
     /// bind takes it (unix: the hold sets no reuse option; Windows:
     /// `SO_EXCLUSIVEADDRUSE`, which refuses every other bind). Darwin and
@@ -798,6 +806,16 @@ mod tests {
         let _lease = try_lease(port).expect("the number just released");
         let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
         assert!(modified >= drawn, "{path:?} still dated {modified:?}");
+    }
+
+    /// A listening hold is up when the draw returns: a connect reaches it
+    /// and a subject's bind is refused.
+    #[test]
+    fn a_listening_hold_refuses_the_subjects_bind() {
+        let held = HeldPort::listening_tcp();
+        std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, held.port)).unwrap();
+        let bind = TcpListener::bind((Ipv4Addr::LOCALHOST, held.port)).unwrap_err();
+        assert!(port_held(&bind), "{bind}");
     }
 
     /// The winner's lease is the caller's once the search returns, and a

@@ -14,7 +14,6 @@
 #![cfg(all(unix, tokio_backend))]
 
 use std::io::Write;
-use std::net::TcpListener;
 use std::process::Stdio;
 
 use named_port::verdict as softioc_verdict;
@@ -134,11 +133,7 @@ fn boot_past_a_held_port<H>(
 
 #[test]
 fn a_held_tcp_port_is_retried_on_a_new_one() {
-    let (tried, stderr) = boot_past_a_held_port(|| {
-        let lease = named_port::HeldPort::tcp();
-        let held = TcpListener::bind(("127.0.0.1", lease.port)).expect("hold a TCP port");
-        (held, lease)
-    });
+    let (tried, stderr) = boot_past_a_held_port(|| ((), named_port::HeldPort::listening_tcp()));
     // Another process on the box may take a later candidate too.
     assert!(
         tried.len() >= 2,

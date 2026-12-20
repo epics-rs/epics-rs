@@ -58,7 +58,6 @@ fn entry_point_refuses_a_build_with_no_runtime_to_run_on() {
 mod exec_model {
     use named_port::verdict::rs_ioc_port_was_taken;
     use std::io::Read as _;
-    use std::net::TcpListener;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -671,9 +670,8 @@ mod exec_model {
     #[test]
     fn a_candidate_whose_tcp_port_is_held_is_retried() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let lease = named_port::HeldPort::tcp();
+        let lease = named_port::HeldPort::listening_tcp();
         let held = lease.port;
-        let thief = TcpListener::bind(("127.0.0.1", held)).expect("hold the leased TCP port");
         let mut first = Some(lease);
         let booted = boot_one_record_from(
             || {
@@ -683,7 +681,6 @@ mod exec_model {
             },
             dir.path(),
         );
-        drop(thief);
         assert_ne!(booted.port, held, "booted on the held candidate");
         let console = booted.console();
         assert_eq!(

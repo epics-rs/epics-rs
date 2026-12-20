@@ -102,12 +102,16 @@ impl StampMode {
 
 /// [`CommonFields`]' strings. A link field's text is served and re-parsed
 /// on a put; the cycle reads the parse cached on the instance, never these.
+/// The five link texts are read-only outside this crate, which writes each
+/// with its parse, by the link's set. A whole `CommonText` assigned over a
+/// record's (it is `Clone` and `Default`) brings its texts without their
+/// links: the record keeps the links it had.
 #[derive(Clone, Debug, Default)]
 pub struct CommonText {
-    pub flnk: PvString,
-    pub inp: PvString,
-    pub out: PvString,
-    pub tsel: PvString,
+    pub(super) flnk: PvString,
+    pub(super) inp: PvString,
+    pub(super) out: PvString,
+    pub(super) tsel: PvString,
     /// Access security group — C `dbCommon.ASG`, a `DBF_STRING` with NO
     /// `initial()` in `dbCommon.dbd`, so a record that does not name a group
     /// holds the EMPTY string and `caget -t REC.ASG` on any C IOC prints an
@@ -127,7 +131,29 @@ pub struct CommonText {
     /// numeric subscript. A numeric string ("5") still works for
     /// backward compatibility. Empty means "no event".
     pub evnt: PvString,
-    pub sdis: PvString,
+    pub(super) sdis: PvString,
+}
+
+impl CommonText {
+    pub fn flnk(&self) -> &PvString {
+        &self.flnk
+    }
+
+    pub fn inp(&self) -> &PvString {
+        &self.inp
+    }
+
+    pub fn out(&self) -> &PvString {
+        &self.out
+    }
+
+    pub fn tsel(&self) -> &PvString {
+        &self.tsel
+    }
+
+    pub fn sdis(&self) -> &PvString {
+        &self.sdis
+    }
 }
 
 /// Common fields shared by all records.

@@ -1818,37 +1818,45 @@ mod tests {
     fn cp_holder() -> (Arc<LinkConnState>, Arc<FlagLset>, PvDatabase) {
         use epics_base_rs::server::records::ai::AiRecord;
         let db_slot = Arc::new(RwLock::new(None));
-        let inp = Arc::new(epics_base_rs::server::record::parse_link_v2("UP:PV CP"));
-        let ext = inp.external().unwrap();
-        let state = Arc::new(LinkConnState::new(
-            db_slot.clone(),
-            LinkRef::new(ext.name, ext.open),
-        ));
-        let lset = Arc::new(FlagLset {
-            state: state.clone(),
-            reads: AtomicU64::new(0),
-            request_on_read: AtomicBool::new(false),
-        });
-        let db = block(async {
+        let (state, lset, db) = block(async {
             let db = PvDatabase::new();
-            db.register_link_set("ca", lset.clone()).await;
             db.add_record("HOLDER", Box::new(AiRecord::new(0.0)))
                 .await
                 .unwrap();
-            {
-                let rec = db.get_record("HOLDER").unwrap();
-                let mut inst = rec.write();
-                inst.common.text.inp = "UP:PV CP".into();
-                inst.install_link_cache("INP", inp).expect("a common link");
-            }
+            db.put_pv_static("HOLDER.INP", "UP:PV CP").await.unwrap();
+            let inp = held(&db, "HOLDER", "INP");
+            let ext = inp.external().unwrap();
+            let state = Arc::new(LinkConnState::new(
+                db_slot.clone(),
+                LinkRef::new(ext.name, ext.open),
+            ));
+            let lset = Arc::new(FlagLset {
+                state: state.clone(),
+                reads: AtomicU64::new(0),
+                request_on_read: AtomicBool::new(false),
+            });
+            db.register_link_set("ca", lset.clone()).await;
             db.initialize_link_locality().await;
             db.setup_cp_links().await;
             // C `dbCaRun`: the processor services nothing before it.
             db.process_cp_links_on_connect().await;
-            db
+            (state, lset, db)
         });
         *db_slot.write() = Some(db.clone());
         (state, lset, db)
+    }
+
+    /// The link `record`'s `field` holds.
+    fn held(
+        db: &PvDatabase,
+        record: &str,
+        field: &str,
+    ) -> Arc<epics_base_rs::server::record::ParsedLink> {
+        db.record_held_links(record)
+            .into_iter()
+            .find(|(f, _)| f == field)
+            .expect("a held link")
+            .1
     }
 
     /// `worker` polled until it waits for the next request.
@@ -1927,14 +1935,8 @@ mod tests {
         db.add_record("H", Box::new(AiRecord::new(0.0)))
             .await
             .unwrap();
-        let inp = Arc::new(epics_base_rs::server::record::parse_link_v2("UP:PV CP"));
-        {
-            let rec = db.get_record("H").unwrap();
-            let mut inst = rec.write();
-            inst.common.text.inp = "UP:PV CP".into();
-            inst.install_link_cache("INP", inp.clone())
-                .expect("a common link");
-        }
+        db.put_pv_static("H.INP", "UP:PV CP").await.unwrap();
+        let inp = held(&db, "H", "INP");
         db.put_record_field_from_ca_no_notify("H", "INP", EpicsValue::String("0".into()))
             .await
             .unwrap();
@@ -1966,7 +1968,7 @@ mod tests {
     async fn a_pass_that_found_no_edge_is_owed_to_the_join() {
         let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
             .db_string(
-                r#"record(ai, "H") { field(FLNK, "CNT") }
+                r#"record(ai, "H") { field(INP, "UP:PV CP") field(FLNK, "CNT") }
                    record(calc, "CNT") { field(CALC, "VAL+1") }"#,
                 &HashMap::new(),
             )
@@ -1974,14 +1976,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let inp = Arc::new(epics_base_rs::server::record::parse_link_v2("UP:PV CP"));
-        {
-            let rec = db.get_record("H").unwrap();
-            let mut inst = rec.write();
-            inst.common.text.inp = "UP:PV CP".into();
-            inst.install_link_cache("INP", inp.clone())
-                .expect("a common link");
-        }
+        let inp = held(&db, "H", "INP");
         let ext = inp.external().unwrap();
         let link = LinkRef::new(ext.name, ext.open);
         let resolver = CaLinkResolver::new(task::Reactor::current().expect("test runtime"));

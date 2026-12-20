@@ -2023,16 +2023,9 @@ pub(crate) async fn install_link_sets(db: &Arc<PvDatabase>, installers: Vec<Link
 /// The link half of C `initDatabase` for both IOC build paths, after the
 /// records have initialised and before the `iocInit` barrier.
 pub(crate) async fn init_links(db: &PvDatabase) {
-    // C `dbInitLink`'s locality decision, committed once for the whole
-    // database now that every record has loaded: a `Db` link naming a
-    // record this IOC does not have becomes a `Ca` link
-    // (`dbLink.c:118-128` falling through `dbDbInitLink`'s
-    // `S_db_notFound`, `dbDbLink.c:94-96`). Runs BEFORE `setup_cp_links`
-    // for C's reason — `initPVLinks` initialises links before anything
-    // consumes them — and it is a one-shot: C guards re-entry with
-    // `DBLINK_FLAG_INITIALIZED` (`dbLink.c:96-100`), so a record added
-    // later at runtime does not un-convert a link already made external.
-    db.initialize_link_locality().await;
+    // Every stored link has had its `dbInitLink` in the record init pass
+    // (`PvDatabase::open_record_links`), so a `Db` link naming a record
+    // this IOC does not have is the `Ca` link these consume.
     db.setup_cp_links().await;
     // Open the rest of the external links at init, as C does. Every
     // non-local `PV_LINK` reaches `dbCaAddLink` from `dbInitLink`
@@ -3268,8 +3261,8 @@ pub(crate) fn attach_device_support(
     // A device address is text to its support; a name's bytes reach no
     // dset through this context.
     let (inp, out) = (
-        instance.common.text.inp.as_str_lossy(),
-        instance.common.text.out.as_str_lossy(),
+        instance.common.text.inp().as_str_lossy(),
+        instance.common.text.out().as_str_lossy(),
     );
     let ctx = DeviceSupportContext {
         record_type: instance.record.record_type(),

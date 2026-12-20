@@ -131,7 +131,7 @@ impl StreamRecordType for Mbbi {
         // more; 0 is the fully shifted-out mask, as MbbiRecord's RVAL shift.
         m.mask = m.mask.checked_shl(m.shft as u32).unwrap_or(0);
         StreamInitArgs {
-            link: common.text.inp.to_string(),
+            link: common.text.inp().to_string(),
             read_data: Some(read_data),
             write_data: Some(write_data),
             map_error: true,

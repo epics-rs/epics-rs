@@ -55,9 +55,11 @@ pub struct IocBuilder {
     as_substitutions: Option<Vec<u8>>,
 }
 
-/// Whether the build runs the link passes of C `initDatabase`.
+/// Whether the build stages its external links' connects, the CA half of
+/// C `initDatabase`'s link pass. Every build opens each record's links
+/// between its `init_record` passes, as C's `doResolveLinks` does.
 enum LinkInit {
-    /// An in-process fixture: links are left as loaded, for the caller.
+    /// An in-process fixture: the connects are left to the caller.
     Caller,
     /// An IOC process: the build runs them, as `IocApplication`'s does.
     Build,
@@ -358,9 +360,12 @@ impl IocBuilder {
     /// caller can start the autosave loop).
     ///
     /// The database has no IOC lifecycle: `iocState` is not touched and
-    /// nothing of `iocBuild` is said, and its links are left as loaded for
-    /// the caller to open. An IOC process builds with [`Self::build_ioc`]
-    /// instead; a server over this database, with [`Self::build_served`].
+    /// nothing of `iocBuild` is said. Its links are opened between the
+    /// `init_record` passes, as iocInit opens them, so a link set must be
+    /// registered through [`Self::register_link_type`] to serve one; their
+    /// CA connects are left to the caller. An IOC process builds with
+    /// [`Self::build_ioc`] instead; a server over this database, with
+    /// [`Self::build_served`].
     pub async fn build(
         self,
     ) -> CaResult<(
@@ -587,8 +592,8 @@ impl IocBuilder {
                 })
             }));
         }
-        // `build` leaves the links to its caller. Link status is FINAL when
-        // `build` returns, as it is when C's `iocInit` returns.
+        // `build` leaves the CA connects to its caller. Link status is FINAL
+        // when `build` returns, as it is when C's `iocInit` returns.
         crate::server::ioc_app::ioc_build(
             &mut begun,
             &db,

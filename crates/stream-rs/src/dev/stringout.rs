@@ -113,7 +113,7 @@ struct Stringout;
 impl StreamRecordType for Stringout {
     fn init_record(&self, _record: &mut dyn Record, common: &mut CommonFields) -> StreamInitArgs {
         StreamInitArgs {
-            link: common.text.out.to_string(),
+            link: common.text.out().to_string(),
             read_data: Some(read_data),
             write_data: Some(write_data),
             map_error: true,

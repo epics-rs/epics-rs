@@ -269,7 +269,7 @@ impl StreamRecordType for Aai {
         let aai = aai(record);
         aai.val = aai.ftvl().zeroed(aai.nelm.max(0) as usize);
         StreamInitArgs {
-            link: common.text.inp.to_string(),
+            link: common.text.inp().to_string(),
             read_data: Some(read_data),
             write_data: Some(write_data),
             map_error: true,

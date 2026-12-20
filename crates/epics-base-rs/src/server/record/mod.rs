@@ -83,8 +83,8 @@ pub use record_instance::{
     ambient_write_origin_scope,
 };
 pub(crate) use record_instance::{
-    CycleLink, PreparedCommonLink, PreparedLink, PreparedLinks, SimLink, ambient_write_origin,
-    input_dset_skips_convert, value_as_dbr_string,
+    CycleLink, PreparedCommonLink, PreparedLink, PreparedLinks, RemovedLink, SimLink,
+    ambient_write_origin, input_dset_skips_convert, value_as_dbr_string,
 };
 pub use record_trait::{
     AfterGate, AnalogAlarmInput, ArrayMonitorPost, Asl, Base, CommonFieldPutResult,

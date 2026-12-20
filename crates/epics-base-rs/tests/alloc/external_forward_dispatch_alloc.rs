@@ -41,17 +41,19 @@ impl LinkForward for Forward {
 }
 
 async fn ioc(db: &str) -> (Arc<PvDatabase>, Arc<AtomicUsize>) {
+    let forwards = Arc::new(AtomicUsize::new(0));
+    let lset = Arc::new(Forwards(forwards.clone()));
     let db = IocBuilder::new()
-        .register_link_type("pva", |_db| async { Vec::new() })
+        .register_link_type("pva", move |db| async move {
+            db.register_link_set("pva", lset).await;
+            Vec::new()
+        })
         .db_string(db, &HashMap::new())
         .unwrap()
         .build()
         .await
         .unwrap()
         .0;
-    let forwards = Arc::new(AtomicUsize::new(0));
-    db.register_link_set("pva", Arc::new(Forwards(forwards.clone())))
-        .await;
     db.ioc_init().await;
     (db, forwards)
 }

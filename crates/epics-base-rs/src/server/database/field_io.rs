@@ -322,7 +322,7 @@ fn refuse_link_field(
 /// `dtyp` is the record's `DTYP` text, empty when the `.db` never spelled it;
 /// `field` must already be upper-cased. `links` is the database's `linkList`,
 /// which `dbParseLink` asks before `dbCanSetLink` runs.
-fn check_link_put(
+pub(super) fn check_link_put(
     links: &crate::server::record::LinkList,
     record_type: &str,
     dtyp: &str,
@@ -784,32 +784,44 @@ fn hold_for_link<'r>(
 /// C `dbPutFieldLink`'s gates on a link-field put, in its order, run once
 /// under the hold before `special(_, false)` and the store: for a device link
 /// the `dsxt` refusal ([`RecordInstance::gate_device_link_put`]), for another
-/// link `dbLinkIsDefined` ([`RecordInstance::link_put_slot`]), then
-/// `dbPutSpecial(paddr, 0)`'s SPC_NOMOD, which finds the link already
-/// removed (`dbAccess.c:1149`, `:1168-1176`).
+/// link `dbLinkIsDefined` ([`RecordInstance::link_put_slot`]); then the old
+/// link's `dbRemoveLink` ([`PvDatabase::remove_link`]), whatever the text,
+/// and `dbPutSpecial(paddr, 0)`'s SPC_NOMOD, which leaves it removed
+/// (`dbAccess.c:1149`, `:1168-1176`). What the removal took off the record
+/// comes back on every exit, for the caller to drop after the hold.
 fn gate_link(
+    db: &PvDatabase,
     instance: &mut RecordInstance,
     field: &str,
+    link_put: bool,
     link: &mut Option<PreparedCommonLink>,
     at: &crate::server::record::record_instance::PutAddr,
     tail: &mut PutTail,
-) -> CaResult<()> {
+) -> (crate::server::record::RemovedLink, CaResult<()>) {
+    let mut removed = crate::server::record::RemovedLink::default();
     if let Some(link) = link.as_mut().filter(|l| instance.is_device_link(l.field())) {
-        instance.gate_device_link_put(link)?;
+        if let Err(e) = instance.gate_device_link_put(link) {
+            return (removed, Err(e));
+        }
+        removed = db.remove_link(instance, field);
         let refused = check_no_mod_in_db_put(instance, link.field(), at, tail);
         if refused.is_err() {
             instance.detach_device_link(link);
         }
-        return refused;
+        return (removed, refused);
     }
-    let Some(slot) = instance.link_put_slot(field)? else {
-        return Ok(());
+    let slot = match instance.link_put_slot(field) {
+        Ok(slot) => slot,
+        Err(e) => return (removed, Err(e)),
     };
-    let refused = check_no_mod_in_db_put(instance, field, at, tail);
-    if refused.is_err() {
-        instance.remove_link_slot(slot);
+    if link_put {
+        removed = db.remove_link(instance, field);
     }
-    refused
+    let refused = match slot {
+        Some(_) => check_no_mod_in_db_put(instance, field, at, tail),
+        None => Ok(()),
+    };
+    (removed, refused)
 }
 
 /// The scan-list move a device-link put left
@@ -3363,6 +3375,10 @@ impl PvDatabase {
             };
         }
         let mut burst = PostBurst::new();
+        // Declared ahead of the hold, so what the removal and the open take
+        // off the record is dropped after it.
+        let mut removed = crate::server::record::RemovedLink::default();
+        let mut unbound = crate::server::record::RemovedLink::default();
         let mut instance = match &mut via {
             PutVia::DbPut => rec.write_under(held),
             PutVia::DbPutField { common, .. } => hold_for_link(self, rec, common),
@@ -3392,22 +3408,20 @@ impl PvDatabase {
             &via,
             PutVia::DbPutField { link, common, .. } if link.is_some() || common.is_some()
         );
-        let before = link_put
-            .then(|| Self::link_before_put(&instance, field))
-            .flatten();
         // Refused before `dbPutSpecial(paddr, 0)` returns: neither pass runs.
         let pass0 = check_not_noaccess(field, at, &value, tail)
             .and_then(|()| match &mut via {
                 PutVia::DbPut => check_not_link_field(field, at.field().desc, &value, tail)
                     .and_then(|()| check_no_mod_in_db_put(&instance, field, at, tail)),
                 PutVia::DbPutField { common, .. } => {
-                    gate_link(&mut instance, field, common, at, tail)
+                    let gated = gate_link(self, &mut instance, field, link_put, common, at, tail);
+                    removed = gated.0;
+                    gated.1
                 }
             })
             .and_then(|()| instance.special(field, false))
             .and_then(|()| linconv_special(&mut instance, field, false, &mut burst));
         if let Err(e) = pass0 {
-            self.remove_put_link(&instance, field, before);
             set_refused_processes(&mut via, rec, &instance, field);
             let link_scan = take_link_scan(&mut instance, &mut via);
             let (instance, link_scan) = self.settle_link_scan(rec, instance, link_scan);
@@ -3484,9 +3498,8 @@ impl PvDatabase {
         }
         // C's `cvt_dbaddr` answers from the record as each create finds it.
         rec.settle_after_put(&instance, at.settle());
-        self.remove_put_link(&instance, field, before);
         if status.is_ok() && link_put {
-            self.open_put_link(&mut instance, field);
+            unbound = self.open_put_link(&mut instance, field);
         }
         // What `special()` itself commits before any status diverts `dbPut`:
         // histogram SGNL's `add_count` alarm (`histogramRecord.c:329-334`,
@@ -3513,6 +3526,7 @@ impl PvDatabase {
         let link_scan = take_link_scan(&mut instance, &mut via);
         let (instance, link_scan) = self.settle_link_scan(rec, instance, link_scan);
         drop(instance);
+        drop(unbound);
         self.apply_common_put_result(name, link_scan);
         if status.is_ok() {
             self.apply_common_put_result(name, common_result);
@@ -5410,10 +5424,37 @@ impl PvDatabase {
         let field = [def];
         let [crate::server::db_loader::DbFieldDef { name, value, .. }] = &field;
         let _relink = self.link_field_write(&held.name, name);
+        // C's set after init (`dbStaticLib.c:2636-2643`) leaves the old link
+        // with its lset and the new one unopened; here a link whose record's
+        // links are open is removed as a put's is once its text passes a
+        // put's refusals, stored as the load stores it, then added in place
+        // and opened. Whether they are is read under the hold.
+        let link_field = crate::types::dbf_link_class(rec.rdes().record_type, name).is_some();
         let mut common = Vec::new();
+        // Declared ahead of the hold, so what leaves the record is dropped
+        // after it on every exit.
+        let mut removed = crate::server::record::RemovedLink::default();
+        let mut unbound = crate::server::record::RemovedLink::default();
+        let mut added = None;
+        // A reopen's dbCommon parse, made before the hold as a put's is.
+        let link_value = link_field.then(|| EpicsValue::String(value.clone()));
+        let mut common_link = link_value
+            .as_ref()
+            .and_then(|v| PreparedCommonLink::for_put(name, v));
         {
             let mut inst = rec.write();
             let record_type = inst.record.record_type().to_string();
+            let reopen = link_value.as_ref().filter(|_| inst.links_opened());
+            if let Some(link_value) = reopen {
+                check_link_put(
+                    &self.link_list(),
+                    &record_type,
+                    inst.common.dtyp.as_str(),
+                    name,
+                    link_value,
+                )?;
+                removed = self.remove_link(&mut inst, name);
+            }
             let refusal = crate::server::db_loader::menu_value_refusal(
                 &record_type,
                 &record_name,
@@ -5433,7 +5474,17 @@ impl PvDatabase {
                     return Err(CaError::InvalidValue(refusal.status().into()));
                 }
             }
+            if reopen.is_some() {
+                for (field, value) in common.drain(..) {
+                    let moved =
+                        inst.put_common_field_db_load_prepared(&field, value, &mut common_link)?;
+                    let _ = moved.unlent(&mut inst);
+                }
+                added = self.add_stored_link(&mut inst, name);
+                unbound = self.open_put_link(&mut inst, name);
+            }
         }
+        drop((removed, unbound, added, common_link));
         for (field, value) in common {
             self.put_common_static(base, rec, &field, value)?;
         }

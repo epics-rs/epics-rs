@@ -538,30 +538,22 @@ async fn a_record_added_after_ioc_init_joins_the_set_its_links_reach() {
     );
 }
 
-/// Bypass regression — an alias. A link naming a name that is not yet an alias
-/// resolves to nothing and merges nothing; registering the alias makes the
-/// same link text reach a record, so the sets must merge then.
+/// An alias registered after iocInit merges nothing: the link naming it was
+/// made a CA link at iocInit, and C decides that once (`dbLink.c:96-100`),
+/// as for a record added later.
 #[epics_macros_rs::epics_test]
-async fn an_alias_registered_after_ioc_init_merges_the_link_that_names_it() {
+async fn an_alias_registered_after_ioc_init_leaves_the_link_ca() {
     let db = ioc(r#"
 record(calc, "A:SRC") { field(INPA, "A:NICK") field(CALC, "A") }
 record(calc, "A:REAL") { field(CALC, "1") }
 "#)
     .await;
-    assert_eq!(
-        partition(&db).0,
-        vec![vec!["A:SRC".to_string()], vec!["A:REAL".to_string()]],
-        "A:NICK names no record yet, so the link is not a DB link"
-    );
+    let apart = vec![vec!["A:SRC".to_string()], vec!["A:REAL".to_string()]];
+    assert_eq!(partition(&db).0, apart, "A:NICK names no record yet");
 
     db.add_alias("A:NICK", "A:REAL").await.unwrap();
 
-    assert_eq!(
-        partition(&db).0,
-        vec![vec!["A:REAL".to_string(), "A:SRC".to_string()]],
-        "the alias made the link resolve, and C merges on a resolved DB link; \
-         the relink is seeded from the aliased record, whose list leads"
-    );
+    assert_eq!(partition(&db).0, apart);
 }
 
 /// C `dbScanLock(precord)` reaches the set through `precord->lset`, so the

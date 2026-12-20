@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
-use epics_bridge_rs::pvalink::install_pvalink_resolver;
+use epics_bridge_rs::pvalink::register_pva_link;
 use epics_pva_rs::server::PvDatabaseSource;
 use epics_pva_rs::server_native::{PvaServer, PvaServerConfig};
 use fact_budget::FACT_BUDGET;
@@ -67,14 +67,14 @@ async fn a_cp_channel_reopened_after_closing_scans_its_holder() {
         port,
         "the server lost the held number"
     );
-    let (db, _) = IocBuilder::new()
-        .register_link_type("pva", |_db| async { Vec::new() })
+    let (builder, resolver) = register_pva_link(IocBuilder::new());
+    let (db, _) = builder
         .db_string(DB, &HashMap::new())
         .unwrap()
         .build()
         .await
         .unwrap();
-    let resolver = install_pvalink_resolver(&db).await;
+    let resolver = resolver.get().expect("installed at the build").clone();
     db.ioc_init().await;
     db.process_cp_links_on_connect().await;
     until_h(&db, 1.0).await;

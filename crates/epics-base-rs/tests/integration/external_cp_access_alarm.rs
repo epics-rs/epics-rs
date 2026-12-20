@@ -108,16 +108,7 @@ async fn holder_db(lset: Arc<ReadGateLset>) -> PvDatabase {
     db.add_record("HOLDER", Box::new(AiRecord::new(0.0)))
         .await
         .unwrap();
-    {
-        let rec = db.get_record("HOLDER").unwrap();
-        let mut inst = rec.write();
-        inst.common.text.inp = "UP:PV CP".into();
-        inst.install_link_cache(
-            "INP",
-            std::sync::Arc::new(epics_base_rs::server::record::parse_link_v2("UP:PV CP")),
-        )
-        .expect("a common link");
-    }
+    db.put_pv_static("HOLDER.INP", "UP:PV CP").await.unwrap();
     db.initialize_link_locality().await;
     db.setup_cp_links().await;
     // C `dbCaRun`: the CP workers run from here.

@@ -100,6 +100,12 @@ impl Channel {
     pub(crate) fn link_ref(&self) -> LinkRef<'_> {
         LinkRef::new(&self.name, &self.link)
     }
+
+    /// C `dbCaRemoveLink`'s `CA_CLEAR_CHANNEL`: the task drops whatever the
+    /// link still had to write (`dbCa.c:1135-1138`).
+    fn removed(&self) -> bool {
+        self.link.is_removed()
+    }
 }
 
 impl PartialEq for Channel {
@@ -116,66 +122,14 @@ impl std::hash::Hash for Channel {
     }
 }
 
-/// The link a put comes from: C's `DBLINK` and the `caLink` it holds.
+/// The link field a put leaves through. The `caLink` the put goes through
+/// is its [`Channel`]'s latch: that of the link making the put, a calc
+/// link's `out` child's own, which the link's removal latches.
 /// `rec` is `None` only for a cell built outside a database.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct LinkId {
     pub(crate) rec: Option<super::RecordIdx>,
     pub(crate) field: &'static str,
-    pub(crate) install: LinkInstall,
-}
-
-/// The parse the source record has installed on the link field when the put
-/// is made: C's `caLink` (`plink->value.pv_link.pvt`), which every relink
-/// replaces, same name or not (`dbCaRemoveLink` then
-/// `dbCaAddLinkCallback`, `dbCa.c:403-417`, `:373-395`). Held weakly, so
-/// the relink that drops the parse is what retires the values staged
-/// through it. Read from the record, never from the caller's parse, which
-/// may be a copy made for the one put.
-#[derive(Clone, Debug)]
-pub(crate) enum LinkInstall {
-    Installed(Weak<crate::server::record::ParsedLink>),
-    /// A put from no record, or through a link the record does not store:
-    /// nothing can relink it.
-    Detached,
-}
-
-impl LinkInstall {
-    pub(crate) fn of_field(instance: &crate::server::record::RecordInstance, field: &str) -> Self {
-        instance
-            .stored_link_shared(field)
-            .map_or(Self::Detached, |link| Self::Installed(Arc::downgrade(link)))
-    }
-
-    /// C `dbCaRemoveLink`'s `CA_CLEAR_CHANNEL`: the task drops whatever the
-    /// link still had to write (`dbCa.c:1135-1138`).
-    fn removed(&self) -> bool {
-        match self {
-            Self::Installed(link) => link.strong_count() == 0,
-            Self::Detached => false,
-        }
-    }
-}
-
-impl PartialEq for LinkInstall {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Installed(a), Self::Installed(b)) => Weak::ptr_eq(a, b),
-            (Self::Detached, Self::Detached) => true,
-            _ => false,
-        }
-    }
-}
-
-impl Eq for LinkInstall {}
-
-impl std::hash::Hash for LinkInstall {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        match self {
-            Self::Installed(link) => link.as_ptr().hash(state),
-            Self::Detached => std::ptr::null::<()>().hash(state),
-        }
-    }
 }
 
 /// Identity of one external link: the link plus the channel it names. The
@@ -323,7 +277,7 @@ enum LinkState {
 }
 
 /// A `caLink`'s counters outlive its staged values: one per link field and
-/// channel, holding the install it counts for.
+/// channel.
 type Site = (Option<super::RecordIdx>, &'static str, Channel);
 
 fn site(key: &LinkKey) -> Site {
@@ -349,15 +303,14 @@ enum OpenState {
 struct QueueInner {
     links: HashMap<LinkKey, LinkState>,
     ready: VecDeque<LinkKey>,
-    /// Each `ca` link whose last put the owner dropped unsent, with the
-    /// install it was dropped on: C consumes the action bits before
+    /// Each `ca` link whose last put the owner dropped unsent: C consumes the action bits before
     /// `dbCaTask` skips a link that is down (`dbCa.c:1130`, `:1160`) or logs
     /// a failed `ca_array_put` (`:1181`), and no connect re-arms them —
     /// `dbCaPutLinkCallback` never sets `pvlOptOutNative` (`dbCa.c:556`), so
     /// `connectionCallback` writes nothing (`:871-876`). `newOutNative`
     /// stays set, so the link's next put counts in `nNoWrite`
     /// (`dbCa.c:582-583`). Never pending for the `dbCaSync` barrier.
-    unsent: HashMap<Site, LinkInstall>,
+    unsent: std::collections::HashSet<Site>,
     opens: HashMap<Channel, OpenState>,
     ready_opens: VecDeque<(Channel, Option<super::CaLinkInit>)>,
     /// Per-link count of staged values a later put on the same link
@@ -367,10 +320,10 @@ struct QueueInner {
     /// (`dbCaTest.c:111-116`) and a whole-queue total cannot be attributed
     /// back to one of them.
     ///
-    /// One entry per link field and channel, holding the install it counts
-    /// for: C's counter lives as long as the `caLink`, so it outlives the
-    /// link going idle and starts over at a relink (`dbCa.c:380`).
-    coalesced: HashMap<Site, (LinkInstall, u64)>,
+    /// One entry per link field and channel: C's counter lives as long as
+    /// the `caLink`, so it outlives the link going idle and starts over at a
+    /// relink (`dbCa.c:380`).
+    coalesced: HashMap<Site, u64>,
     /// Number of writes the owner has completed. Diagnostic.
     completed: u64,
     /// Number of link opens the owner has completed. Diagnostic.
@@ -535,12 +488,7 @@ impl LinkPutQueue {
                 }
             }
             // Empty unless a put was dropped, so the hot path skips this lookup.
-            if !inner.unsent.is_empty()
-                && inner
-                    .unsent
-                    .remove(&site(&key))
-                    .is_some_and(|install| install == key.link.install)
-            {
+            if !inner.unsent.is_empty() && inner.unsent.remove(&site(&key)) {
                 Self::supersede(&mut inner, &key, None);
             }
             match state {
@@ -580,14 +528,7 @@ impl LinkPutQueue {
     /// Resolve a displaced value's completion — the only place a staged put
     /// is superseded, so the `nNoWrite` accounting has one owner.
     fn supersede(inner: &mut QueueInner, key: &LinkKey, prev: Option<PutCompletion>) {
-        let count = inner
-            .coalesced
-            .entry(site(key))
-            .or_insert_with(|| (key.link.install.clone(), 0));
-        if count.0 != key.link.install {
-            *count = (key.link.install.clone(), 0);
-        }
-        count.1 += 1;
+        *inner.coalesced.entry(site(key)).or_insert(0) += 1;
         if let Some(c) = prev {
             c.resolve(
                 false,
@@ -613,7 +554,7 @@ impl LinkPutQueue {
                 return None;
             };
             match inner.links.remove(&key) {
-                Some(LinkState::Queued(staged)) if key.link.install.removed() => {
+                Some(LinkState::Queued(staged)) if key.channel.removed() => {
                     staged.removed();
                     dropped = true;
                 }
@@ -649,8 +590,8 @@ impl LinkPutQueue {
             inner.completed += 1;
             let (sent, wake_work) = match inner.links.remove(&key) {
                 Some(LinkState::InFlight(sent)) => {
-                    if written.unsent && !key.link.install.removed() {
-                        inner.unsent.insert(site(&key), key.link.install.clone());
+                    if written.unsent && !key.channel.removed() {
+                        inner.unsent.insert(site(&key));
                     }
                     (sent, false)
                 }
@@ -659,7 +600,7 @@ impl LinkPutQueue {
                     if written.unsent {
                         Self::supersede(&mut inner, &key, None);
                     }
-                    if key.link.install.removed() {
+                    if key.channel.removed() {
                         staged.removed();
                         (sent, false)
                     } else {
@@ -692,18 +633,13 @@ impl LinkPutQueue {
         }
     }
 
-    /// C `dbCaRemoveLink` (`dbCa.c:403-417`) of every link `field` of `rec`
-    /// had before `current`: its `CA_CLEAR_CHANNEL` reaches `caLinkDec`,
+    /// C `dbCaRemoveLink` (`dbCa.c:403-417`) of every link of `rec`'s
+    /// `field` that is removed: its `CA_CLEAR_CHANNEL` reaches `caLinkDec`,
     /// which calls the `putCallback` still waiting on the server
     /// (`dbCa.c:182-195`), and the value staged behind it is never sent
     /// (`dbCa.c:1135-1138`). The write in flight runs on, and its answer
     /// completes nothing: `putComplete` finds `plink` cleared (`dbCa.c:1003`).
-    pub(crate) fn remove_link(
-        &self,
-        rec: Option<super::RecordIdx>,
-        field: &str,
-        current: &LinkInstall,
-    ) {
+    pub(crate) fn remove_link(&self, rec: Option<super::RecordIdx>, field: &str) {
         let mut sent = Vec::new();
         let mut behind = Vec::new();
         {
@@ -711,7 +647,7 @@ impl LinkPutQueue {
             for (key, state) in inner.links.iter_mut() {
                 if key.link.rec != rec
                     || !key.link.field.eq_ignore_ascii_case(field)
-                    || key.link.install == *current
+                    || !key.channel.removed()
                 {
                     continue;
                 }
@@ -831,8 +767,8 @@ impl LinkPutQueue {
         self.inner
             .lock()
             .coalesced
-            .values()
-            .filter(|(install, _)| !install.removed())
+            .iter()
+            .filter(|((_, _, c), _)| !c.removed())
             .map(|(_, n)| n)
             .sum()
     }
@@ -850,14 +786,10 @@ impl LinkPutQueue {
             .lock()
             .coalesced
             .iter()
-            .filter(|((r, f, c), (install, _))| {
-                *r == rec
-                    && *f == field
-                    && c.scheme == scheme
-                    && *c.name == *name
-                    && !install.removed()
+            .filter(|((r, f, c), _)| {
+                *r == rec && *f == field && c.scheme == scheme && *c.name == *name && !c.removed()
             })
-            .map(|(_, (_, n))| *n)
+            .map(|(_, n)| *n)
             .sum()
     }
 
@@ -875,7 +807,7 @@ impl LinkPutQueue {
         inner
             .coalesced
             .retain(|(_, _, c), _| c.link.serial() != link);
-        inner.unsent.retain(|(_, _, c), _| c.link.serial() != link);
+        inner.unsent.retain(|(_, _, c)| c.link.serial() != link);
     }
 
     /// Number of writes the owner has completed.
@@ -1324,29 +1256,29 @@ mod tests {
         LATCHES.with(|l| l.borrow_mut().entry(name.into()).or_default().clone())
     }
 
-    /// One parse per test thread stands for every link field the tests name,
-    /// alive for the thread, so a key keeps one identity across calls.
-    fn installed() -> Arc<crate::server::record::ParsedLink> {
-        thread_local! {
-            static LINK: Arc<crate::server::record::ParsedLink> =
-                Arc::new(crate::server::record::ParsedLink::None);
-        }
-        LINK.with(Arc::clone)
-    }
-
-    fn key_on(name: &str, link: &Arc<crate::server::record::ParsedLink>) -> LinkKey {
+    fn key_on(name: &str, link: &crate::server::record::OpenLatch) -> LinkKey {
         LinkKey {
             link: LinkId {
                 rec: None,
                 field: "OUT",
-                install: LinkInstall::Installed(Arc::downgrade(link)),
             },
-            channel: Channel::new("ca", name.as_bytes(), &latch(name)),
+            channel: Channel::new("ca", name.as_bytes(), link),
         }
     }
 
     fn key(name: &str) -> LinkKey {
-        key_on(name, &installed())
+        key_on(name, &latch(name))
+    }
+
+    /// The latch of the link `instance` stores on `field`.
+    fn stored_latch(
+        instance: &crate::server::record::RecordInstance,
+        field: &str,
+    ) -> crate::server::record::OpenLatch {
+        match &**instance.stored_link_shared(field).unwrap() {
+            crate::server::record::ParsedLink::Db(db) => db.external().open.clone(),
+            link => link.external().unwrap().open.clone(),
+        }
     }
 
     /// A write the lset answered, `unsent` or sent.
@@ -1688,18 +1620,92 @@ mod tests {
         assert_eq!(coalesced(&q, &key("A")), 1, "a sent put is not counted");
     }
 
+    /// Boundary: iocInit's `dbInitLink` makes a loaded DB link no local name
+    /// serves the CA link of its own latch (`dbLink.c:118-128`), a new parse
+    /// of the same link: a put staged through it before the link pass is
+    /// still the link's, neither removed nor replaced.
+    #[epics_macros_rs::epics_test]
+    async fn a_put_staged_before_the_link_pass_is_its_ca_link_s() {
+        let before = Arc::new(std::sync::Mutex::new(None));
+        let seen = before.clone();
+        // A link set's installer runs between the load and the link pass.
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .register_link_type("pva", move |db| async move {
+                let rec = db.get_record("O").unwrap();
+                *seen.lock().unwrap() = Some(stored_latch(&rec.read(), "OUT"));
+                Vec::new()
+            })
+            .db_string(r#"record(ao, "O") {field(OUT, "FAR")}"#, &HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        let before = before.lock().unwrap().take().unwrap();
+        let rec = db.get_record("O").unwrap();
+        let inst = rec.read();
+        assert!(matches!(
+            **inst.stored_link_shared("OUT").unwrap(),
+            crate::server::record::ParsedLink::Ca(_)
+        ));
+        assert!(!before.is_removed());
+        assert_eq!(before.serial(), stored_latch(&inst, "OUT").serial());
+    }
+
+    /// Boundary: a link `openLink` leaves with no lset is removed
+    /// (`plink->lset = NULL`), and a put staged through it before the link
+    /// pass with it.
+    #[epics_macros_rs::epics_test]
+    async fn a_put_staged_through_a_link_left_with_no_lset_is_removed() {
+        struct NoLset;
+        #[async_trait::async_trait]
+        impl super::super::LinkSet for NoLset {
+            fn is_connected(&self, _: LinkRef<'_>) -> bool {
+                false
+            }
+            fn open_link(
+                &self,
+                _: super::super::LinkHolder<'_>,
+                _: LinkRef<'_>,
+            ) -> super::super::LinkOpen {
+                super::super::LinkOpen::NoLset
+            }
+            async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+                None
+            }
+        }
+        let before = Arc::new(std::sync::Mutex::new(None));
+        let seen = before.clone();
+        crate::server::ioc_builder::IocBuilder::new()
+            .register_link_type("pva", move |db| async move {
+                db.register_link_set("pva", Arc::new(NoLset)).await;
+                let rec = db.get_record("O").unwrap();
+                *seen.lock().unwrap() = Some(stored_latch(&rec.read(), "OUT"));
+                Vec::new()
+            })
+            .db_string(
+                r#"record(ao, "O") {field(OUT, {pva:"FAR"})}"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        assert!(before.lock().unwrap().take().unwrap().is_removed());
+    }
+
     /// Boundary: a relink makes a new `caLink` (`dbCa.c:380`), so a put
     /// left unsent on the old one is not counted by the new link's first put.
     #[test]
     fn a_relink_starts_the_unsent_mark_over() {
         let q = LinkPutQueue::default();
-        let old = Arc::new(crate::server::record::ParsedLink::None);
+        let old = crate::server::record::OpenLatch::default();
         q.stage_put(key_on("A", &old), EpicsValue::Long(1), PutWaiter::None);
         let (k, _) = q.take_ready().expect("ready");
         q.finish(k, written(true));
-        drop(old);
+        old.remove();
 
-        let new = Arc::new(crate::server::record::ParsedLink::None);
+        let new = crate::server::record::OpenLatch::default();
         q.stage_put(key_on("A", &new), EpicsValue::Long(2), PutWaiter::None);
         assert_eq!(coalesced(&q, &key_on("A", &new)), 0);
     }
@@ -1707,12 +1713,12 @@ mod tests {
     /// Boundary: a relink while the old link's put callback waits on the
     /// server. `caLinkDec` calls it then (`dbCa.c:182-195`), the value
     /// staged behind it is never sent, and the server's late answer
-    /// completes nothing (`dbCa.c:1003`). Decided by the install, not by
-    /// whether the old parse is still alive; the new link's put is untouched.
+    /// completes nothing (`dbCa.c:1003`). Decided by the old link's latch,
+    /// which the relink removed; the new link's put is untouched.
     #[test]
     fn a_relink_completes_the_put_callback_in_flight() {
         let q = LinkPutQueue::default();
-        let old = Arc::new(crate::server::record::ParsedLink::None);
+        let old = crate::server::record::OpenLatch::default();
         let sent = q
             .stage_put(key_on("A", &old), EpicsValue::Long(1), PutWaiter::Notify)
             .expect("Async put yields a completion");
@@ -1720,12 +1726,13 @@ mod tests {
         let behind = q
             .stage_put(key_on("A", &old), EpicsValue::Long(2), PutWaiter::Notify)
             .expect("Async put yields a completion");
-        let new = Arc::new(crate::server::record::ParsedLink::None);
+        let new = crate::server::record::OpenLatch::default();
         let next = q
             .stage_put(key_on("A", &new), EpicsValue::Long(3), PutWaiter::Notify)
             .expect("Async put yields a completion");
 
-        q.remove_link(None, "OUT", &LinkInstall::Installed(Arc::downgrade(&new)));
+        old.remove();
+        q.remove_link(None, "OUT");
         assert!(resolved(sent).unwrap_err().contains("before it completed"));
         assert!(resolved(behind).unwrap_err().contains("removed"));
 
@@ -1736,7 +1743,6 @@ mod tests {
         q.finish(k, written(false));
         assert_eq!(resolved(next), Ok(()));
         assert!(q.is_idle());
-        drop(old);
     }
 
     /// Boundary: tearing the queue down resolves every pending completion.
@@ -1792,14 +1798,14 @@ mod tests {
     #[test]
     fn a_relink_drops_the_value_staged_through_the_old_link() {
         let q = LinkPutQueue::default();
-        let old = Arc::new(crate::server::record::ParsedLink::None);
+        let old = crate::server::record::OpenLatch::default();
         let rx = q
             .stage_put(key_on("A", &old), EpicsValue::Long(1), PutWaiter::Notify)
             .expect("Async put yields a completion");
         q.stage_put(key_on("A", &old), EpicsValue::Long(2), PutWaiter::None);
         assert_eq!(coalesced(&q, &key_on("A", &old)), 1);
-        let new = Arc::new(crate::server::record::ParsedLink::None);
-        drop(old);
+        let new = crate::server::record::OpenLatch::default();
+        old.remove();
 
         assert!(q.take_ready().is_none(), "the old link's value is dropped");
         assert!(q.is_idle());
@@ -1818,18 +1824,147 @@ mod tests {
     #[test]
     fn a_relink_drops_the_value_restaged_behind_a_write_in_flight() {
         let q = LinkPutQueue::default();
-        let old = Arc::new(crate::server::record::ParsedLink::None);
+        let old = crate::server::record::OpenLatch::default();
         q.stage_put(key_on("A", &old), EpicsValue::Long(1), PutWaiter::None);
         let (k, first) = q.take_ready().expect("ready");
         assert_eq!(first.value, EpicsValue::Long(1));
         let rx = q
             .stage_put(key_on("A", &old), EpicsValue::Long(2), PutWaiter::Notify)
             .expect("Async put yields a completion");
-        drop(old);
+        old.remove();
 
         q.finish(k, written(false));
         assert!(q.take_ready().is_none(), "the restaged value is dropped");
         assert!(q.is_idle());
         assert!(resolved(rx).unwrap_err().contains("removed"));
+    }
+    /// Boundary: a put a calc link's `out` child makes goes through the
+    /// child's own link, so a relink to another calc link drops the value
+    /// staged behind the child's write in flight (`dbCa.c:1135-1138`).
+    #[epics_macros_rs::epics_test]
+    async fn a_relink_drops_the_value_a_calc_link_s_child_staged() {
+        struct Held {
+            sent: std::sync::Mutex<Vec<EpicsValue>>,
+            entered: tokio::sync::Notify,
+            gate: tokio::sync::Semaphore,
+        }
+        #[async_trait::async_trait]
+        impl super::super::LinkSet for Held {
+            fn is_connected(&self, _: LinkRef<'_>) -> bool {
+                true
+            }
+            async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+                None
+            }
+            async fn put_value(
+                &self,
+                _: LinkRef<'_>,
+                value: EpicsValue,
+                _: LinkPutOp,
+            ) -> Result<(), String> {
+                self.sent.lock().unwrap().push(value);
+                self.entered.notify_one();
+                self.gate.acquire().await.unwrap().forget();
+                Ok(())
+            }
+        }
+        let lset = Arc::new(Held {
+            sent: Default::default(),
+            entered: Default::default(),
+            gate: tokio::sync::Semaphore::new(0),
+        });
+        let held = lset.clone();
+        let calc = r#"{calc:{expr:"VAL", out:{pva:"X"}}}"#;
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .register_link_type("pva", move |db| async move {
+                db.register_link_set("pva", held).await;
+                Vec::new()
+            })
+            .db_string(
+                &format!(r#"record(ao, "O") {{field(OUT, {calc})}}"#),
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        for v in [1.0, 2.0] {
+            db.put_pv_no_process("O.VAL", EpicsValue::Double(v))
+                .await
+                .unwrap();
+            db.process_record("O").await.unwrap();
+            if v == 1.0 {
+                lset.entered.notified().await;
+            }
+        }
+        db.put_pv_no_process("O.OUT", EpicsValue::String(calc.into()))
+            .await
+            .unwrap();
+        lset.gate.add_permits(8);
+        db.sync_external_link_puts().await;
+        assert_eq!(*lset.sent.lock().unwrap(), [EpicsValue::Double(1.0)]);
+    }
+
+    /// Boundary: a calc link's child its lset leaves with no lset is removed
+    /// as a field's link is, so the queue forgets the open staged for it.
+    #[epics_macros_rs::epics_test]
+    async fn a_calc_link_s_child_left_with_no_lset_retires_its_open() {
+        struct NoLset;
+        #[async_trait::async_trait]
+        impl super::super::LinkSet for NoLset {
+            fn is_connected(&self, _: LinkRef<'_>) -> bool {
+                false
+            }
+            fn open_link(
+                &self,
+                _: super::super::LinkHolder<'_>,
+                _: LinkRef<'_>,
+            ) -> super::super::LinkOpen {
+                super::super::LinkOpen::NoLset
+            }
+            async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+                None
+            }
+        }
+        let child = Arc::new(std::sync::Mutex::new(None));
+        let seen = child.clone();
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .register_link_type("pva", move |db| async move {
+                db.register_link_set("pva", Arc::new(NoLset)).await;
+                let rec = db.get_record("O").unwrap();
+                let latch = {
+                    let inst = rec.read();
+                    let crate::server::record::ParsedLink::Calc(calc) =
+                        &**inst.stored_link_shared("OUT").unwrap()
+                    else {
+                        unreachable!()
+                    };
+                    let external = calc.out.as_ref().unwrap().external().unwrap();
+                    assert!(db.stage_external_link_open(external));
+                    external.open.clone()
+                };
+                db.inner.link_puts.sync().await;
+                *seen.lock().unwrap() = Some(latch);
+                Vec::new()
+            })
+            .db_string(
+                r#"record(ao, "O") {field(OUT, {calc:{expr:"VAL", out:{pva:"X"}}})}"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        let child = child.lock().unwrap().take().unwrap();
+        assert!(child.is_removed());
+        let inner = db.inner.link_puts.inner.lock();
+        assert!(
+            !inner
+                .opens
+                .keys()
+                .any(|c| c.link.serial() == child.serial())
+        );
     }
 }

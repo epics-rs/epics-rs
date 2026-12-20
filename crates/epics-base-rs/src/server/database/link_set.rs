@@ -689,8 +689,10 @@ pub trait LinkSet: Send + Sync {
     /// `dbJLink.c:459`): where the lset settles what `name` is, asked of a
     /// link addressed to this lset (a CA name, `{pva:…}`), once per
     /// link at iocInit (`doResolveLinks`, ahead of `init_record` pass 1,
-    /// `iocInit.c:576-577`) and once per put of the link, under the put's
-    /// hold where `dbPutFieldLink` runs `dbAddLink` (`dbAccess.c:1208`).
+    /// `iocInit.c:576-577`) and once per put of the link (`dbPutFieldLink`'s
+    /// `dbAddLink`, `dbAccess.c:1208`), both under the holder's write hold:
+    /// C's iocInit is single-threaded and takes none, but here a put may run
+    /// beside the iocInit pass, and the hold orders the two.
     /// Synchronous and MUST NOT perform I/O; it may allocate and post to
     /// errlog, as pvalink's open does (`pvalink_lset.cpp:64-75`).
     /// [`LinkOpen::NoLset`] leaves the link [`ParsedLink::Removed`], which

@@ -1900,7 +1900,7 @@ mod tests {
     /// `linkFilterTest.db` writes both shapes (`src.[2]`, `src.[2:4]`).
     /// Keeping the dot made the field the empty string, which resolves
     /// against no record: the existence test said the channel did not
-    /// exist and `db_init_link_locality` rewrote the link as CA.
+    /// exist and iocInit's `dbInitLink` made the link CA.
     #[test]
     fn channel_name_drops_the_separator_before_a_bare_range() {
         for (raw, expect_json) in [

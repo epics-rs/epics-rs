@@ -7,9 +7,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use alloc_count::thread;
-use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::error::CaResult;
+use epics_base_rs::server::database::{LinkHolder, LinkOpen, LinkRef, LinkSet, PvDatabase};
+use epics_base_rs::server::device_support::{DeviceSupport, PropertyPost};
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_base_rs::server::record::{LinkFieldType, RecordCell, parse_link_field};
+use epics_base_rs::server::record::{DbLinkType, DevSup, Dset, Record, RecordCell};
+use epics_base_rs::types::EpicsValue;
 
 /// Whether this thread holds a record now.
 fn holding() -> bool {
@@ -64,45 +67,215 @@ async fn the_counter_sees_an_allocation_under_a_hold_body() {
     assert_eq!((allocs, held), (1, 1));
 }
 
+/// A link set that leaves a link whose name starts with `R` with none, as
+/// pvxs's open of a `local:true` link it cannot fulfil does
+/// (`pvalink_lset.cpp:70-75`), and serves the rest.
+struct RefusesR;
+
+#[async_trait::async_trait]
+impl LinkSet for RefusesR {
+    fn is_connected(&self, _: LinkRef<'_>) -> bool {
+        false
+    }
+    async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+        None
+    }
+    fn open_link(&self, _: LinkHolder<'_>, link: LinkRef<'_>) -> LinkOpen {
+        if link.name.starts_with(b"R") {
+            LinkOpen::NoLset
+        } else {
+            LinkOpen::Lset
+        }
+    }
+}
+
+async fn relinked() -> Arc<PvDatabase> {
+    IocBuilder::new()
+        .register_link_type("pva", |db| async move {
+            db.register_link_set("pva", Arc::new(RefusesR)).await;
+            Vec::new()
+        })
+        .db_string(
+            r#"
+record(ao, "AO") { field(OUT, "OLD:TARGET.VAL PP") }
+record(calc, "CALC") { field(INPA, "OLD:TARGET NPP") }
+record(ao, "OLD:TARGET") {}
+record(ao, "NEW:TARGET") {}
+record(ao, "PVA") { field(OUT, {pva:"A"}) }
+record(calc, "CALCPVA") { field(INPA, {pva:"A"}) }
+"#,
+            &HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap()
+        .0
+}
+
+/// `[allocs, frees, held allocs, held frees]` of one change of `rec`'s
+/// link `field` to `text`, by a put or by the record's own post, with the
+/// links `rec` held before it kept alive across it when `keep`.
+async fn change(
+    db: &PvDatabase,
+    rec: &str,
+    field: &str,
+    text: &str,
+    post: bool,
+    keep: bool,
+) -> [u64; 4] {
+    let kept = keep.then(|| db.record_held_links(rec));
+    let value = EpicsValue::String(text.into());
+    let writes = vec![(field.to_string(), value.clone())];
+    let window = thread::open_split(holding);
+    if post {
+        let post = PropertyPost {
+            writes,
+            post_field: "VAL".into(),
+        };
+        db.post_property(rec, post).unwrap();
+    } else {
+        db.put_pv_no_process(&format!("{rec}.{field}"), value)
+            .await
+            .unwrap();
+    }
+    let counts = stop(window);
+    drop(kept);
+    counts
+}
+
+/// `dbPutFieldLink` parses before `dbScanLock` (`dbAccess.c:1101`, `:1123`),
+/// and a record's own post changes a link as a put does: the link a change
+/// removes, and the one its open left with no lset, are freed after the
+/// hold. The rest of a change frees what it frees under its holds whatever
+/// the link, so the counts are compared against changes that free no link
+/// there: one whose old links are kept alive, one whose open is served.
 #[test]
-fn install_link_cache_allocates_and_frees_nothing_under_the_hold() {
+fn a_link_change_frees_no_link_under_the_hold() {
     epics_base_rs::runtime::task::test_ioc_thread(|| {
         epics_base_rs::runtime::task::test_block_on(
-            install_link_cache_allocates_and_frees_nothing_under_the_hold_body(),
+            a_link_change_frees_no_link_under_the_hold_body(),
         )
     });
 }
 
-async fn install_link_cache_allocates_and_frees_nothing_under_the_hold_body() {
-    let db = ioc(r#"
-record(ao, "AO") { field(OUT, "OLD:TARGET.VAL PP") }
-record(ao, "OLD:TARGET") {}
-record(ao, "NEW:TARGET") {}
-"#)
-    .await;
-    let rec = db.get_record("AO").unwrap();
+async fn a_link_change_frees_no_link_under_the_hold_body() {
+    let db = relinked().await;
+    for (post, rec, pva, field) in [
+        (false, "AO", "PVA", "OUT"),
+        (true, "CALC", "CALCPVA", "INPA"),
+    ] {
+        let mut held = Vec::new();
+        let mut frees = Vec::new();
+        for keep in [true, false] {
+            for text in ["NEW:TARGET NPP", "OLD:TARGET NPP"] {
+                let [_, f, _, h] = change(&db, rec, field, text, post, keep).await;
+                frees.push(f);
+                held.push(h);
+            }
+        }
+        assert_eq!(
+            held[..2],
+            held[2..],
+            "{rec}: held frees, old links kept vs not"
+        );
+        assert!(
+            frees[2] > frees[0],
+            "{rec}: the old link is freed in the window"
+        );
 
-    let (link, [built, ..]) =
-        counted(|| Arc::new(parse_link_field("NEW:TARGET.VAL PP", LinkFieldType::Out)));
-    assert!(built > 0, "the parse is built here, before the hold");
-
-    let (old, [allocs, frees, held_allocs, held_frees]) = counted(|| {
-        let mut inst = rec.write();
-        let old = inst
-            .install_link_cache("OUT", link)
-            .expect("OUT is a common link");
-        assert!(inst.parsed_out.is_writable_out_link());
-        old
-    });
+        let mut held = Vec::new();
+        for text in [
+            r#"{pva:"BB"}"#,
+            r#"{pva:"RB"}"#,
+            r#"{pva:"BB"}"#,
+            r#"{pva:"RB"}"#,
+        ] {
+            held.push(change(&db, pva, field, text, post, false).await[3]);
+        }
+        assert_eq!(
+            held[2], held[3],
+            "{pva}: held frees, served vs left with no lset"
+        );
+    }
+    // A processed CALC holds INPA's multi-input entry, which leaves with the
+    // change too.
+    let mut held = Vec::new();
+    let mut frees = Vec::new();
+    for processed in [false, true] {
+        for text in ["NEW:TARGET NPP", "OLD:TARGET NPP"] {
+            if processed {
+                db.process_record("CALC").await.unwrap();
+            }
+            let [_, f, _, h] = change(&db, "CALC", "INPA", text, true, false).await;
+            frees.push(f);
+            held.push(h);
+        }
+    }
     assert_eq!(
-        (allocs, frees, held_allocs, held_frees),
-        (0, 0, 0, 0),
-        "(allocs, frees, under the hold) installing OUT"
+        held[..2],
+        held[2..],
+        "CALC: held frees, entry filled vs not"
     );
-    assert_eq!(Arc::strong_count(&old), 1, "the old parse came back whole");
+    assert!(
+        frees[2] > frees[0],
+        "CALC: the entry is freed in the window"
+    );
+}
 
-    let ((), [_, frees, ..]) = counted(|| drop(old));
-    assert!(frees > 0, "the old parse is freed here, after the hold");
+static HW: [DevSup; 1] = [DevSup {
+    name: "devAcalcoutHw",
+    choice: "Hw",
+    link_type: DbLinkType::InstIo,
+    dset: Dset::new(6, &[2, 4], true),
+}];
+
+struct Hw;
+
+impl DeviceSupport for Hw {
+    fn dtyp(&self) -> &str {
+        "Hw"
+    }
+    fn write(&mut self, _: &mut dyn Record) -> CaResult<()> {
+        Ok(())
+    }
+}
+
+/// A hardware link a record type keeps in its own slot stays stored across
+/// the change's removal, so the store that replaces it frees it: after the
+/// hold, as any other link the change takes off.
+#[test]
+fn a_hardware_link_change_frees_no_link_under_the_hold() {
+    epics_base_rs::runtime::task::test_ioc_thread(|| {
+        epics_base_rs::runtime::task::test_block_on(
+            a_hardware_link_change_frees_no_link_under_the_hold_body(),
+        )
+    });
+}
+
+async fn a_hardware_link_change_frees_no_link_under_the_hold_body() {
+    use epics_base_rs::server::records::acalcout::AcalcoutRecord;
+    let db = IocBuilder::new()
+        .register_record_type("acalcout", || Box::new(AcalcoutRecord::new()))
+        .register_dynamic_device_support(&[("acalcout", &HW)], |ctx| {
+            (ctx.dtyp == "Hw").then(|| Box::new(Hw) as Box<dyn DeviceSupport>)
+        })
+        .db_string(
+            r#"record(acalcout, "AC") { field(DTYP, "Hw") field(OUT, "@a") }"#,
+            &HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap()
+        .0;
+    let mut held = Vec::new();
+    for keep in [true, false] {
+        for text in ["@b", "@a"] {
+            held.push(change(&db, "AC", "OUT", text, false, keep).await[3]);
+        }
+    }
+    assert_eq!(held[..2], held[2..], "AC: held frees, old link kept vs not");
 }
 
 /// iocInit's `dbInitLink` rewrite of a link to a record not in this IOC: the
@@ -118,17 +291,23 @@ fn iocinit_link_rewrite_allocates_and_frees_nothing_under_the_hold() {
     });
 }
 
+/// `AI` with `INP` `inp` and a second record `other`, loaded into a database
+/// whose iocInit link pass has not run.
+async fn loaded(inp: &str, other: &str) -> Arc<PvDatabase> {
+    use epics_base_rs::server::records::ai::AiRecord;
+    let db = Arc::new(PvDatabase::new());
+    for name in ["AI", other] {
+        db.add_record(name, Box::new(AiRecord::new(0.0)))
+            .await
+            .unwrap();
+    }
+    db.put_pv_static("AI.INP", inp).await.unwrap();
+    db
+}
+
 async fn iocinit_link_rewrite_allocates_and_frees_nothing_under_the_hold_body() {
-    let rewrites = ioc(r#"
-record(ai, "AI") { field(INP, "ABSENT01") }
-record(ai, "OTHER001") {}
-"#)
-    .await;
-    let stays = ioc(r#"
-record(ai, "AI") { field(INP, "LOCAL001") }
-record(ai, "LOCAL001") {}
-"#)
-    .await;
+    let rewrites = loaded("ABSENT01", "OTHER001").await;
+    let stays = loaded("LOCAL001", "LOCAL001").await;
 
     let mut held = Vec::new();
     for (db, converted) in [(&rewrites, 1), (&stays, 0)] {

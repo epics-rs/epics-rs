@@ -140,7 +140,7 @@ pub(crate) fn add_record_input_of(
         (
             instance.record.record_type(),
             instance.common.dtyp.as_str().to_string(),
-            inp.is_none().then(|| instance.common.text.inp.clone()),
+            inp.is_none().then(|| instance.common.text.inp().clone()),
         )
     };
     add_record_input(
@@ -200,10 +200,13 @@ pub(crate) fn add_record(
     if served_soft(instance.record.record_type(), dtyp) != Some(SoftDtyp::Async) {
         return None;
     }
-    let input = input.unwrap_or_else(|| match pv_link_name(instance.common.text.inp.as_bytes()) {
-        Some(_) => AddRecordInput::Channel(Ok(())),
-        None => AddRecordInput::NotPvLink,
-    });
+    let input =
+        input.unwrap_or_else(
+            || match pv_link_name(instance.common.text.inp().as_bytes()) {
+                Some(_) => AddRecordInput::Channel(Ok(())),
+                None => AddRecordInput::NotPvLink,
+            },
+        );
     match answer(instance.record.record_type(), input) {
         Ok(dpvt) => {
             instance.dpvt = dpvt;

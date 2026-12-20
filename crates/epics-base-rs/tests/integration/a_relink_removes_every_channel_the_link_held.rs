@@ -1,8 +1,8 @@
 //! A relink's `dbRemoveLink` (`dbAccess.c:1167`) hands the lset every link
 //! the old one held: a DB link's CA view once its target left and a put
 //! opened it, and a calc link's children (`lnkCalc_remove`,
-//! `lnkCalc.c:468-482`). A local DB link's CA view is handed over too, and
-//! its lset holds nothing for it.
+//! `lnkCalc.c:468-482`). A local DB link is `dbDbRemoveLink`ed, which tells
+//! no lset (`dbDbLink.c:127-144`).
 
 use std::sync::{Arc, Mutex};
 
@@ -92,7 +92,7 @@ async fn a_relink_removes_a_departed_db_links_channel() {
 }
 
 #[epics_macros_rs::epics_test]
-async fn a_relink_of_a_local_db_link_hands_over_only_its_own_link() {
+async fn a_relink_of_a_local_db_link_tells_no_lset() {
     let (db, lset) = setup().await;
     db.add_record("HERE", Box::new(AiRecord::new(0.0)))
         .await
@@ -105,7 +105,7 @@ async fn a_relink_of_a_local_db_link_hands_over_only_its_own_link() {
 
     put_out(&db, "SRC", "").await;
     assert!(lset.puts.lock().unwrap().is_empty());
-    assert_eq!(lset.removed.lock().unwrap().len(), 1);
+    assert!(lset.removed.lock().unwrap().is_empty());
 }
 
 #[epics_macros_rs::epics_test]

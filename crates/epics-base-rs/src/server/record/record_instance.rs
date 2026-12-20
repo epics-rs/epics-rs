@@ -1270,8 +1270,7 @@ mod link_cache {
     use std::sync::{Arc, LazyLock};
 
     /// A parsed `dbCommon` link, readable as the [`ParsedLink`] it holds and
-    /// replaceable only from `record_instance` — through
-    /// `RecordInstance::install_link_cache`, which stamps the `CyclePlan`.
+    /// replaceable only from `record_instance`, which stamps the `CyclePlan`.
     /// The parse is shared so a swap under the hold is two pointer moves:
     /// the new `Arc` is built before the hold and the old one is dropped
     /// after it.
@@ -1687,7 +1686,7 @@ mod link_cache {
 
     /// Whether SIML's slot holds a link with `dbConst_lset` — the steady
     /// cycle's one SIML question ([`super::RecordInstance::siml_has_const_lset`]),
-    /// kept by [`LinkSlots::set`], the only writer of a slot after the build.
+    /// kept by [`LinkSlots::swap`], the only writer of a slot after the build.
     #[derive(Debug)]
     struct SimlLset {
         slot: u8,
@@ -1834,8 +1833,14 @@ mod link_cache {
             })
         }
 
-        pub(crate) fn field(&self) -> &'static str {
-            self.field
+        /// The field, its parse, and the text it was parsed from: what
+        /// [`RecordInstance::set_link`](super::RecordInstance) stores.
+        pub(crate) fn into_parts(self) -> (&'static str, Arc<ParsedLink>, ParsedFrom) {
+            let from = ParsedFrom {
+                #[cfg(debug_assertions)]
+                text: self.text,
+            };
+            (self.field, self.parsed, from)
         }
 
         /// The parse before [`Self::relink`]: what C `dbPutFieldLink`
@@ -1855,8 +1860,40 @@ mod link_cache {
         }
     }
 
-    /// [`PreparedLink`]s for a batch of puts stored under one hold.
-    pub(crate) struct PreparedLinks(Vec<PreparedLink>);
+    /// The text a link was parsed from, which a slot keeps in debug builds
+    /// for the check that its parse is the parse of the record's text.
+    #[derive(Default)]
+    pub(crate) struct ParsedFrom {
+        #[cfg(debug_assertions)]
+        text: PvString,
+    }
+
+    impl ParsedFrom {
+        pub(crate) fn of(text: &[u8]) -> Self {
+            #[cfg(not(debug_assertions))]
+            let _ = text;
+            Self {
+                #[cfg(debug_assertions)]
+                text: text.into(),
+            }
+        }
+    }
+
+    /// `field`'s slot parse of `text`, for a field `desc` declares as a link.
+    pub(crate) fn slot_parse(
+        desc: &crate::server::record::FieldDesc,
+        text: &[u8],
+    ) -> Option<Arc<ParsedLink>> {
+        slot_type(desc).map(|ftype| parse(text, ftype))
+    }
+
+    /// [`PreparedLink`]s for a batch of puts stored under one hold, and the
+    /// links the batch takes off the record, built before the hold and
+    /// dropped after it.
+    pub(crate) struct PreparedLinks {
+        links: Vec<PreparedLink>,
+        retired: Vec<super::RemovedLink>,
+    }
 
     impl PreparedLinks {
         /// Each link put of the batch parsed and relinked as a field put is
@@ -1866,24 +1903,40 @@ mod link_cache {
             rec: &super::RecordCell,
             puts: impl IntoIterator<Item = (&'a str, &'a crate::types::EpicsValue)>,
         ) -> Self {
-            PreparedLinks(
-                puts.into_iter()
-                    .filter_map(|(field, value)| {
-                        let mut link = PreparedLink::for_put(rec.rdes().fields, field, value)?;
-                        link.relink(|parsed, ftype| db.add_link(parsed, ftype));
-                        Some(link)
-                    })
-                    .collect(),
-            )
+            let links: Vec<_> = puts
+                .into_iter()
+                .filter_map(|(field, value)| {
+                    let mut link = PreparedLink::for_put(rec.rdes().fields, field, value)?;
+                    link.relink(|parsed, ftype| db.add_link(parsed, ftype));
+                    Some(link)
+                })
+                .collect();
+            // A put's removal, and the open's when its lset leaves none.
+            let retired = Vec::with_capacity(links.len() * 2);
+            PreparedLinks { links, retired }
+        }
+
+        /// The declared name of `field` when the batch prepared a parse of it.
+        pub(crate) fn prepared_field(&self, field: &str) -> Option<&'static str> {
+            self.links
+                .iter()
+                .find(|l| l.field.eq_ignore_ascii_case(field))
+                .map(|l| l.field)
         }
 
         /// The first prepared parse of `field`, in batch order.
         pub(crate) fn take(&mut self, field: &str) -> Option<PreparedLink> {
             let i = self
-                .0
+                .links
                 .iter()
                 .position(|l| l.field.eq_ignore_ascii_case(field))?;
-            Some(self.0.remove(i))
+            Some(self.links.remove(i))
+        }
+
+        /// Keep what one of the batch's puts took off the record until the
+        /// batch is dropped, after the hold.
+        pub(crate) fn retire(&mut self, removed: super::RemovedLink) {
+            self.retired.push(removed);
         }
     }
 
@@ -1919,14 +1972,9 @@ mod link_cache {
             slots
         }
 
-        /// Slot `i` takes `parsed`: every write after the build comes here.
-        fn set(&mut self, i: usize, parsed: Arc<ParsedLink>) -> SlotWrite {
-            let mut parsed = parsed;
-            self.swap(i, &mut parsed)
-        }
-
-        /// [`Self::set`] handing the old parse back in `parsed`, for a caller
-        /// that drops it after the hold.
+        /// Slot `i` takes `parsed`, handing the old parse back in it: every
+        /// write after the build comes here, from
+        /// [`RecordInstance::store_link`](super::RecordInstance) alone.
         pub(super) fn swap(&mut self, i: usize, parsed: &mut Arc<ParsedLink>) -> SlotWrite {
             if usize::from(self.1.slot) == i {
                 self.1.const_lset = has_const_lset(parsed);
@@ -1940,38 +1988,11 @@ mod link_cache {
             self.1.const_lset
         }
 
-        /// Parse `text` into slot `i`, for a link whose text lives in the
-        /// instance's override store (`mca`'s SIML/SIOL): only the load
-        /// writes one, since every such field is `SPC_NOMOD`.
-        pub(super) fn install_text(
-            &mut self,
-            i: usize,
-            desc: &crate::server::record::FieldDesc,
-            text: &[u8],
-        ) -> SlotWrite {
-            let Some(ftype) = slot_type(desc) else {
-                return SlotWrite(i);
-            };
-            let write = self.set(i, parse(text, ftype));
-            #[cfg(debug_assertions)]
-            {
-                self.0[i].text = text.into();
-            }
-            write
-        }
-
-        /// Move `link` into its slot; the parse was made outside the hold.
-        pub(super) fn install(&mut self, link: PreparedLink) -> Option<SlotWrite> {
-            let Some(i) = self.position(link.field) else {
-                debug_assert!(false, "{}: PreparedLink without a slot", link.field);
-                return None;
-            };
-            let write = self.set(i, link.parsed);
-            #[cfg(debug_assertions)]
-            {
-                self.0[i].text = link.text;
-            }
-            Some(write)
+        /// The text slot `i`'s parse was made from, for the debug check that
+        /// no writer went around [`RecordInstance::set_link`](super::RecordInstance).
+        #[cfg(debug_assertions)]
+        pub(super) fn parsed_from(&mut self, i: usize, from: ParsedFrom) {
+            self.0[i].text = from.text;
         }
 
         #[inline(always)]
@@ -2002,14 +2023,6 @@ mod link_cache {
             &self,
         ) -> impl Iterator<Item = (&'static str, &Arc<ParsedLink>)> {
             self.0.iter().map(|slot| (slot.field, &slot.parsed))
-        }
-
-        /// C `dbRemoveLink` on slot `i`.
-        pub(super) fn remove(&mut self, i: usize) -> SlotWrite {
-            match removed(&self.0[i].parsed) {
-                Some(removed) => self.set(i, removed),
-                None => SlotWrite(i),
-            }
         }
 
         pub(super) fn field(&self, i: usize) -> &'static str {
@@ -2118,10 +2131,11 @@ mod link_cache {
             let mut slots = LinkSlots::of(&ai);
             assert!(!slots.siml_has_const_lset());
             let i = slots.position("SIML").unwrap();
-            let _ = slots.remove(i);
+            let mut removed = removed(slots.at(i)).unwrap();
+            let _ = slots.swap(i, &mut removed);
             assert!(!slots.siml_has_const_lset());
             let desc = super::super::field_desc_in(ai.field_list(), "SIML").unwrap();
-            let _ = slots.install_text(i, desc, b"");
+            let _ = slots.swap(i, &mut slot_parse(desc, b"").unwrap());
             assert!(slots.siml_has_const_lset());
             assert!(LinkSlots::default().siml_has_const_lset(), "no SIML");
         }
@@ -2149,10 +2163,20 @@ mod link_cache {
 }
 
 pub(crate) use link_cache::{
-    CycleLink, CycleLinkSlots, LinkRow, LinkSlots, NewDset, OutTarget, PreparedCommonLink,
-    PreparedLink, PreparedLinks, SlotWrite,
+    CycleLink, CycleLinkSlots, LinkRow, LinkSlots, NewDset, OutTarget, ParsedFrom,
+    PreparedCommonLink, PreparedLink, PreparedLinks, SlotWrite,
 };
 pub use link_cache::{LinkCache, OutLinkCache};
+
+/// The link a store took off a record ([`RecordInstance::remove_link`],
+/// [`RecordInstance::init_stored_link`]) and the multi-input entry it left
+/// stale, held for the caller to drop once the hold is down.
+#[must_use]
+#[derive(Default)]
+pub(crate) struct RemovedLink {
+    _held: Option<Arc<ParsedLink>>,
+    _input: Option<ParsedInputLink>,
+}
 
 /// How one process cycle of one record instance runs, resolved from the
 /// instance's own link kinds and device type (where [`ProcessPlan`] holds what
@@ -2482,10 +2506,6 @@ pub struct RecordCell {
     /// answer is the record's own, and the owed-ness cannot name a record
     /// that does not exist.
     init_owed: std::sync::atomic::AtomicBool,
-    /// This record's links still await C `doResolveLinks`' `openLink`
-    /// (`iocInit.c:576-577`): claimed once, so each link is opened once at
-    /// init however many init walks reach the record.
-    link_opens_owed: std::sync::atomic::AtomicBool,
     /// C `processTarget`'s `psrc->pact = TRUE` (`dbDbLink.c:457`, restored at
     /// `:514`): this record is the source of a PP or FLNK target being
     /// processed. Read only as the PACT field (through `RecordCold::cell`),
@@ -3383,7 +3403,6 @@ impl RecordCell {
             load_order,
             index: None,
             init_owed: std::sync::atomic::AtomicBool::new(init_owed),
-            link_opens_owed: std::sync::atomic::AtomicBool::new(true),
             chain_pact: AtomicBool::new(false),
             once_queued: AtomicBool::new(false),
             lent: std::sync::atomic::AtomicU32::new(0),
@@ -3439,13 +3458,6 @@ impl RecordCell {
     /// barrier is crossed.
     pub(crate) fn claim_owed_init(&self) -> bool {
         self.init_owed
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
-    }
-
-    /// Claim the init-time `openLink` of this record's links: `true` to
-    /// exactly one caller ([`Self::link_opens_owed`]).
-    pub(crate) fn claim_link_opens(&self) -> bool {
-        self.link_opens_owed
             .swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
@@ -5068,6 +5080,11 @@ pub struct RecordInstance {
     /// from the database* and *destroyed* are one event for both target
     /// kinds and a server can sweep them with one uniform test.
     destroyed: bool,
+    /// C `doResolveLinks` has claimed this record's links
+    /// (`iocInit.c:576-577`), once, under the write hold: a put that holds
+    /// the record before the claim stores a link the open pass opens, one
+    /// after it opens its own ([`Self::claim_link_opens`]).
+    links_opened: bool,
     /// PACT (C `precord->pact`) — the re-entrancy guard, and the record's
     /// "busy" state for every put that lands on it.
     ///
@@ -6491,7 +6508,7 @@ fn common_field_of(
         // `DBF_NOACCESS`: no `FieldDesc`, no projection, served `Char`.
         CommonField::Tpro => Some(EpicsValue::UChar(common.tpro)),
         CommonField::Bkpt => Some(EpicsValue::Char(common.bkpt.get())),
-        CommonField::Flnk => Some(EpicsValue::String(common.text.flnk.clone().into())),
+        CommonField::Flnk => Some(EpicsValue::String(common.text.flnk().clone().into())),
         // A record type whose C `.dbd` has no INP has no `.INP` channel
         // either — C's dbChannel resolution is the dbd, so `dbgf HI.INP` on
         // a histogram answers "PV 'HI.INP' not found". The port keeps INP on
@@ -6500,9 +6517,9 @@ fn common_field_of(
         // the write side (`put_common_field`) — otherwise the field is
         // unloadable and unwritable yet still resolves as a channel.
         CommonField::Inp if record.declares_inp_link() => {
-            Some(EpicsValue::String(common.text.inp.clone().into()))
+            Some(EpicsValue::String(common.text.inp().clone().into()))
         }
-        CommonField::Out => Some(EpicsValue::String(common.text.out.clone().into())),
+        CommonField::Out => Some(EpicsValue::String(common.text.out().clone().into())),
         // C's DTYP is `DBF_DEVICE`: an epicsEnum16 index into the record
         // type's device menu, NOT the name. The name is what this port
         // stores and dispatches on; the index is what the wire carries.
@@ -6511,7 +6528,7 @@ fn common_field_of(
             common.dtyp.as_str(),
         ))),
         CommonField::Tse => Some(EpicsValue::Short(common.tse())),
-        CommonField::Tsel => Some(EpicsValue::String(common.text.tsel.clone().into())),
+        CommonField::Tsel => Some(EpicsValue::String(common.text.tsel().clone().into())),
         // C `UTAG` is DBF_UINT64 — exposed natively as the unsigned
         // 64-bit value variant so values above i64::MAX round-trip.
         CommonField::Utag => Some(EpicsValue::UInt64(common.utag)),
@@ -6523,7 +6540,7 @@ fn common_field_of(
         CommonField::Prio => Some(EpicsValue::Short(common.prio)),
         CommonField::Disv => Some(EpicsValue::Short(common.disv)),
         CommonField::Disa => Some(EpicsValue::Short(common.disa)),
-        CommonField::Sdis => Some(EpicsValue::String(common.text.sdis.clone().into())),
+        CommonField::Sdis => Some(EpicsValue::String(common.text.sdis().clone().into())),
         CommonField::Diss => Some(EpicsValue::Short(common.diss)),
         CommonField::Hyst => Some(EpicsValue::Double(common.hyst)),
         CommonField::Lcnt => Some(EpicsValue::Short(common.lcnt)),
@@ -7113,52 +7130,75 @@ impl RecordInstance {
     /// other field name.
     pub fn common_link_text(&self, field: &str) -> Option<&[u8]> {
         Some(match field {
-            "INP" => self.common.text.inp.as_bytes(),
-            "OUT" => self.common.text.out.as_bytes(),
-            "TSEL" => self.common.text.tsel.as_bytes(),
-            "SDIS" => self.common.text.sdis.as_bytes(),
-            "FLNK" => self.common.text.flnk.as_bytes(),
+            "INP" => self.common.text.inp().as_bytes(),
+            "OUT" => self.common.text.out().as_bytes(),
+            "TSEL" => self.common.text.tsel().as_bytes(),
+            "SDIS" => self.common.text.sdis().as_bytes(),
+            "FLNK" => self.common.text.flnk().as_bytes(),
             _ => return None,
         })
     }
 
-    /// Install `link` as the stored link of `field` — its slot, else its
-    /// `dbCommon` link cache, the order `Self::stored_link` reads —
-    /// and return the parse it replaced, or hand `link` back for a field that
-    /// is not one of the record's links. Either way nothing is allocated or
-    /// freed here: the caller builds the `Arc` before the record's hold and
-    /// drops what comes back after it, as C `dbPutFieldLink` parses ahead of
-    /// `dbScanLock`. The only writer of the five caches (`LinkCache` has no
-    /// other way in), so the plan stamp they feed is bumped here and cannot
-    /// be skipped.
-    pub fn install_link_cache(
-        &mut self,
-        field: &str,
-        link: Arc<ParsedLink>,
-    ) -> Result<Arc<ParsedLink>, Arc<ParsedLink>> {
+    /// `dbInitLink`'s change of `field`'s stored link to `link`, in place:
+    /// what it replaced. Nothing is allocated or freed here: the caller
+    /// builds the `Arc` before the record's hold and drops what comes back
+    /// after it. The plan stamp the stored links feed is bumped here and
+    /// cannot be skipped.
+    pub(crate) fn init_stored_link(&mut self, field: &str, link: Arc<ParsedLink>) -> RemovedLink {
         let mut link = link;
+        let input = self.store_link(field, &mut link);
+        RemovedLink {
+            _held: Some(link),
+            _input: input,
+        }
+    }
+
+    /// C `dbSetLink` (`dbStaticLib.c:2532`), the one writer of a link from a
+    /// parse, at load, at record init and in a put: `field`'s link becomes
+    /// `link`, parsed before the hold from the text its owner stores with it
+    /// in this one. The parse it replaces comes back in `link`.
+    pub(crate) fn set_link(&mut self, field: &str, link: &mut Arc<ParsedLink>, from: ParsedFrom) {
+        // After iocInit the removal ahead of a set took the entry.
+        drop(self.store_link(field, link));
+        #[cfg(debug_assertions)]
+        if let Some(i) = self.link_slots.position(field) {
+            self.link_slots.parsed_from(i, from);
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = from;
+    }
+
+    /// `field`'s one store — its slot, else its `dbCommon` cache, as
+    /// [`Self::stored_link`] reads it — swapped with `link`, and the
+    /// multi-input entry it leaves stale taken off. Only the three steps call
+    /// it: [`Self::set_link`], [`Self::init_stored_link`] and
+    /// [`Self::remove_link`].
+    fn store_link(&mut self, field: &str, link: &mut Arc<ParsedLink>) -> Option<ParsedInputLink> {
         if let Some(i) = self.link_slots.position(field) {
             self.invalidate_plan_for(field);
-            let write = self.link_slots.swap(i, &mut link);
-            self.slot_written(write);
-            return Ok(link);
-        }
-        if self.swap_link_cache(field, &mut link) {
-            Ok(link)
+            let write = self.link_slots.swap(i, link);
+            self.slot_written(write)
         } else {
-            Err(link)
+            self.swap_link_cache(field, link);
+            None
         }
     }
 
-    /// [`Self::install_link_cache`] for an in-crate test that holds a bare
-    /// parse; production installs only an `Arc` built before the hold.
+    /// The `.db` load's set of `field` to `text`, for an in-crate test that
+    /// has the instance and no database; false for a field that is not one
+    /// of the record's links.
     #[cfg(test)]
-    pub(crate) fn set_link_cache(&mut self, field: &str, link: ParsedLink) -> bool {
-        self.install_link_cache(field, Arc::new(link)).is_ok()
+    pub(crate) fn load_link(&mut self, field: &str, text: &str) -> bool {
+        let value = EpicsValue::String(text.into());
+        if self.link_slots.position(field).is_some() {
+            return self.put_merged_field(field, value).is_ok();
+        }
+        self.common_link_text(field).is_some()
+            && self.put_common_field_db_load(field, value).is_ok()
     }
 
-    /// [`Self::install_link_cache`] handing the old parse back in `link`, so
-    /// a caller under the hold can drop it after.
+    /// [`Self::store_link`]'s `dbCommon` half: `link` swapped into `field`'s
+    /// cache, the old parse handed back in it.
     fn swap_link_cache(&mut self, field: &str, link: &mut Arc<ParsedLink>) -> bool {
         match field {
             "INP" => self.parsed_inp.swap(link),
@@ -7799,10 +7839,9 @@ impl RecordInstance {
         self.invalidate_plan_for(field);
         match PreparedLink::for_put(self.record.field_list(), field, &value) {
             Some(link) => {
-                self.record.load_field(link.field(), value)?;
-                if let Some(write) = self.link_slots.install(link) {
-                    self.slot_written(write);
-                }
+                let (field, mut parsed, from) = link.into_parts();
+                self.record.load_field(field, value)?;
+                self.set_link(field, &mut parsed, from);
                 self.recount_after_store(field);
                 Ok(())
             }
@@ -7819,12 +7858,10 @@ impl RecordInstance {
     /// [`Self::put_declared_field`] for a link with a slot: the slot takes
     /// `link`, parsed before the hold, only once the record stored the text.
     pub(crate) fn put_link_field(&mut self, link: PreparedLink, value: EpicsValue) -> CaResult<()> {
-        let field = link.field();
+        let (field, mut parsed, from) = link.into_parts();
         self.invalidate_plan_for(field);
         self.record.put_field(field, value)?;
-        if let Some(write) = self.link_slots.install(link) {
-            self.slot_written(write);
-        }
+        self.set_link(field, &mut parsed, from);
         Ok(())
     }
 
@@ -7841,12 +7878,10 @@ impl RecordInstance {
         let Some(link) = links.take(field) else {
             return self.put_internal_field(field, value).map(|()| None);
         };
-        let field = link.field();
+        let (field, mut parsed, from) = link.into_parts();
         self.invalidate_plan_for(field);
         self.record.put_field_internal(field, value)?;
-        if let Some(write) = self.link_slots.install(link) {
-            self.slot_written(write);
-        }
+        self.set_link(field, &mut parsed, from);
         self.recount_after_store(field);
         Ok(Some(field))
     }
@@ -8256,6 +8291,7 @@ impl RecordInstance {
 
         Self {
             destroyed: false,
+            links_opened: false,
             device_done: crate::server::database::DeviceDone::detached(band.clone()),
             band,
             name: name.into(),
@@ -9392,7 +9428,7 @@ impl RecordInstance {
 
     /// Read from [`Self::stored_link`], not the slots alone: FLNK, TSEL and
     /// SDIS keep their link in the `dbCommon` cache, which
-    /// [`Self::bind_no_lset`] leaves `Removed` too.
+    /// [`Self::remove_link`] leaves `Removed` too.
     fn link_removed(&self, field: &str) -> bool {
         matches!(self.stored_link(field), Some(ParsedLink::Removed(_)))
     }
@@ -10621,51 +10657,79 @@ impl RecordInstance {
         Ok(self.link_slots.position(field))
     }
 
-    /// C `dbRemoveLink` on [`Self::link_put_slot`]'s slot: run before
-    /// `dbPutSpecial(paddr, 0)` refuses an `SPC_NOMOD` field, and the error
-    /// path does not restore it, so aSub's SUBL reads nothing afterwards.
-    pub(crate) fn remove_link_slot(&mut self, i: usize) {
-        self.invalidate_plan_for(self.link_slots.field(i));
-        let write = self.link_slots.remove(i);
-        self.slot_written(write);
-    }
-
-    /// Finish a slot write: drop the field's [`Self::parsed_inputs`] entry,
-    /// so the next read takes the slot's new parse, and give the record the
-    /// link type the new parse has ([`Record::set_link_type`]).
-    fn slot_written(&mut self, write: SlotWrite) {
+    /// Finish a slot write: take the field's [`Self::parsed_inputs`] entry
+    /// off, so the next read takes the slot's new parse, and give the record
+    /// the link type the new parse has ([`Record::set_link_type`]).
+    fn slot_written(&mut self, write: SlotWrite) -> Option<ParsedInputLink> {
         let i = write.slot();
         let field = self.link_slots.field(i);
-        if let Some(input) = self
+        let entry = self.take_input_entry(field);
+        let link_type = self.link_slots.at(i).link_type();
+        self.record.set_link_type(field, link_type);
+        entry
+    }
+
+    /// `field`'s [`Self::parsed_inputs`] entry, taken off.
+    fn take_input_entry(&mut self, field: &str) -> Option<ParsedInputLink> {
+        let input = self
             .record
             .multi_input_links()
             .iter()
-            .position(|(f, _)| *f == field)
-            && let Some(entry) = self.parsed_inputs.get_mut(input)
-        {
-            *entry = None;
+            .position(|(f, _)| *f == field)?;
+        self.parsed_inputs.get_mut(input)?.take()
+    }
+
+    /// Claim the open of this record's links for C `doResolveLinks`' pass:
+    /// `true` to exactly one caller.
+    pub(crate) fn claim_link_opens(&mut self) -> bool {
+        !std::mem::replace(&mut self.links_opened, true)
+    }
+
+    /// Whether [`Self::claim_link_opens`] has been claimed.
+    pub(crate) fn links_opened(&self) -> bool {
+        self.links_opened
+    }
+
+    /// C `dbRemoveLink`'s record half (`dbLink.c:200-211`): `field`'s stored
+    /// link — its slot's, else its `dbCommon` cache's, as
+    /// [`Self::stored_link`] reads it — becomes the [`ParsedLink::Removed`]
+    /// of its type, so its reads, puts and forward take the no-lset arms. A link with no lset — a hardware link, or one already
+    /// removed — stays as it is, and is held here with its multi-input entry
+    /// all the same, so the set that follows frees neither. What left the
+    /// record comes back, for the caller to drop once the hold is down.
+    /// [`PvDatabase::remove_link`](crate::server::database::PvDatabase)
+    /// calls it after the lset half, and [`Self::bind_no_lset`] for a link
+    /// its lset left with none.
+    pub(crate) fn remove_link(&mut self, field: &str) -> RemovedLink {
+        let Some(removed) = self.stored_link(field).and_then(link_cache::removed) else {
+            return RemovedLink {
+                _held: self.stored_link_shared(field).cloned(),
+                _input: self.take_input_entry(field),
+            };
+        };
+        let mut link = removed;
+        let input = self.store_link(field, &mut link);
+        RemovedLink {
+            _held: Some(link),
+            _input: input,
         }
-        let link_type = self.link_slots.at(i).link_type();
-        self.record.set_link_type(field, link_type);
     }
 
     /// An `openLink` that left `field`'s link with no lset
-    /// (`pvalink_lset.cpp:70-75`): the [`ParsedLink::Removed`] C's
-    /// `dbRemoveLink` leaves, in every store the record reads the link from,
-    /// so its reads, puts and forward take the no-lset arms with nothing
-    /// asked per cycle. A later put of the field re-parses it, as C's
-    /// `dbPutFieldLink` re-adds it.
-    pub(crate) fn bind_no_lset(&mut self, field: &str) {
-        let Some(old) = self.stored_link_shared(field).cloned() else {
-            return;
+    /// (`pvalink_lset.cpp:70-75`): the link is removed
+    /// ([`Self::remove_link`]), and a multi-input link's entry is bound to
+    /// the removed link, so nothing is asked per cycle. A later put of the
+    /// field re-parses it, as C's `dbPutFieldLink` re-adds it. What left the
+    /// record comes back, for the caller to drop once the hold is down.
+    pub(crate) fn bind_no_lset(&mut self, field: &str) -> RemovedLink {
+        let mut old = self.remove_link(field);
+        let Some(removed) = self
+            .stored_link_shared(field)
+            .filter(|l| matches!(***l, ParsedLink::Removed(_)))
+            .cloned()
+        else {
+            return old;
         };
-        let Some(mut removed) = link_cache::removed(&old) else {
-            return;
-        };
-        if let Some(i) = self.link_slots.position(field) {
-            let write = self.link_slots.remove(i);
-            self.slot_written(write);
-        }
         if let Some(slot) = self
             .record
             .multi_input_links()
@@ -10673,10 +10737,11 @@ impl RecordInstance {
             .position(|(f, _)| *f == field)
             && let Some(text) = link_text_of(&*self.record, field)
         {
-            self.parsed_inputs[slot] = Some(ParsedInputLink::unbound(text, removed.clone()));
+            let replaced =
+                self.parsed_inputs[slot].replace(ParsedInputLink::unbound(text, removed));
+            old._input = old._input.or(replaced);
         }
-        self.swap_link_cache(field, &mut removed);
-        self.invalidate_plan_for(field);
+        old
     }
 
     /// The link puts whose `SPC_NOMOD` refusal waits for the hold: a device
@@ -10864,14 +10929,14 @@ impl RecordInstance {
             "FLNK" => {
                 if let Some(link) = link {
                     std::mem::swap(&mut self.common.text.flnk, &mut link.text);
-                    self.swap_link_cache("FLNK", &mut link.parsed);
+                    self.set_link("FLNK", &mut link.parsed, ParsedFrom::default());
                 }
             }
             "INP" => {
                 if let Some(link) = link {
                     std::mem::swap(&mut self.common.text.inp, &mut link.text);
                     if !self.record_declares_field("INP") {
-                        self.swap_link_cache("INP", &mut link.parsed);
+                        self.set_link("INP", &mut link.parsed, ParsedFrom::default());
                     }
                 }
             }
@@ -10884,7 +10949,7 @@ impl RecordInstance {
                     // OUT link is NPP — the `Out` parse downgrades the
                     // modifier-less `ProcessPassive` default.
                     if !self.record_declares_field("OUT") {
-                        self.swap_link_cache("OUT", &mut link.parsed);
+                        self.set_link("OUT", &mut link.parsed, ParsedFrom::default());
                     }
                     // `special(OUT, true)` (longout's OOCH hook among them)
                     // is the tail's, once the link has moved.
@@ -10950,7 +11015,7 @@ impl RecordInstance {
             "TSEL" => {
                 if let Some(link) = link {
                     std::mem::swap(&mut self.common.text.tsel, &mut link.text);
-                    self.swap_link_cache("TSEL", &mut link.parsed);
+                    self.set_link("TSEL", &mut link.parsed, ParsedFrom::default());
                 }
             }
             "UTAG" => {
@@ -11044,7 +11109,7 @@ impl RecordInstance {
             "SDIS" => {
                 if let Some(link) = link {
                     std::mem::swap(&mut self.common.text.sdis, &mut link.text);
-                    self.swap_link_cache("SDIS", &mut link.parsed);
+                    self.set_link("SDIS", &mut link.parsed, ParsedFrom::default());
                 }
             }
             "DISS" => {
@@ -11281,11 +11346,11 @@ impl RecordInstance {
             Converted::Stored(coerced) => {
                 // A link the record leaves to the framework keeps its text
                 // here and its parse in its slot, like any other.
-                if let (Some(i), EpicsValue::String(text)) =
+                if let (Some(_), EpicsValue::String(text)) =
                     (self.link_slots.position(desc.name), &coerced)
+                    && let Some(mut parsed) = link_cache::slot_parse(desc, text.as_bytes())
                 {
-                    let write = self.link_slots.install_text(i, desc, text.as_bytes());
-                    self.slot_written(write);
+                    self.set_link(desc.name, &mut parsed, ParsedFrom::of(text.as_bytes()));
                 }
                 self.cold
                     .declared_overrides
@@ -12812,6 +12877,7 @@ mod record_cell_layout_tests {
             plan_rev,
             dol_mode,
             destroyed,
+            links_opened,
             pact,
             parsed_sdis,
             parsed_inp,
@@ -12831,7 +12897,6 @@ mod record_cell_layout_tests {
             name,
             // Not read by a process cycle from here on.
             init_owed,
-            link_opens_owed,
             chain_pact,
             once_queued,
             lent,
@@ -13945,15 +14010,63 @@ mod metadata_tests {
         );
     }
 
+    /// A type that keeps its own `OUT`, so the link lives in a slot.
+    #[derive(Default)]
+    struct OwnOutRecord(String);
+
+    static OWN_OUT_FIELDS: &[crate::server::record::FieldDesc] = &[
+        crate::server::record::FieldDesc::new("VAL", crate::types::DbFieldType::Double, false),
+        crate::server::record::FieldDesc {
+            declared_dbf: crate::types::DbfCode::Outlink,
+            ..crate::server::record::FieldDesc::new("OUT", crate::types::DbFieldType::String, false)
+        },
+    ];
+
+    impl Record for OwnOutRecord {
+        fn record_type(&self) -> &'static str {
+            "own_out"
+        }
+        fn get_field(&self, name: &str) -> Option<EpicsValue> {
+            match name {
+                "VAL" => Some(EpicsValue::Double(0.0)),
+                "OUT" => Some(EpicsValue::String(self.0.clone().into())),
+                _ => None,
+            }
+        }
+        fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+            match name {
+                "OUT" => self.0 = value.text_g(),
+                _ => return Err(CaError::FieldNotFound(name.to_string())),
+            }
+            Ok(())
+        }
+        fn declared_fields(&self) -> &'static [crate::server::record::FieldDesc] {
+            OWN_OUT_FIELDS
+        }
+    }
+
+    /// A removal writes the one store a field's link is read from: a type
+    /// that slots its own `OUT` leaves the `dbCommon` cache as it was.
+    #[test]
+    fn a_removal_writes_only_the_store_its_field_is_read_from() {
+        let mut inst = RecordInstance::new("R", OwnOutRecord::default());
+        assert!(inst.load_link("OUT", r#"{pva:"X"}"#));
+        let common = Arc::clone(inst.parsed_out.shared());
+        let _old = inst.remove_link("OUT");
+        assert!(matches!(
+            inst.stored_link("OUT"),
+            Some(ParsedLink::Removed(_))
+        ));
+        assert!(Arc::ptr_eq(inst.parsed_out.shared(), &common));
+    }
+
     /// A type whose `VAL` metadata comes from `INP`, a link it does not slot.
     struct InpMetaRecord;
 
-    static INP_META_FIELDS: &[crate::server::record::FieldDesc] =
-        &[crate::server::record::FieldDesc::new(
-            "VAL",
-            crate::types::DbFieldType::Double,
-            false,
-        )];
+    static INP_META_FIELDS: &[crate::server::record::FieldDesc] = &[
+        crate::server::record::FieldDesc::new("VAL", crate::types::DbFieldType::Double, false),
+        crate::server::record::FieldDesc::new("INP", crate::types::DbFieldType::String, false),
+    ];
 
     impl Record for InpMetaRecord {
         fn record_type(&self) -> &'static str {
@@ -13978,13 +14091,11 @@ mod metadata_tests {
     /// that link (calc's `INPA`) or the instance caches it (`INP`).
     #[test]
     fn both_read_paths_name_the_same_metadata_link() {
-        use crate::server::record::{LinkFieldType, parse_link_field};
-        let src = || parse_link_field("SRC.VAL", LinkFieldType::In);
         let mut inp_meta = RecordInstance::new_boxed("IM", Box::new(InpMetaRecord));
-        assert!(inp_meta.set_link_cache("INP", src()));
+        assert!(inp_meta.load_link("INP", "SRC.VAL"));
         let mut calc =
             RecordInstance::new("C", crate::server::records::calc::CalcRecord::default());
-        assert!(calc.set_link_cache("INPA", src()));
+        assert!(calc.load_link("INPA", "SRC.VAL"));
         for (mut inst, field, link_field) in [(inp_meta, "VAL", "INP"), (calc, "A", "INPA")] {
             let stored = Arc::clone(inst.stored_link_shared(link_field).unwrap());
             let held = FieldReader::Held(&inst).link_backing(field);
@@ -15528,21 +15639,19 @@ mod mlis_tests {
 #[cfg(test)]
 mod link_cache_fact_tests {
     use super::*;
-    use crate::server::record::{LinkFieldType, parse_link_field};
-    use crate::server::records::ai::AiRecord;
+    use crate::server::records::ao::AoRecord;
 
     /// The entry's inline facts are the installed parse's answers, through
     /// every kind change and back to empty: a fact left from the previous
     /// parse would make the cycle skip or take a link its text no longer has.
     #[test]
     fn every_install_restates_the_entrys_facts() {
-        let mut inst = RecordInstance::new("LCF", AiRecord::new(0.0));
+        let mut inst = RecordInstance::new("LCF", AoRecord::new(0.0));
         let fresh = &inst.parsed_out;
         assert!(fresh.is_constant() && !fresh.is_writable_out_link());
         for text in ["OTHER.VAL", "5", "OTHER CA", "@hw 1", "OTHER NPP", ""] {
-            let parse = parse_link_field(text, LinkFieldType::Out);
             for field in ["OUT", "SDIS", "FLNK"] {
-                assert!(inst.set_link_cache(field, parse.clone()));
+                assert!(inst.load_link(field, text));
             }
             let facts = |constant: bool, writable_out: bool, link: &ParsedLink| {
                 assert_eq!(
@@ -15570,7 +15679,7 @@ mod link_cache_fact_tests {
     fn the_out_facts_follow_the_parse() {
         use crate::server::database::ProcessTargetGate::{ProcField, ScanPassive};
         use crate::server::record::MonitorSwitch;
-        let mut inst = RecordInstance::new("LCF", AiRecord::new(0.0));
+        let mut inst = RecordInstance::new("LCF", AoRecord::new(0.0));
         for (text, gate, switch) in [
             ("OTHER.PROC PP MS", Some(ProcField), MonitorSwitch::Maximize),
             ("OTHER.PROC NPP", Some(ProcField), MonitorSwitch::NoMaximize),
@@ -15581,7 +15690,7 @@ mod link_cache_fact_tests {
             ("OTHER.PROC CA MSS", None, MonitorSwitch::MaximizeStatus),
             ("5", None, MonitorSwitch::NoMaximize),
         ] {
-            assert!(inst.set_link_cache("OUT", parse_link_field(text, LinkFieldType::Out)));
+            assert!(inst.load_link("OUT", text));
             let cache = &inst.parsed_out;
             assert_eq!(
                 (cache.process_gate(), cache.monitor_switch()),
@@ -15605,16 +15714,15 @@ mod link_cache_fact_tests {
         );
         let put = PutAddr::resolve_in(&target, "VAL");
         let mut inst = RecordInstance::new("SRC", AoRecord::new(0.0));
-        let parse = parse_link_field("TGT.VAL PP", LinkFieldType::Out);
         let lend = |inst: &mut RecordInstance| {
             inst.parsed_out
                 .set_out_target(Some(link_cache::OutTarget::new(&target, put, 7)));
             assert_eq!(inst.parsed_out.out_target().map(|t| t.revision()), Some(7));
         };
 
-        assert!(inst.set_link_cache("OUT", parse.clone()));
+        assert!(inst.load_link("OUT", "TGT.VAL PP"));
         lend(&mut inst);
-        assert!(inst.set_link_cache("OUT", parse.clone()));
+        assert!(inst.load_link("OUT", "TGT.VAL PP"));
         assert!(inst.parsed_out.out_target().is_none(), "swap");
 
         lend(&mut inst);

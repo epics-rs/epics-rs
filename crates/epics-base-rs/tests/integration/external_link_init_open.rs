@@ -230,16 +230,8 @@ async fn record_specific_input_link_fields_are_opened_at_init() {
     db.add_record("CALC1", Box::new(CalcRecord::new("A+B")))
         .await
         .unwrap();
-    {
-        let rec = db.get_record("CALC1").expect("just added");
-        let mut inst = rec.write();
-        inst.record
-            .put_field("INPA", EpicsValue::String("REMOTE:A CA".into()))
-            .unwrap();
-        inst.record
-            .put_field("INPB", EpicsValue::String("REMOTE:B CA".into()))
-            .unwrap();
-    }
+    db.put_pv_static("CALC1.INPA", "REMOTE:A CA").await.unwrap();
+    db.put_pv_static("CALC1.INPB", "REMOTE:B CA").await.unwrap();
 
     let staged = db.setup_external_link_opens().await;
     assert_eq!(staged, 2, "both INPA and INPB must be staged");

@@ -4761,7 +4761,6 @@ mod tests {
     /// reads the frame record's link text.
     #[test]
     fn an_in_frame_link_field_write_keeps_the_frame_record_in_its_set() {
-        use crate::server::record::{LinkFieldType, parse_link_field};
         use crate::server::records::ai::AiRecord;
         use crate::types::EpicsValue;
 
@@ -4772,8 +4771,7 @@ mod tests {
         {
             let src = db.get_record("LF:SRC").expect("record");
             let mut inst = src.write();
-            inst.common.text.inp = "LF:DST".into();
-            inst.set_link_cache("INP", parse_link_field("LF:DST", LinkFieldType::In));
+            assert!(inst.load_link("INP", "LF:DST"));
         }
         db.build_lock_sets();
         let locks = &db.inner.record_locks;
@@ -4809,7 +4807,7 @@ mod tests {
                 .read()
                 .common
                 .text
-                .flnk,
+                .flnk(),
             ""
         );
 

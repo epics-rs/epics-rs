@@ -15,7 +15,7 @@ use alloc_count::thread;
 use epics_base_rs::server::database::{ProcStack, PvDatabase};
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
-use epics_bridge_rs::pvalink::install_pvalink_resolver;
+use epics_bridge_rs::pvalink::register_pva_link;
 use epics_pva_rs::server::PvDatabaseSource;
 use epics_pva_rs::server_native::{PvaServer, PvaServerConfig};
 use fact_budget::FACT_BUDGET;
@@ -37,8 +37,8 @@ record(fanout, "FJSON") { field(LNK1, {pva:{pv:"T:D", Q:4}}) }
 "#;
 
 async fn db(text: &str) -> Arc<PvDatabase> {
-    IocBuilder::new()
-        .register_link_type("pva", |_db| async { Vec::new() })
+    register_pva_link(IocBuilder::new())
+        .0
         .db_string(text, &HashMap::new())
         .unwrap()
         .build()
@@ -122,7 +122,6 @@ fn a_connected_pva_forward_allocates_nothing_on_the_processing_thread() {
         .unwrap();
     rt.block_on(async {
         let local = db(SOURCES).await;
-        install_pvalink_resolver(&local).await;
         local.ioc_init().await;
         for (rec, target) in [
             ("PVA", "T:A"),

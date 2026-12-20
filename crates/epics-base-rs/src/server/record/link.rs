@@ -2806,17 +2806,18 @@ impl ParsedLink {
     }
 
     /// Every external link this one can hand an lset, with the holder it is
-    /// a link of, as `dbRemoveLink` removes them: its own [`Self::external`],
-    /// a DB link's CA view (the `caLink` C makes of a DB link whose target is
-    /// not here, `dbLink.c:118-128`), and each child of a `{calc:…}` link
+    /// a link of and the link it is the external of, as `dbRemoveLink`
+    /// removes them: its own [`Self::external`], a DB link's CA view (the
+    /// `caLink` C makes of a DB link whose target is not here,
+    /// `dbLink.c:118-128`), and each child of a `{calc:…}` link
     /// (`lnkCalc_remove`, `lnkCalc.c:468-482`).
     pub(crate) fn externals<'a, 'h>(
         &'a self,
         holder: crate::server::database::LinkHolder<'h>,
-        f: &mut impl FnMut(crate::server::database::LinkHolder<'h>, ExternalRef<'a>),
+        f: &mut impl FnMut(crate::server::database::LinkHolder<'h>, &'a ParsedLink, ExternalRef<'a>),
     ) {
         match self {
-            ParsedLink::Db(db) => f(holder, db.external()),
+            ParsedLink::Db(db) => f(holder, self, db.external()),
             ParsedLink::Calc(calc) => {
                 for (class, child) in calc.children() {
                     child.externals(holder.child(class), f);
@@ -2824,7 +2825,7 @@ impl ParsedLink {
             }
             other => {
                 if let Some(external) = other.external() {
-                    f(holder, external);
+                    f(holder, other, external);
                 }
             }
         }
@@ -2838,9 +2839,9 @@ impl ParsedLink {
     /// and this is the second one. The first is `{pva:…}` loading at all,
     /// which needs the database to declare the type (`LinkList`) as C needs
     /// `pvxs7x.dbd`'s `link()` line. A declared type can still reach iocInit
-    /// with no link set installed; `PvDatabase::db_init_link_locality` asks
-    /// this and refuses it rather than letting the lset dispatch hand the
-    /// name to whatever OTHER lset is registered.
+    /// with no link set installed; `PvDatabase::relink` asks this and
+    /// refuses it rather than letting the lset dispatch hand the name to
+    /// whatever OTHER lset is registered.
     ///
     /// `Ca` deliberately answers `None`. The parse erases the difference
     /// between `{ca:{pv:"X"}}`, the `X CA` modifier and the `dbInitLink`

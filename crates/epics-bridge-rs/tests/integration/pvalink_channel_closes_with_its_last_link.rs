@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
-use epics_bridge_rs::pvalink::install_pvalink_resolver;
+use epics_bridge_rs::pvalink::register_pva_link;
 use fact_budget::FACT_BUDGET;
 
 const DB: &str = r#"
@@ -30,14 +30,14 @@ async fn a_put_moving_the_last_link_off_a_channel_closes_it() {
     {
         return;
     }
-    let (db, _) = IocBuilder::new()
-        .register_link_type("pva", |_db| async { Vec::new() })
+    let (builder, resolver) = register_pva_link(IocBuilder::new());
+    let (db, _) = builder
         .db_string(DB, &HashMap::new())
         .unwrap()
         .build()
         .await
         .unwrap();
-    let resolver = install_pvalink_resolver(&db).await;
+    let resolver = resolver.get().expect("installed at the build").clone();
     let channels = || -> Vec<String> {
         resolver
             .channel_diagnostics()

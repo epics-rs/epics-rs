@@ -151,7 +151,7 @@ impl StreamRecordType for MbboDirect {
         // Thus first write may send a wrong value.
         common.sevr = AlarmSeverity::NoAlarm;
         StreamInitArgs {
-            link: common.text.out.to_string(),
+            link: common.text.out().to_string(),
             read_data: Some(read_data),
             write_data: Some(write_data),
             // devmbboDirectStream.c:114 returns streamInitRecord's status unmapped.

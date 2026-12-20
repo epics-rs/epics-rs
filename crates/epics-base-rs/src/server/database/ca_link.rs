@@ -2482,9 +2482,7 @@ record(calc, "CNT") { field(CALC, "VAL+1") }
         db.process_cp_links_on_connect().await;
         let rec = db.get_record("H").unwrap();
         let mut inst = rec.write();
-        inst.common.text.inp = text.into();
-        inst.install_link_cache("INP", Arc::new(crate::server::record::parse_link_v2(text)))
-            .expect("a common link");
+        assert!(inst.load_link("INP", text));
         drop(inst);
         db
     }

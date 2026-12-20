@@ -219,7 +219,9 @@ mod tests {
             db.add_record(record, Box::new(AiRecord::new(0.0)))
                 .await
                 .unwrap();
-            db.get_record(record).unwrap().write().common.text.inp = inp.into();
+            db.put_pv_static(format!("{record}.INP"), inp)
+                .await
+                .unwrap();
         }
         let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
         // The handler's `block_on` refuses a runtime thread; iocsh's is not one.

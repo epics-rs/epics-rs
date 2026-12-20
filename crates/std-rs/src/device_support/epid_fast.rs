@@ -821,7 +821,7 @@ impl DeviceSupport for EpidFastDeviceSupport {
         record: &mut dyn Record,
         common: &mut CommonFields,
     ) -> CaResult<DeviceInitOutcome> {
-        let inp = common.text.inp.as_str_lossy();
+        let inp = common.text.inp().as_str_lossy();
         let inp = inp.trim_start();
         let inp = inp.strip_prefix('@').unwrap_or(inp);
         let joined = format!("{inp} {}", common.text.desc.as_str_lossy());

@@ -774,7 +774,12 @@ fn report_open_failure(
 /// `pvalinkrefdiff` iocsh commands lean on this).
 ///
 /// Registers the resolver as the `"pva"` lset, the only route a pva link
-/// is read through.
+/// is read through. Run it as the `pva` link set's installer —
+/// [`register_pva_link`](super::register_pva_link) on a builder,
+/// [`pvalink_link_set_install`](super::pvalink_link_set_install) in an IOC —
+/// so it lands before iocInit's link pass: that pass opens every link, and
+/// empties a pva link no lset serves (`dbJLinkInit: Link type 'pva' not
+/// found`).
 ///
 /// also pre-registers pvalink options and CP/CPP scan targets
 /// for every loaded DB record that carries a JSON-object pvalink with
@@ -799,9 +804,11 @@ pub async fn install_pvalink_resolver(db: &Arc<PvDatabase>) -> PvaLinkResolver {
     // string or as structured `ParsedLink::PvaJson` JLink members. This
     // ensures CP/CPP scan targets are wired before the first monitor
     // event and field/sevr/Q settings are effective from the first
-    // read/write without iocsh pre-warming.
+    // read/write without iocsh pre-warming. Each is the link the record
+    // holds, so its attachment is the one the lset's open and removal of
+    // that link find.
     use epics_base_rs::server::record::ParsedLink;
-    // `record_link_fields` also yields `FLNK`, and this scan must see it:
+    // `record_held_links` also yields `FLNK`, and this scan must see it:
     // pvxs installs a pvaLink on a forward link exactly as on an input or
     // output one. `dbInitLink` hands a `JSON_LINK` to `dbJLinkInit`
     // (`dbLink.c:107-110`) *before* any `dbfType` discrimination, `pva_lset`
@@ -822,13 +829,13 @@ pub async fn install_pvalink_resolver(db: &Arc<PvDatabase>) -> PvaLinkResolver {
         else {
             continue;
         };
-        for (field_name, _raw, parsed) in db.record_link_fields(&record_name) {
+        for (field_name, held) in db.record_held_links(&record_name) {
             let holder = LinkHolder::new(record_type, record_name.as_bytes(), &field_name);
-            let Some(external) = parsed.external() else {
+            let Some(external) = held.external() else {
                 continue;
             };
             let link = LinkRef::new(external.name, external.open);
-            match &parsed {
+            match &*held {
                 // Convenience-URI / legacy-suffix form: the verbatim
                 // channel-name string may carry options in the
                 // `?key=value` query form OR the legacy whitespace suffix
@@ -3111,6 +3118,33 @@ mod tests {
         assert!(resolver.holders.lock().is_empty());
     }
 
+    /// A link set before the resolver is installed is attached once, though
+    /// the install scan and iocInit's link pass both open it: one scan
+    /// target, which the field's next put removes.
+    #[epics_base_rs::epics_test]
+    async fn a_link_set_before_install_is_attached_once() {
+        use epics_base_rs::server::records::ai::AiRecord;
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("R", Box::new(AiRecord::new(0.0)))
+            .await
+            .unwrap();
+        db.put_pv_static("R.INP", r#"{pva:{pv:"Y", proc:"CP"}}"#)
+            .await
+            .unwrap();
+        let resolver = install_pvalink_resolver(&db).await;
+        db.initialize_link_locality().await;
+        let scans = || {
+            let targets = resolver.scan_targets.read();
+            targets.get(&mk("Y")).map_or(0, |f| f.records.len())
+        };
+        assert_eq!(scans(), 1);
+        db.put_pv_no_process("R.INP", EpicsValue::String("".into()))
+            .await
+            .unwrap();
+        assert_eq!(scans(), 0);
+        assert!(resolver.holders.lock().is_empty());
+    }
+
     /// B3: a non-CP link (`proc=NPP`) opened with a record does NOT
     /// register a scan target — only CP/CPP fan out.
     #[tokio::test]
@@ -3370,20 +3404,20 @@ mod tests {
     /// parses to a plain `Pva` — never appeared in `channel_diagnostics()`.
     #[tokio::test]
     async fn install_scan_opens_option_less_links_in_both_directions() {
-        use epics_base_rs::server::records::ai::AiRecord;
-        use epics_base_rs::server::records::ao::AoRecord;
-
-        let db = Arc::new(PvDatabase::new());
-        db.add_record("DOWN", Box::new(AiRecord::new(0.0)))
+        let (builder, resolver) =
+            super::super::register_pva_link(epics_base_rs::server::ioc_builder::IocBuilder::new());
+        let _ioc = builder
+            .db_string(
+                r#"record(ai, "DOWN") { field(INP, {pva:"UP:AI"}) }
+                   record(ao, "UPLNK") { field(OUT, {pva:"UP:AO"}) }"#,
+                &std::collections::HashMap::new(),
+            )
+            .unwrap()
+            .build()
             .await
             .unwrap();
-        db.add_record("UPLNK", Box::new(AoRecord::new(0.0)))
-            .await
-            .unwrap();
-        db.get_record("DOWN").unwrap().write().common.text.inp = r#"{pva:"UP:AI"}"#.into();
-        db.get_record("UPLNK").unwrap().write().common.text.out = r#"{pva:"UP:AO"}"#.into();
 
-        let resolver = install_pvalink_resolver(&db).await;
+        let resolver = resolver.get().expect("installed at the build");
         assert_eq!(
             resolver.link_count(),
             2,
@@ -4642,8 +4676,8 @@ mod tests {
                 format!("record(ao, \"{name}\") {{ field(FLNK, \"{flnk}\") }}\n")
             })
             .collect();
-        epics_base_rs::server::ioc_builder::IocBuilder::new()
-            .register_link_type("pva", |_db| async { Vec::new() })
+        super::super::register_pva_link(epics_base_rs::server::ioc_builder::IocBuilder::new())
+            .0
             .db_string(&text, &std::collections::HashMap::new())
             .unwrap()
             .build()
@@ -4657,7 +4691,6 @@ mod tests {
     /// open, so the refusal tested is the disconnected one.
     async fn forward_stat_toward_an_absent_pv(name: &str, flnk: &str) -> u16 {
         let db = db_with_flnks(&[(name, flnk)]).await;
-        let _resolver = install_pvalink_resolver(&db).await;
         db.ioc_init().await;
         let mut stat = 0;
         for _ in 0..20 {
@@ -4734,7 +4767,6 @@ mod tests {
             )
         });
         let db = db_with_flnks(&flnks.each_ref().map(|(n, f)| (*n, f.as_str()))).await;
-        let _resolver = install_pvalink_resolver(&db).await;
         db.ioc_init().await;
         for _ in 0..20 {
             task::sleep(std::time::Duration::from_millis(100)).await;

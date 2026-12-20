@@ -26,16 +26,18 @@ record(stringin, "LATE") { field(INP, "AI.LATE") }
 "#;
 
 async fn ioc() -> Arc<PvDatabase> {
-    let (db, _) = IocBuilder::new()
-        .db_string(DB, &HashMap::new())
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
+    let db = Arc::new(PvDatabase::new());
     db.put_record_type_attribute("ai", Some("NUM"), Some("5"))
         .unwrap();
     // Hidden by the declared `DESC`: `dbFindFieldPart` runs first.
     db.put_record_type_attribute("ai", Some("DESC"), Some("x"))
+        .unwrap();
+    IocBuilder::new()
+        .with_database(db.clone())
+        .db_string(DB, &HashMap::new())
+        .unwrap()
+        .build()
+        .await
         .unwrap();
     db.ioc_init().await;
     db
@@ -112,13 +114,25 @@ async fn a_numeric_link_read_of_an_attribute_raises_link_invalid() {
 #[epics_macros_rs::epics_test]
 async fn a_link_reads_an_attribute_added_after_it_resolved() {
     let db = ioc().await;
+    db.setup_cp_links().await;
+    db.scan_control().run();
+    db.process_cp_links_on_connect().await;
+    db.setup_external_link_opens().await;
+    db.sync_external_link_puts().await;
     // Unread, the link fails `readValue`.
     let _ = db.process_record("LATE").await;
     assert_eq!(alarm(&db, "LATE"), (AlarmSeverity::Invalid, LINK_ALARM));
 
     db.put_record_type_attribute("ai", Some("LATE"), Some("late"))
         .unwrap();
-    db.process_record("LATE").await.unwrap();
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    loop {
+        let _ = db.process_record("LATE").await;
+        if alarm(&db, "LATE").0 == AlarmSeverity::NoAlarm || std::time::Instant::now() > deadline {
+            break;
+        }
+        epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(10)).await;
+    }
     assert_eq!(
         db.get_pv("LATE.VAL").unwrap(),
         EpicsValue::String("late".into())

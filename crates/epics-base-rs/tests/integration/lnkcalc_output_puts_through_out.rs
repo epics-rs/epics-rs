@@ -153,7 +153,10 @@ impl LinkSet for Down {
 #[epics_macros_rs::epics_test]
 async fn a_failed_put_through_the_out_child_names_no_field() {
     let (db, _) = IocBuilder::new()
-        .register_link_type("pva", |_db| async { Vec::new() })
+        .register_link_type("pva", |db| async move {
+            db.register_link_set("pva", Arc::new(Down)).await;
+            Vec::new()
+        })
         .db_string(
             r#"
 record(ao, "LC:CHILD") { field(OUT, "{calc:{out:{pva:'LC:NOT:HERE'}}}") }
@@ -165,7 +168,6 @@ record(ao, "LC:OWN") { field(OUT, "{pva:'LC:NOT:HERE'}") }
         .build()
         .await
         .unwrap();
-    db.register_link_set("pva", Arc::new(Down)).await;
     db.ioc_init().await;
 
     dbpf(&db, "LC:CHILD", EpicsValue::Double(1.0)).await;

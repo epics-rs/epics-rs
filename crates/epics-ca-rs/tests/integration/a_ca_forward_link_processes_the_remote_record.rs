@@ -182,17 +182,11 @@ fn forward_links_on(tgt: &std::path::Path, src: &std::path::Path, a_port: u16) -
     let mut a = Ioc::start(tgt, a_port, "127.0.0.1")?;
     // B's first number is held here, so every run takes the retry that a
     // steal under a parallel suite forces.
-    let held = named_port::HeldPort::closed_udp();
-    let mut first = Some(held.port);
+    let mut first = Some(named_port::HeldPort::closed_udp());
     let pick = || {
-        first.take().unwrap_or_else(|| {
-            loop {
-                let p = named_port::free_for_tcp_and_udp();
-                if p != a_port {
-                    break p;
-                }
-            }
-        })
+        first
+            .take()
+            .unwrap_or_else(named_port::HeldPort::tcp_and_udp)
     };
     let (mut b, b_port) = named_port::on_a_named_port_from(pick, |b_port| {
         Some((
@@ -200,7 +194,6 @@ fn forward_links_on(tgt: &std::path::Path, src: &std::path::Path, a_port: u16) -
             b_port,
         ))
     });
-    drop(held);
     // softIoc's iocInit, for LNK2 and LNK4; ERL_WARNING is uncoloured on a
     // pipe.
     let warning = "WARNING: Forward-link uses Channel Access without pointing to PROC field";

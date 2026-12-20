@@ -384,14 +384,14 @@ pub fn spawn_soft_ioc_pvx(ioc_bin: &Path, db: &Path, dir: &Path) -> (DropChild, 
     let logs = PvxsLogs::in_dir(dir, "ioc");
     let build = || {
         let tcp = pick_localhost_port();
-        let ca = named_port::free_for_tcp_and_udp();
+        let ca = named_port::HeldPort::tcp_and_udp();
         (
-            soft_ioc_pvx_command(ioc_bin, db, tcp, ca),
-            std::net::SocketAddr::from(([127, 0, 0, 1], tcp)),
+            soft_ioc_pvx_command(ioc_bin, db, tcp, ca.port),
+            (std::net::SocketAddr::from(([127, 0, 0, 1], tcp)), ca),
         )
     };
-    match start_pvxs(&logs, build, ioc_ready) {
-        Ok((ioc, addr)) => (ioc, addr.port()),
+    match start_pvxs(&logs, build, |(addr, _), text| ioc_ready(addr, text)) {
+        Ok((ioc, (addr, _))) => (ioc, addr.port()),
         Err(text) => panic!("softIocPVX did not come up:\n{text}"),
     }
 }

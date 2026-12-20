@@ -190,7 +190,7 @@ async fn interop_beacon_b_rust_client_receives_pvxs_beacons() {
             let l = std::net::TcpListener::bind((local_v4, 0)).unwrap();
             l.local_addr().unwrap().port()
         };
-        let ca = named_port::free_for_tcp_and_udp();
+        let ca = named_port::HeldPort::tcp_and_udp();
         let mut cmd = pvxs_command(&softioc);
         cmd.arg("-D")
             .arg(&dbd_path)
@@ -208,9 +208,9 @@ async fn interop_beacon_b_rust_client_receives_pvxs_beacons() {
             // A named CA port: `0` falls back to 5064 (`envSubr.c:410`),
             // and a lost one is rerun through `port_collision`.
             .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
-            .env("EPICS_CAS_SERVER_PORT", ca.to_string())
-            .env("EPICS_CA_SERVER_PORT", ca.to_string());
-        (cmd, std::net::SocketAddr::from((local_v4, pva_port)))
+            .env("EPICS_CAS_SERVER_PORT", ca.port.to_string())
+            .env("EPICS_CA_SERVER_PORT", ca.port.to_string());
+        (cmd, (std::net::SocketAddr::from((local_v4, pva_port)), ca))
     };
 
     // Rust client listening on the same broadcast port, so pvxs's beacons
@@ -245,14 +245,14 @@ async fn interop_beacon_b_rust_client_receives_pvxs_beacons() {
     // beacons.
     drop(beacon_holder);
 
-    let (ioc, tcp_addr) =
-        match super::interop_helpers::start_pvxs(&logs, build, super::interop_helpers::ioc_ready) {
-            Ok(started) => started,
-            Err(text) => panic!(
-                "softIocPVX did not come up. A spawned IOC that never comes up \
+    let ready = |(addr, _): &_, text: &str| super::interop_helpers::ioc_ready(addr, text);
+    let (ioc, (tcp_addr, _ca)) = match super::interop_helpers::start_pvxs(&logs, build, ready) {
+        Ok(started) => started,
+        Err(text) => panic!(
+            "softIocPVX did not come up. A spawned IOC that never comes up \
                  is a broken reference, not a missing one.\n{text}"
-            ),
-        };
+        ),
+    };
     let pva_port = tcp_addr.port();
 
     // Up to 4 s for pvxs's beacon, which carries its TCP server endpoint. An

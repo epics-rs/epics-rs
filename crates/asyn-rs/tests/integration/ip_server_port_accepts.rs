@@ -176,7 +176,8 @@ fn an_iocsh_server_port_with_zero_max_clients_is_not_created() {
     // No retry here, and none possible: maxClients=0 is refused at `with_config`
     // before registration and before any bind, so this number is never bound and
     // cannot be lost to anyone.
-    let port = named_port::free_for_tcp_and_udp();
+    let held = named_port::HeldPort::tcp();
+    let port = held.port;
     find(&cmds, "drvAsynIPServerPortConfigure")
         .handler
         .call(

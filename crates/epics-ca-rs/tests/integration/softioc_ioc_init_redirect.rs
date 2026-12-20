@@ -19,16 +19,14 @@ fn run_on(script: &str, target: &str, port: u16) -> Option<(String, String)> {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("a.db"), "record(ai, \"R1\") {\n}\n").unwrap();
     std::fs::write(dir.path().join("st.cmd"), script).unwrap();
+    let repeater = named_port::HeldPort::udp();
     let out = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .current_dir(dir.path())
         .arg("st.cmd")
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
         .env("EPICS_CA_SERVER_PORT", port.to_string())
-        .env(
-            "EPICS_CA_REPEATER_PORT",
-            named_port::free_for_tcp_and_udp().to_string(),
-        )
+        .env("EPICS_CA_REPEATER_PORT", repeater.port.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

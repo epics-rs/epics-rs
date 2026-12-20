@@ -37,7 +37,7 @@ fn soft_ioc_pvx(ioc: &Path, db: &Path, port: u16, intf: &str) -> String {
 }
 
 fn soft_ioc_pvx_once(ioc: &Path, db: &Path, port: u16, intf: &str) -> String {
-    let ca = named_port::free_for_tcp_and_udp();
+    let ca = named_port::HeldPort::tcp_and_udp();
     let mut child = pvxs_command(ioc)
         .arg("-D")
         .arg(pvxs_dbd_dir().join("softIocPVX.dbd"))
@@ -49,8 +49,8 @@ fn soft_ioc_pvx_once(ioc: &Path, db: &Path, port: u16, intf: &str) -> String {
         .env("EPICS_PVAS_AUTO_BEACON_ADDR_LIST", "NO")
         // A named CA port: `0` falls back to 5064 (`envSubr.c:410`).
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
-        .env("EPICS_CAS_SERVER_PORT", ca.to_string())
-        .env("EPICS_CA_SERVER_PORT", ca.to_string())
+        .env("EPICS_CAS_SERVER_PORT", ca.port.to_string())
+        .env("EPICS_CA_SERVER_PORT", ca.port.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

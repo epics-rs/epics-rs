@@ -115,14 +115,14 @@ fn boot_past_a_held_port<H>(
     bin: &str,
     args: &[&std::ffi::OsStr],
     dir: &std::path::Path,
-    hold: impl FnOnce() -> (H, u16),
+    hold: impl FnOnce() -> (H, named_port::HeldPort),
 ) -> (usize, String) {
-    let (_held, port) = hold();
-    let mut first = Some(port);
+    let (_held, lease) = hold();
+    let mut first = Some(lease);
     let pick = || {
         first
             .take()
-            .unwrap_or_else(named_port::free_for_tcp_and_udp)
+            .unwrap_or_else(named_port::HeldPort::tcp_and_udp)
     };
     let mut attempts = 0;
     let stderr = named_port::on_a_named_port_from(pick, |port| {
@@ -132,16 +132,14 @@ fn boot_past_a_held_port<H>(
     (attempts, stderr)
 }
 
-fn hold_udp() -> (named_port::HeldPort, u16) {
-    let held = named_port::HeldPort::closed_udp();
-    let port = held.port;
-    (held, port)
+fn hold_udp() -> ((), named_port::HeldPort) {
+    ((), named_port::HeldPort::closed_udp())
 }
 
-fn hold_tcp() -> (std::net::TcpListener, u16) {
-    let held = std::net::TcpListener::bind("127.0.0.1:0").expect("hold a TCP port");
-    let port = held.local_addr().expect("read the held port").port();
-    (held, port)
+fn hold_tcp() -> (std::net::TcpListener, named_port::HeldPort) {
+    let lease = named_port::HeldPort::tcp();
+    let held = std::net::TcpListener::bind(("127.0.0.1", lease.port)).expect("hold a TCP port");
+    (held, lease)
 }
 
 /// The retry path end to end on `bin`: whichever socket `hold` takes, the IOC
@@ -149,7 +147,7 @@ fn hold_tcp() -> (std::net::TcpListener, u16) {
 fn retries_past_a_held_port<H>(
     bin: &str,
     args: impl Fn(&std::path::Path) -> Vec<std::ffi::OsString>,
-    hold: impl FnOnce() -> (H, u16),
+    hold: impl FnOnce() -> (H, named_port::HeldPort),
 ) {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("x.db");

@@ -562,8 +562,8 @@ mod tests {
         // retry: TCP falls back to another port (`bind_serv_iface` does that
         // only on a refused bind), UDP fails the start while still held.
         for _ in 0..named_port::ATTEMPTS {
-            let tcp = named_port::free_for_tcp_and_udp();
-            let udp = named_port::free_for_tcp_and_udp();
+            let held = (named_port::HeldPort::tcp(), named_port::HeldPort::udp());
+            let (tcp, udp) = (held.0.port, held.1.port);
             // SAFETY: no other thread of the child reads the environment; the
             // previous attempt's server was aborted and awaited.
             unsafe {

@@ -8,30 +8,31 @@
 //! which takes its port from the environment and says nothing about what it
 //! bound.
 //!
-//! For those, a candidate port is a hint and never a reservation: the probe
-//! that found it has closed its socket by the time the subject binds, so
-//! between the two the number belongs to whoever asks the kernel next. Under
-//! a parallel suite that happens often enough to turn a test red — measured
-//! as a 0.055 s failure of a boot test while a second full-workspace run was
-//! on the same box.
+//! # The lease
 //!
-//! # The rule
+//! Every number this crate hands out is a [`HeldPort`]: a number from
+//! [`DRAWN`] leased to that value alone, across every process on the machine,
+//! until it drops. The lease is an exclusive lock on the number's file in one
+//! directory under [`std::env::temp_dir`], so it outlives the subject's
+//! sockets and its restarts, and the OS releases it when the holder dies. No
+//! `bind(0)` or `connect()` is handed a number in [`DRAWN`], so the only other
+//! takers are programs that bind one by name, and the draw skips a number a
+//! probe bind finds held.
 //!
-//! *A test that must name a port treats "the subject did not get the port it
-//! was told to use" as a retry with a fresh candidate, never as a failure.*
+//! The lease is not a socket: the subject binds its number with whatever
+//! options it sets. A test that needs a refusal takes a hold that binds one
+//! on a leased number ([`HeldPort::closed_tcp`] and the others that say so).
 //!
-//! The assertion the test is making is untouched by that: the boot line still
-//! has to be honoured, the st.cmd line still has to bind. What changes is the
-//! verdict on losing a race the test never meant to enter.
+//! # Retries
 //!
-//! # The dangerous half
-//!
-//! A retry is only safe when the evidence is specific to *somebody else owns
-//! this number*. Retrying on a general failure — "the client could not
-//! connect", "no value came back" — silently converts a real regression into
-//! [`ATTEMPTS`] slow attempts and then a confusing panic, which is worse than
-//! the flake it replaces. So [`on_a_named_port`]'s closure returns `None`
-//! only on evidence naming the port, and every caller here names its own:
+//! [`on_a_named_port`] treats "the subject did not get the port it was told
+//! to use" as a retry with a fresh candidate, never as a failure. A retry is
+//! only safe when the evidence is specific to *somebody else owns this
+//! number*. Retrying on a general failure — "the client could not connect",
+//! "no value came back" — silently converts a real regression into
+//! [`ATTEMPTS`] slow attempts and then a confusing panic. So its closure
+//! returns `None` only on evidence naming the port, and every caller here
+//! names its own:
 //!
 //! * the asyn port object is absent after `drvAsynIPServerPortConfigure`,
 //!   which the handler unregisters *only* on a failed bind;
@@ -51,7 +52,11 @@
 pub mod port_holders;
 pub mod verdict;
 
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+use std::ops::RangeInclusive;
+use std::path::PathBuf;
 
 use epics_libcom_rs::net::port_held;
 use epics_libcom_rs::runtime::socket::{Readiness, poll_ready};
@@ -86,8 +91,8 @@ pub fn getsockname_einval_shim(dir: &std::path::Path) -> std::path::PathBuf {
 /// is more useful than trying forever.
 pub const ATTEMPTS: usize = 16;
 
-/// Run `attempt` on candidate ports until one of them survives to the bind,
-/// never on the same number twice ([`Candidates`]).
+/// Run `attempt` on leased candidates until one of them survives to the
+/// bind ([`Candidates`]).
 ///
 /// `attempt` returns `Some(value)` when the subject came up on the number it
 /// was given, and `None` **only** on evidence that this particular number was
@@ -95,14 +100,14 @@ pub const ATTEMPTS: usize = 16;
 /// candidate list when [`ATTEMPTS`] have been lost, because at that point the
 /// number is not the problem.
 pub fn on_a_named_port<T>(attempt: impl FnMut(u16) -> Option<T>) -> T {
-    on_a_named_port_from(free_for_tcp_and_udp, attempt)
+    on_a_named_port_from(HeldPort::tcp_and_udp, attempt)
 }
 
-/// [`on_a_named_port`] with the candidate drawn by `pick`, for a subject
-/// that needs more of the number than the same value free on TCP and UDP
-/// (see [`free_tcp_with_udp_successor`]).
+/// [`on_a_named_port`] with the candidates drawn by `pick`, for a subject
+/// that needs more of the number than one leased number
+/// ([`HeldPort::with_udp_successor`]), or a first candidate the test made.
 pub fn on_a_named_port_from<T>(
-    pick: impl FnMut() -> u16,
+    pick: impl FnMut() -> HeldPort,
     mut attempt: impl FnMut(u16) -> Option<T>,
 ) -> T {
     let mut candidates = Candidates::new(pick);
@@ -114,20 +119,14 @@ pub fn on_a_named_port_from<T>(
     candidates.exhausted()
 }
 
-/// How many times [`Candidates`] re-draws a number the search already tried
-/// before it calls the pick broken.
-const REPICKS: usize = 64;
-
-/// The candidates of one search, each a number no earlier attempt of the
-/// search was given. A probe closes its socket before it returns, so the
-/// kernel can hand the same number back to the next probe; a repeat is
-/// drawn again here rather than retried.
+/// The candidates of one search. Each stays leased until the search is
+/// dropped, so no two attempts are given one number.
 pub struct Candidates<P> {
     pick: P,
-    tried: Vec<u16>,
+    tried: Vec<HeldPort>,
 }
 
-impl<P: FnMut() -> u16> Candidates<P> {
+impl<P: FnMut() -> HeldPort> Candidates<P> {
     pub fn new(pick: P) -> Self {
         Self {
             pick,
@@ -137,88 +136,39 @@ impl<P: FnMut() -> u16> Candidates<P> {
 
     /// Panic with every candidate given out: the search lost them all.
     pub fn exhausted(&self) -> ! {
+        let tried: Vec<u16> = self.tried.iter().map(|held| held.port).collect();
         panic!(
             "every one of {ATTEMPTS} candidate ports was taken before the subject \
-             could bind it: {:?}. That is no longer a lost race — something \
+             could bind it: {tried:?}. That is no longer a lost race — something \
              on this host is taking the numbers, or the subject is refusing every \
-             port for a reason its retry evidence is misreporting as a steal.",
-            self.tried
+             port for a reason its retry evidence is misreporting as a steal."
         );
     }
 }
 
-impl<P: FnMut() -> u16> Iterator for Candidates<P> {
+impl<P: FnMut() -> HeldPort> Iterator for Candidates<P> {
     type Item = u16;
 
-    /// The next untried candidate, `None` once [`ATTEMPTS`] have been given
-    /// out. Panics when `pick` returns only tried numbers 64 times
-    /// in a row.
+    /// The next candidate, `None` once [`ATTEMPTS`] have been given out.
     fn next(&mut self) -> Option<u16> {
         if self.tried.len() == ATTEMPTS {
             return None;
         }
-        for _ in 0..REPICKS {
-            let port = (self.pick)();
-            if !self.tried.contains(&port) {
-                self.tried.push(port);
-                return Some(port);
-            }
-        }
-        panic!(
-            "the candidate source returned only already-tried ports {REPICKS} times \
-             in a row; tried: {:?}",
-            self.tried
-        );
+        let held = (self.pick)();
+        let port = held.port;
+        self.tried.push(held);
+        Some(port)
     }
 }
 
-/// A port number that was free for both TCP and UDP a moment ago.
-///
-/// Both, because a CA server binds its TCP listener and its UDP search
-/// socket on the same number, so probing one leaves the other free to
-/// collide. A hint, never a reservation — both probe sockets are closed
-/// before this returns, and they must be, or the subject could not bind.
-///
-/// Probed on the wildcard: a subject binds every NIC, and a number free on
-/// 127.0.0.1 can already be held on one of them.
-pub fn free_for_tcp_and_udp() -> u16 {
-    free_where(|port| {
-        probe_bind(Type::STREAM, port).is_ok() && probe_bind(Type::DGRAM, port).is_ok()
-    })
-    .expect("no port was free for both TCP and UDP after 64 attempts")
-}
-
-/// A port number free on TCP whose successor is free on UDP: a PVA server
-/// started with only `EPICS_PVAS_SERVER_PORT` searches on `port + 1`
-/// whatever `EPICS_PVAS_BROADCAST_PORT` says. A hint, as
-/// [`free_for_tcp_and_udp`] is.
-pub fn free_tcp_with_udp_successor() -> u16 {
-    free_where(|port| {
-        port < u16::MAX
-            && probe_bind(Type::STREAM, port).is_ok()
-            && probe_bind(Type::DGRAM, port + 1).is_ok()
-    })
-    .expect("no TCP port with a free UDP successor after 64 attempts")
-}
-
-/// The first of 64 random numbers in the IANA dynamic range that `fits`.
-///
-/// Drawn, not taken from `bind(0)`: Windows hands ephemeral ports out in
-/// sequence, so a `bind(0)` walk steps through a block that other tests'
-/// sockets hold on the other protocol, and missed 64 times in a row under
-/// the CI suite (run 39804498678).
-fn free_where(fits: impl Fn(u16) -> bool) -> Option<u16> {
-    (0..64).map(|_| draw_dynamic()).find(|&port| fits(port))
-}
+/// The numbers [`HeldPort`] leases: below the automatic port range of every
+/// CI OS (Linux 32768-60999, macOS and Windows 49152-65535), so no `bind(0)`
+/// or `connect()` is handed one, and apart from the oracle's 20000-29999.
+pub const DRAWN: RangeInclusive<u16> = 10000..=19999;
 
 fn random() -> u64 {
     use std::hash::BuildHasher;
     std::collections::hash_map::RandomState::new().hash_one(())
-}
-
-/// A random number in the IANA dynamic range.
-fn draw_dynamic() -> u16 {
-    49152 + (random() % 16384) as u16
 }
 
 /// Whether another socket holds `port` on TCP now, or on Windows an excluded
@@ -238,7 +188,7 @@ pub fn udp_port_is_held(port: u16) -> bool {
 /// A wildcard bind of `port` that only another socket on the number, or on
 /// Windows an excluded port range, refuses.
 fn port_is_held(ty: Type, port: u16) -> bool {
-    matches!(probe_bind(ty, port), Err(r) if port_held(&r.error))
+    matches!(probe_bind(ty, port), Err(e) if port_held(&e))
 }
 
 /// The probe's wildcard bind; `Ok` is a number free on `ty`.
@@ -250,7 +200,7 @@ fn port_is_held(ty: Type, port: u16) -> bool {
 /// (`in_pcbbind`). Windows: `SO_EXCLUSIVEADDRUSE`, because a plain Winsock
 /// wildcard bind succeeds beside such a socket. Off Linux a port with
 /// connections left in TIME_WAIT may therefore read held.
-fn probe_bind(ty: Type, port: u16) -> Result<(), Refusal> {
+fn probe_bind(ty: Type, port: u16) -> io::Result<()> {
     let sock = Socket::new(Domain::IPV4, ty, None).expect("open a probe socket");
     #[cfg(target_os = "linux")]
     if ty == Type::STREAM {
@@ -259,25 +209,74 @@ fn probe_bind(ty: Type, port: u16) -> Result<(), Refusal> {
     }
     #[cfg(windows)]
     exclusive_address_use(&sock);
-    bind_as(
-        &sock,
-        "probe",
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
-    )
+    sock.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())
 }
 
-/// A port a test holds from first bind to last, for a subject that binds or
-/// dials the number itself. Probed, released and rebound, the number is free
-/// for any socket on the box in between — under load an outgoing connect's
-/// source port — and the subject then falls back, fails, or reaches a
-/// stranger. The hold never listens and is never handed out by a plain
-/// `bind(0)` or by `connect()`; what else may bind beside it is the
-/// constructor's choice, and [`HeldPort::tcp_for_wildcard`] on Windows holds
-/// nothing.
+/// Where every process on the machine keeps its leases, one file a number.
+fn lease_dir() -> PathBuf {
+    std::env::temp_dir().join("named-port-leases")
+}
+
+/// The lease on `port`: an exclusive lock on its file, which no other open
+/// of the file, in this process or another, takes until this one closes.
+/// `None` while another holds it, or when the file is another user's.
+fn try_lease(port: u16) -> Option<File> {
+    let path = lease_dir().join(port.to_string());
+    let file = match OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return None,
+        Err(e) => panic!("open {}: {e}", path.display()),
+    };
+    match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(TryLockError::WouldBlock) => None,
+        Err(TryLockError::Error(e)) => panic!("lock {}: {e}", path.display()),
+    }
+}
+
+/// Panics on a Linux host whose `ip_local_port_range` reaches into
+/// [`DRAWN`], where a `bind(0)` anywhere could be handed a leased number.
+fn assert_autobind_range_clear() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    static CLEAR: std::sync::Once = std::sync::Once::new();
+    CLEAR.call_once(|| {
+        const RANGE: &str = "/proc/sys/net/ipv4/ip_local_port_range";
+        let text = std::fs::read_to_string(RANGE).unwrap_or_else(|e| panic!("read {RANGE}: {e}"));
+        let [lo, hi]: [u16; 2] = text
+            .split_whitespace()
+            .map(|n| n.parse().unwrap_or_else(|e| panic!("{RANGE}: {n:?}: {e}")))
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap_or_else(|v| panic!("{RANGE}: {v:?}"));
+        assert!(
+            !overlaps_drawn(lo, hi),
+            "{RANGE} is {lo}-{hi}, which reaches into the numbers named-port leases, \
+             {}-{}: a bind(0) or connect() anywhere on the host could be handed one",
+            DRAWN.start(),
+            DRAWN.end()
+        );
+    });
+}
+
+fn overlaps_drawn(lo: u16, hi: u16) -> bool {
+    lo <= *DRAWN.end() && hi >= *DRAWN.start()
+}
+
+/// A number from [`DRAWN`] leased to this value until it drops: no other
+/// `HeldPort`, in this process or any other on the machine, is given it
+/// meanwhile, across the subject's restarts and after its sockets close.
+/// The lease binds nothing, so the subject binds the number with its own
+/// options; the constructors that say so also bind refusal holds on it.
 pub struct HeldPort {
-    /// The holds on the number, and any socket that keeps one in place (its
-    /// peer).
-    holds: Vec<Socket>,
+    _holds: Vec<Socket>,
+    _leases: Vec<File>,
     pub port: u16,
 }
 
@@ -290,171 +289,38 @@ pub struct HeldPort {
 const BSD_PCB_LOOKUP: bool = cfg!(all(unix, not(target_os = "linux")));
 
 impl HeldPort {
-    /// A TCP number for a listener under test, which binds beside the hold:
-    /// on unix both sides set `SO_REUSEADDR` and the hold is not listening;
-    /// on Windows a specific bind over an unoptioned wildcard succeeds. A
-    /// connect while no subject listens is refused, as on a free number:
-    /// Darwin and the BSDs would drop its SYN, so there the hold is
-    /// connected to a loopback peer it keeps (`BSD_PCB_LOOKUP`). A listener
-    /// on the wildcard takes [`HeldPort::tcp_for_wildcard`].
+    /// A leased number for a subject that binds it on TCP.
     pub fn tcp() -> Self {
-        Self::tcp_on(0).expect("bind the TCP hold")
+        Self::draw(1, |_| Ok(Vec::new()))
     }
 
-    /// [`HeldPort::tcp`] for a listener on the wildcard. Windows holds
-    /// nothing: the wildcard bind std's `TcpListener` and pvxs make there
-    /// sets no option, so Winsock refuses it beside every socket on the
-    /// number but one on a specific address, and a hold that admits it
-    /// admits any stranger's plain bind. There the number is a candidate,
-    /// and the caller takes losing it as a retry (the crate's rule).
+    /// [`HeldPort::tcp`], for a listener on the wildcard.
     pub fn tcp_for_wildcard() -> Self {
-        if cfg!(windows) {
-            let port = free_where(|port| probe_bind(Type::STREAM, port).is_ok())
-                .expect("no port was free for TCP after 64 attempts");
-            return Self {
-                holds: Vec::new(),
-                port,
-            };
-        }
         Self::tcp()
     }
 
-    /// [`HeldPort::tcp`] on `port` (0: the kernel's pick).
-    fn tcp_on(port: u16) -> Result<Self, Refusal> {
-        let hold = listener_socket();
-        bind_as(
-            &hold,
-            "hold",
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
-        )?;
-        let held = Self::of(vec![hold]);
-        Ok(if BSD_PCB_LOOKUP {
-            held.connected()
-        } else {
-            held
-        })
-    }
-
-    /// A number for C's CA server, which binds it on TCP and UDP and
-    /// restarts on it: [`HeldPort::tcp`] and [`HeldPort::udp`] on one
-    /// number. rsrv binds its listener beside them, with `SO_REUSEADDR` on
-    /// unix and no option on Windows
-    /// (`epicsSocketEnableAddressReuseDuringTimeWaitState`), and its UDP
-    /// name server with the datagram fanout options
-    /// (`epicsSocketEnableAddressUseForDatagramFanout`), both on its
-    /// interface address, which a search sent there matches before the
-    /// wildcard hold.
-    ///
-    /// The number is drawn and both holds bind it by name. A `bind(0)` pick
-    /// is free only on its own protocol, and Windows hands out the next one
-    /// beside it, inside the block the other protocol refused, an excluded
-    /// port range (`WSAEACCES`) included.
-    ///
-    /// The number is first probed on both protocols as
-    /// [`free_for_tcp_and_udp`] probes it, which a socket on any address
-    /// refuses, on Windows a connection's local end too. Once the holds are
-    /// bound, rsrv's two binds on 127.0.0.1 are made once beside them, so a
-    /// socket that came in between redraws the number instead of failing
-    /// the server. A refusal names its step, protocol, address and options.
+    /// [`HeldPort::tcp`], for a subject that binds TCP and UDP on it, as a
+    /// CA server does.
     pub fn tcp_and_udp() -> Self {
-        let mut refused = Vec::with_capacity(ATTEMPTS);
-        for port in Candidates::new(drawn_number) {
-            match Self::tcp_and_udp_on(port) {
-                Ok(held) => return held,
-                Err(r) if port_held(&r.error) => refused.push(r.to_string()),
-                Err(r) => panic!("{r}"),
-            }
-        }
-        panic!(
-            "each of {ATTEMPTS} drawn numbers was refused:\n{}",
-            refused.join("\n")
-        );
+        Self::tcp()
     }
 
-    fn tcp_and_udp_on(port: u16) -> Result<Self, Refusal> {
-        probe_bind(Type::STREAM, port)?;
-        probe_bind(Type::DGRAM, port)?;
-        let udp = fanout_udp_on(port, fanout_options)?;
-        if BSD_PCB_LOOKUP {
-            connect_to_discard(&udp).map_err(Refusal::of(&udp, "hold", "connect", DISCARD))?;
-        }
-        let mut held = Self::tcp_on(port)?;
-        held.holds.push(udp);
-        let lo = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let listener = listener_socket();
-        bind_as(&listener, "rsrv's listener", lo)?;
-        listener
-            .listen(20)
-            .map_err(Refusal::of(&listener, "rsrv's listener", "listen", lo))?;
-        bind_as(&name_server_socket(), "rsrv's name server", lo)?;
-        Ok(held)
-    }
-
-    /// A UDP number for a socket under test that sets the datagram fanout
-    /// options (`SO_REUSEADDR`, and `SO_REUSEPORT` on unix). On the wildcard,
-    /// so a plain bind on any address is refused, which would otherwise fail
-    /// the subject's wildcard bind. Linux: `SO_REUSEADDR` alone, outside the
-    /// subject's `SO_REUSEPORT` group, so unicast goes to the later-bound
-    /// subject and none is hashed to the hold; on a number outside
-    /// `ip_local_port_range`, which no `bind(0)` is handed. Darwin and the
-    /// BSDs share a UDP address only when both sides set `SO_REUSEPORT`, and
-    /// the hold is connected (`BSD_PCB_LOOKUP`); a plain bind on another
-    /// address then binds there, and cannot fail the subject's: their
-    /// `SO_REUSEADDR` bind looks only at unconnected sockets on its own
-    /// address. Windows hands unicast to the older of two `SO_REUSEADDR`
-    /// wildcard binds, and to a connected hold as the better match for its
-    /// local address, so there the hold is only for a subject that is sent
-    /// nothing.
+    /// [`HeldPort::tcp`], for a subject that binds it on UDP.
     pub fn udp() -> Self {
-        let held = Self::fanout_udp(fanout_options);
-        if BSD_PCB_LOOKUP {
-            connect_to_discard(&held.holds[0]).expect("connect the hold");
-        }
-        held
+        Self::tcp()
     }
 
-    /// A UDP number for asyn's `udp&`, which sets `SO_REUSEPORT` alone
-    /// before its bind (`SO_REUSEADDR` where the platform has no
-    /// `SO_REUSEPORT`), so the hold has to be a member of that group. It is
-    /// unconnected and so takes a share of the group's unicast: only for a
-    /// test that binds the number and sends nothing to it. On Linux, on a
-    /// number outside `ip_local_port_range`, which no `bind(0)` is handed.
+    /// [`HeldPort::tcp`], for asyn's `udp&`, which binds it with
+    /// `SO_REUSEPORT` alone.
     pub fn reuse_port_udp() -> Self {
-        Self::fanout_udp(|hold| {
-            #[cfg(unix)]
-            hold.set_reuse_port(true)?;
-            #[cfg(not(unix))]
-            hold.set_reuse_address(true)?;
-            Ok(())
-        })
+        Self::tcp()
     }
 
-    /// A UDP hold on the wildcard with the reuse options `share` sets.
-    ///
-    /// Linux hands a `bind(0)` that sets reuse options first a number held
-    /// only by sockets that share with it (`udp_lib_lport_inuse`), and binds
-    /// it into a same-user `SO_REUSEPORT` group there, which then takes a
-    /// hashed share of the subject's unicast — whichever of the hold and the
-    /// stranger bound first, and options set after a `bind(0)` still read as
-    /// shared. So there the hold binds plain, by name, on a number outside
-    /// `ip_local_port_range`, which no `bind(0)` on the host is handed, and
-    /// only then takes the options: a plain bind first is refused by another
-    /// hold on the number.
-    fn fanout_udp(share: impl Fn(&Socket) -> std::io::Result<()>) -> Self {
-        if !cfg!(target_os = "linux") {
-            let hold = Socket::new(Domain::IPV4, Type::DGRAM, None).expect("open a UDP hold");
-            share(&hold).expect("the reuse options on the hold");
-            return Self::bind(hold);
-        }
-        for _ in 0..64 {
-            let port = draw_outside_autobind_range();
-            match fanout_udp_on(port, &share) {
-                Ok(hold) => return Self::of(vec![hold]),
-                Err(r) if port_held(&r.error) => {}
-                Err(r) => panic!("{r}"),
-            }
-        }
-        panic!("64 numbers drawn outside ip_local_port_range were all held");
+    /// A leased number whose successor is leased too: a PVA server started
+    /// with only `EPICS_PVAS_SERVER_PORT` searches on `port + 1` whatever
+    /// `EPICS_PVAS_BROADCAST_PORT` says.
+    pub fn with_udp_successor() -> Self {
+        Self::draw(2, |_| Ok(Vec::new()))
     }
 
     /// A TCP number nothing answers on: a connect is refused, and no plain
@@ -464,12 +330,14 @@ impl HeldPort {
     /// (`BSD_PCB_LOOKUP`), so there an `SO_REUSEADDR` bind, whose
     /// lookup sees only unconnected sockets, is not refused.
     pub fn closed_tcp() -> Self {
-        let held = Self::closed(Type::STREAM);
-        if BSD_PCB_LOOKUP {
-            held.connected()
-        } else {
-            held
-        }
+        Self::draw(1, |port| {
+            let hold = closed(Type::STREAM, port)?;
+            if BSD_PCB_LOOKUP {
+                connected(hold)
+            } else {
+                Ok(vec![hold])
+            }
+        })
     }
 
     /// [`HeldPort::closed_tcp`] for UDP: a datagram sent to it is absorbed
@@ -480,18 +348,17 @@ impl HeldPort {
     /// alone, which refuses every bind short of both sides setting
     /// `SO_REUSEPORT`.
     pub fn closed_udp() -> Self {
-        if !BSD_PCB_LOOKUP {
-            return Self::closed(Type::DGRAM);
-        }
-        let lo = Socket::new(Domain::IPV4, Type::DGRAM, None).expect("open a closed hold");
-        let mut held = Self::bind_on(lo, Ipv4Addr::LOCALHOST);
-        let any = Socket::new(Domain::IPV4, Type::DGRAM, None).expect("open a closed hold");
-        any.set_reuse_address(true)
-            .expect("SO_REUSEADDR on the hold");
-        any.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, held.port)).into())
-            .expect("bind the wildcard hold");
-        held.holds.push(any);
-        held
+        Self::draw(1, |port| {
+            if !BSD_PCB_LOOKUP {
+                return Ok(vec![closed(Type::DGRAM, port)?]);
+            }
+            let lo = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
+            lo.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)).into())?;
+            let any = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
+            any.set_reuse_address(true)?;
+            any.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
+            Ok(vec![lo, any])
+        })
     }
 
     /// A TCP number on loopback that a connect to stays in progress for 2 s
@@ -503,70 +370,88 @@ impl HeldPort {
     /// after the connector has retried its SYN for 2 s (2.00-2.05 s on
     /// windows-latest and windows-11-arm).
     pub fn unanswered_tcp() -> Self {
-        Self::of(unanswered_on(Ipv4Addr::LOCALHOST.into(), 0).expect("open an unanswered hold"))
+        Self::draw(1, |port| unanswered_on(Ipv4Addr::LOCALHOST.into(), port))
     }
 
     /// [`HeldPort::unanswered_tcp`] on `::1` as well, one number for both,
     /// so each address of a dual-stack `localhost` leaves a connect in
     /// progress.
     pub fn unanswered_tcp_dual_stack() -> Self {
-        for _ in 0..ATTEMPTS {
-            let mut held = Self::unanswered_tcp();
-            match unanswered_on(Ipv6Addr::LOCALHOST.into(), held.port) {
-                Ok(v6) => {
-                    held.holds.extend(v6);
-                    return held;
-                }
-                Err(e) if port_held(&e) => {}
-                Err(e) => panic!("open the IPv6 unanswered hold: {e}"),
+        Self::draw(1, |port| {
+            let mut holds = unanswered_on(Ipv4Addr::LOCALHOST.into(), port)?;
+            holds.extend(unanswered_on(Ipv6Addr::LOCALHOST.into(), port)?);
+            Ok(holds)
+        })
+    }
+
+    /// The one draw: `width` consecutive numbers of [`DRAWN`] from a random
+    /// start, each leased and free on TCP and UDP, the first the hold's
+    /// number, with the sockets `hold` binds on it.
+    fn draw(width: u16, hold: impl Fn(u16) -> io::Result<Vec<Socket>>) -> Self {
+        assert_autobind_range_clear();
+        let dir = lease_dir();
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("create {}: {e}", dir.display()));
+        let starts = DRAWN.end() - DRAWN.start() + 2 - width;
+        let first = (random() % u64::from(starts)) as u16;
+        let order = (0..starts).map(|i| DRAWN.start() + (first + i) % starts);
+        Self::draw_from(order, width, hold).unwrap_or_else(|| {
+            panic!(
+                "every number in {}-{} is leased, or held on TCP or UDP",
+                DRAWN.start(),
+                DRAWN.end()
+            )
+        })
+    }
+
+    /// [`HeldPort::draw`] over `ports`: a number another lease holds, or
+    /// that a probe or `hold` finds held, is skipped.
+    fn draw_from(
+        ports: impl IntoIterator<Item = u16>,
+        width: u16,
+        hold: impl Fn(u16) -> io::Result<Vec<Socket>>,
+    ) -> Option<Self> {
+        ports.into_iter().find_map(|port| {
+            let run = port..port + width;
+            let leases = run.clone().map(try_lease).collect::<Option<Vec<_>>>()?;
+            let free = |ty| run.clone().try_for_each(|p| probe_bind(ty, p));
+            match free(Type::STREAM)
+                .and_then(|()| free(Type::DGRAM))
+                .and_then(|()| hold(port))
+            {
+                Ok(holds) => Some(Self {
+                    _holds: holds,
+                    _leases: leases,
+                    port,
+                }),
+                Err(e) if port_held(&e) => None,
+                Err(e) => panic!("hold {port}: {e}"),
             }
-        }
-        panic!("the number of each of {ATTEMPTS} unanswered holds was taken on IPv6");
-    }
-
-    fn closed(ty: Type) -> Self {
-        let hold = Socket::new(Domain::IPV4, ty, None).expect("open a closed hold");
-        #[cfg(windows)]
-        exclusive_address_use(&hold);
-        Self::bind(hold)
-    }
-
-    fn bind(hold: Socket) -> Self {
-        Self::bind_on(hold, Ipv4Addr::UNSPECIFIED)
-    }
-
-    fn bind_on(hold: Socket, ip: Ipv4Addr) -> Self {
-        let at = SocketAddr::from((ip, 0));
-        hold.bind(&at.into()).expect("bind the hold");
-        Self::of(vec![hold])
-    }
-
-    /// The holds, the first of them bound to the number.
-    fn of(holds: Vec<Socket>) -> Self {
-        let port = holds[0]
-            .local_addr()
-            .expect("read the held port")
-            .as_socket()
-            .expect("an inet address")
-            .port();
-        Self { holds, port }
-    }
-
-    /// The TCP hold connected to a loopback peer, which is kept beside it.
-    fn connected(mut self) -> Self {
-        let peer = TcpListener::bind("127.0.0.1:0").expect("bind the hold's peer");
-        let at = peer.local_addr().expect("read the peer's port");
-        self.holds[0].connect(&at.into()).expect("connect the hold");
-        let (accepted, _) = peer.accept().expect("accept the hold");
-        self.holds.push(accepted.into());
-        self
+        })
     }
 }
 
-/// The sockets of [`HeldPort::unanswered_tcp`] on `lo`'s family, on `port`
-/// (0: the kernel's pick). Off Linux the closed hold is on the family's
-/// wildcard, as [`HeldPort::closed`] binds it.
-fn unanswered_on(lo: IpAddr, port: u16) -> std::io::Result<Vec<Socket>> {
+/// A socket on `port` on the wildcard that sets no reuse option (Windows:
+/// `SO_EXCLUSIVEADDRUSE`), so it refuses every other bind of the number.
+fn closed(ty: Type, port: u16) -> io::Result<Socket> {
+    let hold = Socket::new(Domain::IPV4, ty, None)?;
+    #[cfg(windows)]
+    exclusive_address_use(&hold);
+    hold.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
+    Ok(hold)
+}
+
+/// The TCP `hold` connected to a loopback peer, which is kept beside it.
+fn connected(hold: Socket) -> io::Result<Vec<Socket>> {
+    let peer = TcpListener::bind("127.0.0.1:0")?;
+    hold.connect(&peer.local_addr()?.into())?;
+    let (accepted, _) = peer.accept()?;
+    Ok(vec![hold, accepted.into()])
+}
+
+/// The sockets of [`HeldPort::unanswered_tcp`] on `lo`'s family, on `port`.
+/// Off Linux the closed hold is on the family's wildcard, as [`closed`]
+/// binds it.
+fn unanswered_on(lo: IpAddr, port: u16) -> io::Result<Vec<Socket>> {
     let domain = Domain::for_address(SocketAddr::new(lo, port));
     let hold = Socket::new(domain, Type::STREAM, None)?;
     if lo.is_ipv6() {
@@ -597,163 +482,13 @@ fn unanswered_on(lo: IpAddr, port: u16) -> std::io::Result<Vec<Socket>> {
     Ok(vec![hold, filler])
 }
 
-/// The number of a hold of more than one socket, which each socket binds by
-/// name: no protocol's `bind(0)` pick. On Linux outside
-/// `ip_local_port_range`, as [`HeldPort::udp`]'s.
-fn drawn_number() -> u16 {
-    if cfg!(target_os = "linux") {
-        draw_outside_autobind_range()
-    } else {
-        draw_dynamic()
-    }
-}
-
-/// A TCP socket with a listener's options: `SO_REUSEADDR` on unix, as
-/// std's `TcpListener` and rsrv set it; none on Windows, where both set none
-/// (`epicsSocketEnableAddressReuseDuringTimeWaitState` is empty there).
-fn listener_socket() -> Socket {
-    let sock = Socket::new(Domain::IPV4, Type::STREAM, None).expect("open a TCP socket");
-    #[cfg(unix)]
-    sock.set_reuse_address(true)
-        .expect("SO_REUSEADDR on a listener");
-    sock
-}
-
-/// A UDP socket with rsrv's name-server options
-/// (`epicsSocketEnableAddressUseForDatagramFanout`): `SO_REUSEPORT` where
-/// the platform has it, and `SO_REUSEADDR`.
-fn name_server_socket() -> Socket {
-    let sock = Socket::new(Domain::IPV4, Type::DGRAM, None).expect("open a UDP socket");
-    #[cfg(unix)]
-    sock.set_reuse_port(true)
-        .expect("SO_REUSEPORT on a name server");
-    sock.set_reuse_address(true)
-        .expect("SO_REUSEADDR on a name server");
-    sock
-}
-
-/// [`HeldPort::udp`]'s reuse options: `SO_REUSEADDR`, and `SO_REUSEPORT` on
-/// Darwin and the BSDs.
-fn fanout_options(hold: &Socket) -> std::io::Result<()> {
-    hold.set_reuse_address(true)?;
+/// The datagram fanout options a CA or PVA search socket sets:
+/// `SO_REUSEADDR`, and `SO_REUSEPORT` on Darwin and the BSDs.
+fn fanout_options(sock: &Socket) -> io::Result<()> {
+    sock.set_reuse_address(true)?;
     #[cfg(all(unix, not(target_os = "linux")))]
-    hold.set_reuse_port(true)?;
+    sock.set_reuse_port(true)?;
     Ok(())
-}
-
-/// The discard port: a peer nothing sends from.
-const DISCARD: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9);
-
-fn connect_to_discard(hold: &Socket) -> std::io::Result<()> {
-    hold.connect(&DISCARD.into())
-}
-
-/// A UDP hold on `port` on the IPv4 wildcard with the options `share` sets.
-/// Unix reads a holder's options at the next bind, so the hold binds plain,
-/// refused by any socket already there, and then takes them (FreeBSD
-/// `in_pcbbind_setup`). Winsock reads them at the binder's own bind and
-/// refuses an `SO_REUSEADDR` bind beside a plain socket on the wildcard
-/// (`WSAEACCES`, even for the same user), so there the hold takes them
-/// first and admits a stranger that set them too: the caller probes the
-/// number before ([`probe_bind`]).
-fn fanout_udp_on(
-    port: u16,
-    share: impl Fn(&Socket) -> std::io::Result<()>,
-) -> Result<Socket, Refusal> {
-    let at = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
-    let hold = Socket::new(Domain::IPV4, Type::DGRAM, None).expect("open a UDP hold");
-    let share = || share(&hold).expect("the reuse options on the hold");
-    if cfg!(windows) {
-        share();
-        bind_as(&hold, "hold", at)?;
-    } else {
-        bind_as(&hold, "hold", at)?;
-        share();
-    }
-    Ok(hold)
-}
-
-/// A step of a hold the kernel refused: the step, and the socket's
-/// protocol, address and reuse options as the kernel reports them.
-#[derive(Debug)]
-struct Refusal {
-    step: String,
-    error: std::io::Error,
-}
-
-impl Refusal {
-    fn of<'a>(
-        sock: &'a Socket,
-        role: &'a str,
-        op: &'a str,
-        at: SocketAddr,
-    ) -> impl FnOnce(std::io::Error) -> Self + 'a {
-        move |error| Self {
-            step: format!(
-                "{role}: {} {op} on {at} with {}",
-                if sock.r#type().expect("read the socket type") == Type::STREAM {
-                    "TCP"
-                } else {
-                    "UDP"
-                },
-                reuse_options(sock)
-            ),
-            error,
-        }
-    }
-}
-
-impl std::fmt::Display for Refusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.step, self.error)
-    }
-}
-
-fn bind_as(sock: &Socket, role: &str, at: SocketAddr) -> Result<(), Refusal> {
-    sock.bind(&at.into())
-        .map_err(Refusal::of(sock, role, "bind", at))
-}
-
-/// The reuse options set on `sock`.
-fn reuse_options(sock: &Socket) -> String {
-    let mut set = Vec::new();
-    if sock.reuse_address().expect("read SO_REUSEADDR") {
-        set.push("SO_REUSEADDR");
-    }
-    #[cfg(unix)]
-    if sock.reuse_port().expect("read SO_REUSEPORT") {
-        set.push("SO_REUSEPORT");
-    }
-    #[cfg(windows)]
-    if exclusive_address_use_is_set(sock) {
-        set.push("SO_EXCLUSIVEADDRUSE");
-    }
-    if set.is_empty() {
-        "no reuse option".to_owned()
-    } else {
-        set.join("+")
-    }
-}
-
-/// A random number in the IANA dynamic range outside Linux's
-/// `ip_local_port_range`, which no `bind(0)` on the host is handed.
-fn draw_outside_autobind_range() -> u16 {
-    const RANGE: &str = "/proc/sys/net/ipv4/ip_local_port_range";
-    let text = std::fs::read_to_string(RANGE).unwrap_or_else(|e| panic!("read {RANGE}: {e}"));
-    let [lo, hi]: [u16; 2] = text
-        .split_whitespace()
-        .map(|n| n.parse().unwrap_or_else(|e| panic!("{RANGE}: {n:?}: {e}")))
-        .collect::<Vec<_>>()
-        .try_into()
-        .unwrap_or_else(|v| panic!("{RANGE}: {v:?}"));
-    let outside: Vec<u16> = (49152..=u16::MAX)
-        .filter(|p| !(lo..=hi).contains(p))
-        .collect();
-    assert!(
-        !outside.is_empty(),
-        "{RANGE} is {lo}-{hi}: a bind(0) can be handed every number in 49152-65535"
-    );
-    outside[(random() % outside.len() as u64) as usize]
 }
 
 #[cfg(windows)]
@@ -779,37 +514,12 @@ fn exclusive_address_use(sock: &Socket) {
     );
 }
 
-#[cfg(windows)]
-fn exclusive_address_use_is_set(sock: &Socket) -> bool {
-    use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, getsockopt};
-    let mut on: i32 = 0;
-    let mut len = size_of::<i32>() as i32;
-    // SAFETY: a live socket handle, and `on` and `len` outlive the call.
-    let rc = unsafe {
-        getsockopt(
-            sock.as_raw_socket() as _,
-            SOL_SOCKET,
-            SO_EXCLUSIVEADDRUSE,
-            (&mut on as *mut i32).cast(),
-            &mut len,
-        )
-    };
-    assert_eq!(
-        rc,
-        0,
-        "read SO_EXCLUSIVEADDRUSE: {}",
-        std::io::Error::last_os_error()
-    );
-    on != 0
-}
-
 /// Carries [`rerun_holding_ports`]' numbers from the parent to the child.
 const HELD: &str = "NAMED_PORT_HELD";
 
 /// Reruns the calling test in a process of its own, as
 /// [`own_process::rerun_holding`] does, on a port of each kind `holds` names:
-/// the parent makes them and keeps them until the child is done, and the
+/// the parent leases them and keeps them until the child is done, and the
 /// child starts with `vars` of their numbers in its environment, so nothing
 /// in it sets a variable once its subject runs. Returns the numbers in the
 /// child, and `None` in the parent once the child passed.
@@ -836,9 +546,8 @@ pub fn rerun_holding_ports<const N: usize>(
     Some(ports.try_into().expect("one number per hold"))
 }
 
-/// A UDP socket on `ip:port` that shares the number with a [`HeldPort::udp`]
-/// hold, as a fanout subject does: the hold's reuse options, then the bind.
-/// Unicast to `ip:port` reaches it, not the hold on the wildcard.
+/// A UDP socket on `ip:port` with the datagram fanout options a CA or PVA
+/// search socket sets, as a fanout subject binds it.
 pub fn bind_udp_beside(ip: Ipv4Addr, port: u16) -> std::io::Result<std::net::UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
     fanout_options(&sock)?;
@@ -849,55 +558,9 @@ pub fn bind_udp_beside(ip: Ipv4Addr, port: u16) -> std::io::Result<std::net::Udp
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufRead;
     use std::net::UdpSocket;
-
-    /// UDP held on the numbers Windows' sequential `bind(0)` hands TCP next
-    /// does not starve the pick, as it did run 39804498678. A number a
-    /// parallel test holds is as much the block as one this test holds.
-    #[cfg(windows)]
-    #[test]
-    fn a_udp_block_on_the_next_tcp_numbers_does_not_starve_the_pick() {
-        let next = TcpListener::bind("0.0.0.0:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-            + 1;
-        let _block: Vec<UdpSocket> = (next..next.saturating_add(256))
-            .filter_map(|p| match UdpSocket::bind(("0.0.0.0", p)) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    assert!(port_held(&e), "UDP {p} refused but not held: {e}");
-                    None
-                }
-            })
-            .collect();
-        free_for_tcp_and_udp();
-    }
-
-    /// TCP held on the numbers Windows' UDP `bind(0)` hands out next, as an
-    /// excluded port range refuses them, does not starve the TCP and UDP
-    /// hold.
-    #[cfg(windows)]
-    #[test]
-    fn a_tcp_block_on_the_next_udp_numbers_does_not_starve_a_tcp_and_udp_hold() {
-        let next = UdpSocket::bind("0.0.0.0:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-            .saturating_add(1);
-        let _block: Vec<Socket> = (next..next.saturating_add(256))
-            .filter_map(|p| match plain_bind(Type::STREAM, [0, 0, 0, 0], p) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    assert!(port_held(&e), "TCP {p} refused but not held: {e}");
-                    None
-                }
-            })
-            .collect();
-        HeldPort::tcp_and_udp();
-    }
+    use std::time::{Duration, Instant};
 
     /// The held/free boundary: a bound socket reads held, the number it
     /// leaves behind reads free. A released number any socket may take, so
@@ -948,203 +611,70 @@ mod tests {
         listener.accept().unwrap();
     }
 
-    /// The hold keeps a plain bind off the number and lets the subject's on.
+    /// A lease outlives its subject's sockets and a restart on the number:
+    /// the subject binds it each time, no other lease is given it while it
+    /// is held, and one is once it drops.
     #[test]
-    fn a_held_port_refuses_a_plain_bind_and_takes_the_subjects() {
-        let tcp = HeldPort::tcp();
-        assert!(plain_bind(Type::STREAM, [0, 0, 0, 0], tcp.port).is_err());
-        let listener = TcpListener::bind(("127.0.0.1", tcp.port)).unwrap();
-        assert_eq!(listener.local_addr().unwrap().port(), tcp.port);
-
-        let udp = HeldPort::udp();
-        assert!(plain_bind(Type::DGRAM, [0, 0, 0, 0], udp.port).is_err());
-        let search = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
-        search.set_reuse_address(true).unwrap();
-        #[cfg(unix)]
-        search.set_reuse_port(true).unwrap();
-        search
-            .bind(&SocketAddr::from(([0, 0, 0, 0], udp.port)).into())
-            .unwrap();
-    }
-
-    /// A plain bind on another loopback address cannot fail the subject's
-    /// wildcard fanout bind: Linux would, so the hold refuses it there.
-    #[test]
-    fn a_plain_bind_on_another_address_leaves_the_subject_its_bind() {
-        let held = HeldPort::udp();
-        let stranger = plain_bind(Type::DGRAM, [127, 0, 0, 2], held.port);
-        if cfg!(target_os = "linux") {
-            assert!(stranger.is_err());
-        }
-        let subject = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
-        subject.set_reuse_address(true).unwrap();
-        #[cfg(unix)]
-        subject.set_reuse_port(true).unwrap();
-        subject
-            .bind(&SocketAddr::from(([0, 0, 0, 0], held.port)).into())
-            .unwrap();
-    }
-
-    /// Every datagram to the number reaches the subject's fanout socket, none
-    /// the hold: one client socket per datagram, so each is hashed afresh.
-    /// Windows gives the first to the hold ([`HeldPort::udp`]).
-    #[test]
-    fn a_udp_hold_takes_none_of_the_subjects_unicast() {
-        let held = HeldPort::udp();
-        let subject = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
-        subject.set_reuse_address(true).unwrap();
-        #[cfg(unix)]
-        subject.set_reuse_port(true).unwrap();
-        subject
-            .bind(&SocketAddr::from(([0, 0, 0, 0], held.port)).into())
-            .unwrap();
-        let subject = UdpSocket::from(subject);
-        let wait = if cfg!(windows) {
-            // absence-window: Windows hands the datagram to the hold, and the
-            // subject's read proves it got none.
-            std::time::Duration::from_secs(2)
-        } else {
-            fact_budget::FACT_BUDGET
-        };
-        subject.set_read_timeout(Some(wait)).unwrap();
-        for _ in 0..if cfg!(windows) { 1 } else { 64 } {
-            UdpSocket::bind("127.0.0.1:0")
-                .unwrap()
-                .send_to(b"x", ("127.0.0.1", held.port))
-                .unwrap();
-            let got = subject.recv(&mut [0; 1]);
-            assert_eq!(got.is_ok(), !cfg!(windows), "{got:?}");
-        }
-    }
-
-    /// A fanout `bind(0)` elsewhere on the host is never handed a UDP hold's
-    /// number, where it would join the subject's `SO_REUSEPORT` group and
-    /// take a hashed share of its unicast. `IP_LOCAL_PORT_RANGE` (Linux 6.3)
-    /// steers the stranger's draw at the number.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_fanout_bind_0_is_never_handed_a_udp_holds_number() {
-        use std::os::fd::AsRawFd;
-        /// `include/uapi/linux/in.h`; the libc crate lacks it.
-        const IP_LOCAL_PORT_RANGE: libc::c_int = 51;
-        for held in [HeldPort::udp(), HeldPort::reuse_port_udp()] {
-            let stranger = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
-            stranger.set_reuse_address(true).unwrap();
-            stranger.set_reuse_port(true).unwrap();
-            let only_the_held = u32::from(held.port) * 0x1_0001;
-            // SAFETY: a live socket, and the value outlives the call.
-            let rc = unsafe {
-                libc::setsockopt(
-                    stranger.as_raw_fd(),
-                    libc::IPPROTO_IP,
-                    IP_LOCAL_PORT_RANGE,
-                    (&only_the_held as *const u32).cast(),
-                    size_of::<u32>() as libc::socklen_t,
-                )
-            };
-            assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
-            stranger
-                .bind(&SocketAddr::from(([0, 0, 0, 0], 0)).into())
-                .unwrap();
-            let got = stranger.local_addr().unwrap().as_socket().unwrap().port();
-            assert_ne!(
-                got, held.port,
-                "a stranger's bind(0) took the hold's number"
+    fn a_lease_outlives_its_socket_and_a_restart() {
+        let held = HeldPort::tcp_and_udp();
+        let port = held.port;
+        for _ in 0..2 {
+            let tcp = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).unwrap();
+            let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).unwrap();
+            assert!(try_lease(port).is_none(), "{port} leased beside its socket");
+            drop((tcp, udp));
+            assert!(
+                try_lease(port).is_none(),
+                "{port} leased once its socket closed"
             );
         }
+        drop(held);
+        assert!(
+            try_lease(port).is_some(),
+            "{port} still leased once dropped"
+        );
     }
 
-    /// The `udp&` hold lets a second `SO_REUSEPORT`-only bind on, and still
-    /// refuses a plain one.
+    /// A draw passes over a number another lease holds and one a probe finds
+    /// held, and takes the next.
     #[test]
-    fn a_reuse_port_hold_takes_a_reuse_port_bind_only() {
-        let held = HeldPort::reuse_port_udp();
-        let member = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
-        #[cfg(unix)]
-        member.set_reuse_port(true).unwrap();
-        #[cfg(not(unix))]
-        member.set_reuse_address(true).unwrap();
-        member
-            .bind(&SocketAddr::from(([127, 0, 0, 1], held.port)).into())
-            .unwrap();
-        assert!(plain_bind(Type::DGRAM, [0, 0, 0, 0], held.port).is_err());
+    fn a_draw_skips_a_leased_number_and_a_refused_one() {
+        let mut run = HeldPort::draw(3, |_| Ok(Vec::new()));
+        let p = run.port;
+        let refusing = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, p + 1)).unwrap();
+        drop(run._leases.split_off(1));
+        let drawn = HeldPort::draw_from([p, p + 1, p + 2], 1, |_| Ok(Vec::new()))
+            .expect("the third number is unleased and free");
+        assert_eq!(drawn.port, p + 2);
+        drop(refusing);
     }
 
-    /// A CA server binds both its sockets beside the hold each time it
-    /// starts on the number and is reached there, and while none runs a
-    /// plain bind takes the number on neither protocol.
+    /// Every candidate of a search is leased while its attempt runs, and is
+    /// a number no other attempt of the search was given.
     #[test]
-    fn a_tcp_and_udp_hold_keeps_the_number_across_a_ca_server_restart() {
-        let held = HeldPort::tcp_and_udp();
-        let at = SocketAddr::from(([127, 0, 0, 1], held.port));
-        for _ in 0..2 {
-            for ty in [Type::STREAM, Type::DGRAM] {
-                assert!(plain_bind(ty, [0, 0, 0, 0], held.port).is_err(), "{ty:?}");
-            }
-            // As caservertask.c binds them on EPICS_CAS_INTF_ADDR_LIST.
-            let listener = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
-            #[cfg(unix)]
-            listener.set_reuse_address(true).unwrap();
-            listener.bind(&at.into()).unwrap();
-            listener.listen(20).unwrap();
-            let search = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
-            #[cfg(unix)]
-            search.set_reuse_port(true).unwrap();
-            search.set_reuse_address(true).unwrap();
-            search.bind(&at.into()).unwrap();
-
-            std::net::TcpStream::connect(at).unwrap();
-            let search = UdpSocket::from(search);
-            search
-                .set_read_timeout(Some(fact_budget::FACT_BUDGET))
-                .unwrap();
-            UdpSocket::bind("127.0.0.1:0")
-                .unwrap()
-                .send_to(b"x", at)
-                .unwrap();
-            search.recv(&mut [0; 1]).unwrap();
-        }
+    fn each_attempt_gets_its_own_leased_candidate() {
+        let mut seen = Vec::new();
+        on_a_named_port(|p| {
+            assert!(DRAWN.contains(&p), "{p} was not drawn");
+            assert!(try_lease(p).is_none(), "candidate {p} is not leased");
+            seen.push(p);
+            (seen.len() == 4).then_some(())
+        });
+        let mut unique = seen.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), seen.len(), "candidates repeated: {seen:?}");
     }
 
-    /// A connection whose local end is 127.0.0.1 and the number either
-    /// refuses the TCP and UDP hold or leaves the server's listener its
-    /// start there. Unix: the connection sets `SO_REUSEADDR`, so the
-    /// wildcard hold binds beside it as Winsock's does beside a plain one.
+    /// The autobind range may end just below the drawn numbers or start just
+    /// above them; one more number either way overlaps.
     #[test]
-    fn a_connection_on_the_servers_address_never_fails_its_listener() {
-        let peer = TcpListener::bind("127.0.0.1:0").unwrap();
-        let conn = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
-        #[cfg(unix)]
-        conn.set_reuse_address(true).unwrap();
-        let port = Candidates::new(drawn_number)
-            .find(|&p| {
-                conn.bind(&SocketAddr::from(([127, 0, 0, 1], p)).into())
-                    .is_ok()
-            })
-            .expect("a number for the connection");
-        conn.connect(&peer.local_addr().unwrap().into()).unwrap();
-        match HeldPort::tcp_and_udp_on(port) {
-            Ok(_held) => {
-                let server = listener_socket();
-                server
-                    .bind(&SocketAddr::from(([127, 0, 0, 1], port)).into())
-                    .unwrap();
-                server.listen(20).unwrap();
-            }
-            Err(r) => assert!(port_held(&r.error), "{r}"),
-        }
-    }
-
-    /// A refused step names itself: the probe, TCP, the wildcard address
-    /// with the number, and the options it carried.
-    #[test]
-    fn a_refusal_names_the_step_that_was_refused() {
-        let held = HeldPort::closed_tcp();
-        let refused = HeldPort::tcp_and_udp_on(held.port)
-            .err()
-            .expect("a closed TCP hold refuses the probe");
-        let named = format!("probe: TCP bind on 0.0.0.0:{} with ", held.port);
-        assert!(refused.to_string().starts_with(&named), "{refused}");
+    fn an_autobind_range_touching_the_drawn_numbers_overlaps() {
+        let (lo, hi) = (*DRAWN.start(), *DRAWN.end());
+        assert!(!overlaps_drawn(1024, lo - 1));
+        assert!(!overlaps_drawn(hi + 1, 60999));
+        assert!(overlaps_drawn(1024, lo));
+        assert!(overlaps_drawn(hi, 60999));
     }
 
     /// A closed hold refuses a connect and every plain bind; a listener's
@@ -1211,55 +741,57 @@ mod tests {
         assert_eq!(port, seen[1]);
     }
 
-    /// Every candidate is a fresh number, so a retry is not a retry of the
-    /// same losing bet.
+    /// A fanout `bind(0)` elsewhere on the host is never handed a leased
+    /// number, where it would join the subject's `SO_REUSEPORT` group and
+    /// take a hashed share of its unicast. `IP_LOCAL_PORT_RANGE` (Linux 6.3)
+    /// steers the stranger's draw at the number.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn each_attempt_gets_its_own_candidate() {
-        let mut seen = Vec::new();
-        on_a_named_port(|p| {
-            seen.push(p);
-            (seen.len() == 4).then_some(())
-        });
-        let mut unique = seen.clone();
-        unique.sort_unstable();
-        unique.dedup();
-        assert_eq!(unique.len(), seen.len(), "candidates repeated: {seen:?}");
-    }
-
-    /// A pick that hands back a number already tried — a closed probe's port
-    /// the kernel gave out again — is drawn again, never retried.
-    #[test]
-    fn a_repeated_pick_never_reaches_attempt_twice() {
-        let mut picks = [5, 5, 6, 5, 6, 7, 7, 8].into_iter();
-        let mut seen = Vec::new();
-        on_a_named_port_from(
-            || picks.next().unwrap(),
-            |p| {
-                seen.push(p);
-                (seen.len() == 4).then_some(())
-            },
+    fn a_fanout_bind_0_is_never_handed_a_leased_number() {
+        use std::os::fd::AsRawFd;
+        /// `include/uapi/linux/in.h`; the libc crate lacks it.
+        const IP_LOCAL_PORT_RANGE: libc::c_int = 51;
+        let held = HeldPort::udp();
+        let stranger = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        stranger.set_reuse_address(true).unwrap();
+        stranger.set_reuse_port(true).unwrap();
+        let only_the_held = u32::from(held.port) * 0x1_0001;
+        // SAFETY: a live socket, and the value outlives the call.
+        let rc = unsafe {
+            libc::setsockopt(
+                stranger.as_raw_fd(),
+                libc::IPPROTO_IP,
+                IP_LOCAL_PORT_RANGE,
+                (&only_the_held as *const u32).cast(),
+                size_of::<u32>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        stranger
+            .bind(&SocketAddr::from(([0, 0, 0, 0], 0)).into())
+            .unwrap();
+        let got = stranger.local_addr().unwrap().as_socket().unwrap().port();
+        assert_ne!(
+            got, held.port,
+            "a stranger's bind(0) took the leased number"
         );
-        assert_eq!(seen, [5, 6, 7, 8]);
     }
 
-    /// A pick that only ever repeats is reported, not looped on.
+    /// A child process is refused every number its parent leased, and its
+    /// subject binds them: the lease is not a socket.
     #[test]
-    #[should_panic(expected = "returned only already-tried ports")]
-    fn a_pick_stuck_on_one_number_is_reached_loudly() {
-        on_a_named_port_from(|| 5, |_| -> Option<()> { None });
-    }
-
-    #[test]
-    fn a_child_starts_with_the_numbers_held_for_it() {
+    fn a_child_cannot_lease_its_parents_numbers() {
         let Some([udp, tcp]) = rerun_holding_ports([HeldPort::udp, HeldPort::tcp], |[udp, _]| {
             vec![("NAMED_PORT_PROBE", udp.to_string())]
         }) else {
             return;
         };
         assert_eq!(std::env::var("NAMED_PORT_PROBE"), Ok(udp.to_string()));
-        assert!(udp_port_is_held(udp));
-        TcpListener::bind((Ipv4Addr::LOCALHOST, tcp)).expect("listen beside the TCP hold");
-        let subject = bind_udp_beside(Ipv4Addr::LOCALHOST, udp).expect("bind beside the hold");
+        for port in [udp, tcp] {
+            assert!(try_lease(port).is_none(), "{port} leased by two processes");
+        }
+        TcpListener::bind((Ipv4Addr::LOCALHOST, tcp)).expect("listen on the leased number");
+        let subject = bind_udp_beside(Ipv4Addr::LOCALHOST, udp).expect("bind the leased number");
         subject
             .set_read_timeout(Some(fact_budget::FACT_BUDGET))
             .unwrap();
@@ -1270,6 +802,52 @@ mod tests {
             .recv_from(&mut buf)
             .expect("the subject gets the datagram");
         assert_eq!(&buf[..n], b"held");
+    }
+
+    /// A lease ends with its holder's process, however that ends.
+    #[test]
+    fn a_killed_holders_lease_frees() {
+        const HOLDER: &str = "NAMED_PORT_HOLDER";
+        if std::env::var_os(HOLDER).is_some() {
+            let held = HeldPort::udp();
+            println!("leased {}", held.port);
+            loop {
+                std::thread::park();
+            }
+        }
+        let name = std::thread::current().name().unwrap().to_owned();
+        struct Killed(std::process::Child);
+        impl Drop for Killed {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut holder = Killed(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name.as_str(), "--exact", "--nocapture"])
+                .env(HOLDER, "1")
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn the holder"),
+        );
+        let port: u16 = std::io::BufReader::new(holder.0.stdout.take().unwrap())
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|line| line.strip_prefix("leased ")?.parse().ok())
+            .expect("the holder names its number");
+        assert!(try_lease(port).is_none(), "{port} leased beside its holder");
+        drop(holder);
+        // Windows releases a dead process's locks "depending upon available
+        // system resources" (LockFileEx).
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while try_lease(port).is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "{port} still leased by a dead holder"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// A subject that never wins is a failure, not an infinite loop — and the

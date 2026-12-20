@@ -109,12 +109,12 @@ mod exec_model {
         argv: impl Fn(&mut Command, u16),
         ready: impl Fn(&str) -> bool,
     ) -> Booted {
-        boot_on_a_named_port_from(named_port::free_for_tcp_and_udp, dir, argv, ready)
+        boot_on_a_named_port_from(named_port::HeldPort::tcp_and_udp, dir, argv, ready)
     }
 
     /// [`boot_on_a_named_port`] with the candidates drawn by `pick`.
     fn boot_on_a_named_port_from(
-        pick: impl FnMut() -> u16,
+        pick: impl FnMut() -> named_port::HeldPort,
         dir: &std::path::Path,
         argv: impl Fn(&mut Command, u16),
         ready: impl Fn(&str) -> bool,
@@ -634,11 +634,14 @@ mod exec_model {
 
     /// `realtime-ca-ioc` serving one record, booted for a raw client.
     fn boot_one_record(dir: &std::path::Path) -> Booted {
-        boot_one_record_from(named_port::free_for_tcp_and_udp, dir)
+        boot_one_record_from(named_port::HeldPort::tcp_and_udp, dir)
     }
 
     /// [`boot_one_record`] with the candidates drawn by `pick`.
-    fn boot_one_record_from(pick: impl FnMut() -> u16, dir: &std::path::Path) -> Booted {
+    fn boot_one_record_from(
+        pick: impl FnMut() -> named_port::HeldPort,
+        dir: &std::path::Path,
+    ) -> Booted {
         let db = dir.join("one.db");
         std::fs::write(&db, "record(ai, \"MIS:A\") {}\n").expect("write the db");
         boot_on_a_named_port_from(
@@ -664,19 +667,15 @@ mod exec_model {
     #[test]
     fn a_candidate_whose_tcp_port_is_held_is_retried() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let (held, thief) = loop {
-            let thief = TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral TCP port");
-            let port = thief.local_addr().unwrap().port();
-            if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
-                break (port, thief);
-            }
-        };
-        let mut first = Some(held);
+        let lease = named_port::HeldPort::tcp();
+        let held = lease.port;
+        let thief = TcpListener::bind(("127.0.0.1", held)).expect("hold the leased TCP port");
+        let mut first = Some(lease);
         let booted = boot_one_record_from(
             || {
                 first
                     .take()
-                    .unwrap_or_else(named_port::free_for_tcp_and_udp)
+                    .unwrap_or_else(named_port::HeldPort::tcp_and_udp)
             },
             dir.path(),
         );

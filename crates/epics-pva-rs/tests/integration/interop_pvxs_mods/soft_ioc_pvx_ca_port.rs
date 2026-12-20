@@ -20,11 +20,13 @@ fn a_held_ca_port_is_rerun_on_a_fresh_one() {
 
     let logs = PvxsLogs::in_dir(dir.path(), "ioc");
     let mut ca_ports = Vec::new();
+    let mut leases = Vec::new();
     let build = || {
         let ca = if ca_ports.is_empty() {
             held.port
         } else {
-            named_port::free_for_tcp_and_udp()
+            leases.push(named_port::HeldPort::tcp_and_udp());
+            leases[leases.len() - 1].port
         };
         ca_ports.push(ca);
         let tcp = pick_localhost_port();
@@ -35,8 +37,8 @@ fn a_held_ca_port_is_rerun_on_a_fresh_one() {
     };
     let started = start_pvxs(&logs, build, ioc_ready);
     assert!(started.is_ok(), "{}", started.err().unwrap_or_default());
-    // A fresh port is a probe released before the IOC binds it, so a parallel
-    // test can take it too and cost another rerun: the count is not fixed.
+    // A fresh port is leased, but pvxs's own random UDP bind can still
+    // collide and cost another rerun: the count is not fixed.
     // What is fixed is that the first attempt ran on the held UDP port and
     // lost it, and that every later rerun was one `start_pvxs` itself
     // reruns on (`port_collision`): a UDP, TCP or PVA steal, not a whim.

@@ -90,11 +90,13 @@ pub(super) fn on_pvxs(commands: &[Command]) -> (Vec<u8>, SocketAddr, String) {
     let logs = PvxsLogs::in_dir(dir.path(), "ioc");
     let build = || {
         let tcp = pick_localhost_port();
-        let mut cmd = soft_ioc_pvx_command(&ioc_bin, &db, tcp, named_port::free_for_tcp_and_udp());
+        let ca = named_port::HeldPort::tcp_and_udp();
+        let mut cmd = soft_ioc_pvx_command(&ioc_bin, &db, tcp, ca.port);
         cmd.env("PVXS_LOG", "pvxs.tcp.io=DEBUG");
-        (cmd, SocketAddr::from(([127, 0, 0, 1], tcp)))
+        (cmd, (SocketAddr::from(([127, 0, 0, 1], tcp)), ca))
     };
-    let (_ioc, addr) = start_pvxs(&logs, build, ioc_ready).unwrap_or_else(|e| panic!("{e}"));
+    let (_ioc, (addr, _ca)) = start_pvxs(&logs, build, |(addr, _), text| ioc_ready(addr, text))
+        .unwrap_or_else(|e| panic!("{e}"));
     let (replies, me) = replies_to_inits(addr, commands);
     let line = ignore_line(me, Command::Array);
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));

@@ -26,7 +26,7 @@ where
     F: Fn(u16) -> Fut,
     Fut: Future<Output = Option<T>>,
 {
-    let mut candidates = named_port::Candidates::new(named_port::free_tcp_with_udp_successor);
+    let mut candidates = named_port::Candidates::new(named_port::HeldPort::with_udp_successor);
     for tcp in candidates.by_ref() {
         let mut child = Command::new(env!("CARGO_BIN_EXE_qsrv-rs"))
             .arg("--db-file")

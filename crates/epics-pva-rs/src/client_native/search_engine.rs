@@ -6386,9 +6386,10 @@ mod tests {
         use socket2::{Domain, Protocol, Socket, Type};
         use std::net::{Ipv6Addr, SocketAddrV6};
         named_port::on_a_named_port_from(named_port::HeldPort::udp, |port| {
-            let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).ok()?;
-            s.set_only_v6(true).ok()?;
+            let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).expect("UDP6");
+            s.set_only_v6(true).expect("IPV6_V6ONLY");
             s.bind(&SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0).into())
+                .map_err(|e| assert!(epics_base_rs::net::port_held(&e), "probe [::]:{port}: {e}"))
                 .ok()
         })
         .0

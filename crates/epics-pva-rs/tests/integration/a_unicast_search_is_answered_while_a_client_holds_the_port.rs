@@ -125,8 +125,9 @@ async fn start_client(port: u16) -> PvaClient {
 fn a_dual_stack_number() -> named_port::HeldPort {
     named_port::on_a_named_port_from(named_port::HeldPort::udp, |port| {
         UdpSocket::bind((Ipv6Addr::UNSPECIFIED, port))
-            .ok()
             .map(drop)
+            .map_err(|e| assert!(epics_base_rs::net::port_held(&e), "probe [::]:{port}: {e}"))
+            .ok()
     })
     .0
 }

@@ -1282,16 +1282,13 @@ mod tcp_fallback_tests {
 
         // A leased number, handed over as a *configured* one. The server
         // binds it on UDP4 and on UDP6, so it is taken where v6 is free too.
-        let held = (0..64)
-            .find_map(|_| {
-                let held = named_port::HeldPort::udp();
-                let v6 = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).ok()?;
-                v6.set_only_v6(true).ok()?;
-                v6.bind(&SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, held.port, 0, 0).into())
-                    .ok()?;
-                Some(held)
-            })
-            .expect("a udp port free on both families");
+        let (held, ()) = named_port::on_a_named_port_from(named_port::HeldPort::udp, |port| {
+            let v6 = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).expect("UDP6");
+            v6.set_only_v6(true).expect("IPV6_V6ONLY");
+            v6.bind(&SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0).into())
+                .map_err(|e| assert!(epics_base_rs::net::port_held(&e), "probe [::]:{port}: {e}"))
+                .ok()
+        });
         let udp_port = held.port;
 
         let pv = crate::server_native::SharedPV::new();

@@ -3042,19 +3042,14 @@ mod tests {
                 }
             })
         };
+        let beacon = named_port::HeldPort::udp();
         let client = crate::client_native::context::PvaClient::builder()
             .auto_addr_list(false)
             .addr_list(vec![
                 crate::config::Endpoint::parse("127.0.0.1", search_port).unwrap(),
                 crate::config::Endpoint::from(sink.local_addr().unwrap()),
             ])
-            .broadcast_port(
-                std::net::UdpSocket::bind("127.0.0.1:0")
-                    .unwrap()
-                    .local_addr()
-                    .unwrap()
-                    .port(),
-            )
+            .broadcast_port(beacon.port)
             .timeout(FACT_BUDGET)
             .build();
         let ch = client.channel(NAME).await.unwrap();

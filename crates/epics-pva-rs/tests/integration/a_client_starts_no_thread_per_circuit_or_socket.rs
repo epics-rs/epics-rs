@@ -155,10 +155,8 @@ async fn a_client_starts_no_thread_per_circuit_or_socket() {
     // Nothing answers the search, so the GET only runs it, and ends once its
     // SEARCH is out; one client on the process's UDP collectors, one on
     // collectors of its own.
-    let port = std::net::UdpSocket::bind("0.0.0.0:0")
-        .and_then(|s| s.local_addr())
-        .expect("a free UDP port")
-        .port();
+    let held = named_port::HeldPort::udp();
+    let port = held.port;
     for share in [true, false] {
         let sink = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind the sink");
         let client = PvaClient::builder()

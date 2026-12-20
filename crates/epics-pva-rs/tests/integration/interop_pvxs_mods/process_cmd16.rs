@@ -14,8 +14,7 @@ use std::time::Duration;
 use epics_pva_rs::proto::{ByteOrder, Command, PvaHeader, ReadExt, WriteExt, encode_string_into};
 
 use super::interop_helpers::{
-    PvxsLogs, SOFT_IOC_PVX, ioc_ready, pick_localhost_port, require_pvxs, soft_ioc_pvx_command,
-    start_pvxs,
+    PvxsLogs, SOFT_IOC_PVX, ioc_ready, require_pvxs, soft_ioc_pvx_command, start_pvxs,
 };
 
 const PV: &str = "CMD16:AI";
@@ -148,13 +147,13 @@ fn pvxs_ignores_a_process_request() {
     std::fs::write(&db, format!("record(ai, \"{PV}\") {{}}\n")).expect("write db");
     let logs = PvxsLogs::in_dir(dir.path(), "ioc");
     let build = || {
-        let tcp = pick_localhost_port();
         let ca = named_port::HeldPort::tcp_and_udp();
-        let mut cmd = soft_ioc_pvx_command(&ioc_bin, &db, tcp, ca.port);
+        let (mut cmd, [tcp, search]) = soft_ioc_pvx_command(&ioc_bin, &db, ca.port);
         cmd.env("PVXS_LOG", "pvxs.tcp.io=DEBUG");
-        (cmd, (SocketAddr::from(([127, 0, 0, 1], tcp)), ca))
+        let addr = SocketAddr::from(([127, 0, 0, 1], tcp.port));
+        (cmd, (addr, [tcp, search, ca]))
     };
-    let (_ioc, (addr, _ca)) = start_pvxs(&logs, build, |(addr, _), text| ioc_ready(addr, text))
+    let (_ioc, (addr, _ports)) = start_pvxs(&logs, build, |(addr, _), text| ioc_ready(addr, text))
         .unwrap_or_else(|e| panic!("{e}"));
     let (replies, me) = replies_to_cmd16(addr);
     assert_eq!(replies, Vec::<u8>::new());

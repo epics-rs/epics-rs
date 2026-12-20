@@ -144,19 +144,15 @@ fn a_taken_tcp_port_makes_the_server_print_cs_five_warning_lines() {
 /// nothing at all. The warning is about a conflict, not a startup trace.
 #[test]
 fn a_free_tcp_port_is_silent() {
-    // The port is obtained by binding an ephemeral socket and releasing it, so
-    // there is an unavoidable window between the release and softioc-rs's own
-    // bind in which another process on a busy test host can steal it. A steal
-    // is an environment artifact, not the behavior under test: softioc-rs then
-    // finds the port taken and prints the same `cas` fallback block test 1
-    // checks, or fails to bind at all. Retry on a non-clean run and let only a
-    // run where softioc-rs actually got the port (and stayed silent) count.
+    // A program that binds the leased port by name is an environment
+    // artifact, not the behavior under test: softioc-rs then finds the port
+    // taken and prints the same `cas` fallback block test 1 checks, or fails
+    // to bind at all. Retry on a non-clean run and let only a run where
+    // softioc-rs actually got the port (and stayed silent) count.
     const ATTEMPTS: usize = 10;
     for attempt in 0..ATTEMPTS {
-        let port = {
-            let probe = TcpListener::bind("0.0.0.0:0").expect("take a TCP port");
-            probe.local_addr().expect("bound addr").port()
-        };
+        let held = named_port::HeldPort::tcp();
+        let port = held.port;
 
         let mut ioc = Reaped(
             own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))

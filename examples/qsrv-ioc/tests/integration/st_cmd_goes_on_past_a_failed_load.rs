@@ -6,7 +6,6 @@
 #![cfg(tokio_backend)]
 
 use std::io::{BufRead, BufReader};
-use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 
 struct Reaped(Child);
@@ -41,16 +40,17 @@ fn a_failed_load_leaves_the_next_file_and_its_own_records() {
         "st.cmd",
         "dbLoadRecords(\"b1.db\", \"\")\ndbLoadRecords(\"b2.db\", \"\")\niocInit\n",
     );
-    let port = |what: &str| {
-        let probe = TcpListener::bind("127.0.0.1:0").expect(what);
-        probe.local_addr().expect("bound").port().to_string()
-    };
+    let held = [
+        named_port::HeldPort::tcp_and_udp(),
+        named_port::HeldPort::tcp(),
+    ];
+    let [ca, pva] = held.each_ref().map(|held| held.port.to_string());
     let mut child = Reaped(
         Command::new(env!("CARGO_BIN_EXE_qsrv-ioc"))
             .arg("st.cmd")
             .current_dir(dir.path())
-            .env("EPICS_CAS_SERVER_PORT", port("a CA port"))
-            .env("EPICS_PVAS_SERVER_PORT", port("a PVA port"))
+            .env("EPICS_CAS_SERVER_PORT", ca)
+            .env("EPICS_PVAS_SERVER_PORT", pva)
             .env("EPICS_CAS_BEACON_ADDR_LIST", "127.0.0.1:1")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

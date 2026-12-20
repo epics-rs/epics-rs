@@ -7,7 +7,6 @@
 #![cfg(all(tokio_backend, feature = "ioc"))]
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -41,10 +40,8 @@ fn ca_port_was_taken(stderr: &str, port: u16) -> bool {
 
 /// Boot on CA port `port`; `None` only when the IOC says the port was taken.
 fn sim_report_on(port: u16) -> Option<String> {
-    let pva_port = {
-        let probe = TcpListener::bind("127.0.0.1:0").expect("a PVA port");
-        probe.local_addr().expect("bound").port().to_string()
-    };
+    let pva = named_port::HeldPort::tcp();
+    let pva_port = pva.port.to_string();
     let mut child = Reaped(
         Command::new(env!("CARGO_BIN_EXE_ophyd-test-ioc"))
             .arg("ioc/st.cmd")

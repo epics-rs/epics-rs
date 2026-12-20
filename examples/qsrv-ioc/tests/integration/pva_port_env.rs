@@ -16,7 +16,6 @@
 #![cfg(tokio_backend)]
 
 use std::io::{BufRead, BufReader};
-use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -34,10 +33,8 @@ impl Drop for Reaped {
 fn pva_port_with(env: &[(&str, &str)]) -> u16 {
     // TAKE ports by binding, so the numbers handed to the IOC are real and
     // nothing collides with a neighbouring test.
-    let ca_port = {
-        let probe = TcpListener::bind("127.0.0.1:0").expect("take a CA port");
-        probe.local_addr().expect("bound").port()
-    };
+    let ca = named_port::HeldPort::tcp_and_udp();
+    let ca_port = ca.port;
 
     // The IOC's default database is macro-parameterized, so it needs the demo
     // st.cmd (which supplies `P`) exactly as the README runs it.
@@ -77,10 +74,8 @@ fn pva_port_with(env: &[(&str, &str)]) -> u16 {
 /// set here — pre-fix this IOC never read it and bound 5075.
 #[test]
 fn the_server_specific_pva_port_variable_is_honoured() {
-    let port = {
-        let probe = TcpListener::bind("127.0.0.1:0").expect("take a PVA port");
-        probe.local_addr().expect("bound").port()
-    };
+    let held = named_port::HeldPort::tcp();
+    let port = held.port;
     assert_eq!(
         pva_port_with(&[("EPICS_PVAS_SERVER_PORT", &port.to_string())]),
         port
@@ -91,14 +86,8 @@ fn the_server_specific_pva_port_variable_is_honoured() {
 /// `EPICS_PVAS_SERVER_PORT` first and stops).
 #[test]
 fn the_server_specific_variable_wins_over_the_shared_one() {
-    let (specific, shared) = {
-        let a = TcpListener::bind("127.0.0.1:0").expect("take a PVA port");
-        let b = TcpListener::bind("127.0.0.1:0").expect("take a PVA port");
-        (
-            a.local_addr().expect("bound").port(),
-            b.local_addr().expect("bound").port(),
-        )
-    };
+    let held = (named_port::HeldPort::tcp(), named_port::HeldPort::tcp());
+    let (specific, shared) = (held.0.port, held.1.port);
     assert_eq!(
         pva_port_with(&[
             ("EPICS_PVAS_SERVER_PORT", &specific.to_string()),
@@ -112,10 +101,8 @@ fn the_server_specific_variable_wins_over_the_shared_one() {
 /// worked, and it must keep working through the owner.
 #[test]
 fn the_shared_pva_port_variable_still_works() {
-    let port = {
-        let probe = TcpListener::bind("127.0.0.1:0").expect("take a PVA port");
-        probe.local_addr().expect("bound").port()
-    };
+    let held = named_port::HeldPort::tcp();
+    let port = held.port;
     assert_eq!(
         pva_port_with(&[("EPICS_PVA_SERVER_PORT", &port.to_string())]),
         port
@@ -126,12 +113,11 @@ fn the_shared_pva_port_variable_still_works() {
 /// load `qsrv_demo.db` without the `P` that script sets, and the load failed.
 #[test]
 fn no_script_serves_the_demo_records() {
-    let ports: Vec<u16> = (0..2)
-        .map(|_| {
-            let probe = TcpListener::bind("127.0.0.1:0").expect("take a port");
-            probe.local_addr().expect("bound").port()
-        })
-        .collect();
+    let held = [
+        named_port::HeldPort::tcp_and_udp(),
+        named_port::HeldPort::tcp(),
+    ];
+    let ports = held.each_ref().map(|held| held.port);
     let mut ioc = Reaped(
         Command::new(env!("CARGO_BIN_EXE_qsrv-ioc"))
             .env("EPICS_CAS_SERVER_PORT", ports[0].to_string())

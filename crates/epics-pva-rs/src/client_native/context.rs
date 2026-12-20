@@ -3145,10 +3145,8 @@ mod tests {
         use crate::proto::{ByteOrder, Command, PvaHeader, WriteExt};
         use fact_budget::FACT_BUDGET;
 
-        let port = std::net::UdpSocket::bind("0.0.0.0:0")
-            .and_then(|s| s.local_addr())
-            .expect("a free UDP port")
-            .port();
+        let held = named_port::HeldPort::udp();
+        let port = held.port;
         let client = || {
             share(PvaClient::builder())
                 .addr_list(Vec::new())

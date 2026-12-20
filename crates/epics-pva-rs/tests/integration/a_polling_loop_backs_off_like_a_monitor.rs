@@ -20,13 +20,6 @@ const POLLED: &[u8] = b"BACKOFF:POLLED";
 /// the poller retries at: sends at 0, then about 1, 2 and 4 s.
 const WINDOW: Duration = Duration::from_secs(5);
 
-fn free_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .and_then(|s| s.local_addr())
-        .expect("a free UDP port")
-        .port()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_polling_loop_on_a_missing_pv_backs_off_like_a_monitor() {
     // Stands where a server would, so it sees every SEARCH and answers none.
@@ -36,10 +29,11 @@ async fn a_polling_loop_on_a_missing_pv_backs_off_like_a_monitor() {
         .set_read_timeout(Some(Duration::from_millis(50)))
         .expect("read timeout");
     let port = sniffer.local_addr().expect("sniffer addr").port();
+    let broadcast = named_port::HeldPort::udp();
     let client = PvaClient::builder()
         .addr_list(vec![Endpoint::parse("127.0.0.1", port).expect("endpoint")])
         .auto_addr_list(false)
-        .broadcast_port(free_port())
+        .broadcast_port(broadcast.port)
         // not-a-wait: the op timeout the put loop retries at, under test
         .timeout(Duration::from_millis(200))
         .build();

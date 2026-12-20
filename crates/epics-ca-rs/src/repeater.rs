@@ -724,11 +724,8 @@ mod tests {
         let client_port = client.local_addr().expect("client addr").port();
 
         for _ in 0..5 {
-            let free_port = StdUdpSocket::bind("127.0.0.1:0")
-                .expect("probe bind")
-                .local_addr()
-                .expect("probe addr")
-                .port();
+            let held = named_port::HeldPort::udp();
+            let free_port = held.port;
             // `run_repeater_with_debug` binds `repeater_port()`, C
             // `envGetInetPortConfigParam(&EPICS_CA_REPEATER_PORT, …)`, so this
             // is the only way to keep the test off a host repeater on 5065.
@@ -1014,10 +1011,8 @@ mod tests {
         // Another process can take, or answer on, a probed port before this
         // one's repeater binds it; a fresh port is a fresh attempt.
         for _ in 0..5 {
-            let port = StdUdpSocket::bind("127.0.0.1:0")
-                .and_then(|s| s.local_addr())
-                .expect("probe port")
-                .port();
+            let held = named_port::HeldPort::udp();
+            let port = held.port;
             // SAFETY: besides libtest's, the only threads are ones an earlier
             // attempt left, which read no environment: taskwd's watchdog,
             // from its CAC-repeater, and the callback bands and cbTimer, from
@@ -1231,10 +1226,8 @@ mod tests {
         assert!(spawn_detached(std::path::Path::new("/bin/sh")));
         let spawn = begun.elapsed();
 
-        let port = StdUdpSocket::bind("127.0.0.1:0")
-            .and_then(|s| s.local_addr())
-            .expect("probe port")
-            .port();
+        let held = named_port::HeldPort::udp();
+        let port = held.port;
         // SAFETY: the only other thread is libtest's, waiting for this test.
         unsafe {
             own_process::set_in_own_process("EPICS_CA_REPEATER_PORT", port.to_string());

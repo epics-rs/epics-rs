@@ -155,10 +155,8 @@ async fn every_client_thread_takes_its_pvxs_band() {
 
     // Nothing answers the search, so the GET only runs it, and ends once its
     // SEARCH is out.
-    let port = std::net::UdpSocket::bind("0.0.0.0:0")
-        .and_then(|s| s.local_addr())
-        .expect("a free UDP port")
-        .port();
+    let held = named_port::HeldPort::udp();
+    let port = held.port;
     let sink = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind the sink");
     let searching = PvaClient::builder()
         .share_udp(true)

@@ -4074,12 +4074,8 @@ mod tests {
     /// `maybe_poke_declines_within_holdoff_window` and
     /// `maybe_poke_declines_while_revolution_active` pin them — so the test
     /// is what has to stop sharing the port with the rest of the world.
-    fn quiet_beacon_port() -> u16 {
-        std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
-            .expect("a free UDP port")
-            .local_addr()
-            .expect("a bound socket has an address")
-            .port()
+    fn quiet_beacon_port() -> named_port::HeldPort {
+        named_port::HeldPort::udp()
     }
 
     /// Step tokio's paused clock 1 ms at a time for the rest of the test.
@@ -5873,12 +5869,10 @@ mod tests {
         step_the_paused_clock();
         // See `quiet_beacon_port`: on 5076 a stranger's BEACON can spend
         // this test's poke before `hurry_up()` asks for it.
+        let beacon = quiet_beacon_port();
         // SAFETY: no other thread of the child reads the environment.
         unsafe {
-            own_process::set_in_own_process(
-                "EPICS_PVA_BROADCAST_PORT",
-                quiet_beacon_port().to_string(),
-            )
+            own_process::set_in_own_process("EPICS_PVA_BROADCAST_PORT", beacon.port.to_string())
         };
         let sniffer = AsyncUdpV4::bind_single(
             Ipv4Addr::LOCALHOST,
@@ -5989,12 +5983,10 @@ mod tests {
         step_the_paused_clock();
         // See `quiet_beacon_port`: on 5076 a stranger's BEACON can put the
         // engine on the 200 ms cadence and collapse the gaps measured here.
+        let beacon = quiet_beacon_port();
         // SAFETY: no other thread of the child reads the environment.
         unsafe {
-            own_process::set_in_own_process(
-                "EPICS_PVA_BROADCAST_PORT",
-                quiet_beacon_port().to_string(),
-            )
+            own_process::set_in_own_process("EPICS_PVA_BROADCAST_PORT", beacon.port.to_string())
         };
         let sniffer = AsyncUdpV4::bind_single(
             Ipv4Addr::LOCALHOST,
@@ -6078,12 +6070,10 @@ mod tests {
         }
 
         step_the_paused_clock();
+        let beacon = quiet_beacon_port();
         // SAFETY: no other thread of the child reads the environment.
         unsafe {
-            own_process::set_in_own_process(
-                "EPICS_PVA_BROADCAST_PORT",
-                quiet_beacon_port().to_string(),
-            )
+            own_process::set_in_own_process("EPICS_PVA_BROADCAST_PORT", beacon.port.to_string())
         };
         let sniffer = AsyncUdpV4::bind_single(
             Ipv4Addr::LOCALHOST,
@@ -6167,12 +6157,10 @@ mod tests {
         }
 
         step_the_paused_clock();
+        let beacon = quiet_beacon_port();
         // SAFETY: no other thread of the child reads the environment.
         unsafe {
-            own_process::set_in_own_process(
-                "EPICS_PVA_BROADCAST_PORT",
-                quiet_beacon_port().to_string(),
-            )
+            own_process::set_in_own_process("EPICS_PVA_BROADCAST_PORT", beacon.port.to_string())
         };
         let sniffer = AsyncUdpV4::bind_single(
             Ipv4Addr::LOCALHOST,

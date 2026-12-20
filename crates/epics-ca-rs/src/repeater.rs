@@ -699,12 +699,10 @@ mod tests {
     /// REGISTERs until it CONFIRMs, with the streams that one daemon wrote and
     /// the registered client's port.
     ///
-    /// No port can be reserved for the daemon: the probe has to be dropped
-    /// before the daemon binds, and in that window another socket on the box
-    /// can take the number, after which the daemon's exclusive bind loses and
-    /// it returns (`repeater.cpp:505-510`). That daemon finishing before any
-    /// CONFIRM is the lost bind, and the attempt is made again on a fresh
-    /// port. The client is bound first so the probe cannot hand it the port.
+    /// The daemon's port is leased, but a program can still bind it by name,
+    /// after which the daemon's exclusive bind loses and it returns
+    /// (`repeater.cpp:505-510`). That daemon finishing before any CONFIRM is
+    /// the lost bind, and the attempt is made again on a fresh port.
     ///
     /// `verifyClients` bind-tests the client's own address, and C's order is
     /// confirm-then-sweep (`repeater.cpp:443-476`) — so the socket stays open
@@ -1008,8 +1006,8 @@ mod tests {
             repeater_candidates(&exe, Some(path.path().as_os_str())).len(),
             1
         );
-        // Another process can take, or answer on, a probed port before this
-        // one's repeater binds it; a fresh port is a fresh attempt.
+        // A program can bind, or answer on, the leased port by name before
+        // this one's repeater binds it; a fresh port is a fresh attempt.
         for _ in 0..5 {
             let held = named_port::HeldPort::udp();
             let port = held.port;

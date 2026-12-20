@@ -175,13 +175,13 @@ fn ca_forward_links_process_the_remote_record_once_per_source_process() {
 }
 
 /// One run with `a_port` as the target IOC's CA port, `None` when either IOC's
-/// console says its number belonged to somebody else. B's port comes from a
-/// dropped probe too, so B has its own search: a B that lost its number
-/// draws another while A stays up.
+/// console says its number belonged to somebody else. B's port is leased
+/// here too, so B has its own search: a B that lost its number draws another
+/// while A stays up.
 fn forward_links_on(tgt: &std::path::Path, src: &std::path::Path, a_port: u16) -> Option<()> {
     let mut a = Ioc::start(tgt, a_port, "127.0.0.1")?;
     // B's first number is held here, so every run takes the retry that a
-    // steal under a parallel suite forces.
+    // program binding it by name forces.
     let mut first = Some(named_port::HeldPort::closed_udp());
     let pick = || {
         first

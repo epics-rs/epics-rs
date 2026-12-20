@@ -66,7 +66,7 @@ fn plain_udp_still_refuses_a_second_bind_of_one_local_port() {
             Ok(()) => {}
             // A bind EADDRINUSE is C's "unable to bind to local port"
             // (drvAsynIPPort.c:500-505). On the first bind that can only be a
-            // steal of the just-probed number — try a fresh one.
+            // program binding the leased number by name — try a fresh one.
             Err(e) if e.message().starts_with("unable to bind to local port: ") => continue,
             Err(e) => panic!(
                 "first udp bind failed for a non-steal reason: {:?}",

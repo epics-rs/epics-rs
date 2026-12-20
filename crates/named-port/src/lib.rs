@@ -16,8 +16,8 @@
 //! directory under [`std::env::temp_dir`], so it outlives the subject's
 //! sockets and its restarts, and the OS releases it when the holder dies. No
 //! `bind(0)` or `connect()` is handed a number in [`DRAWN`], so the only other
-//! takers are programs that bind one by name, and the draw skips a number a
-//! probe bind finds held.
+//! takers are programs that bind one by name, another user's tests among
+//! them, and the draw skips a number a probe bind finds held.
 //!
 //! The lease is not a socket: the subject binds its number with whatever
 //! options it sets. A test that needs a refusal takes a hold that binds one

@@ -28,7 +28,8 @@ the holder dies. The range is below every CI OS's automatic port range (Linux
 32768-60999, macOS and Windows 49152-65535), so no `bind(0)` or `connect()`
 is handed one, and apart from the oracle's 20000-29999; on Linux the draw
 panics if `ip_local_port_range` reaches into it. A number a probe bind finds
-held (a program that binds it by name, a Windows excluded range) is skipped.
+held (a program that binds it by name, another user's test among them, a
+Windows excluded range) is skipped.
 
 The lease is not a socket: the subject binds its number with its own options.
 A test that needs a refusal takes `closed_tcp`, `closed_udp` or

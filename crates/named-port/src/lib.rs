@@ -670,6 +670,9 @@ mod tests {
     /// is held, and one is once it drops.
     #[test]
     fn a_lease_outlives_its_socket_and_a_restart() {
+        if in_a_private_lease_dir() {
+            return;
+        }
         let held = HeldPort::tcp_and_udp();
         let port = held.port;
         for _ in 0..2 {
@@ -693,6 +696,9 @@ mod tests {
     /// held, and takes the next.
     #[test]
     fn a_draw_skips_a_leased_number_and_a_refused_one() {
+        if in_a_private_lease_dir() {
+            return;
+        }
         let mut run = HeldPort::draw(3, |_| Ok(Vec::new()));
         let p = run.port;
         let refusing = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, p + 1)).unwrap();
@@ -847,6 +853,9 @@ mod tests {
     /// A lease's file is no older than its draw, whatever age it had.
     #[test]
     fn a_lease_dates_its_file() {
+        if in_a_private_lease_dir() {
+            return;
+        }
         let held = HeldPort::tcp();
         let path = lease_dir().join(held.port.to_string());
         let old = std::time::UNIX_EPOCH + Duration::from_secs(86_400);
@@ -868,6 +877,9 @@ mod tests {
     /// is closed yet: a duplicate that outlives it keeps no lock.
     #[test]
     fn a_dropped_lease_frees_its_number_before_its_handle_closes() {
+        if in_a_private_lease_dir() {
+            return;
+        }
         let held = HeldPort::tcp();
         let port = held.port;
         let open = held._leases[0].0.try_clone().unwrap();
@@ -972,6 +984,14 @@ mod tests {
         assert_eq!(&buf[..n], b"held");
     }
 
+    /// Reruns the calling test in a child whose temp dir, and so its lease
+    /// directory, no other draw shares: a number it releases stays free until
+    /// it leases it again. `true` in the parent, which returns.
+    fn in_a_private_lease_dir() -> bool {
+        let var = if cfg!(windows) { "TMP" } else { "TMPDIR" };
+        own_process::rerun_in_temp_dir(var).is_none()
+    }
+
     /// A lease ends with its holder's process, however that ends.
     #[test]
     fn a_killed_holders_lease_frees() {
@@ -982,6 +1002,9 @@ mod tests {
             loop {
                 std::thread::park();
             }
+        }
+        if in_a_private_lease_dir() {
+            return;
         }
         let name = std::thread::current().name().unwrap().to_owned();
         struct Killed(std::process::Child);

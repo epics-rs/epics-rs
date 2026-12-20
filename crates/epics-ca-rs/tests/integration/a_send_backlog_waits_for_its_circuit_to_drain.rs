@@ -68,8 +68,7 @@ struct Mock {
 
 impl Mock {
     fn start([search_port, circuit_port]: [u16; 2]) -> Self {
-        let udp = named_port::bind_udp_beside(Ipv4Addr::LOCALHOST, search_port)
-            .expect("bind UDP beside the hold");
+        let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, search_port)).expect("bind UDP");
         let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, circuit_port)).expect("bind TCP");
         let stop = Arc::new(AtomicBool::new(false));
         let answering = Arc::new(AtomicBool::new(true));

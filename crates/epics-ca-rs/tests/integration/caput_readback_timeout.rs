@@ -351,8 +351,8 @@ async fn ca_client_one_shot_reads_end_at_their_bound() {
         .expect("build CA server");
     let (server_udp, server_tcp) = (server.udp_port(), server.tcp_port());
     tokio::spawn(async move { server.run().await });
-    let udp = named_port::bind_udp_beside(std::net::Ipv4Addr::LOCALHOST, port)
-        .expect("bind proxy UDP beside the hold");
+    let udp =
+        std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port)).expect("bind proxy UDP");
     udp.set_nonblocking(true).expect("nonblocking proxy UDP");
     let udp = UdpSocket::from_std(udp).expect("proxy UDP");
     let (_, swallowed) = read_dropping_proxy(udp, server_udp, server_tcp).await;

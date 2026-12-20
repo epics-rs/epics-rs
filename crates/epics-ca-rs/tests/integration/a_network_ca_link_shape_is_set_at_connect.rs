@@ -127,7 +127,7 @@ async fn ctrl_holding_proxy(
     server_udp: u16,
     server_tcp: u16,
 ) -> (Arc<AtomicUsize>, watch::Sender<()>) {
-    let udp = named_port::bind_udp_beside(std::net::Ipv4Addr::LOCALHOST, search_port).unwrap();
+    let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, search_port)).unwrap();
     udp.set_nonblocking(true).unwrap();
     let udp = UdpSocket::from_std(udp).unwrap();
     let tcp = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

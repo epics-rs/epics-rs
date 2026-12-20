@@ -536,15 +536,6 @@ fn unanswered_on(lo: IpAddr, port: u16) -> io::Result<Vec<Socket>> {
     Ok(vec![hold, filler])
 }
 
-/// The datagram fanout options a CA or PVA search socket sets:
-/// `SO_REUSEADDR`, and `SO_REUSEPORT` on Darwin and the BSDs.
-fn fanout_options(sock: &Socket) -> io::Result<()> {
-    sock.set_reuse_address(true)?;
-    #[cfg(all(unix, not(target_os = "linux")))]
-    sock.set_reuse_port(true)?;
-    Ok(())
-}
-
 #[cfg(windows)]
 fn exclusive_address_use(sock: &Socket) {
     use std::os::windows::io::AsRawSocket;
@@ -598,15 +589,6 @@ pub fn rerun_holding_ports<const N: usize>(
         .map(|port| port.parse().expect("a held number"))
         .collect();
     Some(ports.try_into().expect("one number per hold"))
-}
-
-/// A UDP socket on `ip:port` with the datagram fanout options a CA or PVA
-/// search socket sets, as a fanout subject binds it.
-pub fn bind_udp_beside(ip: Ipv4Addr, port: u16) -> std::io::Result<std::net::UdpSocket> {
-    let sock = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
-    fanout_options(&sock)?;
-    sock.bind(&SocketAddr::from((ip, port)).into())?;
-    Ok(sock.into())
 }
 
 #[cfg(test)]
@@ -971,7 +953,7 @@ mod tests {
             assert!(try_lease(port).is_none(), "{port} leased by two processes");
         }
         TcpListener::bind((Ipv4Addr::LOCALHOST, tcp)).expect("listen on the leased number");
-        let subject = bind_udp_beside(Ipv4Addr::LOCALHOST, udp).expect("bind the leased number");
+        let subject = UdpSocket::bind((Ipv4Addr::LOCALHOST, udp)).expect("bind the leased number");
         subject
             .set_read_timeout(Some(fact_budget::FACT_BUDGET))
             .unwrap();

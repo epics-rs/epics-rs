@@ -6380,22 +6380,18 @@ mod tests {
         drop(engine);
     }
 
-    /// A v6 number this test owns on `[::]`, where the beacon socket binds:
-    /// picked by the kernel, then opened to the beacon socket's fanout
-    /// co-bind, so nobody else can take it while the test hands it over.
+    /// A leased number free on `[::]`, where the beacon socket binds it.
     #[cfg(tokio_backend)]
-    fn hold_v6_beacon_port() -> (socket2::Socket, u16) {
-        use epics_base_rs::net::{PortOrigin, PortUse};
+    fn lease_v6_beacon_port() -> named_port::HeldPort {
         use socket2::{Domain, Protocol, Socket, Type};
         use std::net::{Ipv6Addr, SocketAddrV6};
-        let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).expect("v6 socket");
-        s.set_only_v6(true).expect("v6 only");
-        let any = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0));
-        PortUse::Shared
-            .bind(&s, any, PortOrigin::Chosen)
-            .expect("v6 holder bind");
-        let port = s.local_addr().unwrap().as_socket().unwrap().port();
-        (s, port)
+        named_port::on_a_named_port_from(named_port::HeldPort::udp, |port| {
+            let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+            s.set_only_v6(true).ok()?;
+            s.bind(&SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0).into())
+                .ok()
+        })
+        .0
     }
 
     /// End to end: spawn a SearchEngine and emit
@@ -6423,10 +6419,9 @@ mod tests {
         }
 
         // The engine's v6 beacon socket and our sender both target this
-        // port. The holder is dropped once the engine binds beside it, so
-        // the parent cannot keep it, and the port is named before the
-        // runtime starts any thread.
-        let (holder, port) = hold_v6_beacon_port();
+        // port, named before the runtime starts any thread.
+        let lease = lease_v6_beacon_port();
+        let port = lease.port;
         // SAFETY: the only other thread is libtest's, waiting for this test.
         unsafe { own_process::set_in_own_process("EPICS_PVA_BROADCAST_PORT", port.to_string()) };
         tokio::runtime::Builder::new_multi_thread()
@@ -6438,9 +6433,6 @@ mod tests {
                 let engine = SearchEngine::spawn(&crate::test_reactor(), Vec::new(), Vec::new())
                     .await
                     .expect("spawn engine");
-                // The engine holds the number now; the holder would take a share of
-                // the beacons.
-                drop(holder);
                 // Give the engine a moment to bind sockets and enter its
                 // select loop.
                 tokio::time::sleep(Duration::from_millis(50)).await;

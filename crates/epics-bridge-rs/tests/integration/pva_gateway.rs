@@ -1812,6 +1812,11 @@ async fn every_monitor_resumes_after_an_upstream_restart() {
     };
     let us = serve(on_held(), 1.0);
     let us_addr = us.tcp_addr();
+    assert_eq!(
+        us_addr.port(),
+        held.port,
+        "a program bound the lease by name"
+    );
     let upstream_client = Arc::new(
         PvaClient::builder()
             .server_addr(us_addr)
@@ -2612,6 +2617,11 @@ async fn an_upstream_restart_closes_a_put_session_and_a_reopened_one_reaches_it(
     };
     let (us, _) = start();
     let us_addr = us.tcp_addr();
+    assert_eq!(
+        us_addr.port(),
+        held.port,
+        "a program bound the lease by name"
+    );
     let upstream_client = Arc::new(
         PvaClient::builder()
             .server_addr(us_addr)

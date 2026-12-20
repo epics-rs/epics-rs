@@ -242,7 +242,11 @@ fn try_lease(port: u16) -> Option<File> {
         Err(e) => panic!("open {}: {e}", path.display()),
     };
     match file.try_lock() {
-        Ok(()) => Some(file),
+        // An age-based temp cleaner must not delete a held lease's file.
+        Ok(()) => match file.set_modified(std::time::SystemTime::now()) {
+            Ok(()) => Some(file),
+            Err(e) => panic!("touch {}: {e}", path.display()),
+        },
         Err(TryLockError::WouldBlock) => None,
         Err(TryLockError::Error(e)) => panic!("lock {}: {e}", path.display()),
     }
@@ -774,6 +778,26 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
         let text = *caught.err().unwrap().downcast::<String>().unwrap();
         assert!(text.contains(&dir.display().to_string()), "{text}");
+    }
+
+    /// A lease's file is no older than its draw, whatever age it had.
+    #[test]
+    fn a_lease_dates_its_file() {
+        let held = HeldPort::tcp();
+        let path = lease_dir().join(held.port.to_string());
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(86_400);
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let port = held.port;
+        drop(held);
+        let drawn = std::time::SystemTime::now() - Duration::from_secs(1);
+        let _lease = try_lease(port).expect("the number just released");
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(modified >= drawn, "{path:?} still dated {modified:?}");
     }
 
     /// The winner's lease is the caller's once the search returns, and a

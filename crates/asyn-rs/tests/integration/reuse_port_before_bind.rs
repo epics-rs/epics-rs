@@ -23,10 +23,10 @@ use asyn_rs::user::AsynUser;
 /// only works if the option precedes the bind.
 #[test]
 fn two_udp_reuseport_ports_share_one_local_port() {
-    // `local` is what both ports re-bind, so it is held by a member of the
-    // REUSEPORT group the driver's binds join. `peer` is only a destination
-    // address (the driver never binds it, C :533 does not connect a datagram
-    // socket), so a closed hold keeps its number ours.
+    // `local` is what both ports bind, by name, so it is leased and left
+    // unbound. `peer` is only a destination address (the driver never binds
+    // it, C :533 does not connect a datagram socket), so a closed hold absorbs
+    // what is sent there.
     let hold_local = named_port::HeldPort::reuse_port_udp();
     let hold_peer = named_port::HeldPort::closed_udp();
     let (local, peer) = (hold_local.port, hold_peer.port);

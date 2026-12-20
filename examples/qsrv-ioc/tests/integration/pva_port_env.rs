@@ -31,8 +31,7 @@ impl Drop for Reaped {
 
 /// Start the IOC with the given PVA environment and return the port it reports.
 fn pva_port_with(env: &[(&str, &str)]) -> u16 {
-    // TAKE ports by binding, so the numbers handed to the IOC are real and
-    // nothing collides with a neighbouring test.
+    // A leased CA port, so no neighbouring test is handed it.
     let ca = named_port::HeldPort::tcp_and_udp();
     let ca_port = ca.port;
 

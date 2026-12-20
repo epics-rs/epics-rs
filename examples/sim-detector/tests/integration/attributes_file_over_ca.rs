@@ -76,8 +76,7 @@ iocInit()
     .unwrap();
     // The UDP numbers are the ones the clients search on and the IOC must get
     // (a taken TCP number only moves a server to a dynamic port, which the
-    // search reply carries), so they are held for the child, whose fanout
-    // binds join the holds.
+    // search reply carries), so they are leased for the child.
     let (ca, pva) = (named_port::HeldPort::udp(), named_port::HeldPort::udp());
     let clients = Clients {
         ca: ca.port,

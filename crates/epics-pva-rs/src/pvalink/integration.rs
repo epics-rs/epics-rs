@@ -275,9 +275,11 @@ impl PvaLinkResolver {
 
     /// Attach the database handle the B3 scan-on-update pass
     /// uses to process owning records. Called by
-    /// [`install_pvalink_resolver`].
+    /// [`install_pvalink_resolver`]. From here a channel's monitor waits for
+    /// the database's [`LinkSet::ioc_built`].
     pub fn attach_database(&self, db: PvDatabase) {
         *self.db.write() = Some(db);
+        self.registry.serve_ioc();
     }
 
     /// Master enable / disable. When disabled, the link set
@@ -1157,6 +1159,11 @@ impl LinkSet for PvaLinkResolver {
         self.detach(&HeldLink::new(&holder.into(), link), &cfg);
     }
 
+    /// pvxs `linkGlobal_t::init` (`pvxs/ioc/pvalink.cpp:66-77`).
+    fn ioc_built(&self) {
+        self.registry.ioc_built(&self.reactor);
+    }
+
     /// Opens nothing: pvxs has no connect step, [`LinkSet::open_link`]
     /// opens the channel as it attaches the link
     /// (`pvxs/ioc/pvalink_lset.cpp:100-139`), so a connect staged since
@@ -1985,6 +1992,28 @@ mod tests {
             .entry(name.to_vec())
             .or_insert_with(|| Box::leak(Box::default()));
         LinkRef::new(name, latch)
+    }
+
+    /// An open with no record, `pvxr`'s, holds its channel's monitor until
+    /// the lset's `ioc_built` as a record's link does: it reaches the
+    /// registry's gate through [`ChannelOpener::open`].
+    #[epics_base_rs::epics_test]
+    async fn an_open_before_the_ioc_is_built_holds_its_monitor() {
+        let resolver = PvaLinkResolver::new(crate::test_reactor());
+        resolver.attach_database(PvDatabase::new());
+        let link = resolver.open("ZZ:BUILT:PVXR").await.unwrap();
+        assert!(!link.monitor_started());
+        LinkSet::ioc_built(&resolver);
+        assert!(link.monitor_started());
+    }
+
+    /// A resolver attached to no database serves no IOC, so its open starts
+    /// the channel's monitor at once.
+    #[epics_base_rs::epics_test]
+    async fn an_open_of_a_resolver_with_no_database_starts_its_monitor() {
+        let resolver = PvaLinkResolver::new(crate::test_reactor());
+        let link = resolver.open("ZZ:BUILT:FREE").await.unwrap();
+        assert!(link.monitor_started());
     }
 
     /// A link of its own, for an open nothing removes.

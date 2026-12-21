@@ -52,11 +52,12 @@ use epics_base_rs::server::iocsh::registry::CommandDef;
 /// [`qsrv2_enabled`](crate::server::iocsh::qsrv2_enabled), the `enable2()`
 /// decision, which gates only those (`ioc/iochooks.cpp:503-507`).
 ///
-/// Run at `AfterCaLinkInit`, before `setup_cp_links` and PINI, so a pva CP
-/// link's channel is already connecting while iocInit runs, as pvxs opens
-/// pvalink channels at `initHookAfterIocBuilt` (`linkGlobal_t::init`). PVA
-/// links take no part in `dbCaRun`'s wait: pvxs pvalink never blocks iocInit,
-/// so a link that cannot connect does not hold up PINI.
+/// Run at `AfterCaLinkInit`, before the link pass, which creates each link's
+/// channel; its monitor starts at the database's
+/// [`LinkSet::ioc_built`](epics_base_rs::server::database::LinkSet::ioc_built),
+/// after PINI, as pvxs opens pvalink channels at `initHookAfterIocBuilt`
+/// (`linkGlobal_t::init`). PVA links take no part in `dbCaRun`'s wait: pvxs
+/// pvalink never blocks iocInit.
 pub async fn pvalink_link_set_install(db: Arc<PvDatabase>) -> Vec<CommandDef> {
     install(db, crate::server::iocsh::qsrv2_enabled()).await.1
 }

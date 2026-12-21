@@ -44,6 +44,8 @@ pub(crate) use field_io::{
 };
 pub use link_put_queue::CpWorker;
 pub(crate) use link_put_queue::LinkId;
+#[cfg(test)]
+pub(crate) use link_set::CountsIocBuilt;
 pub use link_set::{
     DynLinkSet, EnumString, LinkBacking, LinkDbfType, LinkDiagnostics, LinkForward,
     LinkForwardRefused, LinkHolder, LinkMetadata, LinkOpen, LinkPutDone, LinkPutOp, LinkRef,
@@ -963,6 +965,8 @@ struct PvDatabaseInner {
     /// [`DbInitPhase`], [`PvDatabase::begin_load`],
     /// [`PvDatabase::schedule_record_init`] and [`PvDatabase::ioc_init`].
     init_phase: std::sync::Mutex<DbInitPhase>,
+    /// [`PvDatabase::ioc_built`] has run.
+    ioc_built: std::sync::Mutex<bool>,
     /// Record inits parked because the record they classify is not registered
     /// yet — see [`PvDatabase::schedule_record_init`]. Keyed by record name and
     /// released by [`PvDatabase::add_loaded_record`] the moment that name lands
@@ -1695,6 +1699,7 @@ impl PvDatabase {
                         (),
                     ),
                     init_phase: std::sync::Mutex::new(DbInitPhase::Unloaded),
+                    ioc_built: std::sync::Mutex::new(false),
                     record_init_waiting: std::sync::Mutex::new(HashMap::new()),
                     empty_link_assignments: std::sync::Mutex::new(HashMap::new()),
                     links_prepared: std::sync::atomic::AtomicBool::new(false),
@@ -2148,14 +2153,37 @@ impl PvDatabase {
     /// name the database does: an lset registered as `ca` becomes its
     /// network half, reached only for the names it does not.
     pub async fn register_link_set(&self, scheme: &str, lset: link_set::DynLinkSet) {
-        if scheme == "ca" {
-            self.inner.ca_links.set_network(lset);
-        } else {
-            self.inner.link_sets.update(|r| r.register(scheme, lset));
+        {
+            let built = self.inner.ioc_built.lock().unwrap();
+            let told: link_set::DynLinkSet = if scheme == "ca" {
+                self.inner.ca_links.set_network(lset);
+                self.inner.ca_links.clone()
+            } else {
+                self.inner
+                    .link_sets
+                    .update(|r| r.register(scheme, lset.clone()));
+                lset
+            };
+            if *built {
+                told.ioc_built();
+            }
         }
         // A forward link loaded after `iocInit` with no lset in place is
         // opened now.
         self.open_unopened_forwards();
+    }
+
+    /// C `initHookAfterIocBuilt` for this database, once: every link set
+    /// registered on it hears [`LinkSet::ioc_built`], under the lock
+    /// [`Self::register_link_set`] tells a later one under.
+    pub(crate) fn ioc_built(&self) {
+        let mut built = self.inner.ioc_built.lock().unwrap();
+        if std::mem::replace(&mut *built, true) {
+            return;
+        }
+        for lset in self.inner.link_sets.load().each() {
+            lset.ioc_built();
+        }
     }
 
     /// Look up the lset for `scheme`, if any.

@@ -567,16 +567,17 @@ impl Snaps {
 
 /// A live PVA link channel: pvxs `pvaLinkChannel`, one per
 /// `(channelName, pvRequest)` whichever input and output links attach to
-/// it. Its monitor task spawns at open.
+/// it. Its monitor task spawns at open, or, opened while its IOC builds,
+/// once the IOC is built.
 pub struct PvaLink {
     /// Field declaration order matters: Rust drops fields in
-    /// declaration order, so `_monitor_abort` MUST come BEFORE
+    /// declaration order, so `monitor` MUST come BEFORE
     /// `client`. The spawned monitor task holds its own clone of the
     /// PvaClient; if the parent client field drops first and that
     /// shutdown is cancellation-token-driven (not refcount-only),
     /// the still-running task hits I/O errors before the abort
     /// lands. Order: abort first → task stops → client drops cleanly.
-    _monitor_abort: Option<MonitorAbort>,
+    monitor: OnceLock<MonitorAbort>,
     config: PvaLinkConfig,
     client: PvaClient,
     /// Latest received value (INP only — None until first event), one
@@ -681,39 +682,50 @@ impl PvaLink {
     pub async fn open(config: PvaLinkConfig, client: PvaClient) -> PvaLinkResult<Self> {
         let reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("PvaLink::open is awaited on the IOC's reactor");
-        Ok(Self::start(config, client, reactor))
+        let link = Self::held(config, client);
+        link.start_monitor(&reactor);
+        Ok(link)
     }
 
-    /// [`Self::open`] on `reactor`, which runs the link's INP / OUT
-    /// re-subscribe loops for as long as it lives.
-    pub(crate) fn start(
-        config: PvaLinkConfig,
-        client: PvaClient,
-        reactor: epics_base_rs::runtime::task::Reactor,
-    ) -> Self {
-        let latest = Arc::new(Mutex::new(None));
-        let snaps: Arc<Mutex<Snaps>> = Arc::default();
-        let scans = OwedScans::cell(config.queue_size);
-        // pvxs `pvaLinkChannel::open` (`pvxs/ioc/pvalink_channel.cpp:101-122`):
-        // every channel runs this one monitor, whichever links attach to it.
-        // Its connection is what an output link's put waits for and what
-        // gates a non-retry write (`valid()`), so an output link needs it as
-        // much as an input link needs the value.
+    /// A channel whose monitor [`Self::start_monitor`] has not started:
+    /// pvxs's `pvaLinkChannel` before its `open()`, never connected.
+    pub(super) fn held(config: PvaLinkConfig, client: PvaClient) -> Self {
+        Self {
+            monitor: OnceLock::new(),
+            scans: OwedScans::cell(config.queue_size),
+            config,
+            client,
+            latest: Arc::new(Mutex::new(None)),
+            channel: Arc::new(Connection::default()),
+            snaps: Arc::default(),
+        }
+    }
 
-        let pv_name = config.pv_name.clone();
-        let latest_clone = latest.clone();
+    /// pvxs `pvaLinkChannel::open` (`pvxs/ioc/pvalink_channel.cpp:101-122`),
+    /// once: the channel's re-subscribe loop on `reactor`, for as long as the
+    /// channel lives. Every channel runs this one monitor, whichever links
+    /// attach to it. Its connection is what an output link's put waits for
+    /// and what gates a non-retry write (`valid()`), so an output link needs
+    /// it as much as an input link needs the value.
+    pub(super) fn start_monitor(&self, reactor: &epics_base_rs::runtime::task::Reactor) {
+        self.monitor.get_or_init(|| self.spawn_monitor(reactor));
+    }
+
+    fn spawn_monitor(&self, reactor: &epics_base_rs::runtime::task::Reactor) -> MonitorAbort {
+        let client = &self.client;
+        let pv_name = self.config.pv_name.clone();
+        let latest_clone = self.latest.clone();
         let client_clone = client.clone();
-        let connected = Arc::new(Connection::default());
-        let connected_for_task = connected.clone();
-        let snaps_task = snaps.clone();
-        let scans_task = scans.clone();
+        let connected_for_task = self.channel.clone();
+        let snaps_task = self.snaps.clone();
+        let scans_task = self.scans.clone();
         // B4-pipeline / B4-Q: when the link asks for pipeline
         // flow-control or a non-default queue depth, build a
         // pvRequest carrying `record[pipeline=...,queueSize=N]`
         // so the negotiation reaches the server. Otherwise use
         // the plain monitor (lower overhead, matches prior
         // behaviour).
-        let request = monitor_request(&config);
+        let request = monitor_request(&self.config);
         // The connect sends a put held for it.
         let release = {
             let (reactor, client, pv_name) = (reactor.clone(), client.clone(), pv_name.clone());
@@ -808,17 +820,7 @@ impl PvaLink {
                 backoff = std::cmp::min(backoff * 2, max_backoff);
             }
         });
-        let monitor_abort = MonitorAbort(join.abort_handle());
-
-        Self {
-            config,
-            client,
-            latest,
-            channel: connected,
-            scans,
-            snaps,
-            _monitor_abort: Some(monitor_abort),
-        }
+        MonitorAbort(join.abort_handle())
     }
 
     /// Total monitor events that overran the bounded scan-trigger queue
@@ -1718,7 +1720,7 @@ impl PvaLink {
         let client = PvaClient::builder().timeout(Duration::from_secs(1)).build();
         let flag = Arc::new(Connection::default());
         let link = Self {
-            _monitor_abort: None,
+            monitor: OnceLock::new(),
             scans: OwedScans::cell(config.queue_size),
             config,
             client,
@@ -1753,6 +1755,12 @@ impl PvaLink {
     #[cfg(test)]
     pub(crate) fn set_latest_for_test(&self, value: PvField) {
         *self.latest.lock() = Some(Arc::new(value));
+    }
+
+    /// Test-only: [`Self::start_monitor`] has run.
+    #[cfg(test)]
+    pub(crate) fn monitor_started(&self) -> bool {
+        self.monitor.get().is_some()
     }
 
     /// Test-only: the scan a monitor update owes.

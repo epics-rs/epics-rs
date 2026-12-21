@@ -498,6 +498,12 @@ impl LinkSet for CaLinks {
         }
     }
 
+    fn ioc_built(&self) {
+        if let Some(net) = self.network() {
+            net.ioc_built();
+        }
+    }
+
     /// `dbCaPutLinkCallback`'s `!pca->isConnected || !pca->hasWriteAccess`
     /// (`dbCa.c:529-532`); a local channel has every right
     /// (`cacChannel::accessRights`). An unopened link is staged, and its

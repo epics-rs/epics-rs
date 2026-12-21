@@ -120,6 +120,8 @@ fn connected_pva_link_lset_calls_allocate_nothing() {
             rt.block_on(async {
                 let db = Arc::new(PvDatabase::new());
                 let resolver = install_pvalink_resolver(&db).await;
+                // A database no build has built.
+                resolver.ioc_built();
 
                 // One name per config route: the defaults, a convenience URI
                 // (one naming a `field`, so a clone of it would allocate) and a

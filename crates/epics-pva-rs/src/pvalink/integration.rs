@@ -1201,9 +1201,9 @@ impl LinkSet for PvaLinkResolver {
         let cfg = self.out_cfg_for(full);
         // pvxs gates the write on `if(!self->retry && !self->valid())`
         // (`pvxs/ioc/pvalink_lset.cpp:609`): a `retry` link deliberately skips the
-        // connection gate, and its put waits for the connection. Refusing it
+        // connection gate, and its put's op waits for the channel. Refusing it
         // here would delete that whole mechanism, so a retry link is
-        // admitted and `PvaLink::put` holds it.
+        // admitted and `PvaLink::put` sends it.
         match self
             .registry
             .try_get_channel(&cfg.pv_name, cfg.pipeline, cfg.queue_size)
@@ -2014,6 +2014,208 @@ mod tests {
         let resolver = PvaLinkResolver::new(crate::test_reactor());
         let link = resolver.open("ZZ:BUILT:FREE").await.unwrap();
         assert!(link.monitor_started());
+    }
+
+    /// `name` on an isolated server, the value of each put it takes in
+    /// order. Its ops wait for [`SharedPV::open`] unless `open`.
+    #[cfg(tokio_backend)]
+    fn recording_server(
+        name: &str,
+        open: bool,
+    ) -> (
+        crate::server_native::PvaServer,
+        crate::client_native::context::PvaClient,
+        crate::server_native::SharedPV,
+        Arc<std::sync::Mutex<Vec<f64>>>,
+    ) {
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+        let pv = SharedPV::new();
+        if open {
+            open_double(&pv);
+        }
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        pv.on_put({
+            let seen = seen.clone();
+            move |_, v| {
+                let PvField::Scalar(ScalarValue::Double(d)) = v else {
+                    panic!("expected a double, got {v:?}");
+                };
+                seen.lock().unwrap().push(d);
+                Ok(())
+            }
+        });
+        let source = SharedSource::new();
+        source.add(name, pv.clone());
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let client = crate::client_native::context::PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        (server, client, pv, seen)
+    }
+
+    #[cfg(tokio_backend)]
+    fn open_double(pv: &crate::server_native::SharedPV) {
+        pv.open(
+            crate::pvdata::FieldDesc::Scalar(crate::pvdata::ScalarType::Double),
+            PvField::Scalar(ScalarValue::Double(0.0)),
+        )
+        .unwrap();
+    }
+
+    /// `name`'s OUT link opened while its IOC builds, on the channel the
+    /// registry holds then, whose client is `client`.
+    #[cfg(tokio_backend)]
+    fn out_link_while_building(
+        name: &[u8],
+        client: crate::client_native::context::PvaClient,
+    ) -> (PvaLinkResolver, Arc<PvaLink>) {
+        let resolver = PvaLinkResolver::new(crate::test_reactor());
+        resolver.attach_database(PvDatabase::new());
+        let cfg = resolver.out_cfg_for(link_text(name).unwrap());
+        let link = Arc::new(PvaLink::held((*cfg).clone(), client));
+        resolver.registry.insert_for_test(&cfg, link.clone());
+        assert_eq!(
+            LinkSet::open_link(&resolver, out(b"RT:SRC"), lref(name)),
+            LinkOpen::Lset
+        );
+        assert!(!link.monitor_started());
+        (resolver, link)
+    }
+
+    #[cfg(tokio_backend)]
+    async fn until_seen(seen: &std::sync::Mutex<Vec<f64>>, n: usize) {
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while seen.lock().unwrap().len() < n {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "put {n} never reached the target"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(tokio_backend)]
+    async fn until_connected(link: &PvaLink) {
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !link.is_connected() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the channel never connected"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(tokio_backend)]
+    /// pvxs execs a retry put's op as its record processes, whatever the
+    /// IOC's state (`pvalink_lset.cpp:617,661`, `pvalink_channel.cpp:266-279`):
+    /// a PINI put goes out before `linkGlobal_t::init` opens any monitor
+    /// (`iocInit.c:196,206`, `pvalink.cpp:66-79`). The monitor's first value
+    /// afterwards starts no second put.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_retry_put_before_the_ioc_is_built_reaches_its_target() {
+        let (_server, client, _pv, seen) = recording_server("RT:BUILD", true);
+        let name = b"RT:BUILD?retry=true";
+        let (resolver, link) = out_link_while_building(name, client);
+        assert_eq!(
+            LinkSet::put_admission(&resolver, lref(name)),
+            PutAdmission::Connected
+        );
+        LinkSet::put_value(
+            &resolver,
+            lref(name),
+            EpicsValue::Double(5.0),
+            LinkPutOp::Plain,
+        )
+        .await
+        .unwrap();
+        until_seen(&seen, 1).await;
+        link.put_landed().await;
+        assert!(!link.monitor_started());
+        LinkSet::ioc_built(&resolver);
+        until_connected(&link).await;
+        assert!(!link.put_in_flight(), "the connect started a put");
+        assert_eq!(*seen.lock().unwrap(), [5.0]);
+    }
+
+    #[cfg(tokio_backend)]
+    /// Without `retry` a write to a channel not connected is refused before
+    /// it is staged (`pvalink_lset.cpp:617-620`), so no put starts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_put_without_retry_before_the_ioc_is_built_is_refused() {
+        let (_server, client, _pv, seen) = recording_server("RT:PLAIN", true);
+        let name = b"RT:PLAIN";
+        let (resolver, link) = out_link_while_building(name, client);
+        assert_eq!(
+            LinkSet::put_admission(&resolver, lref(name)),
+            PutAdmission::Refused
+        );
+        let put = LinkSet::put_value(
+            &resolver,
+            lref(name),
+            EpicsValue::Double(5.0),
+            LinkPutOp::Plain,
+        )
+        .await;
+        assert!(put.is_err());
+        assert!(!link.put_in_flight());
+        assert_eq!(link.staged_count(), 0);
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[cfg(tokio_backend)]
+    /// Once built and connected, a channel takes a put with or without
+    /// `retry`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_put_after_the_ioc_is_built_reaches_a_connected_target() {
+        for (pv, name) in [("RT:LIVE", "RT:LIVE"), ("RT:LIVER", "RT:LIVER?retry=true")] {
+            let (_server, client, _pv, seen) = recording_server(pv, true);
+            let (resolver, link) = out_link_while_building(name.as_bytes(), client);
+            LinkSet::ioc_built(&resolver);
+            until_connected(&link).await;
+            assert_eq!(
+                LinkSet::put_admission(&resolver, lref(name.as_bytes())),
+                PutAdmission::Connected,
+                "{name}"
+            );
+            LinkSet::put_value(
+                &resolver,
+                lref(name.as_bytes()),
+                EpicsValue::Double(3.0),
+                LinkPutOp::Plain,
+            )
+            .await
+            .unwrap();
+            until_seen(&seen, 1).await;
+            link.put_landed().await;
+            assert_eq!(*seen.lock().unwrap(), [3.0], "{name}");
+        }
+    }
+
+    #[cfg(tokio_backend)]
+    /// A record processing twice before its retry put can build sends the
+    /// newest value once: pvxs's second `put()` overwrites `put_queue` and
+    /// replaces the op not yet built (`pvalink_channel.cpp:231,267`). The
+    /// target's ops wait until it opens.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_retry_put_staged_twice_before_it_builds_sends_the_newest_once() {
+        let (_server, client, pv, seen) = recording_server("RT:TWICE", false);
+        let name = b"RT:TWICE?retry=true";
+        let (resolver, link) = out_link_while_building(name, client);
+        for v in [1.0, 2.0] {
+            LinkSet::put_value(
+                &resolver,
+                lref(name),
+                EpicsValue::Double(v),
+                LinkPutOp::Plain,
+            )
+            .await
+            .unwrap();
+        }
+        open_double(&pv);
+        link.put_landed().await;
+        assert_eq!(*seen.lock().unwrap(), [2.0]);
     }
 
     /// A link of its own, for an open nothing removes.
@@ -2997,8 +3199,8 @@ mod tests {
 
     /// A forward bound before its link's removal and scanned after it puts
     /// through the channel it holds and opens no other: `pvaScanForward`
-    /// uses `self->lchan` (`pvalink_lset.cpp:683`). A retry link's put is
-    /// held for the connection, so its worker stages it on that channel.
+    /// uses `self->lchan` (`pvalink_lset.cpp:683`). A retry link's put starts
+    /// on that channel though it is not connected.
     #[epics_base_rs::epics_test]
     async fn a_forward_after_the_last_link_left_opens_no_channel() {
         #[derive(Debug)]
@@ -4790,7 +4992,7 @@ mod tests {
         let held =
             forward_stat_toward_an_absent_pv("SRCJ", r#"{pva:{pv:"ZZ:ABSENT:J", retry:true}}"#)
                 .await;
-        assert_ne!(held, LINK_ALARM, "a retry forward is held, not refused");
+        assert_ne!(held, LINK_ALARM, "a retry forward is sent, not refused");
         let refused =
             forward_stat_toward_an_absent_pv("SRCN", r#"{pva:{pv:"ZZ:ABSENT:N", retry:false}}"#)
                 .await;
@@ -4831,7 +5033,7 @@ mod tests {
         assert_ne!(
             stat,
             epics_base_rs::server::recgbl::alarm_status::LINK_ALARM,
-            "a retry forward is held, not refused"
+            "a retry forward is sent, not refused"
         );
     }
 

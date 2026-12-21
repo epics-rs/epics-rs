@@ -2,16 +2,14 @@
 //! stopped, and the exit handler then waited for it for good: the process
 //! could not exit.
 
-use std::process::Command;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use epics_libcom_rs::runtime::log::{errlog_add_listener, errlog_printf};
 
-const CHILD: &str = "ERRLOG_LISTENER_PANIC_CHILD";
-
 #[test]
 fn a_panicking_listener_does_not_hang_process_exit() {
-    if std::env::var_os(CHILD).is_some() {
+    if own_process::is_child() {
         errlog_add_listener(|line| {
             if line.contains("listener panic probe") {
                 panic!("a listener's own failure");
@@ -22,25 +20,23 @@ fn a_panicking_listener_does_not_hang_process_exit() {
         // atexit hook here runs from this exit.
         std::process::exit(0);
     }
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "errlog_listener_panic_does_not_hang_exit::a_panicking_listener_does_not_hang_process_exit",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .spawn()
-        .expect("spawn the child");
+    let mut child = own_process::Child::of_this_test();
+    child
+        .command()
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    let mut child = child.spawn();
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while Instant::now() < deadline {
-        if let Some(status) = child.try_wait().expect("try_wait") {
+        if child.process().try_wait().expect("try_wait").is_some() {
+            let status = child.wait_with_output().status;
             assert!(status.success(), "the child failed: {status}");
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ = child.process().kill();
+    let _ = child.process().wait();
     panic!(
         "the child still runs {:?} after exit",
         fact_budget::FACT_BUDGET

@@ -12,7 +12,7 @@ use epics_base_rs::server::ioc_app::{IocApplication, RunOutcome};
 use epics_base_rs::types::EpicsValue;
 
 const CHILD: &str = "AUTOSAVE_ONE_ELEMENT_SCRIPT";
-const RESTORE_CHILD: &str = "AUTOSAVE_ONE_ELEMENT_RESTORE";
+const RESTORE_DIR: &str = "AUTOSAVE_ONE_ELEMENT_RESTORE_DIR";
 
 const DB: &str = r#"
 record(waveform, "W1") { field(FTVL, "DOUBLE") field(NELM, "4") }
@@ -45,9 +45,10 @@ L0 \n\
 /// The script, then a wait for its save, in the child only.
 #[epics_macros_rs::epics_test]
 async fn child_save() {
-    let Some(script) = std::env::var_os(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let script = std::env::var_os(CHILD).unwrap();
     let script = std::path::PathBuf::from(script);
     let sav = script.with_file_name("sav").join("s.sav");
     let outcome = IocApplication::new()
@@ -98,34 +99,40 @@ fn a_member_of_one_current_element_is_written_as_a_scalar() {
         d = d.display()
     );
     std::fs::write(d.join("st.cmd"), script).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_one_element_array::child_save",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, d.join("st.cmd"))
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("autosave_one_element_array::child_save");
+    child.command().env(CHILD, d.join("st.cmd"));
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let text = std::fs::read_to_string(d.join("sav/s.sav")).unwrap();
     let body = text.split_once('\n').unwrap().1;
     assert_eq!(body, C_BODY, "{out:?}");
 }
 
-/// The values a pass-1 restore of the oracle's file leaves, in the child
-/// only: the oracle's `dbgf`s read W1 5.5 and W0, C0 and L0 0 with NORD 1,
-/// S0 empty.
+/// The values a pass-1 restore of the oracle's file leaves: the oracle's
+/// `dbgf`s read W1 5.5 and W0, C0 and L0 0 with NORD 1, S0 empty.
 #[epics_macros_rs::epics_test]
-async fn child_restore() {
-    let Some(script) = std::env::var_os(RESTORE_CHILD) else {
+async fn the_oracle_file_restores_as_on_the_oracle() {
+    let Some(d) = own_process::rerun_in_temp_dir(RESTORE_DIR) else {
         return;
     };
+    std::fs::create_dir_all(d.join("sav")).unwrap();
+    std::fs::write(d.join("a.db"), DB).unwrap();
+    let header = "# Autosave release 6.1, compiled Sun Oct 18 09:52:34 2026\t\
+                  Automatically generated - DO NOT MODIFY - 261018-192410\n";
+    std::fs::write(d.join("sav/s.sav"), format!("{header}{C_BODY}")).unwrap();
+    let script = format!(
+        "dbLoadRecords(\"{d}/a.db\")\n\
+         set_savefile_path(\"{d}/sav\")\n\
+         save_restoreSet_DatedBackupFiles(0)\n\
+         set_pass1_restoreFile(\"s.sav\")\n\
+         iocInit\n",
+        d = d.display()
+    );
+    std::fs::write(d.join("st.cmd"), script).unwrap();
     let outcome = IocApplication::new()
         .port(0)
         .autosave_startup(Arc::new(Mutex::new(AutosaveStartupConfig::new())))
-        .startup_script(script.to_str().unwrap())
+        .startup_script(d.join("st.cmd").to_str().unwrap())
         .run_outcome(|config| async move {
             let db = config.db.clone();
             let get = |name: &str| db.get_pv(name).unwrap();
@@ -145,35 +152,4 @@ async fn child_restore() {
         .await
         .unwrap();
     assert_eq!(outcome, RunOutcome::Served);
-}
-
-#[test]
-fn the_oracle_file_restores_as_on_the_oracle() {
-    let dir = tempfile::tempdir().unwrap();
-    let d = dir.path();
-    std::fs::create_dir_all(d.join("sav")).unwrap();
-    std::fs::write(d.join("a.db"), DB).unwrap();
-    let header = "# Autosave release 6.1, compiled Sun Oct 18 09:52:34 2026\t\
-                  Automatically generated - DO NOT MODIFY - 261018-192410\n";
-    std::fs::write(d.join("sav/s.sav"), format!("{header}{C_BODY}")).unwrap();
-    let script = format!(
-        "dbLoadRecords(\"{d}/a.db\")\n\
-         set_savefile_path(\"{d}/sav\")\n\
-         save_restoreSet_DatedBackupFiles(0)\n\
-         set_pass1_restoreFile(\"s.sav\")\n\
-         iocInit\n",
-        d = d.display()
-    );
-    std::fs::write(d.join("st.cmd"), script).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_one_element_array::child_restore",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(RESTORE_CHILD, d.join("st.cmd"))
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
 }

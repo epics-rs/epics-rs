@@ -20,12 +20,9 @@ const LINE: &str = "AUTOSAVE_REMOVE_LINE";
 /// The child's stdout and its errlog lines naming autosave.
 fn outputs_of(dir: &Path, line: &str) -> (Vec<String>, Vec<String>) {
     let name = "autosave_remove_data_set::child_remove";
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture", "--test-threads=1"])
-        .env(CHILD, dir)
-        .env(LINE, line)
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new(name);
+    child.command().env(CHILD, dir).env(LINE, line);
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let prefix = format!("test {name} ... ");
     let stdout = String::from_utf8_lossy(&out.stdout)
@@ -46,9 +43,10 @@ fn outputs_of(dir: &Path, line: &str) -> (Vec<String>, Vec<String>) {
 /// before the next line runs.
 #[test]
 fn child_remove() {
-    let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let dir = std::env::var_os(CHILD).map(PathBuf::from).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let db = Arc::new(PvDatabase::new());
     let holder = Arc::new(Mutex::new(AutosaveStartupConfig::new()));

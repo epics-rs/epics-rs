@@ -4,6 +4,7 @@
 //! for a newline survives. The expected values are the C oracle IOC's
 //! `dbgf`s after a pass-1 restore and after `fdbrestore` of this file.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use epics_base_rs::server::autosave::AutosaveStartupConfig;
 use epics_base_rs::server::ioc_app::{IocApplication, RunOutcome};
 use epics_base_rs::types::EpicsValue;
 
-const CHILD: &str = "AUTOSAVE_NONPRINTABLE_SCRIPT";
+const DIR: &str = "AUTOSAVE_NONPRINTABLE_DIR";
 
 const DB: &str = r#"
 record(waveform, "S") { field(FTVL, "STRING") field(NELM, "4") }
@@ -24,16 +25,26 @@ S @array@ { \"a\tb\" \"c\x01d\" \"\xc3\xa9x\" \"p\\nq\" }\n\
 L @array@ { \"1\t2\" \"3\x7f\" }\n\
 <END>\n";
 
-/// The script, then the values once L is restored, in the child only.
-#[epics_macros_rs::epics_test]
-async fn child_restore() {
-    let Some(script) = std::env::var_os(CHILD) else {
-        return;
-    };
+/// The script on `d`, then the values once L is restored.
+async fn restore(d: &Path, after_init: &str, before_init: &str) {
+    std::fs::create_dir_all(d.join("sav")).unwrap();
+    std::fs::write(d.join("a.db"), DB).unwrap();
+    std::fs::write(d.join("sav/s.sav"), SAV).unwrap();
+    let script = format!(
+        "dbLoadRecords(\"{d}/a.db\")\n\
+         set_savefile_path(\"{d}/sav\")\n\
+         save_restoreSet_DatedBackupFiles(0)\n\
+         {before_init}\
+         create_manual_set(\"\")\n\
+         iocInit\n\
+         {after_init}",
+        d = d.display()
+    );
+    std::fs::write(d.join("st.cmd"), script).unwrap();
     let outcome = IocApplication::new()
         .port(0)
         .autosave_startup(Arc::new(Mutex::new(AutosaveStartupConfig::new())))
-        .startup_script(script.to_str().unwrap())
+        .startup_script(d.join("st.cmd").to_str().unwrap())
         .run_outcome(|config| async move {
             let db = config.db.clone();
             // iocInit returns, and a manual script reaches fdbrestore.
@@ -57,42 +68,18 @@ async fn child_restore() {
     assert_eq!(outcome, RunOutcome::Served);
 }
 
-fn restore(after_init: &str, before_init: &str) {
-    let dir = tempfile::tempdir().unwrap();
-    let d = dir.path();
-    std::fs::create_dir_all(d.join("sav")).unwrap();
-    std::fs::write(d.join("a.db"), DB).unwrap();
-    std::fs::write(d.join("sav/s.sav"), SAV).unwrap();
-    let script = format!(
-        "dbLoadRecords(\"{d}/a.db\")\n\
-         set_savefile_path(\"{d}/sav\")\n\
-         save_restoreSet_DatedBackupFiles(0)\n\
-         {before_init}\
-         create_manual_set(\"\")\n\
-         iocInit\n\
-         {after_init}",
-        d = d.display()
-    );
-    std::fs::write(d.join("st.cmd"), script).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_array_nonprintable::child_restore",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, d.join("st.cmd"))
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
+#[epics_macros_rs::epics_test]
+async fn a_boot_restore_drops_what_isprint_rejects() {
+    let Some(d) = own_process::rerun_in_temp_dir(DIR) else {
+        return;
+    };
+    restore(&d, "", "set_pass1_restoreFile(\"s.sav\")\n").await;
 }
 
-#[test]
-fn a_boot_restore_drops_what_isprint_rejects() {
-    restore("", "set_pass1_restoreFile(\"s.sav\")\n");
-}
-
-#[test]
-fn a_manual_restore_drops_what_isprint_rejects() {
-    restore("fdbrestore(\"s.sav\")\n", "");
+#[epics_macros_rs::epics_test]
+async fn a_manual_restore_drops_what_isprint_rejects() {
+    let Some(d) = own_process::rerun_in_temp_dir(DIR) else {
+        return;
+    };
+    restore(&d, "fdbrestore(\"s.sav\")\n", "").await;
 }

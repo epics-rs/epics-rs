@@ -24,9 +24,10 @@ const SAV: &str = "# autosave R5.10\tAutomatically generated - DO NOT MODIFY - 1
 /// writing the undated boot backup, in the child only.
 #[epics_macros_rs::epics_test]
 async fn child_debug() {
-    let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let dir = std::env::var_os(CHILD).map(PathBuf::from).unwrap();
     let (db, _) = IocBuilder::new()
         .db_string(DB, &Default::default())
         .unwrap()
@@ -61,17 +62,12 @@ async fn child_debug() {
 fn traces(level: i32) -> (Vec<String>, Vec<String>) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("s.sav"), SAV).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_dbrestore_debug::child_debug",
-            "--nocapture",
-            "--test-threads=1",
-        ])
+    let mut child = own_process::Child::new("autosave_dbrestore_debug::child_debug");
+    child
+        .command()
         .env(CHILD, dir.path())
-        .env(LEVEL, level.to_string())
-        .output()
-        .unwrap();
+        .env(LEVEL, level.to_string());
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let clean = |l: &str, dir: &Path| {
         let l = l.replace(&dir.display().to_string(), "DIR");

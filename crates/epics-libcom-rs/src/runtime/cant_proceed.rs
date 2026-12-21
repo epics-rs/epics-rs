@@ -119,41 +119,35 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
 
         const ROLE: &str = "EPICS_RS_CANT_PROCEED_CHILD";
-        const TEST: &str =
-            "runtime::cant_proceed::tests::the_knob_decides_whether_the_process_or_one_thread_dies";
         const MSG: &str = "probe: a primitive that cannot report";
 
-        match std::env::var(ROLE).as_deref() {
-            Ok("abort") => cant_proceed(MSG),
-            Ok("suspend") => {
-                let parked = std::thread::Builder::new()
-                    .name("cant-proceed-probe".into())
-                    .spawn(|| cant_proceed(MSG))
-                    .expect("spawn the probe thread");
-                // Well past the one-second pause `cant_proceed` takes before
-                // it leaves, so "still running" means parked and not merely
-                // mid-log.
-                std::thread::sleep(std::time::Duration::from_secs(3));
-                assert!(
-                    !parked.is_finished(),
-                    "a suspended thread must never come back"
-                );
-                eprintln!("parent is alive");
-                return;
+        if own_process::is_child() {
+            if std::env::var(ROLE).as_deref() == Ok("abort") {
+                cant_proceed(MSG);
             }
-            _ => {}
+            let parked = std::thread::Builder::new()
+                .name("cant-proceed-probe".into())
+                .spawn(|| cant_proceed(MSG))
+                .expect("spawn the probe thread");
+            // Well past the one-second pause `cant_proceed` takes before
+            // it leaves, so "still running" means parked and not merely
+            // mid-log.
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            assert!(
+                !parked.is_finished(),
+                "a suspended thread must never come back"
+            );
+            eprintln!("parent is alive");
+            return;
         }
 
         let child = |role: &str| {
-            std::process::Command::new(std::env::current_exe().expect("the test binary path"))
-                .args(["--exact", TEST, "--nocapture"])
-                .env(ROLE, role)
-                .env(
-                    "EPICS_ABORT_ON_ASSERT",
-                    if role == "abort" { "yes" } else { "no" },
-                )
-                .output()
-                .expect("re-exec the test binary")
+            let mut child = own_process::Child::of_this_test();
+            child.command().env(ROLE, role).env(
+                "EPICS_ABORT_ON_ASSERT",
+                if role == "abort" { "yes" } else { "no" },
+            );
+            child.output()
         };
 
         let aborted = child("abort");

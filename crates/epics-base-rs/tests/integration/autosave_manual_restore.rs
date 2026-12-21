@@ -18,11 +18,9 @@ const CHILD: &str = "AUTOSAVE_MANUAL_RESTORE_DIR";
 /// The stdout autosave lines and the errlog lines of the child test `name`
 /// run on `dir`, with `dir` written `DIR`.
 fn output_of(name: &str, dir: &Path) -> (Vec<String>, Vec<String>) {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture", "--test-threads=1"])
-        .env(CHILD, dir)
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new(name);
+    child.command().env(CHILD, dir);
+    let out = child.output();
     assert!(out.status.success(), "{name}: {out:?}");
     let prefix = format!("test {name} ... ");
     let dir = dir.display().to_string();
@@ -46,7 +44,10 @@ fn output_of(name: &str, dir: &Path) -> (Vec<String>, Vec<String>) {
 /// save task, the save path `$CHILD` and `record(ao, "A")`, in the child
 /// only; `A`'s value once the task has served the line's ops.
 fn child_shell(line: &str) -> Option<(f64, PathBuf)> {
-    let dir = PathBuf::from(std::env::var_os(CHILD)?);
+    if !own_process::is_child() {
+        return None;
+    }
+    let dir = PathBuf::from(std::env::var_os(CHILD).unwrap());
     let rt = tokio::runtime::Runtime::new().unwrap();
     let db = Arc::new(PvDatabase::new());
     rt.block_on(db.add_record("A", Box::new(AoRecord::new(0.0))))

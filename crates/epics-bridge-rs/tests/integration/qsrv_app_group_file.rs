@@ -19,17 +19,17 @@
 #![cfg(all(feature = "qsrv", unix))]
 
 use std::os::unix::process::ExitStatusExt;
-use std::process::Command;
 use std::time::Duration;
 
 const CHILD: &str = "QSRV_APP_CHILD_STCMD";
 
-/// The child half; a no-op unless the parent set [`CHILD`].
+/// The child half; a no-op but in the child.
 #[test]
 fn ioc_child() {
-    let Ok(stcmd) = std::env::var(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let stcmd = std::env::var(CHILD).expect(CHILD);
     let _ = epics_base_rs::runtime::task::test_block_on(
         epics_bridge_rs::qsrv::run_ca_pva_qsrv_ioc_app(
             epics_base_rs::server::ioc_app::IocApplication::new()
@@ -54,31 +54,31 @@ fn a_malformed_group_file_aborts_inside_iocbuild_with_pvxs_text() {
     let log = dir.path().join("stderr");
     let out = std::fs::File::create(&log).unwrap();
     let stdout_log = dir.path().join("stdout");
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["qsrv_app_group_file::ioc_child", "--exact", "--nocapture"])
+    let mut child = own_process::Child::new("qsrv_app_group_file::ioc_child");
+    child
+        .command()
         .env(CHILD, &stcmd)
         .env("EPICS_PVAS_SERVER_PORT", "0")
         .env("EPICS_PVAS_BROADCAST_PORT", "0")
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
-        .stdin(std::process::Stdio::null())
         .stdout(std::fs::File::create(&stdout_log).unwrap())
-        .stderr(out)
-        .spawn()
-        .expect("spawn the IOC child");
+        .stderr(out);
+    let mut child = child.spawn();
     // It exits, or says it is serving; a clock would run out in its boot.
     let status = loop {
-        let exited = child.try_wait().unwrap();
+        let exited = child.process().try_wait().unwrap();
         let output = std::fs::read_to_string(&log).unwrap();
         if let Some(status) = exited {
             break status;
         }
         if output.contains("iocRun: All initialization complete\n") {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.process().kill();
+            let _ = child.process().wait();
             panic!("the IOC kept running on a malformed group file: {output}");
         }
         std::thread::sleep(Duration::from_millis(50));
     };
+    child.wait_with_output();
     let output = std::fs::read_to_string(&log).unwrap();
     let stdout = std::fs::read_to_string(&stdout_log).unwrap();
     assert_eq!(status.signal(), Some(6), "{status:?}\n{output}");

@@ -1053,22 +1053,8 @@ mod tests {
     fn a_stop_with_no_descriptor_left_frees_the_port_on_either_driver() {
         use fact_budget::FACT_BUDGET;
         use std::net::TcpStream;
-        const TEST: &str = "server_native::serving::tests::\
-                            a_stop_with_no_descriptor_left_frees_the_port_on_either_driver";
-        const CHILD: &str = "EPICS_PVA_RS_TEST_CHILD";
         // The descriptor limit is the process's, so this runs in one alone.
-        if std::env::var(CHILD).as_deref() != Ok(TEST) {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture"])
-                .env(CHILD, TEST)
-                .output()
-                .expect("re-exec the test binary");
-            assert!(
-                out.status.success(),
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+        if own_process::rerun_on_loopback() {
             return;
         }
         let set_limit = |limit: &libc::rlimit| {

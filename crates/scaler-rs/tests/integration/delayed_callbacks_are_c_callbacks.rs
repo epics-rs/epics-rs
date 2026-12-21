@@ -37,8 +37,6 @@ use epics_base_rs::types::{DbFieldType, EpicsValue};
 use scaler_rs::device_support::scaler_soft::SoftScalerDriver;
 use scaler_rs::records::scaler::ScalerRecord;
 
-const CHILD: &str = "SCALER_DELAYED_CALLBACK_CHILD";
-
 /// A Passive scaler with no device support: a started count never finishes,
 /// so the only passes after the put are the ones its timers make.
 async fn add_scaler(db: &PvDatabase, name: &str, set: impl FnOnce(&mut ScalerRecord)) {
@@ -56,24 +54,19 @@ async fn add_scaler(db: &PvDatabase, name: &str, set: impl FnOnce(&mut ScalerRec
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_delayed_start_and_the_autocount_restart_are_scan_once_passes() {
-    if std::env::var_os(CHILD).is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "delayed_callbacks_are_c_callbacks::the_delayed_start_and_the_autocount_restart_are_scan_once_passes",
-                "--exact",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
+    if !own_process::is_child() {
+        let test = "delayed_callbacks_are_c_callbacks::the_delayed_start_and_the_autocount_restart_are_scan_once_passes";
+        let out = own_process::Child::new(test).output();
         assert!(
             out.status.success(),
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
         let out = String::from_utf8(out.stdout).unwrap();
+        let head = format!("test {test} ... ");
         let mut trace: Vec<&str> = out
             .lines()
+            .map(|l| l.trim_start_matches(&head))
             .filter(|l| l.starts_with("scanOnce: "))
             .collect();
         trace.sort_unstable();
@@ -226,24 +219,20 @@ async fn a_delayed_start_leaves_the_autocount_refresh_running() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_user_count_leaves_the_autocount_restart_armed() {
-    if std::env::var_os(CHILD).is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "delayed_callbacks_are_c_callbacks::a_user_count_leaves_the_autocount_restart_armed",
-                "--exact",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
+    if !own_process::is_child() {
+        let test =
+            "delayed_callbacks_are_c_callbacks::a_user_count_leaves_the_autocount_restart_armed";
+        let out = own_process::Child::new(test).output();
         assert!(
             out.status.success(),
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
         let out = String::from_utf8(out.stdout).unwrap();
+        let head = format!("test {test} ... ");
         let trace: Vec<&str> = out
             .lines()
+            .map(|l| l.trim_start_matches(&head))
             .filter(|l| l.starts_with("scanOnce: "))
             .collect();
         assert_eq!(trace, ["scanOnce: dbProcess of 'SB'"], "{out}");

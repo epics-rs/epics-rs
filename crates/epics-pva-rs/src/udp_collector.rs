@@ -1329,22 +1329,20 @@ mod tests {
     #[cfg(all(feature = "client", target_os = "linux"))]
     #[test]
     fn a_collector_whose_thread_cannot_start_is_left_to_the_next_opener() {
-        use crate::client_native::channel::thread_limit::{NoThreads, in_own_process};
-        in_own_process(
-            "udp_collector::tests::a_collector_whose_thread_cannot_start_is_left_to_the_next_opener",
-            || {
-                let manager = UdpManager::instance(false);
-                let refused = {
-                    let _none = NoThreads::new();
-                    manager.on_search(Family::V4, 0, Dests::Any, &[])
-                };
-                assert!(refused.is_err(), "a collector opened with no thread");
-                assert!(manager.0.open.lock().is_empty());
-                assert!(
-                    manager.on_search(Family::V4, 0, Dests::Any, &[]).is_ok(),
-                    "the next opener starts it"
-                );
-            },
+        use crate::client_native::channel::thread_limit::NoThreads;
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let manager = UdpManager::instance(false);
+        let refused = {
+            let _none = NoThreads::new();
+            manager.on_search(Family::V4, 0, Dests::Any, &[])
+        };
+        assert!(refused.is_err(), "a collector opened with no thread");
+        assert!(manager.0.open.lock().is_empty());
+        assert!(
+            manager.on_search(Family::V4, 0, Dests::Any, &[]).is_ok(),
+            "the next opener starts it"
         );
     }
 

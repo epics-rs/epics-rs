@@ -1067,9 +1067,8 @@ mod register_port_line_tests {
     /// refusal here is a duplicate name, which `registerPort` also fails on.
     #[test]
     fn a_refused_register_port_prints_the_constructor_line() {
-        const CHILD: &str = "ASYN_RS_REGISTER_LINE_CHILD";
         const TEST: &str = "manager::register_port_line_tests::a_refused_register_port_prints_the_constructor_line";
-        if std::env::var_os(CHILD).is_some() {
+        if own_process::is_child() {
             let mgr = PortManager::new();
             let owner = crate::registry::open_owner();
             let _first = mgr
@@ -1082,12 +1081,9 @@ mod register_port_line_tests {
             }
             return;
         }
-        let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
-            .args(["--exact", TEST, "--nocapture"])
-            .env(CHILD, "1")
-            .output()
-            .expect("re-exec the test binary");
-        let stdout = String::from_utf8_lossy(&out.stdout);
+        let out = own_process::Child::new(TEST).output();
+        let stdout =
+            String::from_utf8_lossy(&out.stdout).replacen(&format!("test {TEST} ... "), "", 1);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{stdout}{stderr}");
         let lines: Vec<&str> = stdout.lines().collect();
@@ -1107,21 +1103,16 @@ mod register_port_line_tests {
     /// A port that registers prints nothing.
     #[test]
     fn a_registered_port_prints_no_constructor_line() {
-        const CHILD: &str = "ASYN_RS_REGISTER_OK_CHILD";
         const TEST: &str =
             "manager::register_port_line_tests::a_registered_port_prints_no_constructor_line";
-        if std::env::var_os(CHILD).is_some() {
+        if own_process::is_child() {
             let mgr = PortManager::new();
             let _h = mgr
                 .register_port_unclaimed(port("okLine"), &crate::registry::open_owner())
                 .unwrap();
             return;
         }
-        let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
-            .args(["--exact", TEST, "--nocapture"])
-            .env(CHILD, "1")
-            .output()
-            .expect("re-exec the test binary");
+        let out = own_process::Child::new(TEST).output();
         assert!(out.status.success());
         assert!(!String::from_utf8_lossy(&out.stdout).contains("Can't register port"));
     }

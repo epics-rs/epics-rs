@@ -151,7 +151,7 @@ async fn a_missing_array_record_holds_the_program() {
 /// each trigger it takes; for an illegal NUM_SIGNALS, why it stops.
 #[epics_base_rs::epics_test]
 async fn the_program_prints_what_c_prints() {
-    let Some(case) = std::env::var_os(DEBUG_CHILD) else {
+    if !own_process::is_child() {
         for (case, lines) in [
             (
                 "2",
@@ -177,16 +177,9 @@ async fn the_program_prints_what_c_prints() {
                 ],
             ),
         ] {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "sis38xx_snl_runs_the_c_states::the_program_prints_what_c_prints",
-                    "--exact",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(DEBUG_CHILD, case)
-                .output()
-                .unwrap();
+            let mut child = own_process::Child::of_this_test();
+            child.command().env(DEBUG_CHILD, case);
+            let out = child.output();
             let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
             assert!(
                 out.status.success(),
@@ -205,8 +198,8 @@ async fn the_program_prints_what_c_prints() {
             assert_eq!(printed, lines, "NUM_SIGNALS={case}\n{stdout}");
         }
         return;
-    };
-    let case = case.into_string().unwrap();
+    }
+    let case = std::env::var(DEBUG_CHILD).expect("the parent names a case");
     let ioc = boot(&case).await;
     let db = &ioc.db;
     if case != "2" {

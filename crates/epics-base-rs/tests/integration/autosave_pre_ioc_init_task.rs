@@ -40,9 +40,12 @@ record(stringout, "P:SR_statusStr") {}
 /// record's `VAL` and `UDF` as `name=VAL/UDF`.
 #[epics_macros_rs::epics_test]
 async fn child_ioc() {
-    let Some(dir) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let dir = std::env::var_os(CHILD)
+        .map(std::path::PathBuf::from)
+        .unwrap();
     let holder = Arc::new(Mutex::new(AutosaveStartupConfig::new()));
     IocApplication::new()
         .port(0)
@@ -85,16 +88,9 @@ fn run(db: &str, files: &[(&str, &str)], script: &str) -> Vec<String> {
         d = d.display()
     );
     std::fs::write(d.join("st.cmd"), script).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_pre_ioc_init_task::child_ioc",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, d)
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("autosave_pre_ioc_init_task::child_ioc");
+    child.command().env(CHILD, d);
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     String::from_utf8_lossy(&out.stdout)
         .lines()

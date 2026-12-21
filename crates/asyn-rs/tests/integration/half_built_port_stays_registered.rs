@@ -67,10 +67,9 @@ fn configure(port: &str) -> Result<(), AsynError> {
 
 #[test]
 fn a_second_configure_of_a_half_built_port_is_refused() {
-    const CHILD: &str = "ASYN_RS_HALF_BUILT_CHILD";
     const TEST: &str =
         "half_built_port_stays_registered::a_second_configure_of_a_half_built_port_is_refused";
-    if std::env::var_os(CHILD).is_some() {
+    if own_process::is_child() {
         assert!(configure("HALFDUP").is_err());
         assert!(
             get_port("HALFDUP").is_some(),
@@ -80,11 +79,7 @@ fn a_second_configure_of_a_half_built_port_is_refused() {
         assert!(configure("HALFDUP").is_err());
         return;
     }
-    let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
-        .args(["--exact", TEST, "--nocapture"])
-        .env(CHILD, "1")
-        .output()
-        .expect("re-exec the test binary");
+    let out = own_process::Child::new(TEST).output();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success(),

@@ -13,17 +13,18 @@
 
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 const CHILD: &str = "RUN_PVA_IOC_CHILD_DB";
 
-/// The child half; a no-op unless the parent set [`CHILD`].
+/// The child half; a no-op but in the child.
 #[test]
 fn ioc_child() {
-    let Ok(db) = std::env::var(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let db = std::env::var(CHILD).expect(CHILD);
     epics_base_rs::runtime::task::test_block_on(epics_pva_rs::server::run_pva_ioc_app(
         epics_base_rs::server::ioc_app::IocApplication::new()
             .startup_line(&format!("dbLoadRecords(\"{db}\")")),
@@ -50,8 +51,8 @@ fn serves_on_the_env_ports(db: &std::path::Path, tcp: u16) -> Option<()> {
         named_port::HeldPort::tcp_and_udp(),
     );
     let (udp, cas) = (held.0.port, held.1.port);
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["run_pva_ioc_env_ports::ioc_child", "--exact", "--nocapture"])
+    let mut ioc = own_process::Child::new("run_pva_ioc_env_ports::ioc_child");
+    ioc.command()
         .env(CHILD, db)
         .env("EPICS_PVAS_SERVER_PORT", tcp.to_string())
         .env("EPICS_PVAS_BROADCAST_PORT", udp.to_string())
@@ -60,14 +61,11 @@ fn serves_on_the_env_ports(db: &std::path::Path, tcp: u16) -> Option<()> {
         .env("EPICS_PVAS_INTF_ADDR_LIST", "127.0.0.1")
         .env("EPICS_PVAS_AUTO_BEACON_ADDR_LIST", "NO")
         .env("EPICS_PVAS_BEACON_ADDR_LIST", "")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn the IOC child");
+        .stdin(Stdio::piped());
+    let mut child = ioc.spawn();
     // The one process this test started; every exit path below ends it by
     // this handle (its pid), never by name.
-    let mut stdin = child.stdin.take().unwrap();
+    let mut stdin = child.process().stdin.take().unwrap();
 
     // SAFETY: no other thread of the child reads the environment; the client
     // config reads these at build.
@@ -92,7 +90,10 @@ fn serves_on_the_env_ports(db: &std::path::Path, tcp: u16) -> Option<()> {
         let v = loop {
             match rt.block_on(client.pvget("E2E:X")) {
                 Ok(v) => break Some(v),
-                Err(_) if Instant::now() < deadline && child.try_wait().unwrap().is_none() => {
+                Err(_)
+                    if Instant::now() < deadline
+                        && child.process().try_wait().unwrap().is_none() =>
+                {
                     std::thread::sleep(Duration::from_millis(100))
                 }
                 Err(_) => break None,
@@ -106,17 +107,17 @@ fn serves_on_the_env_ports(db: &std::path::Path, tcp: u16) -> Option<()> {
     let _ = stdin.write_all(b"pvxsr\nexit\n");
     drop(stdin);
     let status = loop {
-        if let Some(s) = child.try_wait().unwrap() {
+        if let Some(s) = child.process().try_wait().unwrap() {
             break Some(s);
         }
         if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.process().kill();
+            let _ = child.process().wait();
             break None;
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    let out = child.wait_with_output().unwrap();
+    let out = child.wait_with_output();
     let log = format!(
         "stdout: {}\nstderr: {}",
         String::from_utf8_lossy(&out.stdout),
@@ -160,38 +161,35 @@ fn a_held_search_port_is_printed_and_the_shell_survives() {
     std::fs::write(&db, "record(ai, \"HELD:X\") { field(VAL, \"1\") }\n").unwrap();
     let held = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     let udp = held.local_addr().unwrap().port();
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["run_pva_ioc_env_ports::ioc_child", "--exact", "--nocapture"])
+    let mut ioc = own_process::Child::new("run_pva_ioc_env_ports::ioc_child");
+    ioc.command()
         .env(CHILD, &db)
         .env("EPICS_PVAS_SERVER_PORT", "0")
         .env("EPICS_PVAS_BROADCAST_PORT", udp.to_string())
         .env("EPICS_PVAS_INTF_ADDR_LIST", "127.0.0.1")
         .env("EPICS_PVAS_AUTO_BEACON_ADDR_LIST", "NO")
         .env("EPICS_PVAS_BEACON_ADDR_LIST", "")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn the IOC child");
-    let mut stdin = child.stdin.take().unwrap();
+        .stdin(Stdio::piped());
+    let mut child = ioc.spawn();
+    let mut stdin = child.process().stdin.take().unwrap();
     // Long enough for the server task to try its bind and fail.
     std::thread::sleep(Duration::from_secs(2));
-    let alive = child.try_wait().unwrap().is_none();
+    let alive = child.process().try_wait().unwrap().is_none();
     let _ = stdin.write_all(b"exit\n");
     drop(stdin);
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(30));
     let status = loop {
-        if let Some(s) = child.try_wait().unwrap() {
+        if let Some(s) = child.process().try_wait().unwrap() {
             break Some(s);
         }
         if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.process().kill();
+            let _ = child.process().wait();
             break None;
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    let out = child.wait_with_output().unwrap();
+    let out = child.wait_with_output();
     let stderr = String::from_utf8_lossy(&out.stderr);
     drop(held);
     assert!(alive, "the IOC left before `exit`\n{stderr}");
@@ -214,35 +212,32 @@ fn pvxsr_at_the_first_prompt_reports_the_bound_server() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("first.db");
     std::fs::write(&db, "record(ai, \"FIRST:X\") { field(VAL, \"1\") }\n").unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["run_pva_ioc_env_ports::ioc_child", "--exact", "--nocapture"])
+    let mut ioc = own_process::Child::new("run_pva_ioc_env_ports::ioc_child");
+    ioc.command()
         .env(CHILD, &db)
         .env("EPICS_PVAS_SERVER_PORT", "0")
         .env("EPICS_PVAS_BROADCAST_PORT", "0")
         .env("EPICS_PVAS_INTF_ADDR_LIST", "127.0.0.1")
         .env("EPICS_PVAS_AUTO_BEACON_ADDR_LIST", "NO")
         .env("EPICS_PVAS_BEACON_ADDR_LIST", "")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn the IOC child");
-    let mut stdin = child.stdin.take().unwrap();
+        .stdin(Stdio::piped());
+    let mut child = ioc.spawn();
+    let mut stdin = child.process().stdin.take().unwrap();
     let _ = stdin.write_all(b"pvxsr\nexit\n");
     drop(stdin);
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(30));
     let status = loop {
-        if let Some(s) = child.try_wait().unwrap() {
+        if let Some(s) = child.process().try_wait().unwrap() {
             break Some(s);
         }
         if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.process().kill();
+            let _ = child.process().wait();
             break None;
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    let out = child.wait_with_output().unwrap();
+    let out = child.wait_with_output();
     let log = format!(
         "stdout: {}\nstderr: {}",
         String::from_utf8_lossy(&out.stdout),

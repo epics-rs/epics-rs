@@ -16,9 +16,10 @@ const CHILD: &str = "AUTOSAVE_UNTRUSTED_SAV_FALLBACK_SCRIPT";
 /// The script, in the child only.
 #[epics_macros_rs::epics_test]
 async fn child_boot() {
-    let Some(script) = std::env::var_os(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let script = std::env::var_os(CHILD).unwrap();
     IocApplication::new()
         .port(0)
         .autosave_startup(Arc::new(Mutex::new(AutosaveStartupConfig::new())))
@@ -46,16 +47,9 @@ fn run(d: &Path, seq_files: usize, tail: &str) -> (Vec<String>, f64, Vec<String>
         d = d.display()
     );
     std::fs::write(d.join("st.cmd"), script).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_untrusted_sav_fallback::child_boot",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, d.join("st.cmd"))
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("autosave_untrusted_sav_fallback::child_boot");
+    child.command().env(CHILD, d.join("st.cmd"));
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     // The script's own spelling, which C extends with `/`.
     let sav = format!("{}/sav", d.display());

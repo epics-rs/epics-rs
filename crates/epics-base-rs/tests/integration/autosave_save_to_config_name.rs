@@ -22,9 +22,10 @@ const CHILD: &str = "AUTOSAVE_SAVE_TO_CONFIG_NAME_DIR";
 /// child only.
 #[epics_macros_rs::epics_test]
 async fn child_save_to() {
-    let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let dir = std::env::var_os(CHILD).map(PathBuf::from).unwrap();
     let db = Arc::new(PvDatabase::new());
     db.add_record("A", Box::new(AoRecord::new(3.0)))
         .await
@@ -58,16 +59,9 @@ async fn child_save_to() {
 }
 
 fn run_child(dir: &Path) -> (Vec<String>, Vec<String>) {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_save_to_config_name::child_save_to",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, dir)
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("autosave_save_to_config_name::child_save_to");
+    child.command().env(CHILD, dir);
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let lines = |bytes: &[u8], keep: fn(&str) -> bool| -> Vec<String> {
         String::from_utf8_lossy(bytes)

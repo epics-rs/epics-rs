@@ -978,7 +978,7 @@ mod tests {
     #[test]
     fn a_killed_holders_lease_frees() {
         const HOLDER: &str = "NAMED_PORT_HOLDER";
-        if std::env::var_os(HOLDER).is_some() {
+        if own_process::is_child() && std::env::var_os(HOLDER).is_some() {
             let held = HeldPort::udp();
             println!("leased {}", held.port);
             loop {
@@ -988,24 +988,20 @@ mod tests {
         if in_a_private_lease_dir() {
             return;
         }
-        let name = std::thread::current().name().unwrap().to_owned();
-        struct Killed(std::process::Child);
+        struct Killed(own_process::Running);
         impl Drop for Killed {
             fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
+                let _ = self.0.process().kill();
+                let _ = self.0.process().wait();
             }
         }
-        let mut holder = Killed(
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args([name.as_str(), "--exact", "--nocapture"])
-                .env(HOLDER, "1")
-                .env("RUST_TEST_THREADS", "1")
-                .stdout(std::process::Stdio::piped())
-                .spawn()
-                .expect("spawn the holder"),
-        );
-        let stdout = holder.0.stdout.take().unwrap();
+        let mut holder = own_process::Child::of_this_test();
+        holder
+            .command()
+            .env(HOLDER, "1")
+            .stderr(std::process::Stdio::inherit());
+        let mut holder = Killed(holder.spawn());
+        let stdout = holder.0.process().stdout.take().unwrap();
         let (named, port) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             // A one-thread harness prints "test <name> ... " with no newline

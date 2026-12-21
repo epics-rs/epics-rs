@@ -33,12 +33,9 @@ fn console_of(name: &str, dir: &Path, backups: &str) -> Vec<String> {
 /// The child's stdout lines as [`console_of`] reads them, and its errlog
 /// (stderr) lines that name an autosave source file.
 fn run_child(name: &str, dir: &Path, backups: &str) -> (Vec<String>, Vec<String>) {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture", "--test-threads=1"])
-        .env(CHILD, dir)
-        .env(BACKUPS, backups)
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new(name);
+    child.command().env(CHILD, dir).env(BACKUPS, backups);
+    let out = child.output();
     assert!(out.status.success(), "{name}: {out:?}");
     let prefix = format!("test {name} ... ");
     let dir = dir.display().to_string();
@@ -72,8 +69,8 @@ fn stamp(line: &str) -> String {
 }
 
 /// One manual save of `TEMP` into `$CHILD/set.sav`, in the child only.
-async fn save_once() -> Option<()> {
-    let dir = PathBuf::from(std::env::var_os(CHILD)?);
+async fn save_once() {
+    let dir = PathBuf::from(std::env::var_os(CHILD).unwrap());
     let backups = std::env::var(BACKUPS).unwrap();
     // `seq`: a save, then the task's `do_seq`; `seq-only`: `do_seq` alone.
     let seq = backups.starts_with("seq");
@@ -109,12 +106,13 @@ async fn save_once() -> Option<()> {
         mgr.sets()[0].0.do_seq(&db).await;
     }
     epics_base_rs::runtime::log::errlog_flush();
-    Some(())
 }
 
 #[epics_macros_rs::epics_test]
 async fn child_save() {
-    save_once().await;
+    if own_process::is_child() {
+        save_once().await;
+    }
 }
 
 const BAD_BACKUP: &str = "save_restore:write_save_file: Backup file (DIR/set.savB) bad or not \

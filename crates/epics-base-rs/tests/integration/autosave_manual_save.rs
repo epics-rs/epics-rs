@@ -28,14 +28,13 @@ fn output_of(dir: &Path, line: &str, with_set: bool) -> Vec<String> {
 /// autosave.
 fn outputs_of(dir: &Path, line: &str, with_set: bool) -> (Vec<String>, Vec<String>) {
     let name = "autosave_manual_save::child_manual_save";
-    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-    cmd.args(["--exact", name, "--nocapture", "--test-threads=1"])
-        .env(CHILD, dir)
-        .env(LINE, line);
+    let mut child = own_process::Child::new(name);
+    let cmd = child.command();
+    cmd.env(CHILD, dir).env(LINE, line);
     if !with_set {
         cmd.env(NO_SET, "1");
     }
-    let out = cmd.output().unwrap();
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let prefix = format!("test {name} ... ");
     let stdout = String::from_utf8_lossy(&out.stdout)
@@ -62,9 +61,10 @@ fn outputs_of(dir: &Path, line: &str, with_set: bool) -> (Vec<String>, Vec<Strin
 /// (`A` = 1.5) saving to `$CHILD/s.sav`, or no manager with `$NO_SET`.
 #[test]
 fn child_manual_save() {
-    let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let dir = std::env::var_os(CHILD).map(PathBuf::from).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let db = Arc::new(PvDatabase::new());
     let holder = Arc::new(Mutex::new(AutosaveStartupConfig::new()));

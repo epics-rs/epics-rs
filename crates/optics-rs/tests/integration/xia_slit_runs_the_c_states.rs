@@ -920,25 +920,14 @@ async fn a_readback_put_inside_a_locate_is_dropped() {
     h_read(&rig, 1.25, 2.5, 3.0).await;
 }
 
-const CHILD: &str = "XIA_SLIT_DEBUG_CHILD";
-
 /// `DEBUG_PRINT1`'s header names the program (`seqPVmacros.h:228-231`).
 ///
 /// C defect fixed: C never assigned `SNLtaskName` and printed it, NULL,
 /// with `%s`.
 #[epics_base_rs::epics_test]
 async fn debug_lines_name_the_program() {
-    if std::env::var_os(CHILD).is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "xia_slit_runs_the_c_states::debug_lines_name_the_program",
-                "--exact",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
+    if !own_process::is_child() {
+        let out = own_process::Child::of_this_test().output();
         assert!(
             out.status.success(),
             "{}",

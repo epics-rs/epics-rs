@@ -159,9 +159,10 @@ const TRACE_CHILD: &str = "AUTOSAVE_FIND_CONFIG_FILES_DIR";
 /// `find_config_files` at debug 2 on the child's directory, in the child only.
 #[test]
 fn child_find_config_files() {
-    let Some(dir) = std::env::var_os(TRACE_CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let dir = std::env::var_os(TRACE_CHILD).unwrap();
     let settings = epics_base_rs::server::autosave::settings::SrSettings::default();
     settings.set_debug(2);
     config_menu::find_config_files(Some(std::path::Path::new(&dir)), "CFG", &settings).unwrap();
@@ -175,16 +176,9 @@ fn find_config_files_traces_every_name_readdir_returns() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("CFG_one.cfg"), "").unwrap();
     std::fs::write(dir.path().join("other.txt"), "").unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_config_menu::child_find_config_files",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(TRACE_CHILD, dir.path())
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("autosave_config_menu::child_find_config_files");
+    child.command().env(TRACE_CHILD, dir.path());
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut checked: Vec<&str> = stdout

@@ -12,16 +12,10 @@ use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::iocsh::IocShell;
 
-const CHILD: &str = "PROCESS_TARGET_TRACE_CHILD";
-
 /// This test run again in a child whose stdout is not captured, and the
 /// trace lines it printed.
 fn trace_of(test: &str) -> Vec<String> {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([test, "--exact", "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
+    let out = own_process::Child::new(test).output();
     assert!(
         out.status.success(),
         "{}",
@@ -67,7 +61,7 @@ record(calc, "C") { }
 /// Every source in the traced set prints, `B` as well as the TPRO `A`.
 #[epics_macros_rs::epics_test]
 async fn an_idle_target_prints_the_putf_it_takes() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         assert_eq!(
             trace_of("putf_debug_traces_process_target::an_idle_target_prints_the_putf_it_takes"),
             [
@@ -85,7 +79,7 @@ async fn an_idle_target_prints_the_putf_it_takes() {
 
 #[epics_macros_rs::epics_test]
 async fn with_the_knob_clear_process_target_prints_nothing() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         assert_eq!(
             trace_of(
                 "putf_debug_traces_process_target::with_the_knob_clear_process_target_prints_nothing"
@@ -104,7 +98,7 @@ async fn with_the_knob_clear_process_target_prints_nothing() {
 /// A target on the chain is active and not claimed: `done`.
 #[epics_macros_rs::epics_test]
 async fn a_target_on_the_chain_prints_done() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         assert_eq!(
             trace_of("putf_debug_traces_process_target::a_target_on_the_chain_prints_done"),
             [
@@ -130,7 +124,7 @@ record(calc, "L2") { field(FLNK, "L1") }
 /// A target busy in its ODLY takes RPRO from a put-driven source.
 #[epics_macros_rs::epics_test]
 async fn an_async_target_prints_the_rpro_it_takes() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         assert_eq!(
             trace_of("putf_debug_traces_process_target::an_async_target_prints_the_rpro_it_takes"),
             [
@@ -155,7 +149,7 @@ record(calcout, "D") { field(CALC, "1") field(ODLY, "0.5") }
 /// The knob alone prints nothing: the source's set must be traced.
 #[epics_macros_rs::epics_test]
 async fn an_untraced_set_prints_nothing() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         assert_eq!(
             trace_of("putf_debug_traces_process_target::an_untraced_set_prints_nothing"),
             Vec::<String>::new()

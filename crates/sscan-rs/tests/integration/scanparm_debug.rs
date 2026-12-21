@@ -27,8 +27,6 @@ use epics_base_rs::server::iocsh::IocShell;
 use epics_base_rs::server::records::{bi::BiRecord, longin::LonginRecord, longout::LongoutRecord};
 use epics_base_rs::types::EpicsValue;
 
-const CHILD: &str = "SCANPARM_DEBUG_CHILD";
-
 /// The database, with OSP `osp`.
 fn db(osp: &str) -> String {
     format!(
@@ -52,12 +50,8 @@ record(scanparm, "P") {{
 
 /// This test run again in a child whose stdout is not captured, and the
 /// scanparm lines it printed.
-fn trace_of(test: &str) -> Vec<String> {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([test, "--exact", "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
+fn trace_of() -> Vec<String> {
+    let out = own_process::Child::of_this_test().output();
     assert!(
         out.status.success(),
         "{}",
@@ -112,9 +106,9 @@ fn iocsh(db: &Arc<PvDatabase>, line: &str) {
 
 #[epics_base_rs::epics_test]
 async fn the_debug_variable_prints_the_process_traces() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         assert_eq!(
-            trace_of("scanparm_debug::the_debug_variable_prints_the_process_traces"),
+            trace_of(),
             [
                 "scanparm(P):process:act=0",
                 "scanparm(P):process:mp=100",
@@ -144,9 +138,9 @@ async fn the_debug_variable_prints_the_process_traces() {
 
 #[epics_base_rs::epics_test]
 async fn a_load_group_that_returns_does_not_print_starting_scan() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         assert_eq!(
-            trace_of("scanparm_debug::a_load_group_that_returns_does_not_print_starting_scan"),
+            trace_of(),
             ["scanparm(P):process:act=0", "scanparm(P):process:mp=100"]
         );
         return;

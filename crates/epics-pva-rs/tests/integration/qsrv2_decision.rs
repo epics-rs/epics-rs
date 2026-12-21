@@ -11,19 +11,20 @@
 #![cfg(all(feature = "client", unix))]
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 const CHILD: &str = "QSRV2_DECISION_CHILD_DB";
 const ENTRY: &str = "QSRV2_DECISION_CHILD_ENTRY";
 const INFO: &str = "INFO: PVXS QSRV2 is loaded, permitted, and ENABLED.\n";
 
-/// The child half; a no-op unless the parent set [`CHILD`].
+/// The child half; a no-op but in the child.
 #[test]
 fn ioc_child() {
-    let Ok(db) = std::env::var(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let db = std::env::var(CHILD).expect(CHILD);
     let result = match std::env::var(ENTRY).as_deref() {
         Ok("app") => {
             epics_base_rs::runtime::task::test_block_on(epics_pva_rs::server::run_pva_ioc_app(
@@ -55,9 +56,9 @@ fn run(entry: &str, enable: Option<&str>, input: &[u8]) -> String {
         "record(ai, \"LNK\") { field(INP, {pva:\"NOWHERE\"}) }\n",
     )
     .unwrap();
-    let mut cmd = Command::new(std::env::current_exe().unwrap());
-    cmd.args(["qsrv2_decision::ioc_child", "--exact", "--nocapture"])
-        .env(CHILD, &db)
+    let mut ioc = own_process::Child::new("qsrv2_decision::ioc_child");
+    let cmd = ioc.command();
+    cmd.env(CHILD, &db)
         .env(ENTRY, entry)
         .env_remove("EPICS_IOC_IGNORE_SERVERS")
         .env("EPICS_PVAS_SERVER_PORT", "0")
@@ -72,26 +73,22 @@ fn run(entry: &str, enable: Option<&str>, input: &[u8]) -> String {
         Some(v) => cmd.env("PVXS_QSRV_ENABLE", v),
         None => cmd.env_remove("PVXS_QSRV_ENABLE"),
     };
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn the IOC child");
+    cmd.stdin(Stdio::piped());
+    let mut child = ioc.spawn();
     // The one process this test started; it ends by this handle, never by
     // name.
-    let mut stdin = child.stdin.take().unwrap();
+    let mut stdin = child.process().stdin.take().unwrap();
     let _ = stdin.write_all(input);
     drop(stdin);
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(30));
-    while child.try_wait().unwrap().is_none() {
+    while child.process().try_wait().unwrap().is_none() {
         if Instant::now() > deadline {
-            let _ = child.kill();
+            let _ = child.process().kill();
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let out = child.wait_with_output().unwrap();
+    let out = child.wait_with_output();
     // Both streams in one, as a console shows them.
     let console = format!(
         "{}{}",

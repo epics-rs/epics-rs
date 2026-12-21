@@ -59,9 +59,10 @@ const FIELDS: [&str; 16] = [
 /// The st.cmd, in the child only.
 #[epics_macros_rs::epics_test]
 async fn child_script() {
-    let Some(script) = std::env::var_os(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let script = std::env::var_os(CHILD).unwrap();
     IocApplication::new()
         .port(0)
         .autosave_startup(Arc::new(Mutex::new(AutosaveStartupConfig::new())))
@@ -85,16 +86,9 @@ fn run(script: impl FnOnce(&std::path::Path) -> String) -> (String, String) {
     std::fs::write(d.join("x.req"), "N1\n").unwrap();
     std::fs::write(d.join("r.sav"), SAV).unwrap();
     std::fs::write(d.join("st.cmd"), script(d)).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_array_on_one_element::child_script",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, d.join("st.cmd"))
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("autosave_array_on_one_element::child_script");
+    child.command().env(CHILD, d.join("st.cmd"));
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     (
         String::from_utf8_lossy(&out.stdout).into_owned(),

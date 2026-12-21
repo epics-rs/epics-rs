@@ -11,12 +11,10 @@ use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::iocsh::registry::{ArgValue, CommandContext};
 use motor_rs::ioc::SimMotorHolder;
 
-const CHILD: &str = "SIM_MOTOR_CREATE_CHILD";
-
-/// The child's entry: runs only when the parent sets [`CHILD`].
+/// The child's entry: runs only as the child the parent starts.
 #[test]
 fn create_child() {
-    if std::env::var(CHILD).is_err() {
+    if !own_process::is_child() {
         return;
     }
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -37,16 +35,7 @@ fn create_child() {
 /// its `configuring` line (motorSimDriver.cpp:482-486, :502-503).
 #[test]
 fn creating_a_sim_motor_prints_the_config_axis_line() {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "sim_motor_create::create_child",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
+    let out = own_process::Child::new("sim_motor_create::create_child").output();
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(out.status.success(), "{stdout}");
     let lines: Vec<_> = stdout

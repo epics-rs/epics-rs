@@ -52,9 +52,10 @@ record(stringout, "E") { field(DESC, "zz") }
 /// child only.
 #[epics_macros_rs::epics_test]
 async fn child_restore() {
-    let Some(script) = std::env::var_os(RESTORE_CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let script = std::env::var_os(RESTORE_CHILD).unwrap();
     let outcome = IocApplication::new()
         .port(0)
         .autosave_startup(Arc::new(Mutex::new(AutosaveStartupConfig::new())))
@@ -127,16 +128,9 @@ fn restore_with(before_init: &str, after_init: &str, so_desc: &str) -> std::proc
         d = d.display()
     );
     std::fs::write(d.join("st.cmd"), script).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_long_string_restore::child_restore",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(RESTORE_CHILD, d.join("st.cmd"))
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("autosave_long_string_restore::child_restore");
+    child.command().env(RESTORE_CHILD, d.join("st.cmd"));
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     out
 }
@@ -244,9 +238,10 @@ const EDGE_CHILD: &str = "AUTOSAVE_LONG_STRING_EDGE_SCRIPT";
 /// Boots the script and stops, in the child only.
 #[epics_macros_rs::epics_test]
 async fn child_edge() {
-    let Some(script) = std::env::var_os(EDGE_CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let script = std::env::var_os(EDGE_CHILD).unwrap();
     IocApplication::new()
         .port(0)
         .autosave_startup(Arc::new(Mutex::new(AutosaveStartupConfig::new())))
@@ -279,16 +274,9 @@ fn boot_reach_lines(line_len: usize) -> usize {
         d = d.display()
     );
     std::fs::write(d.join("st.cmd"), script).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_long_string_restore::child_edge",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(EDGE_CHILD, d.join("st.cmd"))
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("autosave_long_string_restore::child_edge");
+    child.command().env(EDGE_CHILD, d.join("st.cmd"));
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     String::from_utf8_lossy(&out.stdout)
         .lines()

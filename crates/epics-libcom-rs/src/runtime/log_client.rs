@@ -827,7 +827,6 @@ impl LogClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::fresh_process::with_a_process_of_its_own;
     use serial_test::serial;
     use std::io::Read;
     use std::net::TcpListener;
@@ -946,52 +945,51 @@ mod tests {
     #[test]
     #[serial(ioc_log)]
     fn a_log_server_receives_the_ioc_messages_with_the_prefix_prepended() {
-        with_a_process_of_its_own(
-            "runtime::log_client::tests::a_log_server_receives_the_ioc_messages_with_the_prefix_prepended",
-            || {
-                let server = TcpListener::bind("127.0.0.1:0").expect("log server");
-                let port = server.local_addr().expect("addr").port();
-                unsafe {
-                    std::env::set_var("EPICS_IOC_LOG_INET", "127.0.0.1");
-                    std::env::set_var("EPICS_IOC_LOG_PORT", port.to_string());
-                }
-                *PREFIX.lock().expect("prefix") = None;
-                ioc_log_prefix("ioc=TEST ");
-                set_ioc_log_disable(false);
-                ioc_log_init().expect("the client must start");
+        #[cfg(not(target_os = "rtems"))]
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let server = TcpListener::bind("127.0.0.1:0").expect("log server");
+        let port = server.local_addr().expect("addr").port();
+        unsafe {
+            std::env::set_var("EPICS_IOC_LOG_INET", "127.0.0.1");
+            std::env::set_var("EPICS_IOC_LOG_PORT", port.to_string());
+        }
+        *PREFIX.lock().expect("prefix") = None;
+        ioc_log_prefix("ioc=TEST ");
+        set_ioc_log_disable(false);
+        ioc_log_init().expect("the client must start");
 
-                let mut peer = accept_within(&server, Duration::from_secs(10));
-                peer.set_read_timeout(Some(Duration::from_secs(5)))
-                    .expect("read timeout");
-                let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-                while ioc_log_client().is_none_or(|c| lock(&c.state).conn.is_none()) {
-                    assert!(std::time::Instant::now() < deadline, "never connected");
-                    std::thread::yield_now();
-                }
+        let mut peer = accept_within(&server, Duration::from_secs(10));
+        peer.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while ioc_log_client().is_none_or(|c| lock(&c.state).conn.is_none()) {
+            assert!(std::time::Instant::now() < deadline, "never connected");
+            std::thread::yield_now();
+        }
 
-                crate::runtime::log::errlog_printf("bind failed\n");
-                crate::runtime::log::errlog_flush();
+        crate::runtime::log::errlog_printf("bind failed\n");
+        crate::runtime::log::errlog_flush();
 
-                // The restart thread flushes every 5 s; push now so the test does not
-                // have to wait for it.
-                let mut buf = [0u8; 256];
-                let mut got = String::new();
-                for _ in 0..50 {
-                    ioc_log_flush();
-                    match peer.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            got.push_str(&String::from_utf8_lossy(&buf[..n]));
-                            break;
-                        }
-                        Err(_) => std::thread::sleep(Duration::from_millis(20)),
-                    }
+        // The restart thread flushes every 5 s; push now so the test does not
+        // have to wait for it.
+        let mut buf = [0u8; 256];
+        let mut got = String::new();
+        for _ in 0..50 {
+            ioc_log_flush();
+            match peer.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    got.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    break;
                 }
-                assert_eq!(
-                    got, "ioc=TEST bind failed\n",
-                    "the server must see the prefix then the message"
-                );
-            },
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        assert_eq!(
+            got, "ioc=TEST bind failed\n",
+            "the server must see the prefix then the message"
         );
     }
 
@@ -1002,44 +1000,43 @@ mod tests {
     #[test]
     #[serial(ioc_log)]
     fn a_non_utf8_byte_reaches_the_log_server_unchanged() {
-        with_a_process_of_its_own(
-            "runtime::log_client::tests::a_non_utf8_byte_reaches_the_log_server_unchanged",
-            || {
-                let server = TcpListener::bind("127.0.0.1:0").expect("log server");
-                let port = server.local_addr().expect("addr").port();
-                unsafe {
-                    std::env::set_var("EPICS_IOC_LOG_INET", "127.0.0.1");
-                    std::env::set_var("EPICS_IOC_LOG_PORT", port.to_string());
-                }
-                *PREFIX.lock().expect("prefix") = None;
-                set_ioc_log_disable(false);
-                ioc_log_init().expect("the client must start");
-                let mut peer = accept_within(&server, Duration::from_secs(10));
-                peer.set_read_timeout(Some(Duration::from_millis(100)))
-                    .expect("read timeout");
-                let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-                while ioc_log_client().is_none_or(|c| lock(&c.state).conn.is_none()) {
-                    assert!(std::time::Instant::now() < deadline, "never connected");
-                    std::thread::yield_now();
-                }
+        #[cfg(not(target_os = "rtems"))]
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let server = TcpListener::bind("127.0.0.1:0").expect("log server");
+        let port = server.local_addr().expect("addr").port();
+        unsafe {
+            std::env::set_var("EPICS_IOC_LOG_INET", "127.0.0.1");
+            std::env::set_var("EPICS_IOC_LOG_PORT", port.to_string());
+        }
+        *PREFIX.lock().expect("prefix") = None;
+        set_ioc_log_disable(false);
+        ioc_log_init().expect("the client must start");
+        let mut peer = accept_within(&server, Duration::from_secs(10));
+        peer.set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("read timeout");
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while ioc_log_client().is_none_or(|c| lock(&c.state).conn.is_none()) {
+            assert!(std::time::Instant::now() < deadline, "never connected");
+            std::thread::yield_now();
+        }
 
-                crate::runtime::log::errlog_printf_bytes(&[b"rd a\xffb\n"]);
-                crate::runtime::log::errlog_flush();
+        crate::runtime::log::errlog_printf_bytes(&[b"rd a\xffb\n"]);
+        crate::runtime::log::errlog_flush();
 
-                let mut got = Vec::new();
-                let mut buf = [0u8; 64];
-                for _ in 0..50 {
-                    ioc_log_flush();
-                    match peer.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => got.extend_from_slice(&buf[..n]),
-                        Err(_) if got.ends_with(b"\n") => break,
-                        Err(_) => {}
-                    }
-                }
-                assert_eq!(got, b"rd a\xffb\n");
-            },
-        );
+        let mut got = Vec::new();
+        let mut buf = [0u8; 64];
+        for _ in 0..50 {
+            ioc_log_flush();
+            match peer.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(_) if got.ends_with(b"\n") => break,
+                Err(_) => {}
+            }
+        }
+        assert_eq!(got, b"rd a\xffb\n");
     }
 
     /// C `logClientShow` at level 2 prints the buffer with `"%.*s"` between
@@ -1070,30 +1067,29 @@ mod tests {
     #[test]
     #[serial(ioc_log)]
     fn each_exit_run_stops_the_clients_made_before_it_and_closes_them() {
-        with_a_process_of_its_own(
-            "runtime::log_client::tests::each_exit_run_stops_the_clients_made_before_it_and_closes_them",
-            || {
-                for _ioc in 0..2 {
-                    let server = TcpListener::bind("127.0.0.1:0").expect("log server");
-                    let client = LogClient::create(server.local_addr().expect("addr"))
-                        .expect("the client must start");
-                    let mut peer = accept_within(&server, fact_budget::FACT_BUDGET);
-                    let began = Instant::now();
-                    crate::runtime::exit::call_at_exits();
-                    assert!(began.elapsed() < SHUTDOWN_TIMEOUT);
-                    let state = lock(&client.state);
-                    assert_eq!(state.lifecycle, Lifecycle::Stopped);
-                    assert!(state.conn.is_none());
-                    drop(state);
-                    peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
-                        .expect("read timeout");
-                    let mut got = Vec::new();
-                    peer.read_to_end(&mut got)
-                        .expect("the client must have closed at exit");
-                    assert!(got.is_empty());
-                }
-            },
-        );
+        #[cfg(not(target_os = "rtems"))]
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        for _ioc in 0..2 {
+            let server = TcpListener::bind("127.0.0.1:0").expect("log server");
+            let client = LogClient::create(server.local_addr().expect("addr"))
+                .expect("the client must start");
+            let mut peer = accept_within(&server, fact_budget::FACT_BUDGET);
+            let began = Instant::now();
+            crate::runtime::exit::call_at_exits();
+            assert!(began.elapsed() < SHUTDOWN_TIMEOUT);
+            let state = lock(&client.state);
+            assert_eq!(state.lifecycle, Lifecycle::Stopped);
+            assert!(state.conn.is_none());
+            drop(state);
+            peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+                .expect("read timeout");
+            let mut got = Vec::new();
+            peer.read_to_end(&mut got)
+                .expect("the client must have closed at exit");
+            assert!(got.is_empty());
+        }
     }
 
     /// iocLog's client is torn down with its IOC, so the next IOC's
@@ -1104,46 +1100,44 @@ mod tests {
     #[test]
     #[serial(ioc_log)]
     fn ioc_log_init_after_an_exit_run_logs_to_the_next_server() {
-        with_a_process_of_its_own(
-            "runtime::log_client::tests::ioc_log_init_after_an_exit_run_logs_to_the_next_server",
-            || {
-                *PREFIX.lock().expect("prefix") = None;
-                set_ioc_log_disable(false);
-                for line in ["first ioc\n", "second ioc\n"] {
-                    let server = TcpListener::bind("127.0.0.1:0").expect("log server");
-                    let port = server.local_addr().expect("addr").port();
-                    // SAFETY: the first pass runs before the subject starts a
-                    // thread. By the second the exit run has joined the first
-                    // client's restart thread, and the one thread it leaves,
-                    // errlog's worker, reads the environment (`TERM`) only
-                    // through `std::env`, whose lock orders it with this write.
-                    unsafe {
-                        std::env::set_var("EPICS_IOC_LOG_INET", "127.0.0.1");
-                        std::env::set_var("EPICS_IOC_LOG_PORT", port.to_string());
-                    }
-                    ioc_log_init().expect("the client must start");
-                    let mut peer = accept_within(&server, fact_budget::FACT_BUDGET);
-                    // The accept returns at the handshake, before the restart
-                    // thread sets the connection a flush needs.
-                    let deadline =
-                        crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-                    while ioc_log_client().is_none_or(|c| c.state.lock().unwrap().conn.is_none()) {
-                        assert!(std::time::Instant::now() < deadline, "never connected");
-                        std::thread::yield_now();
-                    }
-                    crate::runtime::log::errlog_printf(line);
-                    crate::runtime::log::errlog_flush();
-                    ioc_log_flush();
-                    crate::runtime::exit::call_at_exits();
-                    peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
-                        .expect("read timeout");
-                    let mut got = Vec::new();
-                    peer.read_to_end(&mut got)
-                        .expect("the client must have closed at exit");
-                    assert_eq!(got, line.as_bytes());
-                }
-            },
-        );
+        #[cfg(not(target_os = "rtems"))]
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        *PREFIX.lock().expect("prefix") = None;
+        set_ioc_log_disable(false);
+        for line in ["first ioc\n", "second ioc\n"] {
+            let server = TcpListener::bind("127.0.0.1:0").expect("log server");
+            let port = server.local_addr().expect("addr").port();
+            // SAFETY: the first pass runs before the subject starts a
+            // thread. By the second the exit run has joined the first
+            // client's restart thread, and the one thread it leaves,
+            // errlog's worker, reads the environment (`TERM`) only
+            // through `std::env`, whose lock orders it with this write.
+            unsafe {
+                std::env::set_var("EPICS_IOC_LOG_INET", "127.0.0.1");
+                std::env::set_var("EPICS_IOC_LOG_PORT", port.to_string());
+            }
+            ioc_log_init().expect("the client must start");
+            let mut peer = accept_within(&server, fact_budget::FACT_BUDGET);
+            // The accept returns at the handshake, before the restart
+            // thread sets the connection a flush needs.
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while ioc_log_client().is_none_or(|c| c.state.lock().unwrap().conn.is_none()) {
+                assert!(std::time::Instant::now() < deadline, "never connected");
+                std::thread::yield_now();
+            }
+            crate::runtime::log::errlog_printf(line);
+            crate::runtime::log::errlog_flush();
+            ioc_log_flush();
+            crate::runtime::exit::call_at_exits();
+            peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+                .expect("read timeout");
+            let mut got = Vec::new();
+            peer.read_to_end(&mut got)
+                .expect("the client must have closed at exit");
+            assert_eq!(got, line.as_bytes());
+        }
     }
 
     /// C keeps a prefix only when it has characters (`logClient.c:568-575`),
@@ -1159,27 +1153,22 @@ mod tests {
         *PREFIX.lock().expect("prefix") = None;
     }
 
-    /// A child of the test binary that runs `test` alone, which ends it as
-    /// the test chooses: `std::process::exit` is an IOC whose `main`
-    /// returns, running the process's `atexit` handlers and no `epicsExit`
-    /// list. `None` in that child; in the parent, the child with its stdio
-    /// piped.
+    /// A child of the test binary that runs the calling test alone, which
+    /// ends it as the test chooses: `std::process::exit` is an IOC whose
+    /// `main` returns, running the process's `atexit` handlers and no
+    /// `epicsExit` list. `None` in that child; in the parent, the child with
+    /// its stdio piped.
     #[cfg(all(unix, not(target_os = "rtems")))]
-    fn exiting_child(test: &str, env: &[(&str, String)]) -> Option<std::process::Child> {
-        const ROLE: &str = "EPICS_RS_LOG_CLIENT_EXIT_CHILD";
-        if std::env::var(ROLE).as_deref() == Ok(test) {
+    fn exiting_child(env: &[(&str, String)]) -> Option<own_process::Running> {
+        if own_process::is_child() {
             return None;
         }
-        let mut cmd = std::process::Command::new(std::env::current_exe().expect("test binary"));
-        cmd.args(["--exact", test, "--nocapture"])
-            .env(ROLE, test)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+        let mut child = own_process::Child::of_this_test();
+        let cmd = child.command().stdin(std::process::Stdio::piped());
         for (key, value) in env {
             cmd.env(key, value);
         }
-        Some(cmd.spawn().expect("child"))
+        Some(child.spawn())
     }
 
     /// The kernel's smallest buffer for `opt` on `fd`.
@@ -1268,8 +1257,7 @@ mod tests {
     #[serial(ioc_log)]
     fn a_failed_send_during_the_destroy_closes_on_the_restart_thread() {
         use std::os::fd::AsRawFd as _;
-        const TEST: &str = "runtime::log_client::tests::a_failed_send_during_the_destroy_closes_on_the_restart_thread";
-        let Some(child) = exiting_child(TEST, &[]) else {
+        let Some(child) = exiting_child(&[]) else {
             let (client, _peer) = stalled_client();
             let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
             let fd = lock(&client.state)
@@ -1356,9 +1344,7 @@ mod tests {
     #[test]
     #[serial(ioc_log)]
     fn show_answers_while_a_send_waits_on_its_flush() {
-        const TEST: &str =
-            "runtime::log_client::tests::show_answers_while_a_send_waits_on_its_flush";
-        let Some(child) = exiting_child(TEST, &[]) else {
+        let Some(child) = exiting_child(&[]) else {
             *PREFIX.lock().expect("prefix") = None;
             ioc_log_prefix("pre ");
             let (client, _peer) = stalled_client();
@@ -1398,8 +1384,7 @@ mod tests {
     #[test]
     #[serial(ioc_log)]
     fn ioc_log_init_adds_its_listener_while_a_listener_takes_the_client() {
-        const TEST: &str = "runtime::log_client::tests::ioc_log_init_adds_its_listener_while_a_listener_takes_the_client";
-        let Some(child) = exiting_child(TEST, &[]) else {
+        let Some(child) = exiting_child(&[]) else {
             let server = TcpListener::bind("127.0.0.1:0").expect("log server");
             let port = server.local_addr().expect("addr").port();
             // SAFETY: the child sets its environment before any thread reads it.
@@ -1443,9 +1428,7 @@ mod tests {
     #[test]
     #[serial(ioc_log)]
     fn an_exit_run_racing_ioc_log_init_removes_its_listener() {
-        const TEST: &str =
-            "runtime::log_client::tests::an_exit_run_racing_ioc_log_init_removes_its_listener";
-        let Some(child) = exiting_child(TEST, &[]) else {
+        let Some(child) = exiting_child(&[]) else {
             let server = TcpListener::bind("127.0.0.1:0").expect("log server");
             let port = server.local_addr().expect("addr").port();
             // SAFETY: the child sets its environment before any thread reads it.
@@ -1499,7 +1482,7 @@ mod tests {
         let stdout = String::from_utf8_lossy(&out.stdout);
         let counts = stdout
             .lines()
-            .find_map(|line| line.strip_prefix("LISTENERS "))
+            .find_map(|line| printed(line).strip_prefix("LISTENERS "))
             .unwrap_or_else(|| panic!("{out:?}"));
         let (before, after) = counts.split_once(' ').expect("two counts");
         assert_eq!(after, before, "the destroyed client's listener stayed");
@@ -1527,8 +1510,7 @@ mod tests {
     #[test]
     #[serial(ioc_log)]
     fn an_exit_run_on_the_errlog_worker_tears_down_without_waiting_on_itself() {
-        const TEST: &str = "runtime::log_client::tests::an_exit_run_on_the_errlog_worker_tears_down_without_waiting_on_itself";
-        let Some(child) = exiting_child(TEST, &[]) else {
+        let Some(child) = exiting_child(&[]) else {
             let _peer = ioc_log_to_a_server();
             crate::runtime::log::errlog_add_listener(|m| {
                 if m.contains("tear down") {
@@ -1559,25 +1541,38 @@ mod tests {
     }
 
     #[cfg(all(unix, not(target_os = "rtems")))]
-    fn go(child: &mut std::process::Child) {
+    fn go(child: &mut own_process::Running) {
         use std::io::Write as _;
-        let stdin = child.stdin.as_mut().expect("child stdin");
+        let stdin = child.process().stdin.as_mut().expect("child stdin");
         stdin.write_all(b"go\n").expect("go");
         stdin.flush().expect("go");
+    }
+
+    /// A line of the child's stdout without the `test <name> ... ` libtest
+    /// prints ahead of the test's first line.
+    #[cfg(all(unix, not(target_os = "rtems")))]
+    fn printed(line: &str) -> &str {
+        line.strip_prefix("test ")
+            .and_then(|rest| rest.split_once(" ... "))
+            .map_or(line, |(_, printed)| printed)
     }
 
     /// The child's exit, or a failure once [`fact_budget::FACT_BUDGET`]
     /// passes without one, after which the child is killed.
     #[cfg(all(unix, not(target_os = "rtems")))]
-    fn exit_of(child: std::process::Child) -> std::process::Output {
-        let pid = child.id();
+    fn exit_of(mut child: own_process::Running) -> std::process::Output {
+        use std::sync::mpsc::RecvTimeoutError;
+        let pid = child.process().id();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let waiter = std::thread::spawn(move || {
             let _ = tx.send(child.wait_with_output());
         });
         match rx.recv_timeout(fact_budget::FACT_BUDGET) {
-            Ok(out) => out.expect("child output"),
-            Err(_) => {
+            Ok(out) => out,
+            Err(RecvTimeoutError::Disconnected) => {
+                std::panic::resume_unwind(waiter.join().expect_err("the waiter sent nothing"))
+            }
+            Err(RecvTimeoutError::Timeout) => {
                 // SAFETY: a signal to the child this test spawned.
                 unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
                 panic!(
@@ -1595,11 +1590,10 @@ mod tests {
     #[test]
     #[serial(ioc_log)]
     fn a_closed_stderr_neither_poisons_the_client_nor_aborts_the_exit() {
-        const TEST: &str = "runtime::log_client::tests::a_closed_stderr_neither_poisons_the_client_nor_aborts_the_exit";
         const SERVER: &str = "EPICS_RS_LOG_CLIENT_TEST_SERVER";
         let server = TcpListener::bind("127.0.0.1:0").expect("log server");
         let addr = server.local_addr().expect("addr");
-        let Some(mut child) = exiting_child(TEST, &[(SERVER, addr.to_string())]) else {
+        let Some(mut child) = exiting_child(&[(SERVER, addr.to_string())]) else {
             let addr = std::env::var(SERVER)
                 .expect("server")
                 .parse()
@@ -1614,7 +1608,7 @@ mod tests {
             client.send(b"last put\n");
             crate::runtime::exit::exit(0);
         };
-        drop(child.stderr.take());
+        drop(child.process().stderr.take());
         go(&mut child);
         let mut peer = accept_within(&server, fact_budget::FACT_BUDGET);
         peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
@@ -1633,9 +1627,7 @@ mod tests {
     #[serial(ioc_log)]
     fn a_refused_prefix_on_a_closed_stdout_does_not_panic() {
         use std::io::BufRead as _;
-        const TEST: &str =
-            "runtime::log_client::tests::a_refused_prefix_on_a_closed_stdout_does_not_panic";
-        let Some(mut child) = exiting_child(TEST, &[]) else {
+        let Some(mut child) = exiting_child(&[]) else {
             println!("READY");
             wait_for_go();
             ioc_log_prefix("fac=SR ");
@@ -1643,9 +1635,9 @@ mod tests {
             // SAFETY: ends the child before its harness writes again.
             unsafe { libc::_exit(0) };
         };
-        let mut stdout = std::io::BufReader::new(child.stdout.take().expect("stdout"));
+        let mut stdout = std::io::BufReader::new(child.process().stdout.take().expect("stdout"));
         let mut line = String::new();
-        while line.trim_end() != "READY" {
+        while printed(line.trim_end()) != "READY" {
             line.clear();
             let n = stdout.read_line(&mut line).expect("child stdout");
             assert!(n > 0, "the child ended before it was ready");
@@ -1663,63 +1655,60 @@ mod tests {
     #[test]
     #[serial(ioc_log)]
     fn a_connection_carries_cs_socket_options() {
-        with_a_process_of_its_own(
-            "runtime::log_client::tests::a_connection_carries_cs_socket_options",
-            || {
-                use std::os::fd::AsRawFd as _;
-                /// `getsockopt` into a `T` the option fills whole.
-                fn get<T>(fd: i32, level: libc::c_int, opt: libc::c_int, mut value: T) -> T {
-                    let mut len = std::mem::size_of::<T>() as libc::socklen_t;
-                    // SAFETY: `value` is a `T` of the size passed in `len`.
-                    let rc = unsafe {
-                        libc::getsockopt(fd, level, opt, (&mut value as *mut T).cast(), &mut len)
-                    };
-                    assert_eq!(rc, 0, "getsockopt");
-                    value
-                }
-                let server = TcpListener::bind("127.0.0.1:0").expect("log server");
-                let client = LogClient::create(server.local_addr().expect("addr"))
-                    .expect("the client must start");
-                let _peer = accept_within(&server, fact_budget::FACT_BUDGET);
-                let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-                let fd = loop {
-                    if let Some(conn) = client.state.lock().unwrap().conn.as_ref() {
-                        break conn.sock.as_raw_fd();
-                    }
-                    assert!(std::time::Instant::now() < deadline, "never connected");
-                    std::thread::yield_now();
-                };
-                let keepalive = get(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 0 as libc::c_int);
-                let nodelay = get(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 0 as libc::c_int);
-                let linger = get(
-                    fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_LINGER,
-                    libc::linger {
-                        l_onoff: 0,
-                        l_linger: 0,
-                    },
-                );
-                let mut byte = 0u8;
-                // SAFETY: one byte into `byte`; a shut read side answers at once.
-                let read =
-                    unsafe { libc::recv(fd, (&mut byte as *mut u8).cast(), 1, libc::MSG_DONTWAIT) };
-                assert_eq!(
-                    (keepalive, nodelay, linger.l_onoff, linger.l_linger, read),
-                    (1, 0, 1, 300, 0)
-                );
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        use std::os::fd::AsRawFd as _;
+        /// `getsockopt` into a `T` the option fills whole.
+        fn get<T>(fd: i32, level: libc::c_int, opt: libc::c_int, mut value: T) -> T {
+            let mut len = std::mem::size_of::<T>() as libc::socklen_t;
+            // SAFETY: `value` is a `T` of the size passed in `len`.
+            let rc = unsafe {
+                libc::getsockopt(fd, level, opt, (&mut value as *mut T).cast(), &mut len)
+            };
+            assert_eq!(rc, 0, "getsockopt");
+            value
+        }
+        let server = TcpListener::bind("127.0.0.1:0").expect("log server");
+        let client =
+            LogClient::create(server.local_addr().expect("addr")).expect("the client must start");
+        let _peer = accept_within(&server, fact_budget::FACT_BUDGET);
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let fd = loop {
+            if let Some(conn) = client.state.lock().unwrap().conn.as_ref() {
+                break conn.sock.as_raw_fd();
+            }
+            assert!(std::time::Instant::now() < deadline, "never connected");
+            std::thread::yield_now();
+        };
+        let keepalive = get(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 0 as libc::c_int);
+        let nodelay = get(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 0 as libc::c_int);
+        let linger = get(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            libc::linger {
+                l_onoff: 0,
+                l_linger: 0,
             },
+        );
+        let mut byte = 0u8;
+        // SAFETY: one byte into `byte`; a shut read side answers at once.
+        let read = unsafe { libc::recv(fd, (&mut byte as *mut u8).cast(), 1, libc::MSG_DONTWAIT) };
+        assert_eq!(
+            (keepalive, nodelay, linger.l_onoff, linger.l_linger, read),
+            (1, 0, 1, 300, 0)
         );
     }
 
     /// A child's exit after its `EXITING` line: how long it took, and its
     /// stderr.
     #[cfg(all(unix, not(target_os = "rtems")))]
-    fn timed_exit(mut child: std::process::Child) -> (Duration, String) {
+    fn timed_exit(mut child: own_process::Running) -> (Duration, String) {
         use std::io::BufRead as _;
-        let mut stdout = std::io::BufReader::new(child.stdout.take().expect("stdout"));
+        let mut stdout = std::io::BufReader::new(child.process().stdout.take().expect("stdout"));
         let mut line = String::new();
-        while line.trim_end() != "EXITING" {
+        while printed(line.trim_end()) != "EXITING" {
             line.clear();
             assert!(
                 stdout.read_line(&mut line).expect("child stdout") > 0,
@@ -1743,7 +1732,6 @@ mod tests {
     #[serial(ioc_log)]
     fn a_connect_under_way_does_not_hold_the_exit() {
         use crate::runtime::socket::{TcpConnectError, tcp_connect_nonblocking};
-        const TEST: &str = "runtime::log_client::tests::a_connect_under_way_does_not_hold_the_exit";
         const PORT: u16 = 7004;
         // A host with no route to TEST-NET fails the connect at once.
         let remote = SocketAddr::from(([192, 0, 2, 1], PORT));
@@ -1756,7 +1744,7 @@ mod tests {
             eprintln!("skipped: no connect to {remote} can be under way: {e}");
             return;
         }
-        let Some(child) = exiting_child(TEST, &[]) else {
+        let Some(child) = exiting_child(&[]) else {
             // SAFETY: this child runs this test alone.
             unsafe {
                 std::env::set_var("EPICS_IOC_LOG_INET", "192.0.2.1");
@@ -1800,13 +1788,11 @@ mod tests {
     #[test]
     #[serial(ioc_log)]
     fn a_refused_connect_is_reported_once_per_errno() {
-        const TEST: &str =
-            "runtime::log_client::tests::a_refused_connect_is_reported_once_per_errno";
         const SERVER: &str = "EPICS_RS_LOG_CLIENT_TEST_SERVER";
         // Privileged port 1: no test can bind it, where a freed ephemeral
         // port can be taken by a concurrent test's listener.
         let refusing = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
-        let Some(child) = exiting_child(TEST, &[(SERVER, refusing.to_string())]) else {
+        let Some(child) = exiting_child(&[(SERVER, refusing.to_string())]) else {
             let addr = std::env::var(SERVER)
                 .expect("server")
                 .parse()
@@ -1846,11 +1832,10 @@ mod tests {
     #[serial(ioc_log)]
     fn a_lost_connection_is_reported_in_cs_words() {
         use std::os::fd::AsRawFd as _;
-        const TEST: &str = "runtime::log_client::tests::a_lost_connection_is_reported_in_cs_words";
         const SERVER: &str = "EPICS_RS_LOG_CLIENT_TEST_SERVER";
         let server = TcpListener::bind("127.0.0.1:0").expect("log server");
         let addr = server.local_addr().expect("addr");
-        let Some(mut child) = exiting_child(TEST, &[(SERVER, addr.to_string())]) else {
+        let Some(mut child) = exiting_child(&[(SERVER, addr.to_string())]) else {
             let addr = std::env::var(SERVER)
                 .expect("server")
                 .parse()
@@ -1909,38 +1894,36 @@ mod tests {
             0,
             "must not run as root: root bypasses RLIMIT_NPROC"
         );
-        with_a_process_of_its_own(
-            "runtime::log_client::tests::an_init_whose_thread_cannot_start_keeps_no_client",
-            || {
-                let server = TcpListener::bind("127.0.0.1:0").expect("log server");
-                let port = server.local_addr().expect("addr").port();
-                unsafe {
-                    std::env::set_var("EPICS_IOC_LOG_INET", "127.0.0.1");
-                    std::env::set_var("EPICS_IOC_LOG_PORT", port.to_string());
-                }
-                set_ioc_log_disable(false);
-                let mut was = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                // SAFETY: plain libc calls on a local struct.
-                assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut was) }, 0);
-                let refuse = libc::rlimit {
-                    rlim_cur: 1,
-                    rlim_max: was.rlim_max,
-                };
-                assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &refuse) }, 0);
-                assert_eq!(ioc_log_init(), Err(IocLogError::NoRestartThread));
-                assert_eq!(
-                    ioc_log_init(),
-                    Err(IocLogError::NoRestartThread),
-                    "a retry must try again, not find a client with no thread"
-                );
-                assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &was) }, 0);
-                assert_eq!(ioc_log_init(), Ok(()));
-                let _peer = accept_within(&server, fact_budget::FACT_BUDGET);
-            },
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let server = TcpListener::bind("127.0.0.1:0").expect("log server");
+        let port = server.local_addr().expect("addr").port();
+        unsafe {
+            std::env::set_var("EPICS_IOC_LOG_INET", "127.0.0.1");
+            std::env::set_var("EPICS_IOC_LOG_PORT", port.to_string());
+        }
+        set_ioc_log_disable(false);
+        let mut was = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: plain libc calls on a local struct.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut was) }, 0);
+        let refuse = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: was.rlim_max,
+        };
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &refuse) }, 0);
+        assert_eq!(ioc_log_init(), Err(IocLogError::NoRestartThread));
+        assert_eq!(
+            ioc_log_init(),
+            Err(IocLogError::NoRestartThread),
+            "a retry must try again, not find a client with no thread"
         );
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &was) }, 0);
+        assert_eq!(ioc_log_init(), Ok(()));
+        let _peer = accept_within(&server, fact_budget::FACT_BUDGET);
     }
 
     /// C keeps what the kernel has yet to deliver (`logClient.c:260-270`):
@@ -1952,99 +1935,97 @@ mod tests {
     #[test]
     #[serial(ioc_log)]
     fn a_reset_with_lines_in_the_kernel_queue_sends_them_on_the_next_connection() {
-        with_a_process_of_its_own(
-            "runtime::log_client::tests::a_reset_with_lines_in_the_kernel_queue_sends_them_on_the_next_connection",
-            || {
-                use std::os::fd::AsRawFd as _;
-                fn set(fd: i32, opt: libc::c_int, value: &[u8]) {
-                    // SAFETY: a valid socket and an option of `value`'s size.
-                    let rc = unsafe {
-                        libc::setsockopt(
-                            fd,
-                            libc::SOL_SOCKET,
-                            opt,
-                            value.as_ptr().cast(),
-                            value.len() as libc::socklen_t,
-                        )
-                    };
-                    assert_eq!(rc, 0, "setsockopt");
-                }
-                *PREFIX.lock().expect("prefix") = None;
-                let server = TcpListener::bind("127.0.0.1:0").expect("log server");
-                set(server.as_raw_fd(), libc::SO_RCVBUF, &1i32.to_ne_bytes());
-                let client = LogClient::create(server.local_addr().expect("addr"))
-                    .expect("the client must start");
-                let first = accept_within(&server, fact_budget::FACT_BUDGET);
-                let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-                while client.state.lock().unwrap().conn.is_none() {
-                    assert!(std::time::Instant::now() < deadline, "never connected");
-                    std::thread::yield_now();
-                }
-                let mut taken: libc::c_int = 0;
-                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-                // SAFETY: SO_RCVBUF writes one int, its size in `len`.
-                let rc = unsafe {
-                    libc::getsockopt(
-                        first.as_raw_fd(),
-                        libc::SOL_SOCKET,
-                        libc::SO_RCVBUF,
-                        (&mut taken as *mut libc::c_int).cast(),
-                        &mut len,
-                    )
-                };
-                assert_eq!(rc, 0, "getsockopt");
-                let taken = taken as usize;
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        use std::os::fd::AsRawFd as _;
+        fn set(fd: i32, opt: libc::c_int, value: &[u8]) {
+            // SAFETY: a valid socket and an option of `value`'s size.
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    opt,
+                    value.as_ptr().cast(),
+                    value.len() as libc::socklen_t,
+                )
+            };
+            assert_eq!(rc, 0, "setsockopt");
+        }
+        *PREFIX.lock().expect("prefix") = None;
+        let server = TcpListener::bind("127.0.0.1:0").expect("log server");
+        set(server.as_raw_fd(), libc::SO_RCVBUF, &1i32.to_ne_bytes());
+        let client =
+            LogClient::create(server.local_addr().expect("addr")).expect("the client must start");
+        let first = accept_within(&server, fact_budget::FACT_BUDGET);
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while client.state.lock().unwrap().conn.is_none() {
+            assert!(std::time::Instant::now() < deadline, "never connected");
+            std::thread::yield_now();
+        }
+        let mut taken: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: SO_RCVBUF writes one int, its size in `len`.
+        let rc = unsafe {
+            libc::getsockopt(
+                first.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&mut taken as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockopt");
+        let taken = taken as usize;
 
-                let line = |i: usize| format!("put {i:04} {}\n", "x".repeat(1014)).into_bytes();
-                let mut stream = Vec::new();
-                for i in 0..6 {
-                    client.send(&line(i));
-                    stream.extend_from_slice(&line(i));
-                }
-                client.flush();
-                assert!(
-                    stream.len() > taken + line(0).len(),
-                    "a line must be left in the client's kernel queue"
-                );
+        let line = |i: usize| format!("put {i:04} {}\n", "x".repeat(1014)).into_bytes();
+        let mut stream = Vec::new();
+        for i in 0..6 {
+            client.send(&line(i));
+            stream.extend_from_slice(&line(i));
+        }
+        client.flush();
+        assert!(
+            stream.len() > taken + line(0).len(),
+            "a line must be left in the client's kernel queue"
+        );
 
-                let linger = libc::linger {
-                    l_onoff: 1,
-                    l_linger: 0,
-                };
-                // SAFETY: `linger` as the bytes of its own type.
-                let linger = unsafe {
-                    std::slice::from_raw_parts(
-                        (&linger as *const libc::linger).cast::<u8>(),
-                        std::mem::size_of::<libc::linger>(),
-                    )
-                };
-                set(first.as_raw_fd(), libc::SO_LINGER, linger);
-                drop(first);
-                client.send(b"after\n");
-                client.flush();
-                stream.extend_from_slice(b"after\n");
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: `linger` as the bytes of its own type.
+        let linger = unsafe {
+            std::slice::from_raw_parts(
+                (&linger as *const libc::linger).cast::<u8>(),
+                std::mem::size_of::<libc::linger>(),
+            )
+        };
+        set(first.as_raw_fd(), libc::SO_LINGER, linger);
+        drop(first);
+        client.send(b"after\n");
+        client.flush();
+        stream.extend_from_slice(b"after\n");
 
-                let mut second = accept_within(&server, fact_budget::FACT_BUDGET);
-                second
-                    .set_read_timeout(Some(fact_budget::FACT_BUDGET))
-                    .expect("read timeout");
-                let mut got = Vec::new();
-                let mut buf = [0u8; 4096];
-                while !got.ends_with(b"after\n") {
-                    let n = second.read(&mut buf).expect("the lines after the reset");
-                    assert!(n > 0, "the client closed before its last line");
-                    got.extend_from_slice(&buf[..n]);
-                }
-                assert!(
-                    stream.ends_with(&got),
-                    "the second connection resumes the stream"
-                );
-                let lost = stream.len() - got.len();
-                assert!(
-                    lost <= taken,
-                    "{lost} bytes lost, more than the {taken} the server's kernel could hold"
-                );
-            },
+        let mut second = accept_within(&server, fact_budget::FACT_BUDGET);
+        second
+            .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("read timeout");
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !got.ends_with(b"after\n") {
+            let n = second.read(&mut buf).expect("the lines after the reset");
+            assert!(n > 0, "the client closed before its last line");
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert!(
+            stream.ends_with(&got),
+            "the second connection resumes the stream"
+        );
+        let lost = stream.len() - got.len();
+        assert!(
+            lost <= taken,
+            "{lost} bytes lost, more than the {taken} the server's kernel could hold"
         );
     }
 
@@ -2055,42 +2036,41 @@ mod tests {
     #[test]
     #[serial(ioc_log)]
     fn disabling_forwarding_silences_a_client_that_is_already_connected() {
-        with_a_process_of_its_own(
-            "runtime::log_client::tests::disabling_forwarding_silences_a_client_that_is_already_connected",
-            || {
-                let server = TcpListener::bind("127.0.0.1:0").expect("log server");
-                let port = server.local_addr().expect("addr").port();
-                unsafe {
-                    std::env::set_var("EPICS_IOC_LOG_INET", "127.0.0.1");
-                    std::env::set_var("EPICS_IOC_LOG_PORT", port.to_string());
-                }
-                *PREFIX.lock().expect("prefix") = None;
-                set_ioc_log_disable(false);
-                ioc_log_init().expect("the client must start");
-                let mut peer = accept_within(&server, Duration::from_secs(10));
-                peer.set_read_timeout(Some(Duration::from_millis(300)))
-                    .expect("read timeout");
-                let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-                while ioc_log_client().is_none_or(|c| lock(&c.state).conn.is_none()) {
-                    assert!(std::time::Instant::now() < deadline, "never connected");
-                    std::thread::yield_now();
-                }
+        #[cfg(not(target_os = "rtems"))]
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let server = TcpListener::bind("127.0.0.1:0").expect("log server");
+        let port = server.local_addr().expect("addr").port();
+        unsafe {
+            std::env::set_var("EPICS_IOC_LOG_INET", "127.0.0.1");
+            std::env::set_var("EPICS_IOC_LOG_PORT", port.to_string());
+        }
+        *PREFIX.lock().expect("prefix") = None;
+        set_ioc_log_disable(false);
+        ioc_log_init().expect("the client must start");
+        let mut peer = accept_within(&server, Duration::from_secs(10));
+        peer.set_read_timeout(Some(Duration::from_millis(300)))
+            .expect("read timeout");
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while ioc_log_client().is_none_or(|c| lock(&c.state).conn.is_none()) {
+            assert!(std::time::Instant::now() < deadline, "never connected");
+            std::thread::yield_now();
+        }
 
-                set_ioc_log_disable(true);
-                crate::runtime::log::errlog_printf("suppressed\n");
-                crate::runtime::log::errlog_flush();
-                ioc_log_flush();
+        set_ioc_log_disable(true);
+        crate::runtime::log::errlog_printf("suppressed\n");
+        crate::runtime::log::errlog_flush();
+        ioc_log_flush();
 
-                let mut buf = [0u8; 64];
-                let n = peer.read(&mut buf).unwrap_or(0);
-                assert_eq!(
-                    n,
-                    0,
-                    "nothing may reach the server while iocLogDisable is set: {:?}",
-                    String::from_utf8_lossy(&buf[..n])
-                );
-                set_ioc_log_disable(false);
-            },
+        let mut buf = [0u8; 64];
+        let n = peer.read(&mut buf).unwrap_or(0);
+        assert_eq!(
+            n,
+            0,
+            "nothing may reach the server while iocLogDisable is set: {:?}",
+            String::from_utf8_lossy(&buf[..n])
         );
+        set_ioc_log_disable(false);
     }
 }

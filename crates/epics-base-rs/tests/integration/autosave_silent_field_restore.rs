@@ -15,9 +15,12 @@ const CHILD: &str = "AUTOSAVE_SILENT_FIELD_RESTORE_DIR";
 /// Boot from `$CHILD/st.cmd`, then print each field's value as `F=value`.
 #[epics_macros_rs::epics_test]
 async fn child_ioc() {
-    let Some(dir) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let dir = std::env::var_os(CHILD)
+        .map(std::path::PathBuf::from)
+        .unwrap();
     IocApplication::new()
         .port(0)
         .autosave_startup(Arc::new(Mutex::new(AutosaveStartupConfig::new())))
@@ -68,16 +71,9 @@ fn boot(pass: u8) -> (Vec<String>, Vec<String>) {
         ),
     )
     .unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_silent_field_restore::child_ioc",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, d)
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("autosave_silent_field_restore::child_ioc");
+    child.command().env(CHILD, d);
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let text = |bytes: &[u8]| -> Vec<String> {
         String::from_utf8_lossy(bytes)

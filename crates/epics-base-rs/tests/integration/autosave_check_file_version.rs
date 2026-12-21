@@ -14,9 +14,10 @@ const CHILD: &str = "AUTOSAVE_CHECK_FILE_VERSION_SCRIPT";
 /// The boot restore, then `A`'s value printed, in the child only.
 #[epics_macros_rs::epics_test]
 async fn child_boot() {
-    let Some(script) = std::env::var_os(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let script = std::env::var_os(CHILD).unwrap();
     IocApplication::new()
         .port(0)
         .autosave_startup(Arc::new(Mutex::new(AutosaveStartupConfig::new())))
@@ -48,16 +49,9 @@ fn boot(contents: &[u8]) -> (Vec<String>, f64, bool) {
         d = d.display()
     );
     std::fs::write(d.join("st.cmd"), script).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_check_file_version::child_boot",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, d.join("st.cmd"))
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("autosave_check_file_version::child_boot");
+    child.command().env(CHILD, d.join("st.cmd"));
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     // The script's own spelling, which C extends with `/`.
     let sav = format!("{}/sav", d.display());

@@ -13,9 +13,12 @@ const CHILD: &str = "AUTOSAVE_CREATE_TRACES_DIR";
 
 #[epics_macros_rs::epics_test]
 async fn child_ioc() {
-    let Some(dir) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let dir = std::env::var_os(CHILD)
+        .map(std::path::PathBuf::from)
+        .unwrap();
     let outcome = IocApplication::new()
         .port(0)
         .autosave_startup(Arc::new(Mutex::new(AutosaveStartupConfig::new())))
@@ -64,16 +67,9 @@ fn a_create_traces_the_save_file_then_its_macrostring() {
         d = d.display()
     );
     std::fs::write(d.join("st.cmd"), script).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_create_traces::child_ioc",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, d)
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("autosave_create_traces::child_ioc");
+    child.command().env(CHILD, d);
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -141,16 +137,9 @@ fn a_macrostring_with_no_definition_traces_a_null_first_pair() {
         d = d.display()
     );
     std::fs::write(d.join("st.cmd"), script).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_create_traces::child_ioc",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, d)
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("autosave_create_traces::child_ioc");
+    child.command().env(CHILD, d);
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<String> = stdout

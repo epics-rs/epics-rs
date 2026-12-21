@@ -23,16 +23,10 @@ use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_app::{IocApplication, RunOutcome};
 use epics_base_rs::server::records::ao::AoRecord;
 
-const CHILD: &str = "AUTOSAVE_CONNECT_LIST_CHILD";
-
 /// Run the `child_*` test `name` in a fresh process and return its stdout's
 /// autosave lines, which an in-process listener cannot hear.
 fn console_of(name: &str) -> Vec<String> {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
+    let out = own_process::Child::new(name).output();
     assert!(out.status.success(), "{name}: {out:?}");
     let prefix = format!("test {name} ... ");
     String::from_utf8_lossy(&out.stdout)
@@ -91,28 +85,28 @@ async fn first_pass_of(loading: bool, pvs: &[&str]) {
 
 #[epics_macros_rs::epics_test]
 async fn child_some_members_missing() {
-    if std::env::var_os(CHILD).is_some() {
+    if own_process::is_child() {
         first_pass(&["TEMP", "GONE1", "GONE2"]).await;
     }
 }
 
 #[epics_macros_rs::epics_test]
 async fn child_every_member_present() {
-    if std::env::var_os(CHILD).is_some() {
+    if own_process::is_child() {
         first_pass(&["TEMP"]).await;
     }
 }
 
 #[epics_macros_rs::epics_test]
 async fn child_a_member_listed_twice() {
-    if std::env::var_os(CHILD).is_some() {
+    if own_process::is_child() {
         first_pass(&["TEMP", "TEMP"]).await;
     }
 }
 
 #[epics_macros_rs::epics_test]
 async fn child_made_before_ioc_init() {
-    if std::env::var_os(CHILD).is_some() {
+    if own_process::is_child() {
         first_pass_of(true, &["TEMP", "GONE1"]).await;
     }
 }
@@ -231,7 +225,7 @@ async fn a_list_made_before_ioc_init_counts_every_member_unconnected() {
 /// through the CA reconnect a minute later (:958-963), in the child only.
 #[epics_macros_rs::epics_test]
 async fn child_reconnect() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         return;
     }
     let settings = Arc::new(SrSettings::default());
@@ -292,7 +286,7 @@ fn a_pre_ioc_init_list_reconnects_after_its_first_pass() {
 /// An IOC whose st.cmd makes the set before `iocInit`, in the child only.
 #[epics_macros_rs::epics_test]
 async fn child_ioc() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();

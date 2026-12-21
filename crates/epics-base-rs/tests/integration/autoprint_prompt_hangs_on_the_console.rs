@@ -5,7 +5,7 @@
 //! (`oracleStdIoc`, the same script): `f` holds only `dbpf`'s line.
 
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use epics_base_rs::server::ioc_app::IocApplication;
@@ -14,9 +14,10 @@ const CHILD: &str = "AUTOPRINT_PROMPT_HANGS_ON_THE_CONSOLE_SCRIPT";
 
 #[epics_macros_rs::epics_test]
 async fn child_script() {
-    let Some(script) = std::env::var_os(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let script = std::env::var_os(CHILD).unwrap();
     // The stdin shell after the script, as C's softIoc runs one.
     IocApplication::new()
         .port(0)
@@ -54,20 +55,15 @@ fn the_autoprint_prompt_hangs_on_the_console() {
         ),
     )
     .unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autoprint_prompt_hangs_on_the_console::child_script",
-            "--nocapture",
-            "--test-threads=1",
-        ])
+    let mut child = own_process::Child::new("autoprint_prompt_hangs_on_the_console::child_script");
+    child
+        .command()
         .env(CHILD, format!("{d}/st.cmd"))
         .env("IOCSH_PS1", PROMPT)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdout = child.stdout.take().unwrap();
+        .stderr(Stdio::inherit());
+    let mut child = child.spawn();
+    let mut stdout = child.process().stdout.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = [0; 4096];
@@ -93,11 +89,11 @@ fn the_autoprint_prompt_hangs_on_the_console() {
         text.find("NAME: B ")
             .is_some_and(|at| text[at..].contains("\n-> "))
     });
-    let mut stdin = child.stdin.take().unwrap();
+    let mut stdin = child.process().stdin.take().unwrap();
     stdin.write_all(b"echo MARK\n").unwrap();
     drop(stdin);
     let console = read_until(&|text| text.contains("MARK\n"));
-    assert!(child.wait().unwrap().success(), "{console}");
+    assert!(child.wait_with_output().status.success(), "{console}");
     assert_eq!(
         std::fs::read_to_string(format!("{d}/f.txt")).unwrap(),
         "DBF_UCHAR:          1 = 0x1   \n"

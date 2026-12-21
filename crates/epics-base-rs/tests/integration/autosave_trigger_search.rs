@@ -16,13 +16,12 @@ use epics_base_rs::server::autosave::save_set::{SaveSetConfig, SaveStrategy};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::records::ao::AoRecord;
 
-const CHILD: &str = "AUTOSAVE_TRIGGER_SEARCH_CHILD";
 const TIMEOUT: &str = "save_restore:enable_list: timeout on search of NOPE";
 
 /// A list triggered by `NOPE`, which no record answers, in the child only.
 #[epics_macros_rs::epics_test]
 async fn child_task() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -61,20 +60,14 @@ async fn child_task() {
 /// The child's connect and timeout lines, each with when the parent read
 /// it, up to its `n`th timeout.
 fn console_until(n: usize) -> Vec<(Duration, String)> {
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_trigger_search::child_task",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, "1")
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = own_process::Child::new("autosave_trigger_search::child_task");
+    // Nothing reads a piped stderr until the kill, so a full pipe would stall
+    // the child's stdout.
+    child.command().stderr(std::process::Stdio::inherit());
+    let mut child = child.spawn();
     let start = Instant::now();
     let mut out = Vec::new();
-    for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines() {
+    for line in std::io::BufReader::new(child.process().stdout.take().unwrap()).lines() {
         let line = line.unwrap();
         if line.contains("PV's connected") || line.contains(TIMEOUT) {
             out.push((start.elapsed(), line));
@@ -83,8 +76,8 @@ fn console_until(n: usize) -> Vec<(Duration, String)> {
             break;
         }
     }
-    child.kill().unwrap();
-    child.wait().unwrap();
+    child.process().kill().unwrap();
+    child.wait_with_output();
     out
 }
 

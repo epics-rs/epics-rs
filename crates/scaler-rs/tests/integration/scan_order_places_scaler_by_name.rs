@@ -31,8 +31,6 @@ static ASYN_SCALER: DevSup = DevSup {
 // scaler-rs --all-features`, 123 passed): ScanOwner runs the scan thread, and
 // the reactor the test sleeps on comes from `#[tokio::test]` itself.
 
-const CHILD: &str = "SCALER_SCAN_ORDER_CHILD";
-
 const DB: &str = r#"
 record(sel, "X1") { field(SCAN, "1 second") field(TPRO, "1") }
 record(scaler, "X2") {
@@ -44,23 +42,21 @@ record(ai, "X3") { field(SCAN, "1 second") field(TPRO, "1") }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_runtime_registered_type_scans_between_two_declared_ones() {
-    if std::env::var_os(CHILD).is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "scan_order_places_scaler_by_name::a_runtime_registered_type_scans_between_two_declared_ones",
-                "--exact",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
+    if !own_process::is_child() {
+        let test = "scan_order_places_scaler_by_name::a_runtime_registered_type_scans_between_two_declared_ones";
+        let out = own_process::Child::new(test).output();
         assert!(
             out.status.success(),
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
         let out = String::from_utf8(out.stdout).unwrap();
-        let trace: Vec<&str> = out.lines().filter(|l| l.contains(": dbProcess")).collect();
+        let head = format!("test {test} ... ");
+        let trace: Vec<&str> = out
+            .lines()
+            .map(|l| l.trim_start_matches(&head))
+            .filter(|l| l.contains(": dbProcess"))
+            .collect();
         assert_eq!(
             trace,
             [

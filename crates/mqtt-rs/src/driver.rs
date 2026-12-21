@@ -1144,7 +1144,8 @@ mod tests {
             "driver::tests::a_drop_with_no_session_up_does_not_wait_for_the_disconnect";
         const SESSION_UP: &str = "MQTT_RS_DROP_SESSION_UP";
         const LINE: &str = "did not get its DISCONNECT out";
-        if let Ok(up) = std::env::var(SESSION_UP) {
+        if own_process::is_child() {
+            let up = std::env::var(SESSION_UP).expect(SESSION_UP);
             let (tx, _rx) = mpsc::unbounded_channel();
             let connected = Arc::new(AtomicBool::new(up == "1"));
             let mut driver =
@@ -1154,15 +1155,13 @@ mod tests {
             return;
         }
         let stderr_of_child = |up: &str| {
-            let mut child =
-                std::process::Command::new(std::env::current_exe().expect("the test binary"))
-                    .args(["--exact", TEST, "--nocapture"])
-                    .env(SESSION_UP, up)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::piped())
-                    .spawn()
-                    .expect("re-exec the test binary");
-            let mut pipe = child.stderr.take().expect("the child's stderr");
+            let mut child = own_process::Child::new(TEST);
+            child
+                .command()
+                .env(SESSION_UP, up)
+                .stdout(std::process::Stdio::null());
+            let mut child = child.spawn();
+            let mut pipe = child.process().stderr.take().expect("the child's stderr");
             let reader = std::thread::spawn(move || {
                 let mut text = String::new();
                 std::io::Read::read_to_string(&mut pipe, &mut text).expect("read stderr");
@@ -1172,21 +1171,22 @@ mod tests {
                 epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
             let mut status = None;
             while std::time::Instant::now() < deadline {
-                status = child.try_wait().expect("try_wait");
+                status = child.process().try_wait().expect("try_wait");
                 if status.is_some() {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             let Some(status) = status else {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = child.process().kill();
+                let _ = child.process().wait();
                 panic!(
                     "the child still runs {:?} after it started",
                     fact_budget::FACT_BUDGET
                 );
             };
             let stderr = reader.join().expect("the stderr reader");
+            child.wait_with_output();
             assert!(status.success(), "the child failed: {status}\n{stderr}");
             stderr
         };

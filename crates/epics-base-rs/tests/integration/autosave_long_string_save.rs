@@ -53,9 +53,10 @@ fn c_body() -> String {
 /// The script, then a wait for its save, in the child only.
 #[epics_macros_rs::epics_test]
 async fn child_save() {
-    let Some(script) = std::env::var_os(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let script = std::env::var_os(CHILD).unwrap();
     let script = std::path::PathBuf::from(script);
     let sav = script.with_file_name("sav").join("s.sav");
     let outcome = IocApplication::new()
@@ -98,16 +99,9 @@ fn a_long_string_member_is_written_as_its_string() {
         long = long_value()
     );
     std::fs::write(d.join("st.cmd"), script).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_long_string_save::child_save",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, d.join("st.cmd"))
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("autosave_long_string_save::child_save");
+    child.command().env(CHILD, d.join("st.cmd"));
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let text = std::fs::read_to_string(d.join("sav/s.sav")).unwrap();
     let body = text.split_once('\n').unwrap().1;

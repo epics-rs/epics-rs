@@ -1199,11 +1199,9 @@ mod tests {
             let started = dir.path().join("started");
             std::fs::write(&daemon, format!("#!/bin/sh\n: > '{}'\n", started.display())).unwrap();
             std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&link)
-                .args(["--exact", TEST, "--nocapture"])
-                .env(ROLE, dir.path())
-                .output()
-                .unwrap();
+            let mut child = own_process::Child::at(&link, TEST);
+            child.command().env(ROLE, dir.path());
+            let out = child.output();
             assert!(
                 out.status.success(),
                 "{}{}",

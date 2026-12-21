@@ -1041,13 +1041,11 @@ fn help_matches_c() {
 #[test]
 fn set_logfile() {
     const DIR: &str = "STREAM_RS_SET_LOGFILE_DIR";
-    let Ok(dir) = std::env::var(DIR) else {
+    if !own_process::is_child() {
         let dir = tempfile::tempdir().unwrap();
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["epics::set_logfile", "--exact", "--nocapture"])
-            .env(DIR, dir.path())
-            .output()
-            .unwrap();
+        let mut child = own_process::Child::new("epics::set_logfile");
+        child.command().env(DIR, dir.path());
+        let out = child.output();
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{err}");
         // the CRT's ENOENT text on Windows, not the Win32 sentence
@@ -1058,7 +1056,8 @@ fn set_logfile() {
         );
         assert!(err.lines().any(|line| line == want), "{err}");
         return;
-    };
+    }
+    let dir = std::env::var(DIR).expect(DIR);
     epics_base_rs::runtime::task::test_block_on(async {
         let db = Arc::new(PvDatabase::new());
         let dir = PathBuf::from(dir);

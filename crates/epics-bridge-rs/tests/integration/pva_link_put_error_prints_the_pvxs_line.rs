@@ -22,7 +22,7 @@ use named_port::HeldPort;
 
 const IOC_CHILD: &str = "pva_link_put_error_prints_the_pvxs_line::ioc_child";
 
-/// The child half; a no-op unless the parent set [`CHILD`].
+/// The child half; a no-op but in the child.
 #[test]
 fn ioc_child() {
     common::ioc_child();
@@ -98,7 +98,7 @@ fn a_refused_pva_link_put_prints_the_pvxs_line() {
             .map(str::to_string)
             .collect()
     };
-    let mut sh = Shell::new(&mut ioc, dir.path(), "local");
+    let mut sh = Shell::new(ioc.process(), dir.path(), "local");
 
     sh.capture_until("dbjlr O 0", "conn=T");
     sh.line("dbpf O 5");
@@ -107,12 +107,12 @@ fn a_refused_pva_link_put_prints_the_pvxs_line() {
     sh.wait_until(|| put_lines().len() >= 2);
 
     sh.capture_until("dbjlr WR 0", "conn=T");
-    stop(&remote);
+    stop(remote.process());
     sh.line("dbpf WR 5");
     sh.line("dbpf WRT 6");
     sh.capture_until("dbjlr WR 0", "conn=T Put");
-    remote.kill().unwrap();
-    let _ = remote.wait();
+    remote.process().kill().unwrap();
+    let _ = remote.process().wait();
     // The disconnect ends the put, pvxs's `op_put.reset()`
     // (`ioc/pvalink_channel.cpp:369`): no report shows one without the other.
     let text = sh.capture_when("dbjlr WR 0", |text| text.contains("conn=F"));
@@ -125,7 +125,7 @@ fn a_refused_pva_link_put_prints_the_pvxs_line() {
     std::thread::sleep(Duration::from_millis(500));
     sh.line("exit");
     drop(sh);
-    let _ = ioc.wait();
+    ioc.wait_with_output();
     let seen = put_lines();
 
     assert_eq!(
@@ -206,7 +206,7 @@ fn a_refused_pva_link_put_reaches_the_log_server_and_not_a_silenced_console() {
         &port,
         &server.tcp_addr().to_string(),
     );
-    let mut sh = Shell::new(&mut ioc, dir.path(), "local");
+    let mut sh = Shell::new(ioc.process(), dir.path(), "local");
     sh.line("epicsEnvSet EPICS_IOC_LOG_INET 127.0.0.1");
     sh.line(&format!(
         "epicsEnvSet EPICS_IOC_LOG_PORT {}",
@@ -226,7 +226,7 @@ fn a_refused_pva_link_put_reaches_the_log_server_and_not_a_silenced_console() {
     logged.retain(|line| line.contains("link put"));
     sh.line("exit");
     drop(sh);
-    let _ = ioc.wait();
+    ioc.wait_with_output();
     let console = std::fs::read_to_string(dir.path().join("local.err")).unwrap();
 
     assert_eq!(

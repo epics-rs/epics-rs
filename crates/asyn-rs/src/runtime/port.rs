@@ -540,21 +540,7 @@ mod tests {
     #[test]
     fn a_port_thread_runs_at_its_configured_priority() {
         use epics_libcom_rs::runtime::task::{C_RT_PRIORITY_ENV, thread_report};
-        const CHILD: &str = "ASYN_RS_PRIO_KEPT_CHILD";
-        const TEST: &str = "runtime::port::tests::a_port_thread_runs_at_its_configured_priority";
-        if std::env::var_os(CHILD).is_none() {
-            let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
-                .args(["--exact", TEST, "--nocapture"])
-                .env(CHILD, "1")
-                .env(C_RT_PRIORITY_ENV, "NO")
-                .output()
-                .expect("re-exec the test binary");
-            assert!(
-                out.status.success(),
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+        if own_process::rerun_with_env(&[(C_RT_PRIORITY_ENV, "NO")]) {
             return;
         }
         for (name, can_block, priority, osipri) in [
@@ -593,9 +579,8 @@ mod tests {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn a_refused_port_thread_fails_registration() {
-        const CHILD: &str = "ASYN_RS_PRIO_200_CHILD";
         const TEST: &str = "runtime::port::tests::a_refused_port_thread_fails_registration";
-        if std::env::var_os(CHILD).is_some() {
+        if own_process::is_child() {
             let config = RuntimeConfig {
                 priority: 200,
                 ..RuntimeConfig::default()
@@ -615,15 +600,15 @@ mod tests {
             println!("THREAD={listed}");
             return;
         }
-        let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
-            .args(["--exact", TEST, "--nocapture"])
-            .env(CHILD, "1")
+        let mut child = own_process::Child::new(TEST);
+        child
+            .command()
             .env(epics_libcom_rs::runtime::task::RT_PRIORITY_ENV, "YES")
             // The alias counts only while C's switch is unset.
-            .env_remove(epics_libcom_rs::runtime::task::C_RT_PRIORITY_ENV)
-            .output()
-            .expect("re-exec the test binary");
-        let stdout = String::from_utf8_lossy(&out.stdout);
+            .env_remove(epics_libcom_rs::runtime::task::C_RT_PRIORITY_ENV);
+        let out = child.output();
+        let stdout =
+            String::from_utf8_lossy(&out.stdout).replacen(&format!("test {TEST} ... "), "", 1);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{stdout}{stderr}");
         assert!(
@@ -641,20 +626,16 @@ mod tests {
     /// `asynPortDriver` line before it throws (asynPortDriver.cpp:4036-4040).
     #[test]
     fn port_runtime_unavailable_prints_the_constructor_line_before_it_aborts() {
-        const CHILD: &str = "ASYN_RS_UNAVAILABLE_CHILD";
         const TEST: &str = "runtime::port::tests::port_runtime_unavailable_prints_the_constructor_line_before_it_aborts";
-        if std::env::var_os(CHILD).is_some() {
+        if own_process::is_child() {
             port_runtime_unavailable(
                 "unavail_port",
                 &AsynError::PortNotFound("unavail_port".into()),
             );
         }
-        let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
-            .args(["--exact", TEST, "--nocapture"])
-            .env(CHILD, "1")
-            .output()
-            .expect("re-exec the test binary");
-        let stdout = String::from_utf8_lossy(&out.stdout);
+        let out = own_process::Child::new(TEST).output();
+        let stdout =
+            String::from_utf8_lossy(&out.stdout).replacen(&format!("test {TEST} ... "), "", 1);
         assert!(!out.status.success(), "the child must abort");
         assert!(
             stdout
@@ -1110,13 +1091,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_port_whose_thread_cannot_be_created_is_not_registered() {
-        const CHILD: &str = "EPICS_RS_PORT_THREAD_EAGAIN_CHILD";
         const TEST: &str =
             "runtime::port::tests::a_port_whose_thread_cannot_be_created_is_not_registered";
         const PORT: &str = "eagain_port";
         const DONE: &str = "no-port-was-registered";
 
-        if std::env::var_os(CHILD).is_some() {
+        if own_process::is_child() {
             // Refuse every further thread this process asks for.
             let mut limit = libc::rlimit {
                 rlim_cur: 0,
@@ -1162,13 +1142,9 @@ mod tests {
              so thread creation cannot be made to fail"
         );
 
-        let out =
-            std::process::Command::new(std::env::current_exe().expect("the test binary path"))
-                .args(["--exact", TEST, "--nocapture"])
-                .env(CHILD, "1")
-                .output()
-                .expect("re-exec the test binary");
-        let stdout = String::from_utf8_lossy(&out.stdout);
+        let out = own_process::Child::new(TEST).output();
+        let stdout =
+            String::from_utf8_lossy(&out.stdout).replacen(&format!("test {TEST} ... "), "", 1);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             out.status.success() && stdout.contains(DONE),

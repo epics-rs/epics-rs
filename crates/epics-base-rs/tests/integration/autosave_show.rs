@@ -42,17 +42,16 @@ fn run_child(dir: &Path, line: &str, save_dir: Option<&str>) -> Vec<String> {
 
 fn run_child_nfs(dir: &Path, line: &str, save_dir: Option<&str>, nfs: bool) -> Vec<String> {
     let name = "autosave_show::child_show";
-    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-    cmd.args(["--exact", name, "--nocapture", "--test-threads=1"])
-        .env(CHILD, dir)
-        .env(LINE, line);
+    let mut child = own_process::Child::new(name);
+    let cmd = child.command();
+    cmd.env(CHILD, dir).env(LINE, line);
     if nfs {
         cmd.env(NFS, "1");
     }
     if let Some(save_dir) = save_dir {
         cmd.env(SAVE_DIR, save_dir);
     }
-    let out = cmd.output().unwrap();
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let prefix = format!("test {name} ... ");
     let dir = dir.display().to_string();
@@ -75,9 +74,10 @@ fn run_child_nfs(dir: &Path, line: &str, save_dir: Option<&str>, nfs: bool) -> V
 /// with macro string "P=x", saving to `$CHILD/$SAVE_DIR/s.sav`.
 #[test]
 fn child_show() {
-    let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let dir = std::env::var_os(CHILD).map(PathBuf::from).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let db = Arc::new(PvDatabase::new());
     let holder = Arc::new(Mutex::new(AutosaveStartupConfig::new()));
@@ -396,17 +396,12 @@ fn save_restore_set_nfs_host_as_linux_c() {
 #[test]
 fn save_restore_set_nfs_host_needs_its_registrar() {
     let dir = tempfile::tempdir().unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_show::child_show",
-            "--nocapture",
-            "--test-threads=1",
-        ])
+    let mut child = own_process::Child::new("autosave_show::child_show");
+    child
+        .command()
         .env(CHILD, dir.path())
-        .env(LINE, "save_restoreSet_NFSHost(\"h\", \"a\", \"/mnt\")")
-        .output()
-        .unwrap();
+        .env(LINE, "save_restoreSet_NFSHost(\"h\", \"a\", \"/mnt\")");
+    let out = child.output();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("Command 'save_restoreSet_NFSHost' not registered."),
@@ -428,17 +423,9 @@ fn path_commands_join_as_c() {
          set_requestfile_path(\"/{long}\", \"{long}\");set_savefile_path(\"{d}\", \"/b\");\
          set_savefile_path();set_savefile_path(\"\", \"{d}/x\");save_restoreShow(0)"
     );
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_show::child_show",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, dir.path())
-        .env(LINE, &line)
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("autosave_show::child_show");
+    child.command().env(CHILD, dir.path()).env(LINE, &line);
+    let out = child.output();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("../save_restore.c:set_requestfile_path 'path'+'pathsub' is too long"),

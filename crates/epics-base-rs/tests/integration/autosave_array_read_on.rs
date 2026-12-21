@@ -48,9 +48,10 @@ const V_SAV: &str =
 /// The st.cmd, in the child only.
 #[epics_macros_rs::epics_test]
 async fn child_script() {
-    let Some(script) = std::env::var_os(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let script = std::env::var_os(CHILD).unwrap();
     IocApplication::new()
         .port(0)
         .autosave_startup(Arc::new(Mutex::new(AutosaveStartupConfig::new())))
@@ -121,16 +122,9 @@ fn console(boot: &str) -> (Vec<String>, Vec<String>) {
     std::fs::write(d.join("u.sav"), format!("{HEADER}{U_SAV}")).unwrap();
     std::fs::write(d.join("v.sav"), format!("{HEADER}{V_SAV}")).unwrap();
     std::fs::write(d.join("st.cmd"), script(d, boot)).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_array_read_on::child_script",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, d.join("st.cmd"))
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("autosave_array_read_on::child_script");
+    child.command().env(CHILD, d.join("st.cmd"));
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout)
         .lines()

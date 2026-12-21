@@ -3414,10 +3414,9 @@ mod tests {
     /// empty name among them, prints C's line and the shell goes on.
     #[test]
     fn eos_config_on_an_unknown_port_prints_c_connect_device_line() {
-        const CHILD: &str = "ASYN_RS_EOS_CONFIG_UNKNOWN_CHILD";
         const TEST: &str =
             "iocsh::tests::eos_config_on_an_unknown_port_prints_c_connect_device_line";
-        if std::env::var_os(CHILD).is_some() {
+        if own_process::is_child() {
             let cmds = build_asyn_commands(Arc::new(PortManager::new()));
             let cmd = cmds
                 .iter()
@@ -3429,7 +3428,7 @@ mod tests {
             println!("---end");
             return;
         }
-        let (stdout, _) = run_child(TEST, CHILD);
+        let (stdout, _) = run_child(TEST);
         let begin = stdout.find("---begin\n").expect("marker") + "---begin\n".len();
         let end = stdout.find("---end").expect("marker");
         assert_eq!(
@@ -4829,28 +4828,18 @@ mod tests {
     ///
     /// libtest's capture rewrites `print!` to an in-process buffer before the
     /// bytes reach fd 1, on any thread, unless the process was started with
-    /// `--nocapture`; so this re-execs the test binary as a child selecting just
-    /// this test with `--nocapture` forced, and reads the child's real stdout.
+    /// `--nocapture`; so this test runs again as a child, and reads the
+    /// child's real stdout.
     #[cfg(unix)]
     #[test]
     fn asyn_report_writes_to_stdout() {
-        const CHILD_ENV: &str = "ASYN_REPORT_WRITES_TO_STDOUT_CHILD";
-        if std::env::var_os(CHILD_ENV).is_some() {
+        if own_process::is_child() {
             let mgr = fresh_mgr_with_port("stdout_rep");
             report_ports(&mgr, 0, Some("stdout_rep"));
             return;
         }
 
-        let exe = std::env::current_exe().unwrap();
-        let output = std::process::Command::new(exe)
-            .args([
-                "iocsh::tests::asyn_report_writes_to_stdout",
-                "--exact",
-                "--nocapture",
-            ])
-            .env(CHILD_ENV, "1")
-            .output()
-            .unwrap();
+        let output = own_process::Child::new("iocsh::tests::asyn_report_writes_to_stdout").output();
         let captured = String::from_utf8_lossy(&output.stdout);
         assert!(
             captured.contains("stdout_rep multiDevice:No") && captured.contains("Port: stdout_rep"),
@@ -5509,15 +5498,11 @@ mod tests {
         );
     }
 
-    /// Re-run this test binary on `test` with `CHILD` set and return its
-    /// stdout and stderr: a Configure command prints on the process stdout,
-    /// which a test cannot redirect in-process.
-    fn run_child(test: &str, child_env: &str) -> (String, String) {
-        let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
-            .args(["--exact", test, "--nocapture"])
-            .env(child_env, "1")
-            .output()
-            .expect("re-exec the test binary");
+    /// Runs `test` as a child and returns its stdout and stderr: a Configure
+    /// command prints on the process stdout, which a test cannot redirect
+    /// in-process.
+    fn run_child(test: &str) -> (String, String) {
+        let out = own_process::Child::new(test).output();
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         assert!(out.status.success(), "{stdout}{stderr}");
@@ -5534,9 +5519,8 @@ mod tests {
     /// (drvAsynIPPort.c:1017-1133, drvAsynFTDIPort.cpp:522-526).
     #[test]
     fn a_configure_that_succeeds_prints_only_what_c_prints() {
-        const CHILD: &str = "ASYN_RS_CONFIGURE_QUIET_CHILD";
         const TEST: &str = "iocsh::tests::a_configure_that_succeeds_prints_only_what_c_prints";
-        if std::env::var_os(CHILD).is_some() {
+        if own_process::is_child() {
             println!("---begin");
             call_configure(
                 &drv_asyn_ip_port_configure_command(PortServices::new()),
@@ -5579,7 +5563,7 @@ mod tests {
             println!("---end");
             return;
         }
-        let (stdout, _) = run_child(TEST, CHILD);
+        let (stdout, _) = run_child(TEST);
         let a = stdout.find("---begin\n").expect("begin") + "---begin\n".len();
         let b = stdout.find("---end").expect("end");
         assert_eq!(
@@ -5599,9 +5583,8 @@ mod tests {
     /// drvAsynIPServerPort.c:651), and publishes nothing.
     #[test]
     fn ip_and_ip_server_configure_print_c_register_refusal() {
-        const CHILD: &str = "ASYN_RS_IP_REFUSAL_CHILD";
         const TEST: &str = "iocsh::tests::ip_and_ip_server_configure_print_c_register_refusal";
-        if std::env::var_os(CHILD).is_some() {
+        if own_process::is_child() {
             let ip = drv_asyn_ip_port_configure_command(PortServices::new());
             let srv = drv_asyn_ip_server_port_configure_command(PortServices::new());
             let ip_args = |name: &str| {
@@ -5628,7 +5611,7 @@ mod tests {
             call_configure(&srv, &srv_args("refuse_srv"));
             return;
         }
-        let (stdout, stderr) = run_child(TEST, CHILD);
+        let (stdout, stderr) = run_child(TEST);
         let sec = |from: &str, to: Option<&str>| -> String {
             let a = stdout.find(from).expect(from) + from.len();
             let b = to.map_or(stdout.len(), |t| a + stdout[a..].find(t).expect(t));
@@ -5667,9 +5650,8 @@ mod tests {
     /// server listens while its port stays disconnected.
     #[test]
     fn ip_server_configure_binds_before_it_registers() {
-        const CHILD: &str = "ASYN_RS_IP_SERVER_BIND_CHILD";
         const TEST: &str = "iocsh::tests::ip_server_configure_binds_before_it_registers";
-        if std::env::var_os(CHILD).is_some() {
+        if own_process::is_child() {
             let srv = drv_asyn_ip_server_port_configure_command(PortServices::new());
             let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let busy_info = format!("127.0.0.1:{}", busy.local_addr().unwrap().port());
@@ -5727,7 +5709,7 @@ mod tests {
             println!("---end");
             return;
         }
-        let (stdout, stderr) = run_child(TEST, CHILD);
+        let (stdout, stderr) = run_child(TEST);
         let a = stdout.find("---busy\n").expect("busy") + "---busy\n".len();
         let b = stdout.find("---published").expect("published");
         let busy: Vec<&str> = stdout[a..b].lines().collect();
@@ -5754,9 +5736,8 @@ mod tests {
     #[cfg(asyn_serial_backend)]
     #[test]
     fn serial_configure_prints_c_register_refusal() {
-        const CHILD: &str = "ASYN_RS_SERIAL_REFUSAL_CHILD";
         const TEST: &str = "iocsh::tests::serial_configure_prints_c_register_refusal";
-        if std::env::var_os(CHILD).is_some() {
+        if own_process::is_child() {
             let cmd = drv_asyn_serial_port_configure_command(PortServices::new());
             let args = [
                 ArgValue::String("refuse_serial".into()),
@@ -5767,7 +5748,7 @@ mod tests {
             call_configure(&cmd, &args);
             return;
         }
-        let (stdout, _) = run_child(TEST, CHILD);
+        let (stdout, _) = run_child(TEST);
         let second = &stdout[stdout.find("---second").expect("marker")..];
         assert!(
             second
@@ -5782,9 +5763,8 @@ mod tests {
     #[cfg(asyn_serial_backend)]
     #[test]
     fn serial_configure_prints_c_missing_argument_lines() {
-        const CHILD: &str = "ASYN_RS_SERIAL_MISSING_CHILD";
         const TEST: &str = "iocsh::tests::serial_configure_prints_c_missing_argument_lines";
-        if std::env::var_os(CHILD).is_some() {
+        if own_process::is_child() {
             let cmd = drv_asyn_serial_port_configure_command(PortServices::new());
             println!("---begin");
             call_configure(&cmd, &[ArgValue::Missing, ArgValue::Missing]);
@@ -5796,7 +5776,7 @@ mod tests {
             println!("---end");
             return;
         }
-        let (stdout, _) = run_child(TEST, CHILD);
+        let (stdout, _) = run_child(TEST);
         let begin = stdout.find("---begin\n").expect("marker") + "---begin\n".len();
         let end = stdout.find("---end").expect("marker");
         assert_eq!(
@@ -6025,9 +6005,8 @@ mod tests {
     /// drvAsynFTDIPort.cpp:591.
     #[test]
     fn ftdi_configure_prints_c_register_refusal() {
-        const CHILD: &str = "ASYN_RS_FTDI_CONFIGURE_PRINTS_C_REGISTER_REFUSAL_CHILD";
         const TEST: &str = "iocsh::tests::ftdi_configure_prints_c_register_refusal";
-        if std::env::var_os(CHILD).is_some() {
+        if own_process::is_child() {
             let cmd = drv_asyn_ftdi_port_configure_command(PortServices::new());
             let args = [
                 ArgValue::String("refuse_ftdi".into()),
@@ -6043,7 +6022,7 @@ mod tests {
             call_configure(&cmd, &args);
             return;
         }
-        let (stdout, _) = run_child(TEST, CHILD);
+        let (stdout, _) = run_child(TEST);
         let second = &stdout[stdout.find("---second").expect("marker")..];
         assert!(
             second
@@ -6061,9 +6040,8 @@ mod tests {
     /// drvPrologixGPIB.c:600.
     #[test]
     fn prologix_configure_prints_c_register_refusal() {
-        const CHILD: &str = "ASYN_RS_PROLOGIX_CONFIGURE_PRINTS_C_REGISTER_REFUSAL_CHILD";
         const TEST: &str = "iocsh::tests::prologix_configure_prints_c_register_refusal";
-        if std::env::var_os(CHILD).is_some() {
+        if own_process::is_child() {
             let cmd = drv_asyn_prologix_port_configure_command(PortServices::new());
             let args = [
                 ArgValue::String("refuse_prologix".into()),
@@ -6076,7 +6054,7 @@ mod tests {
             call_configure(&cmd, &args);
             return;
         }
-        let (stdout, _) = run_child(TEST, CHILD);
+        let (stdout, _) = run_child(TEST);
         let at = stdout.find("---second").expect("marker");
         assert!(!stdout[..at].contains("registerPort failed"), "{stdout}");
         let lines: Vec<&str> = stdout[at..].lines().collect();
@@ -6091,9 +6069,8 @@ mod tests {
     /// drvVxi11.c:1764.
     #[test]
     fn vxi11_configure_prints_c_register_refusal() {
-        const CHILD: &str = "ASYN_RS_VXI11_CONFIGURE_PRINTS_C_REGISTER_REFUSAL_CHILD";
         const TEST: &str = "iocsh::tests::vxi11_configure_prints_c_register_refusal";
-        if std::env::var_os(CHILD).is_some() {
+        if own_process::is_child() {
             let cmd = vxi11_configure_command(PortServices::new());
             let args = [
                 ArgValue::String("refuse_vxi11".into()),
@@ -6109,7 +6086,7 @@ mod tests {
             call_configure(&cmd, &args);
             return;
         }
-        let (stdout, _) = run_child(TEST, CHILD);
+        let (stdout, _) = run_child(TEST);
         let at = stdout.find("---second").expect("marker");
         assert!(!stdout[..at].contains("registerPort failed"), "{stdout}");
         let lines: Vec<&str> = stdout[at..].lines().collect();
@@ -6124,9 +6101,8 @@ mod tests {
     /// drvAsynUSBTMC.c:1278.
     #[test]
     fn usbtmc_configure_prints_c_register_refusal() {
-        const CHILD: &str = "ASYN_RS_USBTMC_CONFIGURE_PRINTS_C_REGISTER_REFUSAL_CHILD";
         const TEST: &str = "iocsh::tests::usbtmc_configure_prints_c_register_refusal";
-        if std::env::var_os(CHILD).is_some() {
+        if own_process::is_child() {
             let cmd = usbtmc_configure_command(PortServices::new());
             let args = [
                 ArgValue::String("refuse_usbtmc".into()),
@@ -6141,7 +6117,7 @@ mod tests {
             call_configure(&cmd, &args);
             return;
         }
-        let (stdout, _) = run_child(TEST, CHILD);
+        let (stdout, _) = run_child(TEST);
         let at = stdout.find("---second").expect("marker");
         assert!(!stdout[..at].contains("registerPort failed"), "{stdout}");
         assert!(

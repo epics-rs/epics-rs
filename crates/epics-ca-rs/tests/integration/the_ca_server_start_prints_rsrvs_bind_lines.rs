@@ -17,9 +17,10 @@ const CHILD: &str = "CA_BIND_LINES_CHILD";
 /// owns, asking for a TCP port that is free, and report the one it got.
 #[tokio::test]
 async fn child_builds_the_server() {
-    let Ok(requested) = std::env::var(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let requested = std::env::var(CHILD).expect(CHILD);
     let server = CaServer::builder()
         .port(0)
         .tcp_port(requested.parse().unwrap())
@@ -34,17 +35,15 @@ fn skip_restart_and_missing_broadcast_lines_are_rsrvs() {
     // Held until the child is done, so its OS-picked restart never repeats it.
     let held = named_port::HeldPort::tcp();
     let requested = held.port;
-    let out = own_process::command(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "the_ca_server_start_prints_rsrvs_bind_lines::child_builds_the_server",
-            "--nocapture",
-        ])
+    let mut child = own_process::Child::new(
+        "the_ca_server_start_prints_rsrvs_bind_lines::child_builds_the_server",
+    );
+    child
+        .command()
         .env(CHILD, requested.to_string())
         .env("EPICS_CAS_INTF_ADDR_LIST", "192.0.2.1 127.0.0.2")
-        .env_remove("TERM")
-        .output()
-        .expect("run the child");
+        .env_remove("TERM");
+    let out = child.output();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "child failed:\n{stdout}\n{stderr}");

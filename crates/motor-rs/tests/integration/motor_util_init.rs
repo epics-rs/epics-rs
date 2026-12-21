@@ -18,23 +18,9 @@ use motor_rs::builder::{AxisSetup, MotorBuilder};
 use motor_rs::devices::{device_support_factory, devices, register_axis, register_controller_port};
 use motor_rs::trace::TraceUser;
 
-const CHILD: &str = "MOTOR_UTIL_INIT_CHILD";
-
 #[test]
 fn refusals_stay_on_the_console() {
-    if std::env::var(CHILD).is_ok() {
-        return;
-    }
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "motor_util_init::init_child",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
+    let out = own_process::Child::new("motor_util_init::init_child").output();
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(
         out.status.success(),
@@ -57,10 +43,10 @@ fn refusals_stay_on_the_console() {
     );
 }
 
-/// The child's entry: runs only when the parent sets [`CHILD`].
+/// The child's entry: runs only as the child the parent starts.
 #[epics_base_rs::epics_test]
 async fn init_child() {
-    if std::env::var(CHILD).is_err() {
+    if !own_process::is_child() {
         return;
     }
     register_controller_port(&open_owner(), "MUI", 1, ()).unwrap();

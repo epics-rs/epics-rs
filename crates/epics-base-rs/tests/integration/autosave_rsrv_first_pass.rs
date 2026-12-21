@@ -62,9 +62,12 @@ fn wait_not_connected(holder: Arc<Mutex<AutosaveStartupConfig>>) -> CommandDef {
 
 #[epics_macros_rs::epics_test]
 async fn child_ioc() {
-    let Some(dir) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let dir = std::env::var_os(CHILD)
+        .map(std::path::PathBuf::from)
+        .unwrap();
     let holder = Arc::new(Mutex::new(AutosaveStartupConfig::new()));
     IocApplication::new()
         .port(0)
@@ -110,16 +113,9 @@ fn run(d: &Path, body: &str) -> String {
         d = d.display()
     );
     std::fs::write(d.join("st.cmd"), script).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_rsrv_first_pass::child_ioc",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, d)
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("autosave_rsrv_first_pass::child_ioc");
+    child.command().env(CHILD, d);
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     String::from_utf8_lossy(&out.stdout).into_owned()
 }

@@ -5780,13 +5780,12 @@ mod tests {
     ];
 
     /// In the child, spawn at 200, 200 and 101 and print what each got, then
-    /// `None`; in the parent, re-run `test` as that child with
+    /// `None`; in the parent, re-run the calling test as that child with
     /// [`RT_PRIORITY_ENV`] `rt`, and return its stdout and C's lines from its
     /// stderr.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    fn above_99_run(test: &str, rt: &str) -> Option<(String, Vec<String>)> {
-        const CHILD: &str = "EPICS_RS_PRIORITY_200_CHILD";
-        if std::env::var_os(CHILD).is_some() {
+    fn above_99_run(rt: &str) -> Option<(String, Vec<String>)> {
+        if own_process::is_child() {
             let fifo = matches!(permitted_fifo_range(), RtRange::Available { .. });
             println!("FIFO={fifo}");
             for priority in [200, 200, 101] {
@@ -5822,14 +5821,12 @@ mod tests {
             }
             return None;
         }
-        let out =
-            std::process::Command::new(std::env::current_exe().expect("the test binary path"))
-                .args(["--exact", test, "--nocapture"])
-                .env(CHILD, "1")
-                .env_remove(C_RT_PRIORITY_ENV)
-                .env(RT_PRIORITY_ENV, rt)
-                .output()
-                .expect("re-exec the test binary");
+        let mut child = own_process::Child::of_this_test();
+        child
+            .command()
+            .env_remove(C_RT_PRIORITY_ENV)
+            .env(RT_PRIORITY_ENV, rt);
+        let out = child.output();
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -5853,10 +5850,7 @@ mod tests {
             ABOVE_99_LINES[0]
         );
         assert_eq!(einval_status_line("pthread_create"), ABOVE_99_LINES[1]);
-        let Some((stdout, printed)) = above_99_run(
-            "runtime::task::tests::an_above_99_priority_is_kept_without_rt",
-            "NO",
-        ) else {
+        let Some((stdout, printed)) = above_99_run("NO") else {
             return;
         };
         let said = |l: &str| stdout.lines().filter(|o| *o == l).count();
@@ -5880,10 +5874,7 @@ mod tests {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn an_above_99_priority_is_refused_by_the_fifo_scheduler() {
-        let Some((stdout, printed)) = above_99_run(
-            "runtime::task::tests::an_above_99_priority_is_refused_by_the_fifo_scheduler",
-            "YES",
-        ) else {
+        let Some((stdout, printed)) = above_99_run("YES") else {
             return;
         };
         let said = |l: &str| stdout.lines().filter(|o| *o == l).count();
@@ -6015,14 +6006,13 @@ mod tests {
     #[test]
     fn a_refused_stack_size_prints_c_s_line() {
         const CHILD: &str = "EPICS_RS_STACK_REFUSED_CHILD";
-        const TEST: &str = "runtime::task::tests::a_refused_stack_size_prints_c_s_line";
 
         // glibc's `strerror(EINVAL)`.
         let line = "pthread_attr_setstacksize error Invalid argument";
         assert_eq!(einval_status_line("pthread_attr_setstacksize"), line);
 
-        if let Some(bytes) = std::env::var_os(CHILD) {
-            let bytes: usize = bytes.to_str().unwrap().parse().unwrap();
+        if own_process::is_child() {
+            let bytes: usize = std::env::var(CHILD).unwrap().parse().unwrap();
             MandatoryThread::new("stack-refused", ThreadPriority::Low, StackSizeClass::Small)
                 .try_spawn_sized(StackSpec::Bytes(bytes), || {})
                 .expect("sized thread spawned")
@@ -6036,12 +6026,9 @@ mod tests {
             (libc::PTHREAD_STACK_MIN - 1, 1),
             (libc::PTHREAD_STACK_MIN, 0),
         ] {
-            let out =
-                std::process::Command::new(std::env::current_exe().expect("the test binary path"))
-                    .args(["--exact", TEST, "--nocapture"])
-                    .env(CHILD, bytes.to_string())
-                    .output()
-                    .expect("re-exec the test binary");
+            let mut child = own_process::Child::of_this_test();
+            child.command().env(CHILD, bytes.to_string());
+            let out = child.output();
             assert!(out.status.success(), "child for {bytes} failed");
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert_eq!(
@@ -7141,23 +7128,14 @@ mod tests {
     fn a_mandatory_thread_that_cannot_be_created_aborts_the_process() {
         use std::os::unix::process::ExitStatusExt;
 
-        const CHILD: &str = "EPICS_RS_MANDATORY_THREAD_ABORT_CHILD";
-        const TEST: &str =
-            "runtime::task::tests::a_mandatory_thread_that_cannot_be_created_aborts_the_process";
-
-        if std::env::var_os(CHILD).is_some() {
+        if own_process::is_child() {
             mandatory_thread_unavailable(
                 "scan-0.1",
                 &std::io::Error::from(std::io::ErrorKind::WouldBlock),
             );
         }
 
-        let out =
-            std::process::Command::new(std::env::current_exe().expect("the test binary path"))
-                .args(["--exact", TEST, "--nocapture"])
-                .env(CHILD, "1")
-                .output()
-                .expect("re-exec the test binary");
+        let out = own_process::Child::of_this_test().output();
 
         assert_eq!(
             out.status.signal(),

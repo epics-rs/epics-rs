@@ -4513,9 +4513,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_duplicate_modbus_port_prints_the_two_register_port_lines() {
         use epics_base_rs::server::iocsh::registry::ArgValue;
-        const CHILD: &str = "MODBUS_RS_DUP_PORT_CHILD";
         const TEST: &str = "ioc::tests::a_duplicate_modbus_port_prints_the_two_register_port_lines";
-        if std::env::var_os(CHILD).is_some() {
+        if own_process::is_child() {
             record_interpose(
                 "OCTET_DUPLINE",
                 InterposeSettings {
@@ -4567,13 +4566,11 @@ mod tests {
             );
             return;
         }
-        let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
-            .args(["--exact", TEST, "--nocapture"])
-            .env(CHILD, "1")
-            .env("NO_COLOR", "1")
-            .output()
-            .expect("re-exec the test binary");
-        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut child = own_process::Child::new(TEST);
+        child.command().env("NO_COLOR", "1");
+        let out = child.output();
+        let stdout =
+            String::from_utf8_lossy(&out.stdout).replacen(&format!("test {TEST} ... "), "", 1);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{stdout}{stderr}");
         // iocsh's report of the constructor's throw (iocsh.cpp:1275-1279).
@@ -4606,7 +4603,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_constructor_refusal_keeps_the_port_registered_and_disabled() {
         use epics_base_rs::server::iocsh::registry::{ArgValue, CommandOutcome};
-        const CHILD: &str = "MODBUS_RS_HALF_BUILT_CHILD";
         const TEST: &str =
             "ioc::tests::a_constructor_refusal_keeps_the_port_registered_and_disabled";
         let configure = |port: &str, octet: &str, function: i64, data_type: &str| {
@@ -4627,7 +4623,7 @@ mod tests {
                 &make_ctx(),
             )
         };
-        if std::env::var_os(CHILD).is_some() {
+        if own_process::is_child() {
             // A port without asynOctet fails the first connect
             // (drvModbusAsyn.cpp:294); every port has asynCommon
             // (asynPortDriver.cpp:4015).
@@ -4683,12 +4679,9 @@ mod tests {
             assert!(asyn_rs::manager::claim_port_driver("MB_HALF_TYPE").is_ok());
             return;
         }
-        let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
-            .args(["--exact", TEST, "--nocapture"])
-            .env(CHILD, "1")
-            .env("NO_COLOR", "1")
-            .output()
-            .expect("re-exec the test binary");
+        let mut child = own_process::Child::new(TEST);
+        child.command().env("NO_COLOR", "1");
+        let out = child.output();
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{stdout}{stderr}");

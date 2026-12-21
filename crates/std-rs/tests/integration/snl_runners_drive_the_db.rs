@@ -414,21 +414,10 @@ async fn the_active_flag_does_not_survive_into_the_next_standby_cycle() {
 /// `DEBUG_PRINT_HEADER` prints `SNLtaskName` with `%s`; delayDo.st leaves it
 /// unset in C, so `init` now assigns it. The program prints on stdout, so the
 /// case re-runs itself as a child process and reads the line from there.
-const DEBUG_CHILD: &str = "STD_DELAYDO_DEBUG_CHILD";
-
 #[tokio::test]
 async fn rv7_delaydo_debug_names_the_program() {
-    if std::env::var_os(DEBUG_CHILD).is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "snl_runners_drive_the_db::rv7_delaydo_debug_names_the_program",
-                "--exact",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(DEBUG_CHILD, "1")
-            .output()
-            .unwrap();
+    if !own_process::is_child() {
+        let out = own_process::Child::of_this_test().output();
         assert!(
             out.status.success(),
             "{}",

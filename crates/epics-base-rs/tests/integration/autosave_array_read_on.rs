@@ -128,10 +128,6 @@ fn console(boot: &str) -> (Vec<String>, Vec<String>) {
     assert!(out.status.success(), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout)
         .lines()
-        .map(|l| {
-            l.strip_prefix("test autosave_array_read_on::child_script ... ")
-                .unwrap_or(l)
-        })
         .filter(|l| l.starts_with("==") || l.starts_with("DBF_") || l.starts_with("save_restore:"))
         .map(|l| l.trim_end().to_string())
         .collect();

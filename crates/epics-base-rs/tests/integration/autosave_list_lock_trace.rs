@@ -96,10 +96,6 @@ fn stdout() -> Vec<String> {
     assert!(out.status.success(), "{out:?}");
     String::from_utf8_lossy(&out.stdout)
         .lines()
-        .map(|l| {
-            l.strip_prefix("test autosave_list_lock_trace::child_ioc ... ")
-                .unwrap_or(l)
-        })
         // The shell's own echo of each line is bold.
         .filter(|l| !l.starts_with('\u{1b}'))
         .map(str::to_string)

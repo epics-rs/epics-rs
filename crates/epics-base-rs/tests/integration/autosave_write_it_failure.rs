@@ -97,10 +97,6 @@ fn run_child_with(
     let lines = |bytes: &[u8], keep: fn(&str) -> bool| -> Vec<String> {
         String::from_utf8_lossy(bytes)
             .lines()
-            .map(|l| {
-                l.strip_prefix("test autosave_write_it_failure::child_save ... ")
-                    .unwrap_or(l)
-            })
             .filter(|l| keep(l))
             .map(stamp)
             .collect()

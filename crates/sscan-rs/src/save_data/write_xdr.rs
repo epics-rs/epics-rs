@@ -234,12 +234,8 @@ mod tests {
             let out = own_process::Child::new(test).output();
             let stdout = String::from_utf8_lossy(&out.stdout);
             assert!(out.status.success(), "{stdout}");
-            let head = format!("test {test} ... ");
             let line = "writeXDR_setpos: fseek failed, status = -1, errno=22, ('Invalid argument')";
-            assert!(
-                stdout.lines().any(|l| l.trim_start_matches(&head) == line),
-                "{stdout}"
-            );
+            assert!(stdout.lines().any(|l| l == line), "{stdout}");
             return;
         }
         let mut x = Xdr::new(Cursor::new(Vec::new()));

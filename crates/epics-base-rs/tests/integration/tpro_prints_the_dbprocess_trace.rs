@@ -42,10 +42,7 @@ fn trace_of(test: &str) -> Vec<String> {
         .unwrap()
         .lines()
         .filter(|l| l.contains(": dbProcess"))
-        .map(|l| {
-            l.trim_start_matches(&format!("test {test} ... "))
-                .to_string()
-        })
+        .map(str::to_string)
         .collect()
 }
 

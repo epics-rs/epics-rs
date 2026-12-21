@@ -39,10 +39,7 @@ fn lines_of(test: &str, what: &str) -> Vec<String> {
         .unwrap()
         .lines()
         .filter(|l| l.contains(what))
-        .map(|l| {
-            l.trim_start_matches(&format!("test {test} ... "))
-                .to_string()
-        })
+        .map(str::to_string)
         .collect()
 }
 

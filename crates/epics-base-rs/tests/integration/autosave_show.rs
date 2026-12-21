@@ -25,8 +25,7 @@ const SAVE_DIR: &str = "AUTOSAVE_SHOW_SAVE_DIR";
 /// `asSupportNfs.dbd` does.
 const NFS: &str = "AUTOSAVE_SHOW_NFS";
 
-/// The child's stdout for `line`, `;`-separated, with `dir` written `DIR`
-/// and the test harness's own lines dropped.
+/// The child's stdout for `line`, `;`-separated, with `dir` written `DIR`.
 fn output_of(dir: &Path, line: &str) -> Vec<String> {
     run_child(dir, line, None)
 }
@@ -53,17 +52,9 @@ fn run_child_nfs(dir: &Path, line: &str, save_dir: Option<&str>, nfs: bool) -> V
     }
     let out = child.output();
     assert!(out.status.success(), "{out:?}");
-    let prefix = format!("test {name} ... ");
     let dir = dir.display().to_string();
     String::from_utf8_lossy(&out.stdout)
         .lines()
-        .map(|l| l.strip_prefix(prefix.as_str()).unwrap_or(l))
-        .filter(|l| {
-            !(l.is_empty()
-                || *l == "ok"
-                || l.starts_with("running ")
-                || l.starts_with("test result"))
-        })
         .map(|l| l.replace(&dir, "DIR"))
         .collect()
 }

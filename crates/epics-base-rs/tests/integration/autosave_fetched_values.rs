@@ -99,10 +99,6 @@ fn run_with(script: &str, files: &[(&str, &str)]) -> (Vec<String>, Vec<String>, 
     let lines = |bytes: &[u8]| -> Vec<String> {
         String::from_utf8_lossy(bytes)
             .lines()
-            .map(|l| {
-                l.strip_prefix("test autosave_fetched_values::child_ioc ... ")
-                    .unwrap_or(l)
-            })
             .filter(|l| !l.starts_with('\u{1b}'))
             .map(|l| l.trim_end().to_string())
             .collect()

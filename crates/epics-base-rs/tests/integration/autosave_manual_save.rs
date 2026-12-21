@@ -36,18 +36,11 @@ fn outputs_of(dir: &Path, line: &str, with_set: bool) -> (Vec<String>, Vec<Strin
     }
     let out = child.output();
     assert!(out.status.success(), "{out:?}");
-    let prefix = format!("test {name} ... ");
     let stdout = String::from_utf8_lossy(&out.stdout)
         .lines()
-        .map(|l| l.strip_prefix(prefix.as_str()).unwrap_or(l).to_owned())
         // The task's first pass connects the list (save_restore.c:1308).
-        .filter(|l| {
-            !(l.is_empty()
-                || l == "ok"
-                || l.starts_with("running ")
-                || l.starts_with("test result")
-                || l.ends_with(" PV's connected"))
-        })
+        .filter(|l| !l.ends_with(" PV's connected"))
+        .map(str::to_owned)
         .collect();
     let errlog = String::from_utf8_lossy(&out.stderr)
         .lines()

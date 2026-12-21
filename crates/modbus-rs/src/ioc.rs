@@ -4569,8 +4569,7 @@ mod tests {
         let mut child = own_process::Child::new(TEST);
         child.command().env("NO_COLOR", "1");
         let out = child.output();
-        let stdout =
-            String::from_utf8_lossy(&out.stdout).replacen(&format!("test {TEST} ... "), "", 1);
+        let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{stdout}{stderr}");
         // iocsh's report of the constructor's throw (iocsh.cpp:1275-1279).

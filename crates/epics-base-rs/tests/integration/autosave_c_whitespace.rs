@@ -85,10 +85,6 @@ fn console() -> Vec<String> {
     assert!(out.status.success(), "{out:?}");
     String::from_utf8_lossy(&out.stdout)
         .lines()
-        .map(|l| {
-            l.strip_prefix("test autosave_c_whitespace::child_script ... ")
-                .unwrap_or(l)
-        })
         .filter(|l| {
             l.starts_with("==")
                 || l.starts_with("DBF_")

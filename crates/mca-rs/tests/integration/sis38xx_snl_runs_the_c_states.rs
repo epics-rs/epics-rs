@@ -188,11 +188,6 @@ async fn the_program_prints_what_c_prints() {
             );
             let printed: Vec<_> = stdout
                 .lines()
-                .map(|l| {
-                    l.trim_start_matches(
-                        "test sis38xx_snl_runs_the_c_states::the_program_prints_what_c_prints ... ",
-                    )
-                })
                 .filter(|l| l.starts_with("SIS") || l.contains("NUM_SIGNALS") || l.contains(">>>"))
                 .collect();
             assert_eq!(printed, lines, "NUM_SIGNALS={case}\n{stdout}");

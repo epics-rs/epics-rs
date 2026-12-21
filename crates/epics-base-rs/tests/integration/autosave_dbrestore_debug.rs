@@ -78,7 +78,7 @@ fn traces(level: i32) -> (Vec<String>, Vec<String>) {
     };
     let stdout = String::from_utf8_lossy(&out.stdout)
         .lines()
-        .skip_while(|l| !l.ends_with("BEGIN"))
+        .skip_while(|l| *l != "BEGIN")
         .skip(1)
         .take_while(|l| *l != "END")
         .map(|l| clean(l, dir.path()))

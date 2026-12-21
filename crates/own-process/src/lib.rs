@@ -66,7 +66,9 @@ const RAN: &str = "OWN_PROCESS_RAN";
 /// [`rerun_with_env`] runs one, for a test whose parent judges what the child
 /// printed or how it ended. The child's test calls [`is_child`] first;
 /// [`Child::output`] and [`Running::wait_with_output`] panic with the child's
-/// output when it did not, whatever its exit status.
+/// output when it did not, whatever its exit status. The stdout they return,
+/// and the one [`Running::stdout`] reads, is what the test wrote, without the
+/// lines libtest writes around it.
 pub struct Child {
     name: String,
     cmd: Command,
@@ -160,9 +162,26 @@ impl Running {
 
     /// Waits for the child's end and returns its output.
     pub fn wait_with_output(mut self) -> std::process::Output {
-        let (out, ran) = self.finish();
+        let (mut out, ran) = self.finish();
         assert!(ran, "{}", report(&self.name, &out, ran));
+        out.stdout = test_stdout(&self.name, &out.stdout, out.status.code());
         out
+    }
+
+    /// The child's piped stdout, to read while it runs, from the first byte
+    /// its test wrote. What libtest writes once the test returns follows it.
+    pub fn stdout(&mut self) -> TestStdout {
+        let pipe = self
+            .process
+            .as_mut()
+            .and_then(|process| process.stdout.take())
+            .expect("the child's stdout, piped and not taken yet");
+        TestStdout {
+            pipe,
+            head: Some(self.name.clone()),
+            pending: Vec::new(),
+            at: 0,
+        }
     }
 
     fn finish(&mut self) -> (std::process::Output, bool) {
@@ -182,6 +201,197 @@ impl Running {
         std::fs::read_to_string(self.marks.path())
             .is_ok_and(|marks| marks.lines().any(|line| line == pid))
     }
+}
+
+/// [`Running::stdout`].
+pub struct TestStdout {
+    pipe: std::process::ChildStdout,
+    /// The test's name, until libtest's head has been read past.
+    head: Option<String>,
+    pending: Vec<u8>,
+    at: usize,
+}
+
+impl std::io::Read for TestStdout {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(name) = self.head.take() {
+            let mut chunk = [0; 512];
+            let len = loop {
+                match libtest_head(&name, &self.pending) {
+                    Head::Read { len, .. } => break len,
+                    Head::Not => break 0,
+                    Head::More => {}
+                }
+                match self.pipe.read(&mut chunk) {
+                    Ok(0) => break 0,
+                    Ok(n) => self.pending.extend_from_slice(&chunk[..n]),
+                    Err(e) => {
+                        self.head = Some(name);
+                        return Err(e);
+                    }
+                }
+            };
+            self.pending.drain(..len);
+        }
+        if self.at < self.pending.len() {
+            let n = (&self.pending[self.at..]).read(buf)?;
+            self.at += n;
+            return Ok(n);
+        }
+        self.pipe.read(buf)
+    }
+}
+
+/// What libtest writes before the one test `--exact NAME --test-threads=1`
+/// runs, `\nrunning 1 test\ntest NAME ... `, or `test NAME - should panic
+/// ... ` for a should_panic test, read off the start of its stdout.
+/// Serially libtest writes no "has been running for over 60 seconds" line.
+enum Head {
+    /// The bytes so far could still grow into it.
+    More,
+    /// They do not start with it.
+    Not,
+    Read {
+        len: usize,
+        should_panic: bool,
+    },
+}
+
+fn libtest_head(name: &str, bytes: &[u8]) -> Head {
+    let mut more = false;
+    for should_panic in [false, true] {
+        let mode = if should_panic { " - should panic" } else { "" };
+        let head = format!("\nrunning 1 test\ntest {name}{mode} ... ");
+        if bytes.starts_with(head.as_bytes()) {
+            return Head::Read {
+                len: head.len(),
+                should_panic,
+            };
+        }
+        more |= head.as_bytes().starts_with(bytes);
+    }
+    if more { Head::More } else { Head::Not }
+}
+
+/// What the child's test wrote to `raw`, its whole stdout, for a child that
+/// exited with `code`: without what libtest writes before the test, nor its
+/// closing writes after it. A child that ended inside its test has nothing
+/// after it; what one printed after the summary, while it exited, is kept.
+/// The closing writes are taken out only as the ones libtest writes for this
+/// test, its mode and the outcome `code` says (0 a pass, 101 a failure),
+/// byte for byte, around the last `test result: ` in `raw`, which must
+/// start their summary of that outcome; anything else leaves everything
+/// after the head as it is. A late write that still
+/// reads as such a run (a late `zok`) moves its bytes around libtest's. No
+/// byte of the test's is dropped, short of a test that writes libtest's
+/// closing lines itself, last.
+fn test_stdout(name: &str, raw: &[u8], code: Option<i32>) -> Vec<u8> {
+    let Head::Read { len, should_panic } = libtest_head(name, raw) else {
+        return raw.to_vec();
+    };
+    let body = &raw[len..];
+    let passed = match code {
+        Some(0) => true,
+        Some(101) => false,
+        _ => return body.to_vec(),
+    };
+    // Libtest writes `test result: ` whole, so the last one in `body` is its
+    // own or one the test wrote after it; any other summary-like line, such
+    // as one in a nested run the test printed, comes before it.
+    let closed = rfind(body, b"test result: ").and_then(|at| {
+        let before = body[..at].strip_suffix(b"\n")?;
+        let line = &body[at..];
+        let close = find(line, b"\n")?;
+        (summary_verdict(&line[..close]) == Some(passed)).then_some(())?;
+        let test = without_closing(name, should_panic, passed, before)?;
+        Some([test, line[close + 1..].strip_prefix(b"\n")?].concat())
+    });
+    closed.unwrap_or_else(|| body.to_vec())
+}
+
+/// `before`, all of a child's stdout after libtest's head up to its summary
+/// line, without what libtest writes there: `ok\n` for a pass; for a
+/// failure `FAILED\n`, `\nfailures:\n`, the stdout section libtest keeps for
+/// a should_panic test, and only for one (under `--nocapture` a note alone),
+/// then `\nfailures:\n` and `    NAME\n`.
+fn without_closing<'a>(
+    name: &str,
+    should_panic: bool,
+    passed: bool,
+    before: &'a [u8],
+) -> Option<&'a [u8]> {
+    if passed {
+        return before.strip_suffix(b"ok\n");
+    }
+    let rest = before.strip_suffix(format!("\nfailures:\n    {name}\n").as_bytes())?;
+    if !should_panic {
+        return rest.strip_suffix(b"FAILED\n\nfailures:\n");
+    }
+    let opening = b"FAILED\n\nfailures:\n\n";
+    let section = format!("---- {name} stdout ----\nnote: ");
+    let at = rfind(rest, &[&opening[..], section.as_bytes()].concat())?;
+    let written = &rest[at + opening.len()..];
+    (written.len() <= PIPE_BUF && is_libtest_note(&written[section.len()..])).then_some(&rest[..at])
+}
+
+/// The most one write to a pipe carries whole while another writer writes to
+/// it: `PIPE_BUF` in `limits.h`, 4096 on Linux, 512 on macOS and the BSDs.
+const PIPE_BUF: usize = if cfg!(any(target_os = "linux", target_os = "android")) {
+    4096
+} else {
+    512
+};
+
+/// Whether `note` is one of the notes libtest writes for a should_panic test
+/// that failed in process (`test_result::calc_result`), and its newline.
+fn is_libtest_note(note: &[u8]) -> bool {
+    let Some(note) = note.strip_suffix(b"\n") else {
+        return false;
+    };
+    let lines: Vec<&[u8]> = note.split(|&b| b == b'\n').collect();
+    match lines[..] {
+        [line] => line.starts_with(b"test did not panic as expected"),
+        [first, second, third] => {
+            (first == b"panic did not contain expected string"
+                && second.starts_with(b"      panic message: ")
+                && third.starts_with(b" expected substring: "))
+                || (first == b"expected panic with string value,"
+                    && second.starts_with(b" found non-string value: `")
+                    && third.starts_with(b"     expected substring: "))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `line` is libtest's summary of the one test passing or of it
+/// failing, `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;
+/// 41 filtered out; finished in 0.01s`, or `None` when it is neither, byte
+/// for byte.
+fn summary_verdict(line: &[u8]) -> Option<bool> {
+    let (passed, rest) = if let Some(rest) =
+        line.strip_prefix(b"test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; ")
+    {
+        (true, rest)
+    } else {
+        let failed = b"test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; ";
+        (false, line.strip_prefix(failed)?)
+    };
+    let rest = digits(rest)?.strip_prefix(b" filtered out; finished in ")?;
+    (digits(digits(rest)?.strip_prefix(b".")?)? == b"s").then_some(passed)
+}
+
+/// `bytes` after the decimal digits at its start, at least one.
+fn digits(bytes: &[u8]) -> Option<&[u8]> {
+    let n = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    (n > 0).then(|| &bytes[n..])
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn rfind(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).rposition(|w| w == needle)
 }
 
 impl Drop for Running {
@@ -912,8 +1122,433 @@ mod tests {
     fn the_output_of_a_child_that_ran_is_returned() {
         let out = Child::new("tests::prints_and_exits_as_a_child").output();
         assert_eq!(out.status.code(), Some(3), "{out:?}");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("printed by the child"), "{stdout}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "printed by the child\n"
+        );
+    }
+
+    /// What [`a_passing_child_s_stdout_is_what_its_test_wrote`] runs.
+    #[test]
+    fn prints_a_last_line_without_a_newline_as_a_child() {
+        if is_child() {
+            print!("ok\nlast");
+        }
+    }
+
+    #[test]
+    fn a_passing_child_s_stdout_is_what_its_test_wrote() {
+        let out = Child::new("tests::prints_a_last_line_without_a_newline_as_a_child").output();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\nlast");
+    }
+
+    /// What [`a_failing_child_s_stdout_is_what_its_test_wrote`] runs.
+    #[test]
+    fn prints_and_fails_as_a_child() {
+        if is_child() {
+            println!("before the failure");
+            panic!("the child fails");
+        }
+    }
+
+    #[test]
+    fn a_failing_child_s_stdout_is_what_its_test_wrote() {
+        let out = Child::new("tests::prints_and_fails_as_a_child").output();
+        assert!(!out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "before the failure\n");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("the child fails"));
+    }
+
+    #[test]
+    fn stdout_libtest_did_not_frame_is_kept_whole() {
+        let name = "tests::x";
+        for raw in [
+            &b"no frame at all\n"[..],
+            b"\nrunning 0 tests\n\ntest result: ok.\n\n",
+        ] {
+            assert_eq!(test_stdout(name, raw, Some(0)), raw);
+        }
+        let ended = b"\nrunning 1 test\ntest tests::x ... killed mid-test\n";
+        assert_eq!(test_stdout(name, ended, None), b"killed mid-test\n");
+    }
+
+    #[test]
+    fn libtest_s_head_is_read_to_its_end_and_no_further() {
+        let name = "tests::x";
+        let read = |bytes: &[u8]| match libtest_head(name, bytes) {
+            Head::Read { len, should_panic } => Some(Some((len, should_panic))),
+            Head::More => Some(None),
+            Head::Not => None,
+        };
+        let head = b"\nrunning 1 test\ntest tests::x ... ";
+        assert_eq!(read(head), Some(Some((head.len(), false))));
+        let mode = b"\nrunning 1 test\ntest tests::x - should panic ... out";
+        assert_eq!(read(mode), Some(Some((mode.len() - 3, true))));
+        for partial in [
+            &head[..5],
+            &head[..head.len() - 2],
+            &mode[..30],
+            &mode[..mode.len() - 4],
+        ] {
+            assert_eq!(read(partial), Some(None), "{partial:?}");
+        }
+        for other in [
+            &b"printed first\n"[..],
+            b"\nrunning 1 test\ntest tests::xy ... ",
+            b"\nrunning 1 test\ntest tests::x - compile fail ... ",
+        ] {
+            assert_eq!(read(other), None, "{other:?}");
+        }
+    }
+
+    /// What [`a_should_panic_child_s_stdout_is_what_its_test_wrote`] runs.
+    #[test]
+    #[should_panic(expected = "the child panics")]
+    fn panics_as_a_child() {
+        if is_child() {
+            println!("before the panic");
+        }
+        panic!("the child panics");
+    }
+
+    #[test]
+    fn a_should_panic_child_s_stdout_is_what_its_test_wrote() {
+        let out = Child::new("tests::panics_as_a_child").output();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "before the panic\n");
+    }
+
+    /// What [`a_failing_child_whose_name_ends_in_ok_is_read_as_failed`] runs.
+    #[test]
+    fn fails_as_a_child_named_ok() {
+        if is_child() {
+            println!("before the failure");
+            panic!("the child fails");
+        }
+    }
+
+    #[test]
+    fn a_failing_child_whose_name_ends_in_ok_is_read_as_failed() {
+        let out = Child::new("tests::fails_as_a_child_named_ok").output();
+        assert!(!out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "before the failure\n");
+    }
+
+    const FAILED_SUMMARY: &str = "\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; \
+        0 measured; 9 filtered out; finished in 0.00s\n\n";
+
+    #[test]
+    fn a_line_printed_inside_libtest_s_failure_block_is_kept() {
+        let raw = format!(
+            "\nrunning 1 test\ntest tests::x ... x\nFAILED\n\nfailures:\nlate\n\
+             \nfailures:\n    tests::x\n{FAILED_SUMMARY}"
+        );
+        let out = test_stdout("tests::x", raw.as_bytes(), Some(101));
+        assert!(out.starts_with(b"x\n") && find(&out, b"late\n").is_some());
+    }
+
+    #[test]
+    fn libtest_s_failure_block_with_a_note_is_left_out() {
+        let raw = format!(
+            "\nrunning 1 test\ntest tests::x - should panic ... x\nFAILED\n\nfailures:\n\n\
+             ---- tests::x stdout ----\nnote: test did not panic as expected\n\
+             \nfailures:\n    tests::x\n{FAILED_SUMMARY}"
+        );
+        assert_eq!(test_stdout("tests::x", raw.as_bytes(), Some(101)), b"x\n");
+    }
+
+    /// What [`a_should_panic_child_that_did_not_panic_is_read_whole`] runs.
+    #[test]
+    #[should_panic(expected = "not a child")]
+    fn does_not_panic_as_a_child() {
+        if is_child() {
+            println!("no panic here");
+            return;
+        }
+        panic!("not a child");
+    }
+
+    #[test]
+    fn a_should_panic_child_that_did_not_panic_is_read_whole() {
+        let out = Child::new("tests::does_not_panic_as_a_child").output();
+        assert!(!out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "no panic here\n");
+    }
+
+    /// libtest's writes for a test that ran, from the formatter's calls one
+    /// by one: a thread of the test can print between any two of them.
+    fn libtest_tail(name: &str, passed: bool, note: Option<&str>) -> Vec<String> {
+        let counts = if passed {
+            "1 passed; 0 failed"
+        } else {
+            "0 passed; 1 failed"
+        };
+        let verdict = if passed { "ok" } else { "FAILED" };
+        let mut tail = vec![verdict.to_owned(), "\n".to_owned()];
+        if !passed {
+            tail.push("\nfailures:\n".to_owned());
+            if let Some(note) = note {
+                tail.push("\n".to_owned());
+                tail.push(format!("---- {name} stdout ----\nnote: {note}\n"));
+            }
+            tail.push("\nfailures:\n".to_owned());
+            tail.push(format!("    {name}\n"));
+        }
+        tail.extend([
+            // Line buffering sends the newline on its own, the rest at the flush.
+            "\n".to_owned(),
+            "test result: ".to_owned(),
+            verdict.to_owned(),
+            format!(". {counts}; 0 ignored; 0 measured; 41 filtered out"),
+            "; finished in 0.01s".to_owned(),
+            "\n\n".to_owned(),
+        ]);
+        tail
+    }
+
+    /// Every child output, under every head and tail libtest writes, with a
+    /// late write between any two of libtest's writes to fd 1: what comes
+    /// back is the stdout after the head untouched, or the child's bytes
+    /// with libtest's all gone: in their order, unless the late write ends
+    /// in what libtest wrote just before it landed, so that the bytes also
+    /// read as a run with nothing late. No byte is dropped or added.
+    #[test]
+    fn a_child_s_bytes_are_kept_wherever_a_late_write_lands() {
+        let name = "tests::x";
+        let children = [
+            "",
+            "x\n",
+            "no newline",
+            "ok\n",
+            "ok",
+            "FAILED\n",
+            "\n\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n\n",
+            "\nfailures:\n    tests::x\n",
+            "test tests::x ... ok\n",
+            NESTED,
+        ];
+        let lates = [
+            "late\n",
+            "ok",
+            "\n",
+            "ok\n",
+            "zok\n",
+            "zok",
+            "zFAILED\n",
+            "; finished in 0.00s",
+            "FAILED\n\nfailures:\n",
+            "\n---- tests::x stdout ----\nnote: test did not panic as expected\n",
+            "ok\n\ntest result: ok. 7 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; \
+             finished in 0.00s\n\n",
+            "at exit\ntest result: n/a\n",
+            "zFAILED\n\nfailures:\n",
+            "zFAILED\n\nfailures:\n\n",
+        ];
+        let sorted = |bytes: &[u8]| {
+            let mut bytes = bytes.to_vec();
+            bytes.sort_unstable();
+            bytes
+        };
+        let (mut cases, mut reordered) = (0, 0);
+        let mismatch = "panic did not contain expected string\n      panic message: \"y\"\n \
+            expected substring: \"x\"";
+        let did_not = "test did not panic as expected at src/lib.rs:1:1";
+        // Each head with the outcomes libtest can write for it in process: a
+        // test without a mode fails with no note, a should_panic one with one.
+        for (head, passed, note) in [
+            ("test tests::x ... ", true, None),
+            ("test tests::x ... ", false, None),
+            ("test tests::x - should panic ... ", true, None),
+            ("test tests::x - should panic ... ", false, Some(did_not)),
+            ("test tests::x - should panic ... ", false, Some(mismatch)),
+        ] {
+            let tail = libtest_tail(name, passed, note);
+            let code = Some(if passed { 0 } else { 101 });
+            for child in children {
+                let body = format!("{child}{}", tail.concat());
+                let raw = format!("\nrunning 1 test\n{head}{body}");
+                assert_eq!(
+                    test_stdout(name, raw.as_bytes(), code),
+                    child.as_bytes(),
+                    "{raw:?}"
+                );
+                for late in lates {
+                    for at in 0..=tail.len() {
+                        let (front, back) = tail.split_at(at);
+                        let body = format!("{child}{}{late}{}", front.concat(), back.concat());
+                        let raw = format!("\nrunning 1 test\n{head}{body}");
+                        let out = test_stdout(name, raw.as_bytes(), code);
+                        let own = format!("{child}{late}");
+                        if at == 0 || at == tail.len() && !late.contains("test result: ") {
+                            assert_eq!(out, own.as_bytes(), "{raw:?}");
+                        } else {
+                            assert!(
+                                out == body.as_bytes() || sorted(&out) == sorted(own.as_bytes()),
+                                "{raw:?} gave {:?}",
+                                String::from_utf8_lossy(&out)
+                            );
+                            if out != own.as_bytes() && out != body.as_bytes() {
+                                reordered += 1;
+                            }
+                        }
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert!(cases > 2000, "{cases}");
+        assert!(reordered > 0, "no late write read as a clean run");
+    }
+
+    /// What [`a_should_panic_child_with_the_wrong_panic_is_read_whole`] runs.
+    #[test]
+    #[should_panic(expected = "the expected panic")]
+    fn panics_with_another_message_as_a_child() {
+        if is_child() {
+            println!("before the other panic");
+            panic!("another panic");
+        }
+        panic!("the expected panic");
+    }
+
+    #[test]
+    fn a_should_panic_child_with_the_wrong_panic_is_read_whole() {
+        let out = Child::new("tests::panics_with_another_message_as_a_child").output();
+        assert!(!out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "before the other panic\n"
+        );
+    }
+
+    /// What a test prints when it shows another one-test run's stdout.
+    const NESTED: &str = "test other ... ok\n\ntest result: ok. 1 passed; 0 failed; \
+        0 ignored; 0 measured; 3 filtered out; finished in 0.00s\n\n";
+
+    #[test]
+    fn a_nested_run_before_a_late_write_is_kept() {
+        let raw = format!(
+            "\nrunning 1 test\ntest tests::x ... {NESTED}oklate\n\n\
+             test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 41 filtered out; \
+             finished in 0.01s\n\n"
+        );
+        let body = &raw.as_bytes()[b"\nrunning 1 test\ntest tests::x ... ".len()..];
+        assert_eq!(test_stdout("tests::x", raw.as_bytes(), Some(0)), body);
+    }
+
+    #[test]
+    fn a_child_that_exits_inside_its_test_keeps_a_nested_run() {
+        // As named-port's holder, a run of this same test, which failed.
+        let same = "test tests::x ... FAILED\n\nfailures:\n\nfailures:\n    tests::x\n\n\
+            test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 41 filtered out; \
+            finished in 0.01s\n\n";
+        for nested in [NESTED, same] {
+            let raw = format!("\nrunning 1 test\ntest tests::x ... {nested}");
+            for code in [Some(3), None] {
+                assert_eq!(
+                    test_stdout("tests::x", raw.as_bytes(), code),
+                    nested.as_bytes(),
+                    "{code:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn closing_writes_of_the_other_outcome_are_kept() {
+        let pass = "\nrunning 1 test\ntest tests::x ... x\nok\n\ntest result: ok. 1 passed; \
+            0 failed; 0 ignored; 0 measured; 41 filtered out; finished in 0.01s\n\n";
+        let body = &pass.as_bytes()[b"\nrunning 1 test\ntest tests::x ... ".len()..];
+        assert_eq!(test_stdout("tests::x", pass.as_bytes(), Some(101)), body);
+        assert_eq!(test_stdout("tests::x", pass.as_bytes(), Some(0)), b"x\n");
+    }
+
+    /// What [`a_long_note_within_pipe_buf_is_left_out`] runs.
+    #[test]
+    #[should_panic(expected = "x")]
+    fn panics_long_as_a_child() {
+        if is_child() {
+            println!("a");
+            assert_eq!(vec![0u8; 100], vec![1u8; 100]);
+        }
+        panic!("x");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_long_note_within_pipe_buf_is_left_out() {
+        let out = Child::new("tests::panics_long_as_a_child").output();
+        assert!(!out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "a\n");
+    }
+
+    #[test]
+    fn a_note_past_pipe_buf_is_kept_with_libtest_s_lines() {
+        let note = format!(
+            "panic did not contain expected string\n      panic message: \"{}\"\n \
+             expected substring: \"x\"",
+            "y".repeat(PIPE_BUF)
+        );
+        let raw = format!(
+            "\nrunning 1 test\ntest tests::x - should panic ... a\nFAILED\n\nfailures:\n\n\
+             ---- tests::x stdout ----\nnote: {note}\n\nfailures:\n    tests::x\n{FAILED_SUMMARY}"
+        );
+        let body = &raw.as_bytes()[b"\nrunning 1 test\ntest tests::x - should panic ... ".len()..];
+        assert_eq!(test_stdout("tests::x", raw.as_bytes(), Some(101)), body);
+    }
+
+    #[test]
+    fn what_a_child_prints_after_the_summary_is_its_own() {
+        let raw = b"\nrunning 1 test\ntest tests::x ... in the test\nok\n\n\
+            test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; \
+            finished in 0.00s\n\nat exit\n";
+        assert_eq!(
+            test_stdout("tests::x", raw, Some(0)),
+            b"in the test\nat exit\n"
+        );
+    }
+
+    /// What [`a_child_s_exit_time_print_is_kept`] runs as its child.
+    #[cfg(unix)]
+    #[test]
+    fn prints_at_exit_as_a_child() {
+        extern "C" fn at_exit() {
+            let line = b"at exit\n";
+            // SAFETY: a valid buffer of `line.len()` bytes.
+            unsafe { libc::write(1, line.as_ptr().cast(), line.len()) };
+        }
+        if is_child() {
+            println!("in the test");
+            // SAFETY: `at_exit` is an `extern "C" fn()` that only writes.
+            assert_eq!(unsafe { libc::atexit(at_exit) }, 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_s_exit_time_print_is_kept() {
+        let out = Child::new("tests::prints_at_exit_as_a_child").output();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "in the test\nat exit\n"
+        );
+    }
+
+    #[test]
+    fn a_streamed_child_s_first_line_is_what_its_test_wrote() {
+        use std::io::BufRead;
+
+        if is_child() {
+            println!("first line");
+            return;
+        }
+        let mut running = Child::of_this_test().spawn();
+        let first = std::io::BufReader::new(running.stdout()).lines().next();
+        assert_eq!(first.unwrap().unwrap(), "first line");
+        running.wait_with_output();
     }
 
     #[test]
@@ -985,8 +1620,7 @@ mod tests {
         drop(stdin);
         let out = running.wait_with_output();
         assert!(out.status.success(), "{out:?}");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("read a line\n"), "{stdout}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "read a line\n");
     }
 }
 

@@ -607,8 +607,7 @@ mod tests {
             // The alias counts only while C's switch is unset.
             .env_remove(epics_libcom_rs::runtime::task::C_RT_PRIORITY_ENV);
         let out = child.output();
-        let stdout =
-            String::from_utf8_lossy(&out.stdout).replacen(&format!("test {TEST} ... "), "", 1);
+        let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{stdout}{stderr}");
         assert!(
@@ -634,8 +633,7 @@ mod tests {
             );
         }
         let out = own_process::Child::new(TEST).output();
-        let stdout =
-            String::from_utf8_lossy(&out.stdout).replacen(&format!("test {TEST} ... "), "", 1);
+        let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(!out.status.success(), "the child must abort");
         assert!(
             stdout
@@ -1143,8 +1141,7 @@ mod tests {
         );
 
         let out = own_process::Child::new(TEST).output();
-        let stdout =
-            String::from_utf8_lossy(&out.stdout).replacen(&format!("test {TEST} ... "), "", 1);
+        let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             out.status.success() && stdout.contains(DONE),

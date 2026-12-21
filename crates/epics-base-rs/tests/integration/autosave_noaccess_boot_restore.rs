@@ -67,10 +67,6 @@ fn boot(pass: u8) -> Vec<String> {
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .chain(String::from_utf8_lossy(&out.stderr).lines())
-        .map(|l| {
-            l.strip_prefix("test autosave_noaccess_boot_restore::child_ioc ... ")
-                .unwrap_or(l)
-        })
         .filter(|l| !l.starts_with('\u{1b}'))
         .filter(|l| {
             ["A.ASP", "A.TIME", "A.MLOK", "filename="]

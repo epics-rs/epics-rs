@@ -1001,15 +1001,13 @@ mod tests {
             .env(HOLDER, "1")
             .stderr(std::process::Stdio::inherit());
         let mut holder = Killed(holder.spawn());
-        let stdout = holder.0.process().stdout.take().unwrap();
+        let stdout = holder.0.stdout();
         let (named, port) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            // A one-thread harness prints "test <name> ... " with no newline
-            // ahead of the holder's line.
             let port = std::io::BufReader::new(stdout)
                 .lines()
                 .map_while(Result::ok)
-                .find_map(|line| line.split_once("leased ")?.1.trim().parse::<u16>().ok());
+                .find_map(|line| line.strip_prefix("leased ")?.trim().parse::<u16>().ok());
             let _ = named.send(port);
         });
         let port = port

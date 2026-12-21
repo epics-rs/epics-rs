@@ -51,12 +51,7 @@ async fn a_runtime_registered_type_scans_between_two_declared_ones() {
             String::from_utf8_lossy(&out.stderr)
         );
         let out = String::from_utf8(out.stdout).unwrap();
-        let head = format!("test {test} ... ");
-        let trace: Vec<&str> = out
-            .lines()
-            .map(|l| l.trim_start_matches(&head))
-            .filter(|l| l.contains(": dbProcess"))
-            .collect();
+        let trace: Vec<&str> = out.lines().filter(|l| l.contains(": dbProcess")).collect();
         assert_eq!(
             trace,
             [

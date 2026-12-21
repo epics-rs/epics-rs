@@ -55,7 +55,8 @@ fn outputs_of(dir: &Path, line: &str) -> (Vec<String>, Vec<String>) {
     let pick = |bytes: &[u8], needle: &str| -> Vec<String> {
         String::from_utf8_lossy(bytes)
             .lines()
-            .filter_map(|l| l.find(needle).map(|at| l[at..].to_owned()))
+            .filter(|l| l.contains(needle))
+            .map(str::to_owned)
             .collect()
     };
     (

@@ -337,7 +337,6 @@ fn trace_of() -> Vec<String> {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8(out.stdout).unwrap();
-    // libtest's `test <name> ... ` heads the first line, unterminated.
     let start = stdout.find("=== ").expect("no stage mark");
     let mut trace: Vec<String> = Vec::new();
     for line in stdout[start..].lines() {

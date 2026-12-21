@@ -109,7 +109,7 @@ fn scenario_child() {
     }
 }
 
-/// The record's own lines from `scenario`, libtest's chatter dropped.
+/// The record's own lines from `scenario`.
 fn printed(scenario: &str) -> Vec<String> {
     // libtest names a unit test by its module path less the crate.
     let child = format!(
@@ -123,7 +123,6 @@ fn printed(scenario: &str) -> Vec<String> {
     assert!(out.status.success(), "{stdout}");
     stdout
         .lines()
-        .map(|l| l.trim_start_matches(&format!("test {child} ... ")))
         .filter(|l| l.starts_with("m1"))
         .map(str::to_owned)
         .collect()

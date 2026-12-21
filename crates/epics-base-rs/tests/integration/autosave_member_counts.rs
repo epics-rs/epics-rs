@@ -79,10 +79,6 @@ fn run() -> Vec<String> {
     assert!(out.status.success(), "{out:?}");
     String::from_utf8_lossy(&out.stdout)
         .lines()
-        .map(|l| {
-            l.strip_prefix("test autosave_member_counts::child_ioc ... ")
-                .unwrap_or(l)
-        })
         .map(str::to_string)
         .collect()
 }

@@ -1482,7 +1482,7 @@ mod tests {
         let stdout = String::from_utf8_lossy(&out.stdout);
         let counts = stdout
             .lines()
-            .find_map(|line| printed(line).strip_prefix("LISTENERS "))
+            .find_map(|line| line.strip_prefix("LISTENERS "))
             .unwrap_or_else(|| panic!("{out:?}"));
         let (before, after) = counts.split_once(' ').expect("two counts");
         assert_eq!(after, before, "the destroyed client's listener stayed");
@@ -1546,15 +1546,6 @@ mod tests {
         let stdin = child.process().stdin.as_mut().expect("child stdin");
         stdin.write_all(b"go\n").expect("go");
         stdin.flush().expect("go");
-    }
-
-    /// A line of the child's stdout without the `test <name> ... ` libtest
-    /// prints ahead of the test's first line.
-    #[cfg(all(unix, not(target_os = "rtems")))]
-    fn printed(line: &str) -> &str {
-        line.strip_prefix("test ")
-            .and_then(|rest| rest.split_once(" ... "))
-            .map_or(line, |(_, printed)| printed)
     }
 
     /// The child's exit, or a failure once [`fact_budget::FACT_BUDGET`]
@@ -1635,9 +1626,9 @@ mod tests {
             // SAFETY: ends the child before its harness writes again.
             unsafe { libc::_exit(0) };
         };
-        let mut stdout = std::io::BufReader::new(child.process().stdout.take().expect("stdout"));
+        let mut stdout = std::io::BufReader::new(child.stdout());
         let mut line = String::new();
-        while printed(line.trim_end()) != "READY" {
+        while line.trim_end() != "READY" {
             line.clear();
             let n = stdout.read_line(&mut line).expect("child stdout");
             assert!(n > 0, "the child ended before it was ready");
@@ -1706,9 +1697,9 @@ mod tests {
     #[cfg(all(unix, not(target_os = "rtems")))]
     fn timed_exit(mut child: own_process::Running) -> (Duration, String) {
         use std::io::BufRead as _;
-        let mut stdout = std::io::BufReader::new(child.process().stdout.take().expect("stdout"));
+        let mut stdout = std::io::BufReader::new(child.stdout());
         let mut line = String::new();
-        while printed(line.trim_end()) != "EXITING" {
+        while line.trim_end() != "EXITING" {
             line.clear();
             assert!(
                 stdout.read_line(&mut line).expect("child stdout") > 0,

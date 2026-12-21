@@ -92,10 +92,6 @@ fn run_of(req: &str) -> Vec<String> {
     assert!(out.status.success(), "{out:?}");
     String::from_utf8_lossy(&out.stdout)
         .lines()
-        .map(|l| {
-            l.strip_prefix("test autosave_show_channels::child_ioc ... ")
-                .unwrap_or(l)
-        })
         .map(str::to_string)
         .collect()
 }

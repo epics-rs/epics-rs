@@ -22,12 +22,10 @@ fn output_of(name: &str, dir: &Path) -> (Vec<String>, Vec<String>) {
     child.command().env(CHILD, dir);
     let out = child.output();
     assert!(out.status.success(), "{name}: {out:?}");
-    let prefix = format!("test {name} ... ");
     let dir = dir.display().to_string();
     let lines = |text: &[u8], keep: &dyn Fn(&str) -> bool| -> Vec<String> {
         String::from_utf8_lossy(text)
             .lines()
-            .map(|l| l.strip_prefix(prefix.as_str()).unwrap_or(l))
             .filter(|l| keep(l))
             .map(|l| l.replace(&dir, "DIR"))
             .collect()

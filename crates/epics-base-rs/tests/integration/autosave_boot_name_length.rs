@@ -75,10 +75,6 @@ fn a_name_is_too_long_from_80_characters() {
     assert!(out.status.success(), "{out:?}");
     let stdout: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .lines()
-        .map(|l| {
-            l.strip_prefix("test autosave_boot_name_length::child_script ... ")
-                .unwrap_or(l)
-        })
         .filter(|l| l.starts_with("==") || l.starts_with("DBF_"))
         .map(|l| l.trim_end().to_string())
         .collect();

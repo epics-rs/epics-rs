@@ -73,10 +73,6 @@ fn a_create_traces_the_save_file_then_its_macrostring() {
     assert!(out.status.success(), "{out:?}");
     let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .lines()
-        .map(|l| {
-            l.strip_prefix("test autosave_create_traces::child_ioc ... ")
-                .unwrap_or(l)
-        })
         .filter(|l| {
             l.starts_with("==")
                 || l.contains("concatenate_paths")

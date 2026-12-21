@@ -1235,7 +1235,7 @@ fn trace_of() -> Vec<String> {
     String::from_utf8(out.stdout)
         .unwrap()
         .lines()
-        // libtest's `test <name> ... ` heads the first line, unterminated.
+        // busyChanged's printfs end without a newline (kohzuCtl.st:949-967).
         .filter_map(|l| l.find("kohzuCtl:").map(|i| l[i..].to_string()))
         .collect()
 }

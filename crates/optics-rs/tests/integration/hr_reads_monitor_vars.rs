@@ -479,8 +479,8 @@ fn trace_of() -> Vec<String> {
     String::from_utf8(out.stdout)
         .unwrap()
         .lines()
-        // libtest's `test <name> ... ` heads the first line, unterminated.
-        .filter_map(|l| l.find("hrCtl:").map(|i| l[i..].to_string()))
+        .filter(|l| l.starts_with("hrCtl:"))
+        .map(str::to_string)
         .collect()
 }
 

@@ -96,10 +96,6 @@ fn a_manual_scalar_restore_puts_the_text() {
     assert!(out.status.success(), "{out:?}");
     let stdout: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .lines()
-        .map(|l| {
-            l.strip_prefix("test autosave_manual_scalar_put::child_script ... ")
-                .unwrap_or(l)
-        })
         .filter(|l| l.starts_with("==") || l.starts_with("DBF_") || l.contains("manual_restore"))
         .map(|l| l.trim_end().to_string())
         .collect();

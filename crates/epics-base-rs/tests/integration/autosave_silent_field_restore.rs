@@ -78,10 +78,6 @@ fn boot(pass: u8) -> (Vec<String>, Vec<String>) {
     let text = |bytes: &[u8]| -> Vec<String> {
         String::from_utf8_lossy(bytes)
             .lines()
-            .map(|l| {
-                l.strip_prefix("test autosave_silent_field_restore::child_ioc ... ")
-                    .unwrap_or(l)
-            })
             .map(str::to_string)
             .collect()
     };

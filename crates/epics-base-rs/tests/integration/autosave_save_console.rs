@@ -37,11 +37,9 @@ fn run_child(name: &str, dir: &Path, backups: &str) -> (Vec<String>, Vec<String>
     child.command().env(CHILD, dir).env(BACKUPS, backups);
     let out = child.output();
     assert!(out.status.success(), "{name}: {out:?}");
-    let prefix = format!("test {name} ... ");
     let dir = dir.display().to_string();
     let stdout = String::from_utf8_lossy(&out.stdout)
         .lines()
-        .map(|l| l.strip_prefix(prefix.as_str()).unwrap_or(l))
         .filter(|l| l.contains("save_restore") || l.starts_with("***"))
         .map(|l| stamp(&l.replace(&dir, "DIR")))
         .collect();

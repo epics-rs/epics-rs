@@ -143,10 +143,6 @@ fn console() -> (Vec<String>, Vec<String>) {
     });
     let stdout = out
         .lines()
-        .map(|l| {
-            l.strip_prefix("test autosave_array_on_one_element::child_script ... ")
-                .unwrap_or(l)
-        })
         .filter(|l| l.starts_with("==") || l.starts_with("DBF_"))
         .map(|l| l.trim_end().to_string())
         .collect();

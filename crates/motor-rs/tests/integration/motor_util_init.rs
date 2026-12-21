@@ -29,7 +29,7 @@ fn refusals_stay_on_the_console() {
     );
     let lines: Vec<_> = stdout
         .lines()
-        .filter_map(|l| l.find("motorUtil").map(|i| &l[i..]))
+        .filter(|l| l.starts_with("motorUtil"))
         .collect();
     assert_eq!(
         lines,

@@ -63,10 +63,8 @@ async fn the_delayed_start_and_the_autocount_restart_are_scan_once_passes() {
             String::from_utf8_lossy(&out.stderr)
         );
         let out = String::from_utf8(out.stdout).unwrap();
-        let head = format!("test {test} ... ");
         let mut trace: Vec<&str> = out
             .lines()
-            .map(|l| l.trim_start_matches(&head))
             .filter(|l| l.starts_with("scanOnce: "))
             .collect();
         trace.sort_unstable();
@@ -229,10 +227,8 @@ async fn a_user_count_leaves_the_autocount_restart_armed() {
             String::from_utf8_lossy(&out.stderr)
         );
         let out = String::from_utf8(out.stdout).unwrap();
-        let head = format!("test {test} ... ");
         let trace: Vec<&str> = out
             .lines()
-            .map(|l| l.trim_start_matches(&head))
             .filter(|l| l.starts_with("scanOnce: "))
             .collect();
         assert_eq!(trace, ["scanOnce: dbProcess of 'SB'"], "{out}");

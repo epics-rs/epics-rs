@@ -38,11 +38,7 @@ fn creating_a_sim_motor_prints_the_config_axis_line() {
     let out = own_process::Child::new("sim_motor_create::create_child").output();
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(out.status.success(), "{stdout}");
-    let lines: Vec<_> = stdout
-        .lines()
-        .map(|l| l.trim_start_matches("test sim_motor_create::create_child ... "))
-        .filter(|l| l.contains("SIMCREATE"))
-        .collect();
+    let lines: Vec<_> = stdout.lines().filter(|l| l.contains("SIMCREATE")).collect();
     assert_eq!(
         lines,
         ["motorSimDriver:motorSimConfigAxis: configuring controller SIMCREATE axis 0"]

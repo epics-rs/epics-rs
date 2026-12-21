@@ -107,15 +107,9 @@ fn run(mode: &str, c: Option<&str>, alias: Option<&str>) -> String {
     stdout
 }
 
-/// Whether the child printed `line`; libtest's `test <name> ... ` comes
-/// ahead of its first.
+/// Whether the child printed `line`.
 fn has(out: &str, line: &str) -> bool {
-    out.lines().any(|l| {
-        l.strip_prefix("test ")
-            .and_then(|rest| rest.split_once(" ... "))
-            .map_or(l, |(_, printed)| printed)
-            == line
-    })
+    out.lines().any(|l| l == line)
 }
 
 /// The probe's one refused call is the trace of a switch that is on.

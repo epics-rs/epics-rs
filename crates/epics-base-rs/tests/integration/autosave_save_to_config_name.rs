@@ -66,10 +66,6 @@ fn run_child(dir: &Path) -> (Vec<String>, Vec<String>) {
     let lines = |bytes: &[u8], keep: fn(&str) -> bool| -> Vec<String> {
         String::from_utf8_lossy(bytes)
             .lines()
-            .map(|l| {
-                l.strip_prefix("test autosave_save_to_config_name::child_save_to ... ")
-                    .unwrap_or(l)
-            })
             .filter(|l| keep(l))
             .map(|l| {
                 let l = l.replace(&dir.display().to_string(), "DIR");

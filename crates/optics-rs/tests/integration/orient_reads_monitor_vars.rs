@@ -670,7 +670,8 @@ async fn a_live_bad_omtx_calc_alerts() {
         let lines: Vec<String> = String::from_utf8(out.stdout)
             .unwrap()
             .lines()
-            .filter_map(|l| l.find("orient:").map(|i| l[i..].to_string()))
+            .filter(|l| l.starts_with("orient:"))
+            .map(str::to_string)
             .collect();
         assert_eq!(
             lines,
@@ -1009,9 +1010,7 @@ async fn debug_prints_msg_and_the_debug_lines() {
         ]
         .into_iter()
         .peekable();
-        // The first line follows libtest's own.
         for line in stdout.lines() {
-            let line = line.find("orient:").map_or(line, |i| &line[i..]);
             if want.peek() == Some(&line) {
                 want.next();
             }

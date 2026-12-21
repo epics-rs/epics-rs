@@ -106,8 +106,8 @@ fn a_device_link_put_binds_the_new_link() {
     let lines = |b: &[u8]| -> Vec<String> {
         String::from_utf8_lossy(b)
             .lines()
-            // The harness's `test child ... ` shares the first line.
-            .filter_map(|l| l.find("hello").map(|at| l[at..].to_string()))
+            .filter(|l| l.contains("hello"))
+            .map(str::to_string)
             .collect()
     };
     assert_eq!(lines(&out.stdout), ["hello1"]);

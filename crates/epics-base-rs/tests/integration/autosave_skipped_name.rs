@@ -95,10 +95,6 @@ fn a_skipped_name_does_not_read_on() {
     assert!(out.status.success(), "{out:?}");
     let stdout: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .lines()
-        .map(|l| {
-            l.strip_prefix("test autosave_skipped_name::child_script ... ")
-                .unwrap_or(l)
-        })
         .filter(|l| l.starts_with("==") || l.starts_with("DBF_"))
         .map(|l| l.trim_end().to_string())
         .collect();

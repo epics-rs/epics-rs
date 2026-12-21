@@ -76,10 +76,6 @@ fn a_valid_first_character_reads_its_array_on() {
     assert!(out.status.success(), "{out:?}");
     let stdout: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .lines()
-        .map(|l| {
-            l.strip_prefix("test autosave_manual_first_pv_char::child_script ... ")
-                .unwrap_or(l)
-        })
         .filter(|l| l.starts_with("==") || l.starts_with("DBF_"))
         .map(|l| l.trim_end().to_string())
         .collect();

@@ -57,18 +57,10 @@ fn child_output(lines: &str) -> std::process::Output {
 }
 
 fn stdout_of(lines: &str) -> Vec<String> {
-    let name = "autosave_settings_commands::child_settings";
     let out = child_output(lines);
-    let prefix = format!("test {name} ... ");
     String::from_utf8_lossy(&out.stdout)
         .lines()
-        .map(|l| l.strip_prefix(prefix.as_str()).unwrap_or(l).to_owned())
-        .filter(|l| {
-            !(l.is_empty()
-                || l == "ok"
-                || l.starts_with("running ")
-                || l.starts_with("test result"))
-        })
+        .map(str::to_owned)
         .collect()
 }
 

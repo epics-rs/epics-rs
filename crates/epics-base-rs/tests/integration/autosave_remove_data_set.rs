@@ -24,10 +24,9 @@ fn outputs_of(dir: &Path, line: &str) -> (Vec<String>, Vec<String>) {
     child.command().env(CHILD, dir).env(LINE, line);
     let out = child.output();
     assert!(out.status.success(), "{out:?}");
-    let prefix = format!("test {name} ... ");
     let stdout = String::from_utf8_lossy(&out.stdout)
         .lines()
-        .map(|l| l.strip_prefix(prefix.as_str()).unwrap_or(l).to_owned())
+        .map(str::to_owned)
         .collect();
     let errlog = String::from_utf8_lossy(&out.stderr)
         .lines()

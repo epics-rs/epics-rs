@@ -28,11 +28,8 @@ use epics_base_rs::server::records::ao::AoRecord;
 fn console_of(name: &str) -> Vec<String> {
     let out = own_process::Child::new(name).output();
     assert!(out.status.success(), "{name}: {out:?}");
-    let prefix = format!("test {name} ... ");
     String::from_utf8_lossy(&out.stdout)
         .lines()
-        // libtest's own line runs on into the first print.
-        .map(|l| l.strip_prefix(prefix.as_str()).unwrap_or(l))
         .filter(|l| l.contains("save_restore") || l.contains("PV's connected"))
         .map(str::to_string)
         .collect()

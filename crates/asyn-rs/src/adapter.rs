@@ -6614,8 +6614,7 @@ mod tests {
         ];
         if !own_process::is_child() {
             let out = own_process::Child::new(TEST).output();
-            let stdout =
-                String::from_utf8_lossy(&out.stdout).replacen(&format!("test {TEST} ... "), "", 1);
+            let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(out.status.success(), "{stdout}{stderr}");
             for (_, _, line) in cases {
@@ -6769,8 +6768,7 @@ mod tests {
         };
         if !own_process::is_child() {
             let out = own_process::Child::new(TEST).output();
-            let stdout =
-                String::from_utf8_lossy(&out.stdout).replacen(&format!("test {TEST} ... "), "", 1);
+            let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(out.status.success(), "{stdout}{stderr}");
             for (.., line, errlog) in cases {

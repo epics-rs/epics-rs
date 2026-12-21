@@ -10646,76 +10646,65 @@ mod tests {
         // each value runs in a child of its own, where every exited thread is
         // one of the plugin's.
         const CHILD: &str = "AD_CORE_STACK_PIN_RAW";
-        let Some(raw) = std::env::var_os(CHILD) else {
-            let name = "plugin::runtime::tests::a_configured_stack_size_is_the_stack_of_every_plugin_thread";
-            for raw in ["0", "-1", "1", "2", "500000"] {
-                let out = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", name, "--nocapture"])
-                    .env(CHILD, raw)
-                    .output()
-                    .unwrap();
-                let stdout = String::from_utf8_lossy(&out.stdout);
+        for raw in ["0", "-1", "1", "2", "500000"] {
+            if own_process::rerun_with_env(&[(CHILD, raw)]) {
+                continue;
+            }
+            let raw: i64 = std::env::var(CHILD).unwrap().parse().unwrap();
+            let spec = match raw {
+                500_000 => StackSpec::Bytes(500_000),
+                2 => StackSpec::Class(StackSizeClass::Big),
+                _ => StackSpec::Class(StackSizeClass::Medium),
+            };
+            assert_eq!(plugin_stack(raw), spec, "stackSize {raw}");
+            // glibc reports 499968 for a 500000 request.
+            let within = |got: usize, want: usize| got <= want && want - got <= 64;
+            // Frames go out from this thread: `send_array`'s helper thread would
+            // leave a 2 MiB stack in the cache.
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let publish = |handle: &PluginRuntimeHandle, id| {
+                rt.block_on(handle.array_sender().publish(make_test_array(id)))
+            };
+            let probe = StackProbe::default();
+            let (handle, _data_jh) = create_plugin_runtime(
+                &asyn_rs::asyn_record::claim_port(&format!("STACK_{raw}")).unwrap(),
+                probe.clone(),
+                1_000_000,
+                10,
+                0,
+                "",
+                test_wiring(),
+                plugin_threads(0, raw),
+            );
+            assert_eq!(handle.threads().stack, spec);
+            enable_callbacks(&handle);
+            publish(&handle, 1);
+            params_applied(&handle);
+
+            let port = handle.port_runtime().port_handle();
+            port.write_int32_blocking(handle.plugin_params.max_threads, 0, 2)
+                .unwrap();
+            port.write_int32_blocking(handle.plugin_params.num_threads, 0, 2)
+                .unwrap();
+            params_applied(&handle);
+            publish(&handle, 2);
+            params_applied(&handle);
+
+            let want = spec.bytes();
+            let data = probe.data.lock().clone();
+            let callback = probe.callback.lock().clone();
+            assert!(!data.is_empty(), "stackSize {raw}: no data-thread hook ran");
+            assert_eq!(callback.len(), 2, "stackSize {raw}: one frame per pool");
+            for got in data.iter().chain(&callback) {
                 assert!(
-                    out.status.success() && stdout.contains("1 passed"),
-                    "stackSize {raw}: {stdout}{}",
-                    String::from_utf8_lossy(&out.stderr)
+                    within(*got, want),
+                    "stackSize {raw}: a plugin thread has {got} bytes of stack, want {want} \
+                         (data {data:?}, callback {callback:?})"
                 );
             }
             return;
-        };
-        let raw: i64 = raw.to_str().unwrap().parse().unwrap();
-        let spec = match raw {
-            500_000 => StackSpec::Bytes(500_000),
-            2 => StackSpec::Class(StackSizeClass::Big),
-            _ => StackSpec::Class(StackSizeClass::Medium),
-        };
-        assert_eq!(plugin_stack(raw), spec, "stackSize {raw}");
-        // glibc reports 499968 for a 500000 request.
-        let within = |got: usize, want: usize| got <= want && want - got <= 64;
-        // Frames go out from this thread: `send_array`'s helper thread would
-        // leave a 2 MiB stack in the cache.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let publish = |handle: &PluginRuntimeHandle, id| {
-            rt.block_on(handle.array_sender().publish(make_test_array(id)))
-        };
-        let probe = StackProbe::default();
-        let (handle, _data_jh) = create_plugin_runtime(
-            &asyn_rs::asyn_record::claim_port(&format!("STACK_{raw}")).unwrap(),
-            probe.clone(),
-            1_000_000,
-            10,
-            0,
-            "",
-            test_wiring(),
-            plugin_threads(0, raw),
-        );
-        assert_eq!(handle.threads().stack, spec);
-        enable_callbacks(&handle);
-        publish(&handle, 1);
-        params_applied(&handle);
-
-        let port = handle.port_runtime().port_handle();
-        port.write_int32_blocking(handle.plugin_params.max_threads, 0, 2)
-            .unwrap();
-        port.write_int32_blocking(handle.plugin_params.num_threads, 0, 2)
-            .unwrap();
-        params_applied(&handle);
-        publish(&handle, 2);
-        params_applied(&handle);
-
-        let want = spec.bytes();
-        let data = probe.data.lock().clone();
-        let callback = probe.callback.lock().clone();
-        assert!(!data.is_empty(), "stackSize {raw}: no data-thread hook ran");
-        assert_eq!(callback.len(), 2, "stackSize {raw}: one frame per pool");
-        for got in data.iter().chain(&callback) {
-            assert!(
-                within(*got, want),
-                "stackSize {raw}: a plugin thread has {got} bytes of stack, want {want} \
-                     (data {data:?}, callback {callback:?})"
-            );
         }
     }
 
@@ -10727,22 +10716,7 @@ mod tests {
     #[test]
     fn a_configured_priority_is_the_band_of_every_plugin_thread() {
         use epics_libcom_rs::runtime::task::C_RT_PRIORITY_ENV;
-        const CHILD: &str = "AD_CORE_PRIO_PIN_CHILD";
-        const TEST: &str =
-            "plugin::runtime::tests::a_configured_priority_is_the_band_of_every_plugin_thread";
-        if std::env::var_os(CHILD).is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture"])
-                .env(CHILD, "1")
-                .env(C_RT_PRIORITY_ENV, "NO")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(
-                out.status.success() && stdout.contains("1 passed"),
-                "{stdout}{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+        if own_process::rerun_with_env(&[(C_RT_PRIORITY_ENV, "NO")]) {
             return;
         }
         // A thread registers in its own prologue, after the spawn returns.

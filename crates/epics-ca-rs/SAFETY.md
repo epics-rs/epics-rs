@@ -73,7 +73,7 @@ the returned `String` before the closure ends.
 | `repeater::tests::a_detached_daemon_holds_no_descriptor_past_stdio` | `pipe`, `close`, `poll` | The test's own two fds and one `pollfd`. |
 | `repeater::tests::a_daemon_started_from_a_fifo_thread_runs_sched_other` | `mem::zeroed::<sched_param>`, `pthread_setschedparam` | The calling thread, with a stack-local param. |
 | `repeater::tests::a_client_runtime_keeps_running_while_the_daemon_starts` | `getrlimit`, `setrlimit` | Raises the soft `RLIMIT_NOFILE` to the hard one, process-wide, in a process `own_process::rerun_with_env` started for this test alone. |
-| `server::blocking::tests::a_stop_with_no_descriptor_left_frees_the_port` | `setrlimit` | Lowers `RLIMIT_NOFILE` to 64 in a process `fresh_process::with_a_process_of_its_own` started for this test alone. |
+| `server::blocking::tests::a_stop_with_no_descriptor_left_frees_the_port` | `setrlimit` | Lowers `RLIMIT_NOFILE` to 64 in a process `own_process::rerun_on_loopback` started for this test alone. |
 | `server::delivery_alloc_tests::Counting` | `unsafe impl GlobalAlloc` | Every call is forwarded to `System` unchanged; the per-thread counter is a const-initialised `Cell`, which never allocates. It is the lib test binary's `#[global_allocator]`. |
 | `tests/integration/ca_signal_exit.rs::spawn_child` and `::kill` | `CommandExt::pre_exec` running `signal(.., SIG_IGN)`; `kill` | `signal` is async-signal-safe; `kill` targets the test's own child. |
 | `tests/integration/softioc_errlog_reports_lost_messages.rs::console_of_a_stalled_pass`, `tests/integration/softioc_a_ca_put_never_waits_on_the_console.rs::puts_past_a_stalled_console` | `fcntl(F_SETPIPE_SZ)` | On a pipe the test owns. |

@@ -2969,54 +2969,52 @@ mod tests {
     fn a_stop_with_no_descriptor_left_frees_the_port() {
         use fact_budget::FACT_BUDGET;
 
-        crate::fresh_process::with_a_process_of_its_own(
-            "server::blocking::tests::a_stop_with_no_descriptor_left_frees_the_port",
-            || {
-                let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", seed_db(&[])).unwrap());
-                let addr = server.local_addr().unwrap();
-                let (done, ended) = std::sync::mpsc::channel();
-                let srv = server.clone();
-                thread::spawn(move || {
-                    srv.serve().expect("serve on a plain thread");
-                    drop(srv);
-                    let _ = done.send(());
-                });
-                // Greeted, so the loop has been through `accept` and parks in the next.
-                let mut c = TcpStream::connect(addr).unwrap();
-                c.set_read_timeout(Some(FACT_BUDGET)).unwrap();
-                let _ = read_until_cmmd(&mut c, CA_PROTO_VERSION);
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", seed_db(&[])).unwrap());
+        let addr = server.local_addr().unwrap();
+        let (done, ended) = std::sync::mpsc::channel();
+        let srv = server.clone();
+        thread::spawn(move || {
+            srv.serve().expect("serve on a plain thread");
+            drop(srv);
+            let _ = done.send(());
+        });
+        // Greeted, so the loop has been through `accept` and parks in the next.
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(FACT_BUDGET)).unwrap();
+        let _ = read_until_cmmd(&mut c, CA_PROTO_VERSION);
 
-                let limit = libc::rlimit {
-                    rlim_cur: 64,
-                    rlim_max: 64,
-                };
-                // SAFETY: a valid `rlimit`; this process runs this test alone.
-                assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
-                let mut hogs = Vec::new();
-                let full = loop {
-                    match std::fs::File::open("/dev/null") {
-                        Ok(f) => hogs.push(f),
-                        Err(e) => break e,
-                    }
-                };
-                assert_eq!(full.raw_os_error(), Some(libc::EMFILE));
-                server.shutdown();
-                drop(hogs);
+        let limit = libc::rlimit {
+            rlim_cur: 64,
+            rlim_max: 64,
+        };
+        // SAFETY: a valid `rlimit`; this process runs this test alone.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        let mut hogs = Vec::new();
+        let full = loop {
+            match std::fs::File::open("/dev/null") {
+                Ok(f) => hogs.push(f),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(full.raw_os_error(), Some(libc::EMFILE));
+        server.shutdown();
+        drop(hogs);
 
-                assert!(
-                    ended.recv_timeout(FACT_BUDGET).is_ok(),
-                    "the accept loop stayed parked after the stop"
-                );
-                // Waits in the backlog, which closing the listener resets: a
-                // rebind of the number could lose it to another process.
-                let mut parked = TcpStream::connect(addr).unwrap();
-                parked.set_read_timeout(Some(FACT_BUDGET)).unwrap();
-                drop(server);
-                crate::server::blocking_serving::tests::assert_listener_closed(
-                    &mut parked,
-                    "the stopped server",
-                );
-            },
+        assert!(
+            ended.recv_timeout(FACT_BUDGET).is_ok(),
+            "the accept loop stayed parked after the stop"
+        );
+        // Waits in the backlog, which closing the listener resets: a
+        // rebind of the number could lose it to another process.
+        let mut parked = TcpStream::connect(addr).unwrap();
+        parked.set_read_timeout(Some(FACT_BUDGET)).unwrap();
+        drop(server);
+        crate::server::blocking_serving::tests::assert_listener_closed(
+            &mut parked,
+            "the stopped server",
         );
     }
 

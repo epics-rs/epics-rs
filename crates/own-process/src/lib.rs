@@ -39,7 +39,8 @@
 //! [`NoFdLeft`] holds it where the next descriptor made fails `EMFILE`.
 
 use std::ffi::{OsStr, OsString};
-use std::process::Command;
+use std::io::Write as _;
+use std::process::{Command, Stdio};
 use std::thread;
 
 #[cfg(unix)]
@@ -49,6 +50,12 @@ pub use fd::{FdCapture, FdRedirect, NoFdLeft};
 
 /// Set on the child to the name of the one test it runs.
 const CHILD: &str = "OWN_PROCESS_TEST";
+
+/// Set on the child to a file it adds a line of its pid to when its test
+/// calls [`rerun_with_env`]: the parent's proof that the test ran there, which
+/// libtest's stdout cannot be once a thread of the test prints into it. A
+/// process the child starts the same way inherits it and adds its own line.
+const RAN: &str = "OWN_PROCESS_RAN";
 
 /// Runs the calling test again, alone, in a child process of the test binary
 /// whose environment is this one with its `EPICS_*` variables but [`KEPT`]
@@ -224,6 +231,9 @@ pub fn rerun_in_temp_dir(var: &'static str) -> Option<std::path::PathBuf> {
 
 fn rerun(run: impl FnOnce(&str) -> Result<(), String>) -> bool {
     if in_own_process() {
+        if let Some(ran) = std::env::var_os(RAN) {
+            mark_run(&ran, std::process::id());
+        }
         return false;
     }
     let thread = thread::current();
@@ -268,7 +278,7 @@ pub fn assert_alone(what: &str) {
 /// [`rerun_with_env`] child.
 pub fn command(program: impl AsRef<OsStr>) -> Command {
     let mut cmd = on_loopback(program);
-    cmd.env_remove(CHILD);
+    cmd.env_remove(CHILD).env_remove(RAN);
     cmd
 }
 
@@ -301,8 +311,17 @@ fn in_own_process() -> bool {
     args.any(|a| a == "--exact") && args.next() == Some(test)
 }
 
+fn mark_run(ran: &OsStr, pid: u32) {
+    let mut mark = std::fs::OpenOptions::new()
+        .append(true)
+        .open(ran)
+        .expect("open the run mark");
+    writeln!(mark, "{pid}").expect("mark the test as run");
+}
+
 fn run_child(name: &str, vars: &[(&OsStr, Option<&OsStr>)]) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("the test binary's path: {e}"))?;
+    let marks = tempfile::NamedTempFile::new().map_err(|e| format!("the run mark: {e}"))?;
     let mut child = on_loopback(&exe);
     // `--nocapture`: the parent holds the child's streams already, and a test
     // that reads its own fds 1 and 2 needs `print!` to reach them.
@@ -314,25 +333,38 @@ fn run_child(name: &str, vars: &[(&OsStr, Option<&OsStr>)]) -> Result<(), String
             "--test-threads=1",
             "--nocapture",
         ])
-        .env(CHILD, name);
+        .env(CHILD, name)
+        .env(RAN, marks.path());
     for &(key, value) in vars {
         match value {
             Some(value) => child.env(key, value),
             None => child.env_remove(key),
         };
     }
-    let out = child
-        .output()
+    let child = child
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("spawn {}: {e}", exe.display()))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    // libtest exits 0 when the filter matches nothing; the count is what
-    // proves the body ran.
-    if out.status.success() && stdout.contains("test result: ok. 1 passed;") {
+    let pid = child.id().to_string();
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("wait for {}: {e}", exe.display()))?;
+    // libtest exits 0 when the filter matches nothing too.
+    let ran = std::fs::read_to_string(marks.path()).is_ok_and(|m| m.lines().any(|l| l == pid));
+    if out.status.success() && ran {
         return Ok(());
     }
     Err(format!(
-        "{name} in its own process: {}\n--- stdout\n{stdout}\n--- stderr\n{}",
+        "{name} in its own process: {}{}\n--- stdout\n{}\n--- stderr\n{}",
         out.status,
+        if ran {
+            ""
+        } else {
+            ", without the mark rerun_with_env leaves in the child"
+        },
+        String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     ))
 }
@@ -426,19 +458,30 @@ mod tests {
         assert_alone("probe");
     }
 
+    const VERDICT: &str = "OWN_PROCESS_VERDICT";
+
+    /// What [`a_process_that_only_inherited_the_marker_is_refused`] runs: it
+    /// writes whether it is in a process of its own to the file [`VERDICT`]
+    /// names.
+    #[test]
+    fn writes_whether_it_is_in_its_own_process() {
+        if let Some(path) = std::env::var_os(VERDICT) {
+            std::fs::write(path, in_own_process().to_string()).unwrap();
+        }
+    }
+
     #[test]
     fn a_process_that_only_inherited_the_marker_is_refused() {
-        let refused = "tests::a_shared_process_is_refused";
+        let probe = "tests::writes_whether_it_is_in_its_own_process";
+        let verdict = tempfile::NamedTempFile::new().unwrap();
         let out = Command::new(std::env::current_exe().unwrap())
-            .args([refused, "--test-threads=1"])
-            .env(CHILD, refused)
+            .args([probe, "--test-threads=1"])
+            .env(CHILD, probe)
+            .env(VERDICT, verdict.path())
             .output()
             .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains(&format!("{refused} - should panic ... ok")),
-            "{stdout}"
-        );
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(std::fs::read_to_string(verdict.path()).unwrap(), "false");
     }
 
     /// What [`a_command_starts_on_loopback_and_what_it_sets`] reads from its
@@ -480,15 +523,16 @@ mod tests {
     /// What [`a_rerun_child_keeps_the_kept_variables`] runs as its child.
     #[test]
     fn sees_the_kept_variable_on_loopback() {
-        if in_own_process() {
-            assert_eq!(std::env::var("EPICS_BASE_BIN").as_deref(), Ok("/kept"));
-            assert!(std::env::var_os("EPICS_OWN_PROCESS_PROBE").is_none());
-            let loopback = LOOPBACK.iter().find(|(k, _)| *k == "EPICS_CA_ADDR_LIST");
-            assert_eq!(
-                std::env::var("EPICS_CA_ADDR_LIST").ok().as_deref(),
-                loopback.map(|(_, v)| *v)
-            );
+        if !in_own_process() || rerun_on_loopback() {
+            return;
         }
+        assert_eq!(std::env::var("EPICS_BASE_BIN").as_deref(), Ok("/kept"));
+        assert!(std::env::var_os("EPICS_OWN_PROCESS_PROBE").is_none());
+        let loopback = LOOPBACK.iter().find(|(k, _)| *k == "EPICS_CA_ADDR_LIST");
+        assert_eq!(
+            std::env::var("EPICS_CA_ADDR_LIST").ok().as_deref(),
+            loopback.map(|(_, v)| *v)
+        );
     }
 
     #[test]
@@ -589,22 +633,134 @@ mod tests {
         }
     }
 
+    const NO_MARK: &str = ", without the mark rerun_with_env leaves in the child";
+
     /// Passes when run as itself, fails when run as a child.
     #[test]
     fn fails_only_as_a_child() {
-        assert!(std::env::var_os(CHILD).is_none(), "the child's own failure");
+        if !in_own_process() || rerun_on_loopback() {
+            return;
+        }
+        panic!("the child's own failure");
     }
 
     #[test]
     fn a_failing_child_is_reported_with_its_output() {
         let why = run_child("tests::fails_only_as_a_child", &[]).unwrap_err();
         assert!(why.contains("the child's own failure"), "{why}");
+        assert!(!why.contains(NO_MARK), "{why}");
+    }
+
+    /// What [`a_mark_only_another_process_left_is_no_run`] runs as its
+    /// child: a mark as a process it started leaves, and none of its own.
+    #[test]
+    fn marks_only_as_another_process() {
+        if in_own_process() {
+            mark_run(&std::env::var_os(RAN).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn a_mark_only_another_process_left_is_no_run() {
+        let why = run_child("tests::marks_only_as_another_process", &[]).unwrap_err();
+        assert!(why.contains(NO_MARK), "{why}");
+    }
+
+    /// What [`a_mark_another_process_adds_keeps_the_run`] runs as its child.
+    #[test]
+    fn marks_as_itself_and_another_process() {
+        if !in_own_process() || rerun_on_loopback() {
+            return;
+        }
+        mark_run(&std::env::var_os(RAN).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_mark_another_process_adds_keeps_the_run() {
+        run_child("tests::marks_as_itself_and_another_process", &[])
+            .unwrap_or_else(|why| panic!("{why}"));
+    }
+
+    /// libtest writes its result line after the test returns, so a thread the
+    /// test left running can print into it. This one relays fd 1 and prints
+    /// a `*` right after `test result: `.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_printing_across_its_result_line_passes() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsFd;
+
+        if rerun_on_loopback() {
+            return;
+        }
+        const LINE: &[u8] = b"test result: ";
+        let (mut from_libtest, to_relay) = std::io::pipe().unwrap();
+        let mut stdout =
+            std::fs::File::from(std::io::stdout().as_fd().try_clone_to_owned().unwrap());
+        let redirect = FdRedirect::new(1, &to_relay);
+        drop(to_relay);
+        thread::spawn(move || {
+            let _redirect = redirect;
+            let mut seen = Vec::new();
+            let mut buf = [0; 4096];
+            while let Ok(n @ 1..) = from_libtest.read(&mut buf) {
+                let start = seen.len();
+                seen.extend_from_slice(&buf[..n]);
+                let split = seen
+                    .windows(LINE.len())
+                    .position(|w| w == LINE)
+                    .map(|at| at + LINE.len())
+                    .filter(|&end| end > start);
+                match split {
+                    Some(end) => {
+                        stdout.write_all(&seen[start..end]).unwrap();
+                        stdout.write_all(b"*").unwrap();
+                        stdout.write_all(&seen[end..]).unwrap();
+                    }
+                    None => stdout.write_all(&seen[start..]).unwrap(),
+                }
+            }
+        });
+    }
+
+    /// What [`a_child_reads_none_of_its_parents_stdin`] runs with a line on
+    /// its stdin: it writes `passed` to the file [`VERDICT`] names once its
+    /// child read none of it.
+    #[test]
+    fn reads_no_stdin_in_the_child() {
+        if rerun_on_loopback() {
+            if let Some(path) = std::env::var_os(VERDICT) {
+                std::fs::write(path, "passed").unwrap();
+            }
+            return;
+        }
+        let mut line = String::new();
+        assert_eq!(std::io::stdin().read_line(&mut line).unwrap(), 0, "{line}");
+    }
+
+    #[test]
+    fn a_child_reads_none_of_its_parents_stdin() {
+        let verdict = tempfile::NamedTempFile::new().unwrap();
+        let mut parent = command(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::reads_no_stdin_in_the_child"])
+            .env(VERDICT, verdict.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = parent.stdin.take().unwrap();
+        std::io::Write::write_all(&mut stdin, b"a line\n").unwrap();
+        drop(stdin);
+        let out = parent.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(std::fs::read_to_string(verdict.path()).unwrap(), "passed");
     }
 
     #[test]
     fn a_child_that_ran_no_test_is_a_failure() {
         let why = run_child("tests::no_such_test", &[]).unwrap_err();
-        assert!(why.contains(" 0 passed;"), "{why}");
+        assert!(why.contains(NO_MARK), "{why}");
     }
 }
 

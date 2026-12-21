@@ -299,7 +299,11 @@ mod exec_model {
         let booted = boot_on_a_named_port(
             dir.path(),
             |cmd, port| {
+                // Unset, so only the built-in database's defaults could fill them.
                 cmd.arg(&db)
+                    .env_remove("EPICS_CA_NAME_SERVERS")
+                    .env_remove("EPICS_CA_ADDR_LIST")
+                    .env_remove("EPICS_CA_AUTO_ADDR_LIST")
                     .env("EPICS_CA_SERVER_PORT", port.to_string())
                     .env("EPICS_CAS_SERVER_PORT", port.to_string())
                     .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")

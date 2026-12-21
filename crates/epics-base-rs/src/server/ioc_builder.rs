@@ -372,10 +372,7 @@ impl IocBuilder {
         Arc<PvDatabase>,
         Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
     )> {
-        let (db, autosave_config, _) = self
-            .build_through(begin_unsequenced, LinkInit::Caller)
-            .await?;
-        Ok((db, autosave_config))
+        self.build_unsequenced(LinkInit::Caller).await
     }
 
     /// [`Self::build`] with C `initDatabase`'s link pass, so every link a
@@ -388,9 +385,20 @@ impl IocBuilder {
         Arc<PvDatabase>,
         Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
     )> {
-        let (db, autosave_config, _) = self
-            .build_through(begin_unsequenced, LinkInit::Build)
-            .await?;
+        self.build_unsequenced(LinkInit::Build).await
+    }
+
+    /// [`Self::build`] or [`Self::build_served`]: no `iocBuilt` state, so the
+    /// database is built when the build returns.
+    async fn build_unsequenced(
+        self,
+        link_init: LinkInit,
+    ) -> CaResult<(
+        Arc<PvDatabase>,
+        Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
+    )> {
+        let (db, autosave_config, _) = self.build_through(begin_unsequenced, link_init).await?;
+        db.ioc_built();
         Ok((db, autosave_config))
     }
 
@@ -808,6 +816,69 @@ mod tests {
             *log.lock().unwrap(),
             ["iocBuild_1", "init_record(0)", "init_record(1)"]
         );
+    }
+
+    /// `build` and `build_served` have no `iocBuilt` state: their database is
+    /// built when they return, after every record's pass 1, and each link
+    /// set registered at its `dbCaLinkInit` hears it once.
+    #[epics_macros_rs::epics_test]
+    async fn an_unsequenced_build_tells_its_link_sets_once_built() {
+        use crate::server::database::CountsIocBuilt;
+        use crate::server::record::{FieldDesc, ProcessOutcome};
+        use std::sync::Mutex;
+
+        struct Pass1Probe {
+            lset: Arc<CountsIocBuilt>,
+            heard: Arc<Mutex<Option<usize>>>,
+        }
+        impl Record for Pass1Probe {
+            fn record_type(&self) -> &'static str {
+                "pass1_probe"
+            }
+            fn init_record(&mut self, pass: u8) -> CaResult<()> {
+                if pass == 1 {
+                    *self.heard.lock().unwrap() = Some(self.lset.heard());
+                }
+                Ok(())
+            }
+            fn process(&mut self) -> CaResult<ProcessOutcome> {
+                Ok(ProcessOutcome::complete())
+            }
+            fn get_field(&self, _name: &str) -> Option<EpicsValue> {
+                None
+            }
+            fn put_field(&mut self, _name: &str, _value: EpicsValue) -> CaResult<()> {
+                Ok(())
+            }
+            fn declared_fields(&self) -> &'static [FieldDesc] {
+                &[]
+            }
+        }
+
+        for served in [false, true] {
+            let lset = Arc::new(CountsIocBuilt::default());
+            let heard = Arc::new(Mutex::new(None));
+            let installed = Arc::clone(&lset);
+            let builder = IocBuilder::new()
+                .register_link_type("pva", move |db| async move {
+                    db.register_link_set("pva", installed).await;
+                    Vec::new()
+                })
+                .record(
+                    "PROBE",
+                    Pass1Probe {
+                        lset: Arc::clone(&lset),
+                        heard: Arc::clone(&heard),
+                    },
+                );
+            if served {
+                builder.build_served().await.unwrap();
+            } else {
+                builder.build().await.unwrap();
+            }
+            assert_eq!(*heard.lock().unwrap(), Some(0), "served={served}");
+            assert_eq!(lset.heard(), 1, "served={served}");
+        }
     }
 
     fn ai_factory() -> Box<dyn Record> {

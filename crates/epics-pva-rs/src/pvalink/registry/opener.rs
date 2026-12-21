@@ -45,7 +45,7 @@ impl ChannelOpener {
     }
 
     /// `record.field`'s link joins the channel `cfg` names, which [`Self::open`]
-    /// starts if it is not open, synchronously: a caller under a put's hold
+    /// opens if it is not, synchronously: a caller under a put's hold
     /// leaves no open for later that could outlive the link's removal.
     pub(crate) fn attach(
         &self,

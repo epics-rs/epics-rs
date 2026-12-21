@@ -326,7 +326,7 @@ fn adopt_scan_owner(owner: crate::server::scan::ScanOwner) {
 ///
 /// The port's `iocRun` covers C's `scanRun` and `dbRunServers` halves.
 /// `dbCaRun` has no analogue here: the link sets ([`crate::server::database::LinkSet`])
-/// carry no lifecycle methods, so external links keep running across a
+/// carry no run or pause method, so external links keep running across a
 /// pause — see [`ioc_pause`]. The first run's connect-time CP pass sits
 /// between the two halves, in `run_built`.
 pub fn ioc_run() -> i32 {
@@ -1866,6 +1866,7 @@ impl BuildSequence {
         };
         self.reach(InitHookState::AfterCaServerInit);
         set_ioc_state(IocState::Built);
+        db.ioc_built();
         self.reach(InitHookState::AfterIocBuilt);
         // Last, as C sets it after `iocBuild_3` returns (`iocInit.c:229`,
         // `:246`).
@@ -5218,6 +5219,44 @@ mod lifecycle_tests {
         // No wait: the `scan-%g` threads holding it are joined, as C's
         // `scanStop` joins them (`dbScan.c:173-176`).
         assert_eq!(published.strong_count(), 0);
+    }
+
+    /// `BuildSequence::finish` tells the database's link sets `ioc_built`
+    /// once, after `initialProcess` and before `initHookAfterIocBuilt`'s
+    /// observers run, as pvxs opens its links from that hook.
+    #[epics_macros_rs::epics_test]
+    async fn finish_tells_the_link_sets_once_after_initial_process() {
+        use crate::server::database::CountsIocBuilt;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let lset = Arc::new(CountsIocBuilt::default());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let (lset, seen) = (Arc::clone(&lset), Arc::clone(&seen));
+            init_hook_register(Arc::new(move |state| {
+                if matches!(
+                    state,
+                    InitHookState::AfterInitialProcess | InitHookState::AfterIocBuilt
+                ) {
+                    seen.lock().unwrap().push((state.name(), lset.heard()));
+                }
+            }));
+        }
+        let db = Arc::new(PvDatabase::new());
+        db.register_link_set("x", lset.clone()).await;
+        let mut build = BuildSequence::begin(|line| println!("{line}")).expect("void");
+        build.reach(InitHookState::AfterCallbackInit);
+        build.ca_link_init(&db, Vec::new()).await;
+        build.finish(&db, None).await.unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                ("initHookAfterInitialProcess", 0),
+                ("initHookAfterIocBuilt", 1)
+            ]
+        );
+        assert_eq!(lset.heard(), 1);
     }
 
     /// C `asInitCommon` runs `asCaStart` for any IOC (`asDbLib.c:147`), so

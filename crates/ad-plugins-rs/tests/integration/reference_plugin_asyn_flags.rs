@@ -219,23 +219,11 @@ fn each_configure_command_s_port_has_c_s_asyn_flags() {
 /// refused here. A child, because the RT switch is read once per process.
 #[test]
 fn a_negative_priority_on_a_synchronous_plugin_does_not_stop_the_ioc() {
-    const CHILD: &str = "AD_NEG_PRIORITY_CHILD";
-    const TEST: &str = "reference_plugin_asyn_flags::a_negative_priority_on_a_synchronous_plugin_does_not_stop_the_ioc";
-    if std::env::var_os(CHILD).is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
-            .env(CHILD, "1")
-            // RT on under either switch name: C's, and this port's alias.
-            .env("EPICS_ALLOW_POSIX_THREAD_PRIORITY_SCHEDULING", "YES")
-            .env(epics_base_rs::runtime::task::RT_PRIORITY_ENV, "YES")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "{stdout}{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    // RT on under either switch name: C's, and this port's alias.
+    if own_process::rerun_with_env(&[
+        ("EPICS_ALLOW_POSIX_THREAD_PRIORITY_SCHEDULING", "YES"),
+        (epics_base_rs::runtime::task::RT_PRIORITY_ENV, "YES"),
+    ]) {
         return;
     }
     let (ioc, shell) = ad_ioc_with_driver("NPUP");

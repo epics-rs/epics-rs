@@ -3568,11 +3568,18 @@ mod tests {
         db.build_lock_sets();
         let stall = db.ensure_set(b"AW:STALL").set();
         let target = db.ensure_set(b"AW:Y").set();
+        let stray = db.ensure_set(b"AW:AL").set();
         let lock = ManyLock::new(["AW:AL"]);
         drop(db.lock_many(&lock));
-        let stray = db.ensure_set(b"AW:AL").set();
         assert!(stall.id < target.id && stall.id < stray.id);
         let revision = db.inner.record_locks.built_revision();
+        assert!(
+            lock.plan.lock().unwrap().as_ref().is_some_and(|plan| {
+                Some(plan.revision) == revision
+                    && matches!(plan.sets.as_slice(), [set] if std::ptr::eq(*set, stray))
+            }),
+            "the window's lock reuses a plan naming AW:AL's own set"
+        );
 
         let stalled = db.lock_record("AW:STALL");
         std::thread::scope(|s| {

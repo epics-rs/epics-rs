@@ -28,9 +28,10 @@ A 3\n\
 /// The restore, then S as it left it, in the child only.
 #[epics_macros_rs::epics_test]
 async fn child_marker() {
-    let Some(script) = std::env::var_os(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let script = std::env::var_os(CHILD).unwrap();
     let outcome = IocApplication::new()
         .port(0)
         .autosave_startup(Arc::new(Mutex::new(AutosaveStartupConfig::new())))
@@ -73,16 +74,9 @@ fn only_a_value_that_begins_with_the_marker_is_an_array() {
         d = d.display()
     );
     std::fs::write(d.join("st.cmd"), script).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_array_marker::child_marker",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, d.join("st.cmd"))
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("autosave_array_marker::child_marker");
+    child.command().env(CHILD, d.join("st.cmd"));
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<&str> = stdout

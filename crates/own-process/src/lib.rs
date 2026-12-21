@@ -28,6 +28,11 @@
 //! A helper that changes or counts what every test of a process shares, such
 //! as its fds 1 and 2, refuses one with [`assert_alone`].
 //!
+//! A test whose parent judges what the child printed or how it ended runs it
+//! as a [`Child`] instead. Either way the child's test proves it ran by
+//! calling [`is_child`] first: libtest exits 0 when its filter matches no
+//! test, so a test renamed away from the name its parent gives would pass.
+//!
 //! A binary the test spawns reads the environment too, and inherits what the
 //! shell exported and any test of the process set. [`command`] starts it on
 //! [`LOOPBACK`] too, with no other `EPICS_*` variable but [`KEPT`] and those
@@ -52,10 +57,165 @@ pub use fd::{FdCapture, FdRedirect, NoFdLeft};
 const CHILD: &str = "OWN_PROCESS_TEST";
 
 /// Set on the child to a file it adds a line of its pid to when its test
-/// calls [`rerun_with_env`]: the parent's proof that the test ran there, which
+/// calls [`is_child`]: the parent's proof that the test ran there, which
 /// libtest's stdout cannot be once a thread of the test prints into it. A
 /// process the child starts the same way inherits it and adds its own line.
 const RAN: &str = "OWN_PROCESS_RAN";
+
+/// One test of this binary run alone in a child process on [`LOOPBACK`], as
+/// [`rerun_with_env`] runs one, for a test whose parent judges what the child
+/// printed or how it ended. The child's test calls [`is_child`] first;
+/// [`Child::output`] and [`Running::wait_with_output`] panic with the child's
+/// output when it did not, whatever its exit status.
+pub struct Child {
+    name: String,
+    cmd: Command,
+    marks: tempfile::NamedTempFile,
+}
+
+impl Child {
+    /// The test `name`, its path in this binary as libtest names it
+    /// (`module::test`), with no stdin and both streams piped.
+    pub fn new(name: &str) -> Self {
+        Self::at(
+            std::env::current_exe().expect("the test binary's path"),
+            name,
+        )
+    }
+
+    /// [`Child::new`] for a copy of this binary at `program`, such as one
+    /// linked into a directory the test made.
+    pub fn at(program: impl AsRef<OsStr>, name: &str) -> Self {
+        let marks = tempfile::NamedTempFile::new().expect("a file for the run mark");
+        let mut cmd = on_loopback(program);
+        // `--nocapture`: the parent holds the child's streams already, and a test
+        // that reads its own fds 1 and 2 needs `print!` to reach them.
+        cmd.args([
+            "--exact",
+            name,
+            "--include-ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(CHILD, name)
+        .env(RAN, marks.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        Self {
+            name: name.to_owned(),
+            cmd,
+            marks,
+        }
+    }
+
+    /// The calling test, by the name libtest gives the thread it runs on.
+    pub fn of_this_test() -> Self {
+        Self::new(&this_test())
+    }
+
+    /// The child's command, to set its environment, arguments or streams.
+    pub fn command(&mut self) -> &mut Command {
+        &mut self.cmd
+    }
+
+    /// Runs the child to its end and returns its output.
+    pub fn output(self) -> std::process::Output {
+        self.spawn().wait_with_output()
+    }
+
+    /// Starts the child, for a test that writes to it or signals it. A
+    /// stream left piped that the test does not read stops the child once
+    /// the pipe is full: read it, or set it to inherit or null first.
+    pub fn spawn(mut self) -> Running {
+        let process = self
+            .cmd
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn the child for {}: {e}", self.name));
+        Running {
+            name: self.name,
+            process: Some(process),
+            marks: self.marks,
+        }
+    }
+}
+
+/// A [`Child`] that [`Child::spawn`] started. Dropped before
+/// [`Running::wait_with_output`], it kills and reaps the child, and panics
+/// unless the child's test had called [`is_child`] or the test is already
+/// panicking.
+pub struct Running {
+    name: String,
+    process: Option<std::process::Child>,
+    marks: tempfile::NamedTempFile,
+}
+
+impl Running {
+    /// The process, to write its stdin, read a stream or signal it.
+    pub fn process(&mut self) -> &mut std::process::Child {
+        self.process
+            .as_mut()
+            .expect("the child stays here until it is waited on")
+    }
+
+    /// Waits for the child's end and returns its output.
+    pub fn wait_with_output(mut self) -> std::process::Output {
+        let (out, ran) = self.finish();
+        assert!(ran, "{}", report(&self.name, &out, ran));
+        out
+    }
+
+    fn finish(&mut self) -> (std::process::Output, bool) {
+        let process = self
+            .process
+            .take()
+            .expect("the child stays here until it is waited on");
+        let pid = process.id();
+        let out = process
+            .wait_with_output()
+            .unwrap_or_else(|e| panic!("wait for the child for {}: {e}", self.name));
+        (out, self.ran(pid))
+    }
+
+    fn ran(&self, pid: u32) -> bool {
+        let pid = pid.to_string();
+        std::fs::read_to_string(self.marks.path())
+            .is_ok_and(|marks| marks.lines().any(|line| line == pid))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let Some(mut process) = self.process.take() else {
+            return;
+        };
+        let _ = process.kill();
+        // Not `wait_with_output`: a process the child started may still hold
+        // its pipes open.
+        let status = process.wait();
+        if !self.ran(process.id()) && !thread::panicking() {
+            panic!(
+                "{} in its own process, killed unwaited ({status:?}){NO_MARK}",
+                self.name
+            );
+        }
+    }
+}
+
+/// Whether this process is a child a [`Child`] or [`rerun_with_env`] started
+/// for the calling test, which runs that test alone. In one it leaves the
+/// mark its parent takes as proof that the test ran, so the test calls it
+/// first.
+#[must_use = "the child's test runs its body when this is true"]
+pub fn is_child() -> bool {
+    if !in_own_process() {
+        return false;
+    }
+    if let Some(ran) = std::env::var_os(RAN) {
+        mark_run(&ran, std::process::id());
+    }
+    true
+}
 
 /// Runs the calling test again, alone, in a child process of the test binary
 /// whose environment is this one with its `EPICS_*` variables but [`KEPT`]
@@ -230,18 +390,18 @@ pub fn rerun_in_temp_dir(var: &'static str) -> Option<std::path::PathBuf> {
 }
 
 fn rerun(run: impl FnOnce(&str) -> Result<(), String>) -> bool {
-    if in_own_process() {
-        if let Some(ran) = std::env::var_os(RAN) {
-            mark_run(&ran, std::process::id());
-        }
+    if is_child() {
         return false;
     }
-    let thread = thread::current();
-    let name = thread
-        .name()
-        .expect("libtest runs each test on a thread named after it");
-    run(name).unwrap_or_else(|why| panic!("{why}"));
+    run(&this_test()).unwrap_or_else(|why| panic!("{why}"));
     true
+}
+
+fn this_test() -> String {
+    thread::current()
+        .name()
+        .expect("libtest runs each test on a thread named after it")
+        .to_owned()
 }
 
 /// Sets `key` to `value` in this process, which must be the child
@@ -320,53 +480,30 @@ fn mark_run(ran: &OsStr, pid: u32) {
 }
 
 fn run_child(name: &str, vars: &[(&OsStr, Option<&OsStr>)]) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("the test binary's path: {e}"))?;
-    let marks = tempfile::NamedTempFile::new().map_err(|e| format!("the run mark: {e}"))?;
-    let mut child = on_loopback(&exe);
-    // `--nocapture`: the parent holds the child's streams already, and a test
-    // that reads its own fds 1 and 2 needs `print!` to reach them.
-    child
-        .args([
-            "--exact",
-            name,
-            "--include-ignored",
-            "--test-threads=1",
-            "--nocapture",
-        ])
-        .env(CHILD, name)
-        .env(RAN, marks.path());
+    let mut child = Child::new(name);
     for &(key, value) in vars {
         match value {
-            Some(value) => child.env(key, value),
-            None => child.env_remove(key),
+            Some(value) => child.cmd.env(key, value),
+            None => child.cmd.env_remove(key),
         };
     }
-    let child = child
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("spawn {}: {e}", exe.display()))?;
-    let pid = child.id().to_string();
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("wait for {}: {e}", exe.display()))?;
-    // libtest exits 0 when the filter matches nothing too.
-    let ran = std::fs::read_to_string(marks.path()).is_ok_and(|m| m.lines().any(|l| l == pid));
+    let (out, ran) = child.spawn().finish();
     if out.status.success() && ran {
         return Ok(());
     }
-    Err(format!(
+    Err(report(name, &out, ran))
+}
+
+const NO_MARK: &str = ", without the mark is_child leaves in the child";
+
+fn report(name: &str, out: &std::process::Output, ran: bool) -> String {
+    format!(
         "{name} in its own process: {}{}\n--- stdout\n{}\n--- stderr\n{}",
         out.status,
-        if ran {
-            ""
-        } else {
-            ", without the mark rerun_with_env leaves in the child"
-        },
+        if ran { "" } else { NO_MARK },
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
-    ))
+    )
 }
 
 #[cfg(test)]
@@ -633,8 +770,6 @@ mod tests {
         }
     }
 
-    const NO_MARK: &str = ", without the mark rerun_with_env leaves in the child";
-
     /// Passes when run as itself, fails when run as a child.
     #[test]
     fn fails_only_as_a_child() {
@@ -761,6 +896,97 @@ mod tests {
     fn a_child_that_ran_no_test_is_a_failure() {
         let why = run_child("tests::no_such_test", &[]).unwrap_err();
         assert!(why.contains(NO_MARK), "{why}");
+    }
+
+    /// What [`the_output_of_a_child_that_ran_is_returned`] runs as its child.
+    #[test]
+    fn prints_and_exits_as_a_child() {
+        if !is_child() {
+            return;
+        }
+        println!("printed by the child");
+        std::process::exit(3);
+    }
+
+    #[test]
+    fn the_output_of_a_child_that_ran_is_returned() {
+        let out = Child::new("tests::prints_and_exits_as_a_child").output();
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("printed by the child"), "{stdout}");
+    }
+
+    #[test]
+    #[should_panic(expected = "without the mark is_child leaves in the child")]
+    fn the_output_of_a_child_that_ran_no_test_is_refused() {
+        let _ = Child::new("tests::no_such_test").output();
+    }
+
+    /// What [`a_child_that_did_not_say_it_is_one_is_refused`] runs: a test
+    /// that passes without calling [`is_child`].
+    #[test]
+    fn passes_without_saying_it_is_a_child() {}
+
+    #[test]
+    #[should_panic(expected = "without the mark is_child leaves in the child")]
+    fn a_child_that_did_not_say_it_is_one_is_refused() {
+        let _ = Child::new("tests::passes_without_saying_it_is_a_child").output();
+    }
+
+    /// What [`an_unwaited_child_is_killed_and_reaped`] runs as its child:
+    /// it waits for its stdin to close, which only its parent's end closes.
+    #[test]
+    fn waits_on_its_stdin_as_a_child() {
+        if is_child() {
+            println!("waiting");
+            std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new()).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unwaited_child_is_killed_and_reaped() {
+        use std::io::BufRead;
+
+        let mut child = Child::new("tests::waits_on_its_stdin_as_a_child");
+        child.command().stdin(Stdio::piped());
+        let mut running = child.spawn();
+        let pid = running.process().id() as libc::pid_t;
+        let stdout = running.process().stdout.take().unwrap();
+        let waiting = std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+            .any(|line| line.contains("waiting"));
+        assert!(waiting, "the child never said it was waiting");
+        drop(running);
+        // SAFETY: signal 0 only asks whether `pid` exists.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "{pid} was left behind");
+    }
+
+    #[test]
+    #[should_panic(expected = "killed unwaited")]
+    fn an_unwaited_child_that_ran_no_test_is_refused() {
+        drop(Child::new("tests::no_such_test").spawn());
+    }
+
+    #[test]
+    fn a_spawned_child_reads_what_its_test_writes() {
+        if is_child() {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+            print!("read {line}");
+            return;
+        }
+        let mut child = Child::of_this_test();
+        child.command().stdin(Stdio::piped());
+        let mut running = child.spawn();
+        let mut stdin = running.process().stdin.take().unwrap();
+        std::io::Write::write_all(&mut stdin, b"a line\n").unwrap();
+        drop(stdin);
+        let out = running.wait_with_output();
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("read a line\n"), "{stdout}");
     }
 }
 

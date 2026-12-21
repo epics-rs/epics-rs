@@ -586,25 +586,14 @@ async fn fine_mode_after_a_coarse_move_holds_in_after_move() {
     seq_stop(f.tid);
 }
 
-const CHILD: &str = "FLEX_COMBINED_MOTION_DEBUG_CHILD";
-
 /// `DEBUG_PRINT`'s header names the program (`seqPVmacros.h:228-231`).
 ///
 /// C defect fixed: C never assigned `SNLtaskName` and printed it, NULL,
 /// with `%s`.
 #[epics_base_rs::epics_test]
 async fn debug_lines_name_the_program() {
-    if std::env::var_os(CHILD).is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "flex_combined_motion_runs_the_c_states::debug_lines_name_the_program",
-                "--exact",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
+    if !own_process::is_child() {
+        let out = own_process::Child::of_this_test().output();
         assert!(
             out.status.success(),
             "{}",

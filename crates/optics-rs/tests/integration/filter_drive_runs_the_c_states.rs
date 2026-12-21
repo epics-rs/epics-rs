@@ -327,16 +327,10 @@ async fn num_filters_past_max_filters_runs_32_blades() {
     seq_stop(f.tid);
 }
 
-const CHILD: &str = "FILTER_DRIVE_DEBUG_CHILD";
-
-/// `test` run again in a child whose stdout is not captured, and what it
-/// printed from its first stage mark through `=== end`.
-fn trace_of(test: &str) -> Vec<String> {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([test, "--exact", "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
+/// The calling test run again in a child whose stdout is not captured, and
+/// what it printed from its first stage mark through `=== end`.
+fn trace_of() -> Vec<String> {
+    let out = own_process::Child::of_this_test().output();
     assert!(
         out.status.success(),
         "{}",
@@ -406,8 +400,8 @@ const STAGES: &[Stage] = &[
 /// the same puts from `dbpf`.
 #[epics_base_rs::epics_test]
 async fn debug_prints_c_lines() {
-    if std::env::var_os(CHILD).is_none() {
-        let trace = trace_of("filter_drive_runs_the_c_states::debug_prints_c_lines");
+    if !own_process::is_child() {
+        let trace = trace_of();
         let c: Vec<&str> = include_str!("../oracle/filterDrive_debug.txt")
             .lines()
             .collect();
@@ -465,8 +459,8 @@ const STAGES7: &[Stage] = &[
 /// the `externalIO` clause, against the same C program on seven blades.
 #[epics_base_rs::epics_test]
 async fn seven_blades_print_c_lines() {
-    if std::env::var_os(CHILD).is_none() {
-        let trace = trace_of("filter_drive_runs_the_c_states::seven_blades_print_c_lines");
+    if !own_process::is_child() {
+        let trace = trace_of();
         let c: Vec<&str> = include_str!("../oracle/filterDrive_debug7.txt")
             .lines()
             .collect();
@@ -484,7 +478,7 @@ async fn seven_blades_print_c_lines() {
 /// `transMis`/`fltrsIn`, sized `MAX_PERMS`, past their end.
 #[epics_base_rs::epics_test]
 async fn seventeen_free_blades_leave_the_table_empty() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         let update = [
             "filterDrive: ERROR: Too many filters unlocked (17/16).",
             "ERROR: Could not find current filter index",
@@ -522,10 +516,7 @@ async fn seventeen_free_blades_leave_the_table_empty() {
             &["=== end"],
         ]
         .concat();
-        assert_eq!(
-            trace_of("filter_drive_runs_the_c_states::seventeen_free_blades_leave_the_table_empty"),
-            want
-        );
+        assert_eq!(trace_of(), want);
         return;
     }
     let stages: &[Stage] = &[

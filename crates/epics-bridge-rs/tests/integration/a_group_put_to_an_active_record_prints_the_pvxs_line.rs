@@ -12,19 +12,14 @@ use epics_base_rs::server::iocsh::IocShell;
 use epics_bridge_rs::qsrv::{BridgeProvider, ProcessMode, PutOptions, group::GroupChannel};
 use epics_pva_rs::pvdata::{PvField, PvStructure, ScalarValue};
 
-const CHILD: &str = "GROUP_PUTF_CHILD";
 const TEST: &str = "a_group_put_to_an_active_record_prints_the_pvxs_line::a_group_put_to_an_active_record_prints_the_pvxs_line";
 
 // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
 // suite.
 #[tokio::test]
 async fn a_group_put_to_an_active_record_prints_the_pvxs_line() {
-    if std::env::var_os(CHILD).is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
+    if !own_process::is_child() {
+        let out = own_process::Child::new(TEST).output();
         assert!(
             out.status.success(),
             "{}",

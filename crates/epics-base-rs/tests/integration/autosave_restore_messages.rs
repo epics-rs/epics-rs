@@ -20,12 +20,9 @@ fn errlog_of(name: &str, dir: &Path) -> Vec<String> {
 }
 
 fn errlog_with(name: &str, dir: &Path, ok: &str) -> Vec<String> {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture", "--test-threads=1"])
-        .env(CHILD, dir)
-        .env(OK, ok)
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new(name);
+    child.command().env(CHILD, dir).env(OK, ok);
+    let out = child.output();
     assert!(out.status.success(), "{name}: {out:?}");
     let dir = dir.display().to_string();
     String::from_utf8_lossy(&out.stderr)
@@ -39,9 +36,10 @@ fn errlog_with(name: &str, dir: &Path, ok: &str) -> Vec<String> {
 /// child only.
 #[epics_macros_rs::epics_test]
 async fn child_restore() {
-    let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let dir = std::env::var_os(CHILD).map(PathBuf::from).unwrap();
     let db = PvDatabase::new();
     db.add_record("A", Box::new(AoRecord::new(0.0)))
         .await

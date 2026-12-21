@@ -50,17 +50,11 @@ impl LinkSet for Lset {
     }
 }
 
-const CHILD: &str = "DISCONNECTED_CA_PUT_CHILD";
-
 /// Run the `child_*` test `name` in a fresh process and return its stderr's
 /// link put reports: the console the operator sees, errlog and raw prints
 /// alike, which an in-process listener cannot hear.
 fn console_of(name: &str) -> Vec<String> {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
+    let out = own_process::Child::new(name).output();
     assert!(out.status.success(), "{name}: {out:?}");
     String::from_utf8_lossy(&out.stderr)
         .lines()
@@ -101,7 +95,7 @@ async fn put_once(lset: Lset) -> (u16, AlarmSeverity) {
 
 #[epics_macros_rs::epics_test]
 async fn child_down() {
-    if std::env::var_os(CHILD).is_some() {
+    if own_process::is_child() {
         let alarm = put_once(Lset {
             up: AtomicBool::new(false),
             drops: false,
@@ -113,7 +107,7 @@ async fn child_down() {
 
 #[epics_macros_rs::epics_test]
 async fn child_drops() {
-    if std::env::var_os(CHILD).is_some() {
+    if own_process::is_child() {
         put_once(Lset {
             up: AtomicBool::new(true),
             drops: true,
@@ -124,7 +118,7 @@ async fn child_drops() {
 
 #[epics_macros_rs::epics_test]
 async fn child_live() {
-    if std::env::var_os(CHILD).is_some() {
+    if own_process::is_child() {
         put_once(Lset {
             up: AtomicBool::new(true),
             drops: false,
@@ -199,14 +193,14 @@ record(stringout, "R1") {{ {dtyp}field(OUT, "R2.CALC CA") }}
 
 #[epics_macros_rs::epics_test]
 async fn child_local_refused() {
-    if std::env::var_os(CHILD).is_some() {
+    if own_process::is_child() {
         put_local_refused(false).await;
     }
 }
 
 #[epics_macros_rs::epics_test]
 async fn child_local_refused_callback() {
-    if std::env::var_os(CHILD).is_some() {
+    if own_process::is_child() {
         put_local_refused(true).await;
     }
 }

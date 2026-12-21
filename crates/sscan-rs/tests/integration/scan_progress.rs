@@ -259,15 +259,11 @@ async fn an_outer_pause_waits_for_the_inner_scan() {
     seq_stop(tid);
 }
 
-/// Set in the child process a debug-line test reruns itself as, to capture
-/// the program's stdout.
-const DEBUG_CHILD: &str = "SCAN_PROGRESS_DEBUG_CHILD";
-
 /// The program's stdout at every debug level, started without a name macro
-/// as upstream's st.cmd starts it, from a child process running `test`;
-/// `None` in that child, once the program has run.
-async fn debug_stdout(test: &str) -> Option<String> {
-    if std::env::var_os(DEBUG_CHILD).is_some() {
+/// as upstream's st.cmd starts it, from a child process running the calling
+/// test; `None` in that child, once the program has run.
+async fn debug_stdout() -> Option<String> {
+    if own_process::is_child() {
         let db = ioc().await;
         db.put_pv(&format!("{P}debug"), EpicsValue::Short(7))
             .await
@@ -278,11 +274,7 @@ async fn debug_stdout(test: &str) -> Option<String> {
         seq_stop(tid);
         return None;
     }
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([test, "--exact", "--nocapture", "--test-threads=1"])
-        .env(DEBUG_CHILD, "1")
-        .output()
-        .unwrap();
+    let out = own_process::Child::of_this_test().output();
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(
         out.status.success(),
@@ -296,8 +288,7 @@ async fn debug_stdout(test: &str) -> Option<String> {
 /// (:126-129).
 #[epics_base_rs::epics_test]
 async fn the_debug_header_names_the_program() {
-    let Some(stdout) = debug_stdout("scan_progress::the_debug_header_names_the_program").await
-    else {
+    let Some(stdout) = debug_stdout().await else {
         return;
     };
     let init = stdout
@@ -311,9 +302,7 @@ async fn the_debug_header_names_the_program() {
 /// pointers (:400).
 #[epics_base_rs::epics_test]
 async fn idle_pause_prints_its_event_flags_as_numbers() {
-    let Some(stdout) =
-        debug_stdout("scan_progress::idle_pause_prints_its_event_flags_as_numbers").await
-    else {
+    let Some(stdout) = debug_stdout().await else {
         return;
     };
     let pause = stdout

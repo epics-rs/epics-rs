@@ -20,16 +20,17 @@
 #![cfg(all(feature = "qsrv", unix))]
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 const CHILD: &str = "PVXSR_BUILTIN_CHILD_STCMD";
 
-/// The child half; a no-op unless the parent set [`CHILD`].
+/// The child half; a no-op but in the child.
 #[test]
 fn ioc_child() {
-    let Ok(stcmd) = std::env::var(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let stcmd = std::env::var(CHILD).expect(CHILD);
     epics_base_rs::runtime::task::test_block_on(epics_bridge_rs::qsrv::run_ca_pva_qsrv_ioc_app(
         epics_base_rs::server::ioc_app::IocApplication::new()
             .port(0)
@@ -51,12 +52,9 @@ fn report_lines(db_text: &str, after_init: &str, input: &[u8]) -> Vec<String> {
         format!("dbLoadRecords(\"{}\")\niocInit\n{after_init}", db.display()),
     )
     .unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "pvxsr_lists_the_builtin_source::ioc_child",
-            "--exact",
-            "--nocapture",
-        ])
+    let mut child = own_process::Child::new("pvxsr_lists_the_builtin_source::ioc_child");
+    child
+        .command()
         .env(CHILD, &stcmd)
         .env("EPICS_PVAS_SERVER_PORT", "0")
         .env("EPICS_PVAS_BROADCAST_PORT", "0")
@@ -64,16 +62,13 @@ fn report_lines(db_text: &str, after_init: &str, input: &[u8]) -> Vec<String> {
         .env("EPICS_PVAS_AUTO_BEACON_ADDR_LIST", "NO")
         .env("EPICS_PVAS_BEACON_ADDR_LIST", "")
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn the IOC child");
-    let mut stdin = child.stdin.take().unwrap();
+        .stdin(Stdio::piped());
+    let mut child = child.spawn();
+    let mut stdin = child.process().stdin.take().unwrap();
     let _ = stdin.write_all(input);
     drop(stdin);
     // The shell exits at `exit` or EOF; a clock would cut a slow one short.
-    let out = child.wait_with_output().unwrap();
+    let out = child.wait_with_output();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<String> = stdout
         .lines()

@@ -12,9 +12,10 @@ const CHILD: &str = "IOC_LOG_SHOW_STAYS_ON_THE_CONSOLE_FILE";
 
 #[epics_macros_rs::epics_test]
 async fn child_shell() {
-    let Some(file) = std::env::var_os(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let file = std::env::var_os(CHILD).unwrap();
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
     unsafe {
@@ -40,16 +41,9 @@ async fn child_shell() {
 fn ioc_log_show_s_lines_stay_on_the_console() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("f.txt");
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "ioc_log_show_stays_on_the_console::child_shell",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, &file)
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("ioc_log_show_stays_on_the_console::child_shell");
+    child.command().env(CHILD, &file);
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
     let console = String::from_utf8_lossy(&out.stdout);

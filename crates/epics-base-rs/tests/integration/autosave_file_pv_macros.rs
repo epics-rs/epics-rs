@@ -18,9 +18,12 @@ const CHILD: &str = "AUTOSAVE_FILE_PV_MACROS_DIR";
 
 #[epics_macros_rs::epics_test]
 async fn child_ioc() {
-    let Some(dir) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let dir = std::env::var_os(CHILD)
+        .map(std::path::PathBuf::from)
+        .unwrap();
     let holder = Arc::new(Mutex::new(AutosaveStartupConfig::new()));
     IocApplication::new()
         .port(0)
@@ -108,16 +111,9 @@ fn each_file_macro_counts_only_with_a_clean_non_empty_value() {
     }
     script += "wait_ops_served\necho ==show\nsave_restoreShow(1)\necho ==end\ndbpf P:DONE 1\n";
     std::fs::write(d.join("st.cmd"), script).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_file_pv_macros::child_ioc",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, d)
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("autosave_file_pv_macros::child_ioc");
+    child.command().env(CHILD, d);
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);

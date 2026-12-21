@@ -12,9 +12,12 @@ const CHILD: &str = "AUTOSAVE_FETCHED_VALUES_DIR";
 
 #[epics_macros_rs::epics_test]
 async fn child_ioc() {
-    let Some(dir) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let dir = std::env::var_os(CHILD)
+        .map(std::path::PathBuf::from)
+        .unwrap();
     IocApplication::new()
         .port(0)
         .autosave_startup(Arc::new(Mutex::new(AutosaveStartupConfig::new())))
@@ -89,17 +92,9 @@ fn run_with(script: &str, files: &[(&str, &str)]) -> (Vec<String>, Vec<String>, 
         d = d.display()
     );
     std::fs::write(d.join("st.cmd"), script).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_fetched_values::child_ioc",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, d)
-        .current_dir(d)
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("autosave_fetched_values::child_ioc");
+    child.command().env(CHILD, d).current_dir(d);
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let lines = |bytes: &[u8]| -> Vec<String> {
         String::from_utf8_lossy(bytes)

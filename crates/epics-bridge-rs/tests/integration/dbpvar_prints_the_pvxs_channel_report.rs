@@ -13,7 +13,7 @@ use named_port::HeldPort;
 
 const IOC_CHILD: &str = "dbpvar_prints_the_pvxs_channel_report::ioc_child";
 
-/// The child half; a no-op unless the parent set [`CHILD`].
+/// The child half; a no-op but in the child.
 #[test]
 fn ioc_child() {
     common::ioc_child();
@@ -204,7 +204,7 @@ fn dbpvar_prints_the_pvxs_channel_report() {
             remote_port.port, local_port.port, late_port.port
         ),
     );
-    let mut sh = Shell::new(&mut local, dir.path(), "local");
+    let mut sh = Shell::new(local.process(), dir.path(), "local");
 
     let p0 = sh.capture_until(&all(0), "  4/8 channels connected used by 10 links");
     let p1 = sh.capture(&all(1));
@@ -215,13 +215,13 @@ fn dbpvar_prints_the_pvxs_channel_report() {
     let pzz = sh.capture("dbpvar \"ZZ\" 2");
     let p1star = sh.capture("dbpvar \"*\" 1");
 
-    stop(&remote);
+    stop(remote.process());
     sh.line("dbpf WR 5");
     sh.line("dbpf WT 6");
     sh.line("dbpf WRT 8");
     let p2_put = sh.capture_when(&all(2), |t| t.matches(" Put\n").count() == 2);
-    remote.kill().unwrap();
-    let _ = remote.wait();
+    remote.process().kill().unwrap();
+    let _ = remote.process().wait();
     let p2_gone = sh.capture_when(&all(2), |t| {
         t.contains("REM conn=F 1 disconnects, 1 type changes\n")
     });
@@ -230,13 +230,13 @@ fn dbpvar_prints_the_pvxs_channel_report() {
     let p5_end = sh.capture_when(&all(5), |t| {
         t.contains("NOPE:Y conn=T 0 disconnects, 1 type changes\n")
     });
-    let mut late_sh = Shell::new(&mut late, dir.path(), "late");
+    let mut late_sh = Shell::new(late.process(), dir.path(), "late");
     late_sh.line("exit");
     drop(late_sh);
-    let _ = late.wait();
+    late.wait_with_output();
     sh.line("exit");
     drop(sh);
-    let _ = local.wait();
+    local.wait_with_output();
 
     assert_eq!(
         [

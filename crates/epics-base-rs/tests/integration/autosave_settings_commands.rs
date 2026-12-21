@@ -41,23 +41,17 @@ fn run(lines: &[&str]) -> Arc<SrSettings> {
 /// `$CHILD`'s lines, `;`-separated, in the child only.
 #[test]
 fn child_settings() {
-    let Ok(lines) = std::env::var(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let lines = std::env::var(CHILD).unwrap();
     run(&lines.split(';').collect::<Vec<_>>());
 }
 
 fn child_output(lines: &str) -> std::process::Output {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_settings_commands::child_settings",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, lines)
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("autosave_settings_commands::child_settings");
+    child.command().env(CHILD, lines);
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     out
 }

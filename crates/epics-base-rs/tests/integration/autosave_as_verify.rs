@@ -37,14 +37,14 @@ fn output_of(dir: &Path, line: &str) -> Vec<String> {
 /// [`output_of`] with the child's `flag` set.
 fn run_child(dir: &Path, line: &str, flag: Option<&str>) -> Vec<String> {
     let name = "autosave_as_verify::child_as_verify";
-    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-    cmd.args(["--exact", name, "--nocapture", "--test-threads=1"])
-        .env(CHILD, dir)
+    let mut child = own_process::Child::new(name);
+    let cmd = child.command();
+    cmd.env(CHILD, dir)
         .env(LINE, line.replace("DIR", &dir.display().to_string()));
     if let Some(flag) = flag {
         cmd.env(flag, "1");
     }
-    let out = cmd.output().unwrap();
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let prefix = format!("test {name} ... ");
     let dir = dir.display().to_string();
@@ -66,9 +66,10 @@ fn run_child(dir: &Path, line: &str, flag: Option<&str>) -> Vec<String> {
 /// in the child only.
 #[test]
 fn child_as_verify() {
-    let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let dir = std::env::var_os(CHILD).map(PathBuf::from).unwrap();
     let line = std::env::var(LINE).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let db = Arc::new(PvDatabase::new());

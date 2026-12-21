@@ -3,10 +3,8 @@
 //! it. Both streams share one file, as an IOC's console does when its stdout
 //! and stderr go to the same log.
 
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Barrier};
 
-const CHILD: &str = "EPICS_CONSOLE_LINES_CHILD";
 const N: usize = 3000;
 
 fn console_line(n: usize) -> String {
@@ -43,21 +41,16 @@ fn writers(stderr_line: fn(usize)) {
     console.join().unwrap();
 }
 
-/// Run `test` as a child with stdout and stderr on one file, and require every
-/// line both writers wrote to be whole in it.
-fn run_child(test: &str) {
+/// Run the calling test as a child with stdout and stderr on one file, and
+/// require every line both writers wrote to be whole in it.
+fn run_child() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("console.log");
     let out = std::fs::File::create(&path).unwrap();
     let err = out.try_clone().unwrap();
-    let status = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1")
-        .stdin(Stdio::null())
-        .stdout(out)
-        .stderr(err)
-        .status()
-        .unwrap();
+    let mut child = own_process::Child::of_this_test();
+    child.command().stdout(out).stderr(err);
+    let status = child.output().status;
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(status.success(), "{text}");
 
@@ -77,7 +70,7 @@ fn run_child(test: &str) {
 
 #[test]
 fn console_lines_survive_a_concurrent_stdout_writer() {
-    if std::env::var_os(CHILD).is_some() {
+    if own_process::is_child() {
         assert!(epics_libcom_rs::runtime::log::install_console_subscriber());
         return writers(|n| {
             tracing::info!(
@@ -86,14 +79,12 @@ fn console_lines_survive_a_concurrent_stdout_writer() {
             )
         });
     }
-    run_child(
-        "console_lines_survive_a_concurrent_stdout::console_lines_survive_a_concurrent_stdout_writer",
-    );
+    run_child();
 }
 
 #[test]
 fn stderr_println_lines_survive_a_concurrent_stdout_writer() {
-    if std::env::var_os(CHILD).is_some() {
+    if own_process::is_child() {
         // The same bytes as the console line, in as many format pieces.
         return writers(|n| {
             epics_libcom_rs::stderr_println!(
@@ -107,7 +98,5 @@ fn stderr_println_lines_survive_a_concurrent_stdout_writer() {
             )
         });
     }
-    run_child(
-        "console_lines_survive_a_concurrent_stdout::stderr_println_lines_survive_a_concurrent_stdout_writer",
-    );
+    run_child();
 }

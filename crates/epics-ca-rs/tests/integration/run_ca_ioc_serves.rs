@@ -7,7 +7,7 @@
 #![cfg(all(feature = "client", unix))]
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::task::test_block_on;
@@ -20,14 +20,15 @@ record(ai, \"E2E:X\") { field(VAL, \"4.5\") }
 record(ai, \"E2E:Y\") { field(INP, \"E2E:X CA\") field(SCAN, \".1 second\") }
 ";
 
-/// The child half; a no-op unless the parent set [`CHILD`]. A failed run
-/// panics with the error's Display, as softioc-rs prints it: the Debug form
-/// hides a stolen port from the parent's verdict.
+/// The child half; a no-op but in the child. A failed run panics with the
+/// error's Display, as softioc-rs prints it: the Debug form hides a stolen
+/// port from the parent's verdict.
 #[test]
 fn ioc_child() {
-    let Ok(db) = std::env::var(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let db = std::env::var(CHILD).expect(CHILD);
     if let Err(e) = test_block_on(epics_ca_rs::server::run_ca_ioc_app(
         epics_base_rs::server::ioc_app::IocApplication::new()
             .startup_line(&format!("dbLoadRecords(\"{db}\")")),
@@ -45,10 +46,7 @@ fn a_held_search_port_reads_as_taken() {
     let db = dir.path().join("e2e.db");
     std::fs::write(&db, DB).unwrap();
     let held = named_port::HeldPort::closed_udp();
-    let out = ioc_child_on(&db, held.port)
-        .stdin(Stdio::null())
-        .output()
-        .expect("run the IOC child");
+    let out = ioc_child_on(&db, held.port).output();
     let log = format!(
         "stdout: {}\nstderr: {}",
         String::from_utf8_lossy(&out.stdout),
@@ -105,23 +103,18 @@ fn ca_env(port: u16) -> [(&'static str, String); 5] {
 }
 
 /// [`ioc_child`] serving `db` on `port`.
-fn ioc_child_on(db: &std::path::Path, port: u16) -> Command {
-    let mut cmd = own_process::command(std::env::current_exe().unwrap());
-    cmd.args(["run_ca_ioc_serves::ioc_child", "--exact", "--nocapture"])
-        .env(CHILD, db)
-        .envs(ca_env(port));
-    cmd
+fn ioc_child_on(db: &std::path::Path, port: u16) -> own_process::Child {
+    let mut child = own_process::Child::new("run_ca_ioc_serves::ioc_child");
+    child.command().env(CHILD, db).envs(ca_env(port));
+    child
 }
 
 /// One run on the held `port`, which the client half of [`ca_env`] names.
 fn serves_on(db: &std::path::Path, port: u16) {
-    let mut child = ioc_child_on(db, port)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn the IOC child");
-    let mut stdin = child.stdin.take().unwrap();
+    let mut child = ioc_child_on(db, port);
+    child.command().stdin(Stdio::piped());
+    let mut child = child.spawn();
+    let mut stdin = child.process().stdin.take().unwrap();
 
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(30));
     let got = test_block_on(async {
@@ -137,17 +130,17 @@ fn serves_on(db: &std::path::Path, port: u16) {
     let _ = stdin.write_all(b"casr 1\nexit\n");
     drop(stdin);
     let status = loop {
-        if let Some(s) = child.try_wait().unwrap() {
+        if let Some(s) = child.process().try_wait().unwrap() {
             break Some(s);
         }
         if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.process().kill();
+            let _ = child.process().wait();
             break None;
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    let out = child.wait_with_output().unwrap();
+    let out = child.wait_with_output();
     let log = format!(
         "stdout: {}\nstderr: {}",
         String::from_utf8_lossy(&out.stdout),

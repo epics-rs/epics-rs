@@ -15,9 +15,10 @@ const HEADER: &str =
 /// The st.cmd, with `asSupportNfs.dbd`'s command, in the child only.
 #[epics_macros_rs::epics_test]
 async fn child_script() {
-    let Some(script) = std::env::var_os(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let script = std::env::var_os(CHILD).unwrap();
     let holder = Arc::new(Mutex::new(AutosaveStartupConfig::new()));
     let mut app = IocApplication::new()
         .port(0)
@@ -46,17 +47,12 @@ fn redirected(files: &[(&str, &str)], script: &str, names: &[&str]) -> Vec<Vec<S
     }
     let d = d.display().to_string();
     std::fs::write(format!("{d}/st.cmd"), script.replace("{d}", &d)).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_prints_follow_the_redirect::child_script",
-            "--nocapture",
-            "--test-threads=1",
-        ])
+    let mut child = own_process::Child::new("autosave_prints_follow_the_redirect::child_script");
+    child
+        .command()
         .env(CHILD, format!("{d}/st.cmd"))
-        .current_dir(&d)
-        .output()
-        .unwrap();
+        .current_dir(&d);
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     names
         .iter()

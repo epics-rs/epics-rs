@@ -22,9 +22,10 @@ const HEADER: &str =
 /// The st.cmd, in the child only.
 #[epics_macros_rs::epics_test]
 async fn child_script() {
-    let Some(script) = std::env::var_os(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let script = std::env::var_os(CHILD).unwrap();
     IocApplication::new()
         .port(0)
         .autosave_startup(Arc::new(Mutex::new(AutosaveStartupConfig::new())))
@@ -69,16 +70,9 @@ fn a_valid_first_character_reads_its_array_on() {
         d = d.display()
     );
     std::fs::write(d.join("st.cmd"), script).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_manual_first_pv_char::child_script",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, d.join("st.cmd"))
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("autosave_manual_first_pv_char::child_script");
+    child.command().env(CHILD, d.join("st.cmd"));
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let stdout: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .lines()

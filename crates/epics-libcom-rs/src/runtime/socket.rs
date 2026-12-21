@@ -2312,36 +2312,34 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn an_accept_waker_wakes_an_accept_with_no_descriptor_left() {
-        super::super::fresh_process::with_a_process_of_its_own(
-            "runtime::socket::tests::an_accept_waker_wakes_an_accept_with_no_descriptor_left",
-            || {
-                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-                let addr = listener.local_addr().unwrap();
-                let waker = AcceptWaker::new(addr).unwrap();
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let waker = AcceptWaker::new(addr).unwrap();
 
-                let limit = libc::rlimit {
-                    rlim_cur: 64,
-                    rlim_max: 64,
-                };
-                // SAFETY: a valid `rlimit` for the call; this process is the
-                // test's own, so the limit binds nothing else.
-                assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
-                let mut hogs = Vec::new();
-                let full = loop {
-                    match std::fs::File::open("/dev/null") {
-                        Ok(f) => hogs.push(f),
-                        Err(e) => break e,
-                    }
-                };
-                assert_eq!(full.raw_os_error(), Some(libc::EMFILE));
-                let dial = TcpStream::connect(addr).map(drop);
-                assert_eq!(dial.map_err(|e| e.raw_os_error()), Err(Some(libc::EMFILE)));
-                waker.wake().expect("wake with no descriptor left");
-                drop(hogs);
+        let limit = libc::rlimit {
+            rlim_cur: 64,
+            rlim_max: 64,
+        };
+        // SAFETY: a valid `rlimit` for the call; this process is the
+        // test's own, so the limit binds nothing else.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        let mut hogs = Vec::new();
+        let full = loop {
+            match std::fs::File::open("/dev/null") {
+                Ok(f) => hogs.push(f),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(full.raw_os_error(), Some(libc::EMFILE));
+        let dial = TcpStream::connect(addr).map(drop);
+        assert_eq!(dial.map_err(|e| e.raw_os_error()), Err(Some(libc::EMFILE)));
+        waker.wake().expect("wake with no descriptor left");
+        drop(hogs);
 
-                let peer = woken_accept(listener, || {});
-                assert_eq!(peer.ip(), Ipv4Addr::LOCALHOST);
-            },
-        );
+        let peer = woken_accept(listener, || {});
+        assert_eq!(peer.ip(), Ipv4Addr::LOCALHOST);
     }
 }

@@ -9,7 +9,7 @@
 #![cfg(all(feature = "ioc", feature = "pva", unix))]
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,12 +21,13 @@ const CHILD: &str = "NDPVXS_BUILTIN_CHILD_STCMD";
 /// Set: the child runs CA only, with no pvxs server registered.
 const CA_ONLY: &str = "NDPVXS_BUILTIN_CHILD_CA_ONLY";
 
-/// The child half; a no-op unless the parent set [`CHILD`].
+/// The child half; a no-op but in the child.
 #[test]
 fn ioc_child() {
-    let Ok(stcmd) = std::env::var(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let stcmd = std::env::var(CHILD).expect(CHILD);
     let ioc = ad_plugins_rs::ioc::AdIoc::new();
     ioc.mgr().set_driver(Arc::new(GenericDriverContext::new(
         DriverPool::standalone(4_000_000),
@@ -47,17 +48,12 @@ fn run_ioc(script: &str, input: &[u8], ca_only: bool) -> (String, String) {
     let dir = tempfile::tempdir().unwrap();
     let stcmd = dir.path().join("st.cmd");
     std::fs::write(&stcmd, script).unwrap();
-    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    let mut child = own_process::Child::new("an_ndpvxs_pv_is_listed_under_builtin::ioc_child");
+    let cmd = child.command();
     if ca_only {
         cmd.env(CA_ONLY, "1");
     }
-    let mut child = cmd
-        .args([
-            "an_ndpvxs_pv_is_listed_under_builtin::ioc_child",
-            "--exact",
-            "--nocapture",
-        ])
-        .env(CHILD, &stcmd)
+    cmd.env(CHILD, &stcmd)
         .env("EPICS_CAS_SERVER_PORT", "0")
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
         .env("EPICS_PVAS_SERVER_PORT", "0")
@@ -65,23 +61,20 @@ fn run_ioc(script: &str, input: &[u8], ca_only: bool) -> (String, String) {
         .env("EPICS_PVAS_INTF_ADDR_LIST", "127.0.0.1")
         .env("EPICS_PVAS_AUTO_BEACON_ADDR_LIST", "NO")
         .env("EPICS_PVAS_BEACON_ADDR_LIST", "")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn the IOC child");
-    let mut stdin = child.stdin.take().unwrap();
+        .stdin(Stdio::piped());
+    let mut child = child.spawn();
+    let mut stdin = child.process().stdin.take().unwrap();
     let _ = stdin.write_all(input);
     drop(stdin);
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(30));
-    while child.try_wait().unwrap().is_none() {
+    while child.process().try_wait().unwrap().is_none() {
         if Instant::now() > deadline {
-            let _ = child.kill();
+            let _ = child.process().kill();
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let out = child.wait_with_output().unwrap();
+    let out = child.wait_with_output();
     (
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),

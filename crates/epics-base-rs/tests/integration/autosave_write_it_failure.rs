@@ -30,9 +30,10 @@ const ELEMENTS: &str = "AUTOSAVE_WRITE_IT_FAILURE_ELEMENTS";
 /// only.
 #[epics_macros_rs::epics_test]
 async fn child_save() {
-    let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let dir = std::env::var_os(CHILD).map(PathBuf::from).unwrap();
     let n: usize = std::env::var(RECORDS).unwrap().parse().unwrap();
     let db = Arc::new(PvDatabase::new());
     let mut names: Vec<String> = (0..n)
@@ -85,20 +86,13 @@ fn run_child_with(
     records: usize,
     elements: Option<usize>,
 ) -> (Vec<String>, Vec<String>) {
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-    child
-        .args([
-            "--exact",
-            "autosave_write_it_failure::child_save",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, dir)
-        .env(RECORDS, records.to_string());
+    let mut child = own_process::Child::new("autosave_write_it_failure::child_save");
+    let cmd = child.command();
+    cmd.env(CHILD, dir).env(RECORDS, records.to_string());
     if let Some(elements) = elements {
-        child.env(ELEMENTS, elements.to_string());
+        cmd.env(ELEMENTS, elements.to_string());
     }
-    let out = child.output().unwrap();
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let lines = |bytes: &[u8], keep: fn(&str) -> bool| -> Vec<String> {
         String::from_utf8_lossy(bytes)

@@ -17,11 +17,12 @@ pub const CHILD: &str = "PVA_IOC_SHELL_CHILD_STCMD";
 /// their count in `{name}.out` is one more than the lines it has finished.
 const PROMPT: &str = "epics> ";
 
-/// The child half; a no-op unless the parent set [`CHILD`].
+/// The child half; a no-op but in the child.
 pub fn ioc_child() {
-    let Ok(stcmd) = std::env::var(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let stcmd = std::env::var(CHILD).expect(CHILD);
     epics_base_rs::runtime::task::test_block_on(epics_bridge_rs::qsrv::run_ca_pva_qsrv_ioc_app(
         epics_base_rs::server::ioc_app::IocApplication::new()
             .port(0)
@@ -45,7 +46,7 @@ pub fn spawn_ioc(
     db: &str,
     port: &HeldPort,
     servers: &str,
-) -> Child {
+) -> own_process::Running {
     let db_path = dir.join(format!("{name}.db"));
     std::fs::write(&db_path, db).unwrap();
     let stcmd = dir.join(format!("{name}.cmd"));
@@ -55,8 +56,8 @@ pub fn spawn_ioc(
     )
     .unwrap();
     let log = |ext: &str| File::create(dir.join(format!("{name}.{ext}"))).unwrap();
-    Command::new(std::env::current_exe().unwrap())
-        .args([child, "--exact", "--nocapture"])
+    let mut ioc = own_process::Child::new(child);
+    ioc.command()
         .env(CHILD, &stcmd)
         .env("EPICS_PVAS_SERVER_PORT", port.port.to_string())
         .env("EPICS_PVAS_BROADCAST_PORT", "0")
@@ -70,9 +71,8 @@ pub fn spawn_ioc(
         .env("IOCSH_PS1", PROMPT)
         .stdin(Stdio::piped())
         .stdout(log("out"))
-        .stderr(log("err"))
-        .spawn()
-        .expect("spawn the IOC child")
+        .stderr(log("err"));
+    ioc.spawn()
 }
 
 pub fn signal(child: &Child, sig: &str) {

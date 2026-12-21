@@ -653,8 +653,6 @@ async fn a_motor_without_stop_holds_monitor_all() {
     assert_eq!(f64_of(&ioc, &format!("{P}motPHI_Connected")).await, 1.0);
 }
 
-const CHILD: &str = "ORIENT_ALERT_CHILD";
-
 /// A bad OMTX calculation after going live alerts in the OMTX_Calc clause
 /// and again in newOMTX, the OMTX_mon its own OMTX puts raise fails the
 /// check and alerts in newOMTX once more, and an HKL write then alerts in
@@ -662,17 +660,8 @@ const CHILD: &str = "ORIENT_ALERT_CHILD";
 /// :721-747, :979, :993).
 #[epics_base_rs::epics_test]
 async fn a_live_bad_omtx_calc_alerts() {
-    if std::env::var_os(CHILD).is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "orient_reads_monitor_vars::a_live_bad_omtx_calc_alerts",
-                "--exact",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
+    if !own_process::is_child() {
+        let out = own_process::Child::of_this_test().output();
         assert!(
             out.status.success(),
             "{}",
@@ -997,17 +986,8 @@ async fn oper_ack_clears_msg_and_alert() {
 /// :1101-1109, :1238-1240).
 #[epics_base_rs::epics_test]
 async fn debug_prints_msg_and_the_debug_lines() {
-    if std::env::var_os(CHILD).is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "orient_reads_monitor_vars::debug_prints_msg_and_the_debug_lines",
-                "--exact",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
+    if !own_process::is_child() {
+        let out = own_process::Child::of_this_test().output();
         assert!(
             out.status.success(),
             "{}",

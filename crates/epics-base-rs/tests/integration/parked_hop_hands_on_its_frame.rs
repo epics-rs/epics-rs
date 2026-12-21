@@ -11,8 +11,6 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::types::EpicsValue;
 
-const CHILD: &str = "ZZ_HOP_TRACE_CHILD";
-
 /// A put-notify on A reaches B two hops down, through M's parked cycle; B at
 /// VAL=1 withholds its FLNK, so it keeps the set and the put stays pending.
 #[epics_macros_rs::epics_test]
@@ -55,13 +53,9 @@ record(busy, "B") { field(ZNAM, "Done") field(ONAM, "Busy") }
 /// chain prints nothing. Each run of the sweep prints the four lines.
 #[epics_macros_rs::epics_test]
 async fn a_parked_tpro_frame_ends_its_trace() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         let me = "parked_hop_hands_on_its_frame::a_parked_tpro_frame_ends_its_trace";
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([me, "--exact", "--nocapture", "--test-threads=1"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
+        let out = own_process::Child::new(me).output();
         assert!(
             out.status.success(),
             "{}",

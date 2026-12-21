@@ -29,16 +29,10 @@ use std::collections::HashMap;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
 
-const CHILD: &str = "TPRO_TRACE_CHILD";
-
 /// This test run again in a child whose stdout is not captured, and the
 /// `dbProcess` lines it printed.
 fn trace_of(test: &str) -> Vec<String> {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([test, "--exact", "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
+    let out = own_process::Child::new(test).output();
     assert!(
         out.status.success(),
         "{}",
@@ -62,7 +56,7 @@ fn uncontexted(line: &str) -> &str {
 
 #[epics_macros_rs::epics_test]
 async fn a_longout_loop_through_proc_prints_the_refused_reentry() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         let trace = trace_of(
             "tpro_prints_the_dbprocess_trace::a_longout_loop_through_proc_prints_the_refused_reentry",
         );
@@ -105,7 +99,7 @@ record(longout, "Z") { field(OUT, "L.PROC") }
 
 #[epics_macros_rs::epics_test]
 async fn a_pini_record_and_a_scanned_one_print_their_dbprocess_lines() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         let trace = trace_of(
             "tpro_prints_the_dbprocess_trace::a_pini_record_and_a_scanned_one_print_their_dbprocess_lines",
         );
@@ -142,7 +136,7 @@ record(ai, "SC") { field(SCAN, "1 second") field(TPRO, "1") }
 /// ```
 #[epics_macros_rs::epics_test]
 async fn a_tpro_record_traces_its_forward_link_chain() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         let trace = trace_of(
             "tpro_prints_the_dbprocess_trace::a_tpro_record_traces_its_forward_link_chain",
         );
@@ -177,7 +171,7 @@ record(calc, "C") { }
 /// FLNK target.
 #[epics_macros_rs::epics_test]
 async fn a_tpro_continuation_does_not_trace() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         let trace = trace_of("tpro_prints_the_dbprocess_trace::a_tpro_continuation_does_not_trace");
         assert_eq!(
             trace.iter().map(|l| uncontexted(l)).collect::<Vec<_>>(),
@@ -209,7 +203,7 @@ record(calc, "E") { }
 /// `_main_: dbProcess of 'SH'`.
 #[epics_macros_rs::epics_test]
 async fn a_shell_dbpf_prints_the_main_thread_context() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         let trace = trace_of(
             "tpro_prints_the_dbprocess_trace::a_shell_dbpf_prints_the_main_thread_context",
         );
@@ -240,7 +234,7 @@ async fn a_shell_dbpf_prints_the_main_thread_context() {
 /// `non-EPICS_<tid>: dbProcess of 'NE'`.
 #[epics_macros_rs::epics_test]
 async fn a_non_epics_thread_prints_its_implicit_name() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         let trace = trace_of(
             "tpro_prints_the_dbprocess_trace::a_non_epics_thread_prints_its_implicit_name",
         );
@@ -277,7 +271,7 @@ async fn a_non_epics_thread_prints_its_implicit_name() {
 /// record's next `dbProcess` as one set at load does.
 #[epics_macros_rs::epics_test]
 async fn a_tpro_put_at_run_time_traces_the_next_process() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         let trace = trace_of(
             "tpro_prints_the_dbprocess_trace::a_tpro_put_at_run_time_traces_the_next_process",
         );

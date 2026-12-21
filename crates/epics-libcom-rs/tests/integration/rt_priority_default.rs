@@ -77,11 +77,13 @@ fn child(mode: &str) {
     println!("calls={}", sched_calls_made());
 }
 
-/// Re-run `test` as a child in `mode` with the two switches as given; its
-/// stdout, after asserting it succeeded and printed nothing on stderr.
-fn run(test: &str, mode: &str, c: Option<&str>, alias: Option<&str>) -> String {
-    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-    cmd.args(["--exact", test, "--nocapture"])
+/// Re-run the calling test as a child in `mode` with the two switches as
+/// given; its stdout, after asserting it succeeded and printed nothing on
+/// stderr.
+fn run(mode: &str, c: Option<&str>, alias: Option<&str>) -> String {
+    let mut child = own_process::Child::of_this_test();
+    let cmd = child
+        .command()
         .env(CHILD, mode)
         .env_remove(C_RT_PRIORITY_ENV)
         .env_remove(RT_PRIORITY_ENV);
@@ -91,7 +93,7 @@ fn run(test: &str, mode: &str, c: Option<&str>, alias: Option<&str>) -> String {
     if let Some(alias) = alias {
         cmd.env(RT_PRIORITY_ENV, alias);
     }
-    let out = cmd.output().unwrap();
+    let out = child.output();
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(
@@ -105,8 +107,15 @@ fn run(test: &str, mode: &str, c: Option<&str>, alias: Option<&str>) -> String {
     stdout
 }
 
+/// Whether the child printed `line`; libtest's `test <name> ... ` comes
+/// ahead of its first.
 fn has(out: &str, line: &str) -> bool {
-    out.lines().any(|l| l == line)
+    out.lines().any(|l| {
+        l.strip_prefix("test ")
+            .and_then(|rest| rest.split_once(" ... "))
+            .map_or(l, |(_, printed)| printed)
+            == line
+    })
 }
 
 /// The probe's one refused call is the trace of a switch that is on.
@@ -116,12 +125,11 @@ fn asked(out: &str) -> bool {
 
 #[test]
 fn the_switch_defaults_on_and_falls_back_silently() {
-    const TEST: &str = "rt_priority_default::the_switch_defaults_on_and_falls_back_silently";
-    if let Ok(mode) = std::env::var(CHILD) {
-        return child(&mode);
+    if own_process::is_child() {
+        return child(&std::env::var(CHILD).unwrap());
     }
     let run = |c, alias| {
-        let out = run(TEST, "rtprio0-before", c, alias);
+        let out = run("rtprio0-before", c, alias);
         assert!(has(&out, "policy=OTHER"), "{c:?} {alias:?}: {out}");
         out
     };
@@ -142,9 +150,8 @@ fn the_switch_defaults_on_and_falls_back_silently() {
 /// may not have SCHED_FIFO.
 #[test]
 fn the_default_gets_fifo_where_the_process_may_have_it() {
-    const TEST: &str = "rt_priority_default::the_default_gets_fifo_where_the_process_may_have_it";
-    if let Ok(mode) = std::env::var(CHILD) {
-        return child(&mode);
+    if own_process::is_child() {
+        return child(&std::env::var(CHILD).unwrap());
     }
     // SAFETY: plain getters.
     let (root, mut rtprio) = (
@@ -165,16 +172,16 @@ fn the_default_gets_fifo_where_the_process_may_have_it() {
          without it the FIFO arms are unverified"
     );
 
-    let out = run(TEST, "plain", None, None);
+    let out = run("plain", None, None);
     assert!(has(&out, "policy=FIFO"), "unset switches are on: {out}");
-    let out = run(TEST, "plain", Some("YES"), Some("NO"));
+    let out = run("plain", Some("YES"), Some("NO"));
     assert!(has(&out, "policy=FIFO"), "C's name wins: {out}");
-    let out = run(TEST, "plain", Some("NO"), None);
+    let out = run("plain", Some("NO"), None);
     assert!(
         has(&out, "policy=OTHER") && has(&out, "calls=0"),
         "C=NO: {out}"
     );
-    let out = run(TEST, "rtprio0-after", None, None);
+    let out = run("rtprio0-after", None, None);
     assert!(
         has(&out, "first=FIFO") && has(&out, "policy=OTHER"),
         "EPERM after a settable probe: {out}"

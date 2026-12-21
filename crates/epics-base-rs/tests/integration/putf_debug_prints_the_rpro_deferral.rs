@@ -19,8 +19,6 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::iocsh::IocShell;
 use epics_base_rs::types::EpicsValue;
 
-const CHILD: &str = "PUTF_TRACE_CHILD";
-
 /// A TPRO calcout that stays active for its ODLY after each process, and N
 /// counting the cycles it completes.
 const DELAYED: &str = r#"
@@ -31,11 +29,7 @@ record(calc, "N") { field(CALC, "VAL+1") }
 /// This test run again in a child whose stdout is not captured, and the
 /// lines it printed that contain `what`.
 fn lines_of(test: &str, what: &str) -> Vec<String> {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([test, "--exact", "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
+    let out = own_process::Child::new(test).output();
     assert!(
         out.status.success(),
         "{}",
@@ -108,7 +102,7 @@ async fn settle() {
 
 #[epics_macros_rs::epics_test]
 async fn a_shell_dbpf_to_an_active_record_prints_the_dbputfield_line() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         let name = "putf_debug_prints_the_rpro_deferral::a_shell_dbpf_to_an_active_record_prints_the_dbputfield_line";
         assert_eq!(
             lines_of(name, "to Active"),
@@ -132,7 +126,7 @@ async fn a_shell_dbpf_to_an_active_record_prints_the_dbputfield_line() {
 
 #[epics_macros_rs::epics_test]
 async fn with_the_knob_clear_the_rpro_deferral_prints_nothing() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         let name = "putf_debug_prints_the_rpro_deferral::with_the_knob_clear_the_rpro_deferral_prints_nothing";
         assert_eq!(lines_of(name, "to Active"), Vec::<String>::new());
         assert_eq!(
@@ -151,7 +145,7 @@ async fn with_the_knob_clear_the_rpro_deferral_prints_nothing() {
 /// process on the link reactor, so the context is not compared.
 #[epics_macros_rs::epics_test]
 async fn a_cp_update_to_an_active_record_prints_the_db_process_line() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         let name = "putf_debug_prints_the_rpro_deferral::a_cp_update_to_an_active_record_prints_the_db_process_line";
         let lines = lines_of(name, "to Active");
         assert_eq!(
@@ -196,7 +190,7 @@ record(calc, "N") { field(CALC, "VAL+1") }
 /// pvxs prints its own line from both the Passive and the Force routes.
 #[epics_macros_rs::epics_test]
 async fn a_client_put_to_an_active_record_prints_the_pvxs_line() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         let name = "putf_debug_prints_the_rpro_deferral::a_client_put_to_an_active_record_prints_the_pvxs_line";
         let lines = lines_of(name, "to Active");
         assert_eq!(
@@ -222,7 +216,7 @@ async fn a_client_put_to_an_active_record_prints_the_pvxs_line() {
 /// `dbPutField`'s, line and all.
 #[epics_macros_rs::epics_test]
 async fn a_held_db_put_field_to_an_active_record_prints_the_dbputfield_line() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         let name = "putf_debug_prints_the_rpro_deferral::a_held_db_put_field_to_an_active_record_prints_the_dbputfield_line";
         let lines = lines_of(name, "to Active");
         assert_eq!(

@@ -27,7 +27,6 @@ use epics_pva_rs::pv_request::PvRequestExpr;
 use epics_pva_rs::server_native::{PvaServer, PvaServerConfig};
 use fact_budget::FACT_BUDGET;
 
-const CHILD: &str = "TPRO_PVA_CLIENT_CHILD";
 const TEST: &str = "tpro_names_the_pva_client::a_pva_put_traces_with_the_peer_s_name";
 
 const DB: &str = r#"
@@ -41,11 +40,7 @@ const GROUP: &str = r#"{"grp": {"a": {"+channel": "G1.VAL", "+trigger": "*", "+p
 /// The `dbProcess` lines this test printed when run again in a child whose
 /// stdout is not captured.
 fn trace() -> Vec<String> {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
+    let out = own_process::Child::new(TEST).output();
     assert!(
         out.status.success(),
         "{}",
@@ -72,7 +67,7 @@ fn peer_port(line: &str, record: &str) -> u16 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pva_put_traces_with_the_peer_s_name() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         let trace = trace();
         assert_eq!(trace.len(), 5, "{trace:#?}");
         let port = peer_port(&trace[0], "X");

@@ -65,12 +65,10 @@ async fn a_failed_mount_sets_the_pass_status() {
     );
 }
 
-const CHILD: &str = "AUTOSAVE_NFS_TASK_CHILD";
-
 /// [`failed_mount`] for a moment, in the child only.
 #[epics_macros_rs::epics_test]
 async fn child_task() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         return;
     }
     let Rig { mgr, task, _holder } = failed_mount().await;
@@ -83,16 +81,7 @@ async fn child_task() {
 /// `save_restoreSet_NFSHost`'s own try.
 #[test]
 fn the_task_mounts_a_failed_file_system_at_its_start() {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "autosave_nfs_task::child_task",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
+    let out = own_process::Child::new("autosave_nfs_task::child_task").output();
     assert!(out.status.success(), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mounts = stdout

@@ -3,12 +3,9 @@
 //! the console even when the process exits right after posting it.
 #![cfg(unix)]
 
-use std::process::Command;
 use std::time::Duration;
 
 use epics_libcom_rs::runtime::log::{errlog_add_listener, errlog_init, errlog_vprintf};
-
-const CHILD: &str = "ERRLOG_EXIT_DRAIN_CHILD";
 
 /// The child: the worker writes the first line and then sits in the listener,
 /// so the second is still queued when `exit` runs.
@@ -26,18 +23,10 @@ fn post_and_exit() -> ! {
 
 #[test]
 fn a_queued_line_reaches_the_console_at_exit() {
-    if std::env::var_os(CHILD).is_some() {
+    if own_process::is_child() {
         post_and_exit();
     }
-    let out = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "errlog_exit_drains_the_queue::a_queued_line_reaches_the_console_at_exit",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .output()
-        .expect("spawn child");
+    let out = own_process::Child::of_this_test().output();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "child failed: {stderr}");
     assert!(

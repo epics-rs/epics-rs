@@ -32,8 +32,6 @@ use epics_ca_rs::protocol::{
 };
 use epics_ca_rs::server::CaServerBuilder;
 
-const CHILD: &str = "TPRO_CA_CLIENT_CHILD";
-
 const DB: &str = r#"
 record(calc, "X") { field(TPRO, "1") field(CALC, "VAL+1") field(FLNK, "Y") }
 record(calc, "Y") { field(CALC, "VAL+1") }
@@ -125,11 +123,7 @@ impl Client {
 /// This test run again in a child whose stdout is not captured, and the
 /// `dbProcess` lines it printed.
 fn trace_of(test: &str) -> Vec<String> {
-    let out = own_process::command(std::env::current_exe().unwrap())
-        .args([test, "--exact", "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
+    let out = own_process::Child::new(test).output();
     assert!(
         out.status.success(),
         "{}",
@@ -148,7 +142,7 @@ fn trace_of(test: &str) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ca_put_traces_with_the_client_s_name() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         let trace = trace_of("tpro_names_the_ca_client::a_ca_put_traces_with_the_client_s_name");
         assert_eq!(
             trace,

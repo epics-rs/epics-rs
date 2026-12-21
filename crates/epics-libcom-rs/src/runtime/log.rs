@@ -3195,7 +3195,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_exit_handler_drains_after_the_threads_locals_are_gone() {
-        use crate::runtime::fresh_process::with_a_process_of_its_own;
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         static DRAINED: AtomicBool = AtomicBool::new(false);
         static KEY: AtomicU32 = AtomicU32::new(0);
@@ -3222,38 +3221,36 @@ mod tests {
             unsafe { libc::_exit(code) };
         }
 
-        with_a_process_of_its_own(
-            "runtime::log::tests::the_exit_handler_drains_after_the_threads_locals_are_gone",
-            || {
-                let mut key: libc::pthread_key_t = 0;
-                // SAFETY: `key` is a valid out-pointer.
-                assert_eq!(
-                    unsafe { libc::pthread_key_create(&mut key, Some(on_thread_exit)) },
-                    0
-                );
-                KEY.store(key, Ordering::SeqCst);
-                errlog_init(0);
-                // The worker sits in the first line's delivery until the exit
-                // handler has started, so the second is still queued then.
-                errlog_add_listener(|text| {
-                    if text.contains("held") {
-                        while !errlog_pvt().queue.lock().at_exit {
-                            std::thread::sleep(std::time::Duration::from_millis(1));
-                        }
-                    } else if text.contains("queued at exit") {
-                        DRAINED.store(true, Ordering::SeqCst);
-                    }
-                });
-                errlog_printf_no_console(format_args!("held\n"));
-                errlog_printf_no_console(format_args!("queued at exit\n"));
-                let _ = std::thread::spawn(move || {
-                    // SAFETY: `key` was created above.
-                    unsafe { libc::pthread_setspecific(key, std::ptr::dangling::<libc::c_void>()) };
-                })
-                .join();
-                unreachable!("the exiting thread's key destructor ends the process");
-            },
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let mut key: libc::pthread_key_t = 0;
+        // SAFETY: `key` is a valid out-pointer.
+        assert_eq!(
+            unsafe { libc::pthread_key_create(&mut key, Some(on_thread_exit)) },
+            0
         );
+        KEY.store(key, Ordering::SeqCst);
+        errlog_init(0);
+        // The worker sits in the first line's delivery until the exit
+        // handler has started, so the second is still queued then.
+        errlog_add_listener(|text| {
+            if text.contains("held") {
+                while !errlog_pvt().queue.lock().at_exit {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            } else if text.contains("queued at exit") {
+                DRAINED.store(true, Ordering::SeqCst);
+            }
+        });
+        errlog_printf_no_console(format_args!("held\n"));
+        errlog_printf_no_console(format_args!("queued at exit\n"));
+        let _ = std::thread::spawn(move || {
+            // SAFETY: `key` was created above.
+            unsafe { libc::pthread_setspecific(key, std::ptr::dangling::<libc::c_void>()) };
+        })
+        .join();
+        unreachable!("the exiting thread's key destructor ends the process");
     }
 
     /// The invariant end to end: one `errlog_printf` reaches its listeners with
@@ -3578,27 +3575,27 @@ mod tests {
     /// deadline would wait with it.
     #[cfg(not(target_os = "rtems"))]
     fn in_a_child_that_exits(test: &str, body: impl FnOnce()) {
-        const ROLE: &str = "EPICS_RS_ERRLOG_CHILD";
-        if std::env::var(ROLE).as_deref() == Ok(test) {
+        if own_process::is_child() {
             body();
             return;
         }
-        let mut child =
-            std::process::Command::new(std::env::current_exe().expect("the test binary"))
-                .args(["--exact", test, "--nocapture"])
-                .env(ROLE, test)
-                .spawn()
-                .expect("re-exec the test binary");
+        let mut child = own_process::Child::new(test);
+        child
+            .command()
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit());
+        let mut child = child.spawn();
         let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while std::time::Instant::now() < deadline {
-            if let Some(status) = child.try_wait().expect("try_wait") {
+            if child.process().try_wait().expect("try_wait").is_some() {
+                let status = child.wait_with_output().status;
                 assert!(status.success(), "{test} failed in its child: {status}");
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = child.process().kill();
+        let _ = child.process().wait();
         panic!(
             "{test}: the child still runs {:?} after it started",
             fact_budget::FACT_BUDGET

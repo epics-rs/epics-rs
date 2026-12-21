@@ -44,13 +44,13 @@ record(bo, "B") {
 /// dbrestore.c, for `line` run in `dir`.
 fn outputs_of(dir: &Path, line: &str) -> (Vec<String>, Vec<String>) {
     let name = "autosave_req_build::child_req_build";
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+    let mut child = own_process::Child::new(name);
+    child
+        .command()
         .current_dir(dir)
         .env(CHILD, dir)
-        .env(LINE, line)
-        .output()
-        .unwrap();
+        .env(LINE, line);
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let pick = |bytes: &[u8], needle: &str| -> Vec<String> {
         String::from_utf8_lossy(bytes)
@@ -71,9 +71,10 @@ fn outputs_of(dir: &Path, line: &str) -> (Vec<String>, Vec<String>) {
 /// `$LINE`, `;`-separated, in an iocsh that has loaded [`DB`].
 #[test]
 fn child_req_build() {
-    let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let dir = std::env::var_os(CHILD).map(PathBuf::from).unwrap();
     let db_file = dir.join("t.db");
     std::fs::write(&db_file, DB).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();

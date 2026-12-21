@@ -8,9 +8,10 @@ const CHILD: &str = "CALC_LINK_OPENS_ITS_CHILDREN_SCRIPT";
 
 #[epics_macros_rs::epics_test]
 async fn child_script() {
-    let Some(script) = std::env::var_os(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let script = std::env::var_os(CHILD).unwrap();
     IocApplication::new()
         .port(0)
         .startup_script(script.to_str().unwrap())
@@ -34,16 +35,9 @@ fn run(db: &str, script: &str, names: &[&str]) -> (String, Vec<String>) {
         ),
     )
     .unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "calc_link_opens_its_children::child_script",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, format!("{d}/st.cmd"))
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("calc_link_opens_its_children::child_script");
+    child.command().env(CHILD, format!("{d}/st.cmd"));
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let files = names
         .iter()

@@ -30,15 +30,9 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
-/// The child is this same binary, re-exec'd; these three variables are both the
-/// role switch and the whole handshake.
-const BROKER_PORT: &str = "MQ4_BROKER_PORT";
+/// What the child is told: the whole handshake.
 const READY_PORT: &str = "MQ4_READY_PORT";
 const SCRIPT: &str = "MQ4_SCRIPT";
-
-/// Must match the `#[test]` function's name — it is what the child is told to
-/// run with `--exact`.
-const TEST_NAME: &str = "ioc_exit_sends_disconnect::an_ioc_exit_puts_a_disconnect_on_the_wire";
 
 /// MQTT control packet types (v5 §2.1.2), the two this test names.
 const CONNECT: u8 = 1;
@@ -46,7 +40,7 @@ const DISCONNECT: u8 = 14;
 
 #[test]
 fn an_ioc_exit_puts_a_disconnect_on_the_wire() {
-    if std::env::var(BROKER_PORT).is_ok() {
+    if own_process::is_child() {
         be_the_ioc();
     }
     be_the_broker();
@@ -79,14 +73,14 @@ fn be_the_broker() {
     )
     .expect("write the child's st.cmd");
 
-    let mut child =
-        std::process::Command::new(std::env::current_exe().expect("this test binary's own path"))
-            .args(["--exact", TEST_NAME, "--nocapture", "--test-threads=1"])
-            .env(BROKER_PORT, broker_port.to_string())
-            .env(READY_PORT, ready_port.to_string())
-            .env(SCRIPT, &script)
-            .spawn()
-            .expect("spawn the IOC child");
+    let mut child = own_process::Child::of_this_test();
+    child
+        .command()
+        .env(READY_PORT, ready_port.to_string())
+        .env(SCRIPT, &script)
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+    let mut child = child.spawn();
 
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     let outcome = broker_session(&broker, &ready, deadline);
@@ -95,7 +89,8 @@ fn be_the_broker() {
     // put on the wire, so killing it the moment its socket closed would answer
     // a different one — and would hide a DISCONNECT that only ever arrives
     // because the test held the process open.
-    let status = wait_before(&mut child, deadline);
+    let status = wait_before(child.process(), deadline);
+    child.wait_with_output();
     let _ = std::fs::remove_file(&script);
 
     let session = outcome.unwrap_or_else(|e| panic!("broker session failed: {e} (child {status})"));

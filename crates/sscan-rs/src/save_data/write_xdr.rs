@@ -229,21 +229,17 @@ mod tests {
     /// too.
     #[test]
     fn setpos_negative_fails() {
-        const CHILD: &str = "SSCAN_SETPOS_NEGATIVE_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "save_data::write_xdr::tests::setpos_negative_fails",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
+        if !own_process::is_child() {
+            let test = "save_data::write_xdr::tests::setpos_negative_fails";
+            let out = own_process::Child::new(test).output();
             let stdout = String::from_utf8_lossy(&out.stdout);
             assert!(out.status.success(), "{stdout}");
+            let head = format!("test {test} ... ");
             let line = "writeXDR_setpos: fseek failed, status = -1, errno=22, ('Invalid argument')";
-            assert!(stdout.lines().any(|l| l == line), "{stdout}");
+            assert!(
+                stdout.lines().any(|l| l.trim_start_matches(&head) == line),
+                "{stdout}"
+            );
             return;
         }
         let mut x = Xdr::new(Cursor::new(Vec::new()));

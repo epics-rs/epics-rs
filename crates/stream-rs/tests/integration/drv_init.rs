@@ -26,24 +26,15 @@ impl Write for Out {
     }
 }
 
-const CHILD: &str = "STREAM_RS_DRV_INIT_CHILD";
-
 #[test]
 fn drv_init_without_stream_records() {
-    if std::env::var_os(CHILD).is_some() {
+    if own_process::is_child() {
         epics_base_rs::runtime::task::test_block_on(child());
         return;
     }
-    let run = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "drv_init::drv_init_without_stream_records",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .env_remove("STREAM_PROTOCOL_PATH")
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("drv_init::drv_init_without_stream_records");
+    child.command().env_remove("STREAM_PROTOCOL_PATH");
+    let run = child.output();
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(run.status.success(), "{stderr}");
     let c = std::fs::read_to_string(

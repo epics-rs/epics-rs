@@ -719,23 +719,13 @@ async fn the_cooldown_raises_udf_ahead_of_the_reset() {
     assert_eq!(alarm(&db), (UDF_ALARM, INVALID));
 }
 
-const CHILD: &str = "HAND_POSTED_TPRO_CHILD";
-
 /// `field(OUT, "DST2") field(DLY, "1") field(TPRO, "1")`, `dbpf TT 1; dbpf TT
 /// 2`, then the cooldown writes DST2 2: softIoc prints `dbProcess of 'TT'`
 /// for the two puts alone, as `delayFuncCallback` never calls `dbProcess`.
 #[test]
 fn the_cooldown_timer_prints_no_tpro_line() {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "hand_posted_cycle_posts_like_softioc::child_tpro_cooldown",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
+    let out = own_process::Child::new("hand_posted_cycle_posts_like_softioc::child_tpro_cooldown")
+        .output();
     assert!(out.status.success(), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines = stdout
@@ -747,7 +737,7 @@ fn the_cooldown_timer_prints_no_tpro_line() {
 
 #[epics_macros_rs::epics_test]
 async fn child_tpro_cooldown() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         return;
     }
     let db = ioc().await;

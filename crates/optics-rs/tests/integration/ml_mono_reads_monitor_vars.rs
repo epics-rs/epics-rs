@@ -995,16 +995,10 @@ async fn a_theta_request_dropped_during_a_move_is_the_tweak_base() {
     wait_near(&ioc, "M:ml_monoTheta", 31.0).await;
 }
 
-const CHILD: &str = "ML_MONO_CTL_DEBUG_CHILD";
-
-/// `test` run again in a child whose stdout is not captured, and the
-/// ml_monoCtl lines it printed.
-fn trace_of(test: &str) -> Vec<String> {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([test, "--exact", "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
+/// The calling test run again in a child whose stdout is not captured, and
+/// the ml_monoCtl lines it printed.
+fn trace_of() -> Vec<String> {
+    let out = own_process::Child::of_this_test().output();
     assert!(
         out.status.success(),
         "{}",
@@ -1022,8 +1016,8 @@ fn trace_of(test: &str) -> Vec<String> {
 /// (ml_monoCtl.st:744-747, :906-1055, :627-697).
 #[epics_base_rs::epics_test]
 async fn debug_prints_c_lines() {
-    if std::env::var_os(CHILD).is_none() {
-        let trace = trace_of("ml_mono_reads_monitor_vars::debug_prints_c_lines");
+    if !own_process::is_child() {
+        let trace = trace_of();
         assert_eq!(
             trace,
             [

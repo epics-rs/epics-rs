@@ -101,11 +101,11 @@ fn run(scenario: &str) {
     }
 }
 
-/// The child's entry: runs only when the parent names a scenario.
+/// The child's entry: runs only as the child [`printed`] starts.
 #[test]
 fn scenario_child() {
-    if let Ok(scenario) = std::env::var(SCENARIO) {
-        run(&scenario);
+    if own_process::is_child() {
+        run(&std::env::var(SCENARIO).expect("the parent names a scenario"));
     }
 }
 
@@ -116,11 +116,9 @@ fn printed(scenario: &str) -> Vec<String> {
         "{}::scenario_child",
         module_path!().split_once("::").unwrap().1
     );
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &child, "--nocapture", "--test-threads=1"])
-        .env(SCENARIO, scenario)
-        .output()
-        .unwrap();
+    let mut rerun = own_process::Child::new(&child);
+    rerun.command().env(SCENARIO, scenario);
+    let out = rerun.output();
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(out.status.success(), "{stdout}");
     stdout

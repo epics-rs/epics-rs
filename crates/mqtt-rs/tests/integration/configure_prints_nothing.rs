@@ -44,17 +44,14 @@ fn a_refused_connected_pv_name_is_reported_once() {
 
 /// Re-exec this binary as the IOC running `script`, from inside `test`.
 fn run_ioc(test: &str, script: &str) -> std::process::Output {
-    if let Ok(script) = std::env::var(SCRIPT) {
-        be_the_ioc(&script);
+    if own_process::is_child() {
+        be_the_ioc(&std::env::var(SCRIPT).expect(SCRIPT));
     }
     let path = std::env::temp_dir().join(format!("{test}-{}.cmd", std::process::id()));
     std::fs::write(&path, script).expect("write the child's st.cmd");
-    let out =
-        std::process::Command::new(std::env::current_exe().expect("this test binary's own path"))
-            .args(["--exact", test, "--nocapture", "--test-threads=1"])
-            .env(SCRIPT, &path)
-            .output()
-            .expect("run the IOC child");
+    let mut child = own_process::Child::new(test);
+    child.command().env(SCRIPT, &path);
+    let out = child.output();
     let _ = std::fs::remove_file(&path);
     out
 }

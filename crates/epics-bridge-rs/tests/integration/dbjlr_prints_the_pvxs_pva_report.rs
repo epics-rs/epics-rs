@@ -35,7 +35,7 @@ use named_port::HeldPort;
 
 const IOC_CHILD: &str = "dbjlr_prints_the_pvxs_pva_report::ioc_child";
 
-/// The child half; a no-op unless the parent set [`CHILD`].
+/// The child half; a no-op but in the child.
 #[test]
 fn ioc_child() {
     common::ioc_child();
@@ -93,7 +93,7 @@ fn dbjlr_prints_the_pvxs_pva_report() {
             remote_port.port, local_port.port, late_port.port
         ),
     );
-    let mut sh = Shell::new(&mut local, dir.path(), "local");
+    let mut sh = Shell::new(local.process(), dir.path(), "local");
     let q4 = "Q=4 pipe=F defer=F time=F retry=F atomic=F morder=0";
 
     let wr = sh.report_until("WR", 1, "conn=T #disconn=0");
@@ -106,7 +106,7 @@ fn dbjlr_prints_the_pvxs_pva_report() {
     sh.line("dbpf O 3");
     let o1 = sh.report_until("O", 1, "conn=T #disconn=0");
 
-    stop(&remote);
+    stop(remote.process());
     sh.line("dbpf WR 5");
     sh.line("dbpf WT 6");
     let wr_put = sh.report_until("WR", 1, "conn=T Put #disconn=0");
@@ -114,28 +114,28 @@ fn dbjlr_prints_the_pvxs_pva_report() {
     // R's input link and WR's output link share REM's one channel.
     let r_put = sh.report_until("R", 1, "conn=T Put #disconn=0");
     let wt_put = sh.report_until("WT", 1, "conn=F Put #disconn=0");
-    signal(&remote, "-CONT");
+    signal(remote.process(), "-CONT");
     let wr_done = sh.report_until("WR", 1, "conn=T #disconn=0");
 
-    stop(&remote);
+    stop(remote.process());
     sh.line("dbpf WRT 8");
     let wrt_put = sh.report_until("WRT", 1, "conn=T Put #disconn=0");
-    remote.kill().unwrap();
-    let _ = remote.wait();
+    remote.process().kill().unwrap();
+    let _ = remote.process().wait();
     let r_gone = sh.report_until("R", 1, "conn=F #disconn=1");
     let r0_gone = sh.report("R", 0);
     let wrt_gone = sh.report_until("WRT", 1, "conn=F #disconn=1");
 
     let mut late = spawn_ioc(IOC_CHILD, dir.path(), "late", LATE, &late_port, "");
-    let mut late_sh = Shell::new(&mut late, dir.path(), "late");
+    let mut late_sh = Shell::new(late.process(), dir.path(), "late");
     let wt_back = sh.report_until("WT", 1, "conn=T #disconn=0");
     let nope_y = late_sh.capture_until("dbgf NOPE:Y", "DBF_DOUBLE:         6         ");
     late_sh.line("exit");
     drop(late_sh);
-    let _ = late.wait();
+    late.wait_with_output();
     sh.line("exit");
     drop(sh);
-    let _ = local.wait();
+    local.wait_with_output();
 
     assert_eq!(
         [

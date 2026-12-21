@@ -12,49 +12,42 @@
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use epics_base_rs::server::ioc_app::IocApplication;
 
-const CHILD: &str = "IOC_SIGNAL_EXIT_CHILD";
 const READY: &str = "iocRun: All initialization complete";
 const AT_EXIT: &str = "ioc-signal-exit: at exit";
 
 /// The child IOC, killed when dropped so a failed assertion does not leave
-/// it running.
-struct Ioc(Child);
-
-impl std::ops::Deref for Ioc {
-    type Target = Child;
-    fn deref(&self) -> &Child {
-        &self.0
-    }
+/// it running. `running` is taken once the child has ended.
+struct Ioc {
+    pid: u32,
+    running: Option<own_process::Running>,
 }
 
-impl std::ops::DerefMut for Ioc {
-    fn deref_mut(&mut self) -> &mut Child {
-        &mut self.0
+impl Ioc {
+    fn process(&mut self) -> &mut std::process::Child {
+        self.running.as_mut().expect("the child IOC runs").process()
     }
 }
 
 impl Drop for Ioc {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if let Some(running) = &mut self.running {
+            let _ = running.process().kill();
+            let _ = running.process().wait();
+        }
     }
 }
 
 /// This test run again as a child IOC. `ignore` names a signal the child
 /// starts with at `SIG_IGN`, as a background job starts with SIGINT.
 fn spawn_child(test: &str, ignore: Option<i32>) -> Ioc {
-    let mut cmd = Command::new(std::env::current_exe().unwrap());
-    cmd.args([test, "--exact", "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1")
-        // Held open: at EOF the shell ends and the IOC exits, as C's does.
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut child = own_process::Child::new(test);
+    // Held open: at EOF the shell ends and the IOC exits, as C's does.
+    let cmd = child.command().stdin(Stdio::piped());
     if let Some(sig) = ignore {
         use std::os::unix::process::CommandExt;
         // SAFETY: `signal` is async-signal-safe.
@@ -65,11 +58,15 @@ fn spawn_child(test: &str, ignore: Option<i32>) -> Ioc {
             });
         }
     }
-    Ioc(cmd.spawn().unwrap())
+    let mut running = child.spawn();
+    Ioc {
+        pid: running.process().id(),
+        running: Some(running),
+    }
 }
 
 /// The child's stdout and stderr lines, once iocInit is done.
-fn wait_ready(child: &mut Child) -> std::sync::mpsc::Receiver<String> {
+fn wait_ready(child: &mut Ioc) -> std::sync::mpsc::Receiver<String> {
     let (tx, rx) = std::sync::mpsc::channel();
     fn forward(out: impl std::io::Read + Send + 'static, tx: std::sync::mpsc::Sender<String>) {
         std::thread::spawn(move || {
@@ -78,8 +75,8 @@ fn wait_ready(child: &mut Child) -> std::sync::mpsc::Receiver<String> {
             }
         });
     }
-    forward(child.stdout.take().unwrap(), tx.clone());
-    forward(child.stderr.take().unwrap(), tx);
+    forward(child.process().stdout.take().unwrap(), tx.clone());
+    forward(child.process().stderr.take().unwrap(), tx);
     let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     loop {
         let line = rx
@@ -92,8 +89,8 @@ fn wait_ready(child: &mut Child) -> std::sync::mpsc::Receiver<String> {
 }
 
 /// `sig`'s bit in the child's `field` line (`SigCgt`, `SigIgn`).
-fn sig_bit(child: &Child, field: &str, sig: i32) -> bool {
-    let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap();
+fn sig_bit(child: &Ioc, field: &str, sig: i32) -> bool {
+    let status = std::fs::read_to_string(format!("/proc/{}/status", child.pid)).unwrap();
     let mask = status
         .lines()
         .find_map(|l| l.strip_prefix(field)?.strip_prefix(':'))
@@ -103,7 +100,7 @@ fn sig_bit(child: &Child, field: &str, sig: i32) -> bool {
 
 /// Wait until the child catches `sig`: the handler is installed when the
 /// post-init wait first polls, after iocInit has reported.
-fn wait_caught(child: &Child, sig: i32) {
+fn wait_caught(child: &Ioc, sig: i32) {
     let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while !sig_bit(child, "SigCgt", sig) {
         assert!(Instant::now() < deadline, "the child never caught {sig}");
@@ -111,17 +108,18 @@ fn wait_caught(child: &Child, sig: i32) {
     }
 }
 
-fn kill(child: &Child, sig: i32) {
+fn kill(child: &Ioc, sig: i32) {
     // SAFETY: a signal to our own child's pid.
-    assert_eq!(unsafe { libc::kill(child.id() as i32, sig) }, 0);
+    assert_eq!(unsafe { libc::kill(child.pid as i32, sig) }, 0);
 }
 
 /// The child's status if it ends within `within`.
-fn ended(child: &mut Child, within: Duration) -> Option<ExitStatus> {
+fn ended(child: &mut Ioc, within: Duration) -> Option<ExitStatus> {
     let deadline = epics_base_rs::runtime::time::deadline_from_now(within);
     while Instant::now() < deadline {
-        if let Some(st) = child.try_wait().unwrap() {
-            return Some(st);
+        if child.process().try_wait().unwrap().is_some() {
+            let running = child.running.take().expect("the child IOC runs");
+            return Some(running.wait_with_output().status);
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -169,7 +167,7 @@ fn stopped_by(test: &str, sig: i32) {
 
 #[epics_base_rs::epics_test]
 async fn sigterm_ends_the_ioc_killed_by_sigterm() {
-    if std::env::var_os(CHILD).is_some() {
+    if own_process::is_child() {
         return child_ioc().await;
     }
     stopped_by(
@@ -180,7 +178,7 @@ async fn sigterm_ends_the_ioc_killed_by_sigterm() {
 
 #[epics_base_rs::epics_test]
 async fn sigint_ends_the_ioc_killed_by_sigint() {
-    if std::env::var_os(CHILD).is_some() {
+    if own_process::is_child() {
         return child_ioc().await;
     }
     stopped_by(
@@ -211,7 +209,7 @@ fn ignores_inherited(test: &str, ignored: i32, other: i32) {
 
 #[epics_base_rs::epics_test]
 async fn an_inherited_sig_ign_sigint_is_kept() {
-    if std::env::var_os(CHILD).is_some() {
+    if own_process::is_child() {
         return child_ioc().await;
     }
     ignores_inherited(
@@ -223,7 +221,7 @@ async fn an_inherited_sig_ign_sigint_is_kept() {
 
 #[epics_base_rs::epics_test]
 async fn an_inherited_sig_ign_sigterm_is_kept() {
-    if std::env::var_os(CHILD).is_some() {
+    if own_process::is_child() {
         return child_ioc().await;
     }
     ignores_inherited(

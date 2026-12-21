@@ -14,16 +14,17 @@
 #![cfg(all(feature = "qsrv", unix))]
 
 use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 const CHILD: &str = "QSRV_PVA_LINK_CHILD_STCMD";
 
-/// The child half; a no-op unless the parent set [`CHILD`].
+/// The child half; a no-op but in the child.
 #[test]
 fn ioc_child() {
-    let Ok(stcmd) = std::env::var(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let stcmd = std::env::var(CHILD).expect(CHILD);
     let _ = epics_base_rs::runtime::task::test_block_on(
         epics_bridge_rs::qsrv::run_ca_pva_qsrv_ioc_app(
             epics_base_rs::server::ioc_app::IocApplication::new()
@@ -45,29 +46,23 @@ fn a_declared_pva_link_loads_clean_as_in_soft_ioc_pva() {
     )
     .unwrap();
 
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "qsrv_app_declares_pva_link_type::ioc_child",
-            "--exact",
-            "--nocapture",
-        ])
+    let mut child = own_process::Child::new("qsrv_app_declares_pva_link_type::ioc_child");
+    child
+        .command()
         .env(CHILD, &stcmd)
         .env("EPICS_PVAS_SERVER_PORT", "0")
         .env("EPICS_PVAS_BROADCAST_PORT", "0")
         .env("EPICS_PVA_AUTO_ADDR_LIST", "NO")
         .env("EPICS_PVA_ADDR_LIST", "127.0.0.1")
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn the IOC child");
+        .stdout(Stdio::null());
+    let mut child = child.spawn();
     // Read to the `iocRun` line and the server's own, kill, then drain what
     // the child wrote before it died: nothing else may appear.
     let mut stderr = String::new();
     let mut seen = Vec::new();
     let mut server = 0;
-    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut lines = BufReader::new(child.process().stderr.take().unwrap()).lines();
     let mut killed = false;
     while let Some(Ok(line)) = lines.next() {
         stderr.push_str(&line);
@@ -78,11 +73,11 @@ fn a_declared_pva_link_loads_clean_as_in_soft_ioc_pva() {
             seen.push(line);
         }
         if !killed && server == 1 && seen.iter().any(|l| l.starts_with("iocRun: ")) {
-            child.kill().expect("kill the IOC child");
+            child.process().kill().expect("kill the IOC child");
             killed = true;
         }
     }
-    child.wait().expect("reap the IOC child");
+    child.wait_with_output();
 
     assert_eq!(server, 1, "{stderr}");
     assert_eq!(

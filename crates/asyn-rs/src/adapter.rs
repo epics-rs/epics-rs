@@ -6587,7 +6587,6 @@ mod tests {
     fn a_missing_parameter_prints_the_dsets_drv_user_create_line() {
         use epics_base_rs::server::ioc_app::DeviceSupportContext;
 
-        const CHILD: &str = "ASYN_DRV_USER_LINE_CHILD";
         const TEST: &str =
             "adapter::tests::a_missing_parameter_prints_the_dsets_drv_user_create_line";
         let cases = [
@@ -6613,13 +6612,10 @@ mod tests {
                 "DU:CMD  devAsynOctet::initCmdBuffer no userParam",
             ),
         ];
-        if std::env::var_os(CHILD).is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture"])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&out.stdout);
+        if !own_process::is_child() {
+            let out = own_process::Child::new(TEST).output();
+            let stdout =
+                String::from_utf8_lossy(&out.stdout).replacen(&format!("test {TEST} ... "), "", 1);
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(out.status.success(), "{stdout}{stderr}");
             for (_, _, line) in cases {
@@ -6692,7 +6688,6 @@ mod tests {
         use epics_base_rs::server::records::waveform::WaveformRecord;
         use epics_base_rs::types::DbFieldType;
 
-        const CHILD: &str = "ASYN_FIND_INTERFACE_LINE_CHILD";
         const TEST: &str =
             "adapter::tests::a_port_without_the_records_interface_refuses_it_at_init";
         let link_alarm = DeviceInitOutcome::dead_with_alarm(
@@ -6772,13 +6767,10 @@ mod tests {
                 .find(|w| w.starts_with("FI:"))
                 .unwrap()
         };
-        if std::env::var_os(CHILD).is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture"])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&out.stdout);
+        if !own_process::is_child() {
+            let out = own_process::Child::new(TEST).output();
+            let stdout =
+                String::from_utf8_lossy(&out.stdout).replacen(&format!("test {TEST} ... "), "", 1);
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(out.status.success(), "{stdout}{stderr}");
             for (.., line, errlog) in cases {

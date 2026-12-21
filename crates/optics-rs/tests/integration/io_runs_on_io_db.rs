@@ -114,25 +114,12 @@ async fn a_percent_in_a_channel_name_is_copied() {
     assert!(ok, "{got:?}");
 }
 
-/// Set in the child process `debug_lines_name_the_program` reruns itself as,
-/// to capture the program's stdout.
-const DEBUG_CHILD: &str = "IO_DEBUG_CHILD";
-
 /// Started without a name macro, as io.iocsh starts it, the debug header
 /// names the program, not `(null)` (Io.st:151-154).
 #[epics_base_rs::epics_test]
 async fn debug_lines_name_the_program() {
-    if std::env::var_os(DEBUG_CHILD).is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "io_runs_on_io_db::debug_lines_name_the_program",
-                "--exact",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(DEBUG_CHILD, "1")
-            .output()
-            .unwrap();
+    if !own_process::is_child() {
+        let out = own_process::Child::of_this_test().output();
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(
             out.status.success(),

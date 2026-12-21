@@ -2271,6 +2271,11 @@ pub(crate) mod thread_limit {
 
     impl NoThreads {
         pub(crate) fn new() -> Self {
+            assert_ne!(
+                unsafe { libc::geteuid() },
+                0,
+                "root bypasses RLIMIT_NPROC, so no thread start can be refused"
+            );
             let mut was = libc::rlimit {
                 rlim_cur: 0,
                 rlim_max: 0,
@@ -2289,35 +2294,6 @@ pub(crate) mod thread_limit {
         fn drop(&mut self) {
             unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &self.0) };
         }
-    }
-
-    /// Runs `body` in a re-exec of this test binary that runs test `name`
-    /// alone: the limit is process-wide, so it must not reach the other
-    /// tests of a shared-process runner.
-    pub(crate) fn in_own_process(name: &str, body: impl FnOnce()) {
-        const CHILD: &str = "EPICS_RS_PVA_THREAD_LIMIT_CHILD";
-        const DONE: &str = "the-own-process-body-returned";
-        if std::env::var_os(CHILD).is_some() {
-            body();
-            println!("{DONE}");
-            return;
-        }
-        assert_ne!(
-            unsafe { libc::geteuid() },
-            0,
-            "root bypasses RLIMIT_NPROC, so no thread start can be refused"
-        );
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(CHILD, "1")
-            .output()
-            .expect("re-exec the test binary");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains(DONE),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
     }
 }
 
@@ -3975,31 +3951,28 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_client_thread_that_cannot_start_fails_the_connect_and_starts_later() {
-        use super::thread_limit::{NoThreads, in_own_process};
-        in_own_process(
-            "client_native::channel::tests::\
-             a_client_thread_that_cannot_start_fails_the_connect_and_starts_later",
-            || {
-                epics_base_rs::runtime::task::test_block_on(async {
-                    const NAME: &str = "NOTHREAD:PV";
-                    let dead: SocketAddr = "127.0.0.1:1".parse().unwrap();
-                    let client = crate::client_native::context::PvaClient::builder()
-                        .timeout(fact_budget::FACT_BUDGET)
-                        .build();
-                    let refused = {
-                        let _none = NoThreads::new();
-                        client.connect(NAME).server(dead).exec().await
-                    };
-                    assert!(refused.is_err(), "a connect ran with no client thread");
-                    client
-                        .connect(NAME)
-                        .server(dead)
-                        .exec()
-                        .await
-                        .expect("the client's threads never started once free");
-                });
-            },
-        );
+        use super::thread_limit::NoThreads;
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        epics_base_rs::runtime::task::test_block_on(async {
+            const NAME: &str = "NOTHREAD:PV";
+            let dead: SocketAddr = "127.0.0.1:1".parse().unwrap();
+            let client = crate::client_native::context::PvaClient::builder()
+                .timeout(fact_budget::FACT_BUDGET)
+                .build();
+            let refused = {
+                let _none = NoThreads::new();
+                client.connect(NAME).server(dead).exec().await
+            };
+            assert!(refused.is_err(), "a connect ran with no client thread");
+            client
+                .connect(NAME)
+                .server(dead)
+                .exec()
+                .await
+                .expect("the client's threads never started once free");
+        });
     }
 
     /// A monitor on a channel built over a pool no client bound fails when
@@ -4007,39 +3980,30 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_monitor_on_an_unbound_pool_fails_while_its_callback_thread_cannot_start() {
-        use super::thread_limit::{NoThreads, in_own_process};
-        in_own_process(
-            "client_native::channel::tests::\
-             a_monitor_on_an_unbound_pool_fails_while_its_callback_thread_cannot_start",
-            || {
-                epics_base_rs::runtime::task::test_block_on(async {
-                    let ch = Arc::new(Channel::new_direct(
-                        crate::test_reactor(),
-                        "NOTHREAD:MONITOR:PV".into(),
-                        "u".into(),
-                        "h".into(),
-                        std::time::Duration::from_secs(40),
-                        ConnectionPool::new(),
-                        "127.0.0.1:1".parse().unwrap(),
-                    ));
-                    let monitor = |ch: &Arc<Channel>| {
-                        super::super::ops_v2::op_monitor_handle(
-                            Arc::clone(ch),
-                            &[],
-                            0,
-                            |_, _| (),
-                            |_| (),
-                        )
-                    };
-                    let refused = {
-                        let _none = NoThreads::new();
-                        monitor(&ch)
-                    };
-                    assert!(refused.is_err(), "a monitor ran with no callback thread");
-                    monitor(&ch).expect("the callback thread never started once free");
-                });
-            },
-        );
+        use super::thread_limit::NoThreads;
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        epics_base_rs::runtime::task::test_block_on(async {
+            let ch = Arc::new(Channel::new_direct(
+                crate::test_reactor(),
+                "NOTHREAD:MONITOR:PV".into(),
+                "u".into(),
+                "h".into(),
+                std::time::Duration::from_secs(40),
+                ConnectionPool::new(),
+                "127.0.0.1:1".parse().unwrap(),
+            ));
+            let monitor = |ch: &Arc<Channel>| {
+                super::super::ops_v2::op_monitor_handle(Arc::clone(ch), &[], 0, |_, _| (), |_| ())
+            };
+            let refused = {
+                let _none = NoThreads::new();
+                monitor(&ch)
+            };
+            assert!(refused.is_err(), "a monitor ran with no callback thread");
+            monitor(&ch).expect("the callback thread never started once free");
+        });
     }
 
     /// A connect callback runs inside the client's runtime, as its monitor

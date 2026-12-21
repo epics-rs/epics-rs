@@ -12,9 +12,10 @@ const CHILD: &str = "ASYN_PRINTS_FOLLOW_THE_REDIRECT_SCRIPT";
 /// The st.cmd, in the child only.
 #[epics_base_rs::epics_test]
 async fn child_script() {
-    let Some(script) = std::env::var_os(CHILD) else {
+    if !own_process::is_child() {
         return;
-    };
+    }
+    let script = std::env::var_os(CHILD).expect(CHILD);
     register_asyn_device_support(IocApplication::new().port(0))
         .startup_script(script.to_str().unwrap())
         .run(|_| async { Ok(()) })
@@ -33,17 +34,12 @@ fn redirected(files: &[(&str, &str)], script: &str, names: &[&str]) -> Vec<Strin
     // a Windows directory goes in with the `/` Windows also takes.
     let d = d.display().to_string().replace('\\', "/");
     std::fs::write(format!("{d}/st.cmd"), script.replace("{d}", &d)).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "prints_follow_the_redirect::child_script",
-            "--nocapture",
-            "--test-threads=1",
-        ])
+    let mut child = own_process::Child::new("prints_follow_the_redirect::child_script");
+    child
+        .command()
         .env(CHILD, format!("{d}/st.cmd"))
-        .current_dir(&d)
-        .output()
-        .unwrap();
+        .current_dir(&d);
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     names
         .iter()

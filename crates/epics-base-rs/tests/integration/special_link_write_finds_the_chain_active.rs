@@ -100,16 +100,10 @@ fn num(db: &epics_base_rs::server::database::PvDatabase, pv: &str) -> f64 {
     db.get_pv(pv).unwrap().to_f64().unwrap()
 }
 
-const CHILD: &str = "COUTP_TRACE_CHILD";
-
 /// This test run again in a child whose stdout is not captured, and the
 /// `dbProcess` lines it printed, context cut.
 fn trace_of(test: &str) -> Vec<String> {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([test, "--exact", "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
+    let out = own_process::Child::new(test).output();
     assert!(
         out.status.success(),
         "{}",
@@ -127,7 +121,7 @@ fn trace_of(test: &str) -> Vec<String> {
 
 #[epics_macros_rs::epics_test]
 async fn a_coutp_write_back_into_the_chain_stops_at_the_active_records() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         assert_eq!(
             trace_of(
                 "special_link_write_finds_the_chain_active::a_coutp_write_back_into_the_chain_stops_at_the_active_records"

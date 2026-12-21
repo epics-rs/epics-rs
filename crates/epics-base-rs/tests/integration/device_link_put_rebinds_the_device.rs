@@ -19,8 +19,6 @@ record(stringin, "GE") { field(DTYP, "getenv") field(INP, "@ENVA") }
 record(stringin, "TS") { field(DTYP, "Soft Timestamp") field(INP, "@%Y") }
 "#;
 
-const CHILD: &str = "DEVICE_LINK_PUT_CHILD";
-
 async fn put(db: &PvDatabase, pv: &str, text: &str) -> bool {
     let (rec, field) = pv.split_once('.').unwrap_or((pv, "VAL"));
     db.put_record_field_from_ca_no_notify(rec, field, EpicsValue::String(text.into()))
@@ -46,7 +44,7 @@ fn date(format: &str) -> String {
 
 #[epics_macros_rs::epics_test]
 async fn child() {
-    if std::env::var_os(CHILD).is_none() {
+    if !own_process::is_child() {
         return;
     }
     let db: Arc<PvDatabase> = IocBuilder::new()
@@ -101,18 +99,9 @@ async fn child() {
 
 #[test]
 fn a_device_link_put_binds_the_new_link() {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "device_link_put_rebinds_the_device::child",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, "1")
-        .env("ENVA", "aaa")
-        .env("ENVB", "bbb")
-        .output()
-        .unwrap();
+    let mut child = own_process::Child::new("device_link_put_rebinds_the_device::child");
+    child.command().env("ENVA", "aaa").env("ENVB", "bbb");
+    let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let lines = |b: &[u8]| -> Vec<String> {
         String::from_utf8_lossy(b)

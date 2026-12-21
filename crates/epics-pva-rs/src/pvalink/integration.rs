@@ -447,7 +447,7 @@ impl PvaLinkResolver {
             return Attach::Held;
         }
         if let Some(old) = holders.remove(held) {
-            self.unregister(holder, &old);
+            self.unregister(held, &old);
         }
         let id = self
             .next_attach
@@ -490,16 +490,16 @@ impl PvaLinkResolver {
         if holders.get(held).is_some_and(|a| *a.cfg == *cfg)
             && let Some(old) = holders.remove(held)
         {
-            self.unregister(&held.holder, &old);
+            self.unregister(held, &old);
         }
     }
 
-    /// Undo what [`Self::attach`] registered for `holder`'s link. Called
-    /// under the `holders` lock.
-    fn unregister(&self, holder: &Holder, attached: &Attached) {
-        let cfg = &*attached.cfg;
+    /// Undo what [`Self::attach`] registered for `held`. Called under the
+    /// `holders` lock.
+    fn unregister(&self, held: &HeldLink, attached: &Attached) {
+        let (holder, cfg) = (&held.holder, &*attached.cfg);
         self.registry
-            .detach_link(cfg, &holder.record, &holder.field);
+            .detach_link(cfg, &holder.record, &holder.field, held.link);
         if let Some(fanout) = self
             .scan_targets
             .write()
@@ -1246,12 +1246,13 @@ impl LinkSet for PvaLinkResolver {
         // reopened. THIS link's write is staged with its own
         // `field`/`proc`/`defer`/`retry` so sibling fields coalesce into
         // one upstream PUT.
-        let link = self
+        let channel = self
             .opener
             .attached(&cfg)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("pvalink: no link is attached to {}", cfg.pv_name))?;
-        link.put_out_field(&cfg, &pv_field, block)
+        channel
+            .put_out_field(link, &cfg, &pv_field, block)
             .await
             .map_err(|e| e.to_string())
     }
@@ -2216,6 +2217,43 @@ mod tests {
         open_double(&pv);
         link.put_landed().await;
         assert_eq!(*seen.lock().unwrap(), [2.0]);
+    }
+
+    #[cfg(tokio_backend)]
+    /// A link's write is its own, as pvxs keeps `put_scratch` per `pvaLink`
+    /// (`pvalink.h:231-233`): a sibling's write to the same field leaves it,
+    /// and the sibling's removal, `~pvaLink` leaving `links`
+    /// (`pvalink_link.cpp:27-35`), takes only the sibling's write away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_removed_links_write_leaves_a_siblings_to_the_same_field() {
+        let (_server, client, _pv, seen) = recording_server("RT:SIB", true);
+        let kept: &[u8] = b"RT:SIB?defer=true";
+        let removed: &[u8] = b"RT:SIB?defer=true&proc=NPP";
+        let trigger: &[u8] = b"RT:SIB?field=nosuch";
+        let (resolver, link) = out_link_while_building(kept, client);
+        for (record, name) in [(b"RT:REMOVED", removed), (b"RT:TRIGGER", trigger)] {
+            assert_eq!(
+                LinkSet::open_link(&resolver, out(record), lref(name)),
+                LinkOpen::Lset
+            );
+        }
+        LinkSet::ioc_built(&resolver);
+        until_connected(&link).await;
+        let put = |name: &'static [u8], v: f64| {
+            LinkSet::put_value(
+                &resolver,
+                lref(name),
+                EpicsValue::Double(v),
+                LinkPutOp::Plain,
+            )
+        };
+        put(kept, 1.0).await.unwrap();
+        put(removed, 2.0).await.unwrap();
+        LinkSet::remove_link(&resolver, out(b"RT:REMOVED"), lref(removed));
+        put(trigger, 9.0).await.unwrap();
+        until_seen(&seen, 1).await;
+        link.put_landed().await;
+        assert_eq!(*seen.lock().unwrap(), [1.0]);
     }
 
     /// A link of its own, for an open nothing removes.

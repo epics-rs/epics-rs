@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::client::PvaClient;
+use epics_base_rs::server::database::LinkSerial;
 use epics_base_rs::types::RecordName;
 use parking_lot::RwLock;
 
@@ -229,13 +230,22 @@ impl PvaLinkRegistry {
     }
 
     /// Undo [`Self::attach_link`]: pvxs `~pvaLink` erasing itself from
-    /// `pvaLinkChannel::links` (`pvxs/ioc/pvalink_link.cpp:27-35`). The
-    /// last link leaving closes the channel, as `~pvaLinkChannel` erases
-    /// it from `linkGlobal->channels` (`pvxs/ioc/pvalink_channel.cpp:95-99`);
-    /// `true` then.
-    pub fn detach_link(&self, config: &PvaLinkConfig, record: &RecordName, field: &str) -> bool {
+    /// `pvaLinkChannel::links` (`pvxs/ioc/pvalink_link.cpp:27-35`), so no
+    /// put sends `link`'s write. The last link leaving closes the channel,
+    /// as `~pvaLinkChannel` erases it from `linkGlobal->channels`
+    /// (`pvxs/ioc/pvalink_channel.cpp:95-99`); `true` then.
+    pub fn detach_link(
+        &self,
+        config: &PvaLinkConfig,
+        record: &RecordName,
+        field: &str,
+        link: LinkSerial,
+    ) -> bool {
         let mut channels = self.channel_links.write();
         let key = key_of(config);
+        if let Some(channel) = self.map.read().by_key.get(&key) {
+            channel.detach(link);
+        }
         let Some(links) = channels.get_mut(&key) else {
             return false;
         };
@@ -542,7 +552,7 @@ mod tests {
         reg.attach_link(&inp, &rec(b"REC:B"), "INPB");
         reg.attach_link(&inp, &rec(b"caf\xe9"), "INP");
         reg.attach_link(&early, &rec(b"REC:Z"), "INP");
-        assert!(!reg.detach_link(&inp, &rec(b"REC:B"), "INPB"));
+        assert!(!reg.detach_link(&inp, &rec(b"REC:B"), "INPB", LinkSerial::new()));
 
         let links = |reg: &PvaLinkRegistry| -> Vec<(RecordName, String, String)> {
             reg.channel_diagnostics()

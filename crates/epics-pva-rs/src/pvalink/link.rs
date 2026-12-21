@@ -1,6 +1,6 @@
 //! `PvaLink` — a single live PVA link bound to a remote PV.
 
-// RTEMS-EXEC-MODEL-ALLOW(20): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(22): checked - these run and pass in the exec-backend
 // suite.
 
 use std::borrow::Cow;
@@ -24,6 +24,7 @@ use epics_base_rs::runtime::background::{
     CallbackBody, CallbackCell, CallbackHandle, CallbackPriority,
 };
 use epics_base_rs::runtime::task::{self, TaskAbortHandle};
+use epics_base_rs::server::database::{LinkRef, LinkSerial};
 
 use super::config::{ProcMode, PvaLinkConfig};
 
@@ -41,6 +42,8 @@ pub enum PvaLinkError {
     Config(#[from] super::config::PvaLinkParseError),
     #[error("local-only link {0:?} has no matching local record")]
     NotLocal(String),
+    #[error("pvalink link to {0:?} was removed")]
+    Removed(String),
 }
 
 pub type PvaLinkResult<T> = Result<T, PvaLinkError>;
@@ -186,8 +189,7 @@ impl Connection {
         let was_up = self.connected.swap(false, Ordering::AcqRel);
         if was_up {
             self.disconnects.fetch_add(1, Ordering::Relaxed);
-            out.staged.clear();
-            out.queued.clear();
+            out.writes.clear();
             out.end_put(PutEnd::Cancelled);
         }
         was_up
@@ -199,7 +201,7 @@ impl Connection {
     /// in-progress put" (`:267`). It is sent connected or not, as pvxs execs
     /// its op here and the op waits for its own channel (`:266-279`).
     fn start(self: &Arc<Self>, out: &mut Outbox, force: bool) -> Option<Sending> {
-        if out.staged.is_empty() && !force {
+        if out.staged().next().is_none() && !force {
             return None;
         }
         // `if((reqProcess&2) || force) proc = "true"` over the links this put
@@ -207,16 +209,16 @@ impl Connection {
         let proc = if force {
             ProcMode::Pp
         } else {
-            combine_proc(out.staged.values().map(|s| s.proc))
+            combine_proc(out.staged().map(|w| w.put.proc))
         };
         // `record._options.block = !after_put.empty()` (`:223`): the replaced
         // put's waiters wait on this one.
-        let mut block = out.staged.values().any(|s| s.block);
+        let mut block = out.staged().any(|w| w.put.block);
         let op = Arc::new(ChannelPut::default());
         if let Some(replaced) = out.end_put(PutEnd::Replaced(op.clone())) {
             block |= replaced.block;
         }
-        out.queued.extend(out.staged.drain());
+        out.queue_staged();
         out.put = Some(Slot {
             op: op.clone(),
             block,
@@ -269,18 +271,100 @@ impl Connection {
 /// The channel's writes not yet sent, and its put.
 #[derive(Default)]
 pub(crate) struct Outbox {
-    /// Each field's latest write not yet taken by a put: pvxs's per-link
-    /// `put_scratch`, keyed by the link's `field`.
-    staged: HashMap<String, StagedPut>,
-    /// Writes a put took that no put has built yet: pvxs's `put_queue`,
-    /// drained by `linkBuildPut` (`pvxs/ioc/pvalink_channel.cpp:127-184`), so
-    /// a put replaced before its build hands them to the one replacing it.
-    queued: HashMap<String, StagedPut>,
+    /// Each link's writes, pvxs's per-link `put_scratch` and `put_queue`
+    /// (`pvxs/ioc/pvalink.h:231-233`).
+    writes: HashMap<LinkSerial, LinkWrites>,
+    /// Writes staged so far.
+    written: u64,
     /// The channel's one put, pvxs's `op_put`.
     put: Option<Slot>,
 }
 
+#[derive(Default)]
+struct LinkWrites {
+    /// The newest, which no put has taken: pvxs's `put_scratch`.
+    staged: Option<Write>,
+    /// The one a put took and none has built: pvxs's `put_queue`, drained
+    /// by `linkBuildPut` (`pvxs/ioc/pvalink_channel.cpp:127-184`), so a put
+    /// replaced before its build hands it to the one replacing it.
+    queued: Option<Write>,
+}
+
+/// The link a write is from: a database link, which writes nothing once
+/// the database removed it, as [`LinkRef::is_removed`] asks of an lset
+/// keeping state per link, or a caller's own.
+#[derive(Clone, Copy)]
+enum Writer<'a> {
+    Link(LinkRef<'a>),
+    Own(LinkSerial),
+}
+
+impl Writer<'_> {
+    fn serial(self) -> LinkSerial {
+        match self {
+            Writer::Link(link) => link.serial(),
+            Writer::Own(serial) => serial,
+        }
+    }
+
+    fn removed(self) -> bool {
+        matches!(self, Writer::Link(link) if link.is_removed())
+    }
+}
+
+/// A link's write to its `field`.
+struct Write {
+    field: String,
+    put: StagedPut,
+    /// Its place in write order: of two links' writes to one field, the
+    /// later one's value goes out. pvxs assigns them in `links` order
+    /// instead (`pvxs/ioc/pvalink_channel.cpp:133`).
+    order: u64,
+}
+
 impl Outbox {
+    /// `put_scratch = value` (`pvxs/ioc/pvalink_lset.cpp:653-656`).
+    fn stage(&mut self, link: LinkSerial, field: &str, put: StagedPut) {
+        self.written += 1;
+        self.writes.entry(link).or_default().staged = Some(Write {
+            field: field.to_owned(),
+            put,
+            order: self.written,
+        });
+    }
+
+    fn staged(&self) -> impl Iterator<Item = &Write> {
+        self.writes.values().filter_map(|w| w.staged.as_ref())
+    }
+
+    /// pvxs `put()` moving each link's `put_scratch` to its `put_queue`
+    /// (`pvxs/ioc/pvalink_channel.cpp:231-235`).
+    fn queue_staged(&mut self) {
+        for w in self.writes.values_mut() {
+            if let Some(staged) = w.staged.take() {
+                w.queued = Some(staged);
+            }
+        }
+    }
+
+    /// The queued writes, for a build, in write order.
+    fn take_queued(&mut self) -> Vec<(String, QueuedPut)> {
+        let mut queued: Vec<Write> = self
+            .writes
+            .values_mut()
+            .filter_map(|w| w.queued.take())
+            .collect();
+        self.writes.retain(|_, w| w.staged.is_some());
+        queued.sort_unstable_by_key(|w| w.order);
+        queued.into_iter().map(|w| (w.field, w.put.value)).collect()
+    }
+
+    /// `link` left the channel, pvxs's `~pvaLink` erasing it from `links`
+    /// (`pvxs/ioc/pvalink_link.cpp:27-35`): no build finds its writes.
+    fn detach(&mut self, link: LinkSerial) {
+        self.writes.remove(&link);
+    }
+
     /// Take the channel's put out of its slot with `end`: the one place a put
     /// ends, so it ends once.
     fn end_put(&mut self, end: PutEnd) -> Option<Slot> {
@@ -432,23 +516,23 @@ async fn put_once(
         .await?;
     let queued = {
         let mut out = sending.channel.outbox.lock();
-        out.holds(&sending.op)
-            .then(|| std::mem::take(&mut out.queued))
+        out.holds(&sending.op).then(|| out.take_queued())
     };
     // Ended before its build: `ended` resolves.
     let Some(queued) = queued else {
         return std::future::pending().await;
     };
     let intro = put.introspection().clone();
+    // In write order: a path assigned twice keeps the later value.
     let assignments: Vec<(String, PutLeaf)> = queued
         .into_iter()
-        .filter_map(|(field, sp)| {
+        .filter_map(|(field, value)| {
             let path = effective_typed_put_path(&intro, &field);
             // A link whose field the target lacks is left out, unreported,
             // and its siblings' writes still go, as `linkBuildPut` skips
             // it (`pvxs/ioc/pvalink_channel.cpp:145`).
             intro.bit_for_path(&path)?;
-            let leaf = match sp.value {
+            let leaf = match value {
                 QueuedPut::Field(f) => PutLeaf::Typed(f),
                 QueuedPut::Str(s) => PutLeaf::Str(s),
             };
@@ -942,63 +1026,65 @@ impl PvaLink {
         scalar_as_f64(&pv).ok_or_else(|| PvaLinkError::NotScalar(self.config.field.clone()))
     }
 
-    /// Write a string value to the linked PV (OUT direction only),
-    /// using THIS link's own `config` options. Convenience wrapper over
-    /// the shared-channel staging path for direct callers and tests;
+    /// Write a string value to the linked PV (OUT direction only) as
+    /// `link`, using THIS link's own `config` options. Convenience wrapper
+    /// over the shared-channel staging path for direct callers and tests;
     /// the record OUT-link dispatch uses [`Self::put_out_field`] to pass
     /// each sibling's per-call options onto the shared owner.
     ///
     /// delegates to [`Self::write_with_block`] with `block=false`.
-    pub async fn write(&self, value_str: &str) -> PvaLinkResult<()> {
-        self.write_with_block(value_str, false).await
+    pub async fn write(&self, link: LinkSerial, value_str: &str) -> PvaLinkResult<()> {
+        self.write_with_block(link, value_str, false).await
     }
 
     /// Like [`Self::write`] but passes `block` through to the PUT pvRequest
     /// (`record._options.block`). Mirrors `pvaPutValueX(wait)` →
     /// `block = !after_put.empty()` (`pvxs/ioc/pvalink_lset.cpp:650-651`,
     /// `pvxs/ioc/pvalink_channel.cpp:222-223`).
-    pub async fn write_with_block(&self, value_str: &str, block: bool) -> PvaLinkResult<()> {
+    pub async fn write_with_block(
+        &self,
+        link: LinkSerial,
+        value_str: &str,
+        block: bool,
+    ) -> PvaLinkResult<()> {
         self.stage_and_flush(
-            &self.config.field,
-            self.config.proc,
-            self.config.defer,
-            self.config.retry,
+            Writer::Own(link),
+            &self.config,
             block,
             QueuedPut::Str(value_str.to_string()),
         )
         .await
     }
 
-    /// Write a typed `PvField` directly (no string round-trip), using
-    /// THIS link's own `config` options. For large arrays this avoids
+    /// Write a typed `PvField` directly (no string round-trip) as `link`,
+    /// using THIS link's own `config` options. For large arrays this avoids
     /// the O(N) `Display` allocation + O(N) pvput parse-back that a
     /// string write triggers.
     ///
     /// delegates to [`Self::write_pv_field_with_block`] with
     /// `block=false`.
-    pub async fn write_pv_field(&self, value: &PvField) -> PvaLinkResult<()> {
-        self.write_pv_field_with_block(value, false).await
+    pub async fn write_pv_field(&self, link: LinkSerial, value: &PvField) -> PvaLinkResult<()> {
+        self.write_pv_field_with_block(link, value, false).await
     }
 
     /// Like [`Self::write_pv_field`] but passes `block` through.
     pub async fn write_pv_field_with_block(
         &self,
+        link: LinkSerial,
         value: &PvField,
         block: bool,
     ) -> PvaLinkResult<()> {
         self.stage_and_flush(
-            &self.config.field,
-            self.config.proc,
-            self.config.defer,
-            self.config.retry,
+            Writer::Own(link),
+            &self.config,
             block,
             QueuedPut::Field(value.clone()),
         )
         .await
     }
 
-    /// Stage + flush a string OUT write onto this shared channel owner
-    /// using the PER-CALL link config's options.
+    /// Stage + flush a string OUT write of `link` onto this shared channel
+    /// owner using the PER-CALL link config's options.
     ///
     /// The record OUT-link dispatch resolves each sibling link's own
     /// `field` / `proc` / `defer` / `retry` and routes it here, so
@@ -1006,7 +1092,8 @@ impl PvaLink {
     /// the shared `self.config` is only the first opener's
     /// representative config and never drives a sibling's PUT behavior
     /// (pvxs keeps the per-link options on the child `pvaLink`,
-    /// `pvxs/ioc/pvalink.h:65`).
+    /// `pvxs/ioc/pvalink.h:65`). The write supersedes `link`'s last one
+    /// and no other link's; a link the database removed writes nothing.
     ///
     /// `block` requests a completion-aware PUT (`record._options.block`)
     /// — set for a `dbPutLinkAsync` write such as `Async Soft Channel`
@@ -1014,15 +1101,14 @@ impl PvaLink {
     /// included, passes `false` (`pvaPutValue`).
     pub async fn put_out_str(
         &self,
+        link: LinkRef<'_>,
         link_cfg: &PvaLinkConfig,
         value_str: &str,
         block: bool,
     ) -> PvaLinkResult<()> {
         self.stage_and_flush(
-            &link_cfg.field,
-            link_cfg.proc,
-            link_cfg.defer,
-            link_cfg.retry,
+            Writer::Link(link),
+            link_cfg,
             block,
             QueuedPut::Str(value_str.to_string()),
         )
@@ -1035,39 +1121,45 @@ impl PvaLink {
     /// [`Self::put_out_str`].
     pub async fn put_out_field(
         &self,
+        link: LinkRef<'_>,
         link_cfg: &PvaLinkConfig,
         value: &PvField,
         block: bool,
     ) -> PvaLinkResult<()> {
         self.stage_and_flush(
-            &link_cfg.field,
-            link_cfg.proc,
-            link_cfg.defer,
-            link_cfg.retry,
+            Writer::Link(link),
+            link_cfg,
             block,
             QueuedPut::Field(value.clone()),
         )
         .await
     }
 
-    /// Core OUT-write path: stage `value` under `field` on the shared
-    /// channel, then — unless `defer` — put every staged write in one
-    /// upstream PUT. Mirrors pvxs `pvaPutValue`
+    /// Core OUT-write path: stage `value` as `link`'s write to its `field`
+    /// on the shared channel, then — unless `defer` — put every staged
+    /// write in one upstream PUT. Mirrors pvxs `pvaPutValue`
     /// (`pvxs/ioc/pvalink_lset.cpp:645-653`): `put_scratch = value; if(!defer)
     /// lchan->put()`.
     async fn stage_and_flush(
         &self,
-        field: &str,
-        proc: ProcMode,
-        defer: bool,
-        retry: bool,
+        link: Writer<'_>,
+        link_cfg: &PvaLinkConfig,
         block: bool,
         value: QueuedPut,
     ) -> PvaLinkResult<()> {
-        let staged = StagedPut { value, proc, block };
-        self.put(Some((field, staged)), retry, defer, false)
-            .await
-            .map(|_| ())
+        let staged = StagedPut {
+            value,
+            proc: link_cfg.proc,
+            block,
+        };
+        self.put(
+            Some((link, &link_cfg.field, staged)),
+            link_cfg.retry,
+            link_cfg.defer,
+            false,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// The channel put every OUT write and forward link takes, as pvxs
@@ -1088,20 +1180,25 @@ impl PvaLink {
     /// return without waiting (`:661,691`).
     async fn put(
         &self,
-        write: Option<(&str, StagedPut)>,
+        write: Option<(Writer<'_>, &str, StagedPut)>,
         retry: bool,
         defer: bool,
         force: bool,
     ) -> PvaLinkResult<usize> {
-        let waits = write.as_ref().is_some_and(|(_, staged)| staged.block);
+        let waits = write.as_ref().is_some_and(|(_, _, staged)| staged.block);
         let sending = {
             let mut out = self.channel.outbox.lock();
             if !retry && !self.channel.is_up() {
                 return Err(PvaLinkError::Disconnected(self.config.pv_name.clone()));
             }
-            if let Some((field, staged)) = write {
-                // Most-recent-wins: one `put_scratch` per link.
-                out.staged.insert(field.to_string(), staged);
+            if let Some((link, field, staged)) = write {
+                // Under the lock `Outbox::detach` takes: a write in flight
+                // across its link's removal is staged before the removal
+                // drops it, or not at all.
+                if link.removed() {
+                    return Err(PvaLinkError::Removed(self.config.pv_name.clone()));
+                }
+                out.stage(link.serial(), field, staged);
             }
             if defer {
                 return Ok(0);
@@ -1128,10 +1225,16 @@ impl PvaLink {
         }
     }
 
-    /// Number of distinct fields currently staged on this channel — the
-    /// shared `put_scratch` size (0 when nothing is queued).
+    /// Number of links whose write is staged on this channel: the
+    /// `put_scratch`es no put has taken.
     pub fn staged_count(&self) -> usize {
-        self.channel.outbox.lock().staged.len()
+        self.channel.outbox.lock().staged().count()
+    }
+
+    /// `link` left this channel ([`super::PvaLinkRegistry::detach_link`]):
+    /// its write goes nowhere.
+    pub(crate) fn detach(&self, link: LinkSerial) {
+        self.channel.outbox.lock().detach(link);
     }
 
     /// Fire this link's forward link (FLNK): trigger the remote target to
@@ -3388,15 +3491,31 @@ mod tests {
         link
     }
 
-    /// Read the single staged value (tests stage exactly one field).
+    /// The link a test's writes with its channel's own config are.
+    fn own() -> LinkSerial {
+        own_link().serial()
+    }
+
+    /// The link of a test's own-config writes, as a database link.
+    fn own_link() -> LinkRef<'static> {
+        static OWN: std::sync::LazyLock<epics_base_rs::server::record::OpenLatch> =
+            std::sync::LazyLock::new(Default::default);
+        LinkRef::new(b"", &OWN)
+    }
+
+    /// A database link of its own.
+    fn new_link() -> LinkRef<'static> {
+        LinkRef::new(b"", Box::leak(Box::default()))
+    }
+
+    /// Read the single staged value (tests stage exactly one link's).
     fn sole_staged(link: &PvaLink) -> Option<QueuedPut> {
         link.channel
             .outbox
             .lock()
-            .staged
-            .values()
+            .staged()
             .next()
-            .map(|s| s.value.clone())
+            .map(|w| w.put.value.clone())
     }
 
     #[tokio::test]
@@ -3407,12 +3526,12 @@ mod tests {
         let link = connected_out(true, false);
         assert_eq!(link.staged_count(), 0);
         // defer=true: write stages, returns Ok without a server.
-        link.write("42").await.expect("deferred write is Ok");
+        link.write(own(), "42").await.expect("deferred write is Ok");
         assert_eq!(link.staged_count(), 1);
-        // A second deferred write to the SAME field supersedes the first
-        // — one staged value per field (most-recent-PUT wins), not a
+        // A second deferred write of the SAME link supersedes the first
+        // — one staged value per link (most-recent-PUT wins), not a
         // FIFO log of stale intermediate writes.
-        link.write_pv_field(&PvField::Scalar(ScalarValue::Double(1.0)))
+        link.write_pv_field(own(), &PvField::Scalar(ScalarValue::Double(1.0)))
             .await
             .expect("deferred typed write is Ok");
         assert_eq!(link.staged_count(), 1);
@@ -3432,7 +3551,7 @@ mod tests {
     #[tokio::test]
     async fn minor_deferred_string_put_keeps_string_form() {
         let str_link = connected_out(true, false);
-        str_link.write("42").await.unwrap();
+        str_link.write(own(), "42").await.unwrap();
         match sole_staged(&str_link) {
             Some(QueuedPut::Str(s)) => assert_eq!(s, "42"),
             other => panic!("string write must stage QueuedPut::Str, got {other:?}"),
@@ -3440,7 +3559,7 @@ mod tests {
 
         let field_link = connected_out(true, false);
         field_link
-            .write_pv_field(&PvField::Scalar(ScalarValue::Double(1.0)))
+            .write_pv_field(own(), &PvField::Scalar(ScalarValue::Double(1.0)))
             .await
             .unwrap();
         match sole_staged(&field_link) {
@@ -3455,7 +3574,7 @@ mod tests {
         // gate (`pvxs/ioc/pvalink_lset.cpp:609` `!retry && !valid()`) drops
         // the write before staging: surface the error, stage nothing.
         let link = PvaLink::for_test(out_cfg(false, false), None);
-        let r = link.write("7").await;
+        let r = link.write(own(), "7").await;
         assert!(
             matches!(r, Err(PvaLinkError::Disconnected(_))),
             "non-retry write must surface a disconnect error, got {r:?}"
@@ -3477,7 +3596,7 @@ mod tests {
         // defer=true, retry=false, disconnected (no client).
         let link = PvaLink::for_test(out_cfg(true, false), None);
         assert!(!link.is_connected(), "no client ⟹ disconnected");
-        let r = link.write("9").await;
+        let r = link.write(own(), "9").await;
         assert!(
             matches!(r, Err(PvaLinkError::Disconnected(_))),
             "deferred non-retry write to a disconnected channel must error \
@@ -3503,20 +3622,21 @@ mod tests {
             let (link, channel) = PvaLink::for_test_with_monitor_flag(out_cfg(true, retry), None);
             channel.up();
             let link = Arc::new(link);
-            link.write("1").await.unwrap();
+            link.write(own(), "1").await.unwrap();
             let put = tokio::spawn({
                 let link = link.clone();
-                async move { link.put_out_str(&out_cfg(false, retry), "2", true).await }
+                async move {
+                    link.put_out_str(new_link(), &out_cfg(false, retry), "2", true)
+                        .await
+                }
             });
             // Past the test client's 1 s timeout.
             tokio::time::sleep(Duration::from_millis(1200)).await;
             assert!(link.put_in_flight(), "retry={retry}: no deadline");
             assert_eq!(link.staged_count(), 0, "retry={retry}");
-            assert_eq!(
-                queued(&link),
-                ["2"],
-                "retry={retry}: coalesced to the newest"
-            );
+            let mut writes = queued(&link);
+            writes.sort();
+            assert_eq!(writes, ["1", "2"], "retry={retry}: each link's write");
             assert!(channel.down());
             assert!(!link.put_in_flight(), "retry={retry}");
             assert!(queued(&link).is_empty(), "retry={retry}");
@@ -3528,13 +3648,72 @@ mod tests {
         }
     }
 
+    /// A link's newer write leaves the one a put took to that put's build,
+    /// as pvxs keeps `put_queue` apart from `put_scratch`
+    /// (`pvxs/ioc/pvalink_channel.cpp:231-235`). No server answers `X`.
+    #[tokio::test]
+    async fn a_newer_write_leaves_a_queued_one_to_its_put() {
+        let (link, channel) = PvaLink::for_test_with_monitor_flag(out_cfg(true, false), None);
+        channel.up();
+        link.write(own(), "1").await.unwrap();
+        let trigger = PvaLinkConfig {
+            field: "b".into(),
+            ..out_cfg(false, false)
+        };
+        link.put_out_str(new_link(), &trigger, "9", false)
+            .await
+            .unwrap();
+        link.write(own(), "2").await.unwrap();
+        let mut writes = queued(&link);
+        writes.sort();
+        assert_eq!(writes, ["1", "9"]);
+        assert!(matches!(sole_staged(&link), Some(QueuedPut::Str(s)) if s == "2"));
+    }
+
+    /// A write of a link the database removed stages nothing and starts no
+    /// put.
+    #[tokio::test]
+    async fn a_removed_links_write_stages_nothing() {
+        let db = epics_base_rs::server::database::PvDatabase::new();
+        db.add_record(
+            "R",
+            Box::new(epics_base_rs::server::records::ao::AoRecord::new(0.0)),
+        )
+        .await
+        .unwrap();
+        db.put_pv_static("R.OUT", "UP:PV CA").await.unwrap();
+        let (_, old) = db
+            .record_held_links("R")
+            .into_iter()
+            .find(|(f, _)| f == "OUT")
+            .expect("a held link");
+        db.put_pv_no_process("R.OUT", epics_base_rs::types::EpicsValue::String("".into()))
+            .await
+            .unwrap();
+        let ext = old.external().unwrap();
+        assert!(ext.open.is_removed());
+        let (link, channel) = PvaLink::for_test_with_monitor_flag(out_cfg(false, true), None);
+        channel.up();
+        let r = link
+            .put_out_str(
+                LinkRef::new(b"UP:PV", ext.open),
+                &out_cfg(false, true),
+                "1",
+                false,
+            )
+            .await;
+        assert!(matches!(r, Err(PvaLinkError::Removed(_))), "{r:?}");
+        assert!(!link.put_in_flight());
+        assert_eq!(link.staged_count(), 0);
+    }
+
     /// The disconnect drops staged writes too (`pvaLink::onDisconnect`,
     /// `pvxs/ioc/pvalink_link.cpp:75-81`); a channel never up has no
     /// disconnect and keeps them.
     #[tokio::test]
     async fn a_disconnect_drops_staged_writes() {
         let (link, channel) = PvaLink::for_test_with_monitor_flag(out_cfg(true, true), None);
-        link.write("1").await.unwrap();
+        link.write(own(), "1").await.unwrap();
         assert!(!channel.down(), "never up: no disconnect");
         assert_eq!(link.staged_count(), 1);
         channel.up();
@@ -3545,7 +3724,7 @@ mod tests {
     }
 
     /// A put before the channel's put built replaces it and carries its
-    /// writes, the newest per field, as `linkBuildPut` sends every queued
+    /// writes, the newest per link, as `linkBuildPut` sends every queued
     /// value (`pvxs/ioc/pvalink_channel.cpp:133-147`). No server answers
     /// `X`, so nothing builds.
     #[tokio::test]
@@ -3555,15 +3734,16 @@ mod tests {
             field: "b".into(),
             ..out_cfg(false, true)
         };
-        link.write("1").await.unwrap();
-        link.put_out_str(&other, "9", false).await.unwrap();
-        link.write("2").await.unwrap();
+        link.write(own(), "1").await.unwrap();
+        link.put_out_str(new_link(), &other, "9", false)
+            .await
+            .unwrap();
+        link.write(own(), "2").await.unwrap();
         assert!(link.put_in_flight());
         assert_eq!(link.staged_count(), 0);
-        let out = link.channel.outbox.lock();
-        assert_eq!(out.queued.len(), 2);
-        assert!(matches!(&out.queued[""].value, QueuedPut::Str(s) if s == "2"));
-        assert!(matches!(&out.queued["b"].value, QueuedPut::Str(s) if s == "9"));
+        let mut writes = queued(&link);
+        writes.sort();
+        assert_eq!(writes, ["2", "9"]);
     }
 
     /// A put ended by an error the client met before it reached a server, a
@@ -3711,7 +3891,7 @@ mod tests {
         let link = Arc::new(down_link(cfg.clone(), client));
         let waiter = tokio::spawn({
             let link = link.clone();
-            async move { link.put_out_str(&cfg, "1", true).await }
+            async move { link.put_out_str(own_link(), &cfg, "1", true).await }
         });
         wait_for_puts(&seen, 1).await;
         assert!(!waiter.is_finished(), "the server has not answered");
@@ -3728,9 +3908,10 @@ mod tests {
     /// The values of the writes the channel's put took and has not built.
     fn queued(link: &PvaLink) -> Vec<String> {
         let out = link.channel.outbox.lock();
-        out.queued
+        out.writes
             .values()
-            .map(|sp| match &sp.value {
+            .filter_map(|w| w.queued.as_ref())
+            .map(|w| match &w.put.value {
                 QueuedPut::Str(s) => s.clone(),
                 QueuedPut::Field(f) => format!("{f:?}"),
             })
@@ -4425,7 +4606,7 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                link.write_with_block("hello", true)
+                link.write_with_block(own(), "hello", true)
                     .await
                     .expect("deferred write_with_block must enqueue");
             });
@@ -4574,11 +4755,14 @@ mod tests {
         let link = PvaLink::for_test_with_client(cfg, client);
 
         // Typed OUT write of a Long array to the `aux` sub-field.
-        link.write_pv_field(&PvField::ScalarArray(vec![
-            ScalarValue::Long(100),
-            ScalarValue::Long(200),
-            ScalarValue::Long(300),
-        ]))
+        link.write_pv_field(
+            own(),
+            &PvField::ScalarArray(vec![
+                ScalarValue::Long(100),
+                ScalarValue::Long(200),
+                ScalarValue::Long(300),
+            ]),
+        )
         .await
         .expect("typed field-targeted write must succeed");
 
@@ -4710,7 +4894,7 @@ mod tests {
             defer: true,
             ..PvaLinkConfig::defaults_for("COAL:PV", LinkDirection::Out)
         };
-        link.put_out_str(&cfg_value, "10", false)
+        link.put_out_str(new_link(), &cfg_value, "10", false)
             .await
             .expect("deferred stage is Ok");
         assert_eq!(link.staged_count(), 1, "deferred write staged, not sent");
@@ -4728,7 +4912,7 @@ mod tests {
             proc: ProcMode::Pp,
             ..PvaLinkConfig::defaults_for("COAL:PV", LinkDirection::Out)
         };
-        link.put_out_str(&cfg_setpoint, "20", false)
+        link.put_out_str(new_link(), &cfg_setpoint, "20", false)
             .await
             .expect("trigger write flushes the channel");
         assert_eq!(
@@ -4788,8 +4972,10 @@ mod tests {
             defer: true,
             ..PvaLinkConfig::defaults_for("DEFER:PV", LinkDirection::Out)
         };
-        link.put_out_str(&defer_value, "11", false).await.unwrap();
-        link.put_out_str(&defer_setpoint, "22", false)
+        link.put_out_str(new_link(), &defer_value, "11", false)
+            .await
+            .unwrap();
+        link.put_out_str(new_link(), &defer_setpoint, "22", false)
             .await
             .unwrap();
         assert_eq!(
@@ -4869,10 +5055,12 @@ mod tests {
 
         let first = tokio::spawn({
             let link = link.clone();
-            async move { link.put_out_str(&out, "1", false).await }
+            async move { link.put_out_str(own_link(), &out, "1", false).await }
         });
         wait_for(1).await;
-        link.put_out_str(&deferred, "2", false).await.unwrap();
+        link.put_out_str(new_link(), &deferred, "2", false)
+            .await
+            .unwrap();
         assert_eq!(link.staged_count(), 1, "the deferred write is staged");
         open_gate.send(()).unwrap();
         first.await.unwrap().unwrap();
@@ -4983,12 +5171,14 @@ mod tests {
         let link = Arc::new(PvaLink::for_test_with_client(out.clone(), client));
         let first = tokio::spawn({
             let link = link.clone();
-            async move { link.put_out_str(&out, "1", true).await }
+            async move { link.put_out_str(own_link(), &out, "1", true).await }
         });
         while seen.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        link.put_out_str(&deferred, "2", false).await.unwrap();
+        link.put_out_str(new_link(), &deferred, "2", false)
+            .await
+            .unwrap();
         open_gate.send(()).unwrap();
         assert!(first.await.unwrap().is_err(), "the server refuses put 1");
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -5024,7 +5214,7 @@ mod tests {
         let link = Arc::new(PvaLink::for_test_with_client(out.clone(), client));
         let first = tokio::spawn({
             let link = link.clone();
-            async move { link.put_out_str(&out, "1", true).await }
+            async move { link.put_out_str(own_link(), &out, "1", true).await }
         });
         wait_for_puts(&seen, 1).await;
         assert!(link.channel.down());
@@ -5033,7 +5223,9 @@ mod tests {
             .await
             .expect("the put ends at the disconnect");
         assert!(first.unwrap().is_err(), "the non-retry write alarms");
-        link.put_out_str(&deferred_retry, "2", false).await.unwrap();
+        link.put_out_str(new_link(), &deferred_retry, "2", false)
+            .await
+            .unwrap();
         open_gate.send(()).unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(*seen.lock().unwrap(), [1.0]);
@@ -5058,7 +5250,7 @@ mod tests {
         let link = Arc::new(PvaLink::for_test_with_client(out.clone(), client));
         let first = tokio::spawn({
             let link = link.clone();
-            async move { link.put_out_str(&out, "1", true).await }
+            async move { link.put_out_str(own_link(), &out, "1", true).await }
         });
         wait_for_puts(&seen, 1).await;
         tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -5081,7 +5273,7 @@ mod tests {
         let link = Arc::new(PvaLink::for_test_with_client(out.clone(), client));
         let put = |value: &'static str| {
             let (link, out) = (link.clone(), out.clone());
-            tokio::spawn(async move { link.put_out_str(&out, value, true).await })
+            tokio::spawn(async move { link.put_out_str(own_link(), &out, value, true).await })
         };
         let first = put("1");
         wait_for_puts(&seen, 1).await;
@@ -5118,12 +5310,12 @@ mod tests {
         let link = Arc::new(PvaLink::for_test_with_client(out.clone(), client));
         let waiter = tokio::spawn({
             let (link, out) = (link.clone(), out.clone());
-            async move { link.put_out_str(&out, "1", true).await }
+            async move { link.put_out_str(own_link(), &out, "1", true).await }
         });
         wait_for_puts(&seen, 1).await;
         tokio::time::timeout(
             Duration::from_millis(500),
-            link.put_out_str(&out, "2", false),
+            link.put_out_str(own_link(), &out, "2", false),
         )
         .await
         .expect("a write with no waiter does not wait for the put")
@@ -5155,7 +5347,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_the_link_ends_its_put() {
         let (link, channel) = PvaLink::for_test_with_monitor_flag(out_cfg(false, true), None);
-        link.write("7").await.unwrap();
+        link.write(own(), "7").await.unwrap();
         assert!(link.put_in_flight());
         drop(link);
         assert!(channel.outbox.lock().put.is_none());
@@ -5183,7 +5375,9 @@ mod tests {
         };
         let link = PvaLink::open(cfg, client).await.expect("open");
 
-        link.write("42").await.expect("a retry put is not refused");
+        link.write(own(), "42")
+            .await
+            .expect("a retry put is not refused");
         assert!(link.put_in_flight());
 
         let pv = SharedPV::build_mailbox();
@@ -5337,7 +5531,7 @@ mod tests {
             cfg.field = "a".into();
             cfg.proc = ProcMode::Pp;
             let link = PvaLink::for_test_with_client(cfg, client.clone());
-            link.write("7").await.expect("member write");
+            link.write(own(), "7").await.expect("member write");
             link.put_landed().await;
             let value = |v: PvField| match v {
                 PvField::Structure(s) => match s.get_field("value") {
@@ -5396,18 +5590,18 @@ mod tests {
             let mut cfg = PvaLinkConfig::defaults_for("ENUM:MB", LinkDirection::Out);
             cfg.proc = ProcMode::Pp;
             let link = PvaLink::for_test_with_client(cfg.clone(), client.clone());
-            link.write_pv_field(&PvField::Scalar(ScalarValue::Int(2)))
+            link.write_pv_field(own(), &PvField::Scalar(ScalarValue::Int(2)))
                 .await
                 .expect("typed write");
             link.put_landed().await;
             assert_eq!(index().await, Some(PvField::Scalar(ScalarValue::Int(2))));
             let link = PvaLink::for_test_with_client(cfg.clone(), client.clone());
-            link.write("1").await.expect("text write");
+            link.write(own(), "1").await.expect("text write");
             link.put_landed().await;
             assert_eq!(index().await, Some(PvField::Scalar(ScalarValue::Int(1))));
             // An ao source stages a double; the index takes it converted.
             let link = PvaLink::for_test_with_client(cfg, client.clone());
-            link.write_pv_field(&PvField::Scalar(ScalarValue::Double(2.0)))
+            link.write_pv_field(own(), &PvField::Scalar(ScalarValue::Double(2.0)))
                 .await
                 .expect("double write");
             link.put_landed().await;

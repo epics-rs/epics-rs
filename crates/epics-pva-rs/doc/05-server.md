@@ -157,10 +157,14 @@ Per-monitor-subscriber spawn structure:
 ```
 
 `PvaServerConfig::monitor_queue_depth` (default 4) is the squash
-threshold. Each op's deepest queue and squash count (pvxs `maxQueue`,
-`nSquash`) are in its channel's `ChannelReport::monitors`; nothing is
-logged. Each connection's writer task runs on the server's `PVASTX`
-executor (pvxs `PVXTCP`), apart from the `PVASTASK` monitor tasks.
+threshold of a client that names no `queueSize`. The monitors of one
+connection also share a byte bound, 256 MiB (4 MiB on embedded targets):
+past it a post squashes into its monitor's tail as at `queueSize`, and the
+update a monitor sends next is never refused, however large. Each op's
+deepest queue and squash count (pvxs `maxQueue`, `nSquash`) are in its
+channel's `ChannelReport::monitors`; nothing is logged. Each connection's
+writer task runs on the server's `PVASTX` executor (pvxs `PVXTCP`), apart
+from the `PVASTASK` monitor tasks.
 
 ## Auth + connection validation
 

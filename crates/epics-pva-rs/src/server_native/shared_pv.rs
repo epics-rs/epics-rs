@@ -33,6 +33,7 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc::error::TryRecvError;
 
 use super::source::{Marks, MonitorStream, MonitorUpdate, ReadMarks, SourceRead};
+use super::update_queue::{Posted, QueueBudget, UpdateQueue, held_bytes};
 use crate::proto::BitSet;
 use crate::pvdata::{FieldDesc, PvField, RpcReply, Value};
 use crate::server_native::source::{ChannelControl, OpError};
@@ -141,7 +142,7 @@ pub type OnStartFn = Arc<dyn Fn(&SharedPV, bool) + Send + Sync>;
 // ── Per-subscriber bounded queue with squash-to-tail semantics ──────────────
 
 struct MonitorQueueInner<T> {
-    items: VecDeque<T>,
+    items: UpdateQueue<T>,
     limit: usize,
     /// True once the producer side (SharedPV) signals no more data. Never set
     /// after `sealed`.
@@ -167,18 +168,18 @@ enum Seat<T> {
 }
 
 impl<T: SquashTail> MonitorQueueInner<T> {
-    /// [`post_to_queue`] on this ring, past a seat the reader holds.
+    /// [`UpdateQueue::post`] on this ring, past a seat the reader holds.
     fn post(&mut self, value: T, maybe: bool) -> Posted {
         let limit = self.limit;
         match &mut self.seat {
-            Seat::Free => post_to_queue(&mut self.items, limit, value, maybe),
+            Seat::Free => self.items.post(limit, value, maybe),
             Seat::Held { .. }
                 if limit > 1
                     || value.is_terminal()
                     || value.is_rights_change()
                     || !self.items.is_empty() =>
             {
-                post_to_queue(&mut self.items, limit - 1, value, maybe)
+                self.items.post(limit - 1, value, maybe)
             }
             Seat::Held { .. } if maybe => Posted::Dropped,
             Seat::Held { fold: Some(tail) } => {
@@ -303,12 +304,23 @@ pub trait SquashTail {
     fn is_rights_change(&self) -> bool {
         false
     }
+
+    /// The bytes this element holds while it is queued, counted against the
+    /// one bound over all the monitors of a connection. An element that owns
+    /// heap data has to add it.
+    fn queued_bytes(&self) -> usize {
+        size_of_val(self)
+    }
 }
 
 impl SquashTail for PvField {
     /// A `SharedPV` stores whole values, so the newest one is the state.
     fn squash(&mut self, newer: Self) {
         *self = newer;
+    }
+
+    fn queued_bytes(&self) -> usize {
+        held_bytes(self)
     }
 }
 
@@ -369,13 +381,23 @@ impl<T: SquashTail> MonitorRing<T> {
         inner.admission = Some(admission);
     }
 
+    /// Count what this ring holds, now and from now on, against the
+    /// connection's `budget`.
+    pub(crate) fn charge_to(&self, budget: &Arc<QueueBudget>) {
+        let mut inner = self.shared.inner.lock();
+        let held = inner.items.take();
+        inner.items = UpdateQueue::new(Some(Arc::clone(budget)));
+        self.requeue(&mut inner, held);
+    }
+
     /// Make `seed` the op's first post, ahead of what was posted since the
     /// ring was handed out. pvxs posts the connect-time value into the op's
     /// queue like any update (`servermon.cpp:273`), so it takes one of the
     /// `queueSize` slots, and what follows it queues and squashes behind it.
     pub(crate) fn put_first(&self, seed: T) {
         let mut inner = self.shared.inner.lock();
-        let behind = std::mem::replace(&mut inner.items, VecDeque::from([seed]));
+        let behind = inner.items.take();
+        inner.post(seed, false);
         self.requeue(&mut inner, behind);
         drop(inner);
         self.shared.reader.wake();
@@ -387,7 +409,7 @@ impl<T: SquashTail> MonitorRing<T> {
     pub(crate) fn hold_first(&self) {
         let mut inner = self.shared.inner.lock();
         inner.seat = Seat::Held { fold: None };
-        let behind = std::mem::take(&mut inner.items);
+        let behind = inner.items.take();
         self.requeue(&mut inner, behind);
     }
 
@@ -401,7 +423,7 @@ impl<T: SquashTail> MonitorRing<T> {
     }
 
     /// Post `behind` again, after the seed, as if posted after it.
-    fn requeue(&self, inner: &mut MonitorQueueInner<T>, behind: VecDeque<T>) {
+    fn requeue(&self, inner: &mut MonitorQueueInner<T>, behind: impl Iterator<Item = T>) {
         for value in behind {
             let posted = inner.post(value, false);
             if let Some(stat) = self.shared.stat.get() {
@@ -415,13 +437,7 @@ fn make_monitor_queue<T>(limit: usize) -> (MonitorOutbox<T>, MonitorRing<T>) {
     let limit = limit.max(1);
     let shared = Arc::new(MonitorQueueShared {
         inner: Mutex::new(MonitorQueueInner {
-            // Grow lazily. `limit` is the client-supplied queueSize (unbounded
-            // u32) and must never be pre-allocated — a single MONITOR INIT with
-            // an enormous queueSize would otherwise force a multi-GB reservation
-            // and abort the process. `post` bounds live length to `limit` via
-            // tail-squash, so lazy growth preserves the same semantics; pvxs
-            // likewise never pre-sizes its monitor deque.
-            items: VecDeque::new(),
+            items: UpdateQueue::new(None),
             limit,
             producer_done: false,
             sealed: false,
@@ -445,77 +461,15 @@ fn make_monitor_queue<T>(limit: usize) -> (MonitorOutbox<T>, MonitorRing<T>) {
     )
 }
 
-/// What [`post_to_queue`] did with a value.
-pub(crate) enum Posted {
-    /// Appended; the queue now holds this many.
-    Queued(usize),
-    /// Folded into the tail.
-    Squashed,
-    /// Dropped: full, and the post was a `maybe`.
-    Dropped,
-}
-
-impl Posted {
-    /// Count this post in the op's report (pvxs `maxQueue`/`nSquash`).
-    pub(crate) fn count_into(&self, stat: &super::peers::MonitorStat) {
-        match *self {
-            Self::Queued(len) => stat.queued(len),
-            Self::Squashed => stat.squashed(),
-            Self::Dropped => {}
-        }
-    }
-}
-
-/// pvxs `doPost`'s queue step (`servermon.cpp:273-287`), applied by every
-/// monitor queue: a source's ring, and the server's own queue for a stream
-/// that has none. A terminal is always appended; anything else is appended
-/// below `limit` and, at it, folded into the tail ([`SquashTail`],
-/// `queue.back().assign(val)`) or, for a `maybe` post, dropped.
-///
-/// A rights change is appended unless one is still queued: the server
-/// re-checks under the policy in force when it takes the first, so a second
-/// adds nothing. Nothing folds into a rights change, which would move a value
-/// across it; a value at `limit` behind one is appended, so a rights change
-/// holds at most itself and one value past `limit`.
-pub(crate) fn post_to_queue<T: SquashTail>(
-    items: &mut VecDeque<T>,
-    limit: usize,
-    value: T,
-    maybe: bool,
-) -> Posted {
-    if value.is_rights_change() {
-        if items.iter().any(T::is_rights_change) {
-            return Posted::Dropped;
-        }
-        items.push_back(value);
-        return Posted::Queued(items.len());
-    }
-    if items.len() < limit.max(1)
-        || value.is_terminal()
-        || items.back().is_some_and(T::is_rights_change)
-    {
-        items.push_back(value);
-        return Posted::Queued(items.len());
-    }
-    if maybe {
-        return Posted::Dropped;
-    }
-    items
-        .back_mut()
-        .expect("a queue at its limit of at least one has a tail")
-        .squash(value);
-    Posted::Squashed
-}
-
 impl<T: SquashTail> MonitorOutbox<T> {
     /// Post a value. `maybe=false`: full queue → squash tail (pvxs servermon.cpp:283-286,
     /// the element's [`SquashTail`] rule). `maybe=true`: full queue → drop silently.
     /// Returns `false` when the receiver has been dropped (caller should remove this outbox).
     pub fn post(&self, value: T, maybe: bool) -> bool {
-        if self.shared.receiver_dropped.load(Ordering::Relaxed) {
+        let mut inner = self.shared.inner.lock();
+        if self.is_closed() {
             return false;
         }
-        let mut inner = self.shared.inner.lock();
         if inner.producer_done || inner.sealed {
             // Producer already closed; keep outbox alive so Drop delivers the signal.
             return true;
@@ -531,7 +485,7 @@ impl<T: SquashTail> MonitorOutbox<T> {
         }
         drop(inner);
         self.shared.reader.wake();
-        !self.shared.receiver_dropped.load(Ordering::Relaxed)
+        !self.is_closed()
     }
 }
 
@@ -576,8 +530,14 @@ impl<T> Drop for MonitorOutbox<T> {
 }
 
 impl<T> Drop for MonitorRing<T> {
+    /// Closed under the ring's lock, so no post queues, or charges the
+    /// connection, behind what is dropped here.
     fn drop(&mut self) {
+        let mut inner = self.shared.inner.lock();
         self.shared.receiver_dropped.store(true, Ordering::Relaxed);
+        let queued = inner.items.take();
+        drop(inner);
+        drop(queued);
     }
 }
 
@@ -2325,9 +2285,7 @@ mod tests {
 
     /// A client-supplied `queueSize` must never be eagerly pre-allocated: an INIT
     /// with a hostile queueSize would otherwise force a multi-GB reservation and
-    /// abort the process. `make_monitor_queue` grows lazily and `post` bounds live
-    /// length to `limit`, so the huge limit is honored logically without the
-    /// allocation.
+    /// abort the process. The queue allocates as it fills.
     #[test]
     fn make_monitor_queue_does_not_preallocate_client_limit() {
         let huge = 1_000_000_000usize;
@@ -4065,6 +4023,43 @@ mod tests {
             });
         }
         assert_eq!(got, [0, 3, -1]);
+    }
+
+    /// A ring that a connection takes over holds no more than the connection
+    /// may, its backlog included, keeps the newest value, and holds nothing
+    /// once closed, whoever still posts.
+    #[test]
+    fn a_ring_charged_to_a_connection_keeps_to_its_budget() {
+        let update = |v: i32| MonitorUpdate::from(PvField::Scalar(ScalarValue::Int(v)));
+        let each = update(0).queued_bytes();
+        let drain = |rx: &mut MonitorRing<MonitorUpdate>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .map(|u| match &*u.value {
+                    PvField::Scalar(ScalarValue::Int(v)) => *v,
+                    other => panic!("not an int: {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let budget = Arc::new(QueueBudget::new(2 * each));
+        let (post, mut rx) = MonitorRing::<MonitorUpdate>::bounded(100);
+        for v in 1..=5 {
+            post.post(update(v), false);
+        }
+        rx.charge_to(&budget);
+        post.post(update(6), false);
+        assert_eq!(budget.used(), 2 * each);
+        rx.put_first(update(0));
+        assert_eq!(drain(&mut rx), [0, 1, 6]);
+        assert_eq!(budget.used(), 0);
+
+        for v in 1..=3 {
+            post.post(update(v), false);
+        }
+        assert_eq!(budget.used(), 2 * each);
+        drop(rx);
+        assert_eq!(budget.used(), 0);
+        assert!(!post.post(update(4), false));
+        assert_eq!(budget.used(), 0);
     }
 
     /// A ring the server adopts with a request mask drops what the mask

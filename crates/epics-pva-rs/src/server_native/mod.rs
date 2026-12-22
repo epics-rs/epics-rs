@@ -91,6 +91,7 @@ pub mod source;
 pub mod tcp;
 #[cfg(tokio_backend)]
 pub mod udp;
+mod update_queue;
 
 pub use composite::CompositeSource;
 pub use monitor_control::{MonitorControlOp, MonitorReceiver, PostError};

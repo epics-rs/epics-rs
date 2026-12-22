@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
 
+use super::update_queue::{QueueBudget, held_bytes};
 use crate::proto::{MessageType, Status};
 use crate::pvdata::flat::FlatValue;
 use crate::pvdata::{FieldDesc, NoConvert, PvField, PvStructure, RpcReply, ScalarValue, convert};
@@ -2255,6 +2256,15 @@ impl crate::server_native::shared_pv::SquashTail for MonitorUpdate {
     fn is_rights_change(&self) -> bool {
         self.rights_changed
     }
+
+    fn queued_bytes(&self) -> usize {
+        let paths = |set: &[String]| size_of_val(set) + set.iter().map(String::len).sum::<usize>();
+        let marked = match &self.marked {
+            Some(Marks::Owned(set)) => paths(set),
+            Some(Marks::Shared(_)) | None => 0,
+        };
+        size_of_val(self) + held_bytes(&self.value) + marked + paths(&self.overrun)
+    }
 }
 
 /// A value the server is about to FRAME with a changed-bitset — a GET
@@ -2612,6 +2622,12 @@ impl PlainMonitor {
         }
     }
 
+    fn charge_to(&self, budget: &Arc<QueueBudget>) {
+        if let PlainMonitorKind::Ring(ring) = &self.0 {
+            ring.charge_to(budget);
+        }
+    }
+
     fn admit_only(&self, first: bool, wholly: bool) {
         if let PlainMonitorKind::Ring(ring) = &self.0 {
             ring.admit_only(first, Box::new(move |_| wholly));
@@ -2765,6 +2781,20 @@ impl<T> MonitorStream<T> {
         match self {
             Self::Ring(ring) => ring.admit_only(first, Box::new(selects)),
             Self::Mapped { inner, .. } => inner.admit_only(first, wholly),
+            Self::Channel(_) | Self::Upstream(_) => {}
+        }
+    }
+
+    /// Have a [`MonitorStream::Ring`], the op's queue, count what it holds
+    /// against the connection's `budget`. What the server drains out of
+    /// another stream it counts in its own queue.
+    pub(crate) fn charge_to(&self, budget: &Arc<QueueBudget>)
+    where
+        T: crate::server_native::shared_pv::SquashTail,
+    {
+        match self {
+            Self::Ring(ring) => ring.charge_to(budget),
+            Self::Mapped { inner, .. } => inner.charge_to(budget),
             Self::Channel(_) | Self::Upstream(_) => {}
         }
     }
@@ -3086,6 +3116,10 @@ impl crate::server_native::shared_pv::SquashTail for RawMonitorEvent {
 
     fn is_rights_change(&self) -> bool {
         self.rights_changed
+    }
+
+    fn queued_bytes(&self) -> usize {
+        size_of_val(self) + self.body_bytes.len()
     }
 }
 

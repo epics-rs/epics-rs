@@ -57,6 +57,7 @@ use super::shared_pv::SealQueue;
 use super::source::{
     ChannelControl, ChannelInvalidator, DynSource, FlatRead, MonitorStream, OpError,
 };
+use super::update_queue::{QueueBudget, UpdateQueue};
 use crate::liveness_clock::LivenessClock;
 
 // The accept loop moved to `super::accept` (RTEMS phase 6 item 7 stage A);
@@ -507,8 +508,8 @@ fn monitor_pipeline_options(
     // monitor got a spurious Warn plus the default depth (R10-32). A negative
     // or oversized integer WRAPS through the uint64 cast and the uint32
     // narrowing rather than being refused (`Int(-1)` → `0xFFFF_FFFF`), which is
-    // a valid — enormous — limit; the monitor queue grows lazily, so a hostile
-    // value costs no memory until the events actually arrive.
+    // a valid — enormous — limit; what the updates queued under it may hold is
+    // bounded in bytes ([`MONITOR_QUEUE_BYTES`](super::update_queue::MONITOR_QUEUE_BYTES)).
     let queue_size = queue_size_field.and_then(|v| crate::pvdata::convert::as_u32(v).ok());
     // pvxs `servermon.cpp:554` — `record._options.ackAny`. Parsed only
     // for an enabled pipeline (`ackAt` is meaningless without one).
@@ -3080,6 +3081,10 @@ impl crate::server_native::shared_pv::SquashTail for QueuedUpdate {
     fn is_rights_change(&self) -> bool {
         self.update.rights_changed
     }
+
+    fn queued_bytes(&self) -> usize {
+        size_of_val(&self.changed) + self.update.queued_bytes()
+    }
 }
 
 /// The op's queue (pvxs `MonitorOp::queue`) as the server holds it. For a
@@ -3088,24 +3093,27 @@ impl crate::server_native::shared_pv::SquashTail for QueuedUpdate {
 /// ([`MonitorStream::drain_bound`]) it is the op's queue: everything drained,
 /// squashed at the negotiated limit and counted in the op's report.
 struct OpQueue<T> {
-    items: VecDeque<T>,
+    items: UpdateQueue<T>,
     limit: usize,
     /// The op's report, when this is the op's queue.
     stat: Option<Arc<crate::server_native::peers::MonitorStat>>,
 }
 
 impl<T: crate::server_native::shared_pv::SquashTail> OpQueue<T> {
-    fn new(limit: usize, stat: Option<Arc<crate::server_native::peers::MonitorStat>>) -> Self {
+    fn new(
+        limit: usize,
+        stat: Option<Arc<crate::server_native::peers::MonitorStat>>,
+        budget: Arc<QueueBudget>,
+    ) -> Self {
         Self {
-            items: VecDeque::new(),
+            items: UpdateQueue::new(Some(budget)),
             limit,
             stat,
         }
     }
 
     fn push(&mut self, ev: T) {
-        let posted =
-            crate::server_native::shared_pv::post_to_queue(&mut self.items, self.limit, ev, false);
+        let posted = self.items.post(self.limit, ev, false);
         if let Some(stat) = &self.stat {
             posted.count_into(stat);
         }
@@ -3556,6 +3564,7 @@ impl MonitorSubscriberArgs {
         let request = RequestMask::new(self.intro.clone(), Arc::new(self.mask.clone()));
         let (src, name) = (self.src.clone(), self.pv_name.clone());
         let (ctx, opts) = (self.mon_ctx.clone(), self.monitor_options.clone());
+        let budget = self.tx.tx.updates.clone();
         let log = ctx.log.clone();
         let control = control.clone();
         let open = async move {
@@ -3577,6 +3586,7 @@ impl MonitorSubscriberArgs {
                 {
                     seed.updates
                         .admit_only(seed.initial.is_none(), true, raw_marks_something);
+                    seed.updates.charge_to(&budget);
                     return Ok(OpenedMonitor {
                         checked_at,
                         wm_levels,
@@ -3594,6 +3604,7 @@ impl MonitorSubscriberArgs {
                 .admit_only(seed.initial.is_none(), request.selects_wholly(), move |u| {
                     ring_mask.selects(u)
                 });
+            seed.updates.charge_to(&budget);
             Ok(OpenedMonitor {
                 checked_at,
                 wm_levels,
@@ -3620,8 +3631,9 @@ impl MonitorSubscriberArgs {
 /// install them into the op's `OpState`.
 ///
 /// Invariant — one bounded FIFO per monitor, sized by the negotiated
-/// `queueSize` and squashing into its tail once full: pvxs's `MonitorOp::queue`
-/// (`doPost`). A source's ring is that queue, and the subscriber takes an
+/// `queueSize` and by the bytes its connection may hold
+/// ([`MONITOR_QUEUE_BYTES`](super::update_queue::MONITOR_QUEUE_BYTES)), squashing into its tail once full: pvxs's
+/// `MonitorOp::queue` (`doPost`). A source's ring is that queue, and the subscriber takes an
 /// update from it only for the frame it sends next, ONLY while Executing
 /// (after a MONITOR START, not STOPped) and holding pipeline credit, so
 /// INIT->START and STOP->START accrue in the ring and a monitor that cannot
@@ -3828,6 +3840,7 @@ async fn raw_monitor(
         queue: OpQueue::new(
             monitor_options.queue_size as usize,
             drains.then(|| mon_stat.clone()),
+            tx.tx.updates.clone(),
         ),
     };
     let mut source_open = true;
@@ -4016,6 +4029,7 @@ async fn decoded_monitor(
         OpQueue::new(
             monitor_options.queue_size as usize,
             drains.then(|| mon_stat.clone()),
+            tx.tx.updates.clone(),
         ),
     );
     if let Some(initial) = seed.initial.take() {
@@ -4817,6 +4831,8 @@ struct SrvTx {
     host: Arc<HostQueue>,
     sink: TxSink,
     bufs: Arc<FrameBufs>,
+    /// What this connection's monitors hold queued, one count over them all.
+    updates: Arc<QueueBudget>,
 }
 
 /// Frame buffers this connection's writer has written, for its next frames
@@ -4961,6 +4977,7 @@ impl SrvTx {
                 host: host.clone(),
                 sink: TxSink::Writer,
                 bufs: Arc::default(),
+                updates: Arc::default(),
             },
             rx,
             budget,
@@ -10677,7 +10694,7 @@ mod tests {
         // mask test even though `alarm.severity` lies outside `field(value)`.
         let mut q = MonitorQueue::new(
             RequestMask::new(Arc::new(intro.clone()), Arc::new(mask.clone())),
-            OpQueue::new(4, None),
+            OpQueue::new(4, None, Arc::default()),
         );
         assert!(
             q.push(upd(1, &["alarm.severity"])),
@@ -10700,7 +10717,7 @@ mod tests {
         // event is already mask-tested.
         let mut q = MonitorQueue::new(
             RequestMask::new(Arc::new(intro.clone()), Arc::new(mask.clone())),
-            OpQueue::new(4, None),
+            OpQueue::new(4, None, Arc::default()),
         );
         q.seed(tag(0).into());
         assert_eq!(tags(&mut q), Some(tag(0)), "the seed is sent first");
@@ -10714,7 +10731,7 @@ mod tests {
         // selects at least one LEAF. `field(value)` does.
         let mut q = MonitorQueue::new(
             RequestMask::new(Arc::new(intro.clone()), Arc::new(mask.clone())),
-            OpQueue::new(4, None),
+            OpQueue::new(4, None, Arc::default()),
         );
         q.seed(tag(0).into());
         q.pop();
@@ -10733,7 +10750,7 @@ mod tests {
         // must be taken regardless of the mask, or the MONITOR FINISH is lost.
         let mut q = MonitorQueue::new(
             RequestMask::new(Arc::new(intro.clone()), Arc::new(mask.clone())),
-            OpQueue::new(4, None),
+            OpQueue::new(4, None, Arc::default()),
         );
         q.seed(tag(0).into());
         q.pop();
@@ -10832,7 +10849,7 @@ mod tests {
 
         let mut q = MonitorQueue::new(
             RequestMask::new(Arc::new(intro.clone()), Arc::new(bogus.clone())),
-            OpQueue::new(4, None),
+            OpQueue::new(4, None, Arc::default()),
         );
         q.seed(seed.clone().into());
         q.pop();
@@ -10857,7 +10874,7 @@ mod tests {
             .expect("a matched leaf selects it");
         let mut q = MonitorQueue::new(
             RequestMask::new(Arc::new(intro.clone()), Arc::new(real.clone())),
-            OpQueue::new(4, None),
+            OpQueue::new(4, None, Arc::default()),
         );
         q.seed(seed.clone().into());
         q.pop();
@@ -10891,7 +10908,7 @@ mod tests {
         };
         let mut q = MonitorQueue::new(
             RequestMask::new(Arc::new(intro.clone()), Arc::new(bogus.clone())),
-            OpQueue::new(4, None),
+            OpQueue::new(4, None, Arc::default()),
         );
         q.seed(seed.clone().into());
         q.pop();
@@ -10908,7 +10925,7 @@ mod tests {
         // frame carries that leaf — gate and wire stay one computation.
         let mut q = MonitorQueue::new(
             RequestMask::new(Arc::new(intro.clone()), Arc::new(real.clone())),
-            OpQueue::new(4, None),
+            OpQueue::new(4, None, Arc::default()),
         );
         q.seed(seed.into());
         q.pop();
@@ -10990,7 +11007,7 @@ mod tests {
         let all = BitSet::all_set(intro.total_bits());
         let mut q = MonitorQueue::new(
             RequestMask::new(Arc::new(intro.clone()), Arc::new(all.clone())),
-            OpQueue::new(4, None),
+            OpQueue::new(4, None, Arc::default()),
         );
         let bits: Vec<_> = [
             upd(Arc::clone(&value).into()),
@@ -18043,7 +18060,7 @@ mod tests {
         // emitter dispatches to `build_monitor_payload`.
         let mut q = MonitorQueue::new(
             RequestMask::new(Arc::new(intro.clone()), Arc::new(mask.clone())),
-            OpQueue::new(4, None),
+            OpQueue::new(4, None, Arc::default()),
         );
         q.seed(seed.clone().into());
         let ev = q.pop().expect("seed queued");

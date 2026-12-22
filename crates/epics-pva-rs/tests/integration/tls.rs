@@ -1231,6 +1231,45 @@ async fn a_tls_port_that_is_the_plaintext_port_serves_both() {
     server.stop();
 }
 
+/// A TLS handshake at `addr` with a server of [`self_signed_tls`], and a
+/// validated circuit over it.
+async fn assert_serves_tls(addr: std::net::SocketAddr, connector: &tokio_rustls::TlsConnector) {
+    let sock = TcpStream::connect(addr)
+        .await
+        .unwrap_or_else(|e| panic!("connect to {addr}: {e}"));
+    let stream = connector
+        .connect(server_name(), sock)
+        .await
+        .unwrap_or_else(|e| panic!("the handshake with {addr}: {e}"));
+    RawClient::over(stream).await;
+}
+
+/// With `tls_port` taken on the first interface, the later ones take the port
+/// the first one fell back to: searches and beacons name one TLS port.
+#[tokio::test]
+async fn every_interface_serves_tls_on_the_port_the_first_fell_back_to() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (tls, connector) = self_signed_tls();
+    let addrs = [[127, 0, 0, 1], [127, 0, 0, 2]].map(|ip| std::net::SocketAddr::from((ip, 0)));
+    let (_lease, (_taken, taken_port, server)) = named_port::on_a_named_port(|port| {
+        let taken = std::net::TcpListener::bind(("127.0.0.1", port)).ok()?;
+        let cfg = PvaServerConfig {
+            interfaces: addrs.map(Into::into).to_vec(),
+            tls_port: port,
+            tls: Some(tls.clone()),
+            ..PvaServerConfig::isolated()
+        };
+        let server = PvaServer::start(Arc::new(StaticSource::new()), cfg).ok()?;
+        Some((taken, port, server))
+    });
+    let tls_port = server.report().tls_port;
+    assert_ne!(tls_port, taken_port);
+    for addr in addrs {
+        assert_serves_tls((addr.ip(), tls_port).into(), &connector).await;
+    }
+    server.stop();
+}
+
 /// The certificates a peer presents, leaf first, and the leaf's key.
 struct Identity {
     chain: Vec<CertificateDer<'static>>,

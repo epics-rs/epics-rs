@@ -293,11 +293,13 @@ impl PvaServer {
         // listener already serves TLS via the peek, and a second bind on the
         // same (addr, port) would fail with AddrInUse.
         let bound_tls_port = if config.tls.is_some() && config.tls_port != bound_tcp_port {
-            // Bound like the plaintext interfaces, `tls_port` in place of
-            // each entry's TCP port.
-            let tls_bind = tcp_bind
-                .iter()
-                .map(|a| SocketAddr::new(a.ip(), config.tls_port));
+            // Bound like the plaintext interfaces, no entry on a port of its
+            // own: all on `tls_port`, or on what the first falls back to, as
+            // searches and beacons name one TLS port.
+            let tls_bind = tcp_bind.iter().map(|&(mut addr)| {
+                addr.set_port(0);
+                addr
+            });
             let (tls_listeners, tls_port) = bind_serv_ifaces(tls_bind, config.tls_port)?;
             tcp_listeners.extend(tls_listeners);
             tls_port

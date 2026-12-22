@@ -470,7 +470,7 @@ impl ChildExecImage {
 }
 
 /// None where there is no `/proc`, nor an abstract socket.
-fn closed_by_exec() -> Vec<RawFd> {
+pub(crate) fn closed_by_exec() -> Vec<RawFd> {
     let open = std::fs::read_dir("/proc/self/fd").into_iter().flatten();
     open.flatten()
         .filter_map(|fd| fd.file_name().to_str()?.parse().ok())

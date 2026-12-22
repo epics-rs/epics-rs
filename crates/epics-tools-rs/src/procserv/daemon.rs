@@ -18,7 +18,7 @@
 //!      must keep running. C `OnSigHup` sets a flag the main loop turns
 //!      into `openLogFile()` (`procServ.cc:641-645`), never a shutdown.
 
-use std::io::{Read, Write};
+use std::io::{PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
@@ -26,8 +26,9 @@ use nix::sys::signal::{SigHandler, SigSet, Signal, kill, signal};
 use nix::unistd::{ForkResult, Pid, dup2, fork, setsid};
 use tokio::sync::oneshot;
 
+use crate::procserv::child::closed_by_exec;
 use crate::procserv::error::{ProcServError, ProcServResult};
-use crate::procserv::sidecar::{cannot_open, write_pid_file};
+use crate::procserv::sidecar::cannot_open;
 
 /// What the foreground command says before it exits, as C `forkAndGo`'s
 /// parent branch (procServ.cc:887-899): the daemon's pid, a missing log file,
@@ -36,8 +37,9 @@ pub struct DaemonParent<'a> {
     /// Diagnostic prefix (C `procservName` = `argv[0]`); the bin passes
     /// `"procserv-rs"` to match its other stderr diagnostics.
     pub name: &'a str,
-    /// `--pidfile` path. The daemon writes it, and the parent waits for that:
-    /// a file written by the parent could come after the end of the daemon.
+    /// `--pidfile` path. The server writes it when it runs, and the parent
+    /// waits for that ([`Launcher`]): a file written by the parent could come
+    /// after the end of the daemon.
     pub pid_path: Option<&'a Path>,
     /// `--quiet`: suppress the spawn notice and no-log-file warning
     /// (C gates both on `!quiet`, procServ.cc:889).
@@ -48,6 +50,20 @@ pub struct DaemonParent<'a> {
     pub has_logport: bool,
 }
 
+/// The foreground command, which waits until the daemon handles signals and has
+/// its pid file. Hand it to [`ProcServ::with_launcher`]; dropped before that,
+/// it makes the command say that the daemon did not start and exit with 1.
+///
+/// [`ProcServ::with_launcher`]: crate::procserv::ProcServ::with_launcher
+#[must_use]
+pub struct Launcher(PipeWriter);
+
+impl Launcher {
+    pub(crate) fn pid_file_is(mut self, written: bool) {
+        let _ = self.0.write_all(&[written.into()]);
+    }
+}
+
 /// Daemonize the current process. Equivalent to C `forkAndGo()`
 /// (procServ.cc:870-912) when `--foreground` is not set.
 ///
@@ -56,9 +72,10 @@ pub struct DaemonParent<'a> {
 /// the daemon. Concretely:
 /// 1. `fork()`
 /// 2. **Parent**: print the spawn notice + no-log-file warning (unless
-///    `quiet`), wait until the pid file is there, `exit(0)`.
+///    `quiet`), wait until the daemon handles signals and has its pid file,
+///    `exit(0)`; `exit(1)` if the daemon ends before that.
 /// 3. **Child**: redirect stdin/stdout/stderr to `/dev/null`, `setsid()` so
-///    it is a session leader with no controlling tty, then write the pid file.
+///    it is a session leader with no controlling tty.
 ///
 /// We deliberately do NOT `chdir("/")` (nor `umask(0)`), matching C
 /// `forkAndGo`: the daemon must stay in the launch directory so the
@@ -67,7 +84,7 @@ pub struct DaemonParent<'a> {
 /// MUST be called BEFORE the tokio runtime starts; otherwise the
 /// runtime's worker threads survive in the parent (they don't
 /// transfer across fork). The bin entry handles this ordering.
-pub fn fork_and_go(parent: DaemonParent<'_>) -> ProcServResult<()> {
+pub fn fork_and_go(parent: DaemonParent<'_>) -> ProcServResult<Launcher> {
     // Open /dev/null up front (C does this before the fork,
     // procServ.cc:875-880) so a failure is reported by the foreground
     // process rather than the detached daemon. With 0/1/2 still bound to
@@ -78,13 +95,21 @@ pub fn fork_and_go(parent: DaemonParent<'_>) -> ProcServResult<()> {
         .open("/dev/null")
         .map_err(|e| ProcServError::Forkpty(format!("open /dev/null: {e}")))?;
 
-    let (mut pid_file_told, mut tell_pid_file) = std::io::pipe().map_err(ProcServError::Io)?;
+    let (mut pid_file_told, tell_pid_file) = std::io::pipe().map_err(ProcServError::Io)?;
 
     // SAFETY: the tokio runtime has not started, so the process is
     // single-threaded; fork is safe per POSIX.
     match unsafe { fork() }.map_err(|e| ProcServError::Forkpty(format!("fork: {e}")))? {
         ForkResult::Parent { child } => {
             drop(tell_pid_file);
+            // It outlives a daemon that is stopped at once, and an abstract
+            // socket is in use until its last copy is closed.
+            for fd in closed_by_exec() {
+                if fd != pid_file_told.as_raw_fd() {
+                    // SAFETY: this branch ends in `exit`, which drops nothing.
+                    unsafe { libc::close(fd) };
+                }
+            }
             let daemon_pid = child.as_raw();
             if !parent.quiet {
                 epics_base_rs::stderr_println!(
@@ -102,11 +127,16 @@ pub fn fork_and_go(parent: DaemonParent<'_>) -> ProcServResult<()> {
                     );
                 }
             }
-            if let Some(path) = parent.pid_path {
-                let mut written = [0];
-                if pid_file_told.read_exact(&mut written).is_ok() && written == [0] {
-                    cannot_open("PID", path);
-                }
+            let mut written = [0];
+            if pid_file_told.read_exact(&mut written).is_err() {
+                epics_base_rs::stderr_println!(
+                    "{}: the daemon process ended before it was running",
+                    parent.name
+                );
+                std::process::exit(1);
+            }
+            if let Some(path) = parent.pid_path.filter(|_| written == [0]) {
+                cannot_open("PID", path);
             }
             forward_held(child);
             std::process::exit(0);
@@ -142,11 +172,7 @@ pub fn fork_and_go(parent: DaemonParent<'_>) -> ProcServResult<()> {
             if let Err(e) = setsid() {
                 epics_base_rs::stderr_println!("procserv-rs: setsid failed: {e}; continuing");
             }
-            if let Some(path) = parent.pid_path {
-                let written = write_pid_file(path, std::process::id() as i32).is_ok();
-                let _ = tell_pid_file.write_all(&[written.into()]);
-            }
-            Ok(())
+            Ok(Launcher(tell_pid_file))
         }
     }
 }

@@ -167,6 +167,10 @@ terminal, and with it the child and all clients.
 
 ### Signals and exit status
 
+The launching command ends when the server handles signals and its pid file is
+there, so `kill $(cat ioc.pid)` works from then on. It exits with 1 if the server
+ends before that.
+
 `SIGTERM` sends the child the kill signal, closes the ports, removes the Unix
 sockets and the info and pid files, waits for the child, which gets `SIGKILL` if
 it is still there half a second later, says so to the clients and the log and

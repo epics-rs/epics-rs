@@ -243,6 +243,7 @@ mod app {
         // notice + no-log-file warning (unless `quiet`) and waits for the pid
         // file of the daemon before exiting (procServ.cc:887-899).
         // The listeners bound above are inherited by the daemon child here.
+        let mut launcher = None;
         if !foreground {
             let parent = DaemonParent {
                 name: &program,
@@ -251,10 +252,13 @@ mod app {
                 has_logfile: log.as_ref().is_some_and(LogFile::is_open),
                 has_logport: cfg.listen.log.is_some(),
             };
-            if let Err(e) = fork_and_go(parent) {
-                epics_base_rs::stderr_println!("procserv-rs: daemonize failed: {e}");
-                return ExitCode::FAILURE;
-            }
+            launcher = match fork_and_go(parent) {
+                Ok(launcher) => Some(launcher),
+                Err(e) => {
+                    epics_base_rs::stderr_println!("procserv-rs: daemonize failed: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
         }
 
         // C `procServ.cc:566-569`: in foreground mode the launching
@@ -276,8 +280,7 @@ mod app {
             None
         };
 
-        // Before anything else can fail: `server` owns the listeners and the
-        // pid file from here.
+        // Before anything else can fail: `server` owns the listeners from here.
         let server = match ProcServ::new(cfg) {
             Ok(s) => s
                 .with_prebound(prebound)
@@ -329,6 +332,10 @@ mod app {
                 let reason = shutdown.wait().await.ok();
                 tracing::info!(?reason, "procserv-rs: shutdown signal");
             });
+            let server = match launcher {
+                Some(launcher) => server.with_launcher(launcher),
+                None => server,
+            };
             let server = match debug_output {
                 Some(output) => server.with_debug_output(output),
                 None => server,

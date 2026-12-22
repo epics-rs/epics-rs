@@ -277,7 +277,7 @@ impl SideFile {
 
     /// `false` if it cannot be written; the server runs without it.
     pub(crate) fn publish(&self) -> bool {
-        self.is_ours() || write_sidecar(&self.path, &self.text).is_ok()
+        write_sidecar(&self.path, &self.text).is_ok()
     }
 
     /// C's word for a file it goes on without (`procServ.cc:131-136`).

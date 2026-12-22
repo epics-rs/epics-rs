@@ -52,7 +52,7 @@ use crate::procserv::client::{
     OutboundFrame, spawn_client,
 };
 use crate::procserv::config::{KeyBindings, ProcServConfig};
-use crate::procserv::daemon::{HeldSignals, recv_optional_signal};
+use crate::procserv::daemon::{HeldSignals, Launcher, recv_optional_signal};
 use crate::procserv::error::{ProcServError, ProcServResult};
 use crate::procserv::listener::{PreboundListener, bind_endpoints};
 use crate::procserv::menu::{Action, scan as menu_scan};
@@ -73,10 +73,7 @@ pub struct ProcServ {
     /// bind them itself, where a `?` failure already reaches the launching
     /// process directly.
     prebound: Option<Vec<PreboundListener>>,
-    /// After `prebound`: a server that does not come to run gives them up in
-    /// the order of [`Held`]. [`crate::procserv::daemon::fork_and_go`] has
-    /// written it already.
-    pid_file: Option<SideFile>,
+    launcher: Option<Launcher>,
     /// The launching terminal, attached as a client in foreground mode
     /// (C `AddConnection(clientFactory(0))`, `procServ.cc:568`). Built by
     /// the binary, which owns the `inFgMode && logFile != "-"` gate.
@@ -97,9 +94,9 @@ impl ProcServ {
     pub fn new(config: ProcServConfig) -> ProcServResult<Self> {
         config.validate().map_err(ProcServError::Config)?;
         Ok(Self {
-            pid_file: config.logging.pid_path.as_deref().map(SideFile::pid),
             config: Arc::new(config),
             prebound: None,
+            launcher: None,
             console: None,
             log: None,
             debug_output: None,
@@ -112,6 +109,13 @@ impl ProcServ {
     /// it launches a child. The other handlers have to be there by then.
     pub fn with_held_signals(mut self, signals: HeldSignals) -> Self {
         self.held_signals = Some(signals);
+        self
+    }
+
+    /// Let the foreground command end once signals are handled and the pid file,
+    /// if there is one, is written.
+    pub fn with_launcher(mut self, launcher: Launcher) -> Self {
+        self.launcher = Some(launcher);
         self
     }
 
@@ -168,7 +172,7 @@ impl ProcServ {
     /// - the future of [`Self::with_shutdown`] resolves
     pub async fn run(self) -> ProcServResult<i32> {
         let mut state =
-            SupervisorState::bootstrap(self.config, self.prebound, self.pid_file, self.log).await?;
+            SupervisorState::bootstrap(self.config, self.prebound, self.launcher, self.log).await?;
         state.debug_output = self.debug_output;
         if let Some(signals) = self.held_signals {
             signals.release();
@@ -308,7 +312,7 @@ impl SupervisorState {
     async fn bootstrap(
         config: Arc<ProcServConfig>,
         prebound: Option<Vec<PreboundListener>>,
-        pid_file: Option<SideFile>,
+        launcher: Option<Launcher>,
         log: Option<LogFile>,
     ) -> ProcServResult<Self> {
         // SIGHUP → reopen the log (logrotate). Registered here, before anyone
@@ -332,11 +336,6 @@ impl SupervisorState {
 
         let log = log.or_else(|| LogFile::new(&config.logging));
 
-        let mut held = Held {
-            pid: pid_file,
-            ..Held::default()
-        };
-
         // Listeners. In daemon mode the foreground parent already bound
         // them (pre-fork, fail-fast — PS-49) and the fds were inherited
         // across the fork; here we just adopt them. In foreground/library
@@ -350,9 +349,17 @@ impl SupervisorState {
             None => bind_endpoints(&config.listen)?,
         };
 
-        if let Some(file) = &held.pid
-            && !file.publish()
-        {
+        // Not before the signals are handled: who reads the pid stops the
+        // server with it, and starts the next one at once.
+        let mut held = Held {
+            pid: config.logging.pid_path.as_deref().map(SideFile::pid),
+            ..Held::default()
+        };
+        let written = held.pid.as_ref().is_none_or(SideFile::publish);
+        if let Some(launcher) = launcher {
+            launcher.pid_file_is(written);
+        }
+        if let Some(file) = held.pid.as_ref().filter(|_| !written) {
             file.say_not_open();
         }
 
@@ -1094,9 +1101,7 @@ impl Drop for SupervisorState {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ChildEvent, Instant, Origin, ProcServ, SideFile, SupervisorState, effective_ignore_chars,
-    };
+    use super::{ChildEvent, Instant, Origin, ProcServ, SupervisorState, effective_ignore_chars};
     use crate::procserv::config::{ChildConfig, ProcServConfig};
     use crate::procserv::endpoint::{Endpoint, UnixEndpoint};
     use crate::procserv::error::{ProcServError, ProcServResult};
@@ -1458,8 +1463,7 @@ mod tests {
         ];
         cfg.logging.pid_path = Some(dir.join("pid"));
         cfg.logging.info_path = Some(dir.join("info"));
-        let pid_file = cfg.logging.pid_path.as_deref().map(SideFile::pid);
-        SupervisorState::bootstrap(cfg.into(), None, pid_file, None).await
+        SupervisorState::bootstrap(cfg.into(), None, None, None).await
     }
 
     fn there(dir: &std::path::Path) -> [bool; 3] {

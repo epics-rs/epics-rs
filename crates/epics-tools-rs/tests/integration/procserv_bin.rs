@@ -271,6 +271,101 @@ fn a_server_that_is_known_has_its_handlers() {
     }
 }
 
+/// Otherwise `kill $(cat pid); procserv-rs ...` finds the port still in use.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_launching_process_ends_when_the_daemon_handles_its_signals() {
+    for args in [&["-p", "pid"][..], &[]] {
+        for _ in 0..10 {
+            let dir = tempfile::tempdir().unwrap();
+            let mut launch = procserv(&[args, &["unix:s", "/bin/cat"]].concat());
+            let launched = launch.current_dir(dir.path()).output().unwrap();
+            let told = String::from_utf8(launched.stderr).unwrap();
+            let pid = told
+                .lines()
+                .find_map(|l| l.split("daemon process: ").nth(1));
+            let server = Daemon(pid.unwrap().parse().unwrap());
+
+            let status = std::fs::read_to_string(format!("/proc/{}/status", server.0)).unwrap();
+            let caught = status.lines().find_map(|l| l.strip_prefix("SigCgt:"));
+            let caught = u64::from_str_radix(caught.unwrap().trim(), 16).unwrap();
+            for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+                assert_ne!(caught & (1 << (signal - 1)), 0, "{args:?}: {signal}");
+            }
+            assert_eq!(args.is_empty(), !dir.path().join("pid").exists());
+        }
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_launching_process_that_is_still_there_keeps_no_socket() {
+    use std::io::BufRead;
+
+    let dir = tempfile::tempdir().unwrap();
+    let name = format!("unix:@{}", dir.path().display());
+    let launch = |quiet: &[&str]| {
+        let mut launch = procserv(&[quiet, &["-p", "pid", &name, "/bin/cat"]].concat());
+        launch.current_dir(dir.path());
+        launch
+    };
+    let mut first = launch(&[])
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut told = String::new();
+    let mut stderr = std::io::BufReader::new(first.stderr.take().unwrap());
+    stderr.read_line(&mut told).unwrap();
+    let launching = Daemon(first.id() as i32);
+    launching.signal(nix::sys::signal::SIGSTOP);
+    let (_, pid) = told.trim().split_once("daemon process: ").unwrap();
+    let server = Daemon(pid.parse().unwrap());
+    let pid_file = dir.path().join("pid");
+    until(|| pid_file.exists());
+    server.signal(nix::sys::signal::SIGTERM);
+    // The pid file goes earlier, as in C, and a child that is not yet `/bin/cat`
+    // can still have the socket then.
+    until(|| !runs(server.0));
+
+    let next = launch(&["-q"]).status().unwrap();
+    assert!(next.success());
+    let _next = Daemon(pid_in(&pid_file));
+    launching.signal(nix::sys::signal::SIGCONT);
+    first.wait().unwrap();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn the_launching_process_does_not_wait_for_the_info_file() {
+    use std::io::BufRead;
+
+    let dir = tempfile::tempdir().unwrap();
+    let info = dir.path().join("info");
+    nix::unistd::mkfifo(&info, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let mut launch = procserv(&["-I", "info", "unix:s", "/bin/cat"]);
+    let launch = launch.current_dir(dir.path());
+    let mut launch = launch.stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let mut told = String::new();
+    let mut stderr = std::io::BufReader::new(launch.stderr.take().unwrap());
+    stderr.read_line(&mut told).unwrap();
+    let (_, pid) = told.trim().split_once("daemon process: ").unwrap();
+    let _server = Daemon(pid.parse().unwrap());
+    until(|| launch.try_wait().unwrap().is_some());
+}
+
+/// tokio refuses to start without a worker, which is after the fork.
+#[test]
+fn a_daemon_that_does_not_come_to_run_fails_the_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut launch = procserv(&["-q", "-p", "pid", "unix:s", "/bin/cat"]);
+    let launch = launch.current_dir(dir.path());
+    let ended = launch.env("TOKIO_WORKER_THREADS", "0").output().unwrap();
+    let told = String::from_utf8(ended.stderr).unwrap();
+    assert_eq!(ended.status.code(), Some(1), "{told}");
+    assert!(told.contains("daemon process ended before"), "{told}");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
 /// SIGTERM blocked and sent before the server has run one instruction.
 #[test]
 #[cfg(target_os = "linux")]

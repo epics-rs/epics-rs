@@ -132,8 +132,8 @@ impl Alarm {
             }
         };
         Ok(Self {
-            severity: read_scalar(s, "severity", ScalarType::Int, get_i32)?,
-            status: read_scalar(s, "status", ScalarType::Int, get_i32)?,
+            severity: read_int(s, "severity", ScalarType::Int)?,
+            status: read_int(s, "status", ScalarType::Int)?,
             message: read_scalar(s, "message", ScalarType::String, get_str)?,
         })
     }
@@ -192,9 +192,9 @@ impl TimeStamp {
             }
         };
         Ok(Self {
-            seconds_past_epoch: read_scalar(s, "secondsPastEpoch", ScalarType::Long, get_i64)?,
-            nanoseconds: read_scalar(s, "nanoseconds", ScalarType::Int, get_i32)?,
-            user_tag: read_scalar(s, "userTag", ScalarType::Int, get_i32)?,
+            seconds_past_epoch: read_int(s, "secondsPastEpoch", ScalarType::Long)?,
+            nanoseconds: read_int(s, "nanoseconds", ScalarType::Int)?,
+            user_tag: read_int(s, "userTag", ScalarType::Int)?,
         })
     }
 }
@@ -211,10 +211,10 @@ pub mod __rt {
     pub use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 
     pub fn get_i32(s: &PvStructure, name: &str) -> Option<i32> {
-        super::get_i32(s, name)
+        super::get_int(s, name)?.try_into().ok()
     }
     pub fn get_i64(s: &PvStructure, name: &str) -> Option<i64> {
-        super::get_i64(s, name)
+        super::get_int(s, name)?.try_into().ok()
     }
     pub fn get_f32(s: &PvStructure, name: &str) -> Option<f32> {
         super::get_f32(s, name)
@@ -397,20 +397,34 @@ fn read_scalar<T>(
     })
 }
 
-fn get_i32(s: &PvStructure, name: &str) -> Option<i32> {
-    match s.get_field(name)? {
-        PvField::Scalar(ScalarValue::Int(v)) => Some(*v),
-        PvField::Scalar(ScalarValue::Short(v)) => Some(*v as i32),
-        PvField::Scalar(ScalarValue::Byte(v)) => Some(*v as i32),
-        _ => None,
-    }
+/// Integer member `name`, a `ty` but of any width on the wire.
+fn read_int<T: TryFrom<i128>>(
+    s: &PvStructure,
+    name: &str,
+    ty: ScalarType,
+) -> Result<T, TypedNTError> {
+    let v = read_scalar(s, name, ty, get_int)?;
+    v.try_into()
+        .map_err(|_| __rt::wrong_type(name, &format!("{v} does not fit {ty}")))
 }
 
-fn get_i64(s: &PvStructure, name: &str) -> Option<i64> {
-    match s.get_field(name)? {
-        PvField::Scalar(ScalarValue::Long(v)) => Some(*v),
-        PvField::Scalar(ScalarValue::Int(v)) => Some(*v as i64),
-        _ => None,
+fn get_int(s: &PvStructure, name: &str) -> Option<i128> {
+    let PvField::Scalar(v) = s.get_field(name)? else {
+        return None;
+    };
+    match v {
+        ScalarValue::Byte(v) => Some((*v).into()),
+        ScalarValue::UByte(v) => Some((*v).into()),
+        ScalarValue::Short(v) => Some((*v).into()),
+        ScalarValue::UShort(v) => Some((*v).into()),
+        ScalarValue::Int(v) => Some((*v).into()),
+        ScalarValue::UInt(v) => Some((*v).into()),
+        ScalarValue::Long(v) => Some((*v).into()),
+        ScalarValue::ULong(v) => Some((*v).into()),
+        ScalarValue::Boolean(_)
+        | ScalarValue::Float(_)
+        | ScalarValue::Double(_)
+        | ScalarValue::String(_) => None,
     }
 }
 
@@ -776,7 +790,7 @@ impl TypedNT for EnumValue {
             None => return Err(__rt::missing("value")),
         };
         Ok(Self {
-            index: read_scalar(value_struct, "index", ScalarType::Int, get_i32)?,
+            index: read_int(value_struct, "index", ScalarType::Int)?,
             choices: read_array(value_struct, "choices")?,
         })
     }
@@ -908,5 +922,84 @@ mod tests {
         ));
         let err = f64::from_pv_field(&PvField::Structure(s)).unwrap_err();
         assert!(matches!(err, TypedNTError::WrongType { .. }));
+    }
+
+    /// `built`, whose integer member at `path` came as `raw` on the wire.
+    fn with_member(built: PvField, path: &[&str], raw: &ScalarValue) -> PvField {
+        let PvField::Structure(mut s) = built else {
+            panic!("expected a structure, got {built:?}");
+        };
+        let (_, member) = s.fields.iter_mut().find(|(n, _)| n == path[0]).unwrap();
+        *member = match &path[1..] {
+            [] => PvField::Scalar(raw.clone()),
+            rest => with_member(member.clone(), rest, raw),
+        };
+        PvField::Structure(s)
+    }
+
+    #[test]
+    fn an_integer_member_is_read_at_any_width() {
+        let widths = [
+            ScalarValue::Byte(3),
+            ScalarValue::UByte(3),
+            ScalarValue::Short(3),
+            ScalarValue::UShort(3),
+            ScalarValue::Int(3),
+            ScalarValue::UInt(3),
+            ScalarValue::Long(3),
+            ScalarValue::ULong(3),
+        ];
+        let choices = EnumValue {
+            index: 0,
+            choices: vec!["a".into()],
+        };
+        let mut wrong = Vec::new();
+        for raw in &widths {
+            let index = with_member(choices.to_pv_field(), &["value", "index"], raw);
+            let severity = with_member(Alarm::default().alarm_to_pv_field(), &["severity"], raw);
+            let time = |m| with_member(TimeStamp::default().ts_to_pv_field(), &[m], raw);
+            let read = [
+                EnumValue::from_pv_field(&index).map(|e| e.index as i64),
+                Alarm::alarm_from_pv_field(&severity).map(|a| a.severity as i64),
+                TimeStamp::ts_from_pv_field(&time("nanoseconds")).map(|t| t.nanoseconds as i64),
+                TimeStamp::ts_from_pv_field(&time("secondsPastEpoch"))
+                    .map(|t| t.seconds_past_epoch),
+            ];
+            if read.iter().any(|r| !matches!(r, Ok(3))) {
+                wrong.push(format!("{raw:?}: {read:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn an_enum_index_that_fits_no_i32_is_an_error() {
+        let read = |raw| {
+            let e = EnumValue {
+                index: 0,
+                choices: vec!["a".into()],
+            };
+            EnumValue::from_pv_field(&with_member(e.to_pv_field(), &["value", "index"], &raw))
+                .map(|e| e.index)
+                .map_err(|e| e.to_string())
+        };
+        for (raw, index) in [
+            (ScalarValue::Long(i32::MAX as i64), i32::MAX),
+            (ScalarValue::Long(i32::MIN as i64), i32::MIN),
+            (ScalarValue::UInt(i32::MAX as u32), i32::MAX),
+        ] {
+            assert_eq!(read(raw), Ok(index));
+        }
+        for (raw, text) in [
+            (ScalarValue::Long(i32::MAX as i64 + 1), "2147483648"),
+            (ScalarValue::Long(i32::MIN as i64 - 1), "-2147483649"),
+            (ScalarValue::UInt(u32::MAX), "4294967295"),
+            (ScalarValue::ULong(u64::MAX), "18446744073709551615"),
+        ] {
+            let err = read(raw).unwrap_err();
+            assert!(err.contains("'index'") && err.contains(text), "{err}");
+        }
+        let err = read(ScalarValue::Double(1.0)).unwrap_err();
+        assert!(err.contains("got double"), "{err}");
     }
 }

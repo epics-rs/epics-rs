@@ -489,20 +489,20 @@ fn a_missing_or_mistyped_member_is_an_error() {
     let long = PvField::Scalar(ScalarValue::Long(3));
     let string = PvField::Scalar(ScalarValue::String("3".into()));
     let alarm = Alarm::default().to_pv_field();
-    refuses::<Alarm>(&alarm, &["severity"], long.clone());
-    refuses::<Alarm>(&alarm, &["status"], long.clone());
+    refuses::<Alarm>(&alarm, &["severity"], string.clone());
+    refuses::<Alarm>(&alarm, &["status"], string.clone());
     refuses::<Alarm>(&alarm, &["message"], long.clone());
     let time = TimeStamp::default().to_pv_field();
     refuses::<TimeStamp>(&time, &["secondsPastEpoch"], string.clone());
-    refuses::<TimeStamp>(&time, &["nanoseconds"], long.clone());
-    refuses::<TimeStamp>(&time, &["userTag"], long.clone());
+    refuses::<TimeStamp>(&time, &["nanoseconds"], string.clone());
+    refuses::<TimeStamp>(&time, &["userTag"], string.clone());
     let choice = EnumValue {
         index: 1,
         choices: vec!["off".into(), "on".into()],
     }
     .to_pv_field();
     refuses::<EnumValue>(&choice, &["value"], long.clone());
-    refuses::<EnumValue>(&choice, &["value", "index"], long.clone());
+    refuses::<EnumValue>(&choice, &["value", "index"], string.clone());
     refuses::<EnumValue>(&choice, &["value", "choices"], long.clone());
     let scan = ScanResult {
         timestamp: vec![1.0],

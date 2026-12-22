@@ -227,6 +227,18 @@ impl Rig {
         self.poke(barrier());
         assert_eq!(self.next(what).await, Seen::Barrier, "{what}");
     }
+
+    /// What the client sent before it had routed every frame poked so far.
+    pub(crate) async fn until_quiet(&mut self, what: &str) -> Vec<Seen> {
+        self.poke(barrier());
+        let mut seen = Vec::new();
+        loop {
+            match self.next(what).await {
+                Seen::Barrier => return seen,
+                frame => seen.push(frame),
+            }
+        }
+    }
 }
 
 type Op<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;

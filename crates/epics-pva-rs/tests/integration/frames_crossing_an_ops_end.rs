@@ -109,6 +109,195 @@ async fn a_monitor_ends_in_its_callback(window: u32, acts: Vec<Act>) {
         .await;
 }
 
+/// A frame the server sends ahead of the callers' end of their ops, or
+/// behind it.
+#[derive(Debug, Clone, Copy)]
+enum Reply {
+    /// The held monitor's: an update,
+    Update,
+    /// or its FINISH, with one last update or alone.
+    Finish { update: bool },
+    /// The second monitor's INIT reply, its last when it carries FINISH.
+    Init { ok: bool, last: bool },
+    /// The pvinfo's one reply.
+    Info { ok: bool },
+    /// The GET's INIT reply, which is never its last.
+    Get,
+}
+
+fn replies() -> impl Strategy<Value = Vec<Reply>> {
+    let finish = any::<bool>().prop_map(|update| Reply::Finish { update });
+    let init = (any::<bool>(), any::<bool>()).prop_map(|(ok, last)| Reply::Init { ok, last });
+    let info = any::<bool>().prop_map(|ok| Reply::Info { ok });
+    (
+        finish,
+        init,
+        info,
+        prop::collection::vec(Just(Reply::Update), 0..4),
+    )
+        .prop_map(|(finish, init, info, mut all)| {
+            all.extend([finish, init, info, Reply::Get]);
+            all
+        })
+        .prop_shuffle()
+        .prop_map(|mut all| {
+            let end = all.iter().position(|r| matches!(r, Reply::Finish { .. }));
+            let mut at = 0..;
+            all.retain(|r| at.next() < end || !matches!(r, Reply::Update));
+            all
+        })
+}
+
+/// How the held monitor's caller leaves it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum End {
+    Stop,
+    Drop,
+    /// Not at all, if the server ended it.
+    Leave,
+}
+
+/// Opens four ops, sends the first `sent` of `replies` while the callback of
+/// the first monitor is held, ends the ops, then sends the rest.
+async fn ops_end_around_their_last_reply(replies: Vec<Reply>, sent: usize, end: End) {
+    let mut rig = Rig::start_with(|builder| builder.pipeline_size(2)).await;
+    let client = rig.client.clone();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (alive, over) = oneshot::channel::<()>();
+    let monitor = client
+        .pvmonitor_handle(
+            PV,
+            move |_, _| {
+                let _ = &alive;
+                let _ = held.recv();
+            },
+            |_| {},
+        )
+        .await
+        .expect("subscribe");
+    let first = rig.opened("held monitor", Command::Monitor).await;
+    rig.poke(op_reply(Command::Monitor, first, 0x08, &ok_with_type()));
+    assert_eq!(rig.next("START").await, Seen::Exec { ioid: first });
+
+    let (alive, second_over) = oneshot::channel::<()>();
+    let second_monitor = client
+        .pvmonitor_handle(
+            PV,
+            move |_, _| {
+                let _ = &alive;
+            },
+            |_| {},
+        )
+        .await
+        .expect("subscribe");
+    let second = rig.opened("second monitor", Command::Monitor).await;
+    let of = client.clone();
+    let pvinfo = tokio::spawn(async move { drop(of.pvinfo(PV).await) });
+    let info = rig.opened("pvinfo", Command::GetField).await;
+    let pvget = tokio::spawn(async move { drop(client.pvget(PV).await) });
+    let get = rig.opened("pvget", Command::Get).await;
+    rig.poke(update(first));
+
+    let status = |ok| {
+        if ok {
+            return ok_with_type();
+        }
+        let mut body = Vec::new();
+        Status::error("refused").write_into(ORDER, &mut body);
+        body
+    };
+    let frame = |reply: &Reply| match *reply {
+        Reply::Update => update(first),
+        Reply::Finish { update } => {
+            let mut body = Vec::new();
+            Status::ok().write_into(ORDER, &mut body);
+            if update {
+                body.extend_from_slice(&marked_value(2.0));
+                body.extend_from_slice(&BitSet::new().encode(ORDER));
+            }
+            op_reply(Command::Monitor, first, 0x10, &body)
+        }
+        Reply::Init { ok, last } => {
+            let subcmd = if last { 0x18 } else { 0x08 };
+            op_reply(Command::Monitor, second, subcmd, &status(ok))
+        }
+        Reply::Info { ok } => {
+            let mut p = Vec::new();
+            p.put_u32(info, ORDER);
+            p.extend_from_slice(&status(ok));
+            Poke::Send(app_frame(Command::GetField, p))
+        }
+        Reply::Get => op_reply(Command::Get, get, 0x08, &status(true)),
+    };
+    let (before, after) = replies.split_at(sent);
+    before.iter().for_each(|reply| rig.poke(frame(reply)));
+    let mut seen = rig.until_quiet("before the end").await;
+    let ended = |ioid| {
+        before.iter().any(|reply| match reply {
+            Reply::Finish { .. } => ioid == first,
+            Reply::Init { last, .. } => ioid == second && *last,
+            Reply::Info { .. } => ioid == info,
+            Reply::Update | Reply::Get => false,
+        })
+    };
+
+    let monitor = match end {
+        End::Leave if ended(first) => {
+            let pauser = monitor.pauser();
+            pauser.pause().await;
+            pauser.resume().await;
+            Some(monitor)
+        }
+        End::Stop | End::Leave => {
+            monitor.stop();
+            Some(monitor)
+        }
+        End::Drop => {
+            drop(monitor);
+            None
+        }
+    };
+    second_monitor.stop();
+    for op in [pvinfo, pvget] {
+        op.abort();
+        let _ = op.await;
+    }
+    drop(release);
+    for over in [over, second_over] {
+        tokio::time::timeout(FACT_BUDGET, over)
+            .await
+            .expect("an ended monitor kept its callback")
+            .unwrap_err();
+    }
+    drop(monitor);
+    after.iter().for_each(|reply| rig.poke(frame(reply)));
+    let behind = rig.until_quiet("behind the end").await;
+    if ended(first) {
+        assert!(
+            !behind.contains(&Seen::Exec { ioid: first }),
+            "a request for the finished monitor: {behind:?}"
+        );
+    }
+    seen.extend(behind);
+    for (what, ioid) in [
+        ("held monitor", first),
+        ("second monitor", second),
+        ("pvinfo", info),
+        ("pvget", get),
+    ] {
+        let destroyed = seen
+            .iter()
+            .filter(|&&frame| frame == Seen::Destroy { sid: SID, ioid })
+            .count();
+        assert_eq!(
+            destroyed,
+            usize::from(!ended(ioid)),
+            "DESTROY_REQUESTs for the {what}'s op {ioid:#x}: {seen:?}"
+        );
+    }
+    assert!(!seen.contains(&Seen::Circuit), "reconnected: {seen:?}");
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 
@@ -123,5 +312,18 @@ proptest! {
     ) {
         acts.push(end);
         block_on(a_monitor_ends_in_its_callback(window, acts));
+    }
+
+    /// pvAccessCPP answers a DESTROY_REQUEST for an op it ended itself with
+    /// an error (`responseHandlers.cpp:2416-2434`).
+    #[test]
+    fn an_op_is_destroyed_unless_its_last_reply_was_received(
+        (replies, sent) in replies().prop_flat_map(|all| {
+            let len = all.len();
+            (Just(all), 0..=len)
+        }),
+        end in prop_oneof![Just(End::Stop), Just(End::Drop), Just(End::Leave)],
+    ) {
+        block_on(ops_end_around_their_last_reply(replies, sent, end));
     }
 }

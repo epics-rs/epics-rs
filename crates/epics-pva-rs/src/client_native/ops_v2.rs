@@ -331,7 +331,7 @@ fn ack_at_from_request(ack_any: Option<&crate::pvdata::ScalarValue>, queue_size:
 /// the answer (`clientget.cpp:198-209`), which leaves the op on the server
 /// until its channel closes; its server takes one at any stage
 /// (`serverconn.cpp:297-321`).
-/// [`Self::replied`] ends a GET_FIELD, whose reply leaves the server
+/// A GET_FIELD's reply ends it on the server too, which leaves its Drop
 /// nothing to destroy. [`Self::keep`] hands the ioid to the warm-GET cache
 /// instead, and [`Self::hold`] to a two-phase PUT's caller.
 ///
@@ -374,13 +374,6 @@ impl IoidGuard {
             OpStage::Live => self.server.finish_op(self.ioid),
             OpStage::Unsent | OpStage::Ended => self.server.unregister_ioid(self.ioid),
         }
-    }
-
-    /// End a GET_FIELD on its reply, which ends it on the server too
-    /// (`clientintrospect.cpp:149-150`).
-    fn replied(&mut self) {
-        self.stage = OpStage::Ended;
-        self.server.unregister_ioid(self.ioid);
     }
 
     /// `outcome`, after ending the op when it failed as pvxs ends one in
@@ -993,7 +986,6 @@ async fn op_get_field_attempt(channel: &Arc<Channel>, subfield: &str) -> PvaResu
     server.send_for_channel(sid, req).await?;
     ioid_guard.sent();
     let frame = await_oneshot_frame(reply).await?;
-    ioid_guard.replied();
     let resp = decode_get_field_or_reset(&server, &frame)?;
     // pvxs counts the reply once it decodes (`clientintrospect.cpp:151`).
     server.count_chan_rx(sid, &frame);
@@ -2689,7 +2681,7 @@ impl SubscriptionState {
     /// Single teardown owner for an active subscription. Mirrors pvxs
     /// `SubscriptionImpl::_cancel` (clientmon.cpp:295-317): it sets the
     /// terminal stop flag, takes the started cycle's op and cancels it
-    /// ([`MonitorOp::cancel`]), and finally wakes the monitor loop, which
+    /// ([`MonitorOp::end`]), and finally wakes the monitor loop, which
     /// cancels an op not yet started itself.
     ///
     /// Nothing here awaits, so this is callable from both `Drop` (no async
@@ -2701,7 +2693,7 @@ impl SubscriptionState {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let op = self.control.lock().op.take();
         if let Some(op) = op {
-            op.cancel();
+            op.end();
         }
         // Wake any loop parked in `stream.recv().await`. Even if the loop
         // has not reached its `select!` yet, `Notify` holds the permit so
@@ -2783,19 +2775,20 @@ impl MonitorOp {
 
     /// The cycle's START. A paused subscription leaves the op `Idle` for its
     /// resume to start: the server holds it stopped, and pvxs sends STOP
-    /// only from `Running` (`clientmon.cpp:133`). `Ok(false)` when the op
-    /// was cancelled first.
-    fn start(&self, paused: bool) -> PvaResult<bool> {
+    /// only from `Running` (`clientmon.cpp:133`). `false` when the op was
+    /// cancelled first. An op the server ended first gets no START, and its
+    /// stream tells how it ended.
+    fn start(&self, paused: bool) -> bool {
         let mut stage = self.stage.lock();
         if *stage != MonStage::Idle {
-            return Ok(false);
+            return false;
         }
         if !paused {
             let frame = self.codec().build_monitor_start(self.sid, self.ioid);
-            self.server.send_for_channel_sync(self.sid, frame)?;
+            self.server.send_for_op(self.ioid, frame);
             *stage = MonStage::Running;
         }
-        Ok(true)
+        true
     }
 
     /// Start or stop a started op: pvxs sends only from `Idle` to start and
@@ -2808,7 +2801,7 @@ impl MonitorOp {
             (MonStage::Running, false) => codec.build_monitor_pause(self.sid, self.ioid),
             _ => return,
         };
-        if self.server.send_for_channel_sync(self.sid, frame).is_ok() {
+        if self.server.send_for_op(self.ioid, frame) {
             *stage = if running {
                 MonStage::Running
             } else {
@@ -2824,24 +2817,15 @@ impl MonitorOp {
         let stage = self.stage.lock();
         matches!(*stage, MonStage::Idle | MonStage::Running) && {
             let frame = self.codec().build_monitor_ack(self.sid, self.ioid, credits);
-            self.server.send_for_channel_sync(self.sid, frame).is_ok()
+            self.server.send_for_op(self.ioid, frame)
         }
     }
 
-    /// The server ended the op (FINISH), or took it with its channel or
-    /// circuit: there is nothing to destroy (`clientmon.cpp:743-753`).
-    fn ended_by_server(&self) {
-        let was = std::mem::replace(&mut *self.stage.lock(), MonStage::Ended);
-        if was != MonStage::Ended {
-            self.server.unregister_ioid(self.ioid);
-        }
-    }
-
-    /// End the op from the client, with a DESTROY_REQUEST once its INIT went
-    /// out, answered or not (see [`IoidGuard`]), a refused one's included
+    /// End the op, with a DESTROY_REQUEST once its INIT went out, answered
+    /// or not (see [`IoidGuard`]), a refused one's included
     /// (`clientmon.cpp:743-753`). [`ServerConn::cancel_op`] sends none once
-    /// the server's DESTROY_CHANNEL took the op (`:420-421`).
-    fn cancel(&self) {
+    /// the server ended the op or took it with its channel or circuit.
+    fn end(&self) {
         let was = std::mem::replace(&mut *self.stage.lock(), MonStage::Ended);
         match was {
             MonStage::Ended => {}
@@ -2856,7 +2840,7 @@ impl MonitorOp {
 /// A dropped monitor future ends its op as a stop does.
 impl Drop for MonitorOp {
     fn drop(&mut self) {
-        self.cancel();
+        self.end();
     }
 }
 
@@ -4146,15 +4130,12 @@ where
         Err(e) => return Err(td.invalid(e)),
     };
     op.answered();
-    // A reply carrying FINISH ends the op on the server, which pvxs then
-    // does not destroy (`clientmon.cpp:743-753`).
     let last = init.subcmd & 0x10 != 0;
     if !init.status.is_success() {
         // A non-success INIT Status is data, not a wire fault: pvxs sets
         // `update.exc = RemoteError` and leaves the circuit alive
         // (clientmon.cpp:612-614).
-        let e = PvaError::RemoteError(init.status);
-        return Err(if last { td.remote(e) } else { td.refused(e) });
+        return Err(td.remote(PvaError::RemoteError(init.status)));
     }
     let intro = reply_type(init.introspection, "MONITOR");
     if last {
@@ -4167,7 +4148,7 @@ where
     }
     let intro = match intro {
         Ok(d) => Arc::new(d),
-        Err(e) => return Err(td.refused(e)),
+        Err(e) => return Err(td.remote(e)),
     };
     // The backlog can merge only once it knows the descriptor. Armed
     // HERE — after the INIT reply, before START — so the invariant
@@ -4209,10 +4190,10 @@ where
         Some(s) => {
             let mut c = s.control.lock();
             if s.stop.load(Ordering::Relaxed) {
-                Ok(false)
+                false
             } else {
                 let started = op.start(c.paused);
-                if matches!(started, Ok(true)) {
+                if started {
                     c.op = Some(op.clone());
                 }
                 started
@@ -4220,17 +4201,15 @@ where
         }
         None => op.start(false),
     };
-    match started {
-        Ok(true) => {}
-        Ok(false) => return Err(td.cancelled()),
-        Err(_) => return Err(td.lost()),
+    if !started {
+        return Err(td.cancelled());
     }
     // Handle present: race the cycle's end against an explicit cancel so
     // a stop issued while no server data is arriving ends the cycle
     // immediately instead of parking forever on an idle monitor. pvxs
     // wakes the worker the same way — `_cancel` runs through
     // `loop.tryInvoke` (clientmon.cpp:810-824). The handle's teardown may
-    // already have ended the op; `MonitorOp::cancel` ends it once, so both
+    // already have ended the op; `MonitorOp::end` ends it once, so both
     // orders send the one DESTROY.
     let stopped = async {
         match &state {
@@ -4610,8 +4589,9 @@ struct MonitorTeardown<'a> {
 }
 
 impl MonitorTeardown<'_> {
-    /// Unpublish the cycle's op from the handle.
+    /// End the cycle's op and unpublish it from the handle.
     fn release(&self) {
+        self.op.end();
         if let Some(s) = self.state {
             s.control.lock().op.take();
         }
@@ -4620,7 +4600,6 @@ impl MonitorTeardown<'_> {
     /// Clean end of stream (FINISH with a success Status): the server ended
     /// the op (`clientmon.cpp:743-754`).
     fn finished(&self, at: Finish) -> Result<Finish, MonitorEnd> {
-        self.op.ended_by_server();
         self.release();
         Ok(at)
     }
@@ -4628,7 +4607,6 @@ impl MonitorTeardown<'_> {
     /// The subscriber cancelled (`stop()` / handle dropped), or its callback
     /// panicked.
     fn cancelled(&self) -> MonitorEnd {
-        self.op.cancel();
         self.release();
         MonitorEnd::ChannelClosed
     }
@@ -4636,29 +4614,18 @@ impl MonitorTeardown<'_> {
     /// The circuit went away underneath us; the driver re-searches and
     /// resubscribes.
     fn lost(&self) -> MonitorEnd {
-        self.op.ended_by_server();
         self.release();
         MonitorEnd::ConnectionLost
     }
 
-    /// Op-local remote error on the FINISH that ends the stream. pvxs
-    /// delivers it as a `RemoteError` to this subscription and keeps the
-    /// circuit (`clientmon.cpp:612-614`).
+    /// Op-local: the server's error, on the FINISH that ends the stream or
+    /// on the INIT reply, which pvxs delivers as a `RemoteError` to this
+    /// subscription, keeping the circuit (`clientmon.cpp:612-614`), or an
+    /// INIT reply with a NULL type. pvxs keeps a NULL-typed subscription and
+    /// faults the circuit at its first update, which has no type to decode
+    /// against (`clientmon.cpp:550`, `dataencode.cpp:703-705`); ending it
+    /// here fails it alone.
     fn remote(&self, e: PvaError) -> MonitorEnd {
-        self.op.ended_by_server();
-        self.release();
-        MonitorEnd::Remote(e)
-    }
-
-    /// Op-local: the server refused the INIT, or answered it with a NULL
-    /// type. The server holds the op either way, so it is destroyed, as
-    /// pvxs destroys an op a non-final reply ended (`clientmon.cpp:743-753`).
-    /// pvxs keeps a NULL-typed subscription and faults the circuit at its
-    /// first update, which has no type to decode against
-    /// (`clientmon.cpp:550`, `dataencode.cpp:703-705`); ending it here fails
-    /// it alone.
-    fn refused(&self, e: PvaError) -> MonitorEnd {
-        self.op.cancel();
         self.release();
         MonitorEnd::Remote(e)
     }

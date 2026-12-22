@@ -1809,6 +1809,15 @@ impl ServerConn {
         }
     }
 
+    /// [`Self::send_for_channel_sync`] for a frame about the op on `ioid`,
+    /// which is not queued once the server holds no such op.
+    pub(crate) fn send_for_op(&self, ioid: u32, frame: Vec<u8>) -> bool {
+        self.circuit
+            .ioid_to_sid
+            .sid_of(ioid)
+            .is_some_and(|sid| self.send_for_channel_sync(sid, frame).is_ok())
+    }
+
     /// Runs `send` with channel `sid`'s counters while the SID is live; a SID
     /// that is not is [`PvaError::Disconnected`]. A frame for a registered SID
     /// is queued only in here or by `end_sid`: the entry is held across
@@ -2055,11 +2064,10 @@ impl ServerConn {
         self.forget_ioid(ioid);
     }
 
-    /// The SID `ioid` was still bound to, unbinding it: `None` once a
-    /// CMD_DESTROY_CHANNEL or the circuit's end took the server's op with
-    /// it. Both ends send only on `Some`: pvxs sends nothing for an op its
-    /// channel's destruction took (`GPROp::disconnected`,
-    /// `clientget.cpp:380-404`), and the first end takes the binding.
+    /// The SID `ioid` was still bound to, unbinding it: `None` once the
+    /// server holds no such op, its last reply received or its channel or
+    /// circuit gone (`clientmon.cpp:743-753`, `clientget.cpp:380-404`).
+    /// Both ends send only on `Some`, and the first end takes the binding.
     fn take_binding(&self, ioid: u32) -> Option<u32> {
         self.circuit.ioid_to_sid.take(ioid)
     }
@@ -2475,6 +2483,7 @@ fn route_frame(frame: Frame, peer: SocketAddr, circuit: &Circuit) -> Result<(), 
         by_ioid,
         by_cid,
         by_sid_close,
+        ioid_to_sid,
         ioid_to_cmd,
         chan_stats,
         fence,
@@ -2671,8 +2680,20 @@ fn route_frame(frame: Frame, peer: SocketAddr, circuit: &Circuit) -> Result<(), 
             Some((subcmd, ok)) if op.answer(ioid, subcmd, ok)? => op.recipient(),
             _ => None,
         },
-        IoidSlot::Info(slot) => slot.take().map(Recipient::Once),
+        IoidSlot::Info(slot) => {
+            ioid_to_sid.take(ioid);
+            slot.take().map(Recipient::Once)
+        }
         IoidSlot::Monitor(sink) => {
+            // FINISH, on an update, a status or the INIT reply. Unbound
+            // before the subscription can see the frame.
+            if frame
+                .payload
+                .get(4)
+                .is_some_and(|subcmd| subcmd & 0x10 != 0)
+            {
+                ioid_to_sid.take(ioid);
+            }
             sink.push(frame);
             return Ok(());
         }
@@ -2903,8 +2924,10 @@ fn end_sid(
 }
 
 /// Each op's channel, both ways: the SID an IOID is bound to, and the IOIDs
-/// bound to each SID, so a channel's end visits only its own ops. Whoever
-/// removes an IOID's binding (`take`, `detach`) owns that op's end.
+/// bound to each SID, so a channel's end visits only its own ops. An op is
+/// bound for as long as the server may hold it: [`route_frame`] unbinds one
+/// on its last reply, whether or not its caller has taken that reply yet.
+/// Whoever removes an IOID's binding (`take`, `detach`) owns that op's end.
 #[derive(Default)]
 struct IoidBindings {
     sid: DashMap<u32, u32>,
@@ -2920,7 +2943,6 @@ impl IoidBindings {
         self.ioids.entry(sid).or_default().push(ioid);
     }
 
-    #[cfg(test)]
     fn sid_of(&self, ioid: u32) -> Option<u32> {
         self.sid.get(&ioid).map(|r| *r.value())
     }

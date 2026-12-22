@@ -4443,8 +4443,8 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             //
                             // `SubscriptionSink::status` is exactly that:
                             // delivers `Err(ServerError(status))` to the
-                            // subscriber without removing the registry
-                            // record.
+                            // subscriber, `ECA_DISCONN` excepted, without
+                            // removing the registry record.
                             deliver_update(io, &fence, &event_tx, ioid, |sink| {
                                 sink.status(eca_status)
                             });

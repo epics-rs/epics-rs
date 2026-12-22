@@ -208,8 +208,7 @@ impl QueueInner {
     }
 
     /// A value or an error (I2). `Delivered` outside coalescing, `Slotted`
-    /// while coalescing. A disconnect, the client's or a server's, is never
-    /// merged.
+    /// while coalescing. A disconnect is never merged.
     fn push(
         &mut self,
         generation: u64,
@@ -599,7 +598,8 @@ pub(crate) enum MonitorDeliveryOutcome {
     /// its handle, a cancelled subscribe never built one, or its callback
     /// panicked. Not a lost update; the coordinator cancels the subscription.
     ConsumerGone,
-    /// Filtered by client-side deadband (no action).
+    /// Not for the application: a value inside the client-side deadband, or
+    /// a server's `ECA_DISCONN` (no action).
     Filtered,
     /// Subscription not found.
     NotFound,
@@ -757,12 +757,14 @@ impl SubscriptionSink {
         })
     }
 
+    /// A server's status for this subscription, which stays installed. Its
+    /// `ECA_DISCONN` goes no further, as in C `oldSubscription::exception`
+    /// (`oldSubscription.cpp:80`): only the circuit's end or silence is a
+    /// disconnect ([`Self::disconnected`]).
     pub(crate) fn status(&self, eca_status: u32) -> MonitorDeliveryOutcome {
-        self.deliver(|delivering| {
-            delivering.error(super::types::server_failure(
-                eca_status,
-                CaError::ServerError,
-            ))
+        self.deliver(|delivering| match eca_status {
+            crate::protocol::ECA_DISCONN => MonitorDeliveryOutcome::Filtered,
+            _ => delivering.error(CaError::ServerError(eca_status)),
         })
     }
 
@@ -1996,31 +1998,22 @@ mod tests {
         );
     }
 
-    /// A server's `ECA_DISCONN` is a disconnect like the client's own: while
-    /// coalescing it is not replaced by the values after it.
+    /// A server's `ECA_DISCONN` in an event is neither queued nor put in the
+    /// place of the value held while coalescing.
     #[test]
-    fn a_server_disconnect_while_coalescing_follows_the_values_before_it() {
+    fn a_servers_disconn_status_leaves_the_queue_as_it_is() {
         let mut reg = SubscriptionRegistry::new();
-        let (tx, rx) = MonitorQueue::pair(2);
+        let (tx, rx) = MonitorQueue::pair(1);
         reg.add(slotted_record(tx));
-        for v in [1, 2, 3] {
-            post_long(&mut reg, v);
-        }
-
         reg.on_monitor_error(1, ECA_DISCONN);
-        for v in [4, 5] {
-            post_long(&mut reg, v);
-        }
+        assert!(rx.take_raw().is_none());
 
+        post_long(&mut reg, 1);
+        post_long(&mut reg, 2);
+        reg.on_monitor_error(1, ECA_DISCONN);
         assert_eq!(
             drain(&rx),
-            [
-                Ok(EpicsValue::Long(1)),
-                Ok(EpicsValue::Long(2)),
-                Ok(EpicsValue::Long(3)),
-                Err(ECA_DISCONN),
-                Ok(EpicsValue::Long(5)),
-            ]
+            [Ok(EpicsValue::Long(1)), Ok(EpicsValue::Long(2))]
         );
     }
 
@@ -2340,13 +2333,15 @@ mod tests {
     /// finds the queue full is appended behind it.
     #[test]
     fn an_error_within_capacity_stays_ahead_of_later_values() {
+        use epics_base_rs::error::eca::ECA_GETFAIL;
+
         let mut reg = SubscriptionRegistry::new();
         let (tx, rx) = MonitorQueue::pair(2);
         reg.add(slotted_record(tx));
 
         post_long(&mut reg, 1);
         assert!(matches!(
-            reg.on_monitor_error(1, 192),
+            reg.on_monitor_error(1, ECA_GETFAIL),
             MonitorDeliveryOutcome::Delivered
         ));
         for v in [2, 3] {
@@ -2358,7 +2353,11 @@ mod tests {
 
         assert_eq!(
             drain(&rx),
-            [Ok(EpicsValue::Long(1)), Err(192), Ok(EpicsValue::Long(3))]
+            [
+                Ok(EpicsValue::Long(1)),
+                Err(ECA_GETFAIL),
+                Ok(EpicsValue::Long(3))
+            ]
         );
     }
 

@@ -473,9 +473,10 @@ pub(crate) const LIBCA_UNRESPONSIVE_SITE: ExceptionSite = ExceptionSite::At("../
 /// and `:1324` on the checkout.
 pub(crate) const LIBCA_MULTIPLY_DEFINED_SITE: ExceptionSite = ExceptionSite::At("../cac.cpp", 1323);
 
-/// The error a server's failure `status` for a request is. ECA_DISCONN is a
-/// disconnect whoever reports it, a gateway relaying its upstream's included,
-/// so a caller tests for [`CaError::Disconnected`] alone.
+/// The error a server's failure `status` for a get or a put is. ECA_DISCONN
+/// is a disconnect whoever reports it, a gateway relaying its upstream's
+/// included, so a caller tests for [`CaError::Disconnected`] alone. A
+/// subscription's status goes to `SubscriptionSink::status` instead.
 pub(crate) fn server_failure(status: u32, carried: fn(u32) -> CaError) -> CaError {
     if status == crate::protocol::ECA_DISCONN {
         CaError::Disconnected

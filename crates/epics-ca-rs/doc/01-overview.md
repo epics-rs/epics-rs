@@ -192,7 +192,9 @@ type.
 Wire-level errors carry an ECA code (61 codes total, see
 `protocol.rs::ECA_*`). `CaError::WriteFailed(eca)` is the common
 "server replied with an ECA error" case. A disconnect is
-`CaError::Disconnected` on every path, a server's ECA_DISCONN included.
+`CaError::Disconnected` on every path, a server's ECA_DISCONN for a get or
+a put included; one in a monitor event says nothing of the channel, and is
+not handed to the subscriber, as in libca.
 
 ### Diagnostics
 

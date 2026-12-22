@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
+use epics_base_rs::runtime::log::ErrlogCapture;
 use epics_base_rs::runtime::task::Period;
 use epics_ca_rs::discovery::{DnsRegistration, DnsUpdater, TsigAlgo, TsigKey, ZoneSnippet};
 use epics_ca_rs::server::CaServer;
@@ -144,10 +145,7 @@ async fn serve(
     sends: Arc<impl Fn(&Message, Message) -> Vec<Vec<u8>>>,
     ask_again: Arc<Notify>,
 ) {
-    while let Ok(len) = conn.read_u16().await {
-        let mut body = vec![0u8; len.into()];
-        conn.read_exact(&mut body).await.expect("read a request");
-        let request = Message::from_vec(&body).expect("decode a request");
+    while let Some(request) = read_request(&mut conn).await {
         requests.lock().unwrap().push(request.clone());
         let mut code = loop {
             let asked_again = ask_again.notified();
@@ -179,11 +177,6 @@ async fn serve(
                 }
             }
         }
-        reply
-            .set_id(request.id())
-            .set_message_type(MessageType::Response)
-            .set_op_code(request.op_code())
-            .add_queries(request.queries().iter().cloned());
         let Some(code) = code else { return };
         let mut reply = reply_to(&request, code);
         reply.add_answers(answers);
@@ -1113,6 +1106,241 @@ async fn a_registration_that_fails_at_boot_is_tried_until_the_server_takes_it() 
         assert_eq!(dns.records().len(), 3);
         assert_eq!(seen.count(REGISTERED), 1);
     }
+}
+
+/// `softioc-rs` shows nothing of the log. Each phase below lasts for several
+/// attempts.
+#[tokio::test]
+async fn the_console_says_each_change_of_a_registration_once() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let mut errlog = ErrlogCapture::start();
+    let answer = Arc::new(Mutex::new(Poll::Ready(Some(ResponseCode::NoError))));
+    let dns = DnsServer::start_polled({
+        let answer = answer.clone();
+        move |_| *answer.lock().unwrap()
+    })
+    .await;
+    let server = dns.addr.to_string();
+    let updater = DnsUpdater::register(DnsRegistration {
+        keepalive: Period::from_millis(NonZeroU64::new(10).unwrap()),
+        ..registration(&dns)
+    })
+    .await
+    .unwrap();
+
+    let refused = |code| Poll::Ready(Some(code));
+    let works = refused(ResponseCode::NoError);
+    for (phase, said) in [
+        (works, None),
+        (
+            refused(ResponseCode::Refused),
+            Some("failed: DNS server {}: answered Query Refused (rcode 5)"),
+        ),
+        (
+            refused(ResponseCode::NotAuth),
+            Some("failed: DNS server {}: answered Not authorized (rcode 9)"),
+        ),
+        (works, Some("works again")),
+        (
+            Poll::Pending,
+            Some("failed: DNS server {}: no answer in time"),
+        ),
+        (works, Some("works again")),
+    ] {
+        *answer.lock().unwrap() = phase;
+        dns.ask_again.notify_waiters();
+        if phase.is_pending() {
+            // An attempt is given up after 5 s.
+            tokio::time::pause();
+        }
+        // The first may have met the phase before, and the last is not done.
+        let attempts = dns.updates() + 5;
+        until("the attempts", &Seen::default(), || {
+            dns.updates() >= attempts
+        })
+        .await;
+        if phase.is_pending() {
+            tokio::time::resume();
+        }
+        let said = said.map(|said| said.replace("{}", &server));
+        let said =
+            said.map(|said| format!(r#"DNS registration of "motor-ioc" in test.local. {said}"#));
+        assert_eq!(console(&mut errlog), Vec::from_iter(said), "{phase:?}");
+    }
+
+    *answer.lock().unwrap() = refused(ResponseCode::Refused);
+    updater.shutdown().await;
+    let said = console(&mut errlog);
+    let withdrawal = said.last().expect("a line for the refused withdrawal");
+    assert_eq!(
+        withdrawal.replace(&server, "SERVER"),
+        r#"DNS registration of "motor-ioc" in test.local. may still be in the zone: DNS server SERVER: answered Query Refused (rcode 5)"#
+    );
+}
+
+/// What a server does with one attempt to register.
+#[derive(Clone, Copy)]
+enum Does {
+    NotListen,
+    Close,
+    Reset,
+    Hang,
+    /// The start of a message that is no answer, though it has this code.
+    Garbage(ResponseCode),
+    /// The first bytes of an answer, signed with the secret if there is one.
+    Answer(ResponseCode, Option<[u8; 32]>, usize),
+}
+
+/// The reply as a server that has `secret` for the request's key sends it.
+fn signed(mut reply: Message, request: &Message, secret: [u8; 32]) -> Message {
+    let record = &request.signature()[0];
+    let Some(RData::DNSSEC(DNSSECRData::TSIG(asked))) = record.data() else {
+        panic!("no TSIG record: {record}");
+    };
+    let (algorithm, name) = (asked.algorithm().clone(), record.name().clone());
+    let signer = TSigner::new(secret.to_vec(), algorithm.clone(), name.clone(), 300).unwrap();
+    let tsig = TSIG::new(algorithm, asked.time(), 300, vec![], reply.id(), 0, vec![]);
+    let covered = message_tbs(Some(asked.mac()), &reply, &tsig, &name).unwrap();
+    let tsig = tsig.set_mac(signer.sign(&covered).unwrap());
+    reply.add_tsig(make_tsig_record(name, tsig));
+    reply
+}
+
+/// The text of an error tells one way to die from another, and so would each
+/// attempt be a change.
+async fn the_console_says_once_what_the_server_does(key: Option<[u8; 32]>) {
+    use Does::*;
+    use ResponseCode::{NoError, Refused, ServFail};
+
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let mut errlog = ErrlogCapture::start();
+    let seen = Seen::default();
+    let _log = tracing::subscriber::set_default(seen.clone());
+    let failures = || {
+        let log = seen.log.lock().unwrap();
+        let failures = log.iter().filter(|l| l.contains("registration failed"));
+        failures.count()
+    };
+    let held = HeldPort::tcp();
+    let server = SocketAddr::from((Ipv4Addr::LOCALHOST, held.port));
+    let _updater = DnsUpdater::register(DnsRegistration {
+        server,
+        zone: "test.local.".into(),
+        instance: "motor-ioc".into(),
+        host: "motor-host".into(),
+        keepalive: Period::from_millis(NonZeroU64::new(10).unwrap()),
+        tsig: key.map(|secret| TsigKey {
+            name: "epics-key".into(),
+            algorithm: TsigAlgo::HmacSha256,
+            secret: secret.into(),
+        }),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    const WHOLE: usize = usize::MAX;
+    let silent = [Close, Reset, Hang, NotListen];
+    let mut invalid = vec![Answer(NoError, None, 12), Answer(NoError, None, 5)];
+    invalid.extend([Garbage(Refused), Garbage(ServFail)]);
+    let mut refused = vec![Answer(Refused, key, WHOLE), Answer(Refused, None, 12)];
+    if key.is_some() {
+        let wrong = Some([8; 32]);
+        invalid.extend([Answer(NoError, None, WHOLE), Answer(NoError, wrong, WHOLE)]);
+        refused.extend([Answer(Refused, None, WHOLE), Answer(Refused, wrong, WHOLE)]);
+    }
+    let mut listener = None;
+    let mut hanging = Vec::new();
+    for (phase, said) in [
+        (silent.repeat(10), "failed: DNS server {}: "),
+        (
+            invalid.repeat(2),
+            "failed: DNS server {}: its answer is not valid: ",
+        ),
+        (
+            refused.repeat(2),
+            "failed: DNS server {}: answered Query Refused (rcode 5)",
+        ),
+        (vec![Answer(NoError, key, WHOLE)], "works again"),
+    ] {
+        for does in phase {
+            let failed = failures();
+            if let NotListen = does {
+                listener = None;
+            } else {
+                if listener.is_none() {
+                    listener = Some(TcpListener::bind(server).await.unwrap());
+                }
+                let (mut conn, _) = listener.as_ref().unwrap().accept().await.unwrap();
+                let request = read_request(&mut conn).await.expect("a request");
+                match does {
+                    NotListen | Close => {}
+                    Reset => conn.set_zero_linger().unwrap(),
+                    Hang => hanging.push(conn),
+                    Garbage(code) => {
+                        let mut message = reply_to(&request, code);
+                        message.set_message_type(MessageType::Query);
+                        send(&mut conn, &message.to_vec().unwrap()[..12]).await;
+                    }
+                    Answer(code, secret, len) => {
+                        let mut reply = reply_to(&request, code);
+                        if let Some(secret) = secret {
+                            reply = signed(reply, &request, secret);
+                        }
+                        let mut reply = reply.to_vec().unwrap();
+                        reply.truncate(len);
+                        send(&mut conn, &reply).await;
+                    }
+                }
+            }
+            // An attempt is given up after 5 s, and Windows tries for 2 s to
+            // connect where nothing listens.
+            let slow = matches!(does, NotListen | Hang);
+            if slow {
+                tokio::time::pause();
+            }
+            until("the attempt ends", &seen, || {
+                failures() > failed || seen.logged(&["INFO", "registered"])
+            })
+            .await;
+            if slow {
+                tokio::time::resume();
+            }
+        }
+        let said = said.replace("{}", &server.to_string());
+        let said = format!(r#"DNS registration of "motor-ioc" in test.local. {said}"#);
+        let lines = console(&mut errlog);
+        assert!(
+            matches!(&lines[..], [line] if line.starts_with(&said)),
+            "{said}: {lines:#?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_fails_in_many_ways_is_one_line_on_the_console() {
+    the_console_says_once_what_the_server_does(None).await;
+}
+
+#[tokio::test]
+async fn a_server_with_a_key_that_fails_in_many_ways_is_one_line_on_the_console() {
+    the_console_says_once_what_the_server_does(Some([7; 32])).await;
+}
+
+/// The lines about a DNS registration since the last call, without severity.
+/// On a paused clock an attempt may be given up before it is connected.
+fn console(errlog: &mut ErrlogCapture) -> Vec<String> {
+    let lines = errlog.take().into_iter();
+    lines
+        .filter_map(|line| {
+            let at = line.find("DNS registration")?;
+            Some(line[at..].trim_end().replace("no connection", "no answer"))
+        })
+        .collect()
 }
 
 /// A server that is down may take longer to fail an attempt than the period.

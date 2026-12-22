@@ -27,33 +27,38 @@
 #![cfg(feature = "discovery-dns-update")]
 
 use std::convert::Infallible;
+use std::fmt::Display;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU64;
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use epics_base_rs::net::IfaceMap;
+use epics_base_rs::runtime::log::{ErrlogSevEnum, errlog_sev_vprintf};
 use epics_base_rs::runtime::task::{
     Elapsed, Instant, Period, deadline_from_now, sleep, timeout_at,
 };
 
 use futures_util::future::join_all;
-use futures_util::{FutureExt, StreamExt};
+use futures_util::{FutureExt, Stream, StreamExt, TryFutureExt};
 use hickory_client::client::AsyncClient;
 use hickory_client::error::ClientError;
 use hickory_client::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode, UpdateMessage};
 use hickory_client::rr::rdata::{PTR, SRV, TXT};
 use hickory_client::rr::{DNSClass, Name, RData, Record, RecordType};
 use hickory_client::tcp::TcpClientStream;
-use hickory_proto::DnsHandle;
-use hickory_proto::error::{ProtoError, ProtoResult};
+use hickory_proto::error::{ProtoError, ProtoErrorKind, ProtoResult};
 use hickory_proto::iocompat::AsyncIoTokioAsStd;
-use hickory_proto::op::{MessageFinalizer, MessageVerifier};
+use hickory_proto::op::{Header, MessageFinalizer, MessageVerifier};
 use hickory_proto::rr::dnssec::rdata::tsig::TsigAlgorithm;
 use hickory_proto::rr::dnssec::tsig::TSigner;
-use hickory_proto::xfer::{DnsExchangeSend, DnsMultiplexer};
+use hickory_proto::serialize::binary::{BinDecodable, BinDecoder};
+use hickory_proto::xfer::{DnsClientStream, DnsExchangeSend, DnsMultiplexer, SerialMessage};
+use hickory_proto::{DnsHandle, TokioTime};
 
 use super::tsig::{TsigAlgo, TsigKey, labels};
 use super::zone::instance_name;
@@ -221,7 +226,16 @@ async fn run(
     match registration.unregister(open, by).await {
         Ok(()) => tracing::info!(zone = %reg.zone, instance = %reg.instance,
             "DNS UPDATE: unregistered on shutdown"),
-        Err(e) => tracing::warn!(error = %e, "DNS UPDATE delete on shutdown failed"),
+        Err(e) => {
+            tracing::warn!(error = %e, "DNS UPDATE delete on shutdown failed");
+            errlog_sev_vprintf(
+                ErrlogSevEnum::Major,
+                format_args!(
+                    "DNS registration of {} may still be in the zone: {e}\n",
+                    registration.of
+                ),
+            );
+        }
     }
 }
 
@@ -297,8 +311,34 @@ impl Sent {
     }
 }
 
-/// A [`DnsRegistration`] whose names, key and TXT strings DNS can carry.
+/// What the server did. The text of the error may differ from one attempt to
+/// the next while this stays the same.
+#[derive(Clone, Copy, PartialEq)]
+enum Cause {
+    /// It gave no answer, whatever the reason.
+    Silent,
+    /// The signature or the form of its answer is wrong.
+    BadAnswer,
+    Answered(ResponseCode),
+}
+
+struct Failure {
+    cause: Cause,
+    error: ClientError,
+}
+
+impl From<Failure> for ClientError {
+    fn from(failure: Failure) -> Self {
+        failure.error
+    }
+}
+
+/// A [`DnsRegistration`] whose names, key, TXT strings and TTL DNS can carry.
 struct Registration {
+    /// Instance and zone as configured, for the console.
+    of: String,
+    /// Why the last attempt to register failed. `None` before the first too.
+    failing: parking_lot::Mutex<Option<Cause>>,
     server: SocketAddr,
     zone: Name,
     srv: Record,
@@ -356,6 +396,8 @@ impl Registration {
         let txt = RData::TXT(TXT::new(txt_strs));
         let ptr = RData::PTR(PTR(instance_fqdn.clone()));
         let registration = Self {
+            of: format!("{:?} in {}", reg.instance, reg.zone),
+            failing: parking_lot::Mutex::new(None),
             server: reg.server,
             zone,
             srv: Record::from_rdata(instance_fqdn.clone(), ttl, srv),
@@ -371,21 +413,46 @@ impl Registration {
         Ok(registration)
     }
 
+    /// The console gets one line when this begins to fail, when the cause
+    /// changes and when it works again.
     async fn register(&self, unanswered: &mut Vec<Sent>) -> Result<(), ClientError> {
+        let attempt = self.attempt(unanswered).await;
+        let now = attempt.as_ref().err().map(|failure| failure.cause);
+        let attempt = attempt.map_err(ClientError::from);
+        let mut failing = self.failing.lock();
+        if *failing != now {
+            let of = &self.of;
+            match &attempt {
+                Ok(()) => errlog_sev_vprintf(
+                    ErrlogSevEnum::Info,
+                    format_args!("DNS registration of {of} works again\n"),
+                ),
+                Err(e) => errlog_sev_vprintf(
+                    ErrlogSevEnum::Major,
+                    format_args!("DNS registration of {of} failed: {e}\n"),
+                ),
+            }
+            *failing = now;
+        }
+        attempt
+    }
+
+    async fn attempt(&self, unanswered: &mut Vec<Sent>) -> Result<(), Failure> {
         unanswered.retain_mut(|sent| sent.reply().now_or_never().is_none());
         if unanswered.len() == MAX_UNANSWERED {
-            return Err(self.failed(format!(
+            let how = format!(
                 "the last {MAX_UNANSWERED} UPDATEs are unanswered, sending no more until one is"
-            )));
+            );
+            return Err(self.failed(Cause::Silent, how));
         }
         let connection = self.connect(None).await?;
         unanswered.push(Sent::new(connection, self.addition()));
         // It stays there if this is where the attempt is given up.
         let sent = unanswered.last_mut().expect("pushed above");
         let answer = by_deadline(None, sent.reply()).await;
-        let reply = answer.map_err(|_| self.failed(NO_ANSWER))?;
+        let reply = answer.map_err(|_| self.failed(Cause::Silent, NO_ANSWER))?;
         unanswered.pop();
-        self.accepted(reply.map_err(|e| self.failed(e))?)
+        self.accepted(reply.map_err(|e| self.no_reply(e))?)
     }
 
     /// Without `by`, each step has its own bound.
@@ -429,7 +496,7 @@ impl Registration {
         let reply = self.ask(shared, by).await?;
         match reply.response_code() {
             ResponseCode::YXRRSet => Ok(()),
-            _ => self.accepted(reply),
+            _ => Ok(self.accepted(reply)?),
         }
     }
 
@@ -539,7 +606,7 @@ impl Registration {
                 Ok(())
             }
             // It may have been applied all the same.
-            Err(e) => Err(self.failed(e)),
+            Err(e) => Err(self.no_reply(e)),
         };
 
         // An IOC binds its port before it registers, so one whose record this
@@ -627,39 +694,64 @@ impl Registration {
         update
     }
 
-    async fn ask(&self, message: Message, by: Option<Instant>) -> Result<Message, ClientError> {
+    async fn ask(&self, message: Message, by: Option<Instant>) -> Result<Message, Failure> {
         let mut sent = Sent::new(self.connect(by).await?, message);
         let answer = by_deadline(by, sent.reply()).await;
         answer
-            .map_err(|_| self.failed(NO_ANSWER))?
-            .map_err(|e| self.failed(e))
+            .map_err(|_| self.failed(Cause::Silent, NO_ANSWER))?
+            .map_err(|e| self.no_reply(e))
     }
 
-    async fn connect(&self, by: Option<Instant>) -> Result<AsyncClient, ClientError> {
+    async fn connect(&self, by: Option<Instant>) -> Result<AsyncClient, Failure> {
         // TCP because UPDATE messages can grow, and because it keeps their order.
         let (stream, sender) =
             TcpClientStream::with_future(open(self.server), self.server, STEP_BOUND);
         // A message that times out in there is forgotten; `Registration` has to
         // know of it until it is answered.
-        let messages =
-            DnsMultiplexer::with_timeout(stream, sender, Duration::MAX, self.signer.clone());
+        let messages = DnsMultiplexer::with_timeout(
+            stream.map_ok(Readable),
+            sender,
+            Duration::MAX,
+            self.signer.clone(),
+        );
         let (client, background) = by_deadline(by, AsyncClient::connect(messages))
             .await
-            .map_err(|_| self.failed("no connection in time"))?
-            .map_err(|e| self.failed(e))?;
+            .map_err(|_| self.failed(Cause::Silent, "no connection in time"))?
+            .map_err(|e| self.failed(Cause::Silent, e))?;
         tokio::spawn(background);
         Ok(client)
     }
 
-    fn accepted(&self, reply: Message) -> Result<(), ClientError> {
+    fn accepted(&self, reply: Message) -> Result<(), Failure> {
         match reply.response_code() {
             ResponseCode::NoError => Ok(()),
-            code => Err(self.failed(format!("answered {}", code_text(code)))),
+            code => {
+                let how = format!("answered {}", code_text(code));
+                Err(self.failed(Cause::Answered(code), how))
+            }
         }
     }
 
-    fn failed(&self, how: impl std::fmt::Display) -> ClientError {
-        ClientError::from(format!("DNS server {}: {how}", self.server))
+    /// `e` is one of [`bad_answer`] if the server did answer.
+    fn no_reply(&self, e: ProtoError) -> Failure {
+        let ProtoErrorKind::FormError { header, error } = e.kind() else {
+            return self.failed(Cause::Silent, e);
+        };
+        match header.response_code() {
+            ResponseCode::NoError => {
+                let how = format!("its answer is not valid: {error}");
+                self.failed(Cause::BadAnswer, how)
+            }
+            code => {
+                let how = format!("answered {}; {error}", code_text(code));
+                self.failed(Cause::Answered(code), how)
+            }
+        }
+    }
+
+    fn failed(&self, cause: Cause, how: impl Display) -> Failure {
+        let error = ClientError::from(format!("DNS server {}: {how}", self.server));
+        Failure { cause, error }
     }
 }
 
@@ -771,6 +863,54 @@ fn code_text(code: ResponseCode) -> String {
     format!("{code} (rcode {})", u16::from(code))
 }
 
+/// The error of a reply that is not valid, with its response code if that can be
+/// read. hickory's client makes no error of this kind.
+fn bad_answer(reply: &[u8], error: ProtoError) -> ProtoError {
+    // The rest of a message may hold the upper bits of the code (EDNS).
+    let header = match Message::from_vec(reply) {
+        Ok(message) => *message.header(),
+        Err(_) => Header::read(&mut BinDecoder::new(reply)).unwrap_or_default(),
+    };
+    let header = Some(header)
+        .filter(|header| header.message_type() == MessageType::Response)
+        .unwrap_or_default();
+    let error = Box::new(error);
+    ProtoErrorKind::FormError { header, error }.into()
+}
+
+/// A connection that fails at a message it cannot read. hickory drops such a
+/// message, as if the server had not answered.
+struct Readable(TcpClientStream<AsyncIoTokioAsStd<TokioTcpStream>>);
+
+impl Stream for Readable {
+    type Item = Result<SerialMessage, ProtoError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let next = ready!(self.0.poll_next_unpin(cx));
+        Poll::Ready(next.map(|message| {
+            let message = message?;
+            match message.to_message() {
+                Ok(_) => Ok(message),
+                Err(e) => Err(bad_answer(message.bytes(), e)),
+            }
+        }))
+    }
+}
+
+impl Display for Readable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl DnsClientStream for Readable {
+    type Time = TokioTime;
+
+    fn name_server_addr(&self) -> SocketAddr {
+        self.0.name_server_addr()
+    }
+}
+
 /// A `TSigner` whose failed check of a reply still names the reply's response
 /// code. A server that rejects the key answers unsigned (RFC 8945 5.2), and
 /// hickory drops such a reply, code and all.
@@ -784,14 +924,7 @@ impl MessageFinalizer for CodeKeepingSigner {
     ) -> ProtoResult<(Vec<Record>, Option<MessageVerifier>)> {
         let (records, verifier) = self.0.finalize_message(message, current_time)?;
         let verifier = verifier.map(|mut verify| -> MessageVerifier {
-            Box::new(move |reply| {
-                verify(reply).map_err(|e| match Message::from_vec(reply) {
-                    Ok(m) if m.response_code() != ResponseCode::NoError => {
-                        ProtoError::from(format!("answered {}; {e}", code_text(m.response_code())))
-                    }
-                    _ => e,
-                })
-            })
+            Box::new(move |reply| verify(reply).map_err(|e| bad_answer(reply, e)))
         });
         Ok((records, verifier))
     }

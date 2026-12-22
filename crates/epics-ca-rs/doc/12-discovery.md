@@ -144,8 +144,10 @@ lets the IOC do it itself:
   connection. A registration is then tried again every `keepalive`
   interval until the server takes it; a delete is not. The IOC's console,
   where `softioc-rs` shows nothing of the log, says once that the
-  registration fails and why, again when the reason changes, and when it
-  works again. Only settings that
+  registration fails and why, and once that it works again. In between it
+  says more only when the server does something else: it gives no answer, for
+  whatever reason, it answers with another response code, or its answer is
+  not valid, such as one with a wrong signature. Only settings that
   no server could take, such as an instance name that is too long,
   stop the registration for good: `softioc-rs` then does not start and
   prints the reason, while a `CaServer` logs it and serves without the
@@ -193,14 +195,17 @@ names other servers to ask, the name is another host's and its records stay. A
 wildcard such as `*.facility.local` gives the name an address too: delete the
 old record by hand then.
 
-The host that the `SRV` record names is one in the zone or a full name:
-
-- `--dns-update-host` is a full name if it ends with a dot or lies in the
-  zone, so `ioc1.facility.local` is one in the zone `facility.local.`. The
-  zone is added to any other: `ioc1` gives `ioc1.facility.local`, and
-  `ioc1.example.org` needs the dot at its end, as in `ioc1.example.org.`;
-- `$HOSTNAME` or the system's host name is a full name if it has a dot in it;
-- the `host` of a `DnsRegistration` is a full name only if it ends with a dot.
+The host that the `SRV` record names is one in the zone or a full name.
+`softioc-rs` takes a name as full if it lies in the zone or ends with a dot,
+so `ioc1.facility.local` is one in the zone `facility.local.`. It adds the zone
+to any other name, from `--dns-update-host` and from the system alike: `ioc1`
+gives `ioc1.facility.local`, and `ioc7.bl2` gives `ioc7.bl2.facility.local`. A
+machine of another domain, whose system name is `ioc1.example.org`, therefore
+needs `--dns-update-host ioc1.example.org.`, with the dot at its end. When the
+zone is added to a system name that has a dot in it, the console says at the
+start which host the record names; `--dns-update-host` with the right name
+ends that line. The `host` of a `DnsRegistration` is a full name only if it
+ends with a dot.
 
 ```bash
 softioc-rs --pv MOTOR:X:VAL:double:0.0 \

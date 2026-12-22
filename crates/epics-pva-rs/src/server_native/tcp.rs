@@ -1260,15 +1260,13 @@ impl<F> Drop for UntilEnd<F> {
 /// backpressure) is handed to `spawn`, which schedules an immediate first
 /// poll that re-registers every waker the noop poll discarded.
 ///
-/// Returns the end handle when promoted, `None` when the body already
-/// ran to completion (nothing left to end). Either way the body's
-/// [`ExecFinishGuard`] has queued (or will queue) its `ExecFinished`, and
-/// the read loop drains that queue only after the caller's
-/// [`finish_exec_data_task`] bookkeeping ran, so the `last_request`
-/// disposition in [`apply_exec_finish`] is unchanged.
-fn poll_inline_or_spawn<F>(reactor: &epics_base_rs::runtime::task::Reactor, fut: F) -> Option<OpEnd>
+/// A body that finished here hands its [`ExecFinished`] back
+/// ([`ExecFinishGuard::reply`]); a promoted one queues it, and so does one
+/// that panicked. The caller passes the outcome to
+/// [`finish_exec_data_task`].
+fn poll_inline_or_spawn<F>(reactor: &epics_base_rs::runtime::task::Reactor, fut: F) -> ExecRun
 where
-    F: std::future::Future<Output = ()> + Send + 'static,
+    F: std::future::Future<Output = Option<ExecFinished>> + Send + 'static,
 {
     // Out of the slot for the poll, so a body that re-enters here boxes its own.
     let mut body = match take_inline_box::<F>() {
@@ -1278,26 +1276,44 @@ where
         }
         None => Box::pin(Some(fut)),
     };
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut cx = std::task::Context::from_waker(INLINE_POLL);
     // A panic on this poll ends the body as it would end its task: the body
     // drops with its guards, and the read loop goes on with the connection.
     let polled = contain(std::panic::AssertUnwindSafe(|| {
         poll_body(&mut body, &mut cx)
     }));
     match polled {
-        Ok(std::task::Poll::Ready(())) => {
+        Ok(std::task::Poll::Ready(fin)) => {
             body.set(None);
             put_inline_box(body);
-            None
+            ExecRun::Ended(fin)
         }
         Ok(std::task::Poll::Pending) => {
             let (end, state) = OpEnd::new();
-            let body = std::future::poll_fn(move |cx| poll_body(&mut body, cx));
+            let body = std::future::poll_fn(move |cx| poll_body(&mut body, cx).map(drop));
             reactor.spawn(UntilEnd::new(body, state));
-            Some(end)
+            ExecRun::Promoted(end)
         }
-        Err(_) => None,
+        Err(_) => ExecRun::Ended(None),
     }
+}
+
+/// The waker of [`poll_inline_or_spawn`]'s own poll. One static: `will_wake`
+/// compares addresses, and two calls of `Waker::noop` need not return one.
+static INLINE_POLL: &std::task::Waker = std::task::Waker::noop();
+
+/// Whether the poll in progress is [`poll_inline_or_spawn`]'s, and no task's:
+/// a task polled without a waker would never go on.
+async fn polled_inline() -> bool {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(cx.waker().will_wake(INLINE_POLL))).await
+}
+
+/// What [`poll_inline_or_spawn`] made of an EXEC body.
+enum ExecRun {
+    /// It is over; `None` when it queued its own end.
+    Ended(Option<ExecFinished>),
+    /// A task runs it.
+    Promoted(OpEnd),
 }
 
 /// Poll `fut` once on this thread; one that is not ready is finished on a
@@ -1353,13 +1369,13 @@ impl<T, D: FnOnce(Option<T>)> Drop for DeliverOnce<T, D> {
 }
 
 /// An emptied box is a finished body, so `None` is `Ready`.
-fn poll_body<F: std::future::Future<Output = ()>>(
+fn poll_body<T: Default, F: std::future::Future<Output = T>>(
     body: &mut std::pin::Pin<Box<Option<F>>>,
     cx: &mut std::task::Context<'_>,
-) -> std::task::Poll<()> {
+) -> std::task::Poll<T> {
     body.as_mut()
         .as_pin_mut()
-        .map_or(std::task::Poll::Ready(()), |f| f.poll(cx))
+        .map_or_else(|| std::task::Poll::Ready(T::default()), |f| f.poll(cx))
 }
 
 type InlineBox<F> = Option<std::pin::Pin<Box<Option<F>>>>;
@@ -1546,9 +1562,9 @@ async fn refuse_untyped_init(
 /// The Rust EXEC handlers serialize their response from a body that
 /// cannot reach `ch.ops`, so the read-loop owner defers cleanup to
 /// [`apply_exec_finish`], which fires when the body's [`ExecFinishGuard`]
-/// signals completion (right after the reply is handed to the writer). Both
-/// branches therefore keep the op reserved and install the end guard; only
-/// the bookkeeping differs:
+/// signals completion (right after the reply is handed to the writer). A
+/// promoted body therefore keeps the op reserved and installs the end guard;
+/// only the bookkeeping differs:
 ///
 /// - last request (`subcmd & 0x10`): mark `last_request` so the completion
 ///   owner removes the op (matching pvxs `ServerOp::cleanup`) once the reply
@@ -1556,15 +1572,18 @@ async fn refuse_untyped_init(
 /// - otherwise: leave it `Executing`; the completion owner returns it to
 ///   `Idle` so a later explicit re-EXEC is accepted.
 ///
-/// `abort` is `None` when the body completed inline — there is no task to
-/// abort, and the op's guard slot is already `None` (an `Idle` op holds no
-/// guard, and `begin_exec` only admits `Idle` ops).
-fn finish_exec_data_task(ch: &mut ChannelState, ioid: u32, subcmd: u8, end: Option<OpEnd>) {
-    if let Some(op_mut) = ch.op_mut(&ioid) {
-        if subcmd & QosFlags::DESTROY != 0 {
-            op_mut.last_request = true;
-        }
-        op_mut.data_task_end = end.map(Arc::new);
+/// A body that completed inline is settled here and now: this loop polled it,
+/// so its frame is queued and it has no task to wait out.
+fn finish_exec_data_task(ch: &mut ChannelMut<'_>, ioid: u32, subcmd: u8, run: ExecRun) {
+    let last = subcmd & QosFlags::DESTROY != 0;
+    let end = match run {
+        ExecRun::Ended(Some(fin)) => return settle_exec(ch, fin, last),
+        ExecRun::Ended(None) => None,
+        ExecRun::Promoted(end) => Some(Arc::new(end)),
+    };
+    if let Some(op) = ch.op_mut(&ioid) {
+        op.last_request |= last;
+        op.data_task_end = end;
     }
 }
 
@@ -1772,7 +1791,7 @@ struct ExecFinished {
 /// RAII finalizer held as a single local at the top of a data-phase
 /// task body, and the task's only route to the writer.
 ///
-/// [`Self::reply`] queues the completion signal ahead of the terminal frame;
+/// [`Self::reply`] gives the completion ahead of the terminal frame;
 /// `Drop` covers every exit that emits none — a panic, or an
 /// [`OpEnd`]-driven end (DESTROY / channel teardown /
 /// disconnect). Because it is one local that no path can step around, both
@@ -1781,8 +1800,9 @@ struct ExecFinished {
 /// (see CLAUDE.md "Strong state transitions").
 struct ExecFinishGuard {
     tx: mpsc::UnboundedSender<ExecFinished>,
-    /// `None` once the signal has been queued — by [`Self::reply`] ahead of a
-    /// terminal frame, or by `Drop` on a path that emits none.
+    /// `None` once the completion has been returned or queued — by
+    /// [`Self::reply`] ahead of a terminal frame, or by `Drop` on a path that
+    /// emits none.
     fin: Option<ExecFinished>,
 }
 
@@ -1833,33 +1853,44 @@ impl ExecFinishGuard {
     /// reaches the writer through this method or not at all, so no site can
     /// enqueue a body while its own op is still marked `Executing`.
     ///
+    /// Under [`poll_inline_or_spawn`]'s own poll the read loop is this
+    /// thread and dispatches nothing until the body returns, so the signal is
+    /// returned to it rather than queued.
+    ///
     /// `encode` runs once the reply has its turn
     /// ([`ChannelTx::reserve_reply`]). An error it gives keeps a
     /// `last_request` GPR op `Idle` with the marker preserved for a later
     /// EXEC (pvxs `serverget.cpp:89-90`).
-    async fn reply<E>(mut self, tx: &ChannelTx, encode: E)
+    async fn reply<E>(mut self, tx: &ChannelTx, encode: E) -> Option<ExecFinished>
     where
         E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
     {
         let (ok, permit) = tx.reserve_reply(UnsentReply::Waiting(encode)).await;
-        if let Some(mut fin) = self.fin.take() {
+        if let Some(fin) = self.fin.as_mut() {
             fin.success = ok;
-            let _ = self.tx.send(fin);
+        }
+        if !polled_inline().await {
+            self.signal();
         }
         if let Some(permit) = permit {
             permit.send();
+        }
+        self.fin.take()
+    }
+
+    fn signal(&mut self) {
+        // Unbounded so `Drop` never loses the signal to a full channel; the
+        // only `send` failure is a closed receiver (the read loop already
+        // ended and dropped every op).
+        if let Some(fin) = self.fin.take() {
+            let _ = self.tx.send(fin);
         }
     }
 }
 
 impl Drop for ExecFinishGuard {
     fn drop(&mut self) {
-        // Unbounded so this sync Drop never loses the signal to a full
-        // channel; the only `send` failure is a closed receiver (the read
-        // loop already ended and dropped every op).
-        if let Some(fin) = self.fin.take() {
-            let _ = self.tx.send(fin);
-        }
+        self.signal();
     }
 }
 
@@ -1887,6 +1918,20 @@ async fn apply_exec_finish(channels: &mut ChannelTable, fin: ExecFinished) {
     let Some(mut ch) = channels.get_mut(&fin.sid) else {
         return;
     };
+    let ends = ch
+        .ops()
+        .get(&fin.ioid)
+        .filter(|op| op.monitor_op_id == fin.op_id)
+        .map(|op| op.end_tasks().collect::<Vec<_>>());
+    // Its producer signalled after reserving its frame, or on ending with
+    // nothing owed, so this wait cannot depend on the writer.
+    all_ended(ends.unwrap_or_default()).await;
+    settle_exec(&mut ch, fin, false);
+}
+
+/// The disposition of [`apply_exec_finish`], for an EXEC with no task left;
+/// `last` when its own frame asked for the op's end.
+fn settle_exec(ch: &mut ChannelMut<'_>, fin: ExecFinished, last: bool) {
     // Return the PUT decode scratch to its channel before any op
     // disposition: the channel outlives the op (a pvput client destroys
     // its op per put), and even a stale-op_id signal carries a tree
@@ -1895,19 +1940,15 @@ async fn apply_exec_finish(channels: &mut ChannelTable, fin: ExecFinished) {
         ch.put_scratch = Some(s);
     }
     let Some(op) = ch
-        .ops()
-        .get(&fin.ioid)
+        .op_mut(&fin.ioid)
         .filter(|op| op.monitor_op_id == fin.op_id)
     else {
         return;
     };
-    let remove = op.last_request && fin.success;
-    // Its producer signalled after reserving its frame, or on ending with
-    // nothing owed, so this wait cannot depend on the writer.
-    all_ended(op.end_tasks().collect()).await;
-    if remove {
+    op.last_request |= last;
+    if op.last_request && fin.success {
         ch.remove_op(fin.ioid);
-    } else if let Some(op) = ch.op_mut(&fin.ioid) {
+    } else {
         op.exec_state = ExecState::Idle;
         op.data_task_end = None;
     }
@@ -6503,7 +6544,7 @@ impl OpFinished {
 /// The ends queued for the read loop, their only consumer.
 ///
 /// Every end queued before a frame was read is applied before that frame is
-/// dispatched. A guard queues its op's end ahead of the reply
+/// dispatched. A task's guard queues its op's end ahead of the reply
 /// ([`ExecFinishGuard::reply`]), so what a client sends on that reply finds
 /// the op idle, or its IOID free. Polling these queues ahead of the socket
 /// does not give that: a task on another thread can queue the end, and the
@@ -9733,7 +9774,7 @@ async fn handle_op(
                 scratch: None,
             };
             let exec_fin_tx_task = exec_fin_tx.clone();
-            let end = poll_inline_or_spawn(reactor, async move {
+            let run = poll_inline_or_spawn(reactor, async move {
                 // returns this op to `Idle` (via the read-loop owner)
                 // when the task ends, so a later explicit re-EXEC is accepted.
                 let exec_fin_guard = ExecFinishGuard::new(exec_fin_tx_task, exec_fin);
@@ -9773,9 +9814,9 @@ async fn handle_op(
                         )
                         .after(&op_log, ioid, order)
                     })
-                    .await;
+                    .await
             });
-            finish_exec_data_task(&mut ch, ioid, subcmd, end);
+            finish_exec_data_task(&mut ch, ioid, subcmd, run);
         }
         OpKind::Put => {
             // pvxs `serverget.cpp:364` derives `isput = cmd!=CMD_GET
@@ -9819,7 +9860,7 @@ async fn handle_op(
                     scratch: None,
                 };
                 let exec_fin_tx_task = exec_fin_tx.clone();
-                let end = poll_inline_or_spawn(reactor, async move {
+                let run = poll_inline_or_spawn(reactor, async move {
                     let exec_fin_guard = ExecFinishGuard::new(exec_fin_tx_task, exec_fin);
                     let ctx = crate::server_native::source::ChannelContext {
                         peer,
@@ -9866,9 +9907,9 @@ async fn handle_op(
                             )
                             .after(&op_log, ioid, order)
                         })
-                        .await;
+                        .await
                 });
-                finish_exec_data_task(&mut ch, ioid, subcmd, end);
+                finish_exec_data_task(&mut ch, ioid, subcmd, run);
                 return Ok(());
             }
             // PUT EXEC (subcmd & 0x40 == 0): read bitset (which
@@ -9926,7 +9967,7 @@ async fn handle_op(
                 scratch: None,
             };
             let exec_fin_tx_task = exec_fin_tx.clone();
-            let end = poll_inline_or_spawn(reactor, async move {
+            let run = poll_inline_or_spawn(reactor, async move {
                 let mut exec_fin_guard = ExecFinishGuard::new(exec_fin_tx_task, exec_fin);
                 let ctx = crate::server_native::source::ChannelContext {
                     peer,
@@ -9979,9 +10020,9 @@ async fn handle_op(
                         }
                         .after(&op_log, ioid, order)
                     })
-                    .await;
+                    .await
             });
-            finish_exec_data_task(&mut ch, ioid, subcmd, end);
+            finish_exec_data_task(&mut ch, ioid, subcmd, run);
         }
         OpKind::Monitor => {
             // pvxs `servermon.cpp:643-708` splits the data-phase MONITOR
@@ -10160,7 +10201,7 @@ async fn handle_op(
                 scratch: None,
             };
             let exec_fin_tx_task = exec_fin_tx.clone();
-            let end = poll_inline_or_spawn(reactor, async move {
+            let run = poll_inline_or_spawn(reactor, async move {
                 let exec_fin_guard = ExecFinishGuard::new(exec_fin_tx_task, exec_fin);
                 let op_log = rpc_ctx_val.log.clone();
                 let call = async {
@@ -10212,9 +10253,9 @@ async fn handle_op(
                         }
                         .after(&op_log, ioid, order)
                     })
-                    .await;
+                    .await
             });
-            finish_exec_data_task(&mut ch, ioid, subcmd, end);
+            finish_exec_data_task(&mut ch, ioid, subcmd, run);
         }
     }
     Ok(())
@@ -10962,12 +11003,8 @@ mod tests {
     }
 
     /// a throwaway data-phase-completion sender for handler calls in
-    /// tests that do not exercise the read-loop owner's `Idle`-return arm.
-    /// The receiver is dropped immediately, so the spawned task's
-    /// `ExecFinishGuard::drop` `send` is a harmless no-op (the op keeps its
-    /// `Executing` state, exactly as a single in-flight EXEC would, since
-    /// these tests never call [`apply_exec_finish`]). Tests that assert the
-    /// return-to-`Idle` build a real channel and keep the receiver.
+    /// tests in which no EXEC waits, or whose promoted EXEC need not end: its
+    /// signal is lost with the receiver, so its op stays `Executing`.
     fn discard_exec_fin() -> mpsc::UnboundedSender<ExecFinished> {
         mpsc::unbounded_channel().0
     }
@@ -20085,7 +20122,11 @@ mod tests {
         // Last request: subcmd = 0x50 (0x40 | 0x10).
         let mut channels = make_channels();
         let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
-        let (tx, mut rx) = test_srv_tx(16);
+        // The writer has no room, so the reply waits for it on a task.
+        let (tx, mut rx) = test_srv_tx(1);
+        tx.send(vec![0u8])
+            .await
+            .expect("the filler takes the only slot");
         let (exec_fin_tx, mut exec_fin_rx) = mpsc::unbounded_channel::<ExecFinished>();
         handle_op(
             &crate::test_reactor(),
@@ -20125,6 +20166,7 @@ mod tests {
                 "the op is marked last_request so the completion owner frees it"
             );
         }
+        assert_eq!(rx.recv().await.as_deref(), Some(&[0u8][..]));
         // The response arrives — the task was not aborted by the deferral.
         let resp = rx.recv().await.expect("GET data response emitted");
         assert_eq!(
@@ -20149,7 +20191,8 @@ mod tests {
         );
 
         // Not the last request: subcmd = 0x00. The op is returned to Idle on
-        // completion, never removed.
+        // completion, never removed. The reply has room, so that is before the
+        // next frame, with no signal for the owner to wait for.
         let mut channels = make_channels();
         let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
         let (tx, mut rx) = test_srv_tx(16);
@@ -20178,11 +20221,10 @@ mod tests {
         .await
         .expect("GET EXEC (not last request) ok");
         let _ = rx.recv().await.expect("GET data response emitted");
-        let fin = exec_fin_rx
-            .recv()
-            .await
-            .expect("data task signals completion");
-        apply_exec_finish(&mut channels, fin).await;
+        assert!(
+            exec_fin_rx.try_recv().is_err(),
+            "an EXEC that waited for nothing leaves no signal behind"
+        );
         assert!(
             channels.get(&sid).unwrap().ops().contains_key(&ioid),
             "non-last-request GET EXEC keeps the op registered after completion"
@@ -20197,6 +20239,35 @@ mod tests {
                 .exec_state,
             ExecState::Idle,
             "a completed non-last-request EXEC returns the op to Idle"
+        );
+
+        handle_op(
+            &crate::test_reactor(),
+            &exec_frame(0x50),
+            &tx,
+            &mut channels,
+            order,
+            &fixed_out_order(order),
+            OpKind::Get,
+            &config,
+            &mut encode_cache,
+            &mut TypeCache::new(),
+            peer,
+            &cred,
+            &discard_mon_fin(),
+            &exec_fin_tx,
+            &ParkCtx {
+                peer,
+                cred: &Arc::new(ClientCredentials::anonymous(peer)),
+                ready_tx: &discard_park_ready(),
+            },
+        )
+        .await
+        .expect("GET EXEC (last request, with room) ok");
+        let _ = rx.recv().await.expect("GET data response emitted");
+        assert!(
+            !channels.get(&sid).unwrap().ops().contains_key(&ioid),
+            "a last-request GET answered at once frees its IOID at once"
         );
     }
 
@@ -24714,13 +24785,14 @@ mod inline_body_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll};
 
-    use super::poll_inline_or_spawn;
+    use super::{ExecFinished, ExecRun, poll_inline_or_spawn};
     use crate::server_native::blocking::tests::harness_reactor;
 
-    async fn holding(held: Arc<()>, ran: Arc<AtomicUsize>) {
+    async fn holding(held: Arc<()>, ran: Arc<AtomicUsize>) -> Option<ExecFinished> {
         std::future::ready(()).await;
         std::hint::black_box(&held);
         ran.fetch_add(1, Ordering::Relaxed);
+        None
     }
 
     /// Bodies of two call sites alternating on one thread, as GET and PUT
@@ -24737,15 +24809,22 @@ mod inline_body_tests {
         };
         let small = || {
             let body = holding(held.clone(), ran.clone());
-            assert!(poll_inline_or_spawn(&reactor, body).is_none());
+            assert!(matches!(
+                poll_inline_or_spawn(&reactor, body),
+                ExecRun::Ended(None)
+            ));
         };
         let big = || {
             let (big, ran) = ([0u8; 4096], ran.clone());
             let body = async move {
                 std::hint::black_box(&big);
                 ran.fetch_add(1, Ordering::Relaxed);
+                None
             };
-            assert!(poll_inline_or_spawn(&reactor, body).is_none());
+            assert!(matches!(
+                poll_inline_or_spawn(&reactor, body),
+                ExecRun::Ended(None)
+            ));
         };
         allocs(&small);
         allocs(&big);
@@ -24769,10 +24848,10 @@ mod inline_body_tests {
     struct Holds(Arc<()>);
 
     impl Future for Holds {
-        type Output = ();
-        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        type Output = Option<ExecFinished>;
+        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
             std::hint::black_box(&self.0);
-            Poll::Ready(())
+            Poll::Ready(None)
         }
     }
 
@@ -24782,7 +24861,10 @@ mod inline_body_tests {
             let reactor = harness_reactor();
             let held = Arc::new(());
             for _ in 0..2 {
-                assert!(poll_inline_or_spawn(&reactor, Holds(held.clone())).is_none());
+                assert!(matches!(
+                    poll_inline_or_spawn(&reactor, Holds(held.clone())),
+                    ExecRun::Ended(None)
+                ));
                 assert_eq!(
                     Arc::strong_count(&held),
                     1,
@@ -25870,8 +25952,7 @@ mod bfr15_tests {
         );
     }
 
-    /// (d) A completed EXEC returns the op to `Idle` (through the read-loop
-    /// owner via `ExecFinished`/`apply_exec_finish`), so a later explicit
+    /// (d) A completed EXEC returns the op to `Idle`, so a later explicit
     /// re-EXEC is accepted as a fresh exec and runs a second source read.
     #[epics_macros_rs::epics_test]
     async fn bfr15_completed_exec_returns_op_to_idle_and_allows_reexec() {
@@ -25893,10 +25974,8 @@ mod bfr15_tests {
         let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
         let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
         let mon = mpsc::unbounded_channel::<MonitorFinished>().0;
-        let (exec_tx, mut exec_rx) = mpsc::unbounded_channel::<ExecFinished>();
+        let exec_tx = mpsc::unbounded_channel::<ExecFinished>().0;
 
-        // First EXEC completes; the task sends its response, then its
-        // ExecFinishGuard drops and signals the owner.
         handle_op(
             &crate::test_reactor(),
             &get_exec_frame(sid, ioid, order),
@@ -25922,9 +26001,6 @@ mod bfr15_tests {
         .expect("first GET EXEC ok");
         let _resp = rx.recv().await.expect("first GET response emitted");
 
-        // Owner applies the completion → op back to Idle, end guard cleared.
-        let fin = exec_rx.recv().await.expect("ExecFinished signalled");
-        apply_exec_finish(&mut channels, fin).await;
         assert_eq!(op_exec_state(&channels, sid, ioid), ExecState::Idle);
         assert!(!op_end_armed(&channels, sid, ioid));
         assert_eq!(get_calls.load(Ordering::SeqCst), 1);
@@ -27084,7 +27160,9 @@ mod tx_byte_budget_tests {
         let tx = tx.clone();
         let (end, state) = OpEnd::new();
         let body: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
-            Box::pin(async move { guard.reply(&tx, move |_| ExecReply::done(reply)).await });
+            Box::pin(async move {
+                guard.reply(&tx, move |_| ExecReply::done(reply)).await;
+            });
         (UntilEnd::new(body, state), end)
     }
 
@@ -27192,7 +27270,9 @@ mod tx_byte_budget_tests {
         let reply_tx = tx.clone();
         let (end, state) = OpEnd::new();
         let body: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
-            Box::pin(async move { guard.reply(&reply_tx, |_| ExecReply::done(vec![1u8])).await });
+            Box::pin(async move {
+                guard.reply(&reply_tx, |_| ExecReply::done(vec![1u8])).await;
+            });
         let mut producer = std::pin::pin!(UntilEnd::new(body, state));
         op.data_task_end = Some(Arc::new(end));
         let mut channels = ChannelTable::new();

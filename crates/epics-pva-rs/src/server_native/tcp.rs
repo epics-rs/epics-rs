@@ -43,8 +43,8 @@ use crate::proto::{
     ReadExt, Status, WriteExt, encode_size_into, encode_string_into,
 };
 use crate::pvdata::encode::{
-    EncodeTypeCache, TypeCache, decode_pv_field_cached, decode_pv_field_with_bitset_into,
-    encode_pv_field, encode_type_desc, encode_type_desc_cached,
+    EncodeTypeCache, TypeCache, decode_pv_field_with_bitset_into, encode_pv_field,
+    encode_type_desc, encode_type_desc_cached,
 };
 use crate::pvdata::{FieldDesc, NoConvert, PvField, RpcReply};
 
@@ -4863,35 +4863,30 @@ fn parse_client_credentials(
     // later reference it by `0xFE <slot>` from a pvRequest/EXEC body, and
     // vice versa — pvxs shares one connection `rxRegistry` (conn.h:23)
     // across every inbound decode, including CONNECTION_VALIDATION.
-    let auth_desc =
-        crate::pvdata::encode::decode_type_desc_cached_opt(&mut cur, order, decode_cache)
-            .map_err(|e| PvaError::Decode(format!("CONN_VALIDATION auth desc: {e}")))?;
-    if let Some(desc) = auth_desc {
-        let value = decode_pv_field_cached(&desc, &mut cur, order, decode_cache)
-            .map_err(|e| PvaError::Decode(format!("CONN_VALIDATION auth value: {e}")))?;
-        if let PvField::Structure(s) = value {
-            for (name, field) in &s.fields {
-                match (name.as_str(), field) {
-                    ("user", PvField::Scalar(crate::pvdata::ScalarValue::String(v))) => {
-                        creds.account = v.clone();
-                    }
-                    // NOTE the absence of a `host` arm, and do not add one.
-                    // A client MAY advertise `host`, and pvxs has no field to
-                    // put it in: `server::ClientCredentials`
-                    // (`src/pvxs/srvcommon.h:36-56`) carries peer, iface,
-                    // method, account, raw and roles() and no host at all.
-                    // QSRV derives the ACF host from the socket instead
-                    // (`ioc/credentials.cpp:27-29`). We used to copy the wire
-                    // string straight into the field the HAG gate matches,
-                    // which let a client pick its own host identity — so the
-                    // field is now written only by `with_server_derived`, from
-                    // the peer, and this parser cannot reach it.
-                    //
-                    // Same rule, same reason, as the `groups`/`roles` field a
-                    // client MAY also advertise: trusting it would be an ACL
-                    // bypass. Both are ignored here and derived below.
-                    _ => {}
+    let auth = crate::pvdata::encode::decode_typed_value_cached(&mut cur, order, decode_cache)
+        .map_err(|e| PvaError::Decode(format!("CONN_VALIDATION auth: {e}")))?;
+    if let Some((_, PvField::Structure(s))) = auth {
+        for (name, field) in &s.fields {
+            match (name.as_str(), field) {
+                ("user", PvField::Scalar(crate::pvdata::ScalarValue::String(v))) => {
+                    creds.account = v.clone();
                 }
+                // NOTE the absence of a `host` arm, and do not add one.
+                // A client MAY advertise `host`, and pvxs has no field to
+                // put it in: `server::ClientCredentials`
+                // (`src/pvxs/srvcommon.h:36-56`) carries peer, iface,
+                // method, account, raw and roles() and no host at all.
+                // QSRV derives the ACF host from the socket instead
+                // (`ioc/credentials.cpp:27-29`). We used to copy the wire
+                // string straight into the field the HAG gate matches,
+                // which let a client pick its own host identity — so the
+                // field is now written only by `with_server_derived`, from
+                // the peer, and this parser cannot reach it.
+                //
+                // Same rule, same reason, as the `groups`/`roles` field a
+                // client MAY also advertise: trusting it would be an ACL
+                // bypass. Both are ignored here and derived below.
+                _ => {}
             }
         }
     }
@@ -7760,27 +7755,6 @@ impl std::ops::DerefMut for ConnChannels {
     }
 }
 
-/// Decode the VALUE body of an INIT pvRequest, after its descriptor
-/// has already been read from `cur`.
-///
-/// pvxs `from_wire_type_value` (`dataencode.cpp:747-752`): once the
-/// descriptor yields a non-null `Value`, it ALWAYS runs `from_wire_full`
-/// to read the value body, and the decoded `Value` is the request, however
-/// few bytes its body took; a wire fault there leaves the buffer bad and
-/// the caller `bev.reset()`s the connection (`serverget.cpp:371-375`,
-/// `servermon.cpp:489-501`). A request made only of empty structures, such
-/// as `field(value)`, takes zero value bytes and still selects: its
-/// meaning is in the descriptor.
-fn decode_init_pv_request_value(
-    cur: &mut std::io::Cursor<&[u8]>,
-    req_desc: &FieldDesc,
-    order: ByteOrder,
-    decode_cache: &mut TypeCache,
-) -> Result<PvField, String> {
-    decode_pv_field_cached(req_desc, cur, order, decode_cache)
-        .map_err(|e| format!("invalid pvRequest value: {e}"))
-}
-
 /// Decode an INIT pvRequest (`type + full value`) — the single owner of the
 /// INIT pvRequest wire shape for every op kind (GET / PUT / MONITOR / RPC).
 ///
@@ -7808,20 +7782,17 @@ fn decode_init_pv_request_value(
 ///
 /// A present-but-malformed descriptor, or a non-null descriptor whose value
 /// body is truncated, is still the `!M.good()` fault the callers turn into a
-/// connection reset.
+/// connection reset. A request made only of empty structures, such as
+/// `field(value)`, takes zero value bytes and still selects: its meaning is in
+/// the descriptor.
 fn decode_init_pv_request(
     cur: &mut std::io::Cursor<&[u8]>,
     order: ByteOrder,
     decode_cache: &mut TypeCache,
 ) -> Result<(Option<FieldDesc>, Option<PvField>), String> {
-    let Some(req_desc) =
-        crate::pvdata::encode::decode_type_desc_cached_opt(cur, order, decode_cache)
-            .map_err(|e| format!("invalid pvRequest descriptor: {e}"))?
-    else {
-        return Ok((None, None));
-    };
-    let req_value = decode_init_pv_request_value(cur, &req_desc, order, decode_cache)?;
-    Ok((Some(req_desc), Some(req_value)))
+    crate::pvdata::encode::decode_typed_value_cached(cur, order, decode_cache)
+        .map(Option::unzip)
+        .map_err(|e| format!("invalid pvRequest: {e}"))
 }
 
 /// The last INIT pvRequest a channel decoded that the connection's type
@@ -7932,19 +7903,12 @@ fn decode_rpc_exec_arg(
         return Ok((FieldDesc::Variant, PvField::Null));
     }
     // NULL (0xFF) type code: parameterless RPC (pvxs interop). Routed through
-    // `decode_type_desc_cached_opt`, the single owner of the NULL-type rule,
-    // rather than a local peek.
-    let Some(desc) = crate::pvdata::encode::decode_type_desc_cached_opt(cur, order, decode_cache)
-        .map_err(|e| format!("invalid RPC argument descriptor: {e}"))?
-    else {
-        return Ok((FieldDesc::Variant, PvField::Null));
-    };
-    // Present, non-null descriptor: decode the full value or fail fatally —
-    // a present-but-undecodable body is a protocol error, not a
-    // parameterless call.
-    let value = decode_pv_field_cached(&desc, cur, order, decode_cache)
-        .map_err(|e| format!("invalid RPC argument value: {e}"))?;
-    Ok((desc, value))
+    // `decode_typed_value_cached`, the single owner of the NULL-type rule,
+    // rather than a local peek. A present-but-undecodable body is a protocol
+    // error, not a parameterless call.
+    crate::pvdata::encode::decode_typed_value_cached(cur, order, decode_cache)
+        .map(|arg| arg.unwrap_or((FieldDesc::Variant, PvField::Null)))
+        .map_err(|e| format!("invalid RPC argument: {e}"))
 }
 
 /// Build a minimal [`OpState`] for non-MONITOR ops (GET / PUT /
@@ -12115,8 +12079,17 @@ mod tests {
     /// `decode_pv_field(..).ok()` collapsed both into `None`, silently
     /// dropping `_filter` / pipeline / `process`|`block` options.
     /// Tested by the presence/validity boundary, not by scenario.
-    mod decode_init_pv_request_value_owner {
+    mod decode_init_pv_request_owner {
         use super::*;
+
+        fn decode(desc: &FieldDesc, value: &[u8]) -> Result<Option<PvField>, String> {
+            let order = ByteOrder::Little;
+            let mut wire = Vec::new();
+            crate::pvdata::encode::encode_type_desc(desc, order, &mut wire);
+            wire.extend_from_slice(value);
+            let mut cur = std::io::Cursor::new(&wire[..]);
+            decode_init_pv_request(&mut cur, order, &mut TypeCache::new()).map(|(_, value)| value)
+        }
 
         /// A descriptor that requires value bytes (scalar Int) but whose
         /// frame ends before them is the `from_wire_full` -> `!M.good()`
@@ -12125,16 +12098,8 @@ mod tests {
         #[test]
         fn absent_body_for_scalar_descriptor_is_err() {
             let desc = FieldDesc::Scalar(ScalarType::Int);
-            let buf: &[u8] = &[];
-            let mut cur = std::io::Cursor::new(buf);
             assert!(
-                decode_init_pv_request_value(
-                    &mut cur,
-                    &desc,
-                    ByteOrder::Little,
-                    &mut TypeCache::new()
-                )
-                .is_err(),
+                decode(&desc, &[]).is_err(),
                 "a non-null descriptor needing value bytes with none present \
                  must fault, not collapse to None",
             );
@@ -12166,15 +12131,9 @@ mod tests {
                 )]
                 .into(),
             };
-            let buf: &[u8] = &[];
-            let mut cur = std::io::Cursor::new(buf);
-            let got = decode_init_pv_request_value(
-                &mut cur,
-                &desc,
-                ByteOrder::Little,
-                &mut TypeCache::new(),
-            )
-            .expect("an all-empty request decodes from no bytes");
+            let got = decode(&desc, &[])
+                .expect("an all-empty request decodes from no bytes")
+                .expect("and is not absent");
             assert_eq!(got.descriptor(), desc);
         }
 
@@ -12182,16 +12141,9 @@ mod tests {
         #[test]
         fn present_valid_body_decodes() {
             let desc = FieldDesc::Scalar(ScalarType::Int);
-            let buf: &[u8] = &[42, 0, 0, 0]; // i32 LE = 42
-            let mut cur = std::io::Cursor::new(buf);
             assert_eq!(
-                decode_init_pv_request_value(
-                    &mut cur,
-                    &desc,
-                    ByteOrder::Little,
-                    &mut TypeCache::new()
-                ),
-                Ok(PvField::Scalar(ScalarValue::Int(42))),
+                decode(&desc, &[42, 0, 0, 0]),
+                Ok(Some(PvField::Scalar(ScalarValue::Int(42)))),
             );
         }
 
@@ -12201,16 +12153,8 @@ mod tests {
         #[test]
         fn present_malformed_body_is_err() {
             let desc = FieldDesc::Scalar(ScalarType::Int);
-            let buf: &[u8] = &[1, 2]; // truncated i32
-            let mut cur = std::io::Cursor::new(buf);
             assert!(
-                decode_init_pv_request_value(
-                    &mut cur,
-                    &desc,
-                    ByteOrder::Little,
-                    &mut TypeCache::new()
-                )
-                .is_err(),
+                decode(&desc, &[1, 2]).is_err(),
                 "a present-but-truncated value body must error, not collapse to None",
             );
         }
@@ -12424,7 +12368,7 @@ mod tests {
     /// pvRequest = select all fields) consumes zero value bytes and
     /// `from_wire_full` stays good, so a descriptor-only frame whose
     /// descriptor needs NO bytes is NOT fatal — it registers the op and
-    /// replies, exactly as before. Guards the `decode_init_pv_request_value`
+    /// replies, exactly as before. Guards the `decode_init_pv_request`
     /// fix against over-firing on the common default GET/MONITOR INIT.
     #[epics_macros_rs::epics_test]
     async fn init_empty_selector_descriptor_only_registers_op() {

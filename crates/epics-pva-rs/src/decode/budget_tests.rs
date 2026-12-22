@@ -322,6 +322,7 @@ async fn an_rpc_reply_may_pass_the_servers_ceiling() {
 #[derive(Debug, Clone, Copy)]
 enum Sent {
     Login,
+    PvRequest,
     Put,
     RpcArgument,
 }
@@ -349,9 +350,9 @@ fn typed(value: &[u8]) -> Vec<u8> {
     [&pv_type()[..], &[0], value].concat()
 }
 
-/// What a server does with `message` when it carries `value`.
+/// What a server does with `message` when `body` is what it carries.
 #[cfg(tokio_backend)]
-fn send(addr: SocketAddr, message: Sent, value: &[u8]) -> Outcome {
+fn send(addr: SocketAddr, message: Sent, body: &[u8]) -> Outcome {
     const INIT: u8 = 0x08;
     let mut sock = TcpStream::connect(addr).unwrap();
     sock.set_read_timeout(Some(FACT_BUDGET)).unwrap();
@@ -373,7 +374,7 @@ fn send(addr: SocketAddr, message: Sent, value: &[u8]) -> Outcome {
     let login = matches!(message, Sent::Login);
     encode_string_into(if login { "ca" } else { "anonymous" }, ORDER, &mut p);
     if login {
-        p.extend_from_slice(&typed(value));
+        p.extend_from_slice(body);
     }
     let validated = ask(
         Command::ConnectionValidation,
@@ -396,19 +397,21 @@ fn send(addr: SocketAddr, message: Sent, value: &[u8]) -> Outcome {
         p.extend_from_slice(body);
         p
     };
-    let (cmd, value) = match message {
-        // The elements' type is one the PUT's pvRequest has defined.
-        Sent::Put => (Command::Put, [&[1, 1 << 1], value].concat()),
-        Sent::RpcArgument => (Command::Rpc, typed(value)),
+    let cmd = match message {
+        Sent::PvRequest | Sent::Put => Command::Put,
+        Sent::RpcArgument => Command::Rpc,
         Sent::Login => unreachable!(),
     };
+    if matches!(message, Sent::PvRequest) {
+        return outcome(ask(cmd, &op(INIT, body), cmd));
+    }
     ask(cmd, &op(INIT, &typed(&[0])), cmd).expect("INIT");
-    outcome(ask(cmd, &op(0, &value), cmd))
+    outcome(ask(cmd, &op(0, body), cmd))
 }
 
-/// What a server does with `message` for each of `values`.
+/// What a server does with `message` for each of `bodies`.
 #[cfg(tokio_backend)]
-async fn sent(message: Sent, values: Vec<Vec<u8>>) -> Vec<Outcome> {
+async fn sent(message: Sent, bodies: Vec<Vec<u8>>) -> Vec<Outcome> {
     let pv = SharedPV::new();
     let desc = FieldDesc::Structure {
         struct_id: String::new(),
@@ -421,7 +424,7 @@ async fn sent(message: Sent, values: Vec<Vec<u8>>) -> Vec<Outcome> {
     source.add("PV", pv);
     let server = PvaServer::start(source, PvaServerConfig::isolated()).unwrap();
     let addr = SocketAddr::from(([127, 0, 0, 1], server.tcp_addr().port()));
-    let send_all = move || values.iter().map(|v| send(addr, message, v)).collect();
+    let send_all = move || bodies.iter().map(|b| send(addr, message, b)).collect();
     tokio::task::spawn_blocking(send_all).await.unwrap()
 }
 
@@ -430,8 +433,13 @@ async fn sent(message: Sent, values: Vec<Vec<u8>>) -> Vec<Outcome> {
 #[cfg(tokio_backend)]
 async fn a_message_may_not_pass_the_servers_ceiling(message: Sent) {
     let [types, nulls] = over_the_ceiling();
+    let bodies = [elements(100, 2 << 20), types, nulls].map(|value| match message {
+        // The elements' type is one the PUT's pvRequest has defined.
+        Sent::Put => [&[1, 1 << 1], &value[..]].concat(),
+        _ => typed(&value),
+    });
     assert_eq!(
-        sent(message, vec![elements(100, 2 << 20), types, nulls]).await,
+        sent(message, bodies.into()).await,
         [
             Outcome::Took,
             Outcome::ResetTheCircuit,
@@ -457,6 +465,45 @@ async fn a_put_may_not_pass_the_servers_ceiling() {
 #[epics_macros_rs::epics_test]
 async fn an_rpc_argument_may_not_pass_the_servers_ceiling() {
     a_message_may_not_pass_the_servers_ceiling(Sent::RpcArgument).await;
+}
+
+/// A type and its value draw on one allowance: `n` empty structures of a long
+/// id, which the type and the value each hold again for every one of them.
+#[cfg(tokio_backend)]
+async fn a_type_and_its_value_share_an_allowance(message: Sent) {
+    let body = |n: usize| {
+        let mut long = vec![0x80];
+        encode_string_into(&"i".repeat(4000), ORDER, &mut long);
+        long.push(0);
+        // The RPC's INIT has bound the slots of `pv_type`.
+        let mut members = vec![("m", define(6, long))];
+        members.resize(n, ("m", vec![0xFE, 6, 0]));
+        structure(&members)
+    };
+    // 4000 bytes n times over in each, of 2 MiB and 1280 bytes for each of n.
+    assert_eq!(
+        sent(message, vec![body(200), body(500)]).await,
+        [Outcome::Took, Outcome::ResetTheCircuit],
+        "{message:?}"
+    );
+}
+
+#[cfg(tokio_backend)]
+#[epics_macros_rs::epics_test]
+async fn a_logins_type_and_value_share_an_allowance() {
+    a_type_and_its_value_share_an_allowance(Sent::Login).await;
+}
+
+#[cfg(tokio_backend)]
+#[epics_macros_rs::epics_test]
+async fn a_pv_requests_type_and_value_share_an_allowance() {
+    a_type_and_its_value_share_an_allowance(Sent::PvRequest).await;
+}
+
+#[cfg(tokio_backend)]
+#[epics_macros_rs::epics_test]
+async fn an_rpc_arguments_type_and_value_share_an_allowance() {
+    a_type_and_its_value_share_an_allowance(Sent::RpcArgument).await;
 }
 
 /// A server announcing more authentication methods than its message holds.

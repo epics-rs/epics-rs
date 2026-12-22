@@ -8,7 +8,8 @@
 //! the sum of `WAIT_ABOVE` and its largest frame, at least
 //! `EPICS_CA_MAX_ARRAY_BYTES`. No request that waits is refused for how many
 //! are queued. A caller's timeout bounds the wait too: a request still
-//! waiting when it runs out fails with `Timeout`, unsent.
+//! waiting when it runs out fails with `Timeout`, unsent. A client shut down
+//! or dropped still sends the backlog, and refuses what waits behind it.
 
 #![cfg(feature = "client-core")]
 
@@ -420,14 +421,19 @@ async fn connected() -> (CaClient, CaChannel) {
 /// them for it.
 #[must_use = "the test returns on None: its body already ran in the child"]
 fn rerun() -> Option<[u16; 2]> {
+    // Longer than the test, so the stalled circuit stays connected.
+    rerun_with_conn_tmo("300")
+}
+
+#[must_use = "the test returns on None: its body already ran in the child"]
+fn rerun_with_conn_tmo(conn_tmo: &'static str) -> Option<[u16; 2]> {
     named_port::rerun_holding_ports(
         [named_port::HeldPort::udp, named_port::HeldPort::tcp],
         |[search, circuit]| {
             vec![
                 ("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search}")),
                 ("EPICS_CA_SERVER_PORT", circuit.to_string()),
-                // Longer than the test, so the stalled circuit stays connected.
-                ("EPICS_CA_CONN_TMO", "300".into()),
+                ("EPICS_CA_CONN_TMO", conn_tmo.into()),
                 (
                     "EPICS_CA_MAX_ARRAY_BYTES",
                     kernel_holds_at_most().to_string(),
@@ -474,6 +480,120 @@ async fn async_puts_to_a_stopped_server_wait_with_the_backlog_bounded() {
         "the waiting put once the server reads: {drained:?}"
     );
     assert_eq!(written, queued + 1, "every queued put reaches the server");
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_shutdown_sends_every_queued_put_and_refuses_the_waiting_one() {
+    let Some(ports) = rerun() else {
+        return;
+    };
+    let mock = Mock::start(ports);
+    let (client, ch) = connected().await;
+    mock.answering.store(false, Ordering::SeqCst);
+    let _ = mock.unread().await;
+
+    let value = array();
+    let queued = overfill(&ch, &value).await;
+    let mut waiting: Put<'_> = Box::pin(ch.put_nowait(&value));
+    let waits = poll_once(waiting.as_mut()).is_none();
+    let mut shutdown = Box::pin(client.shutdown());
+    let early = poll_once(shutdown.as_mut());
+    let refused = timeout(FACT_BUDGET, waiting).await;
+    let later = ch.put_nowait(&value).await;
+
+    mock.answering.store(true, Ordering::SeqCst);
+    let ended = timeout(FACT_BUDGET, shutdown).await;
+    drop(client);
+    let written = mock.writes_reach(queued).await;
+    mock.stop();
+
+    assert!(waits, "the put waits while the backlog is past its bound");
+    assert!(early.is_none(), "returned with the puts still queued");
+    assert!(
+        matches!(refused, Ok(Err(CaError::Disconnected))),
+        "the put waiting at the shutdown: {refused:?}"
+    );
+    assert!(
+        matches!(later, Err(CaError::Disconnected)),
+        "a put after the shutdown: {later:?}"
+    );
+    assert!(ended.is_ok(), "still shutting down with the backlog sent");
+    assert_eq!(written, queued, "every queued put reaches the server");
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_dropped_client_sends_every_queued_put() {
+    let Some(ports) = rerun() else {
+        return;
+    };
+    let mock = Mock::start(ports);
+    let (client, ch) = connected().await;
+    mock.answering.store(false, Ordering::SeqCst);
+    let _ = mock.unread().await;
+
+    let value = array();
+    let queued = overfill(&ch, &value).await;
+    let mut waiting: Put<'_> = Box::pin(ch.put_nowait(&value));
+    let waits = poll_once(waiting.as_mut()).is_none();
+    drop(client);
+    let refused = timeout(FACT_BUDGET, waiting).await;
+    mock.answering.store(true, Ordering::SeqCst);
+    let written = mock.writes_reach(queued).await;
+    mock.stop();
+
+    assert!(waits, "the put waits while the backlog is past its bound");
+    assert!(
+        matches!(refused, Ok(Err(CaError::Disconnected))),
+        "the put waiting at the drop: {refused:?}"
+    );
+    assert_eq!(written, queued, "every queued put reaches the server");
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_shutdown_gives_up_on_a_server_that_takes_no_more() {
+    let Some(ports) = rerun_with_conn_tmo("1") else {
+        return;
+    };
+    let mock = Mock::start(ports);
+    let (client, ch) = connected().await;
+    mock.answering.store(false, Ordering::SeqCst);
+    let _ = mock.unread().await;
+
+    let value = array();
+    overfill(&ch, &value).await;
+    let mut waiting: Put<'_> = Box::pin(ch.put_nowait(&value));
+    let waits = poll_once(waiting.as_mut()).is_none();
+    let ended = timeout(FACT_BUDGET, client.shutdown()).await;
+    let refused = timeout(FACT_BUDGET, waiting).await;
+    drop(client);
+    mock.stop();
+
+    assert!(waits, "the put waits while the backlog is past its bound");
+    assert!(
+        ended.is_ok(),
+        "still waiting for a server that reads nothing"
+    );
+    assert!(
+        matches!(refused, Ok(Err(CaError::Disconnected))),
+        "the put waiting at the shutdown: {refused:?}"
+    );
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_shutdown_does_not_wait_out_a_server_that_never_closes() {
+    let Some(ports) = rerun() else {
+        return;
+    };
+    let mock = Mock::start(ports);
+    let (client, _ch) = connected().await;
+    mock.answering.store(false, Ordering::SeqCst);
+    let _ = mock.unread().await;
+
+    let ended = timeout(FACT_BUDGET, client.shutdown()).await;
+    drop(client);
+    mock.stop();
+
+    assert!(ended.is_ok(), "still waiting for the server's close");
 }
 
 #[epics_macros_rs::epics_test]

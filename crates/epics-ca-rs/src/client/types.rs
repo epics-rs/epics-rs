@@ -80,6 +80,14 @@ impl DirectServerWriter {
         }
         Ok(())
     }
+
+    /// The client is done with the circuit: admit no further request, and
+    /// have the writer end once it has sent every one admitted.
+    pub(crate) fn finish(&self) {
+        self.io.send.finish();
+        // Bytes of nothing, to wake a writer waiting for a frame.
+        let _ = self.send_frame(Vec::new());
+    }
 }
 
 /// A circuit's queued request bytes, C `comQueSend::nBytesPending`, and what
@@ -97,6 +105,9 @@ pub(crate) struct SendBacklog {
     /// C `tcpiiu::unresponsiveCircuit`, which fails the wait
     /// (`tcpiiu.cpp:1727-1736`).
     unresponsive: AtomicBool,
+    /// The client is done with the circuit. Set under `admission`, so every
+    /// request admitted is queued by the time it reads `true`.
+    finished: AtomicBool,
     changed: epics_base_rs::runtime::sync::Notify,
     /// Held from a request's admission through its queuing, so no two
     /// requests are admitted on one reading of `bytes`: C decides and queues
@@ -112,9 +123,17 @@ impl SendBacklog {
             floor: crate::protocol::max_array_bytes_buffer(),
             long: Default::default(),
             unresponsive: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
             changed: Default::default(),
             admission: parking_lot::Mutex::new(()),
         }
+    }
+
+    fn finish(&self) {
+        let admission = self.admission.lock();
+        self.finished.store(true, Ordering::SeqCst);
+        drop(admission);
+        self.changed.notify_waiters();
     }
 
     /// Queued bytes past which a request that cannot wait is refused with
@@ -1379,6 +1398,15 @@ impl CircuitIo {
         self.send.changed.notify_waiters();
     }
 
+    pub(crate) fn is_unresponsive(&self) -> bool {
+        self.send.unresponsive.load(Ordering::SeqCst)
+    }
+
+    /// [`DirectServerWriter::finish`] has run.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.send.finished.load(Ordering::SeqCst)
+    }
+
     /// C `ca_client_context::eliminateExcessiveSendBacklog`
     /// (`ca_client_context.cpp:798-820`) with `tcpiiu::flush`
     /// (`tcpiiu.cpp:1710-1744`), and the request's queuing: past
@@ -1473,7 +1501,7 @@ impl CircuitIo {
     /// The circuit can take no request until it recovers, if ever:
     /// `tcpiiu::flush`'s `notConnected` (`tcpiiu.cpp:1727-1736`).
     fn lost(&self) -> bool {
-        !self.is_open() || self.send.unresponsive.load(Ordering::SeqCst)
+        !self.is_open() || self.is_finished() || self.is_unresponsive()
     }
 
     /// `enqueue` run under the admission when at most `limit` bytes are
@@ -1484,7 +1512,7 @@ impl CircuitIo {
         enqueue: &mut Option<impl FnOnce(&Admission) -> R>,
     ) -> Option<R> {
         let _admission = self.send.admission.lock();
-        if self.send.bytes.load(Ordering::SeqCst) > limit {
+        if self.is_finished() || self.send.bytes.load(Ordering::SeqCst) > limit {
             return None;
         }
         let enqueue = enqueue.take().expect("a request is queued once");

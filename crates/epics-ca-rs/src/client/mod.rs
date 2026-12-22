@@ -473,8 +473,7 @@ pub struct CaClient {
     /// runtime thread.
     reactor: epics_base_rs::runtime::task::Reactor,
     /// The thread `reactor` runs this client's tasks on (exec backend).
-    /// `Drop` hands it to its drain, which drops it on that thread once the
-    /// tasks are stopped.
+    /// `Drop` keeps it until the transport manager has ended.
     #[cfg(exec_backend)]
     context_thread: Option<Arc<context::ContextThread>>,
     /// Runtime-mutable client identity (user + host) advertised on every
@@ -491,9 +490,9 @@ pub struct CaClient {
     // through `runtime::task::spawn`; under the hosted default this alias IS
     // `tokio::task::JoinHandle`, and under `exec_backend` it is
     // the executor's `JoinFuture`, so the field type follows the seam.
-    _coordinator: epics_base_rs::runtime::task::TaskHandle<()>,
     _search_task: epics_base_rs::runtime::task::TaskHandle<()>,
-    _transport_task: epics_base_rs::runtime::task::TaskHandle<()>,
+    /// Closed once the transport manager has ended, and every circuit with it.
+    circuits: tokio::sync::watch::Receiver<()>,
     #[cfg(ca_beacon_monitor)]
     _beacon_task: epics_base_rs::runtime::task::TaskHandle<()>,
     /// Discovery backends retained for their lifetime. mDNS's
@@ -596,10 +595,9 @@ enum CoordRequest {
         cid: u32,
         reply: oneshot::Sender<Option<u16>>,
     },
-    /// Graceful shutdown: clear all channels on their servers before exiting.
-    Shutdown {
-        reply: oneshot::Sender<()>,
-    },
+    /// End the coordinator, and with it the transport manager, which first
+    /// sends what the client queued.
+    Shutdown,
 }
 
 /// Optional configuration knobs for `CaClient::new_with_config`.
@@ -974,10 +972,11 @@ impl CaClient {
         let exception_slot: types::CaExceptionSlot =
             Arc::new(types::ExceptionHook::new(lane.clone()));
 
-        let transport_task = {
+        let (circuits_live, circuits) = tokio::sync::watch::channel(());
+        let transport = {
             #[cfg(feature = "experimental-rust-tls")]
             {
-                reactor.spawn(transport::run_transport_manager(
+                transport::run_transport_manager(
                     reactor.clone(),
                     transport_rx,
                     transport_evt_tx,
@@ -988,20 +987,24 @@ impl CaClient {
                     sni_overrides,
                     conn_tmo,
                     tls_handshake_tmo,
-                ))
+                )
             }
             #[cfg(not(feature = "experimental-rust-tls"))]
             {
-                reactor.spawn(transport::run_transport_manager(
+                transport::run_transport_manager(
                     reactor.clone(),
                     transport_rx,
                     transport_evt_tx,
                     lane.clone(),
                     client_identity.clone(),
                     conn_tmo,
-                ))
+                )
             }
         };
+        reactor.spawn(async move {
+            let _circuits_live = circuits_live;
+            transport.await
+        });
 
         let diagnostics = Arc::new(CaDiagnostics::default());
 
@@ -1009,7 +1012,7 @@ impl CaClient {
         let (beacon_ctrl_tx, beacon_ctrl_rx) =
             mpsc::unbounded_channel::<beacon_monitor::BeaconControl>();
 
-        let coordinator = reactor.spawn(run_coordinator(
+        reactor.spawn(run_coordinator(
             coord_rx,
             search_resp_rx,
             transport_evt_rx,
@@ -1048,9 +1051,8 @@ impl CaClient {
             #[cfg(exec_backend)]
             context_thread: Some(context_thread),
             callbacks: lane,
-            _coordinator: coordinator,
             _search_task: search_task,
-            _transport_task: transport_task,
+            circuits,
             #[cfg(ca_beacon_monitor)]
             _beacon_task: beacon_task,
             #[cfg(all(feature = "client", tokio_backend))]
@@ -1145,16 +1147,14 @@ impl CaClient {
         rx.await.unwrap_or(0)
     }
 
-    /// Graceful shutdown: send ClearChannel for all connected channels
-    /// so servers can release resources immediately.
+    /// End the client, and return once its circuits are gone. Each first sends
+    /// every put accepted on it, then closes its sending side and waits up to
+    /// 2 s for the server to close the other. One whose server takes no more
+    /// is given up after `EPICS_CA_CONN_TMO`, one already unresponsive at
+    /// once. Requests made from now on fail.
     pub async fn shutdown(&self) {
-        let (tx, rx) = oneshot::channel();
-        let _ = self.coord_tx.send(CoordRequest::Shutdown { reply: tx });
-        // Wait briefly for the clear commands to be sent. Through the
-        // `runtime::task` seam: on the RTEMS target there is no tokio timer
-        // to drive `tokio::time::timeout`, and shutdown would panic instead
-        // of draining.
-        let _ = epics_base_rs::runtime::task::timeout(Duration::from_secs(2), rx).await;
+        let _ = self.coord_tx.send(CoordRequest::Shutdown);
+        let _ = self.circuits.clone().changed().await;
     }
 
     /// Create a persistent channel. Returns immediately (starts searching in background).
@@ -1469,65 +1469,16 @@ impl CaClient {
     }
 }
 
-/// libca `cac::~cac` parity: best-effort graceful drain on drop.
-///
-/// libca's destructor walks every `tcpiiu` (per-circuit object) and
-/// signals shutdown — the send thread flushes pending writes
-/// (including the `ClearChannel` frames `ca_context_destroy` emits
-/// for every operational channel) before exit, then `pthread_join`
-/// waits for both per-circuit threads to actually finish. The result:
-/// servers learn their channels are gone *immediately* via wire
-/// `ClearChannel`, rather than discovering it via TCP RST + their
-/// own watchdog.
-///
-/// We approximate the same outcome despite the sync `Drop`, spawning a
-/// detached cleanup task through the `runtime::task` spawn seam that
-/// sends `CoordRequest::Shutdown` (the coordinator's handler at line
-/// ~2160 emits `ClearChannel` for every operational channel before
-/// returning) and awaits the reply with a 2-s ceiling. Once the reply
-/// lands, abort the four top-level tasks. Aborts cascade through the
-/// transport's `close::Circuits` → `ServerConnection` Drop → per-circuit
-/// read/write tasks.
-///
-/// The spawn goes through `epics_base_rs::runtime::task::spawn` like the
-/// client's other 17 production tasks, not a bare `tokio::spawn` behind a
-/// `Handle::try_current()` guard: under the RTEMS exec backend the guard
-/// would return `Err` and silently skip the whole cleanup, so the
-/// bounded coordinator shutdown would never run on target. The seam
-/// dispatches onto the callback-band executor there, so the drain runs on
-/// both backends (design doc §5.1, §6 Stage C3).
-///
-/// Residual differences from libca that this can't bridge in a sync
-/// `Drop` body:
-///   * Tokio's `JoinHandle::abort` is cooperative cancellation at the
-///     next `.await`, not pthread cancellation. Tasks blocked on a
-///     non-yielding system call (rare here — every loop has a recv
-///     await) would not unblock immediately. libca achieves the same
-///     by closing the socket; tokio's drop of the socket on cancel
-///     is functionally equivalent.
-///   * The detached cleanup task itself is at the runtime's mercy:
-///     if the runtime tears down before the cleanup task completes,
-///     it gets aborted mid-shutdown. Callers that need GUARANTEED
-///     graceful drain must still call `client.shutdown().await`
-///     before dropping; that path is bounded by the caller's own
-///     await and not by Drop's best effort.
-///   * `ServerConnection::Drop` aborts read/write per-circuit tasks
-///     immediately. We don't drain pending write_tx queues at
-///     per-circuit teardown — the `ClearChannel` frames are queued
-///     into `transport_tx` at the coord level and forwarded to
-///     write_loop, but we don't explicitly wait for write_loop to
-///     flush. This is the same trade-off libca's pre-`SO_LINGER`
-///     behaviour makes: the kernel send buffer + RST handles
-///     last-mile delivery from the server's perspective.
+/// Ends the client as [`CaClient::shutdown`] does, without waiting: its tasks
+/// go on sending what was queued, for as long as the runtime they were
+/// spawned on runs. A caller about to end the runtime or the process awaits
+/// `shutdown` first.
 impl Drop for CaClient {
     fn drop(&mut self) {
-        let coord_tx = self.coord_tx.clone();
-        let coord_abort = self._coordinator.abort_handle();
-        let search_abort = self._search_task.abort_handle();
-        let transport_abort = self._transport_task.abort_handle();
+        let _ = self.coord_tx.send(CoordRequest::Shutdown);
+        self._search_task.abort();
         #[cfg(ca_beacon_monitor)]
-        let beacon_abort = self._beacon_task.abort_handle();
-
+        self._beacon_task.abort();
         // Discovery forwarders hold a `search_tx` clone — abort them
         // so they don't outlive the client. The `_discovery_backends`
         // Vec drops with `self`, tearing down any `ServiceDaemon`.
@@ -1536,57 +1487,17 @@ impl Drop for CaClient {
             fwd.abort();
         }
 
-        // Drop must be infallible in ANY thread context. On the tokio
-        // backend `runtime::task::spawn` panics without an ambient
-        // reactor — which is exactly the state of a sync caller
-        // unwinding on its own thread, where the panic would mask the
-        // error that triggered the unwind. Without a reactor the
-        // graceful drain cannot be polled: send the shutdown request
-        // (unbounded, sync) and abort the tasks directly —
-        // `AbortHandle::abort` is thread-safe and runtime-free. The
-        // server reclaims the circuit on TCP close, the same path as a
-        // client that dies without `ca_context_destroy`. The guard is
-        // tokio-only: on the RTEMS exec backend the executor always
-        // exists, and design doc §5.1 forbids silently skipping the
-        // drain there.
-        #[cfg(tokio_backend)]
-        if tokio::runtime::Handle::try_current().is_err() {
-            let (tx, _rx) = oneshot::channel();
-            let _ = coord_tx.send(CoordRequest::Shutdown { reply: tx });
-            coord_abort.abort();
-            transport_abort.abort();
-            search_abort.abort();
-            #[cfg(ca_beacon_monitor)]
-            beacon_abort.abort();
-            return;
-        }
-
+        // Dropped on its own thread, which it does not join; when this is
+        // its last owner, the tasks still parked on it are cancelled then.
         #[cfg(exec_backend)]
-        let context_thread = self.context_thread.take();
-        // Spawn the graceful drain through the `runtime::task` seam so it
-        // runs on the RTEMS exec backend too — a bare `tokio::spawn`
-        // behind a `Handle::try_current()` guard silently skipped it on
-        // target (design doc §5.1).
-        self.reactor.spawn(async move {
-            let (tx, rx) = oneshot::channel();
-            if coord_tx.send(CoordRequest::Shutdown { reply: tx }).is_ok() {
-                // Bounded so a wedged coordinator doesn't keep
-                // the cleanup task alive indefinitely. The bound goes
-                // through the same seam as the `spawn` above: this future
-                // is polled on the RTEMS exec backend, where `tokio::time`
-                // has no timer and panics the band worker.
-                let _ = epics_base_rs::runtime::task::timeout(Duration::from_secs(2), rx).await;
-            }
-            coord_abort.abort();
-            transport_abort.abort();
-            search_abort.abort();
-            #[cfg(ca_beacon_monitor)]
-            beacon_abort.abort();
-            // Dropped on its own thread, which it does not join; when this is
-            // its last owner, the tasks still parked on it are cancelled here.
-            #[cfg(exec_backend)]
-            drop(context_thread);
-        });
+        {
+            let context_thread = self.context_thread.take();
+            let mut circuits = self.circuits.clone();
+            self.reactor.spawn(async move {
+                let _ = circuits.changed().await;
+                drop(context_thread);
+            });
+        }
     }
 }
 
@@ -3995,24 +3906,7 @@ async fn run_coordinator(
                             .map(|ch| (ch.state(), ch.server_addr, ch.priority));
                         let _ = reply.send(operational_circuit_count(states));
                     }
-                    CoordRequest::Shutdown { reply } => {
-                        // Send ClearChannel for all connected channels
-                        for ch in channels.values() {
-                            if let Some(circuit) = ch.link.circuit()
-                                && let Some(addr) = ch.server_addr
-                            {
-                                let _ = transport_tx.send(TransportCommand::ClearChannel {
-                                    cid: ch.cid,
-                                    sid: ch.sid,
-                                    server_addr: addr,
-                                    priority: ch.priority,
-                                    circuit: circuit.clone(),
-                                });
-                            }
-                        }
-                        let _ = reply.send(());
-                        return; // Exit coordinator loop
-                    }
+                    CoordRequest::Shutdown => return,
                     #[cfg(ca_beacon_monitor)]
                     CoordRequest::ForceRescanServer { server_addr, kind } => {
                         // FirstSighting is a per-client bookkeeping

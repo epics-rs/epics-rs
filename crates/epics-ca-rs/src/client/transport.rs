@@ -1901,16 +1901,11 @@ struct ServerConnection {
 
 /// Hard-stop on drop: abort both the per-server read and write tasks.
 /// Without this, every code path that drops a `ServerConnection` (the
-/// [`close::retire`] of a dead or stalled circuit, the drop of
-/// [`close::Circuits`] when `run_transport_manager` returns or its
-/// task is aborted) would detach the inner JoinHandles, leaving the
-/// per-server read/write tasks running until process exit. The
-/// `read_task` holds a clone of the circuit's writer, so detaching it
-/// keeps the writer alive too. The companion
-/// `CaClient::Drop` only aborts the four top-level tasks
-/// (`coordinator` / `search` / `transport` / `beacon`); without this
-/// `impl Drop`, aborting the transport manager would not cascade to
-/// the per-circuit tasks it owns.
+/// [`close::retire`] of a dead or stalled circuit, [`close::finish`] of an
+/// unresponsive one, the drop of [`close::Circuits`] as the runtime ends)
+/// would detach the inner JoinHandles, leaving the per-server read/write
+/// tasks running until process exit. The `read_task` holds a clone of the
+/// circuit's writer, so detaching it keeps the writer alive too.
 impl Drop for ServerConnection {
     fn drop(&mut self) {
         self._read_task.abort();
@@ -1966,8 +1961,8 @@ pub(super) mod close {
         }
     }
 
-    /// The table goes whole only as its client is torn down, which abandons
-    /// its circuits: C `ca_context_destroy` detaches every channel before
+    /// The table goes whole only as its client's runtime is torn down, which
+    /// abandons its circuits: C `ca_context_destroy` detaches every channel before
     /// any circuit goes (`cac.cpp:293-311`), so the disconnect it raises
     /// for a circuit still carrying channels (`cac.cpp:1236-1240`) never
     /// fires then.
@@ -2097,6 +2092,27 @@ pub(super) mod close {
         if rides(connections, key, &io) {
             connections.0[&key].close.end(End::Closed);
             connections.0.remove(&key);
+        }
+    }
+
+    /// End every circuit for a client that is done: each once it has sent what
+    /// the client queued on it, an unresponsive one at once, as C aborts it.
+    /// Returns when the last is gone, which a server that takes nothing holds
+    /// up for one `EPICS_CA_CONN_TMO`, and one that does not close its side
+    /// for [`CLOSE_LINGER`](super::CLOSE_LINGER).
+    pub(super) async fn finish(
+        mut circuits: Circuits,
+        mut dead_rx: mpsc::UnboundedReceiver<DeadCircuit>,
+    ) {
+        circuits.0.retain(|_, conn| {
+            conn.writer.finish();
+            !conn.writer.io.is_unresponsive()
+        });
+        while !circuits.0.is_empty() {
+            let Some(dead) = dead_rx.recv().await else {
+                return;
+            };
+            retire(&mut circuits, dead);
         }
     }
 
@@ -2358,7 +2374,7 @@ pub(crate) async fn run_transport_manager(
     loop {
         tokio::select! {
             cmd = command_rx.recv() => {
-                let Some(cmd) = cmd else { return };
+                let Some(cmd) = cmd else { break };
 
                 // BeaconArrivalNotify is a per-server UDP signal, not
                 // tied to one priority circuit — fan it out to every
@@ -2517,6 +2533,9 @@ pub(crate) async fn run_transport_manager(
             }
         }
     }
+    // The client is done. A circuit still being dialed carries no request.
+    drop(pending_connects);
+    close::finish(connections, circuit_dead_rx).await;
 }
 
 /// Name the circuit a CreateChannel rides, ahead of its CREATE_CHAN frame, so
@@ -3079,12 +3098,12 @@ async fn connect_server(
                 writer,
                 write_rx,
                 io.clone(),
-                CircuitSendWatch {
+                CircuitSendWatch::new(
                     circuit,
-                    event_tx: event_tx.clone(),
-                    unresponsive: unresponsive.clone(),
-                    watchdog_tx: send_timeout_tx,
-                },
+                    event_tx.clone(),
+                    unresponsive.clone(),
+                    send_timeout_tx,
+                ),
                 conn_tmo,
             ),
             read_loop(
@@ -3109,12 +3128,12 @@ async fn connect_server(
                 writer,
                 write_rx,
                 io.clone(),
-                CircuitSendWatch {
+                CircuitSendWatch::new(
                     circuit,
-                    event_tx: event_tx.clone(),
-                    unresponsive: unresponsive.clone(),
-                    watchdog_tx: send_timeout_tx,
-                },
+                    event_tx.clone(),
+                    unresponsive.clone(),
+                    send_timeout_tx,
+                ),
                 conn_tmo,
             ),
             read_loop(
@@ -3142,12 +3161,12 @@ async fn connect_server(
                 writer,
                 write_rx,
                 io.clone(),
-                CircuitSendWatch {
+                CircuitSendWatch::new(
                     circuit,
-                    event_tx: event_tx.clone(),
-                    unresponsive: unresponsive.clone(),
-                    watchdog_tx: send_timeout_tx,
-                },
+                    event_tx.clone(),
+                    unresponsive.clone(),
+                    send_timeout_tx,
+                ),
                 conn_tmo,
             ),
             read_loop(
@@ -3421,27 +3440,53 @@ struct CircuitSendWatch {
     event_tx: mpsc::UnboundedSender<TransportEvent>,
     unresponsive: std::sync::Arc<UnresponsiveGate>,
     watchdog_tx: mpsc::UnboundedSender<WatchdogNotice>,
+    /// The chunk being sent has reported its stall.
+    reported: bool,
+}
+
+impl CircuitSendWatch {
+    fn new(
+        circuit: CircuitKey,
+        event_tx: mpsc::UnboundedSender<TransportEvent>,
+        unresponsive: std::sync::Arc<UnresponsiveGate>,
+        watchdog_tx: mpsc::UnboundedSender<WatchdogNotice>,
+    ) -> Self {
+        Self {
+            circuit,
+            event_tx,
+            unresponsive,
+            watchdog_tx,
+            reported: false,
+        }
+    }
 }
 
 impl SendWatch for CircuitSendWatch {
     fn stalled(&mut self) -> OnStall {
+        // A client that is done waits this long for a server to take more.
+        if self.unresponsive.circuit.is_finished() {
+            return OnStall::Stop;
+        }
         // The read echo watchdog remains the sole owner of declaring a
-        // circuit dead, so nothing is lost by restarting on a busy one.
+        // circuit dead, so nothing is lost by restarting on a busy one. Nor
+        // on one that has reported, which C's `noRestart` would leave with
+        // no watchdog to see the client finish.
         let (server_addr, priority) = self.circuit;
-        if !self
-            .unresponsive
-            .send_timeout(&self.event_tx, server_addr, priority, &self.watchdog_tx)
-        {
-            return OnStall::Resume;
+        if !self.reported {
+            self.reported = self.unresponsive.send_timeout(
+                &self.event_tx,
+                server_addr,
+                priority,
+                &self.watchdog_tx,
+            );
         }
         // Never give up on the socket. Recovery (`CircuitResponsive`) and
-        // the dead-circuit close both belong to `read_loop`, and on
-        // teardown `ServerConnection::drop` aborts this task, so a
-        // forever-stalled write cannot leak.
-        OnStall::Wait
+        // the dead-circuit close both belong to `read_loop`.
+        OnStall::Resume
     }
 
     fn backlog_moved(&mut self) {
+        self.reported = false;
         let _ = self.watchdog_tx.send(WatchdogNotice::SendBacklogProgress);
     }
 }
@@ -3485,16 +3530,33 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
         let end = send_on_circuit(&mut writer, bytes, conn_tmo, &mut watch).await;
         match end {
             SendEnd::OnWire => {}
-            // Both end the circuit. This policy never returns `Stop`, so in
-            // practice this arm is the dead socket.
             SendEnd::Dead | SendEnd::Abandoned => return,
         }
         io.wrote(&lens);
         if next.is_none() {
-            next = rx.recv().await;
+            next = if io.is_finished() {
+                rx.try_recv().ok()
+            } else {
+                rx.recv().await
+            };
         }
     }
+    // The client is done and all it queued is sent. Closing now, with updates
+    // unread, would reset the connection, and a server drops what it has yet
+    // to read on a reset: half-close, as C does, and let `read_loop` end the
+    // circuit at the server's close.
+    use tokio::io::AsyncWriteExt;
+    let _ = epics_base_rs::runtime::task::timeout(CLOSE_LINGER, async move {
+        let _ = writer.shutdown().await;
+        drop(writer);
+        std::future::pending::<()>().await
+    })
+    .await;
 }
+
+/// How long a finished circuit waits for the server to close its side, where
+/// C waits 30 s for its receive thread (`tcpiiu.cpp:205`).
+const CLOSE_LINGER: Duration = Duration::from_secs(2);
 
 /// The most queued frames `write_loop` copies into one write: C's early
 /// flush threshold, four `comBuf`s (`comQueSend.h:227-230`). C writes its
@@ -7498,12 +7560,12 @@ mod circuit_send_tests {
             writer,
             write_rx,
             io.clone(),
-            CircuitSendWatch {
-                circuit: (server_addr, 0),
+            CircuitSendWatch::new(
+                (server_addr, 0),
                 event_tx,
-                unresponsive: unresponsive.clone(),
-                watchdog_tx: mpsc::unbounded_channel::<WatchdogNotice>().0,
-            },
+                unresponsive.clone(),
+                mpsc::unbounded_channel::<WatchdogNotice>().0,
+            ),
             TEST_CONN_TMO,
         )
         .await;
@@ -7578,14 +7640,12 @@ mod circuit_send_tests {
             writer,
             write_rx,
             io.clone(),
-            CircuitSendWatch {
-                circuit: ("127.0.0.1:5064".parse().unwrap(), 0),
-                event_tx: mpsc::unbounded_channel().0,
-                unresponsive: Arc::new(UnresponsiveGate::new(
-                    crate::client::types::CircuitIo::new(),
-                )),
-                watchdog_tx: mpsc::unbounded_channel::<WatchdogNotice>().0,
-            },
+            CircuitSendWatch::new(
+                ("127.0.0.1:5064".parse().unwrap(), 0),
+                mpsc::unbounded_channel().0,
+                Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
+                mpsc::unbounded_channel::<WatchdogNotice>().0,
+            ),
             TEST_CONN_TMO,
         )
         .await;
@@ -7732,12 +7792,12 @@ mod write_loop_timeout_tests {
             writer,
             write_rx,
             io.clone(),
-            CircuitSendWatch {
-                circuit: (server_addr, 0),
+            CircuitSendWatch::new(
+                (server_addr, 0),
                 event_tx,
-                unresponsive: unresponsive.clone(),
-                watchdog_tx: mpsc::unbounded_channel::<WatchdogNotice>().0,
-            },
+                unresponsive.clone(),
+                mpsc::unbounded_channel::<WatchdogNotice>().0,
+            ),
             TEST_CONN_TMO,
         ));
 
@@ -7802,12 +7862,12 @@ mod write_loop_timeout_tests {
             writer,
             write_rx,
             io.clone(),
-            CircuitSendWatch {
-                circuit: (server_addr, 0),
-                event_tx: event_tx.clone(),
-                unresponsive: unresponsive.clone(),
-                watchdog_tx: mpsc::unbounded_channel::<WatchdogNotice>().0,
-            },
+            CircuitSendWatch::new(
+                (server_addr, 0),
+                event_tx.clone(),
+                unresponsive.clone(),
+                mpsc::unbounded_channel::<WatchdogNotice>().0,
+            ),
             TEST_CONN_TMO,
         ));
         write_tx.send_frame(vec![0xAAu8; 32]).unwrap();
@@ -7855,12 +7915,12 @@ mod write_loop_timeout_tests {
             writer,
             write_rx,
             io.clone(),
-            CircuitSendWatch {
-                circuit: (server_addr, 0),
+            CircuitSendWatch::new(
+                (server_addr, 0),
                 event_tx,
-                unresponsive: unresponsive.clone(),
-                watchdog_tx: mpsc::unbounded_channel::<WatchdogNotice>().0,
-            },
+                unresponsive.clone(),
+                mpsc::unbounded_channel::<WatchdogNotice>().0,
+            ),
             TEST_CONN_TMO,
         ));
 
@@ -7928,12 +7988,12 @@ mod write_loop_timeout_tests {
             writer,
             write_rx,
             io.clone(),
-            CircuitSendWatch {
-                circuit: (server_addr, 0),
+            CircuitSendWatch::new(
+                (server_addr, 0),
                 event_tx,
-                unresponsive: unresponsive.clone(),
-                watchdog_tx: mpsc::unbounded_channel::<WatchdogNotice>().0,
-            },
+                unresponsive.clone(),
+                mpsc::unbounded_channel::<WatchdogNotice>().0,
+            ),
             TEST_CONN_TMO,
         ));
 
@@ -11318,12 +11378,12 @@ mod send_timeout_watchdog_tests {
             client_w,
             write_rx,
             io.clone(),
-            CircuitSendWatch {
-                circuit: (server_addr, 0),
-                event_tx: event_tx.clone(),
-                unresponsive: unresponsive.clone(),
-                watchdog_tx: notice_tx,
-            },
+            CircuitSendWatch::new(
+                (server_addr, 0),
+                event_tx.clone(),
+                unresponsive.clone(),
+                notice_tx,
+            ),
             TEST_CONN_TMO,
         ));
         let idle = Duration::from_millis(300);
@@ -11431,12 +11491,12 @@ mod send_timeout_watchdog_tests {
             client_w,
             write_rx,
             io.clone(),
-            CircuitSendWatch {
-                circuit: (server_addr, 0),
-                event_tx: event_tx.clone(),
-                unresponsive: unresponsive.clone(),
-                watchdog_tx: notice_tx,
-            },
+            CircuitSendWatch::new(
+                (server_addr, 0),
+                event_tx.clone(),
+                unresponsive.clone(),
+                notice_tx,
+            ),
             TEST_CONN_TMO,
         ));
         let idle = Duration::from_millis(300);

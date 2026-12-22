@@ -1,14 +1,11 @@
 //! Regression test: dropping a `CaClient` from a thread with no ambient
 //! tokio reactor must not panic.
 //!
-//! `CaClient::drop` routes its graceful drain through
-//! `runtime::task::spawn`, which on the tokio backend calls
-//! `tokio::spawn` and panics without a reactor context. That is exactly
-//! the state of a sync `main` unwinding on an error: the drop panic
+//! `tokio::spawn` panics without a reactor context, which is exactly the
+//! state of a sync `main` unwinding on an error: a drop that panics there
 //! aborts the unwind and masks the error that caused it (observed as a
 //! robot daemon dying with "there is no reactor running" instead of its
-//! real bring-up failure). Post-fix the drop degrades to a sync
-//! shutdown send plus task aborts; the panic-free property is the test.
+//! real bring-up failure).
 
 #![cfg(feature = "client-core")]
 
@@ -29,8 +26,5 @@ fn client_drop_outside_runtime_does_not_panic() {
     // The dropping thread has no reactor context — `Handle::try_current`
     // fails here. Pre-fix this line panicked inside `CaClient::drop`.
     drop(client);
-    // The runtime is still alive, so the coordinator can observe the
-    // sync-sent Shutdown before its abort lands; either way the drop
-    // above must have returned normally.
     drop(rt);
 }

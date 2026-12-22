@@ -28,15 +28,16 @@ pub struct CaClient {
     transport_tx:     mpsc::UnboundedSender<TransportCommand>,
     coord_tx:         mpsc::UnboundedSender<CoordRequest>,
     diagnostics:      Arc<CaDiagnostics>,
-    _coordinator:     JoinHandle<()>,
     _search_task:     JoinHandle<()>,
-    _transport_task:  JoinHandle<()>,
     _beacon_task:     JoinHandle<()>,
+    circuits:         watch::Receiver<()>,
 }
 ```
 
-The `_*` join handles are kept so that dropping the `CaClient` aborts
-its tasks. Tasks communicate strictly through the named channels.
+Dropping the `CaClient` aborts the search and beacon tasks through the
+`_*` handles and tells the coordinator to end. The transport manager ends
+after it, once every circuit has sent what was queued on it, and closes
+`circuits`. Tasks communicate strictly through the named channels.
 
 `CaClient::create_channel(name)` (`client/mod.rs`) is non-blocking: it
 allocates a `cid`, registers it with the coordinator, schedules an
@@ -91,7 +92,7 @@ A single `tokio::select!` multiplexes three input streams:
 | `Subscribe` | `subscribe_with_deadband` | Insert into `SubscriptionRegistry`; if Connected, send `TransportCommand::Subscribe` |
 | `Unsubscribe` | `MonitorHandle::drop` | Send EVENT_CANCEL, remove from registry |
 | `DropChannel` | `CaChannel::drop` | Cancel subs + ClearChannel + remove |
-| `Shutdown` | `CaClient::drop`-time helper | Send ClearChannel for all live channels, exit loop |
+| `Shutdown` | `CaClient::shutdown`, `CaClient::drop` | Exit loop, which ends the transport manager |
 | `ForceRescanServer` | beacon monitor | Re-search every `Disconnected`/`Searching` channel |
 
 Gets and puts send no `CoordRequest`: they read the channel's
@@ -515,9 +516,11 @@ client.caput("PV:NAME", "42").await?;  // create+connect+put+read back+drop
   hasn't reached `Connected` yet.
 - **`MonitorHandle` is RAII.** Dropping it sends EVENT_CANCEL; if you
   want a long-lived monitor, hold the handle.
-- **`CaClient::drop` aborts tasks.** In-flight reads/writes that
-  haven't sent yet may be lost. Use the `Shutdown` request via
-  `client.shutdown().await` for graceful termination if needed.
+- **`CaClient::drop` does not wait.** Its tasks go on sending the puts it
+  accepted, but only while their runtime runs. Before ending the runtime
+  or the process, `client.shutdown().await`: it returns once each circuit
+  has sent its puts and closed, or its server has taken nothing for
+  `EPICS_CA_CONN_TMO`.
 - **`EPICS_CA_AUTO_ADDR_LIST=NO` without an explicit address list**
   results in the search engine sending no UDP traffic. Set
   `EPICS_CA_ADDR_LIST` explicitly in that case.

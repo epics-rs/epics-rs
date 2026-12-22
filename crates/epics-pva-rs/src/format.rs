@@ -1187,10 +1187,11 @@ fn timestamp_text(s: Option<&PvStructure>) -> String {
     // Format the CLAMPED value: C discards a sub-epoch `secondsPastEpoch`
     // rather than rendering a pre-1990 date.
     match chrono::DateTime::from_timestamp(epics_sec + POSIX_TIME_AT_EPICS_EPOCH, nsec) {
-        Some(dt) => dt
-            .with_timezone(&chrono::Local)
-            .format("%Y-%m-%d %H:%M:%S.%3f")
-            .to_string(),
+        Some(dt) => format!(
+            "{}.{:03}",
+            dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S"),
+            epics_libcom_rs::walltime::nearest_millis(nsec)
+        ),
         // Out of `chrono`'s range; C's `strftime` would emit its own
         // garbage here, and the sentinel is the honest answer.
         None => UNDEFINED_TS.to_string(),
@@ -2678,6 +2679,30 @@ mod tests {
         // A sub-epoch stamp with nanoseconds renders the CLAMPED time,
         // never a pre-1990 date.
         assert_eq!(text(1_000, 5), text(POSIX_TIME_AT_EPICS_EPOCH, 5));
+    }
+
+    /// C prints the nearest millisecond, and never one that would need the
+    /// next second (epicsTime.cpp:225-240).
+    #[test]
+    fn a_timestamp_prints_the_nearest_millisecond() {
+        let printed = |nsec: i32| {
+            let mut t = PvStructure::new("time_t");
+            let sec = PvField::Scalar(ScalarValue::Long(1_700_000_000));
+            t.set("secondsPastEpoch", sec);
+            t.set("nanoseconds", PvField::Scalar(ScalarValue::Int(nsec)));
+            timestamp_text(Some(&t))
+        };
+        let second = printed(0);
+        let second = second.strip_suffix(".000").expect("three digits");
+        for (nsec, millis) in [
+            (499_999, ".000"),
+            (500_000, ".001"),
+            (922_795_933, ".923"),
+            (999_499_999, ".999"),
+            (999_600_000, ".999"),
+        ] {
+            assert_eq!(printed(nsec), format!("{second}{millis}"), "{nsec} ns");
+        }
     }
 
     fn alarm_struct(severity: i32, status: i32, message: &str) -> PvField {

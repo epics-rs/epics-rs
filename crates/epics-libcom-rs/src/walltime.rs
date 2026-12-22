@@ -86,6 +86,13 @@ impl WallTime {
     }
 }
 
+/// The milliseconds that `epicsTimeToStrftime`'s `%03f` prints for `nsec`:
+/// the nearest one, held at 999 because the seconds are already printed
+/// (epicsTime.cpp:225-240).
+pub fn nearest_millis(nsec: u32) -> u32 {
+    nsec.saturating_add(500_000).min(999_999_999) / 1_000_000
+}
+
 impl std::ops::Add<Duration> for WallTime {
     type Output = Self;
 

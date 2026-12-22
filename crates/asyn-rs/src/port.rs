@@ -3042,9 +3042,12 @@ fn format_timestamp(ts: SystemTime) -> String {
     if ts == epoch {
         return "<undefined>".into();
     }
-    chrono::DateTime::<chrono::Local>::from(ts)
-        .format("%Y/%m/%d %H:%M:%S%.3f")
-        .to_string()
+    let ts = chrono::DateTime::<chrono::Local>::from(ts);
+    format!(
+        "{}.{:03}",
+        ts.format("%Y/%m/%d %H:%M:%S"),
+        epics_libcom_rs::walltime::nearest_millis(ts.timestamp_subsec_nanos())
+    )
 }
 
 /// C's `details >= 3` block: one line per registered interrupt client
@@ -6917,6 +6920,23 @@ pub(crate) mod tests {
             out.contains("Parameter 0 type=asynInt32, name=N, value is undefined\n"),
             "an unset parameter prints C's undefined line (paramVal.cpp:304): {out}"
         );
+    }
+
+    #[test]
+    fn report_rounds_the_time_stamp_to_the_nearest_millisecond() {
+        let printed = |nsec: u32| {
+            format_timestamp(SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, nsec))
+        };
+        let second = printed(0);
+        let second = second.strip_suffix(".000").expect("three digits");
+        for (nsec, millis) in [
+            (499_999, ".000"),
+            (500_000, ".001"),
+            (922_795_933, ".923"),
+            (999_600_000, ".999"),
+        ] {
+            assert_eq!(printed(nsec), format!("{second}{millis}"), "{nsec} ns");
+        }
     }
 
     /// R16-48: the report escapes a terminator the way C does — the whole libCom

@@ -546,7 +546,7 @@ impl MultiTenantPvaGatewayBuilder {
                     })?;
             }
             if let (Some(status), Some(prefix)) = (&status, &ds.status_prefix) {
-                for (name, source) in status.sources(prefix, &policy, ds.read_only, reactor) {
+                for (name, source) in status.sources(prefix, &policy, ds.read_only) {
                     composite.add_source(name, source, -100).map_err(|e| {
                         GwError::Other(format!(
                             "downstream '{}' status source registration: {e}",

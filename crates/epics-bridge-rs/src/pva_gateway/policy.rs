@@ -1,16 +1,16 @@
 //! p4p's per-server `access` (ACF) and `pvlist` files, loaded together.
 
+use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use epics_base_rs::server::access_security::{AccessSecurityConfig, parse_acf};
+use epics_base_rs::server::access_security::{AS_OFFLOAD, AccessSecurityConfig, parse_acf};
 use parking_lot::Mutex;
 
 use super::channel_cache::ChannelCache;
 use super::error::{GwError, GwResult};
 use super::source::{GatewayChannelSource, Installing, ServerPolicy};
 use crate::acf_inp::InpClient;
-use crate::error::BridgeError;
 use crate::pvlist::{PvList, PvListSyntax, parse_pvlist};
 
 /// The PVA gateway reads p4p's pvlist files.
@@ -86,26 +86,19 @@ impl Reloads {
 }
 
 impl GatewayPolicy {
-    /// Read and parse every given file, resolving `DENY FROM` hosts.
+    /// Read and parse every given file, resolving `DENY FROM` hosts. A slow
+    /// mount, or a name server slow to answer for a `HAG`'s host, holds none
+    /// of the threads that serve.
     pub async fn load(files: PolicyFiles) -> GwResult<Self> {
-        let acf = match &files.access {
-            Some(path) => {
-                let fail = |e: &dyn std::fmt::Display| {
-                    GwError::Other(format!("ACF '{}': {e}", path.display()))
-                };
-                let text = String::from_utf8(read(path, "ACF").await?).map_err(|e| fail(&e))?;
-                let cfg = parse_acf(&text).map_err(|e| fail(&e))?;
-                Some(Arc::new(cfg))
-            }
+        let acf = match files.access.clone() {
+            Some(path) => Some(Arc::new(off_thread(move || read_acf(&path)).await?)),
             None => None,
         };
-        let pvlist = match &files.pvlist {
+        let pvlist = match files.pvlist.clone() {
             Some(path) => {
-                let fail =
-                    |e: BridgeError| GwError::Other(format!("pvlist '{}': {e}", path.display()));
-                let mut list =
-                    parse_pvlist(read(path, "pvlist").await?, PVLIST_SYNTAX).map_err(fail)?;
-                list.resolve_hosts().await.map_err(fail)?;
+                let fail = pvlist_error(&path);
+                let mut list = off_thread(move || read_pvlist(&path)).await?;
+                list.resolve_hosts().await.map_err(|e| fail(&e))?;
                 Some(Arc::new(list))
             }
             None => None,
@@ -194,10 +187,31 @@ impl GatewayPolicy {
     }
 }
 
-async fn read(path: &Path, what: &str) -> GwResult<Vec<u8>> {
-    tokio::fs::read(path)
+async fn off_thread<T: Send + 'static>(
+    read: impl FnOnce() -> GwResult<T> + Send + 'static,
+) -> GwResult<T> {
+    AS_OFFLOAD
+        .run(read)
+        .map_err(|e| GwError::Other(format!("no thread to read the policy files on: {e}")))?
         .await
-        .map_err(|e| GwError::Other(format!("{what} '{}': {e}", path.display())))
+}
+
+fn read_acf(path: &Path) -> GwResult<AccessSecurityConfig> {
+    let fail = |e: &dyn Display| GwError::Other(format!("ACF '{}': {e}", path.display()));
+    let text = std::fs::read(path).map_err(|e| fail(&e))?;
+    let text = String::from_utf8(text).map_err(|e| fail(&e))?;
+    parse_acf(&text).map_err(|e| fail(&e))
+}
+
+fn read_pvlist(path: &Path) -> GwResult<PvList> {
+    let fail = pvlist_error(path);
+    let list = std::fs::read(path).map_err(|e| fail(&e))?;
+    parse_pvlist(list, PVLIST_SYNTAX).map_err(|e| fail(&e))
+}
+
+fn pvlist_error(path: &Path) -> impl Fn(&dyn Display) -> GwError + use<> {
+    let path = path.to_owned();
+    move |e| GwError::Other(format!("pvlist '{}': {e}", path.display()))
 }
 
 // RTEMS-EXEC-MODEL-ALLOW(2): checked to pass on the exec backend under

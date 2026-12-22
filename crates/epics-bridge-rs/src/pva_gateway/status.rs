@@ -32,6 +32,7 @@ use epics_pva_rs::server_native::{PvaServer, SharedPV, SharedSource};
 use tokio::sync::{mpsc, oneshot};
 
 use super::channel_cache::ChannelCache;
+use super::lookups::Lookups;
 use super::middleware::{Layer, ReadOnlyLayer};
 use super::source::{GatewayChannelSource, ServerPolicy};
 use crate::pvlist::PolicyHost;
@@ -743,13 +744,12 @@ impl GatewayStatus {
     /// registers it under: a [`SharedSource`] for the snapshot PVs, the
     /// [`StatusRpcSource`] for those that read the caller or `policy`'s
     /// pvlist and ACF, and the [`PokeSource`], read-only on a `read_only`
-    /// server. `asTest` resolves host names on `reactor`.
+    /// server.
     pub(crate) fn sources(
         &self,
         prefix: &str,
         policy: &ServerPolicy,
         read_only: bool,
-        reactor: &Reactor,
     ) -> [(&'static str, DynSource); 3] {
         let shared = SharedSource::new();
         for (suffix, pv) in self.pvs.entries() {
@@ -764,7 +764,7 @@ impl GatewayStatus {
             ("__gw_status", Arc::new(shared)),
             (
                 "__gw_status_rpc",
-                Arc::new(StatusRpcSource::new(prefix, policy.clone(), reactor)),
+                Arc::new(StatusRpcSource::new(prefix, policy.clone())),
             ),
             ("__gw_status_poke", poke),
         ]
@@ -872,11 +872,10 @@ pub(crate) struct StatusRpcSource {
     prefix: String,
     pvs: SharedSource,
     policy: ServerPolicy,
-    reactor: Reactor,
 }
 
 impl StatusRpcSource {
-    fn new(prefix: &str, policy: ServerPolicy, reactor: &Reactor) -> Self {
+    fn new(prefix: &str, policy: ServerPolicy) -> Self {
         let pvs = SharedSource::new();
         for suffix in RPC_PVS {
             pvs.add(
@@ -888,7 +887,6 @@ impl StatusRpcSource {
             prefix: prefix.to_owned(),
             pvs,
             policy,
-            reactor: reactor.clone(),
         }
     }
 
@@ -929,7 +927,7 @@ impl StatusRpcSource {
         let host = PolicyHost::from_peer(if peer.is_empty() {
             ctx.peer
         } else {
-            self.resolve(peer).await?
+            Self::resolve(peer).await?
         });
         let Some(test) = self
             .policy
@@ -957,29 +955,29 @@ impl StatusRpcSource {
     }
 
     /// p4p's `socket.gethostbyname(peer)`, which also takes a host:port here.
-    async fn resolve(&self, peer: String) -> Result<SocketAddr, String> {
+    async fn resolve(peer: String) -> Result<SocketAddr, String> {
         if let Ok(ip) = peer.parse::<IpAddr>() {
             return Ok(SocketAddr::new(ip, 0));
         }
         if let Ok(addr) = peer.parse::<SocketAddr>() {
             return Ok(addr);
         }
-        let lookup = self.reactor.spawn_blocking(move || {
-            let addrs: Vec<SocketAddr> = (peer.as_str(), 0)
-                .to_socket_addrs()
-                .map_err(|e| format!("cannot resolve '{peer}': {e}"))?
-                .collect();
-            addrs
-                .iter()
-                .find(|a| a.is_ipv4())
-                .or(addrs.first())
-                .copied()
-                .ok_or_else(|| format!("cannot resolve '{peer}': no address"))
-        });
-        lookup
-            .await
-            .map_err(|e| format!("name lookup failed: {e}"))?
+        static LOOKUPS: Lookups = Lookups::new(address_of);
+        LOOKUPS.address_of(&peer).await
     }
+}
+
+fn address_of(peer: &str) -> Result<SocketAddr, String> {
+    let addrs: Vec<SocketAddr> = (peer, 0)
+        .to_socket_addrs()
+        .map_err(|e| format!("cannot resolve '{peer}': {e}"))?
+        .collect();
+    addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or(addrs.first())
+        .copied()
+        .ok_or_else(|| format!("cannot resolve '{peer}': no address"))
 }
 
 /// `poke` under one prefix. A PUT runs a full update, so it is checked as

@@ -59,6 +59,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use epics_base_rs::runtime::offload::MAX_OFFLOAD_WORKERS;
 use epics_base_rs::server::access_security::{AccessGate, AccessSecurityConfig, AsgAslResolver};
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::nt::NTScalar;
@@ -70,6 +71,7 @@ use epics_pva_rs::server_native::source::{
 };
 use tokio::sync::mpsc;
 
+use super::lookups::Lane;
 use super::policy::{GatewayPolicy, PolicyFiles, Reloads};
 use super::source::GatewayChannelSource;
 use super::source::ServerPolicy;
@@ -123,6 +125,11 @@ pub struct ControlSource {
     /// cannot take the capability as a parameter.
     reactor: epics_base_rs::runtime::task::Reactor,
 }
+
+/// The `<prefix>:reload`s of the process at once: reading their files, and
+/// waiting to.
+const RELOADS: usize = 16;
+static LOADS: Lane = Lane::new("reloads", RELOADS, MAX_OFFLOAD_WORKERS);
 
 /// ASG every writable control PV resolves to under the control gate.
 /// A dedicated control ACF file is expected to grant WRITE here (its
@@ -454,8 +461,17 @@ impl ControlSource {
             // Both files load before either is swapped in: an unreadable
             // pvlist must not leave a new ACF running over the old pvlist.
             let reload = self.reloads.ask();
-            let policy = GatewayPolicy::load(files)
+            let caller = LOADS.enter().map_err(|e| format!("reload: {e}"))?;
+            let turn = caller.turn().await;
+            // A task of its own: a load whose caller left still has its turn.
+            let load = self.reactor.spawn(async move {
+                let _turn = turn;
+                GatewayPolicy::load(files).await
+            });
+            let policy = load
                 .await
+                .map_err(|e| e.to_string())
+                .and_then(|loaded| loaded.map_err(|e| e.to_string()))
                 .map_err(|e| format!("reload: {e}"))?;
             for server in self.reloads.install(reload, &policy, &self.policies) {
                 server.await;
@@ -738,8 +754,7 @@ impl ChannelSource for ControlSource {
 mod tests {
     use super::*;
     use crate::pva_gateway::channel_cache::{ChannelCache, DEFAULT_CLEANUP_INTERVAL};
-    #[cfg(tokio_backend)]
-    use epics_base_rs::server::access_security::AccessLevel;
+    use epics_base_rs::server::access_security::{AS_OFFLOAD, AccessLevel};
     use epics_pva_rs::client::PvaClient;
     use epics_pva_rs::server_native::source::OpErrorKind;
     use fact_budget::FACT_BUDGET;
@@ -1240,7 +1255,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    #[cfg(tokio_backend)]
     fn empty_request() -> (FieldDesc, PvField) {
         (
             FieldDesc::Structure {
@@ -1251,7 +1265,6 @@ mod tests {
         )
     }
 
-    #[cfg(tokio_backend)]
     async fn proxied_level(src: &GatewayChannelSource, pv: &str) -> AccessLevel {
         src.access()
             .check(pv, "localhost", "ops", "ca", "")
@@ -1474,6 +1487,121 @@ mod tests {
         .unwrap();
         assert_eq!(older.await.unwrap(), reloaded(&slow, REPLACED));
         assert_eq!(proxied_level(&gw, "X").await, AccessLevel::ReadWrite);
+    }
+
+    /// Every thread a policy's files are read on, kept busy until the senders
+    /// are dropped.
+    fn policy_threads_busy() -> Vec<std::sync::mpsc::Sender<()>> {
+        let hold = |_| {
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let job = move || _ = held.recv();
+            AS_OFFLOAD.spawn(job).expect("a policy thread");
+            release
+        };
+        (0..MAX_OFFLOAD_WORKERS).map(hold).collect()
+    }
+
+    async fn comes_true(what: impl Fn() -> bool) {
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while !what() {
+                epics_base_rs::runtime::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("it never came true");
+    }
+
+    async fn policy_jobs_waiting(jobs: usize) {
+        comes_true(|| AS_OFFLOAD.queue_depth().0 == jobs).await;
+    }
+
+    /// Reading the files and looking up the hosts they name takes none of the
+    /// threads that serve, and until all of it is done the old ACF and the
+    /// old pvlist stand, both.
+    #[epics_base_rs::epics_test]
+    async fn the_old_policy_stands_whole_until_a_slow_reload_is_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = PolicyFiles {
+            access: Some(dir.path().join("gw.acf")),
+            pvlist: Some(dir.path().join("gw.pvlist")),
+        };
+        let write = |acf: &str, pvlist: &str| {
+            std::fs::write(files.access.as_ref().unwrap(), acf).unwrap();
+            std::fs::write(files.pvlist.as_ref().unwrap(), pvlist).unwrap();
+        };
+        write(
+            "ASG(DEFAULT) { RULE(1,WRITE) } ASG(RO) { RULE(1,READ) }",
+            "X ALLOW RO\nY ALLOW\n",
+        );
+        let gw = make_source();
+        let policy = GatewayPolicy::load(files.clone()).await.unwrap();
+        policy.install(&gw).await;
+        let ctrl = ControlSource::new("gw", gw.clone())
+            .with_control_acf(allow_all_acf())
+            .with_policy_files(&files, None);
+        write(
+            "ASG(DEFAULT) { RULE(1,READ) } ASG(RO) { RULE(1,WRITE) }",
+            "X ALLOW RO\nY ALLOW RO\n",
+        );
+        let rights = async || (proxied_level(&gw, "X").await, proxied_level(&gw, "Y").await);
+        let old = (AccessLevel::Read, AccessLevel::ReadWrite);
+
+        let busy = policy_threads_busy();
+        let (desc, request) = empty_request();
+        let gate = checked("gw:reload").await;
+        let mut reload = std::pin::pin!(ctrl.rpc_checked(gate, desc, request, ctx("ops", "ca")));
+        tokio::select! {
+            biased;
+            _ = &mut reload => panic!("the reload did its reading on a thread that serves"),
+            () = policy_jobs_waiting(1) => {}
+        }
+        assert_eq!(rights().await, old);
+        drop(busy);
+        reload.await.expect("a valid ACF and pvlist");
+        assert_eq!(
+            rights().await,
+            (AccessLevel::ReadWrite, AccessLevel::ReadWrite)
+        );
+    }
+
+    /// Reloads wait for each other up to a bound, and one over it fails at
+    /// once. One whose caller left keeps its turn until its files are read,
+    /// and installs nothing.
+    #[epics_base_rs::epics_test]
+    async fn reloads_are_bounded_and_one_whose_caller_left_installs_nothing() {
+        use futures_util::FutureExt;
+        let dir = tempfile::tempdir().unwrap();
+        let acf = dir.path().join("gw.acf");
+        std::fs::write(&acf, "ASG(DEFAULT) { RULE(1,READ) }").unwrap();
+        let gw = make_source();
+        let ctrl = ControlSource::new("gw", gw.clone())
+            .with_control_acf(allow_all_acf())
+            .with_acf_path(acf.to_str().unwrap());
+        let reload = async || {
+            let (desc, request) = empty_request();
+            let gate = checked("gw:reload").await;
+            let reply = ctrl.rpc_checked(gate, desc, request, ctx("ops", "ca"));
+            reply.await.map(|_| ()).map_err(|e| e.to_string())
+        };
+
+        let busy = policy_threads_busy();
+        let mut reloads: Vec<_> = (0..RELOADS).map(|_| Box::pin(reload())).collect();
+        for reload in &mut reloads {
+            assert_eq!(reload.now_or_never(), None);
+        }
+        let refused = reload().now_or_never().expect("at once").unwrap_err();
+        assert!(
+            refused.contains("reload: too many reloads in progress"),
+            "{refused}"
+        );
+        policy_jobs_waiting(MAX_OFFLOAD_WORKERS).await;
+        reloads.clear();
+        assert_eq!(LOADS.free_turns(), 0);
+        drop(busy);
+        comes_true(|| LOADS.free_turns() == MAX_OFFLOAD_WORKERS).await;
+        assert_eq!(proxied_level(&gw, "X").await, AccessLevel::ReadWrite);
+        assert_eq!(reload().await, Ok(()));
+        assert_eq!(proxied_level(&gw, "X").await, AccessLevel::Read);
     }
 
     #[tokio::test]

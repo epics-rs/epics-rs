@@ -71,6 +71,7 @@ pub mod error;
 // predicate is what took all of them out with it.
 #[cfg(tokio_backend)]
 pub mod gateway;
+mod lookups;
 pub mod middleware;
 #[cfg(tokio_backend)]
 pub mod multi_gateway;

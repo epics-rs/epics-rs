@@ -192,28 +192,55 @@ fn slots_alone() -> Vec<(FieldDesc, Vec<u8>, usize)> {
         (union, selects_nothing, union_slot),
         (structure.clone(), null, structure_slot),
         (structure, vec![0x01], structure_slot),
+        (
+            FieldDesc::ScalarArray(ScalarType::String),
+            vec![0x00],
+            size_of::<PvString>(),
+        ),
     ]
 }
 
 /// The slots of an array are memory a server is short of, null or not.
 #[test]
 fn array_slots_are_refused_just_past_the_ceiling() {
-    std::thread::scope(|s| {
-        for (desc, element, slot) in slots_alone() {
-            s.spawn(move || {
-                let most = MESSAGE_CEILING / slot;
-                let mut server = TypeCache::new();
-                let decode = |n: usize, cache: &mut TypeCache| {
-                    let wire = array(n, &element);
-                    walk(&desc, &wire, cache)?;
-                    decode_pv_field_cached(&desc, &mut Cursor::new(&wire[..]), BE, cache)
-                };
-                decode(most, &mut server).expect("inside");
-                refused(&desc, &array(most + 1, &element), &mut server);
-                decode(most + 1, &mut TypeCache::without_ceiling()).expect("a client");
-            });
-        }
-    });
+    const CEILING: usize = 1 << 20;
+    let mut server = TypeCache {
+        ceiling: CEILING,
+        ..TypeCache::default()
+    };
+    for (desc, element, slot) in slots_alone() {
+        let most = CEILING / slot;
+        accepted(&desc, &array(most, &element), &mut server);
+        let outside = array(most + 1, &element);
+        refused(&desc, &outside, &mut server);
+        accepted(&desc, &outside, &mut TypeCache::without_ceiling());
+    }
+}
+
+/// What `array_slots_are_refused_just_past_the_ceiling` charges is all it takes.
+#[test]
+fn a_string_array_takes_its_slots_once() {
+    const N: usize = 1 << 16;
+    let desc = FieldDesc::ScalarArray(ScalarType::String);
+    let wire = array(N, &[0]);
+    let (value, peak) = peak_bytes(|| decode_pv_field(&desc, &mut Cursor::new(&wire[..]), BE));
+    let slots = N * size_of::<PvString>();
+    assert!(value.is_ok() && peak < slots + 1024, "{peak} for {slots}");
+}
+
+/// A string array may announce any count: it is refused before its slots are
+/// taken unless each could have a byte.
+#[test]
+fn a_string_array_longer_than_its_message_takes_nothing() {
+    let desc = FieldDesc::ScalarArray(ScalarType::String);
+    for announced in [4, 1 << 30] {
+        let wire = [size(announced), vec![0; 3]].concat();
+        let mut client = TypeCache::without_ceiling();
+        let (value, peak) = peak_bytes(|| {
+            decode_pv_field_cached(&desc, &mut Cursor::new(&wire[..]), BE, &mut client)
+        });
+        assert!(value.is_err() && peak < 1024, "{announced}: {peak}");
+    }
 }
 
 /// Null slots leave all that a message's length allows to its other elements.
@@ -309,7 +336,8 @@ fn an_array_takes_room_as_its_elements_arrive() {
             .concat(),
         ),
     ];
-    let mut cache = TypeCache::new();
+    // A server's ceiling would refuse the count itself.
+    let mut cache = TypeCache::without_ceiling();
     for (desc, first) in cases {
         refused(&desc, &[&endless[..], &first, &long].concat(), &mut cache);
     }

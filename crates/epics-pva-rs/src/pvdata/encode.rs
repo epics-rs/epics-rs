@@ -131,12 +131,19 @@ pub(crate) fn decode_typed_scalar_array(
             TypedScalarArray::Double(read_pod_array::<f64, 8>(n, cur, same_endian)?)
         }
         ScalarType::String => {
-            let mut v: Vec<PvString> = Vec::new();
-            for _ in 0..n {
-                room_for_next(&mut v, n);
-                v.push(decode_string_value(cur, order)?.unwrap_or_default());
+            // A string is a byte or more, so the slots are paid for before they
+            // are taken, and taken once.
+            if n > cur.remaining() {
+                return Err(decode_err!(
+                    "string array of {n} in {} bytes",
+                    cur.remaining()
+                ));
             }
-            TypedScalarArray::String(std::sync::Arc::<[PvString]>::from(v).into())
+            let mut a: Arc<[PvString]> = (0..n).map(|_| PvString::default()).collect();
+            for slot in Arc::get_mut(&mut a).expect("not shared yet") {
+                *slot = decode_string_value(cur, order)?.unwrap_or_default();
+            }
+            TypedScalarArray::String(a.into())
         }
     }))
 }
@@ -629,6 +636,20 @@ fn decode_slots<T>(
         .message
         .charge_ceiling(n.saturating_mul(size_of::<T>()))?;
     Ok(n)
+}
+
+/// The length of a scalar array. Only strings outgrow their own bytes.
+fn decode_scalar_count(
+    st: ScalarType,
+    cur: &mut Cursor<&[u8]>,
+    order: ByteOrder,
+    cache: &mut TypeCache,
+) -> Result<usize, DecodeError> {
+    const WHAT: &str = "scalar array length";
+    if st == ScalarType::String {
+        return decode_slots::<PvString>(cur, order, cache, WHAT);
+    }
+    Ok(decode_size_nonnull(cur, order, WHAT)? as usize)
 }
 
 /// A resolved type-cache slot: a descriptor and the measurements a later
@@ -2275,7 +2296,7 @@ fn walk_value_present(
     match desc {
         FieldDesc::Scalar(st) => advance_scalar(*st, cur, order)?,
         FieldDesc::ScalarArray(st) => {
-            let n = decode_size_nonnull(cur, order, "scalar array length")? as usize;
+            let n = decode_scalar_count(*st, cur, order, cache)?;
             advance_scalar_array(*st, n, cur, order)?;
         }
         FieldDesc::Structure { fields, .. } => {
@@ -2726,7 +2747,7 @@ fn decode_pv_field_at_depth(
     Ok(match desc {
         FieldDesc::Scalar(st) => PvField::Scalar(decode_scalar_value(*st, cur, order)?),
         FieldDesc::ScalarArray(st) => {
-            let n = decode_size_nonnull(cur, order, "scalar array length")? as usize;
+            let n = decode_scalar_count(*st, cur, order, cache)?;
             // Fast path: decode straight into a typed Arc<[T]>
             // when the element is a fixed-size POD primitive. Single
             // memcpy when host endian matches wire; per-element

@@ -1,4 +1,5 @@
 use clap::Parser;
+use epics_pva_rs::cli::OutputMode;
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::pv_request::PvRequestExpr;
 use epics_pva_rs::{cli, format};
@@ -91,6 +92,8 @@ async fn main() {
     // here, before any operation (tools/get.cpp:47-70).
     epics_pva_rs::log::install_cli_logging(args.debug);
 
+    let mode = OutputMode::from_option(&args.mode);
+
     // Build the client with the parsed `-w` as the operation timeout,
     // applied once at construction so every op path uses the same owner.
     // pvxs `pvxget` waits for completion with `done.wait(timeout)`
@@ -138,8 +141,6 @@ async fn main() {
         }
     };
 
-    let mode = args.mode.as_str();
-
     // Start a GET for every PV before awaiting any, then print each PV's
     // result the instant its task completes — completion order, not input
     // order — so a fast PV is visible before a slow or missing sibling's
@@ -185,14 +186,16 @@ async fn main() {
                         )
                     } else {
                         match mode {
-                            "json" => format::format_json(pv_name, &result.value, None),
-                            "raw" => format::format_raw(
+                            OutputMode::Json => format::format_json(pv_name, &result.value, None),
+                            OutputMode::Raw => format::format_raw(
                                 pv_name,
                                 &result.introspection,
                                 &result.value,
                                 None,
                             ),
-                            _ => format::format_nt(pv_name, &result.introspection, &result.value),
+                            OutputMode::Nt => {
+                                format::format_nt(pv_name, &result.introspection, &result.value)
+                            }
                         }
                     };
                     print!("{output}");

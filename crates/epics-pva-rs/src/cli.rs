@@ -299,6 +299,30 @@ pub fn wait_timeout_duration(secs: f64) -> Duration {
     }
 }
 
+/// What `-M` selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputMode {
+    Raw,
+    Nt,
+    Json,
+}
+
+impl OutputMode {
+    /// `-M`'s argument as `pvget` takes it (`pvget.cpp:305-316`): a mode it
+    /// does not know is reported on stderr and read as `raw`.
+    pub fn from_option(arg: &str) -> Self {
+        match arg {
+            "raw" => OutputMode::Raw,
+            "nt" => OutputMode::Nt,
+            "json" => OutputMode::Json,
+            _ => {
+                epics_libcom_rs::stderr_println!("Unknown output mode '{arg}'");
+                OutputMode::Raw
+            }
+        }
+    }
+}
+
 /// The shared `-V` / `--version` text for the PVA CLI tools, the
 /// analogue of pvxs `version_information` (`src/describe.cpp:135-140`).
 ///

@@ -1,4 +1,5 @@
 use clap::Parser;
+use epics_pva_rs::cli::OutputMode;
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::pv_request::PvRequestExpr;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure};
@@ -111,6 +112,8 @@ async fn main() {
     // no-op `-d` that silently discarded the flag.
     epics_pva_rs::log::install_cli_logging(args.debug);
 
+    let mode = OutputMode::from_option(&args.mode);
+
     // Only the native PVA provider is implemented. pvAccessCPP would
     // route `-p ca` through its CA provider (pvput.cpp:368-399); we
     // cannot, so reject it instead of silently writing over PVA.
@@ -217,13 +220,12 @@ async fn main() {
     // effective-config diagnostic (pvxs put.cpp:109-110), not an
     // output-format switch, so the full structure is requested with
     // `-M raw`, not `-v`.
-    let mode = args.mode.as_str();
     let render = |label: &str, value: &PvField, desc: &FieldDesc| -> String {
         match mode {
-            "json" => format::format_json(label, value, None),
-            "raw" => format::format_raw(label, desc, value, None),
+            OutputMode::Json => format::format_json(label, value, None),
+            OutputMode::Raw => format::format_raw(label, desc, value, None),
             // Default `-M nt`: legacy compact `<label><ts>  <val>` shape.
-            _ => match value {
+            OutputMode::Nt => match value {
                 PvField::Structure(s) => format_old_new_line(label, s),
                 _ => format!("{label}(non-NT value)\n"),
             },

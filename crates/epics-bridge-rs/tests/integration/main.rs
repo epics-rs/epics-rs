@@ -17,6 +17,7 @@ mod a_qsrv_put_reply_follows_its_update;
 mod acf_access_control_contexts;
 mod b106_transform_refusal_is_status_one;
 mod ca_gateway_keeps_its_own_tls;
+mod ca_gateway_rs_commands;
 mod dbjlr_prints_the_pvxs_pva_report;
 mod dbpvar_prints_the_pvxs_channel_report;
 mod dual_ioc_rs_resolves_a_pva_link;

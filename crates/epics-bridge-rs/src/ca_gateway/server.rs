@@ -571,8 +571,7 @@ pub struct GatewayServer {
     stats: Arc<Stats>,
     putlog: Option<Arc<PutLog>>,
     beacon_anomaly: Arc<BeaconAnomaly>,
-    /// Fired by a `quitFlag`/`quitServerFlag` control-PV write so the run
-    /// loop tears down gracefully — the CA-triggered analogue of SIGINT.
+    /// Fired by a [`ShutdownHandle`].
     shutdown: Arc<tokio::sync::Notify>,
     /// Shared control-PV flags, drained by the single control owner spawned
     /// in [`Self::run`]. The flag PV write hooks raise into this same
@@ -1118,6 +1117,12 @@ impl GatewayServer {
 
     /// Run the gateway daemon. Blocks until shutdown.
     pub async fn run(self) -> BridgeResult<()> {
+        self.run_to_end().await.map(|_| ())
+    }
+
+    /// [`Self::run`] for a supervisor, which starts the next gateway unless
+    /// the end was meant for it too.
+    pub async fn run_to_end(self) -> BridgeResult<RunEnd> {
         let started = async {
             // `gateServer::mainLoop` runs `gateAsCa` before it serves a
             // client (gateServer.cc:226).
@@ -1129,7 +1134,7 @@ impl GatewayServer {
             () = self.shutdown.notified() => {
                 tracing::info!("ca-gateway-rs: shutdown requested before serving");
                 self.upstream.shutdown().await;
-                return Ok(());
+                return Ok(RunEnd::QuitServer);
             }
         };
         tracing::info!(preloaded, "ca-gateway-rs: preloaded upstream PVs");
@@ -1212,7 +1217,8 @@ impl GatewayServer {
         // newAsFlag/quitFlag writes and dispatches each through the SAME
         // CommandHandler the SIGUSR1 path uses — one command owner for
         // every trigger source (mirrors C routing all flags through the
-        // gateServer main loop). `quit*` fires `self.shutdown`.
+        // gateServer main loop). `quit*` fires `quit`.
+        let quit = Arc::new(tokio::sync::Notify::new());
         let control_handle = {
             self.control_flags.clone().map(|flags| {
                 super::control::spawn_control_owner(
@@ -1221,9 +1227,18 @@ impl GatewayServer {
                     self.command_handler(),
                     self.shadow_db.clone(),
                     self.config.command_path.clone(),
-                    self.shutdown.clone(),
+                    quit.clone(),
                 )
             })
+        };
+        let quit_put = async {
+            match &self.control_flags {
+                Some(flags) => {
+                    quit.notified().await;
+                    flags.run_end()
+                }
+                None => std::future::pending().await,
+            }
         };
 
         // Connection event subscriber: per-host stats (the C ca-gateway
@@ -1276,26 +1291,28 @@ impl GatewayServer {
         // shutdown). On signal we tear down upstream subscriptions
         // first so the upstream IOC sees a clean disconnect, then
         // abort the auxiliary tasks.
-        let shutdown = self.shutdown.clone();
         let downstream_result = {
             let downstream_run = downstream.run();
             tokio::pin!(downstream_run);
             let ctrl_c = tokio::signal::ctrl_c();
             tokio::pin!(ctrl_c);
             tokio::select! {
-                r = &mut downstream_run => r,
+                r = &mut downstream_run => r.map(|()| RunEnd::Quit),
                 _ = &mut ctrl_c => {
                     tracing::info!("ca-gateway-rs: SIGINT received — shutting down");
                     self.upstream.shutdown().await;
-                    Ok(())
+                    Ok(RunEnd::QuitServer)
                 }
-                // quitFlag/quitServerFlag control-PV write (a stored
-                // Notify permit is honored even if it fired before we
-                // reached this select). Same teardown as SIGINT.
-                _ = shutdown.notified() => {
-                    tracing::info!("ca-gateway-rs: shutdown requested via control PV");
+                // A stored Notify permit is honored even if it fired before
+                // we reached this select. Same teardown as SIGINT.
+                _ = self.shutdown.notified() => {
+                    tracing::info!("ca-gateway-rs: shutdown requested");
                     self.upstream.shutdown().await;
-                    Ok(())
+                    Ok(RunEnd::QuitServer)
+                }
+                end = quit_put => {
+                    self.upstream.shutdown().await;
+                    Ok(end)
                 }
             }
         };

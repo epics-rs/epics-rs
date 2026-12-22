@@ -115,7 +115,7 @@ CLI options:
 | `--heartbeat-interval <N>` | Heartbeat counter period (s; 0 = disable) |
 | `--cleanup-interval <N>` | Cache eviction sweep period (s) |
 | `--stats-interval <N>` | Stats refresh period (s) |
-| `--supervised` | Run under NRESTARTS auto-restart supervisor |
+| `--supervised` | Run under NRESTARTS auto-restart supervisor: a put to `quitFlag` starts the next gateway, `quitServerFlag` ends the supervisor too |
 | `--max-restarts <N>` | Max restarts in window (default 10) |
 | `--restart-window <N>` | Restart window in seconds (default 600) |
 | `--restart-delay <N>` | Delay between restarts in seconds (default 10) |

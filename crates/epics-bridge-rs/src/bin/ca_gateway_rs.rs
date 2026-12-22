@@ -22,7 +22,7 @@ use clap::Parser;
 #[cfg(tokio_backend)]
 use epics_base_rs::runtime::task::Period;
 #[cfg(tokio_backend)]
-use epics_bridge_rs::ca_gateway::{GatewayConfig, GatewayServer};
+use epics_bridge_rs::ca_gateway::{GatewayConfig, GatewayServer, RunEnd};
 use epics_bridge_rs::ca_gateway::{PutLogScope, RestartPolicy, supervise};
 
 #[derive(Parser, Debug)]
@@ -197,7 +197,9 @@ struct Args {
     #[arg(long, default_value_t = 60 * 5)]
     reconnect_inhibit: u64,
 
-    /// Run under auto-restart supervisor (NRESTARTS pattern).
+    /// Run under auto-restart supervisor (NRESTARTS pattern). A put to the
+    /// gateway's `quitFlag` then starts the next gateway; `quitServerFlag`
+    /// ends the supervisor too.
     #[arg(long)]
     supervised: bool,
 
@@ -325,8 +327,14 @@ fn build_upstream_tls(args: &Args) -> Result<Option<epics_ca_rs::tls::TlsConfig>
     Ok(Some(cfg))
 }
 
+/// How long a gateway's runtime may take to end what the gateway left on it.
 #[cfg(tokio_backend)]
-async fn run_once(config: GatewayConfig) -> Result<(), String> {
+const TEARDOWN_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Runs one gateway on a runtime of its own: a gateway leaves its CA server's
+/// tasks running, and with them the port the next one of a supervisor binds.
+#[cfg(tokio_backend)]
+fn run_once(config: GatewayConfig, workers: NonZeroUsize) -> Result<RunEnd, String> {
     tracing::info!(
         archive_monitor = if config.archive {
             "enabled"
@@ -335,13 +343,62 @@ async fn run_once(config: GatewayConfig) -> Result<(), String> {
         },
         "ca-gateway-rs: starting"
     );
-    let server = GatewayServer::build(config)
-        .await
-        .map_err(|e| format!("build failed: {e}"))?;
-    server
-        .run()
-        .await
-        .map_err(|e| format!("runtime error: {e}"))
+    // Multi-thread flavor even at one worker, so `block_on_sync` works from
+    // runtime tasks.
+    let runtime = epics_base_rs::runtime::task::ioc_runtime_builder()
+        .worker_threads(workers.get())
+        .build()
+        .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+    let end = runtime.block_on(async {
+        GatewayServer::build(config)
+            .await
+            .map_err(|e| format!("build failed: {e}"))?
+            .run_to_end()
+            .await
+            .map_err(|e| format!("runtime error: {e}"))
+    });
+    runtime.shutdown_timeout(TEARDOWN_BOUND);
+    end
+}
+
+/// Runs gateways one after the other until one asks for the end of the
+/// supervisor too, the policy refuses the next, or SIGTERM or SIGINT arrives,
+/// which between two gateways only the supervisor can answer.
+#[cfg(tokio_backend)]
+fn run_supervised(
+    policy: RestartPolicy,
+    config: GatewayConfig,
+    workers: NonZeroUsize,
+) -> Result<(), String> {
+    use epics_base_rs::server::shutdown_signal::{ShutdownSignal, exit_if_received, recv};
+
+    let supervisor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+    let gateways = supervise(policy, || {
+        let config = config.clone();
+        async move {
+            let run =
+                epics_base_rs::runtime::task::spawn_blocking(move || run_once(config, workers));
+            match run.await {
+                Ok(Ok(RunEnd::QuitServer)) => Ok(()),
+                Ok(Ok(RunEnd::Quit)) => Err("the gateway quit".to_string()),
+                Ok(Err(e)) => Err(e),
+                Err(e) => Err(format!("gateway task: {e}")),
+            }
+        }
+    });
+    let ended = supervisor.block_on(async {
+        tokio::select! {
+            r = gateways => r.map_err(|e| e.to_string()),
+            () = recv(ShutdownSignal::Terminate) => Ok(()),
+            () = recv(ShutdownSignal::Interrupt) => Ok(()),
+        }
+    });
+    exit_if_received();
+    supervisor.shutdown_timeout(TEARDOWN_BOUND);
+    ended
 }
 
 #[cfg(tokio_backend)]
@@ -366,8 +423,8 @@ fn main() -> ExitCode {
         args.cport,
         beacon_auto.as_deref(),
     );
-    // SAFETY: no runtime threads exist yet — the multi-thread tokio runtime
-    // is built below, after this loop returns.
+    // SAFETY: no runtime threads exist yet — the tokio runtimes are built
+    // below, after this loop returns.
     unsafe {
         for (key, value) in &routing {
             std::env::set_var(key, value);
@@ -381,23 +438,6 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Multi-thread flavor even at one worker, so `block_on_sync` works from
-    // runtime tasks.
-    let runtime = match epics_base_rs::runtime::task::ioc_runtime_builder()
-        .worker_threads(workers.get())
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            epics_base_rs::stderr_println!("ca-gateway-rs: failed to build tokio runtime: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    runtime.block_on(async_main(args, workers))
-}
-
-#[cfg(tokio_backend)]
-async fn async_main(args: Args, workers: NonZeroUsize) -> ExitCode {
     // Initialize structured logging — RUST_LOG controls verbosity. The
     // gateway's hot paths (cache eviction, command processing, signal
     // handler, conn-event dispatch) all emit via `tracing` so a
@@ -485,13 +525,7 @@ async fn async_main(args: Args, workers: NonZeroUsize) -> ExitCode {
             window_secs = args.restart_window,
             "ca-gateway-rs: running under supervisor"
         );
-        let result = supervise(policy, || {
-            let cfg = config.clone();
-            async move { run_once(cfg).await }
-        })
-        .await;
-
-        match result {
+        match run_supervised(policy, config, workers) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 tracing::error!(error = %e, "ca-gateway-rs: supervisor exit");
@@ -499,8 +533,8 @@ async fn async_main(args: Args, workers: NonZeroUsize) -> ExitCode {
             }
         }
     } else {
-        match run_once(config).await {
-            Ok(()) => ExitCode::SUCCESS,
+        match run_once(config, workers) {
+            Ok(_) => ExitCode::SUCCESS,
             Err(e) => {
                 tracing::error!(error = %e, "ca-gateway-rs: error");
                 ExitCode::FAILURE

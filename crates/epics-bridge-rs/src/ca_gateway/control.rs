@@ -57,9 +57,21 @@ pub enum ControlTrigger {
     Report3,
     /// `newAsFlag` → reload access security + pvlist (C `newAs`).
     NewAs,
-    /// `quitFlag` → graceful gateway shutdown.
+    /// `quitFlag` → graceful gateway shutdown; a supervisor starts the next.
     Quit,
-    /// `quitServerFlag` → graceful gateway shutdown (server stop).
+    /// `quitServerFlag` → graceful gateway shutdown, the supervisor's too.
+    QuitServer,
+}
+
+/// How a gateway that ran without an error ended, for its supervisor
+/// (`GatewayServer::run_to_end`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunEnd {
+    /// This gateway ended, by `quitFlag` or of itself: C's parent forks the
+    /// next one.
+    Quit,
+    /// `quitServerFlag`, SIGINT or a `ShutdownHandle` asked for the end: no
+    /// gateway follows.
     QuitServer,
 }
 
@@ -87,6 +99,8 @@ pub struct ControlFlags {
     new_as: AtomicBool,
     quit: AtomicBool,
     quit_server: AtomicBool,
+    /// Whether the end the owner asked for is `quitServerFlag`'s.
+    ends_server: AtomicBool,
     /// Wakes the owner when any flag is raised. A `notify_one` permit is
     /// retained if the owner is not currently waiting, so no raise that
     /// lands mid-drain is lost — the owner re-drains on the next pass.
@@ -104,6 +118,7 @@ impl ControlFlags {
             new_as: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             quit_server: AtomicBool::new(false),
+            ends_server: AtomicBool::new(false),
             wake: Notify::new(),
         }
     }
@@ -128,6 +143,15 @@ impl ControlFlags {
     fn raise(&self, trigger: ControlTrigger) {
         self.cell(trigger).store(true, Ordering::Relaxed);
         self.wake.notify_one();
+    }
+
+    /// What the owner's shutdown signal asks for, once it was given.
+    pub(super) fn run_end(&self) -> RunEnd {
+        if self.ends_server.load(Ordering::Acquire) {
+            RunEnd::QuitServer
+        } else {
+            RunEnd::Quit
+        }
     }
 
     /// The full PV name for a control flag suffix under this prefix.
@@ -239,7 +263,9 @@ pub async fn publish_control_pvs(db: &PvDatabase, prefix: &str) -> Option<Arc<Co
 /// that arrived before this pass become one action), and after each action
 /// the flag PV is reset to zero. `quit`/`quitServer` are checked LAST, so a
 /// quit raised in the same pass as a report/reload never pre-empts those
-/// earlier flags; once consumed it fires `shutdown` and the owner exits.
+/// earlier flags; once consumed it fires `shutdown` and the owner exits. Of
+/// the two put in one pass `quitServerFlag` counts, so no gateway is started
+/// that was asked to stay away.
 pub fn spawn_control_owner(
     reactor: &epics_base_rs::runtime::task::Reactor,
     flags: Arc<ControlFlags>,
@@ -292,6 +318,7 @@ pub fn spawn_control_owner(
                     quit_server,
                     "ca-gateway-rs: shutdown requested via control PV"
                 );
+                flags.ends_server.store(quit_server, Ordering::Release);
                 // The run loop performs the actual teardown.
                 shutdown.notify_one();
                 return;
@@ -524,37 +551,45 @@ mod tests {
     }
 
     #[cfg(tokio_backend)]
-    /// a quit flag fires the shutdown Notify and stops the owner.
+    /// A quit flag fires the shutdown Notify and stops the owner; the
+    /// supervisor ends too only when `quitServerFlag` is among those put.
     #[tokio::test]
     async fn quit_trigger_signals_shutdown() {
-        let db = Arc::new(PvDatabase::new());
-        let flags = publish_control_pvs(&db, "gw:").await.unwrap();
+        for (put, end) in [
+            (vec!["gw:quitFlag"], RunEnd::Quit),
+            (vec!["gw:quitServerFlag"], RunEnd::QuitServer),
+            (vec!["gw:quitServerFlag", "gw:quitFlag"], RunEnd::QuitServer),
+        ] {
+            let db = Arc::new(PvDatabase::new());
+            let flags = publish_control_pvs(&db, "gw:").await.unwrap();
+            for name in &put {
+                let pv = db.find_pv(name).unwrap();
+                fire(&pv, EpicsValue::Long(1)).await.unwrap();
+            }
 
-        let cache = Arc::new(RwLock::new(PvCache::new()));
-        let pvlist = Arc::new(ArcSwap::from_pointee(PvList::new()));
-        let access = Arc::new(AccessSlot::new(AccessConfig::allow_all()));
-        let handler = CommandHandler::new(cache, pvlist, access, None, None);
-        let shutdown = Arc::new(Notify::new());
-        let owner = spawn_control_owner(
-            &crate::test_reactor(),
-            flags.clone(),
-            handler,
-            db.clone(),
-            None,
-            shutdown.clone(),
-        );
+            let cache = Arc::new(RwLock::new(PvCache::new()));
+            let pvlist = Arc::new(ArcSwap::from_pointee(PvList::new()));
+            let access = Arc::new(AccessSlot::new(AccessConfig::allow_all()));
+            let handler = CommandHandler::new(cache, pvlist, access, None, None);
+            let shutdown = Arc::new(Notify::new());
+            let owner = spawn_control_owner(
+                &crate::test_reactor(),
+                flags.clone(),
+                handler,
+                db.clone(),
+                None,
+                shutdown.clone(),
+            );
 
-        let pv = db.find_pv("gw:quitFlag").unwrap();
-        fire(&pv, EpicsValue::Long(1)).await.unwrap();
-
-        // shutdown must be notified within a bounded wait.
-        let notified = tokio::time::timeout(std::time::Duration::from_secs(2), shutdown.notified())
-            .await
-            .is_ok();
-        assert!(notified, "quit flag must fire the shutdown Notify");
-
-        // The owner task exits after a quit.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), owner).await;
+            tokio::time::timeout(fact_budget::FACT_BUDGET, shutdown.notified())
+                .await
+                .unwrap_or_else(|_| panic!("{put:?} must fire the shutdown Notify"));
+            assert_eq!(flags.run_end(), end, "{put:?}");
+            tokio::time::timeout(fact_budget::FACT_BUDGET, owner)
+                .await
+                .unwrap_or_else(|_| panic!("{put:?} must end the owner"))
+                .unwrap();
+        }
     }
 
     #[cfg(tokio_backend)]

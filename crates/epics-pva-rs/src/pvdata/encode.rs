@@ -131,8 +131,9 @@ pub(crate) fn decode_typed_scalar_array(
             TypedScalarArray::Double(read_pod_array::<f64, 8>(n, cur, same_endian)?)
         }
         ScalarType::String => {
-            let mut v: Vec<PvString> = Vec::with_capacity(safe_capacity(n, cur));
+            let mut v: Vec<PvString> = Vec::new();
             for _ in 0..n {
+                room_for_next(&mut v, n);
                 v.push(decode_string_value(cur, order)?.unwrap_or_default());
             }
             TypedScalarArray::String(std::sync::Arc::<[PvString]>::from(v).into())
@@ -198,23 +199,12 @@ use crate::proto::buffer::take_slice;
 use crate::proto::{
     ByteOrder, DecodeError, ReadExt, WriteExt, decode_size, decode_size_nonnull, decode_string,
     decode_string_value, encode_size_into, encode_string_bytes_into, encode_string_into,
+    room_for_next,
 };
 use epics_base_rs::{Pod, copy_byte_reversed, copy_native, pod_bytes};
 
 const TAG_STRUCTURE: u8 = 0x80;
 const TAG_UNION: u8 = 0x81;
-
-/// bound a `Vec::with_capacity` against an attacker-controlled
-/// element count read from the wire. Every PVA decoded element must
-/// consume at least 1 byte, so capping at the cursor's remaining-byte
-/// count means a hostile peer announcing `n=0xFFFF_FFFF` allocates
-/// `data_remaining` rather than 4 billion. Real producers stay below
-/// the cap because their messages are sized accordingly.
-#[inline]
-fn safe_capacity(n: usize, cur: &Cursor<&[u8]>) -> usize {
-    let remaining = cur.get_ref().len().saturating_sub(cur.position() as usize);
-    n.min(remaining)
-}
 const TAG_VARIANT: u8 = 0x82;
 const TAG_BOUNDED_STRING: u8 = 0x83;
 const TAG_STRUCTURE_ARRAY: u8 = 0x88;
@@ -1086,9 +1076,10 @@ fn decode_structure_body_cached_at_depth(
 ) -> Result<(FieldDesc, TreeMetrics), DecodeError> {
     let struct_id = decode_string(cur, order)?.unwrap_or_default();
     let n = decode_size_nonnull(cur, order, "structure field count")? as usize;
-    let mut fields = Vec::with_capacity(safe_capacity(n, cur));
+    let mut fields = Vec::new();
     let mut metrics = TreeMetrics::composite(&struct_id)?;
     for _ in 0..n {
+        room_for_next(&mut fields, n);
         let (name, desc, child) =
             decode_field_desc_cached_at_depth(cur, order, cache, policy, depth)?;
         metrics.add_member(&name, &child)?;
@@ -1114,9 +1105,10 @@ fn decode_union_body_cached_at_depth(
 ) -> Result<(FieldDesc, TreeMetrics), DecodeError> {
     let struct_id = decode_string(cur, order)?.unwrap_or_default();
     let n = decode_size_nonnull(cur, order, "union variant count")? as usize;
-    let mut variants = Vec::with_capacity(safe_capacity(n, cur));
+    let mut variants = Vec::new();
     let mut metrics = TreeMetrics::composite(&struct_id)?;
     for _ in 0..n {
+        room_for_next(&mut variants, n);
         let (name, desc, child) =
             decode_field_desc_cached_at_depth(cur, order, cache, policy, depth)?;
         metrics.add_member(&name, &child)?;
@@ -2720,8 +2712,9 @@ fn decode_pv_field_at_depth(
             if let Some(typed) = decode_typed_scalar_array(*st, n, cur, order)? {
                 return Ok(PvField::ScalarArrayTyped(typed));
             }
-            let mut items = Vec::with_capacity(safe_capacity(n, cur));
+            let mut items = Vec::new();
             for _ in 0..n {
+                room_for_next(&mut items, n);
                 items.push(decode_scalar_value(*st, cur, order)?);
             }
             PvField::ScalarArray(items)
@@ -2732,8 +2725,9 @@ fn decode_pv_field_at_depth(
         FieldDesc::StructureArray { struct_id, fields } => {
             let n = decode_size_nonnull(cur, order, "structure array length")? as usize;
             let element_bytes = fields.value_bytes(struct_id);
-            let mut out = Vec::with_capacity(safe_capacity(n, cur));
+            let mut out = Vec::new();
             for _ in 0..n {
+                room_for_next(&mut out, n);
                 // pvxs dataencode.cpp:359-361 — `to_wire(buf, uint8_t(0u))`
                 // for null, `uint8_t(1u)` for present. Anything else is a
                 // protocol violation.
@@ -2795,8 +2789,9 @@ fn decode_pv_field_at_depth(
         }
         FieldDesc::UnionArray { variants, .. } => {
             let n = decode_size_nonnull(cur, order, "union array length")? as usize;
-            let mut items = Vec::with_capacity(safe_capacity(n, cur));
+            let mut items = Vec::new();
             for _ in 0..n {
+                room_for_next(&mut items, n);
                 // pvxs `dataencode.cpp:624-650` reads a per-
                 // element presence byte before the union body. 0x00
                 // = null element; 0x01 = present (then selector +
@@ -2867,8 +2862,9 @@ fn decode_pv_field_at_depth(
         }
         FieldDesc::VariantArray => {
             let n = decode_size_nonnull(cur, order, "variant array length")? as usize;
-            let mut items = Vec::with_capacity(safe_capacity(n, cur));
+            let mut items = Vec::new();
             for _ in 0..n {
+                room_for_next(&mut items, n);
                 // pvxs `dataencode.cpp:656-674` reads a per-
                 // element presence byte before the inner descriptor.
                 // 0x00 = null element; 0x01 = present (then descriptor

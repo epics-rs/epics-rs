@@ -35,7 +35,7 @@ Each target hits a distinct decode pivot:
 - search-response caps its cid pre-allocation at what the payload can hold
 - type-desc has the deepest recursion (Structure inside StructureArray
   inside Union); compound-cycle bugs would surface here
-- pv-field is the value path, whose array allocations `safe_capacity` bounds
+- pv-field is the value path, whose array allocations `room_for_next` bounds
 - op-response stitches header + descriptor + value, so it's the
   end-to-end equivalent of "send a malformed frame to the client"
 

@@ -22,7 +22,7 @@ use std::net::SocketAddr;
 use crate::error::{PvaError, PvaResult};
 use crate::proto::{
     BitSet, ByteOrder, Command, ControlCommand, HeaderFlags, PvaHeader, ReadExt, Status,
-    decode_size, decode_string, ip_from_bytes_allow_unspec,
+    decode_size, decode_string, ip_from_bytes_allow_unspec, room_for_next,
 };
 use crate::pvdata::{FieldDesc, PvField};
 
@@ -257,9 +257,7 @@ pub fn decode_search_response(frame: &Frame) -> PvaResult<SearchResponse> {
         .map_err(|e| PvaError::Decode(e.to_string()))?;
     // cap pre-allocation at remaining-bytes / 4 so a peer
     // can't trick us into reserving 256 KB up-front for cids that
-    // the trailing payload could never supply. u16 already bounds
-    // the worst case but the pattern matches `safe_capacity` in
-    // pvdata/encode.rs.
+    // the trailing payload could never supply.
     let mut cids = Vec::new();
     if carries_ids(found, &protocol) {
         let remaining = (cur.get_ref().len()).saturating_sub(cur.position() as usize);
@@ -339,12 +337,9 @@ pub fn decode_connection_validation_request(
             ));
         }
     };
-    // cap allocation against attacker-controlled count. Each
-    // auth method string consumes at least 1 byte (Size + NUL); the
-    // remaining cursor bytes bound how many can really arrive.
-    let remaining = cur.get_ref().len().saturating_sub(cur.position() as usize);
-    let mut auth_methods = Vec::with_capacity(count.min(remaining));
+    let mut auth_methods = Vec::new();
     for _ in 0..count {
+        room_for_next(&mut auth_methods, count);
         auth_methods.push(
             decode_string(&mut cur, order)
                 .map_err(|e| PvaError::Decode(e.to_string()))?

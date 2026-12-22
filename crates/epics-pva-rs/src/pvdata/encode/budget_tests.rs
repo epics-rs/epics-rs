@@ -203,6 +203,62 @@ fn updates_past_the_servers_ceiling_are_squashed() {
     }
 }
 
+/// An array announcing more elements than its message holds takes memory for
+/// those that came.
+#[test]
+fn an_array_takes_room_as_its_elements_arrive() {
+    let string_type = [ScalarType::String.type_code()];
+    let long = string(&"s".repeat(1 << 20));
+    let endless = size(i32::MAX as usize);
+    let text = || FieldDesc::Scalar(ScalarType::String);
+    let struct_id = String::new;
+    let cases = [
+        (FieldDesc::ScalarArray(ScalarType::String), vec![]),
+        (
+            FieldDesc::StructureArray {
+                struct_id: struct_id(),
+                fields: vec![("s".into(), text())].into(),
+            },
+            vec![0x01],
+        ),
+        (
+            FieldDesc::UnionArray {
+                struct_id: struct_id(),
+                variants: vec![("s".into(), text())],
+            },
+            vec![0x01, 0x00],
+        ),
+        (
+            FieldDesc::VariantArray,
+            [&[0x01][..], &string_type].concat(),
+        ),
+        (
+            FieldDesc::VariantArray,
+            [
+                [&[0x01, TAG_VARIANT_ARRAY][..], &endless]
+                    .concat()
+                    .repeat(8),
+                [&[0x01][..], &string_type].concat(),
+            ]
+            .concat(),
+        ),
+    ];
+    let mut cache = TypeCache::new();
+    for (desc, first) in cases {
+        refused(&desc, &[&endless[..], &first, &long].concat(), &mut cache);
+    }
+    for tag in [TAG_STRUCTURE, TAG_UNION] {
+        let wire = [&[tag, 0][..], &endless, &long, &string_type].concat();
+        let (decoded, peak) =
+            peak_bytes(|| decode_type_desc(&mut Cursor::new(&wire[..]), BE).is_ok());
+        assert!(!decoded);
+        assert!(
+            peak < SMALL,
+            "tag {tag:#x} refused after taking {peak} bytes"
+        );
+    }
+}
+
 #[test]
 fn structure_elements_of_no_bytes_are_paid_for() {
     let mut cache = TypeCache::new();

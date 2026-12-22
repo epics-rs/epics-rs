@@ -190,7 +190,10 @@ pub async fn run_introspection(
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
     tracing::info!(bind = %addr, "introspection HTTP server listening");
+    // Aborted with this future, as the CA circuits are with their listener.
+    let mut requests = tokio::task::JoinSet::new();
     loop {
+        while requests.try_join_next().is_some() {}
         let (stream, peer) = match listener.accept().await {
             Ok(v) => v,
             Err(e) => {
@@ -218,7 +221,7 @@ pub async fn run_introspection(
             }
         };
         let state = state.clone();
-        spawn_on_the_listeners_runtime(async move {
+        spawn_on_the_listeners_runtime(&mut requests, async move {
             let _permit = permit; // released on task drop
             if let Err(e) = handle_request(stream, state).await {
                 tracing::debug!(peer = %peer, error = %e, "introspection request error");
@@ -247,11 +250,11 @@ pub async fn run_introspection(
 /// call proves the context the call needs. Nothing else in this file has that
 /// proof, and `ambient_spawn_is_confined_to_one_documented_site` fails if a
 /// second site appears or if this one is converted away.
-fn spawn_on_the_listeners_runtime<F>(future: F)
+fn spawn_on_the_listeners_runtime<F>(requests: &mut tokio::task::JoinSet<()>, future: F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    tokio::spawn(future);
+    requests.spawn(future);
 }
 
 async fn write_response_raw(
@@ -601,7 +604,8 @@ mod ambient_spawn_exemption {
             "production slice no longer covers the accept loop"
         );
 
-        let needle = concat!("tokio", "::spawn(");
+        assert_eq!(prod.matches(concat!("tokio", "::spawn(")).count(), 0);
+        let needle = concat!("requests", ".spawn(");
         assert_eq!(
             prod.matches(needle).count(),
             1,

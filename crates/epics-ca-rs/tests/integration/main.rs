@@ -40,6 +40,7 @@ mod access_rights_spc_nomod;
 mod acf_host_identity;
 mod acf_hot_reload;
 mod acf_of_an_adopted_database;
+mod an_aborted_run_leaves_nothing_serving;
 mod an_alarm_acknowledge_is_logged_like_any_put;
 mod an_in_put_refusal_is_putfail;
 mod an_initial_monitor_value_waits_for_events_on;

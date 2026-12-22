@@ -910,11 +910,11 @@ impl CaServer {
         // the outside as an IOC that announces its port and never answers.
         // The bridge itself stays — the shell thread below still needs it to
         // re-enter this runtime.
-        let mut server_handle = tokio::runtime::Handle::try_current()
-            .expect(
-                "CaServer::run_with_shell is awaited on the runtime its listeners bind sockets to",
-            )
-            .spawn(async move { server_clone.run().await });
+        let runtime = tokio::runtime::Handle::try_current().expect(
+            "CaServer::run_with_shell is awaited on the runtime its listeners bind sockets to",
+        );
+        let mut started = Started::default();
+        let mut server_handle = started.spawn(&runtime, async move { server_clone.run().await });
         let ended =
             epics_base_rs::server::db_server::serving_or_ended(&mark, &mut server_handle).await;
 
@@ -1006,19 +1006,19 @@ impl CaServer {
         let seam_reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("CaServer::run is awaited on an executor");
 
+        let mut started = Started::default();
+
         // Pin the started_at timestamp on first run() so subsequent
         // re-entries don't reset uptime accounting.
         let _ = self.stats.started_at.set(std::time::Instant::now());
 
         // Spawn the connect/disconnect counter that backs `casr`.
         // Subscribes to the always-on `conn_events` broadcast set up in
-        // the constructors. The receiver lives for as long as the
-        // server runs; on shutdown the broadcast sender drops and the
-        // task exits naturally.
+        // the constructors.
         if let Some(tx) = &self.conn_events {
             let mut rx = tx.subscribe();
             let stats_for_task = self.stats.clone();
-            reactor.spawn(async move {
+            started.spawn(&reactor, async move {
                 while let Ok(evt) = rx.recv().await {
                     use std::sync::atomic::Ordering::Relaxed;
                     // Channel and subscription counts are the circuit
@@ -1056,7 +1056,7 @@ impl CaServer {
         // accept a client).
 
         // Spawn autosave: prefer existing manager, otherwise build one from SaveSetConfig
-        let autosave_handle = if let Some(ref mgr) = self.autosave_manager {
+        started.autosave = if let Some(ref mgr) = self.autosave_manager {
             let mgr = mgr.clone();
             let db_save = self.db.clone();
             mgr.start(db_save)
@@ -1102,7 +1102,7 @@ impl CaServer {
         #[cfg(feature = "cap-tokens")]
         let cap_token_verifier_for_tcp = self.cap_token_verifier.clone();
         let stats_for_tcp = Some(self.stats.clone());
-        let tcp_handle = reactor.spawn(async move {
+        let tcp_handle = started.spawn(&reactor, async move {
             #[cfg(feature = "experimental-rust-tls")]
             {
                 tcp::run_tcp_listener(
@@ -1139,23 +1139,23 @@ impl CaServer {
         // `EPICS_RS_HAG_DNS_REFRESH_SECS=N` looks the HAG host names up again
         // every N seconds, so a host that changed its address keeps its rights
         // without a reload (epics-base PR #862/#863). 0 or unset is off.
-        let _hag_refresh_handle =
+        if let Some(period) =
             epics_base_rs::runtime::env::get_lossy("EPICS_RS_HAG_DNS_REFRESH_SECS")
                 .and_then(|s| s.parse().ok())
                 .map(epics_base_rs::runtime::task::Period::from_secs)
-                .map(|period| {
-                    let reload = self.acf_reload.clone();
-                    reactor.spawn(async move {
-                        let mut tick = epics_base_rs::runtime::task::interval(period);
-                        tick.tick().await; // skip immediate fire
-                        loop {
-                            tick.tick().await;
-                            if let Err(e) = reload.refresh_hags().await {
-                                tracing::debug!(error = %e, "HAG DNS refresh failed (non-fatal)");
-                            }
-                        }
-                    })
-                });
+        {
+            let reload = self.acf_reload.clone();
+            started.spawn(&reactor, async move {
+                let mut tick = epics_base_rs::runtime::task::interval(period);
+                tick.tick().await; // skip immediate fire
+                loop {
+                    tick.tick().await;
+                    if let Err(e) = reload.refresh_hags().await {
+                        tracing::debug!(error = %e, "HAG DNS refresh failed (non-fatal)");
+                    }
+                }
+            });
+        }
 
         // SIGTERM/SIGINT end the process as they end a C IOC, which has no
         // handler, once the exit callbacks have run: under an `IocApplication` that is its to
@@ -1166,7 +1166,7 @@ impl CaServer {
         // callbacks running are the one difference from C left (user decision
         // 2026-10-17).
         #[cfg(unix)]
-        let signal_handle = {
+        {
             use epics_base_rs::server::shutdown_signal::{
                 self as sig, ShutdownSignal, TerminateClaim,
             };
@@ -1176,8 +1176,8 @@ impl CaServer {
             // poll is still the drain's.
             let claim = drain_grace.map(|grace| (TerminateClaim::new(), grace));
             let drain = drain.clone();
-            (standalone || claim.is_some()).then(|| {
-                reactor.spawn(async move {
+            if standalone || claim.is_some() {
+                started.spawn(&reactor, async move {
                     let drained = async {
                         let Some((claim, grace)) = &claim else {
                             return std::future::pending().await;
@@ -1204,12 +1204,9 @@ impl CaServer {
                         by = direct => by,
                     };
                     sig::exit_by(by);
-                })
-            })
-        };
-        #[cfg(not(unix))]
-        let signal_handle: Option<tokio::task::JoinHandle<()>> = None;
-        let tcp_abort = tcp_handle.abort_handle();
+                });
+            }
+        }
 
         let udp_cfg = addr_list::from_env()?;
 
@@ -1289,7 +1286,7 @@ impl CaServer {
         // on the first connection exactly as introspection did on its first
         // read. With the capability above now the tokio runtime on both
         // backends, neither does, and the endpoint needs no arm of its own.
-        let introspection_handle = if let Some(addr) = self.introspection_addr {
+        if let Some(addr) = self.introspection_addr {
             let state = crate::server::introspection::IntrospectionState::new(tcp_port);
             // Share the drain flag so POST /drain triggers the same
             // graceful-shutdown path as SIGTERM.
@@ -1309,25 +1306,22 @@ impl CaServer {
             };
 
             let st = state.clone();
-            Some(reactor.spawn(async move {
+            started.spawn(&reactor, async move {
                 if let Err(e) = crate::server::introspection::run_introspection(addr, st).await {
                     tracing::warn!(error = %e, "introspection HTTP exited");
                 }
-            }))
-        } else {
-            None
-        };
+            });
+        }
 
         // Spawn UDP responder as its own task so its waker isn't multiplexed
         // through a select! branch (which can drop/replace wakers between polls
         // and miss edge-triggered epoll events).
         let ignore_addrs = udp_cfg.ignore_addrs.clone();
         let udp_reactor = seam_reactor.clone();
-        let udp_handle = reactor.spawn(async move {
+        let udp_handle = started.spawn(&reactor, async move {
             udp::run_udp_search_responder(&udp_reactor, db_udp, bound_udp, tcp_port, ignore_addrs)
                 .await
         });
-        let udp_abort = udp_handle.abort_handle();
 
         // C's `rsrv_run` returns having started the accept loop, so `iocRun`
         // — and with it the `iocInit` line of the startup script — cannot
@@ -1342,7 +1336,7 @@ impl CaServer {
         })?;
         epics_base_rs::server::db_server::announce_serving(crate::server::RSRV_SERVER);
 
-        let result = tokio::select! {
+        tokio::select! {
             r = udp_handle => {
                 epics_libcom_rs::stderr_println!("UDP responder exited: {r:?}");
                 match r {
@@ -1370,23 +1364,39 @@ impl CaServer {
                 #[cfg(feature = "cap-tokens")]
                 None,
             ) => match r {}
-        };
+        }
+    }
+}
 
-        // Tear down spawned tasks whose JoinHandles were moved into the
-        // select!. Calling abort() on a handle whose task already finished
-        // is a no-op, so it's safe to call unconditionally.
-        udp_abort.abort();
-        tcp_abort.abort();
-        if let Some(h) = autosave_handle {
-            h.abort();
+/// Everything one [`CaServer::run`] starts in the background. Dropping it
+/// stops all of it, so a run that ends, fails part-way or is itself dropped
+/// leaves no task behind.
+#[derive(Default)]
+struct Started {
+    tasks: Vec<tokio::task::AbortHandle>,
+    autosave: Option<autosave::manager::SaveTaskHandle>,
+}
+
+impl Started {
+    fn spawn<T: Send + 'static>(
+        &mut self,
+        runtime: &tokio::runtime::Handle,
+        task: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> tokio::task::JoinHandle<T> {
+        let handle = runtime.spawn(task);
+        self.tasks.push(handle.abort_handle());
+        handle
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
         }
-        if let Some(h) = introspection_handle {
-            h.abort();
+        if let Some(autosave) = &self.autosave {
+            autosave.abort();
         }
-        if let Some(h) = signal_handle {
-            h.abort();
-        }
-        result
     }
 }
 

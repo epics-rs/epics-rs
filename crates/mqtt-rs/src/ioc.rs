@@ -137,18 +137,13 @@ impl CommandHandler for MqttConfigHandler {
         // disconnected, mqttClient.cpp:70-72). Starts down until the first
         // ConnAck.
         let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut driver =
-            MqttDriver::new(&port_name, &config, overlay, publish_tx, connected.clone());
+        let driver = MqttDriver::new(&port_name, &config, overlay, publish_tx, connected.clone());
         let topic_map = driver.topic_map();
         let connected_param = driver.connected_param;
         // MQ4: the event loop sends DISCONNECT when this fires. The port actor
         // owns the driver from here on, so the signal must be taken before the
         // move — the same shape as `topic_map()` above.
         let shutdown = driver.shutdown_signal();
-        // The other end of that signal. Holding it is what makes the `Drop`
-        // wait rather than merely ask, so it must be taken here, before the
-        // port actor takes the driver, for the same reason `shutdown` is.
-        let teardown_done = driver.teardown_ack();
 
         // A port whose actor thread the OS refused is not a port: dropping the
         // claim frees the name. Same end state as C by a different route — a
@@ -180,6 +175,13 @@ impl CommandHandler for MqttConfigHandler {
         // The registry above holds a live `PortHandle` for this port, which is
         // what keeps its actor alive; the `PortRuntimeHandle` may drop here.
         drop(runtime_handle);
+
+        // The other end of `shutdown`. From here on the driver's `Drop` waits
+        // for the event loop, so it is taken only for a port that gets one: a
+        // driver dropped by either refusal above has no loop to answer it.
+        let teardown_done = port_handle
+            .with_driver_blocking(MqttDriver::teardown_ack)
+            .map_err(|e| format!("{port_name}: {e}"))?;
 
         // Create Connected PV if name was provided
         let mut conn_pv_error: Option<String> = None;

@@ -37,11 +37,10 @@ pub struct Lifecycle {
     /// Raised by `MqttDriver`'s `Drop`: C disconnects from `~MqttClient`
     /// (mqttClient.cpp:37-41).
     pub shutdown: Arc<Notify>,
-    /// The other end of that `Drop`, which waits on it while a session is up.
-    /// C's `disconnect()` waits for the packet (`->wait()`,
-    /// mqttClient.cpp:51-55); this is what ends the wait. The event loop owns
-    /// it for its whole life, so every way the loop can end releases the
-    /// driver — see
+    /// The other end of that `Drop`, which waits on it. C's `disconnect()`
+    /// waits for the packet (`->wait()`, mqttClient.cpp:51-55); this is what
+    /// ends the wait. The event loop owns it for its whole life, so every way
+    /// the loop can end releases the driver — see
     /// [`MqttDriver::teardown_ack`](crate::driver::MqttDriver::teardown_ack).
     pub done: std::sync::mpsc::Sender<()>,
 }
@@ -71,7 +70,7 @@ pub async fn mqtt_event_loop(
     connected: Arc<AtomicBool>,
     lifecycle: Lifecycle,
 ) {
-    run::<RuntimeTimer, NoProbe>(
+    run::<RuntimeTimer, NoProbe, PahoDial>(
         config,
         topic_map,
         port_handle,
@@ -96,6 +95,25 @@ impl RetryTimer for RuntimeTimer {
     }
 }
 
+/// How the loop opens its TCP connection to the broker.
+trait Dial: 'static {
+    /// Bounds the whole attempt, the CONNACK included.
+    const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+    /// How long an exit stays for the answer to a CONNECT that is out. A
+    /// broker that never answers holds the exit of each of its ports so long.
+    const ANSWER_TIMEOUT: Duration = Duration::from_millis(500);
+
+    fn dial(host: String) -> impl Future<Output = io::Result<tokio::net::TcpStream>> + Send;
+}
+
+struct PahoDial;
+
+impl Dial for PahoDial {
+    fn dial(host: String) -> impl Future<Output = io::Result<tokio::net::TcpStream>> + Send {
+        paho_connect(host)
+    }
+}
+
 /// Told each time `publish_task` has queued a request on [`Commands`].
 trait QueueProbe: 'static {
     fn queued() {}
@@ -105,7 +123,7 @@ struct NoProbe;
 
 impl QueueProbe for NoProbe {}
 
-async fn run<T: RetryTimer, P: QueueProbe>(
+async fn run<T: RetryTimer, P: QueueProbe, D: Dial>(
     config: MqttConfig,
     topic_map: SharedTopicMap,
     port_handle: PortHandle,
@@ -127,19 +145,33 @@ async fn run<T: RetryTimer, P: QueueProbe>(
     // keepAlive, no will. rumqttc's v5 client uses `clean_start` (the v5
     // spelling) in place of v3.1.1's `clean_session`.
     mqttoptions.set_clean_start(config.clean_session);
+    // Raised by `publish_task` once the driver is gone and its last write is
+    // queued. A second signal rather than a second waiter on `shutdown`:
+    // `notify_one` wakes exactly one waiter, so two waiters on the one signal
+    // would race for it and the loser would wait forever. `notify_one` also
+    // leaves a permit when nobody is waiting yet, so no `select!` below can
+    // miss it by registering late.
+    let abort = Arc::new(Notify::new());
     let handback = Handback::default();
     let lender = handback.clone();
+    // The current attempt is past its TCP connect.
+    let dialled = Arc::new(AtomicBool::new(false));
+    let dialling = dialled.clone();
     mqttoptions.set_socket_connector(move |host, _| {
         let handback = lender.clone();
+        let dialled = dialling.clone();
         async move {
-            paho_connect(host).await.map(|stream| Link {
+            dialled.store(false, Ordering::Release);
+            let stream = D::dial(host).await?;
+            dialled.store(true, Ordering::Release);
+            Ok(Link {
                 stream: Some(stream),
                 handback,
             })
         }
     });
     // paho's `connectTimeout` in C's v5 connect options (MQTTAsync.h:1394).
-    mqttoptions.set_connect_timeout(Duration::from_secs(30));
+    mqttoptions.set_connect_timeout(D::CONNECT_TIMEOUT);
 
     // Unbounded: `Commands` hands with `try_`, also from the task that drains
     // the channel.
@@ -147,16 +179,17 @@ async fn run<T: RetryTimer, P: QueueProbe>(
 
     // `EventLoop::poll()` is not cancel-safe (rumqttc internal iterators can be
     // left half-advanced if the future is dropped mid-poll), so we must never
-    // drive it inside a `tokio::select!`. Instead, outbound publishes are
-    // forwarded on a dedicated task, and the main loop only awaits `poll()`.
+    // drive it inside a `tokio::select!` that polls it again afterwards.
+    // Instead, outbound publishes are forwarded on a dedicated task, and the
+    // main loop only awaits `poll()`.
     let (acks, ack_rx) = mpsc::unbounded_channel();
     tokio::spawn(ack_task(ack_rx, port_handle.clone()));
     let commands = Commands::new(client, acks.clone(), port_handle.clone());
 
     // MQ4 shutdown. C's `~MqttClient` calls `disconnect()`
     // (mqttClient.cpp:37-41), which queues a DISCONNECT
-    // ([`Command::Disconnect`]) and waits for the packet to go out while the
-    // session is up (mqttClient.cpp:51-55). `poll()` writes AND FLUSHES the
+    // ([`Command::Disconnect`]) and waits for the packet to go out
+    // (mqttClient.cpp:51-55). `poll()` writes AND FLUSHES the
     // packet before it yields
     // `Outgoing::Disconnect` (rumqttc eventloop.rs:1293-1310, :1473-1478,
     // :1506-1533), and the loop breaks on that event — so the break happens
@@ -165,15 +198,9 @@ async fn run<T: RetryTimer, P: QueueProbe>(
     //
     // Armed here, ahead of the `start` wait below, because an IOC can be told
     // to exit before it finishes booting: a shutdown raised while this task is
-    // still parked on `start` would otherwise be seen by nobody, and the task
-    // would stay parked on it.
+    // still parked on `start` would otherwise be seen by nobody, and the
+    // `Drop` that raised it would wait out its whole timeout.
     let shutting_down = Arc::new(AtomicBool::new(false));
-    // A second signal rather than a second waiter on `shutdown`: `notify_one`
-    // wakes exactly one waiter, so two waiters on the one signal would race for
-    // it and the loser would wait forever. `notify_one` also leaves a permit
-    // when nobody is waiting yet, so the `select!` below cannot miss it by
-    // registering late.
-    let abort = Arc::new(Notify::new());
     tokio::spawn(publish_task::<P>(
         commands.clone(),
         publish_rx,
@@ -194,7 +221,8 @@ async fn run<T: RetryTimer, P: QueueProbe>(
         _ = start.notified() => {}
         // Shutdown before `AfterScanInit`: the IOC is leaving before it ever
         // connected, and C sends nothing with the session down
-        // (`if (client_.is_connected())`, mqttClient.cpp:52).
+        // (`if (client_.is_connected())`, mqttClient.cpp:52). Returning drops
+        // `done`, which is what releases the driver's `Drop`.
         _ = abort.notified() => {
             commands.end();
             return;
@@ -221,7 +249,40 @@ async fn run<T: RetryTimer, P: QueueProbe>(
     let mut session = Session::Booting;
     let mut backoff = Backoff::new(Instant::now());
     let link = loop {
-        match eventloop.poll().await {
+        let polled = if session == Session::Up {
+            eventloop.poll().await
+        } else {
+            // `poll()` returns nothing until the CONNACK is in, for which a
+            // silent broker takes the whole 30 s. The attempt owns the event
+            // loop, so an exit drops both and nothing polls it again.
+            let mut attempt = Box::pin(async move {
+                let polled = eventloop.poll().await;
+                (eventloop, polled)
+            });
+            // An answer in time ends the session as any other exit does: what
+            // waited for it is written, then the DISCONNECT.
+            let exit = async {
+                abort.notified().await;
+                if dialled.load(Ordering::Acquire) {
+                    sleep_until(deadline_after(Instant::now(), D::ANSWER_TIMEOUT)).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                (returned, polled) = &mut attempt => {
+                    eventloop = returned;
+                    polled
+                }
+                () = exit => {
+                    tracing::info!("MQTT event loop exiting while connecting");
+                    if let Some(stream) = handback.take(attempt) {
+                        disconnect_unanswered(stream);
+                    }
+                    break None;
+                }
+            }
+        };
+        match polled {
             Ok(Event::Incoming(Incoming::Publish(publish))) => {
                 if session != Session::Up {
                     tracing::debug!(
@@ -378,11 +439,11 @@ async fn run<T: RetryTimer, P: QueueProbe>(
             _ => {}
         }
     };
-    // The loop breaks only after `Outgoing::Disconnect` — the packet is written
-    // and flushed by then — or on an error while shutting down, where C sends
-    // nothing at all because the session is already down (mqttClient.cpp:52).
+    // The loop breaks only with the DISCONNECT written and flushed, or while
+    // shutting down with no connection, where C sends nothing at all because
+    // the session is already down (mqttClient.cpp:52).
     // Either way the goodbye this driver owed its broker is finished, so
-    // release the `Drop` that may be blocked waiting for it. Dropping `done`
+    // release the `Drop` that is blocked waiting for it. Dropping `done`
     // would release it too; sending first is what lets the far side tell a
     // loop that ended from a task that died, and `done` drops only once the
     // socket below is closed, which `Drop` waits for next.
@@ -904,6 +965,24 @@ async fn close_after_disconnect(mut stream: tokio::net::TcpStream) {
     }
 }
 
+/// The exit's DISCONNECT to a broker whose CONNACK has not been read: a client
+/// may send behind its CONNECT without waiting for the answer (MQTT v5
+/// §3.1.4), and the broker may have a session by now. Nothing here waits for
+/// the broker. A CONNACK that has arrived is read, because a socket closed
+/// with unread bytes resets the connection (see [`close_after_disconnect`]).
+fn disconnect_unanswered(stream: tokio::net::TcpStream) {
+    use std::io::{Read, Write};
+    // Still non-blocking, and past tokio's cached readiness.
+    let Ok(mut stream) = stream.into_std() else {
+        return;
+    };
+    if stream.write_all(&[0xE0, 0x00]).is_ok() && stream.shutdown(std::net::Shutdown::Write).is_ok()
+    {
+        let mut sink = [0u8; 256];
+        while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+    }
+}
+
 /// The socket rumqttc reads and writes. Dropped while its [`Handback`] wants
 /// it, it hands the socket over instead of closing it.
 struct Link {
@@ -973,8 +1052,8 @@ impl AsyncWrite for Link {
     }
 }
 
-/// The run loop's claim on the live [`Link`]'s socket, for the close after
-/// its DISCONNECT. Every other `Link` rumqttc drops (a lost session, a
+/// The run loop's claim on the live [`Link`]'s socket, for the end of the
+/// session at an exit. Every other `Link` rumqttc drops (a lost session, a
 /// reconnect) closes its socket.
 #[derive(Clone, Default)]
 struct Handback(Arc<std::sync::Mutex<Handover>>);
@@ -988,10 +1067,11 @@ enum Handover {
 }
 
 impl Handback {
-    /// Drop `eventloop`, and with it the live `Link`, keeping its socket.
-    fn take(&self, eventloop: rumqttc::EventLoop) -> Option<tokio::net::TcpStream> {
+    /// Drop `owner`, and with it the live `Link`, keeping its socket. `None`
+    /// when there is no `Link`: the TCP connect is still pending.
+    fn take<T>(&self, owner: T) -> Option<tokio::net::TcpStream> {
         *self.lock() = Handover::Wanted;
-        drop(eventloop);
+        drop(owner);
         match std::mem::take(&mut *self.lock()) {
             Handover::Returned(stream) => Some(stream),
             Handover::Close | Handover::Wanted => None,
@@ -2007,7 +2087,7 @@ mod tests {
         let start = Arc::new(Notify::new());
         let loop_start = start.clone();
         let ev = tokio::spawn(async move {
-            run::<T, P>(
+            run::<T, P, PahoDial>(
                 config,
                 topic_map,
                 port_handle,
@@ -2399,7 +2479,7 @@ mod tests {
         let start = Arc::new(Notify::new());
         let loop_start = start.clone();
         let ev = tokio::spawn(async move {
-            run::<ReleasedTimer<2>, NoProbe>(
+            run::<ReleasedTimer<2>, NoProbe, PahoDial>(
                 config,
                 topic_map,
                 port_handle,
@@ -2519,26 +2599,45 @@ mod tests {
         }
     }
 
-    /// A shutdown that lands while the loop waits out a retry interval
-    /// releases the driver without the wait ending: the wait here never
-    /// ends, so only the shutdown can.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_shutdown_during_a_retry_wait_releases_the_driver() {
-        // Every attempt is refused.
-        let port = BrokerPort::new();
+    /// A TCP connect that never completes on its own, and reports when the
+    /// loop starts it.
+    struct HeldDial;
+
+    static DIALLED: std::sync::LazyLock<Notify> = std::sync::LazyLock::new(Notify::new);
+
+    impl Dial for HeldDial {
+        /// Past [`FACT_BUDGET`], so that only the exit can end the attempt.
+        const CONNECT_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
+
+        fn dial(_: String) -> impl Future<Output = io::Result<tokio::net::TcpStream>> + Send {
+            DIALLED.notify_one();
+            std::future::pending()
+        }
+    }
+
+    /// A started loop with its driver. The sender queues a write whether or
+    /// not a session is up.
+    fn start_loop<T: RetryTimer + 'static, D: Dial>(
+        port: &str,
+        broker_port: u16,
+    ) -> (
+        asyn_rs::runtime::port::PortRuntimeHandle,
+        tokio::task::JoinHandle<()>,
+        mpsc::UnboundedSender<PublishRequest>,
+    ) {
         let config = MqttConfig {
             broker_host: "127.0.0.1".into(),
-            broker_port: port.addr.port(),
-            client_id: "mq-backoff-exit".into(),
+            broker_port,
+            client_id: format!("{port}-exit"),
             ..MqttConfig::default()
         };
         let (publish_tx, publish_rx) = mpsc::unbounded_channel();
         let connected = Arc::new(AtomicBool::new(false));
         let mut driver = crate::driver::MqttDriver::new(
-            "MQBACKOFF",
+            port,
             &config,
             Vec::new(),
-            publish_tx,
+            publish_tx.clone(),
             connected.clone(),
         );
         let topic_map = driver.topic_map();
@@ -2554,7 +2653,7 @@ mod tests {
         let start = Arc::new(Notify::new());
         let loop_start = start.clone();
         let ev = tokio::spawn(async move {
-            run::<HeldTimer, NoProbe>(
+            run::<T, NoProbe, D>(
                 config,
                 topic_map,
                 port_handle,
@@ -2570,15 +2669,142 @@ mod tests {
             .await;
         });
         start.notify_one();
+        (runtime, ev, publish_tx)
+    }
 
-        tokio::time::timeout(FACT_BUDGET, HELD.notified())
+    /// Shut the driver of a started loop down once `held` says the loop is in
+    /// a wait of `T` or `D` that never ends, and require the loop to end.
+    async fn shutdown_ends_a_held_loop<T: RetryTimer + 'static, D: Dial>(
+        port: &str,
+        broker_port: u16,
+        held: &Notify,
+    ) {
+        let (runtime, ev, _) = start_loop::<T, D>(port, broker_port);
+        tokio::time::timeout(FACT_BUDGET, held.notified())
             .await
-            .expect("the loop never started a retry wait");
+            .expect("the loop never started the held wait");
         runtime.shutdown();
         tokio::time::timeout(FACT_BUDGET, ev)
             .await
-            .expect("the event loop waited out the retry interval")
+            .expect("the event loop waited out the held wait")
             .unwrap();
+    }
+
+    /// A shutdown that lands while the loop waits out a retry interval
+    /// releases the driver without the wait ending: the wait here never
+    /// ends, so only the shutdown can.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shutdown_during_a_retry_wait_releases_the_driver() {
+        // Every attempt is refused.
+        let port = BrokerPort::new();
+        shutdown_ends_a_held_loop::<HeldTimer, PahoDial>("MQBACKOFF", port.addr.port(), &HELD)
+            .await;
+    }
+
+    /// The same with a TCP connect the broker's host does not answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shutdown_during_a_pending_connect_releases_the_driver() {
+        shutdown_ends_a_held_loop::<RuntimeTimer, HeldDial>("MQDIAL", 1, &DIALLED).await;
+    }
+
+    /// The real connect, with no timeout that could end the wait for the
+    /// CONNACK before [`FACT_BUDGET`]; `STAYS` for the exit's wait too.
+    struct PatientDial<const STAYS: bool>;
+
+    impl<const STAYS: bool> Dial for PatientDial<STAYS> {
+        const CONNECT_TIMEOUT: Duration = HeldDial::CONNECT_TIMEOUT;
+        const ANSWER_TIMEOUT: Duration = if STAYS {
+            Self::CONNECT_TIMEOUT
+        } else {
+            PahoDial::ANSWER_TIMEOUT
+        };
+
+        fn dial(host: String) -> impl Future<Output = io::Result<tokio::net::TcpStream>> + Send {
+            paho_connect(host)
+        }
+    }
+
+    /// The same with a broker that has taken the CONNECT and stays silent: it
+    /// may hold a session, so it gets the DISCONNECT.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shutdown_before_the_connack_disconnects_and_releases_the_driver() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connect_in = Arc::new(Notify::new());
+        let held = connect_in.clone();
+        let broker = tokio::spawn(async move {
+            let sock = accept_connect(&listener).await;
+            connect_in.notify_one();
+            read_disconnect_and_close(sock).await;
+        });
+        shutdown_ends_a_held_loop::<RuntimeTimer, PatientDial<false>>("MQSILENT", port, &held)
+            .await;
+        tokio::time::timeout(FACT_BUDGET, broker)
+            .await
+            .expect("the broker saw no end of the connection")
+            .unwrap();
+    }
+
+    /// The same with a broker whose CONNACK comes after the exit: the write
+    /// that waited for the session goes out ahead of the DISCONNECT, and the
+    /// late CONNACK meets no closed socket.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connack_after_the_exit_still_gets_what_waited_and_the_disconnect() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (runtime, ev, publish_tx) =
+            start_loop::<RuntimeTimer, PatientDial<true>>("MQLATE", port);
+        let mut sock = tokio::time::timeout(FACT_BUDGET, accept_connect(&listener))
+            .await
+            .expect("no CONNECT");
+        publish_tx
+            .send(PublishRequest {
+                topic: "dev/last".into(),
+                payload: b"1".to_vec(),
+                qos: crate::config::QoS::AtMostOnce,
+                retained: false,
+            })
+            .unwrap();
+        runtime.shutdown();
+        // `publish_task` has taken the shutdown.
+        tokio::time::timeout(FACT_BUDGET, publish_tx.closed())
+            .await
+            .expect("the shutdown never reached the loop");
+        sock.write_all(&[0x20, 0x03, 0x00, 0x00, 0x00])
+            .await
+            .unwrap();
+        let end = async {
+            assert_eq!(read_packet_type(&mut sock).await, Some(3), "PUBLISH");
+            read_disconnect_and_close(sock).await;
+        };
+        tokio::time::timeout(FACT_BUDGET, end)
+            .await
+            .expect("the broker saw no end of the connection");
+        tokio::time::timeout(FACT_BUDGET, ev)
+            .await
+            .expect("the event loop did not exit")
+            .unwrap();
+    }
+
+    /// The CONNACK is in the socket when the exit closes it: the broker still
+    /// reads the DISCONNECT and a clean end, not a reset.
+    #[tokio::test]
+    async fn a_connack_left_unread_does_not_reset_the_disconnect() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut sock, _) = listener.accept().await.unwrap();
+        sock.write_all(&[0x20, 0x03, 0x00, 0x00, 0x00])
+            .await
+            .unwrap();
+        client.readable().await.unwrap();
+        disconnect_unanswered(client);
+        tokio::time::timeout(FACT_BUDGET, read_disconnect_and_close(sock))
+            .await
+            .expect("the broker saw no end of the connection");
     }
 
     /// A broker that refuses a subscription gets C's `onFailCb` line and the
@@ -2925,7 +3151,7 @@ mod tests {
         let start = Arc::new(Notify::new());
         let loop_start = start.clone();
         let ev = tokio::spawn(async move {
-            run::<ReleasedTimer<3>, NoProbe>(
+            run::<ReleasedTimer<3>, NoProbe, PahoDial>(
                 config,
                 topic_map,
                 port_handle,

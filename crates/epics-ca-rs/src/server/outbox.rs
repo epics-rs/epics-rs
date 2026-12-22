@@ -156,39 +156,60 @@ impl Credit {
 ///   confirmation frame is queued, and every monitor frame is enqueued inside
 ///   [`deliver`](MonitorGate::deliver). Nothing else may write a monitor frame
 ///   for a gated subscription.
+/// - MUST: a delivery records what it sent in the [`LastSent`] it is handed.
+///   A delivery that read the rights before a grant has recorded its denial
+///   when [`take_denial`](MonitorGate::take_denial) runs after that grant, and
+///   one that starts later reads the granted rights.
 pub(crate) struct MonitorGate {
-    /// `true` until the subscription is cancelled. A mutex and not an
-    /// `AtomicBool` because the flag alone cannot order anything: a producer
-    /// that loaded `true` and was then descheduled would still enqueue after
-    /// the confirmation. Held across the enqueue (async) or the socket write
+    /// `None` once the subscription is cancelled. A mutex and not an atomic
+    /// because the state alone cannot order anything: a producer that loaded
+    /// `Some` and was then descheduled would still enqueue after the
+    /// confirmation. Held across the enqueue (async) or the socket write
     /// (blocking driver) so the decision and the byte hand-off are one step.
-    live: parking_lot::Mutex<bool>,
+    last: parking_lot::Mutex<Option<LastSent>>,
+}
+
+/// What a monitor's client was last sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LastSent {
+    /// An update or an error in its place, or nothing yet.
+    Update,
+    /// C `no_read_access_event`: the client holds no value it may use until
+    /// the next update.
+    Denied,
 }
 
 impl MonitorGate {
     /// A live gate for a newly registered subscription.
     pub(crate) fn open() -> Self {
         MonitorGate {
-            live: parking_lot::Mutex::new(true),
+            last: parking_lot::Mutex::new(Some(LastSent::Update)),
         }
     }
 
     /// Run `deliver` — which MUST be the whole build-and-enqueue (or
     /// build-and-write) of one monitor frame — unless the subscription has
     /// been cancelled. `None` means it had been, and the frame was dropped.
-    pub(crate) fn deliver<R>(&self, deliver: impl FnOnce() -> R) -> Option<R> {
-        let live = self.live.lock();
-        if !*live {
-            return None;
+    pub(crate) fn deliver<R>(&self, deliver: impl FnOnce(&mut LastSent) -> R) -> Option<R> {
+        self.last.lock().as_mut().map(deliver)
+    }
+
+    /// Whether the client was last sent a denial, which the caller answers by
+    /// posting the current value: a second call finds nothing left to answer.
+    pub(crate) fn take_denial(&self) -> bool {
+        let mut last = self.last.lock();
+        let denied = *last == Some(LastSent::Denied);
+        if denied {
+            *last = Some(LastSent::Update);
         }
-        Some(deliver())
+        denied
     }
 
     /// Retire this subscription. After this returns, no further
     /// [`deliver`](MonitorGate::deliver) can emit — so the caller may queue
     /// the cancel confirmation knowing nothing can follow it.
     pub(crate) fn revoke(&self) {
-        *self.live.lock() = false;
+        *self.last.lock() = None;
     }
 }
 

@@ -65,7 +65,7 @@ pub(crate) async fn deliver_monitor_event(
     // delivery was between its ring and the outbox.
     let delivered = m
         .gate
-        .deliver(|| super::tcp::append_event(m, outbox, prepared, credit, client_minor));
+        .deliver(|last| super::tcp::append_event(m, outbox, prepared, credit, client_minor, last));
     if delivered != Some(true) {
         return;
     }
@@ -78,6 +78,8 @@ pub(crate) async fn deliver_monitor_event(
     }
 }
 
+/// `false` when the channel's post chain dropped the update and nothing went
+/// out.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn send_event(
     chan: super::tcp::RefusalChannel<'_>,
@@ -93,7 +95,7 @@ pub(crate) fn send_event(
     client_minor: u16,
     // Read only when the update is refused.
     req_hdr: &CaHeader,
-) {
+) -> bool {
     if super::tcp::refuse_unframeable_update(
         outbox,
         chan,
@@ -103,14 +105,14 @@ pub(crate) fn send_event(
         client_minor,
         req_hdr,
     ) {
-        return;
+        return true;
     }
     // The channel's post chain and long-string boundary conversion
     // (`$` → CHAR[40]+NUL, or a long-string record field → scalar
     // DBR_STRING).
     let mut log = None;
     let Some(delivery) = update.prepare(stage, data_count, &mut log) else {
-        return;
+        return false;
     };
     // The header space reserved and the payload encoded straight into it,
     // in the client's send buffer where the sink has one — C
@@ -177,6 +179,7 @@ pub(crate) fn send_event(
             );
         }
     }
+    true
 }
 
 /// Why [`send_event`] built no frame.

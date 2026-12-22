@@ -334,7 +334,7 @@ pub enum ServerConnectionEvent {
 
 use super::LongStringMode;
 use crate::protocol::*;
-use crate::server::outbox::{Credit, FrameSink, Outbox};
+use crate::server::outbox::{Credit, FrameSink, LastSent, Outbox};
 pub(crate) use epics_base_rs::server::database::dbr_delivery::prepare_read;
 // The accumulator is shared with the blocking driver, but this file's only
 // user of it is the async `handle_client`; same gate as that fn, which is
@@ -7162,23 +7162,22 @@ fn set_monitor_active(
     }
 }
 
-/// Re-evaluate and re-send CA_PROTO_ACCESS_RIGHTS for all open channels.
-/// Called when hostname or username changes (e.g. ACF reload).
+/// Re-evaluate the rights of every open channel after a change of the ACF,
+/// host or user, as C `casAccessRightsCB` (`rsrv/camessage.c:1039-1107`).
 ///
-/// Tracks the *transition* per channel because the C behaviour is
-/// asymmetric: a read-access loss must push a single
-/// `no_read_access_event` frame and silence subsequent deliveries,
-/// while a read-access gain must re-enable deliveries and push one
-/// current snapshot. C `casAccessRightsCB`
-/// (`rsrv/camessage.c:1039-1107`) walks the channel's `eventq` and
-/// calls `db_event_disable` / `db_event_enable` plus
-/// `db_post_single_event` — the subscription itself is never
-/// removed. Pre-fix Rust permanently destroyed the subscription
-/// on a NoAccess transition (`state.subscriptions.remove +
-/// task.abort`), so a later ACF reload that restored read access
-/// left an orphaned camonitor: the C-equivalent re-arm never
-/// happened, and the subscriber's callback receiver went silent
-/// until the client noticed and re-subscribed manually.
+/// The client is sent `CA_PROTO_ACCESS_RIGHTS` for a channel whose rights are
+/// not the last ones sent, and the channel's monitors follow its read right:
+/// a loss posts one event, which goes out as `no_read_access_event`, and
+/// disables them; a gain enables them and posts the current value.
+///
+/// C runs on every change. This runs once for the changes since it last
+/// looked, so a revoke and its grant can both be over by now and the rights
+/// compare equal, with a delivery between the two that told the client "no
+/// read access". A monitor whose gate holds such a denial
+/// ([`MonitorGate::take_denial`]) is therefore posted the value whenever its
+/// channel may be read, changed rights or not.
+///
+/// [`MonitorGate::take_denial`]: crate::server::outbox::MonitorGate::take_denial
 fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()> {
     if state.channels.is_empty() {
         return Ok(());
@@ -7189,7 +7188,7 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()
         .map(|(&sid, entry)| (sid, entry.cid, entry.rights.clone()))
         .collect();
 
-    // (sid, old_level, new_level) — old defaults to NoAccess for a
+    // (sid, old_read, new_read) — old defaults to NoAccess for a
     // sid the access cache has not seen before (parity with the
     // pre-fix `insert`-without-comparison behaviour for freshly
     // created channels).
@@ -7203,17 +7202,17 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()
     // channel, generating an O(N) burst per connection on routine
     // reloads (typo fix, new UAG that doesn't intersect, etc.).
     // Mirror C: only emit on actual transition.
-    let mut transitions: Vec<(u32, AccessLevel, AccessLevel)> = Vec::new();
+    let mut reads: Vec<(u32, bool, bool)> = Vec::with_capacity(chan_info.len());
     for (sid, cid, rights) in chan_info {
         let new_level = rights.access().level();
         let old_level = state
             .advertised_access
             .insert(sid, new_level)
             .unwrap_or(AccessLevel::NoAccess);
+        reads.push((sid, has_read(old_level), has_read(new_level)));
         if old_level == new_level {
             continue;
         }
-        transitions.push((sid, old_level, new_level));
         // Each CA_PROTO_ACCESS_RIGHTS frame is a complete header; push it
         // into the outbox for the connection loop to drain and flush.
         let mut ar = CaHeader::new(CA_PROTO_ACCESS_RIGHTS);
@@ -7222,26 +7221,25 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()
         writer.push(ar.to_bytes().to_vec());
     }
 
-    for (sid, old_level, new_level) in transitions {
-        let old_read = has_read(old_level);
-        let new_read = has_read(new_level);
-        if old_read == new_read {
+    for (sid, old_read, new_read) in reads {
+        if !old_read && !new_read {
             continue;
         }
         let Some(entry) = state.channels.get(&sid) else {
             continue;
         };
-        if entry.subscriptions.is_empty() {
-            continue;
-        }
         // C `casAccessRightsCB` (`camessage.c:1083-1091`): a monitor losing
         // read access posts a single event, which `read_reply` answers with
         // `no_read_access_event`, and is then disabled; one regaining it is
         // enabled and then posts the current value. Both posts take the
         // monitor's pre-chain and ring like any update.
-        for monitor in &entry.subscriptions {
-            let id = monitor.id();
-            if new_read {
+        for sub in &entry.subscriptions {
+            let denial = new_read && sub.monitor.gate.take_denial();
+            if old_read == new_read && !denial {
+                continue;
+            }
+            let id = sub.id();
+            if new_read && !old_read {
                 set_monitor_active(&entry.target, id, true);
             }
             match &entry.target {
@@ -7460,7 +7458,12 @@ pub(crate) fn print_forcing_disconnect(peer: SocketAddr) {
 /// subscription's own count, so an autosize request is denied with count 0
 /// (`event_add_action` `camessage.c:1803-1805`, `no_read_access_event`
 /// `:468-470`), not read_reply's `no_elements`.
-pub(crate) fn send_denied_event(m: &CircuitMonitor, outbox: &impl FrameSink, minor: u16) {
+pub(crate) fn send_denied_event(
+    m: &CircuitMonitor,
+    outbox: &impl FrameSink,
+    minor: u16,
+    last: &mut LastSent,
+) {
     if refuse_unframeable_update(
         outbox,
         m.refusal_channel(),
@@ -7484,6 +7487,7 @@ pub(crate) fn send_denied_event(m: &CircuitMonitor, outbox: &impl FrameSink, min
         },
         m.reply(minor),
     );
+    *last = LastSent::Denied;
 }
 
 /// A delivery for a subscription already without read access: its
@@ -7492,11 +7496,11 @@ pub(crate) fn send_denied_event(m: &CircuitMonitor, outbox: &impl FrameSink, min
 /// update is the caller's to deliver.
 pub(crate) fn deliver_denied(m: &CircuitMonitor, outbox: &Outbox, minor: u16) -> bool {
     m.gate
-        .deliver(|| {
+        .deliver(|last| {
             outbox.with_send_lock(|sink| {
                 let denied = m.read_denied();
                 if denied {
-                    send_denied_event(m, sink, minor);
+                    send_denied_event(m, sink, minor, last);
                 }
                 denied
             })
@@ -8091,7 +8095,7 @@ async fn deliver_record_field_event(
     // follows a no-read `CA_PROTO_ACCESS_RIGHTS`.
     let delivered = m
         .gate
-        .deliver(|| append_event(m, outbox, prepared, credit, minor));
+        .deliver(|last| append_event(m, outbox, prepared, credit, minor, last));
     if delivered == Some(true) {
         // Frame handed to the outbox — PCAS
         // `subscriptionEventsProcessed` parity (gateway
@@ -8114,12 +8118,14 @@ pub(crate) fn append_event(
     prepared: Result<EventFrame, EventUnsent>,
     credit: Credit,
     minor: u16,
+    last: &mut LastSent,
 ) -> bool {
     outbox.with_send_lock(|sink| {
         if m.read_denied() {
-            send_denied_event(m, sink, minor);
+            send_denied_event(m, sink, minor, last);
             return false;
         }
+        *last = LastSent::Update;
         match prepared {
             Ok(EventFrame { frame, hdr }) => {
                 sink.push_with(frame.seal(&hdr), credit);
@@ -8251,7 +8257,12 @@ record(waveform, "W") { field(FTVL, "DOUBLE") field(NELM, "4") }"#,
                 };
                 let m = super::delivery_reads_options::monitor(&db, target, data_type);
                 let (outbox, mut drain) = crate::server::outbox::channel();
-                send_denied_event(&m, &outbox, crate::protocol::CA_MINOR_VERSION);
+                send_denied_event(
+                    &m,
+                    &outbox,
+                    crate::protocol::CA_MINOR_VERSION,
+                    &mut LastSent::Update,
+                );
                 let frame = drain.try_next().expect("one frame");
                 let word = |i: usize| u16::from_be_bytes([frame[i], frame[i + 1]]);
                 assert_eq!(
@@ -9082,7 +9093,7 @@ fn deliver_update(
     // every log still queued for a cancelled subscription
     // (`user_sub == NULL` under LOCKEVQUE), so dropping it is the
     // C answer, not an approximation of one.
-    m.gate.deliver(|| {
+    m.gate.deliver(|last| {
         // C `db_event_get_field`: one subscription update committed
         // this cycle (PCAS `subscriptionEventsPosted`), counted
         // before the read-access gate.
@@ -9092,9 +9103,9 @@ fn deliver_update(
         let to = StageNow::new(sink);
         let denied = m.read_denied();
         if denied {
-            send_denied_event(m, &to, client_minor);
+            send_denied_event(m, &to, client_minor, last);
         } else if let Some(update) = source {
-            super::monitor::send_event(
+            let sent = super::monitor::send_event(
                 m.refusal_channel(),
                 m.data_type,
                 m.data_count,
@@ -9106,7 +9117,11 @@ fn deliver_update(
                 client_minor,
                 &m.req_hdr,
             );
+            if sent {
+                *last = LastSent::Update;
+            }
         } else {
+            *last = LastSent::Update;
             send_get_fail_event(
                 &to,
                 m.refusal_channel(),
@@ -19468,6 +19483,330 @@ mod access_change_walk_tests {
         assert_eq!(statuses, [ECA_NORDACCESS]);
     }
 
+    /// The two ways a queued update reaches a client.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Driver {
+        Async,
+        Blocking,
+    }
+
+    /// What a client is sent, as it reads it.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Told {
+        Rights(u32),
+        Value(f64),
+        NoReadAccess,
+    }
+
+    /// One monitor on `pv`, with the three steps of an access change taken one
+    /// by one: the rights in force, the circuit's look at them and the
+    /// delivery of what is queued.
+    struct OneMonitor {
+        driver: Driver,
+        db: Arc<PvDatabase>,
+        pv: &'static str,
+        state: ClientState,
+        outbox: Outbox,
+        drain: crate::server::outbox::OutboxDrain,
+    }
+
+    const PVS: [&str; 2] = ["AR:SIMPLE", "AR:REC"];
+    const RIGHTS_ACF: &str = "UAG(ops) { ops }\nUAG(readers) { ops, reader }\nASG(DEFAULT) {\n    RULE(1, READ) { UAG(readers) }\n    RULE(1, WRITE) { UAG(ops) }\n}\n";
+
+    impl OneMonitor {
+        /// Subscribed as `ops`, who may read and write, with the first value
+        /// of 1.5 delivered.
+        async fn on(driver: Driver, pv: &'static str) -> Self {
+            use epics_base_rs::server::records::ai::AiRecord;
+            let db = Arc::new(PvDatabase::new());
+            db.add_pv("AR:SIMPLE", EpicsValue::Double(1.5))
+                .await
+                .unwrap();
+            db.add_record("AR:REC", Box::new(AiRecord::new(1.5)))
+                .await
+                .unwrap();
+            db.acf().store(Some(Arc::new(
+                epics_base_rs::server::access_security::parse_acf(RIGHTS_ACF).unwrap(),
+            )));
+            let (outbox, drain) = crate::server::outbox::channel();
+            let mut m = OneMonitor {
+                driver,
+                pv,
+                state: ClientState::new(5064, db.clone(), None, ServerCaps::from_env()),
+                db,
+                outbox,
+                drain,
+            };
+            m.user("ops");
+            let mut version = CaHeader::new(CA_PROTO_VERSION);
+            version.count = CA_MINOR_VERSION;
+            let name = pad_string(pv);
+            let mut create = CaHeader::new(CA_PROTO_CREATE_CHAN);
+            create.cid = 0x1234;
+            create.available = CA_MINOR_VERSION as u32;
+            create.postsize = name.len() as u16;
+            for (hdr, payload) in [(version, Vec::new()), (create, name)] {
+                dispatch_message(
+                    &hdr,
+                    &payload,
+                    &mut m.state,
+                    &m.db,
+                    &m.outbox,
+                    "127.0.0.1:55993".parse().unwrap(),
+                    None,
+                    SubscriptionDelivery::HandOff(&ended_event_thread()),
+                )
+                .await
+                .unwrap();
+            }
+            let mut add = CaHeader::new(CA_PROTO_EVENT_ADD);
+            add.data_type = epics_base_rs::types::DBR_DOUBLE;
+            add.count = 1;
+            add.cid = *m.state.channels.keys().next().unwrap();
+            add.available = 0xAB;
+            let mut mon_info = vec![0u8; 16];
+            mon_info[12..14].copy_from_slice(&5u16.to_be_bytes());
+            let Ok(SubscriptionOutcome::Installed { .. }) =
+                register_subscription(&add, &mon_info, &mut m.state, &m.outbox)
+            else {
+                panic!("EVENT_ADD refused");
+            };
+            let _ = frames(&mut m.drain);
+            m.deliver().await;
+            m
+        }
+
+        /// Puts `name`'s rights in force, which the circuit has yet to look at.
+        fn user(&mut self, name: &str) {
+            self.state
+                .update_identity(|id| id.user = UserIdentity::Claimed(name.into()));
+        }
+
+        fn look(&mut self) -> Vec<Told> {
+            reeval_access_rights(&mut self.state, &self.outbox).unwrap();
+            self.told()
+        }
+
+        fn told(&mut self) -> Vec<Told> {
+            let word = |f: &[u8], at: usize| u32::from_be_bytes(f[at..at + 4].try_into().unwrap());
+            frames(&mut self.drain)
+                .iter()
+                .map(|f| match u16::from_be_bytes([f[0], f[1]]) {
+                    CA_PROTO_ACCESS_RIGHTS => Told::Rights(word(f, 12)),
+                    CA_PROTO_EVENT_ADD if word(f, 8) == ECA_NORMAL => {
+                        Told::Value(f64::from_be_bytes(f[16..24].try_into().unwrap()))
+                    }
+                    CA_PROTO_EVENT_ADD if word(f, 8) == ECA_NORDACCESS => Told::NoReadAccess,
+                    _ => panic!("unexpected frame {f:?}"),
+                })
+                .collect()
+        }
+
+        async fn post(&self, value: f64) {
+            self.db
+                .put_pv_and_post(self.pv, EpicsValue::Double(value))
+                .await
+                .unwrap();
+        }
+
+        /// Delivers what is queued, as this driver does.
+        async fn deliver(&mut self) -> Vec<Told> {
+            let events = self.state.event_user();
+            let mut told = Vec::new();
+            while let Some(CircuitEvent::Event { context, event, .. }) =
+                std::future::poll_fn(|cx| events.poll_next(cx)).now_or_never()
+            {
+                let m = context
+                    .downcast_ref::<CircuitMonitor>()
+                    .expect("a CA monitor");
+                let minor = self.state.client_minor_version();
+                match (self.driver, &m.target) {
+                    (Driver::Blocking, _) => {
+                        let mut sent = Collected::default();
+                        deliver_update(m, std::borrow::Cow::Owned(event), &mut sent, minor);
+                        if !sent.0.is_empty() {
+                            self.outbox.push(sent.0);
+                        }
+                    }
+                    (Driver::Async, ChannelTarget::SimplePv(_)) => {
+                        crate::server::monitor::deliver_monitor_event(m, event, &self.outbox, minor)
+                            .await
+                    }
+                    (Driver::Async, ChannelTarget::RecordField { .. }) => {
+                        deliver_record_field_event(m, event, &self.outbox, minor).await
+                    }
+                }
+                told.extend(self.told());
+            }
+            told
+        }
+
+        /// Queues an update of 2.0 and delivers it while nobody may read, with
+        /// the circuit yet to look at the change.
+        async fn told_no_access(driver: Driver, pv: &'static str) -> Self {
+            let mut m = Self::on(driver, pv).await;
+            m.post(2.0).await;
+            m.user("nobody");
+            assert_eq!(m.deliver().await, [Told::NoReadAccess], "{driver:?} {pv}");
+            m
+        }
+
+        /// Looks and deliveries with nothing changed send nothing.
+        async fn quiet(&mut self) {
+            for _ in 0..2 {
+                assert_eq!(self.look(), [], "{:?} {}", self.driver, self.pv);
+                assert_eq!(self.deliver().await, [], "{:?} {}", self.driver, self.pv);
+            }
+        }
+    }
+
+    fn drivers_and_pvs() -> impl Iterator<Item = (Driver, &'static str)> {
+        [Driver::Async, Driver::Blocking]
+            .into_iter()
+            .flat_map(|driver| PVS.map(|pv| (driver, pv)))
+    }
+
+    /// C `casAccessRightsCB` runs on every change, so its grant posts the
+    /// value again however soon it follows the revoke. The circuit here looks
+    /// once, after both: the rights compare equal and only the denial the
+    /// delivery sent in between tells that the client is owed the value.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_told_no_access_between_a_revoke_and_its_grant_gets_the_value() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::told_no_access(driver, pv).await;
+            m.user("ops");
+            assert_eq!(m.look(), [], "the rights last sent are in force");
+            assert_eq!(m.look(), [], "a second look owes no second value");
+            assert_eq!(m.deliver().await, [Told::Value(2.0)], "{driver:?} {pv}");
+            m.quiet().await;
+        }
+    }
+
+    /// An update delivered after the grant has already told the client.
+    #[epics_macros_rs::epics_test]
+    async fn an_update_delivered_after_the_grant_leaves_nothing_owed() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::told_no_access(driver, pv).await;
+            m.user("ops");
+            m.post(3.0).await;
+            assert_eq!(m.deliver().await, [Told::Value(3.0)], "{driver:?} {pv}");
+            m.quiet().await;
+        }
+    }
+
+    /// The grant may leave the write right behind.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_told_no_access_gets_the_value_when_only_reading_comes_back() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::told_no_access(driver, pv).await;
+            m.user("reader");
+            assert_eq!(m.look(), [Told::Rights(1)], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::Value(2.0)], "{driver:?} {pv}");
+            m.quiet().await;
+        }
+    }
+
+    /// A revoke and grant over before the delivery told the client nothing, so
+    /// it is sent the queued update alone.
+    #[epics_macros_rs::epics_test]
+    async fn a_revoke_and_grant_before_the_delivery_send_only_the_update() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::on(driver, pv).await;
+            m.post(2.0).await;
+            m.user("nobody");
+            m.user("ops");
+            assert_eq!(m.look(), [], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::Value(2.0)], "{driver:?} {pv}");
+            m.quiet().await;
+        }
+    }
+
+    /// A grant the circuit sees apart from the revoke posts the value once,
+    /// not once for the rights and once for the denial.
+    #[epics_macros_rs::epics_test]
+    async fn a_grant_after_a_seen_revoke_sends_the_value_once() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::on(driver, pv).await;
+            m.quiet().await;
+            m.user("nobody");
+            assert_eq!(m.look(), [Told::Rights(0)], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::NoReadAccess], "{driver:?} {pv}");
+            m.quiet().await;
+            m.user("ops");
+            assert_eq!(m.look(), [Told::Rights(3)], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::Value(1.5)], "{driver:?} {pv}");
+            m.quiet().await;
+        }
+    }
+
+    /// A grant revoked before the circuit looked is no grant: the client gets
+    /// no value until the next one.
+    #[epics_macros_rs::epics_test]
+    async fn a_grant_revoked_at_once_sends_no_value() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::told_no_access(driver, pv).await;
+            m.user("ops");
+            m.user("nobody");
+            assert_eq!(m.look(), [Told::Rights(0)], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::NoReadAccess], "{driver:?} {pv}");
+            m.user("ops");
+            m.user("nobody");
+            m.quiet().await;
+            m.user("ops");
+            assert_eq!(m.look(), [Told::Rights(3)], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::Value(2.0)], "{driver:?} {pv}");
+            m.quiet().await;
+        }
+    }
+
+    /// The value posted for a grant is delivered after another revoke: the
+    /// client is told so again and is owed the value again.
+    #[epics_macros_rs::epics_test]
+    async fn a_value_owed_for_a_grant_stays_owed_through_another_revoke() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::told_no_access(driver, pv).await;
+            m.user("ops");
+            assert_eq!(m.look(), [], "{driver:?} {pv}");
+            m.user("nobody");
+            assert_eq!(m.deliver().await, [Told::NoReadAccess], "{driver:?} {pv}");
+            m.user("ops");
+            assert_eq!(m.look(), [], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::Value(2.0)], "{driver:?} {pv}");
+            m.quiet().await;
+        }
+    }
+
+    /// Under EVENTS_OFF the value waits in the monitor's queue with the rest,
+    /// and a queue already full of updates takes it in place of its last one.
+    #[epics_macros_rs::epics_test]
+    async fn the_value_owed_waits_for_events_on_and_for_a_full_queue() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::told_no_access(driver, pv).await;
+            m.state.event_user().flow_ctrl_on();
+            m.user("ops");
+            assert_eq!(m.look(), [], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [], "masked: {driver:?} {pv}");
+            m.state.event_user().flow_ctrl_off();
+            assert_eq!(m.deliver().await, [Told::Value(2.0)], "{driver:?} {pv}");
+            m.quiet().await;
+
+            let filled = |looks: bool| async move {
+                let mut m = OneMonitor::told_no_access(driver, pv).await;
+                for value in 0..1000 {
+                    m.post(f64::from(value)).await;
+                }
+                m.user("ops");
+                if looks {
+                    assert_eq!(m.look(), [], "{driver:?} {pv}");
+                }
+                m.deliver().await
+            };
+            let updates = filled(true).await;
+            assert_eq!(updates.last(), Some(&Told::Value(999.0)), "{driver:?} {pv}");
+            assert_eq!(updates, filled(false).await, "{driver:?} {pv}");
+        }
+    }
+
     /// `host_name_action` stores the HOST_NAME bytes as sent, and asCompute
     /// compares a HAG host with them byte for byte.
     #[tokio::test]
@@ -20439,7 +20778,7 @@ mod clear_channel_revoke_tests {
             panic!("EVENT_ADD refused");
         };
         let monitor = state.channels[&sid].subscriptions[0].monitor.clone();
-        assert!(monitor.gate.deliver(|| ()).is_some(), "a live monitor");
+        assert!(monitor.gate.deliver(|_| ()).is_some(), "a live monitor");
         while drain.try_next().is_some() {}
 
         let mut clear = CaHeader::new(CA_PROTO_CLEAR_CHANNEL);
@@ -20463,7 +20802,7 @@ mod clear_channel_revoke_tests {
             CA_PROTO_CLEAR_CHANNEL
         );
         assert!(
-            monitor.gate.deliver(|| ()).is_none(),
+            monitor.gate.deliver(|_| ()).is_none(),
             "a delivery after the echo was queued must not emit"
         );
     }

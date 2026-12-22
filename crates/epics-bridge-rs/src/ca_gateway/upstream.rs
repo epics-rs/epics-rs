@@ -3018,49 +3018,47 @@ impl UpstreamManager {
         }
     }
 
-    /// Forward a put operation to the upstream IOC. Reuses the
-    /// existing subscribed channel when available, avoiding a
-    /// fresh CREATE_CHAN round-trip per write. Falls back to a
-    /// transient channel only when the PV has no subscription.
+    /// The channel to the upstream PV `upstream_name`: the one a name is
+    /// served from it over, whatever that name is, or else a transient one,
+    /// connected within `timeout`.
+    async fn channel_to(&self, upstream_name: &str, timeout: Duration) -> CaResult<Arc<CaChannel>> {
+        let subscribed = self.slots.map.lock().values().find_map(|slot| match slot {
+            Slot::Live(sub) if *sub.upstream == *upstream_name.as_bytes() => sub.channel.clone(),
+            _ => None,
+        });
+        if let Some(channel) = subscribed {
+            return Ok(channel);
+        }
+        let channel = self.client.create_channel(upstream_name);
+        channel.wait_connected(timeout).await?;
+        Ok(Arc::new(channel))
+    }
+
+    /// Forward a put to the upstream PV `upstream_name`, over the channel
+    /// it is subscribed on if there is one, else a transient one.
     ///
     /// The completion has no deadline, as C `gatePvData::put` issues
     /// `ca_array_put_callback` with none (`gatePv.cc:1120`).
     pub async fn put(&self, upstream_name: &str, value: &EpicsValue) -> BridgeResult<()> {
-        let channel_for_op = self
-            .slots
-            .live(upstream_name.as_bytes(), |s| s.channel.clone())
-            .flatten();
-        if let Some(ch) = channel_for_op {
-            return async { ch.put_with_completion(value).await?.await }
-                .await
-                .map_err(|e| BridgeError::PutRejected(format!("upstream put: {e}")));
+        async {
+            let channel = self.channel_to(upstream_name, self.connect_timeout).await?;
+            channel.put_with_completion(value).await?.await
         }
-        let channel = self.client.create_channel(upstream_name);
-        async { channel.put_with_completion(value).await?.await }
-            .await
-            .map_err(|e| BridgeError::PutRejected(format!("upstream put: {e}")))
+        .await
+        .map_err(|e: CaError| BridgeError::PutRejected(format!("upstream put: {e}")))
     }
 
-    /// Get the current value from upstream within `timeout`. Reuses the
-    /// subscribed channel when available; otherwise opens a transient one.
+    /// Get the current value of the upstream PV `upstream_name` within
+    /// `timeout`, over the channel [`Self::put`] uses.
     pub async fn get(&self, upstream_name: &str, timeout: Duration) -> BridgeResult<EpicsValue> {
-        let channel_for_op = self
-            .slots
-            .live(upstream_name.as_bytes(), |s| s.channel.clone())
-            .flatten();
-        if let Some(ch) = channel_for_op {
-            let (_dbf, value) = ch
-                .get_with_timeout(timeout)
-                .await
-                .map_err(|e| BridgeError::PutRejected(format!("upstream get: {e}")))?;
-            return Ok(value);
-        }
-        let channel = self.client.create_channel(upstream_name);
-        let (_dbf, value) = channel
-            .get_with_timeout(timeout)
-            .await
-            .map_err(|e| BridgeError::PutRejected(format!("upstream get: {e}")))?;
-        Ok(value)
+        epics_base_rs::runtime::task::timeout(timeout, async {
+            let channel = self.channel_to(upstream_name, timeout).await?;
+            channel.get_with_timeout(timeout).await
+        })
+        .await
+        .unwrap_or(Err(CaError::Timeout))
+        .map(|(_dbf, value)| value)
+        .map_err(|e| BridgeError::PutRejected(format!("upstream get: {e}")))
     }
 
     /// Live `.pvlist` ASG/ASL currently enforced for the shadow PV keyed
@@ -7290,6 +7288,56 @@ ASG(NewGroup) {
         .await;
         assert!(!pv.is_destroyed(), "a replayed death removed it");
 
+        mgr.shutdown().await;
+    }
+
+    /// `put` and `get` go to the upstream PV they name, also while a served
+    /// name spelled the same is an alias of another.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn put_and_get_name_the_upstream_pv() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let upstream_db = Arc::new(PvDatabase::new());
+        for (name, value) in [("Up:R", 1.0), ("Up:S", 2.0)] {
+            upstream_db
+                .add_pv(name, EpicsValue::Double(value))
+                .await
+                .expect("upstream hosts the PV");
+        }
+        let upstream = CaServer::from_parts(upstream_db.clone(), port, Some(0), None, None)
+            .await
+            .expect("upstream CA server");
+        tokio::spawn(async move { upstream.run().await });
+        let mgr = pinned_manager_full(
+            Arc::new(PvDatabase::new()),
+            Arc::new(RwLock::new(PvCache::new())),
+            CacheMode::Cached,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+        mgr.ensure_subscribed(b"Up:R", b"Up:S", None, 0)
+            .await
+            .expect("Up:R is served from Up:S");
+
+        for (name, held, put) in [("Up:R", 1.0, 10.0), ("Up:S", 2.0, 20.0)] {
+            assert_eq!(
+                mgr.get(name, fact_budget::FACT_BUDGET).await.expect("get"),
+                EpicsValue::Double(held),
+                "{name}"
+            );
+            mgr.put(name, &EpicsValue::Double(put)).await.expect("put");
+        }
+        for (name, put) in [("Up:R", 10.0), ("Up:S", 20.0)] {
+            assert_eq!(
+                upstream_db.get_pv(name).expect("hosted"),
+                EpicsValue::Double(put),
+                "{name}"
+            );
+        }
         mgr.shutdown().await;
     }
 

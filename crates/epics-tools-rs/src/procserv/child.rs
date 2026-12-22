@@ -17,7 +17,7 @@
 
 use std::ffi::{CString, OsString};
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
@@ -118,7 +118,7 @@ impl ChildHandle {
         let image = ChildExecImage::prepare(spec)?;
         // SAFETY: forkpty is unsafe because between fork and exec we
         // may only call async-signal-safe functions. The child arm
-        // calls exactly those: signal/pthread_sigmask, setrlimit,
+        // calls exactly those: close, signal/pthread_sigmask, setrlimit,
         // chdir, execvp, write, _exit — no malloc, no stdio locks
         // (`in_child_setup_and_exec`).
         let result = unsafe { nix::pty::forkpty(None, None) }
@@ -405,6 +405,9 @@ struct ChildExecImage {
     exec_fail: Vec<u8>,
     /// `strerror` by errno, which may allocate and take a lock itself.
     errno_text: &'static [String],
+    /// The child closes these before anything else: until then an abstract
+    /// socket of the server is in use, whatever the server does.
+    closed_by_exec: Vec<RawFd>,
 }
 
 impl ChildExecImage {
@@ -450,6 +453,7 @@ impl ChildExecImage {
             chdir_fail: chdir_fail.into_bytes(),
             exec_fail: exec_fail.into_bytes(),
             errno_text: &ERRNO_TEXT,
+            closed_by_exec: closed_by_exec(),
         })
     }
 
@@ -465,6 +469,16 @@ impl ChildExecImage {
     }
 }
 
+/// None where there is no `/proc`, nor an abstract socket.
+fn closed_by_exec() -> Vec<RawFd> {
+    let open = std::fs::read_dir("/proc/self/fd").into_iter().flatten();
+    open.flatten()
+        .filter_map(|fd| fd.file_name().to_str()?.parse().ok())
+        // SAFETY: the call reads a flag, also of a number that is not open.
+        .filter(|&fd| fd > 2 && unsafe { libc::fcntl(fd, libc::F_GETFD) } == libc::FD_CLOEXEC)
+        .collect()
+}
+
 /// In-child path of `forkpty` — optional chdir, then `execvp` the
 /// target program. Never returns on success; on failure reports via raw
 /// `write(2)` (back through the PTY to the parent) and `_exit`s with
@@ -474,7 +488,7 @@ impl ChildExecImage {
 /// the multi-threaded tokio runtime, so the child can inherit a held
 /// malloc arena or stdio lock. All allocation and formatting happened in
 /// [`ChildExecImage::prepare`] before the fork; this path is limited to
-/// signal/sigmask restoration, `setrlimit`, `chdir(2)`, `execvp(3)`
+/// `close(2)`, signal/sigmask restoration, `setrlimit`, `chdir(2)`, `execvp(3)`
 /// (whose PATH walk uses stack buffers in modern glibc/musl — the same
 /// post-fork call C procServ makes), `write(2)`, and `_exit(2)`.
 ///
@@ -483,6 +497,9 @@ impl ChildExecImage {
 /// NOT call `setsid` here again — it would return `EPERM` because
 /// we're already a session leader.
 fn in_child_setup_and_exec(spec: &ChildSpec, image: &ChildExecImage) -> ! {
+    for &fd in &image.closed_by_exec {
+        unsafe { libc::close(fd) };
+    }
     // R6-75: hand the child C's signal environment, not the Rust runtime's.
     restore_c_child_signal_environment();
 
@@ -673,6 +690,54 @@ mod tests {
             }
         }
         (output, exited)
+    }
+
+    /// The name of an abstract socket is free although the child cannot run its
+    /// program yet, which another process has a lease on.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_child_gives_up_the_servers_sockets_before_the_exec() {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixListener};
+
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("program");
+        std::fs::copy("/bin/true", &program).unwrap();
+        let leased = std::fs::File::open(&program).unwrap();
+        // SAFETY: calls on a signal nothing here uses and on an open descriptor.
+        unsafe {
+            libc::signal(libc::SIGIO, libc::SIG_IGN);
+            let lease = libc::fcntl(leased.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK);
+            assert_eq!(lease, 0, "{}", io::Error::last_os_error());
+        }
+
+        let name = SocketAddr::from_abstract_name(dir.path().as_os_str().as_encoded_bytes());
+        let name = name.unwrap();
+        let listener = UnixListener::bind_addr(&name).unwrap();
+        let spec = ChildSpec {
+            program,
+            args: Vec::new(),
+            cwd: None,
+            ignore_chars: Vec::new(),
+            core_size: None,
+            child_exec: None,
+        };
+        let (handle, mut rx) = ChildHandle::spawn(&spec).unwrap();
+        drop(listener);
+        let start = std::time::Instant::now();
+        while let Err(e) = UnixListener::bind_addr(&name) {
+            assert!(start.elapsed() < fact_budget::FACT_BUDGET, "{e}");
+            tokio::task::yield_now().await;
+        }
+        let runs = std::fs::read_link(format!("/proc/{}/exe", handle.pid()));
+        assert_eq!(runs.ok(), std::env::current_exe().ok());
+
+        drop(leased);
+        while let Some(event) = rx.recv().await {
+            if let ChildEvent::Exited { exit } = event {
+                assert_eq!(exit, ChildExit::Exited(0));
+            }
+        }
     }
 
     /// `Exited` is the last event, after all that the child wrote, even when

@@ -158,6 +158,7 @@ use crate::server::frame::{FrameBuf, PooledFrame};
 use crate::server::outbox::{self, Credit, FrameSink, Outbox, OutboxDrain};
 use crate::server::pause;
 use crate::server::recv::{Admit, Gate, RecvAccumulator};
+use crate::server::send::RetryTransient;
 use crate::server::stats::{ClientSlot, ServerStats};
 use crate::server::tcp::{
     Blocked, CircuitActivity, ClientState, ClientTable, Dispatched, EventTaskControl, ReadStep,
@@ -1327,7 +1328,7 @@ where
     /// emptied on failure too: C resets `send.stk` once the circuit is gone.
     fn send(&mut self) -> std::io::Result<()> {
         let batch = self.staged.take();
-        let mut wire = crate::server::send::RetryTransient(MarkingWrites {
+        let mut wire = RetryTransient(MarkingWrites {
             sock: &*self.sock,
             activity: &self.activity,
         });
@@ -1543,7 +1544,7 @@ fn handle_client_blocking(
     );
 
     let stream = Arc::new(stream);
-    let mut reader: &TcpStream = &stream;
+    let reader: &TcpStream = &stream;
     let activity = Arc::new(CircuitActivity::new(Some(stats)));
     let (outbox, drain) = outbox::channel();
     let send_lock = Arc::new(Mutex::new(SendBuf::new(
@@ -1653,7 +1654,7 @@ fn handle_client_blocking(
                 Ok(_) => { /* more bytes pending: hold to coalesce pipelined replies */ }
             }
 
-            let n = match reader.read(&mut buf) {
+            let n = match RetryTransient(reader).read(&mut buf) {
                 Ok(0) => break, // graceful EOF
                 Ok(n) => {
                     activity.received(n);

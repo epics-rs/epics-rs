@@ -2708,10 +2708,11 @@ where
     // hot-path does not write the socket at all: handlers append framed bytes
     // to `outbox`, and this loop has the writer send them once per outer read
     // iteration — turning N small TCP writes into one.
-    // The write half is wrapped so `write_all` and `flush` sit above C's
-    // transient-failure policy: an `ENOBUFS` burst parks this circuit for
+    // Each half is wrapped so every read, `write_all` and `flush` sits above
+    // C's transient-failure policy: an `ENOBUFS` burst parks this circuit for
     // 15 s and retries, and does not disconnect the client. See
     // `crate::server::send`.
+    let mut reader = crate::server::send::RetryTransientAsync::new(reader);
     let activity = Arc::new(CircuitActivity::new(stats.clone()));
     let mut sock = crate::server::send::RetryTransientAsync::new(CountedWrites {
         inner: write_half,
@@ -2761,8 +2762,6 @@ where
         task: WriterTask(conn_reactor.spawn(run_circuit_writer(sock, outbox_drain, writer_stop))),
         stop: stop_writer,
     };
-
-    let mut reader = reader;
 
     let mut buf = vec![0u8; 8192];
     let mut accumulated = RecvAccumulator::new();
@@ -20298,10 +20297,12 @@ mod circuit_writer_tests {
     use tokio::sync::mpsc;
 
     /// The server end of a circuit whose writes fail once `budget` more bytes
-    /// have been accepted.
+    /// have been accepted, and whose reads fail as `read_faults` says before
+    /// they reach the peer's bytes.
     struct Budgeted {
         io: DuplexStream,
         budget: Arc<AtomicUsize>,
+        read_faults: std::vec::IntoIter<std::io::Error>,
     }
 
     impl AsyncRead for Budgeted {
@@ -20310,6 +20311,9 @@ mod circuit_writer_tests {
             cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<std::io::Result<()>> {
+            if let Some(fault) = self.read_faults.next() {
+                return Poll::Ready(Err(fault));
+            }
             Pin::new(&mut self.io).poll_read(cx, buf)
         }
     }
@@ -20404,6 +20408,15 @@ mod circuit_writer_tests {
     }
 
     fn circuit(db: Arc<PvDatabase>, duplex: usize) -> Circuit {
+        circuit_reading(db, duplex, Vec::new())
+    }
+
+    /// A [`circuit`] whose first reads fail with `read_faults`.
+    fn circuit_reading(
+        db: Arc<PvDatabase>,
+        duplex: usize,
+        read_faults: Vec<std::io::Error>,
+    ) -> Circuit {
         let budget = Arc::new(AtomicUsize::new(usize::MAX));
         let (lines, audit) = mpsc::unbounded_channel();
         let logger = AuditLogger::new(
@@ -20417,6 +20430,7 @@ mod circuit_writer_tests {
             Budgeted {
                 io: server_io,
                 budget: budget.clone(),
+                read_faults: read_faults.into_iter(),
             },
             "127.0.0.1:55501".parse().unwrap(),
             db,
@@ -20552,6 +20566,29 @@ mod circuit_writer_tests {
             };
         }
         sids
+    }
+
+    /// C `camsgtask` (`camsgtask.c:85-95`): an interrupted read is made again,
+    /// and one the host had no buffers for is made again 15 s later.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_fails_for_a_moment_does_not_end_the_client() {
+        let started = tokio::time::Instant::now();
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("PV", EpicsValue::Double(1.0))
+            .await
+            .expect("add pv");
+        let mut c = circuit_reading(
+            db,
+            4096,
+            vec![
+                std::io::ErrorKind::Interrupted.into(),
+                std::io::Error::from_raw_os_error(crate::server::send::OUT_OF_BUFFERS),
+                std::io::ErrorKind::Interrupted.into(),
+            ],
+        );
+        let [_sid] = connected(&mut c, ["PV"]).await;
+        assert_eq!(started.elapsed().as_secs(), 15);
+        assert!(!c.server.is_finished());
     }
 
     /// A client that sends a GET of each of `counts` elements and then one of

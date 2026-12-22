@@ -91,7 +91,7 @@ struct Args {
     /// JSON-array shortcut); a scalar `.value` takes exactly one token.
     /// The CLI makes no field-vs-bare guess before contacting the server.
     #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
-    values: Vec<String>,
+    values: Vec<std::ffi::OsString>,
 }
 
 #[tokio::main]
@@ -190,8 +190,9 @@ async fn main() {
     //    vs bare string, unknown-field warn, array length-drop) so the
     //    CLI makes no guess before the structure is known. pvAccessCPP
     //    pvput.cpp:109-235.
+    let values: Vec<_> = args.values.iter().map(|v| v.as_encoded_bytes()).collect();
     let put_result = client
-        .pvput_args(&pv_name, &args.values, request.as_ref())
+        .pvput_args_bytes(&pv_name, &values, request.as_ref())
         .await;
     match put_result {
         Ok(_) => {}

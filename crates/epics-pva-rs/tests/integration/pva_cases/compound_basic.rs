@@ -96,7 +96,7 @@ fn golden_pvxs_variant_present_int_be() {
 fn golden_pvxs_variant_null_descriptor_emits_ff() {
     let val = PvField::Variant(Box::new(VariantValue {
         desc: None,
-        value: PvField::Scalar(ScalarValue::Int(0)),
+        value: PvField::Null,
     }));
     let mut out = Vec::new();
     encode_pv_field(&val, &FieldDesc::Variant, ByteOrder::Big, &mut out).unwrap();

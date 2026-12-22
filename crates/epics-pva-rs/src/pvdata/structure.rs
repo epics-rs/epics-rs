@@ -1,5 +1,6 @@
 //! Composite (`PvStructure`) and field (`PvField`) value types.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use super::field::FieldDesc;
@@ -66,7 +67,8 @@ pub struct UnionItem {
 }
 
 /// Variant value: a [`FieldDesc`] paired with its concrete value. An empty
-/// variant (no value present) carries the `null` field discriminator.
+/// variant (no value present) carries the `null` field discriminator. A
+/// value given without a type has its own, [`PvField::wire_descriptor`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct VariantValue {
     pub desc: Option<FieldDesc>,
@@ -74,6 +76,14 @@ pub struct VariantValue {
 }
 
 impl VariantValue {
+    /// The type the value has here, unless it gives none.
+    pub(crate) fn value_type(&self) -> Option<Cow<'_, FieldDesc>> {
+        match &self.desc {
+            Some(d) => Some(Cow::Borrowed(d)),
+            None => self.value.wire_descriptor().map(Cow::Owned),
+        }
+    }
+
     /// An `any` variant carrying a scalar value, tagged with the scalar's
     /// own descriptor. Mirrors pvxs assigning a scalar `Value` into an
     /// `Any` member — the common case for filling an advertised `any`
@@ -210,8 +220,8 @@ impl PvField {
     ///
     /// * [`PvField::Union`] with a selected variant (`selector >= 0`)
     ///   resolves to the chosen variant's value.
-    /// * [`PvField::Variant`] carrying a descriptor resolves to its value.
-    /// * A null union (`selector == -1`) or empty variant (no descriptor)
+    /// * [`PvField::Variant`] holding a value resolves to it.
+    /// * A null union (`selector == -1`) or empty variant
     ///   has no selected payload and resolves to itself — the caller then
     ///   sees a union/variant and treats it as "no concrete value".
     /// * Every other field resolves to itself.
@@ -224,7 +234,7 @@ impl PvField {
             PvField::Union {
                 selector, value, ..
             } if *selector >= 0 => value.deref_selected(),
-            PvField::Variant(v) if v.desc.is_some() => v.value.deref_selected(),
+            PvField::Variant(v) if !matches!(v.value, PvField::Null) => v.value.deref_selected(),
             other => other,
         }
     }
@@ -330,46 +340,27 @@ impl PvField {
     ///   field (the loss propagates).
     ///
     /// Faithful cases: scalars, non-empty/typed scalar arrays,
-    /// fully-recoverable structures, `Variant` carrying a descriptor,
-    /// and `VariantArray` (whose `FieldDesc` is complete on its own).
+    /// fully-recoverable structures, and `Variant` and `VariantArray`
+    /// (whose `FieldDesc` is complete on its own).
     pub fn wire_descriptor(&self) -> Option<FieldDesc> {
         Some(match self {
             Self::Scalar(v) => FieldDesc::Scalar(v.scalar_type()),
             // Empty untyped array has no recoverable element type.
             Self::ScalarArray(arr) => FieldDesc::ScalarArray(arr.first()?.scalar_type()),
             Self::ScalarArrayTyped(arr) => FieldDesc::ScalarArray(arr.scalar_type()),
-            Self::Structure(s) => {
-                let mut fields = Vec::with_capacity(s.fields.len());
-                for (n, f) in &s.fields {
-                    fields.push((n.clone(), f.wire_descriptor()?));
+            Self::Structure(s) => s.wire_descriptor()?,
+            // Wire-faithful schema needs a present element to read
+            // it from; an all-null (or empty) array cannot supply one.
+            Self::StructureArray(arr) => match arr.iter().flatten().next()?.wire_descriptor()? {
+                FieldDesc::Structure { struct_id, fields } => {
+                    FieldDesc::StructureArray { struct_id, fields }
                 }
-                FieldDesc::Structure {
-                    struct_id: s.struct_id.clone(),
-                    fields: fields.into(),
-                }
-            }
-            Self::StructureArray(arr) => {
-                // Wire-faithful schema needs a present element to read
-                // it from; an all-null (or empty) array cannot supply one.
-                let first = arr.iter().flatten().next()?;
-                let mut fields = Vec::with_capacity(first.fields.len());
-                for (n, f) in &first.fields {
-                    fields.push((n.clone(), f.wire_descriptor()?));
-                }
-                FieldDesc::StructureArray {
-                    struct_id: first.struct_id.clone(),
-                    fields: fields.into(),
-                }
-            }
+                _ => return None,
+            },
             // Sibling variants / per-item selector indices are not
             // recoverable from a bare value.
             Self::Union { .. } | Self::UnionArray(_) => return None,
-            // The inner descriptor travels with the value; the outer
-            // shape is the complete `FieldDesc::Variant`.
-            Self::Variant(v) => match v.desc {
-                Some(_) => FieldDesc::Variant,
-                None => return None,
-            },
+            Self::Variant(_) => FieldDesc::Variant,
             Self::VariantArray(_) => FieldDesc::VariantArray,
             Self::Null => return None,
         })
@@ -389,6 +380,19 @@ impl PvStructure {
             struct_id: struct_id.to_string(),
             fields: Vec::new(),
         }
+    }
+
+    /// [`PvField::wire_descriptor`] of the structure.
+    pub(crate) fn wire_descriptor(&self) -> Option<FieldDesc> {
+        let fields = self
+            .fields
+            .iter()
+            .map(|(n, f)| Some((n.clone(), f.wire_descriptor()?)))
+            .collect::<Option<Vec<_>>>()?;
+        Some(FieldDesc::Structure {
+            struct_id: self.struct_id.clone(),
+            fields: fields.into(),
+        })
     }
 
     pub fn get_field(&self, name: &str) -> Option<&PvField> {

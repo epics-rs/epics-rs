@@ -52,6 +52,7 @@ mod an_init_ending_the_stream_without_a_type_finishes;
 mod an_init_is_decoded_when_it_arrives;
 mod an_init_that_crossed_a_close_is_dropped;
 mod an_op_timeout_bounds_every_phase;
+mod an_untyped_any_goes_out_typed;
 mod autosave_runs_as_long_as_the_shell;
 mod b108_value_assign_mismatch;
 mod b110_string_copy_in_lossy;

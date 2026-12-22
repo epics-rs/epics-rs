@@ -97,9 +97,12 @@ impl Gen<'_> {
             };
         }
         let d = self.ty(depth - 1);
+        let value = self.value(&d, depth - 1);
+        let tells = own_type(&value).is_some_and(|d| is(&value, &d));
+        let untyped = self.pick(4) == 0 && (tells || self.mistyped > 0);
         VariantValue {
-            value: self.value(&d, depth - 1),
-            desc: Some(d),
+            desc: (!untyped).then_some(d),
+            value,
         }
     }
 

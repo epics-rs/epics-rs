@@ -79,8 +79,8 @@ fn copies_as_is(v: &PvField, d: &FieldDesc) -> bool {
                     .is_none_or(|u| union_as_is(variants, u.selector, &u.variant_name, &u.value))
             })
         }
-        // An `any` with a type and no value, or a value and no type,
-        // comes out null.
+        // An `any` with a type and no value comes out null, one with a
+        // value and no type with that value's type.
         (PvField::Variant(vv), FieldDesc::Variant) => {
             vv.desc.is_some() != matches!(vv.value, PvField::Null)
                 && value_matches_descriptor(v, d).is_ok()

@@ -34,6 +34,8 @@ pub enum ValueDescMismatch {
     MissingField { name: String },
     #[error("value carries field `{name}` not present in the descriptor")]
     UnexpectedField { name: String },
+    #[error("an `any` holds a value whose type is neither given nor to be told from it")]
+    UntypedAny,
 }
 
 /// Whether an `any` that goes out as the type given may hold the value.

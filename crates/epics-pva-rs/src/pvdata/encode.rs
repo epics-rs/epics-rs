@@ -3971,6 +3971,70 @@ mod tests {
         assert_eq!(cur.remaining(), 0);
     }
 
+    /// An `any` goes out as if the type its value has had been given with
+    /// it: null only when it holds nothing, and refused when the value tells
+    /// no type.
+    #[test]
+    fn an_any_without_a_type_goes_out_with_its_values_own() {
+        let sent = |any: VariantValue| {
+            let one = PvField::Variant(Box::new(any.clone()));
+            let many = PvField::VariantArray(vec![Some(any)]);
+            [(one, FieldDesc::Variant), (many, FieldDesc::VariantArray)].map(|(value, desc)| {
+                let mut out = Vec::new();
+                encode_pv_field(&value, &desc, ByteOrder::Little, &mut out).map(|()| out)
+            })
+        };
+        let untyped = |value| VariantValue { desc: None, value };
+        let int = |n| PvField::Scalar(ScalarValue::Int(n));
+        let mut point = PvStructure::new("point_t");
+        point.set("x", int(3));
+        point.set("note", PvField::Variant(Box::new(VariantValue::null())));
+        let point_t = FieldDesc::Structure {
+            struct_id: "point_t".into(),
+            fields: vec![
+                ("x".into(), FieldDesc::Scalar(ScalarType::Int)),
+                ("note".into(), FieldDesc::Variant),
+            ]
+            .into(),
+        };
+        let doubles = [1.0, 2.0].map(ScalarValue::Double).to_vec();
+        for (value, own) in [
+            (int(72), FieldDesc::Scalar(ScalarType::Int)),
+            (
+                PvField::ScalarArray(doubles),
+                FieldDesc::ScalarArray(ScalarType::Double),
+            ),
+            (
+                PvField::scalar_array_double(Vec::new()),
+                FieldDesc::ScalarArray(ScalarType::Double),
+            ),
+            (PvField::Structure(point), point_t),
+            (
+                PvField::Variant(Box::new(untyped(int(5)))),
+                FieldDesc::Variant,
+            ),
+        ] {
+            let typed = VariantValue {
+                desc: Some(own),
+                value: value.clone(),
+            };
+            assert_eq!(sent(untyped(value)), sent(typed));
+        }
+
+        assert_eq!(sent(VariantValue::null()), [Ok(vec![0xff]), Ok(vec![1, 0])]);
+        for tells_none in [
+            PvField::ScalarArray(Vec::new()),
+            PvField::StructureArray(Vec::new()),
+            PvField::Union {
+                selector: 0,
+                variant_name: "i".into(),
+                value: Box::new(int(1)),
+            },
+        ] {
+            assert!(sent(untyped(tells_none)).iter().all(Result::is_err));
+        }
+    }
+
     // ── CRITICAL 1: compressed-bitset structure delta semantics ──────────
 
     /// `{ value: Double, alarm: Struct { severity: Int, status: Int } }`.

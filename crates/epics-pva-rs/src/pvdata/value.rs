@@ -1043,7 +1043,7 @@ impl<'a> Member<'a> {
         } else if named.peek().is_some() {
             named.find(|&i| is_of(i))
         } else {
-            first_of_type(variants, &type_of(self.value)?)
+            first_of_type(variants, &self.value.wire_descriptor()?)
         }
     }
 }
@@ -1087,8 +1087,8 @@ impl<'a> Src<'a> {
     fn ty(&self) -> Option<Cow<'a, FieldDesc>> {
         let own = match self.deref() {
             Src::Null | Src::Member(_) => return None,
-            Src::Struct(Ty::Own, s) => struct_type(s)?,
-            Src::Plain(Ty::Own, v) | Src::Held(Ty::Own, v) => type_of(v)?,
+            Src::Struct(Ty::Own, s) => s.wire_descriptor()?,
+            Src::Plain(Ty::Own, v) | Src::Held(Ty::Own, v) => v.wire_descriptor()?,
             Src::Struct(Ty::Is(d) | Ty::Not(d), _)
             | Src::Plain(Ty::Is(d) | Ty::Not(d), _)
             | Src::Held(Ty::Is(d) | Ty::Not(d), _) => return Some(Cow::Borrowed(d)),

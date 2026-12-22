@@ -866,14 +866,23 @@ impl Drop for AbortOnDrop {
 /// and its end removes the last one once the task is gone. A PV another
 /// subscription of the name registered stays. Its lock is held across each
 /// registration and removal, so what it holds is what the database holds.
+/// A registration is the entry's `life()` too, in one step under the entry's
+/// lock: a lookup that found the PV and judged the state from before it would
+/// refuse a name that is served.
 #[derive(Clone, Default)]
 struct Shadow(Arc<parking_lot::Mutex<Option<Arc<ProcessVariable>>>>);
 
 impl Shadow {
-    fn register(&self, db: &PvDatabase, pv: ProcessVariable) -> CaResult<Arc<ProcessVariable>> {
+    fn register(
+        &self,
+        db: &PvDatabase,
+        entry: &mut GwPvEntry,
+        pv: ProcessVariable,
+    ) -> CaResult<Arc<ProcessVariable>> {
         let mut held = self.0.lock();
         let pv = db.add_simple_pv(pv)?;
         *held = Some(pv.clone());
+        entry.life();
         Ok(pv)
     }
 
@@ -1547,14 +1556,6 @@ impl PvTask {
         let Some(pv) = self.register(shadow).await else {
             return;
         };
-        // `life()`'s state change (gatePv.cc:536), ahead of the get and the
-        // monitors.
-        {
-            let mut entry = self.entry.write().await;
-            if entry.upstream() == UpstreamState::Disconnect {
-                entry.life();
-            }
-        }
         self.life.register(pv);
         self.activate(channel).await;
     }
@@ -1950,7 +1951,12 @@ impl PvTask {
     }
 
     async fn register(&mut self, replacement: ProcessVariable) -> Option<Arc<ProcessVariable>> {
-        let pv = match self.shadow.register(&self.db, replacement) {
+        // `life()`'s state change (gatePv.cc:536) is ahead of the get and the
+        // monitors.
+        let registered =
+            self.shadow
+                .register(&self.db, &mut *self.entry.write().await, replacement);
+        let pv = match registered {
             Ok(pv) => pv,
             Err(e) => {
                 tracing::debug!(
@@ -2818,7 +2824,12 @@ impl UpstreamManager {
 
         // A PV a non-gateway record or alias holds the name with is a
         // collision surfacing as `Err`: only its holder removes it.
-        let pv = match turn.shadow.register(&self.shadow_db, pv) {
+        // `life()`'s state change (gatePv.cc:536): the name exists from the
+        // connect, in both modes; the connect-timeout reaper then leaves it.
+        let registered = turn
+            .shadow
+            .register(&self.shadow_db, &mut *entry.write().await, pv);
+        let pv = match registered {
             Ok(pv) => pv,
             Err(e) => {
                 return Err(BridgeError::PutRejected(format!(
@@ -2826,9 +2837,6 @@ impl UpstreamManager {
                 )));
             }
         };
-        // `life()`'s state change (gatePv.cc:536): the name exists from the
-        // connect, in both modes; the connect-timeout reaper then leaves it.
-        entry.write().await.life();
 
         // When the IOC's access changes (e.g. ASG protection lockout), the
         // C gateway's accessCB (gatePv.cc:1851-1852) calls setWriteAccess +
@@ -2936,9 +2944,8 @@ impl UpstreamManager {
         pv.set_attach_hook(attachments.hook());
         let pv = turn
             .shadow
-            .register(&self.shadow_db, pv)
+            .register(&self.shadow_db, &mut *entry.write().await, pv)
             .map_err(|e| refused(&e))?;
-        entry.write().await.life();
         let task = AbortOnDrop(self.reactor.spawn(async move {
             while let Some(update) = updates.recv_snapshot().await {
                 pv.set_snapshot_as(update, EventMask::VALUE | EventMask::LOG);
@@ -6906,15 +6913,27 @@ ASG(NewGroup) {
     /// A shadow records the PV it registers, and forgets the one it
     /// removes, in the step the database takes: neither waits, so no abort
     /// can land between them and leave a registered PV nothing records,
-    /// blocking the name.
+    /// blocking the name. The entry lives from that step on, and is left as
+    /// it was by a registration the database refuses.
     #[test]
     fn a_shadow_registers_and_withdraws_in_step_with_the_database() {
         let name = "OWN:step";
         let db = PvDatabase::new();
         let shadow = Shadow::default();
         let fresh = || ProcessVariable::new(name, EpicsValue::Double(0.0));
-        let pv = shadow.register(&db, fresh()).expect("registered");
+        let mut entry = GwPvEntry::new_connecting(name);
+        let pv = shadow
+            .register(&db, &mut entry, fresh())
+            .expect("registered");
         assert!(shadow.holds());
+        assert_eq!(entry.upstream(), UpstreamState::Connected);
+        let mut refused = GwPvEntry::new_connecting(name);
+        assert!(
+            Shadow::default()
+                .register(&db, &mut refused, fresh())
+                .is_err()
+        );
+        assert_eq!(refused.upstream(), UpstreamState::Connecting);
         assert!(db.find_pv(name).is_some_and(|held| Arc::ptr_eq(&held, &pv)));
         shadow.withdraw(&db);
         assert!(!shadow.holds());
@@ -9970,7 +9989,11 @@ ASG(NewGroup) {
                     }
                     (Role::Create { .. }, At::Register(turn, channel)) => {
                         let fresh = ProcessVariable::new(NAME, EpicsValue::Double(0.0));
-                        let registered = turn.shadow.register(&self.db, fresh);
+                        let registered = turn.shadow.register(
+                            &self.db,
+                            &mut GwPvEntry::new_connecting(NAME),
+                            fresh,
+                        );
                         prop_assert!(
                             registered.is_ok(),
                             "a connected create found the name registered"
@@ -10064,7 +10087,9 @@ ASG(NewGroup) {
                     && task.dead
                 {
                     let fresh = ProcessVariable::new(NAME, EpicsValue::Double(0.0));
-                    let revived = task.shadow.register(&self.db, fresh);
+                    let revived =
+                        task.shadow
+                            .register(&self.db, &mut GwPvEntry::new_connecting(NAME), fresh);
                     prop_assert!(revived.is_ok(), "a revival found the name registered");
                     task.dead = false;
                     self.lived(Told::Revived)?;

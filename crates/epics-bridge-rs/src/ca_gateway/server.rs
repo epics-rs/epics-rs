@@ -3099,6 +3099,45 @@ mod tests {
         assert!(gw.beacon_anomaly.elapsed().is_none(), "raised an anomaly");
     }
 
+    /// A lookup finds a name's shadow PV only once its state says that the
+    /// upstream is connected, so none landing as it connects is refused.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shadow_pv_is_not_found_while_its_name_is_connecting() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let (gw, upstream) = gateway_over(port, &[], "GW:.* ALLOW\n", Duration::MAX).await;
+        let create = tokio::spawn({
+            let db = gw.shadow_db.clone();
+            async move { db.find_entry_from("GW:a", None).await.is_some() }
+        });
+        until("the create is connecting", async || {
+            gw.cache.read().await.get("GW:a").is_some()
+        })
+        .await;
+        let entry = gw.cache.read().await.get("GW:a").expect("its entry");
+        let connecting = entry.read().await;
+        upstream
+            .database()
+            .add_pv("GW:a", epics_base_rs::types::EpicsValue::Double(1.0))
+            .await
+            .expect("the upstream hosts it");
+        until("the connect waits to change the state", async || {
+            entry.try_read().is_err()
+        })
+        .await;
+        assert!(
+            gw.shadow_db.find_pv("GW:a").is_none(),
+            "found while its name is {:?}",
+            connecting.state()
+        );
+        drop(connecting);
+        assert!(create.await.expect("the create ends"), "refused");
+    }
+
     /// A PV whose upstream went down and comes back raises a beacon
     /// anomaly, as C `gatePvData::life` on a `gatePvDisconnect` PV
     /// (gatePv.cc:532-545).
@@ -3630,7 +3669,7 @@ mod tests {
         names: &[String],
         channels: u32,
     ) -> (raw_ca::Circuit, Vec<u32>) {
-        use epics_ca_rs::protocol::CA_PROTO_CREATE_CHAN;
+        use epics_ca_rs::protocol::{CA_PROTO_CREATE_CH_FAIL, CA_PROTO_CREATE_CHAN};
         use raw_ca::{connect_and_handshake, create_chan_frame, event_add_frame_with_mask};
         let id = |frame: &[u8], at: usize| {
             u32::from_be_bytes(frame[at..at + 4].try_into().expect("four bytes"))
@@ -3642,7 +3681,11 @@ mod tests {
         circuit.send(&creates);
         let mut sids = vec![0; channels as usize];
         for _ in 0..channels {
-            let reply = circuit.expect(CA_PROTO_CREATE_CHAN, "a storm channel");
+            let reply = circuit.expect_absent_before(
+                |f| raw_ca::cmmd_of(f) == CA_PROTO_CREATE_CH_FAIL,
+                |f| raw_ca::cmmd_of(f) == CA_PROTO_CREATE_CHAN,
+                "a storm channel, none refused",
+            );
             sids[id(&reply, 8) as usize] = id(&reply, 12);
         }
         let monitors: Vec<u8> = (0..channels)

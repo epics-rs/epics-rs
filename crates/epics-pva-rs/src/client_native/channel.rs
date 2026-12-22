@@ -1097,7 +1097,21 @@ impl ConnectionPool {
             if let Some(existing) = self.live(addr) {
                 return Ok(existing);
             }
-            self.inner.lock().insert(addr, Arc::downgrade(&fresh));
+            // Checked under the lock `clear` drains the map under: a circuit
+            // it does not find there is ended here.
+            let pooled = {
+                let mut inner = self.inner.lock();
+                let open = !self.is_shutdown();
+                if open {
+                    inner.insert(addr, Arc::downgrade(&fresh));
+                }
+                open
+            };
+            if !pooled {
+                fresh.close();
+                *dialing = Some(context_closed());
+                return Err(context_closed());
+            }
             // `_slot_guard` removes the gate slot from `connecting` here,
             // after the connection is visible in `inner`, so a caller
             // arriving next either finds the cached conn or — if it
@@ -2708,6 +2722,34 @@ mod tests {
             "the owning dialer must remove its gate slot after the dial \
              completes (success OR failure) — no churn-window leak"
         );
+    }
+
+    /// A close during a dial ends the circuit the dial then opens: `clear`
+    /// did not find it in the pool.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_dial_that_a_close_overtakes_leaves_no_circuit() {
+        let (_server, hit) = serve_one("CLOSED:DIAL:PV");
+        let pool = ConnectionPool::new();
+        let reactor = crate::test_reactor();
+        let mut dial = Box::pin(pool.get_or_connect(
+            &reactor,
+            hit.server,
+            b"u",
+            b"h",
+            fact_budget::FACT_BUDGET,
+        ));
+        assert!(
+            futures_poll_once(dial.as_mut()).await.is_none(),
+            "the dial ended before the close"
+        );
+        pool.clear();
+        let dialed = dial.await.map(|conn| conn.is_alive());
+        assert!(
+            matches!(dialed, Err(PvaError::Protocol(ref m)) if m.contains("closed")),
+            "{dialed:?}"
+        );
+        assert!(pool.inner.lock().is_empty(), "a closed pool kept a circuit");
     }
 
     /// Closing the client ends a channel's wait on its connect holdoff at

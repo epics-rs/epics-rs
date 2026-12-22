@@ -42,7 +42,7 @@ fn mailbox() -> SharedPV {
     pv
 }
 
-fn op(cmd: Command, sid: u32, ioid: u32, subcmd: u8, body: &[&[u8]]) -> Vec<u8> {
+pub(super) fn op(cmd: Command, sid: u32, ioid: u32, subcmd: u8, body: &[&[u8]]) -> Vec<u8> {
     let mut payload = Vec::new();
     payload.put_u32(sid, LE);
     payload.put_u32(ioid, LE);

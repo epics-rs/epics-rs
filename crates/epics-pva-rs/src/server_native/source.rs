@@ -959,6 +959,16 @@ impl ChannelControl {
         let monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
         matches!(*monitors, ChannelMonitors::Closed)
     }
+
+    /// Whether the channel's DESTROY_CHANNEL is what ends its operations, so
+    /// that none of them is told of an error: a client takes an error as the
+    /// last word, and asks again after a destroyed channel.
+    pub(crate) fn ends_ops(&self) -> bool {
+        match *self.0.monitors.lock().unwrap_or_else(|e| e.into_inner()) {
+            ChannelMonitors::Open(_) => false,
+            ChannelMonitors::Closed => true,
+        }
+    }
 }
 
 impl PartialEq for ChannelControl {

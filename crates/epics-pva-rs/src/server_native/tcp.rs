@@ -1360,7 +1360,7 @@ async fn answer_intro_waiters(
         let Some(ch) = channels.get_mut(&sid) else {
             break;
         };
-        let chan_tx = ChannelTx::new(tx.clone(), ch.stat.clone());
+        let chan_tx = ChannelTx::of(tx.clone(), &ch);
         match (request, desc.clone()) {
             (IntroRequest::GetField, desc) => {
                 reply_get_field(&ch, &chan_tx, ioid, desc.as_deref(), enc.order).await;
@@ -1521,15 +1521,28 @@ impl MonitorFinishGuard {
     /// between the signal and the push would let the removal destroy the
     /// FINISH frame it was sent to announce.
     ///
-    /// Nothing is pushed once the op's turn is Dead, as for a reply
-    /// ([`SubscriberTurn::reply`]).
+    /// Nothing is pushed for an op whose turn was Dead before the signal, as
+    /// for a reply ([`SubscriberTurn::reply`]). The turn is not asked after
+    /// it: the removal the signal asks for makes it Dead too.
     async fn reply(&mut self, tx: &ChannelTx, buf: Vec<u8>) {
+        self.end(tx, buf, |_| true).await;
+    }
+
+    /// [`Self::reply`] for an end other than the stream's own: a panic, a
+    /// withdrawn read right, a filter that does not fit. Not
+    /// sent on a channel its source has closed, as in [`refuse_init`].
+    async fn refuse(&mut self, tx: &ChannelTx, buf: Vec<u8>) {
+        self.end(tx, buf, |channel| !channel.is_closed()).await;
+    }
+
+    async fn end(&mut self, tx: &ChannelTx, buf: Vec<u8>, sent: fn(&ChannelControl) -> bool) {
         let permit = tx.reserve(buf).await;
+        let sends = self.turn.get().phase() != Phase::Dead && sent(&tx.channel);
         if let Some(fin) = self.fin.take() {
             let _ = self.tx.send(fin);
         }
         if let Ok(permit) = permit
-            && self.turn.get().phase() != Phase::Dead
+            && sends
         {
             permit.send();
         }
@@ -1700,13 +1713,19 @@ impl ExecFinishGuard {
     /// Taking `self` by value is what closes the family: a data-phase task
     /// reaches the writer through this method or not at all, so no site can
     /// enqueue a body while its own op is still marked `Executing`.
+    ///
+    /// An error is not sent on a channel its source has closed, as in
+    /// [`refuse_init`]. A result is: the client would run the PUT or RPC again.
     async fn reply(mut self, tx: &ChannelTx, buf: Vec<u8>, success: bool) {
         let permit = tx.reserve(buf).await;
+        let sent = success || !tx.channel.ends_ops();
         if let Some(mut fin) = self.fin.take() {
             fin.success = success;
             let _ = self.tx.send(fin);
         }
-        if let Ok(permit) = permit {
+        if let Ok(permit) = permit
+            && sent
+        {
             permit.send();
         }
     }
@@ -3815,7 +3834,7 @@ fn monitor_subscriber(
         if panicked {
             error!(pv = %env.pv_name, ioid, "MONITOR source panicked; ending the op");
             let err = build_monitor_error(ioid, "source handler panicked", env.order_now());
-            fin_guard.reply(&env.tx, err).await;
+            fin_guard.refuse(&env.tx, err).await;
         }
     };
 
@@ -3913,7 +3932,7 @@ async fn raw_monitor(
     // keep an ACL-revoked subscription alive.
     if !right.holds_at_start(src, pv_name, mon_ctx).await {
         let finish = build_monitor_finish(ioid, env.order_now());
-        fin.reply(tx, finish).await;
+        fin.refuse(tx, finish).await;
         return;
     }
     let drains = rx_raw.drain_bound().is_some();
@@ -3974,14 +3993,14 @@ async fn raw_monitor(
             }
             return;
         }
-        if replies && let Some(ev) = pending.pop() {
-            if ev.type_changed
-                || !right
-                    .holds_for(ev.rights_changed, src, pv_name, mon_ctx)
-                    .await
-            {
+        if replies && let Some(update) = pending.pop() {
+            if update.is_terminal() {
+                break;
+            }
+            let rights_changed = update.is_rights_change();
+            if !right.holds_for(rights_changed, src, pv_name, mon_ctx).await {
                 let finish = build_monitor_finish(ioid, env.order_now());
-                fin.reply(tx, finish).await;
+                fin.refuse(tx, finish).await;
                 return;
             }
             if ev.rights_changed {
@@ -3995,7 +4014,7 @@ async fn raw_monitor(
                         error = %reason,
                         "Raw monitor reencode failed — terminating monitor with error"
                     );
-                    fin.reply(tx, frame).await;
+                    fin.refuse(tx, frame).await;
                     return;
                 }
             };
@@ -4094,7 +4113,7 @@ async fn decoded_monitor(
         // backlog+finish until START.
         if !right.holds_at_start(src, pv_name, mon_ctx).await {
             let finish = build_monitor_finish(ioid, env.order_now());
-            fin.reply(tx, finish).await;
+            fin.refuse(tx, finish).await;
             return;
         }
     }
@@ -4195,17 +4214,15 @@ async fn decoded_monitor(
                     update: value,
                     changed,
                 } = pending.pop().expect("guarded non-empty");
-                // Subscription boundary (upstream descriptor change): emit
-                // MONITOR FINISH and end — the decoded counterpart of the raw
-                // path's `type_changed` branch. A read right the source
-                // withdrew ends it the same way.
-                if value.type_changed
-                    || !right
-                        .holds_for(value.rights_changed, src, pv_name, mon_ctx)
-                        .await
+                if value.type_changed {
+                    break;
+                }
+                if !right
+                    .holds_for(value.rights_changed, src, pv_name, mon_ctx)
+                    .await
                 {
                     let finish = build_monitor_finish(ioid, env.order_now());
-                    fin.reply(tx, finish).await;
+                    fin.refuse(tx, finish).await;
                     return;
                 }
                 if value.rights_changed {
@@ -4226,7 +4243,7 @@ async fn decoded_monitor(
                             "server-side filter transform does not fit the monitor descriptor",
                             env.order_now(),
                         );
-                        fin.reply(tx, err).await;
+                        fin.refuse(tx, err).await;
                         return;
                     }
                 };
@@ -5859,11 +5876,25 @@ impl TxPermit<'_> {
 struct ChannelTx {
     tx: SrvTx,
     stat: Arc<crate::server_native::peers::ChannelStat>,
+    channel: ChannelControl,
 }
 
 impl ChannelTx {
+    fn of(tx: SrvTx, ch: &ChannelState) -> Self {
+        Self {
+            tx,
+            stat: ch.stat.clone(),
+            channel: ch.control.clone(),
+        }
+    }
+
+    #[cfg(test)]
     fn new(tx: SrvTx, stat: Arc<crate::server_native::peers::ChannelStat>) -> Self {
-        Self { tx, stat }
+        Self {
+            tx,
+            stat,
+            channel: ChannelControl::new(0, mpsc::unbounded_channel().0),
+        }
     }
 
     /// Emit a per-channel frame, charging its length to the channel's
@@ -5898,7 +5929,7 @@ impl ChannelTx {
     {
         self.stat.add_tx(frame.len());
         self.tx
-            .send_hosting(frame, |tx| make(ChannelTx::new(tx, self.stat.clone())))
+            .send_hosting(frame, |tx| make(ChannelTx { tx, ..self.clone() }))
             .await
     }
 
@@ -6851,7 +6882,7 @@ pub(super) async fn handle_connection_io(
                     else {
                         continue;
                     };
-                    let chan_tx = ChannelTx::new(tx.clone(), ch.stat.clone());
+                    let chan_tx = ChannelTx::of(tx.clone(), &ch);
                     answer_put_open(
                         &mut ch,
                         &chan_tx,
@@ -6880,7 +6911,7 @@ pub(super) async fn handle_connection_io(
                         continue;
                     };
                     let host = MonitorHost {
-                        chan_tx: ChannelTx::new(tx.clone(), ch.stat.clone()),
+                        chan_tx: ChannelTx::of(tx.clone(), &ch),
                         peer,
                         cred: &cred,
                         mon_fin_tx: &mon_fin_tx,
@@ -9170,7 +9201,7 @@ async fn handle_op(
     // frames go out through `chan_tx`, the single owner of `statTx`
     // accounting, so the outbound count cannot be skipped at any send site.
     ch.stat.add_op_rx(frame);
-    let chan_tx = ChannelTx::new(tx.clone(), ch.stat.clone());
+    let chan_tx = ChannelTx::of(tx.clone(), &ch);
 
     // Dispatch every operation to the source bound at CREATE_CHANNEL,
     // not the top-level registry. pvxs installs the accepting source's
@@ -9942,7 +9973,7 @@ async fn handle_get_field(
     // (pvxs serverintrospect.cpp:164 `chan->statRx += rxlen`, :45
     // `ch->statTx += enqueueTxBody(CMD_GET_FIELD)`).
     ch.stat.add_op_rx(frame);
-    let chan_tx = ChannelTx::new(tx.clone(), ch.stat.clone());
+    let chan_tx = ChannelTx::of(tx.clone(), &ch);
     match channel_intro(reactor, &mut ch, park) {
         std::task::Poll::Ready(desc) => {
             reply_get_field(&ch, &chan_tx, ioid, desc.as_deref(), order).await;
@@ -23095,12 +23126,14 @@ mod tests {
     /// FINISH (`servermon.cpp:185`), so a client's re-INIT of the ioid never
     /// meets the old op. The port keeps that order: the owner's signal is
     /// queued before the frame, and at the instant it wakes the owner the
-    /// frame is not yet with the writer.
+    /// frame is not yet with the writer. An owner that removes the op at that
+    /// instant does not take the frame back.
     #[test]
     fn monitor_finish_signals_the_owner_before_queuing_its_frame() {
         struct Observe {
             frames: parking_lot::Mutex<tokio::sync::mpsc::Receiver<Outbound>>,
             frame_at_wake: parking_lot::Mutex<Option<bool>>,
+            turn: Arc<MonitorTurn>,
         }
         impl std::task::Wake for Observe {
             fn wake(self: Arc<Self>) {
@@ -23109,6 +23142,7 @@ mod tests {
             fn wake_by_ref(self: &Arc<Self>) {
                 let queued = self.frames.lock().try_recv().is_ok();
                 self.frame_at_wake.lock().get_or_insert(queued);
+                self.turn.apply(TurnInput::End);
             }
         }
 
@@ -23119,9 +23153,11 @@ mod tests {
             crate::server_native::peers::ChannelStat::new(String::new()),
         );
         let (fin_tx, mut fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
+        let turn = MonitorTurn::new();
         let observe = Arc::new(Observe {
             frames: parking_lot::Mutex::new(frames),
             frame_at_wake: parking_lot::Mutex::new(None),
+            turn: turn.clone(),
         });
         let waker = std::task::Waker::from(observe.clone());
         assert!(
@@ -23135,7 +23171,7 @@ mod tests {
             ioid: 2,
             op_id: 3,
         };
-        let mut guard = MonitorFinishGuard::new(fin_tx, fin, MonitorTurn::new());
+        let mut guard = MonitorFinishGuard::new(fin_tx, fin, turn);
         let reply = guard.reply(&tx, build_monitor_finish(2, ByteOrder::Little));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(std::pin::pin!(reply).poll(&mut cx).is_ready());

@@ -68,7 +68,11 @@ pub mod runtime;
 // the same reason `blocking` is. Gated as the readiness layer it sits on is:
 // `unix` only, so Windows keeps `accept` and `blocking`.
 #[cfg(test)]
+mod closed_errors;
+#[cfg(test)]
 mod crossed_exec;
+#[cfg(test)]
+mod monitor_ends;
 #[cfg(unix)]
 pub mod reactor;
 #[cfg(test)]

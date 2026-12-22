@@ -153,8 +153,8 @@ impl Client {
         self.stream.write_all(frame).expect("send");
     }
 
-    /// The body of the next `command` message.
-    pub(super) fn reply(&mut self, command: Command) -> Vec<u8> {
+    /// The next message, as its command and its body.
+    pub(super) fn next(&mut self) -> (u8, Vec<u8>) {
         loop {
             let mut head = [0u8; PvaHeader::SIZE];
             self.stream.read_exact(&mut head).expect("a reply's header");
@@ -164,7 +164,15 @@ impl Client {
             }
             let mut body = vec![0u8; head.payload_length as usize];
             self.stream.read_exact(&mut body).expect("a reply's body");
-            if head.command == command.code() {
+            return (head.command, body);
+        }
+    }
+
+    /// The body of the next `command` message.
+    pub(super) fn reply(&mut self, command: Command) -> Vec<u8> {
+        loop {
+            let (next, body) = self.next();
+            if next == command.code() {
                 return body;
             }
         }

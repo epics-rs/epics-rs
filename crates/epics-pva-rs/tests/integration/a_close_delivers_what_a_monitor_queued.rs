@@ -22,20 +22,24 @@ use epics_base_rs::types::RecordName;
 use epics_pva_rs::codec::PvaCodec;
 use epics_pva_rs::proto::Command;
 use epics_pva_rs::pv_request::{build_pv_request, build_pv_request_pipeline};
+use epics_pva_rs::pvdata::encode::encode_pv_field;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, TypedScalarArray};
 use epics_pva_rs::server_native::source::{MonitorOpen, RightsChanges, SubscriptionSeed};
 use epics_pva_rs::server_native::{
     ChannelContext, ChannelControl, ChannelSource, MonitorOptions, MonitorOutbox, MonitorRing,
-    MonitorStream, MonitorUpdate, OpError, PvaServer, PvaServerConfig, SharedPV, SharedSource,
+    MonitorStream, MonitorUpdate, OpError, PvaServer, PvaServerConfig, RawMonitorEvent, SharedPV,
+    SharedSource, SquashTail,
 };
 use fact_budget::FACT_BUDGET;
 
-use crate::interop_helpers_raw_client::{INIT, RawClient, message};
+use crate::interop_helpers_raw_client::{INIT, ORDER, RawClient, message};
 
 const RUNS: usize = 25;
 /// A channel its source closes while it opens a monitor on it, whose producer
 /// it then drops.
 const CLOSES_AS_IT_OPENS: &str = "CLOSES";
+/// A PV whose monitors take its updates as an upstream's bytes.
+const RAW: &str = "RAW";
 /// Room for every update a case posts.
 const RING: usize = 64;
 
@@ -44,6 +48,10 @@ fn nt(value: FieldDesc) -> FieldDesc {
         struct_id: "epics:nt/NTScalarArray:1.0".into(),
         fields: vec![("value".into(), value)].into(),
     }
+}
+
+fn array_type() -> FieldDesc {
+    nt(FieldDesc::ScalarArray(ScalarType::Double))
 }
 
 /// An array of `len` doubles whose first is `mark`.
@@ -58,9 +66,54 @@ fn array(mark: usize, len: usize) -> PvField {
     PvField::Structure(s)
 }
 
+enum Outbox {
+    Decoded(MonitorOutbox<MonitorUpdate>),
+    Raw(MonitorOutbox<RawMonitorEvent>),
+}
+
+impl Outbox {
+    fn post(&self, value: PvField) {
+        match self {
+            Self::Decoded(outbox) => outbox.post(value.into(), false),
+            Self::Raw(outbox) => outbox.post(raw(Some(value)), false),
+        };
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Decoded(outbox) => outbox.is_closed(),
+            Self::Raw(outbox) => outbox.is_closed(),
+        }
+    }
+
+    /// The upstream's stream ended, or came back with another type.
+    fn post_boundary(&self) {
+        match self {
+            Self::Decoded(outbox) => outbox.post(MonitorUpdate::type_change(), false),
+            Self::Raw(outbox) => outbox.post(raw(None), false),
+        };
+    }
+}
+
+/// An update of an array as an upstream sent it, or its stream's boundary.
+fn raw(value: Option<PvField>) -> RawMonitorEvent {
+    let mut body = vec![1, 1];
+    if let Some(value) = &value {
+        encode_pv_field(value, &array_type(), ORDER, &mut body);
+        body.push(0);
+    }
+    RawMonitorEvent {
+        body_bytes: body.into(),
+        byte_order: ORDER,
+        type_changed: value.is_none(),
+        rights_changed: false,
+        intro: None,
+    }
+}
+
 /// One channel's monitor as its source holds it.
 struct Open {
-    outbox: MonitorOutbox<MonitorUpdate>,
+    outbox: Outbox,
     /// Held by the subscription; gone once the server drops it.
     alive: std::sync::Weak<()>,
 }
@@ -88,6 +141,27 @@ impl Rings {
     fn close(&self, pv: &str) {
         self.controls.lock().unwrap()[pv.as_bytes()].close();
     }
+
+    /// A new monitor of `name`, kept for the case unless its channel closes
+    /// as it opens.
+    fn open<T: SquashTail + Send + 'static>(
+        &self,
+        name: &[u8],
+        outbox: fn(MonitorOutbox<T>) -> Outbox,
+    ) -> MonitorStream<T> {
+        let (sender, ring) = MonitorRing::bounded(RING);
+        let held = Arc::new(());
+        let open = Open {
+            outbox: outbox(sender),
+            alive: Arc::downgrade(&held),
+        };
+        if name == CLOSES_AS_IT_OPENS.as_bytes() {
+            self.close(CLOSES_AS_IT_OPENS);
+        } else {
+            self.monitors.lock().unwrap().insert(name.to_vec(), open);
+        }
+        MonitorStream::Ring(ring.holding(held))
+    }
 }
 
 impl ChannelSource for Rings {
@@ -101,7 +175,7 @@ impl ChannelSource for Rings {
         true
     }
     async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
-        Some(nt(FieldDesc::ScalarArray(ScalarType::Double)))
+        Some(array_type())
     }
     async fn get_value(&self, _: &[u8]) -> Option<PvField> {
         Some(array(0, 1))
@@ -121,24 +195,15 @@ impl ChannelSource for Rings {
         _: ChannelContext,
         _: MonitorOptions,
     ) -> MonitorOpen<MonitorUpdate> {
-        let (outbox, ring) = MonitorRing::bounded(RING);
-        let held = Arc::new(());
-        let open = Open {
-            outbox,
-            alive: Arc::downgrade(&held),
-        };
-        let name = checked.pv_name().as_bytes().to_vec();
-        if name == CLOSES_AS_IT_OPENS.as_bytes() {
-            self.controls.lock().unwrap()[&name].close();
-        } else {
-            self.monitors.lock().unwrap().insert(name, open);
-        }
         Ok(Some(SubscriptionSeed {
             initial: Some(array(0, 1).into()),
-            updates: MonitorStream::Ring(ring.holding(held)),
+            updates: self.open(checked.pv_name().as_bytes(), Outbox::Decoded),
             on_start: None,
             rights: RightsChanges::InStream { stale_check: false },
         }))
+    }
+    async fn subscribe_raw(&self, name: &[u8]) -> Option<MonitorStream<RawMonitorEvent>> {
+        (name == RAW.as_bytes()).then(|| self.open(name, Outbox::Raw))
     }
     fn notify_channel_open(&self, name: &[u8], _: &ChannelContext, channel: &ChannelControl) {
         let mut controls = self.controls.lock().unwrap();
@@ -251,6 +316,8 @@ fn at_each_worker_count<F: Future<Output = ()>>(case: impl Fn(Arc<Rings>, PvaSer
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Dropped {
     BeforeTheClose,
+    /// After the close, but the source had queued the stream's boundary.
+    BehindABoundary,
     AfterTheClose,
     /// Handed to the case, which outlives the channel.
     Kept,
@@ -269,7 +336,10 @@ async fn post_and_close(
     let act = move || {
         let open = source.monitor(pv);
         for mark in 1..=count {
-            open.outbox.post(array(mark, len).into(), false);
+            open.outbox.post(array(mark, len));
+        }
+        if dropped == Dropped::BehindABoundary {
+            open.outbox.post_boundary();
         }
         let open = (dropped != Dropped::BeforeTheClose).then_some(open);
         source.close(pv);
@@ -282,7 +352,8 @@ async fn post_and_close(
 
 fn posted(count: usize, dropped: Dropped) -> Vec<Seen> {
     let mut seen: Vec<_> = (1..=count).map(Seen::Update).collect();
-    seen.extend((dropped == Dropped::BeforeTheClose).then_some(Seen::Finish));
+    let ended = matches!(dropped, Dropped::BeforeTheClose | Dropped::BehindABoundary);
+    seen.extend(ended.then_some(Seen::Finish));
     seen.push(Seen::Destroyed);
     seen
 }
@@ -292,22 +363,24 @@ fn every_queued_update_and_the_finish_go_out_ahead_of_the_close() {
     at_each_worker_count(|source, server| async move {
         let mut client = Client::connect(&server).await;
         let mut id = 0;
-        for dropped in [
-            Dropped::BeforeTheClose,
-            Dropped::AfterTheClose,
-            Dropped::Kept,
+        for (pv, dropped) in [
+            ("DUT", Dropped::BeforeTheClose),
+            ("DUT", Dropped::BehindABoundary),
+            (RAW, Dropped::BehindABoundary),
+            ("DUT", Dropped::AfterTheClose),
+            ("DUT", Dropped::Kept),
         ] {
             for (count, run) in [0, 1, 3]
                 .iter()
                 .flat_map(|&n| (0..RUNS).map(move |r| (n, r)))
             {
                 id += 1;
-                client.monitor(id, "DUT", None).await;
-                let _open = post_and_close(&source, "DUT", count, 1, dropped).await;
+                client.monitor(id, pv, None).await;
+                let _open = post_and_close(&source, pv, count, 1, dropped).await;
                 assert_eq!(
                     client.read_to_the_end_of(id).await,
                     posted(count, dropped),
-                    "{dropped:?}, run {run}"
+                    "{pv} {dropped:?}, run {run}"
                 );
             }
         }
@@ -368,7 +441,7 @@ fn a_long_queue_goes_out_beside_a_monitor_that_is_never_idle() {
         let neighbour = source.monitor("NEIGHBOUR");
         let flood = tokio::spawn(async move {
             while !neighbour.outbox.is_closed() {
-                neighbour.outbox.post(array(9, 32 * 1024).into(), false);
+                neighbour.outbox.post(array(9, 32 * 1024));
                 tokio::task::yield_now().await;
             }
         });

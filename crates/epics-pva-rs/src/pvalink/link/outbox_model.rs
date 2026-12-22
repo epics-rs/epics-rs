@@ -38,7 +38,8 @@ impl Rng {
 enum Outcome {
     Ok,
     Refused(String),
-    Failed,
+    /// Its own value, this one, did not convert.
+    Unconverted(String),
     Disconnected,
 }
 
@@ -93,10 +94,10 @@ type View = (
 /// The rules: a link writes one field, or forwards, all its life; its
 /// newest write is staged, queued or sent; a put takes every staged write, a
 /// newer one taking over its link's older one's waiters; a build is for the
-/// queued writes and a retry write sent on an ended circuit, one going or
+/// queued writes and a retry write sent on an ended binding, one going or
 /// waiting together with each to a leaf its own DATA sends, a forward's
 /// every one, and with those to a leaf of the same DATA out. In their way is
-/// each DATA out on a live circuit, if one of them goes to a leaf that DATA
+/// each DATA out on a live binding, if one of them goes to a leaf that DATA
 /// has: they take over one that asked `block` or each of whose writes shares
 /// a leaf with one of them, its writes and their writers' waits with it, and
 /// wait for another's reply. Once a DATA is out, those left waiting have a
@@ -110,11 +111,11 @@ type View = (
 /// value does not convert leaves with its error, and a build none is left
 /// for sends nothing, takes nothing over and ends its put; a reply answers
 /// its own DATA's writes; a disconnect drops a non-retry write, a detach its
-/// link's; a DATA's lost circuit leaves its retry writes a put, whatever the
+/// link's; a DATA's lost binding leaves its retry writes a put, whatever the
 /// monitor saw; a put refused before its DATA ends the waits of the writes
 /// it would send, those of a DATA it was to take over staying in that one:
 /// the others go with the next put and ask for none, but a retry one after a
-/// lost circuit, which the reply of the DATA it was in still answers, and
+/// lost binding, which the reply of the DATA it was in still answers, and
 /// those it held go once what they wait for left; a put
 /// left owing nothing, not by its own result, hands the staged
 /// writes to the next put.
@@ -132,14 +133,28 @@ struct Model {
     last: BTreeMap<usize, u64>,
 }
 
+/// The value of each field a DATA assigns.
+type Assigned = BTreeMap<String, String>;
+
+#[derive(Debug)]
 enum MBuild {
+    /// Its put is no longer the channel's, or has no write to send.
     Ended,
+    /// Its INIT asked something else.
+    Asked,
     Sent {
         at: u64,
-        assignments: Vec<(String, String)>,
+        assigned: Assigned,
     },
-    Unsent,
+    /// No write converted.
+    Unconverted,
 }
+
+const VALUES: [&str; 5] = ["1", "2", "3", "4", "5"];
+/// Values no field takes.
+const BAD: [&str; 3] = ["bad1", "bad2", "bad3"];
+/// An empty array, which assigns a scalar field nothing.
+const EMPTY: &str = "empty";
 
 impl Model {
     fn end(waiters: &mut [Option<Outcome>], w: &mut MWrite, outcome: &Outcome) {
@@ -384,9 +399,11 @@ impl Model {
         Some((proc, block))
     }
 
-    fn build(&mut self, op: usize, circuit: usize) -> MBuild {
-        if self.request(op).is_none() {
-            return MBuild::Ended;
+    fn build(&mut self, op: usize, asked: (ProcMode, bool), circuit: usize) -> MBuild {
+        match self.request(op) {
+            None => return MBuild::Ended,
+            Some(request) if request != asked => return MBuild::Asked,
+            Some(_) => {}
         }
         laid.sort_by_key(|(_, w)| w.order);
         let (mut over_present, mut has) = (Values::new(), Leaves::new());
@@ -398,18 +415,26 @@ impl Model {
                 .filter(|v| *v != EMPTY && w.field != "nope")
             else {
                 continue;
+            };
+            if value.starts_with(BAD) {
+                if own(*link) {
+                    failed.push((*link, w.clone()));
+                }
+                continue;
             }
-            assignments.push(("value".into(), value.into()));
+            if BAD.contains(&value) {
+                let (mut w, _) = self.links.get_mut(link).unwrap().taken.take().unwrap();
+                let why = Outcome::Unconverted(value.into());
+                Self::end(&mut self.waiters, &mut w, &why);
+            } else {
+                assigned.insert(field.into(), value.into());
+            }
         }
-        assignments.reverse();
-        if assignments.iter().any(|(_, v)| v == "bad") {
-            for (link, _) in &going {
-                let l = self.links.get_mut(link).unwrap();
-                let (mut w, _) = l.taken.take().unwrap();
-                Self::end(&mut self.waiters, &mut w, &Outcome::Failed);
-            }
-            self.tidy();
-            return MBuild::Unsent;
+        self.tidy();
+        let going = self.going();
+        if going.is_empty() {
+            self.holder = None;
+            return MBuild::Unconverted;
         }
         self.built += 1;
         let at = self.built;
@@ -459,7 +484,7 @@ impl Model {
             }
             Self::end(&mut self.waiters, w, why);
         }
-        MBuild::Sent { at, assignments }
+        MBuild::Sent { at, assigned }
     }
 
     fn land(&mut self, op: usize, outcome: Outcome, data: Option<u64>) -> Option<usize> {
@@ -597,24 +622,30 @@ impl Model {
     }
 }
 
-/// An op to an NTScalar double on `life`'s binding; a DATA carrying
-/// `"bad"` fails as a value the target cannot take.
+/// An op on `life`'s binding to a target of a scalar `value` and a
+/// structure `alarm`, whose fields take any string but [`BAD`]; one into
+/// `alarm` replaces what `alarm.severity` was assigned before.
 pub(super) struct FakeOp {
     intro: Arc<FieldDesc>,
     life: OpLife,
-    sent: Option<Vec<(String, String)>>,
+    assigned: Assigned,
 }
 
 impl FakeOp {
     pub(super) fn on(life: OpLife) -> Self {
+        let field = |name: &str| (name.into(), FieldDesc::Scalar(ScalarType::Double));
+        let alarm = FieldDesc::Structure {
+            struct_id: "alarm_t".into(),
+            fields: vec![field("severity")].into(),
+        };
         let intro = Arc::new(FieldDesc::Structure {
             struct_id: "epics:nt/NTScalar:1.0".into(),
-            fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            fields: vec![field("value"), ("alarm".into(), alarm)].into(),
         });
         Self {
             intro,
             life,
-            sent: None,
+            assigned: Assigned::new(),
         }
     }
 }
@@ -630,19 +661,21 @@ impl PutWire for &mut FakeOp {
         self.life.clone()
     }
 
-    fn send(self, assignments: &[(String, PutLeaf)]) -> PvaResult<()> {
-        let shown: Vec<(String, String)> = assignments
-            .iter()
-            .map(|(path, leaf)| match leaf {
-                PutLeaf::Str(s) => (path.clone(), s.clone()),
-                _ => unreachable!("the model writes strings"),
-            })
-            .collect();
-        let bad = shown.iter().any(|(_, v)| v == "bad");
-        self.sent = Some(shown);
-        if bad {
-            return Err(PvaError::Protocol("bad".into()));
+    fn assign(&mut self, path: &str, leaf: &PutLeaf) -> PvaResult<bool> {
+        match leaf {
+            PutLeaf::Str(s) if BAD.contains(&s.as_str()) => Err(PvaError::InvalidValue(s.clone())),
+            PutLeaf::Str(s) => {
+                let members = format!("{path}.");
+                self.assigned.retain(|p, _| !p.starts_with(&members));
+                self.assigned.insert(path.into(), s.clone());
+                Ok(true)
+            }
+            PutLeaf::Typed(PvField::ScalarArray(items)) if items.is_empty() => Ok(false),
+            _ => unreachable!("the model writes strings and empty arrays"),
         }
+    }
+
+    fn send(self) -> PvaResult<()> {
         Ok(())
     }
 }
@@ -691,7 +724,7 @@ fn outcome_of(r: &PvaResult<()>) -> Outcome {
         Ok(()) => Outcome::Ok,
         Err(PvaError::RemoteError(s)) => Outcome::Refused(s.message().unwrap_or("").to_string()),
         Err(PvaError::Disconnected) => Outcome::Disconnected,
-        Err(PvaError::Protocol(_)) => Outcome::Failed,
+        Err(PvaError::InvalidValue(s)) => Outcome::Unconverted(s.clone()),
         Err(e) => panic!("no model outcome for {e:?}"),
     }
 }
@@ -901,7 +934,7 @@ impl Driver {
             let value = match &w.put.value {
                 QueuedPut::Str(s) => Some(s.clone()),
                 QueuedPut::Forward => None,
-                QueuedPut::Field(_) => unreachable!(),
+                QueuedPut::Field(_) => Some(EMPTY.into()),
             };
             (w.order, w.field.clone(), value)
         };
@@ -1060,11 +1093,16 @@ impl Driver {
         let (field, value, proc, block, defer) = if forward {
             ("", None, ProcMode::Pp, false, false)
         } else {
-            let field = if rng.one_in(10) { "nope" } else { "" };
-            let value = if rng.one_in(10) {
-                "bad"
-            } else {
-                ["1", "2", "3", "4", "5"][rng.below(5)]
+            let field = match rng.below(10) {
+                0 => "nope",
+                1 | 2 => "alarm",
+                3 | 4 => "alarm.severity",
+                _ => "",
+            };
+            let value = match rng.below(10) {
+                0 => EMPTY,
+                1 | 2 => BAD[rng.below(BAD.len())],
+                _ => VALUES[rng.below(VALUES.len())],
             };
             let proc = [ProcMode::Default, ProcMode::Npp, ProcMode::Pp][rng.below(3)];
             (field, Some(value), proc, rng.below(5) < 2, rng.one_in(4))
@@ -1150,56 +1188,37 @@ impl Driver {
         self.trace
             .push(format!("op {op_id}: INIT on circuit {circuit}"));
         let mut fake = FakeOp::on(self.circuits[circuit].life.clone());
-        let built = self.channel.outbox.lock().build(&op, asked, &mut fake);
-        match built {
-            Build::Asked => {
-                let model = self.model.request(op_id);
-                self.check(model.is_some_and(|m| m != asked), || {
-                    format!("op {op_id}: real re-asks {asked:?}, model {model:?}")
-                });
-                self.tasks[i].phase = Phase::Fresh;
+        let built = self
+            .channel
+            .outbox
+            .lock()
+            .build(&op, asked, &mut fake, "PV");
+        let model = self.model.build(op_id, asked, circuit);
+        self.trace.push(format!("  {model:?}"));
+        match (built, model) {
+            (Build::Asked, MBuild::Asked) => self.tasks[i].phase = Phase::Fresh,
+            (Build::Ended, MBuild::Ended | MBuild::Unconverted) => {
+                self.tasks[i].phase = Phase::Parked(state)
             }
-            Build::Ended => {
-                let model = self.model.request(op_id);
-                self.check(model.is_none(), || {
-                    format!("op {op_id}: real build ended, model {model:?}")
+            (Build::Sent((), data), MBuild::Sent { at, assigned }) => {
+                self.check(data.at == at && fake.assigned == assigned, || {
+                    format!("op {op_id}: real DATA {} {:?}", data.at, fake.assigned)
                 });
-                self.tasks[i].phase = Phase::Parked(state);
-            }
-            Build::Sent((), data) => {
-                let model = self.model.request(op_id);
-                self.check(model == Some(asked), || {
-                    format!("op {op_id}: real sent for {asked:?}, model {model:?}")
-                });
-                let MBuild::Sent { at, assignments } = self.model.build(op_id, circuit) else {
-                    self.fail(&format!("op {op_id}: real sent, model did not"));
-                };
-                let sent = fake.sent.clone();
-                self.check(data.at == at && sent.as_ref() == Some(&assignments), || {
-                    format!(
-                        "op {op_id}: real DATA {} {sent:?}, model {at} {assignments:?}",
-                        data.at
-                    )
-                });
-                self.trace.push(format!("  DATA {at} {assignments:?}"));
                 self.tasks[i].phase = Phase::Sent {
                     data,
                     circuit,
                     queued: false,
                 };
             }
-            Build::Unsent(e) => {
-                let unsent = matches!(self.model.build(op_id, circuit), MBuild::Unsent);
-                self.check(unsent, || {
-                    format!("op {op_id}: real unsent ({e:?}), model not")
-                });
-                self.trace.push("  unsent".into());
-                let task = self.tasks.remove(i);
-                let next = self.channel.land(&op, Landing::Unsent(e), "PV");
-                let model = self.model.land(op_id, Outcome::Failed, None);
-                drop(task);
-                self.spawned(next, model, "unsent");
-            }
+            (built, _) => self.fail(&format!(
+                "op {op_id}: real build {}",
+                match built {
+                    Build::Asked => "asks again".into(),
+                    Build::Ended => "ended its put".into(),
+                    Build::Sent((), data) => format!("sent DATA {}", data.at),
+                    Build::Unsent(e) => format!("sent nothing: {e}"),
+                }
+            )),
         }
         true
     }

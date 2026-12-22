@@ -448,7 +448,9 @@ trait PutWire {
     type Sent;
     fn intro(&self) -> &Arc<FieldDesc>;
     fn life(&self) -> OpLife;
-    fn send(self, assignments: &[(String, PutLeaf)]) -> PvaResult<Self::Sent>;
+    /// [`PutOp::assign`].
+    fn assign(&mut self, path: &str, leaf: &PutLeaf) -> PvaResult<bool>;
+    fn send(self) -> PvaResult<Self::Sent>;
 }
 
 impl PutWire for PutOp {
@@ -462,8 +464,12 @@ impl PutWire for PutOp {
         PutOp::life(self)
     }
 
-    fn send(self, assignments: &[(String, PutLeaf)]) -> PvaResult<PutSent> {
-        self.send_onto_present_now(assignments)
+    fn assign(&mut self, path: &str, leaf: &PutLeaf) -> PvaResult<bool> {
+        PutOp::assign(self, path, leaf)
+    }
+
+    fn send(self) -> PvaResult<PutSent> {
+        self.send_present_now()
     }
 }
 
@@ -498,8 +504,9 @@ struct Write {
     /// instead (`pvxs/ioc/pvalink_channel.cpp:133`).
     order: u64,
     /// The `block` writers waiting for it, its link's older writes' among
-    /// them: the reply answering it ends their waits, and so does a put
-    /// failing before it sends it. Dropping it ends them disconnected.
+    /// them: the reply answering it ends their waits, and so do a put
+    /// failing before it sends it and a value of it that the target cannot
+    /// take. Dropping it ends them disconnected.
     waiters: Vec<oneshot::Sender<PvaResult<()>>>,
 }
 
@@ -657,46 +664,45 @@ impl Outbox {
     /// marked goes back with them and a group target's other members are
     /// rewritten too. The DATA is queued under this lock, so the channel's
     /// DATAs reach the wire in build order.
+    ///
+    /// Each write is converted alone, and one whose own value the target
+    /// cannot take leaves with its own error, the rest going out without
+    /// it; a build that leaves none to send ends the put. pvxs's builder
+    /// throwing for one link has used up every link's `put_queue`.
     fn build<P: PutWire>(
         &mut self,
         op: &Arc<ChannelPut>,
         asked: (ProcMode, bool),
-        put: P,
+        mut put: P,
+        pv_name: &str,
     ) -> Build<P::Sent> {
         match self.request(op) {
             None => return Build::Ended,
             Some(request) if request != asked => return Build::Asked,
             Some(_) => {}
         }
-        let mut going: Vec<(LinkSerial, &Write)> = self.going().collect();
-        going.sort_unstable_by_key(|(_, w)| w.order);
-        let intro = put.intro().clone();
-        // A path two links wrote takes the later write's value alone: the
-        // earlier is never converted, so it cannot fail the DATA.
-        let mut paths = std::collections::HashSet::new();
-        let mut assignments: Vec<(String, PutLeaf)> = going
-            .iter()
-            .rev()
-            .filter(|(_, w)| !matches!(w.put.value, QueuedPut::Forward))
-            .filter_map(|(_, w)| {
-                let path = effective_typed_put_path(&intro, &w.field);
-                // A link whose field the target lacks is left out,
-                // unreported, and its siblings' writes still go, as
-                // `linkBuildPut` skips it (`pvxs/ioc/pvalink_channel.cpp:145`).
-                intro.bit_for_path(&path)?;
-                if !paths.insert(path.clone()) {
-                    return None;
-                }
-                Some((path, w.put.value.leaf()?))
-            })
-            .collect();
-        assignments.reverse();
-        let links: Vec<LinkSerial> = going.into_iter().map(|(link, _)| link).collect();
+        // Read once: a binding that ends meanwhile adds writes this DATA
+        // has not.
+        let going: Vec<(LinkSerial, &Write)> = self.going().collect();
+        let unconverted = assign_going(&going, &mut put);
+        let mut links: Vec<LinkSerial> = going.into_iter().map(|(link, _)| link).collect();
+        for (link, why) in unconverted {
+            put_error(pv_name, &why);
+            links.retain(|l| *l != link);
+            if let Some((mut write, _)) = self.writes.get_mut(&link).and_then(|w| w.taken.take()) {
+                write.end(&Err(why));
+            }
+        }
+        self.writes.retain(|_, w| !w.is_empty());
+        if links.is_empty() {
+            self.end_put();
+            return Build::Ended;
+        }
         let data = Data {
             on: put.life(),
             at: self.built + 1,
         };
-        match put.send(&assignments) {
+        match put.send() {
             Ok(sent) => {
                 self.built = data.at;
                 for link in links {
@@ -716,21 +722,7 @@ impl Outbox {
                 self.latest.push(data.clone());
                 Build::Sent(sent, data)
             }
-            Err(PvaError::Disconnected) => Build::Unsent(PvaError::Disconnected),
-            // A value the target cannot take ends the writes with it, as
-            // `linkBuildPut` throwing has used up their `put_queue`s.
-            Err(e) => {
-                let failed = Err(retell(&e));
-                for link in links {
-                    if let Some((mut write, _)) =
-                        self.writes.get_mut(&link).and_then(|w| w.taken.take())
-                    {
-                        write.end(&failed);
-                    }
-                }
-                self.writes.retain(|_, w| !w.is_empty());
-                Build::Unsent(e)
-            }
+            Err(e) => Build::Unsent(e),
         }
     }
 
@@ -817,6 +809,45 @@ impl Outbox {
     }
 }
 
+/// Assign the `going` writes to `put`: the links whose own value did not
+/// convert, and why. Of the writes to one field, the latest that assigns
+/// anything is its value, and an earlier one is not converted. Fields go in
+/// bit order, a structure before its members.
+fn assign_going(
+    going: &[(LinkSerial, &Write)],
+    put: &mut impl PutWire,
+) -> Vec<(LinkSerial, PvaError)> {
+    let intro = put.intro().clone();
+    let mut writes: Vec<_> = going
+        .iter()
+        .filter_map(|&(link, w)| {
+            let path = effective_typed_put_path(&intro, &w.field);
+            // A link whose field the target lacks is left out, unreported,
+            // as `linkBuildPut` skips it
+            // (`pvxs/ioc/pvalink_channel.cpp:145`).
+            let bit = intro.bit_for_path(&path)?;
+            Some((bit, std::cmp::Reverse(w.order), link, path, w))
+        })
+        .collect();
+    writes.sort_unstable_by_key(|&(bit, order, ..)| (bit, order));
+    let mut unconverted = Vec::new();
+    let mut taken = None;
+    for (bit, _, link, path, w) in writes {
+        if taken == Some(bit) {
+            continue;
+        }
+        let Some(leaf) = w.put.value.leaf() else {
+            continue;
+        };
+        match put.assign(&path, &leaf) {
+            Ok(true) => taken = Some(bit),
+            Ok(false) => {}
+            Err(e) => unconverted.push((link, e)),
+        }
+    }
+    unconverted
+}
+
 struct Slot {
     op: Arc<ChannelPut>,
 }
@@ -828,9 +859,10 @@ enum Build<S> {
     /// A disconnect or a leaving link changed what its put asks since its
     /// INIT.
     Asked,
-    /// Its put ended, or has no write to send, before the build.
+    /// Its put has ended, or has no write to send: the build itself ends one
+    /// none of whose writes converted.
     Ended,
-    /// No DATA went out.
+    /// No DATA went out, for no write's own fault: they stay.
     Unsent(PvaError),
 }
 
@@ -1014,7 +1046,7 @@ async fn put_once<C: PutClient>(
             .channel
             .outbox
             .lock()
-            .build(&sending.op, (proc, block), put);
+            .build(&sending.op, (proc, block), put, pv_name);
         match built {
             Build::Sent(sent, data) => return Attempt::Sent(sent, data),
             Build::Asked => {}
@@ -3640,6 +3672,8 @@ mod tests {
         /// Set: a held PUT DATA reply is a DESTROY_CHANNEL instead, the
         /// circuit kept.
         destroy_for_held_data: bool,
+        /// The PV has a second double, `other`.
+        has_other: bool,
         /// The CID of the last CREATE_CHANNEL.
         cid: u32,
         /// DESTROY_CHANNELs the client sent.
@@ -3834,10 +3868,14 @@ mod tests {
                             continue;
                         }
                         Status::ok().write_into(ORDER, &mut p);
+                        let mut fields =
+                            vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))];
+                        if obs.lock().unwrap().has_other {
+                            fields.push(("other".into(), FieldDesc::Scalar(ScalarType::Double)));
+                        }
                         let intro = FieldDesc::Structure {
                             struct_id: "epics:nt/NTScalar:1.0".into(),
-                            fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))]
-                                .into(),
+                            fields: fields.into(),
                         };
                         crate::pvdata::encode::encode_type_desc(&intro, ORDER, &mut p);
                     } else {
@@ -4572,8 +4610,8 @@ mod tests {
         );
     }
 
-    /// A put whose build failed prints its failure though the reply to the
-    /// put it replaced, landing first, ended it.
+    /// A put whose INIT was refused prints its failure though the reply to
+    /// the put it replaced, landing first, ended it.
     #[test]
     fn a_put_another_landing_ended_prints_its_own_failure() {
         let channel = Arc::new(Connection::default());
@@ -4592,38 +4630,32 @@ mod tests {
                 .and_then(|w| w.sending)
                 .expect("the write starts a put")
         };
-        let build = |sending: &Sending| {
-            let mut out = channel.outbox.lock();
-            let asked = out
-                .request(&sending.op)
-                .expect("the put has a write to send");
-            out.build(
-                &sending.op,
-                asked,
-                &mut outbox_model::FakeOp::on(life.clone()),
-            )
-        };
         let first = write(own(), "1");
-        let Build::Sent((), data) = build(&first) else {
+        let built = {
+            let mut out = channel.outbox.lock();
+            let asked = (out.request(&first.op)).expect("the put has a write to send");
+            let mut op = outbox_model::FakeOp::on(life);
+            out.build(&first.op, asked, &mut op, "LAND:OTHER")
+        };
+        let Build::Sent((), data) = built else {
             panic!("the first put sends its DATA");
         };
-        let second = write(new_link().serial(), "bad");
-        let Build::Unsent(e) = build(&second) else {
-            panic!("the second put's DATA cannot be built");
-        };
-        let line = format!("LAND:OTHER PVA link put ERROR: {}\n", put_what(&e));
+        let gone = new_link().serial();
+        let second = write(gone, "2");
+        assert!(channel.detach(gone).is_none());
+        let refused = PvaError::RemoteError(crate::proto::Status::error("INIT refused"));
         let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
         let answered = Landing::Answered(data, Ok(()));
         assert!(channel.land(&first.op, answered, "LAND:OTHER").is_none());
         assert!(!channel.outbox.lock().holds(&second.op));
         assert!(
             channel
-                .land(&second.op, Landing::Unsent(e), "LAND:OTHER")
+                .land(&second.op, Landing::Unsent(refused), "LAND:OTHER")
                 .is_none()
         );
         let mut lines = errlog.finish();
         lines.retain(|m| m.contains("LAND:OTHER"));
-        assert_eq!(lines, [line]);
+        assert_eq!(lines, ["LAND:OTHER PVA link put ERROR: INIT refused\n"]);
     }
 
     /// A reply read after its circuit was lost completes the `retry` write in
@@ -4779,6 +4811,17 @@ mod tests {
         obs: ConnSwitchObs,
         retry: bool,
     ) -> (PvaLink, Arc<std::sync::Mutex<ConnSwitchObs>>) {
+        link_to_script_pv("OUT:TGT", obs, retry).await
+    }
+
+    /// [`link_to_script`] under a PV name of the test's own, for its
+    /// [`put_errors`]: the errlog is the whole process's.
+    #[cfg(tokio_backend)]
+    async fn link_to_script_pv(
+        pv: &str,
+        obs: ConnSwitchObs,
+        retry: bool,
+    ) -> (PvaLink, Arc<std::sync::Mutex<ConnSwitchObs>>) {
         let obs = Arc::new(std::sync::Mutex::new(obs));
         let addr = spawn_conn_switch_server(obs.clone(), false).await;
         let client = PvaClient::builder()
@@ -4787,7 +4830,7 @@ mod tests {
             .build();
         let config = PvaLinkConfig {
             retry,
-            ..PvaLinkConfig::defaults_for("OUT:TGT", LinkDirection::Out)
+            ..PvaLinkConfig::defaults_for(pv, LinkDirection::Out)
         };
         (down_link(config, client), obs)
     }
@@ -5987,11 +6030,11 @@ mod tests {
     }
 
     #[cfg(tokio_backend)]
-    /// Two links' writes to one field send the newer value alone, so an
-    /// older one the target cannot take does not fail the DATA.
+    /// Two links' writes to one field send the newer value alone: an older
+    /// one the target cannot take is not converted and prints nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_newer_write_to_a_field_goes_out_though_an_older_one_cannot() {
-        let (link, obs) = link_to_script(ConnSwitchObs::default(), true).await;
+        let (link, obs) = link_to_script_pv("BAD:OLDER", ConnSwitchObs::default(), true).await;
         let deferred = PvaLinkConfig {
             defer: true,
             ..link.config().clone()
@@ -6002,10 +6045,169 @@ mod tests {
         let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
         link.write(own(), "8").await.unwrap();
         link.put_landed().await;
-        let mut lines = errlog.finish();
-        lines.retain(|m| m.contains("OUT:TGT"));
+        let lines = put_errors(&link, errlog);
         assert!(lines.is_empty(), "{lines:?}");
         assert_eq!(data_value(&obs.lock().unwrap()), 8.0);
+    }
+
+    /// `link`'s config with its writes left for a sibling's put to send.
+    #[cfg(tokio_backend)]
+    fn deferred(link: &PvaLink) -> PvaLinkConfig {
+        PvaLinkConfig {
+            defer: true,
+            ..link.config().clone()
+        }
+    }
+
+    /// The error lines `link`'s puts printed.
+    #[cfg(tokio_backend)]
+    fn put_errors(
+        link: &PvaLink,
+        errlog: epics_base_rs::runtime::log::ErrlogCapture,
+    ) -> Vec<String> {
+        let mut lines = errlog.finish();
+        lines.retain(|m| m.contains(&link.config().pv_name));
+        lines
+    }
+
+    #[cfg(tokio_backend)]
+    /// One link's value the target cannot take ends that link's write, with
+    /// its own line and why to its waiter; the other link's goes out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_value_the_target_cannot_take_leaves_its_siblings_their_data() {
+        let (link, obs) = link_to_script_pv(
+            "BAD:OTHER",
+            ConnSwitchObs {
+                has_other: true,
+                ..ConnSwitchObs::default()
+            },
+            false,
+        )
+        .await;
+        link.channel.up();
+        link.put_out_str(new_link(), &deferred(&link), "3", false)
+            .await
+            .unwrap();
+        let other = PvaLinkConfig {
+            field: "other".into(),
+            ..link.config().clone()
+        };
+        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+        let waited = tokio::time::timeout(
+            fact_budget::FACT_BUDGET,
+            link.put_out_str(own_link(), &other, "abc", true),
+        )
+        .await
+        .expect("the wait ended");
+        link.put_landed().await;
+        let lines = put_errors(&link, errlog);
+        let Err(PvaLinkError::Pva(why)) = &waited else {
+            panic!("{waited:?}");
+        };
+        assert_eq!(
+            lines,
+            [format!("BAD:OTHER PVA link put ERROR: {}\n", put_what(why))]
+        );
+        let seen = obs.lock().unwrap();
+        assert_eq!(seen.put_datas, 1);
+        assert_eq!(data_value(&seen), 3.0);
+        assert!(queued(&link).is_empty());
+    }
+
+    #[cfg(tokio_backend)]
+    /// Two links' writes to one field, the newer of which the target cannot
+    /// take: the older one is the field's value.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_older_write_to_a_field_goes_out_when_the_newer_one_cannot() {
+        let (link, obs) = link_to_script_pv("BAD:NEWER", ConnSwitchObs::default(), true).await;
+        link.put_out_str(new_link(), &deferred(&link), "3", false)
+            .await
+            .unwrap();
+        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+        link.write(own(), "abc").await.unwrap();
+        link.put_landed().await;
+        let lines = put_errors(&link, errlog);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let seen = obs.lock().unwrap();
+        assert_eq!(seen.put_datas, 1);
+        assert_eq!(data_value(&seen), 3.0);
+    }
+
+    #[cfg(tokio_backend)]
+    /// An empty array into a scalar field assigns nothing, as `linkBuildPut`
+    /// skips it, so an older write to the field is still its value.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_older_write_to_a_field_goes_out_under_an_empty_array() {
+        let (link, obs) = link_to_script_pv("BAD:EMPTY", ConnSwitchObs::default(), true).await;
+        link.put_out_str(new_link(), &deferred(&link), "3", false)
+            .await
+            .unwrap();
+        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+        let empty = PvField::ScalarArray(Vec::new());
+        link.put_out_field(own_link(), link.config(), &empty, false)
+            .await
+            .unwrap();
+        link.put_landed().await;
+        let lines = put_errors(&link, errlog);
+        assert!(lines.is_empty(), "{lines:?}");
+        assert_eq!(data_value(&obs.lock().unwrap()), 3.0);
+    }
+
+    #[cfg(tokio_backend)]
+    /// A put none of whose values the target can take sends no DATA and
+    /// ends, each write with its own error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_put_none_of_whose_values_convert_sends_no_data() {
+        let (link, obs) = link_to_script_pv("BAD:BOTH", ConnSwitchObs::default(), false).await;
+        link.channel.up();
+        link.put_out_str(new_link(), &deferred(&link), "abc", false)
+            .await
+            .unwrap();
+        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+        let waited = tokio::time::timeout(
+            fact_budget::FACT_BUDGET,
+            link.put_out_str(own_link(), link.config(), "xyz", true),
+        )
+        .await
+        .expect("the wait ended");
+        link.put_landed().await;
+        let lines = put_errors(&link, errlog);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("abc")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("xyz")), "{lines:?}");
+        assert!(
+            matches!(&waited, Err(PvaLinkError::Pva(e)) if put_what(e).contains("xyz")),
+            "{waited:?}"
+        );
+        assert!(queued(&link).is_empty());
+        assert_eq!(obs.lock().unwrap().put_datas, 0);
+    }
+
+    #[cfg(tokio_backend)]
+    /// A `retry` link's write kept across a disconnect outlives a sibling's
+    /// value the target cannot take, and goes out on the next circuit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_kept_retry_write_outlives_a_siblings_value_that_cannot_convert() {
+        let accept = Arc::new(tokio::sync::Notify::new());
+        let (link, obs) = link_to_script(
+            ConnSwitchObs {
+                accept: Some(accept.clone()),
+                ..ConnSwitchObs::default()
+            },
+            true,
+        )
+        .await;
+        link.channel.up();
+        link.write(own(), "3").await.unwrap();
+        link.disconnect_for_test();
+        link.write(new_link().serial(), "abc").await.unwrap();
+        assert_eq!(queued(&link).len(), 2);
+        accept.notify_one();
+        link.put_landed().await;
+        let seen = obs.lock().unwrap();
+        assert_eq!(seen.put_datas, 1);
+        assert_eq!(data_value(&seen), 3.0);
+        assert!(queued(&link).is_empty());
     }
 
     #[cfg(tokio_backend)]

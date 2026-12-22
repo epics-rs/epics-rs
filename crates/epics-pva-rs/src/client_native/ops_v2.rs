@@ -2141,22 +2141,36 @@ impl PutOp {
     /// the prototype (`clientget.cpp:286-291`), so its marks ride the PUT.
     /// With no readback it sends what [`Self::commit_fields_typed`] sends.
     pub async fn commit_fields_onto_present(
-        self,
-        assignments: &[(String, PutLeaf)],
-    ) -> PvaResult<()> {
-        self.send_onto_present_now(assignments)?.wait().await
-    }
-
-    /// The send half of [`Self::commit_fields_onto_present`], the DATA
-    /// queued when it returns.
-    pub(crate) fn send_onto_present_now(
         mut self,
         assignments: &[(String, PutLeaf)],
-    ) -> PvaResult<PutSent> {
+    ) -> PvaResult<()> {
         let (value, changed) = match self.present.take() {
             Some((base, marked)) => assign_fields(&self.intro, base, marked, assignments)?,
             None => build_field_delta(&self.intro, assignments)?,
         };
+        self.send_now(&value, &changed)?.wait().await
+    }
+
+    /// Assign `leaf` to the field at `path` of the readback, or of an empty
+    /// delta with no readback, for [`Self::send_present_now`]: whether it
+    /// assigned anything, which an empty array into a scalar field does
+    /// not. An `Err` leaves the op as it was, to take the next.
+    pub(crate) fn assign(&mut self, path: &str, leaf: &PutLeaf) -> PvaResult<bool> {
+        let bit = (self.intro.bit_for_path(path)).ok_or_else(|| absent_path(path))?;
+        let (value, changed) =
+            (self.present).get_or_insert_with(|| (delta_root(&self.intro), BitSet::new()));
+        // A structure marks its leaves up to the one that fails.
+        let mut marks = BitSet::new();
+        let assigned = assign_field(&self.intro, value, &mut marks, path, bit, leaf)?;
+        changed.union_with(&marks);
+        Ok(assigned)
+    }
+
+    /// Send the readback as [`Self::assign`] left it, the DATA queued when
+    /// it returns.
+    pub(crate) fn send_present_now(mut self) -> PvaResult<PutSent> {
+        let (value, changed) =
+            (self.present.take()).unwrap_or_else(|| (delta_root(&self.intro), BitSet::new()));
         self.send_now(&value, &changed)
     }
 }
@@ -5312,9 +5326,6 @@ fn assign_fields(
     mut changed: BitSet,
     assignments: &[(String, PutLeaf)],
 ) -> PvaResult<(PvField, BitSet)> {
-    let missing = |path: &str| {
-        PvaError::InvalidValue(format!("field path '{path}' not present in introspection"))
-    };
     // (bit, call index): a field's bit precedes its members', the one
     // order key order decides, and the index keeps call order within a bit.
     let mut stack = [(0, 0); 4];
@@ -5327,22 +5338,44 @@ fn assign_fields(
         }
     };
     for (slot, (i, (path, _))) in order.iter_mut().zip(assignments.iter().enumerate()) {
-        *slot = (intro.bit_for_path(path).ok_or_else(|| missing(path))?, i);
+        *slot = (
+            intro.bit_for_path(path).ok_or_else(|| absent_path(path))?,
+            i,
+        );
     }
     if order.len() > 1 {
         order.sort_unstable();
     }
     for &(bit, i) in &*order {
         let (path, leaf) = &assignments[i];
-        let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
-        let desc = field_desc_at_path(intro, &parts).ok_or_else(|| missing(path))?;
-        let cur = field_at_path(&value, &parts);
-        let Some(pv) = leaf_into_field(desc, cur, leaf, bit, &mut changed)? else {
-            continue;
-        };
-        assign_at_path(&mut value, intro, &parts, pv);
+        assign_field(intro, &mut value, &mut changed, path, bit, leaf)?;
     }
     Ok((value, changed))
+}
+
+/// Assign `leaf` to the field at `path`, whose bit is `bit`, marking in
+/// `changed` each leaf it writes: whether it wrote any. An `Err` leaves
+/// `value` as it was.
+fn assign_field(
+    intro: &FieldDesc,
+    value: &mut PvField,
+    changed: &mut BitSet,
+    path: &str,
+    bit: usize,
+    leaf: &PutLeaf,
+) -> PvaResult<bool> {
+    let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
+    let desc = field_desc_at_path(intro, &parts).ok_or_else(|| absent_path(path))?;
+    let cur = field_at_path(value, &parts);
+    let Some(pv) = leaf_into_field(desc, cur, leaf, bit, changed)? else {
+        return Ok(false);
+    };
+    assign_at_path(value, intro, &parts, pv);
+    Ok(true)
+}
+
+fn absent_path(path: &str) -> PvaError {
+    PvaError::InvalidValue(format!("field path '{path}' not present in introspection"))
 }
 
 /// What `leaf` assigns into a field of shape `desc` at `bit`, holding

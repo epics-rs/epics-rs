@@ -3229,7 +3229,15 @@ mod tests {
         let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let client = quiet_client(&sink);
         let held = client.channel("HELD:CHANNEL:PV").await.unwrap();
-        assert!(threads() > 0, "the client started no thread");
+        // A thread enters the report itself, once it runs.
+        let start = std::time::Instant::now();
+        while threads() == 0 {
+            assert!(
+                start.elapsed() < fact_budget::FACT_BUDGET,
+                "the client started no thread"
+            );
+            epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(10)).await;
+        }
         client.close();
         drop(client);
         let start = std::time::Instant::now();

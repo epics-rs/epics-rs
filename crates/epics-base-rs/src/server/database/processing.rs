@@ -1222,8 +1222,7 @@ impl<'a> HeldInstance<'a> {
         &self,
         post: crate::server::device_support::PropertyPost,
     ) -> CaResult<Vec<String>> {
-        let mut links = crate::server::record::PreparedLinks::for_puts(
-            self.db,
+        let mut links = self.db.posted_links(
             self.rec.unframed(),
             post.writes.iter().map(|(f, v)| (f.as_str(), v)),
         );
@@ -5154,11 +5153,7 @@ impl PvDatabase {
         };
         let rec = rec
             .ok_or_else(|| CaError::ChannelNotFound(String::from_utf8_lossy(name).into_owned()))?;
-        let mut links = crate::server::record::PreparedLinks::for_puts(
-            self,
-            &rec,
-            post.writes.iter().map(|(f, v)| (f.as_str(), v)),
-        );
+        let mut links = self.posted_links(&rec, post.writes.iter().map(|(f, v)| (f.as_str(), v)));
         self.store_property(&mut rec.write(), post, &mut links)
     }
 
@@ -5167,7 +5162,7 @@ impl PvDatabase {
         &self,
         inst: &mut crate::server::record::RecordInstance,
         post: crate::server::device_support::PropertyPost,
-        links: &mut crate::server::record::PreparedLinks,
+        links: &mut super::links::PostedLinks<'_>,
     ) -> CaResult<Vec<String>> {
         let mut written = Vec::with_capacity(post.writes.len());
         for (at, (field, value)) in post.writes.into_iter().enumerate() {
@@ -5214,11 +5209,7 @@ impl PvDatabase {
         };
         let rec = rec
             .ok_or_else(|| CaError::ChannelNotFound(String::from_utf8_lossy(name).into_owned()))?;
-        let mut links = crate::server::record::PreparedLinks::for_puts(
-            self,
-            &rec,
-            fields.iter().map(|p| (p.field(), p.value())),
-        );
+        let mut links = self.posted_links(&rec, fields.iter().map(|p| (p.field(), p.value())));
         let mut inst = rec.write();
         if !current() {
             return Ok(Vec::new());

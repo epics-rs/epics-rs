@@ -3646,8 +3646,9 @@ pub fn resolve_linr_breaktable_names(
 }
 
 /// The link fields whose value must reach [`RecordCommon`] — and therefore
-/// device-support init via `DeviceSupportContext` — for every record type,
-/// even one that stores the field itself.
+/// device-support init via `DeviceSupportContext` — for every record type.
+/// For one that stores the field itself the record instance keeps the two
+/// texts one (`RecordInstance::store_slot`).
 ///
 /// [`RecordCommon`]: crate::server::record::CommonFields
 fn is_common_link_field(upper_name: &str) -> bool {
@@ -4029,23 +4030,10 @@ pub fn apply_fields<T: LoadTarget + ?Sized>(
                 }
                 _ => target.put_loaded_field(&upper_name, parsed)?,
             }
-            // A record type may declare INP/OUT in its own `field_list`,
-            // mirroring its C `.dbd` (`scalerRecord`, `motorRecord`,
-            // `acalcout`, …). The value is then stored by the record — but in
-            // C the link is *also* what device support reads at init:
-            // `devXxx.c::init_record` dereferences `prec->out` / `prec->inp`
-            // directly (e.g. `devScalerAsyn.c::scaler_init_record` parses OUT
-            // to pick its board), and a record owning the field changes
-            // nothing about that. Routing the value to the record ALONE left
-            // `RecordCommon.inp`/`.out` — the single source of truth
-            // `DeviceSupportContext` is built from — empty, so a dynamic
-            // device-support factory saw `ctx.out == ""` and could not
-            // disambiguate. Mirror link fields into the common fields as well
-            // so the link text reaches device-support init for every record
-            // type. This is text only: `RecordInstance::put_common_field`
-            // arms the framework's own link dispatch (`parsed_inp` /
-            // `parsed_out`) only for a record that does NOT declare the field,
-            // so a record driving its own link is not driven twice.
+            // Device support reads the link at init whoever stores it
+            // (`devScalerAsyn.c::scaler_init_record` parses `prec->out`), so
+            // the text also goes to the common fields its context is built
+            // from.
             if is_common_link_field(&upper_name) {
                 common_fields.push((upper_name.clone(), EpicsValue::String(value.clone())));
             }

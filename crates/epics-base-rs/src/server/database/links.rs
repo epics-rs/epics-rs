@@ -642,6 +642,17 @@ fn inherited(
     }
 }
 
+/// The link fields a record's own post stores, held as `dbPutFieldLink` holds
+/// one (`dbAccess.c:1115-1123`): the record's set and every new target's taken
+/// together, the lock sets re-derived under them, and the link changes
+/// finished once they are down. Fields drop in that order; declare it above
+/// the record guard.
+pub(crate) struct PostedLinks<'a> {
+    _relink: Option<super::record_lock::LockSetEdit<'a>>,
+    _gate: Option<super::record_lock::ManyRecordWriteGuard>,
+    links: crate::server::record::PreparedLinks<'a>,
+}
+
 /// The source record's per-cycle state propagated to a DB OUT-link
 /// target, captured once from the source and threaded to every OUT-link
 /// write so all targets in one cycle see the same snapshot:
@@ -3165,9 +3176,9 @@ impl PvDatabase {
         at: usize,
         field: &str,
         value: EpicsValue,
-        links: &mut crate::server::record::PreparedLinks<'_>,
+        posted: &mut PostedLinks<'_>,
     ) -> crate::error::CaResult<()> {
-        let link = links.take(at);
+        let link = posted.links.take(at);
         let mut change = match &link {
             Some(link) => Some(self.begin_link_change(instance, link.field(), &value)?),
             None => None,
@@ -3177,9 +3188,33 @@ impl PvDatabase {
             if matches!(stored, Ok(Some(_))) {
                 change.add(self, instance);
             }
-            links.change(change);
+            posted.links.change(change);
         }
         stored.map(drop)
+    }
+
+    /// The links `puts`, a post of `rec`'s own, will store. A post with none
+    /// takes no set.
+    pub(crate) fn posted_links<'a, 'p>(
+        &'a self,
+        rec: &'a RecordCell,
+        puts: impl IntoIterator<Item = (&'p str, &'p EpicsValue)>,
+    ) -> PostedLinks<'a> {
+        let links = crate::server::record::PreparedLinks::for_puts(self, rec, puts);
+        let mut posted = PostedLinks {
+            _relink: None,
+            _gate: None,
+            links,
+        };
+        if posted.links.iter().next().is_some() {
+            let targets = posted.links.iter().map(|link| link.parsed());
+            let targets = targets.filter_map(|parsed| self.local_link_target(parsed));
+            posted._gate =
+                Some(self.lock_records(targets.chain(std::iter::once(rec.name().clone()))));
+            let fields = posted.links.iter().map(|link| link.field()).collect();
+            posted._relink = self.link_fields_post(rec.name(), fields);
+        }
+        posted
     }
 
     /// C `dbLinkOpen` (`dbLink.c:192-198`) of an init's or a put's `link`.

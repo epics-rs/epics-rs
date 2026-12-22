@@ -92,6 +92,7 @@ mod a_skipped_ioc_init_never_reaches_the_protocol_runner;
 mod a_string_put_to_a_local_enum_link_selects_the_state;
 mod a_subscription_takes_its_name_filters;
 mod a_syntax_error_is_located_by_its_token;
+mod a_type_that_stores_its_link_moves_its_lock_set;
 mod aai_monitor_posts_from_its_own_copies;
 mod aao_constant_dol;
 mod aao_dol_read_failure_aborts;

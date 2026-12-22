@@ -1961,6 +1961,12 @@ impl Registry {
         );
     }
 
+    /// `record`'s link in `field` left its target's `bklnk`.
+    fn link_removed(&mut self, record: &[u8], field: &str) {
+        self.link_added
+            .remove(&(RecordName::from(record), field.to_ascii_uppercase()));
+    }
+
     /// The records `links` reaches in `dbLockSetSplit`'s order: the record's
     /// own links in `link_ind` order, then its `bklnk` in the order the
     /// links were added (`dbLock.c:733-783`). A lock partner, which C does
@@ -2043,8 +2049,7 @@ impl Registry {
         new: Option<&[u8]>,
         adjacency: &Adjacency,
     ) {
-        self.link_added
-            .remove(&(RecordName::from(record), field.to_ascii_uppercase()));
+        self.link_removed(record, field);
         let part = old.and_then(|old| self.split_part(record, old, adjacency));
         if new.is_some() {
             self.link_added(record, field);
@@ -2509,6 +2514,21 @@ impl PvDatabase {
         })
     }
 
+    /// [`Self::link_field_write`]'s obligation for the links `fields`, which
+    /// one post of `record`'s own stores: one relink for them all, since a
+    /// field's old target may leave the set with another field's.
+    pub(crate) fn link_fields_post<'a>(
+        &'a self,
+        record: &RecordName,
+        fields: Vec<&'static str>,
+    ) -> Option<LockSetEdit<'a>> {
+        self.inner.record_locks.lock().built.then(|| LockSetEdit {
+            db: self,
+            record: record.clone(),
+            scope: RelinkScope::Post(fields),
+        })
+    }
+
     /// The same obligation for a change of MEMBERSHIP rather than of link
     /// text: a record added or removed after `iocInit`, or an alias that
     /// makes a link resolve to a record it did not resolve to before.
@@ -2559,7 +2579,8 @@ impl PvDatabase {
     /// (`dbAccess.c:1115-1123`, `dbLock.c:587-607`). Which sets make up the
     /// region is the scope's business:
     ///
-    /// * [`RelinkScope::LinkEdit`] and [`RelinkScope::Partners`] — the
+    /// * [`RelinkScope::LinkEdit`], [`RelinkScope::Post`] and
+    ///   [`RelinkScope::Partners`] — the
     ///   seed's set and the sets of the records its links now reach. A link
     ///   put already holds them ([`PvDatabase::acquire_put_gate`] takes them
     ///   as `dbPutFieldLink` does), so its acquisition here is a re-entry; a
@@ -2591,7 +2612,7 @@ impl PvDatabase {
                 let registry = self.inner.record_locks.lock();
                 match scope {
                     RelinkScope::Membership => region = registry.every_set(),
-                    RelinkScope::LinkEdit { .. } | RelinkScope::Partners => {
+                    RelinkScope::LinkEdit { .. } | RelinkScope::Partners | RelinkScope::Post(_) => {
                         // On every pass: with no set held, as a partner
                         // declaration has, the seed moves until it is taken.
                         if let Some(set) = registry.real_set_of(record)
@@ -2622,7 +2643,7 @@ impl PvDatabase {
             let held = hold_sorted(&region);
             let adjacency = match scope {
                 RelinkScope::Membership => self.db_link_adjacency(),
-                RelinkScope::LinkEdit { .. } | RelinkScope::Partners => {
+                RelinkScope::LinkEdit { .. } | RelinkScope::Partners | RelinkScope::Post(_) => {
                     let members: Vec<RecordName> = {
                         let registry = self.inner.record_locks.lock();
                         region
@@ -2641,6 +2662,13 @@ impl PvDatabase {
             let new_target = match scope {
                 RelinkScope::LinkEdit { field, .. } => self.db_link_of(record, field),
                 _ => None,
+            };
+            let posted: Vec<(&str, bool)> = match scope {
+                RelinkScope::Post(fields) => fields
+                    .iter()
+                    .map(|field| (*field, self.db_link_of(record, field).is_some()))
+                    .collect(),
+                _ => Vec::new(),
             };
             let mut registry = self.inner.record_locks.lock();
             if registry.revision != revision {
@@ -2671,6 +2699,15 @@ impl PvDatabase {
                     &adjacency,
                 ),
                 RelinkScope::Partners | RelinkScope::Membership => {
+                    registry.repartition(record, &adjacency, &region)
+                }
+                RelinkScope::Post(_) => {
+                    for (field, is_link) in posted {
+                        registry.link_removed(record, field);
+                        if is_link {
+                            registry.link_added(record, field);
+                        }
+                    }
                     registry.repartition(record, &adjacency, &region)
                 }
             }
@@ -2817,6 +2854,9 @@ enum RelinkScope {
     },
     /// The seed's lock partners were declared, with no set held.
     Partners,
+    /// The seed's own post stored these link fields at once, holding what a
+    /// put of each would hold. No put of C stores more than one.
+    Post(Vec<&'static str>),
     /// The seed joined or left the database, or an alias changed what a
     /// link naming it resolves to; nothing is held.
     Membership,

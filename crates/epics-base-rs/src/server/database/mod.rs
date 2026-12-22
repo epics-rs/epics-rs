@@ -2242,23 +2242,13 @@ impl PvDatabase {
             if out.iter().any(|(had, _, _)| had == desc.name) {
                 continue;
             }
-            // `INP`/`OUT`/`TSEL`/`SDIS`/`FLNK` live on `CommonFields` as raw
-            // String and are absent from `field_list()`, so the declaration
-            // says they exist and only the instance can say what they hold.
-            // A link the type leaves to the framework (mca's SIML/SIOL) keeps
-            // its text on the instance, not the rset: `link_text` reads both.
-            let raw = match inst.common_link_text(desc.name) {
-                Some(raw) => raw.into(),
-                None => match inst.link_text(desc.name) {
-                    Some(text) => text,
-                    None if inst.record.get_field(desc.name).is_some() => PvString::new(),
-                    // Declared but held by no owner — a downstream type whose
-                    // generated table outruns its `get_field`. C would have
-                    // the `dbFldDes` and an empty link; the port has no text
-                    // to offer, so the field is simply absent rather than
-                    // reported as an empty link.
-                    None => continue,
-                },
+            // Declared but held by no owner — a downstream type whose
+            // generated table outruns its `get_field`. C would have the
+            // `dbFldDes` and an empty link; the port has no text to offer, so
+            // the field is simply absent rather than reported as an empty
+            // link.
+            let Some(raw) = inst.link_field_text(desc.name) else {
+                continue;
             };
             out.push((desc.name.to_string(), raw, ftype));
         }
@@ -3113,8 +3103,8 @@ impl PvDatabase {
         }
     }
 
-    /// Write a link field's text back through whichever storage owns it — the
-    /// same split [`Self::link_field_texts`] reads it from. Only ever used to
+    /// Write a link field's text back through whichever storage owns it, the
+    /// one [`RecordInstance::link_field_text`] reads it from. Only ever used to
     /// install the empty link of a declared type, so a rejected put would mean
     /// the two owners disagree about which fields are links. The link it
     /// replaces is released as a load's set releases it
@@ -3162,19 +3152,9 @@ impl PvDatabase {
         // without it the classification the record made at load stands against
         // text that no longer exists. The common-field writer runs pass 1
         // itself; the declared-field writers do not.
-        let put = if inst.common_link_text(field).is_some() {
-            // A type that declares the field itself (throttle's OUT) owns the
-            // text, and `dbCommon` keeps the loader's mirror of it.
-            let owned = match declared {
-                Some(link) if inst.record.implements_field(field) => {
-                    inst.put_link_field(link, value.clone())
-                }
-                _ => Ok(()),
-            };
-            owned.and(
-                inst.put_common_field_db_load_prepared(field, value, common)
-                    .map(|_| ()),
-            )
+        let put = if common.is_some() && !inst.record.implements_field(field) {
+            inst.put_common_field_db_load_prepared(field, value, common)
+                .map(|_| ())
         } else {
             let put = match declared {
                 Some(link) => inst.put_link_field(link, value),

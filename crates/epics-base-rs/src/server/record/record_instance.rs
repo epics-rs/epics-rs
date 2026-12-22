@@ -1864,6 +1864,9 @@ mod link_cache {
         parsed: Arc<ParsedLink>,
         /// [`PreparedCommonLink`]'s.
         as_parsed: Arc<ParsedLink>,
+        /// The text `dbCommon` takes with the slot, for one of its links the
+        /// record stores.
+        common_text: Option<PvString>,
         #[cfg(debug_assertions)]
         text: PvString,
     }
@@ -1896,6 +1899,7 @@ mod link_cache {
                 ftype,
                 as_parsed: Arc::clone(&parsed),
                 parsed,
+                common_text: is_common_link(desc.name).then(|| text.clone()),
                 #[cfg(debug_assertions)]
                 text: text.clone(),
             })
@@ -1909,6 +1913,14 @@ mod link_cache {
                 text: self.text,
             };
             (self.field, self.parsed, from)
+        }
+
+        pub(crate) fn parsed(&self) -> &ParsedLink {
+            &self.parsed
+        }
+
+        pub(super) fn take_common_text(&mut self) -> Option<PvString> {
+            self.common_text.take()
         }
 
         /// The parse before [`Self::relink`]: what C `dbPutFieldLink`
@@ -1990,6 +2002,10 @@ mod link_cache {
                 links,
                 changes,
             }
+        }
+
+        pub(crate) fn iter(&self) -> impl Iterator<Item = &PreparedLink> {
+            self.links.iter().flatten()
         }
 
         /// The parse prepared for the batch's put `at`, if it puts a link.
@@ -7380,14 +7396,21 @@ impl RecordInstance {
     /// The raw text of one `dbCommon` link field, or `None` for any
     /// other field name.
     pub fn common_link_text(&self, field: &str) -> Option<&[u8]> {
-        Some(match field {
-            "INP" => self.common.text.inp().as_bytes(),
-            "OUT" => self.common.text.out().as_bytes(),
-            "TSEL" => self.common.text.tsel().as_bytes(),
-            "SDIS" => self.common.text.sdis().as_bytes(),
-            "FLNK" => self.common.text.flnk().as_bytes(),
-            _ => return None,
-        })
+        self.common.text.link(field).map(PvString::as_bytes)
+    }
+
+    /// The text of the link `field` holds, from its one owner: the record for
+    /// a type that stores the field, `dbCommon` or the override store for one
+    /// it leaves to the framework. Empty when unset, `None` for a declared
+    /// field nobody holds.
+    pub(crate) fn link_field_text(&self, field: &str) -> Option<PvString> {
+        if let Some(text) = self.common.text.link(field)
+            && !self.record_declares_field(field)
+        {
+            return Some(text.clone());
+        }
+        self.link_text(field)
+            .or_else(|| self.record.get_field(field).map(|_| PvString::new()))
     }
 
     /// `dbInitLink`'s change of `field`'s stored link to `link`, in place:
@@ -8090,9 +8113,8 @@ impl RecordInstance {
         self.invalidate_plan_for(field);
         match PreparedLink::for_put(self.record.field_list(), field, &value) {
             Some(link) => {
-                let (field, mut parsed, from) = link.into_parts();
-                self.record.load_field(field, value)?;
-                self.set_link(field, &mut parsed, from);
+                self.record.load_field(link.field(), value)?;
+                self.store_slot(link);
                 self.recount_after_store(field);
                 Ok(())
             }
@@ -8112,8 +8134,21 @@ impl RecordInstance {
         let (field, mut parsed, from) = link.into_parts();
         self.invalidate_plan_for(field);
         self.record.put_field(field, value)?;
-        self.set_link(field, &mut parsed, from);
+        self.store_slot(link);
         Ok(())
+    }
+
+    /// [`Self::set_link`] of a link the record holds, once it took the text:
+    /// `dbCommon` takes the text of an INP/OUT with it, so what device support
+    /// reads there is the link in the slot.
+    fn store_slot(&mut self, mut link: PreparedLink) {
+        if let Some(text) = link.take_common_text()
+            && let Some(common) = self.common.text.link_mut(link.field())
+        {
+            *common = text;
+        }
+        let (field, mut parsed, from) = link.into_parts();
+        self.set_link(field, &mut parsed, from);
     }
 
     /// [`Self::put_internal_field`] for one put of a batch, with `link`, its
@@ -8132,7 +8167,7 @@ impl RecordInstance {
         let (field, mut parsed, from) = link.into_parts();
         self.invalidate_plan_for(field);
         self.record.put_field_internal(field, value)?;
-        self.set_link(field, &mut parsed, from);
+        self.store_slot(link);
         self.recount_after_store(field);
         Ok(Some(field))
     }
@@ -8569,6 +8604,9 @@ impl RecordInstance {
         let link_slots = LinkSlots::of(record.as_ref());
         for (field, link) in link_slots.fields_and_links() {
             record.set_link_type(field, link.link_type());
+            if let Some(common) = common.text.link_mut(field) {
+                *common = link_text_of(&*record, field).unwrap_or_default();
+            }
         }
         let cycle_links = link_slots.cycle_slots();
         let dol_mode = (
@@ -10247,13 +10285,13 @@ impl RecordInstance {
     /// hangs off it.
     ///
     /// This separates the two meanings a link field carries. `common.text.inp` /
-    /// `common.text.out` is the link *text* — always the value the `.db` file
-    /// wrote, for every record type, because C device support reads
-    /// `prec->inp` / `prec->out` at `init_record` no matter which layer owns
-    /// the field ([`crate::server::db_loader::apply_fields`] keeps it
-    /// populated). `parsed_inp` / `parsed_out` is the *framework's* dispatch
-    /// of that link, and is armed only for a record type that does NOT
-    /// declare the field: a record that declares it drives the link itself
+    /// `common.text.out` is the link *text*, for every record type, because C
+    /// device support reads `prec->inp` / `prec->out` no matter which layer
+    /// owns the field; for a type that declares the field it follows the slot
+    /// ([`Self::store_slot`]). `parsed_inp` / `parsed_out` is the
+    /// *framework's* dispatch of that link, and is armed only for a record
+    /// type that does NOT declare the field: a record that declares it drives
+    /// the link itself
     /// (`multi_output_links` for `acalcout`/`scalcout`, device support for
     /// `motorRecord`/`scalerRecord`, or its own `process`). Arming the
     /// framework path for those too would write the link twice per cycle.
@@ -11242,12 +11280,24 @@ impl RecordInstance {
                     self.set_link("FLNK", &mut link.parsed, ParsedFrom::default());
                 }
             }
+            // The record stores it. The loader has given it this text
+            // already, a `RecordLoad` built by hand may not have.
+            "INP" | "OUT" if self.record_declares_field(&name) => {
+                if let Some(link) = link
+                    && self.common_link_text(&name) != Some(link.text.as_bytes())
+                {
+                    if self.link_slots.position(&name).is_some() {
+                        self.put_merged_field(&name, value)?;
+                    } else if let Some(text) = self.common.text.link_mut(&name) {
+                        // Declared a plain string: no slot brings the text.
+                        std::mem::swap(text, &mut link.text);
+                    }
+                }
+            }
             "INP" => {
                 if let Some(link) = link {
                     std::mem::swap(&mut self.common.text.inp, &mut link.text);
-                    if !self.record_declares_field("INP") {
-                        self.set_link("INP", &mut link.parsed, ParsedFrom::default());
-                    }
+                    self.set_link("INP", &mut link.parsed, ParsedFrom::default());
                 }
             }
             "OUT" => {
@@ -11258,9 +11308,7 @@ impl RecordInstance {
                     // ` PP` token (or a `.PROC` destination). A bare
                     // OUT link is NPP — the `Out` parse downgrades the
                     // modifier-less `ProcessPassive` default.
-                    if !self.record_declares_field("OUT") {
-                        self.set_link("OUT", &mut link.parsed, ParsedFrom::default());
-                    }
+                    self.set_link("OUT", &mut link.parsed, ParsedFrom::default());
                     // `special(OUT, true)` (longout's OOCH hook among them)
                     // is the tail's, once the link has moved.
                 }

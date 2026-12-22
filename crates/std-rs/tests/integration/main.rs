@@ -6,6 +6,7 @@
 
 mod common;
 
+mod a_link_the_record_stores_moves_its_lock_set;
 mod dbstatic_dumps_match_oracle;
 mod delay_do_settings_req_resolves;
 mod dtyp_menu_follows_device_registration_order;

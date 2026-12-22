@@ -3132,15 +3132,24 @@ impl PvDatabase {
             crate::types::DbfLinkClass::OutLink => crate::server::record::LinkFieldType::Out,
             crate::types::DbfLinkClass::FwdLink => crate::server::record::LinkFieldType::Fwd,
         };
-        match crate::server::record::parse_link_field(text.as_bytes(), ftype) {
-            crate::server::record::ParsedLink::Db(link) => {
-                let name = self
-                    .resolve_alias(&link.target().record)
-                    .unwrap_or_else(|| link.target().record.clone());
-                self.get_record_no_resolve(&name).map(|_| name)
-            }
-            _ => None,
-        }
+        self.local_link_target(&crate::server::record::parse_link_field(
+            text.as_bytes(),
+            ftype,
+        ))
+    }
+
+    /// The local record DB link `link` reaches, an alias resolved.
+    pub(super) fn local_link_target(
+        &self,
+        link: &crate::server::record::ParsedLink,
+    ) -> Option<RecordName> {
+        let crate::server::record::ParsedLink::Db(link) = link else {
+            return None;
+        };
+        let name = self
+            .resolve_alias(&link.target().record)
+            .unwrap_or_else(|| link.target().record.clone());
+        self.get_record_no_resolve(&name).map(|_| name)
     }
 
     /// C `IOCSource::doPreProcessing` gate (pvxs `ioc/iocsource.cpp:363-372`

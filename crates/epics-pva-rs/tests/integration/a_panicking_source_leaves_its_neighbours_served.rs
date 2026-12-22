@@ -131,21 +131,6 @@ fn found(frame: &[u8]) -> (u32, Vec<u32>) {
     (reply.seq, reply.cids)
 }
 
-/// CREATE_CHANNEL `pv`, refused.
-async fn refused(client: &mut RawClient, cid: u32, pv: &str) {
-    let mut p = Vec::new();
-    p.put_u16(1, ORDER);
-    p.put_u32(cid, ORDER);
-    encode_string_into(pv, ORDER, &mut p);
-    client.write(&message(Command::CreateChannel, &p)).await;
-    let reply = client.next(Command::CreateChannel).await;
-    let mut cur = std::io::Cursor::new(&reply[..]);
-    assert_eq!(cur.get_u32(ORDER).unwrap(), cid);
-    cur.get_u32(ORDER).unwrap();
-    let status = Status::decode(&mut cur, ORDER).unwrap();
-    assert!(!status.is_success(), "{status:?}");
-}
-
 /// GET INIT on `sid`; whether it succeeded.
 async fn opens(client: &mut RawClient, sid: u32, ioid: u32) -> bool {
     let request = define(7, &request_for("value"));
@@ -196,7 +181,7 @@ async fn a_source_that_panics_on_every_name_hides_no_other() {
     let reply = found(&message(Command::SearchResponse, &reply));
     assert_eq!(reply, (3, vec![2]));
 
-    refused(&mut client, 1, BROKEN).await;
+    client.refused_channel(1, BROKEN).await;
     let sid = client.create_channel(2, HEALTHY).await;
     assert!(opens(&mut client, sid, 10).await);
 

@@ -7696,8 +7696,8 @@ fn decode_create_channel(
 
 /// Spawn this connection's CREATE_CHANNEL resolver workers,
 /// [`CREATE_CHANNEL_RESOLVE_CONCURRENCY`] of them sharing `requests`. Each
-/// takes one request at a time and runs `has_pv_checked` → `resolve_owner`
-/// → `channel_report_info` under that request's snapshotted credential, then
+/// takes one request at a time and runs `resolve_owner` →
+/// `channel_report_info` under that request's snapshotted credential, then
 /// streams the [`CreateChannelCompletion`] back through `cc_tx`. The fixed pool over a
 /// bounded queue is what bounds the resolution a peer can hold open; the
 /// returned guards abort every worker when the read loop ends.
@@ -7736,8 +7736,8 @@ fn spawn_create_channel_resolvers(
         .collect()
 }
 
-/// Resolve one CREATE_CHANNEL request against `source`: existence, owner
-/// binding and report info, all under the downstream connection's identity
+/// Resolve one CREATE_CHANNEL request against `source`: its owner, in one
+/// lookup, and report info, all under the downstream connection's identity
 /// so a gateway opens upstream state under THIS peer's credentials, not the
 /// shared identity (pvxs builds
 /// `ServerChannelControl` with `conn->cred`, `serverchan.cpp:62`).
@@ -7750,16 +7750,10 @@ async fn resolve_create_channel(
     req: CreateChannelRequest,
 ) -> CreateChannelCompletion {
     let conn_ctx = channel_lifecycle_ctx(peer, &req.open_cred);
-    let resolved = if source.has_pv_checked(&req.name, conn_ctx.clone()).await {
-        // Bind the owner that accepted this channel so every
-        // later op dispatches there, never re-resolving the
-        // registry (pvxs serverchan.cpp:70-112). A leaf source
-        // is its own owner (`resolve_owner` returns `None`);
-        // a composite returns the matched inner.
-        let owner = match source.resolve_owner(&req.name, conn_ctx.clone()).await {
-            Some(inner) => inner,
-            None => source.clone(),
-        };
+    // Bind the owner that accepted this channel so every later op dispatches
+    // there, never re-resolving the registry (pvxs serverchan.cpp:70-112).
+    let resolved = if let Some(owner) = source.resolve_owner(&req.name, conn_ctx.clone()).await {
+        let owner = owner.of(source.clone());
         // Capture the owner's per-channel report info once at
         // admission — pvxs lets a Source stash a `ReportInfo`
         // on the channel control during onCreate

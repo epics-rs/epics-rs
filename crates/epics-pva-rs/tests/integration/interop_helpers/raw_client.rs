@@ -182,6 +182,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RawClient<S> {
 
     /// CREATE_CHANNEL `pv`; returns its sid.
     pub async fn create_channel(&mut self, cid: u32, pv: &str) -> u32 {
+        let (sid, status) = self.ask_for_channel(cid, pv).await;
+        assert!(status.is_success(), "CREATE_CHANNEL {pv}: {status:?}");
+        sid
+    }
+
+    pub async fn refused_channel(&mut self, cid: u32, pv: &str) {
+        let (_, status) = self.ask_for_channel(cid, pv).await;
+        assert!(!status.is_success(), "CREATE_CHANNEL {pv}: {status:?}");
+    }
+
+    async fn ask_for_channel(&mut self, cid: u32, pv: &str) -> (u32, Status) {
         let mut p = Vec::new();
         p.put_u16(1, ORDER);
         p.put_u32(cid, ORDER);
@@ -191,8 +202,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RawClient<S> {
         let mut cur = Cursor::new(&reply[..]);
         assert_eq!(cur.get_u32(ORDER).expect("cid"), cid);
         let sid = cur.get_u32(ORDER).expect("sid");
-        let status = Status::decode(&mut cur, ORDER).expect("a status");
-        assert!(status.is_success(), "CREATE_CHANNEL {pv}: {status:?}");
-        sid
+        (sid, Status::decode(&mut cur, ORDER).expect("a status"))
     }
 }

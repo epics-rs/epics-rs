@@ -28,8 +28,8 @@ use crate::pvdata::{FieldDesc, PvField, RpcReply};
 use epics_base_rs::types::RecordName;
 
 use super::source::{
-    AccessChecked, ChannelInvalidator, ChannelSource, DynSource, MonitorStream, OpError,
-    RawMonitorEvent,
+    AccessChecked, ChannelInvalidator, ChannelOwner, ChannelSource, DynSource, MonitorStream,
+    OpError, RawMonitorEvent,
 };
 
 /// Multi-source registry. Wrap with `Arc` and feed to
@@ -517,10 +517,9 @@ impl ChannelSource for CompositeSource {
     /// CREATE_CHANNEL owner binding: return the matched inner source so
     /// the channel dispatches every later operation to the source that
     /// accepted it, instead of re-resolving the registry per operation.
-    /// Selection uses `has_pv_checked` — the same credentialed find as
-    /// `Self::resolve_checked` — so the owner is chosen under the
-    /// downstream peer's identity. Descends through a nested composite
-    /// to its leaf owner so the bound source is always terminal.
+    /// Each source answers once, under the downstream peer's identity, for
+    /// itself or for a source behind it, so the bound source is always
+    /// terminal.
     ///
     /// pvxs binds the accepting source's callbacks into the `ServerChan`
     /// at CREATE_CHANNEL (`serverchan.cpp:295-322`, `serverchan.cpp:70-112`)
@@ -530,16 +529,13 @@ impl ChannelSource for CompositeSource {
         &self,
         name: &[u8],
         ctx: crate::server_native::source::ChannelContext,
-    ) -> impl std::future::Future<Output = Option<DynSource>> + Send {
+    ) -> impl std::future::Future<Output = Option<ChannelOwner>> + Send {
         let name = RecordName::from(name);
         let this = self.snapshot();
         async move {
             for src in this {
-                if src.has_pv_checked(&name, ctx.clone()).await {
-                    return Some(match src.resolve_owner(&name, ctx).await {
-                        Some(leaf) => leaf,
-                        None => src,
-                    });
+                if let Some(owner) = src.resolve_owner(&name, ctx.clone()).await {
+                    return Some(ChannelOwner::Source(owner.of(src)));
                 }
             }
             None
@@ -1877,7 +1873,8 @@ mod tests {
         let owner = comp
             .resolve_owner(b"pv", ctx.clone())
             .await
-            .expect("composite resolves an owner for a known PV");
+            .expect("composite resolves an owner for a known PV")
+            .of(comp.clone());
         assert!(
             matches!(
                 owner.get_value(b"pv").await,
@@ -1913,7 +1910,8 @@ mod tests {
         let fresh = comp
             .resolve_owner(b"pv", ctx)
             .await
-            .expect("composite resolves the new owner");
+            .expect("composite resolves the new owner")
+            .of(comp.clone());
         assert!(
             matches!(
                 fresh.get_value(b"pv").await,

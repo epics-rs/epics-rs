@@ -121,7 +121,8 @@ pub use server_info::{
 };
 pub use shared_pv::{AddPvError, MonitorOutbox, MonitorRing, SharedPV, SharedSource, SquashTail};
 pub use source::{
-    ChannelContext, ChannelControl, ChannelInvalidator, ChannelSource, ChannelSourceObj, DynSource,
-    Marks, MonitorOptions, MonitorStream, MonitorUpdate, OpError, OpErrorKind, PostValue, PutSink,
-    RawMonitorEvent, ReadMarks, RegistryEntry, SourceShow, UpstreamMonitor, plain_monitor_updates,
+    ChannelContext, ChannelControl, ChannelInvalidator, ChannelOwner, ChannelSource,
+    ChannelSourceObj, DynSource, Marks, MonitorOptions, MonitorStream, MonitorUpdate, OpError,
+    OpErrorKind, PostValue, PutSink, RawMonitorEvent, ReadMarks, RegistryEntry, SourceShow,
+    UpstreamMonitor, plain_monitor_updates,
 };

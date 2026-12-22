@@ -1262,19 +1262,22 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// `onSubscribe` callbacks into the `ServerChan`
     /// (`serverchan.cpp:295-322`, `serverchan.cpp:70-112`); a later
     /// `Server::removeSource` does not rewrite callbacks already
-    /// installed on existing channels (`src/server.cpp:100-112`). A
-    /// terminal/leaf source IS its own owner, so the default returns
-    /// `None` and the caller binds the top-level source itself.
+    /// installed on existing channels (`src/server.cpp:100-112`).
+    ///
+    /// This is the only lookup CREATE_CHANNEL makes: `None` means that nothing
+    /// here serves `name`, and refuses the channel. The default is for a source
+    /// that serves its own names, and asks [`Self::has_pv_checked`].
     /// [`CompositeSource`](crate::server_native::CompositeSource)
     /// overrides this to return the matched inner source (descending
     /// through nested composites to the leaf), so a live channel never
     /// silently changes owner when the registry is mutated.
     fn resolve_owner(
         &self,
-        _name: &[u8],
-        _ctx: ChannelContext,
-    ) -> impl std::future::Future<Output = Option<DynSource>> + Send {
-        async { None }
+        name: &[u8],
+        ctx: ChannelContext,
+    ) -> impl std::future::Future<Output = Option<ChannelOwner>> + Send {
+        let served = self.has_pv_checked(name, ctx);
+        async move { served.await.then_some(ChannelOwner::Itself) }
     }
 
     /// Source-supplied contextual info to attach to a channel at
@@ -3278,6 +3281,25 @@ impl std::fmt::Debug for MonitorGate {
 /// `Arc<MySource>` directly; this is mainly for the runtime internals.
 pub type DynSource = Arc<dyn ChannelSourceObj>;
 
+/// Who serves a channel, as [`ChannelSource::resolve_owner`] answers it.
+#[derive(Clone)]
+pub enum ChannelOwner {
+    /// The source that was asked.
+    Itself,
+    /// A source behind the one that was asked.
+    Source(DynSource),
+}
+
+impl ChannelOwner {
+    /// The owning source, where `asked` gave this answer.
+    pub fn of(self, asked: DynSource) -> DynSource {
+        match self {
+            Self::Itself => asked,
+            Self::Source(owner) => owner,
+        }
+    }
+}
+
 /// One `(order, name)` entry of pvxs's `Server` source map and the source
 /// added under it.
 #[derive(Clone)]
@@ -3435,7 +3457,7 @@ pub trait ChannelSourceObj: Send + Sync {
         &'a self,
         name: &'a [u8],
         ctx: ChannelContext,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<DynSource>> + Send + 'a>>;
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<ChannelOwner>> + Send + 'a>>;
     /// dyn forwarder for the channel's source-supplied report info.
     fn channel_report_info<'a>(
         &'a self,
@@ -3712,7 +3734,8 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
         &'a self,
         name: &'a [u8],
         ctx: ChannelContext,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<DynSource>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<ChannelOwner>> + Send + 'a>>
+    {
         Box::pin(contained_future::<T, _>(
             "resolve_owner",
             name,

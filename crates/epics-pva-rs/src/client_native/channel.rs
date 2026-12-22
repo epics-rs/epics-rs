@@ -1408,6 +1408,15 @@ impl Channel {
             .is_some_and(|b| b.binding.is_destroyed())
     }
 
+    /// The binding of `sid` on `server`, while the channel holds it.
+    pub(crate) fn binding_of(&self, server: &Arc<ServerConn>, sid: u32) -> Option<Arc<Binding>> {
+        self.last_close_registration
+            .lock()
+            .as_ref()
+            .filter(|b| b.sid == sid && Arc::ptr_eq(&b.server, server))
+            .map(|b| Arc::clone(&b.binding))
+    }
+
     /// The binding of the SID the channel holds.
     fn held(&self) -> Option<Arc<Binding>> {
         self.last_close_registration

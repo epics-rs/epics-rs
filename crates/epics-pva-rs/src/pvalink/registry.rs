@@ -110,6 +110,9 @@ impl Hash for dyn KeyView + '_ {
 /// options it was opened with.
 #[derive(Debug, Clone)]
 pub struct ChannelLink {
+    /// The link itself: a record field may hold several, on one channel or
+    /// on several.
+    pub link: LinkSerial,
     pub record: RecordName,
     pub field: Box<str>,
     pub config: Arc<PvaLinkConfig>,
@@ -217,12 +220,19 @@ impl PvaLinkRegistry {
 
     /// `record.field`'s link joins the channel `config` names, which may not
     /// be open yet: pvxs's `pvaLink` entering `pvaLinkChannel::links`.
-    pub fn attach_link(&self, config: &Arc<PvaLinkConfig>, record: &RecordName, field: &str) {
+    pub fn attach_link(
+        &self,
+        config: &Arc<PvaLinkConfig>,
+        record: &RecordName,
+        field: &str,
+        link: LinkSerial,
+    ) {
         self.channel_links
             .write()
             .entry(key_of(config))
             .or_default()
             .push(ChannelLink {
+                link,
                 record: record.clone(),
                 field: field.into(),
                 config: config.clone(),
@@ -233,29 +243,30 @@ impl PvaLinkRegistry {
     /// `pvaLinkChannel::links` (`pvxs/ioc/pvalink_link.cpp:27-35`), so no
     /// put sends `link`'s write. The last link leaving closes the channel,
     /// as `~pvaLinkChannel` erases it from `linkGlobal->channels`
-    /// (`pvxs/ioc/pvalink_channel.cpp:95-99`); `true` then.
-    pub fn detach_link(
-        &self,
-        config: &PvaLinkConfig,
-        record: &RecordName,
-        field: &str,
-        link: LinkSerial,
-    ) -> bool {
+    /// (`pvxs/ioc/pvalink_channel.cpp:95-99`); `true` then. `reactor`
+    /// runs the next put, if `link`'s leaving ends the channel's one.
+    pub fn detach_link(&self, config: &PvaLinkConfig, link: LinkSerial, reactor: &Reactor) -> bool {
         let mut channels = self.channel_links.write();
         let key = key_of(config);
-        if let Some(channel) = self.map.read().by_key.get(&key) {
-            channel.detach(link);
-        }
-        let Some(links) = channels.get_mut(&key) else {
-            return false;
+        let (stays, emptied) = match channels.get_mut(&key) {
+            Some(links) => {
+                if let Some(at) = links
+                    .iter()
+                    .position(|l| l.link == link && *l.config == *config)
+                {
+                    links.remove(at);
+                }
+                let stays = links.iter().any(|l| l.link == link);
+                (stays, links.is_empty())
+            }
+            None => (false, false),
         };
-        if let Some(at) = links
-            .iter()
-            .position(|l| l.record == *record && *l.field == *field && *l.config == *config)
-        {
-            links.remove(at);
+        // Attached again under another config, the link stays on the
+        // channel, and so do its writes.
+        if !stays && let Some(channel) = self.map.read().by_key.get(&key) {
+            channel.detach(link, reactor);
         }
-        if !links.is_empty() {
+        if !emptied {
             return false;
         }
         channels.remove(&key);
@@ -344,6 +355,7 @@ impl PvaLinkRegistry {
         config: &Arc<PvaLinkConfig>,
         record: &RecordName,
         field: &str,
+        link: LinkSerial,
         reactor: &Reactor,
     ) -> Arc<PvaLink> {
         let mut channels = self.channel_links.write();
@@ -351,6 +363,7 @@ impl PvaLinkRegistry {
             .entry(key_of(config))
             .or_default()
             .push(ChannelLink {
+                link,
                 record: record.clone(),
                 field: field.into(),
                 config: config.clone(),
@@ -547,12 +560,14 @@ mod tests {
         reg.insert_for_test(&inp, Arc::new(PvaLink::for_test((*inp).clone(), None)));
 
         let rec = |name: &[u8]| RecordName::from(name);
-        reg.attach_link(&inp, &rec(b"REC:B"), "INPA");
-        reg.attach_link(&inp_field, &rec(b"REC:A"), "INP");
-        reg.attach_link(&inp, &rec(b"REC:B"), "INPB");
-        reg.attach_link(&inp, &rec(b"caf\xe9"), "INP");
-        reg.attach_link(&early, &rec(b"REC:Z"), "INP");
-        assert!(!reg.detach_link(&inp, &rec(b"REC:B"), "INPB", LinkSerial::new()));
+        let leaving = LinkSerial::new();
+        let new = LinkSerial::new;
+        reg.attach_link(&inp, &rec(b"REC:B"), "INPA", new());
+        reg.attach_link(&inp_field, &rec(b"REC:A"), "INP", new());
+        reg.attach_link(&inp, &rec(b"REC:B"), "INPB", leaving);
+        reg.attach_link(&inp, &rec(b"caf\xe9"), "INP", new());
+        reg.attach_link(&early, &rec(b"REC:Z"), "INP", new());
+        assert!(!reg.detach_link(&inp, leaving, &crate::test_reactor()));
 
         let links = |reg: &PvaLinkRegistry| -> Vec<(RecordName, String, String)> {
             reg.channel_diagnostics()
@@ -576,6 +591,38 @@ mod tests {
         assert!(reg.channel_diagnostics().is_empty());
     }
 
+    /// A link of a record field leaving a channel takes its write along,
+    /// though another link of that field stays: `~pvaLink` erases only
+    /// itself from `links` (`pvxs/ioc/pvalink_link.cpp:27-35`).
+    #[epics_base_rs::epics_test]
+    async fn a_link_moved_off_a_channel_leaves_its_siblings_write() {
+        let reg = PvaLinkRegistry::new();
+        let reactor = crate::test_reactor();
+        let out = |pv: &str| {
+            let cfg = Arc::new(PvaLinkConfig {
+                defer: true,
+                retry: true,
+                ..PvaLinkConfig::defaults_for(pv, LinkDirection::Out)
+            });
+            reg.insert_for_test(&cfg, Arc::new(PvaLink::for_test((*cfg).clone(), None)));
+            cfg
+        };
+        let (from, to) = (out("MOVE:FROM"), out("MOVE:TO"));
+        let rec = RecordName::from(b"REC".as_slice());
+        let [moved, sibling] = [LinkSerial::new(), LinkSerial::new()];
+        let channel = reg.try_get(&from).unwrap();
+        for link in [moved, sibling] {
+            reg.attach_link(&from, &rec, "OUT", link);
+            channel.write(link, "3").await.unwrap();
+        }
+        assert_eq!(channel.staged_count(), 2);
+        reg.attach_link(&to, &rec, "OUT", moved);
+        assert!(!reg.detach_link(&from, moved, &reactor));
+        assert_eq!(channel.staged_count(), 1);
+        assert!(reg.detach_link(&from, sibling, &reactor));
+        assert_eq!(channel.staged_count(), 0);
+    }
+
     /// pvxs `pvaOpenLink`'s `doOpen &= linkGlobal->running`
     /// (`pvxs/ioc/pvalink_lset.cpp:131`) and `linkGlobal_t::init`
     /// (`pvxs/ioc/pvalink.cpp:66-77`): a link attached before
@@ -589,7 +636,7 @@ mod tests {
         let rec = RecordName::from(b"REC".as_slice());
         let attach = |pv: &str| {
             let cfg = Arc::new(PvaLinkConfig::defaults_for(pv, LinkDirection::Inp));
-            reg.attach_started(&cfg, &rec, "INP", &reactor)
+            reg.attach_started(&cfg, &rec, "INP", LinkSerial::new(), &reactor)
         };
         reg.serve_ioc();
         let held = [attach("ZZ:BUILT:A"), attach("ZZ:BUILT:B")];
@@ -610,7 +657,8 @@ mod tests {
             LinkDirection::Inp,
         ));
         let rec = RecordName::from(b"REC".as_slice());
-        let link = reg.attach_started(&cfg, &rec, "INP", &crate::test_reactor());
+        let serial = LinkSerial::new();
+        let link = reg.attach_started(&cfg, &rec, "INP", serial, &crate::test_reactor());
         assert!(link.monitor_started());
     }
 

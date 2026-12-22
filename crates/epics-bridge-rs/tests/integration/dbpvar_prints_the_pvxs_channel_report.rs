@@ -1,7 +1,9 @@
 //! `dbpvar` prints pvxs `dbpvxr` (`ioc/pvalink.cpp:184-316`). The expected
 //! text is softIocPVX 1.5.3 on the same links, with `REM` served by a second
 //! IOC that is stopped (SIGSTOP) across the puts and then killed, and
-//! `NOPE:Y` served late by a third.
+//! `NOPE:Y` served late by a third. pvxs cancels WRT's put at the
+//! disconnect; rs keeps a `retry` link's put for the next circuit
+//! (`pvalink.rst:99-100`), so REM ends with `Put`.
 //! `E` and `G` name never-served channels of 28 and 29 bytes: `%28s ` and
 //! `%s\t` (`ioc/pvalink.cpp:244-248`).
 #![cfg(all(feature = "pvalink", feature = "qsrv", tokio_backend, unix))]
@@ -143,7 +145,7 @@ NOPE:EDGE:TWENTY:EIGHT:BYTES conn=F 0 disconnects, 0 type changes
 NOPE:LONG:TWENTY:NINE:BYTES:X	conn=F 0 disconnects, 0 type changes
                       NOPE:X conn=F 0 disconnects, 0 type changes
                       NOPE:Y conn=F 0 disconnects, 0 type changes Put
-                         REM conn=F 1 disconnects, 1 type changes
+                         REM conn=F 1 disconnects, 1 type changes Put
                          SRC conn=T 0 disconnects, 1 type changes
                          SRC conn=T 0 disconnects, 1 type changes
                          SRC conn=T 0 disconnects, 1 type changes
@@ -164,7 +166,7 @@ NOPE:LONG:TWENTY:NINE:BYTES:X	conn=F 0 disconnects, 0 type changes
                       NOPE:Y conn=T 0 disconnects, 1 type changes
                               WT.OUT Def NMS Q=4 pipe=F defer=F time=F retry=T morder=0
 
-                         REM conn=F 1 disconnects, 1 type changes
+                         REM conn=F 1 disconnects, 1 type changes Put
                               R.INP Def NMS Q=4 pipe=F defer=F time=F retry=F morder=0
                               WR.OUT Def NMS Q=4 pipe=F defer=F time=F retry=F morder=0
                               WRT.OUT Def NMS Q=4 pipe=F defer=F time=F retry=T morder=0
@@ -223,7 +225,7 @@ fn dbpvar_prints_the_pvxs_channel_report() {
     remote.process().kill().unwrap();
     let _ = remote.process().wait();
     let p2_gone = sh.capture_when(&all(2), |t| {
-        t.contains("REM conn=F 1 disconnects, 1 type changes\n")
+        t.contains("REM conn=F 1 disconnects, 1 type changes Put\n")
     });
 
     let mut late = spawn_ioc(IOC_CHILD, dir.path(), "late", LATE, &late_port, "");

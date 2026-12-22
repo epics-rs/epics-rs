@@ -37,7 +37,7 @@ use crate::pvdata::{
     FieldDesc, PvField, PvStructure, RpcReply, ScalarType, ScalarValue, UnionItem, VariantValue,
 };
 
-use super::channel::{Channel, Sent};
+use super::channel::{Binding, Channel, Sent};
 use super::decode::{
     Frame, GetFieldResponse, OpDataResponse, OpResponse, decode_get_field_response,
     decode_op_response,
@@ -1911,6 +1911,38 @@ pub struct PutOp {
     /// Held as pvxs's `OperationBase::chan` is (`clientimpl.h:50`): the
     /// cache sweep collects only a channel no op holds.
     channel: Arc<Channel>,
+    /// The SID's, as the op began.
+    binding: Arc<Binding>,
+}
+
+/// Whether a put op's SID is still bound on its circuit.
+#[derive(Clone)]
+pub(crate) struct OpLife {
+    circuit: Arc<std::sync::atomic::AtomicBool>,
+    binding: Arc<Binding>,
+}
+
+impl OpLife {
+    pub(crate) fn is_alive(&self) -> bool {
+        self.circuit.load(Ordering::SeqCst) && !self.binding.is_destroyed()
+    }
+
+    /// Both ops' SID is the one binding, whose frames the server reads in
+    /// the order they were queued.
+    pub(crate) fn same_binding(&self, other: &OpLife) -> bool {
+        Arc::ptr_eq(&self.binding, &other.binding)
+    }
+}
+
+#[cfg(test)]
+impl OpLife {
+    /// A binding of its own on `circuit`.
+    pub(crate) fn for_test(circuit: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            circuit,
+            binding: Arc::default(),
+        }
+    }
 }
 
 impl std::fmt::Debug for PutOp {
@@ -1946,9 +1978,9 @@ pub async fn op_put_begin(
 }
 
 /// [`op_put_begin`] with no deadline and no re-queue, its [`PutOp::commit`]
-/// untimed too: for an owner that ends the put at the channel's disconnect,
-/// the event a re-queue would wait out, as pvxs's pvalink `op_put.reset()`
-/// does (`ioc/pvalink_channel.cpp:367`). pvxs's client puts carry no deadline.
+/// untimed too: for an owner that itself ends the put or begins it again
+/// when the circuit is lost, the event a re-queue would wait out. pvxs's
+/// client puts carry no deadline.
 pub(crate) async fn op_put_begin_unbounded(
     channel: &Arc<Channel>,
     request: Option<&crate::pv_request::PvRequestExpr>,
@@ -1973,6 +2005,11 @@ async fn op_put_begin_attempt(
     commit_timeout: Option<Duration>,
 ) -> PvaResult<PutOp> {
     let (server, sid) = channel.ensure_active().await?;
+    // `Channel::activate` registers the binding before the channel is
+    // active: none is a channel letting its SID go.
+    let binding = channel
+        .binding_of(&server, sid)
+        .ok_or(PvaError::Disconnected)?;
     let order = server.byte_order();
     let big_endian = matches!(order, ByteOrder::Big);
     let codec = PvaCodec { big_endian };
@@ -2015,10 +2052,18 @@ async fn op_put_begin_attempt(
         present,
         op_timeout: commit_timeout,
         channel: channel.clone(),
+        binding,
     })
 }
 
 impl PutOp {
+    pub(crate) fn life(&self) -> OpLife {
+        OpLife {
+            circuit: self.server.alive_flag(),
+            binding: self.binding.clone(),
+        }
+    }
+
     /// The server's PUT-side introspection (the INIT reply).
     pub fn introspection(&self) -> &Arc<FieldDesc> {
         &self.intro
@@ -2043,6 +2088,11 @@ impl PutOp {
     /// on an `autoExec(false)` op, whose callback is the completion
     /// (`client.h:157-161`).
     pub async fn send(self, value: &PvField, changed: &BitSet) -> PvaResult<PutSent> {
+        self.send_now(value, changed)
+    }
+
+    /// [`Self::send`], the DATA queued when it returns.
+    pub(crate) fn send_now(self, value: &PvField, changed: &BitSet) -> PvaResult<PutSent> {
         let PutOp {
             server,
             sid,
@@ -2059,7 +2109,7 @@ impl PutOp {
         // A `?` here drops `held`, which sends DESTROY and releases the
         // ioid — the same finalizer every abandoned op reaches.
         let frame = put_data_frame(sid, ioid, order, &intro, value, changed)?;
-        server.send_for_channel(sid, frame).await?;
+        server.send_for_channel_sync(sid, frame)?;
         Ok(PutSent {
             server,
             sid,
@@ -2091,14 +2141,23 @@ impl PutOp {
     /// the prototype (`clientget.cpp:286-291`), so its marks ride the PUT.
     /// With no readback it sends what [`Self::commit_fields_typed`] sends.
     pub async fn commit_fields_onto_present(
-        mut self,
+        self,
         assignments: &[(String, PutLeaf)],
     ) -> PvaResult<()> {
+        self.send_onto_present_now(assignments)?.wait().await
+    }
+
+    /// The send half of [`Self::commit_fields_onto_present`], the DATA
+    /// queued when it returns.
+    pub(crate) fn send_onto_present_now(
+        mut self,
+        assignments: &[(String, PutLeaf)],
+    ) -> PvaResult<PutSent> {
         let (value, changed) = match self.present.take() {
             Some((base, marked)) => assign_fields(&self.intro, base, marked, assignments)?,
             None => build_field_delta(&self.intro, assignments)?,
         };
-        self.commit(&value, &changed).await
+        self.send_now(&value, &changed)
     }
 }
 

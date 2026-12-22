@@ -1648,6 +1648,12 @@ impl ServerConn {
         self.circuit.alive.load(Ordering::SeqCst)
     }
 
+    /// What [`Self::is_alive`] reads, for a holder that must not keep the
+    /// circuit open: the last owner's drop closes it.
+    pub(crate) fn alive_flag(&self) -> Arc<AtomicBool> {
+        self.circuit.alive.clone()
+    }
+
     /// Current negotiated outbound byte order. Latched from the server's
     /// most recent SET_BYTE_ORDER control frame (pvxs conn.cpp:169-188
     /// `sendBE`). Every op builder reads this per-send rather than caching

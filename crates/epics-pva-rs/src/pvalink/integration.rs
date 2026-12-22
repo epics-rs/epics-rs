@@ -35,7 +35,7 @@ use epics_base_rs::server::record::{
 use epics_base_rs::types::{DbfLinkClass, EpicsValue, RecordName};
 
 use super::config::{LinkDirection, PvaLinkConfig, PvaLinkParseError};
-use super::link::{PvaLink, PvaLinkError, PvaLinkResult, ScanPass};
+use super::link::{PvaLink, PvaLinkError, PvaLinkResult, ScanPass, Writer};
 use super::registry::{ChannelOpener, PvaLinkRegistry};
 
 /// Resolver wrapping a [`PvaLinkRegistry`]. Cheap to clone — every field is
@@ -433,9 +433,9 @@ impl PvaLinkResolver {
     }
 
     /// pvxs `pvaOpenLink`'s attach (`pvxs/ioc/pvalink_lset.cpp:100-171`)
-    /// of `held`: a config it carried before is [`Self::detach`]ed, then
-    /// `cfg`'s channel, opened here if it is not, gets the record on its
-    /// back-index and, for an INP `proc=CP`/`CPP` link, as a scan target.
+    /// of `held`: `cfg`'s channel, opened here if it is not, gets the record
+    /// on its back-index and, for an INP `proc=CP`/`CPP` link, as a scan
+    /// target, and a config it carried before is unregistered.
     fn attach(&self, held: &HeldLink, cfg: &LinkCfg, link: LinkRef<'_>) -> Attach {
         let holder = &held.holder;
         let mut holders = self.holders.lock();
@@ -446,13 +446,17 @@ impl PvaLinkResolver {
         if holders.get(held).is_some_and(|a| *a.cfg == **cfg) {
             return Attach::Held;
         }
-        if let Some(old) = holders.remove(held) {
-            self.unregister(held, &old);
-        }
         let id = self
             .next_attach
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let opened = self.opener.attach(cfg, &holder.record, &holder.field);
+        // Before the old config leaves: a channel both name keeps the link,
+        // its writes and its channel.
+        let opened = self
+            .opener
+            .attach(cfg, &holder.record, &holder.field, held.link);
+        if let Some(old) = holders.remove(held) {
+            self.unregister(held, &old);
+        }
         // B3: keyed by the monitor variant identity, NOT bare PV name, so
         // a `Q=1` record's scan targets are not merged with a `Q=64`
         // sibling's (pvxs keys links onto their channel by
@@ -497,9 +501,8 @@ impl PvaLinkResolver {
     /// Undo what [`Self::attach`] registered for `held`. Called under the
     /// `holders` lock.
     fn unregister(&self, held: &HeldLink, attached: &Attached) {
-        let (holder, cfg) = (&held.holder, &*attached.cfg);
-        self.registry
-            .detach_link(cfg, &holder.record, &holder.field, held.link);
+        let cfg = &*attached.cfg;
+        self.registry.detach_link(cfg, held.link, &self.reactor);
         if let Some(fanout) = self
             .scan_targets
             .write()
@@ -746,6 +749,36 @@ impl PvaLinkResolver {
             // not exist on a callback band or anywhere on the RTEMS target.
             task::sleep_background(std::time::Duration::from_millis(50)).await;
         }
+    }
+
+    /// What [`LinkSet::forward_handle`]'s handle shares with its worker, on
+    /// the channel `link` attached to; `None` when it attached to none.
+    fn forward_shared(&self, link: LinkRef<'_>) -> Option<Arc<ForwardShared>> {
+        let Some(full) = link_text(link.name) else {
+            epics_base_rs::runtime::log::errlog_vprintf(format_args!(
+                "pvalink: link name is not UTF-8: {}\n",
+                String::from_utf8_lossy(link.name)
+            ));
+            return None;
+        };
+        // A forward link shares the monitor-backed channel a value INP
+        // link would open (pvxs's `pvaLinkChannel` always monitors —
+        // `pvxs/ioc/pvalink_channel.cpp`), which is what `is_connected`
+        // checks.
+        let cfg = self.inp_cfg_for(full);
+        let latch = link.latch().clone();
+        let Ok(Some(link)) = self.opener.attached(&cfg) else {
+            return None;
+        };
+        Some(Arc::new(ForwardShared {
+            enabled: self.enabled.clone(),
+            retry: cfg.retry,
+            latch,
+            link,
+            pending: std::sync::atomic::AtomicBool::new(false),
+            wake: tokio::sync::Notify::new(),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        }))
     }
 }
 
@@ -1156,6 +1189,11 @@ impl LinkSet for PvaLinkResolver {
             LinkDirection::Inp => self.inp_cfg_for(full),
             LinkDirection::Out => self.out_cfg_for(full),
         };
+        // Its writes are on the channel its config names, as `put_value`
+        // and its forward stage them there, whatever `holders` recorded.
+        if let Some(channel) = self.registry.try_get(&cfg) {
+            channel.detach(link.serial(), &self.reactor);
+        }
         self.detach(&HeldLink::new(&holder.into(), link), &cfg);
     }
 
@@ -1264,29 +1302,9 @@ impl LinkSet for PvaLinkResolver {
     /// gates and signals and its worker opens nothing. A link attached to
     /// no channel forwards nothing.
     fn forward_handle(&self, link: LinkRef<'_>) -> Box<dyn LinkForward> {
-        let Some(full) = link_text(link.name) else {
-            epics_base_rs::runtime::log::errlog_vprintf(format_args!(
-                "pvalink: link name is not UTF-8: {}\n",
-                String::from_utf8_lossy(link.name)
-            ));
+        let Some(shared) = self.forward_shared(link) else {
             return Box::new(RefusedForward);
         };
-        // A forward link shares the monitor-backed channel a value INP
-        // link would open (pvxs's `pvaLinkChannel` always monitors —
-        // `pvxs/ioc/pvalink_channel.cpp`), which is what `is_connected`
-        // checks.
-        let cfg = self.inp_cfg_for(full);
-        let Ok(Some(link)) = self.opener.attached(&cfg) else {
-            return Box::new(RefusedForward);
-        };
-        let shared = Arc::new(ForwardShared {
-            enabled: self.enabled.clone(),
-            retry: cfg.retry,
-            link,
-            pending: std::sync::atomic::AtomicBool::new(false),
-            wake: tokio::sync::Notify::new(),
-            closed: std::sync::atomic::AtomicBool::new(false),
-        });
         self.reactor.spawn(run_forward(shared.clone()));
         Box::new(PvaForward(shared))
     }
@@ -1501,6 +1519,9 @@ struct ForwardShared {
     /// This link's own, pvxs `self->retry`: the channel is shared by every
     /// link to the PV, so its config holds whichever opened it first.
     retry: bool,
+    /// The forwarding link's, whose write the forward is: a link the
+    /// database removed writes nothing, whichever clone of its parse forwards.
+    latch: epics_base_rs::server::record::OpenLatch,
     link: Arc<PvaLink>,
     pending: std::sync::atomic::AtomicBool,
     wake: tokio::sync::Notify,
@@ -1556,7 +1577,8 @@ async fn run_forward(shared: Arc<ForwardShared>) {
         while shared.pending.swap(false, Ordering::AcqRel) {
             // A failed put is printed by the channel's put, as pvxs
             // `linkPutDone` prints it; a link that went down prints nothing.
-            let _ = shared.link.scan_forward(shared.retry).await;
+            let link = Writer::Link(LinkRef::new(b"", &shared.latch));
+            let _ = shared.link.forward(link, shared.retry).await;
         }
         shared.wake.notified().await;
     }
@@ -3235,10 +3257,11 @@ mod tests {
         assert_eq!(resolver.link_count(), 0);
     }
 
-    /// A forward bound before its link's removal and scanned after it puts
-    /// through the channel it holds and opens no other: `pvaScanForward`
+    /// A forward bound before its lset's `remove_link` and scanned after it
+    /// puts through the channel it holds and opens no other: `pvaScanForward`
     /// uses `self->lchan` (`pvalink_lset.cpp:683`). A retry link's put starts
-    /// on that channel though it is not connected.
+    /// on that channel though it is not connected. A link the database
+    /// removed forwards nothing ([`a_forward_of_a_removed_link_sends_nothing`]).
     #[epics_base_rs::epics_test]
     async fn a_forward_after_the_last_link_left_opens_no_channel() {
         #[derive(Debug)]
@@ -3281,6 +3304,130 @@ mod tests {
             },
         )
         .await;
+    }
+
+    /// A forward link leaving its channel takes its forward along: a retry
+    /// forward's put, waiting for a channel that never connects, ends.
+    #[epics_base_rs::epics_test]
+    async fn a_put_kept_for_a_removed_forward_link_alone_ends() {
+        let resolver = PvaLinkResolver::new(crate::test_reactor());
+        let holder = LinkHolder::new("ao", b"O", "FLNK");
+        let name = b"LEFT:FWD?retry=true";
+        assert_eq!(
+            LinkSet::open_link(&resolver, holder, lref(name)),
+            LinkOpen::Lset
+        );
+        let cfg = resolver.inp_cfg_for("LEFT:FWD?retry=true");
+        let held = resolver.opener.attached(&cfg).unwrap().unwrap();
+        let forward = resolver.forward_handle(lref(name));
+        assert!(forward.scan_forward().is_ok());
+        let deadline = task::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !held.put_in_flight() {
+            assert!(task::Instant::now() < deadline, "the forward never started");
+            task::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        LinkSet::remove_link(&resolver, holder, lref(name));
+        assert!(!held.put_in_flight(), "kept for nothing");
+    }
+
+    /// A forward through a parse of a link the database removed, which
+    /// still holds its handle, sends nothing, as the removed link's write
+    /// stages none.
+    #[epics_base_rs::epics_test]
+    async fn a_forward_of_a_removed_link_sends_nothing() {
+        let db = PvDatabase::new();
+        db.add_record(
+            "R",
+            Box::new(epics_base_rs::server::records::ao::AoRecord::new(0.0)),
+        )
+        .await
+        .unwrap();
+        db.put_pv_static("R.OUT", "UP:PV CA").await.unwrap();
+        let (_, old) = db
+            .record_held_links("R")
+            .into_iter()
+            .find(|(f, _)| f == "OUT")
+            .expect("a held link");
+        let link = LinkRef::new(b"GONE:FWD?retry=true", old.external().unwrap().open);
+        let resolver = PvaLinkResolver::new(crate::test_reactor());
+        let holder = LinkHolder::new("ao", b"R", "FLNK");
+        assert_eq!(LinkSet::open_link(&resolver, holder, link), LinkOpen::Lset);
+        let cfg = resolver.inp_cfg_for("GONE:FWD?retry=true");
+        let held = resolver.opener.attached(&cfg).unwrap().unwrap();
+        let shared = resolver.forward_shared(link).expect("attached");
+        db.put_pv_no_process("R.OUT", EpicsValue::String("".into()))
+            .await
+            .unwrap();
+        assert!(link.is_removed());
+        LinkSet::remove_link(&resolver, holder, link);
+        let forward = PvaForward(shared.clone());
+        assert!(forward.scan_forward().is_ok());
+        let worker = futures_util::FutureExt::now_or_never(run_forward(shared.clone()));
+        assert!(worker.is_none(), "the worker waits for the next forward");
+        assert!(
+            !shared.pending.load(std::sync::atomic::Ordering::Acquire),
+            "never forwarded"
+        );
+        assert!(!held.put_in_flight());
+        assert_eq!(resolver.link_count(), 0);
+    }
+
+    /// A link's removal drops its writes though its `holders` entry is
+    /// gone: they are on the channel its config names.
+    #[epics_base_rs::epics_test]
+    async fn a_removed_links_writes_leave_without_its_holders_entry() {
+        let resolver = PvaLinkResolver::new(crate::test_reactor());
+        let sibling = lref(b"UP:SHARED");
+        assert_eq!(
+            LinkSet::open_link(&resolver, out(b"S"), sibling),
+            LinkOpen::Lset
+        );
+        let link = lref(b"UP:SHARED?defer=true&retry=true");
+        assert_eq!(
+            LinkSet::open_link(&resolver, out(b"L"), link),
+            LinkOpen::Lset
+        );
+        resolver
+            .holders
+            .lock()
+            .retain(|held, _| held.link != link.serial());
+        LinkSet::put_value(&resolver, link, EpicsValue::Double(1.0), LinkPutOp::Plain)
+            .await
+            .unwrap();
+        let cfg = resolver.out_cfg_for("UP:SHARED");
+        let channel = resolver.opener.attached(&cfg).unwrap().unwrap();
+        assert_eq!(channel.staged_count(), 1);
+        LinkSet::remove_link(&resolver, out(b"L"), link);
+        assert_eq!(channel.staged_count(), 0);
+    }
+
+    /// A link attached again under another config of its channel keeps its
+    /// write there.
+    #[epics_base_rs::epics_test]
+    async fn a_link_attached_again_on_its_channel_keeps_its_write() {
+        let resolver = PvaLinkResolver::new(crate::test_reactor());
+        let link = lref(b"UP:AGAIN?defer=true&retry=true");
+        assert_eq!(
+            LinkSet::open_link(&resolver, out(b"L"), link),
+            LinkOpen::Lset
+        );
+        LinkSet::put_value(&resolver, link, EpicsValue::Double(1.0), LinkPutOp::Plain)
+            .await
+            .unwrap();
+        let cfg = resolver.out_cfg_for("UP:AGAIN?defer=true&retry=true");
+        let channel = resolver.opener.attached(&cfg).unwrap().unwrap();
+        assert_eq!(channel.staged_count(), 1);
+        let again = Arc::new(PvaLinkConfig {
+            proc: crate::pvalink::config::ProcMode::Pp,
+            ..(*cfg).clone()
+        });
+        let held = HeldLink::new(&Holder::from(out(b"L")), link);
+        assert!(matches!(
+            resolver.attach(&held, &again, link),
+            Attach::New(..)
+        ));
+        assert_eq!(channel.staged_count(), 1);
+        assert_eq!(resolver.link_count(), 1);
     }
 
     /// An async read after its link's removal opens nothing either.

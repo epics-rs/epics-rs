@@ -21,8 +21,10 @@
 //! WT 1 '      'pva': NOPE:Y Def NMS Q=4 pipe=F defer=F time=F retry=T atomic=F morder=0 conn=T #disconn=0'
 //! ```
 //!
-//! The disconnect cancels WRT's put and its value with it; WT's put, held
-//! while NOPE:Y had no server, goes out when it connects (NOPE:Y = 6).
+//! pvxs's disconnect cancels WRT's put and its value with it; rs keeps a
+//! `retry` link's put for the next circuit (`pvalink.rst:99-100`), so the
+//! three REM lines after it end in `Put`. WT's put, held while NOPE:Y had no
+//! server, goes out when it connects (NOPE:Y = 6).
 //!
 //! The IOCs end in the iocsh REPL, so each runs in a child (this binary
 //! re-run on [`ioc_child`]) whose piped stdin types the commands.
@@ -122,9 +124,9 @@ fn dbjlr_prints_the_pvxs_pva_report() {
     let wrt_put = sh.report_until("WRT", 1, "conn=T Put #disconn=0");
     remote.process().kill().unwrap();
     let _ = remote.process().wait();
-    let r_gone = sh.report_until("R", 1, "conn=F #disconn=1");
+    let r_gone = sh.report_until("R", 1, "conn=F Put #disconn=1");
     let r0_gone = sh.report("R", 0);
-    let wrt_gone = sh.report_until("WRT", 1, "conn=F #disconn=1");
+    let wrt_gone = sh.report_until("WRT", 1, "conn=F Put #disconn=1");
 
     let mut late = spawn_ioc(IOC_CHILD, dir.path(), "late", LATE, &late_port, "");
     let mut late_sh = Shell::new(late.process(), dir.path(), "late");
@@ -167,10 +169,10 @@ fn dbjlr_prints_the_pvxs_pva_report() {
                 "      'pva': REM Def NMS {} conn=T Put #disconn=0\n",
                 q4.replace("retry=F", "retry=T")
             ),
-            format!("      'pva': REM Def NMS {q4} conn=F #disconn=1\n"),
-            "      'pva': REM Def NMS conn=F\n".to_string(),
+            format!("      'pva': REM Def NMS {q4} conn=F Put #disconn=1\n"),
+            "      'pva': REM Def NMS conn=F Put\n".to_string(),
             format!(
-                "      'pva': REM Def NMS {} conn=F #disconn=1\n",
+                "      'pva': REM Def NMS {} conn=F Put #disconn=1\n",
                 q4.replace("retry=F", "retry=T")
             ),
             format!(

@@ -380,6 +380,53 @@ pub fn iface_indexes() -> io::Result<Vec<(String, u32)>> {
     super::win_adapters::adapter_indexes()
 }
 
+/// The changes of the host's interfaces, their flags and their addresses.
+/// Asking for them takes microseconds, reading them all milliseconds.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct IfaceChanges(socket2::Socket);
+
+#[cfg(target_os = "linux")]
+impl IfaceChanges {
+    /// Those from now on.
+    pub fn watch() -> io::Result<Self> {
+        let notices = socket2::Socket::new(
+            libc::AF_NETLINK.into(),
+            socket2::Type::RAW.nonblocking(),
+            Some(libc::NETLINK_ROUTE.into()),
+        )?;
+        // One that found no room tells as much as one that did.
+        notices.set_recv_buffer_size(0)?;
+        let groups = libc::RTMGRP_LINK | libc::RTMGRP_IPV4_IFADDR | libc::RTMGRP_IPV6_IFADDR;
+        // SAFETY: the storage is zeroed, aligned and large enough for any
+        // socket address, and the length is that of the one written.
+        let ((), to) = unsafe {
+            socket2::SockAddr::try_init(|storage, len| {
+                let to = &mut *storage.cast::<libc::sockaddr_nl>();
+                to.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+                to.nl_groups = groups as u32;
+                *len = size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+                Ok(())
+            })
+        }?;
+        notices.bind(&to)?;
+        Ok(Self(notices))
+    }
+
+    /// Whether there was one since the last call.
+    pub fn any(&self) -> bool {
+        let mut any = false;
+        loop {
+            match self.0.recv(&mut [std::mem::MaybeUninit::uninit()]) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return any,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.raw_os_error() != Some(libc::ENOBUFS) => return true,
+                Ok(_) | Err(_) => any = true,
+            }
+        }
+    }
+}
+
 /// Every address of [`all_external`]'s interfaces, in the OS's order. Walks
 /// `getifaddrs` itself on unix so that an interface with only an `fe80::`
 /// address is kept.

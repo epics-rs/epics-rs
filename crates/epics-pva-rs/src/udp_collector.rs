@@ -21,6 +21,8 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tracing::debug;
 
+#[cfg(target_os = "linux")]
+use epics_base_rs::net::iface_map::IfaceChanges;
 use epics_base_rs::net::search_udp::{CollectedDatagram, CollectorUdpSocket, Membership};
 use epics_base_rs::runtime::task::{StackSizeClass, ThreadPriority, enter_ioc_thread};
 use epics_base_rs::runtime::worker_pool::ThreadCharge;
@@ -50,9 +52,16 @@ const DATAGRAM_OVERHEAD: usize = 0;
 /// period of pvxs's `IfMapDaemon` (`evhelper.cpp:766`).
 const IFACE_RECHECK: Duration = Duration::from_secs(15);
 
-/// The same after a failed reading, or once a datagram came in on an
-/// interface the last one did not list.
+/// The same after a failed reading or an answer that could not leave from its
+/// address, and for a datagram that came in on an interface the last one did
+/// not list.
 const IFACE_RETRY: Duration = Duration::from_secs(1);
+
+/// The same while a listed address is on no interface, once they changed: a
+/// reading takes milliseconds on a host with many. A SEARCH may be answered as
+/// if the address still were on none for this long after it is back, and for
+/// [`IFACE_RETRY`] where the OS tells of no change.
+const IFACE_MISSING: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Family {
@@ -149,9 +158,8 @@ impl ListedAddr {
             self.at = self.asked;
         }
         let mut indexes = host.indexes.iter();
-        let held = host.holders(self.at).next().is_some();
         match &self.iface {
-            Some(iface) if !held => {
+            Some(iface) if !host.has(self.at) => {
                 if let Some((_, index)) = indexes.find(|(name, _)| name == iface) {
                     self.at.ifindex = *index;
                 }
@@ -206,6 +214,16 @@ impl Asked {
                         }
                     }
             }
+        }
+    }
+
+    /// Whether it is an address that takes what it does by the interface it is
+    /// on, and is on none.
+    fn is_missing(&self, host: &Host) -> bool {
+        match self {
+            Self::Addr(asked) => asked.at.ifindex != 0 && !host.has(asked.at),
+            Self::Nic(ip) => !host.has(Dest::anywhere(*ip)),
+            Self::Group(_) => false,
         }
     }
 
@@ -379,7 +397,7 @@ impl Listened {
                 // on this host needs no link.
                 let led_to = || match ip {
                     IpAddr::V6(ip) if ip.is_unicast_link_local() => false,
-                    _ => host.holders(Dest::anywhere(client)).next().is_some(),
+                    _ => host.has(Dest::anywhere(client)),
                 };
                 if !sent_to && !here && of_one_link(ip) && !led_to() {
                     return None;
@@ -397,13 +415,13 @@ impl Listened {
         usable.into_iter().map(|(.., ip)| ip).collect()
     }
 
-    /// Whether an address of the family of `ip` is on no interface.
-    fn lacks(&self, ip: IpAddr, host: Option<&Host>) -> bool {
-        let (Self::Only(addrs), Some(host)) = (self, host) else {
+    /// Whether an address of `family` is on no interface.
+    fn is_missing(&self, family: Family, host: &Host) -> bool {
+        let Self::Only(addrs) = self else {
             return false;
         };
-        let mut family = addrs.iter().filter(|a| a.at.ip.is_ipv4() == ip.is_ipv4());
-        family.any(|addr| host.holders(addr.at).next().is_none())
+        let mut addrs = addrs.iter().map(|addr| addr.at);
+        addrs.any(|at| at.ip.is_ipv4() == (family == Family::V4) && !host.has(at))
     }
 }
 
@@ -552,6 +570,10 @@ impl Host {
         held.map(move |(ip, ifindex)| (held_as(ip), ifindex))
             .filter(move |&(ip, ifindex)| addr.matches(Dest { ip, ifindex }))
             .map(|(_, ifindex)| ifindex)
+    }
+
+    fn has(&self, addr: Dest) -> bool {
+        self.holders(addr).next().is_some()
     }
 
     /// Where the caller of the public API asked for: an address stands for
@@ -728,6 +750,8 @@ struct Members {
     entries: Vec<Entry>,
     /// `None` until a reading succeeds.
     host: Option<Host>,
+    /// Shared with [`Schedule::doubts`].
+    doubts: Arc<Doubts>,
     joined: Vec<Membership>,
     /// The joins that failed the last time, so that one is logged once for
     /// as long as it fails.
@@ -760,6 +784,8 @@ impl Members {
         }
         if let Some(host) = &self.host {
             self.entries.iter_mut().for_each(|e| e.place(host));
+            let missing = self.entries.iter().any(|e| e.is_missing(on.family, host));
+            self.doubts.missing.store(missing, Ordering::Release);
         }
         let read = self.host.is_some();
         let joins = self.entries.iter().flat_map(|e| &e.joins);
@@ -853,26 +879,15 @@ impl Members {
         }
     }
 
-    /// Queues `search` for each listener it is for, of those in `only` if
-    /// any, with the addresses its answer may leave from. One without such an
-    /// address is not given it; returned are those an interface read since
-    /// may give one.
-    fn search(
-        &mut self,
-        search: &Received,
-        only: Option<&[u64]>,
-        bytes: usize,
-        port: u16,
-    ) -> Vec<u64> {
+    /// Queues `search` for each listener it is for that has an address its
+    /// answer may leave from.
+    fn search(&mut self, search: &Received, bytes: usize, port: u16) {
         let host = self.host.as_ref();
-        let mut unanswered = Vec::new();
         for entry in &mut self.entries {
             let Deliver::Search(queue) = &mut entry.deliver else {
                 continue;
             };
-            if only.is_some_and(|only| !only.contains(&entry.id))
-                || !entry.takes.take(search.dest, host)
-            {
+            if !entry.takes.take(search.dest, host) {
                 continue;
             }
             let ips = queue.listened.sources(search, host);
@@ -883,11 +898,8 @@ impl Members {
                     bytes,
                     port,
                 );
-            } else if queue.listened.lacks(search.from.ip, host) {
-                unanswered.push(entry.id);
             }
         }
-        unanswered
     }
 
     fn beacon(&mut self, beacon: &Beacon, dest: Option<Dest>) {
@@ -1214,7 +1226,7 @@ impl SearchListener {
         {
             use crate::server_native::search_engine::send_from;
             let socket = collector.socket.socket.socket();
-            let outdated = || collector.ifaces_stale.store(true, Ordering::Release);
+            let outdated = || collector.doubts.refused.store(true, Ordering::Release);
             let mut unsent = None;
             for (nth, &ip) in from.ips.iter().enumerate() {
                 // The interface it came in on may have no route to `dest`.
@@ -1290,6 +1302,20 @@ impl Entry {
             queue.listened.place(host);
         }
     }
+
+    /// Whether an address of it on the collector of `family` is on no
+    /// interface.
+    fn is_missing(&self, family: Family, host: &Host) -> bool {
+        let taken = match &self.takes {
+            Takes::Any => false,
+            Takes::Only(asked) => asked.iter().any(|asked| asked.is_missing(host)),
+        };
+        taken
+            || match &self.deliver {
+                Deliver::Search(queue) => queue.listened.is_missing(family, host),
+                Deliver::Beacon(_) => false,
+            }
+    }
 }
 
 enum Deliver {
@@ -1340,9 +1366,9 @@ struct Collector {
     port: u16,
     socket: Arc<Socket>,
     members: Arc<Mutex<Members>>,
-    /// Shared with [`Schedule::stale`].
+    /// Shared with [`Schedule::doubts`].
     #[cfg(target_os = "linux")]
-    ifaces_stale: Arc<AtomicBool>,
+    doubts: Arc<Doubts>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     _registry: Arc<Registry>,
@@ -1356,8 +1382,8 @@ impl Collector {
         };
         let socket = CollectorUdpSocket::bind(bind)?;
         let port = socket.local_addr()?.port();
-        let ifaces_stale = Arc::<AtomicBool>::default();
-        let mut schedule = Schedule::new(Arc::clone(&ifaces_stale));
+        let doubts = Arc::<Doubts>::default();
+        let mut schedule = Schedule::new(Arc::clone(&doubts));
         let mut routes = Routes {
             port,
             #[cfg(not(epics_embedded_target))]
@@ -1374,7 +1400,10 @@ impl Collector {
             family,
             socket,
         });
-        let members = Arc::<Mutex<Members>>::default();
+        let members = Arc::new(Mutex::new(Members {
+            doubts: Arc::clone(&doubts),
+            ..Members::default()
+        }));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
             let (socket, members, stop) =
@@ -1401,7 +1430,7 @@ impl Collector {
             socket,
             members,
             #[cfg(target_os = "linux")]
-            ifaces_stale,
+            doubts,
             stop,
             thread: Some(thread),
             _registry: registry,
@@ -1423,9 +1452,34 @@ impl Drop for Collector {
 /// which wakes without a datagram too, since a group on an interface not
 /// joined yet brings none.
 struct Schedule {
-    /// Set by a SEARCH that found an address it is to be answered from gone.
-    stale: Arc<AtomicBool>,
+    doubts: Arc<Doubts>,
     last: Option<Reading>,
+    /// Those not read yet; `None` where the OS tells of none.
+    changes: Option<IfaceChanges>,
+}
+
+#[cfg(not(target_os = "linux"))]
+enum IfaceChanges {}
+
+#[cfg(not(target_os = "linux"))]
+impl IfaceChanges {
+    fn watch() -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn any(&self) -> bool {
+        match *self {}
+    }
+}
+
+/// Why a collector's last reading of the interfaces may not hold for long.
+#[derive(Default)]
+struct Doubts {
+    /// A listed address was on none, as [`Members::renew`] found.
+    missing: AtomicBool,
+    /// An answer since could not leave from its address, which may be gone or
+    /// have no route to the client.
+    refused: AtomicBool,
 }
 
 struct Reading {
@@ -1435,26 +1489,44 @@ struct Reading {
 }
 
 impl Schedule {
-    fn new(stale: Arc<AtomicBool>) -> Self {
-        Self { stale, last: None }
+    fn new(doubts: Arc<Doubts>) -> Self {
+        let changes = IfaceChanges::watch();
+        Self {
+            doubts,
+            last: None,
+            changes: changes
+                .inspect_err(|e| debug!("no notice of changed interfaces: {e}"))
+                .ok(),
+        }
     }
 
     /// Whether to read them now, a datagram having come in on `ifindex`, 0
-    /// for none. Whatever a peer sends, not sooner than [`IFACE_RETRY`].
-    fn due(&self, ifindex: u32) -> bool {
+    /// for none, for an address they had or a new one.
+    fn due(&self, ifindex: u32, new_address: bool) -> bool {
         let Some(last) = &self.last else {
             return true;
         };
-        let wait = match &last.listed {
-            _ if self.stale.load(Ordering::Acquire) => IFACE_RETRY,
+        let age = last.at.elapsed();
+        age >= self.age(last, ifindex, new_address)
+            || age >= IFACE_MISSING
+                && self.doubts.missing.load(Ordering::Acquire)
+                && self.changes.as_ref().is_some_and(IfaceChanges::any)
+    }
+
+    /// The age at which `last` is read again though nothing tells of a change.
+    /// A peer can bring it down to [`IFACE_RETRY`], no further.
+    fn age(&self, last: &Reading, ifindex: u32, new_address: bool) -> Duration {
+        let untold = self.changes.is_none() && self.doubts.missing.load(Ordering::Acquire);
+        match &last.listed {
+            _ if untold || new_address => IFACE_RETRY,
+            _ if self.doubts.refused.load(Ordering::Acquire) => IFACE_RETRY,
             Some(listed) if ifindex == 0 || listed.contains(&ifindex) => IFACE_RECHECK,
             _ => IFACE_RETRY,
-        };
-        last.at.elapsed() >= wait
+        }
     }
 
     fn read(&mut self) -> io::Result<Host> {
-        self.stale.store(false, Ordering::Release);
+        self.doubts.refused.store(false, Ordering::Release);
         let host = Host::read();
         self.last = Some(Reading {
             at: Instant::now(),
@@ -1495,11 +1567,14 @@ fn receive(
     let mut drops = 0u32;
     while !stop.load(Ordering::Acquire) {
         let received = on.socket.recv(&mut buf);
-        let ifindex = match &received {
-            Ok(Some(datagram)) => datagram.ifindex,
-            _ => 0,
+        let (ifindex, new_address) = match &received {
+            Ok(Some(datagram)) => (
+                datagram.ifindex,
+                routes.lacks_address_of(&buf[..datagram.n], datagram),
+            ),
+            _ => (0, false),
         };
-        if schedule.due(ifindex) {
+        if schedule.due(ifindex, new_address) {
             read_interfaces(on, schedule, routes, members);
         }
         let datagram = match received {
@@ -1521,32 +1596,9 @@ fn receive(
             Routed::Drop => {}
             #[cfg(not(epics_embedded_target))]
             Routed::Forward(bytes) => routes.forward(&on.socket, &bytes, datagram.src),
-            Routed::Search(s) => take_search(&s, on, schedule, routes, members, search_bytes),
+            Routed::Search(s) => members.lock().search(&s, search_bytes, routes.port),
             Routed::Beacon(beacon, dest) => members.lock().beacon(&beacon, dest),
         }
-    }
-}
-
-/// Hands `search` to its listeners. Those with no address to answer from get
-/// it once the interfaces are read again, or not at all.
-fn take_search(
-    search: &Received,
-    on: &Socket,
-    schedule: &mut Schedule,
-    routes: &mut Routes,
-    members: &Mutex<Members>,
-    bytes: usize,
-) {
-    let port = routes.port;
-    let unanswered = members.lock().search(search, None, bytes, port);
-    if unanswered.is_empty() {
-        return;
-    }
-    schedule.stale.store(true, Ordering::Release);
-    if schedule.due(search.came_in_on()) {
-        read_interfaces(on, schedule, routes, members);
-        let only = Some(&unanswered[..]);
-        members.lock().search(search, only, bytes, port);
     }
 }
 
@@ -1596,6 +1648,7 @@ struct HostRoutes {
     ifaces: crate::server_native::search_engine::IfaceRoutes,
     loopback: Vec<u32>,
     local_v4: std::collections::HashSet<Ipv4Addr>,
+    broadcasts: std::collections::HashSet<Ipv4Addr>,
 }
 
 #[cfg(not(epics_embedded_target))]
@@ -1608,6 +1661,30 @@ impl HostRoutes {
             .map(|i| i.index)
             .collect();
         self.local_v4 = ifaces.iter().map(|i| i.ip).collect();
+        self.broadcasts = ifaces
+            .iter()
+            .flat_map(|i| [i.broadcast, i.rx_broadcast()])
+            .flatten()
+            .collect();
+    }
+
+    /// Whether the host has an address that these do not: the one the
+    /// datagram was sent to, or, by another server's reading, the one its
+    /// ORIGIN_TAG names.
+    fn lacks_address_of(&self, raw: &[u8], datagram: &CollectedDatagram) -> bool {
+        let Some(IpAddr::V4(mut addr)) = datagram.dest else {
+            return false;
+        };
+        if addr == epics_base_rs::net::ORIGIN_TAG_MCAST_GROUP
+            && let Some((Some(origin), _)) = crate::codec::PvaCodec::try_peel_origin_tag(raw)
+        {
+            addr = origin;
+        }
+        !(addr.is_multicast()
+            || addr.is_broadcast()
+            || addr.is_loopback()
+            || self.local_v4.contains(&addr)
+            || self.broadcasts.contains(&addr))
     }
 
     /// pvxs `handle_one` (`udp_collector.cpp:273-318`); `None` for the group
@@ -2001,43 +2078,99 @@ pub(crate) mod tests {
         );
     }
 
-    /// Read again when old, and a second after the last where that one failed
-    /// or does not know the interface a datagram came in on.
+    /// How old a reading gets, where the OS tells of no change, depends on
+    /// what it found and on what came since. No peer brings that under
+    /// [`IFACE_RETRY`].
     #[test]
     fn the_interfaces_are_read_again_when_the_last_reading_no_longer_fits() {
-        const EARLY: Duration = Duration::from_millis(500);
-        let read = |listed: Option<Vec<u32>>, ago| Schedule {
-            stale: Arc::default(),
-            last: Some(Reading {
-                at: Instant::now().checked_sub(ago).expect("a host up so long"),
-                listed,
+        let schedule = |missing: bool, refused: bool| Schedule {
+            doubts: Arc::new(Doubts {
+                missing: missing.into(),
+                refused: refused.into(),
             }),
+            last: None,
+            changes: None,
         };
-        assert!(Schedule::new(Arc::default()).due(0), "never read");
-        let known = |ago| read(Some(vec![1, 2]), ago);
-        for ifindex in [0, 2] {
-            assert!(!known(IFACE_RECHECK - EARLY).due(ifindex));
-            assert!(known(IFACE_RECHECK).due(ifindex));
-        }
-        assert!(!known(IFACE_RETRY - EARLY).due(3), "an unknown one");
-        assert!(known(IFACE_RETRY).due(3), "an unknown one");
-        for ifindex in [0, 2] {
-            assert!(!read(None, IFACE_RETRY - EARLY).due(ifindex), "it failed");
-            assert!(read(None, IFACE_RETRY).due(ifindex), "it failed");
-        }
-        let found_one_gone = |ago| {
-            let known = known(ago);
-            known.stale.store(true, Ordering::Release);
-            known
+        let reading = |listed: Option<Vec<u32>>, ago| Reading {
+            at: Instant::now().checked_sub(ago).expect("a host up so long"),
+            listed,
         };
-        for ifindex in [0, 2, 3] {
-            assert!(!found_one_gone(IFACE_RETRY - EARLY).due(ifindex));
-            assert!(found_one_gone(IFACE_RETRY).due(ifindex));
+        let known = || Some(vec![1, 2]);
+        assert!(schedule(false, false).due(0, false), "never read");
+        for (listed, missing, refused, ifindex, new_address, age) in [
+            (known(), false, false, 0, false, IFACE_RECHECK),
+            (known(), false, false, 2, false, IFACE_RECHECK),
+            (known(), false, false, 2, true, IFACE_RETRY),
+            (known(), false, false, 3, false, IFACE_RETRY),
+            (known(), false, true, 0, false, IFACE_RETRY),
+            (known(), false, true, 2, false, IFACE_RETRY),
+            (known(), false, true, 3, true, IFACE_RETRY),
+            (None, false, false, 0, false, IFACE_RETRY),
+            (None, false, true, 2, false, IFACE_RETRY),
+            (known(), true, false, 0, false, IFACE_RETRY),
+            (known(), true, false, 2, false, IFACE_RETRY),
+            (known(), true, true, 3, true, IFACE_RETRY),
+            (None, true, false, 0, false, IFACE_RETRY),
+        ] {
+            let case = format!("{listed:?} {missing} {refused} {ifindex} {new_address}");
+            let mut schedule = schedule(missing, refused);
+            let last = reading(listed.clone(), Duration::ZERO);
+            assert_eq!(schedule.age(&last, ifindex, new_address), age, "{case}");
+            schedule.last = Some(reading(listed, age));
+            assert!(schedule.due(ifindex, new_address), "{case}");
         }
-        let mut read_since = found_one_gone(IFACE_RETRY);
-        read_since.read().expect("the interfaces");
-        read_since.last.as_mut().expect("a reading").at -= IFACE_RETRY;
-        assert!(!read_since.due(0), "read once for it");
+        for (missing, age) in [(false, IFACE_RECHECK), (true, IFACE_RETRY)] {
+            let mut schedule = schedule(missing, true);
+            schedule.read().expect("the interfaces");
+            let last = schedule.last.as_ref().expect("a reading");
+            assert_eq!(schedule.age(last, 0, false), age, "read once for a refusal");
+        }
+    }
+
+    /// What the last reading decides for an address it has on no interface:
+    /// which broadcasts it takes, on which link it is, whether it answers.
+    #[cfg(not(epics_embedded_target))]
+    #[test]
+    fn a_listed_address_no_interface_has_is_missing() {
+        use crate::server_native::search_engine::ServerInterfaces;
+        let host = host(&[
+            (1, "lo", [127, 0, 0, 1], None),
+            (2, "e0", [10, 0, 0, 1], Some([10, 0, 0, 255])),
+        ]);
+        let missing = |listener: &SearchListener| {
+            let collector = &listener.listener.collector;
+            let members = collector.members.lock();
+            members.entries[0].is_missing(collector.socket.family, &host)
+        };
+        let manager = UdpManager::instance(false);
+        for (listed, v4, v6) in [
+            (&[][..], false, false),
+            (&["10.0.0.1:0", "127.0.0.2:0"], false, false),
+            (&["10.0.1.1:0"], true, false),
+            (&["10.0.0.1:0", "10.0.1.1:0"], true, false),
+            (&["[::]:0", "10.0.1.1:0"], true, false),
+            (&["0.0.0.0:0", "10.0.1.1:0"], false, false),
+            (&["[fe80::2%2]:0"], false, false),
+            (&["[fe80::2%3]:0"], false, true),
+            (&["10.0.0.1:0", "[fd00:1::1]:0"], false, true),
+            (&["10.0.1.1:0", "[fe80::2%2]:0"], true, false),
+            (&["0.0.0.0:0", "[fe80::2%3]:0"], false, true),
+            // Taken from any interface, and answered from any address.
+            (&["0.0.0.0:0", "[fd00:1::1]:0"], false, false),
+        ] {
+            let addrs = listed.iter().map(|a| a.parse().expect("an address"));
+            let interfaces = ServerInterfaces {
+                addrs: addrs.collect(),
+                groups: Vec::new(),
+            };
+            let listeners = interfaces.listen(&manager, 0).expect("listeners");
+            let got = [listeners.v4, listeners.v6].map(|on| on.is_some_and(|on| missing(&on)));
+            assert_eq!(got, [v4, v6], "{listed:?}");
+        }
+        let public = ["10.0.0.255", "255.255.255.255", "239.1.1.1", "10.0.1.1"];
+        let public = public.map(|ip| ip.parse().expect("an address"));
+        let listener = manager.on_search(Family::V4, 0, Dests::Only(public.into()), &[]);
+        assert!(!missing(&listener.expect("a collector binds")));
     }
 
     #[cfg(not(epics_embedded_target))]
@@ -2493,6 +2626,47 @@ pub(crate) mod tests {
             ));
         }
 
+        #[test]
+        fn an_address_the_last_reading_lacks_is_a_new_one() {
+            let mut routes = HostRoutes::default();
+            routes.take(
+                &host(&[
+                    (1, "lo", [127, 0, 0, 1], None),
+                    (2, "e0", [10, 0, 0, 1], Some([10, 0, 0, 255])),
+                    // Without `brd`, `ifa_broadaddr` is the address itself.
+                    (3, "e1", [10, 0, 1, 1], Some([10, 0, 1, 1])),
+                ])
+                .v4,
+            );
+            let lacks =
+                |to: IpAddr, raw: &[u8]| routes.lacks_address_of(raw, &arrived(peer(), to, 2));
+            let bare = search_frame(1);
+            for (to, new) in [
+                ([127, 0, 0, 2], false),
+                ([10, 0, 0, 1], false),
+                ([10, 0, 1, 1], false),
+                ([10, 0, 2, 1], true),
+                ([10, 0, 0, 255], false),
+                #[cfg(target_os = "linux")]
+                ([10, 0, 1, 255], false),
+                ([10, 0, 2, 255], true),
+                ([255; 4], false),
+                ([239, 1, 1, 1], false),
+                ([224, 0, 0, 128], false),
+            ] {
+                assert_eq!(lacks(to.into(), &bare), new, "sent to {to:?}");
+            }
+            for (origin, new) in [
+                ([10, 0, 0, 1], false),
+                ([10, 0, 2, 1], true),
+                ([0; 4], false),
+            ] {
+                let mut tagged = PvaCodec::build_origin_tag_prefix(origin.into()).to_vec();
+                tagged.extend_from_slice(&bare);
+                assert_eq!(lacks(group(), &tagged), new, "tagged {origin:?}");
+            }
+        }
+
         /// A tag that did not come through the group is not honoured
         /// (`:522-533`).
         #[test]
@@ -2832,8 +3006,7 @@ pub(crate) mod tests {
                 ..replier()
             });
             let mut buf = [0u8; 1024];
-            // One it does not find an address for is offered it once more
-            // after the witness has it.
+            // The witness may be sent one after `listener` was last read here.
             let (mut sent, mut last) = (0, 0);
             let until = deadline();
             while last <= 2 {
@@ -3626,49 +3799,193 @@ pub(crate) mod tests {
             assert!(answered > last + 3, "SEARCH {answered} answered");
         }
 
-        /// An address that is back answers the very SEARCH that has the
-        /// interfaces read again, which none has within [`IFACE_RETRY`].
-        #[epics_macros_rs::epics_test]
-        async fn a_search_no_address_answers_has_the_interfaces_read_first() {
+        /// While an address is missing, the interfaces are read again once
+        /// they changed in anything a reading lists, not before.
+        #[test]
+        fn a_missing_address_is_looked_for_once_the_interfaces_changed() {
             if !test_netns::enter() {
                 return;
             }
-            let [addr, site]: [IpAddr; 2] =
-                ["10.5.0.2", SITE_GROUP].map(|ip| ip.parse().expect("an address"));
-            let interfaces = ServerInterfaces {
-                addrs: vec![SocketAddr::new(addr, 0)],
-                groups: vec![group(SITE_GROUP, None)],
+            test_netns::ip("link add d0 type dummy\nlink set d0 addrgenmode none\n");
+            let mut schedule = Schedule::new(Arc::default());
+            let mut due = |missing: bool, ago| {
+                schedule.doubts.missing.store(missing, Ordering::Release);
+                schedule.last = Some(Reading {
+                    at: Instant::now().checked_sub(ago).expect("a host up so long"),
+                    listed: Some(Vec::new()),
+                });
+                schedule.due(0, false)
             };
-            let listeners = interfaces.listen(&UdpManager::instance(false), 0);
-            let mut listener = listeners.expect("listeners").v4.expect("on v4");
-            let collector = Arc::clone(&listener.listener.collector);
-            // The receiving thread has nothing to read the interfaces for.
-            let members = Mutex::new(std::mem::take(&mut *collector.members.lock()));
-            let mut routes = Routes {
-                port: listener.port(),
-                host: Some(HostRoutes::default()),
-            };
-            let search = Received {
-                frame: Arc::new([]),
-                src: "10.5.0.9:9".parse().expect("a client"),
-                origin: Origin::Direct,
-                from: Dest::anywhere(Family::V4.any()),
-                dest: Some(Dest::anywhere(site)),
-            };
-            test_netns::ip("addr add 10.5.0.2/24 dev lo\n");
-            for (ago, answered) in [(IFACE_RETRY / 2, false), (IFACE_RETRY, true)] {
-                let mut schedule = Schedule {
-                    stale: Arc::default(),
-                    last: Some(Reading {
-                        at: Instant::now().checked_sub(ago).expect("a host up so long"),
-                        listed: Some(vec![1]),
-                    }),
-                };
-                let on = &collector.socket;
-                take_search(&search, on, &mut schedule, &mut routes, &members, 0x10000);
-                let got = listener.try_recv().map(|s| s.reply_from.ips);
-                assert_eq!(got, answered.then(|| vec![addr]), "read {ago:?} ago");
+            assert!(!due(true, IFACE_RETRY), "nothing changed");
+            for change in [
+                "addr add 10.1.0.2/24 dev d0",
+                "link set d0 up",
+                "addr add fd00:1::2/64 dev d0 nodad",
+                "link set d0 down",
+                "link set d0 name d1",
+                "link del d1",
+                "link add d0 type dummy",
+            ] {
+                test_netns::ip(&format!("{change}\n"));
+                assert!(!due(false, IFACE_RETRY), "{change}: none missing");
+                assert!(!due(true, Duration::ZERO), "{change}: only just read");
+                // An IPv6 address is told of once it can be used.
+                let until = deadline();
+                while !due(true, IFACE_MISSING) {
+                    assert!(Instant::now() < until, "{change}: not told");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
             }
+            let many: String = (1..200)
+                .map(|n| format!("addr add 10.2.0.{n}/24 dev d0\n"))
+                .collect();
+            test_netns::ip(&many);
+            assert!(due(true, IFACE_MISSING), "more than there is room for");
+            assert!(!due(true, IFACE_RETRY), "all of them read");
+        }
+
+        /// The first SEARCH [`IFACE_MISSING`] after the last reading, or
+        /// [`IFACE_RETRY`] where nothing tells of the change, finds an address
+        /// that is back, however it was sent and whichever listener took it.
+        #[epics_macros_rs::epics_test]
+        async fn a_search_finds_a_listed_address_that_is_back() {
+            if !test_netns::enter() {
+                return;
+            }
+            test_netns::twin_links();
+            // `s0` keeps an address, or the kernel's reverse path filter drops
+            // all that comes in there.
+            dual(0, "addr add 10.8.0.2/24 dev s0\n");
+            test_netns::ip(
+                "addr add 10.9.0.2/24 dev s1\n\
+                 addr add fd00:9::2/64 dev s1 nodad\n\
+                 addr del 10.1.0.2/24 dev s0\n",
+            );
+            const V4: &str = "10.1.0.2";
+            const V6: &str = "fd00:1::2";
+            for (listed, asked, to, told) in [
+                (&[V4][..], SITE_GROUP, "10.1.0.255", true),
+                (&["10.9.0.2", V4], SITE_GROUP, "10.1.0.255", true),
+                (&["10.9.0.2", V4], SITE_GROUP, V4, true),
+                (&["10.9.0.2", V4], SITE_GROUP, SITE_GROUP, true),
+                (&[V4], SITE_GROUP, SITE_GROUP, true),
+                (&["fd00:9::2", V6], LINK_GROUP, LINK_GROUP, true),
+                (&["10.9.0.2", V4], SITE_GROUP, "10.1.0.255", false),
+            ] {
+                let ips = |ip: &&str| ip.parse::<IpAddr>().expect("an address");
+                let interfaces = ServerInterfaces {
+                    addrs: listed.iter().map(|ip| (ips(ip), 0).into()).collect(),
+                    groups: vec![group(asked, Some("s0"))],
+                };
+                let manager = UdpManager::instance(false);
+                let listeners = interfaces.listen(&manager, 0).expect("listeners");
+                let (family, listener, back) = match (listeners.v4, listeners.v6) {
+                    (Some(v4), None) => (Family::V4, v4, format!("{V4}/24 brd +")),
+                    (None, Some(v6)) => (Family::V6, v6, format!("{V6}/64 nodad")),
+                    _ => panic!("listeners of both families"),
+                };
+                let got = sources_once_back(&manager, family, listener, &back, ips(&to), told);
+                test_netns::ip(&format!("addr del {back} dev s0\n"));
+                let first = got.first().map(IpAddr::to_string);
+                let case = format!("{listed:?} {to} {told}");
+                assert_eq!(first.as_deref(), listed.last().copied(), "{case}");
+            }
+        }
+
+        /// One sent to an address that was on no interface goes to every
+        /// server of the host, though none lists it.
+        #[epics_macros_rs::epics_test]
+        async fn a_search_to_an_address_that_is_new_is_forwarded() {
+            if !test_netns::enter() {
+                return;
+            }
+            test_netns::twin_links();
+            dual(
+                0,
+                "addr add 10.8.0.2/24 dev s0\naddr del 10.1.0.2/24 dev s0\n",
+            );
+            let manager = UdpManager::instance(false);
+            let listeners = ServerInterfaces::default().listen(&manager, 0);
+            let listener = listeners.expect("listeners").v4.expect("on v4");
+            let to = Ipv4Addr::new(10, 1, 0, 2);
+            let back = format!("{to}/24 brd +");
+            let got = sources_once_back(&manager, Family::V4, listener, &back, to.into(), false);
+            // Only the tag of the forward names the address.
+            assert_eq!(got, [IpAddr::from(to), Family::V4.any()]);
+        }
+
+        /// The addresses to answer a SEARCH sent `to` from, by a collector
+        /// with the listeners of that of `listener`, which last read the
+        /// interfaces before `s0` had `back`: [`IFACE_MISSING`] ago and `told`
+        /// of it, or [`IFACE_RETRY`] ago.
+        fn sources_once_back(
+            manager: &UdpManager,
+            family: Family,
+            mut listener: SearchListener,
+            back: &str,
+            to: IpAddr,
+            told: bool,
+        ) -> Vec<IpAddr> {
+            let witness = manager.on_search(family, listener.port(), Dests::Any, &[]);
+            let mut witness = witness.expect("the collector of the listener");
+            let members = std::mem::take(&mut *listener.listener.collector.members.lock());
+            // The kernel tells the socket bound last first.
+            let all_told = IfaceChanges::watch().expect("notices");
+            let changes = told.then(|| IfaceChanges::watch().expect("notices"));
+            test_netns::ip(&format!("addr add {back} dev s0\n"));
+            let until = deadline();
+            while !all_told.any() {
+                assert!(Instant::now() < until, "{back}: not told");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let ago = if told { IFACE_MISSING } else { IFACE_RETRY };
+            let bound = CollectorUdpSocket::bind(SocketAddr::new(family.any(), 0));
+            let socket = bound.expect("a collector binds");
+            let port = socket.local_addr().expect("its address").port();
+            let on = Socket {
+                port,
+                family,
+                socket,
+            };
+            let indexes = Host::read().expect("the interfaces").indexes;
+            let mut schedule = Schedule {
+                doubts: Arc::clone(&members.doubts),
+                last: Some(Reading {
+                    at: Instant::now().checked_sub(ago).expect("a host up so long"),
+                    listed: Some(indexes.into_iter().map(|(_, index)| index).collect()),
+                }),
+                changes,
+            };
+            let mut routes = Routes {
+                port,
+                host: (family == Family::V4).then(HostRoutes::default),
+            };
+            for &at in &members.joined {
+                on.socket.join(at).expect("a group joined before");
+            }
+            let members = Mutex::new(members);
+            let stop = AtomicBool::new(false);
+            let taken = std::thread::scope(|scope| {
+                scope.spawn(|| receive(&on, &mut schedule, &mut routes, &members, &stop, 0x10000));
+                let [v4, v6] = dual_clients(0, [port; 2]);
+                let (client, mut dest) = if to.is_ipv4() { v4 } else { v6 };
+                if !to.is_multicast() {
+                    dest.set_ip(to);
+                }
+                let sent = client.send_to(&search_by(&client, 1), dest);
+                let until = deadline();
+                while sent.is_ok() && witness.queued() == 0 && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                stop.store(true, Ordering::Release);
+                on.socket.wake();
+                sent.expect("send a SEARCH");
+                witness.try_recv()
+            });
+            assert!(taken.is_some(), "no SEARCH sent to {to} was received");
+            assert!(!schedule.doubts.missing.load(Ordering::Acquire), "{back}");
+            let got = listener.try_recv();
+            got.map_or(Vec::new(), |search| search.reply_from.ips)
         }
 
         /// The interface comes back under another index, which leaves its old
@@ -3784,8 +4101,8 @@ pub(crate) mod tests {
                     ifindex: on(SERVER, "s0", 0).scope_id(),
                 };
                 listener.reply(&[7; 8], dest, &from).expect("a route by s1");
-                let stale = &listener.listener.collector.ifaces_stale;
-                assert!(!stale.load(Ordering::Acquire), "from {ip}");
+                let refused = &listener.listener.collector.doubts.refused;
+                assert!(!refused.load(Ordering::Acquire), "from {ip}");
             }
         }
 
@@ -4085,24 +4402,24 @@ pub(crate) mod tests {
         let to = client.local_addr().expect("the client's address");
         let collector = &listener.listener.collector;
         let reply = |bytes: &[u8], ips: &[Ipv4Addr]| {
-            collector.ifaces_stale.store(false, Ordering::Release);
+            collector.doubts.refused.store(false, Ordering::Release);
             let ips = ips.iter().copied().map(IpAddr::V4).collect();
             let sent = listener.reply(bytes, to, &ReplyFrom { ips, ifindex: 0 });
-            (sent, collector.ifaces_stale.load(Ordering::Acquire))
+            (sent, collector.doubts.refused.load(Ordering::Acquire))
         };
         let [first, second] = [2, 3].map(|n| Ipv4Addr::new(127, 0, 0, n));
         let gone = Ipv4Addr::new(192, 0, 2, 1);
         // Refused with EINVAL by every kernel, as any address that is not the
         // host's is by one before Linux 5.4.
         let invalid = Ipv4Addr::new(224, 0, 0, 1);
-        for (nth, (ips, from, stale)) in (0u8..).zip([
+        for (nth, (ips, from, refused)) in (0u8..).zip([
             (&[first, second][..], first, false),
             (&[gone, second], second, true),
             (&[invalid, gone, first], first, true),
         ]) {
             let (sent, found_one_gone) = reply(&[nth], ips);
             sent.expect("a reply");
-            assert_eq!(found_one_gone, stale, "{ips:?}");
+            assert_eq!(found_one_gone, refused, "{ips:?}");
             let mut buf = [0u8; 8];
             let (n, sender) = client.recv_from(&mut buf).expect("the reply");
             assert_eq!((&buf[..n], sender.ip()), (&[nth][..], from.into()));

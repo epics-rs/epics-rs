@@ -40,7 +40,7 @@ use epics_pva_rs::server_native::source::{
     PutSink, SourceRead,
 };
 
-use super::channel_cache::{ChannelCache, Subscribed};
+use super::channel_cache::{ChannelCache, Subscribed, Wait};
 use super::error::GwError;
 use crate::acf_inp::{InpClient, PolicyPublisher};
 use crate::match_lane::{LaneSearch, SearchLane};
@@ -388,8 +388,9 @@ impl UpstreamIdentities {
 #[derive(Clone)]
 pub struct GatewayChannelSource {
     cache: Arc<ChannelCache>,
-    /// How long a downstream channel creation or monitor waits for its
-    /// upstream channel to connect or answer the monitor's INIT.
+    /// How long a downstream channel creation waits for its upstream channel
+    /// to connect. A monitor waits for its upstream's INIT answer as long as
+    /// its client does.
     pub connect_timeout: Duration,
     /// The only limit on a forwarded RPC, connecting its upstream channel
     /// included; the upstream client's own operation timeout does not apply.
@@ -1184,7 +1185,7 @@ impl GatewayChannelSource {
             .subscribe_raw_holding(
                 name,
                 pv_request,
-                self.connect_timeout,
+                Wait::WhileAwaited(self.connect_timeout),
                 queue_size as usize,
                 slot,
             )
@@ -1215,7 +1216,7 @@ impl GatewayChannelSource {
             .subscribe_holding(
                 name,
                 pv_request,
-                self.connect_timeout,
+                Wait::WhileAwaited(self.connect_timeout),
                 queue_size as usize,
                 item,
                 slot,

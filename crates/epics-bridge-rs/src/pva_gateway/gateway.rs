@@ -71,9 +71,9 @@ pub struct PvaGatewayConfig {
     /// How often the cache prunes idle entries. Pass
     /// [`DEFAULT_CLEANUP_INTERVAL`] (30 s) to match pvxs.
     pub cleanup_interval: Period,
-    /// Per-PV connect timeout: the maximum time `has_pv` /
-    /// `get_value` / `subscribe` wait for the upstream IOC to deliver
-    /// a first monitor event. Default 5 s.
+    /// How long a downstream channel creation waits for its upstream channel
+    /// to connect, and [`PvaGateway::prefetch`] for each name. A monitor waits
+    /// for its upstream's answer as long as its client does. Default 5 s.
     pub connect_timeout: Duration,
     /// Hard cap on the number of cached upstream channels. Past this,
     /// new lookups return `GwError::CacheFull` instead of growing the

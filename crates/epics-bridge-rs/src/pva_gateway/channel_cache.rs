@@ -287,8 +287,8 @@ enum Setup {
     /// INIT was accepted since: a downstream monitor waits for the next.
     Interrupted(Cycle),
     /// Unanswered, the last subscription having ended with `error` while it
-    /// was not serving, and the next is on its way: a downstream monitor whose
-    /// wait ends first is refused with `error`.
+    /// was not serving, and the next is on its way: a lookup whose limit runs
+    /// out first ([`Wait::Within`]) errs with `error`.
     Retrying { error: OpError, race: Race },
     /// The upstream declined the last subscription's INIT with this error,
     /// which no later one is taken to outlive: every downstream monitor
@@ -415,9 +415,10 @@ impl Setup {
     }
 
     /// When the next subscription opens, the monitor task's backoff running
-    /// out at `backed_off`: never once refused, and by `owed`, the middle of
-    /// the earliest wait no subscription opened for since it started, so
-    /// every lookup sees one opened within its wait whatever ended the last.
+    /// out at `backed_off`: never once refused, and by `owed`, the earliest
+    /// [`Wait::owed`] of the waits no subscription opened for since they
+    /// started, so every lookup sees one opened within its limit whatever
+    /// ended the last.
     fn resubscribe_at(&self, backed_off: Instant, owed: Option<Instant>) -> Option<Instant> {
         let at = owed.map_or(backed_off, |owed| owed.min(backed_off));
         match self {
@@ -521,6 +522,34 @@ fn monitor_seed(state: &EntryState) -> Option<SourceRead> {
         .map(|snapshot| SourceRead::from(snapshot.value.clone()))
 }
 
+/// How long a lookup waits for its fan-out's INIT answer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Wait {
+    /// This long, and it errs once that is over.
+    Within(Duration),
+    /// As long as its caller does, which stops it by dropping it: an upstream
+    /// that has not answered yet has not refused. It is still owed a
+    /// subscription as early as one that waits `Within` this long.
+    WhileAwaited(Duration),
+}
+
+impl Wait {
+    /// When a lookup waiting from `since` errs.
+    fn deadline(self, since: Instant) -> Option<Instant> {
+        match self {
+            Self::Within(limit) => Some(epics_base_rs::runtime::time::deadline_after(since, limit)),
+            Self::WhileAwaited(_) => None,
+        }
+    }
+
+    /// When a lookup waiting from `since` is owed a subscription
+    /// ([`Fanout::start_waiting`]).
+    fn owed(self, since: Instant) -> Instant {
+        let (Self::Within(wait) | Self::WhileAwaited(wait)) = self;
+        epics_base_rs::runtime::time::deadline_after(since, wait / 2)
+    }
+}
+
 /// The lookups waiting for a [`Fanout`]'s INIT answer.
 #[derive(Default)]
 struct Waiters {
@@ -531,10 +560,10 @@ struct Waiters {
 }
 
 /// A lookup waiting for a [`Fanout`]'s INIT answer ([`Fanout::start_waiting`]),
-/// ordered by the middle of its wait.
+/// ordered by when it is owed a subscription.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Waiter {
-    middle: Instant,
+    owed: Instant,
     id: u64,
 }
 
@@ -653,20 +682,15 @@ impl Fanout {
         SubscriptionId(state.subscription)
     }
 
-    /// A lookup starts waiting for the answer, from `since` until `deadline`:
-    /// it is owed a subscription opened by the middle of its wait
-    /// ([`Fanout::resubscribe`]), and the monitor task a wake
-    /// ([`Self::wake`]).
-    fn start_waiting(&self, since: Instant, deadline: Instant) -> Waiter {
-        let middle = epics_base_rs::runtime::time::deadline_after(
-            since,
-            deadline.saturating_duration_since(since) / 2,
-        );
+    /// A lookup starts waiting for the answer: it is owed a subscription
+    /// opened by `owed` ([`Fanout::resubscribe`]), and the monitor task a
+    /// wake ([`Self::wake`]).
+    fn start_waiting(&self, owed: Instant) -> Waiter {
         let mut waiters = self.waiters.lock();
         waiters.count += 1;
         waiters.started += 1;
         let waiter = Waiter {
-            middle,
+            owed,
             id: waiters.started,
         };
         waiters.owed.insert(waiter);
@@ -695,7 +719,7 @@ impl Fanout {
     /// When the next subscription opens, the monitor task's backoff running
     /// out at `backed_off` ([`Setup::resubscribe_at`]).
     fn next_subscription(&self, backed_off: Instant) -> Option<Instant> {
-        let owed = self.waiters.lock().owed.first().map(|waiter| waiter.middle);
+        let owed = self.waiters.lock().owed.first().map(|waiter| waiter.owed);
         self.state.read().setup.resubscribe_at(backed_off, owed)
     }
 
@@ -751,8 +775,8 @@ impl Fanout {
         matches!(self.state.read().setup, Setup::Refused(_))
     }
 
-    /// The error a downstream monitor whose wait ends unanswered is refused
-    /// with, if the last subscription ended while it was not serving.
+    /// The error a lookup whose limit runs out unanswered errs with, if the
+    /// last subscription ended while it was not serving.
     fn refusal(&self) -> Option<OpError> {
         match &self.state.read().setup {
             Setup::Retrying { error, .. } => Some(error.clone()),
@@ -2599,10 +2623,9 @@ impl ChannelCache {
         pv_request: Option<&PvField>,
         connect_timeout: Duration,
     ) -> GwResult<Arc<UpstreamEntry>> {
-        self.attach(pv_name, pv_request, connect_timeout, |entry, _, _| {
-            entry.clone()
-        })
-        .await
+        let wait = Wait::Within(connect_timeout);
+        self.attach(pv_name, pv_request, wait, |entry, _, _| entry.clone())
+            .await
     }
 
     /// A downstream monitor on `pv_name` under `pv_request`: its seed, and
@@ -2618,7 +2641,8 @@ impl ChannelCache {
         queue_size: usize,
         item: fn(MonitorUpdate) -> Option<T>,
     ) -> GwResult<Subscribed<T>> {
-        self.subscribe_holding(pv_name, pv_request, connect_timeout, queue_size, item, ())
+        let wait = Wait::Within(connect_timeout);
+        self.subscribe_holding(pv_name, pv_request, wait, queue_size, item, ())
             .await
     }
 
@@ -2627,21 +2651,16 @@ impl ChannelCache {
         &self,
         pv_name: &str,
         pv_request: Option<&PvField>,
-        connect_timeout: Duration,
+        wait: Wait,
         queue_size: usize,
         item: fn(MonitorUpdate) -> Option<T>,
         held: impl Send + Sync + 'static,
     ) -> GwResult<Subscribed<T>> {
         let (read, subscribed) = self
-            .attach(
-                pv_name,
-                pv_request,
-                connect_timeout,
-                |entry, subscribers, state| {
-                    let subscribed = entry.register(subscribers, state, queue_size, item);
-                    (Arc::downgrade(entry), subscribed)
-                },
-            )
+            .attach(pv_name, pv_request, wait, |entry, subscribers, state| {
+                let subscribed = entry.register(subscribers, state, queue_size, item);
+                (Arc::downgrade(entry), subscribed)
+            })
             .await?;
         Ok(self.reading(read, subscribed, held))
     }
@@ -2654,7 +2673,8 @@ impl ChannelCache {
         connect_timeout: Duration,
         queue_size: usize,
     ) -> GwResult<Subscribed<RawMonitorEvent>> {
-        self.subscribe_raw_holding(pv_name, pv_request, connect_timeout, queue_size, ())
+        let wait = Wait::Within(connect_timeout);
+        self.subscribe_raw_holding(pv_name, pv_request, wait, queue_size, ())
             .await
     }
 
@@ -2664,20 +2684,15 @@ impl ChannelCache {
         &self,
         pv_name: &str,
         pv_request: Option<&PvField>,
-        connect_timeout: Duration,
+        wait: Wait,
         queue_size: usize,
         held: impl Send + Sync + 'static,
     ) -> GwResult<Subscribed<RawMonitorEvent>> {
         let (read, subscribed) = self
-            .attach(
-                pv_name,
-                pv_request,
-                connect_timeout,
-                |entry, subscribers, state| {
-                    let subscribed = entry.register_raw(subscribers, state, queue_size);
-                    (Arc::downgrade(entry), subscribed)
-                },
-            )
+            .attach(pv_name, pv_request, wait, |entry, subscribers, state| {
+                let subscribed = entry.register_raw(subscribers, state, queue_size);
+                (Arc::downgrade(entry), subscribed)
+            })
             .await?;
         Ok(self.reading(read, subscribed, held))
     }
@@ -2716,9 +2731,9 @@ impl ChannelCache {
     /// once the upstream monitor's INIT is accepted, seeded from the
     /// snapshot if one is cached, and errs with the upstream's refusal, as
     /// p4p answers each setup on its upstream monitor's `onInit` or early
-    /// error (`pvxs_gw.cpp:697-756`). It waits up to `connect_timeout` for
-    /// the answer, through every subscription a [`Setup::Retrying`] fan-out
-    /// opens meanwhile, and errs with the last refusal if its wait ends first.
+    /// error (`pvxs_gw.cpp:697-756`). It waits for the answer as `wait` says,
+    /// through every subscription a [`Setup::Retrying`] fan-out opens
+    /// meanwhile, and errs with the last refusal if its limit runs out first.
     ///
     /// Concurrency: lookups racing for a new key may each build a variant
     /// outside the lock, but only the one a pass places starts its upstream
@@ -2743,7 +2758,7 @@ impl ChannelCache {
         &self,
         pv_name: &str,
         pv_request: Option<&PvField>,
-        connect_timeout: Duration,
+        wait: Wait,
         register: impl FnOnce(&Arc<UpstreamEntry>, &mut Subscribers, &EntryState) -> T,
     ) -> GwResult<T> {
         let pv_request = canonical_request(pv_request);
@@ -2786,13 +2801,7 @@ impl ChannelCache {
                     deferred.starts.push(fresh);
                     entry
                 };
-                Some(Ok(Waiting::enter(
-                    self,
-                    entry,
-                    connect_timeout,
-                    entries,
-                    deferred,
-                )))
+                Some(Ok(Waiting::enter(self, entry, wait, entries, deferred)))
             });
             #[cfg(test)]
             after_place();
@@ -2818,27 +2827,26 @@ impl ChannelCache {
             cache: &'a ChannelCache,
             entry: Arc<UpstreamEntry>,
             waiter: Waiter,
-            deadline: Instant,
+            deadline: Option<Instant>,
             answered: bool,
         }
         impl<'a> Waiting<'a> {
             fn enter(
                 cache: &'a ChannelCache,
                 entry: Arc<UpstreamEntry>,
-                connect_timeout: Duration,
+                wait: Wait,
                 entries: &mut Entries,
                 deferred: &mut Deferred,
             ) -> Self {
                 let since = Instant::now();
-                let deadline = epics_base_rs::runtime::time::deadline_after(since, connect_timeout);
-                let waiter = entry.fanout.start_waiting(since, deadline);
+                let waiter = entry.fanout.start_waiting(wait.owed(since));
                 entries.idle.withdraw(&Variant(Arc::clone(&entry)));
                 deferred.wakes.push(Arc::clone(&entry.fanout));
                 Self {
                     cache,
                     entry,
                     waiter,
-                    deadline,
+                    deadline: wait.deadline(since),
                     answered: false,
                 }
             }
@@ -2881,6 +2889,10 @@ impl ChannelCache {
                     Some(Err(error)) => return Err(GwError::UpstreamSetup(error)),
                     None => {}
                 }
+                let Some(deadline) = deadline else {
+                    answered.await;
+                    continue;
+                };
                 let left = deadline.saturating_duration_since(Instant::now());
                 if epics_base_rs::runtime::task::timeout(left, answered)
                     .await
@@ -5819,8 +5831,10 @@ mod tests {
         let backed_off = epics_base_rs::runtime::time::deadline_after(since, RESUBSCRIBE.floor);
         let middle = |wait: u64| after(wait / 2);
         assert_eq!(fanout.next_subscription(backed_off), Some(backed_off));
-        let short = fanout.start_waiting(since, after(200));
-        let shorter = fanout.start_waiting(since, after(100));
+        let limited = Wait::Within(Duration::from_millis(200));
+        let unlimited = Wait::WhileAwaited(Duration::from_millis(100));
+        let short = fanout.start_waiting(limited.owed(since));
+        let shorter = fanout.start_waiting(unlimited.owed(since));
         assert_eq!(fanout.next_subscription(backed_off), Some(middle(100)));
         assert_eq!(fanout.stop_waiting(shorter), (1, true));
         assert_eq!(fanout.next_subscription(backed_off), Some(middle(200)));
@@ -6530,7 +6544,7 @@ mod tests {
         // Waited on by a lookup, poke cleared: retained until its answer.
         let awaited = make(false);
         let now = Instant::now();
-        let _waiting = awaited.fanout.start_waiting(now, now);
+        let _waiting = awaited.fanout.start_waiting(now);
         assert!(
             awaited.is_retained(),
             "an entry a lookup waits on must survive the sweeps"

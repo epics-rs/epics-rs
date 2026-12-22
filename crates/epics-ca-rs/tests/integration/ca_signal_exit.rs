@@ -762,6 +762,43 @@ mod with_a_write_open {
         );
     }
 
+    /// `block_in_place`, which lets a worker wait, panics there.
+    #[test]
+    fn a_local_set_exits_the_process() {
+        if own_process::is_child() {
+            child(async {
+                let server = auditing(CaServer::builder()).await;
+                tokio::task::LocalSet::new()
+                    .run_until(exit_from_the_task_of(server))
+                    .await;
+            });
+        }
+        check(
+            "ca_signal_exit::with_a_write_open::a_local_set_exits_the_process",
+            a_line,
+            by_exit,
+        );
+    }
+
+    #[test]
+    fn a_local_task_exits_the_process() {
+        if own_process::is_child() {
+            child(async {
+                let server = auditing(CaServer::builder()).await;
+                let exits = async {
+                    let run = tokio::task::spawn_local(exit_from_the_task_of(server));
+                    run.await.unwrap();
+                };
+                tokio::task::LocalSet::new().run_until(exits).await;
+            });
+        }
+        check(
+            "ca_signal_exit::with_a_write_open::a_local_task_exits_the_process",
+            a_line,
+            by_exit,
+        );
+    }
+
     #[test]
     fn a_blocking_task_beside_the_only_thread_exits_the_process() {
         if own_process::is_child() {

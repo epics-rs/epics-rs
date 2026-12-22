@@ -269,7 +269,9 @@ fn parks_here() -> bool {
 ///   thread. Nothing else runs here, so there is nothing to starve; the tasks
 ///   that will wake us live on some other runtime's threads.
 /// - **Multi-thread runtime worker** — [`tokio::task::block_in_place`], which
-///   hands this worker's remaining tasks to a sibling before it is parked.
+///   hands this worker's remaining tasks to a sibling before it is parked. It
+///   panics inside a `LocalSet` on that runtime's `block_on` thread, where
+///   `fut` may wait for a task of the set.
 /// - **Current-thread runtime** —
 ///   [`Err(CurrentThreadRuntime)`](NotBlockable::CurrentThreadRuntime). Parking
 ///   the only thread of that runtime halts every task on it, including the one
@@ -296,14 +298,21 @@ pub fn block_on_sync<F: Future>(fut: F) -> Result<F::Output, NotBlockable> {
 /// Run `f`, which may block the calling thread, without holding up the tasks
 /// queued on it.
 ///
-/// On a multi-thread runtime worker this is [`tokio::task::block_in_place`]:
+/// On a multi-thread runtime's worker this is [`tokio::task::block_in_place`]:
 /// the worker's queue moves to a sibling before `f` runs, and what `f` wakes
 /// is queued there too. Otherwise a task woken just before `f` sits in the
-/// worker's LIFO slot, which no sibling steals, until `f` returns. Off a
-/// runtime, or on a current-thread one, `f` runs inline.
+/// worker's LIFO slot, which no sibling steals, until `f` returns. No other
+/// thread has a queue a sibling could take, so there `f` runs inline, still
+/// inside the runtime if one is entered: `f` may park the thread, but only
+/// [`block_on_sync`] may enter a runtime in it.
 pub fn run_blocking<R>(f: impl FnOnce() -> R) -> R {
     match RuntimeHandle::try_current() {
-        Ok(handle) if handle.runtime_flavor() != RuntimeFlavor::CurrentThread => {
+        // The flavor alone does not tell a worker from the `block_on` thread,
+        // where `block_in_place` panics inside a `LocalSet`.
+        Ok(handle)
+            if handle.runtime_flavor() != RuntimeFlavor::CurrentThread
+                && tokio::runtime::worker_index().is_some() =>
+        {
             tokio::task::block_in_place(f)
         }
         _ => f(),

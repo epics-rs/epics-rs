@@ -618,7 +618,16 @@ fn load_pem_keychain(path: &Path, bytes: &[u8]) -> Result<Keychain, TlsConfigErr
     }
 
     let mut reader = BufReader::new(bytes);
-    let key = rustls_pemfile::private_key(&mut reader).map_err(|source| TlsConfigError::Pem {
+    let key = match rustls_pemfile::private_key(&mut reader) {
+        Ok(None) => match unread_pem_key(bytes) {
+            Some(label) => Err(std::io::Error::other(format!(
+                "a key in the form {label:?} cannot be read"
+            ))),
+            None => Ok(None),
+        },
+        key => key,
+    }
+    .map_err(|source| TlsConfigError::Pem {
         path: path.to_path_buf(),
         source,
     })?;
@@ -629,6 +638,19 @@ fn load_pem_keychain(path: &Path, bytes: &[u8]) -> Result<Keychain, TlsConfigErr
         key,
     });
     Ok(Keychain { identity, others })
+}
+
+/// The label of a private key that `rustls_pemfile` passes over because it
+/// has no name for the label, such as `ENCRYPTED PRIVATE KEY`.
+fn unread_pem_key(bytes: &[u8]) -> Option<String> {
+    bytes
+        .split(|byte| matches!(byte, b'\n' | b'\r'))
+        .filter_map(|line| {
+            let label = line.trim_ascii_end().strip_prefix(b"-----BEGIN ")?;
+            Some(String::from_utf8_lossy(label.strip_suffix(b"-----")?))
+        })
+        .find(|label| label.contains("PRIVATE KEY"))
+        .map(|label| label.into_owned())
 }
 
 /// PKCS#12 keychains, read as OpenSSL's `PKCS12_parse` does. The digest of
@@ -661,6 +683,7 @@ mod pkcs12 {
     const KEY_BAG: ObjectIdentifier = oid("1.2.840.113549.1.12.10.1.1");
     const SHROUDED_KEY_BAG: ObjectIdentifier = oid("1.2.840.113549.1.12.10.1.2");
     const CERT_BAG: ObjectIdentifier = oid("1.2.840.113549.1.12.10.1.3");
+    const SAFE_CONTENTS_BAG: ObjectIdentifier = oid("1.2.840.113549.1.12.10.1.6");
     const X509_CERTIFICATE: ObjectIdentifier = oid("1.2.840.113549.1.9.22.1");
     const LOCAL_KEY_ID: ObjectIdentifier = oid("1.2.840.113549.1.9.21");
 
@@ -958,7 +981,7 @@ mod pkcs12 {
                         &mut password,
                     )?
                 }
-                _ => continue,
+                other => return Err(format!("unsupported PKCS#12 SafeContents type {other}")),
             };
             for bag in Vec::<SafeBag>::from_der(&safe_contents)
                 .map_err(|e| format!("SafeContents decode failed: {e}"))?
@@ -1002,6 +1025,9 @@ mod pkcs12 {
                         shrouded.encrypted_data.as_bytes(),
                         password,
                     )?
+                }
+                SAFE_CONTENTS_BAG => {
+                    return Err("nested PKCS#12 SafeContents are not supported".to_string());
                 }
                 _ => return Ok(()),
             };
@@ -2897,6 +2923,68 @@ mod tests {
             loaded.expect_err("not a client's keychain either");
             assert_eq!(warned, [""; 0]);
         }
+    }
+
+    /// `leaf` with its key and `root`, the key under a label that this build
+    /// has no reader for.
+    fn with_unread_key(leaf: &Party, root: &Party, label: &str) -> (tempfile::TempDir, PathBuf) {
+        let key = leaf.key.serialize_pem().replace("PRIVATE KEY", label);
+        write_temp((leaf.cert.pem() + &key + &root.cert.pem()).as_bytes())
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_read_is_not_a_missing_key() {
+        if own_process::rerun_with_env(&[("EPICS_PVA_TLS_OPTIONS", None::<&str>)]) {
+            return;
+        }
+        let site = Party::root("Site Root");
+        let ioc = site.leaf("ioc");
+        let mut files = Vec::new();
+        for label in [
+            "ENCRYPTED PRIVATE KEY",
+            "DSA PRIVATE KEY",
+            "OPENSSH PRIVATE KEY",
+        ] {
+            files.push((label, with_unread_key(&ioc, &site, label)));
+        }
+        #[cfg(feature = "pkcs12")]
+        {
+            let bag = p12::OtherBag {
+                bag_id: "1.2.840.113549.1.12.10.1.6".parse().unwrap(),
+                bag_value: vec![0x30, 0],
+            };
+            let nested = safe_bag(p12::SafeBagKind::OtherBagKind(bag), None);
+            let bags = [cert_bag(&site.der(), None), nested];
+            let file = write_temp(&legacy_p12(&bags, &bmp_password("")));
+            files.push(("nested PKCS#12 SafeContents", file));
+        }
+        let refused = |what: &str, path: &Path, on: (Result<bool, TlsConfigError>, Vec<String>)| {
+            let refused = on.0.unwrap_err().to_string();
+            assert!(refused.contains(what), "{refused}");
+            assert!(refused.contains(path.to_str().unwrap()), "{refused}");
+            assert_eq!(on.1, [""; 0]);
+        };
+        for (what, (_dir, path)) in &files {
+            refused(what, path, server_on("EPICS_PVA_TLS_KEYCHAIN", path));
+            refused(what, path, client_on("EPICS_PVA_TLS_KEYCHAIN", path));
+        }
+        for (what, (_dir, path)) in &files {
+            refused(what, path, server_on("EPICS_PVAS_TLS_KEYCHAIN", path));
+        }
+    }
+
+    /// What `openssl ecparam -genkey` writes before the key.
+    #[test]
+    fn a_pem_section_that_is_no_key_is_passed_over() {
+        let params =
+            "-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n";
+        let site = Party::root("Site Root");
+        let ioc = site.leaf("ioc");
+        let (_dir, path) =
+            write_temp((ioc.cert.pem() + params + &ioc.key.serialize_pem()).as_bytes());
+        server_config(&path, None, false).unwrap();
+        let (_dir, path) = write_temp((site.cert.pem() + params).as_bytes());
+        client_config(Some((path, None)), None).unwrap().unwrap();
     }
 
     fn a_keychain_of_no_server_is_refused(variable: &str) {

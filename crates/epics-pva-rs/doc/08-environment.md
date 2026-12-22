@@ -24,9 +24,11 @@ consulted in the source tree.
 `PvaServerConfig::with_env` and `PvaClient::builder` load these through
 `auth::load_server_config` and `auth::load_client_config`. A keychain is a PEM
 or PKCS#12 file. One that is named but cannot be loaded is an error, never a
-plaintext server or client; so is any named keychain in a build without the
-`tls` feature. A server whose driver has no TLS (RTEMS, or a host build on the
-thread backend) does not start with a server keychain.
+plaintext server or client. That includes a private key in a form this build
+cannot read, such as the encrypted PEM key `openssl pkcs12` writes without
+`-nodes`, and any named keychain in a build without the `tls` feature. A server
+whose driver has no TLS (RTEMS, or a host build on the thread backend) does not
+start with a server keychain.
 
 `EPICS_PVA_TLS_KEYCHAIN` is shared by the clients and servers of a host. When a
 server takes its keychain from there, and the file loads but has no certificate

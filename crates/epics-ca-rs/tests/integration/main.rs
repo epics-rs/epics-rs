@@ -60,6 +60,7 @@ mod ca_char_put_is_unsigned;
 mod ca_client_char_is_unsigned;
 mod ca_client_context_channels;
 mod ca_filter_pre_post;
+mod ca_lint_accepts_valid_setups;
 mod ca_out_link_write_access_gate;
 mod ca_signal_exit;
 mod ca_string_put_to_enum_matches_softioc;

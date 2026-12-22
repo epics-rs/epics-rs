@@ -2,7 +2,7 @@
 //!
 //! Catches the kinds of mistakes that traditionally land at the
 //! operator at 3 a.m.: a typo'd `EPICS_CAS_ATUO_BEACON_ADDR_LIST`, a
-//! `.db` with two records named `MOTOR:VAL`, an `.acf` referencing a
+//! `.db` that declares `MOTOR:VAL` as two record types, an `.acf` referencing a
 //! HAG that was renamed in the previous PR. None of these are syntax
 //! errors libca catches; they happen quietly and surface as
 //! mysterious connection failures hours later.
@@ -18,6 +18,8 @@
 //! Exit code: 0 on no issues, 1 on warnings, 2 on errors.
 
 use clap::Parser;
+use epics_base_rs::runtime::env_table::ENV_PARAM_LIST;
+use epics_base_rs::runtime::stdlib::epics_parse_double;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Parser)]
@@ -55,52 +57,51 @@ impl Issue {
     }
 }
 
-/// Whitelist of recognized EPICS_CA* / EPICS_CAS* env vars. Anything
-/// outside this set in the user's environment is flagged as a likely typo.
-const KNOWN_ENV: &[&str] = &[
-    "EPICS_CA_ADDR_LIST",
-    "EPICS_CA_AUTO_ADDR_LIST",
-    "EPICS_CA_SERVER_PORT",
-    "EPICS_CA_REPEATER_PORT",
-    "EPICS_CA_CONN_TMO",
-    "EPICS_CA_MAX_ARRAY_BYTES",
-    "EPICS_CA_MAX_SEARCH_PERIOD",
-    "EPICS_CA_NAME_SERVERS",
-    "EPICS_CA_MONITOR_QUEUE",
-    "EPICS_CA_USE_SHELL_VARS",
+/// The `EPICS_CA*` variables this workspace reads beside the ones EPICS Base
+/// declares, which [`ENV_PARAM_LIST`] holds.
+const RUST_ENV: &[&str] = &[
+    "EPICS_CA_BEACON_REQUIRE_SIGNED",
     "EPICS_CA_DISCOVERY",
-    "EPICS_CA_MCAST_TTL",
-    // Rust-only client-side IP quarantine. The C
-    // EPICS_IOC_IGNORE_SERVERS lives on the server side and operates
-    // on server names (rsrv/qsrv) — different semantics, intentionally
-    // not surfaced here as a CA env to avoid the previous confusion.
-    "EPICS_RS_CLIENT_IGNORE",
-    "EPICS_CAS_INTF_ADDR_LIST",
-    "EPICS_CAS_BEACON_ADDR_LIST",
-    "EPICS_CAS_AUTO_BEACON_ADDR_LIST",
-    "EPICS_CAS_IGNORE_ADDR_LIST",
-    "EPICS_CAS_BEACON_PERIOD",
-    "EPICS_CAS_BEACON_PORT",
-    "EPICS_CAS_SERVER_PORT",
-    "EPICS_CAS_INACTIVITY_TMO",
-    "EPICS_CAS_MAX_CHANNELS",
-    "EPICS_CAS_MAX_SUBS_PER_CHAN",
-    "EPICS_CAS_AUDIT_FILE",
-    "EPICS_CAS_AUDIT",
-    "EPICS_CAS_RATE_LIMIT_MSGS_PER_SEC",
-    "EPICS_CAS_RATE_LIMIT_BURST",
-    "EPICS_CAS_RATE_LIMIT_STRIKES",
-    "EPICS_CAS_INTROSPECTION_ADDR",
-    "EPICS_CAS_TLS_CERT_FILE",
-    "EPICS_CAS_TLS_KEY_FILE",
-    "EPICS_CAS_TLS_CLIENT_CA_FILE",
+    "EPICS_CA_DNS_REFRESH_SECS",
+    "EPICS_CA_JSON_PUT_LOG_ADDR",
+    "EPICS_CA_MONITOR_QUEUE",
+    "EPICS_CA_NAMESERVER_QUEUE_DEPTH",
+    "EPICS_CA_PUT_LOG_ADDR",
+    "EPICS_CA_RS_CHAOS",
+    "EPICS_CA_TLS_CLIENT_CERT",
+    "EPICS_CA_TLS_CLIENT_KEY",
+    "EPICS_CA_TLS_HANDSHAKE_TMO",
     "EPICS_CA_TLS_ROOTS_FILE",
+    "EPICS_CA_TLS_SERVER_NAME",
+    "EPICS_CA_TLS_SNI_MAP",
+    "EPICS_CA_USE_SHELL_VARS",
+    "EPICS_CAS_AUDIT",
+    "EPICS_CAS_AUDIT_FILE",
+    "EPICS_CAS_DRAIN_GRACE_SECS",
+    "EPICS_CAS_INACTIVITY_TMO",
+    "EPICS_CAS_INTROSPECTION_ADDR",
+    "EPICS_CAS_MAX_CHANNELS",
+    "EPICS_CAS_MAX_EVENTS_PER_CHAN",
+    "EPICS_CAS_MAX_SUBSCRIBERS_PER_PV",
+    "EPICS_CAS_MAX_SUBS_PER_CHAN",
+    "EPICS_CAS_RATE_LIMIT_BURST",
+    "EPICS_CAS_RATE_LIMIT_MSGS_PER_SEC",
+    "EPICS_CAS_RATE_LIMIT_STRIKES",
+    "EPICS_CAS_SEND_TMO",
+    "EPICS_CAS_TLS_CERT_FILE",
+    "EPICS_CAS_TLS_CLIENT_CA_FILE",
+    "EPICS_CAS_TLS_HANDSHAKE_TMO",
+    "EPICS_CAS_TLS_KEY_FILE",
+    "EPICS_CAS_TLS_MODE",
+    "EPICS_CAS_UDP_SEARCH_RATE_LIMIT",
 ];
 
 fn lint_env(issues: &mut Vec<Issue>) {
-    let known: HashSet<&str> = KNOWN_ENV.iter().copied().collect();
-    let mut seen_addr_list = false;
-    let mut seen_auto_addr_list = false;
+    let known: HashSet<&str> = ENV_PARAM_LIST
+        .iter()
+        .map(|p| p.name())
+        .chain(RUST_ENV.iter().copied())
+        .collect();
     // `vars()` panics on an entry that is not UTF-8.
     for (k, v) in std::env::vars_os() {
         let (k, v) = (k.to_string_lossy(), v.to_string_lossy());
@@ -115,28 +116,19 @@ fn lint_env(issues: &mut Vec<Issue>) {
         }
         match k.as_ref() {
             "EPICS_CA_ADDR_LIST" => {
-                seen_addr_list = !v.trim().is_empty();
                 for tok in v.split_whitespace() {
-                    if !tok.contains('.') {
+                    if !tok.contains(|c: char| c == '.' || c.is_alphabetic()) {
                         issues.push(Issue::Warn(format!(
-                            "EPICS_CA_ADDR_LIST entry {tok:?} doesn't look like an IP address",
+                            "EPICS_CA_ADDR_LIST entry {tok:?} looks like neither an IP address nor a host name",
                         )));
                     }
                 }
             }
-            "EPICS_CA_AUTO_ADDR_LIST" => {
-                seen_auto_addr_list = matches!(v.trim(), "NO" | "no" | "0" | "off");
-            }
-            "EPICS_CA_CONN_TMO" if v.parse::<f64>().is_err() => {
+            "EPICS_CA_CONN_TMO" if epics_parse_double(&v).is_err() => {
                 issues.push(Issue::Error(format!("{k}={v:?} is not a number")));
             }
             _ => {}
         }
-    }
-    if seen_addr_list && seen_auto_addr_list {
-        issues.push(Issue::Warn(
-            "EPICS_CA_ADDR_LIST is set with EPICS_CA_AUTO_ADDR_LIST=NO — make sure this is intentional".into(),
-        ));
     }
 }
 
@@ -150,13 +142,25 @@ fn lint_db_file(path: &str, macros: &HashMap<String, String>, issues: &mut Vec<I
             return;
         }
     };
-    let mut seen: HashMap<epics_base_rs::types::RecordName, usize> = HashMap::new();
+    let mut types: HashMap<epics_base_rs::types::RecordName, &str> = HashMap::new();
     for (i, r) in recs.iter().enumerate() {
-        if let Some(prev) = seen.insert(r.name.clone(), i) {
-            issues.push(Issue::Error(format!(
-                "{path}: duplicate record name {:?} (records {prev} and {i})",
-                r.name
-            )));
+        // The loader merges a second block of the same type into the record,
+        // as it does a `*` block, and a `#` block deletes the record.
+        match r.record_type.as_str() {
+            "*" => {}
+            "#" => {
+                types.remove(&r.name);
+            }
+            this => match types.get(&r.name) {
+                Some(first) if *first != this => issues.push(Issue::Error(format!(
+                    "{path}: record {:?} is declared as {first} and again as {this}",
+                    r.name
+                ))),
+                Some(_) => {}
+                None => {
+                    types.insert(r.name.clone(), this);
+                }
+            },
         }
         if r.name.is_empty() {
             issues.push(Issue::Error(format!(
@@ -172,7 +176,7 @@ fn lint_db_file(path: &str, macros: &HashMap<String, String>, issues: &mut Vec<I
             )));
         } else {
             for c in r.name.to_str_lossy().chars() {
-                if !(c.is_ascii_alphanumeric() || c == ':' || c == '_' || c == '-' || c == '.') {
+                if !(c.is_ascii_alphanumeric() || "_-+:[]<>;{}".contains(c)) {
                     issues.push(Issue::Warn(format!(
                         "{path}: record name {:?} contains unusual character {c:?}",
                         r.name
@@ -207,9 +211,14 @@ fn lint_acf_file(path: &str, issues: &mut Vec<Issue>) {
         cfg.hag.len(),
         cfg.asg.len(),
     );
-    if !cfg.asg.contains_key(b"DEFAULT".as_slice()) {
+    // The parser adds an empty DEFAULT to a file that has none.
+    if cfg
+        .asg
+        .get(b"DEFAULT".as_slice())
+        .is_none_or(|asg| asg.rules.is_empty())
+    {
         issues.push(Issue::Warn(format!(
-            "{path}: no DEFAULT ASG — channels not matching any explicit ASG will fall through to ReadWrite",
+            "{path}: ASG DEFAULT has no RULE — records without an ASG of their own cannot be read or written",
         )));
     }
     // Cross-check: every UAG/HAG referenced in any rule must be defined.

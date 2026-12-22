@@ -4739,7 +4739,8 @@ mod tests {
 
     /// Where the field and its long spelling each have a rule of their own, a
     /// put to the long one needs the write from both, before a reload and
-    /// after it.
+    /// after it. Where only the long one has a rule, it decides alone, and the
+    /// field itself is not served.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_long_spelling_with_its_own_rule_is_written_where_both_rules_grant_it() {
@@ -4751,19 +4752,26 @@ mod tests {
         let ioc = ioc_of_strings(port).await;
         let (yes, no) = (ECA_NORMAL, epics_ca_rs::protocol::ECA_NOWTACCESS);
         for (field, long, want) in [
-            ("ALLOW", "ALLOW", [yes, yes]),
-            ("ALLOW", "ALLOW Look 1", [yes, no]),
-            ("ALLOW Look 1", "ALLOW", [no, no]),
+            ("ALLOW", "ALLOW", [Some(yes), Some(yes)]),
+            ("ALLOW", "ALLOW Look 1", [Some(yes), Some(no)]),
+            ("ALLOW Look 1", "ALLOW", [Some(no), Some(no)]),
+            ("", "ALLOW", [None, Some(yes)]),
+            ("", "ALLOW Look 1", [None, Some(no)]),
+            ("", "ALIAS A:so.DESC$", [None, Some(yes)]),
         ] {
-            let rules = format!("A:so\\.VAL {field}\nA:so\\.VAL\\$ {long}\n");
+            let mut rules = format!("A:so\\.VAL\\$ {long}\n");
+            if !field.is_empty() {
+                rules.insert_str(0, &format!("A:so\\.VAL {field}\n"));
+            }
             let config = GatewayConfig {
                 pvlist_content: Some(rules.clone()),
                 ..Default::default()
             };
             beside_its_ioc(config, &ioc, |shadow_db, through, _| {
                 let puts = ["A:so.VAL", "A:so.VAL$"].map(|name| {
-                    assert!(searched(shadow_db, name), "{rules}{name}");
-                    put_text(through, name, "")
+                    let served = searched(shadow_db, name);
+                    assert_eq!(created_on(through, name).is_some(), served, "{rules}{name}");
+                    served.then(|| put_text(through, name, ""))
                 });
                 assert_eq!(puts, want, "{rules}");
             })

@@ -120,6 +120,13 @@ CLI options:
 | `--restart-window <N>` | Restart window in seconds (default 600) |
 | `--restart-delay <N>` | Delay between restarts in seconds (default 10) |
 
+Under `EVALUATION ORDER DENY, ALLOW` an `ALLOW` or `ALIAS` overrides a `DENY`
+if it matches the shortest spelling of the channel (`X.VAL`, `X.VAL$`,
+`X.VAL$[0:1]`) that the `DENY` matches, or a longer one, so `.* DENY` with
+`X\.VAL ALLOW` serves `X.VAL` and `X.VAL[0:1]`. A `DENY` of a longer spelling
+than any `ALLOW` or `ALIAS` matches keeps that one refused, and a name with a
+`$` always needs a rule that matches the `$`.
+
 ### Status
 
 Working skeleton with:

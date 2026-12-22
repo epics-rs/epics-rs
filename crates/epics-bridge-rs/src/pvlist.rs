@@ -75,9 +75,10 @@ use python_re::{CaGatewayEscapes, DenyPattern, Joined};
 
 /// How to combine ALLOW and DENY rules.
 ///
-/// `AllowDeny` (default): match ALLOW rules first; if any matches, DENY rules
-/// can override. `DenyAllow`: match DENY rules first; if any matches, ALLOW
-/// rules can override.
+/// `AllowDeny` (default): a matching DENY refuses, whatever ALLOW matches.
+/// `DenyAllow`: a matching ALLOW serves, whatever DENY matches; a DENY only of
+/// a longer spelling than any ALLOW matches, `X.VAL$` beside `X.VAL`, refuses
+/// that spelling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EvaluationOrder {
     /// `EVALUATION ORDER ALLOW, DENY` (default)
@@ -1556,30 +1557,46 @@ impl PvList {
         // head (gateAs.cc:386-410), the documented bottom-to-top precedence
         // (Gateway.html:694-696,746-747). `RuleIndex::matching` lists the
         // last rule first. Host-targeted DENY FROM rules do not participate
-        // here. Under ALLOW, DENY a matching DENY refuses the name whatever
-        // ALLOW matches; under DENY, ALLOW the ALLOW decides alone.
-        let last = |index: &RuleIndex, spelled| index.matching(&self.entries, spelled).next();
-        if self.order == EvaluationOrder::AllowDeny
-            && spellings.iter().any(|s| last(&self.denies, s).is_some())
+        // here.
+        let matches = |rule: usize, s: &[u8]| self.entries[rule].pattern().is_match(s);
+        let grants: Vec<(&[u8], usize)> = spellings
+            .iter()
+            .filter_map(|s| Some((s, self.grants.matching(&self.entries, s).next()?)))
+            .collect();
+        let (longest, _) = *grants.last()?;
+        // Under DENY, ALLOW ca-gateway never reads its deny list
+        // (gateAs.h:264), so a granted spelling is served whatever DENY
+        // matches it. One a DENY singles out beyond the granted ones is not.
+        let refuses = |deny: usize| match self.order {
+            EvaluationOrder::AllowDeny => true,
+            EvaluationOrder::DenyAllow => spellings
+                .iter()
+                .find(|s| matches(deny, s))
+                .is_some_and(|s| s.len() > longest.len()),
+        };
+        if spellings
+            .iter()
+            .flat_map(|s| self.denies.matching(&self.entries, s))
+            .any(refuses)
         {
             return None;
         }
-        // Each longer spelling needs what the shorter one is granted, so that
-        // no rule for `X.VAL` is escaped by spelling it `X.VAL$`. Of the two
-        // rules, one that matches both spellings yields to the other; where
-        // neither does, the longer one's own decides, within what the other
-        // grants.
-        let matches = |rule: usize, s: &[u8]| self.entries[rule].pattern().is_match(s);
-        let mut rule = last(&self.grants, spellings.path)?;
+        // A `$` needs a rule that matches it, as in ca-gateway; a filter goes
+        // with the field it is on.
+        if spellings.string.is_some_and(|s| longest.len() < s.len()) {
+            return None;
+        }
+        // Each longer spelling gets no more than a rule grants the shorter
+        // one, so that no rule for `X.VAL` is escaped by spelling it
+        // `X.VAL$`. Of the two rules, one that matches both spellings yields
+        // to the other; where neither does, the longer one's own decides,
+        // within what the other grants.
+        let mut rule = grants[0].1;
         let mut limits = Vec::new();
-        for longer in spellings.iter().skip(1) {
-            let own = last(&self.grants, longer);
-            if own.is_none() && spellings.string == Some(longer) {
-                return None;
-            }
-            let Some(own) = own.filter(|own| *own != rule) else {
+        for &(longer, own) in &grants[1..] {
+            if own == rule {
                 continue;
-            };
+            }
             if !matches(rule, longer) {
                 let mut shorter = spellings.iter().take_while(|s| s.len() < longer.len());
                 if shorter.any(|s| matches(own, s)) {
@@ -4329,7 +4346,20 @@ mod tests {
         for (text, want, p4p) in [
             (".* ALLOW", [any; 4], [any; 4]),
             (r"X\.VAL ALLOW", [any, no, any, no], [any, no, no, no]),
-            (r"X\.VAL\$ ALLOW", [no; 4], [no, any, no, no]),
+            (r"X\.VAL\$ ALLOW", [no, any, no, any], [no, any, no, no]),
+            (r"X\.VAL\$ ALLOW RO", [no, ro, no, ro], [no, ro, no, no]),
+            (r"X\.VAL.0:1. ALLOW RO", [no, no, ro, no], [no, no, ro, no]),
+            (r"X\.VAL\$.0:1. ALLOW", [no, no, no, any], [no, no, no, any]),
+            (
+                "X\\.VAL\\$ ALLOW A\nX\\.VAL\\$.0:1. ALLOW B",
+                [no, Some("A"), no, Some("B+A")],
+                [no, Some("A"), no, Some("B")],
+            ),
+            (
+                "X\\.VAL ALLOW A\nX\\.VAL\\$.0:1. ALLOW B",
+                [Some("A"), no, Some("A"), Some("B+A")],
+                [Some("A"), no, no, Some("B")],
+            ),
             (r"X\.VAL\$? ALLOW", [any; 4], [any, any, no, no]),
             (".* ALLOW\nX\\.VAL DENY", [no; 4], [no, any, any, any]),
             (
@@ -4397,6 +4427,59 @@ mod tests {
                 assert_eq!(served(&parse_p4p(text).unwrap()), p4p, "p4p: {text}");
             }
         }
+    }
+
+    /// Under ALLOW, DENY a DENY of any spelling refuses. Under DENY, ALLOW it
+    /// yields to a grant of the shortest spelling it matches or of a longer
+    /// one. A DENY FROM refuses its hosts under either.
+    #[test]
+    fn a_deny_yields_to_a_grant_as_long_under_deny_allow_only() {
+        const NAMES: [&str; 4] = ["X.VAL", "X.VAL$", "X.VAL[0:1]", "X.VAL$[0:1]"];
+        let host = PolicyHost::for_test("10.0.0.1");
+        let served = |text: &str| {
+            let list = parse_ca(text).unwrap();
+            NAMES.map(|name| list.match_name_for_host(name, &host).is_some())
+        };
+        let (no, yes) = (false, true);
+        let field = [yes, no, yes, no];
+        let string = [no, yes, no, yes];
+        for (deny, grant, allow_deny, deny_allow) in [
+            ("Y DENY", r"X\.VAL", field, field),
+            ("Y DENY", r"X\.VAL\$", string, string),
+            (".* DENY", r"X\.VAL", [no; 4], field),
+            (".* DENY", r"X\.VAL\$", [no; 4], string),
+            (".* DENY", r"X\.VAL\$*", [no; 4], [yes; 4]),
+            (".* DENY", r"X\.VAL.0:1.", [no; 4], [no, no, yes, no]),
+            (r"X\.VAL DENY", r"X\.VAL", [no; 4], field),
+            (r"X\.VAL DENY", r"X\.VAL\$", [no; 4], string),
+            (r"X\.VAL\$ DENY", r"X\.VAL", field, field),
+            (r"X\.VAL\$ DENY", r"X\.VAL\$", [no; 4], string),
+            (r"X\.VAL\$ DENY", ".*", field, [yes; 4]),
+            (
+                r"X\.VAL.0:.* DENY",
+                r"X\.VAL",
+                [yes, no, no, no],
+                [yes, no, no, no],
+            ),
+            (r"X\.VAL.0:.* DENY", ".*", [yes, yes, no, yes], [yes; 4]),
+            (
+                r"X\.VAL\$.0:.* DENY",
+                r"X\.VAL\$",
+                [no, yes, no, no],
+                [no, yes, no, no],
+            ),
+            (r"X\.VAL DENY FROM 10.0.0.1", ".*", [no; 4], [no; 4]),
+            (r"X\.VAL\$ DENY FROM 10.0.0.1", ".*", field, field),
+        ] {
+            for rule in ["ALLOW RW", "ALIAS A:r.DESC$"] {
+                for (order, want) in [("ALLOW, DENY", allow_deny), ("DENY, ALLOW", deny_allow)] {
+                    let text = format!("EVALUATION ORDER {order}\n{deny}\n{grant} {rule}");
+                    assert_eq!(served(&text), want, "{text}");
+                }
+            }
+        }
+        let both = "EVALUATION ORDER DENY, ALLOW\n.* DENY\nX\\.VAL\\$ DENY\nX\\.VAL ALLOW";
+        assert_eq!(served(both), field, "each DENY is judged alone");
     }
 
     /// The rules for a field hold under a filter that only the IOC reads.

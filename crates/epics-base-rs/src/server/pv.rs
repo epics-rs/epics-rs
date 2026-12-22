@@ -409,11 +409,14 @@ impl WriteIo {
 /// evaluated for a specific downstream `(user, host)`. Mirrors the CA
 /// access-rights model the server reports to the client and gates
 /// reads on.
+///
+/// Access security levels are ordered, and write includes read: `write`
+/// without `read` is no level, and the server grants nothing for it.
 #[derive(Debug, Clone, Copy)]
 pub struct AccessDecision {
     /// Client may GET / MONITOR (`EVENT_ADD`) the PV.
     pub read: bool,
-    /// Client may PUT (`WRITE` / `WRITE_NOTIFY`) the PV.
+    /// Client may PUT (`WRITE` / `WRITE_NOTIFY`) the PV, if `read` is set too.
     pub write: bool,
 }
 

@@ -1595,9 +1595,9 @@ impl ChannelRights {
             // rule resolves here.
             let decision = hook(identity.username(), identity.hostname.as_bytes());
             let level = match (decision.read, decision.write) {
-                (_, true) => AccessLevel::ReadWrite,
+                (true, true) => AccessLevel::ReadWrite,
                 (true, false) => AccessLevel::Read,
-                (false, false) => AccessLevel::NoAccess,
+                (false, _) => AccessLevel::NoAccess,
             };
             return (level, false);
         }

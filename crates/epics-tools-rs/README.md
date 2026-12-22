@@ -113,10 +113,10 @@ that cannot be bound exits with its errno (98 for a port in use).
 | `-F, --timefmt <FMT>` | strftime for banner / start-time lines | `%c` |
 | `-p, --pidfile <PATH>` | PID file (note: lowercase `-p`); falls back to `PROCSERV_PID` | — |
 | `-I, --info-file <PATH>` | `PROCSERV_INFO` info file | — |
-| `--holdoff <SEC>` | Hold-off between restarts | 15 |
+| `--holdoff <SEC>` | Shortest time from one start of the child to the next, or to the end of `--oneshot` | 15 |
 | `-w, --wait` | Do not start child until first console request | off |
 | `-N, --noautorestart` | Start with auto-restart disabled (server stays up) | off |
-| `-o, --oneshot` | Exit the supervisor when the child exits | off |
+| `-o, --oneshot` | Run the child once, then exit with its status | off |
 | `-c, --chdir <DIR>` | `chdir` before exec'ing child | — |
 | `-n, --name <NAME>` | Display name in banners | command |
 | `-e, --exec <PATH>` | Executable to run with the command and its arguments as arguments | the command |
@@ -147,7 +147,8 @@ in a party-line fashion. The command keys:
 - `Ctrl-X` — force-kill the child (`SIGKILL` unless `-K` says otherwise).
   Rebind with `-k`, disable with an empty value.
 - `Ctrl-T` — cycle the restart mode, `OnExit` → `Disabled` → `OneShot`
-  (C `restart` → `norestart` → `oneshot`); `-T` rebinds it.
+  (C `restart` → `norestart` → `oneshot`); `-T` rebinds it. It counts at
+  once, also during the hold-off of a dead child.
 - `Ctrl-R` — manually restart the child when it is dead.
 - `Ctrl-Q` — shut the supervisor down. Always enabled and never exposed
   on the CLI (C `quitChar`, `procServ.cc:69`); it fires only while the

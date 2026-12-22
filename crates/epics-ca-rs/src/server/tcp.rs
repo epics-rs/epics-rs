@@ -1116,8 +1116,9 @@ impl CircuitMinor {
 pub(crate) struct ClientState {
     channels: HashMap<u32, ChannelEntry>,
     /// Per SID, the rights the client was last sent in
-    /// `CA_PROTO_ACCESS_RIGHTS`. Only [`reeval_access_rights`] compares
-    /// against it, to send a notice on a transition; no check reads it.
+    /// `CA_PROTO_ACCESS_RIGHTS`. [`reeval_access_rights`] compares against it
+    /// to send a notice on a transition, and a channel's monitors are enabled
+    /// while it grants read ([`read_advertised`]); no check reads it.
     advertised_access: HashMap<u32, AccessLevel>,
     /// Each sid [`retire_destroyed_channels`] retired with
     /// `CA_PROTO_SERVER_DISCONN`, and its channel's element count. A request
@@ -6348,9 +6349,7 @@ pub(crate) fn register_subscription(
     // Rust returned `ECA_NORDACCESS` here without installing —
     // a subscription opened while denied was permanently
     // absent, so a later ACF reload that granted access could
-    // not re-arm anything. Each delivery asks the channel's
-    // [`ChannelRights`] instead, so a later grant reaches this
-    // monitor too (Bug 4 parity).
+    // not re-arm anything.
     let target = entry.target.clone();
     // C `pevext`, handed to `db_add_event` as `user_arg`: every entry of this
     // monitor, the initial one included, is framed from it. C stores the
@@ -6401,9 +6400,12 @@ pub(crate) fn register_subscription(
         ));
     };
 
+    let id = rx.id();
+    if !read_advertised(state, sid) {
+        set_monitor_active(&target, id, false);
+    }
     // C `event_add_action` links the new `event_ext` onto `pciu->eventq`
     // (`camessage.c:1809`).
-    let id = rx.id();
     let sub = ChannelMonitor {
         monitor,
         reader: rx,
@@ -7044,6 +7046,35 @@ fn send_monitor_snapshot(
     Ok(())
 }
 
+fn has_read(level: AccessLevel) -> bool {
+    matches!(level, AccessLevel::ReadWrite | AccessLevel::Read)
+}
+
+/// Whether the channel's monitors are enabled. Keyed on the rights last sent
+/// rather than the ones in force: [`reeval_access_rights`] re-enables on a
+/// change from the former, so a monitor disabled on a denial that was never
+/// sent, and is over by the next look, would stay silent.
+fn read_advertised(state: &ClientState, sid: u32) -> bool {
+    state
+        .advertised_access
+        .get(&sid)
+        .is_some_and(|&level| has_read(level))
+}
+
+/// C `db_event_enable` / `db_event_disable`: whether posts reach the monitor.
+fn set_monitor_active(
+    target: &ChannelTarget,
+    id: epics_base_rs::server::event_queue::AttachId,
+    active: bool,
+) {
+    match target {
+        ChannelTarget::SimplePv(pv) => pv.set_subscriber_active(id, active),
+        ChannelTarget::RecordField { record, .. } => {
+            record.write().set_subscriber_active(id, active)
+        }
+    }
+}
+
 /// Re-evaluate and re-send CA_PROTO_ACCESS_RIGHTS for all open channels.
 /// Called when hostname or username changes (e.g. ACF reload).
 ///
@@ -7104,10 +7135,6 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()
         writer.push(ar.to_bytes().to_vec());
     }
 
-    fn has_read(level: AccessLevel) -> bool {
-        matches!(level, AccessLevel::ReadWrite | AccessLevel::Read)
-    }
-
     for (sid, old_level, new_level) in transitions {
         let old_read = has_read(old_level);
         let new_read = has_read(new_level);
@@ -7127,27 +7154,19 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()
         // monitor's pre-chain and ring like any update.
         for monitor in &entry.subscriptions {
             let id = monitor.id();
+            if new_read {
+                set_monitor_active(&entry.target, id, true);
+            }
             match &entry.target {
-                ChannelTarget::SimplePv(pv) => {
-                    if new_read {
-                        pv.set_subscriber_active(id, true);
-                    }
-                    pv.post_single_event(id);
-                    if !new_read {
-                        pv.set_subscriber_active(id, false);
-                    }
-                }
+                ChannelTarget::SimplePv(pv) => pv.post_single_event(id),
                 ChannelTarget::RecordField { record, field } => {
-                    if new_read {
-                        record.write().set_subscriber_active(id, true);
-                    }
                     epics_base_rs::server::database::channel_io::post_single_event(
                         &state.db, record, field, id,
-                    );
-                    if !new_read {
-                        record.write().set_subscriber_active(id, false);
-                    }
+                    )
                 }
+            }
+            if !new_read {
+                set_monitor_active(&entry.target, id, false);
             }
         }
     }

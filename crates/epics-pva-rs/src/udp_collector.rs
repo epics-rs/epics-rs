@@ -149,9 +149,11 @@ impl Asked {
                     && match &group.iface {
                         None => true,
                         Some(iface) => {
-                            let on = host.and_then(|host| host.on(group.group, iface));
+                            let on = host.and_then(|host| {
+                                host.on(group.group, iface).map(Membership::index)
+                            });
                             dest.ifindex == 0
-                                || on.is_some_and(|at| [0, dest.ifindex].contains(&placed(at).1))
+                                || on.is_some_and(|index| [0, dest.ifindex].contains(&index))
                         }
                     }
             }
@@ -443,10 +445,8 @@ impl Host {
             Group::V6 { group, index } => Some(Membership::V6 { group, index }),
             Group::V4 { group, iface } if iface.is_unspecified() => self.routed(group.into()),
             Group::V4 { group, iface } => {
-                let holds = self.v4.iter().find(|i| i.ip == iface);
-                let index = holds.map_or(0, |i| i.index);
-                Membership::v4(group, index, Some(iface))
-                    .or(Some(Membership::V4OnAddr { group, iface }))
+                let on = self.v4.iter().find(|i| i.ip == iface);
+                Membership::v4(group, on.map_or(0, |i| i.index), Some(iface))
             }
         }
     }
@@ -464,7 +464,7 @@ impl Host {
 
     fn routed(&self, group: IpAddr) -> Option<Membership> {
         let mut routed = self.routed.iter().copied();
-        routed.find(|at| placed(*at).0 == group)
+        routed.find(|at| at.group() == group)
     }
 
     /// The group of `join` if that names no interface to join it on.
@@ -488,8 +488,8 @@ impl Host {
         let on = on.filter_map(|(name, index)| self.membership(group, *index, name));
         let at = Membership::routed(group, on).or_else(|e| {
             let stays = before.iter().find(|at| {
-                let (of, index) = placed(**at);
-                of == group && (index == 0 || self.indexes.iter().any(|&(_, i)| i == index))
+                let index = at.index();
+                at.group() == group && (index == 0 || self.indexes.iter().any(|&(_, i)| i == index))
             });
             stays.copied().ok_or(e)
         })?;
@@ -569,22 +569,12 @@ impl Host {
             Some(Wanted::new(turn, at, named))
         });
         let down = joined.iter().filter(|at| {
-            let (of, index) = placed(**at);
-            of == group.group
-                && self.indexes.iter().any(|&(_, i)| i == index)
-                && !on.iter().any(|&(i, _)| i == index)
+            at.group() == group.group
+                && self.indexes.iter().any(|&(_, i)| i == at.index())
+                && !on.iter().any(|&(i, _)| i == at.index())
         });
         up.chain(down.map(|&at| Wanted::new(Turn::Down, at, group)))
             .collect()
-    }
-}
-
-/// The group of `at` and its interface, 0 where no index says which.
-fn placed(at: Membership) -> (IpAddr, u32) {
-    match at {
-        Membership::V4OnIndex { group, index } => (group.into(), index),
-        Membership::V4OnAddr { group, .. } => (group.into(), 0),
-        Membership::V6 { group, index } => (group.into(), index),
     }
 }
 
@@ -2620,23 +2610,6 @@ pub(crate) mod tests {
         fn joined_on(listener: &SearchListener) -> Vec<u32> {
             let members = listener.listener.collector.members.lock();
             members.joined.iter().map(|at| at.index()).collect()
-        }
-
-        fn renew(listener: &SearchListener) {
-            let collector = &listener.listener.collector;
-            let mut members = collector.members.lock();
-            members.renew(Host::read(), &collector.socket);
-        }
-
-        /// A listener of a group by each family, `iface` named by both.
-        fn dual_listeners(manager: &UdpManager, iface: Option<&str>) -> [SearchListener; 2] {
-            [(Family::V4, SITE_GROUP), (Family::V6, LINK_GROUP)].map(|(family, asked)| {
-                let asked = group(asked, iface);
-                let takes = Takes::Only(vec![Asked::Group(asked.clone())]);
-                manager
-                    .on_search_of(family, 0, takes, &[asked], Listened::Any)
-                    .expect("a collector binds")
-            })
         }
 
         fn renew(listener: &SearchListener) {

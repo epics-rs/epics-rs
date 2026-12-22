@@ -254,6 +254,21 @@ pub enum Membership {
 }
 
 impl Membership {
+    pub fn group(self) -> IpAddr {
+        match self {
+            Self::V4OnIndex { group, .. } | Self::V4OnAddr { group, .. } => group.into(),
+            Self::V6 { group, .. } => group.into(),
+        }
+    }
+
+    /// The interface it is on, 0 where that is not known.
+    pub fn index(self) -> u32 {
+        match self {
+            Self::V4OnIndex { index, .. } | Self::V6 { index, .. } => index,
+            Self::V4OnAddr { .. } => 0,
+        }
+    }
+
     /// `group` on interface `index`, whose first IPv4 address is `addr`:
     /// by index where the OS takes one and there is one, else by the
     /// address; `None` where there is neither.
@@ -295,15 +310,17 @@ impl Membership {
     }
 }
 
-/// IPv4 memberships that name their interface by index (`ip_mreqn`).
+/// IPv4 memberships that name their interface by index.
 #[cfg(all(
     not(epics_embedded_target),
     any(
         target_os = "linux",
         target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
+        target_vendor = "apple",
         target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
         windows
     )
 ))]
@@ -312,6 +329,7 @@ mod v4_by_index {
 
     pub(super) const SUPPORTED: bool = true;
 
+    #[cfg(not(any(target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd")))]
     pub(super) fn set(
         socket: &std::net::UdpSocket,
         group: Ipv4Addr,
@@ -321,10 +339,116 @@ mod v4_by_index {
         let socket = socket2::SockRef::from(socket);
         let on = socket2::InterfaceIndexOrAddress::Index(index);
         if member {
-            socket.join_multicast_v4_n(&group, &on)
-        } else {
-            socket.leave_multicast_v4_n(&group, &on)
+            return socket.join_multicast_v4_n(&group, &on);
         }
+        #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+        return leave(&socket, group, index);
+        #[cfg(not(any(target_vendor = "apple", target_os = "freebsd")))]
+        socket.leave_multicast_v4_n(&group, &on)
+    }
+
+    /// An interface address in `0.0.0.0/8` is an index (RFC 1724, 3.3).
+    /// NetBSD has no `ip_mreqn`, and DragonFly drops the first membership of
+    /// the group for one whose interface is gone.
+    #[cfg(any(target_os = "dragonfly", target_os = "netbsd"))]
+    pub(super) fn set(
+        socket: &std::net::UdpSocket,
+        group: Ipv4Addr,
+        index: u32,
+        member: bool,
+    ) -> io::Result<()> {
+        let on = Ipv4Addr::from(index);
+        if member {
+            socket.join_multicast_v4(&group, &on)
+        } else {
+            socket.leave_multicast_v4(&group, &on)
+        }
+    }
+
+    /// `ip_mreqn`, which socket2 does not have for OpenBSD.
+    #[cfg(target_os = "openbsd")]
+    pub(super) fn set(
+        socket: &std::net::UdpSocket,
+        group: Ipv4Addr,
+        index: u32,
+        member: bool,
+    ) -> io::Result<()> {
+        let in_addr = |ip: Ipv4Addr| libc::in_addr {
+            s_addr: u32::from_ne_bytes(ip.octets()),
+        };
+        let req = libc::ip_mreqn {
+            imr_multiaddr: in_addr(group),
+            imr_address: in_addr(Ipv4Addr::UNSPECIFIED),
+            imr_ifindex: index as libc::c_int,
+        };
+        let name = if member {
+            libc::IP_ADD_MEMBERSHIP
+        } else {
+            libc::IP_DROP_MEMBERSHIP
+        };
+        option(socket, name, &req)
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "openbsd"))]
+    fn option<T>(
+        socket: &impl std::os::fd::AsRawFd,
+        name: libc::c_int,
+        value: &T,
+    ) -> io::Result<()> {
+        // SAFETY: `value` is live for the call and its size is the length given.
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                name,
+                (&raw const *value).cast(),
+                std::mem::size_of::<T>() as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// `struct group_req`, which libc has for these systems, like the option
+    /// below, only in versions later than the `0.2` asked for.
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    #[cfg_attr(target_os = "freebsd", repr(C))]
+    #[cfg_attr(not(target_os = "freebsd"), repr(C, packed(4)))]
+    struct GroupReq {
+        interface: u32,
+        group: libc::sockaddr_storage,
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    const MCAST_LEAVE_GROUP: libc::c_int = 81;
+
+    /// These kernels read no index in `IP_DROP_MEMBERSHIP` and end whichever
+    /// membership of the group comes first.
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    fn leave(socket: &socket2::Socket, group: Ipv4Addr, index: u32) -> io::Result<()> {
+        let len = std::mem::size_of::<libc::sockaddr_in>();
+        let addr = libc::sockaddr_in {
+            sin_len: len as u8,
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: 0,
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes(group.octets()),
+            },
+            sin_zero: [0; 8],
+        };
+        // SAFETY: integers and byte arrays, for which zero is a value.
+        let mut req: GroupReq = unsafe { std::mem::zeroed() };
+        req.interface = index;
+        // SAFETY: a `sockaddr_storage` has room for a `sockaddr_in`.
+        unsafe {
+            (&raw mut req.group)
+                .cast::<libc::sockaddr_in>()
+                .write_unaligned(addr);
+        }
+        option(socket, MCAST_LEAVE_GROUP, &req)
     }
 }
 
@@ -333,9 +457,11 @@ mod v4_by_index {
     any(
         target_os = "linux",
         target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
+        target_vendor = "apple",
         target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
         windows
     )
 )))]
@@ -477,8 +603,9 @@ impl CollectorUdpSocket {
         done
     }
 
-    /// Give `membership` up, also one whose interface no longer exists,
-    /// which Linux counts against `igmp_max_memberships` until then.
+    /// Give `membership` up. Linux does so where the interface no longer
+    /// exists too, and counts it against `igmp_max_memberships` until then;
+    /// macOS keeps such a one and takes it up again with the interface.
     pub fn leave(&self, membership: Membership) -> io::Result<()> {
         membership.set(&self.socket, false)
     }
@@ -1884,6 +2011,27 @@ mod tests {
         let (_server, port) = crate::net::fanout::held_fanout_port();
         let collector = CollectorUdpSocket::bind_v4(port).expect("collector bind");
         assert_eq!(collector.local_addr().expect("local address").port(), port);
+    }
+
+    /// A membership is given up on the interface it names and on no other.
+    #[cfg(not(epics_embedded_target))]
+    #[test]
+    fn a_group_is_left_on_the_interface_it_was_joined_on() {
+        const NO_INTERFACE: u32 = 1 << 20;
+        let group = Ipv4Addr::new(224, 0, 9, 42);
+        let host = crate::net::IfaceMap::new().expect("the interfaces").all();
+        let lo = host.iter().find(|i| i.ip == Ipv4Addr::LOCALHOST);
+        let on =
+            |index| Membership::v4(group, index, Some(Ipv4Addr::LOCALHOST)).expect("a membership");
+        let joined = on(lo.expect("a loopback interface").index);
+        let collector = CollectorUdpSocket::bind_v4(0).expect("collector bind");
+        collector.join(joined).expect("join on loopback");
+        if v4_by_index::SUPPORTED {
+            let other = collector.leave(on(NO_INTERFACE));
+            assert!(other.is_err(), "left loopback for another interface");
+        }
+        collector.leave(joined).expect("still joined on loopback");
+        assert!(collector.leave(joined).is_err(), "left twice");
     }
 
     /// A datagram sent to the port reaches the collector with the address it

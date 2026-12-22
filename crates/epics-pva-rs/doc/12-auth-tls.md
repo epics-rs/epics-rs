@@ -25,8 +25,9 @@ PVA has a two-stage authentication model:
 ## CONNECTION_VALIDATION
 
 See [`02-wire-protocol.md`](02-wire-protocol.md) for the byte layout.
-The server offers a list of methods (`["ca", "anonymous"]` by
-default); the client picks one and emits a method-specific payload.
+The server offers the methods `["anonymous", "ca"]`, in pvxs's order; the
+client picks one, `"ca"` if it is offered, and emits a method-specific
+payload.
 
 For `"ca"`, the payload is a Variant of:
 
@@ -48,16 +49,19 @@ Instead the server re-derives the account's roles itself from the local
 passwd/group database (`auth::osd_get_roles`, mirroring pvxs
 `ClientCredentials::roles()` → `osdGetRoles`). The credential is passed to
 the `PvaServerConfig::auth_complete` hook, where ACF / ACL belongs.
-The protocol layer always `Status::ok()`s.
+The protocol layer answers `Status::ok()` to a method it offered. To any
+other it answers `Status::Error`, as pvxs does, and keeps the connection open
+with the credential it had before.
 
 For `"anonymous"`, no payload follows the method string. The server
 still gets the connection's peer-addr for logging.
 
-For `"x509"` (when mTLS is in effect), the payload is empty: the
-server-side identity comes from the verified client cert
-(`TlsServerConfig::peer_credentials`): the account is the CommonName of
-the client's certificate, the authority that of the root in
-`trust_roots` it was verified against.
+A client whose certificate the server verified (mTLS) has the method
+`"x509"`, which is never on the wire: whatever the client claims in its
+payload, its identity comes from the certificate
+(`TlsServerConfig::peer_credentials`). The account is the CommonName of the
+client's certificate, the authority that of the root in `trust_roots` it was
+verified against.
 
 ## TLS (transport layer)
 

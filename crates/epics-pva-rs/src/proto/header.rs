@@ -179,8 +179,7 @@ impl PvaHeader {
     /// pvxs `pvaproto.h::from_wire(Header)` (line 687) faults the buffer
     /// on `buf[0]!=0xCA || buf[1]==0` — a zero version byte is reserved
     /// (pvxs `pva_version::{client,server} = 2`; 1 is the legacy v1
-    /// release; 3 is the upcoming bump for cap-tokens). A version-zero
-    /// header has historically signalled "raw socket noise / port
+    /// release). A version-zero header has historically signalled "raw socket noise / port
     /// scan / malformed crafted frame" and pvxs treats it as a hard
     /// protocol fault. We previously accepted it, which let a peer
     /// inject 8-byte zero blocks (header) and have our framing loop
@@ -271,9 +270,8 @@ mod tests {
         );
 
         // Non-zero versions are accepted — the parser is forward-
-        // compatible. v1 (legacy), v2 (current pvxs), v3 (upcoming
-        // cap-tokens) all decode without complaint; specific feature
-        // negotiation happens at the CONNECTION_VALIDATION layer.
+        // compatible. v1 (legacy), v2 (current pvxs) and later ones all
+        // decode without complaint.
         for v in [1u8, 2, 3, 255] {
             let bytes = [MAGIC, v, 0, 0, 0, 0, 0, 0];
             let mut cur = Cursor::new(bytes.as_slice());

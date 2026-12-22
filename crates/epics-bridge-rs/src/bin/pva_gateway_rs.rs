@@ -26,8 +26,9 @@
 //! `autoaddrlist` / `serverport` / `bcastport`), and a `servers` array
 //! (each selecting named `clients`, with `interface` / `addrlist` /
 //! `autoaddrlist` / `serverport` / `bcastport` / `control_prefix`).
-//! A server also takes p4p's `access` (ACF) and `pvlist` files and a
-//! `putlog` file, each relative to the config file; `-C` reads them too.
+//! A server also takes p4p's `access` (ACF) and `pvlist` files, a `putlog`
+//! file, and the control PVs' `control_acf` and `control_reload_acf`, each
+//! relative to the config file; `-C` reads every one startup reads.
 //! Clients and servers take p4p's `EPICS_PVA*` keys as pvxs settings and a
 //! server p4p's `ignoreaddr`; every key that configures nothing warns.
 //! Its p4p `statusprefix` serves the gateway's status PVs under that prefix,
@@ -218,7 +219,7 @@ struct ServerSpec {
     /// B6 (gateway-rs extension): ACF file gating the writable control
     /// RPCs (`<prefix>:flush` / `:drop` / `:reload`). Absent ⇒ the
     /// writable control surface stays closed; destructive controls are
-    /// opt-in. Only meaningful with `control_prefix`.
+    /// opt-in. Read only with `control_prefix`.
     #[serde(default)]
     control_acf: Option<String>,
     /// B6 (gateway-rs extension): default ACF path the `:reload` RPC
@@ -836,13 +837,23 @@ fn server_file(key: &Option<String>, config_dir: &Path) -> Option<PathBuf> {
         .map(|p| config_dir.join(p))
 }
 
-/// Read every server's `access` and `pvlist` files and open its put log,
-/// in `cfg.servers` order. Servers naming one put log path share one writer.
+/// What one server's file keys name, resolved by [`server_file`].
 #[cfg(tokio_backend)]
-async fn load_server_policies(
+struct ServerFiles {
+    policy: GatewayPolicy,
+    putlog: Option<Arc<PutLog>>,
+    control_acf: Option<String>,
+    control_reload_acf: Option<String>,
+}
+
+/// Read every server's `access`, `pvlist` and `control_acf` files and open
+/// its put log, in `cfg.servers` order. Servers naming one put log path share
+/// one writer.
+#[cfg(tokio_backend)]
+async fn load_server_files(
     cfg: &GatewayConfigFile,
     config_dir: &Path,
-) -> Result<Vec<(GatewayPolicy, Option<Arc<PutLog>>)>, String> {
+) -> Result<Vec<ServerFiles>, String> {
     let mut putlogs: std::collections::HashMap<PathBuf, Arc<PutLog>> =
         std::collections::HashMap::new();
     let mut out = Vec::with_capacity(cfg.servers.len());
@@ -854,13 +865,32 @@ async fn load_server_policies(
                 s.name
             );
         }
+        let err = |e: &dyn std::fmt::Display| format!("server '{}': {e}", s.name);
         let files = PolicyFiles {
             access: server_file(&s.access, config_dir),
             pvlist: server_file(&s.pvlist, config_dir),
         };
-        let policy = GatewayPolicy::load(files)
-            .await
-            .map_err(|e| format!("server '{}': {e}", s.name))?;
+        let policy = GatewayPolicy::load(files).await.map_err(|e| err(&e))?;
+        let control_file = |key: &Option<String>| {
+            server_file(key, config_dir)
+                .filter(|_| control_prefix(s).is_some())
+                .map(|path| {
+                    path.into_os_string()
+                        .into_string()
+                        .map_err(|path| err(&format!("path {path:?} is not UTF-8")))
+                })
+                .transpose()
+        };
+        let control_acf = control_file(&s.control_acf)?;
+        if let Some(path) = &control_acf {
+            let files = PolicyFiles {
+                access: Some(path.into()),
+                pvlist: None,
+            };
+            GatewayPolicy::load(files)
+                .await
+                .map_err(|e| err(&format!("control_acf: {e}")))?;
+        }
         let putlog = server_file(&s.putlog, config_dir).map(|path| {
             Arc::clone(
                 putlogs
@@ -868,13 +898,24 @@ async fn load_server_policies(
                     .or_insert_with(|| Arc::new(PutLog::new(path))),
             )
         });
-        out.push((policy, putlog));
+        out.push(ServerFiles {
+            policy,
+            putlog,
+            control_acf,
+            control_reload_acf: control_file(&s.control_reload_acf)?,
+        });
     }
     Ok(out)
 }
 
+/// The prefix of the control PVs `server` serves, if it serves them.
+#[cfg(tokio_backend)]
+fn control_prefix(server: &ServerSpec) -> Option<&str> {
+    server.control_prefix.as_deref().filter(|p| !p.is_empty())
+}
+
 /// Build (but do not run) the multi-tenant gateway `plan` describes, with
-/// `policies` from [`load_server_policies`].
+/// `files` from [`load_server_files`].
 ///
 /// `cleanup` / `connect` / `max_cache_entries` / `max_subscribers` are the
 /// gateway-rs knobs absent from the pva2pva JSON schema; they arrive already
@@ -888,7 +929,7 @@ fn build_gateway(
     connect: Duration,
     max_cache_entries: usize,
     max_subscribers: usize,
-    policies: Vec<(GatewayPolicy, Option<Arc<PutLog>>)>,
+    files: Vec<ServerFiles>,
 ) -> Result<MultiTenantPvaGateway, String> {
     let mut builder = MultiTenantPvaGatewayBuilder::new()
         .cleanup_interval(cleanup)
@@ -904,22 +945,14 @@ fn build_gateway(
         builder = builder.add_upstream(c.name.clone(), Arc::new(client.build()));
     }
 
-    for ((s, server_config), (policy, putlog)) in cfg.servers.iter().zip(plan.servers).zip(policies)
-    {
+    for ((s, server_config), files) in cfg.servers.iter().zip(plan.servers).zip(files) {
         let upstream_refs: Vec<&str> = s.clients.iter().map(String::as_str).collect();
-        let control_prefix = s.control_prefix.as_ref().filter(|p| !p.is_empty()).cloned();
-        let control_acf = s.control_acf.as_ref().filter(|p| !p.is_empty()).cloned();
-        let control_reload_acf = s
-            .control_reload_acf
-            .as_ref()
-            .filter(|p| !p.is_empty())
-            .cloned();
         builder = builder
             .add_downstream(
                 s.name.clone(),
                 server_config,
                 &upstream_refs,
-                control_prefix,
+                control_prefix(s).map(str::to_string),
             )
             // Top-level readOnly applies to every downstream (gwmain.cpp
             // sets the global `p2pReadOnly` at :117). No ACL / audit from
@@ -927,9 +960,9 @@ fn build_gateway(
             .downstream_access(None, cfg.read_only, None)
             // B6: gate the writable control RPCs through the configured
             // control ACF (closed when absent); wire the `:reload`
-            // default path. Parse errors surface at `builder.start()`.
-            .downstream_control_acf(control_acf, control_reload_acf)
-            .downstream_policy(policy, putlog)
+            // default path.
+            .downstream_control_acf(files.control_acf, files.control_reload_acf)
+            .downstream_policy(files.policy, files.putlog)
             .downstream_get_holdoff(epics_base_rs::runtime::time::duration_from_secs(
                 s.getholdoff.unwrap_or(0.0).max(0.0),
             ));
@@ -981,7 +1014,7 @@ async fn run_from_config(
         }
     };
     let config_dir = path.parent().unwrap_or(Path::new(""));
-    let policies = match load_server_policies(&cfg, config_dir).await {
+    let files = match load_server_files(&cfg, config_dir).await {
         Ok(p) => p,
         Err(e) => {
             epics_base_rs::stderr_println!("pva-gateway-rs: {e}");
@@ -1002,7 +1035,7 @@ async fn run_from_config(
         connect,
         max_cache_entries,
         max_subscribers,
-        policies,
+        files,
     ) {
         Ok(g) => g,
         Err(e) => {
@@ -1866,7 +1899,7 @@ mod tests {
             s.addrlist = None;
             (s.serverport, s.bcastport) = (Some(0), Some(0));
         }
-        let policies = load_server_policies(&cfg, Path::new("/nonexistent"))
+        let files = load_server_files(&cfg, Path::new("/nonexistent"))
             .await
             .expect("no policy file is named");
         let base = PvaGatewayConfig::default();
@@ -1877,7 +1910,7 @@ mod tests {
             base.connect_timeout,
             base.max_cache_entries,
             base.max_subscribers,
-            policies,
+            files,
         )
         .expect("gateway starts");
         let client = PvaClient::builder()
@@ -1936,12 +1969,12 @@ mod tests {
         let cfg = parse_config(LOOPBACK).expect("parse");
         let s = &cfg.servers[0];
         assert_eq!((&s.access, &s.pvlist, &s.putlog), (&None, &None, &None));
-        let policies = load_server_policies(&cfg, Path::new("/nonexistent"))
+        let files = load_server_files(&cfg, Path::new("/nonexistent"))
             .await
             .expect("no file is read");
-        assert_eq!(policies.len(), 1);
-        assert_eq!(policies[0].0.files(), &PolicyFiles::default());
-        assert!(policies[0].1.is_none());
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].policy.files(), &PolicyFiles::default());
+        assert!(files[0].putlog.is_none());
     }
 
     /// `-C` reads every client's and server's settings as startup does, so
@@ -1996,18 +2029,92 @@ mod tests {
                   {"name":"b","clients":["c"],"access":"","putlog":"put.log"}]}"#,
         )
         .expect("parse");
-        let policies = load_server_policies(&cfg, dir.path()).await.expect("load");
+        let files = load_server_files(&cfg, dir.path()).await.expect("load");
         assert_eq!(
-            policies[0].0.files(),
+            files[0].policy.files(),
             &PolicyFiles {
                 access: Some(dir.path().join("gw.acf")),
                 pvlist: Some(dir.path().join("gw.pvlist")),
             }
         );
-        assert_eq!(policies[1].0.files(), &PolicyFiles::default());
-        let (a, b) = (policies[0].1.as_ref(), policies[1].1.as_ref());
+        assert_eq!(files[1].policy.files(), &PolicyFiles::default());
+        let (a, b) = (files[0].putlog.as_ref(), files[1].putlog.as_ref());
         assert!(Arc::ptr_eq(a.unwrap(), b.unwrap()));
         assert_eq!(a.unwrap().path(), &dir.path().join("put.log"));
+    }
+
+    /// `-C` and startup read a relative `control_acf` from the config file's
+    /// directory, and refuse one that is missing or does not parse. Neither
+    /// reads it for a server without control PVs.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn check_config_reads_the_control_acf_startup_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let acf = "ASG(DEFAULT) {\n RULE(1, WRITE)\n}\n";
+        std::fs::write(dir.path().join("control.acf"), acf).unwrap();
+        std::fs::write(dir.path().join("broken.acf"), "ASG(DEFAULT) {").unwrap();
+        let path = dir.path().join("gw.json");
+        let period = Period::new(Duration::from_secs(30)).unwrap();
+        for (keys, accepted) in [
+            (r#""control_prefix":"gw","control_acf":"control.acf""#, true),
+            (
+                r#""control_prefix":"gw","control_acf":"missing.acf""#,
+                false,
+            ),
+            (r#""control_prefix":"gw","control_acf":"broken.acf""#, false),
+            (r#""control_acf":"missing.acf""#, true),
+        ] {
+            let text = format!(
+                r#"{{"version":1,"clients":[{{"name":"c","provider":"pva","addrlist":"127.0.0.1",
+                    "autoaddrlist":false}}],"servers":[{{"name":"s","clients":["c"],
+                    "interface":"127.0.0.1","addrlist":"127.0.0.1","autoaddrlist":false,
+                    "serverport":0,"bcastport":0,{keys}}}]}}"#
+            );
+            std::fs::write(&path, &text).unwrap();
+            let checked = run_from_config(&path, true, period, Duration::from_secs(5), 1, 1).await;
+            assert_eq!(checked == ExitCode::SUCCESS, accepted, "-C with {keys}");
+
+            let cfg = parse_config(&text).unwrap();
+            let started = match load_server_files(&cfg, dir.path()).await {
+                Ok(files) => build_gateway(
+                    &epics_base_rs::runtime::task::Reactor::current().unwrap(),
+                    plan(&cfg).unwrap(),
+                    period,
+                    Duration::from_secs(5),
+                    1,
+                    1,
+                    files,
+                )
+                .map(|gw| gw.stop_all()),
+                Err(e) => Err(e),
+            };
+            assert_eq!(started.is_ok(), accepted, "start with {keys}: {started:?}");
+        }
+    }
+
+    /// The `:reload` RPC's default ACF path resolves as `access` does.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn control_reload_acf_resolves_from_the_config_dir() {
+        let cfg = parse_config(
+            r#"{"version":1,
+                "clients":[{"name":"c","provider":"pva"}],
+                "servers":[
+                  {"name":"a","clients":["c"],"control_prefix":"gw","control_reload_acf":"r.acf"},
+                  {"name":"b","clients":["c"],"control_prefix":"gw","control_reload_acf":"/r.acf"},
+                  {"name":"c","clients":["c"],"control_prefix":"gw","control_reload_acf":""}]}"#,
+        )
+        .expect("parse");
+        let files = load_server_files(&cfg, Path::new("/etc/gw")).await;
+        let reload: Vec<Option<String>> = files
+            .expect("load")
+            .into_iter()
+            .map(|f| f.control_reload_acf)
+            .collect();
+        assert_eq!(
+            reload,
+            [Some("/etc/gw/r.acf".into()), Some("/r.acf".into()), None]
+        );
     }
 
     /// p4p serves the status PVs whenever a server has `statusprefix`, so

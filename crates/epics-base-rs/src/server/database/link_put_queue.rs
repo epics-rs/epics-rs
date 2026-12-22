@@ -340,33 +340,45 @@ impl QueueInner {
     }
 }
 
-/// The `dbCaLink` worker's life, written only by [`LinkPutQueue::start_owner`]
-/// and [`LinkPutQueue::shutdown`].
-mod owner_state {
-    /// No worker: before `dbCaLinkInit`. A put staged now waits for one.
-    pub(super) const INIT: u8 = 0;
-    /// The worker runs.
-    pub(super) const RUN: u8 = 1;
+/// The workers' wake-up. A signal reaches every one that listens and is not
+/// kept: one told to exit may still run beside the next, and neither may take
+/// the other's. So a worker listens before it looks for work and its exit.
+#[derive(Clone, Default)]
+struct WorkSignal(Arc<tokio::sync::Notify>);
+
+impl WorkSignal {
+    fn signal(&self) {
+        self.0.notify_waiters();
+    }
+
+    fn listen(&self) -> tokio::sync::futures::Notified<'_> {
+        self.0.notified()
+    }
+}
+
+/// A running `dbCaLink` worker.
+struct Owner {
     /// C `dbCaCtl == ctlExit` (`dbCa.c:315`): the worker drains what is
-    /// ready and returns. A put staged afterwards is queued and never
-    /// serviced, as C's `workList` is, until a rebuild's `dbCaLinkInit`.
-    pub(super) const STOPPED: u8 = 2;
+    /// ready and returns. Its own, so that one which stopped itself still
+    /// ends when a rebuild starts the next before it has returned.
+    exit: Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
 }
 
 /// The queue itself. Lives in `PvDatabaseInner`; one owner task drains it.
 pub(crate) struct LinkPutQueue {
     inner: parking_lot::Mutex<QueueInner>,
-    /// Wakes the owner when a link becomes `Queued`. Held by the owner as an
-    /// `Arc` so it can park on the signal without holding the queue itself
+    /// Wakes the owner when a link becomes `Queued`. The owner holds its own
+    /// handle, so it can park on the signal without holding the queue itself
     /// alive — the queue must be free to drop when the database does.
-    work: Arc<tokio::sync::Notify>,
+    work: WorkSignal,
     /// Wakes [`LinkPutQueue::sync`] waiters when the queue goes idle — the
     /// `dbCaSync` barrier (`dbCa.c:1126-1129`, `CA_SYNC`).
     idle: tokio::sync::Notify,
-    /// The [`owner_state`] of the `dbCaLink` worker.
-    state: std::sync::atomic::AtomicU8,
-    /// The `dbCaLink` thread, joined by [`Self::shutdown`].
-    owner: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The `dbCaLink` worker, from [`Self::start_owner`] to
+    /// [`Self::shutdown`]. With none, a staged put is queued and not
+    /// serviced, as on C's `workList`, until a `dbCaLinkInit`.
+    owner: parking_lot::Mutex<Option<Owner>>,
     cp_ready: Arc<CpReady>,
     /// The reactor the network half of this queue needs, captured where one is
     /// known to exist — construction time, which for an IOC is inside
@@ -388,7 +400,7 @@ pub(crate) struct LinkPutQueue {
 
 impl Default for LinkPutQueue {
     fn default() -> Self {
-        let work = Arc::new(tokio::sync::Notify::new());
+        let work = WorkSignal::default();
         Self {
             inner: parking_lot::Mutex::new(QueueInner::default()),
             cp_ready: Arc::new(CpReady {
@@ -397,7 +409,6 @@ impl Default for LinkPutQueue {
             }),
             work,
             idle: tokio::sync::Notify::new(),
-            state: std::sync::atomic::AtomicU8::new(owner_state::INIT),
             owner: parking_lot::Mutex::new(None),
             reactor: crate::runtime::task::BlockingBridge::try_capture(),
         }
@@ -415,7 +426,7 @@ impl Drop for LinkPutQueue {
         inner.unsent.clear();
         // Wake the owner so it observes the dead `Weak` and exits instead of
         // parking on a signal nobody will ever send again.
-        self.work.notify_waiters();
+        self.work.signal();
     }
 }
 
@@ -439,7 +450,7 @@ impl LinkPutQueue {
     /// Wake the owner for a local link action (`addAction`'s
     /// `epicsEventSignal(workListEvent)`, `dbCa.c:157-158`).
     pub(super) fn wake(&self) {
-        self.work.notify_one();
+        self.work.signal();
     }
 
     /// Stage `value` on `key`, coalescing latest-wins onto any pending value
@@ -520,7 +531,7 @@ impl LinkPutQueue {
             }
         };
         if wake {
-            self.work.notify_one();
+            self.work.signal();
         }
         rx
     }
@@ -626,7 +637,7 @@ impl LinkPutQueue {
             c.resolve(written.inline, written.result);
         }
         if wake_work {
-            self.work.notify_one();
+            self.work.signal();
         }
         if wake_idle {
             self.idle.notify_waiters();
@@ -710,7 +721,7 @@ impl LinkPutQueue {
             }
         };
         if staged {
-            self.work.notify_one();
+            self.work.signal();
         }
         staged
     }
@@ -831,8 +842,8 @@ impl LinkPutQueue {
 
     /// Start the single owner task on its own `dbCaLink` thread at
     /// `epicsThreadPriorityMedium`, as C `dbCaLinkInitImpl` does
-    /// (`dbCa.c:326-342`): from `INIT`, or from `STOPPED` for a rebuild, which
-    /// gets a fresh worker as C's does. `db` is weak so the task cannot keep the database
+    /// (`dbCa.c:326-342`); a rebuild after [`Self::shutdown`] gets a fresh
+    /// worker, as C's does. `db` is weak so the task cannot keep the database
     /// alive; it exits when the database is dropped. The network work it
     /// dispatches goes to [`Self::reactor`] — see that field.
     ///
@@ -843,17 +854,14 @@ impl LinkPutQueue {
         self: &Arc<Self>,
         db: Weak<super::PvDatabaseInner>,
     ) -> Option<crate::runtime::sync::StartWait> {
-        use std::sync::atomic::Ordering;
-        let start = |from| {
-            self.state
-                .compare_exchange(from, owner_state::RUN, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        };
-        if !start(owner_state::INIT) && !start(owner_state::STOPPED) {
+        let mut owner = self.owner.lock();
+        if owner.is_some() {
             return None;
         }
         let queue = Arc::downgrade(self);
         let work = self.work.clone();
+        let exit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let told = exit.clone();
         let (started, wait) = crate::runtime::sync::start_latch();
         let thread = crate::runtime::task::MandatoryThread::new(
             "dbCaLink",
@@ -862,12 +870,12 @@ impl LinkPutQueue {
         )
         .spawn(move || {
             if let Err(e) =
-                crate::runtime::task::block_on_sync(owner_loop(queue, work, db, started))
+                crate::runtime::task::block_on_sync(owner_loop(queue, work, told, db, started))
             {
                 unreachable!("a fresh dbCaLink thread can always block: {e:?}");
             }
         });
-        *self.owner.lock() = Some(thread);
+        *owner = Some(Owner { exit, thread });
         Some(wait)
     }
 
@@ -880,9 +888,8 @@ impl LinkPutQueue {
         worker: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> CpWorker {
         let slot = Arc::new(CpSlot {
-            worker: parking_lot::Mutex::new(Some(Box::pin(worker))),
+            worker: parking_lot::Mutex::new(CpState::Parked(Box::pin(worker))),
             queued: std::sync::atomic::AtomicBool::new(false),
-            dropped: std::sync::atomic::AtomicBool::new(false),
             ready: Arc::downgrade(&self.cp_ready),
         });
         std::task::Wake::wake_by_ref(&slot);
@@ -897,24 +904,17 @@ impl LinkPutQueue {
     /// has drained what is ready, and join it. Nothing to stop when no owner
     /// runs.
     pub(crate) fn shutdown(&self) {
-        use std::sync::atomic::Ordering;
-        if self
-            .state
-            .compare_exchange(
-                owner_state::RUN,
-                owner_state::STOPPED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return;
+        let owner = self.owner.lock().take();
+        if let Some(owner) = owner {
+            self.end(owner);
         }
-        self.work.notify_one();
-        let thread = self.owner.lock().take();
-        if let Some(thread) = thread {
-            let _ = crate::runtime::task::join_unless_current(thread);
-        }
+    }
+
+    /// The next worker may be running already.
+    fn end(&self, Owner { exit, thread }: Owner) {
+        exit.store(true, std::sync::atomic::Ordering::Release);
+        self.work.signal();
+        let _ = crate::runtime::task::join_unless_current(thread);
     }
 }
 
@@ -928,7 +928,8 @@ impl LinkPutQueue {
 /// trip, and one slow target must not stall every other link's writes.
 async fn owner_loop(
     queue: Weak<LinkPutQueue>,
-    work: Arc<tokio::sync::Notify>,
+    work: WorkSignal,
+    exit: Arc<std::sync::atomic::AtomicBool>,
     db: Weak<super::PvDatabaseInner>,
     started: crate::runtime::sync::StartSignal,
 ) {
@@ -946,7 +947,7 @@ async fn owner_loop(
     loop {
         // Register on the wake signal BEFORE draining, so a put staged
         // during the drain cannot be missed.
-        let notified = work.notified();
+        let notified = work.listen();
         tokio::pin!(notified);
         notified.as_mut().enable();
         let (serviced, ran) = {
@@ -1043,7 +1044,7 @@ async fn owner_loop(
             }
             // C `dbCaTask` leaves once its `workList` is empty and `dbCaCtl`
             // is `ctlExit` (`dbCa.c:1122`).
-            if q.state.load(std::sync::atomic::Ordering::Acquire) != owner_state::RUN {
+            if exit.load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
             // The strong reference must not survive the await below, or the
@@ -1082,17 +1083,27 @@ type CpFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 /// `CA_DBPROCESS` (`dbCa.c:130-159`), and the owner's wake signal.
 struct CpReady {
     slots: parking_lot::Mutex<VecDeque<Arc<CpSlot>>>,
-    work: Arc<tokio::sync::Notify>,
+    work: WorkSignal,
+}
+
+/// Where a link's CP worker is.
+enum CpState {
+    Parked(CpFuture),
+    /// With the owner polling it. `again` when a wake during the poll was
+    /// taken by the owner started since, which could not poll it.
+    Polling {
+        again: bool,
+    },
+    /// Finished, or its [`CpWorker`] was dropped.
+    Ended,
 }
 
 /// One link's CP worker. Only the owner polls it, so it never runs on the
 /// thread that woke it.
 struct CpSlot {
-    /// Out of the slot while the owner polls it.
-    worker: parking_lot::Mutex<Option<CpFuture>>,
+    worker: parking_lot::Mutex<CpState>,
     /// In `cp_ready`: `addAction`'s `link_action != 0` (`dbCa.c:135`).
     queued: std::sync::atomic::AtomicBool,
-    dropped: std::sync::atomic::AtomicBool,
     /// Not the queue: its link map holds database channels, and a slot's
     /// `Send` proof through them overflows the recursion limit downstream.
     ready: Weak<CpReady>,
@@ -1100,11 +1111,22 @@ struct CpSlot {
 
 impl CpSlot {
     fn poll(self: &Arc<Self>) {
-        use std::sync::atomic::Ordering;
         // Cleared first, so a wake during the poll queues it again.
-        self.queued.store(false, Ordering::SeqCst);
-        let Some(mut worker) = self.worker.lock().take() else {
-            return;
+        self.queued
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut worker = {
+            let mut state = self.worker.lock();
+            match std::mem::replace(&mut *state, CpState::Polling { again: false }) {
+                CpState::Parked(worker) => worker,
+                CpState::Polling { .. } => {
+                    *state = CpState::Polling { again: true };
+                    return;
+                }
+                CpState::Ended => {
+                    *state = CpState::Ended;
+                    return;
+                }
+            }
         };
         let waker = std::task::Waker::from(self.clone());
         let done = worker
@@ -1113,9 +1135,18 @@ impl CpSlot {
             .is_ready();
         // Decided under the lock `CpWorker::drop` takes, so a drop during
         // the poll cannot miss the worker.
-        let mut slot = self.worker.lock();
-        if !done && !self.dropped.load(Ordering::SeqCst) {
-            *slot = Some(worker);
+        let mut state = self.worker.lock();
+        let CpState::Polling { again } = *state else {
+            return;
+        };
+        if done {
+            *state = CpState::Ended;
+            return;
+        }
+        *state = CpState::Parked(worker);
+        drop(state);
+        if again {
+            std::task::Wake::wake_by_ref(self);
         }
     }
 }
@@ -1131,7 +1162,7 @@ impl std::task::Wake for CpSlot {
         }
         if let Some(ready) = self.ready.upgrade() {
             ready.slots.lock().push_back(self.clone());
-            ready.work.notify_one();
+            ready.work.signal();
         }
     }
 }
@@ -1142,10 +1173,7 @@ pub struct CpWorker(Arc<CpSlot>);
 
 impl Drop for CpWorker {
     fn drop(&mut self) {
-        self.0
-            .dropped
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let worker = self.0.worker.lock().take();
+        let worker = std::mem::replace(&mut *self.0.worker.lock(), CpState::Ended);
         drop(worker);
     }
 }
@@ -1714,6 +1742,104 @@ mod tests {
             .await
             .expect("the shutdown is still waiting")
             .expect("the shutdown returned to what was processing");
+    }
+
+    /// Boundary: the same with a rebuild before the processing returns. The
+    /// stopped worker ends, and what it was polling, woken meanwhile, is
+    /// polled again by the one that is left.
+    #[epics_macros_rs::epics_test]
+    async fn a_cp_link_s_processing_rebuilds_the_queue() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        fn workers() -> usize {
+            let n = std::cell::Cell::new(0);
+            crate::runtime::taskwd::taskwd_show(1, &|line| {
+                n.set(n.get() + usize::from(line.starts_with("dbCaLink")));
+            });
+            n.get()
+        }
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        let inner = Arc::downgrade(&db.inner);
+        db.process_cp_links_on_connect().await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (mut tx, mut second) = (Some(tx), None);
+        let _worker = db
+            .inner
+            .link_puts
+            .spawn_cp_worker(std::future::poll_fn(move |cx| {
+                if second.is_some() {
+                    let _ = tx.take().expect("polled once more").send(());
+                    return std::task::Poll::Ready(());
+                }
+                let queue = &inner.upgrade().expect("the test holds it").link_puts;
+                queue.shutdown();
+                let _ = queue.start_owner(inner.clone()).expect("none runs");
+                cx.waker().wake_by_ref();
+                // Behind that wake in the ready list, so it is out by then.
+                let (ran, taken) = std::sync::mpsc::channel();
+                second = Some(queue.spawn_cp_worker(async move {
+                    let _ = ran.send(());
+                }));
+                taken
+                    .recv_timeout(fact_budget::FACT_BUDGET)
+                    .expect("the new worker runs");
+                std::task::Poll::Pending
+            }));
+        crate::runtime::task::timeout(fact_budget::FACT_BUDGET, rx)
+            .await
+            .expect("the wake was lost")
+            .expect("polled once more");
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while workers() != 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} workers left",
+                workers()
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// Boundary: a worker started once a shutdown took the one before out and
+    /// before that one was told. The rounds of wakes leave either of them the
+    /// first in line.
+    #[epics_macros_rs::epics_test]
+    async fn a_worker_started_during_a_shutdown_does_not_take_its_wake() {
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        db.process_cp_links_on_connect().await;
+        let (tx, ended) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let queue = &db.inner.link_puts;
+            for round in 0..200 {
+                let stopped = queue.owner.lock().take().expect("one runs");
+                queue
+                    .start_owner(Arc::downgrade(&db.inner))
+                    .expect("none in the way")
+                    .wait();
+                for _ in 0..round % 4 {
+                    let (ran, taken) = std::sync::mpsc::channel();
+                    let _worker = queue.spawn_cp_worker(async move {
+                        let _ = ran.send(());
+                    });
+                    taken.recv().expect("a worker takes it");
+                }
+                queue.end(stopped);
+            }
+            let _ = tx.send(());
+        });
+        crate::runtime::task::timeout(fact_budget::FACT_BUDGET, ended)
+            .await
+            .expect("a stopped worker was never woken")
+            .expect("every round ended");
     }
 
     /// Boundary: a relink makes a new `caLink` (`dbCa.c:380`), so a put

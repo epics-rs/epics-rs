@@ -13902,6 +13902,16 @@ mod tests {
         }
     }
 
+    /// The server has drained the source into the op's queue, squashing `n`
+    /// posts. A START ahead of that also delivers what the drain had reached.
+    #[cfg(test)]
+    async fn pvx61_until_squashed(stat: &crate::server_native::peers::ChannelStat, n: u64) {
+        pvx61_until("the drain of the source", || {
+            stat.report(false).monitors.iter().any(|m| m.n_squash == n)
+        })
+        .await;
+    }
+
     /// Field-`a` of the DATA frames ahead of the `PVX61_END` marker, which
     /// `post_end` posts once `n` have arrived; a timeout returns what came.
     #[cfg(test)]
@@ -14722,6 +14732,8 @@ mod tests {
         for i in 1..=5 {
             pvx61_send_unblocked(&raw_tx, pvx61_raw_event(i, order)).await;
         }
+        let stat = channels.get(&sid).expect("the channel").stat.clone();
+        pvx61_until_squashed(&stat, 4).await;
 
         pvx61_drive(
             &pvx61_ctrl_frame(sid, ioid, 0x44, order),
@@ -14772,23 +14784,26 @@ mod tests {
             seed: three_field_value(0, 0, 0),
             raw_rx: std::sync::Mutex::new(Some(MonitorStream::Ring(ring))),
         });
-        let posts: [(DynSource, Box<dyn Fn(i32)>); 2] = [
+        let posts: [(DynSource, Box<dyn Fn(i32)>, bool); 2] = [
             (
                 chan,
                 Box::new(move |a| {
                     post.try_send(three_field_value(a, 0, 0))
                         .expect("the channel has room")
                 }),
+                true,
             ),
             (
                 raw,
                 Box::new(move |a| {
                     ring_post.post(pvx61_raw_event(a, order), false);
                 }),
+                false,
             ),
         ];
         let mut got = Vec::new();
-        for (sid, (source, post)) in (1u32..).zip(posts) {
+        for (sid, (source, post, drains)) in (1u32..).zip(posts) {
+            let stat = crate::server_native::peers::ChannelStat::new(String::new());
             let mut channels = ChannelTable::new();
             channels.insert(
                 sid,
@@ -14798,7 +14813,7 @@ mod tests {
                     sid,
                     introspection: Some(std::sync::Arc::new(intro.clone())),
                     source,
-                    stat: crate::server_native::peers::ChannelStat::new(String::new()),
+                    stat: stat.clone(),
                     open_cred: Arc::new(ClientCredentials::anonymous(TEST_PEER)),
                 }),
             );
@@ -14823,6 +14838,9 @@ mod tests {
             let _ = rx.recv().await.expect("INIT introspection reply");
             for a in 1..=5 {
                 post(a);
+            }
+            if drains {
+                pvx61_until_squashed(&stat, 4).await;
             }
             pvx61_drive(
                 &pvx61_ctrl_frame(sid, ioid, 0x44, order),
@@ -15124,6 +15142,7 @@ mod tests {
             seed: three_field_value(0, 0, 0),
             rx: std::sync::Mutex::new(Some(updates.into())),
         });
+        let stat = crate::server_native::peers::ChannelStat::new(String::new());
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
@@ -15133,7 +15152,7 @@ mod tests {
                 sid,
                 introspection: Some(std::sync::Arc::new(intro.clone())),
                 source,
-                stat: crate::server_native::peers::ChannelStat::new(String::new()),
+                stat: stat.clone(),
                 open_cred: Arc::new(ClientCredentials::anonymous(TEST_PEER)),
             }),
         );
@@ -15186,6 +15205,7 @@ mod tests {
         for i in 1..=8 {
             pvx61_send_unblocked(&post, three_field_value(i, 0, 0)).await;
         }
+        pvx61_until_squashed(&stat, 6).await;
         pvx61_drive(
             &pvx61_ctrl_frame(sid, ioid, 0x44, order),
             &tx,
@@ -15239,6 +15259,7 @@ mod tests {
             seed: three_field_value(0, 0, 0),
             rx: std::sync::Mutex::new(Some(MonitorStream::Upstream(updates))),
         });
+        let stat = crate::server_native::peers::ChannelStat::new(String::new());
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
@@ -15248,7 +15269,7 @@ mod tests {
                 sid,
                 introspection: Some(std::sync::Arc::new(intro.clone())),
                 source,
-                stat: crate::server_native::peers::ChannelStat::new(String::new()),
+                stat: stat.clone(),
                 open_cred: Arc::new(ClientCredentials::anonymous(TEST_PEER)),
             }),
         );
@@ -15298,6 +15319,7 @@ mod tests {
         for a in 1..=8 {
             pv.set(EpicsValue::Long(a));
         }
+        pvx61_until_squashed(&stat, 6).await;
         pvx61_drive(
             &pvx61_ctrl_frame(sid, ioid, 0x44, order),
             &tx,

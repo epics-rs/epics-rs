@@ -6158,13 +6158,28 @@ impl PvDatabase {
 
     /// The cycle stamp of a [`StampPoint::is_late`] type, its TSEL read
     /// included.
-    #[cold]
     #[inline(never)]
-    fn stamp_at_late_point(&self, rec: InFrame<'_>, visited: &mut ProcStack) {
-        let tsel = self.cycle_tsel(rec, visited);
-        let mut instance = rec.write();
+    fn stamp_at_late_point(&self, guard: &mut DataGuard<'_>, visited: &mut ProcStack) {
+        let tsel = self.tsel_under(guard, visited);
+        let instance = guard.hold();
         let begun = instance.common.begin_stamp();
         instance.stamp_time_begun(begun, tsel);
+    }
+
+    /// The cycle's TSEL half of `recGblGetTimeStampSimm`, from under the data
+    /// guard, which is let go only for a TSEL that is a link and held again on
+    /// return.
+    #[inline(always)]
+    fn tsel_under(&self, guard: &mut DataGuard<'_>, visited: &mut ProcStack) -> super::TselStamp {
+        match Self::tsel_link(guard.hold()) {
+            None => super::TselStamp::None,
+            Some(link) => {
+                guard.release();
+                let tsel = self.read_tsel_link(guard.rec, link, visited);
+                guard.hold();
+                tsel
+            }
+        }
     }
 
     /// The text every link in [`Record::multi_input_links`](crate::server::record::Record::multi_input_links) held when this
@@ -8372,7 +8387,7 @@ impl PvDatabase {
             // snapshot, OUT, FLNK) and still run the cycle's process actions:
             // C's `process()` returning before `recGblGetTimeStamp`, either
             // with PACT set for an async wait (`aiRecord.c:153`) or with PACT
-            // cleared (`compressRecord.c:365`, `scalerRecord.c:470-545`).
+            // cleared (`compressRecord.c:365`).
             let async_pending = matches!(
                 process_result,
                 crate::server::record::RecordProcessResult::AsyncPending
@@ -8559,9 +8574,10 @@ impl PvDatabase {
             // `plan`, not the instance: the plain arm folds the test away. An
             // arm that releases the guard takes it back before the merge, so
             // the no-TSEL arm reaches Segment C with its guard and constant.
-            // A type that stamps after its link writes reads TSEL there.
+            // A type that stamps after its link writes reads TSEL there; the
+            // alarm-only pass has none and stamps here.
             let tsel = if plan.reads_tsel_out_of_line {
-                if plan.stamp_point.is_late() {
+                if plan.stamp_point.is_late() && !result_is_alarm_only {
                     super::TselStamp::Withheld
                 } else {
                     guard.release();
@@ -8570,15 +8586,7 @@ impl PvDatabase {
                     tsel
                 }
             } else {
-                match Self::tsel_link(guard.hold()) {
-                    None => super::TselStamp::None,
-                    Some(link) => {
-                        guard.release();
-                        let tsel = self.read_tsel_link(rec, link, visited);
-                        guard.hold();
-                        tsel
-                    }
-                }
+                self.tsel_under(guard, visited)
             };
 
             // Segment C (guarded): the alarm / UDF / timestamp epilogue, the IVOA
@@ -8733,7 +8741,7 @@ impl PvDatabase {
                 let restamps_after = plan.stamp_point == StampPoint::AfterCompletion;
                 // The stamp after `checkAlarms` takes the same `begun`: TIME_LAST
                 // was set before the device time landed.
-                let stamp_after_alarms = if plan.stamps_before_alarms {
+                let stamp_after_alarms = if plan.stamps_before_alarms || result_is_alarm_only {
                     if !goto_continue {
                         instance.stamp_time_begun(begun, tsel);
                     }
@@ -8747,13 +8755,18 @@ impl PvDatabase {
                 // have migrated their alarm logic here raise into
                 // `nsta`/`nsev`; the rest fall back to the framework's
                 // centralised `evaluate_alarms` match below.
-                {
+                let outputs_first = plan.hooks.has(CycleHooks::OUTPUTS_FIRST);
+                if outputs_first {
+                    let inst = &mut *instance;
+                    inst.record.before_outputs(&mut inst.common);
+                }
+                if !outputs_first || result_is_alarm_only {
                     let inst = &mut *instance;
                     inst.record.check_alarms(&mut inst.common);
-                }
 
-                // Evaluate alarms (accumulates into nsta/nsev)
-                instance.evaluate_alarms();
+                    // Evaluate alarms (accumulates into nsta/nsev)
+                    inst.evaluate_alarms();
+                }
 
                 // calcout, scalcout and acalcout stamp after `checkAlarms`; none
                 // skips the stamp.
@@ -9317,6 +9330,7 @@ impl PvDatabase {
                 plan,
                 dispatched,
                 process_actions,
+                &cycle_status,
                 cycle_end,
                 guard,
                 visited,
@@ -9433,7 +9447,8 @@ impl PvDatabase {
         rec: InFrame<'_>,
         plan: &crate::server::record::record_instance::ProcessPlan,
         dispatched: super::links::MultiOutDispatch,
-        process_actions: crate::server::record::ProcessActions,
+        mut process_actions: crate::server::record::ProcessActions,
+        cycle_status: &CycleStatus,
         cycle_end: &mut CycleEndGuard<'_>,
         guard: &mut DataGuard<'_>,
         visited: &mut ProcStack,
@@ -9458,15 +9473,33 @@ impl PvDatabase {
         let push_alarm = dispatched.alarm;
 
         if plan.works_before_monitor {
-            guard.release();
             // What `process()` marked by hand, its own alarm reset
             // included, posts ahead of the `monitor()` commit below.
             if plan.hooks.has(CycleHooks::HAND_POSTED) {
+                guard.release();
                 self.drain_cycle_marks(rec, visited);
+            }
+            let outputs_first = plan.hooks.has(CycleHooks::OUTPUTS_FIRST);
+            if outputs_first && guard.hold().after_outputs_and_drain().is_break() {
+                return ControlFlow::Break(self.finish_full_tail(
+                    name,
+                    None,
+                    false,
+                    &mut process_actions,
+                    cycle_status,
+                    cycle_end,
+                    guard,
+                    visited,
+                ));
             }
             // Past every put of the cycle, so a return above never stamps.
             if plan.stamp_point == StampPoint::AfterLinkWrites {
-                self.stamp_at_late_point(rec, visited);
+                self.stamp_at_late_point(guard, visited);
+            }
+            if outputs_first {
+                let inst = guard.hold();
+                inst.record.check_alarms(&mut inst.common);
+                inst.evaluate_alarms();
             }
         }
 
@@ -9479,7 +9512,6 @@ impl PvDatabase {
         // A pass past the write: C's code after `if (!pact && prec->pact)
         // return`, from the record as it now is. A hand-off above ended
         // the pass there, and its completing pass asks the same.
-        let mut process_actions = process_actions;
         if plan.acts_after_write {
             for action in instance.record.after_write_actions() {
                 process_actions.push(action);
@@ -9667,7 +9699,7 @@ impl PvDatabase {
             ControlFlow::Continue(dispatched) => dispatched,
         };
         let (call, actions) = match self.monitor_stage(
-            name, rec, plan, dispatched, actions, cycle_end, guard, visited,
+            name, rec, plan, dispatched, actions, &status, cycle_end, guard, visited,
         ) {
             ControlFlow::Break(result) => return result,
             ControlFlow::Continue(tail) => tail,
@@ -9800,8 +9832,13 @@ impl PvDatabase {
             // A whole `recGblGetTimeStamp` AFTER `recGblFwdLink`, so a `.TIME`
             // TSEL adopts whatever the forward-link chain just did to its
             // source.
-            guard.release();
-            self.stamp_at_late_point(rec, visited);
+            self.stamp_at_late_point(guard, visited);
+        }
+
+        if rec.process_plan().hooks.has(CycleHooks::AFTER_FORWARD_LINK) {
+            for action in guard.hold().after_forward_link_and_drain() {
+                actions.push(action);
+            }
         }
 
         // 8. Execute the deferred ProcessActions after the FLNK tail:

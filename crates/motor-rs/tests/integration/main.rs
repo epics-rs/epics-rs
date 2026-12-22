@@ -60,6 +60,7 @@ mod rlnk_status_is_the_process_status;
 mod sim_motor_create;
 mod stored_accel;
 mod target_without_steps;
+mod the_cycle_ends_after_rlnk;
 mod trace_lines;
 mod write_posts;
 

@@ -204,7 +204,7 @@ pub struct EpidRecord {
     /// (`if (pepid->inp.type == CONSTANT) recGblSetSevr(...,SOFT_ALARM,
     /// INVALID_ALARM)`): with a constant INP there is "nothing to
     /// control", so the PID compute is skipped and SOFT/INVALID is
-    /// raised. The framework `check_alarms` hook reads this flag and
+    /// raised. The `before_outputs` hook reads this flag and
     /// applies the severity via `recGblSetSevr`.
     #[state]
     pub inp_constant: bool,
@@ -249,7 +249,7 @@ pub struct EpidRecord {
     #[state]
     pub(crate) course: Option<Course>,
     /// `do_pid` met a C `recGblSetSevr(pepid,LINK_ALARM,INVALID_ALARM)` site;
-    /// `check_alarms` raises it.
+    /// `before_outputs` raises it.
     #[state]
     pub(crate) link_failed: bool,
     /// The OUTL readback captured for THIS cycle's bumpless turn-on, or
@@ -274,7 +274,7 @@ pub struct EpidRecord {
     /// leaves `prec->dset`.
     #[state]
     async_callback: bool,
-    /// This cycle reached a C `udf = FALSE` site; the `check_alarms` hook,
+    /// This cycle reached a C `udf = FALSE` site; the `before_outputs` hook,
     /// sole owner of `common.udf` ([`Record::clears_udf`] is false), applies
     /// it. C clears `udf` only at init for a CONSTANT `STPL`
     /// ([`Record::post_init_finalize_undef`]) and on a closed-loop
@@ -454,7 +454,7 @@ impl EpidRecord {
     /// (`stdSupport.dbd:14`, DTYP `"Async Soft Channel"`) — the only epid
     /// device support that touches the TRIG readback link.
     /// The UDF gate, `epidRecord.c:189-201`, and its one owner: a closed-loop
-    /// `dbGetLink(stpl)` success clears UDF (applied by `check_alarms`), and
+    /// `dbGetLink(stpl)` success clears UDF (applied by `before_outputs`), and
     /// the cycle runs `do_pid` unless UDF is exactly TRUE.
     fn judge_gate(&mut self, stpl_read: bool) -> bool {
         self.udf_cleared = self.smsl == 1 && stpl_read;
@@ -653,12 +653,11 @@ impl Record for EpidRecord {
         let status = std::mem::replace(&mut self.pid_status, Ok(()));
 
         // Alarm evaluation is NOT done here. The framework invokes the
-        // `Record::check_alarms` trait hook (below) after `process()`,
+        // `Record::check_alarms` trait hook (below) after the outputs,
         // which is where the computed severity is applied to SEVR/STAT
         // via `recGblSetSevr`. Calling the inherent `check_alarms` here
         // would advance `lalm` an extra time and double-step the
         // hysteresis state, so it is deliberately omitted.
-        self.update_monitors();
 
         // Device support actions are now merged by the framework
         let actions = Vec::new();
@@ -668,9 +667,33 @@ impl Record for EpidRecord {
         })
     }
 
+    /// What C has done to UDF and the pending severity by its OUTL put
+    /// (`devEpidSoft.c:221`).
+    fn before_outputs(&mut self, common: &mut CommonFields) {
+        if std::mem::take(&mut self.udf_cleared) {
+            common.udf = 0;
+        }
+        // C `devEpidSoft.c:110-112` / `devEpidSoftCallback.c:112-114`:
+        // a CONSTANT `INP` link means "nothing to control" — raise
+        // SOFT_ALARM/INVALID_ALARM. `do_pid` set `inp_constant` and
+        // skipped the compute.
+        if self.inp_constant {
+            recgbl::rec_gbl_set_sevr(common, alarm_status::SOFT_ALARM, AlarmSeverity::Invalid);
+        }
+        if std::mem::take(&mut self.link_failed) {
+            recgbl::rec_gbl_set_sevr(common, alarm_status::LINK_ALARM, AlarmSeverity::Invalid);
+        }
+    }
+
+    /// `monitor()` reads the record as the OUTL chain left it.
+    fn after_outputs(&mut self) -> std::ops::ControlFlow<()> {
+        self.update_monitors();
+        std::ops::ControlFlow::Continue(())
+    }
+
     /// Per-record alarm hook — C `epidRecord.c::checkAlarms`.
     ///
-    /// The framework calls this after `process()`; it computes the
+    /// The framework calls this after the outputs; it computes the
     /// HIHI/HIGH/LOW/LOLO condition (with `lalm` hysteresis) via the
     /// inherent [`EpidRecord::check_alarms`] and applies the result to
     /// the record's pending alarm state with `recGblSetSevr`. That
@@ -680,20 +703,6 @@ impl Record for EpidRecord {
     /// that stays inside the limits leaves the record un-alarmed and a
     /// held value does not re-fire.
     fn check_alarms(&mut self, common: &mut CommonFields) {
-        if std::mem::take(&mut self.udf_cleared) {
-            common.udf = 0;
-        }
-        // C `devEpidSoft.c:110-112` / `devEpidSoftCallback.c:112-114`:
-        // a CONSTANT `INP` link means "nothing to control" — raise
-        // SOFT_ALARM/INVALID_ALARM. `do_pid` set `inp_constant` and
-        // skipped the compute; apply the severity here (the framework
-        // calls this hook after `process()`).
-        if self.inp_constant {
-            recgbl::rec_gbl_set_sevr(common, alarm_status::SOFT_ALARM, AlarmSeverity::Invalid);
-        }
-        if std::mem::take(&mut self.link_failed) {
-            recgbl::rec_gbl_set_sevr(common, alarm_status::LINK_ALARM, AlarmSeverity::Invalid);
-        }
         // C `epidRecord.c:309` `if (pepid->udf == TRUE) return`: the UDF_ALARM
         // itself is raised by `rec_gbl_check_udf` (`udf_alarm_on_exact_one`).
         if common.udf == 1 {
@@ -751,7 +760,7 @@ impl Record for EpidRecord {
         Some(self)
     }
 
-    /// `common.udf` is the `check_alarms` hook's alone: C never re-derives
+    /// `common.udf` is the `before_outputs` hook's alone: C never re-derives
     /// it from VAL, so a byte of 2 put through a link stands.
     fn clears_udf(&self) -> bool {
         false
@@ -850,7 +859,9 @@ impl Record for EpidRecord {
     }
 
     fn cycle_hooks(&self) -> CycleHooks {
-        CycleHooks::ALL.union(CycleHooks::PRE_INPUT_GATE)
+        CycleHooks::ALL
+            .union(CycleHooks::PRE_INPUT_GATE)
+            .union(CycleHooks::OUTPUTS_FIRST)
     }
 
     fn gate_after_pre_input_reads(

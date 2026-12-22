@@ -37,15 +37,9 @@ impl MotorRecord {
         // A stale delay (its wait rescinded by a later dispatch) is ignored.
         let delay = delay_id.is_some_and(|id| id == self.next_delay_id.wrapping_sub(1));
 
-        // C process_exit (1498-1502): a CALLBACK_DATA pass returns a BUSY
-        // STUP to OFF — the GET_INFO response has arrived. The pre-clear
-        // value is latched one pass so the done branch can apply the C 1345
-        // gate (the ack is not a motion completion).
-        if update.is_some() && self.stat.stup == 2 {
-            self.stat.stup = 0;
-            self.mark(m::STUP);
-            self.internal.stup_ack = true;
-        }
+        // The GET_INFO response has arrived. STUP itself stays BUSY until
+        // process_exit (`after_outputs`).
+        self.internal.stup_ack = update.is_some() && self.stat.stup == 2;
         if delay {
             // The callback block reads the status before the delay's ACK
             // (C 1299, 1416).

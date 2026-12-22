@@ -2668,6 +2668,18 @@ impl CycleHooks {
     /// whose C `process()` keeps a field's entry value to compare on the way
     /// out (`waveformRecord.c:127`).
     pub const PROCESS_ENTRY: Self = Self(262144);
+    /// The type's C `process()` puts its output links ahead of
+    /// `recGblGetTimeStamp` and `checkAlarms` (`scalerRecord.c:457`/`:472`,
+    /// `motorRecord.cc:1495`/`:1505`, `transformRecord.c:608`/`:615`,
+    /// `devEpidSoft.c:221`/`epidRecord.c:209`): the cycle stamps
+    /// and evaluates the alarms after the outputs, whatever
+    /// [`Record::stamp_point`] says, and asks [`Record::before_outputs`] and
+    /// [`Record::after_outputs`]. Outside [`Self::ALL`].
+    pub const OUTPUTS_FIRST: Self = Self(524288);
+    /// [`Record::after_forward_link`]: outside [`Self::ALL`], declared by a
+    /// type whose C `process()` goes on past `recGblFwdLink`
+    /// (`scalerRecord.c:484-541`).
+    pub const AFTER_FORWARD_LINK: Self = Self(1048576);
     /// No hook acts: the stock record.
     pub const NONE: Self = Self(0);
     /// Every per-cycle hook is asked — the default, so a type that never says
@@ -2721,6 +2733,9 @@ const _: () = {
         CycleHooks::LINK_CHECK.0,
         CycleHooks::OWN_FRAME.0,
         CycleHooks::INP_NELEMENTS.0,
+        CycleHooks::PROCESS_ENTRY.0,
+        CycleHooks::OUTPUTS_FIRST.0,
+        CycleHooks::AFTER_FORWARD_LINK.0,
     ];
     let mut seen = 0;
     let mut i = 0;
@@ -4737,6 +4752,26 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     /// Where this type's cycle stamps TIME; see [`StampPoint`].
     fn stamp_point(&self) -> StampPoint {
         StampPoint::BeforeAlarms
+    }
+
+    /// What C raises or clears before its output puts, for a type with
+    /// [`CycleHooks::OUTPUTS_FIRST`]: the severity an MS output link carries
+    /// (`dbDbLink.c:382-383`). [`Self::check_alarms`] is asked after them.
+    fn before_outputs(&mut self, _common: &mut crate::server::record::CommonFields) {}
+
+    /// What C does between its output puts and `recGblGetTimeStamp`, for a
+    /// type with [`CycleHooks::OUTPUTS_FIRST`]; the record is as the outputs
+    /// and their chains left it. `Break` ends the cycle without stamp, alarms,
+    /// monitor and forward link (`scalerRecord.c:471`).
+    fn after_outputs(&mut self) -> std::ops::ControlFlow<()> {
+        std::ops::ControlFlow::Continue(())
+    }
+
+    /// What C does past `recGblFwdLink`, for a type with
+    /// [`CycleHooks::AFTER_FORWARD_LINK`]; also asked on a cycle
+    /// [`Self::after_outputs`] ended.
+    fn after_forward_link(&mut self) -> ProcessActions {
+        ProcessActions::new()
     }
 
     /// Whether this record's OUT link should be written after processing.
@@ -8649,7 +8684,8 @@ pub(crate) mod tests {
                 .union(CycleHooks::PUT_REPORT)
                 .union(CycleHooks::INPUT_FETCH)
                 .union(CycleHooks::LINK_CHECK)
-                .union(CycleHooks::OWN_FRAME),
+                .union(CycleHooks::OWN_FRAME)
+                .union(CycleHooks::OUTPUTS_FIRST),
             "printf" => CycleHooks::INPUT_FETCH
                 .union(CycleHooks::CONTINUATION)
                 .union(CycleHooks::STAMP_REQUEST),
@@ -8687,6 +8723,12 @@ pub(crate) mod tests {
             if !hooks.has(CycleHooks::OUTPUT_HOOKS) {
                 assert!(r.should_output(), "{record_type}");
                 assert!(r.output_event().is_none(), "{record_type}");
+            }
+            if !hooks.has(CycleHooks::OUTPUTS_FIRST) {
+                assert!(r.after_outputs().is_continue(), "{record_type}");
+            }
+            if !hooks.has(CycleHooks::AFTER_FORWARD_LINK) {
+                assert!(r.after_forward_link().is_empty(), "{record_type}");
             }
             assert_eq!(
                 hooks.has(CycleHooks::LINK_CHECK),

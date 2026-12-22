@@ -188,7 +188,7 @@ pub struct TransformRecord {
     /// property of any value — transform's VAL is an inert dummy (R9-62), so
     /// the framework's default `value_is_undefined()` (VAL is NaN) can never
     /// express it. Both [`Record::value_is_undefined`] and
-    /// [`Record::check_alarms`] read this cell.
+    /// [`Record::before_outputs`] read this cell.
     #[state]
     calc_failed: bool,
     /// `IAV..IPV` / `OAV..OPV` — the per-channel link-connection status C
@@ -855,6 +855,7 @@ impl Record for TransformRecord {
             .union(crate::server::record::CycleHooks::INPUT_FETCH)
             .union(crate::server::record::CycleHooks::LINK_CHECK)
             .union(crate::server::record::CycleHooks::OWN_FRAME)
+            .union(crate::server::record::CycleHooks::OUTPUTS_FIRST)
     }
 
     fn link_check(&mut self) -> Option<LinkCheck<'_>> {
@@ -1094,9 +1095,9 @@ impl Record for TransformRecord {
                         // This is the -1 an operator raised BEFORE the epilogue,
                         // so `*pval` is left untouched and the loop continues
                         // with the next channel. The severity is raised by
-                        // `check_alarms` below (the framework's `checkAlarms`
-                        // slot) off this flag — the same flag the non-finite
-                        // status above sets, because C tests one `if` for both.
+                        // `before_outputs` below off this flag — the same flag
+                        // the non-finite status above sets, because C tests one
+                        // `if` for both.
                         // IVLA plays no part here — it gates the whole cycle on
                         // the INPUT severity (see the top of `process`), never a
                         // single channel's calc.
@@ -1234,13 +1235,11 @@ impl Record for TransformRecord {
     }
 
     /// C `transformRecord.c:593-596`: a channel whose `sCalcPerform` failed
-    /// raises `recGblSetSevr(ptran, CALC_ALARM, INVALID_ALARM)`. Raised from
-    /// the `checkAlarms` slot, which the framework runs BEFORE
-    /// `rec_gbl_check_udf` — so on a calc failure CALC_ALARM lands first and
-    /// the equal-severity UDF_ALARM (`checkAlarms`, `:771-782`) cannot displace
-    /// it under `rec_gbl_set_sevr`'s strict-greater rule. Same order, same
-    /// outcome as C.
-    fn check_alarms(&mut self, common: &mut crate::server::record::CommonFields) {
+    /// raises `recGblSetSevr(ptran, CALC_ALARM, INVALID_ALARM)`, ahead of the
+    /// puts (`:608`) and so ahead of a failed put's LINK_ALARM and of
+    /// `checkAlarms`' UDF_ALARM (`:771-782`): neither displaces it at equal
+    /// severity.
+    fn before_outputs(&mut self, common: &mut crate::server::record::CommonFields) {
         if self.calc_failed {
             crate::server::recgbl::rec_gbl_set_sevr(
                 common,
@@ -1527,7 +1526,7 @@ mod tests {
         );
 
         let mut common = CommonFields::default();
-        rec.check_alarms(&mut common);
+        rec.before_outputs(&mut common);
         assert_eq!(
             common.nsev,
             AlarmSeverity::Invalid,
@@ -1559,7 +1558,7 @@ mod tests {
             "a clean cycle clears udf (C sets udf = FALSE on entry)"
         );
         let mut common = CommonFields::default();
-        rec.check_alarms(&mut common);
+        rec.before_outputs(&mut common);
         assert_eq!(
             common.nsev,
             AlarmSeverity::NoAlarm,

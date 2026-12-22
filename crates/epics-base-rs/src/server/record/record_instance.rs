@@ -1187,7 +1187,14 @@ impl ProcessPlan {
     /// type: every input is a `Record` method or a table keyed on its name,
     /// so the plan is the same whenever it is built.
     pub(crate) fn of(record: &dyn Record) -> Self {
+        use crate::server::record::{CycleHooks, StampPoint};
         let rtype = record.record_type();
+        let hooks = record.cycle_hooks();
+        let stamp_point = if hooks.has(CycleHooks::OUTPUTS_FIRST) {
+            StampPoint::AfterLinkWrites
+        } else {
+            record.stamp_point()
+        };
         let simm = field_desc_of(record, "SIMM")
             .is_some()
             .then(|| SimmBlock::of(record));
@@ -1244,15 +1251,11 @@ impl ProcessPlan {
             has_goto_continue: record.has_goto_continue(),
             posts_output_event: field_desc_of(record, "OEVT").is_some(),
             reads_links_at_output: record.declares_output_time_input_links(),
-            stamp_point: record.stamp_point(),
-            stamps_before_alarms: record.stamp_point()
-                == crate::server::record::StampPoint::BeforeAlarms,
-            reads_tsel_out_of_line: record.cycle_hooks().withholds_cycle_stamp()
-                || record.stamp_point().is_late(),
-            works_before_monitor: record
-                .cycle_hooks()
-                .has(crate::server::record::CycleHooks::HAND_POSTED)
-                || record.stamp_point() == crate::server::record::StampPoint::AfterLinkWrites,
+            stamp_point,
+            stamps_before_alarms: stamp_point == StampPoint::BeforeAlarms,
+            reads_tsel_out_of_line: hooks.withholds_cycle_stamp() || stamp_point.is_late(),
+            works_before_monitor: hooks.has(CycleHooks::HAND_POSTED)
+                || stamp_point == StampPoint::AfterLinkWrites,
             clears_udf: record.clears_udf(),
             soft_read_clears_udf: record.soft_read_clears_udf(),
             can_device_write: record.can_device_write(),
@@ -7606,8 +7609,8 @@ impl RecordInstance {
 
     /// The drain of what a processing step posted: a type without
     /// `PROCESS_POSTED` pays this one bit test. Private: the callers are
-    /// [`Self::process_hooked`], [`Self::apply_invalid_output_value_and_drain`]
-    /// and [`Self::delayed_callback_fire_and_drain`].
+    /// [`Self::process_hooked`] and the `_and_drain` calls of the other hooks
+    /// that work for the record.
     #[inline(always)]
     fn drain_process_posts(&mut self) {
         if self
@@ -7645,6 +7648,20 @@ impl RecordInstance {
         let outcome = self.record.delayed_callback_fire(callback, pact);
         self.drain_process_posts();
         outcome
+    }
+
+    /// [`Record::after_outputs`] and the drain of what it posted.
+    pub(crate) fn after_outputs_and_drain(&mut self) -> std::ops::ControlFlow<()> {
+        let flow = self.record.after_outputs();
+        self.drain_process_posts();
+        flow
+    }
+
+    /// [`Record::after_forward_link`] and the drain of what it posted.
+    pub(crate) fn after_forward_link_and_drain(&mut self) -> crate::server::record::ProcessActions {
+        let actions = self.record.after_forward_link();
+        self.drain_process_posts();
+        actions
     }
 
     /// The table names are upper-case, so the read skips `resolve_field`'s

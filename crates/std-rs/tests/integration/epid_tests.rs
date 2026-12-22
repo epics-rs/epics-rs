@@ -1237,7 +1237,7 @@ fn pre_input(
 
 /// C `devEpidSoft.c:110-112`: a CONSTANT `INP` link means "nothing to
 /// control" — `do_pid` must skip the PID compute and the record must
-/// be flagged SOFT_ALARM/INVALID_ALARM by the `check_alarms` hook.
+/// be flagged SOFT_ALARM/INVALID_ALARM by the `before_outputs` hook.
 #[test]
 fn test_constant_inp_raises_soft_alarm_and_skips_compute() {
     let mut rec = EpidRecord::default();
@@ -1259,9 +1259,9 @@ fn test_constant_inp_raises_soft_alarm_and_skips_compute() {
         "PID compute must be skipped for a CONSTANT INP link"
     );
 
-    // check_alarms hook raises SOFT_ALARM/INVALID_ALARM.
+    // before_outputs hook raises SOFT_ALARM/INVALID_ALARM.
     let mut common = CommonFields::default();
-    Record::check_alarms(&mut rec, &mut common);
+    Record::before_outputs(&mut rec, &mut common);
     assert_eq!(common.nsta, alarm_status::SOFT_ALARM);
     assert_eq!(common.nsev, AlarmSeverity::Invalid);
 }
@@ -1749,7 +1749,7 @@ fn test_process_closed_loop_keeps_udf_when_stpl_fetch_failed() {
     );
     let mut common = epics_base_rs::server::record::CommonFields::default();
     common.udf = 1;
-    Record::check_alarms(&mut rec, &mut common);
+    Record::before_outputs(&mut rec, &mut common);
     assert_eq!(common.udf, 1, "a failed STPL fetch leaves UDF set");
 }
 

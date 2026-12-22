@@ -576,16 +576,16 @@ pub struct InternalFields {
     /// return — by the next process pass. Like C's mmap marks, it never
     /// outlives that pass.
     pub res_reanchor: bool,
-    /// The device callback consumed this pass acknowledged a BUSY STUP
-    /// (C process_exit 1498-1502 returned it to OFF). One-pass mark: the
-    /// done branch applies the C 1345 gate — a GET_INFO acknowledgement
-    /// is not a motion completion — and the pass consumes it.
+    /// The device callback consumed this pass acknowledges a BUSY STUP, which
+    /// C process_exit (1498-1502) returns to OFF. The done branch applies the
+    /// C 1345 gate off it — a GET_INFO acknowledgement is not a motion
+    /// completion — and `after_outputs` consumes it.
     pub stup_ack: bool,
     /// Outcome of this cycle's closed-loop DOL read (C motorRecord.cc
     /// 1999-2005): `Some(true)` — the dbGetLink failed, VAL is
     /// undefined (C `udf = TRUE; return(ERROR)`); `Some(false)` — the
     /// read succeeded (C `udf = FALSE`). Latched by
-    /// `set_resolved_input_links`, consumed by `check_alarms`, which
+    /// `set_resolved_input_links`, consumed by `before_outputs`, which
     /// owns the framework `CommonFields.udf` handoff.
     pub dol_udf: Option<bool>,
 }

@@ -1005,7 +1005,7 @@ impl Record for MotorRecord {
         // failed read delivers no VAL); a successful read clears it.
         // The outcome is latched here — gated exactly like the
         // pre_process_actions request — and applied to the framework's
-        // CommonFields.udf in check_alarms (the C alarm_sub consumer).
+        // CommonFields.udf in before_outputs, ahead of alarm_sub.
         if self.stat.dmov != 0 && self.closed_loop_dol_collection() {
             self.internal.dol_udf = Some(!resolved.contains("DOL"));
         }
@@ -1168,7 +1168,7 @@ impl Record for MotorRecord {
     /// divergence that both fabricates UDF on a transient NaN VAL and, on a
     /// no-DOL-read pass, clobbers the legitimate closed-loop DOL outcome.
     /// Opt out so motor UDF is owned solely by the DOL channel
-    /// (`dol_udf` → check_alarms) and the init clear in
+    /// (`dol_udf` → before_outputs) and the init clear in
     /// `post_init_finalize_undef`.
     fn clears_udf(&self) -> bool {
         false
@@ -1203,6 +1203,29 @@ impl Record for MotorRecord {
         self.initialized
     }
 
+    fn cycle_hooks(&self) -> epics_base_rs::server::record::CycleHooks {
+        use epics_base_rs::server::record::CycleHooks;
+        CycleHooks::ALL.union(CycleHooks::OUTPUTS_FIRST)
+    }
+
+    /// The DOL read's UDF (motorRecord.cc:1994-2005): do_work has set it by the
+    /// RLNK put. A pass without a DOL read leaves it as it is.
+    fn before_outputs(&mut self, common: &mut epics_base_rs::server::record::CommonFields) {
+        if let Some(undefined) = self.internal.dol_udf.take() {
+            common.udf = undefined as u8;
+        }
+    }
+
+    /// C process_exit (1498-1502): a CALLBACK_DATA pass returns a BUSY STUP to
+    /// OFF, past the RLNK put.
+    fn after_outputs(&mut self) -> std::ops::ControlFlow<()> {
+        if std::mem::take(&mut self.internal.stup_ack) && self.stat.stup == 2 {
+            self.stat.stup = 0;
+            self.mark(m::STUP);
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+
     /// C `alarm_sub()` (motorRecord.cc:3367-3406) — motor-specific alarm
     /// severities, raised into `nsta`/`nsev` before the framework's
     /// `evaluate_alarms`.
@@ -1219,15 +1242,6 @@ impl MotorRecord {
     fn alarm_sub(&mut self, common: &mut epics_base_rs::server::record::CommonFields) {
         use epics_base_rs::server::recgbl::{alarm_status, rec_gbl_set_sevr};
         use epics_base_rs::server::record::AlarmSeverity;
-
-        // C closed-loop DOL (1999-2005): the DOL read outcome drives
-        // UDF — a failed dbGetLink marks VAL undefined, a successful
-        // one clears it. Applied here because this hook is where the
-        // record sees CommonFields; a pass without a DOL read leaves
-        // udf as-is, like C falling through the collection block.
-        if let Some(undefined) = self.internal.dol_udf.take() {
-            common.udf = undefined as u8;
-        }
 
         // C 3372-3376: an undefined VAL short-circuits every other check.
         // C tests `udf == TRUE`, so a put byte of 2 or 255 is defined.
@@ -1557,19 +1571,19 @@ mod tests {
 
         // Failed read: the resolved report omits DOL.
         rec.set_resolved_input_links(ResolvedInputLinks::of_names(&[]));
-        rec.check_alarms(&mut common);
+        rec.before_outputs(&mut common);
         assert!(common.udf != 0, "failed DOL read marks VAL undefined");
 
         // Successful read clears it.
         rec.set_resolved_input_links(ResolvedInputLinks::of_names(&["DOL"]));
-        rec.check_alarms(&mut common);
+        rec.before_outputs(&mut common);
         assert!(common.udf == 0, "successful DOL read clears UDF");
 
         // Supervisory pass (no DOL request): udf stays as-is.
         common.udf = 1;
         rec.links.omsl = 0;
         rec.set_resolved_input_links(ResolvedInputLinks::of_names(&[]));
-        rec.check_alarms(&mut common);
+        rec.before_outputs(&mut common);
         assert!(
             common.udf != 0,
             "a pass without a DOL read leaves udf alone"

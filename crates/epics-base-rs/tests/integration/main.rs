@@ -1094,6 +1094,7 @@ mod tracker_fields_are_never_posted;
 mod tracker_seed_follows_dset_init_status;
 mod transform_clcx_macro_expansion;
 mod transform_conditional_calc;
+mod transform_ends_its_cycle_after_its_outputs;
 mod transform_first_calc_post;
 mod transform_input_read_failure_zeroes;
 mod transform_ivla_do_nothing;

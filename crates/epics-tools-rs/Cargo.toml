@@ -43,6 +43,7 @@ ctor = { workspace = true }
 fact-budget = { path = "../fact-budget" }
 own-process = { path = "../own-process" }
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 
 [[bin]]
 name = "procserv-rs"

@@ -42,10 +42,13 @@ use std::time::SystemTime;
 
 use epics_base_rs::runtime::task::{Instant, Sleep};
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::task::JoinSet;
 
 use crate::procserv::child::{ChildEvent, ChildExit, ChildHandle, ChildSpec};
 use crate::procserv::client::{
-    ClientHandle, ClientId, ClientMeta, InboundEvent, IncomingClient, OutboundFrame, spawn_client,
+    CLIENT_SEND_TIMEOUT, ClientHandle, ClientId, ClientMeta, InboundEvent, IncomingClient,
+    OutboundFrame, spawn_client,
 };
 use crate::procserv::config::{KeyBindings, ProcServConfig};
 use crate::procserv::daemon::recv_optional_signal;
@@ -158,11 +161,7 @@ impl ProcServ {
         if let Some(console) = self.console {
             state.handle_new_client(console).await;
         }
-        let ended = state.run_until(self.shutdown).await;
-        for (_, client) in state.clients.drain() {
-            client.handle.close().await;
-        }
-        ended
+        state.run_until(self.shutdown).await
     }
 }
 
@@ -357,14 +356,31 @@ impl SupervisorState {
 
     /// The event loop, given up for `shutdown` wherever it is: a handler can
     /// wait for ever, on a child that does not read its input.
+    ///
+    /// The clients have [`CLIENT_SEND_TIMEOUT`] in all to take what they are
+    /// still to be told; the end of the server waits for none beyond that.
     async fn run_until(&mut self, shutdown: Shutdown) -> ProcServResult<i32> {
-        tokio::select! {
-            ended = self.event_loop() => ended,
-            () = shutdown => {
+        let stopped = tokio::select! {
+            ended = self.event_loop() => Some(ended),
+            () = shutdown => None,
+        };
+        let farewell = async {
+            if stopped.is_none() {
                 self.stop_child().await;
-                Ok(self.child_exit_code)
             }
+            let mut closing = JoinSet::new();
+            for (_, client) in self.clients.drain() {
+                closing.spawn(client.handle.close());
+            }
+            closing.join_all().await;
+        };
+        if tokio::time::timeout(CLIENT_SEND_TIMEOUT, farewell)
+            .await
+            .is_err()
+        {
+            tracing::warn!("procserv-rs: ending with clients that do not read");
         }
+        stopped.unwrap_or(Ok(self.child_exit_code))
     }
 
     async fn event_loop(&mut self) -> ProcServResult<i32> {
@@ -606,9 +622,12 @@ impl SupervisorState {
     /// then an unconditional `SIGKILL` to the group (processFactory.cc:117),
     /// so a child that traps `killSig` does not survive the server.
     async fn stop_child(&mut self) {
-        if let Some(slot) = self.child.take() {
+        if let Some(slot) = &self.child {
             let _ = slot.handle.signal(self.config.child.kill_signal);
             self.say_child_is_shutting_down().await;
+        }
+        // Out of its slot only now: given up above, it is left to `drop`.
+        if let Some(slot) = self.child.take() {
             let _ = slot.handle.signal(libc::SIGKILL);
         }
     }
@@ -853,7 +872,16 @@ impl SupervisorState {
         // one would additionally drop a slow-but-live peer that C keeps.
         // Removal is deferred until after the loop so the iteration borrow
         // stays valid.
+        //
+        // The log is first, as in C, and a client with a full queue last: no
+        // other recipient waits for it.
+        for log in self.log.iter_mut().chain(&mut self.debug_output) {
+            if let Err(e) = log.write_chunk(bytes).await {
+                tracing::warn!(error = %e, "procserv-rs: log write failed");
+            }
+        }
         let mut dead: Vec<ClientId> = Vec::new();
+        let mut behind = Vec::new();
         for (id, entry) in self.clients.iter_mut() {
             let frame = match &stamp {
                 // Logger client under --logstamp: prefix each new line.
@@ -863,24 +891,26 @@ impl SupervisorState {
                 // Control client, or stamping off: verbatim bytes.
                 _ => OutboundFrame::Bytes(bytes.to_vec()),
             };
-            if !entry.handle.send(frame).await {
-                tracing::warn!(
-                    client = id.raw(),
-                    "procserv-rs: client send stalled or closed; dropping"
-                );
-                dead.push(*id);
+            match entry.handle.try_send(frame) {
+                Ok(()) => {}
+                Err(TrySendError::Full(frame)) => behind.push((*id, &entry.handle, frame)),
+                Err(TrySendError::Closed(_)) => dead.push(*id),
+            }
+        }
+        for (id, handle, frame) in behind {
+            if !handle.send(frame).await {
+                dead.push(id);
             }
         }
         for id in dead {
+            tracing::warn!(
+                client = id.raw(),
+                "procserv-rs: client send stalled or closed; dropping"
+            );
             // Dropping the entry drops its `ClientHandle`, which aborts both
             // tasks and so closes the socket — C `~clientItem`. A later
             // `Disconnected` remove for the same id is a no-op.
             self.clients.remove(&id);
-        }
-        for log in self.log.iter_mut().chain(&mut self.debug_output) {
-            if let Err(e) = log.write_chunk(bytes).await {
-                tracing::warn!(error = %e, "procserv-rs: log write failed");
-            }
         }
     }
 
@@ -985,7 +1015,7 @@ impl Drop for SupervisorState {
 
 #[cfg(test)]
 mod tests {
-    use super::{Instant, SupervisorState, effective_ignore_chars};
+    use super::{Instant, Origin, SupervisorState, effective_ignore_chars};
     use crate::procserv::config::{ChildConfig, ProcServConfig};
     use crate::procserv::endpoint::Endpoint;
     use crate::procserv::error::ProcServError;
@@ -1141,6 +1171,85 @@ mod tests {
             seen.iter().all(Option::is_some) && seen.is_sorted(),
             "{screen}"
         );
+    }
+
+    async fn connect(state: &mut SupervisorState) -> tokio::net::UnixStream {
+        use crate::procserv::client::{ClientPeer, ClientStream, IncomingClient};
+
+        let (sock, peer) = tokio::net::UnixStream::pair().unwrap();
+        state
+            .handle_new_client(IncomingClient {
+                stream: ClientStream::Unix(sock),
+                peer: ClientPeer::Unix(None),
+                readonly: false,
+            })
+            .await;
+        peer
+    }
+
+    /// Clients in the middle of a write that their socket has no room for, with
+    /// a full queue of frames of `len` bytes behind it.
+    async fn connect_stalled(
+        state: &mut SupervisorState,
+        count: usize,
+        len: usize,
+    ) -> Vec<tokio::net::UnixStream> {
+        use crate::procserv::client::OutboundFrame;
+
+        let mut peers = Vec::new();
+        for _ in 0..count {
+            peers.push(connect(state).await);
+        }
+        for client in state.clients.values() {
+            for len in std::iter::once(1 << 20).chain([len; 64]) {
+                let frame = OutboundFrame::Bytes(vec![b'.'; len]);
+                assert!(client.handle.send(frame).await);
+            }
+        }
+        peers
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_does_not_read_delays_no_other() {
+        use tokio::io::AsyncReadExt;
+
+        let mut state = SupervisorState::for_test(min_config());
+        let _stalled = connect_stalled(&mut state, 8, 1).await;
+        let mut viewer = connect(&mut state).await;
+        let start = tokio::time::Instant::now();
+        let told = async {
+            let mut screen = Vec::new();
+            while !screen.ends_with(b"@@@ told") {
+                assert_ne!(viewer.read_buf(&mut screen).await.unwrap(), 0);
+            }
+            start.elapsed()
+        };
+        let (told, ()) = tokio::join!(told, state.send_to_all(b"@@@ told", Origin::Server));
+        assert_eq!(told, Duration::ZERO);
+        assert_eq!(state.clients.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_end_waits_for_all_clients_within_one_deadline() {
+        use crate::procserv::client::CLIENT_SEND_TIMEOUT;
+        use tokio::io::AsyncReadExt;
+
+        let mut cfg = min_config();
+        cfg.wait_for_manual_start = true;
+        let mut state = SupervisorState::for_test(cfg);
+        for mut peer in connect_stalled(&mut state, 2, 256 * 1024).await {
+            // Slow, yet every write is within its own deadline.
+            tokio::spawn(async move {
+                let mut screen = vec![0; 1 << 20];
+                while peer.read_exact(&mut screen).await.is_ok() {
+                    tokio::time::sleep(CLIENT_SEND_TIMEOUT / 2).await;
+                }
+            });
+        }
+        let start = tokio::time::Instant::now();
+        let ended = state.run_until(Box::pin(std::future::ready(()))).await;
+        assert_eq!(ended.unwrap(), 0);
+        assert!(start.elapsed() < CLIENT_SEND_TIMEOUT * 2);
     }
 
     /// More than a terminal holds, for a child that reads none of it: the

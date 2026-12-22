@@ -19,6 +19,7 @@ use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 
 use crate::procserv::telnet::{TelnetEvent, TelnetParser, iac_escape};
 
@@ -137,7 +138,7 @@ pub struct ClientMeta {
 /// itself pend forever, which is the whole of PS-25: the supervisor drops
 /// the roster entry while the write task is still parked in `write_all`,
 /// so the fd and both tasks outlive the client.
-const CLIENT_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const CLIENT_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The supervisor's sole handle on one client: the outbound queue plus
 /// both of the client's tasks.
@@ -178,6 +179,12 @@ impl ClientHandle {
     /// `writeToFd`.
     pub async fn send(&self, frame: OutboundFrame) -> bool {
         self.out_tx.send(frame).await.is_ok()
+    }
+
+    /// [`Self::send`] without the wait for room in the queue: the frame comes
+    /// back in the error.
+    pub(crate) fn try_send(&self, frame: OutboundFrame) -> Result<(), TrySendError<OutboundFrame>> {
+        self.out_tx.try_send(frame)
     }
 
     /// Let go of the client and wait until it has all that was queued. For

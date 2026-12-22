@@ -117,6 +117,8 @@ into. Subscribers are tracked as `mpsc::Sender<PvField>`; a
 `force_post` retains receivers with full queues (drop-on-full),
 `try_post` keeps the slow ones too (next post may overwrite). User
 hooks: `on_first_connect`, `on_last_disconnect`, `on_put`, `on_rpc`.
+An `on_put` handler gets the client's `Value` with its marks, nothing merged
+in; `post_value` stores and posts the marked fields.
 Mirrors pvxs `sharedpv.cpp::SharedPV`.
 
 ## SharedSource / CompositeSource

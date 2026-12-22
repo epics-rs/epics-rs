@@ -34,16 +34,14 @@ use tokio::sync::mpsc::error::TryRecvError;
 
 use super::source::{Marks, MonitorStream, MonitorUpdate, ReadMarks, SourceRead};
 use crate::proto::BitSet;
-use crate::pvdata::{FieldDesc, PvField, RpcReply};
+use crate::pvdata::{FieldDesc, PvField, RpcReply, Value};
 use crate::server_native::source::{ChannelInvalidator, OpError};
 
-/// User-provided put handler. Mirrors pvxs `SharedPV::onPut`
-/// (sharedpv.cpp:329). Handler receives the new value; returning Err
-/// causes the server to reply with a non-success Status. Returning
-/// Ok(()) lets the server post the value to subscribers — handlers
-/// that want to coerce / transform should do so via [`SharedPV::try_post`]
-/// inside the closure and return Ok.
-pub type OnPutFn = Arc<dyn Fn(&SharedPV, PvField) -> Result<(), String> + Send + Sync>;
+/// User-provided put handler, installed with [`SharedPV::on_put`]. Mirrors
+/// pvxs `SharedPV::onPut` (sharedpv.cpp:329). Returning Err causes the
+/// server to reply with a non-success Status. Nothing is stored or posted
+/// unless the handler does it.
+pub type OnPutFn = Arc<dyn Fn(&SharedPV, Value) -> Result<(), String> + Send + Sync>;
 
 /// Per-PV PUT policy. Replaces the previous `Option<OnPutFn>` so the
 /// three pvxs behaviours each have one unambiguous meaning instead of
@@ -56,8 +54,8 @@ pub type OnPutFn = Arc<dyn Fn(&SharedPV, PvField) -> Result<(), String> + Send +
 ///   atomic read-merge-write invariant for concurrent disjoint PUTs.
 /// - [`PutPolicy::Readonly`] — explicit refusal with the pvxs
 ///   `"Read-only PV"` message (`sharedpv.cpp:135-144`).
-/// - [`PutPolicy::Custom`] — a user `onPut`. The merged value is handed
-///   to the handler outside the lock (handlers may re-enter the PV).
+/// - [`PutPolicy::Custom`] — a user `onPut`. It gets the client's value
+///   with its marks, outside the lock (handlers may re-enter the PV).
 #[derive(Clone)]
 enum PutPolicy {
     Reject,
@@ -672,6 +670,27 @@ fn every_field() -> BitSet {
     marks
 }
 
+/// `marks` with every field under a marked node marked, so that a field can
+/// be asked for by its own path.
+fn mark_subtrees(desc: &FieldDesc, marks: &BitSet) -> BitSet {
+    fn walk(desc: &FieldDesc, bit: usize, marks: &BitSet, out: &mut BitSet) {
+        if marks.get(bit) {
+            for b in bit..bit + desc.total_bits() {
+                out.set(b);
+            }
+        } else if let FieldDesc::Structure { fields, .. } = desc {
+            let mut child_bit = bit + 1;
+            for (_, child) in fields {
+                walk(child, child_bit, marks, out);
+                child_bit += child.total_bits();
+            }
+        }
+    }
+    let mut out = BitSet::new();
+    walk(desc, 0, marks, &mut out);
+    out
+}
+
 /// `marks` as the server frames them: `None` for every field.
 fn marked_paths(desc: &FieldDesc, marks: &BitSet) -> Option<Vec<String>> {
     (!marks.get(0)).then(|| crate::pvdata::encode::changed_bitset_paths(desc, marks))
@@ -881,7 +900,7 @@ impl SharedPV {
     /// `initial`'s (`sharedpv.cpp:378`): only the marked fields reach a GET
     /// or a monitor's first update until a post assigns more. A value from
     /// `Value::create_from` marks nothing, as pvxs `TypeDef::create()`.
-    pub fn open_value(&self, initial: crate::pvdata::Value) -> crate::error::PvaResult<()> {
+    pub fn open_value(&self, initial: Value) -> crate::error::PvaResult<()> {
         let (desc, value, marks) = initial.into_parts();
         self.open_marked(desc, value, marks)
     }
@@ -1085,6 +1104,22 @@ impl SharedPV {
         marks: &crate::proto::BitSet,
         delta: &PvField,
     ) -> crate::error::PvaResult<usize> {
+        self.post_marked(None, marks, delta)
+    }
+
+    /// [`Self::post_delta`] of a value that carries its own type and marks,
+    /// such as the one an [`Self::on_put`] handler gets. `Err` when that
+    /// type is not the opened one (pvxs `sharedpv.cpp:428-429`).
+    pub fn post_value(&self, value: &Value) -> crate::error::PvaResult<usize> {
+        self.post_marked(Some(value.desc()), value.marks(), value.field())
+    }
+
+    fn post_marked(
+        &self,
+        of_type: Option<&FieldDesc>,
+        marks: &BitSet,
+        delta: &PvField,
+    ) -> crate::error::PvaResult<usize> {
         let mut g = self.inner.lock();
         let inner = &mut *g;
         let PvState::Open {
@@ -1098,6 +1133,11 @@ impl SharedPV {
                 "SharedPV not open".to_string(),
             ));
         };
+        if of_type.is_some_and(|t| t != desc) {
+            return Err(crate::error::PvaError::InvalidValue(
+                "SharedPV::post_value: not the opened type".to_string(),
+            ));
+        }
         crate::pvdata::apply_marked_delta(desc, marks, 0, delta, cur).map_err(|e| {
             crate::error::PvaError::InvalidValue(format!(
                 "SharedPV::post_delta: delta does not fit opened descriptor ({e})"
@@ -1206,7 +1246,11 @@ impl SharedPV {
                 .try_post_checked(value)
                 .map(|_| ())
                 .map_err(|e| e.to_string()),
-            PutPolicy::Custom(f) => f(self, value),
+            PutPolicy::Custom(f) => {
+                let desc = self.introspection().ok_or("SharedPV not open")?;
+                let marks = mark_subtrees(&desc, &every_field());
+                f(self, Value::from_parts(desc, value, marks))
+            }
         }
     }
 
@@ -1230,9 +1274,8 @@ impl SharedPV {
     /// BitSet; `delta` is the decoded sparse value (unmarked leaves
     /// hold type defaults).
     ///
-    /// For PVs with an [`Self::on_put`] handler, the merge against
-    /// `current()` is still atomic, but the handler then owns any
-    /// further side-effects exactly as it does for [`Self::put`].
+    /// A PV with an [`Self::on_put`] handler merges nothing: the handler
+    /// gets `delta` and its marks, and [`Self::post_value`] is its merge.
     ///
     /// A PV with NO handler REJECTS the PUT (pvxs `sharedpv.cpp:209-227`
     /// — a plain `SharedPV` is not implicitly writable); the merged
@@ -1269,7 +1312,7 @@ impl SharedPV {
         // Only a CUSTOM handler is deferred OUTSIDE the lock (it may
         // re-enter the PV — post/close — so holding `inner` across it
         // would deadlock), exactly as `put` defers it.
-        let deferred = {
+        let handler = {
             let mut g = self.inner.lock();
             let inner = &mut *g;
             let policy = inner.put_policy.clone();
@@ -1317,20 +1360,15 @@ impl SharedPV {
                     return Ok(());
                 }
                 PutPolicy::Custom(handler) => {
-                    let PvState::Open { value: prior, .. } = &mut inner.state else {
+                    if matches!(inner.state, PvState::Closed) {
                         return Err("SharedPV not open".into());
-                    };
-                    let merged = crate::pvdata::encode::fill_unmarked_from_prior(
-                        desc, changed, 0, delta, prior,
-                    );
-                    (handler, merged)
+                    }
+                    handler
                 }
             }
         };
-        // A CUSTOM handler runs OUTSIDE the lock (it may re-enter the PV);
-        // it owns any re-post / close side-effects, exactly as for `put`.
-        let (handler, value) = deferred;
-        handler(self, value)
+        let marks = mark_subtrees(desc, changed);
+        handler(self, Value::from_parts(desc.clone(), delta, marks))
     }
 
     /// pvxs `SharedPV::buildMailbox` `onPut` timestamp-fill
@@ -1462,9 +1500,26 @@ impl SharedPV {
     /// (`is_writable() == true`); for an explicitly read-only PV use
     /// [`Self::build_readonly`] instead, which installs a refusing
     /// handler while keeping `is_writable() == false`.
+    ///
+    /// The handler gets what the client sent: `is_marked(path)` tells
+    /// whether the client wrote a field, and a field it did not write holds
+    /// its type's default, not the PV's current value. Store and post it
+    /// with [`Self::post_value`], which assigns the marked fields only, so
+    /// that puts of different fields handled at the same time all land.
+    ///
+    /// ```
+    /// # use epics_pva_rs::server_native::SharedPV;
+    /// let pv = SharedPV::new();
+    /// pv.on_put(|pv, value| {
+    ///     if value.is_marked("value") && value.get_as::<f64>("value").unwrap_or(0.0) < 0.0 {
+    ///         return Err("must not be negative".into());
+    ///     }
+    ///     pv.post_value(&value).map(drop).map_err(|e| e.to_string())
+    /// });
+    /// ```
     pub fn on_put<F>(&self, handler: F)
     where
-        F: Fn(&SharedPV, PvField) -> Result<(), String> + Send + Sync + 'static,
+        F: Fn(&SharedPV, Value) -> Result<(), String> + Send + Sync + 'static,
     {
         self.inner.lock().put_policy = PutPolicy::Custom(Arc::new(handler));
     }
@@ -3113,6 +3168,89 @@ mod tests {
         );
         let err = ro.put(nt_scalar_int_value(1)).unwrap_err();
         assert_eq!(err, "Read-only PV");
+    }
+
+    /// A handler that posts what it got keeps a put of another field handled
+    /// while it ran.
+    #[test]
+    fn a_handler_posting_its_put_keeps_the_fields_of_a_concurrent_one() {
+        let pv = SharedPV::new();
+        pv.open(nt_scalar_ts_desc(), nt_scalar_ts_value(1, 100, 0))
+            .unwrap();
+        let (entered, in_handler) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (entered, released) = (Mutex::new(entered), Mutex::new(released));
+        pv.on_put(move |pv, v| {
+            if v.is_marked("value") {
+                entered.lock().send(()).unwrap();
+                released.lock().recv().unwrap();
+            }
+            pv.post_value(&v).map(drop).map_err(|e| e.to_string())
+        });
+
+        let desc = nt_scalar_ts_desc();
+        let value_put = {
+            let (pv, desc) = (pv.clone(), desc.clone());
+            std::thread::spawn(move || {
+                pv.put_delta(&desc, &bits(&[1]), nt_scalar_ts_value(2, 0, 0))
+            })
+        };
+        in_handler.recv().unwrap();
+        pv.put_delta(&desc, &bits(&[3]), nt_scalar_ts_value(0, 200, 0))
+            .unwrap();
+        release.send(()).unwrap();
+        value_put.join().unwrap().unwrap();
+
+        let cur = pv.current().unwrap();
+        assert_eq!((extract_int(&cur), extract_timestamp(&cur).0), (2, 200));
+    }
+
+    /// The handler sees which fields the client wrote: one leaf, a whole
+    /// substructure by its own bit, or everything.
+    #[test]
+    fn a_handler_gets_the_marks_of_the_put() {
+        let pv = SharedPV::new();
+        pv.open(nt_scalar_ts_desc(), nt_scalar_ts_value(7, 100, 0))
+            .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        pv.on_put({
+            let seen = seen.clone();
+            move |_, v| {
+                seen.lock().push((
+                    v.is_marked("value"),
+                    v.is_marked("timeStamp.secondsPastEpoch"),
+                    v.get_as::<i32>("value").unwrap(),
+                ));
+                Ok(())
+            }
+        });
+        let desc = nt_scalar_ts_desc();
+        let sent = nt_scalar_ts_value(0, 5, 0);
+        pv.put_delta(&desc, &bits(&[3]), sent.clone()).unwrap();
+        pv.put_delta(&desc, &bits(&[2]), sent.clone()).unwrap();
+        pv.put_delta(&desc, &bits(&[0]), sent.clone()).unwrap();
+        pv.put(sent).unwrap();
+        assert_eq!(
+            *seen.lock(),
+            [
+                (false, true, 0),
+                (false, true, 0),
+                (true, true, 0),
+                (true, true, 0)
+            ]
+        );
+    }
+
+    /// `post_value` refuses a value of another type, whose marks count other
+    /// fields.
+    #[test]
+    fn post_value_refuses_another_type() {
+        let pv = SharedPV::new();
+        pv.open(nt_scalar_int_desc(), nt_scalar_int_value(1))
+            .unwrap();
+        let other = Value::from_parts(nt_scalar_ts_desc(), nt_scalar_ts_value(2, 0, 0), bits(&[1]));
+        assert!(pv.post_value(&other).is_err());
+        assert_eq!(extract_int(&pv.current().unwrap()), 1);
     }
 
     /// explicit `close()` must still terminate the subscriber

@@ -2204,24 +2204,35 @@ fn data_phase_owner_sid(
     }
 }
 
-/// await a user-supplied source handler so that a panic inside it
-/// becomes a recoverable `Err` instead of unwinding the spawned exec task.
-///
-/// Each data-phase exec task builds and sends its single client reply *after*
-/// awaiting the handler (GET/PUT/RPC). An uncaught panic would
-/// skip that reply: [`ExecFinishGuard`] still returns the op to `Idle`, but the
-/// client receives no response and waits out its full operation timeout. By
-/// mapping the panic to `Err`, the caller routes it into the same
-/// `Status::error` reply path a returned `Err` already uses, so every exec exit
-/// emits exactly one reply. The abort/cancel path (DESTROY / channel teardown)
-/// drops the future before this returns and so still sends nothing, which is
-/// the correct behavior for a destroyed op. Only the untrusted user handler is
-/// wrapped — a panic in internal code (access gate, encode) still propagates so
-/// it surfaces as a bug rather than a silenced client error.
-async fn catch_handler_panic<T>(fut: impl std::future::Future<Output = T>) -> Result<T, String> {
-    contain_future(std::panic::AssertUnwindSafe(fut))
+/// Await what an op asks of its source, so that a panic in it becomes the
+/// op's error reply: a body that unwinds past its reply leaves the client to
+/// wait out its timeout. The access check belongs in `fut` too, since a gate
+/// resolves a name's security group by the source's own function.
+fn catch_handler_panic<T>(
+    fut: impl std::future::Future<Output = T>,
+) -> impl std::future::Future<Output = Result<T, String>> {
+    futures_util::FutureExt::map(contain_future(std::panic::AssertUnwindSafe(fut)), |r| {
+        r.map_err(|_| "source handler panicked".to_string())
+    })
+}
+
+/// What the access gate of `src` grants `ctx`'s peer on `name`.
+async fn check_access(
+    src: &DynSource,
+    name: &RecordName,
+    ctx: &crate::server_native::source::ChannelContext,
+) -> crate::server_native::source::AccessChecked {
+    let creds = &ctx.creds;
+    src.access_gate()
+        .check_with_roles(
+            name,
+            &creds.host,
+            &creds.account,
+            &creds.roles,
+            &creds.method,
+            &creds.authority,
+        )
         .await
-        .map_err(|_| "source handler panicked".to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -3422,17 +3433,7 @@ impl MonitorSubscriberArgs {
             // Version capture must precede the check (an older-or-equal
             // captured version => the subscriber re-checks after a reload).
             let checked_at = src.access_gate().acl_version();
-            let checked = src
-                .access_gate()
-                .check_with_roles(
-                    &name,
-                    &ctx.creds.host,
-                    &ctx.creds.account,
-                    &ctx.creds.roles,
-                    &ctx.creds.method,
-                    &ctx.creds.authority,
-                )
-                .await;
+            let checked = check_access(&src, &name, &ctx).await;
             // CBUG-C2: pvxs QSRV leaves the `NoConvert` a malformed
             // `record._options` raises uncaught (`singlesource.cpp:117-140`),
             // which resets the circuit under every other channel on it
@@ -7971,19 +7972,13 @@ async fn put_open(
     req_desc: Option<Arc<FieldDesc>>,
     ctx: crate::server_native::source::ChannelContext,
 ) -> PutOpen {
-    let checked = source
-        .access_gate()
-        .check_with_roles(
-            &name,
-            &ctx.creds.host,
-            &ctx.creds.account,
-            &ctx.creds.roles,
-            &ctx.creds.method,
-            &ctx.creds.authority,
-        )
-        .await;
     let log = ctx.log.clone();
-    let opened = catch_handler_panic(source.open_put(checked, intro.clone(), ctx))
+    let desc = intro.clone();
+    let open = async {
+        let checked = check_access(&source, &name, &ctx).await;
+        source.open_put(checked, desc, ctx).await
+    };
+    let opened = catch_handler_panic(open)
         .await
         .map_err(OpError::failed)
         .and_then(|r| r)
@@ -8904,21 +8899,12 @@ async fn handle_op(
                     pv_request: init_pv_request_t,
                     log: Default::default(),
                 };
-                let checked = src
-                    .access_gate()
-                    .check_with_roles(
-                        &pv_name,
-                        &ctx.creds.host,
-                        &ctx.creds.account,
-                        &ctx.creds.roles,
-                        &ctx.creds.method,
-                        &ctx.creds.authority,
-                    )
-                    .await;
-                // a panic in the user GET handler becomes a
-                // data-phase error reply instead of skipping the reply below.
                 let op_log = ctx.log.clone();
-                let got = match catch_handler_panic(src.try_read_flat_checked(checked, ctx)).await {
+                let read = async {
+                    let checked = check_access(&src, &pv_name, &ctx).await;
+                    src.try_read_flat_checked(checked, ctx).await
+                };
+                let got = match catch_handler_panic(read).await {
                     Ok(Ok(v)) => Ok(v),
                     Ok(Err(e)) => Err(e.wire_status()),
                     Err(msg) => Err(Status::error(msg.to_string())),
@@ -9008,37 +8994,25 @@ async fn handle_op(
                         pv_request: init_pv_request_t,
                         log: Default::default(),
                     };
-                    let checked = src
-                        .access_gate()
-                        .check_with_roles(
-                            &pv_name,
-                            &ctx.creds.host,
-                            &ctx.creds.account,
-                            &ctx.creds.roles,
-                            &ctx.creds.method,
-                            &ctx.creds.authority,
-                        )
-                        .await;
-                    // a panic in the user GET (PUT readback)
-                    // handler becomes a data-phase error reply instead of
-                    // skipping the reply below. An op with a sink reads back
-                    // through it, in the type it gave the op.
+                    // An op with a sink reads back through it, in the type it
+                    // gave the op.
                     let op_log = ctx.log.clone();
-                    let got = match put_sink {
-                        Some(sink) => {
-                            let mut sink = sink.0.lock_owned().await;
-                            match catch_handler_panic(sink.get(checked, ctx)).await {
-                                Ok(Ok(v)) => Ok(v),
-                                Ok(Err(e)) => Err(e.wire_status()),
-                                Err(msg) => Err(Status::error(msg.to_string())),
+                    let read = async {
+                        let checked = check_access(&src, &pv_name, &ctx).await;
+                        match put_sink {
+                            Some(sink) => {
+                                let mut sink = sink.0.lock_owned().await;
+                                sink.get(checked, ctx).await.map_err(|e| e.wire_status())
                             }
+                            None => src
+                                .read_checked(checked, ctx)
+                                .await
+                                .ok_or_else(|| Status::error("PV not found")),
                         }
-                        None => match catch_handler_panic(src.read_checked(checked, ctx)).await {
-                            Ok(Some(v)) => Ok(v),
-                            Ok(None) => Err(Status::error("PV not found")),
-                            Err(msg) => Err(Status::error(msg.to_string())),
-                        },
                     };
+                    let got = catch_handler_panic(read)
+                        .await
+                        .unwrap_or_else(|msg| Err(Status::error(msg)));
                     flush_remote_log(&op_log, ioid, order, &tx_clone).await;
                     let read = match got {
                         Ok(v) => v,
@@ -9152,39 +9126,23 @@ async fn handle_op(
                 // `groupsource.cpp:560` / `iocsource.cpp:447` warn from
                 // inside the PUT and reply afterwards).
                 let op_log = ctx.log.clone();
-                let result = {
-                    let checked = src
-                        .access_gate()
-                        .check_with_roles(
-                            &pv_name,
-                            &ctx.creds.host,
-                            &ctx.creds.account,
-                            &ctx.creds.roles,
-                            &ctx.creds.method,
-                            &ctx.creds.authority,
-                        )
-                        .await;
-                    // a panic in the user PUT handler becomes an
-                    // error reply instead of skipping the reply below.
+                let put = async {
+                    let checked = check_access(&src, &pv_name, &ctx).await;
                     match put_sink {
                         Some(sink) => {
                             let mut sink = sink.0.lock_owned().await;
-                            catch_handler_panic(sink.put(checked, changed, &delta, ctx)).await
+                            sink.put(checked, changed, &delta, ctx).await
                         }
                         None => {
-                            catch_handler_panic(src.put_delta_checked(
-                                checked,
-                                intro_t.clone(),
-                                changed,
-                                &delta,
-                                ctx,
-                            ))
-                            .await
+                            src.put_delta_checked(checked, intro_t.clone(), changed, &delta, ctx)
+                                .await
                         }
                     }
-                    .map_err(|e| OpError::failed(e))
-                    .and_then(|r| r)
                 };
+                let result = catch_handler_panic(put)
+                    .await
+                    .map_err(OpError::failed)
+                    .and_then(|r| r);
                 // Source borrow released — send the scratch home with the
                 // completion signal (every later exit path goes through
                 // the guard's Drop).
@@ -9401,29 +9359,16 @@ async fn handle_op(
             let exec_fin_tx_task = exec_fin_tx.clone();
             let end = poll_inline_or_spawn(reactor, async move {
                 let exec_fin_guard = ExecFinishGuard::new(exec_fin_tx_task, exec_fin);
-                let rpc_checked = src
-                    .access_gate()
-                    .check_with_roles(
-                        &pv_name,
-                        &rpc_ctx_val.creds.host,
-                        &rpc_ctx_val.creds.account,
-                        &rpc_ctx_val.creds.roles,
-                        &rpc_ctx_val.creds.method,
-                        &rpc_ctx_val.creds.authority,
-                    )
-                    .await;
-                // a panic in the user RPC handler becomes an error
-                // reply instead of skipping the reply below.
                 let op_log = rpc_ctx_val.log.clone();
-                let result = catch_handler_panic(src.rpc_checked(
-                    rpc_checked,
-                    req_desc,
-                    req_value,
-                    rpc_ctx_val,
-                ))
-                .await
-                .map_err(|e| OpError::failed(e))
-                .and_then(|r| r);
+                let call = async {
+                    let checked = check_access(&src, &pv_name, &rpc_ctx_val).await;
+                    src.rpc_checked(checked, req_desc, req_value, rpc_ctx_val)
+                        .await
+                };
+                let result = catch_handler_panic(call)
+                    .await
+                    .map_err(OpError::failed)
+                    .and_then(|r| r);
                 flush_remote_log(&op_log, ioid, order, &tx_clone).await;
 
                 let mut payload = tx_clone.frame();

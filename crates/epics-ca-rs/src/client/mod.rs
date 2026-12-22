@@ -51,6 +51,8 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use std::time::Duration;
 
+use epics_base_rs::runtime::offload::{OffloadPool, Offloaded};
+use epics_base_rs::runtime::stdlib::{c_isspace, strtod, strtoull, strtoull_errno};
 use epics_base_rs::runtime::sync::{broadcast, mpsc, oneshot};
 use parking_lot::Mutex;
 
@@ -1847,6 +1849,68 @@ fn validate_string_length(s: impl AsRef<[u8]>) -> CaResult<()> {
     Ok(())
 }
 
+/// The number `text` spells, units after it dropped, in plain decimal digits:
+/// the one spelling every type of field reads whole. An integer field reads
+/// digits alone, so 1 in "1.5e3", and by `dbConvertBase` 0 or 8 in "0x10" and
+/// "010".
+fn plain_decimal(text: &[u8]) -> Option<String> {
+    let space = text.iter().take_while(|&&b| c_isspace(b.into())).count();
+    let text = &text[space..];
+    let read = strtod(text);
+    // "inf" is a number; an overflow only reads as one.
+    if read.len == 0 || (read.erange && read.value.is_infinite()) {
+        return None;
+    }
+    let signed = usize::from(matches!(text[0], b'-' | b'+'));
+    let (number, rest) = (&text[signed..read.len], &text[signed..]);
+    // "0x10" and "0b11", which base 10 leaves at the 0.
+    let end = strtoull(rest, 0).1;
+    let prefixed = end >= number.len() && end > strtoull(rest, 10).1;
+    let magnitude = match strtoull_errno(rest, 0) {
+        Some((n, _)) if prefixed => n.to_string(),
+        // Past 64 bits, and a double's reading stops short of it.
+        None if prefixed && end > number.len() => return None,
+        // Digits past a double's 53 bits stay as they are.
+        _ if number.iter().all(|b| matches!(b, b'0'..=b'9' | b'.')) => {
+            let digits = String::from_utf8_lossy(number);
+            let digits = digits.trim_start_matches('0');
+            let digits = if digits.contains('.') {
+                digits.trim_end_matches('0').trim_end_matches('.')
+            } else {
+                digits
+            };
+            let zero = if digits.starts_with(|c: char| c.is_ascii_digit()) {
+                ""
+            } else {
+                "0"
+            };
+            format!("{zero}{digits}")
+        }
+        // Every digit of it: the shortest ones pad an integer with zeros.
+        _ if read.value.fract() == 0.0 => format!("{:.0}", read.value.abs()),
+        _ => read.value.abs().to_string(),
+    };
+    let sign = if text[0] == b'-' { "-" } else { "" };
+    Some(format!("{sign}{magnitude}"))
+}
+
+/// Whether a channel of type `native` can carry the number `v`.
+fn carries(native: DbFieldType, v: f64) -> bool {
+    let within = |lo: i32, hi: i32| (lo.into()..=hi.into()).contains(&v.trunc());
+    match native {
+        // A UCHAR field is a CHAR channel.
+        DbFieldType::Char => within(i8::MIN.into(), u8::MAX.into()),
+        DbFieldType::Short => within(i16::MIN.into(), i16::MAX.into()),
+        DbFieldType::Enum => within(0, u16::MAX.into()),
+        DbFieldType::Long => within(i32::MIN, i32::MAX),
+        DbFieldType::Float => {
+            (v as f32).is_finite() == v.is_finite()
+                && (v == 0.0 || v.is_nan() || v.abs() >= f32::MIN_POSITIVE.into())
+        }
+        _ => true,
+    }
+}
+
 /// Reject any DBR_STRING / DBR_STRING_ARRAY element in `value` that
 /// exceeds the libca string cap. Scalar / numeric variants pass
 /// through unchanged.
@@ -2843,6 +2907,14 @@ impl CaChannel {
     /// `caTimeout` (`caput.c:546`, `:565`). [`Self::put_callback`] and
     /// [`Self::put_with_completion`] hand over the completion with no
     /// deadline.
+    ///
+    /// `value` is converted to the channel's type. A string stores the number
+    /// it spells: "1.5e3" is 1500 and "0x10" is 16 on an integer field too,
+    /// where [`Self::put_string`] leaves the reading to the server. One that is
+    /// no number of the channel's type is an error at once; an empty one is 0
+    /// on a scalar and fails the put on an array. An ENUM takes a state label
+    /// first, then a state number. One string on a CHAR array is instead a long
+    /// string's text.
     pub async fn put_with_timeout(&self, value: &EpicsValue, timeout: Duration) -> CaResult<()> {
         self.within(timeout, |snap| {
             Ok(self.issue_write_notify(snap, value)?.reply())
@@ -2939,34 +3011,92 @@ impl CaChannel {
         Ok(write)
     }
 
-    /// Send `value` as a native-typed `CA_PROTO_WRITE_NOTIFY`.
+    /// Send `value` as a native-typed `CA_PROTO_WRITE_NOTIFY`. The gate
+    /// counts the converted value, whose count conversion can change (a
+    /// string on a CHAR channel).
     fn issue_write_notify(
         &self,
         snap: &Admitted<'_>,
         value: &EpicsValue,
     ) -> CaResult<PendingWrite> {
-        {
-            // The frame is stamped with the channel's NATIVE type below, so
-            // the payload must be the native encoding. A caller variant that
-            // differs (e.g. `Long` on an ENUM field) would otherwise ship a
-            // native-typed header over foreign bytes, and the server —
-            // which decodes strictly against the header type — would read
-            // the first two bytes of the big-endian i32 as the enum index:
-            // `Long(1)` landed as 0, silently. `convert_to` is the single
-            // value-coercion owner (C cast semantics), so the header/payload
-            // pairing holds for every variant. Menu labels still go through
-            // `put_string`, which the server resolves against its menu. The gate
-            // counts the converted value — the actual wire request, whose count
-            // conversion can change (String → CHAR-array on a CHAR field).
-            let value = value.convert_to(snap.native_type);
-            self.send_write_notify(snap, snap.native_type as u16, &value)
+        let (dbr_type, value) = self.native_put(snap, value)?;
+        self.send_write_notify(snap, dbr_type, &value)
+    }
+
+    /// The DBR type and value a native-typed put sends for `value`, the one
+    /// conversion every such put goes through: the server decodes strictly
+    /// against the type, so the value must be in it.
+    ///
+    /// A text stores the number it spells ([`plain_decimal`]). On a channel of
+    /// one element that goes as DBR_STRING, for the field to read in its own
+    /// type, which the CA type does not name: a DOUBLE channel may be an INT64,
+    /// a LONG one a USHORT. What a DBR_STRING cannot carry goes as a number of
+    /// the CA type, and so does an array, 8 bytes an element and not 40.
+    ///
+    /// Only the field knows an ENUM's label, and what the empty string is: 0 on
+    /// a scalar and refused on an array, of which one element may be either.
+    /// One string on a CHAR array is a long string's bytes.
+    fn native_put(
+        &self,
+        snap: &ChannelSnapshotPublic,
+        value: &EpicsValue,
+    ) -> CaResult<(u16, EpicsValue)> {
+        let native = snap.native_type;
+        let array = snap.element_count > 1;
+        let strings = match value {
+            EpicsValue::String(_) if native == DbFieldType::Char && array => None,
+            EpicsValue::String(s) => Some(std::slice::from_ref(s)),
+            EpicsValue::StringArray(a) => Some(&a[..]),
+            _ => None,
+        };
+        let Some(strings) = strings else {
+            return Ok((native as u16, value.convert_to(native)));
+        };
+        if native == DbFieldType::String || (native == DbFieldType::Enum && !array) {
+            return Ok((DBR_STRING, value.clone()));
         }
+        let mut numbers = Vec::with_capacity(strings.len());
+        for s in strings {
+            if s.as_bytes().is_empty() && !array {
+                numbers.push(String::new());
+                continue;
+            }
+            let number = plain_decimal(s.as_bytes())
+                .filter(|n| carries(native, strtod(n.as_bytes()).value))
+                .ok_or_else(|| {
+                    CaError::InvalidValue(format!(
+                        "{}: {:?} is no number a {native:?} channel takes",
+                        String::from_utf8_lossy(&self.pv_name),
+                        s.as_str_lossy()
+                    ))
+                })?;
+            numbers.push(number);
+        }
+        // A FLOAT channel is a FLOAT field, which stores FLT_MAX from a number
+        // and refuses it as text.
+        let as_text = |n: &String| {
+            n.is_empty() || (n.len() < MAX_STRING_SIZE && native != DbFieldType::Float)
+        };
+        if !array && numbers.iter().all(as_text) {
+            let texts: Vec<PvString> = numbers.into_iter().map(Into::into).collect();
+            return Ok((DBR_STRING, EpicsValue::StringArray(texts.into())));
+        }
+        let values: Vec<f64> = numbers.iter().map(|n| strtod(n.as_bytes()).value).collect();
+        Ok((
+            native as u16,
+            EpicsValue::DoubleArray(values.into()).into_type(native),
+        ))
     }
 
     /// Put with no completion (CA_PROTO_WRITE): waits out the circuit's
     /// send backlog, as libca's `ca_put` does, and never for the server's
     /// acknowledgement. Used by ophyd's EpicsMotor.set(), which monitors
     /// DMOV for completion instead.
+    ///
+    /// A string that [`Self::put_with_timeout`] refuses at once is an error
+    /// here. One that only the server refuses, as an ENUM channel's that names
+    /// no state, is reported only as a server exception
+    /// ([`CaClient::set_exception_handler`]).
     pub async fn put_nowait(&self, value: &EpicsValue) -> CaResult<()> {
         self.admitted(|snap| self.write_native(snap, value)).await
     }
@@ -2974,17 +3104,15 @@ impl CaChannel {
     /// `ca_array_put`: the request is sent when this returns, and nothing
     /// reports its completion. It waits out the send backlog as
     /// [`Self::get_callback`] does (`oldChannelNotify.cpp:498`);
-    /// [`Self::put_nowait`] awaits it.
+    /// [`Self::put_nowait`] awaits it, and reports what this does.
     pub fn put_no_callback(&self, value: &EpicsValue) -> CaResult<()> {
         self.admitted_blocking(|snap| self.write_native(snap, value))
     }
 
     /// A native-typed `CA_PROTO_WRITE`, sent at once.
     fn write_native(&self, snap: &Admitted<'_>, value: &EpicsValue) -> CaResult<()> {
-        // Native encoding to match the native-typed header; see
-        // `issue_write_notify`.
-        let value = value.convert_to(snap.native_type);
-        self.send_write_nowait_fast(snap, snap.native_type as u16, admit_write(snap, &value)?)
+        let (dbr_type, value) = self.native_put(snap, value)?;
+        self.send_write_nowait_fast(snap, dbr_type, admit_write(snap, &value)?)
     }
 
     /// Write `value`'s payload under an explicit DBR wire type
@@ -3000,8 +3128,8 @@ impl CaChannel {
     /// `EpicsValue::String` writes one 40-byte `DBR_STRING` and an
     /// `EpicsValue::CharArray` writes `bytes.len()` `DBR_CHAR`.
     ///
-    /// Distinct from [`Self::put_with_timeout`], which forces the channel
-    /// native type and is the programmatic native-typed write API. Use
+    /// Distinct from [`Self::put_with_timeout`], which converts `value` to
+    /// the channel's native type and is the programmatic write API. Use
     /// this only for C-tool-parity paths that must control the wire type.
     ///
     /// A `dbr_type` past `LAST_BUFFER_TYPE` is refused here with

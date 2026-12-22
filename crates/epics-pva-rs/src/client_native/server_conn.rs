@@ -457,10 +457,10 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Progress<W> {
 /// socket, as pvxs times the socket's bufferevent (clientconn.cpp:71-72):
 /// TLS takes plaintext and sends ciphertext out of step with it.
 pub(super) struct WriteSide {
-    writer: Box<dyn CircuitWrite>,
-    written: Arc<AtomicU64>,
+    pub(super) writer: Box<dyn CircuitWrite>,
+    pub(super) written: Arc<AtomicU64>,
     /// False when a pump below the writer owns the stall.
-    owns_stall: bool,
+    pub(super) owns_stall: bool,
 }
 
 impl WriteSide {
@@ -786,16 +786,16 @@ async fn read_idle(clock: &LivenessClock, last_rx: &AtomicU64, tcp_timeout: Dura
 
 /// What a circuit runs over. A TLS server's identity comes from its verified
 /// chain, and is `None` when the certificate names no account.
-enum Transport {
+pub(super) enum Transport {
     Plain,
     #[cfg(feature = "tls")]
     Tls(Option<crate::auth::X509Credentials>),
 }
 
 /// A dialed circuit before its handshake.
-struct Dialed {
-    read: ReadSide,
-    write: WriteSide,
+pub(super) struct Dialed {
+    pub(super) read: ReadSide,
+    pub(super) write: WriteSide,
     transport: Transport,
 }
 
@@ -1071,10 +1071,10 @@ async fn dial_blocking(
 
 /// Dial `target` and return the connection's two byte halves.
 ///
-/// **This is the client's one TCP dial.** [`ServerConn::connect`] and the
-/// name-server connection in `search_engine` both come through it, so there is
-/// one place where "how does this client get bytes onto a socket" is decided
-/// and one place a new transport would have to be added.
+/// **This is the client's one TCP dial.** Every circuit, a name server's and
+/// one over TLS included, comes through it, so there is one place where "how
+/// does this client get bytes onto a socket" is decided and one place a new
+/// transport would have to be added.
 ///
 /// Three implementations, selected at compile time and never at runtime:
 ///
@@ -1134,6 +1134,43 @@ pub(crate) async fn dial_pva(
     {
         dial_blocking(target, tcp_timeout).await
     }
+}
+
+/// Dials `target` as `tls` says ([`super::transport::dial_with`]): over TLS to
+/// a server whose certificate names its address, or in plaintext. A failed TLS
+/// dial is the caller's error and is never tried again in plaintext.
+pub(super) async fn dial_circuit(
+    target: SocketAddr,
+    tls: Option<&crate::auth::TlsClientConfig>,
+    tcp_timeout: Duration,
+    clock: &LivenessClock,
+) -> PvaResult<Dialed> {
+    match tls {
+        None => {
+            let (reader, writer) = dial_pva(target, tcp_timeout).await?;
+            Ok(Dialed::plain(reader, writer, clock))
+        }
+        #[cfg(feature = "tls")]
+        Some(tls) => dial_tls(target, &target.ip().to_string(), tls, tcp_timeout, clock).await,
+        #[cfg(not(feature = "tls"))]
+        Some(tls) => match *tls {},
+    }
+}
+
+/// [`dial_pva`], then TLS over it to a server whose certificate names
+/// `server_name`, as pvxs has one connect for both (clientconn.cpp:58-80).
+#[cfg(feature = "tls")]
+async fn dial_tls(
+    target: SocketAddr,
+    server_name: &str,
+    tls: &crate::auth::TlsClientConfig,
+    tcp_timeout: Duration,
+    clock: &LivenessClock,
+) -> PvaResult<Dialed> {
+    let server_name = rustls::pki_types::ServerName::try_from(server_name.to_string())
+        .map_err(|e| PvaError::Protocol(format!("invalid TLS server name: {e}")))?;
+    let (reader, writer) = dial_pva(target, tcp_timeout).await?;
+    tls_over(reader, writer, server_name, tls, tcp_timeout, clock).await
 }
 
 /// The TLS handshake over a dialed transport, returning the circuit's sides
@@ -1206,17 +1243,22 @@ impl ServerConn {
         conn: ConnConfig,
         liveness_clock: LivenessClock,
     ) -> PvaResult<Arc<Self>> {
-        let (reader, writer) = dial_pva(target, conn.tcp_timeout).await?;
-        // Plain `pva://` TCP — no TLS, so no server X.509 identity.
-        Self::run_handshake_and_spawn(
-            reactor,
-            target,
-            Dialed::plain(reader, writer, &liveness_clock),
-            user,
-            host,
-            conn,
-        )
-        .await
+        let dialed = dial_circuit(target, None, conn.tcp_timeout, &liveness_clock).await?;
+        Self::run_handshake_and_spawn(reactor, target, dialed, user, host, conn).await
+    }
+
+    /// Opens the connection `tls` asks for; see [`dial_circuit`].
+    pub(super) async fn connect_with(
+        reactor: &epics_base_rs::runtime::task::Reactor,
+        target: SocketAddr,
+        tls: Option<Arc<crate::auth::TlsClientConfig>>,
+        user: &[u8],
+        host: &[u8],
+        conn: ConnConfig,
+    ) -> PvaResult<Arc<Self>> {
+        let clock = LivenessClock::System;
+        let dialed = dial_circuit(target, tls.as_deref(), conn.tcp_timeout, &clock).await?;
+        Self::run_handshake_and_spawn(reactor, target, dialed, user, host, conn).await
     }
 
     /// Open a plain TCP connection driven by **two blocking threads** instead of
@@ -1263,9 +1305,8 @@ impl ServerConn {
 
     /// Open a TLS-wrapped connection (`pvas://`).
     ///
-    /// The only client entry point that names a rustls type, so it is the
-    /// only one gated on the `tls` feature; the `Option<Arc<TlsClientConfig>>`
-    /// plumbing that reaches it compiles either way (see [`crate::auth`]).
+    /// The only public constructor gated on the `tls` feature; the
+    /// `TlsClientConfig` plumbing compiles either way (see [`crate::auth`]).
     #[cfg(feature = "tls")]
     pub async fn connect_tls(
         reactor: &epics_base_rs::runtime::task::Reactor,
@@ -1276,26 +1317,14 @@ impl ServerConn {
         host: &[u8],
         conn: ConnConfig,
     ) -> PvaResult<Arc<Self>> {
-        let dnsname = rustls::pki_types::ServerName::try_from(server_name.to_string())
-            .map_err(|e| PvaError::Protocol(format!("invalid TLS server name: {e}")))?;
-        // The plain circuit's dial, which a build with no tokio reactor can
-        // run, as pvxs has one connect for both (clientconn.cpp:58-80).
-        let (reader, writer) = dial_pva(target, conn.tcp_timeout).await?;
-        let dialed = tls_over(
-            reader,
-            writer,
-            dnsname,
-            &tls,
-            conn.tcp_timeout,
-            &LivenessClock::System,
-        )
-        .await?;
+        let clock = LivenessClock::System;
+        let dialed = dial_tls(target, server_name, &tls, conn.tcp_timeout, &clock).await?;
         Self::run_handshake_and_spawn(reactor, target, dialed, user, host, conn).await
     }
 
     /// Internal: takes already-split read/write halves, runs the handshake,
-    /// then spawns the reader/writer/heartbeat tasks. Used by both
-    /// [`Self::connect`] and [`Self::connect_tls`].
+    /// then spawns the reader/writer/heartbeat tasks. Every constructor ends
+    /// here.
     async fn run_handshake_and_spawn(
         reactor: &epics_base_rs::runtime::task::Reactor,
         target: SocketAddr,
@@ -7250,7 +7279,7 @@ pub(crate) mod tests {
 
     /// A self-signed `localhost` server, and a client that trusts it.
     #[cfg(feature = "tls")]
-    fn localhost_tls() -> (rustls::ServerConfig, crate::auth::TlsClientConfig) {
+    pub(crate) fn localhost_tls() -> (rustls::ServerConfig, crate::auth::TlsClientConfig) {
         let mut subject = rcgen::DistinguishedName::new();
         subject.push(rcgen::DnType::CommonName, "ioc");
         localhost_tls_named(subject)
@@ -7261,7 +7290,9 @@ pub(crate) mod tests {
     fn localhost_tls_named(
         subject: rcgen::DistinguishedName,
     ) -> (rustls::ServerConfig, crate::auth::TlsClientConfig) {
-        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let mut params =
+            rcgen::CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+                .unwrap();
         params.distinguished_name = subject;
         let key = rcgen::KeyPair::generate().unwrap();
         let cert_der = params.self_signed(&key).unwrap().der().clone();

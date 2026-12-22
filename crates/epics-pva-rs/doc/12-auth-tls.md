@@ -19,7 +19,8 @@ PVA has a two-stage authentication model:
 |--------|------|
 | `auth/mod.rs` | `osd_get_roles()`, the server's group lookup; `ClientTls`, what a client does about TLS |
 | `auth/tls.rs` | `TlsClientConfig` / `TlsServerConfig`, env-driven loaders |
-| `client_native/server_conn.rs::connect_tls` | client-side `pvas://` TCP wrapper |
+| `client_native/transport.rs` | which protocols a SEARCH offers and which servers are dialled over TLS |
+| `client_native/server_conn.rs::dial_circuit` | the client's TCP or TLS dial, for channels and name servers alike |
 | `server_native/config.rs` | `ClientCredentials`; `PvaServerConfig::tls`, the server-side TLS config slot |
 
 ## CONNECTION_VALIDATION
@@ -70,9 +71,17 @@ the client's certificate, the authority that of the root in
 | Refuse plaintext | `PvaServerConfig::disable_plaintext`, or `EPICS_PVAS_TLS_OPTIONS=disable_plaintext=true` |
 | Disable | `EPICS_PVA_TLS_DISABLE=YES`, server and client |
 
-When the server is configured with TLS, beacons advertise `proto =
-"tls"` and search responses set the same; clients that built without
-TLS skip these on search.
+A server with TLS names `tls` in its beacons and search replies. A client
+names in its SEARCH the protocols it takes, ignores a reply for any other,
+and dials what the reply names:
+
+| Client | SEARCH offers | Server given by address, name server |
+|--------|---------------|--------------------------------------|
+| without TLS | `tcp` | plaintext |
+| TLS offered | `tls`, `tcp` | plaintext, as nothing says it has TLS |
+| every connection | `tls` | TLS |
+
+A TLS connection that fails is not tried again in plaintext.
 
 ### Loading
 

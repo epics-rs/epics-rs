@@ -1298,3 +1298,92 @@ fn with_tls_replaces_what_the_environment_names() {
         server.stop();
     });
 }
+
+/// A server of `name` with a certificate from `ca`, on loopback ports of its
+/// own, and in plaintext unless `disable_plaintext`.
+async fn serve(
+    name: &str,
+    value: f64,
+    (ca, ca_key): (&rcgen::Certificate, &rcgen::KeyPair),
+    disable_plaintext: bool,
+) -> PvaServer {
+    let (cert, key) = make_leaf("server", ca, ca_key);
+    let tls = TlsServerConfig {
+        config: Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .unwrap(),
+        ),
+        require_client_cert: false,
+        trust_roots: Arc::new(RootCertStore::empty()),
+    };
+    serve_from(
+        name,
+        value,
+        PvaServerConfig {
+            tls: Some(Arc::new(tls)),
+            disable_plaintext,
+            ..PvaServerConfig::isolated()
+        },
+    )
+    .await
+}
+
+async fn serve_from(name: &str, value: f64, config: PvaServerConfig) -> PvaServer {
+    let source = StaticSource::new();
+    source.put(name, value).await;
+    PvaServer::start(Arc::new(source), config).unwrap()
+}
+
+/// A client that searches `servers` over UDP and nothing else.
+fn searching(servers: &[&PvaServer]) -> epics_pva_rs::client_native::context::PvaClientBuilder {
+    let targets = servers.iter().map(|server| {
+        epics_pva_rs::config::Endpoint::parse("127.0.0.1", server.report().udp_port).unwrap()
+    });
+    PvaClient::builder()
+        .timeout(FACT_BUDGET)
+        .auto_addr_list(false)
+        .addr_list(targets.collect())
+}
+
+/// A client whose keychain comes from the environment uses TLS with a server
+/// that has it and plaintext with one that has not, found by UDP or through a
+/// name server.
+#[test]
+fn a_client_offering_tls_finds_tls_and_plaintext_servers() {
+    let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+        return;
+    };
+    let (ca, ca_key) = make_ca("Env CA");
+    name_keychain("EPICS_PVA_TLS_KEYCHAIN", &dir, &[ca.pem()]);
+    runtime().block_on(async {
+        let secure = serve("SECURE:PV", 1.5, (&ca, &ca_key), true).await;
+        let plain = serve_from("PLAIN:PV", 2.5, PvaServerConfig::isolated()).await;
+        let client = searching(&[&secure, &plain]).build();
+        assert_eq!(value_of(client.pvget("SECURE:PV").await.unwrap()), 1.5);
+        assert_eq!(value_of(client.pvget("PLAIN:PV").await.unwrap()), 2.5);
+        let client = searching(&[]).name_servers(vec![plain.tcp_addr()]).build();
+        assert_eq!(value_of(client.pvget("PLAIN:PV").await.unwrap()), 2.5);
+        secure.stop();
+        plain.stop();
+    });
+}
+
+/// `with_tls` makes every connection TLS and still finds its servers by
+/// itself, by UDP or through a name server.
+#[test]
+fn a_client_requiring_tls_finds_a_tls_server() {
+    let (ca, ca_key) = make_ca("Given CA");
+    runtime().block_on(async {
+        let server = serve("SECURE:PV", 1.5, (&ca, &ca_key), true).await;
+        let by_name = searching(&[]).name_servers(vec![server.tls_addr().unwrap()]);
+        for builder in [searching(&[&server]), by_name] {
+            let client = builder
+                .with_tls(Arc::new(client_config(&[&ca], None)))
+                .build();
+            assert_eq!(value_of(client.pvget("SECURE:PV").await.unwrap()), 1.5);
+        }
+        server.stop();
+    });
+}

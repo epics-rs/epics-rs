@@ -468,11 +468,14 @@ impl SearchFrame {
         }
     }
 
-    /// Starts a datagram of names over TCP.
-    pub(crate) fn begin(&mut self, sequence_id: u32) {
+    /// Starts a datagram of names over any of `protocols`, the preferred one
+    /// first.
+    pub(crate) fn begin(&mut self, sequence_id: u32, protocols: &[&str]) {
         self.start(sequence_id, 0x00);
-        encode_size_into(1, self.order, &mut self.buf);
-        encode_string_into("tcp", self.order, &mut self.buf);
+        encode_size_into(protocols.len() as u32, self.order, &mut self.buf);
+        for protocol in protocols {
+            encode_string_into(protocol, self.order, &mut self.buf);
+        }
         self.start_names();
     }
 
@@ -649,7 +652,7 @@ mod tests {
             let c = codec(big_endian);
             let names = [(7, "MY:PV"), (8, "MY:OTHER:PV")];
             let mut frame = SearchFrame::new(&c);
-            frame.begin(0x6669_6e64);
+            frame.begin(0x6669_6e64, &["tcp"]);
             for (cid, name) in names {
                 assert!(frame.push(cid, name, 1400));
             }
@@ -679,7 +682,7 @@ mod tests {
     fn search_frame_defers_the_name_that_passes_the_limit() {
         let c = codec(false);
         let mut frame = SearchFrame::new(&c);
-        frame.begin(1);
+        frame.begin(1, &["tcp"]);
         let limit = frame.buf.len() + 2 * (4 + 1 + 10);
         assert!(frame.push(1, "ABCDEFGHIJ", limit));
         assert!(frame.push(2, "ABCDEFGHIJ", limit));
@@ -688,7 +691,7 @@ mod tests {
         let full =
             c.build_search_batch(1, &[(1, "ABCDEFGHIJ"), (2, "ABCDEFGHIJ")], [0; 4], 0, false);
         assert_eq!(frame.addressed(false, 0), full);
-        frame.begin(1);
+        frame.begin(1, &["tcp"]);
         assert!(frame.push(3, &"X".repeat(2000), limit));
     }
 

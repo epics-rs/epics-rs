@@ -36,7 +36,7 @@ use super::ops_v2::{
     op_monitor_raw_frames_handle, op_monitor_raw_frames_handle_with_request, op_put, op_rpc,
     sentinel_all_fields, take_cached_get, warm_exec_reply,
 };
-use super::search_engine::{ClientSearchConfig, IgnoreGuids, SearchEngine};
+use super::search_engine::{ClientSearchConfig, IgnoreGuids, NameServerConfig, SearchEngine};
 
 /// The empty pvRequest pvxs sends by default for a parameterless RPC
 /// (`pvRequest()` — an empty top-level structure). Used as the RPC
@@ -347,8 +347,8 @@ impl PvaClientBuilder {
         // pvxs `ContextImpl`'s `SockAttach` (`clientimpl.h:234`).
         crate::sock_attach::can_ipv6();
         let pool = ConnectionPool::new();
-        if let Ok(ClientTls::Required(tls)) = &self.tls {
-            pool.set_tls(Some(tls.clone()));
+        if let Ok(tls) = &self.tls {
+            pool.set_client_tls(tls.clone());
         }
         // thread the opt-in cap into the pool so every dialed
         // connection enforces it (default `None` = unbounded).
@@ -722,7 +722,7 @@ impl PvaClient {
     /// The client's search engine, started on first use. A client bound to
     /// one server (`server_addr`) searches for nothing and has none.
     async fn search_engine(&self) -> PvaResult<Option<&SearchEngine>> {
-        self.inner.tls()?;
+        let tls = self.inner.tls()?;
         if self.inner.config.server_addr.is_some() {
             return Ok(None);
         }
@@ -751,10 +751,13 @@ impl PvaClient {
                 SearchEngine::spawn_for_client(
                     &reactor,
                     self.inner.config.search_config.clone(),
-                    self.inner.config.name_servers.clone(),
-                    self.inner.user.clone(),
-                    self.inner.host.clone(),
-                    self.inner.config.tcp_timeout,
+                    NameServerConfig {
+                        addrs: self.inner.config.name_servers.clone(),
+                        user: self.inner.user.clone(),
+                        host: self.inner.host.clone(),
+                        tcp_timeout: self.inner.config.tcp_timeout,
+                    },
+                    tls.clone(),
                     self.inner.ignore_guids.clone(),
                 )
             })

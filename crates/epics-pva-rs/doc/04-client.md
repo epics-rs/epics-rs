@@ -109,7 +109,7 @@ server. Mirrors pvxs `BeaconTracker`.
 
 ## ServerConn
 
-One connection per `(server addr, optional TLS config)`. Inside:
+One connection per `(server addr, TLS or plaintext)`. Inside:
 
 - **Reader task**: parses frames from the socket; for each frame,
   consults a per-ioid router (`HashMap<u32, FrameTx>`) to forward

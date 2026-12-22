@@ -121,7 +121,8 @@ pub async fn search(pv_name: &str, total_timeout: Duration) -> PvaResult<SocketA
         }
         sequence = sequence.wrapping_add(1);
 
-        frame.begin(sequence);
+        // The address alone goes back, with no way to say it is a TLS port.
+        frame.begin(sequence, &["tcp"]);
         frame.push(search_id, pv_name, usize::MAX);
         frame.finish();
         let bcasts = nic_broadcasts(&epics_base_rs::net::iface_v4::enumerate().unwrap_or_default());
@@ -174,6 +175,7 @@ pub async fn search(pv_name: &str, total_timeout: Duration) -> PvaResult<SocketA
                         && frame.header.flags.unsegmented()
                         && let Ok(resp) = decode_search_response(&frame)
                         && resp.found
+                        && resp.protocol == "tcp"
                         && resp.cids.contains(&search_id)
                     {
                         return Ok(advertised_server(resp.server_addr, peer));
@@ -307,6 +309,41 @@ mod tests {
         assert_eq!(alone.await.expect("unicast target"), 0x80);
         assert_eq!(member.await.expect("multicast target"), 0);
         searching.abort();
+    }
+
+    /// The address it returns is dialled in plaintext, so only a `tcp` reply
+    /// gives one.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn a_reply_for_tls_does_not_answer_a_plaintext_search() {
+        if own_process::rerun_with_env(&[("EPICS_PVA_AUTO_ADDR_LIST", "NO")]) {
+            return;
+        }
+        let server = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("server");
+        server
+            .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("read timeout");
+        let list = server.local_addr().expect("addr").to_string();
+        // SAFETY: this is the test's own process, and nothing else runs yet.
+        unsafe { own_process::set_in_own_process("EPICS_PVA_ADDR_LIST", list) };
+        let replying = tokio::task::spawn_blocking(move || {
+            let mut buf = [0u8; 2048];
+            let (_, client) = server.recv_from(&mut buf).expect("a SEARCH datagram");
+            for (protocol, port) in [("tls", 5076), ("tcp", 5075)] {
+                let reply = crate::server_native::search::build_search_response_proto(
+                    [0x42; 12],
+                    1,
+                    port,
+                    &[1],
+                    crate::proto::ByteOrder::Little,
+                    protocol,
+                );
+                server.send_to(&reply, client).expect("reply");
+            }
+        });
+        let found = search("ONE:SHOT:PV", fact_budget::FACT_BUDGET).await;
+        replying.await.expect("server");
+        assert_eq!(found.expect("found").port(), 5075);
     }
 
     #[test]

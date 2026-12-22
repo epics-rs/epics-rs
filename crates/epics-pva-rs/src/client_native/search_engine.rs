@@ -74,9 +74,12 @@ use super::decode::{
     PeerRole, SearchResponse, SegmentAssembler, decode_search_response, try_parse_frame_role,
 };
 use super::server_conn::{
-    Progress, ReadSide, Stalled, accept_connection_validated, answer_connection_validation,
-    heartbeat_timeout, read_handshake_init, wait_for_validated, within_progress,
+    Dialed, ReadSide, Stalled, WriteSide, accept_connection_validated,
+    answer_connection_validation, dial_circuit, heartbeat_timeout, read_handshake_init,
+    wait_for_validated, within_progress,
 };
+use super::transport::{dial_with, offered};
+use crate::auth::{ClientTls, TlsClientConfig};
 use crate::frame_rx::FrameRx;
 use crate::liveness_clock::LivenessClock;
 
@@ -267,8 +270,8 @@ pub struct SearchHit {
     pub server: SocketAddr,
     /// Server GUID decoded from this `SEARCH_RESPONSE`.
     pub guid: [u8; 12],
-    /// Advertised transport protocol of the reply (always `"tcp"` for a
-    /// found=true reply the engine acts on; see the `proto != "tcp"` gate).
+    /// The protocol of the reply, one the SEARCH offered: `"tcp"`, or `"tls"`
+    /// for a client that uses TLS.
     pub proto: String,
     /// PVA header version of the reply frame (pvxs `peerVersion`).
     pub peer_version: u8,
@@ -873,10 +876,13 @@ impl SearchEngine {
         Self::spawn_inner(
             reactor,
             Self::env_transport(extra_targets).await?,
-            name_servers,
-            Default::default(),
-            Default::default(),
-            heartbeat_timeout(),
+            NameServerConfig {
+                addrs: name_servers,
+                user: Default::default(),
+                host: Default::default(),
+                tcp_timeout: heartbeat_timeout(),
+            },
+            ClientTls::Off,
             IgnoreGuids::default(),
         )
         .await
@@ -908,33 +914,33 @@ impl SearchEngine {
         Self::spawn_inner(
             reactor,
             Self::config_transport(config, extra_targets).await?,
-            name_servers,
-            ns_user,
-            ns_host,
-            ns_tcp_timeout,
+            NameServerConfig {
+                addrs: name_servers,
+                user: ns_user,
+                host: ns_host,
+                tcp_timeout: ns_tcp_timeout,
+            },
+            ClientTls::Off,
             IgnoreGuids::default(),
         )
         .await
     }
 
-    /// [`Self::spawn_with_config`] for a client, dropping the replies of the
-    /// servers its `ignore_guids` names.
-    pub(crate) async fn spawn_for_client(
+    /// [`Self::spawn_with_config`] for a client, searching for the servers
+    /// `tls` lets it use and dropping the replies of those its `ignore_guids`
+    /// names. The other constructors search as a client without TLS.
+    pub(super) async fn spawn_for_client(
         reactor: &epics_base_rs::runtime::task::Reactor,
         config: ClientSearchConfig,
-        name_servers: Vec<SocketAddr>,
-        ns_user: epics_base_rs::types::PvString,
-        ns_host: epics_base_rs::types::PvString,
-        ns_tcp_timeout: Duration,
+        name_servers: NameServerConfig,
+        tls: ClientTls,
         ignore_guids: IgnoreGuids,
     ) -> PvaResult<Self> {
         Self::spawn_inner(
             reactor,
             Self::config_transport(config, Vec::new()).await?,
             name_servers,
-            ns_user,
-            ns_host,
-            ns_tcp_timeout,
+            tls,
             ignore_guids,
         )
         .await
@@ -967,10 +973,13 @@ impl SearchEngine {
         Self::spawn_inner(
             reactor,
             Self::env_transport(extra_targets).await?,
-            name_servers,
-            ns_user,
-            ns_host,
-            ns_tcp_timeout,
+            NameServerConfig {
+                addrs: name_servers,
+                user: ns_user,
+                host: ns_host,
+                tcp_timeout: ns_tcp_timeout,
+            },
+            ClientTls::Off,
             IgnoreGuids::default(),
         )
         .await
@@ -999,10 +1008,13 @@ impl SearchEngine {
         Self::spawn_inner(
             reactor,
             SearchTransport::NameServersOnly,
-            name_servers,
-            ns_user,
-            ns_host,
-            ns_tcp_timeout,
+            NameServerConfig {
+                addrs: name_servers,
+                user: ns_user,
+                host: ns_host,
+                tcp_timeout: ns_tcp_timeout,
+            },
+            ClientTls::Off,
             IgnoreGuids::default(),
         )
         .await
@@ -1011,10 +1023,8 @@ impl SearchEngine {
     async fn spawn_inner(
         reactor: &epics_base_rs::runtime::task::Reactor,
         transport: SearchTransport,
-        name_servers: Vec<SocketAddr>,
-        ns_user: epics_base_rs::types::PvString,
-        ns_host: epics_base_rs::types::PvString,
-        ns_tcp_timeout: Duration,
+        name_servers: NameServerConfig,
+        tls: ClientTls,
         ignore_guids: IgnoreGuids,
     ) -> PvaResult<Self> {
         let beacons = BeaconTracker::new();
@@ -1026,7 +1036,7 @@ impl SearchEngine {
         // sees only timeouts, and only when `searchDest` and `nameServers`
         // are both empty (src/client.cpp:633): a name-servers-only client
         // resolves every search over TCP.
-        if transport.has_no_udp_destinations() && name_servers.is_empty() {
+        if transport.has_no_udp_destinations() && name_servers.addrs.is_empty() {
             crate::pvxs_log::log(
                 crate::pvxs_log::CLIENT_SETUP,
                 crate::pvxs_log::Level::Err,
@@ -1042,12 +1052,8 @@ impl SearchEngine {
             cmd_rx,
             watch_rx,
             transport,
-            NameServerConfig {
-                addrs: name_servers,
-                user: ns_user,
-                host: ns_host,
-                tcp_timeout: ns_tcp_timeout,
-            },
+            name_servers,
+            tls,
             Shared {
                 beacons: beacons.clone(),
                 ignore_guids: ignore_guids.clone(),
@@ -1739,11 +1745,11 @@ fn dedup_name_servers(name_servers: Vec<SocketAddr>) -> Vec<SocketAddr> {
 }
 
 /// The TCP name servers, and the credentials and timeout of their circuits.
-struct NameServerConfig {
-    addrs: Vec<SocketAddr>,
-    user: epics_base_rs::types::PvString,
-    host: epics_base_rs::types::PvString,
-    tcp_timeout: Duration,
+pub(super) struct NameServerConfig {
+    pub(super) addrs: Vec<SocketAddr>,
+    pub(super) user: epics_base_rs::types::PvString,
+    pub(super) host: epics_base_rs::types::PvString,
+    pub(super) tcp_timeout: Duration,
 }
 
 async fn run_engine(
@@ -1755,6 +1761,7 @@ async fn run_engine(
     // and SEARCH leaves only over the TCP name-server connections.
     mut transport: SearchTransport,
     name_servers: NameServerConfig,
+    tls: ClientTls,
     shared: Shared,
 ) {
     let Shared {
@@ -1762,6 +1769,10 @@ async fn run_engine(
         ignore_guids,
         closed,
     } = shared;
+    let taken = TakenReplies {
+        offered: offered(&tls),
+        ignore_guids,
+    };
     // pvxs has no separate search counter: it reuses each channel's CID as
     // its searchID (`clientimpl.h:184`). The port keeps searchInstanceID a
     // distinct namespace, so — in the spirit of pvxs 3b641bed — seed it from
@@ -1848,7 +1859,8 @@ async fn run_engine(
                 user: name_servers.user.clone(),
                 host: name_servers.host.clone(),
                 tcp_timeout: name_servers.tcp_timeout,
-                ignore_guids: Arc::clone(&ignore_guids),
+                tls: dial_with(&tls, false),
+                taken: taken.clone(),
             },
         ));
     }
@@ -2042,7 +2054,7 @@ async fn run_engine(
                         buf: &mut search_buf,
                         pending: &mut pending,
                         beacons: &beacons,
-                        ignore_guids: &ignore_guids,
+                        taken: &taken,
                         subscribers: &mut subscribers,
                         poke: false,
                     };
@@ -2064,7 +2076,7 @@ async fn run_engine(
                         buf: &mut search_buf_v6,
                         pending: &mut pending,
                         beacons: &beacons,
-                        ignore_guids: &ignore_guids,
+                        taken: &taken,
                         subscribers: &mut subscribers,
                         poke: false,
                     };
@@ -2153,7 +2165,7 @@ async fn run_engine(
                         buf: &mut search_buf,
                         pending: &mut pending,
                         beacons: &beacons,
-                        ignore_guids: &ignore_guids,
+                        taken: &taken,
                         subscribers: &mut subscribers,
                         poke: false,
                     };
@@ -2271,7 +2283,7 @@ async fn run_engine(
                         buf: &mut search_buf,
                         pending: &mut pending,
                         beacons: &beacons,
-                        ignore_guids: &ignore_guids,
+                        taken: &taken,
                         subscribers: &mut subscribers,
                         poke: false,
                     };
@@ -2546,7 +2558,7 @@ struct Replies<'a> {
     buf: &'a mut [u8],
     pending: &'a mut HashMap<u32, Pending>,
     beacons: &'a Arc<BeaconTracker>,
-    ignore_guids: &'a IgnoreGuids,
+    taken: &'a TakenReplies,
     subscribers: &'a mut Vec<mpsc::UnboundedSender<Discovered>>,
     /// A reply asked for a poke, which the owner of the search timer makes.
     poke: bool,
@@ -2556,14 +2568,13 @@ impl Replies<'_> {
     /// Every message in the first `n` bytes of `buf`: pvxs packs many
     /// SEARCH_RESPONSE messages into one datagram.
     fn apply(&mut self, n: usize, peer: SocketAddr) {
-        let ignore_guids = self.ignore_guids.read();
         let mut pos = 0usize;
         while pos < n {
             let consumed = handle_search_response(
                 &self.buf[pos..n],
                 self.pending,
                 self.beacons,
-                &ignore_guids,
+                self.taken,
                 self.subscribers,
                 &mut self.poke,
                 peer,
@@ -2618,7 +2629,7 @@ async fn send_searches(
         // pvxs stamps the fixed `search_seq` ("find") into every SEARCH
         // (src/client.cpp:1072); the searchSequenceID is redundant but must
         // match the contract.
-        frame.begin(SEARCH_SEQ);
+        frame.begin(SEARCH_SEQ, replies.taken.offered);
         let packed = rest
             .iter()
             .take_while(|(cid, name)| frame.push(*cid, name, MAX_SEARCH_PAYLOAD))
@@ -2821,7 +2832,7 @@ fn handle_search_response(
     bytes: &[u8],
     pending: &mut HashMap<u32, Pending>,
     beacons: &Arc<BeaconTracker>,
-    ignore_guids: &std::collections::HashSet<[u8; 12]>,
+    taken: &TakenReplies,
     subscribers: &mut Vec<mpsc::UnboundedSender<Discovered>>,
     poke_request: &mut bool,
     peer: SocketAddr,
@@ -2838,10 +2849,9 @@ fn handle_search_response(
     }
     // An invalid datagram is dropped (src/client.cpp:998-1004), after the ids
     // read before a cut channel-id list are used; a name-server circuit
-    // decodes its own and is reset instead (`ns_run_once`). An ignored
-    // server's reply is dropped whole (:879-887).
+    // decodes its own and is reset instead (`ns_run_once`).
     if let Ok(resp) = decode_search_response(&frame)
-        && !ignore_guids.contains(&resp.guid)
+        && taken.takes(&resp)
     {
         apply_search_response(
             resp,
@@ -2873,8 +2883,8 @@ impl ReplyVia {
     }
 }
 
-/// pvxs `procSearchReply` (src/client.cpp:851-946) on a decoded reply from a
-/// server that is not ignored.
+/// pvxs `procSearchReply` (src/client.cpp:851-946) on a decoded reply that
+/// [`TakenReplies::takes`].
 fn apply_search_response(
     resp: SearchResponse,
     peer_version: u8,
@@ -2947,20 +2957,6 @@ fn apply_search_response(
                 *poke_request = true;
             }
         }
-        return;
-    }
-    // pvxs `src/client.cpp:872-904` drops any found SEARCH_RESPONSE whose
-    // `proto != "tcp"`. The comparison is exact: pvxs's string decoder
-    // can map a null/omitted marker to an empty `std::string`, but that
-    // empty string still fails `proto != "tcp"` (pvaproto.h:392-405,
-    // src/client.cpp:902-904) — there is no empty-protocol exception for
-    // found=true channel resolution. The Rust UDP search engine only
-    // opens plain TCP connections, so a server that did not advertise
-    // exactly `"tcp"` (empty, a null marker, "tls", or an experimental
-    // scheme) must be dropped rather than dialed on a transport it never
-    // offered. The discovery-pong (found=false) path above is the only
-    // place an empty/other protocol is tolerated, matching pvxs.
-    if resp.protocol != "tcp" {
         return;
     }
     for cid in resp.cids {
@@ -3212,9 +3208,28 @@ fn ns_forward(handles: &[NsHandle], frame: &mut SearchFrame) {
 
 /// pvxs `ignoreServerGUIDs`: the servers whose SEARCH_RESPONSEs (discovery
 /// pongs included) are dropped, their BEACONs still tracked, as pvxs
-/// `onBeacon` checks no list. Shared so a name-server circuit judges a reply
-/// the way `procSearchReply` does before the engine sees it.
+/// `onBeacon` checks no list.
 pub(crate) type IgnoreGuids = Arc<parking_lot::RwLock<HashSet<[u8; 12]>>>;
+
+/// Which SEARCH_RESPONSEs count, as pvxs `procSearchReply` drops the rest
+/// whole before it reads a channel id (src/client.cpp:879-904). A name-server
+/// circuit judges a reply by it before the engine sees it.
+#[derive(Clone)]
+struct TakenReplies {
+    /// The protocols every SEARCH offers.
+    offered: &'static [&'static str],
+    ignore_guids: IgnoreGuids,
+}
+
+impl TakenReplies {
+    /// A found reply must name a protocol the SEARCH offered, to the letter:
+    /// the client dials what the reply names, and an empty or unknown name
+    /// is no transport it has. A discovery pong may name any.
+    fn takes(&self, resp: &SearchResponse) -> bool {
+        (!resp.found || self.offered.contains(&resp.protocol.as_str()))
+            && !self.ignore_guids.read().contains(&resp.guid)
+    }
+}
 
 /// What a [`SearchEngine`] handle shares with its task.
 struct Shared {
@@ -3223,13 +3238,14 @@ struct Shared {
     closed: tokio_util::sync::CancellationToken,
 }
 
-/// Client identity and TCP timeout for one name-server connection,
+/// What one name-server connection is made with,
 /// grouped so the long-lived connect/handshake task signatures stay readable.
 struct NsConnParams {
     user: epics_base_rs::types::PvString,
     host: epics_base_rs::types::PvString,
     tcp_timeout: Duration,
-    ignore_guids: IgnoreGuids,
+    tls: Option<Arc<TlsClientConfig>>,
+    taken: TakenReplies,
 }
 
 /// Long-running task for one EPICS_PVA_NAME_SERVERS entry.
@@ -3309,13 +3325,19 @@ async fn ns_task(
 /// The same defect on the server side is `tcp.rs`'s inactivity deadline,
 /// which is answered the other way — there a writer task already existed,
 /// so the deadline moved to it.
+///
+/// Flushed, as `ServerConn`'s writes are: TLS may keep ciphertext its write
+/// took the plaintext for until a flush sends it.
 async fn ns_write_all<W: AsyncWriteExt + Unpin>(
-    writer: &mut Progress<W>,
+    writer: &mut W,
     written: &AtomicU64,
     bytes: &[u8],
     stall_after: Option<Duration>,
 ) -> std::io::Result<()> {
-    let write = writer.write_all(bytes);
+    let write = async {
+        writer.write_all(bytes).await?;
+        writer.flush().await
+    };
     match within_progress(&LivenessClock::System, written, stall_after, write).await {
         Ok(res) => res,
         // A partial frame may be on the wire. That is survivable only
@@ -3352,29 +3374,33 @@ async fn ns_run_once(
         user,
         host,
         tcp_timeout,
-        ignore_guids,
+        tls,
+        taken,
     } = params;
     let tcp_timeout = *tcp_timeout;
-    // The same dial `ServerConn::connect` uses — one seam, two callers. A
-    // name-server connection is an ordinary PVA TCP circuit (pvxs only flips
-    // `nameserver = true` after `Connection::build()`), so it has no business
-    // choosing its own transport: on RTEMS it must be the blocking pump, and a
-    // second `TcpStream::connect` here would be a second place to remember
-    // that.
+    // The same dial every `ServerConn` starts with. A name-server connection
+    // is an ordinary PVA circuit (pvxs only flips `nameserver = true` after
+    // `Connection::build()`), so it has no business choosing its own
+    // transport: on RTEMS it must be the blocking pump, and a second
+    // `TcpStream::connect` here would be a second place to remember that.
     //
     // `tcp_timeout` bounds the dial, the handshake and the idle circuit, as
     // pvxs's one `tcpTimeout` does for every connection.
-    let (reader, writer) = super::server_conn::dial_pva(ns_addr, tcp_timeout)
+    let clock = LivenessClock::System;
+    let Dialed { read, write, .. } = dial_circuit(ns_addr, tls.as_deref(), tcp_timeout, &clock)
         .await
         .map_err(std::io::Error::other)?;
-    let stall_after = writer.writer_owns_stall().then_some(tcp_timeout);
-    let (mut writer, written) = Progress::new(writer);
-    let clock = LivenessClock::System;
     let ReadSide {
         mut reader,
         last_rx: arrived,
         ..
-    } = ReadSide::plain(reader, &clock);
+    } = read;
+    let WriteSide {
+        mut writer,
+        written,
+        owns_stall,
+    } = write;
+    let stall_after = owns_stall.then_some(tcp_timeout);
 
     // `None` message cap = pvxs-parity unbounded; the handshake read is
     // deadlined by `tcp_timeout`.
@@ -3443,17 +3469,18 @@ async fn ns_run_once(
     // The read deadline, on the same rule the data connection uses: nothing
     // inbound for a whole `tcpTimeout` means the peer is gone, and `ns_task`
     // re-dials. Without it, the echo would trade a 40 s churn for a circuit
-    // that can wedge forever against a black-holed peer. Re-armed only when it
-    // expires, for where the last byte has moved it since.
+    // that can wedge forever against a black-holed peer. Any inbound byte (a
+    // SEARCH_RESPONSE, the echo reply, a control frame) moves `arrived`, which
+    // is read only when the deadline expires.
     let tcp_nanos = crate::liveness_clock::nanos(tcp_timeout);
-    let mut last_rx = clock.now_nanos();
-    let mut deadline = std::pin::pin!(clock.sleep_until(last_rx.saturating_add(tcp_nanos)));
+    let due = || arrived.load(Ordering::SeqCst).saturating_add(tcp_nanos);
+    let mut deadline = std::pin::pin!(clock.sleep_until(due()));
 
     // ── Main loop: forward SEARCH frames out; route SEARCH_RESPONSE back ────
     loop {
         tokio::select! {
             () = deadline.as_mut() => {
-                let due = last_rx.saturating_add(tcp_nanos);
+                let due = due();
                 if clock.now_nanos() >= due {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
@@ -3494,10 +3521,6 @@ async fn ns_run_once(
                         "NS closed",
                     ));
                 }
-                // Any inbound byte — a SEARCH_RESPONSE, the echo reply, a
-                // control frame — proves the peer is alive, the same rule
-                // `ServerConn`'s reader applies to `last_rx_nanos`.
-                last_rx = clock.now_nanos();
                 // The same frame rules as every other circuit (pvxs
                 // `ConnBase::bevRead`): direction bit, 8-byte control frames,
                 // a SetEndian re-latching the send order, segment reassembly.
@@ -3515,11 +3538,11 @@ async fn ns_run_once(
                     };
                     if frame.header.command == Command::SearchResponse.code() {
                         // pvxs `Connection::handle_SEARCH_RESPONSE` (src/client.cpp:1007-1018):
-                        // an ignored server's reply is dropped whole (:879-887),
+                        // one that does not count is dropped whole (:879-904),
                         // and a cut channel-id list resets the circuit after the
                         // ids before the cut are used.
                         let fault = match decode_search_response(&frame) {
-                            Ok(resp) if ignore_guids.read().contains(&resp.guid) => None,
+                            Ok(resp) if !taken.takes(&resp) => None,
                             Ok(resp) => {
                                 let cut_short = resp.ids_cut_short();
                                 // Waited for, not tried: a full queue would
@@ -3586,7 +3609,7 @@ mod tests {
 
     /// Destinations of just `addr`, worked out over a host with no
     /// interfaces, so it is unicast.
-    #[cfg(all(exec_backend, unix))]
+    #[cfg(any(feature = "tls", all(exec_backend, unix)))]
     fn unicast_to(addr: SocketAddr) -> SearchDestinations {
         SearchDestinations::new(
             SearchAddrList {
@@ -3602,12 +3625,29 @@ mod tests {
         )
     }
 
+    fn no_name_servers() -> NameServerConfig {
+        NameServerConfig {
+            addrs: Vec::new(),
+            user: Default::default(),
+            host: Default::default(),
+            tcp_timeout: heartbeat_timeout(),
+        }
+    }
+
+    /// The replies a client without TLS takes from any server but `ignored`.
+    fn over_tcp(ignored: &[[u8; 12]]) -> TakenReplies {
+        TakenReplies {
+            offered: offered(&ClientTls::Off),
+            ignore_guids: Arc::new(parking_lot::RwLock::new(ignored.iter().copied().collect())),
+        }
+    }
+
     /// The engine state [`Replies`] updates, owned by a test.
     struct ReplyState {
         buf: Vec<u8>,
         pending: HashMap<u32, Pending>,
         beacons: Arc<BeaconTracker>,
-        ignore_guids: IgnoreGuids,
+        taken: TakenReplies,
         subscribers: Vec<mpsc::UnboundedSender<Discovered>>,
     }
 
@@ -3617,7 +3657,7 @@ mod tests {
                 buf: vec![0u8; 64 * 1024],
                 pending: HashMap::new(),
                 beacons: BeaconTracker::new(),
-                ignore_guids: IgnoreGuids::default(),
+                taken: over_tcp(&[]),
                 subscribers: Vec::new(),
             }
         }
@@ -3627,7 +3667,7 @@ mod tests {
                 buf: &mut self.buf,
                 pending: &mut self.pending,
                 beacons: &self.beacons,
-                ignore_guids: &self.ignore_guids,
+                taken: &self.taken,
                 subscribers: &mut self.subscribers,
                 poke: false,
             }
@@ -3641,6 +3681,86 @@ mod tests {
             netmask: Some(Ipv4Addr::new(255, 255, 255, 0)),
             dest: Some(bcast),
             flags: flags::IFF_UP | flags::IFF_BROADCAST,
+        }
+    }
+
+    /// A SEARCH names what the client can dial, TLS first, and a reply for
+    /// anything else finds nothing.
+    #[cfg(feature = "tls")]
+    #[epics_macros_rs::epics_test]
+    async fn a_client_takes_only_the_protocols_its_tls_state_offers() {
+        use crate::server_native::search::{build_search_response_proto, parse_search_request};
+        let config = Arc::new(crate::client_native::server_conn::tests::localhost_tls().1);
+        for (tls, protocols) in [
+            (ClientTls::Off, &["tcp"][..]),
+            (ClientTls::Offered(config.clone()), &["tls", "tcp"]),
+            (ClientTls::Required(config), &["tls"]),
+        ] {
+            let server = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("server");
+            server
+                .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+                .expect("read timeout");
+            let mut transport = SearchTransport::Udp(Box::new(UdpTransport {
+                search_socket: Rebinding::new(
+                    "test search socket",
+                    bind_ephemeral_udp().await.expect("search socket"),
+                    || async { None },
+                ),
+                search_socket_v6: None,
+                beacons: Beacons::none(),
+                destinations: unicast_to(server.local_addr().expect("server addr")),
+            }));
+            let mut state = ReplyState::new();
+            state.taken.offered = offered(&tls);
+            send_searches(
+                &mut transport,
+                &mut SearchFrame::new(&PvaCodec::new()),
+                &[(1, "OFFERED:PV".into())],
+                &[],
+                &mut state.replies(),
+                &mut HashSet::new(),
+            )
+            .await;
+            let mut buf = [0u8; 2048];
+            let n = server.recv(&mut buf).expect("a SEARCH datagram");
+            let request = parse_search_request(&buf[..n]).expect("a SEARCH");
+            let named: Vec<&[u8]> = protocols.iter().map(|p| p.as_bytes()).collect();
+            assert_eq!(request.protocols, named);
+
+            for protocol in ["tcp", "tls"] {
+                let (tx, mut rx) = oneshot::channel::<SearchHit>();
+                state.pending.insert(
+                    1,
+                    Pending {
+                        pv_name: "OFFERED:PV".into(),
+                        responder: Responder::Single(tx.into()),
+                        n_search: 1,
+                        bucket: None,
+                    },
+                );
+                let reply = build_search_response_proto(
+                    [0x42; 12],
+                    SEARCH_SEQ,
+                    5075,
+                    &[1],
+                    ByteOrder::Little,
+                    protocol,
+                );
+                handle_search_response(
+                    &reply,
+                    &mut state.pending,
+                    &state.beacons,
+                    &state.taken,
+                    &mut state.subscribers,
+                    &mut false,
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 5076)),
+                );
+                let found = rx.try_recv().ok().map(|hit| hit.proto);
+                assert_eq!(
+                    found.as_deref(),
+                    protocols.contains(&protocol).then_some(protocol)
+                );
+            }
         }
     }
 
@@ -3810,10 +3930,8 @@ mod tests {
         let engine = SearchEngine::spawn_inner(
             &reactor,
             transport,
-            Vec::new(),
-            Default::default(),
-            Default::default(),
-            heartbeat_timeout(),
+            no_name_servers(),
+            ClientTls::Off,
             IgnoreGuids::default(),
         )
         .await
@@ -4175,7 +4293,7 @@ mod tests {
                 &frame,
                 &mut pending,
                 &BeaconTracker::new(),
-                &std::collections::HashSet::new(),
+                &over_tcp(&[]),
                 &mut Vec::new(),
                 &mut false,
                 peer,
@@ -4219,7 +4337,7 @@ mod tests {
         let frame = found_false_response();
         let beacons = BeaconTracker::new();
         let mut pending: HashMap<u32, Pending> = HashMap::new();
-        let ignore_guids: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
+        let ignore_guids = over_tcp(&[]);
         let mut subscribers: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new(); // no discover() active
         let mut poke = false;
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 5076);
@@ -4257,7 +4375,7 @@ mod tests {
         let frame = found_false_response();
         let beacons = BeaconTracker::new();
         let mut pending: HashMap<u32, Pending> = HashMap::new();
-        let ignore_guids: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
+        let ignore_guids = over_tcp(&[]);
         let (tx, mut rx) = mpsc::unbounded_channel::<Discovered>();
         let mut subscribers: Vec<mpsc::UnboundedSender<Discovered>> = vec![tx]; // discover() active
         let mut poke = false;
@@ -4311,7 +4429,7 @@ mod tests {
         );
         let beacons = BeaconTracker::new();
         let mut pending: HashMap<u32, Pending> = HashMap::new();
-        let ignore_guids: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
+        let ignore_guids = over_tcp(&[]);
         let (tx, mut rx) = mpsc::unbounded_channel::<Discovered>();
         let mut subscribers: Vec<mpsc::UnboundedSender<Discovered>> = vec![tx]; // discover() active
         let mut poke = false;
@@ -4448,7 +4566,7 @@ mod tests {
         use tokio::sync::oneshot;
         const IG: [u8; 12] = [0x42u8; 12];
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 5076);
-        let ignore: std::collections::HashSet<[u8; 12]> = std::iter::once(IG).collect();
+        let ignore = over_tcp(&[IG]);
 
         // (1) found=true SEARCH_RESPONSE with an ignored GUID must NOT
         // resolve the pending channel.
@@ -4583,7 +4701,7 @@ mod tests {
             &frame,
             &mut pending,
             &BeaconTracker::new(),
-            &HashSet::new(),
+            &over_tcp(&[]),
             &mut Vec::new(),
             &mut false,
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 5076),
@@ -4636,7 +4754,7 @@ mod tests {
                 },
             );
             let beacons = BeaconTracker::new();
-            let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
+            let ignore = over_tcp(&[]);
             let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
             let mut poke = false;
             let consumed = handle_search_response(
@@ -4668,7 +4786,7 @@ mod tests {
             },
         );
         let beacons = BeaconTracker::new();
-        let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
+        let ignore = over_tcp(&[]);
         let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
         let mut poke = false;
         handle_search_response(
@@ -4721,7 +4839,7 @@ mod tests {
             beacons.guid_for(server).is_none(),
             "precondition: no beacon GUID for the server"
         );
-        let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
+        let ignore = over_tcp(&[]);
         let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
         let mut poke = false;
         let frame = crate::server_native::search::build_search_response_proto(
@@ -4787,7 +4905,7 @@ mod tests {
                 bucket: Some(0),
             },
         );
-        let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
+        let ignore = over_tcp(&[]);
         let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
         let mut poke = false;
         let frame = crate::server_native::search::build_search_response_proto(
@@ -4863,7 +4981,7 @@ mod tests {
                 },
             );
             let beacons = BeaconTracker::new();
-            let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
+            let ignore = over_tcp(&[]);
             let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
             let mut poke = false;
             // Second reply: same cid, different GUID B, from server B.
@@ -5118,7 +5236,7 @@ mod tests {
         for proto in ["", "tls", "TCP", "udp"] {
             let (mut pending, _rx) = make_pending();
             let beacons = BeaconTracker::new();
-            let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
+            let ignore = over_tcp(&[]);
             let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
             let mut poke = false;
             handle_search_response(
@@ -5139,7 +5257,7 @@ mod tests {
         // Exactly "tcp" resolves the pending channel.
         let (mut pending, mut rx) = make_pending();
         let beacons = BeaconTracker::new();
-        let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
+        let ignore = over_tcp(&[]);
         let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
         let mut poke = false;
         handle_search_response(
@@ -5522,7 +5640,7 @@ mod tests {
             &pong,
             &mut pending,
             &beacons,
-            &std::collections::HashSet::new(),
+            &over_tcp(&[]),
             &mut subs,
             &mut poke,
             peer,
@@ -6759,7 +6877,8 @@ mod tests {
                 user: Default::default(),
                 host: Default::default(),
                 tcp_timeout: Duration::from_secs(5),
-                ignore_guids: Default::default(),
+                tls: None,
+                taken: over_tcp(&[]),
             },
         ));
 
@@ -7207,7 +7326,8 @@ mod tests {
             user: "op".into(),
             host: "box".into(),
             tcp_timeout: Duration::from_secs(30),
-            ignore_guids: Default::default(),
+            tls: None,
+            taken: over_tcp(&[]),
         };
         let client = ns_run_once(
             ns_addr,
@@ -7284,7 +7404,8 @@ mod tests {
             user: "op".into(),
             host: "box".into(),
             tcp_timeout: Duration::from_secs(30),
-            ignore_guids: Arc::new(parking_lot::RwLock::new(ignored.iter().copied().collect())),
+            tls: None,
+            taken: over_tcp(ignored),
         };
         let client = ns_run_once(
             ns_addr,
@@ -7371,7 +7492,8 @@ mod tests {
             user: "op".into(),
             host: "box".into(),
             tcp_timeout: Duration::from_secs(30),
-            ignore_guids: Arc::default(),
+            tls: None,
+            taken: over_tcp(&[]),
         };
         let client = ns_run_once(
             ns_addr,
@@ -7970,7 +8092,7 @@ mod tests {
     /// pack the name into one datagram and forward it to ready connections.
     fn ns_forward_one(handles: &[NsHandle], codec: &PvaCodec, sid: u32, pv_name: &str) {
         let mut frame = SearchFrame::new(codec);
-        frame.begin(SEARCH_SEQ);
+        frame.begin(SEARCH_SEQ, &["tcp"]);
         frame.push(sid, pv_name, MAX_SEARCH_PAYLOAD);
         frame.finish();
         ns_forward(handles, &mut frame);
@@ -8558,12 +8680,8 @@ mod tests {
                 cmd_rx,
                 mpsc::unbounded_channel().1,
                 SearchTransport::NameServersOnly,
-                NameServerConfig {
-                    addrs: Vec::new(),
-                    user: Default::default(),
-                    host: Default::default(),
-                    tcp_timeout: heartbeat_timeout(),
-                },
+                no_name_servers(),
+                ClientTls::Off,
                 Shared {
                     beacons: BeaconTracker::new(),
                     ignore_guids: IgnoreGuids::default(),

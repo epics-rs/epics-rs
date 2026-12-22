@@ -3,21 +3,28 @@
 use std::sync::Arc;
 
 use epics_base_rs::error::{CaError, CaResult};
+use epics_base_rs::runtime::task::BlockingBridge;
 use epics_base_rs::server::access_security::{
-    self, AS_OFFLOAD, AccessSecurityConfig, AcfCell, as_check_client_ip,
+    self, AS_OFFLOAD, AccessSecurityConfig, as_check_client_ip,
 };
+use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::iocsh::IocShell;
+use epics_base_rs::server::iocsh::registry::CommandOutcome;
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
 
-/// Reloads of the policy in one cell, for `CaServer::reload_acf*`, POST
+/// Reloads of a database's policy, for `CaServer::reload_acf*`, POST
 /// /reload-acf and the HAG refresh alike.
 ///
 /// A policy that was replaced never comes back: loads run one at a time, a
 /// load without a path goes by the file of the policy in force, and a refresh
-/// is of the policy in force and reads no file.
+/// is of the policy in force and reads no file. For a policy not loaded from
+/// here, that file is the one `asInit` reads.
 #[derive(Clone)]
 pub(crate) struct AcfReload {
-    acf: AcfCell,
+    db: Arc<PvDatabase>,
+    /// What a shell on `db` blocks with.
+    bridge: BlockingBridge,
     /// Has every client recompute its access rights.
     clients: broadcast::Sender<()>,
     last: Arc<Mutex<Option<Load>>>,
@@ -32,9 +39,15 @@ pub(crate) struct Load {
 }
 
 impl AcfReload {
-    pub fn new(acf: AcfCell, clients: broadcast::Sender<()>, last: Option<Load>) -> Self {
+    pub fn new(
+        db: Arc<PvDatabase>,
+        bridge: BlockingBridge,
+        clients: broadcast::Sender<()>,
+        last: Option<Load>,
+    ) -> Self {
         Self {
-            acf,
+            db,
+            bridge,
             clients,
             last: Arc::new(Mutex::new(last)),
             turn: Arc::default(),
@@ -42,10 +55,10 @@ impl AcfReload {
     }
 
     /// The file of the policy in force, when it was loaded from here. The
-    /// cell is the database's, so `asInit` or another server may have replaced
-    /// that policy.
+    /// policy is the database's, so `asInit` or another server may have
+    /// replaced it.
     pub fn path(&self) -> Option<String> {
-        let in_force = self.acf.load_full();
+        let in_force = self.db.acf().load_full();
         let last = self.last.lock();
         last.as_ref()
             .filter(|last| in_force.is_none_or(|now| now.same_load(&last.policy)))
@@ -61,27 +74,20 @@ impl AcfReload {
         // multiplexes every client onto a few workers, so an inline read here
         // would stall clients on a slow NFS / FUSE mount.
         let (this, path) = (self.clone(), path.map(str::to_owned));
-        let path = AS_OFFLOAD
+        let source = AS_OFFLOAD
             .run(move || this.load(path))
             .map_err(CaError::Io)?
             .await?;
-        self.announce(&path).await;
+        self.announce(&source).await;
         Ok(())
     }
 
-    /// The first half of [`Self::reload`], up to the publish: which file it
-    /// loaded. Blocks.
+    /// The first half of [`Self::reload`], up to the publish: the file it
+    /// loaded, or `asInit`. Blocks.
     pub fn load(&self, path: Option<String>) -> CaResult<String> {
         let _turn = self.turn.lock();
-        let path = match path.or_else(|| self.path()) {
-            Some(path) => path,
-            None => {
-                return Err(CaError::InvalidValue(
-                    "no ACF source path registered for the policy in force; \
-                     use reload_acf_from() with an explicit path"
-                        .into(),
-                ));
-            }
+        let Some(path) = path.or_else(|| self.path()) else {
+            return self.as_init();
         };
         let content = std::fs::read(&path)
             .map_err(|e| CaError::Io(std::io::Error::new(e.kind(), format!("read {path}: {e}"))))?;
@@ -93,17 +99,45 @@ impl AcfReload {
             path: path.clone(),
             policy: policy.clone(),
         });
-        self.acf.store(Some(Arc::new(policy)));
+        self.db.acf().store(Some(Arc::new(policy)));
         Ok(path)
+    }
+
+    fn as_init(&self) -> CaResult<String> {
+        // Not without a policy to replace: a first `asInit` is the startup
+        // script's, and one that loads nothing turns the later ones away.
+        let Some(before) = self.db.acf().load_full() else {
+            return Err(CaError::InvalidValue(
+                "no ACF source path registered and no policy in force; \
+                 use reload_acf_from() with an explicit path"
+                    .into(),
+            ));
+        };
+        let shell = IocShell::new(self.db.clone(), self.bridge.clone());
+        let done = matches!(shell.execute_line("asInit"), Ok(CommandOutcome::Continue));
+        let now = self.db.acf().load_full();
+        if done && now.is_some_and(|now| !now.same_load(&before)) {
+            return Ok("asInit".into());
+        }
+        Err(CaError::InvalidValue(
+            "no ACF source path registered for the policy in force, and asInit \
+             loaded none (the IOC's stderr has the reason); use \
+             reload_acf_from() with an explicit path"
+                .into(),
+        ))
     }
 
     /// The second half: what a new policy grants is known once its inputs
     /// have their first readings.
-    pub async fn announce(&self, path: &str) {
-        self.acf.wait_served_async().await;
+    pub async fn announce(&self, source: &str) {
+        self.db.acf().wait_served_async().await;
         // No receiver is a server with no client.
         let clients = self.clients.send(()).unwrap_or(0);
-        tracing::info!(path, clients, "ACF reloaded; pushed access-rights refresh");
+        tracing::info!(
+            source,
+            clients,
+            "ACF reloaded; pushed access-rights refresh"
+        );
         metrics::counter!("ca_server_acf_reloads_total").increment(1);
     }
 
@@ -117,7 +151,7 @@ impl AcfReload {
         let this = self.clone();
         AS_OFFLOAD
             .run(move || {
-                let Some(policy) = this.acf.load_full() else {
+                let Some(policy) = this.db.acf().load_full() else {
                     return;
                 };
                 if let Some(refreshed) = policy.with_refreshed_hags() {

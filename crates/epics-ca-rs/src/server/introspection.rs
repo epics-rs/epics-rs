@@ -53,8 +53,7 @@ pub struct IntrospectionState {
     pub rate_limit_burst: u64,
     /// Drain flag, shared with the TCP listener. POST /drain flips it.
     pub drain: Arc<std::sync::atomic::AtomicBool>,
-    /// Hook for POST /reload-acf. None when the server has no ACF
-    /// source path registered.
+    /// Hook for POST /reload-acf. Its error is the body of a 500.
     pub reload_acf: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     /// Hook for POST /reload-tls. None when the server has no TLS
     /// source paths registered.

@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::net::cas_server_port;
+use epics_base_rs::runtime::task::BlockingBridge;
 use epics_base_rs::server::record::Record;
 use epics_base_rs::types::EpicsValue;
 
@@ -387,8 +388,10 @@ impl CaServerBuilder {
         // server that does not start leaves its policy alone.
         let (path, policy) = self.acf.unzip();
         let last = path.flatten().zip(policy.clone());
+        access_security::serve_acf(&db, policy);
         let acf_reload = AcfReload::new(
-            access_security::serve_acf(&db, policy),
+            db.clone(),
+            BlockingBridge::capture(),
             acf_reload_tx.clone(),
             last.map(|(path, policy)| Load { path, policy }),
         );
@@ -707,13 +710,14 @@ impl CaServer {
         self.port
     }
 
-    /// Re-read the ACF file the policy in force was loaded from, by
-    /// `acf_file(path)` or the last [`Self::reload_acf_from`], and swap in
+    /// Re-read the ACF file the policy in force was loaded from, and swap in
     /// the new configuration. Connected clients get their new access rights.
     ///
-    /// Errors when the policy in force came from no file of this server's:
-    /// from `acf(config)`, from `asInit`, or from another server of the same
-    /// database. Use [`Self::reload_acf_from`] with an explicit path there.
+    /// A policy this server loaded from no file, as `softioc-rs -a` and a
+    /// startup script have it, is reloaded by running `asInit`, which reads
+    /// the file `asSetFilename` named. Errors when there is no such file, or
+    /// no policy in force. Use [`Self::reload_acf_from`] with an explicit
+    /// path there.
     pub async fn reload_acf(&self) -> CaResult<()> {
         self.acf_reload.reload(None).await
     }
@@ -740,7 +744,8 @@ impl CaServer {
         })
     }
 
-    /// The file [`Self::reload_acf`] would read, if any.
+    /// The file of this server's own that [`Self::reload_acf`] would read;
+    /// `None` when it would run `asInit`.
     pub fn acf_source_path(&self) -> Option<String> {
         self.acf_reload.path()
     }
@@ -857,7 +862,7 @@ impl CaServer {
         F: FnOnce(&iocsh::IocShell) + Send + 'static,
     {
         let db = self.db.clone();
-        let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
+        let bridge = BlockingBridge::capture();
 
         let server = Arc::new(self);
 
@@ -1514,14 +1519,14 @@ mod reload_acf_hook_tests {
             r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#,
         )
         .unwrap();
-        let acf = epics_base_rs::server::access_security::serve_acf(&db, None);
+        let acf = access_security::serve_acf(&db, None);
         let (reload_tx, mut refreshed) = tokio::sync::broadcast::channel(4);
         let last = Load {
             path: path.to_string_lossy().into(),
             policy: access_security::parse_acf("").unwrap(),
         };
         let hook = CaServer::reload_acf_hook(
-            AcfReload::new(acf.clone(), reload_tx, Some(last)),
+            AcfReload::new(db.clone(), BlockingBridge::capture(), reload_tx, Some(last)),
             tokio::runtime::Handle::current(),
         );
         // Hold `rv`'s lock across the reload: the first reading is in place
@@ -1561,7 +1566,7 @@ mod reload_acf_hook_tests {
             r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#,
         )
         .unwrap();
-        let acf = epics_base_rs::server::access_security::serve_acf(&db, None);
+        let acf = access_security::serve_acf(&db, None);
         let (reload_tx, _refreshed) = tokio::sync::broadcast::channel(4);
         let (locked, held) = std::sync::mpsc::channel();
         let rec = db.get_record("rv").unwrap();
@@ -1571,7 +1576,7 @@ mod reload_acf_hook_tests {
             std::thread::sleep(std::time::Duration::from_millis(200));
         });
         held.recv().unwrap();
-        let owner = AcfReload::new(acf.clone(), reload_tx, None);
+        let owner = AcfReload::new(db.clone(), BlockingBridge::capture(), reload_tx, None);
         let reload = epics_base_rs::runtime::task::spawn_background(
             epics_base_rs::runtime::task::CallbackPriority::Medium,
             async move { owner.reload(path.to_str()).await },
@@ -1638,6 +1643,8 @@ mod acf_reload_needs_no_runtime {
     //! inside any runtime. `tokio::task::spawn_blocking`, which the read once
     //! went through, panics there.
 
+    use super::*;
+
     #[test]
     fn a_reload_completes_on_a_thread_with_no_runtime() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1645,15 +1652,20 @@ mod acf_reload_needs_no_runtime {
         std::fs::write(&path, "ASG(DEFAULT) { RULE(1, WRITE) }").expect("write acf");
         let path = path.to_string_lossy().to_string();
 
-        let cell = epics_base_rs::server::access_security::new_acf_cell(None);
+        let db = Arc::new(PvDatabase::new());
         let (tx, _rx) = tokio::sync::broadcast::channel(4);
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let bridge = {
+            let _entered = runtime.enter();
+            BlockingBridge::capture()
+        };
 
         let loaded = std::thread::spawn(move || {
-            let owner = super::AcfReload::new(cell.clone(), tx, None);
+            let owner = super::AcfReload::new(db.clone(), bridge, tx, None);
             epics_base_rs::runtime::task::block_on_sync(owner.reload(Some(&path)))
                 .expect("a plain std::thread may block on async work")
                 .expect("the ACF parses");
-            cell.load_full().is_some()
+            db.acf().load_full().is_some()
         })
         .join()
         .expect("the reload thread joins");

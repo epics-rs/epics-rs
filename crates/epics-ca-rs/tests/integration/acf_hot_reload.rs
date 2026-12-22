@@ -154,23 +154,27 @@ impl Reloading {
         policy.check_access("DEFAULT", "127.0.0.1", "user")
     }
 
-    /// The status line of POST /reload-acf, once the endpoint listens.
     async fn post_reload(&self) -> String {
-        let deadline = std::time::Instant::now() + fact_budget::FACT_BUDGET;
-        let mut http = loop {
-            match tokio::net::TcpStream::connect(("127.0.0.1", self.admin)).await {
-                Ok(http) => break http,
-                Err(e) => assert!(std::time::Instant::now() < deadline, "{e}"),
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        };
-        http.write_all(b"POST /reload-acf HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
-            .await
-            .unwrap();
-        let mut reply = String::new();
-        http.read_to_string(&mut reply).await.unwrap();
-        reply.lines().next().unwrap().to_owned()
+        post_reload(self.admin).await
     }
+}
+
+/// The status line of POST /reload-acf, once the endpoint listens.
+async fn post_reload(admin: u16) -> String {
+    let deadline = std::time::Instant::now() + fact_budget::FACT_BUDGET;
+    let mut http = loop {
+        match tokio::net::TcpStream::connect(("127.0.0.1", admin)).await {
+            Ok(http) => break http,
+            Err(e) => assert!(std::time::Instant::now() < deadline, "{e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    http.write_all(b"POST /reload-acf HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+        .await
+        .unwrap();
+    let mut reply = String::new();
+    http.read_to_string(&mut reply).await.unwrap();
+    reply.lines().next().unwrap().to_owned()
 }
 
 fn admin_port() -> Option<u16> {
@@ -253,4 +257,64 @@ async fn a_policy_given_after_a_file_has_no_file() {
         .await
         .unwrap();
     assert_eq!(server.acf_source_path(), None);
+}
+
+/// The file of a policy the startup script loaded is the one `asSetFilename`
+/// named, and `asInit` is what reads it.
+#[epics_macros_rs::epics_test]
+async fn a_posted_reload_reads_the_file_of_the_startup_script() {
+    let Some([port, admin]) = named_port::rerun_holding_ports(
+        [named_port::HeldPort::tcp_and_udp, named_port::HeldPort::tcp],
+        |[port, _]| own_process::ca_search([port]),
+    ) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (acf, db) = (dir.path().join("ioc.acf"), dir.path().join("ioc.db"));
+    std::fs::write(&acf, "ASG(DEFAULT) { RULE(1, READ) }").unwrap();
+    std::fs::write(&db, "record(ai, \"ACF:AI\") {}\n").unwrap();
+    let (console, writer) = std::io::pipe().unwrap();
+    let mut command = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"));
+    command
+        .arg("-a")
+        .arg(&acf)
+        .arg("-d")
+        .arg(&db)
+        .env("EPICS_CA_SERVER_PORT", port.to_string())
+        .env("EPICS_CAS_INTROSPECTION_ADDR", format!("127.0.0.1:{admin}"))
+        // Held open: at EOF the shell ends and the IOC exits.
+        .stdin(std::process::Stdio::piped())
+        .stdout(writer.try_clone().unwrap())
+        .stderr(writer);
+    let _ioc = Killed(command.spawn().expect("spawn softioc-rs"));
+    drop(command);
+    let mut console = std::io::BufRead::lines(std::io::BufReader::new(console));
+    let up = console
+        .by_ref()
+        .map_while(Result::ok)
+        .any(|line| line.contains("iocRun: All initialization complete"));
+    assert!(up, "softioc-rs ended before iocRun");
+    let mut client = raw_ca::connect_and_handshake(([127, 0, 0, 1], port).into());
+    raw_ca::create_channel(&mut client, 1, "ACF:AI");
+
+    std::fs::write(&acf, "ASG(DEFAULT) { RULE(1, WRIT").unwrap();
+    let status = post_reload(admin).await;
+    assert!(status.contains("500"), "{status}");
+    std::fs::write(&acf, "ASG(DEFAULT) { RULE(1, WRITE) }").unwrap();
+    let status = post_reload(admin).await;
+    assert!(status.contains("200"), "{status}");
+    let rights = client.expect(
+        epics_ca_rs::protocol::CA_PROTO_ACCESS_RIGHTS,
+        "the rights of the reloaded policy",
+    );
+    assert_eq!(rights[12..16], 3u32.to_be_bytes(), "read and write");
+}
+
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }

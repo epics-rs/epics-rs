@@ -327,7 +327,10 @@ fn ack_at_from_request(ack_any: Option<&crate::pvdata::ScalarValue>, queue_size:
 /// [`Self::done`] ends an op on the server's last reply or refusal through
 /// [`ServerConn::finish_op`]. Drop ends it any other way — a dropped
 /// future, a timeout, a lost circuit — through [`ServerConn::cancel_op`],
-/// and an op still `Creating` gets no DESTROY (`clientget.cpp:198-209`).
+/// whether or not the INIT was answered. pvxs's client sends none before
+/// the answer (`clientget.cpp:198-209`), which leaves the op on the server
+/// until its channel closes; its server takes one at any stage
+/// (`serverconn.cpp:297-321`).
 /// [`Self::replied`] ends a GET_FIELD, whose reply leaves the server
 /// nothing to destroy. [`Self::keep`] hands the ioid to the warm-GET cache
 /// instead, and [`Self::hold`] to a two-phase PUT's caller.
@@ -342,10 +345,10 @@ struct IoidGuard {
 
 #[derive(Clone, Copy)]
 enum OpStage {
-    /// INIT sent, unanswered: the server holds nothing the client can name.
-    Creating,
-    /// The server holds the op: it answered the INIT, or got a request
-    /// that has none.
+    /// Nothing sent: the server has not heard of the ioid.
+    Unsent,
+    /// The op's first request sent: the server holds the op, or will once
+    /// it reads that far.
     Live,
     /// Ended, or handed to the warm-GET cache.
     Ended,
@@ -356,17 +359,11 @@ impl IoidGuard {
         Self {
             server,
             ioid,
-            stage: OpStage::Creating,
+            stage: OpStage::Unsent,
         }
     }
 
-    /// The INIT reply decoded: refused or not, the server holds the op.
-    fn answered(&mut self) {
-        self.stage = OpStage::Live;
-    }
-
-    /// A GET_FIELD, which has no INIT, sent: the server holds it until its
-    /// one reply (`clientintrospect.cpp:95-99`).
+    /// The op's first request sent: its INIT, or a GET_FIELD.
     fn sent(&mut self) {
         self.stage = OpStage::Live;
     }
@@ -375,7 +372,7 @@ impl IoidGuard {
     fn done(&mut self) {
         match std::mem::replace(&mut self.stage, OpStage::Ended) {
             OpStage::Live => self.server.finish_op(self.ioid),
-            OpStage::Creating | OpStage::Ended => self.server.unregister_ioid(self.ioid),
+            OpStage::Unsent | OpStage::Ended => self.server.unregister_ioid(self.ioid),
         }
     }
 
@@ -420,7 +417,7 @@ impl Drop for IoidGuard {
     fn drop(&mut self) {
         match std::mem::replace(&mut self.stage, OpStage::Ended) {
             OpStage::Ended => {}
-            OpStage::Creating => self.server.unregister_ioid(self.ioid),
+            OpStage::Unsent => self.server.unregister_ioid(self.ioid),
             OpStage::Live => self.server.cancel_op(self.ioid),
         }
     }
@@ -1336,9 +1333,9 @@ async fn one_shot_on<O: OneShotOp>(
     // (serverget.cpp:429-434). The INIT reply is the proof the op left
     // `Creating`.
     server.send_for_channel_sync(sid, O::init_frame(&codec, sid, ioid, order, pv_req))?;
+    ioid_guard.sent();
     let init_frame = await_oneshot_frame(init_rx).await?;
     let init = op_init_reply(&server, sid, &init_frame, O::NAME)?;
-    ioid_guard.answered();
     let intro = ioid_guard.done_on_err(init.and_then(O::intro))?;
 
     // A transport failure (send / timeout / malformed reply) fails the op:
@@ -2013,9 +2010,9 @@ async fn op_put_begin_attempt(
 
     let init_req = codec.build_put_init(sid, ioid, &pv_req);
     server.send_for_channel(sid, init_req).await?;
+    ioid_guard.sent();
     let init_frame = await_reply(&mut stream).await?;
     let init = op_init_reply(&server, sid, &init_frame, "PUT")?;
-    ioid_guard.answered();
     let intro = Arc::new(ioid_guard.done_on_err(init.and_then(|d| reply_type(d, "PUT")))?);
 
     let present = if fetch_present {
@@ -2729,7 +2726,9 @@ impl SubscriptionState {
 /// Where one monitor cycle's op stands: pvxs `SubscriptionImpl::state`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MonStage {
-    /// INIT sent, unanswered: the server holds nothing the client can name.
+    /// INIT not sent: the server has not heard of the ioid.
+    Unsent,
+    /// INIT sent, unanswered.
     Creating,
     /// The server holds the op, stopped (pvxs `Idle`).
     Idle,
@@ -2740,9 +2739,9 @@ enum MonStage {
 
 /// One monitor cycle's op on its server, and the one owner of its end: the
 /// drain loop's every exit, a handle's teardown from any thread, and a
-/// dropped future all end it here. The stage the op had decides whether
-/// DESTROY_REQUEST goes out, as pvxs `_cancel` decides on `state`
-/// (`clientmon.cpp:305-318`), whichever of them comes first.
+/// dropped future all end it here, whichever of them comes first. An op
+/// whose INIT went out is destroyed at every stage, where pvxs `_cancel`
+/// leaves a `Creating` one to the server (`clientmon.cpp:305-318`).
 struct MonitorOp {
     server: Arc<ServerConn>,
     sid: u32,
@@ -2756,7 +2755,7 @@ impl MonitorOp {
             server,
             sid,
             ioid,
-            stage: parking_lot::Mutex::new(MonStage::Creating),
+            stage: parking_lot::Mutex::new(MonStage::Unsent),
         }
     }
 
@@ -2766,7 +2765,15 @@ impl MonitorOp {
         }
     }
 
-    /// The INIT reply decoded: refused or not, the server holds the op.
+    /// Send the cycle's INIT, `frame`.
+    fn init(&self, frame: Vec<u8>) -> PvaResult<()> {
+        let mut stage = self.stage.lock();
+        self.server.send_for_channel_sync(self.sid, frame)?;
+        *stage = MonStage::Creating;
+        Ok(())
+    }
+
+    /// The INIT reply decoded, refused or not.
     fn answered(&self) {
         let mut stage = self.stage.lock();
         if *stage == MonStage::Creating {
@@ -2819,16 +2826,18 @@ impl MonitorOp {
         }
     }
 
-    /// End the op from the client, with a DESTROY_REQUEST when the server
-    /// holds it (`clientmon.cpp:317-318`), a refused INIT's included
-    /// (`:743-753`). [`ServerConn::cancel_op`] sends none once the server's
-    /// DESTROY_CHANNEL took the op (`:420-421`).
+    /// End the op from the client, with a DESTROY_REQUEST once its INIT went
+    /// out, answered or not (see [`IoidGuard`]), a refused one's included
+    /// (`clientmon.cpp:743-753`). [`ServerConn::cancel_op`] sends none once
+    /// the server's DESTROY_CHANNEL took the op (`:420-421`).
     fn cancel(&self) {
         let was = std::mem::replace(&mut *self.stage.lock(), MonStage::Ended);
         match was {
             MonStage::Ended => {}
-            MonStage::Creating => self.server.unregister_ioid(self.ioid),
-            MonStage::Idle | MonStage::Running => self.server.cancel_op(self.ioid),
+            MonStage::Unsent => self.server.unregister_ioid(self.ioid),
+            MonStage::Creating | MonStage::Idle | MonStage::Running => {
+                self.server.cancel_op(self.ioid)
+            }
         }
     }
 }
@@ -4100,14 +4109,7 @@ where
     // `if(pipeline)`).
     let init_req =
         codec.build_monitor_init(sid, ioid, &pv_req, flow.pipeline.then_some(flow.queue_size));
-    server
-        .send_for_channel(sid, init_req)
-        .await
-        .map_err(|_| td.lost())?;
-    // Cancel-aware INIT receive (see `recv_monitor_init`). A teardown here
-    // finds the op `Creating`, so it only unregisters the local IOID and
-    // ends ChannelClosed — no DESTROY, matching pvxs `_cancel()` in the
-    // Creating phase (clientmon.cpp:810-824).
+    op.init(init_req).map_err(|_| td.lost())?;
     let init_frame = match recv_monitor_init(&state, &stream).await {
         MonitorInit::Reply(f) => f,
         MonitorInit::Cancelled => return Err(td.cancelled()),
@@ -5019,7 +5021,7 @@ enum MonitorInit {
     /// The server's MONITOR INIT reply arrived.
     Reply(super::decode::Frame),
     /// A stop()/teardown fired (or `stop` was already set) before the
-    /// reply: the caller must unregister the IOID and end ChannelClosed.
+    /// reply: the caller must cancel the op and end ChannelClosed.
     Cancelled,
     /// The frame stream closed before any reply: connection lost.
     Lost,
@@ -5031,11 +5033,8 @@ enum MonitorInit {
 /// the op is published. A stop()/teardown issued in that window must
 /// complete the caller's cancel promptly instead of parking forever on a
 /// silent or withholding server — the same hazard the data loops guard.
-/// pvxs `_cancel()` completes synchronously even in the Creating phase and
-/// sends no DESTROY for a not-yet-acknowledged op (clientmon.cpp:810-824),
-/// so the caller's [`MonitorInit::Cancelled`] handling unregisters only the
-/// local IOID. With no handle (`state` is `None`) the op cannot be
-/// cancelled, so it simply awaits the reply. Shared by `run_monitor_loop`
+/// With no handle (`state` is `None`) the op cannot be cancelled, so it
+/// simply awaits the reply. Shared by `run_monitor_loop`
 /// and `run_raw_monitor_loop` so both honour the same rule.
 async fn recv_monitor_init(
     state: &Option<Arc<SubscriptionState>>,

@@ -5,8 +5,9 @@
 //! ended (`clientmon.cpp:743-753`).
 //!
 //! pvxs `_cancel` destroys a subscription only from Idle or Running
-//! (`clientmon.cpp:317-318`). A server's DESTROY_CHANNEL has already moved
-//! the channel's ops to Connecting through `disconnected()`
+//! (`clientmon.cpp:317-318`), this client one whose INIT is unanswered too
+//! (`an_unanswered_op_is_destroyed`). A server's DESTROY_CHANNEL has already
+//! moved the channel's ops to Connecting through `disconnected()`
 //! (`clientconn.cpp:443`, `client.cpp:198-203`, `clientmon.cpp:420-421`), so a
 //! stop after it sends nothing.
 //!

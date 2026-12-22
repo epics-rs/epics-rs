@@ -5426,7 +5426,7 @@ impl PvDatabase {
                 return rx;
             }
             let notify = NotifyWaitSet::for_entry_record(&at.name, tx);
-            tg.common.putf = true;
+            super::field_io::NotifyArrival::Fresh.raise_putf(&mut tg.common);
             tg.join_put_notify(Some(&notify));
             notify
         };
@@ -11196,7 +11196,7 @@ impl PvDatabase {
         if super::field_io::db_process_claim(
             rec,
             gate.set(),
-            Some(super::field_io::PutSplit::DbPutField),
+            super::field_io::ProcessDriver::Put(super::field_io::PutSplit::DbPutField),
         ) {
             let _ = self.process_record_with_links_recursive_at(name, rec, visited);
         }

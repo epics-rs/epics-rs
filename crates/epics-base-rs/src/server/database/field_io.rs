@@ -1524,8 +1524,8 @@ impl NotifyInstall {
 /// The two differ only in what defers them, and that difference is why the
 /// entry test cannot live inside the install owner: a fresh arrival must not
 /// jump a queue, a replay IS the queue head.
-#[derive(Clone, Copy)]
-enum NotifyArrival {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotifyArrival {
     /// `dbProcessNotify` -> `processNotifyCommon(ppn, precord, 1)`: reaching
     /// the record for the first time.
     Fresh,
@@ -1551,6 +1551,15 @@ impl NotifyArrival {
             NotifyArrival::Replay => record.notify.is_some(),
         }
     }
+
+    /// C `if (first) precord->putf = TRUE;` (dbNotify.c:252-254): a replay
+    /// processes without PUTF, so a busy target of its chain is not asked to
+    /// process again (`processTarget`, dbDbLink.c:479-488).
+    pub(crate) fn raise_putf(self, common: &mut crate::server::record::CommonFields) {
+        if self == NotifyArrival::Fresh {
+            common.putf = true;
+        }
+    }
 }
 
 impl NotifyRequest {
@@ -1558,11 +1567,11 @@ impl NotifyRequest {
         !matches!(self, NotifyRequest::None(_))
     }
 
-    /// The put's PACT split, `None` for a put-notify ([`db_process_claim`]).
-    fn split(&self) -> Option<PutSplit> {
+    fn driver(&self) -> ProcessDriver {
         match self {
-            NotifyRequest::None(split) => Some(*split),
-            NotifyRequest::New | NotifyRequest::Deferred(_) => None,
+            NotifyRequest::None(split) => ProcessDriver::Put(*split),
+            NotifyRequest::New => ProcessDriver::Notify(NotifyArrival::Fresh),
+            NotifyRequest::Deferred(_) => ProcessDriver::Notify(NotifyArrival::Replay),
         }
     }
 
@@ -4375,7 +4384,7 @@ impl PvDatabase {
         let Some(held) = self.gate_record(record_name.as_ref(), "", None) else {
             return Ok(());
         };
-        self.put_driven_process_split(&held.name, &held.rec, Some(split))
+        self.put_driven_process_by(&held.name, &held.rec, ProcessDriver::Put(split))
     }
 
     /// [`Self::put_driven_process`] for a caller that already owns the
@@ -4388,19 +4397,19 @@ impl PvDatabase {
         let Some((name, rec)) = self.lookup_record(record_name) else {
             return Ok(());
         };
-        self.put_driven_process_split(&name, &rec, Some(split))
+        self.put_driven_process_by(&name, &rec, ProcessDriver::Put(split))
     }
 
-    /// The body of both, with a put-notify's `None` split.
-    fn put_driven_process_split(
+    /// The body of both, and of a put-notify's process.
+    fn put_driven_process_by(
         &self,
         record_name: &[u8],
         rec: &RecordCell,
-        split: Option<PutSplit>,
+        driver: ProcessDriver,
     ) -> CaResult<()> {
         crate::runtime::task::run_blocking(|| {
             let gate = super::FrameGate::of_held(rec.lock_record());
-            if !db_process_claim(rec, gate.set(), split) {
+            if !db_process_claim(rec, gate.set(), driver) {
                 return Ok(());
             }
             let mut visited = crate::server::database::ProcStack::new();
@@ -4555,10 +4564,7 @@ impl PvDatabase {
                 Some(notify) => notify,
                 None => return Ok(NotifyInstall::Queued),
             };
-            // C `if (first) precord->putf = TRUE;` (dbNotify.c:252-255).
-            if matches!(arrival, NotifyArrival::Fresh) {
-                guard.common.putf = true;
-            }
+            arrival.raise_putf(&mut guard.common);
             notify
         };
         let mut visited = crate::server::database::ProcStack::new();
@@ -4660,13 +4666,14 @@ impl PvDatabase {
         &self,
         record_name: &[u8],
         rec: &RecordCell,
+        driver: ProcessDriver,
         claim: Option<(
             NotifyClaim<'_>,
             Option<crate::runtime::sync::oneshot::Receiver<()>>,
         )>,
     ) -> crate::server::record::ProcessCompletion {
         let parked = claim.map(|(c, rx)| (c.commit_refused(), rx));
-        let _ = self.put_driven_process_split(record_name, rec, None);
+        let _ = self.put_driven_process_by(record_name, rec, driver);
         parked.map_or(
             crate::server::record::ProcessCompletion::Sync,
             parked_completion,
@@ -4703,7 +4710,7 @@ impl PvDatabase {
         tail: &mut PutTail,
     ) -> Result<crate::server::record::ProcessCompletion, PutRefused> {
         let want_notify = notify_request.wants_notify();
-        let split = notify_request.split();
+        let driver = notify_request.driver();
 
         // The canonical name and its cell, resolved once by the caller's
         // gate — alias-aware (epics-base PR #336) so a CA client that
@@ -4944,7 +4951,7 @@ impl PvDatabase {
                 // non-zero `dbPut` status (`dbAccess.c:1263-1264`), so it must NOT
                 // process. Either way the client is answered `ECA_PUTFAIL`.
                 let completion = if want_notify {
-                    self.process_refused_notify(record_name, rec, claim.take())
+                    self.process_refused_notify(record_name, rec, driver, claim.take())
                 } else {
                     crate::server::record::ProcessCompletion::Unprocessed
                 };
@@ -4970,7 +4977,7 @@ impl PvDatabase {
             // when `acquire_gate`, and the caller (an atomic group PUT) holds it
             // when not. The gate is not reentrant, so acquiring it again
             // here deadlocks every PROC put.
-            let processed = self.put_driven_process_split(record_name, rec, split);
+            let processed = self.put_driven_process_by(record_name, rec, driver);
             return put_answer(parked, processed);
         }
 
@@ -5005,7 +5012,7 @@ impl PvDatabase {
         report_add_record_refusal(common_link, record_name);
         if let Err(e) = put {
             let completion = if want_notify && refused_processes {
-                self.process_refused_notify(record_name, rec, claim.take())
+                self.process_refused_notify(record_name, rec, driver, claim.take())
             } else {
                 crate::server::record::ProcessCompletion::Unprocessed
             };
@@ -5096,7 +5103,7 @@ impl PvDatabase {
         // Process the record after field put — through the single owner of C's
         // `dbPutField:1268-1277` decision, so an async-active record takes the
         // RPRO deferral instead of a doomed re-entrant `dbProcess`.
-        let processed = self.put_driven_process_split(record_name, rec, split);
+        let processed = self.put_driven_process_by(record_name, rec, driver);
 
         put_answer(parked, processed)
     }
@@ -7366,22 +7373,30 @@ impl PutSplit {
     }
 }
 
+/// What a put-driven process is run for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProcessDriver {
+    Put(PutSplit),
+    Notify(NotifyArrival),
+}
+
 /// C `db_process`'s PACT split (`db_access.c:1046-1057`), shared by every
 /// put-driven process and every CA CP/CPP update (`dbCa.c:1255`): an active
-/// record takes RPRO and is not processed; an idle one takes PUTF. Returns
-/// whether the caller goes on to process it. `held` is the record's lock
-/// set, which C holds from the claim to the end of the process.
+/// record takes RPRO and is not processed; an idle one takes PUTF, but for a
+/// restarted put-notify ([`NotifyArrival::raise_putf`]). Returns whether the
+/// caller goes on to process it. `held` is the record's lock set, which C
+/// holds from the claim to the end of the process.
 ///
-/// `split` is `None` for a put-notify: `processNotifyCommon` waits out PACT
-/// before it processes (`dbNotify.c:225-232`), so it has no RPRO line.
+/// A put-notify has no RPRO line: `processNotifyCommon` waits out PACT before
+/// it processes (`dbNotify.c:225-232`).
 pub(crate) fn db_process_claim(
     rec: &crate::server::record::RecordCell,
     held: &super::SetGuard,
-    split: Option<PutSplit>,
+    driver: ProcessDriver,
 ) -> bool {
     let mut instance = rec.write_in(held);
     if instance.is_processing() {
-        if let Some(split) = split
+        if let ProcessDriver::Put(split) = driver
             && db_access_debug_putf() != 0
             && instance.common.tpro != 0
         {
@@ -7390,7 +7405,10 @@ pub(crate) fn db_process_claim(
         instance.common.rpro = 1;
         return false;
     }
-    instance.common.putf = true;
+    match driver {
+        ProcessDriver::Put(_) => instance.common.putf = true,
+        ProcessDriver::Notify(arrival) => arrival.raise_putf(&mut instance.common),
+    }
     true
 }
 

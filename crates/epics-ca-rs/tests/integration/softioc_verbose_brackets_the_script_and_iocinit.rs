@@ -105,3 +105,29 @@ fn a_database_without_a_script_announces_ioc_init_and_no_bracket() {
     assert!(!out.contains("# End"), "there was no script: {out:?}");
     assert!(!out.contains("# Begin"), "there was no script: {out:?}");
 }
+
+/// The `-v` lines, and C's `Skipping` line for an address that is no
+/// interface, on a stdout nobody reads any more: the IOC comes up without
+/// them.
+#[test]
+fn a_verbose_ioc_comes_up_with_its_stdout_closed() {
+    let f = fixture();
+    let repeater = named_port::HeldPort::udp();
+    let (reader, stdout) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let out = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
+        .args(["-v", "--port", "0", "-d", &f.db, &f.script])
+        .env("EPICS_CAS_INTF_ADDR_LIST", "192.0.2.1 127.0.0.1")
+        .env("EPICS_CA_REPEATER_PORT", repeater.port.to_string())
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run softioc-rs");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && err.contains("iocRun: All initialization complete"),
+        "{}: {err}",
+        out.status
+    );
+}

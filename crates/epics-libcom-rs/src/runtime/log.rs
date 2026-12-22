@@ -183,36 +183,49 @@ pub fn stderr_is_terminal() -> bool {
 /// stderr as a [`std::io::Write`]: a `write!` / `writeln!` is staged whole
 /// ([`write_whole`]) and each `write` goes out in one `write_all`, so no call
 /// reaches the stream in pieces another writer's line can land between.
+///
+/// Never an error: what cannot be written, once the terminal or the pipe is
+/// gone, is dropped, as C drops `fprintf(stderr, ...)`'s result.
 pub struct StagedStderr;
 
 impl std::io::Write for StagedStderr {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        raw_stderr().write_all(buf)?;
+        let _ = raw_stderr().write_all(buf);
         Ok(buf.len())
     }
 
     fn write_fmt(&mut self, line: std::fmt::Arguments<'_>) -> std::io::Result<()> {
-        write_whole(&mut raw_stderr(), line)
+        self.write_all(StagedLine::of(line).bytes())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        raw_stderr().flush()
+        let _ = raw_stderr().flush();
+        Ok(())
     }
 }
 
 /// [`stderr_print!`](crate::stderr_print!)'s body: the line staged whole, then handed to `eprint!`
 /// as one `&str`, which `std` writes with one `write_all`. Through `eprint!`
-/// rather than to `stderr()` so a test harness still captures it and a failed
-/// write still panics, as before.
+/// rather than to [`StagedStderr`] so a test harness still captures it. A line
+/// that cannot be written is dropped, as [`StagedStderr`] drops it.
 #[doc(hidden)]
 pub fn stderr_whole(line: std::fmt::Arguments<'_>) {
+    /// `eprint!` panics on a failed write, which it learns of only from its
+    /// argument's `fmt`.
+    struct Dropped<'a>(&'a str);
+    impl std::fmt::Display for Dropped<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let _ = f.write_str(self.0);
+            Ok(())
+        }
+    }
     let staged = StagedLine::of(line);
     #[expect(
         clippy::disallowed_macros,
         reason = "the one `eprint!` the workspace keeps: its argument is a single staged `&str`"
     )]
     {
-        std::eprint!("{}", String::from_utf8_lossy(staged.bytes()));
+        std::eprint!("{}", Dropped(&String::from_utf8_lossy(staged.bytes())));
     }
 }
 

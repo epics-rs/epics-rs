@@ -2067,7 +2067,7 @@ pub(crate) fn bind_tcp_set_with<L>(
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => {
                     // `ipAddrToDottedIP` prints `a.b.c.d:port` (`osiSock.c:168-170`).
-                    println!("{}", skipping_line(*ip, want));
+                    epics_libcom_rs::epics_println!("{}", skipping_line(*ip, want));
                     intf_addrs.remove(i);
                     // C leaves `ok = 0`, so the next pass starts on port 0
                     // (`caservertask.c:266`).

@@ -494,9 +494,9 @@ fn db_load_records_call(file: &str, macros: &str, on_error: String) -> PlannedCo
 /// a whole rather than half of it.
 fn verbose_out(escape: &str, message: &str) {
     if use_ansi_color() {
-        println!("{escape}{message}{ANSI_ESC_RESET}");
+        epics_libcom_rs::epics_println!("{escape}{message}{ANSI_ESC_RESET}");
     } else {
-        println!("{message}");
+        epics_libcom_rs::epics_println!("{message}");
     }
 }
 

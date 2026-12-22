@@ -9,11 +9,15 @@
 //! endpoints can be requested at once.
 
 use std::cell::Cell;
+use std::ffi::OsStr;
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use epics_base_rs::runtime::env::nss_entry;
 use epics_base_rs::runtime::scanf::{self, ScanTarget};
+use epics_base_rs::runtime::stdlib::strtoul;
 
 /// One listening endpoint, fully resolved. The localhost-vs-any-interface
 /// decision is already baked into the [`SocketAddr`], exactly as C bakes
@@ -25,6 +29,18 @@ pub enum Endpoint {
     Tcp(SocketAddr),
     /// UNIX-domain listener.
     Unix(UnixEndpoint),
+}
+
+impl fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tcp(addr) => write!(f, "TCP {addr}"),
+            Self::Unix(u) => {
+                let at = if u.abstract_socket { "@" } else { "" };
+                write!(f, "UNIX {at}{}", u.name.display())
+            }
+        }
+    }
 }
 
 /// A UNIX-domain control/log socket (`acceptItemUNIX`,
@@ -74,7 +90,9 @@ impl UnixEndpoint {
 /// the control port, `--restrict` sets it for the log port); when `false`
 /// it binds the requested interface, or `0.0.0.0` for a bare port. The
 /// flag is irrelevant for UNIX sockets.
-pub fn parse_endpoint(spec: &str, local: bool) -> Result<Endpoint, String> {
+pub fn parse_endpoint(spec: impl AsRef<OsStr>, local: bool) -> Result<Endpoint, String> {
+    let given = spec.as_ref();
+    let spec = &*given.to_string_lossy();
     let (port, junk) = (Cell::new(0u32), Cell::new(0u8));
     let a: [Cell<u32>; 4] = Default::default();
 
@@ -106,7 +124,7 @@ pub fn parse_endpoint(spec: &str, local: bool) -> Result<Endpoint, String> {
     }
 
     // 3. A `unix:` prefix is a UNIX-domain socket (`acceptFactory.cc:138`).
-    if let Some(rest) = spec.strip_prefix("unix:") {
+    if let Some(rest) = given.as_bytes().strip_prefix(b"unix:") {
         return Ok(Endpoint::Unix(parse_unix(rest)?));
     }
 
@@ -135,24 +153,21 @@ fn tcp_addr(ip: Ipv4Addr, port: u32) -> Result<SocketAddr, String> {
 /// Parse the part after `unix:` into a [`UnixEndpoint`], porting
 /// `acceptItemUNIX`'s constructor (`acceptFactory.cc:229-325`). Accepts
 /// `/path`, `user:grp:perm:/path`, and `@abstract`.
-fn parse_unix(rest: &str) -> Result<UnixEndpoint, String> {
+fn parse_unix(rest: &[u8]) -> Result<UnixEndpoint, String> {
     let mut uid = None;
     let mut gid = None;
     let mut perms = 0o666u32;
 
     // A `:` triggers the access-control prefix, which REQUIRES exactly
     // three colons before the path (C `acceptFactory.cc:242-279`).
-    let path_str = if let Some(sep) = rest.find(':') {
-        let after = &rest[sep + 1..];
-        let unparsable = || format!("Unix path+permissions spec unparsable '{rest}'");
-        let sep2 = after.find(':').ok_or_else(unparsable)?;
-        let after2 = &after[sep2 + 1..];
-        let sep3 = after2.find(':').ok_or_else(unparsable)?;
-
-        let user = &rest[..sep];
-        let grp = &after[..sep2];
-        let perm = &after2[..sep3];
-        let path = &after2[sep3 + 1..];
+    let mut fields = rest.splitn(4, |&b| b == b':');
+    let first = fields.next().unwrap_or_default();
+    let path = if let Some(grp) = fields.next() {
+        let user = first;
+        let (Some(perm), Some(path)) = (fields.next(), fields.next()) else {
+            let rest = String::from_utf8_lossy(rest);
+            return Err(format!("Unix path+permissions spec unparsable '{rest}'"));
+        };
 
         if !user.is_empty() {
             // C sets BOTH uid and the (default) gid from the user's passwd
@@ -165,40 +180,33 @@ fn parse_unix(rest: &str) -> Result<UnixEndpoint, String> {
             gid = Some(resolve_group(grp)?);
         }
         if !perm.is_empty() {
-            // C `strtoul(perm, NULL, 8)`. Strict octal here (C's lenient
-            // parse stopping at the first non-octal digit is declined).
-            perms = u32::from_str_radix(perm, 8)
-                .map_err(|_| format!("invalid octal unix socket perms '{perm}'"))?;
+            perms = strtoul(perm, 8).0 as u32;
         }
-        path.to_string()
+        path
     } else {
-        rest.to_string()
+        first
     };
 
-    if path_str.is_empty() {
+    if path.is_empty() {
         return Err("expected unix socket path spec.".to_string());
     }
 
-    let abstract_socket = path_str.starts_with('@');
+    let abstract_name = path.strip_prefix(b"@");
 
     // `sun_path` is 108 bytes including the trailing NUL; C rejects a spec
     // whose length is `>= sizeof(sun_path)` (`acceptFactory.cc:303-306`).
     // The check is on the full spec, before the leading `@` is stripped.
-    if path_str.len() >= 108 {
+    if path.len() >= 108 {
         return Err("Unix path is too long (must be <108)".to_string());
     }
 
     // Abstract: drop the leading `@`; C replaces it with a NUL and binds
     // the remaining name (`acceptFactory.cc:316-325`).
-    let name = if abstract_socket {
-        PathBuf::from(&path_str[1..])
-    } else {
-        PathBuf::from(&path_str)
-    };
+    let name = OsStr::from_bytes(abstract_name.unwrap_or(path));
 
     Ok(UnixEndpoint {
-        name,
-        abstract_socket,
+        name: PathBuf::from(name),
+        abstract_socket: abstract_name.is_some(),
         uid,
         gid,
         perms,
@@ -208,9 +216,10 @@ fn parse_unix(rest: &str) -> Result<UnixEndpoint, String> {
 /// Resolve a user name to `(uid, primary gid)` via `getpwnam`
 /// (`acceptFactory.cc:256-262`). Unknown user → error, mirroring C's
 /// `exit(1)`.
-fn resolve_user(name: &str) -> Result<(u32, u32), String> {
+fn resolve_user(given: &[u8]) -> Result<(u32, u32), String> {
+    let name = String::from_utf8_lossy(given);
     let unknown = || format!("Unknown user '{name}'");
-    let cname = std::ffi::CString::new(name).map_err(|_| unknown())?;
+    let cname = std::ffi::CString::new(given).map_err(|_| unknown())?;
     let lookup = |pw, buf, len, out| {
         // SAFETY: `cname` is NUL-terminated, and `nss_entry` passes its own
         // live `pw`, `buf` of `len` bytes, and `out`.
@@ -226,9 +235,10 @@ fn resolve_user(name: &str) -> Result<(u32, u32), String> {
 
 /// Resolve a group name to a gid via `getgrnam` (`acceptFactory.cc:266-271`).
 /// Unknown group → error.
-fn resolve_group(name: &str) -> Result<u32, String> {
+fn resolve_group(given: &[u8]) -> Result<u32, String> {
+    let name = String::from_utf8_lossy(given);
     let unknown = || format!("Unknown group '{name}'");
-    let cname = std::ffi::CString::new(name).map_err(|_| unknown())?;
+    let cname = std::ffi::CString::new(given).map_err(|_| unknown())?;
     let lookup = |gr, buf, len, out| {
         // SAFETY: `cname` is NUL-terminated, and `nss_entry` passes its own
         // live `gr`, `buf` of `len` bytes, and `out`.
@@ -305,6 +315,24 @@ mod tests {
         assert_eq!(u.uid, None);
         assert_eq!(u.gid, None);
         assert_eq!(u.perms, 0o660);
+    }
+
+    #[test]
+    fn unix_perms_read_as_c_strtoul_reads_them() {
+        let perms = |perm: &str| {
+            unix(&parse_endpoint(format!("unix:::{perm}:/run/ioc.sock"), false).unwrap()).perms
+        };
+        assert_eq!(perms(" 0660"), 0o660);
+        assert_eq!(perms("660x"), 0o660);
+        assert_eq!(perms("0698"), 0o6);
+        assert_eq!(perms("rw"), 0);
+    }
+
+    #[test]
+    fn unix_path_is_the_bytes_given() {
+        let spec = OsStr::from_bytes(b"unix:/run/\xff.sock");
+        let u = unix(&parse_endpoint(spec, false).unwrap()).clone();
+        assert_eq!(u.name.as_os_str().as_bytes(), b"/run/\xff.sock");
     }
 
     #[test]

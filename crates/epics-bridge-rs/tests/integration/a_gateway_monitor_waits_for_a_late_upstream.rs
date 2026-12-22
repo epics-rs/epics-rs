@@ -290,6 +290,38 @@ async fn a_reload_ends_the_waiting_monitors_it_no_longer_lets_read() {
     }
 }
 
+/// The subscribes that name no peer end by the pvlist alone, one per path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pvlist_ends_the_waiting_subscribes_it_no_longer_serves() {
+    let pvlist = |text: &str| Some(Arc::new(parse_pvlist(text, PvListSyntax::P4P).unwrap()));
+    let mut bench = upstream();
+    let pool = client(bench.upstream.tcp_addr());
+    let (gateway, _client) = gateway_to(&pool, CONNECT_TIMEOUT, FACT_BUDGET, 8);
+    let source = gateway.source();
+    source.set_pvlist(pvlist(".* ALLOW\n"));
+    let both = |raw_pv: &'static [u8], pv: &'static [u8]| {
+        let (raw, decoded) = (source.clone(), source.clone());
+        [
+            tokio::spawn(async move { raw.subscribe_raw(raw_pv).await.is_some() }),
+            tokio::spawn(async move { decoded.subscribe(pv).await.is_some() }),
+        ]
+    };
+    let goes = both(b"GOES:RAW", b"GOES:VALUE");
+    let stays = both(b"STAYS:RAW", b"STAYS:VALUE");
+    bench.waiting_reach(4..=4).await;
+    source.set_pvlist(pvlist(".* ALLOW\nGOES:.* DENY\n"));
+    for subscribe in goes {
+        let opened = tokio::time::timeout(FACT_BUDGET, subscribe).await;
+        assert!(!opened.expect("the subscribe still waits").unwrap());
+    }
+    bench.waiting_reach(2..=2).await;
+    bench.source.answers.add_permits(2);
+    for subscribe in stays {
+        let opened = tokio::time::timeout(FACT_BUDGET, subscribe).await;
+        assert!(opened.expect("the subscribe is answered").unwrap());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_monitor_of_a_slow_upstream_is_answered() {
     const MONITORS: usize = 5000;

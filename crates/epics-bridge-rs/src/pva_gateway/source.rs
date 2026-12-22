@@ -857,6 +857,26 @@ impl SourcePolicy {
         self.channels.lock().remove(channel);
     }
 
+    /// What `waited` gives for the upstream name `name` forwards to, or
+    /// `None` once the pvlist does not serve it to `peer`.
+    async fn while_served<T, F: Future<Output = Option<T>>>(
+        &self,
+        name: &[u8],
+        peer: Option<SocketAddr>,
+        waited: impl FnOnce(String) -> F,
+    ) -> Option<T> {
+        let in_force = || self.access.load().map().number;
+        let served_by = in_force();
+        let upstream = self.upstream_of(name, peer)?.into_owned();
+        self.rights
+            .while_allowed(waited(upstream), || {
+                std::future::ready(
+                    served_by == in_force() || self.upstream_of(name, peer).is_some(),
+                )
+            })
+            .await?
+    }
+
     /// The upstream name `name` forwards to, or `None` when the gateway or
     /// the pvlist refuses it to `peer`. Paths that carry no peer match
     /// host-less, so only global `DENY` rules apply there.
@@ -1745,17 +1765,11 @@ impl ChannelSource for GatewayChannelSource {
     /// one, which drops this wait; so does a pvlist that moves it, and one
     /// that no longer serves the name to the peer ends the wait refused.
     async fn await_introspection(&self, name: &[u8], ctx: ChannelContext) -> Option<FieldDesc> {
-        let in_force = || self.policy.access.load().map().number;
-        let served_by = in_force();
-        let upstream = self.upstream_of(name, Some(ctx.peer))?;
         self.policy
-            .rights
-            .while_allowed(self.upstream_type(&upstream), || {
-                std::future::ready(
-                    served_by == in_force() || self.upstream_of(name, Some(ctx.peer)).is_some(),
-                )
+            .while_served(name, Some(ctx.peer), async |upstream| {
+                self.upstream_type(&upstream).await
             })
-            .await?
+            .await
     }
 
     async fn get_value(&self, name: &[u8]) -> Option<PvField> {
@@ -2022,38 +2036,42 @@ impl ChannelSource for GatewayChannelSource {
         &self,
         name: &[u8],
     ) -> Option<MonitorStream<epics_pva_rs::server_native::RawMonitorEvent>> {
-        let name = self.upstream_of(name, None)?;
         // legacy ctx-less path: updates-only, seed discarded (the
         // single-seed server path uses `subscribe_raw_seeded`).
-        self.subscribe_raw_inner(
-            self.cache.clone(),
-            &name,
-            None,
-            epics_pva_rs::server_native::source::DEFAULT_MONITOR_QUEUE_LIMIT,
-        )
-        .await
-        .ok()
-        .flatten()
-        .map(|(_initial, updates)| MonitorStream::Ring(updates))
+        let open = async |upstream: String| {
+            self.subscribe_raw_inner(
+                self.cache.clone(),
+                &upstream,
+                None,
+                epics_pva_rs::server_native::source::DEFAULT_MONITOR_QUEUE_LIMIT,
+            )
+            .await
+            .ok()
+            .flatten()
+        };
+        let (_initial, updates) = self.policy.while_served(name, None, open).await?;
+        Some(MonitorStream::Ring(updates))
     }
 
     async fn subscribe(&self, name: &[u8]) -> Option<MonitorStream<PvField>> {
-        let name = self.upstream_of(name, None)?;
         // legacy ctx-less path: updates-only, seed discarded (the
         // single-seed server path uses `subscribe_seeded`). The internal
         // stream is `MonitorUpdate`; adapt to bare `PvField` for this
         // legacy signature (boundary dropped — not a wire-dispatch path).
-        self.subscribe_inner(
-            self.cache.clone(),
-            &name,
-            None,
-            epics_pva_rs::server_native::source::DEFAULT_MONITOR_QUEUE_LIMIT,
-            plain_value,
-        )
-        .await
-        .ok()
-        .flatten()
-        .map(|(_initial, updates)| MonitorStream::Ring(updates))
+        let open = async |upstream: String| {
+            self.subscribe_inner(
+                self.cache.clone(),
+                &upstream,
+                None,
+                epics_pva_rs::server_native::source::DEFAULT_MONITOR_QUEUE_LIMIT,
+                plain_value,
+            )
+            .await
+            .ok()
+            .flatten()
+        };
+        let (_initial, updates) = self.policy.while_served(name, None, open).await?;
+        Some(MonitorStream::Ring(updates))
     }
 
     /// Forward GET through the shared upstream client. Pre-fix this

@@ -187,6 +187,14 @@ pub fn load_root_store(path: impl AsRef<Path>) -> io::Result<RootCertStore> {
     Ok(store)
 }
 
+/// The file `var` names. An empty variable is an unset one, as in C's
+/// `envGetConfigParamPtr`.
+#[cfg(feature = "experimental-rust-tls")]
+fn file_var(var: &str) -> Option<PathBuf> {
+    let value = epics_base_rs::runtime::env::get(var)?;
+    (!value.is_empty()).then(|| value.into())
+}
+
 /// The PEM files a server's TLS setup is read from. With a client CA the
 /// server requires a client certificate (mTLS).
 #[cfg(feature = "experimental-rust-tls")]
@@ -273,15 +281,14 @@ pub fn server_from_env() -> Result<Option<TlsConfig>, TlsError> {
 /// - `EPICS_CA_TLS_CLIENT_KEY`    — client private key (required when CERT is set)
 ///
 /// Returns `Ok(None)` when none of them is set (TLS disabled). A client
-/// certificate or key without the roots is an error, so that a client asked
-/// for TLS never dials plaintext.
+/// certificate or key without the roots is an error, and so is a file that
+/// cannot be used; `CaClient::new` returns it rather than dial plaintext.
 #[cfg(feature = "experimental-rust-tls")]
 pub fn client_from_env() -> Result<Option<TlsConfig>, TlsError> {
-    use epics_base_rs::runtime::env::get;
     match (
-        get("EPICS_CA_TLS_ROOTS_FILE"),
-        get("EPICS_CA_TLS_CLIENT_CERT"),
-        get("EPICS_CA_TLS_CLIENT_KEY"),
+        file_var("EPICS_CA_TLS_ROOTS_FILE"),
+        file_var("EPICS_CA_TLS_CLIENT_CERT"),
+        file_var("EPICS_CA_TLS_CLIENT_KEY"),
     ) {
         (None, None, None) => Ok(None),
         (Some(roots), None, None) => {

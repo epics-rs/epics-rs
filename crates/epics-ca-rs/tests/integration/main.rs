@@ -170,6 +170,7 @@ mod subscription_callbacks_run_in_wire_order;
 mod swait_remote_input;
 mod the_ca_server_start_prints_rsrvs_bind_lines;
 mod the_ca_servers_set_tcp_nodelay_on_the_accepted_socket;
+mod tls_client_setup;
 mod tls_end_to_end;
 mod tls_helpers;
 mod tls_server_setup;

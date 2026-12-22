@@ -615,6 +615,7 @@ pub struct CaClientConfig {
     /// negotiated by the transport manager is wrapped in a
     /// `tokio_rustls::TlsStream` before the CA handshake. UDP search
     /// remains plaintext. Requires the `experimental-rust-tls` cargo feature.
+    /// A server's `TlsConfig` is an error.
     #[cfg(feature = "experimental-rust-tls")]
     pub tls: Option<crate::tls::TlsConfig>,
 
@@ -623,7 +624,8 @@ pub struct CaClientConfig {
     /// IP address (which only works for IP-bound certs / wildcard
     /// fallbacks). Set this to the DNS name embedded in the server
     /// certificate when verifying hostname-bound certs. Picked up
-    /// from `EPICS_CA_TLS_SERVER_NAME` by default.
+    /// from `EPICS_CA_TLS_SERVER_NAME` by default. A name that is no DNS
+    /// name or IP address, or one given without `tls`, is an error.
     #[cfg(feature = "experimental-rust-tls")]
     pub tls_server_name: Option<String>,
 
@@ -645,41 +647,31 @@ pub struct CaClientConfig {
 }
 
 impl CaClient {
+    /// A client configured by the environment. It is an error when a socket
+    /// cannot be opened, or when the `EPICS_CA_TLS_*` files or server name
+    /// cannot be used: a client asked for TLS never dials plaintext.
     pub async fn new() -> CaResult<Self> {
-        Self::new_with_config(Self::env_config()).await
+        Self::new_with_config(Self::env_config()?).await
     }
 
     /// [`Self::new`] on `context`'s thread rather than one of its own.
     #[cfg(exec_backend)]
     pub(crate) async fn new_in(context: Arc<context::ContextThread>) -> CaResult<Self> {
-        Self::start(Self::env_config(), Some(context)).await
+        Self::start(Self::env_config()?, Some(context)).await
     }
 
-    fn env_config() -> CaClientConfig {
-        // Default constructor: pick up TLS config from environment when
-        // `EPICS_CA_TLS_ROOTS_FILE` etc. are set, otherwise plaintext.
-        // `new_with_config(CaClientConfig::default())` skips this.
-        #[cfg(feature = "experimental-rust-tls")]
-        let cfg = {
-            let mut c = CaClientConfig::default();
-            match crate::tls::client_from_env() {
-                Ok(Some(tls)) => c.tls = Some(tls),
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::error!(error = %e,
-                        "EPICS_CA_TLS_* configuration is invalid; using plaintext");
-                }
-            }
-            // Pick up an explicit SNI / cert-hostname-verification name
-            // for hostname-bound certs. Without this, the SNI falls back
-            // to the server's IP literal — which only validates against
-            // IP-bound certs.
-            c.tls_server_name = epics_base_rs::runtime::env::get_lossy("EPICS_CA_TLS_SERVER_NAME");
-            c
-        };
-        #[cfg(not(feature = "experimental-rust-tls"))]
-        let cfg = CaClientConfig::default();
-        cfg
+    /// `new_with_config(CaClientConfig::default())` skips this.
+    fn env_config() -> CaResult<CaClientConfig> {
+        Ok(CaClientConfig {
+            #[cfg(feature = "experimental-rust-tls")]
+            tls: crate::tls::client_from_env().map_err(tls_setup_error)?,
+            #[cfg(feature = "experimental-rust-tls")]
+            tls_server_name: epics_base_rs::runtime::env::get_lossy("EPICS_CA_TLS_SERVER_NAME"),
+            #[cfg(all(feature = "client", tokio_backend))]
+            discovery: None,
+            #[cfg(all(feature = "client", tokio_backend))]
+            extra_backends: Vec::new(),
+        })
     }
 
     /// Create a client with explicit configuration. Currently the only
@@ -711,7 +703,9 @@ impl CaClient {
         )))]
         let CaClientConfig {} = config;
         #[cfg(feature = "experimental-rust-tls")]
-        if config.tls.is_some() {
+        let tls = client_tls(&config)?;
+        #[cfg(feature = "experimental-rust-tls")]
+        if tls.is_some() {
             tracing::warn!(
                 "═══════════════════════════════════════════════════════════════════════\n  \
                  CA client TLS ENABLED — non-standard, Rust-only extension.\n  \
@@ -910,15 +904,6 @@ impl CaClient {
             }
         }
 
-        #[cfg(feature = "experimental-rust-tls")]
-        let tls_arc = config.tls.as_ref().and_then(|t| match t {
-            crate::tls::TlsConfig::Client(arc) => Some(arc.clone()),
-            crate::tls::TlsConfig::Server(_) => {
-                tracing::warn!("server-side TlsConfig passed to CaClient; ignoring");
-                None
-            }
-        });
-
         let in_flight = InFlightOps::new();
         let cid_alloc = CidAllocator::new();
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
@@ -941,7 +926,7 @@ impl CaClient {
                     transport_evt_tx,
                     lane.clone(),
                     client_identity.clone(),
-                    tls_arc,
+                    tls,
                     config.tls_server_name.clone(),
                     sni_overrides,
                     conn_tmo,
@@ -5564,6 +5549,37 @@ fn env_var_bytes(name: &[u8]) -> Option<Vec<u8>> {
     #[cfg(not(unix))]
     let name = std::str::from_utf8(name).ok()?;
     epics_base_rs::runtime::env::get(name).map(|v| v.into_encoded_bytes())
+}
+
+#[cfg(feature = "experimental-rust-tls")]
+fn tls_setup_error(why: impl std::fmt::Display) -> CaError {
+    CaError::InvalidValue(format!("CA client TLS setup: {why}"))
+}
+
+/// The TLS `config` asks for, or an error where no circuit could be made
+/// with it.
+#[cfg(feature = "experimental-rust-tls")]
+fn client_tls(
+    config: &CaClientConfig,
+) -> CaResult<Option<Arc<tokio_rustls::rustls::ClientConfig>>> {
+    use crate::tls::TlsConfig;
+    use tokio_rustls::rustls::pki_types::ServerName;
+
+    let name = config.tls_server_name.as_deref().filter(|n| !n.is_empty());
+    if let Some(name) = name {
+        ServerName::try_from(name)
+            .map_err(|e| tls_setup_error(format!("server name {name:?}: {e}")))?;
+    }
+    match (&config.tls, name) {
+        (Some(TlsConfig::Client(tls)), _) => Ok(Some(tls.clone())),
+        (Some(TlsConfig::Server(_)), _) => {
+            Err(tls_setup_error("a server TlsConfig was given to a client"))
+        }
+        (None, Some(name)) => Err(tls_setup_error(format!(
+            "server name {name:?} is set, but not the roots (EPICS_CA_TLS_ROOTS_FILE)"
+        ))),
+        (None, None) => Ok(None),
+    }
 }
 
 /// Live SNI / cert-verification-name registry, shared between the

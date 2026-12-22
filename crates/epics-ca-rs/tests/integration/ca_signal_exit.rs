@@ -268,6 +268,92 @@ async fn ioc_sigterm_without_drain_ends_at_once() {
     killed_by(child, &rx, libc::SIGTERM, Duration::from_secs(5));
 }
 
+/// Before its `iocInit` the IOC has nothing to stop: it ends as a C one does.
+#[epics_base_rs::epics_test]
+async fn ioc_sigterm_before_ioc_init_runs_no_exit_callback() {
+    const SCRIPT: &str = "the script runs";
+    if own_process::is_child() {
+        at_exit();
+        let ioc = epics_base_rs::server::ioc_app::IocApplication::new()
+            .startup_line(&format!("echo \"{SCRIPT}\""))
+            .startup_line("epicsThreadSleep 1000");
+        ioc.run(|_| async { Ok(()) }).await.unwrap();
+        return;
+    }
+    let (mut child, rx) = spawn_child(
+        "ca_signal_exit::ioc_sigterm_before_ioc_init_runs_no_exit_callback",
+        None,
+        None,
+    );
+    let line = || rx.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+    while !line().contains(SCRIPT) {}
+    kill(&mut child, libc::SIGTERM);
+    let status = ended(&mut child, fact_budget::FACT_BUDGET).expect("it outlived the signal");
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+    assert!(!rx.iter().any(|line| line.contains(AT_EXIT)));
+}
+
+/// An IOC of `app` whose `iocInit` never returns, since its runner starts no
+/// server, is ended by SIGTERM: the runner is gone before the exit callbacks
+/// run.
+async fn sigterm_during_ioc_init(
+    test: &str,
+    app: fn() -> epics_base_rs::server::ioc_app::IocApplication,
+    stdin: &str,
+) {
+    const STARTS: &str = "the runner starts";
+    const GONE: &str = "the runner is gone";
+    struct Runner;
+    impl Drop for Runner {
+        fn drop(&mut self) {
+            println!("{GONE}");
+        }
+    }
+    if own_process::is_child() {
+        at_exit();
+        let runner = |_| async {
+            let _runner = Runner;
+            println!("{STARTS}");
+            std::future::pending().await
+        };
+        return app().run(runner).await.unwrap();
+    }
+    let (mut child, rx) = spawn_child(test, None, None);
+    let mut input = child.0.process().stdin.take().unwrap();
+    std::io::Write::write_all(&mut input, stdin.as_bytes()).unwrap();
+    let line = || rx.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+    while !line().contains(STARTS) {}
+    kill(&mut child, libc::SIGTERM);
+    let status = ended(&mut child, fact_budget::FACT_BUDGET).expect("it outlived the signal");
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+    let ending: Vec<_> = rx
+        .iter()
+        .filter_map(|line| [GONE, AT_EXIT].into_iter().find(|end| line.contains(end)))
+        .collect();
+    assert_eq!(ending, [GONE, AT_EXIT]);
+}
+
+#[epics_base_rs::epics_test]
+async fn sigterm_during_a_script_s_ioc_init_stops_the_runner_first() {
+    sigterm_during_ioc_init(
+        "ca_signal_exit::sigterm_during_a_script_s_ioc_init_stops_the_runner_first",
+        || epics_base_rs::server::ioc_app::IocApplication::new().startup_line("iocInit"),
+        "",
+    )
+    .await;
+}
+
+#[epics_base_rs::epics_test]
+async fn sigterm_during_a_typed_ioc_init_stops_the_runner_first() {
+    use epics_base_rs::server::ioc_app::{IocApplication, IocInitDecision};
+    sigterm_during_ioc_init(
+        "ca_signal_exit::sigterm_during_a_typed_ioc_init_stops_the_runner_first",
+        || IocApplication::new().before_ioc_init(|| IocInitDecision::skip(true)),
+        "iocInit\n",
+    )
+    .await;
+}
+
 #[epics_base_rs::epics_test]
 async fn ioc_sigterm_with_drain_waits_the_grace() {
     if own_process::is_child() {
@@ -452,7 +538,11 @@ pub(crate) mod registered_in_dns {
     }
 
     async fn ioc() {
-        let ioc = IocApplication::new().port(0).run(|config| async move {
+        run(IocApplication::new()).await;
+    }
+
+    async fn run(ioc: IocApplication) {
+        let ioc = ioc.port(0).run(|config| async move {
             let server = CaServerBuilder::serving(
                 config.db,
                 config.autosave_config,
@@ -473,7 +563,16 @@ pub(crate) mod registered_in_dns {
         ended_by: fn(ExitStatus) -> bool,
     ) -> Vec<String> {
         let vars = [(DNS, dns.addr.to_string())];
-        let (mut child, rx) = spawn_child_with(test, drain, None, &vars);
+        let (child, rx) = spawn_child_with(test, drain, None, &vars);
+        ended_once_registered(child, rx, end, ended_by)
+    }
+
+    fn ended_once_registered(
+        mut child: Ioc,
+        rx: Receiver<String>,
+        end: fn(&mut Ioc),
+        ended_by: fn(ExitStatus) -> bool,
+    ) -> Vec<String> {
         while !rx
             .recv_timeout(FACT_BUDGET)
             .expect("the server never registered")
@@ -568,6 +667,67 @@ pub(crate) mod registered_in_dns {
             sigterm,
             by_sigterm,
         );
+    }
+
+    /// An IOC whose startup never gets to its end.
+    fn scripted() -> IocApplication {
+        IocApplication::new()
+            .startup_line("iocInit")
+            .startup_line("epicsThreadSleep 1000")
+    }
+
+    #[test]
+    fn sigterm_ends_an_ioc_whose_script_goes_on() {
+        if own_process::is_child() {
+            child(run(scripted()));
+        }
+        check(
+            "ca_signal_exit::registered_in_dns::sigterm_ends_an_ioc_whose_script_goes_on",
+            |child| kill(child, libc::SIGTERM),
+            by_sigterm,
+        );
+    }
+
+    #[test]
+    fn sigint_ends_an_ioc_whose_script_goes_on() {
+        if own_process::is_child() {
+            child(run(scripted()));
+        }
+        check(
+            "ca_signal_exit::registered_in_dns::sigint_ends_an_ioc_whose_script_goes_on",
+            |child| kill(child, libc::SIGINT),
+            by_sigint,
+        );
+    }
+
+    #[test]
+    fn sigterm_ends_a_drained_ioc_whose_script_goes_on() {
+        if own_process::is_child() {
+            child(run(scripted()));
+        }
+        check_drained(
+            "ca_signal_exit::registered_in_dns::sigterm_ends_a_drained_ioc_whose_script_goes_on",
+            Some("0"),
+            |child| kill(child, libc::SIGTERM),
+            by_sigterm,
+        );
+    }
+
+    /// The `iocInit` is typed at the prompt, which stays open.
+    #[test]
+    fn sigterm_ends_an_ioc_started_at_its_prompt() {
+        use epics_base_rs::server::ioc_app::IocInitDecision;
+        if own_process::is_child() {
+            child(run(
+                IocApplication::new().before_ioc_init(|| IocInitDecision::skip(true))
+            ));
+        }
+        let test = "ca_signal_exit::registered_in_dns::sigterm_ends_an_ioc_started_at_its_prompt";
+        let dns = Dns::start(|_| Answer::After(Duration::ZERO));
+        let (mut child, rx) = spawn_child_with(test, None, None, &[(DNS, dns.addr.to_string())]);
+        writeln!(child.0.process().stdin.as_mut().unwrap(), "iocInit").unwrap();
+        let log = ended_once_registered(child, rx, |child| kill(child, libc::SIGTERM), by_sigterm);
+        assert_withdrawn(&dns, &format!("{log:?}"));
     }
 
     async fn at_a_prompt() {

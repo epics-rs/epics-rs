@@ -74,10 +74,7 @@ pub struct TerminateClaim(());
 impl TerminateClaim {
     pub fn new() -> Self {
         CLAIMS.fetch_add(1, Ordering::AcqRel);
-        #[cfg(all(unix, tokio_backend))]
-        if tokio::runtime::Handle::try_current().is_ok() {
-            caught::install(ShutdownSignal::Terminate);
-        }
+        catch(ShutdownSignal::Terminate);
         TerminateClaim(())
     }
 }
@@ -94,6 +91,16 @@ impl Drop for TerminateClaim {
             UNCLAIMED.notify_waiters();
         }
     }
+}
+
+/// On a tokio runtime, keep a `sig` that arrives from here on for [`recv`].
+pub(crate) fn catch(sig: ShutdownSignal) {
+    #[cfg(all(unix, tokio_backend))]
+    if tokio::runtime::Handle::try_current().is_ok() {
+        caught::install(sig);
+    }
+    #[cfg(not(all(unix, tokio_backend)))]
+    let _ = sig;
 }
 
 async fn unclaimed() {

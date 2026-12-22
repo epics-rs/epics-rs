@@ -69,8 +69,8 @@ const EXEMPT: &[(&str, &str, &str, &str)] = &[
     (
         "crates/epics-ca-rs/src/client/mod.rs",
         "{:.0}",
-        "read.value.abs()",
-        "every digit of a finite integer a put's text spells, which strtod reads back",
+        "number",
+        "every digit of a finite integer that is put, which strtod reads back",
     ),
 ];
 

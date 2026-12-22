@@ -486,7 +486,7 @@ async fn a_string_put_to_one_element_stores_the_number_it_spells() {
 }
 
 /// A channel of several elements is an array, whose strings go as numbers of
-/// its type.
+/// its type where every field of that type stores them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn strings_put_to_an_array_store_the_numbers_they_spell() {
     let Some([port]) =
@@ -545,7 +545,6 @@ async fn strings_put_to_an_array_store_the_numbers_they_spell() {
         ("PNC:SHORT", "70000"),
         ("PNC:FLOAT", "1e39"),
         ("PNC:FLOAT", "1e-40"),
-        ("PNC:FLOAT", "-1e-40"),
     ] {
         let ch = connected(&client, pv).await;
         let refused = put_on("put_with_timeout", &ch, &strings(&[put])).await;

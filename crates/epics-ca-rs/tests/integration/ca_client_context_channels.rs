@@ -529,6 +529,41 @@ async fn a_network_put_does_what_its_own_type_does_at_the_server() {
                 wrong.push(format!("stringin {value:?}: {stored:?}"));
             }
         }
+        // And is stored as the nearest double or refused where the channel's
+        // type is another.
+        let rounded = EpicsValue::Int64(1 << 53);
+        for (name, value, stores) in [
+            ("CCNET:longin", EpicsValue::Int64(1 << 31), None),
+            ("CCNET:longin", EpicsValue::ULong(u32::MAX), None),
+            (
+                "CCNET:int64in",
+                EpicsValue::Int64((1 << 53) + 1),
+                Some(rounded),
+            ),
+        ] {
+            let ch = ctx.create_channel(name).await.expect("a network half");
+            assert!(within("never connected", ch.connected()).await.is_some());
+            for callback in [false, true] {
+                served
+                    .put_pv(name, EpicsValue::Long(9))
+                    .await
+                    .expect("start value");
+                let start = served.get_pv(name).expect("served");
+                let put = match ch.put(value.clone(), callback).await {
+                    Ok(Some(done)) => within("no answer", done).await.is_ok(),
+                    Ok(None) => true,
+                    Err(_) => false,
+                };
+                ch.get(DBR_STRING, 1).await.expect("get");
+                let stored = served.get_pv(name).expect("served");
+                let want = stores.clone().unwrap_or(start);
+                if stored != want || (callback && put != stores.is_some()) {
+                    wrong.push(format!(
+                        "{name} {value:?} callback={callback}: {put} {stored:?}, want {want:?}"
+                    ));
+                }
+            }
+        }
         client.shutdown().await;
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     })

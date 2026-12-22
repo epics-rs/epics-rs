@@ -46,6 +46,7 @@ pub use transport::dial_attempts;
 
 pub use circuit_breaker::{BreakerConfig, BreakerState};
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
@@ -1976,10 +1977,11 @@ mod admission {
         value: &EpicsValue,
     ) -> CaResult<WriteAdmit> {
         snap.permit_write()?;
-        validate_count(snap, value.count())?;
+        let count = value.count();
+        validate_count(snap, count)?;
         validate_put_strings(value)?;
         Ok(WriteAdmit {
-            count: value.count(),
+            count,
             payload: value.to_bytes(),
         })
     }
@@ -2054,18 +2056,26 @@ fn plain_decimal(text: &[u8]) -> Option<String> {
             };
             format!("{zero}{digits}")
         }
-        // Every digit of it: the shortest ones pad an integer with zeros.
-        _ if read.value.fract() == 0.0 => format!("{:.0}", read.value.abs()),
-        _ => read.value.abs().to_string(),
+        _ => decimal_digits(read.value.abs()),
     };
     let sign = if text[0] == b'-' { "-" } else { "" };
     Some(format!("{sign}{magnitude}"))
 }
 
+/// `number` in plain decimal digits, which `strtod` reads back as it.
+fn decimal_digits(number: f64) -> String {
+    // Every digit of an integer, whose shortest ones are padded with zeros.
+    if number.fract() == 0.0 {
+        format!("{:.0}", number)
+    } else {
+        number.to_string()
+    }
+}
+
 /// What a native-typed put sends.
-enum NativePut {
-    /// This value, as this DBR type.
-    Value(u16, EpicsValue),
+enum NativePut<'v> {
+    /// This value, as this type.
+    Value(DbFieldType, Cow<'v, EpicsValue>),
     /// What the ENUM channel's states make of a text.
     ByStates(StateText),
 }
@@ -2169,20 +2179,174 @@ impl StateText {
     }
 }
 
-/// Whether a channel of type `native` can carry the number `v`.
-fn carries(native: DbFieldType, v: f64) -> bool {
-    let within = |lo: i32, hi: i32| (lo.into()..=hi.into()).contains(&v.trunc());
+/// How sure it is that a number sent in a channel's CA type is stored as it
+/// is: the type does not name the field's, and a server casts what the field
+/// cannot hold. A number goes in the CA type if that carries it, as libca's
+/// caller sends it; a text only if every field stores it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Fit {
+    /// Every type of field behind the CA type stores it.
+    Every,
+    /// Some do, and the CA type carries it, a DOUBLE as the nearest double.
+    Some,
+}
+
+/// The least and the largest integer that every type of field behind a channel
+/// of type `native` stores, as it does all between them and zero. An unsigned
+/// field takes "-1" for its largest number, and so each down to that number's
+/// negative (`epicsParseUInt32`).
+fn every_field(native: DbFieldType) -> (i64, i64) {
     match native {
-        // A UCHAR field is a CHAR channel.
-        DbFieldType::Char => within(i8::MIN.into(), u8::MAX.into()),
-        DbFieldType::Short => within(i16::MIN.into(), i16::MAX.into()),
-        DbFieldType::Enum => within(0, u16::MAX.into()),
-        DbFieldType::Long => within(i32::MIN, i32::MAX),
-        DbFieldType::Float => {
-            (v as f32).is_finite() == v.is_finite()
-                && (v == 0.0 || v.is_nan() || v.abs() >= f32::MIN_POSITIVE.into())
+        // CHAR or UCHAR.
+        DbFieldType::Char => (-128, 127),
+        DbFieldType::Short => (-0x8000, 0x7fff),
+        // ENUM; LONG or USHORT.
+        DbFieldType::Enum | DbFieldType::Long => (-0xffff, 0xffff),
+        // DOUBLE, ULONG, INT64 or UINT64.
+        DbFieldType::Double => (-0xffff_ffff, 0xffff_ffff),
+        _ => (i64::MIN, i64::MAX),
+    }
+}
+
+/// A number given to a native-typed put.
+#[derive(Clone, Copy)]
+enum Number {
+    Int(i128),
+    Real(f64),
+}
+
+impl Number {
+    /// Whether an integer field of this range, which has zero in it, stores it:
+    /// one drops the fraction.
+    fn within(self, (least, largest): (i64, i64)) -> bool {
+        match self {
+            Self::Int(n) => i128::from(least) <= n && n <= i128::from(largest),
+            Self::Real(v) => least as f64 - 1.0 < v && v < largest as f64 + 1.0,
         }
-        _ => true,
+    }
+
+    /// Its [`Fit`] for a channel of type `native`, `None` when no field behind
+    /// that stores it.
+    fn fit(self, native: DbFieldType) -> Option<Fit> {
+        if self.within(every_field(native)) {
+            return Some(Fit::Every);
+        }
+        match native {
+            // A UCHAR reads "-255" as 1, which is its byte. A CHAR is given the
+            // same byte, as by a `ca_put` of a LONG: an old gateway stores a
+            // text as characters.
+            DbFieldType::Char => self.within((-255, 255)).then_some(Fit::Some),
+            DbFieldType::Short | DbFieldType::Enum => None,
+            DbFieldType::Long => self
+                .within((i32::MIN.into(), i32::MAX.into()))
+                .then_some(Fit::Some),
+            DbFieldType::Double => Some(Fit::Some),
+            DbFieldType::Float => {
+                let v = self.as_f64();
+                ((v as f32).is_finite() || !v.is_finite()).then_some(Fit::Every)
+            }
+            _ => Some(Fit::Every),
+        }
+    }
+
+    fn as_f64(self) -> f64 {
+        match self {
+            Self::Int(n) => n as f64,
+            Self::Real(v) => v,
+        }
+    }
+
+    /// `f` of each number of `value` up to the first it refuses, which is the
+    /// error; a text has none.
+    fn try_each(value: &EpicsValue, mut f: impl FnMut(Self) -> bool) -> Result<(), Self> {
+        fn each<T: Copy>(
+            numbers: &[T],
+            number: impl Fn(T) -> Number,
+            f: &mut impl FnMut(Number) -> bool,
+        ) -> Result<(), Number> {
+            numbers.iter().try_for_each(|&n| {
+                let n = number(n);
+                if f(n) { Ok(()) } else { Err(n) }
+            })
+        }
+        let f = &mut f;
+        // `Char` is C's signed epicsInt8, as in every conversion of it.
+        let signed = |n: u8| Self::Int((n as i8).into());
+        let double = |v: f32| Self::Real(v.into());
+        match value {
+            EpicsValue::Char(n) => each(&[*n], signed, f),
+            EpicsValue::CharArray(a) => each(a, signed, f),
+            EpicsValue::UChar(n) => each(&[*n], |n| Self::Int(n.into()), f),
+            EpicsValue::UCharArray(a) => each(a, |n| Self::Int(n.into()), f),
+            EpicsValue::Short(n) => each(&[*n], |n| Self::Int(n.into()), f),
+            EpicsValue::ShortArray(a) => each(a, |n| Self::Int(n.into()), f),
+            EpicsValue::UShort(n)
+            | EpicsValue::Enum(n)
+            | EpicsValue::EnumWithChoices { index: n, .. } => {
+                each(&[*n], |n| Self::Int(n.into()), f)
+            }
+            EpicsValue::UShortArray(a) | EpicsValue::EnumArray(a) => {
+                each(a, |n| Self::Int(n.into()), f)
+            }
+            EpicsValue::Long(n) => each(&[*n], |n| Self::Int(n.into()), f),
+            EpicsValue::LongArray(a) => each(a, |n| Self::Int(n.into()), f),
+            EpicsValue::ULong(n) => each(&[*n], |n| Self::Int(n.into()), f),
+            EpicsValue::ULongArray(a) => each(a, |n| Self::Int(n.into()), f),
+            EpicsValue::Int64(n) => each(&[*n], |n| Self::Int(n.into()), f),
+            EpicsValue::Int64Array(a) => each(a, |n| Self::Int(n.into()), f),
+            EpicsValue::UInt64(n) => each(&[*n], |n| Self::Int(n.into()), f),
+            EpicsValue::UInt64Array(a) => each(a, |n| Self::Int(n.into()), f),
+            EpicsValue::Float(v) => each(&[*v], double, f),
+            EpicsValue::FloatArray(a) => each(a, double, f),
+            EpicsValue::Double(v) => each(&[*v], Self::Real, f),
+            EpicsValue::DoubleArray(a) => each(a, Self::Real, f),
+            EpicsValue::String(_) | EpicsValue::StringArray(_) => Ok(()),
+        }
+    }
+}
+
+impl std::fmt::Display for Number {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Int(n) => write!(f, "{n}"),
+            Self::Real(v) => f.write_str(&fit_dbr_string(decimal_digits(*v))),
+        }
+    }
+}
+
+/// The number of the plain decimal `digits` in the length a DBR_STRING takes,
+/// so that a DOUBLE field still reads it, and an integer one its whole part or
+/// more digits than it takes.
+fn fit_dbr_string(digits: String) -> String {
+    const ROOM: usize = MAX_STRING_SIZE - 1;
+    if digits.len() <= ROOM {
+        return digits;
+    }
+    let (sign, magnitude) = match digits.strip_prefix('-') {
+        Some(magnitude) => ("-", magnitude),
+        None => ("", digits.as_str()),
+    };
+    let whole = magnitude.find('.').unwrap_or(magnitude.len());
+    if whole > 30 {
+        return format!("{sign}{}e{}", &magnitude[..30], whole - 30);
+    }
+    let Some(fraction) = magnitude.strip_prefix("0.") else {
+        return digits[..ROOM].to_string();
+    };
+    let digits = fraction.trim_start_matches('0');
+    let zeros = fraction.len() - digits.len();
+    format!("{sign}0.{}e-{zeros}", &digits[..digits.len().min(30)])
+}
+
+/// `value`, whose numbers fit a channel of type `native`, in that type.
+fn native_numbers(value: &EpicsValue, native: DbFieldType) -> EpicsValue {
+    match value {
+        // C's narrowing stores FLT_MIN for all that is smaller.
+        EpicsValue::Double(v) if native == DbFieldType::Float => EpicsValue::Float(*v as f32),
+        EpicsValue::DoubleArray(a) if native == DbFieldType::Float => {
+            EpicsValue::FloatArray(a.iter().map(|&v| v as f32).collect())
+        }
+        _ => value.convert_to(native),
     }
 }
 
@@ -3209,7 +3373,13 @@ impl CaChannel {
     /// [`Self::put_with_completion`] hand over the completion with no
     /// deadline.
     ///
-    /// `value` is converted to the channel's type. A string stores the number
+    /// `value` is converted to the channel's type. A number that this carries
+    /// and the record's field does not hold is cast by the server, as from any
+    /// libca client: 70000 to a USHORT, whose channel is a LONG, stores 4464.
+    /// An integer goes to a DOUBLE channel, which an INT64 field's is too, as
+    /// the nearest double: past 2^53 only a string keeps every digit, and
+    /// `i64::MAX`, rounded up to 2^63, an INT64 field stores as `i64::MIN`.
+    /// One that neither takes is an error. A string stores the number
     /// it spells: "1.5e3" is 1500 and "0x10" is 16 on an integer field too,
     /// where [`Self::put_string`] leaves the reading to the server. One that is
     /// no number of the channel's type is an error at once; an empty one is 0
@@ -3340,8 +3510,8 @@ impl CaChannel {
             })
         };
         match self.native_put(snap, value)? {
-            NativePut::Value(dbr_type, value) => Ok(IssuedPut {
-                write: self.send_write_notify(snap, dbr_type, &value)?,
+            NativePut::Value(as_type, value) => Ok(IssuedPut {
+                write: self.send_write_notify(snap, as_type as u16, &value)?,
                 held: None,
                 number: match &*value {
                     _ if snap.native_type != DbFieldType::Enum => None,
@@ -3400,20 +3570,52 @@ impl CaChannel {
     /// conversion every such put goes through: the server decodes strictly
     /// against the type, so the value must be in it.
     ///
-    /// A text stores the number it spells ([`plain_decimal`]). On a channel of
-    /// one element that goes as DBR_STRING, for the field to read in its own
-    /// type, which the CA type does not name: a DOUBLE channel may be an INT64,
-    /// a LONG one a USHORT. What a DBR_STRING cannot carry goes as a number of
-    /// the CA type, and so does an array, 8 bytes an element and not 40.
+    /// The CA type does not name the field's: a DOUBLE channel may be an INT64
+    /// and a LONG one a USHORT. A number that the CA type carries goes in it, as
+    /// from any libca client, and what a narrower field makes of it is the
+    /// server's; a CHAR channel's is its byte, down to the -255 that a UCHAR
+    /// takes for 1. An integer of which a double loses digits goes as the
+    /// nearest one, and as text only where it is given as text. Any other is
+    /// refused here.
+    ///
+    /// A text is the number it spells ([`plain_decimal`]), stored as that or
+    /// refused. On a channel of one element it goes as DBR_STRING whenever that
+    /// has room for it, but to a FLOAT field, which stores FLT_MAX from a number
+    /// and refuses it as text; in an array, only when not every field behind
+    /// the CA type stores its numbers, as the field refuses what it cannot hold.
     ///
     /// An ENUM's text goes as it is, for the server to find the state, but one
     /// that the server would misread by its states ([`StateText`]). Only the
     /// field knows what the empty string is: 0 on a scalar and refused on an
     /// array, of which one element may be either. One string on a CHAR array is
     /// a long string's bytes.
-    fn native_put(&self, snap: &ChannelSnapshotPublic, value: &EpicsValue) -> CaResult<NativePut> {
+    #[inline(always)]
+    fn native_put<'v>(
+        &self,
+        snap: &ChannelSnapshotPublic,
+        value: &'v EpicsValue,
+    ) -> CaResult<NativePut<'v>> {
+        if value.db_field_type() == snap.native_type {
+            return Ok(NativePut::Value(snap.native_type, Cow::Borrowed(value)));
+        }
+        self.native_put_checked(snap, value)
+    }
+
+    /// [`Self::native_put`] of a value of another type than the channel's.
+    #[inline(never)]
+    fn native_put_checked<'v>(
+        &self,
+        snap: &ChannelSnapshotPublic,
+        value: &'v EpicsValue,
+    ) -> CaResult<NativePut<'v>> {
         let native = snap.native_type;
         let array = snap.element_count > 1;
+        let refused = |number: &dyn std::fmt::Debug| {
+            CaError::InvalidValue(format!(
+                "{}: {number:?} is no number a {native:?} channel takes",
+                String::from_utf8_lossy(&self.pv_name),
+            ))
+        };
         let strings = match value {
             EpicsValue::String(_) if native == DbFieldType::Char && array => None,
             EpicsValue::String(s) => Some(std::slice::from_ref(s)),
@@ -3421,7 +3623,7 @@ impl CaChannel {
             _ => None,
         };
         let Some(strings) = strings else {
-            return Ok(NativePut::Value(native as u16, value.convert_to(native)));
+            return NativePut::fitted(value, native).map_err(|n| refused(&n.to_string()));
         };
         // A C server stores the first state that has no string.
         if native == DbFieldType::Enum && !array && strings.is_empty() {
@@ -3437,40 +3639,44 @@ impl CaChannel {
             return Ok(NativePut::ByStates(text));
         }
         if native == DbFieldType::String || (native == DbFieldType::Enum && !array) {
-            return Ok(NativePut::Value(DBR_STRING, value.clone()));
+            return Ok(NativePut::Value(DbFieldType::String, Cow::Borrowed(value)));
         }
         let mut numbers = Vec::with_capacity(strings.len());
+        let mut worst = Fit::Every;
+        // As text, a server refuses it for the underflow.
+        let mut subnormal = false;
         for s in strings {
             if s.as_bytes().is_empty() && !array {
                 numbers.push(String::new());
                 continue;
             }
-            let number = plain_decimal(s.as_bytes())
-                .filter(|n| carries(native, strtod(n.as_bytes()).value))
-                .ok_or_else(|| {
-                    CaError::InvalidValue(format!(
-                        "{}: {:?} is no number a {native:?} channel takes",
-                        String::from_utf8_lossy(&self.pv_name),
-                        s.as_str_lossy()
-                    ))
-                })?;
-            numbers.push(number);
+            let number = plain_decimal(s.as_bytes()).and_then(|n| {
+                let v = strtod(n.as_bytes()).value;
+                // `epicsParseFloat` has none below zero.
+                let underflow =
+                    native == DbFieldType::Float && v > 0.0 && v < f32::MIN_POSITIVE.into();
+                let number = n.parse().map_or(Number::Real(v), Number::Int);
+                worst = worst.max(number.fit(native)?);
+                subnormal |= v.is_subnormal();
+                (!underflow).then_some(n)
+            });
+            numbers.push(number.ok_or_else(|| refused(&s.as_str_lossy()))?);
         }
-        // A FLOAT channel is a FLOAT field, which stores FLT_MAX from a number
-        // and refuses it as text.
-        let as_text = |n: &String| {
+        let has_room = |n: &String| {
             n.is_empty() || (n.len() < MAX_STRING_SIZE && native != DbFieldType::Float)
         };
-        if !array && numbers.iter().all(as_text) {
-            let texts: Vec<PvString> = numbers.into_iter().map(Into::into).collect();
-            let texts = EpicsValue::StringArray(texts.into());
-            return Ok(NativePut::Value(DBR_STRING, texts));
+        let as_text = match worst {
+            Fit::Every => !array && numbers.iter().all(has_room),
+            Fit::Some => !(subnormal && native == DbFieldType::Double),
+        };
+        if as_text {
+            let texts = numbers.into_iter().map(|n| fit_dbr_string(n).into());
+            let texts = Cow::Owned(EpicsValue::StringArray(texts.collect()));
+            return Ok(NativePut::Value(DbFieldType::String, texts));
         }
         let values: Vec<f64> = numbers.iter().map(|n| strtod(n.as_bytes()).value).collect();
-        Ok(NativePut::Value(
-            native as u16,
-            EpicsValue::DoubleArray(values.into()).into_type(native),
-        ))
+        let values = native_numbers(&EpicsValue::DoubleArray(values.into()), native);
+        Ok(NativePut::Value(native, Cow::Owned(values)))
     }
 
     /// Put with no completion (CA_PROTO_WRITE): waits out the circuit's
@@ -3511,8 +3717,8 @@ impl CaChannel {
         value: &EpicsValue,
     ) -> CaResult<Option<Box<HeldPut>>> {
         match self.native_put(snap, value)? {
-            NativePut::Value(dbr_type, value) => self
-                .send_write_nowait_fast(snap, dbr_type, admit_write(snap, &value)?)
+            NativePut::Value(as_type, value) => self
+                .send_write_nowait_fast(snap, as_type as u16, admit_write(snap, &value)?)
                 .map(|()| None),
             NativePut::ByStates(text) => {
                 snap.permit_write()?;
@@ -5822,6 +6028,95 @@ mod expand_shell_vars_tests {
         unsafe { own_process::set_in_own_process(key, "v") };
         let out = expand_shell_vars(b"a\xfe:${EPICS_RS_TEST_SHELL_VAR_\xff}");
         assert_eq!(out, b"a\xfe:v");
+    }
+}
+
+#[cfg(test)]
+mod fitted_tests {
+    use super::{DbFieldType, EpicsValue, NativePut};
+
+    /// The type and value `value` goes as, `None` when it is refused.
+    fn sent(value: EpicsValue, native: DbFieldType) -> Option<(DbFieldType, EpicsValue)> {
+        match NativePut::fitted(&value, native).ok()? {
+            NativePut::Value(as_type, value) => Some((as_type, value.into_owned())),
+            NativePut::ByStates(_) => unreachable!("a number waits for no state"),
+        }
+    }
+
+    /// 70000 to a LONG channel, whose field may be a USHORT, is in range too.
+    #[test]
+    fn an_integer_goes_in_the_ca_type_up_to_its_limits_and_is_refused_past_them() {
+        for (native, least, largest) in [
+            (DbFieldType::Char, -255, 255),
+            (DbFieldType::Short, -0x8000, 0x7fff),
+            (DbFieldType::Enum, -0xffff, 0xffff),
+            (DbFieldType::Long, i32::MIN.into(), i32::MAX.into()),
+        ] {
+            for (end, out) in [(least, -1), (largest, 1)] {
+                let end: i64 = end;
+                let as_sent = Some((native, EpicsValue::Int64(end).convert_to(native)));
+                assert_eq!(sent(EpicsValue::Int64(end), native), as_sent, "{end}");
+                let real = end as f64 + 0.9 * out as f64;
+                assert_eq!(sent(EpicsValue::Double(real), native), as_sent, "{real}");
+
+                let past = end + out;
+                let array = EpicsValue::Int64Array(vec![0, past, 0].into());
+                for refused in [
+                    EpicsValue::Int64(past),
+                    EpicsValue::Double(past as f64),
+                    array,
+                ] {
+                    assert_eq!(sent(refused, native), None, "{native:?} {past}");
+                }
+            }
+            for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert_eq!(sent(EpicsValue::Double(v), native), None, "{native:?} {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_integer_goes_to_a_double_channel_as_the_nearest_double() {
+        const TWO_53: i64 = 1 << 53;
+        let native = DbFieldType::Double;
+        let two_53 = TWO_53 as f64;
+        let two_63 = -(i64::MIN as f64);
+        for (n, nearest) in [
+            (0xffff_ffff, 4_294_967_295.0),
+            (TWO_53 - 1, two_53 - 1.0),
+            (TWO_53, two_53),
+            (TWO_53 + 1, two_53),
+            (TWO_53 + 2, two_53 + 2.0),
+            (i64::MAX, two_63),
+        ] {
+            for (n, nearest) in [(n, nearest), (-n, -nearest)] {
+                let as_sent = Some((native, EpicsValue::Double(nearest)));
+                assert_eq!(sent(EpicsValue::Int64(n), native), as_sent, "{n}");
+                let array = EpicsValue::Int64Array(vec![-1, n, 0].into());
+                let as_sent = EpicsValue::DoubleArray(vec![-1.0, nearest, 0.0].into());
+                assert_eq!(sent(array, native), Some((native, as_sent)), "[{n}]");
+            }
+        }
+        let least = sent(EpicsValue::Int64(i64::MIN), native);
+        assert_eq!(least, Some((native, EpicsValue::Double(-two_63))));
+        let largest = sent(EpicsValue::UInt64(u64::MAX), native);
+        assert_eq!(largest, Some((native, EpicsValue::Double(2.0 * two_63))));
+        let array = sent(EpicsValue::UInt64Array(vec![u64::MAX, 0].into()), native);
+        let as_sent = EpicsValue::DoubleArray(vec![2.0 * two_63, 0.0].into());
+        assert_eq!(array, Some((native, as_sent)));
+    }
+
+    #[test]
+    fn a_float_channel_takes_what_a_float_rounds() {
+        let native = DbFieldType::Float;
+        let max = f64::from(f32::MAX);
+        for (v, as_f32) in [(max, f32::MAX), (-max, -f32::MAX), (1e-46, 0.0)] {
+            let as_sent = Some((native, EpicsValue::Float(as_f32)));
+            assert_eq!(sent(EpicsValue::Double(v), native), as_sent, "{v}");
+        }
+        assert_eq!(sent(EpicsValue::Double(3.5e38), native), None);
+        let infinite = sent(EpicsValue::Double(f64::INFINITY), native);
+        assert_eq!(infinite, Some((native, EpicsValue::Float(f32::INFINITY))));
     }
 }
 

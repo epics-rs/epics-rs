@@ -286,7 +286,10 @@ async fn n_puts_on_one_session_ride_one_op() {
     let Seen::PutInit { ioid, pv_request } = next(&mut seen).await else {
         panic!("expected the PUT INIT first");
     };
-    assert_eq!(pv_request, encode_pv_request_value(&request, ORDER));
+    assert_eq!(
+        pv_request,
+        encode_pv_request_value(&request, ORDER).unwrap()
+    );
     for v in [1.0f64, 2.0, 3.0] {
         assert_eq!(
             next(&mut seen).await,

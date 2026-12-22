@@ -9,9 +9,12 @@ use std::sync::Arc;
 
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
+use epics_pva_rs::error::PvaError;
 use epics_pva_rs::proto::BitSet;
 use epics_pva_rs::pv_request::PvRequestExpr;
-use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+use epics_pva_rs::pvdata::{
+    FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, UnionItem, VariantValue,
+};
 use epics_pva_rs::server_native::source::{
     AccessChecked, ChannelContext, MonitorOptions, MonitorStream, OpError, SourceRead,
 };
@@ -285,4 +288,139 @@ async fn every_put_of_an_op_carries_its_init_request() {
         session.put(&value(v, 0), &changed).await.expect("put");
         assert_eq!(next(&mut f.seen).await, Seen::Put(Some(request(text))));
     }
+}
+
+fn scalar(v: i32) -> PvField {
+    PvField::Scalar(ScalarValue::Int(v))
+}
+
+fn text(v: &str) -> PvField {
+    PvField::Scalar(ScalarValue::String(v.into()))
+}
+
+/// `field()` with one member more.
+fn request_with(name: &str, member: PvField) -> PvField {
+    let mut req = PvStructure::new("");
+    req.set("field", PvField::Structure(PvStructure::new("")));
+    req.set(name, member);
+    PvField::Structure(req)
+}
+
+fn union(selector: i32, name: &str, value: PvField) -> PvField {
+    PvField::Union {
+        selector,
+        variant_name: name.into(),
+        value: Box::new(value),
+    }
+}
+
+fn unions<const N: usize>(items: [Option<(i32, &str, PvField)>; N]) -> PvField {
+    let item = |(selector, name, value): (i32, &str, PvField)| UnionItem {
+        selector,
+        variant_name: name.into(),
+        value,
+    };
+    PvField::UnionArray(items.map(|i| i.map(item)).into())
+}
+
+/// The request the source saw from one op of each kind under `req`, or why
+/// the op failed.
+async fn every_op(
+    f: &mut Fixture,
+    req: &PvField,
+) -> [(&'static str, Result<Option<PvField>, PvaError>); 3] {
+    let get = match f.client.pvget_pv_field_with_request_value(NAME, req).await {
+        Ok(_) => Ok(next(&mut f.seen).await),
+        Err(e) => Err(e),
+    };
+    let put = match f.client.pvput_open(NAME, Some(req)).await {
+        Ok(mut session) => {
+            let mut changed = BitSet::new();
+            changed.set(1);
+            session.put(&value(2.0, 0), &changed).await.expect("put");
+            Ok(next(&mut f.seen).await)
+        }
+        Err(e) => Err(e),
+    };
+    let monitor =
+        f.client
+            .pvmonitor_raw_frames_handle_with_request(NAME, req.clone(), |_, _, _| {}, |_| {});
+    let monitor = match monitor.await {
+        Ok(_held) => Ok(next(&mut f.seen).await),
+        Err(e) => Err(e),
+    };
+    let request_of = |seen| match seen {
+        Seen::Read(r) | Seen::Put(r) | Seen::Subscribe(r, _) => r,
+    };
+    [("get", get), ("put", put), ("monitor", monitor)].map(|(op, seen)| (op, seen.map(request_of)))
+}
+
+/// A union in a request names the member it holds, whichever that is, and
+/// the source sees that member and its value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_union_in_a_request_reaches_the_source_with_its_member() {
+    for (sent, seen) in [
+        (union(0, "a", scalar(1)), union(0, "a", scalar(1))),
+        (union(1, "b", text("x")), union(0, "b", text("x"))),
+        (
+            unions([
+                Some((2, "c", scalar(3))),
+                None,
+                Some((0, "a", text("x"))),
+                Some((2, "c", scalar(4))),
+            ]),
+            unions([
+                Some((1, "c", scalar(3))),
+                None,
+                Some((0, "a", text("x"))),
+                Some((1, "c", scalar(4))),
+            ]),
+        ),
+        (
+            unions([None, None]),
+            PvField::VariantArray(vec![None, None]),
+        ),
+    ] {
+        let mut f = fixture();
+        let want = Some(request_with("pick", seen));
+        for (op, seen) in every_op(&mut f, &request_with("pick", sent.clone())).await {
+            assert_eq!(seen.expect(op), want, "{op}");
+        }
+    }
+}
+
+/// A request that no one type describes is refused at every kind of op, with
+/// the member and what it holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_contradicts_itself_is_refused() {
+    let mut f = fixture();
+    for (member, reason) in [
+        (
+            PvField::ScalarArray(vec![ScalarValue::Int(1), ScalarValue::String("x".into())]),
+            "in `pick`, one place holds both int[] and string[]",
+        ),
+        (
+            unions([Some((1, "b", scalar(1))), Some((1, "c", scalar(1)))]),
+            "in `pick`, union selector 1 stands for both `b` and `c`",
+        ),
+        (
+            unions([Some((1, "b", scalar(1))), Some((1, "b", text("x")))]),
+            "in `pick`, in `b`, one place holds both int and string",
+        ),
+        (
+            PvField::Variant(Box::new(VariantValue {
+                desc: Some(FieldDesc::Scalar(ScalarType::Int)),
+                value: text("x"),
+            })),
+            "in `pick`",
+        ),
+    ] {
+        for (op, seen) in every_op(&mut f, &request_with("pick", member)).await {
+            assert!(
+                matches!(&seen, Err(PvaError::InvalidValue(e)) if e.contains(reason)),
+                "{op}, expected {reason:?}: {seen:?}"
+            );
+        }
+    }
+    assert!(f.seen.try_recv().is_err());
 }

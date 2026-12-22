@@ -48,7 +48,7 @@ use epics_bridge_rs::pva_gateway::{
 };
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::pvdata::{
-    FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, TypedScalarArray,
+    FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, TypedScalarArray, UnionItem,
 };
 use epics_pva_rs::server_native::source::{AccessChecked, ChannelContext, OpError, SourceRead};
 use epics_pva_rs::server_native::{
@@ -2978,6 +2978,154 @@ async fn a_put_op_takes_the_type_its_upstream_projects() {
         .await
         .expect("the put reaches the upstream");
     assert_eq!(*puts.lock().unwrap(), [4.0]);
+}
+
+/// An upstream that records the pvRequest of every PUT and MONITOR it is
+/// opened with.
+struct RecordingUpstream {
+    seen: tokio::sync::mpsc::UnboundedSender<Option<PvField>>,
+    /// Keeps each monitor's stream open.
+    posts: std::sync::Mutex<Vec<tokio::sync::mpsc::Sender<PvField>>>,
+}
+
+impl RecordingUpstream {
+    const PV: &'static str = "GW:REQ:PV";
+
+    fn saw(&self, ctx: &ChannelContext) {
+        let _ = self.seen.send(ctx.pv_request.as_deref().cloned());
+    }
+}
+
+impl ChannelSource for RecordingUpstream {
+    fn list_pvs(&self) -> Vec<RecordName> {
+        vec![Self::PV.into()]
+    }
+    async fn has_pv(&self, n: &[u8]) -> bool {
+        n == Self::PV.as_bytes()
+    }
+    async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
+        Some(nt_double_desc())
+    }
+    async fn get_value(&self, _: &[u8]) -> Option<PvField> {
+        Some(nt_double_value(1.0))
+    }
+    async fn is_writable(&self, _: &[u8]) -> bool {
+        true
+    }
+    async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
+        Ok(())
+    }
+    async fn put_delta_checked(
+        &self,
+        _: AccessChecked,
+        _: Arc<FieldDesc>,
+        _: epics_pva_rs::proto::BitSet,
+        _: &PvField,
+        ctx: ChannelContext,
+    ) -> Result<(), OpError> {
+        self.saw(&ctx);
+        Ok(())
+    }
+    async fn subscribe(
+        &self,
+        _: &[u8],
+    ) -> Option<epics_pva_rs::server_native::MonitorStream<PvField>> {
+        None
+    }
+    async fn subscribe_checked_opts(
+        &self,
+        _: AccessChecked,
+        ctx: ChannelContext,
+        _: epics_pva_rs::server_native::source::MonitorOptions,
+    ) -> Option<epics_pva_rs::server_native::MonitorStream<PvField>> {
+        self.saw(&ctx);
+        let (post, posts) = tokio::sync::mpsc::channel(1);
+        self.posts.lock().unwrap().push(post);
+        Some(epics_pva_rs::server_native::MonitorStream::Channel(posts))
+    }
+}
+
+/// `field()` with a member `pick`.
+fn picking(pick: PvField) -> PvField {
+    let mut req = PvStructure::new("");
+    req.set("field", PvField::Structure(PvStructure::new("")));
+    req.set("pick", pick);
+    PvField::Structure(req)
+}
+
+/// The gateway hands on the union a downstream request holds, on a PUT and
+/// on a MONITOR, and gives each request that holds another its own upstream
+/// monitor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_union_in_a_request_reaches_the_upstream() {
+    let int = |v| PvField::Scalar(ScalarValue::Int(v));
+    let union = |selector, name: &str, value| PvField::Union {
+        selector,
+        variant_name: name.into(),
+        value: Box::new(value),
+    };
+    let item = |selector, name: &str, value| {
+        Some(UnionItem {
+            selector,
+            variant_name: name.into(),
+            value,
+        })
+    };
+    let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let (_us, us_addr) = spawn_upstream_source(RecordingUpstream {
+        seen: seen_tx,
+        posts: Default::default(),
+    });
+    let upstream_client = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let gw =
+        PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
+    let client = gw.client_config();
+    let mut monitors = Vec::new();
+    for (sent, want) in [
+        (union(1, "b", int(1)), union(0, "b", int(1))),
+        (union(1, "b", int(2)), union(0, "b", int(2))),
+        (union(2, "c", int(1)), union(0, "c", int(1))),
+        (
+            PvField::UnionArray(vec![item(2, "c", int(1)), None, item(1, "b", int(1))]),
+            PvField::UnionArray(vec![item(1, "c", int(1)), None, item(0, "b", int(1))]),
+        ),
+    ] {
+        let (sent, want) = (picking(sent), Some(picking(want)));
+        let mut session = client
+            .pvput_open(RecordingUpstream::PV, Some(&sent))
+            .await
+            .expect("the put op opens");
+        let mut changed = epics_pva_rs::proto::BitSet::new();
+        changed.set(1);
+        session
+            .put(&nt_double_value(4.0), &changed)
+            .await
+            .expect("the put reaches the upstream");
+        assert_eq!(
+            tokio::time::timeout(FACT_BUDGET, seen.recv()).await,
+            Ok(Some(want.clone()))
+        );
+        monitors.push(
+            client
+                .pvmonitor_raw_frames_handle_with_request(
+                    RecordingUpstream::PV,
+                    sent,
+                    |_, _, _| {},
+                    |_| {},
+                )
+                .await
+                .expect("the monitor starts"),
+        );
+        assert_eq!(
+            tokio::time::timeout(FACT_BUDGET, seen.recv()).await,
+            Ok(Some(want))
+        );
+    }
 }
 
 /// An upstream IOC that refuses every read and write with a `Status` of its

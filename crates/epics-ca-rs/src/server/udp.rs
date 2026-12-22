@@ -1395,20 +1395,26 @@ async fn flush_send_buf(
     batch.send_buf.clear();
 }
 
-/// Per-source-IP token bucket on the UDP search responder. Mitigates
+/// Per-source-IP cap on the UDP search responder. Mitigates
 /// amplification (a tiny SEARCH eliciting a much larger SEARCH_REPLY
 /// across many records) and absurd loops from misconfigured clients.
 ///
-/// Disabled when neither env var is set; the cost is one IP-equality
-/// comparison per packet otherwise. The implementation is a fixed
-/// 1-second sliding window — coarse but cheap; replace with
-/// per-IP token buckets if a finer policy is ever needed.
+/// A fixed one-second window: coarse but cheap; replace with per-IP
+/// token buckets if a finer policy is ever needed.
 #[cfg(tokio_backend)]
 struct UdpRateLimiter {
-    enabled: bool,
+    /// 0 is no limit.
     cap_per_sec: u32,
-    counts:
-        std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, (std::time::Instant, u32)>>,
+    window: std::sync::Mutex<SearchWindow>,
+}
+
+/// The searches admitted from each source since the window opened. One window
+/// for all sources, so that dropping the old counts is one step a second and
+/// never a scan per packet, however many addresses a flood comes from.
+#[cfg(tokio_backend)]
+struct SearchWindow {
+    since: std::time::Instant,
+    counts: std::collections::HashMap<std::net::IpAddr, u32>,
 }
 
 #[cfg(tokio_backend)]
@@ -1417,40 +1423,69 @@ impl UdpRateLimiter {
         let cap = epics_base_rs::runtime::env::get_lossy("EPICS_CAS_UDP_SEARCH_RATE_LIMIT")
             .and_then(|s| s.parse().ok())
             .unwrap_or(0u32);
+        Self::new(cap)
+    }
+
+    fn new(cap_per_sec: u32) -> Self {
         Self {
-            enabled: cap > 0,
-            cap_per_sec: cap,
-            counts: std::sync::Mutex::new(std::collections::HashMap::new()),
+            cap_per_sec,
+            window: std::sync::Mutex::new(SearchWindow {
+                since: std::time::Instant::now(),
+                counts: std::collections::HashMap::new(),
+            }),
         }
     }
 
     fn allow(&self, src: &SocketAddr) -> bool {
-        if !self.enabled {
-            return true;
+        self.cap_per_sec == 0 || self.allow_at(src.ip(), std::time::Instant::now())
+    }
+
+    fn allow_at(&self, src: std::net::IpAddr, now: std::time::Instant) -> bool {
+        let mut window = self.window.lock().unwrap();
+        if now.saturating_duration_since(window.since) >= std::time::Duration::from_secs(1) {
+            window.since = now;
+            window.counts = std::collections::HashMap::new();
         }
-        let ip = src.ip();
-        let now = std::time::Instant::now();
-        let mut counts = self.counts.lock().unwrap();
-        let entry = counts.entry(ip).or_insert((now, 0));
-        if now.duration_since(entry.0) >= std::time::Duration::from_secs(1) {
-            entry.0 = now;
-            entry.1 = 0;
+        let admitted = window.counts.entry(src).or_insert(0);
+        let allowed = *admitted < self.cap_per_sec;
+        *admitted += u32::from(allowed);
+        allowed
+    }
+}
+
+#[cfg(all(test, tokio_backend))]
+mod search_rate_limit_tests {
+    use super::*;
+    use std::net::IpAddr;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_source_gets_its_cap_in_each_second() {
+        let limiter = UdpRateLimiter::new(2);
+        let (a, b): (IpAddr, IpAddr) = ([10, 0, 0, 1].into(), [10, 0, 0, 2].into());
+        let start = limiter.window.lock().unwrap().since;
+        assert!(limiter.allow_at(a, start));
+        assert!(limiter.allow_at(a, start));
+        assert!(!limiter.allow_at(a, start));
+        assert!(limiter.allow_at(b, start), "one source spent another's cap");
+        assert!(!limiter.allow_at(a, start + Duration::from_millis(999)));
+        assert!(limiter.allow_at(a, start + Duration::from_secs(1)));
+
+        let off = UdpRateLimiter::new(0);
+        assert!((0..100).all(|_| off.allow(&SocketAddr::new(a, 1))));
+    }
+
+    /// Every packet of a flood from changing addresses once scanned the counts
+    /// of all the others: 200 000 of them took minutes.
+    #[test]
+    fn a_flood_of_sources_costs_each_packet_the_same() {
+        let limiter = UdpRateLimiter::new(1);
+        let start = limiter.window.lock().unwrap().since;
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        for n in 0..200_000u32 {
+            assert!(limiter.allow_at(IpAddr::V4(n.into()), start));
+            assert!(Instant::now() < deadline, "at source {n}");
         }
-        if entry.1 >= self.cap_per_sec {
-            return false;
-        }
-        entry.1 += 1;
-        // Periodic GC: prune stale entries every 1024 packets to keep
-        // the map bounded under DDoS conditions where sources rotate.
-        if counts.len() > 4096 {
-            // Age forward (`now - t`) rather than a `now - 5s` cutoff:
-            // subtracting a Duration from an Instant panics on Windows
-            // (QPC-since-boot) when machine uptime is shorter than 5s.
-            counts.retain(|_, (t, _)| {
-                now.saturating_duration_since(*t) <= std::time::Duration::from_secs(5)
-            });
-        }
-        true
     }
 }
 

@@ -280,8 +280,7 @@ pub async fn run_repeater_with_debug(debug: u8) -> io::Result<()> {
 /// `EPICS_CA_REPEATER_PORT` (C `udpiiu::repeaterPort`, `udpiiu.cpp:168`).
 pub async fn ensure_repeater(repeater_port: u16) {
     if !repeater_installed(repeater_port) {
-        // Off the reactor: the spawn waits out the child's O(OPEN_MAX)
-        // descriptor loop, 128 ms at OPEN_MAX 2^20.
+        // Off the reactor: the fork and the exec block.
         let _ = epics_base_rs::runtime::task::spawn_blocking(spawn_repeater).await;
         // Give it a moment to start, then register
         epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(50)).await;
@@ -491,6 +490,8 @@ fn spawn_detached(bin: &std::path::Path) -> bool {
 /// Unix: every descriptor past stdio closes at exec, as C closes them
 /// (posix/osdProcess.c:110-126); std marks its own CLOEXEC, not those our
 /// parent left us. Marked rather than closed, so std's exec-error pipe works.
+/// C walks every number up to the descriptor limit, which can be 2^30 and
+/// which an older descriptor can be above; here only the open ones are marked.
 /// On Linux the daemon starts on SCHED_OTHER, as C drops a client's
 /// SCHED_FIFO before exec (posix/osdProcess.c:128-137).
 ///
@@ -502,15 +503,23 @@ fn spawn_detached(bin: &std::path::Path) -> bool {
 fn spawn_detached(bin: &std::path::Path) -> bool {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    // SAFETY: sysconf has no preconditions.
-    let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(0, libc::c_int::MAX as _);
+    let open: Vec<libc::c_int> = std::fs::read_dir(if cfg!(target_os = "linux") {
+        "/proc/self/fd"
+    } else {
+        "/dev/fd"
+    })
+    .into_iter()
+    .flatten()
+    .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+    .filter(|&fd| fd > libc::STDERR_FILENO)
+    .collect();
     let mut cmd = Command::new(bin);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     // SAFETY: the hook runs in the single-threaded child and calls only
-    // fork, _exit, fcntl and sched_setscheduler, on a parameter built
-    // before the fork.
+    // fork, _exit, close_range, fcntl and sched_setscheduler, on a list and
+    // a parameter built before the fork.
     unsafe {
         #[cfg(target_os = "linux")]
         let other: libc::sched_param = std::mem::zeroed();
@@ -520,7 +529,16 @@ fn spawn_detached(bin: &std::path::Path) -> bool {
                 0 => {}
                 _ => libc::_exit(0),
             }
-            for fd in 3..open_max as libc::c_int {
+            // Marks one that another thread opened after the listing too.
+            // Linux before 5.11 refuses it.
+            #[cfg(target_os = "linux")]
+            libc::syscall(
+                libc::SYS_close_range,
+                libc::STDERR_FILENO as libc::c_uint + 1,
+                libc::c_uint::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            );
+            for &fd in &open {
                 libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
             }
             #[cfg(target_os = "linux")]
@@ -863,23 +881,33 @@ mod tests {
         }
     }
 
-    /// A pipe our parent left us without CLOEXEC reads EOF once we close it,
-    /// though the daemon outlives us. In a process of its own, where no
-    /// other test's child can inherit the write end.
-    #[test]
-    fn a_detached_daemon_holds_no_descriptor_past_stdio() {
+    /// Whether a daemon started while this process holds a pipe's write end,
+    /// inheritable and at `lowest` or above, keeps it from reading EOF once
+    /// this process has closed it.
+    fn a_daemon_holds_a_pipe_from(lowest: libc::c_int, limit: Option<libc::rlim_t>) -> bool {
         use std::os::unix::fs::PermissionsExt;
-        if own_process::rerun_with_env::<&str>(&[]) {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let daemon = dir.path().join("daemon");
         std::fs::write(&daemon, "#!/bin/sh\nexec sleep 3\n").unwrap();
         std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut fds = [0; 2];
-        // SAFETY: `fds` has room for both ends; pipe(2) leaves them inheritable.
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: `fds` has room for both ends; pipe(2) leaves them
+        // inheritable, as F_DUPFD does. `nofile` is a plain C struct, valid
+        // all-zero.
+        let write = unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            let write = libc::fcntl(fds[1], libc::F_DUPFD, lowest);
+            assert!(write >= lowest, "{}", io::Error::last_os_error());
+            libc::close(fds[1]);
+            if let Some(limit) = limit {
+                let mut nofile: libc::rlimit = std::mem::zeroed();
+                assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut nofile), 0);
+                nofile.rlim_cur = limit;
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &nofile), 0);
+            }
+            write
+        };
         assert!(spawn_detached(&daemon));
         let mut hup = libc::pollfd {
             fd: fds[0],
@@ -887,13 +915,33 @@ mod tests {
             revents: 0,
         };
         // SAFETY: both fds are ours; `hup` is one valid pollfd.
-        let ready = unsafe {
-            libc::close(fds[1]);
+        unsafe {
+            libc::close(write);
             let ready = libc::poll(&mut hup, 1, 1000);
+            assert!(ready >= 0, "{}", io::Error::last_os_error());
             libc::close(fds[0]);
-            ready
-        };
-        assert_eq!(ready, 1, "the daemon holds the write end");
+            ready == 0
+        }
+    }
+
+    /// A pipe our parent left us without CLOEXEC reads EOF once we close it,
+    /// though the daemon outlives us. In a process of its own, where no
+    /// other test's child can inherit the write end.
+    #[test]
+    fn a_detached_daemon_holds_no_descriptor_past_stdio() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        assert!(!a_daemon_holds_a_pipe_from(3, None));
+    }
+
+    /// Nor one above the descriptor limit, which was lowered after it opened.
+    #[test]
+    fn a_detached_daemon_holds_no_descriptor_above_the_limit() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        assert!(!a_daemon_holds_a_pipe_from(200, Some(100)));
     }
 
     /// A daemon that exits at once, as one that loses the race for a free
@@ -1172,60 +1220,42 @@ mod tests {
     }
 
     /// A client created on a current-thread runtime starts the repeater
-    /// daemon while that runtime's other tasks keep running, though the
-    /// spawn itself waits out the child's O(OPEN_MAX) descriptor loop.
-    ///
-    /// The daemon arm needs a sibling `ca-repeater-rs`, so the test re-runs
-    /// itself from a hard link that has one. Linux only: there the fd limit
-    /// can be raised until the spawn outlasts scheduling noise.
+    /// daemon while that runtime's other tasks keep running. The daemon's
+    /// exec waits for the lease this process holds on its file, which one of
+    /// those tasks gives up; the kernel takes it by itself only after 45 s
+    /// (`/proc/sys/fs/lease-break-time`). Linux only, as leases are.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_client_runtime_keeps_running_while_the_daemon_starts() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        use std::os::unix::fs::PermissionsExt;
-        use std::time::{Duration, Instant};
-        const TEST: &str =
-            "repeater::tests::a_client_runtime_keeps_running_while_the_daemon_starts";
-        const ROLE: &str = "EPICS_RS_REPEATER_SIBLING_DIR";
-
-        let Some(dir) = std::env::var_os(ROLE).map(std::path::PathBuf::from) else {
-            let exe = std::env::current_exe().unwrap();
-            let dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
-            let link = dir.path().join(exe.file_name().unwrap());
-            std::fs::hard_link(&exe, &link).unwrap();
-            let daemon = dir.path().join("ca-repeater-rs");
-            let started = dir.path().join("started");
-            std::fs::write(&daemon, format!("#!/bin/sh\n: > '{}'\n", started.display())).unwrap();
-            std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let mut child = own_process::Child::at(&link, TEST);
-            child.command().env(ROLE, dir.path());
-            let out = child.output();
-            assert!(
-                out.status.success(),
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            return;
-        };
-
-        // SAFETY: a plain C struct, valid all-zero; the calls take its address.
+        let exe = std::env::current_exe().unwrap();
+        assert!(
+            !exe.with_file_name("ca-repeater-rs").exists(),
+            "a sibling would take the daemon arm"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = dir.path().join("ca-repeater-rs");
+        std::fs::write(&daemon, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let leased = std::fs::File::open(&daemon).unwrap();
+        // SAFETY: a descriptor `leased` owns. SIGIO, which asks for the lease
+        // back, would end this process.
         unsafe {
-            let mut nofile: libc::rlimit = std::mem::zeroed();
-            libc::getrlimit(libc::RLIMIT_NOFILE, &mut nofile);
-            nofile.rlim_cur = nofile.rlim_max;
-            libc::setrlimit(libc::RLIMIT_NOFILE, &nofile);
+            libc::signal(libc::SIGIO, libc::SIG_IGN);
+            let took = libc::fcntl(leased.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK);
+            assert_eq!(took, 0, "{}", io::Error::last_os_error());
         }
-        let begun = Instant::now();
-        assert!(spawn_detached(std::path::Path::new("/bin/sh")));
-        let spawn = begun.elapsed();
 
         let held = named_port::HeldPort::udp();
         let port = held.port;
         // SAFETY: the only other thread is libtest's, waiting for this test.
         unsafe {
+            own_process::set_in_own_process("PATH", dir.path());
             own_process::set_in_own_process("EPICS_CA_REPEATER_PORT", port.to_string());
             own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "");
             own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
@@ -1236,28 +1266,30 @@ mod tests {
             .enable_all()
             .build()
             .expect("client runtime");
-        let started = dir.join("started");
         let longest = rt.block_on(async {
-            let _client = crate::client::CaClient::new().await.expect("CA client");
             let deadline =
                 epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
             let mut longest = Duration::ZERO;
             let mut last = Instant::now();
+            let _client = crate::client::CaClient::new().await.expect("CA client");
             loop {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-                let now = Instant::now();
-                longest = longest.max(now - last);
-                last = now;
-                if started.exists() {
-                    return longest;
+                // SAFETY: a descriptor `leased` owns.
+                let lease = unsafe { libc::fcntl(leased.as_raw_fd(), libc::F_GETLEASE) };
+                if lease != libc::F_WRLCK {
+                    break;
                 }
-                assert!(now < deadline, "the client never started the daemon");
+                assert!(last < deadline, "the client never started the daemon");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                longest = longest.max(last.elapsed());
+                last = Instant::now();
             }
+            // SAFETY: the same.
+            unsafe { libc::fcntl(leased.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) };
+            longest
         });
         assert!(
-            longest < spawn / 2,
-            "the client's runtime stood still for {longest:?} while the daemon \
-             started; the spawn alone takes {spawn:?}"
+            longest < Duration::from_secs(20),
+            "the client's runtime stood still for {longest:?} while the daemon started"
         );
     }
 }

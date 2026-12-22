@@ -31,6 +31,7 @@ use arc_swap::ArcSwap;
 use epics_base_rs::runtime::task::{Period, Reactor};
 use epics_base_rs::server::database::{Lookup, PvDatabase};
 use epics_base_rs::types::RecordName;
+use futures_util::StreamExt;
 use tokio::sync::{RwLock, watch};
 
 use crate::error::BridgeResult;
@@ -51,6 +52,10 @@ use super::stats::Stats;
 #[cfg(tokio_backend)]
 use super::upstream::UpstreamManager;
 use super::upstream::UpstreamManagerConfig;
+
+/// How many preload names are connected at once: each has its own connect
+/// timeout, which the searches of a longer list would use up.
+const PRELOAD_AT_ONCE: usize = 1000;
 
 /// Whether the gateway caches upstream values or forwards each read.
 ///
@@ -1030,19 +1035,28 @@ impl GatewayServer {
             None => return Ok(0),
         };
         let content = std::fs::read(path)?;
+        let subscribing: Vec<_> = content
+            .split(|b| *b == b'\n')
+            .map(<[u8]>::trim_ascii)
+            .filter(|name| !name.is_empty() && !name.starts_with(b"#"))
+            .map(|name| {
+                let (upstream, name) = (self.upstream.clone(), name.to_vec());
+                async move {
+                    let subscribed = upstream.subscribe(&name).await;
+                    (name, subscribed)
+                }
+            })
+            .collect();
+        let mut subscribed =
+            futures_util::stream::iter(subscribing).buffer_unordered(PRELOAD_AT_ONCE);
+
         let mut count = 0;
-
-        for line in content.split(|b| *b == b'\n') {
-            let name = line.trim_ascii();
-            if name.is_empty() || name.starts_with(b"#") {
-                continue;
-            }
-
-            match self.upstream.subscribe(name).await {
+        while let Some((name, subscribed)) = subscribed.next().await {
+            match subscribed {
                 Ok(true) => count += 1,
                 Ok(false) => {}
                 Err(e) => tracing::warn!(
-                    pv = %String::from_utf8_lossy(name),
+                    pv = %String::from_utf8_lossy(&name),
                     error = %e,
                     "ca-gateway-rs: preload PV not subscribed; skipping it"
                 ),
@@ -2765,6 +2779,36 @@ mod tests {
                 .expect("the preload ends");
         assert_eq!(preloaded.ok(), Some(1));
         until_serving(&gw, "GW:a", 1.0, false).await;
+    }
+
+    /// A preload name that is absent upstream holds up neither the names
+    /// after it nor, once it is given up, those past the names tried at once.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_absent_preload_name_holds_up_no_other() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("temp");
+        for (absent, connect_timeout) in [
+            (PRELOAD_AT_ONCE - 1, Duration::MAX),
+            (PRELOAD_AT_ONCE, Duration::from_secs(2)),
+        ] {
+            let (mut gw, _upstream) =
+                gateway_over(port, &[("GW:a", 1.0)], "GW:.* ALLOW\n", connect_timeout).await;
+            let preload = dir.path().join("preload");
+            let mut names: String = (0..absent).map(|i| format!("GW:absent{i}\n")).collect();
+            names.push_str("GW:a\n");
+            std::fs::write(&preload, names).expect("preload file");
+            gw.config.preload_path = Some(preload);
+            tokio::select! {
+                preloaded = gw.preload_pvs() => assert_eq!(preloaded.ok(), Some(1)),
+                () = until_serving(&gw, "GW:a", 1.0, false) => {}
+            }
+            until_serving(&gw, "GW:a", 1.0, false).await;
+        }
     }
 
     /// A search for a name whose upstream went down is answered

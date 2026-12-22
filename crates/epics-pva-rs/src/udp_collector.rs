@@ -2628,6 +2628,23 @@ pub(crate) mod tests {
             members.renew(Host::read(), &collector.socket);
         }
 
+        /// A listener of a group by each family, `iface` named by both.
+        fn dual_listeners(manager: &UdpManager, iface: Option<&str>) -> [SearchListener; 2] {
+            [(Family::V4, SITE_GROUP), (Family::V6, LINK_GROUP)].map(|(family, asked)| {
+                let asked = group(asked, iface);
+                let takes = Takes::Only(vec![Asked::Group(asked.clone())]);
+                manager
+                    .on_search_of(family, 0, takes, &[asked], Listened::Any)
+                    .expect("a collector binds")
+            })
+        }
+
+        fn renew(listener: &SearchListener) {
+            let collector = &listener.listener.collector;
+            let mut members = collector.members.lock();
+            members.renew(Host::read(), &collector.socket);
+        }
+
         /// An address can be on a tunnel too, which has no broadcast address.
         #[epics_macros_rs::epics_test]
         async fn a_broadcast_is_answered_where_two_interfaces_hold_the_address() {

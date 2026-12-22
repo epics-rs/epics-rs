@@ -349,6 +349,56 @@ mod v4_by_index {
     }
 }
 
+/// What the interfaces take, by the kernel's own tables. Linux keeps the
+/// membership of an interface that went on the socket, and one that comes
+/// back under the same index does not know of it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod on_device {
+    use super::{Ipv4Addr, Ipv6Addr, Membership};
+
+    /// Whether the interface of `membership` takes the group, or any where
+    /// the routing table chose it; true where the kernel does not tell.
+    pub(super) fn takes(membership: Membership) -> bool {
+        let table = |name| std::fs::read_to_string(format!("/proc/thread-self/net/{name}"));
+        match membership {
+            Membership::V4OnIndex { group, index } => {
+                table("igmp").map_or(true, |table| in_igmp(&table, group, index))
+            }
+            Membership::V4OnAddr { group, .. } => {
+                table("igmp").map_or(true, |table| in_igmp(&table, group, 0))
+            }
+            Membership::V6 { group, index } => {
+                table("igmp6").map_or(true, |table| in_igmp6(&table, group, index))
+            }
+        }
+    }
+
+    /// An interface has a line and each of its groups one below it, in hex
+    /// as the address lies in memory. `index` 0 is any.
+    fn in_igmp(table: &str, group: Ipv4Addr, index: u32) -> bool {
+        let group = format!("{:08X}", u32::from_ne_bytes(group.octets()));
+        let mut on = None;
+        table.lines().skip(1).any(|line| {
+            let first = line.split_whitespace().next();
+            if line.starts_with('\t') {
+                return (index == 0 || on == Some(index)) && first == Some(&group);
+            }
+            on = first.and_then(|n| n.parse().ok());
+            false
+        })
+    }
+
+    /// A line for each group: the interface's index and name, the group.
+    fn in_igmp6(table: &str, group: Ipv6Addr, index: u32) -> bool {
+        let group = format!("{:032x}", u128::from(group));
+        table.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            let on = fields.next().and_then(|n| n.parse().ok());
+            (index == 0 || on == Some(index)) && fields.nth(1) == Some(&group)
+        })
+    }
+}
+
 /// The longest a [`CollectorUdpSocket`] receive waits before returning
 /// `Ok(None)`.
 pub const COLLECTOR_WAKE: std::time::Duration = std::time::Duration::from_millis(200);

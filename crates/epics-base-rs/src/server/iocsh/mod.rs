@@ -1255,11 +1255,12 @@ impl IocShell {
 
     /// Run the interactive REPL. Blocks until exit or EOF.
     ///
-    /// When stdin is not a terminal (piped input, `<script.cmd` shell
-    /// redirect, here-doc, ...) the rustyline line editor is skipped and
-    /// lines come straight off stdin. That is an editor choice only: the
-    /// PROMPT is not a terminal decoration in C and is not one here either,
-    /// see `Self::run_repl_piped`.
+    /// The rustyline line editor is skipped and lines come straight off stdin
+    /// when stdin is not a terminal (piped input, `<script.cmd` shell redirect,
+    /// here-doc, ...), when `IOCSH_HISTEDIT_DISABLE` is set, on a `TERM` the
+    /// editor cannot edit, and once it cannot read or draw. That is an editor
+    /// choice only: the PROMPT is not a terminal decoration in C and is not one
+    /// here either, see `Self::run_repl_piped`.
     pub fn run_repl(&self) -> Result<(), String> {
         // C `iocsh.cpp:1045-1050` sets `scope.interactive` from
         // `pathname == NULL` — reading stdin, terminal or not — so the
@@ -1289,10 +1290,10 @@ impl IocShell {
                 if edits {
                     return self.run_repl_interactive();
                 }
-                return self.run_repl_piped(&iocsh_prompt().0);
+                return self.run_repl_piped(&iocsh_prompt().0, false);
             }
         }
-        self.run_repl_piped(&iocsh_prompt().1)
+        self.run_repl_piped(&iocsh_prompt().1, false)
     }
 
     #[cfg(not(epics_embedded_target))]
@@ -1361,6 +1362,9 @@ impl IocShell {
         let (raw_prompt, styled_prompt) = iocsh_prompt_if(want_color);
         let prompt = (raw_prompt.as_str(), styled_prompt.as_str());
 
+        // The editor failed inside a line, and what is left of that line comes
+        // next: `#dbpf X 1` without its `#`, say.
+        let mut lost = false;
         loop {
             let read = self.next_line(|| {
                 #[cfg(unix)]
@@ -1370,9 +1374,12 @@ impl IocShell {
                 Some(rl.readline(&prompt))
             });
             let Some(read) = read else {
-                return self.run_repl_piped(&styled_prompt);
+                return self.run_repl_piped(&styled_prompt, lost);
             };
+            let begun = rl.helper().is_some_and(|h| h.line_begun.take());
+            let rest = std::mem::take(&mut lost);
             match read {
+                Ok(_) if rest => continue,
                 Ok(line) => {
                     let line = line.trim().to_string();
                     if line.is_empty() {
@@ -1392,8 +1399,21 @@ impl IocShell {
                 Err(rustyline::error::ReadlineError::Eof) => break,
                 Err(rustyline::error::ReadlineError::Interrupted) => continue,
                 Err(e) => {
-                    self.show_error(&format!("readline error: {e}"));
-                    break;
+                    // A byte that is not UTF-8 was taken from the line.
+                    let bad_byte = matches!(&e, rustyline::error::ReadlineError::Io(e)
+                        if e.kind() == std::io::ErrorKind::InvalidData);
+                    lost = rest || begun || bad_byte;
+                    let left = if lost {
+                        "; nothing is run up to the next line end"
+                    } else {
+                        ""
+                    };
+                    self.show_error(&format!("readline error: {e}{left}"));
+                    if !bad_byte {
+                        // Its prompt had no reader, say. Whether stdin has
+                        // ended is for the read without it to say.
+                        return self.run_repl_piped(&styled_prompt, lost);
+                    }
                 }
             }
         }
@@ -1401,7 +1421,9 @@ impl IocShell {
         Ok(())
     }
 
-    /// The same shell, reading a pipe instead of a line editor.
+    /// The same shell without the line editor: from a pipe, or from a terminal
+    /// [`Self::run_repl`] starts no editor on. `lost` is that of
+    /// `run_repl_interactive`.
     ///
     /// C prints the prompt from the READER, not from a terminal check:
     /// `epicsReadline.c:75-76` is `if (prompt) { fputs(prompt, stdout);
@@ -1432,6 +1454,7 @@ impl IocShell {
             });
             match read {
                 Ok(0) => break, // EOF
+                Ok(_) if std::mem::take(&mut lost) => continue,
                 Ok(_) => {
                     if typed {
                         erase_backspaces(&mut line);

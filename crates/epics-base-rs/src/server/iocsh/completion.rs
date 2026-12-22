@@ -26,9 +26,11 @@
 //! locate the cursor inside `dbpr("X")`. This scanner works on the
 //! untouched line, so the quoted-parenthesised form completes here.
 
+use std::cell::Cell;
 use std::sync::{Arc, RwLock};
 
 use rustyline::completion::{Completer, Pair};
+use rustyline::validate::{ValidationContext, ValidationResult};
 use rustyline::{Context, Helper};
 
 use super::registry::{ArgType, CommandRegistry};
@@ -150,11 +152,18 @@ fn complete_path(word: &str) -> Vec<String> {
 pub(crate) struct IocshCompleter {
     registry: Arc<RwLock<CommandRegistry>>,
     db: Arc<PvDatabase>,
+    /// The editor holds part of a line whose end it has not read. An error of
+    /// its own does not say so.
+    pub(crate) line_begun: Cell<bool>,
 }
 
 impl IocshCompleter {
     pub(crate) fn new(registry: Arc<RwLock<CommandRegistry>>, db: Arc<PvDatabase>) -> Self {
-        Self { registry, db }
+        Self {
+            registry,
+            db,
+            line_begun: Cell::new(false),
+        }
     }
 
     /// Every name `dbCompleteRecord` walks: `dbFirstRecord` /
@@ -248,9 +257,21 @@ impl Completer for IocshCompleter {
 
 impl rustyline::hint::Hinter for IocshCompleter {
     type Hint = String;
+
+    /// Asked for after each change of the line, before that is drawn.
+    fn hint(&self, line: &str, _pos: usize, _ctx: &Context<'_>) -> Option<String> {
+        self.line_begun.set(!line.is_empty());
+        None
+    }
 }
 impl rustyline::highlight::Highlighter for IocshCompleter {}
-impl rustyline::validate::Validator for IocshCompleter {}
+impl rustyline::validate::Validator for IocshCompleter {
+    /// Asked for at Enter.
+    fn validate(&self, _ctx: &mut ValidationContext) -> rustyline::Result<ValidationResult> {
+        self.line_begun.set(false);
+        Ok(ValidationResult::Valid(None))
+    }
+}
 impl Helper for IocshCompleter {}
 
 #[cfg(test)]

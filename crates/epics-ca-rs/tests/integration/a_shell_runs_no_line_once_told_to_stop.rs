@@ -638,6 +638,74 @@ mod of_its_own {
         assert!(files.path("further").exists(), "its last line");
     }
 
+    /// The same for `ioc st.cmd | head` typed at a terminal.
+    #[epics_base_rs::epics_test]
+    async fn a_shell_at_a_terminal_reads_on_once_its_stdout_is_gone() {
+        const TEST: &str = "a_shell_at_a_terminal_reads_on_once_its_stdout_is_gone";
+        if own_process::is_child() {
+            prompt().await.unwrap().unwrap();
+            epics_base_rs::runtime::exit::exit(0)
+        }
+        let files = Files::new();
+        let (mut terminal, slave) = terminal();
+        let fresh = mode(&terminal);
+        let mut child = child(TEST, &files);
+        child.command().stdin(slave).env("TERM", "xterm");
+        let mut program = child.spawn();
+        let mut out = program.stdout();
+        read_until(&mut out, &[PASTE_ON, "epics> "]);
+        drop(out);
+        terminal.write_all(b"\r").unwrap();
+        until("the editor gives up", || mode(&terminal) == fresh);
+        let further = format!("epicsEnvShow HOME > {}\n\x04", files.name("further"));
+        terminal.write_all(further.as_bytes()).unwrap();
+        let ended = program.wait_with_output().status;
+        assert_eq!(ended.code(), Some(0), "{ended:?}");
+        assert!(files.path("further").exists(), "the line after it");
+    }
+
+    /// `#dbpf X 1` must not put 1 because the editor kept the `#`.
+    #[epics_base_rs::epics_test]
+    async fn what_is_left_of_a_line_the_editor_lost_is_not_run() {
+        const TEST: &str = "what_is_left_of_a_line_the_editor_lost_is_not_run";
+        if own_process::is_child() {
+            prompt().await.unwrap().unwrap();
+            epics_base_rs::runtime::exit::exit(0)
+        }
+        for (begun, edits_on) in [(&b"#"[..], false), (b"# 5 \xb5", true)] {
+            let files = Files::new();
+            let (mut terminal, slave) = terminal();
+            let fresh = mode(&terminal);
+            let mut child = child(TEST, &files);
+            child.command().stdin(slave).env("TERM", "xterm");
+            let mut program = child.spawn();
+            let mut out = Some(program.stdout());
+            // With the last thing the editor writes before it reads.
+            read_until(out.as_mut().unwrap(), &[PASTE_ON, "epics> ", "\x1b[?2026l"]);
+            if !edits_on {
+                out = None;
+            }
+            terminal.write_all(begun).unwrap();
+            match &mut out {
+                Some(out) => read_until(out, &[PASTE_ON, "epics> "]),
+                None => until("the editor gives up", || mode(&terminal) == fresh),
+            }
+            // One line for each prompt: the editor drops what it read past one.
+            for to in ["rest", "further"].map(|to| files.name(to)) {
+                let line = format!("epicsEnvShow HOME > {to}\r");
+                terminal.write_all(line.as_bytes()).unwrap();
+                if let Some(out) = &mut out {
+                    read_until(out, &[PASTE_ON, "epics> "]);
+                }
+            }
+            terminal.write_all(b"exit\r").unwrap();
+            let ended = program.wait_with_output().status;
+            assert_eq!(ended.code(), Some(0), "{ended:?}");
+            assert!(!files.path("rest").exists(), "the rest of the line ran");
+            assert!(files.path("further").exists(), "the line after it");
+        }
+    }
+
     fn catches_sigint(pid: u32) -> bool {
         let status =
             std::fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("status"));
